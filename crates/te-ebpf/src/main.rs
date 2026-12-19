@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use serde::Serialize;
+use std::net::Ipv4Addr;
+use te_ebpf::{
+    del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats, read_oif_stats,
+    set_default_color, set_dscp_color, set_flow_rule, set_lpm_v4_rule, set_probe_port,
+    ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
+};
+
+fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (ip_s, len_s) = s
+        .split_once('/')
+        .ok_or_else(|| format!("expected a.b.c.d/len, got '{s}'"))?;
+    let ip: Ipv4Addr = ip_s.parse().map_err(|e| format!("bad IP '{ip_s}': {e}"))?;
+    let len: u8 = len_s.parse().map_err(|e| format!("bad prefixlen '{len_s}': {e}"))?;
+    if len > 32 {
+        return Err(format!("prefixlen {len} > 32"));
+    }
+    Ok((ip, len))
+}
+
+fn parse_proto(s: &str) -> Result<u8, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "tcp" => Ok(6),
+        "udp" => Ok(17),
+        "icmp" => Ok(1),
+        other => other
+            .parse::<u8>()
+            .map_err(|_| format!("invalid proto '{other}' (use tcp|udp|icmp|0..255)")),
+    }
+}
+
+fn take_opt<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {name}"))?;
+            return Ok(Some(v.as_str()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+#[derive(Serialize)]
+struct StatsReport {
+    color_stats: ColorStatsSnapshot,
+    oif_stats: Vec<OifStatEntry>,
+    end_bpf_stats: Option<EndBpfStats>,
+}
+
+fn print_prom(r: &StatsReport) {
+    println!("# TYPE te_ebpf_color_packets_total counter");
+    println!("te_ebpf_color_packets_total{{color=\"0\"}} {}", r.color_stats.unclassified.packets);
+    println!("te_ebpf_color_packets_total{{color=\"10\"}} {}", r.color_stats.color10.packets);
+    println!("te_ebpf_color_packets_total{{color=\"20\"}} {}", r.color_stats.color20.packets);
+    println!("te_ebpf_color_packets_total{{color=\"30\"}} {}", r.color_stats.color30.packets);
+    println!("te_ebpf_color_packets_total{{color=\"other\"}} {}", r.color_stats.other.packets);
+    println!("# TYPE te_ebpf_color_bytes_total counter");
+    println!("te_ebpf_color_bytes_total{{color=\"0\"}} {}", r.color_stats.unclassified.bytes);
+    println!("te_ebpf_color_bytes_total{{color=\"10\"}} {}", r.color_stats.color10.bytes);
+    println!("te_ebpf_color_bytes_total{{color=\"20\"}} {}", r.color_stats.color20.bytes);
+    println!("te_ebpf_color_bytes_total{{color=\"30\"}} {}", r.color_stats.color30.bytes);
+    println!("te_ebpf_color_bytes_total{{color=\"other\"}} {}", r.color_stats.other.bytes);
+    println!("# TYPE te_ebpf_oif_packets_total counter");
+    for e in &r.oif_stats {
+        println!(
+            "te_ebpf_oif_packets_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
+            e.ifindex, e.bucket, e.packets
+        );
+    }
+    println!("# TYPE te_ebpf_oif_bytes_total counter");
+    for e in &r.oif_stats {
+        println!(
+            "te_ebpf_oif_bytes_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
+            e.ifindex, e.bucket, e.bytes
+        );
+    }
+    if let Some(ref eb) = r.end_bpf_stats {
+        println!("# TYPE te_end_bpf_packets_total counter");
+        println!("te_end_bpf_packets_total{{result=\"ok\"}} {}", eb.ok.packets);
+        println!("te_end_bpf_packets_total{{result=\"err\"}} {}", eb.err.packets);
+    }
+}
+
+fn usage() {
+    println!("Usage: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts]");
+    println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010]");
+    println!("  dscp-set --dscp <0..63> --color <u32>");
+    println!("  lpm-set --prefix <a.b.c.d/len> --color <u32> [--rule-id <u32>]");
+    println!("  lpm-del --prefix <a.b.c.d/len>");
+    println!("  flow-set --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16> --color <u32> [--rule-id <u32>]");
+    println!("  flow-del --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16>");
+    println!("  stats [--json | --prom] [--end-bpf-pin <path>]");
+}
+
+fn main() -> Result<(), String> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() || has_flag(&raw, "-h") || has_flag(&raw, "--help") {
+        usage();
+        return Ok(());
+    }
+    let pin_dir = take_opt(&raw, "--pin-dir")?.unwrap_or(DEFAULT_PIN_DIR).to_string();
+    let mut cmd_idx = 0;
+    if raw.first().map(|s| s.as_str()) == Some("--pin-dir") {
+        cmd_idx = 2;
+    }
+    let cmd = raw.get(cmd_idx).ok_or("missing subcommand")?.as_str();
+    let rest = &raw[cmd_idx + 1..];
+
+    match cmd {
+        "init-defaults" => {
+            let def_c: u32 = take_opt(rest, "--default-color")?.unwrap_or("20").parse().map_err(|_| "bad default-color")?;
+            let ef_c: u32 = take_opt(rest, "--ef-color")?.unwrap_or("10").parse().map_err(|_| "bad ef-color")?;
+            let af11_c: u32 = take_opt(rest, "--af11-color")?.unwrap_or("30").parse().map_err(|_| "bad af11-color")?;
+            let pport: u16 = take_opt(rest, "--probe-port")?.unwrap_or("52010").parse().map_err(|_| "bad probe-port")?;
+            set_default_color(&pin_dir, def_c)?;
+            set_probe_port(&pin_dir, pport)?;
+            set_dscp_color(&pin_dir, 46, ef_c)?;
+            set_dscp_color(&pin_dir, 10, af11_c)?;
+            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport})");
+        }
+        "dscp-set" => {
+            let dscp: u8 = take_opt(rest, "--dscp")?.ok_or("missing --dscp")?.parse().map_err(|_| "bad dscp")?;
+            let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            set_dscp_color(&pin_dir, dscp, color)?;
+            println!("ok: dscp {dscp} -> color {color}");
+        }
+        "lpm-set" => {
+            let (ip, len) = parse_cidr(take_opt(rest, "--prefix")?.ok_or("missing --prefix")?)?;
+            let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
+            set_lpm_v4_rule(&pin_dir, ip, len, color, rule_id)?;
+            println!("ok: lpm {ip}/{len} -> color {color} (rule_id={rule_id})");
+        }
+        "lpm-del" => {
+            let (ip, len) = parse_cidr(take_opt(rest, "--prefix")?.ok_or("missing --prefix")?)?;
+            del_lpm_v4_rule(&pin_dir, ip, len)?;
+            println!("ok: lpm {ip}/{len} deleted");
+        }
+        "flow-set" => {
+            let dst: Ipv4Addr = take_opt(rest, "--dst")?.ok_or("missing --dst")?.parse().map_err(|_| "bad dst")?;
+            let proto = parse_proto(take_opt(rest, "--proto")?.ok_or("missing --proto")?)?;
+            let dport: u16 = take_opt(rest, "--dport")?.ok_or("missing --dport")?.parse().map_err(|_| "bad dport")?;
+            let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
+            set_flow_rule(&pin_dir, dst, proto, dport, color, rule_id)?;
+            println!("ok: flow ({dst}, proto={proto}, dport={dport}) -> color {color}");
+        }
+        "flow-del" => {
+            let dst: Ipv4Addr = take_opt(rest, "--dst")?.ok_or("missing --dst")?.parse().map_err(|_| "bad dst")?;
+            let proto = parse_proto(take_opt(rest, "--proto")?.ok_or("missing --proto")?)?;
+            let dport: u16 = take_opt(rest, "--dport")?.ok_or("missing --dport")?.parse().map_err(|_| "bad dport")?;
+            del_flow_rule(&pin_dir, dst, proto, dport)?;
+            println!("ok: flow ({dst}, proto={proto}, dport={dport}) deleted");
+        }
+        "stats" => {
+            let color_stats = read_color_stats(&pin_dir)?;
+            let oif_stats = read_oif_stats(&pin_dir)?;
+            let end_pin = take_opt(rest, "--end-bpf-pin")?.unwrap_or(DEFAULT_END_BPF_PIN);
+            let end_bpf_stats = read_end_bpf_stats(end_pin).ok();
+            let report = StatsReport {
+                color_stats,
+                oif_stats,
+                end_bpf_stats,
+            };
+            if has_flag(rest, "--prom") {
+                print_prom(&report);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            }
+        }
+        other => return Err(format!("unknown subcommand '{other}'")),
+    }
+    Ok(())
+}

@@ -1,6 +1,8 @@
 mod api;
+mod sbfd;
 
-use api::{build_rendered_api, serve_agent_http, PolicyPathSnapshot, RenderedApi};
+use api::{build_rendered_api, serve_agent_http, EbpfMetricsSnapshot, PolicyPathSnapshot, RenderedApi};
+use sbfd::{decode_sbfd, encode_sbfd, open_sbfd_sockets_in_netns, SbfdPacket};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4};
@@ -216,6 +218,47 @@ fn eval_path_in_graph(path: &AbstractPath, g: &TopologyGraph, down_peers: &BTree
     Some((cost, min_cap))
 }
 
+fn ensure_neighbor_locators(programmer: &mut NetnsRouteProgrammer, cfg: &AgentConfig) {
+    if !cfg.manage_locator_routes {
+        return;
+    }
+    for adj in &cfg.probe.adjacencies {
+        if let Ok(p) = format!("{}:{}::", cfg.usid_prefix, adj.peer_id.get()).parse::<Ipv6Addr>() {
+            let _ = programmer.ensure_v6_locator_route(p, 48, &adj.iface);
+        }
+        if let Ok(p) = format!("{}:{}::", cfg.full_prefix, adj.peer_id.get()).parse::<Ipv6Addr>() {
+            let _ = programmer.ensure_v6_locator_route(p, 48, &adj.iface);
+        }
+    }
+}
+
+fn compile_policy_route(
+    backend: &dyn te_dataplane::DataplaneBackend,
+    base_ctx: &BackendContext,
+    rule: &te_common::PolicyRule,
+    table_id: u32,
+    dst: std::net::Ipv4Addr,
+    prefix_len: u8,
+    path: &AbstractPath,
+) -> Result<DesiredRoute, String> {
+    let mut ctx = base_ctx.clone();
+    if let Some(sf) = rule.service_func {
+        ctx.service_func = sf;
+    }
+    let mut route = backend.compile(&ctx, table_id, dst, prefix_len, path)?;
+    if !rule.service_chain_sids.is_empty() {
+        if let te_dataplane::EncapSpec::Seg6 { segs, .. } = &mut route.encap {
+            let mut prefix_sids = Vec::with_capacity(rule.service_chain_sids.len());
+            for s in &rule.service_chain_sids {
+                prefix_sids.push(s.parse::<Ipv6Addr>().map_err(|e| e.to_string())?);
+            }
+            prefix_sids.append(segs);
+            *segs = prefix_sids;
+        }
+    }
+    Ok(route)
+}
+
 fn main() -> Result<(), String> {
     let (cfg_path, rollback_mode) = parse_args()?;
     let cfg = AgentConfig::from_file(&cfg_path)?;
@@ -253,12 +296,57 @@ fn main() -> Result<(), String> {
     programmer.ensure_v6_blackhole(usid_block, 32)?;
     programmer.ensure_v6_blackhole(full_block, 32)?;
 
+    // Ensure static neighbor IPv6 locator routes exist (prevents wipe on link flap).
+    ensure_neighbor_locators(&mut programmer, &cfg);
+
+    // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback).
+    let mut sbfd_primary_mark: Option<u32> = None;
+    let mut sbfd_backup_mark: Option<u32> = None;
+    let mut sbfd_target: Option<(NodeId, std::net::Ipv4Addr)> = None;
+    let mut sbfd_policy_idx: Option<usize> = None;
+    if cfg.manage_fwmark_rules {
+        let mut seen_color_table = BTreeSet::new();
+        let mut pref = 800u32;
+        for (idx, p) in cfg.policies.iter().enumerate() {
+            if seen_color_table.insert((p.color.0, p.table_id)) {
+                let _ = programmer.ensure_v4_fwmark_rule(pref, p.color.0 as u32, p.table_id);
+                pref += 1;
+            }
+            if p.objective == ObjectiveKind::DisjointPair {
+                if let (Some(pt), Some(bt), Some(dst_ip)) =
+                    (p.primary_probe_table, p.backup_probe_table, p.fast_probe_dst)
+                {
+                    let _ = programmer.ensure_v4_fwmark_rule(790, pt, pt);
+                    let _ = programmer.ensure_v4_fwmark_rule(791, bt, bt);
+                    sbfd_primary_mark = Some(pt);
+                    sbfd_backup_mark = Some(bt);
+                    sbfd_target = Some((p.endpoint, dst_ip));
+                    sbfd_policy_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    let (sbfd_refl_std, sbfd_tx_pri_std, sbfd_tx_bk_std) = open_sbfd_sockets_in_netns(
+        &cfg.probe.netns,
+        &cfg.vrf_name,
+        cfg.fast_probe_port,
+        sbfd_primary_mark,
+        sbfd_backup_mark,
+    )?;
+
     // Startup reconciliation: record existing routes (DO NOT flush and DO NOT clobber before convergence!).
     let boot_routes = programmer.dump_managed_v4_routes()?;
     let mut desired_keys = BTreeSet::new();
     for p in &cfg.policies {
         let (dst, prefix_len) = parse_ipv4_cidr(&p.dst_prefix)?;
         desired_keys.insert(RouteKey { table_id: p.table_id, dst, prefix_len });
+        if let Some(pt) = p.primary_probe_table {
+            desired_keys.insert(RouteKey { table_id: pt, dst, prefix_len });
+        }
+        if let Some(bt) = p.backup_probe_table {
+            desired_keys.insert(RouteKey { table_id: bt, dst, prefix_len });
+        }
     }
     eprintln!(
         "te-agent startup reconciliation: {} existing proto {} routes, {} configured policies",
@@ -414,6 +502,102 @@ fn main() -> Result<(), String> {
 
         let mut probe_tick = tokio::time::interval(Duration::from_millis(cfg.probe.probe_interval_ms));
         probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let sbfd_refl = Arc::new(UdpSocket::from_std(sbfd_refl_std).map_err(|e| e.to_string())?);
+        let sbfd_tx_pri = match sbfd_tx_pri_std {
+            Some(s) => Some(Arc::new(UdpSocket::from_std(s).map_err(|e| e.to_string())?)),
+            None => None,
+        };
+        let sbfd_tx_bk = match sbfd_tx_bk_std {
+            Some(s) => Some(Arc::new(UdpSocket::from_std(s).map_err(|e| e.to_string())?)),
+            None => None,
+        };
+
+        // Dedicated S-BFD reflector task: echoes authenticated requests immediately.
+        {
+            let refl_sock = Arc::clone(&sbfd_refl);
+            let psk_r = psk;
+            let my_id = cfg.probe.node_id;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                loop {
+                    match refl_sock.recv_from(&mut buf).await {
+                        Ok((n, src)) => {
+                            if let Some(pkt) = decode_sbfd(&buf[..n], &psk_r) {
+                                if !pkt.is_reply && pkt.dst == my_id {
+                                    let reply = SbfdPacket {
+                                        is_reply: true,
+                                        path_slot: pkt.path_slot,
+                                        src: my_id,
+                                        dst: pkt.src,
+                                        seq: pkt.seq,
+                                        tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                    };
+                                    let wire = encode_sbfd(&reply, &psk_r);
+                                    let _ = refl_sock.send_to(&wire, src).await;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Dedicated S-BFD echo receiver tasks tracking last reply timestamp per path slot.
+        let sbfd_last_pri_ns = Arc::new(AtomicU64::new(0));
+        let sbfd_last_bk_ns = Arc::new(AtomicU64::new(0));
+        if let Some(ref sock) = sbfd_tx_pri {
+            let s = Arc::clone(sock);
+            let psk_r = psk;
+            let ts = Arc::clone(&sbfd_last_pri_ns);
+            let my_id = cfg.probe.node_id;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                loop {
+                    match s.recv_from(&mut buf).await {
+                        Ok((n, _)) => {
+                            if let Some(pkt) = decode_sbfd(&buf[..n], &psk_r) {
+                                if pkt.is_reply && pkt.dst == my_id && pkt.path_slot == 0 {
+                                    ts.store(mono_raw_ns().max(0) as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            });
+        }
+        if let Some(ref sock) = sbfd_tx_bk {
+            let s = Arc::clone(sock);
+            let psk_r = psk;
+            let ts = Arc::clone(&sbfd_last_bk_ns);
+            let my_id = cfg.probe.node_id;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                loop {
+                    match s.recv_from(&mut buf).await {
+                        Ok((n, _)) => {
+                            if let Some(pkt) = decode_sbfd(&buf[..n], &psk_r) {
+                                if pkt.is_reply && pkt.dst == my_id && pkt.path_slot == 1 {
+                                    ts.store(mono_raw_ns().max(0) as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            });
+        }
+
+        let mut sbfd_seq: u64 = 0;
+        let mut sbfd_armed_ns: u64 = 0;
+        let mut sbfd_tick = tokio::time::interval(Duration::from_millis(cfg.fast_probe_interval_ms));
+        sbfd_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut last_local_entries: Vec<EdgeLsaEntry> = Vec::new();
+        let mut last_graph = TopologyGraph::new();
         let mut link_watch_tick = tokio::time::interval(Duration::from_millis(50));
         link_watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sec_tick = tokio::time::interval(Duration::from_secs(1));
@@ -492,6 +676,86 @@ fn main() -> Result<(), String> {
                         }
                     }
                 }
+                _ = sbfd_tick.tick() => {
+                    if let (Some((dst_id, dst_ip)), Some(pidx)) = (sbfd_target, sbfd_policy_idx) {
+                        let now_u = mono_raw_ns().max(0) as u64;
+                        let target_addr = SocketAddrV4::new(dst_ip, cfg.fast_probe_port);
+                        let p = &mut policies[pidx];
+                        if p.backup.is_some() && !p.using_backup {
+                            sbfd_seq += 1;
+                            if let Some(ref sp) = sbfd_tx_pri {
+                                let pkt = SbfdPacket {
+                                    is_reply: false, path_slot: 0, src: cfg.probe.node_id,
+                                    dst: dst_id, seq: sbfd_seq, tx_mono_raw_ns: now_u as i64,
+                                };
+                                let _ = sp.send_to(&encode_sbfd(&pkt, &psk), target_addr).await;
+                            }
+                            if let Some(ref sb) = sbfd_tx_bk {
+                                let pkt = SbfdPacket {
+                                    is_reply: false, path_slot: 1, src: cfg.probe.node_id,
+                                    dst: dst_id, seq: sbfd_seq, tx_mono_raw_ns: now_u as i64,
+                                };
+                                let _ = sb.send_to(&encode_sbfd(&pkt, &psk), target_addr).await;
+                            }
+                            if sbfd_armed_ns == 0 {
+                                sbfd_armed_ns = now_u;
+                            }
+                            let timeout_ns = cfg.fast_probe_timeout_ms.saturating_mul(1_000_000);
+                            let pri_last = sbfd_last_pri_ns.load(Ordering::Relaxed);
+                            let bk_last = sbfd_last_bk_ns.load(Ordering::Relaxed);
+                            let pri_dead = pri_last > 0
+                                && now_u.saturating_sub(pri_last) > timeout_ns
+                                && now_u.saturating_sub(sbfd_armed_ns) > timeout_ns;
+                            let bk_alive = bk_last > 0 && now_u.saturating_sub(bk_last) <= timeout_ns;
+                            if pri_dead && bk_alive {
+                                if let (Some(cur), Some(bk)) = (p.sm.active.clone(), p.backup.clone()) {
+                                    let kind = p.rule.backend.unwrap_or(cfg.default_backend);
+                                    let backend = create_backend(kind);
+                                    if let Ok(desired) = compile_policy_route(
+                                        backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id,
+                                        p.route_key.dst, p.route_key.prefix_len, &bk,
+                                    ) {
+                                        if programmer.install_route(&desired).is_ok() {
+                                            let verified = programmer.verify_route(&desired).is_ok();
+                                            if !verified { verify_errors += 1; }
+                                            let mono_s = now_u / 1_000_000_000;
+                                            let old_hops = cur.hops.iter().map(|h| h.get()).collect();
+                                            let new_hops = bk.hops.iter().map(|h| h.get()).collect();
+                                            p.sm.commit_install(mono_s, bk.clone(), true);
+                                            p.using_backup = true;
+                                            p.in_sync = verified;
+                                            p.last_summary = backend.human_summary(&desired);
+                                            p.last_route_mtu = desired.route_mtu;
+                                            p.last_inner_mtu = desired.inner_mtu;
+                                            p.last_desired = Some(desired);
+                                            eprintln!(
+                                                "POLICY '{}' ({}) [fast_e2e_sbfd_failover]: {}",
+                                                p.rule.name, kind.as_str(), p.last_summary
+                                            );
+                                            events.push_back(TeEvent {
+                                                ts_unix_ms: now_unix_ms(),
+                                                node: cfg.probe.node_name.clone(),
+                                                policy: p.rule.name.clone(),
+                                                color: p.rule.color.0,
+                                                backend: kind.as_str().to_string(),
+                                                reason: "fast_e2e_sbfd_failover".to_string(),
+                                                old_hops, new_hops,
+                                                old_cost_ms: Some(cur.cost_ms),
+                                                new_cost_ms: bk.cost_ms,
+                                            });
+                                            while events.len() > 64 { events.pop_front(); }
+                                        } else {
+                                            apply_errors += 1;
+                                            p.in_sync = false;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            sbfd_armed_ns = 0;
+                        }
+                    }
+                }
                 _ = link_watch_tick.tick() => {
                     let mut down_now = BTreeSet::new();
                     for adj in &cfg.probe.adjacencies {
@@ -501,53 +765,99 @@ fn main() -> Result<(), String> {
                         }
                     }
                     if down_now != prev_down_peers {
+                        // If any peer came back UP, restore static IPv6 locator routes immediately!
+                        if prev_down_peers.iter().any(|pid| !down_now.contains(pid)) {
+                            ensure_neighbor_locators(&mut programmer, &cfg);
+                        }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         for p in &mut policies {
                             if let Some(cur) = p.sm.active.clone() {
                                 if cur.hops.len() >= 2 && down_now.contains(&cur.hops[1]) {
-                                    if let Some(bk) = p.backup.clone() {
+                                    let fallback = if p.backup.as_ref().is_some_and(|bk| bk.hops.len() >= 2 && !down_now.contains(&bk.hops[1])) {
+                                        p.backup.clone()
+                                    } else if p.rule.objective == ObjectiveKind::MinLatency {
+                                        solve_color10_with_fallback(
+                                            &last_graph, cfg.probe.node_id, p.rule.endpoint,
+                                            create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops(),
+                                            p.rule.max_loss_ratio, true,
+                                        ).map(|(path, _)| path)
+                                    } else if p.rule.objective == ObjectiveKind::WidestPath {
+                                        solve_color20_widest_path(
+                                            &last_graph, cfg.probe.node_id, p.rule.endpoint,
+                                            create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops(),
+                                            p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw,
+                                        ).map(|w| w.path)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(bk) = fallback {
                                         if bk.hops.len() >= 2 && !down_now.contains(&bk.hops[1]) {
                                             let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                                             let backend = create_backend(kind);
-                                            if let Ok((dst, plen)) = parse_ipv4_cidr(&p.rule.dst_prefix) {
-                                                match backend.compile(&backend_ctx, p.rule.table_id, dst, plen, &bk) {
-                                                    Ok(desired) => {
-                                                        if programmer.install_route(&desired).is_ok() {
-                                                            let verified = programmer.verify_route(&desired).is_ok();
-                                                            if !verified { verify_errors += 1; }
-                                                            let old_hops = cur.hops.iter().map(|h| h.get()).collect();
-                                                            let new_hops = bk.hops.iter().map(|h| h.get()).collect();
-                                                            p.sm.commit_install(mono_s, bk.clone(), true);
-                                                            p.using_backup = true;
-                                                            p.in_sync = verified;
-                                                            p.last_summary = backend.human_summary(&desired);
-                                                            p.last_route_mtu = desired.route_mtu;
-                                                            p.last_inner_mtu = desired.inner_mtu;
-                                                            p.last_desired = Some(desired);
-                                                            events.push_back(TeEvent {
-                                                                ts_unix_ms: now_unix_ms(),
-                                                                node: cfg.probe.node_name.clone(),
-                                                                policy: p.rule.name.clone(),
-                                                                color: p.rule.color.0,
-                                                                backend: kind.as_str().to_string(),
-                                                                reason: "fast_link_down_failover".to_string(),
-                                                                old_hops, new_hops,
-                                                                old_cost_ms: Some(cur.cost_ms),
-                                                                new_cost_ms: bk.cost_ms,
-                                                            });
-                                                            while events.len() > 64 { events.pop_front(); }
-                                                        } else {
-                                                            apply_errors += 1;
-                                                            p.in_sync = false;
-                                                        }
-                                                    }
-                                                    Err(_) => {
+                                            match compile_policy_route(
+                                                backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id,
+                                                p.route_key.dst, p.route_key.prefix_len, &bk,
+                                            ) {
+                                                Ok(desired) => {
+                                                    if programmer.install_route(&desired).is_ok() {
+                                                        let verified = programmer.verify_route(&desired).is_ok();
+                                                        if !verified { verify_errors += 1; }
+                                                        let old_hops = cur.hops.iter().map(|h| h.get()).collect();
+                                                        let new_hops = bk.hops.iter().map(|h| h.get()).collect();
+                                                        p.sm.commit_install(mono_s, bk.clone(), true);
+                                                        p.using_backup = p.rule.objective == ObjectiveKind::DisjointPair;
+                                                        p.in_sync = verified;
+                                                        p.last_summary = backend.human_summary(&desired);
+                                                        p.last_route_mtu = desired.route_mtu;
+                                                        p.last_inner_mtu = desired.inner_mtu;
+                                                        p.last_desired = Some(desired);
+                                                        events.push_back(TeEvent {
+                                                            ts_unix_ms: now_unix_ms(),
+                                                            node: cfg.probe.node_name.clone(),
+                                                            policy: p.rule.name.clone(),
+                                                            color: p.rule.color.0,
+                                                            backend: kind.as_str().to_string(),
+                                                            reason: "fast_link_down_failover".to_string(),
+                                                            old_hops, new_hops,
+                                                            old_cost_ms: Some(cur.cost_ms),
+                                                            new_cost_ms: bk.cost_ms,
+                                                        });
+                                                        while events.len() > 64 { events.pop_front(); }
+                                                    } else {
                                                         apply_errors += 1;
                                                         p.in_sync = false;
                                                     }
                                                 }
+                                                Err(_) => {
+                                                    apply_errors += 1;
+                                                    p.in_sync = false;
+                                                }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        // Immediately flood LSA with updated LINK_DOWN flags on link state transition.
+                        if !last_local_entries.is_empty() {
+                            let mut urgent = last_local_entries.clone();
+                            for e in &mut urgent {
+                                if down_now.contains(&e.peer_id) {
+                                    e.flags |= LSA_FLAG_LINK_DOWN;
+                                } else {
+                                    e.flags &= !LSA_FLAG_LINK_DOWN;
+                                }
+                            }
+                            lsa_seq += 1;
+                            let my_lsa = EdgeLsaPacket {
+                                origin: cfg.probe.node_id, ttl: 4, boot_epoch, lsa_seq, entries: urgent,
+                            };
+                            if let Ok(wire) = encode_edge_lsa(&my_lsa, &psk) {
+                                for adj in &cfg.probe.adjacencies {
+                                    if !down_now.contains(&adj.peer_id) {
+                                        let _ = adj_sockets[&adj.peer_id]
+                                            .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                            .await;
                                     }
                                 }
                             }
@@ -701,6 +1011,7 @@ fn main() -> Result<(), String> {
                         }
                     }
 
+                    last_local_entries = local_entries.clone();
                     if !local_entries.is_empty() && (any_newly_down || startup_ticks - last_lsa_sec >= cfg.probe.lsa_interval_s) {
                         last_lsa_sec = startup_ticks;
                         lsa_seq += 1;
@@ -731,10 +1042,17 @@ fn main() -> Result<(), String> {
                         }
                     }
 
+                    last_graph = graph.clone();
+
                     // Startup convergence gate (Mythos C3): protect pre-existing kernel routes until
                     // all adjacencies verify MTU (or 8s grace expires).
                     let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
+
+                    // Periodic 10s locator route audit + orphan cleanup.
+                    if startup_ticks.is_multiple_of(10) {
+                        ensure_neighbor_locators(&mut programmer, &cfg);
+                    }
 
                     // Orphan route cleanup once converged!
                     if converged && !reconciled_orphans {
@@ -828,10 +1146,23 @@ fn main() -> Result<(), String> {
                             Proposal::Install { path: chosen, reason, is_failover, live_old_cost_ms } => {
                                 if nf_frozen {
                                     p.frozen = true;
-                                } else if let Ok(desired) = backend.compile(&backend_ctx, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &chosen) {
+                                } else if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &chosen) {
                                     match programmer.install_route(&desired) {
                                         Ok(()) => match programmer.verify_route(&desired) {
                                             Ok(()) => {
+                                                // Pre-install Color 30 primary/backup probe tables when configured.
+                                                if p.rule.objective == ObjectiveKind::DisjointPair {
+                                                    if let (Some(pt), Some(bt)) = (p.rule.primary_probe_table, p.rule.backup_probe_table) {
+                                                        if let Ok(pd) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, pt, p.route_key.dst, p.route_key.prefix_len, &chosen) {
+                                                            let _ = programmer.install_route(&pd);
+                                                        }
+                                                        if let Some(ref bk) = p.backup {
+                                                            if let Ok(bd) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, bt, p.route_key.dst, p.route_key.prefix_len, bk) {
+                                                                let _ = programmer.install_route(&bd);
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 // Commit ONLY after install + verify succeed (2PC!).
                                                 p.sm.commit_install(mono_s, chosen.clone(), is_failover);
                                                 p.last_summary = backend.human_summary(&desired);
@@ -880,7 +1211,7 @@ fn main() -> Result<(), String> {
                                 p.frozen = false;
                                 // Refresh MTU on change OR self-heal missing/tampered kernel route!
                                 if let Some(ref active) = p.sm.active {
-                                    if let Ok(desired) = backend.compile(&backend_ctx, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
+                                    if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
                                         let audit_missing = kernel_snapshot
                                             .as_ref()
                                             .is_some_and(|ks| !ks.contains_key(&p.route_key));
@@ -898,6 +1229,19 @@ fn main() -> Result<(), String> {
                                             } else {
                                                 apply_errors += 1;
                                                 p.in_sync = false;
+                                            }
+                                        }
+                                        // Keep Color 30 probe tables synced during periodic audit.
+                                        if p.rule.objective == ObjectiveKind::DisjointPair && kernel_snapshot.is_some() && !nf_frozen {
+                                            if let (Some(pt), Some(bt)) = (p.rule.primary_probe_table, p.rule.backup_probe_table) {
+                                                if let Ok(pd) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, pt, p.route_key.dst, p.route_key.prefix_len, active) {
+                                                    let _ = programmer.install_route(&pd);
+                                                }
+                                                if let Some(ref bk) = p.backup {
+                                                    if let Ok(bd) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, bt, p.route_key.dst, p.route_key.prefix_len, bk) {
+                                                        let _ = programmer.install_route(&bd);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -935,6 +1279,30 @@ fn main() -> Result<(), String> {
                         solution,
                         counters: counters.clone(),
                     };
+                    // Optional read-only Stage 3 eBPF counters (gracefully omitted if detached).
+                    let ebpf_snap = cfg.ebpf_pin_dir.as_deref().and_then(|dir| {
+                        let color_stats = te_ebpf::read_color_stats(dir).ok()?;
+                        let oif_raw = te_ebpf::read_oif_stats(dir).unwrap_or_default();
+                        let oif_named = oif_raw
+                            .into_iter()
+                            .map(|e| {
+                                let name = programmer
+                                    .ifname_by_index(e.ifindex)
+                                    .unwrap_or_else(|| format!("if{}", e.ifindex));
+                                (name, e.bucket, e.packets, e.bytes)
+                            })
+                            .collect();
+                        let end_bpf = cfg
+                            .end_bpf_pin_path
+                            .as_deref()
+                            .and_then(|p| te_ebpf::read_end_bpf_stats(p).ok());
+                        Some(EbpfMetricsSnapshot {
+                            color_stats,
+                            oif_named,
+                            end_bpf,
+                        })
+                    });
+
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     let rendered = build_rendered_api(
                         &tel,
@@ -943,6 +1311,7 @@ fn main() -> Result<(), String> {
                         verify_errors,
                         apply_errors,
                         rx_drops.load(Ordering::Relaxed),
+                        ebpf_snap.as_ref(),
                     );
                     *api_cache.write().unwrap() = Arc::new(rendered);
                 }

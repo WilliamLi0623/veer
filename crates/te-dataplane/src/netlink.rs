@@ -354,6 +354,13 @@ mod imp {
                 .ok_or_else(|| format!("unknown interface index for '{name}'"))
         }
 
+        pub fn ifname_by_index(&self, idx: u32) -> Option<String> {
+            self.if_indices
+                .iter()
+                .find(|(_, &v)| v == idx)
+                .map(|(k, _)| k.clone())
+        }
+
         fn send_and_ack(&mut self, msg_type: u16, flags: u16, body: &[u8]) -> Result<(), NlErr> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
@@ -405,7 +412,6 @@ mod imp {
             }
         }
 
-        #[allow(dead_code)]
         pub fn ensure_v4_fwmark_rule(&mut self, pref: u32, fwmark: u32, table_id: u32) -> Result<(), String> {
             let mut body = vec![0u8; 12];
             body[0] = libc::AF_INET as u8;
@@ -417,6 +423,37 @@ mod imp {
             push_nla(&mut body, FRA_PROTOCOL, &[self.proto]);
             match self.send_and_ack(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &body) {
                 Ok(()) | Err(NlErr::Kernel(-17)) => Ok(()),
+                Err(e) => Err(format!("{e:?}")),
+            }
+        }
+
+        /// Ensures a static (`RTPROT_STATIC = 4`) IPv6 neighbor locator route exists in `main` table.
+        /// Intentionally uses `proto 4` rather than `self.proto` so `--rollback` does not wipe
+        /// underlay locators owned by Stage 0.
+        pub fn ensure_v6_locator_route(&mut self, prefix: Ipv6Addr, len: u8, iface: &str) -> Result<(), String> {
+            let oif = match self.ifindex(iface) {
+                Ok(i) => i,
+                Err(_) => {
+                    self.refresh_if_indices()?;
+                    self.ifindex(iface)?
+                }
+            };
+            let mut body = vec![0u8; 12];
+            body[0] = libc::AF_INET6 as u8;
+            body[1] = len;
+            body[4] = RT_TABLE_MAIN;
+            body[5] = 4; // RTPROT_STATIC
+            body[6] = RT_SCOPE_UNIVERSE;
+            body[7] = RTN_UNICAST;
+            push_nla(&mut body, RTA_DST, &prefix.octets());
+            push_nla(&mut body, RTA_OIF, &oif.to_ne_bytes());
+            push_nla(&mut body, 6, &1024u32.to_ne_bytes()); // RTA_PRIORITY
+            match self.send_and_ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body) {
+                Ok(()) => Ok(()),
+                Err(NlErr::Kernel(-19)) => {
+                    self.refresh_if_indices()?;
+                    Err("ENODEV refreshing ifindices".to_string())
+                }
                 Err(e) => Err(format!("{e:?}")),
             }
         }
@@ -821,7 +858,13 @@ mod imp {
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
             Ok(())
         }
+        pub fn ifname_by_index(&self, _idx: u32) -> Option<String> {
+            None
+        }
         pub fn ensure_v4_fwmark_rule(&mut self, _pref: u32, _fwmark: u32, _table_id: u32) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn ensure_v6_locator_route(&mut self, _prefix: Ipv6Addr, _len: u8, _iface: &str) -> Result<(), String> {
             Ok(())
         }
         pub fn ensure_v6_blackhole(&mut self, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {

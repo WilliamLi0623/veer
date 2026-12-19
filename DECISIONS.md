@@ -69,3 +69,23 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
    - **Failure failover** (local link down / probe timeout): bypasses hold-down, hysteresis, and negative-cycle freeze immediately; target `< 1 s` (Color 10/20) and `< 300 ms` (Color 30 with precomputed backup).
 4. **Stage 2.1 Hardening:**
    - Mandatory two-phase commit (`propose()` → `install_route()` + `verify_route()` → `commit_install()`), 10 s periodic dataplane audit/self-healing, orphan route cleanup on startup reconciliation, `te-agent --rollback`, and explicit `mpls_neighbors` / `mpls_adj_labels` / `mpls_node_labels` for `sr-mpls`.
+
+---
+
+# ADR-003: Stage 3 eBPF Architecture & Color 30 E2E Keepalive (2026-12-20)
+
+- **Status:** Accepted
+
+## Decisions
+
+1. **CO-RE C eBPF + Pure-Rust `SYS_bpf` Control Plane (replacing `aya` nightly toolchain):**
+   - Stage 3 compiles architecture-independent BPF bytecode (`ebpf/*.bpf.c`) using Debian/Proxmox system `clang -O2 -g -target bpf -c`, attaches TC classifiers via `bpftool` TCX (`tcx_ingress` / `tcx_egress`, with `tc clsact` fallback), and loads experimental `End.BPF` via `iproute2` (`seg6local action End.BPF`).
+   - Userspace rule hot-reload and per-CPU counter reads are implemented in `crates/te-ebpf` using direct `libc::syscall(libc::SYS_bpf, ...)` (zero C library links), preserving zero-C static `musl` cross-compilation (`x86_64` + `aarch64`), `< 2 MB` steady-state RSS, and `< 1 MB` total BPF map memory on `E2.1.Micro` nodes.
+   - `End.BPF` strictly avoids `bpf_skb_pull_data` to respect 2026 kernel hardening; core forwarding continues to rely on native kernel `End.DT46` / `End.T` with `count`.
+2. **Color 30 E2E Keepalive & Locator Self-Healing (closing Mythos Stage 2 M3 & Stage 2.1 finding):**
+   - `te-agent` opens an overlay S-BFD-style UDP reflector/probe socket bound to `vrf-c10` (`port 52030`) with BLAKE3-MAC-authenticated probes every `50 ms` (`fast_probe_interval_ms`), pre-installing Color 30 `primary_probe_table` / `backup_probe_table` routes probed via `SO_MARK`. If primary echo age exceeds `fast_probe_timeout_ms` (`180 ms`) while backup remains alive, `te-agent` immediately swaps `table 1030` via `NLM_F_REPLACE`.
+   - Local link-down transitions trigger immediate LSA broadcast and Color 10/20 recomputation without waiting for `sec_tick`.
+   - `te-agent` automatically restores static IPv6 neighbor locator routes (`${usid_prefix}:${peer_id}::/48`, `${full_prefix}:${peer_id}::/48`, `proto 4`) on startup, on `down -> up` transitions, and during the 10 s periodic audit so transient link flaps never leave locators wiped.
+3. **Multi-VRF, Service Chaining & Isolated Obfuscation Prototype:**
+   - Added Multi-VRF `vrf-c20` (`table 120`, `uDT46` `0xD020`, `full` `0xD020`) and transit Service Chaining `vrf-sc` (`table 150`, `End.T` `0xD050` on `SJC`, paired with isolated netns `srv6-sc`).
+   - Optional UDP XOR obfuscation prototype (`te_wg_obfs_proto.bpf.c`, port `51999`) is strictly confined to an isolated test `veth` pair inside `netns: srv6-lab` and never attached to physical NICs or production WireGuard ports.
