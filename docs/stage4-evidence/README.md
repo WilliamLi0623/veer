@@ -131,3 +131,76 @@ WAT prod-net BIRD (unchanged Since timestamps vs Stage 0/1/2/3 baselines):
 All 4 nodes: net.netfilter.nf_hooks_lwtunnel=0, NO_STRAY_QDISC, NO_STRAY_BH, NO_STRAY_IPERF3
 TYO:5201 iperf3 PID 1613894 untouched
 ```
+
+---
+
+## 8. Stage 4.1 Remediation Evidence & Formal 7-Day Soak `t0` Snapshot (2026-12-20)
+
+### 8.1 L2 — `/v1/geomap` (All 4 Nodes, `source`/`target`, `route_points`)
+```text
+nodes= 4 edges= 10 route_points= 21
+node_ids= [(1, 'wat', 43.46, -80.52), (2, 'sjc', 37.34, -121.89), (3, 'tyo', 35.68, 139.65), (4, 'node-4', 34.69, 135.5)]
+sample_edge= {'source': 1, 'target': 2, 'delay_ms': 25.800723}
+sample_rp[0..2]= to-kix-c10 seq 0->1->2 (node_id 1->2->4 with lat/lon & sid_stack)
+```
+
+### 8.2 L1 — Real Path Switch -> VictoriaLogs Verifier (`_stream_fields=app,node`, `_time_field=ts_unix_ms`)
+```text
+bad_queries= 0 total_events= 12 valid_real_switches= 5
+  policy= to-kix-c10 reason= hysteresis_confirmed ingest_ms= 3 query_ok= True
+    old= srv6-usid encap.red [fd7e:7e00:2:4:d010::] mtu=1444 (inner=1380)
+    new= srv6-usid encap.red [fd7e:7e00:2:3:4:d010::] mtu=1444 (inner=1380)
+  policy= to-kix-c20 reason= hysteresis_confirmed ingest_ms= 4 query_ok= True
+    old= srv6-usid encap.red [fd7e:7e00:2:4:d010::] mtu=1444 (inner=1380)
+    new= srv6-usid encap.red [fd7e:7e00:2:3:4:d010::] mtu=1444 (inner=1380)
+  policy= to-kix-cli-c10 reason= hysteresis_confirmed ingest_ms= 5 query_ok= True
+    old= srv6-usid encap.red [fd7e:7e00:2:4:d010::] mtu=1444 (inner=1380)
+    new= srv6-usid encap.red [fd7e:7e00:2:3:4:d010::] mtu=1444 (inner=1380)
+L1B_CLEAN
+```
+
+### 8.3 L3 — Real `SJC` Transit Forwarding Outage (Chaos #5) & `KIX SIGSTOP` (Chaos #7)
+```json
+{
+  "chaos5_transit_outage": {
+    "hops_during_outage": [1, 3, 4],
+    "ping_tail": "5 packets transmitted, 5 received, 0% packet loss, rtt min/avg/max/mdev = 187.825/187.916/188.031/0.071 ms",
+    "pass": true
+  },
+  "chaos7_freeze": {
+    "in_sync": true,
+    "heartbeat_advanced": true,
+    "clock_pot_before": 0.0,
+    "clock_pot_after": 0.0,
+    "wat_c30_in_sync": true,
+    "pass": true
+  }
+}
+```
+
+### 8.4 L4 — Formal 7-Day Soak `t0` Freeze Snapshot (Server UTC `2026-12-19T20:23:33Z`)
+```text
+WAT:
+  sha256 te-agent=1c18e28199d613b2  agent.toml=11c20e3f1f05c4fa
+  NRestarts=0  MemoryCurrent=1769472 B  MemoryPeak=3260416 B  oom=0  oom_kill=0
+  verify_err=0  apply_err=0  event_log_errors=0  security_drops=0  nf_hooks_lwtunnel=0
+  sbfd primary_up=1 backup_up=1  policies(7): all in_sync=1, degraded=0, runtime_switch=0
+SJC:
+  sha256 te-agent=d6886cf2ee8409fd  agent.toml=bdabbef06fd13e6d
+  NRestarts=0  MemoryCurrent=634880 B   MemoryPeak=2060288 B  oom=0  oom_kill=0
+  verify_err=0  apply_err=0  event_log_errors=0  security_drops=0  nf_hooks_lwtunnel=0
+TYO:
+  sha256 te-agent=d6886cf2ee8409fd  agent.toml=e71bbd3a43cc490a
+  NRestarts=0  MemoryCurrent=634880 B   MemoryPeak=2174976 B  oom=0  oom_kill=0
+  verify_err=0  apply_err=0  event_log_errors=0  security_drops=0  nf_hooks_lwtunnel=0
+  TYO:5201 iperf3 PID 1613894 untouched
+KIX:
+  sha256 te-agent=1c18e28199d613b2  agent.toml=a54fe7a4243d5c9a
+  NRestarts=0  MemoryCurrent=761856 B   MemoryPeak=2224128 B  oom=0  oom_kill=0
+  verify_err=0  apply_err=0  event_log_errors=0  security_drops=0  nf_hooks_lwtunnel=0
+  sbfd primary_up=1 backup_up=1  policies(7): all in_sync=1, degraded=0 (c20 runtime_switch=2 at boot convergence)
+
+BIRD check:
+  WAT prod-net: igp_babel up 2026-12-17; ibgp_sjc/tyo/kix Established 06:50:51/54/56; peer_sidereal_tor Established 22:00:01
+  SJC/TYO/KIX: NO_BIRD_external BGP
+```

@@ -415,9 +415,21 @@ impl AgentConfig {
             let rest = url
                 .strip_prefix("http://")
                 .ok_or_else(|| format!("victorialogs_url '{url}' must start with http://"))?;
+            if rest.bytes().any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace()) {
+                return Err(format!("victorialogs_url '{url}' must not contain whitespace/CRLF"));
+            }
             let host_port = rest.split('/').next().unwrap_or("");
-            if host_port.is_empty() || !host_port.contains(':') {
-                return Err(format!("victorialogs_url '{url}' must specify host:port"));
+            if host_port.is_empty() || host_port.contains('@') {
+                return Err(format!("victorialogs_url '{url}' must not contain userinfo"));
+            }
+            let (host, port_s) = host_port
+                .rsplit_once(':')
+                .ok_or_else(|| format!("victorialogs_url '{url}' must specify host:port"))?;
+            let port: u16 = port_s
+                .parse()
+                .map_err(|_| format!("invalid port '{port_s}' in victorialogs_url"))?;
+            if host.is_empty() || port == 0 {
+                return Err(format!("invalid host:port in victorialogs_url '{url}'"));
             }
         }
         for (k, &[lat, lon]) in &self.node_coords {

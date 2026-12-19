@@ -185,6 +185,7 @@ struct PolicyRuntime {
     last_summary: String,
     last_route_mtu: u32,
     last_inner_mtu: u16,
+    runtime_switches: u64,
     frozen: bool,
     degraded: bool,
     in_sync: bool,
@@ -389,6 +390,9 @@ fn apply_failover_2pc(
     p.last_route_mtu = desired.route_mtu;
     p.last_inner_mtu = desired.inner_mtu;
     p.last_desired = Some(desired);
+    if reason != "initial" {
+        p.runtime_switches += 1;
+    }
     eprintln!("POLICY '{}' ({}) [{reason}]: {}", p.rule.name, kind.as_str(), p.last_summary);
     let ev = TeEvent {
         ts_unix_ms: now_unix_ms(),
@@ -436,6 +440,7 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    let start_time_unix_s = now_unix_ms() / 1000;
     let psk = cfg.probe.psk_bytes()?;
     let mut boot_epoch = generate_boot_epoch()?;
     let (std_sockets, mut nl_stats) =
@@ -645,6 +650,7 @@ fn main() -> Result<(), String> {
                     last_summary: String::new(),
                     last_route_mtu: 0,
                     last_inner_mtu: 0,
+                    runtime_switches: 0,
                     frozen: false,
                     degraded: false,
                     in_sync: false,
@@ -1247,7 +1253,7 @@ fn main() -> Result<(), String> {
                                 backend: kind.as_str().to_string(), active_hops: vec![], backup_hops: vec![],
                                 active_cost_ms: 0.0, route_mtu: 0, inner_mtu: 0,
                                 summary: "preserving pre-existing route during convergence".to_string(),
-                                switches: 0, frozen: true, degraded: false, in_sync: true, using_backup: false,
+                                switches: 0, runtime_switches: 0, frozen: true, degraded: false, in_sync: true, using_backup: false,
                             });
                             continue;
                         }
@@ -1323,6 +1329,9 @@ fn main() -> Result<(), String> {
                                                 p.using_backup = sbfd_pri_failed;
                                                 p.frozen = false;
                                                 p.in_sync = true;
+                                                if reason != "initial" {
+                                                    p.runtime_switches += 1;
+                                                }
                                                 eprintln!("POLICY '{}' ({}) [{}]: {}", p.rule.name, kind.as_str(), reason, p.last_summary);
                                                 let ev = TeEvent {
                                                     ts_unix_ms: now_unix_ms(),
@@ -1409,6 +1418,7 @@ fn main() -> Result<(), String> {
                             inner_mtu: p.last_inner_mtu,
                             summary: p.last_summary.clone(),
                             switches: p.sm.switch_count,
+                            runtime_switches: p.runtime_switches,
                             frozen: p.frozen,
                             degraded: p.degraded,
                             in_sync: p.in_sync,
@@ -1491,6 +1501,9 @@ fn main() -> Result<(), String> {
                         event_ship_ok: shipper.counters.ok.load(Ordering::Relaxed),
                         event_ship_errors: shipper.counters.errors.load(Ordering::Relaxed),
                         event_ship_drops: shipper.counters.drops.load(Ordering::Relaxed),
+                        event_log_errors: shipper.counters.log_errors.load(Ordering::Relaxed),
+                        start_time_unix_s,
+                        heartbeat_unix_ms: now_unix_ms(),
                         sbfd: sbfd_snaps,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();

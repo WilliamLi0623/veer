@@ -30,6 +30,9 @@ pub struct AgentExtraCounters {
     pub event_ship_ok: u64,
     pub event_ship_errors: u64,
     pub event_ship_drops: u64,
+    pub event_log_errors: u64,
+    pub start_time_unix_s: u64,
+    pub heartbeat_unix_ms: u64,
     pub sbfd: Vec<SbfdMetricsSnapshot>,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,6 +53,7 @@ pub struct PolicyPathSnapshot {
     pub inner_mtu: u16,
     pub summary: String,
     pub switches: u64,
+    pub runtime_switches: u64,
     pub frozen: bool,
     pub degraded: bool,
     pub in_sync: bool,
@@ -71,18 +75,18 @@ pub struct RenderedApi {
 struct GeomapNode {
     id: u16,
     name: String,
-    lat: f64,
-    lon: f64,
+    lat: Option<f64>,
+    lon: Option<f64>,
 }
 
 #[derive(Serialize)]
 struct GeomapEdge {
-    src: u16,
-    dst: u16,
-    src_lat: f64,
-    src_lon: f64,
-    dst_lat: f64,
-    dst_lon: f64,
+    source: u16,
+    target: u16,
+    src_lat: Option<f64>,
+    src_lon: Option<f64>,
+    dst_lat: Option<f64>,
+    dst_lon: Option<f64>,
     delay_ms: f64,
     jitter_ms: f64,
     loss_long: f64,
@@ -102,46 +106,75 @@ struct GeomapActiveRoute<'a> {
 }
 
 #[derive(Serialize)]
+struct GeomapRoutePoint<'a> {
+    policy: &'a str,
+    color: u8,
+    seq: usize,
+    node_id: u16,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    sid_stack: &'a str,
+}
+
+#[derive(Serialize)]
 struct GeomapFrame<'a> {
     headend: u16,
     nodes: Vec<GeomapNode>,
     edges: Vec<GeomapEdge>,
     active_routes: Vec<GeomapActiveRoute<'a>>,
+    route_points: Vec<GeomapRoutePoint<'a>>,
 }
 
-fn build_geomap_json(
+pub fn build_geomap_json(
     telemetry: &TelemetrySnapshot,
     paths: &[PolicyPathSnapshot],
     coords: &std::collections::BTreeMap<String, [f64; 2]>,
 ) -> String {
-    let nodes: Vec<GeomapNode> = telemetry
-        .node_names
-        .iter()
-        .map(|(nid, name)| {
-            let [lat, lon] = coords
-                .get(&nid.get().to_string())
-                .copied()
-                .unwrap_or([0.0, 0.0]);
-            GeomapNode {
-                id: nid.get(),
-                name: name.clone(),
-                lat,
-                lon,
-            }
+    // Normalize coordinate keys as u16 so "01" / "+1" match NodeId(1) (Mythos M2).
+    let mut norm_coords: std::collections::BTreeMap<u16, [f64; 2]> = std::collections::BTreeMap::new();
+    for (k, &v) in coords {
+        if let Ok(id) = k.parse::<u16>() {
+            norm_coords.insert(id, v);
+        }
+    }
+    let coord_opt = |id: u16| -> (Option<f64>, Option<f64>) {
+        match norm_coords.get(&id) {
+            Some(&[la, lo]) => (Some(la), Some(lo)),
+            None => (None, None),
+        }
+    };
+
+    // Include ALL nodes seen in node_names OR in edges (fixes missing remote nodes like KIX — Mythos M2).
+    let mut all_ids: std::collections::BTreeMap<u16, String> = std::collections::BTreeMap::new();
+    for (nid, name) in &telemetry.node_names {
+        all_ids.insert(nid.get(), name.clone());
+    }
+    if let Some(ref sol) = telemetry.solution {
+        for k in sol.edges.keys() {
+            all_ids.entry(k.src.get()).or_insert_with(|| format!("node-{}", k.src.get()));
+            all_ids.entry(k.dst.get()).or_insert_with(|| format!("node-{}", k.dst.get()));
+        }
+    }
+    let nodes: Vec<GeomapNode> = all_ids
+        .into_iter()
+        .map(|(id, name)| {
+            let (lat, lon) = coord_opt(id);
+            GeomapNode { id, name, lat, lon }
         })
         .collect();
+
     let mut edges = Vec::new();
     if let Some(ref sol) = telemetry.solution {
         for (k, e) in &sol.edges {
-            let [slat, slon] = coords.get(&k.src.get().to_string()).copied().unwrap_or([0.0, 0.0]);
-            let [dlat, dlon] = coords.get(&k.dst.get().to_string()).copied().unwrap_or([0.0, 0.0]);
+            let (src_lat, src_lon) = coord_opt(k.src.get());
+            let (dst_lat, dst_lon) = coord_opt(k.dst.get());
             edges.push(GeomapEdge {
-                src: k.src.get(),
-                dst: k.dst.get(),
-                src_lat: slat,
-                src_lon: slon,
-                dst_lat: dlat,
-                dst_lon: dlon,
+                source: k.src.get(),
+                target: k.dst.get(),
+                src_lat,
+                src_lon,
+                dst_lat,
+                dst_lon,
                 delay_ms: e.delay_ms,
                 jitter_ms: e.jitter_ms,
                 loss_long: e.loss_long,
@@ -162,11 +195,27 @@ fn build_geomap_json(
             using_backup: p.using_backup,
         })
         .collect();
+    let mut route_points = Vec::new();
+    for p in paths {
+        for (seq, &hop) in p.active_hops.iter().enumerate() {
+            let (lat, lon) = coord_opt(hop);
+            route_points.push(GeomapRoutePoint {
+                policy: &p.name,
+                color: p.color,
+                seq,
+                node_id: hop,
+                lat,
+                lon,
+                sid_stack: &p.summary,
+            });
+        }
+    }
     serde_json::to_string(&GeomapFrame {
         headend: telemetry.node_id,
         nodes,
         edges,
         active_routes,
+        route_points,
     })
     .unwrap_or_else(|_| "{}".to_string())
 }
@@ -231,6 +280,21 @@ pub fn build_rendered_api(
         "# HELP te_event_ship_drops_total Events dropped due to full shipper channel.\n# TYPE te_event_ship_drops_total counter\nte_event_ship_drops_total {}",
         extra.event_ship_drops
     );
+    let _ = writeln!(
+        out,
+        "# HELP te_event_log_errors_total Local JSONL event log write errors.\n# TYPE te_event_log_errors_total counter\nte_event_log_errors_total {}",
+        extra.event_log_errors
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_start_time_seconds Process start time in unix seconds (for restart detection).\n# TYPE te_start_time_seconds gauge\nte_start_time_seconds {}",
+        extra.start_time_unix_s
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_heartbeat_unix_ms Main loop sec_tick heartbeat timestamp in unix ms.\n# TYPE te_heartbeat_unix_ms gauge\nte_heartbeat_unix_ms {}",
+        extra.heartbeat_unix_ms
+    );
     if !extra.sbfd.is_empty() {
         let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
         for s in &extra.sbfd {
@@ -254,12 +318,20 @@ pub fn build_rendered_api(
                 telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.active_cost_ms
             );
         }
-        let _ = writeln!(out, "# HELP te_policy_switch_total Total committed path switches per policy.\n# TYPE te_policy_switch_total counter");
+        let _ = writeln!(out, "# HELP te_policy_switch_total Total committed path switches per policy (incl. initial).\n# TYPE te_policy_switch_total counter");
         for p in paths {
             let _ = writeln!(
                 out,
                 "te_policy_switch_total{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
                 telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.switches
+            );
+        }
+        let _ = writeln!(out, "# HELP te_policy_runtime_switch_total Runtime path switches excluding initial install.\n# TYPE te_policy_runtime_switch_total counter");
+        for p in paths {
+            let _ = writeln!(
+                out,
+                "te_policy_runtime_switch_total{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
+                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.runtime_switches
             );
         }
         let _ = writeln!(out, "# HELP te_policy_dataplane_in_sync 1 if kernel route matches policy intent.\n# TYPE te_policy_dataplane_in_sync gauge");
@@ -417,5 +489,87 @@ pub async fn serve_agent_http(
             })
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use te_common::{EdgeKey, NodeId};
+    use te_probe::gauge::{GaugeSolution, SolvedEdge};
+    use te_probe::metrics::Counters;
+
+    #[test]
+    fn geomap_includes_remote_edge_nodes_null_coords_and_route_points() {
+        let mut names = BTreeMap::new();
+        names.insert(NodeId::new(1).unwrap(), "wat".to_string());
+        let mut edges = BTreeMap::new();
+        edges.insert(
+            EdgeKey::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap()),
+            SolvedEdge {
+                delay_ms: 80.0,
+                baseline_delay_ms: 78.0,
+                p95_delay_ms: 82.0,
+                raw_offset_ms: 80.0,
+                rtt_ms: Some(160.0),
+                indep_rtt_ms: Some(160.0),
+                jitter_ms: 0.5,
+                loss_short: 0.0,
+                loss_long: 0.0,
+                capacity_mbps: 300.0,
+                residual_mbps: 299.0,
+                effective_mtu: 1420,
+                mtu_verified: true,
+                link_down: false,
+            },
+        );
+        let tel = TelemetrySnapshot {
+            node_id: 1,
+            node_name: "wat".to_string(),
+            boot_epoch: 1,
+            node_names: names,
+            solution: Some(GaugeSolution {
+                anchor_node: NodeId::new(1).unwrap(),
+                node_potentials_ms: BTreeMap::new(),
+                edges,
+                cycles: vec![],
+                negative_cycle_detected: false,
+                negative_cycle_raw_detected: false,
+            }),
+            counters: Counters::default(),
+        };
+        let mut coords = BTreeMap::new();
+        coords.insert("01".to_string(), [43.46, -80.52]);
+        let paths = vec![PolicyPathSnapshot {
+            name: "p1".to_string(),
+            endpoint: 4,
+            color: 10,
+            table_id: 1010,
+            dst_prefix: "10.99.4.0/24".to_string(),
+            backend: "srv6-usid".to_string(),
+            active_hops: vec![1, 4],
+            backup_hops: vec![],
+            active_cost_ms: 80.0,
+            route_mtu: 1444,
+            inner_mtu: 1380,
+            summary: "srv6-usid encap.red [fd7e:7e00:4:d010::]".to_string(),
+            switches: 1,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: true,
+            using_backup: false,
+        }];
+        let v: serde_json::Value = serde_json::from_str(&build_geomap_json(&tel, &paths, &coords)).unwrap();
+        let nodes = v["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["id"], 1);
+        assert_eq!(nodes[0]["lat"], 43.46);
+        assert_eq!(nodes[1]["id"], 4);
+        assert!(nodes[1]["lat"].is_null());
+        assert_eq!(v["edges"][0]["source"], 1);
+        assert_eq!(v["edges"][0]["target"], 4);
+        assert_eq!(v["route_points"].as_array().unwrap().len(), 2);
     }
 }
