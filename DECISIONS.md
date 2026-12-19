@@ -31,7 +31,15 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 - **Hard Isolation Guardrails**:
   - Zero modifications to existing `netns: prod-net` (`AS4200000000`, BIRD 2 / Babel / WG).
   - Zero modifications to Tailscale (strictly read-only out-of-band management & metrics scraping).
-  - Custom route `proto` ID (e.g., `186`) for atomic rollback (`ip -n te0 route flush proto 186`).
+- Custom route/rule `proto` ID (Stage 0 PoC used `186`; note Debian/Proxmox `/usr/share/iproute2/rt_protos` aliases `186` as `bgp`, so Stage 2 production uses unassigned `199`). Atomic rollback must flush all tables, both IP families, MPLS, and policy rules:
+    - `ip -n te0 route flush table all proto 199`
+    - `ip -n te0 -6 route flush table all proto 199`
+    - `ip -n te0 -f mpls route flush proto 199`
+    - `while ip -n te0 rule del protocol 199 2>/dev/null; do :; done`
+    - `while ip -n te0 -6 rule del protocol 199 2>/dev/null; do :; done`
+  - Protect SID blocks from `skb->mark` hijacking during outer lookup with high-priority `ip -6 rule add pref 100 to <SID_BLOCK>/32 lookup main`.
+  - Compensate `seg6` route `mtu` explicitly (`route_mtu = min_path_underlay_mtu - real_overhead + kernel_lwtunnel_headroom`); do not rely on implicit PMTUD across `dev sr0`.
+  - uSID slot allocation (`lblen 32 nflen 16`): 6 slots total = **max 5 node hops + 1 function slot**; reserve `0x0001..0xCFFF` for NodeIDs and `0xD000..0xFFFF` for functions.
   - Do not enable `net.netfilter.nf_hooks_lwtunnel`.
 
 ### 5. Licensing — Clean-Room Dual `MIT OR Apache-2.0`
