@@ -1,0 +1,15 @@
+# Placeholder Prometheus / VictoriaMetrics scrape config for sr-asymmetric-te.
+# Scrape exclusively over read-only management network (e.g. Tailscale).
+scrape_configs:
+  - job_name: sr-asymmetric-te
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "<NODE_1_MGMT_IP>:9186"
+          - "<NODE_2_MGMT_IP>:9186"
+          - "<NODE_3_MGMT_IP>:9186"
+          - "<NODE_4_MGMT_IP>:9186"
+        labels:
+          app: sr-asymmetric-te

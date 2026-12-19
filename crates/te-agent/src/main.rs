@@ -1,10 +1,12 @@
 mod api;
 mod sbfd;
+mod shipper;
 
 use api::{
     build_rendered_api, serve_agent_http, AgentExtraCounters, EbpfMetricsSnapshot,
     PolicyPathSnapshot, RenderedApi, SbfdMetricsSnapshot,
 };
+use shipper::{spawn_event_shipper, EventShipperHandle};
 use sbfd::{
     decode_sbfd, encode_sbfd, open_sbfd_reflector_in_netns, open_sbfd_tx_pair_in_netns, SbfdKey,
     SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
@@ -349,6 +351,7 @@ fn apply_failover_2pc(
     reason: &str,
     mono_s: u64,
     events: &mut VecDeque<TeEvent>,
+    shipper: &EventShipperHandle,
     verify_errors: &mut u64,
     apply_errors: &mut u64,
 ) -> bool {
@@ -377,15 +380,17 @@ fn apply_failover_2pc(
     }
     let old_hops = cur.hops.iter().map(|h| h.get()).collect();
     let new_hops = bk.hops.iter().map(|h| h.get()).collect();
+    let old_summary = p.last_summary.clone();
+    let new_summary = backend.human_summary(&desired);
     p.sm.commit_install(mono_s, bk.clone(), true);
     p.using_backup = p.rule.objective == ObjectiveKind::DisjointPair;
     p.in_sync = true;
-    p.last_summary = backend.human_summary(&desired);
+    p.last_summary = new_summary.clone();
     p.last_route_mtu = desired.route_mtu;
     p.last_inner_mtu = desired.inner_mtu;
     p.last_desired = Some(desired);
     eprintln!("POLICY '{}' ({}) [{reason}]: {}", p.rule.name, kind.as_str(), p.last_summary);
-    events.push_back(TeEvent {
+    let ev = TeEvent {
         ts_unix_ms: now_unix_ms(),
         node: cfg.probe.node_name.clone(),
         policy: p.rule.name.clone(),
@@ -394,9 +399,13 @@ fn apply_failover_2pc(
         reason: reason.to_string(),
         old_hops,
         new_hops,
+        old_summary,
+        new_summary,
         old_cost_ms: Some(cur.cost_ms),
         new_cost_ms: bk.cost_ms,
-    });
+    };
+    shipper.try_ship(ev.clone());
+    events.push_back(ev);
     while events.len() > 64 {
         events.pop_front();
     }
@@ -567,6 +576,8 @@ fn main() -> Result<(), String> {
         tokio::spawn(async move {
             let _ = serve_agent_http(http_listener, http_cache).await;
         });
+
+        let shipper = spawn_event_shipper(cfg.victorialogs_url.clone(), cfg.event_log_path.clone());
 
         let rx_drops = Arc::new(AtomicU64::new(0));
         let (rx_tx, mut rx_ch) = tokio::sync::mpsc::channel::<(NodeId, Vec<u8>, i64)>(256);
@@ -855,7 +866,7 @@ fn main() -> Result<(), String> {
                                                 if chosen.hops != cur.hops {
                                                     apply_failover_2pc(
                                                         &mut programmer, &backend_ctx, &cfg, p, &cur, &chosen,
-                                                        "urgent_lsa_failover", mono_s, &mut events, &mut verify_errors, &mut apply_errors,
+                                                        "urgent_lsa_failover", mono_s, &mut events, &shipper, &mut verify_errors, &mut apply_errors,
                                                     );
                                                 }
                                             }
@@ -911,7 +922,7 @@ fn main() -> Result<(), String> {
                                     let mono_s = now_u / 1_000_000_000;
                                     if apply_failover_2pc(
                                         &mut programmer, &backend_ctx, &cfg, p, &cur, &bk,
-                                        "fast_e2e_sbfd_failover", mono_s, &mut events, &mut verify_errors, &mut apply_errors,
+                                        "fast_e2e_sbfd_failover", mono_s, &mut events, &shipper, &mut verify_errors, &mut apply_errors,
                                     ) {
                                         sess.state.lock().unwrap().mark_failed_over();
                                     }
@@ -968,7 +979,7 @@ fn main() -> Result<(), String> {
                                         if bk.hops.len() >= 2 && !down_now.contains(&bk.hops[1]) {
                                             apply_failover_2pc(
                                                 &mut programmer, &backend_ctx, &cfg, p, &cur, &bk,
-                                                "fast_link_down_failover", mono_s, &mut events, &mut verify_errors, &mut apply_errors,
+                                                "fast_link_down_failover", mono_s, &mut events, &shipper, &mut verify_errors, &mut apply_errors,
                                             );
                                         }
                                     }
@@ -1302,8 +1313,10 @@ fn main() -> Result<(), String> {
                                                 // Sync fixed primary/backup probe tables (never follows active!).
                                                 sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
                                                 // Commit ONLY after install + verify succeed (2PC!).
+                                                let old_summary = p.last_summary.clone();
+                                                let new_summary = backend.human_summary(&desired);
                                                 p.sm.commit_install(mono_s, chosen.clone(), is_failover);
-                                                p.last_summary = backend.human_summary(&desired);
+                                                p.last_summary = new_summary.clone();
                                                 p.last_route_mtu = desired.route_mtu;
                                                 p.last_inner_mtu = desired.inner_mtu;
                                                 p.last_desired = Some(desired);
@@ -1311,7 +1324,7 @@ fn main() -> Result<(), String> {
                                                 p.frozen = false;
                                                 p.in_sync = true;
                                                 eprintln!("POLICY '{}' ({}) [{}]: {}", p.rule.name, kind.as_str(), reason, p.last_summary);
-                                                events.push_back(TeEvent {
+                                                let ev = TeEvent {
                                                     ts_unix_ms: now_unix_ms(),
                                                     node: cfg.probe.node_name.clone(),
                                                     policy: p.rule.name.clone(),
@@ -1320,9 +1333,13 @@ fn main() -> Result<(), String> {
                                                     reason,
                                                     old_hops,
                                                     new_hops: chosen.hops.iter().map(|h| h.get()).collect(),
+                                                    old_summary,
+                                                    new_summary,
                                                     old_cost_ms: live_old_cost_ms,
                                                     new_cost_ms: chosen.cost_ms,
-                                                });
+                                                };
+                                                shipper.try_ship(ev.clone());
+                                                events.push_back(ev);
                                                 while events.len() > 64 { events.pop_front(); }
                                             }
                                             Err(ve) => {
@@ -1471,6 +1488,9 @@ fn main() -> Result<(), String> {
                         rx_drops: rx_drops.load(Ordering::Relaxed),
                         ebpf_read_errors,
                         locator_repair_errors,
+                        event_ship_ok: shipper.counters.ok.load(Ordering::Relaxed),
+                        event_ship_errors: shipper.counters.errors.load(Ordering::Relaxed),
+                        event_ship_drops: shipper.counters.drops.load(Ordering::Relaxed),
                         sbfd: sbfd_snaps,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
@@ -1480,6 +1500,7 @@ fn main() -> Result<(), String> {
                         &ev_vec,
                         &extra,
                         ebpf_snap.as_ref(),
+                        &cfg.node_coords,
                     );
                     *api_cache.write().unwrap() = Arc::new(rendered);
                 }

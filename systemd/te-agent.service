@@ -18,6 +18,7 @@ TasksMax=16
 LimitNOFILE=256
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/srv6-lab
 ProtectHome=true
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
