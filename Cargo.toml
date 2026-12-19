@@ -5,6 +5,7 @@ members = [
     "crates/te-probe",
     "crates/te-cspf",
     "crates/te-dataplane",
+    "crates/te-ebpf",
     "crates/te-agent",
 ]
 

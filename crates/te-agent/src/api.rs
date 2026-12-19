@@ -3,7 +3,15 @@ use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use te_common::TeEvent;
+use te_ebpf::{ColorStatsSnapshot, EndBpfStats};
 use te_probe::metrics::{render_graph_json, render_prometheus, TelemetrySnapshot};
+
+#[derive(Debug, Clone, Default)]
+pub struct EbpfMetricsSnapshot {
+    pub color_stats: ColorStatsSnapshot,
+    pub oif_named: Vec<(String, u32, u64, u64)>,
+    pub end_bpf: Option<EndBpfStats>,
+}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -49,6 +57,7 @@ pub fn build_rendered_api(
     verify_errors: u64,
     apply_errors: u64,
     rx_drops: u64,
+    ebpf: Option<&EbpfMetricsSnapshot>,
 ) -> RenderedApi {
     let mut out = render_prometheus(telemetry);
     let _ = writeln!(
@@ -103,6 +112,43 @@ pub fn build_rendered_api(
                 "te_policy_using_backup{{policy=\"{}\"}} {}",
                 prom_escape(&p.name), u8::from(p.using_backup)
             );
+        }
+    }
+    if let Some(eb) = ebpf {
+        let _ = writeln!(out, "# HELP te_ebpf_color_packets_total Packets classified by TC eBPF per Color.\n# TYPE te_ebpf_color_packets_total counter");
+        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"0\"}} {}", eb.color_stats.unclassified.packets);
+        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"10\"}} {}", eb.color_stats.color10.packets);
+        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"20\"}} {}", eb.color_stats.color20.packets);
+        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"30\"}} {}", eb.color_stats.color30.packets);
+        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"other\"}} {}", eb.color_stats.other.packets);
+        let _ = writeln!(out, "# HELP te_ebpf_color_bytes_total Bytes classified by TC eBPF per Color.\n# TYPE te_ebpf_color_bytes_total counter");
+        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"0\"}} {}", eb.color_stats.unclassified.bytes);
+        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"10\"}} {}", eb.color_stats.color10.bytes);
+        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"20\"}} {}", eb.color_stats.color20.bytes);
+        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"30\"}} {}", eb.color_stats.color30.bytes);
+        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"other\"}} {}", eb.color_stats.other.bytes);
+        if !eb.oif_named.is_empty() {
+            let _ = writeln!(out, "# HELP te_ebpf_oif_packets_total Egress packets per interface and bucket (0=probe/LSA/SBFD).\n# TYPE te_ebpf_oif_packets_total counter");
+            for (iface, bucket, pkts, _) in &eb.oif_named {
+                let _ = writeln!(
+                    out,
+                    "te_ebpf_oif_packets_total{{iface=\"{}\",bucket=\"{bucket}\"}} {pkts}",
+                    prom_escape(iface)
+                );
+            }
+            let _ = writeln!(out, "# HELP te_ebpf_oif_bytes_total Egress bytes per interface and bucket (0=probe/LSA/SBFD).\n# TYPE te_ebpf_oif_bytes_total counter");
+            for (iface, bucket, _, bytes) in &eb.oif_named {
+                let _ = writeln!(
+                    out,
+                    "te_ebpf_oif_bytes_total{{iface=\"{}\",bucket=\"{bucket}\"}} {bytes}",
+                    prom_escape(iface)
+                );
+            }
+        }
+        if let Some(ref end_st) = eb.end_bpf {
+            let _ = writeln!(out, "# HELP te_end_bpf_packets_total Experimental End.BPF SID packet counter.\n# TYPE te_end_bpf_packets_total counter");
+            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"ok\"}} {}", end_st.ok.packets);
+            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"err\"}} {}", end_st.err.packets);
         }
     }
 

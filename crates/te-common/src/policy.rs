@@ -76,6 +76,12 @@ pub struct PolicyRule {
     /// Enable residual bandwidth in Color 20 (default false to prevent self-oscillation).
     #[serde(default)]
     pub use_residual_bw: bool,
+    /// Optional per-policy SRv6 service function override (e.g. 0xD020 for vrf-c20).
+    #[serde(default)]
+    pub service_func: Option<u16>,
+    /// Optional extra IPv6 SIDs prepended for srv6-full service chaining.
+    #[serde(default)]
+    pub service_chain_sids: Vec<String>,
 }
 
 fn default_max_loss() -> f64 {
@@ -137,6 +143,24 @@ pub struct AgentConfig {
     /// Optional explicit MPLS node service labels keyed by node_id string.
     #[serde(default)]
     pub mpls_node_labels: BTreeMap<String, u32>,
+    /// Optional pinned BPF map directory for Stage 3 counter integration.
+    #[serde(default)]
+    pub ebpf_pin_dir: Option<String>,
+    /// Optional pinned End.BPF stats map path for Stage 3 counter integration.
+    #[serde(default)]
+    pub end_bpf_pin_path: Option<String>,
+    /// Color 30 end-to-end S-BFD-style keepalive interval (ms).
+    #[serde(default = "default_fast_probe_interval_ms")]
+    pub fast_probe_interval_ms: u64,
+    /// Color 30 end-to-end S-BFD-style failover timeout (ms).
+    #[serde(default = "default_fast_probe_timeout_ms")]
+    pub fast_probe_timeout_ms: u64,
+    /// Automatically install proto-owned IPv4 fwmark rules for configured policies.
+    #[serde(default = "default_true")]
+    pub manage_fwmark_rules: bool,
+    /// Automatically maintain static (proto 4) IPv6 locator routes across adjacency flaps.
+    #[serde(default = "default_true")]
+    pub manage_locator_routes: bool,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -179,6 +203,15 @@ fn default_max_hold_s() -> u64 {
 }
 fn default_decay_s() -> u64 {
     300
+}
+fn default_fast_probe_interval_ms() -> u64 {
+    50
+}
+fn default_fast_probe_timeout_ms() -> u64 {
+    180
+}
+fn default_true() -> bool {
+    true
 }
 
 fn is_allowed_netns(ns: &str) -> bool {
@@ -289,6 +322,25 @@ impl AgentConfig {
                     p.table_id, p.dst_prefix
                 ));
             }
+            if let Some(sf) = p.service_func {
+                if sf < 0xD000 {
+                    return Err(format!(
+                        "policy '{}' service_func 0x{:04x} must be >= 0xD000",
+                        p.name, sf
+                    ));
+                }
+            }
+            for sid_s in &p.service_chain_sids {
+                sid_s.parse::<std::net::Ipv6Addr>().map_err(|e| {
+                    format!(
+                        "policy '{}' invalid service_chain_sid '{sid_s}': {e}",
+                        p.name
+                    )
+                })?;
+            }
+        }
+        if self.fast_probe_interval_ms == 0 || self.fast_probe_timeout_ms < self.fast_probe_interval_ms {
+            return Err("invalid fast_probe_interval_ms / fast_probe_timeout_ms".to_string());
         }
         Ok(())
     }

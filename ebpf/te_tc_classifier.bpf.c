@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room Stage 3 TC eBPF classifier & per-OIF/Color counter for sr-asymmetric-te.
+//
+// Program 1 (`te_tc_classify_eth`): attached at ingress of `veth-te` inside `netns: srv6-lab`.
+//   Classifies IPv4 packets by:
+//     1) exact flow rule (dst_ip, proto, dst_port) then wildcard (0, proto, dst_port)
+//     2) explicit DSCP table entry (`dscp_map[dscp]`)
+//     3) IPv4 LPM trie (`lpm_rules_v4`)
+//     4) default color (`config_map[0]`)
+//   Sets `skb->mark = color` and updates per-CPU `color_stats`.
+//   Non-IP frames (e.g., ARP) and ICMPv6 NDP (types 133..136) pass untouched.
+//
+// Program 2 (`te_tc_oif_counter_l3`): attached at egress of L3 tunnel interfaces
+//   (`wg-*`, `gre-*`) inside `netns: srv6-lab` (no Ethernet header).
+//   Separates probe/LSA/S-BFD traffic (UDP 52010/52030 or `config_map[1]`) into bucket 0
+//   from service traffic bucketed by `skb->mark` (10/20/30, else 99).
+
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/in.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/pkt_cls.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6 58
+#endif
+
+#define DEFAULT_PROBE_PORT 52010
+#define SBFD_PROBE_PORT    52030
+
+struct flow_key {
+    __be32 dst_ip;
+    __be16 dst_port;
+    __u8 proto;
+    __u8 pad;
+};
+
+struct lpm_v4_key {
+    __u32 prefixlen;
+    __be32 addr;
+};
+
+struct rule_val {
+    __u32 color;
+    __u32 rule_id;
+};
+
+struct pkt_stat {
+    __u64 packets;
+    __u64 bytes;
+};
+
+struct oif_key {
+    __u32 ifindex;
+    __u32 bucket;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 512);
+    __type(key, struct flow_key);
+    __type(value, struct rule_val);
+} flow_rules SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 512);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct lpm_v4_key);
+    __type(value, struct rule_val);
+} lpm_rules_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 64);
+    __type(key, __u32);
+    __type(value, __u32);
+} dscp_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 4);
+    __type(key, __u32);
+    __type(value, __u32);
+} config_map SEC(".maps");
+
+/* Per-CPU slot mapping:
+ *   0 = unclassified / bypassed
+ *   1 = Color 10
+ *   2 = Color 20
+ *   3 = Color 30
+ *   4 = other non-zero color
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 8);
+    __type(key, __u32);
+    __type(value, struct pkt_stat);
+} color_stats SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 256);
+    __type(key, struct oif_key);
+    __type(value, struct pkt_stat);
+} oif_stats SEC(".maps");
+
+static __always_inline __u32 color_to_slot(__u32 color) {
+    if (color == 10)
+        return 1;
+    if (color == 20)
+        return 2;
+    if (color == 30)
+        return 3;
+    if (color == 0)
+        return 0;
+    return 4;
+}
+
+static __always_inline void bump_color_stat(__u32 color, __u32 len) {
+    __u32 slot = color_to_slot(color);
+    struct pkt_stat *st = bpf_map_lookup_elem(&color_stats, &slot);
+    if (st) {
+        st->packets += 1;
+        st->bytes += len;
+    }
+}
+
+static __always_inline void bump_oif_stat(__u32 ifindex, __u32 bucket, __u32 len) {
+    struct oif_key k = {
+        .ifindex = ifindex,
+        .bucket = bucket,
+    };
+    struct pkt_stat *st = bpf_map_lookup_elem(&oif_stats, &k);
+    if (st) {
+        st->packets += 1;
+        st->bytes += len;
+        return;
+    }
+    struct pkt_stat init = {
+        .packets = 1,
+        .bytes = len,
+    };
+    bpf_map_update_elem(&oif_stats, &k, &init, BPF_NOEXIST);
+}
+
+static __always_inline __u32 get_default_color(void) {
+    __u32 idx = 0;
+    __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
+    return val ? *val : 0;
+}
+
+static __always_inline __u16 get_probe_port(void) {
+    __u32 idx = 1;
+    __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
+    if (val && *val > 0 && *val <= 65535)
+        return (__u16)(*val);
+    return DEFAULT_PROBE_PORT;
+}
+
+static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
+    struct iphdr *ip = data + l3_off;
+    if ((void *)(ip + 1) > data_end)
+        return 0;
+    if (ip->ihl < 5)
+        return 0;
+
+    __u32 ip_hdr_len = (__u32)ip->ihl * 4;
+    __u32 l4_off = l3_off + ip_hdr_len;
+    __be32 dst_ip = ip->daddr;
+    __u8 proto = ip->protocol;
+    __u32 dscp = ((__u32)ip->tos >> 2) & 0x3f;
+    __be16 dst_port = 0;
+
+    /* Extract destination port for TCP/UDP on first fragment only.
+     * Use bpf_skb_load_bytes to avoid LLVM variable-offset packet pointer
+     * re-derivation rejected by the BPF verifier and to support non-linear skbs. */
+    __u16 frag_off = bpf_ntohs(ip->frag_off) & 0x1fff;
+    if (frag_off == 0) {
+        if (proto == IPPROTO_TCP) {
+            __u32 dport_off = l4_off + __builtin_offsetof(struct tcphdr, dest);
+            if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
+                dst_port = 0;
+        } else if (proto == IPPROTO_UDP) {
+            __u32 dport_off = l4_off + __builtin_offsetof(struct udphdr, dest);
+            if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
+                dst_port = 0;
+        }
+    }
+
+    /* 1) Flow rules: exact (dst_ip, proto, dst_port) then wildcard (0, proto, dst_port). */
+    if (dst_port != 0) {
+        struct flow_key fk = {
+            .dst_ip = dst_ip,
+            .dst_port = dst_port,
+            .proto = proto,
+            .pad = 0,
+        };
+        struct rule_val *rv = bpf_map_lookup_elem(&flow_rules, &fk);
+        if (rv && rv->color != 0)
+            return rv->color;
+
+        fk.dst_ip = 0;
+        rv = bpf_map_lookup_elem(&flow_rules, &fk);
+        if (rv && rv->color != 0)
+            return rv->color;
+    }
+
+    /* 2) Explicit DSCP rule. */
+    __u32 *dscp_color = bpf_map_lookup_elem(&dscp_map, &dscp);
+    if (dscp_color && *dscp_color != 0)
+        return *dscp_color;
+
+    /* 3) IPv4 LPM trie rule. */
+    struct lpm_v4_key lk = {
+        .prefixlen = 32,
+        .addr = dst_ip,
+    };
+    struct rule_val *lv = bpf_map_lookup_elem(&lpm_rules_v4, &lk);
+    if (lv && lv->color != 0)
+        return lv->color;
+
+    /* 4) Fallback default color. */
+    (void)skb;
+    return get_default_color();
+}
+
+static __always_inline int is_icmpv6_ndp(void *data, void *data_end, __u32 l4_off) {
+    __u8 *icmp_type = data + l4_off;
+    if ((void *)(icmp_type + 1) > data_end)
+        return 0;
+    return (*icmp_type >= 133 && *icmp_type <= 136);
+}
+
+SEC("tc")
+int te_tc_classify_eth(struct __sk_buff *skb) {
+    void *data = (void *)(long)skb->data;
+    void *data_end = (void *)(long)skb->data_end;
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return TC_ACT_OK;
+
+    __u16 h_proto = bpf_ntohs(eth->h_proto);
+    __u32 color = 0;
+
+    if (h_proto == ETH_P_IP) {
+        color = classify_ipv4(skb, data, data_end, sizeof(*eth));
+    } else if (h_proto == ETH_P_IPV6) {
+        struct ipv6hdr *ip6 = data + sizeof(*eth);
+        if ((void *)(ip6 + 1) > data_end)
+            return TC_ACT_OK;
+        if (ip6->nexthdr == IPPROTO_ICMPV6 &&
+            is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
+            return TC_ACT_OK;
+        }
+        __u32 tc_byte = ((__u32)ip6->priority << 4) | ((__u32)ip6->flow_lbl[0] >> 4);
+        __u32 dscp = (tc_byte >> 2) & 0x3f;
+        __u32 *dscp_color = bpf_map_lookup_elem(&dscp_map, &dscp);
+        if (dscp_color && *dscp_color != 0)
+            color = *dscp_color;
+        else
+            color = get_default_color();
+    } else {
+        /* Non-IP frames (ARP, etc.) pass untouched. */
+        return TC_ACT_OK;
+    }
+
+    if (color != 0) {
+        skb->mark = color;
+        bump_color_stat(color, skb->len);
+    } else {
+        bump_color_stat(0, skb->len);
+    }
+    return TC_ACT_OK;
+}
+
+SEC("tc")
+int te_tc_oif_counter_l3(struct __sk_buff *skb) {
+    __u16 proto = bpf_ntohs(skb->protocol);
+    __u32 bucket = 99;
+
+    if (proto == ETH_P_IP) {
+        void *data = (void *)(long)skb->data;
+        void *data_end = (void *)(long)skb->data_end;
+        struct iphdr *ip = data;
+        if ((void *)(ip + 1) <= data_end && ip->ihl >= 5 && ip->protocol == IPPROTO_UDP) {
+            __u32 l4_off = (__u32)ip->ihl * 4;
+            __be16 ports[2] = {0, 0};
+            if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
+                __u16 sport = bpf_ntohs(ports[0]);
+                __u16 dport = bpf_ntohs(ports[1]);
+                __u16 pport = get_probe_port();
+                if (sport == pport || dport == pport ||
+                    sport == SBFD_PROBE_PORT || dport == SBFD_PROBE_PORT) {
+                    bucket = 0;
+                    bump_oif_stat(skb->ifindex, bucket, skb->len);
+                    return TC_ACT_OK;
+                }
+            }
+        }
+    }
+
+    __u32 mark = skb->mark;
+    if (mark == 10 || mark == 20 || mark == 30) {
+        bucket = mark;
+    } else {
+        bucket = 99;
+    }
+    bump_oif_stat(skb->ifindex, bucket, skb->len);
+    return TC_ACT_OK;
+}
+
+char _license[] SEC("license") = "Dual MIT/GPL";

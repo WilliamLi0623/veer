@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Loads & attaches Stage 3 TCX eBPF classifier, per-OIF tunnel counters, and optional End.BPF
+# strictly inside netns: srv6-lab.
+#
+# Usage: ./attach-ebpf.sh <wat|sjc|tyo|kix> [bpf_dir]
+set -euo pipefail
+
+ROLE="${1:-}"
+BPF_DIR="${2:-/usr/local/lib/sr-asymmetric-te}"
+NETNS="${NETNS:-srv6-lab}"
+PIN_ROOT="/sys/fs/bpf/te_stage3"
+FULL_PREFIX="${FULL_PREFIX:-fd7e:7e0f}"
+CTL_BIN="${CTL_BIN:-/usr/local/bin/te-ebpf-ctl}"
+
+if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
+  echo "ERROR: refusing unsafe NETNS='$NETNS'" >&2
+  exit 1
+fi
+
+case "$ROLE" in
+  wat) NODE_ID=1; TUN_DEVS=(wg-sjc wg-tyo mgre-sjc mgre-tyo) ;;
+  sjc) NODE_ID=2; TUN_DEVS=(wg-wat gre-tyo gre-kix mgre-wat) ;;
+  tyo) NODE_ID=3; TUN_DEVS=(wg-wat gre-sjc gre-kix mgre-wat) ;;
+  kix) NODE_ID=4; TUN_DEVS=(gre-sjc gre-tyo) ;;
+  *)
+    echo "Usage: $0 <wat|sjc|tyo|kix> [bpf_dir]" >&2
+    exit 1
+    ;;
+esac
+
+if [[ ! -f "${BPF_DIR}/te_tc_classifier.bpf.o" ]]; then
+  echo "ERROR: missing ${BPF_DIR}/te_tc_classifier.bpf.o" >&2
+  exit 1
+fi
+
+# Clean any previous pins/attachments idempotently
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -x "${SCRIPT_DIR}/teardown-ebpf.sh" ]]; then
+  "${SCRIPT_DIR}/teardown-ebpf.sh" "$ROLE" >/dev/null 2>&1 || true
+fi
+
+mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
+
+# Load both TC programs and pin all maps under /sys/fs/bpf/te_stage3/maps
+bpftool prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${PIN_ROOT}/progs" \
+  type tc pinmaps "${PIN_ROOT}/maps"
+
+# Attach Ethernet classifier on veth-te ingress inside srv6-lab (prevents skb->mark netns clear!)
+# Use nsenter --net (not ip netns exec) so the host /sys/fs/bpf mount remains visible.
+nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_ingress \
+  pinned "${PIN_ROOT}/progs/te_tc_classify_eth" dev veth-te
+
+# Attach L3 OIF counter on tunnel egress devices inside srv6-lab
+for dev in "${TUN_DEVS[@]}"; do
+  if ip -n "$NETNS" link show "$dev" >/dev/null 2>&1; then
+    nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_egress \
+      pinned "${PIN_ROOT}/progs/te_tc_oif_counter_l3" dev "$dev"
+  fi
+done
+
+# Initialize default classification rules via te-ebpf-ctl
+if [[ -x "$CTL_BIN" ]]; then
+  "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" init-defaults \
+    --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010
+  # Also classify iperf3 test port 5211 explicitly into Color 20 (bulk)
+  "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" flow-set \
+    --dst 0.0.0.0 --proto tcp --dport 5211 --color 20 --rule-id 10
+fi
+
+# Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!)
+if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
+  mkdir -p /sys/fs/bpf/tc/globals
+  ip -n "$NETNS" -6 route replace "${FULL_PREFIX}:${NODE_ID}::b0f0" \
+    encap seg6local action End.BPF \
+    endpoint object "${BPF_DIR}/te_end_bpf.bpf.o" section lwt_seg6local \
+    count dev sr0 metric 1024
+  rm -f /sys/fs/bpf/tc/globals/end_bpf_stats
+  mid="$(bpftool -j map show 2>/dev/null | python3 -c "import json,sys; ids=[m['id'] for m in json.load(sys.stdin) if m.get('name')=='end_bpf_stats']; print(max(ids) if ids else '')" 2>/dev/null || true)"
+  if [[ -n "$mid" ]]; then
+    bpftool map pin id "$mid" /sys/fs/bpf/tc/globals/end_bpf_stats 2>/dev/null || true
+  fi
+fi
+
+echo "Stage 3 eBPF attached on $ROLE (pin_root=${PIN_ROOT})"

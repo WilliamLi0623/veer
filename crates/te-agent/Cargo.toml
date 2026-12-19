@@ -8,7 +8,9 @@ license.workspace = true
 te-common = { path = "../te-common" }
 te-probe = { path = "../te-probe" }
 te-cspf = { path = "../te-cspf" }
+blake3.workspace = true
 te-dataplane = { path = "../te-dataplane" }
+te-ebpf = { path = "../te-ebpf" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
