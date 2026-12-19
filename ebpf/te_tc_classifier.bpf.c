@@ -31,7 +31,8 @@
 #endif
 
 #define DEFAULT_PROBE_PORT 52010
-#define SBFD_PROBE_PORT    52030
+#define DEFAULT_SBFD_PORT  52030
+#define IPPROTO_ROUTING    43
 
 struct flow_key {
     __be32 dst_ip;
@@ -95,6 +96,7 @@ struct {
  *   2 = Color 20
  *   3 = Color 30
  *   4 = other non-zero color
+ *   5 = security drops (tenant SRv6 injection / control-plane port access)
  */
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -155,6 +157,15 @@ static __always_inline __u32 get_default_color(void) {
     return val ? *val : 0;
 }
 
+static __always_inline void bump_security_drop(__u32 len) {
+    __u32 slot = 5;
+    struct pkt_stat *st = bpf_map_lookup_elem(&color_stats, &slot);
+    if (st) {
+        st->packets += 1;
+        st->bytes += len;
+    }
+}
+
 static __always_inline __u16 get_probe_port(void) {
     __u32 idx = 1;
     __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
@@ -163,6 +174,22 @@ static __always_inline __u16 get_probe_port(void) {
     return DEFAULT_PROBE_PORT;
 }
 
+static __always_inline __u16 get_sbfd_port(void) {
+    __u32 idx = 2;
+    __u32 *val = bpf_map_lookup_elem(&config_map, &idx);
+    if (val && *val > 0 && *val <= 65535)
+        return (__u16)(*val);
+    return DEFAULT_SBFD_PORT;
+}
+
+static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
+    __u16 d0 = ip6->daddr.in6_u.u6_addr16[0];
+    __u16 d1 = ip6->daddr.in6_u.u6_addr16[1];
+    return d0 == bpf_htons(0xfd7e) &&
+           (d1 == bpf_htons(0x7e00) || d1 == bpf_htons(0x7e0f));
+}
+
+/* Returns 0xFFFFFFFF to signal TC_ACT_SHOT (security drop). */
 static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
     struct iphdr *ip = data + l3_off;
     if ((void *)(ip + 1) > data_end)
@@ -177,11 +204,10 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     __u32 dscp = ((__u32)ip->tos >> 2) & 0x3f;
     __be16 dst_port = 0;
 
-    /* Extract destination port for TCP/UDP on first fragment only.
-     * Use bpf_skb_load_bytes to avoid LLVM variable-offset packet pointer
-     * re-derivation rejected by the BPF verifier and to support non-linear skbs. */
-    __u16 frag_off = bpf_ntohs(ip->frag_off) & 0x1fff;
-    if (frag_off == 0) {
+    /* Fragment safety (Mythos M12): if MF bit or fragment offset is non-zero,
+     * skip flow rules completely so all fragments of a datagram share one Color. */
+    __u16 is_frag = bpf_ntohs(ip->frag_off) & 0x3fff;
+    if (is_frag == 0) {
         if (proto == IPPROTO_TCP) {
             __u32 dport_off = l4_off + __builtin_offsetof(struct tcphdr, dest);
             if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
@@ -190,11 +216,16 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
             __u32 dport_off = l4_off + __builtin_offsetof(struct udphdr, dest);
             if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
                 dst_port = 0;
+            __u16 dport_h = bpf_ntohs(dst_port);
+            if (dport_h != 0 && (dport_h == get_probe_port() || dport_h == get_sbfd_port())) {
+                /* Block tenant access to in-band probe/LSA and S-BFD reflector ports (M4). */
+                return 0xFFFFFFFFu;
+            }
         }
     }
 
-    /* 1) Flow rules: exact (dst_ip, proto, dst_port) then wildcard (0, proto, dst_port). */
-    if (dst_port != 0) {
+    /* 1) Flow rules (non-fragmented packets only): exact then wildcard. */
+    if (is_frag == 0 && dst_port != 0) {
         struct flow_key fk = {
             .dst_ip = dst_ip,
             .dst_port = dst_port,
@@ -251,10 +282,20 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
 
     if (h_proto == ETH_P_IP) {
         color = classify_ipv4(skb, data, data_end, sizeof(*eth));
+        if (color == 0xFFFFFFFFu) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
     } else if (h_proto == ETH_P_IPV6) {
         struct ipv6hdr *ip6 = data + sizeof(*eth);
         if ((void *)(ip6 + 1) > data_end)
             return TC_ACT_OK;
+        /* Tenant SRv6 injection protection (Mythos C3): drop any packet carrying a
+         * Routing Header (SRH, nexthdr 43) or targeting our internal SID blocks. */
+        if (ip6->nexthdr == IPPROTO_ROUTING || is_tenant_sid_block(ip6)) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
         if (ip6->nexthdr == IPPROTO_ICMPV6 &&
             is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
             return TC_ACT_OK;
@@ -289,15 +330,17 @@ int te_tc_oif_counter_l3(struct __sk_buff *skb) {
         void *data = (void *)(long)skb->data;
         void *data_end = (void *)(long)skb->data_end;
         struct iphdr *ip = data;
-        if ((void *)(ip + 1) <= data_end && ip->ihl >= 5 && ip->protocol == IPPROTO_UDP) {
+        if ((void *)(ip + 1) <= data_end && ip->ihl >= 5 && ip->protocol == IPPROTO_UDP &&
+            (bpf_ntohs(ip->frag_off) & 0x1fff) == 0) {
             __u32 l4_off = (__u32)ip->ihl * 4;
             __be16 ports[2] = {0, 0};
             if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)) == 0) {
                 __u16 sport = bpf_ntohs(ports[0]);
                 __u16 dport = bpf_ntohs(ports[1]);
                 __u16 pport = get_probe_port();
+                __u16 sport_sbfd = get_sbfd_port();
                 if (sport == pport || dport == pport ||
-                    sport == SBFD_PROBE_PORT || dport == SBFD_PROBE_PORT) {
+                    sport == sport_sbfd || dport == sport_sbfd) {
                     bucket = 0;
                     bump_oif_stat(skb->ifindex, bucket, skb->len);
                     return TC_ACT_OK;

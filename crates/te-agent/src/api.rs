@@ -7,10 +7,27 @@ use te_ebpf::{ColorStatsSnapshot, EndBpfStats};
 use te_probe::metrics::{render_graph_json, render_prometheus, TelemetrySnapshot};
 
 #[derive(Debug, Clone, Default)]
-pub struct EbpfMetricsSnapshot {
-    pub color_stats: ColorStatsSnapshot,
-    pub oif_named: Vec<(String, u32, u64, u64)>,
-    pub end_bpf: Option<EndBpfStats>,
+pub struct SbfdMetricsSnapshot {
+    pub enabled: bool,
+    pub policy: String,
+    pub primary_up: bool,
+    pub backup_up: bool,
+    pub primary_failed: bool,
+    pub failover_total: u64,
+    pub primary_rtt_ms: f64,
+    pub backup_rtt_ms: f64,
+    pub replay_drops: u64,
+    pub stale_drops: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentExtraCounters {
+    pub verify_errors: u64,
+    pub apply_errors: u64,
+    pub rx_drops: u64,
+    pub ebpf_read_errors: u64,
+    pub locator_repair_errors: u64,
+    pub sbfd: Vec<SbfdMetricsSnapshot>,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -50,28 +67,60 @@ fn prom_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct EbpfMetricsSnapshot {
+    pub color_stats: ColorStatsSnapshot,
+    pub oif_named: Vec<(String, u32, u64, u64)>,
+    pub end_bpf: Option<EndBpfStats>,
+}
+
 pub fn build_rendered_api(
     telemetry: &TelemetrySnapshot,
     paths: &[PolicyPathSnapshot],
     events: &[TeEvent],
-    verify_errors: u64,
-    apply_errors: u64,
-    rx_drops: u64,
+    extra: &AgentExtraCounters,
     ebpf: Option<&EbpfMetricsSnapshot>,
 ) -> RenderedApi {
     let mut out = render_prometheus(telemetry);
     let _ = writeln!(
         out,
-        "# HELP te_dataplane_verify_errors_total Read-back verification mismatches after route install.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {verify_errors}"
+        "# HELP te_dataplane_verify_errors_total Read-back verification mismatches after route install.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {}",
+        extra.verify_errors
     );
     let _ = writeln!(
         out,
-        "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {apply_errors}"
+        "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {}",
+        extra.apply_errors
     );
     let _ = writeln!(
         out,
-        "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {rx_drops}"
+        "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {}",
+        extra.rx_drops
     );
+    let _ = writeln!(
+        out,
+        "# HELP te_ebpf_read_errors_total Failed pinned BPF map reads.\n# TYPE te_ebpf_read_errors_total counter\nte_ebpf_read_errors_total {}",
+        extra.ebpf_read_errors
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_locator_repair_errors_total Failed static IPv6 locator route repairs.\n# TYPE te_locator_repair_errors_total counter\nte_locator_repair_errors_total {}",
+        extra.locator_repair_errors
+    );
+    if !extra.sbfd.is_empty() {
+        let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
+        for s in &extra.sbfd {
+            let _ = writeln!(out, "te_sbfd_enabled{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.enabled));
+            let _ = writeln!(out, "te_sbfd_primary_up{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.primary_up));
+            let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.backup_up));
+            let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.primary_failed));
+            let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.failover_total);
+            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"primary\"}} {:.3}", prom_escape(&s.policy), s.primary_rtt_ms);
+            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"backup\"}} {:.3}", prom_escape(&s.policy), s.backup_rtt_ms);
+            let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.replay_drops);
+            let _ = writeln!(out, "te_sbfd_stale_drops_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.stale_drops);
+        }
+    }
     if !paths.is_empty() {
         let _ = writeln!(out, "# HELP te_policy_path_cost_ms Active path cost in ms per policy.\n# TYPE te_policy_path_cost_ms gauge");
         for p in paths {
@@ -121,6 +170,8 @@ pub fn build_rendered_api(
         let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"20\"}} {}", eb.color_stats.color20.packets);
         let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"30\"}} {}", eb.color_stats.color30.packets);
         let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"other\"}} {}", eb.color_stats.other.packets);
+        let _ = writeln!(out, "# HELP te_ebpf_security_drops_total Tenant packets dropped by TC eBPF guardrails.\n# TYPE te_ebpf_security_drops_total counter");
+        let _ = writeln!(out, "te_ebpf_security_drops_total {}", eb.color_stats.security_drops.packets);
         let _ = writeln!(out, "# HELP te_ebpf_color_bytes_total Bytes classified by TC eBPF per Color.\n# TYPE te_ebpf_color_bytes_total counter");
         let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"0\"}} {}", eb.color_stats.unclassified.bytes);
         let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"10\"}} {}", eb.color_stats.color10.bytes);

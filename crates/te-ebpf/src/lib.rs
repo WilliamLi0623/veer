@@ -93,6 +93,28 @@ pub struct ColorStatsSnapshot {
     pub color20: PktStat,
     pub color30: PktStat,
     pub other: PktStat,
+    pub security_drops: PktStat,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BpfMapInfo {
+    pub map_type: u32,
+    pub id: u32,
+    pub key_size: u32,
+    pub value_size: u32,
+    pub max_entries: u32,
+    pub map_flags: u32,
+    pub name: [u8; 16],
+    pub ifindex: u32,
+    pub btf_vmlinux_value_type_id: u32,
+    pub netns_dev: u64,
+    pub netns_ino: u64,
+    pub btf_id: u32,
+    pub btf_key_type_id: u32,
+    pub btf_value_type_id: u32,
+    pub pad: u32,
+    pub map_extra: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +196,13 @@ mod imp {
     const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
     const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
     const BPF_OBJ_GET: libc::c_long = 7;
+    const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+
+    const BPF_MAP_TYPE_HASH: u32 = 1;
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
+    const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
+    const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+    const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 
     const BPF_ANY: u64 = 0;
     const BPF_F_RDONLY: u32 = 1 << 3;
@@ -184,6 +213,14 @@ mod imp {
         pathname: u64,
         bpf_fd: u32,
         file_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrObjInfo {
+        bpf_fd: u32,
+        info_len: u32,
+        info: u64,
     }
 
     #[repr(C)]
@@ -199,6 +236,7 @@ mod imp {
     #[repr(C)]
     union BpfAttr {
         obj: BpfAttrObjGet,
+        info: BpfAttrObjInfo,
         map: BpfAttrMapElem,
         pad: [u8; 128],
     }
@@ -221,7 +259,15 @@ mod imp {
         }
     }
 
-    fn open_pinned_map(path: &str, rdonly: bool) -> Result<BpfFd, String> {
+    /// Opens a pinned BPF map AND verifies its kernel metadata (`type`, `key_size`, `value_size`)
+    /// via `BPF_OBJ_GET_INFO_BY_FD` before any element access (prevents heap overflow on ABI drift — Mythos M9).
+    fn open_pinned_map_checked(
+        path: &str,
+        rdonly: bool,
+        exp_type: u32,
+        exp_key_size: usize,
+        exp_val_size: usize,
+    ) -> Result<BpfFd, String> {
         let cpath = CString::new(path).map_err(|e| format!("invalid pin path '{path}': {e}"))?;
         let mut attr = BpfAttr { pad: [0u8; 128] };
         attr.obj = BpfAttrObjGet {
@@ -231,7 +277,28 @@ mod imp {
         };
         let fd = sys_bpf(BPF_OBJ_GET, &mut attr, std::mem::size_of::<BpfAttrObjGet>())
             .map_err(|e| format!("BPF_OBJ_GET({path}) failed: {e}"))?;
-        Ok(BpfFd(fd as RawFd))
+        let wrapped = BpfFd(fd as RawFd);
+
+        let mut info = BpfMapInfo::default();
+        let mut iattr = BpfAttr { pad: [0u8; 128] };
+        iattr.info = BpfAttrObjInfo {
+            bpf_fd: wrapped.0 as u32,
+            info_len: std::mem::size_of::<BpfMapInfo>() as u32,
+            info: &mut info as *mut BpfMapInfo as usize as u64,
+        };
+        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut iattr, std::mem::size_of::<BpfAttrObjInfo>())
+            .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({path}) failed: {e}"))?;
+
+        if info.map_type != exp_type
+            || info.key_size as usize != exp_key_size
+            || info.value_size as usize != exp_val_size
+        {
+            return Err(format!(
+                "BPF map ABI mismatch on {path}: got (type={}, ks={}, vs={}), expected (type={exp_type}, ks={exp_key_size}, vs={exp_val_size})",
+                info.map_type, info.key_size, info.value_size
+            ));
+        }
+        Ok(wrapped)
     }
 
     fn map_update<K, V>(fd: RawFd, key: &K, val: &V) -> Result<(), String> {
@@ -324,7 +391,7 @@ mod imp {
     }
 
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
-        let fd = open_pinned_map(&map_path(pin_dir, "config_map"), false)?;
+        let fd = open_pinned_map_checked(&map_path(pin_dir, "config_map"), false, BPF_MAP_TYPE_ARRAY, 4, 4)?;
         map_update(fd.0, &idx, &val)
     }
 
@@ -332,7 +399,7 @@ mod imp {
         if dscp >= 64 {
             return Err(format!("DSCP {dscp} out of range 0..=63"));
         }
-        let fd = open_pinned_map(&map_path(pin_dir, "dscp_map"), false)?;
+        let fd = open_pinned_map_checked(&map_path(pin_dir, "dscp_map"), false, BPF_MAP_TYPE_ARRAY, 4, 4)?;
         let k = dscp as u32;
         map_update(fd.0, &k, &color)
     }
@@ -344,14 +411,26 @@ mod imp {
         color: u32,
         rule_id: u32,
     ) -> Result<(), String> {
-        let fd = open_pinned_map(&map_path(pin_dir, "lpm_rules_v4"), false)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "lpm_rules_v4"),
+            false,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV4Key>(),
+            std::mem::size_of::<RuleVal>(),
+        )?;
         let key = LpmV4Key::new(prefix, prefix_len)?;
         let val = RuleVal { color, rule_id };
         map_update(fd.0, &key, &val)
     }
 
     pub fn del_lpm_v4_rule(pin_dir: &str, prefix: Ipv4Addr, prefix_len: u8) -> Result<(), String> {
-        let fd = open_pinned_map(&map_path(pin_dir, "lpm_rules_v4"), false)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "lpm_rules_v4"),
+            false,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV4Key>(),
+            std::mem::size_of::<RuleVal>(),
+        )?;
         let key = LpmV4Key::new(prefix, prefix_len)?;
         map_delete(fd.0, &key)
     }
@@ -364,21 +443,39 @@ mod imp {
         color: u32,
         rule_id: u32,
     ) -> Result<(), String> {
-        let fd = open_pinned_map(&map_path(pin_dir, "flow_rules"), false)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "flow_rules"),
+            false,
+            BPF_MAP_TYPE_HASH,
+            std::mem::size_of::<FlowKey>(),
+            std::mem::size_of::<RuleVal>(),
+        )?;
         let key = FlowKey::new(dst_ip, proto, dst_port);
         let val = RuleVal { color, rule_id };
         map_update(fd.0, &key, &val)
     }
 
     pub fn del_flow_rule(pin_dir: &str, dst_ip: Ipv4Addr, proto: u8, dst_port: u16) -> Result<(), String> {
-        let fd = open_pinned_map(&map_path(pin_dir, "flow_rules"), false)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "flow_rules"),
+            false,
+            BPF_MAP_TYPE_HASH,
+            std::mem::size_of::<FlowKey>(),
+            std::mem::size_of::<RuleVal>(),
+        )?;
         let key = FlowKey::new(dst_ip, proto, dst_port);
         map_delete(fd.0, &key)
     }
 
     pub fn read_color_stats(pin_dir: &str) -> Result<ColorStatsSnapshot, String> {
         let ncpus = possible_cpu_count()?;
-        let fd = open_pinned_map(&map_path(pin_dir, "color_stats"), true)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "color_stats"),
+            true,
+            BPF_MAP_TYPE_PERCPU_ARRAY,
+            4,
+            std::mem::size_of::<PktStat>(),
+        )?;
         let read_slot = |slot: u32| -> Result<PktStat, String> {
             let mut sum = PktStat::default();
             if let Some(vals) = map_lookup_percpu::<u32, PktStat>(fd.0, &slot, ncpus)? {
@@ -395,12 +492,19 @@ mod imp {
             color20: read_slot(2)?,
             color30: read_slot(3)?,
             other: read_slot(4)?,
+            security_drops: read_slot(5)?,
         })
     }
 
     pub fn read_oif_stats(pin_dir: &str) -> Result<Vec<OifStatEntry>, String> {
         let ncpus = possible_cpu_count()?;
-        let fd = open_pinned_map(&map_path(pin_dir, "oif_stats"), true)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "oif_stats"),
+            true,
+            BPF_MAP_TYPE_PERCPU_HASH,
+            std::mem::size_of::<OifKey>(),
+            std::mem::size_of::<PktStat>(),
+        )?;
         let mut out = Vec::new();
         let mut prev: Option<OifKey> = None;
         for _ in 0..512 {
@@ -429,7 +533,13 @@ mod imp {
 
     pub fn read_end_bpf_stats(pin_path: &str) -> Result<EndBpfStats, String> {
         let ncpus = possible_cpu_count()?;
-        let fd = open_pinned_map(pin_path, true)?;
+        let fd = open_pinned_map_checked(
+            pin_path,
+            true,
+            BPF_MAP_TYPE_PERCPU_ARRAY,
+            4,
+            std::mem::size_of::<EndStat>(),
+        )?;
         let read_slot = |slot: u32| -> Result<EndStat, String> {
             let mut sum = EndStat::default();
             if let Some(vals) = map_lookup_percpu::<u32, EndStat>(fd.0, &slot, ncpus)? {
@@ -509,6 +619,10 @@ pub fn set_probe_port(pin_dir: &str, port: u16) -> Result<(), String> {
     set_config_u32(pin_dir, 1, port as u32)
 }
 
+pub fn set_sbfd_port(pin_dir: &str, port: u16) -> Result<(), String> {
+    set_config_u32(pin_dir, 2, port as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +645,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<OifKey>(), 8);
         assert_eq!(std::mem::size_of::<PktStat>(), 16);
         assert_eq!(std::mem::size_of::<EndStat>(), 24);
+        assert_eq!(std::mem::size_of::<BpfMapInfo>(), 88);
 
         let lk = LpmV4Key::new(Ipv4Addr::new(10, 97, 4, 2), 24).unwrap();
         assert_eq!(lk.prefixlen, 24);

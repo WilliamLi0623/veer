@@ -69,6 +69,9 @@ pub struct PolicyRule {
     /// Optional Color 30 fast-probe destination IP inside endpoint VRF.
     #[serde(default)]
     pub fast_probe_dst: Option<Ipv4Addr>,
+    /// Explicit local overlay source IP inside headend VRF for S-BFD sockets (prevents 0.0.0.0 underlay bind!).
+    #[serde(default)]
+    pub fast_probe_src: Option<Ipv4Addr>,
     #[serde(default)]
     pub primary_probe_table: Option<u32>,
     #[serde(default)]
@@ -149,6 +152,9 @@ pub struct AgentConfig {
     /// Optional pinned End.BPF stats map path for Stage 3 counter integration.
     #[serde(default)]
     pub end_bpf_pin_path: Option<String>,
+    /// Optional explicit IPv4 bind address for the S-BFD reflector socket inside VRF.
+    #[serde(default)]
+    pub fast_probe_reflector_ip: Option<Ipv4Addr>,
     /// Color 30 end-to-end S-BFD-style keepalive interval (ms).
     #[serde(default = "default_fast_probe_interval_ms")]
     pub fast_probe_interval_ms: u64,
@@ -205,10 +211,10 @@ fn default_decay_s() -> u64 {
     300
 }
 fn default_fast_probe_interval_ms() -> u64 {
-    50
+    20
 }
 fn default_fast_probe_timeout_ms() -> u64 {
-    180
+    80
 }
 fn default_true() -> bool {
     true
@@ -302,6 +308,8 @@ impl AgentConfig {
 
         let mut names = BTreeSet::new();
         let mut table_dsts = BTreeSet::new();
+        let mut probe_tables = BTreeSet::new();
+        let full_pfx_norm = format!("{}:", self.full_prefix.to_ascii_lowercase());
         for p in &self.policies {
             if !names.insert(p.name.as_str()) {
                 return Err(format!("duplicate policy name '{}'", p.name));
@@ -322,6 +330,33 @@ impl AgentConfig {
                     p.table_id, p.dst_prefix
                 ));
             }
+            if let Some(dst_probe) = p.fast_probe_dst {
+                if p.fast_probe_src.is_none() {
+                    return Err(format!(
+                        "policy '{}' sets fast_probe_dst without explicit fast_probe_src",
+                        p.name
+                    ));
+                }
+                let (Some(pt), Some(bt)) = (p.primary_probe_table, p.backup_probe_table) else {
+                    return Err(format!(
+                        "policy '{}' sets fast_probe_dst without primary_probe_table/backup_probe_table",
+                        p.name
+                    ));
+                };
+                if pt <= 255 || bt <= 255 || pt == bt || pt == p.table_id || bt == p.table_id {
+                    return Err(format!("policy '{}' has invalid/colliding probe tables ({pt}, {bt})", p.name));
+                }
+                if !probe_tables.insert(pt) || !probe_tables.insert(bt) {
+                    return Err(format!("policy '{}' reuses probe table id already assigned", p.name));
+                }
+                let mask = if plen == 0 { 0u32 } else { !0u32 << (32 - plen) };
+                if (u32::from(dst_probe) & mask) != (u32::from(ip) & mask) {
+                    return Err(format!(
+                        "policy '{}' fast_probe_dst {dst_probe} is outside dst_prefix {}",
+                        p.name, p.dst_prefix
+                    ));
+                }
+            }
             if let Some(sf) = p.service_func {
                 if sf < 0xD000 {
                     return Err(format!(
@@ -330,17 +365,42 @@ impl AgentConfig {
                     ));
                 }
             }
-            for sid_s in &p.service_chain_sids {
-                sid_s.parse::<std::net::Ipv6Addr>().map_err(|e| {
-                    format!(
-                        "policy '{}' invalid service_chain_sid '{sid_s}': {e}",
-                        p.name
-                    )
-                })?;
+            if !p.service_chain_sids.is_empty() {
+                let eff_backend = p.backend.unwrap_or(self.default_backend);
+                if eff_backend != DataplaneKind::Srv6Full {
+                    return Err(format!(
+                        "policy '{}' service_chain_sids requires backend=srv6-full (got {})",
+                        p.name,
+                        eff_backend.as_str()
+                    ));
+                }
+                if p.service_chain_sids.len() >= 5 {
+                    return Err(format!(
+                        "policy '{}' too many service_chain_sids ({}, max 4)",
+                        p.name,
+                        p.service_chain_sids.len()
+                    ));
+                }
+                for sid_s in &p.service_chain_sids {
+                    sid_s.parse::<std::net::Ipv6Addr>().map_err(|e| {
+                        format!(
+                            "policy '{}' invalid service_chain_sid '{sid_s}': {e}",
+                            p.name
+                        )
+                    })?;
+                    if !sid_s.to_ascii_lowercase().starts_with(&full_pfx_norm) {
+                        return Err(format!(
+                            "policy '{}' service_chain_sid '{sid_s}' outside full_prefix '{}'",
+                            p.name, self.full_prefix
+                        ));
+                    }
+                }
             }
         }
-        if self.fast_probe_interval_ms == 0 || self.fast_probe_timeout_ms < self.fast_probe_interval_ms {
-            return Err("invalid fast_probe_interval_ms / fast_probe_timeout_ms".to_string());
+        if self.fast_probe_interval_ms == 0
+            || self.fast_probe_timeout_ms < self.fast_probe_interval_ms.saturating_mul(3)
+        {
+            return Err("fast_probe_timeout_ms must be >= 3 * fast_probe_interval_ms".to_string());
         }
         Ok(())
     }

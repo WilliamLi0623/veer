@@ -451,8 +451,21 @@ mod imp {
             match self.send_and_ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body) {
                 Ok(()) => Ok(()),
                 Err(NlErr::Kernel(-19)) => {
+                    // ENODEV: refresh ifindices and retry once immediately (Mythos M10).
                     self.refresh_if_indices()?;
-                    Err("ENODEV refreshing ifindices".to_string())
+                    let new_oif = self.ifindex(iface)?;
+                    let mut retry_body = vec![0u8; 12];
+                    retry_body[0] = libc::AF_INET6 as u8;
+                    retry_body[1] = len;
+                    retry_body[4] = RT_TABLE_MAIN;
+                    retry_body[5] = 4; // RTPROT_STATIC
+                    retry_body[6] = RT_SCOPE_UNIVERSE;
+                    retry_body[7] = RTN_UNICAST;
+                    push_nla(&mut retry_body, RTA_DST, &prefix.octets());
+                    push_nla(&mut retry_body, RTA_OIF, &new_oif.to_ne_bytes());
+                    push_nla(&mut retry_body, 6, &1024u32.to_ne_bytes());
+                    self.send_and_ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &retry_body)
+                        .map_err(|e| format!("locator retry after ENODEV failed: {e:?}"))
                 }
                 Err(e) => Err(format!("{e:?}")),
             }
