@@ -1,8 +1,12 @@
 pub mod config;
+pub mod policy;
 pub mod types;
 pub mod wire;
 
 pub use config::{AdjConfig, ProbeConfig};
+pub use policy::{
+    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ObjectiveKind, PolicyRule, TeEvent,
+};
 pub use types::{Color, EdgeKey, NodeId, MAX_NODE_ID, MIN_NODE_ID};
 pub use wire::{
     decode_packet, decrement_lsa_ttl_in_place, derive_node_key, encode_edge_lsa, encode_mtu_probe,

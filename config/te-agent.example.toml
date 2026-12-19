@@ -1,0 +1,59 @@
+# te-agent configuration template (Stage 2: telemetry + CSPF + pluggable DataplaneBackend).
+# Copy to /etc/srv6-lab/agent.toml (chmod 600) on each node.
+
+default_backend = "srv6-usid"   # srv6-usid | srv6-full | sr-mpls
+route_proto = 199               # unassigned rt_protos ID (avoids 186=bgp)
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 53264            # 0xD010
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
+confirm_ticks = 3
+min_hold_s = 30
+max_hold_s = 600
+
+[probe]
+node_id = 1
+node_name = "wat"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "<NODE_MGMT_IP>:9186"
+psk_hex = "<64_HEX_CHAR_PSK>"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "sjc"
+iface = "wg-sjc"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[policies]]
+name = "to-kix-c10"
+endpoint = 4
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.4.0/24"
+table_id = 1010
+
+[[policies]]
+name = "to-kix-c20"
+endpoint = 4
+color = 20
+objective = "widest-path"
+dst_prefix = "10.99.4.20/32"
+table_id = 1020
+min_capacity_mbps = 250.0
+
+[[policies]]
+name = "to-kix-c30"
+endpoint = 4
+color = 30
+objective = "disjoint-pair"
+dst_prefix = "10.99.4.30/32"
+table_id = 1030
