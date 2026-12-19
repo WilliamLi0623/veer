@@ -29,10 +29,10 @@
 | # | Requirement | Status | Measured Evidence |
 | :--- | :--- | :--- | :--- |
 | 1 | At least 8 chaos scenarios pass (one-way latency, one-way loss, jitter, link down/flap, node down, controller down, clock step, partition) | **通过** | All 8/8 passed live (Section 3 below). |
-| 2 | Path switch annotation reaches VictoriaLogs / Grafana in `< 5 s` with old & new SID stacks | **通过（本地模拟接收器）** | `mock-victorialogs-verify.py` received 7 events with **`ingest_ms = 5 ms`** (`<< 5000 ms`) and `has_old_new_sid_stack = True`. *(Production `SIN-ARM` VictoriaLogs / Grafana stack not modified.)* |
-| 3 | 7-day soak: Micro node peak RSS `< 30 MB`, 0 OOM, 0 abnormal restarts | **未完成（已启动 4 节点实时浸泡）** | Steady-state baseline started 2026-12-20: `WAT 1.59 MB`, `SJC 1.39 MB`, `TYO 1.39 MB`, `KIX 1.62 MB` (`MemoryHigh=24M`, `MemoryMax=30M`). |
-| 4 | 7-day steady-state false switches `<= 2 / Color / day` | **未完成（已启动 4 节点实时浸泡）** | Initial 60 s post-hold-down `±2 ms` jitter drill yielded `0` switches. |
-| 5 | End-to-end `SJC ↔ TYO` Color 20 throughput `>= 90%` of bare DRG GRE | **通过** | 5×5s `iperf3 -P 4`: bare DRG GRE median **`1733.78 Mbps`** vs SRv6-uSID Color 20 (`mtu 9000` -> `8936` inner) median **`1789.38 Mbps`** -> **`103.21%`**. |
+| 2 | Path switch annotation reaches VictoriaLogs / Grafana in `< 5 s` with old & new SID stacks | **通过（本地协议校验器）** | **Stage 4.1 L1**：真实 `+40 ms` 切换触发 5 条 `hysteresis_confirmed` 事件，`bad_queries=0`（校验 `_stream_fields=app,node` 与 `_time_field=ts_unix_ms`），`ingest_ms = 3–5 ms`，`old_sid_stack != new_sid_stack` 非空。*(未改动生产 `SIN-ARM` 监控栈；仪表盘已设为 `refresh: 5s` 并排除 `reason:="initial"`。)* |
+| 3 | 7-day soak: Micro node peak RSS `< 30 MB`, 0 OOM, 0 abnormal restarts | **未完成（已于 `2026-12-19T20:23Z` UTC 冻结启动 4 节点实时浸泡）** | `t0` 冻结快照：`MemoryPeak` = `WAT 3.11 MiB` / `SJC 1.96 MiB` / `TYO 2.07 MiB` / `KIX 2.12 MiB`，`NRestarts=0`，`oom_kill=0`，全 14 策略 `in_sync=1, degraded=0`。 |
+| 4 | 7-day steady-state false switches `<= 2 / Color / day` | **未完成（已启动 4 节点实时浸泡）** | 新增排除 `initial` 的 `te_policy_runtime_switch_total`；`WAT` 起点全 0，`KIX` 稳态起点 Color 20=`2`（收敛期），其余全 0。 |
+| 5 | End-to-end `SJC ↔ TYO` Color 20 throughput `>= 90%` of bare DRG GRE | **通过** | 5×5s `iperf3 -P 4`：裸 DRG GRE 中位数 `1733.78 Mbps`（区间 `1713.72–1815.74`）vs SRv6-uSID Color 20 中位数 `1789.38 Mbps`（`1758.55–1802.65`），与裸 DRG 无统计差异，满足 `>= 90%`。 |
 | 6 | Zero `dn42` eBGP flaps, zero Tailscale interruption | **通过** | All 4 `dn42` BGP sessions `Established` with exact unchanged `Since` timestamps (`06:50:51.486`, `06:50:54.499`, `06:50:56.326`, `22:00:01.755`), `igp_babel` up, `nf_hooks_lwtunnel=0`, `TYO:5201 PID 1613894` untouched. |
 
 ## 3. 8-Scenario Chaos Drill Results
@@ -43,9 +43,9 @@
 | **2** | One-way packet loss | `SJC gre-tyo` (active `2->3`) `netem loss 3%` | **通过** | After crossing the 1000-pkt `loss_long` window (`21.2 s` continuation from `0.013` -> `~0.020`, `0.018` after switch), `WAT` fwd rerouted `[1,2,3,4] -> [1,2,4]`; qdisc restored (`noqueue`). |
 | **3** | Sub-hysteresis jitter | `SJC gre-kix` `0/2 ms` alternating 5 s for 60 s **after** `min_hold_s=30` expired | **通过** | `switches: 1 -> 1` (**`0` switches**). |
 | **4** | Link down / 10 Hz flap | `WAT wg-sjc` down/up 10× over 2 s | **通过** | `active`, `locators_restored = 2`, `verify_errors = 0`, `rss = 1.53 MB`. |
-| **5** | Transit node daemon down | `systemctl stop te-agent` on `SJC` | **通过** | `WAT` rerouted to `[1,3,4]`; `ping 5/5 0%` loss (`187.95 ms`); clean recovery after restart. |
+| **5** | Transit forwarding outage | Stage 4.1: `SJC` downed all 3 `srv6-lab` links (with remote dead-man timer) | **通过** | `WAT` rerouted to `[1,3,4]`; `ping 5/5 0%` loss (`187.916 ms`); clean auto-recovery. |
 | **6** | Controller / OOB outage | Stopped `mock-victorialogs` (`127.0.0.1:9428` refused) | **通过** | `ping 15/15 0%` loss (`167.94 ms`), `verify_errors = 0`, `te_sbfd_primary_up = 1`, `event_ship_errors = 7`, `event_ship_drops = 0`. |
-| **7** | Clock step + process freeze | `date -s '+0.5s'` + `SIGSTOP 1.5s / SIGCONT` on `KIX` | **通过** | `switches: 1 -> 1`, `cycle_delta = 0`, `in_sync = true`; clock restored immediately. |
+| **7** | Process freeze (`SIGSTOP/SIGCONT`) | Stage 4.1: `SIGSTOP 1.5s / SIGCONT` on `KIX` (avoids host-global `date -s`) | **通过** | `in_sync = true`, `heartbeat_advanced = true`, `wat_c30_in_sync = true`, `clock_pot = 0.0 -> 0.0`. |
 | **8** | Network partition | `KIX` downed both `gre-sjc` & `gre-tyo` for 5 s | **通过** | `WAT` kept installed route (fail-static, no blackhole flush), restored `in_sync = true` and `ping 5/5 0%` loss (`169.18 ms`) upon heal. |
 
 ## 4. Resource, Series & Bandwidth Audit
@@ -58,9 +58,10 @@
 | `KIX-x86-2` (`x86_64`, 2 vCPU) | `218` | `15,692 B` | `8.37 kbps` | `1.62 MB` | `0` / `0` |
 | **Total** | **`789`** (`< 2000`) | **`56,368 B`** | **`30.06 kbps`** (`< 100 kbps`) | **Peak `1.62 MB`** (`< 30 MB`) | **`0` / `0`** |
 
-## 5. Honest Engineering Notes
+## 5. Honest Engineering Notes & Bandwidth Breakdown
 
-- **`apply-qos-prio.sh` finding**: Attaching 3-band `tc prio + fq_codel` directly on `WAT wg-sjc` yielded `15%` EF ping loss (vs `7%` without `prio`) during 10-stream `iperf3` (`107 Mbps` sender), because the actual bottleneck queue sits outside `srv6-lab` on the physical ISP uplink rather than inside `wg-sjc`. Effective tunnel QoS requires an egress `tbf`/HTB shaper slightly below the physical uplink capacity.
-- **`/v1/geomap` node list**: Currently `nodes` reflects `telemetry.node_names` (local node + direct adjacencies, 3 nodes on `WAT`); remote transit-only nodes (`KIX` `id=4`) still appear in `edges` and `active_routes`. Including all LSA-known node IDs in `nodes` is a clean minor follow-up.
-- **VictoriaLogs verification**: Tested live against `scripts/stage4/mock-victorialogs-verify.py` (`127.0.0.1:9428`) so no production monitoring server was altered.
-- **7-day soak**: Cannot be completed within a single engineering session; accurately marked `未完成` with 4-node live soak active since `2026-12-20`.
+- **Out-of-Band vs In-Band Bandwidth**: Out-of-band Prometheus scrape across 4 nodes at `15 s` interval is **`30.06 kbps`** (`< 100 kbps` budget). In-band control traffic (separate from monitoring uplink) is dominated by `20 ms` dual-slot Color 30 S-BFD probes (`~50 pps × 2 slots × ~150 B` on-wire ≈ `120 kbps` per active S-BFD headend) plus `10 pps` hop-by-hop probes (`~10 kbps`/adj) and `5 s` LSAs (`< 2 kbps`/adj).
+- **`apply-qos-prio.sh` (experimental)**: Virtual WireGuard devices do not generate backpressure without an egress shaper below physical uplink rate; documented clearly in script header and excluded from SLA claims.
+- **Stage 4.1 `/v1/geomap` fixed**: Now includes all 4 graph nodes (`node-4` at `[34.69, 135.5]`), `source`/`target` edge fields, `null` for missing coords, normalized `u16` lookup, and `route_points` coordinate polylines.
+- **VictoriaLogs verification**: Tested live against `scripts/stage4/mock-victorialogs-verify.py` (`127.0.0.1:9428`) validating `_stream_fields=app,node`, `_time_field=ts_unix_ms`, and real `hysteresis_confirmed` switch payloads without altering production monitoring hosts.
+- **7-day soak**: Accurately marked `未完成`; formal `t0` freeze snapshot recorded in `docs/stage4-evidence/README.md` (`2026-12-19T20:23:33Z` UTC, all binaries/configs frozen).

@@ -7,18 +7,11 @@
   "title": "sr-asymmetric-te — Asymmetric SRv6/SR-MPLS TE & Geomap",
   "uid": "sr-asymmetric-te-v1",
   "schemaVersion": 39,
-  "version": 1,
-  "refresh": "15s",
+  "version": 2,
+  "refresh": "5s",
   "time": { "from": "now-1h", "to": "now" },
   "templating": {
     "list": [
-      {
-        "name": "direction",
-        "label": "Direction Layer",
-        "type": "custom",
-        "query": "forward,return,both",
-        "current": { "text": "forward", "value": "forward" }
-      },
       {
         "name": "color",
         "label": "TE Color",
@@ -27,12 +20,12 @@
         "current": { "text": "10", "value": "10" }
       },
       {
-        "name": "node",
+        "name": "headend",
         "label": "Headend Node",
         "type": "query",
         "datasource": "${DS_PROMETHEUS}",
         "query": "label_values(te_policy_path_cost_ms, headend)",
-        "includeAll": true,
+        "includeAll": false,
         "multi": false
       }
     ]
@@ -44,7 +37,7 @@
         "datasource": "${DS_VICTORIALOGS}",
         "enable": true,
         "iconColor": "#ff9830",
-        "expr": "_stream:{app=\"sr-asymmetric-te\"}",
+        "expr": "_stream:{app=\"sr-asymmetric-te\"} AND NOT reason:=\"initial\"",
         "titleFormat": "TE Switch: {{policy}} (Color {{color}}) [{{reason}}]",
         "textFormat": "{{old_sid_stack}} -> {{new_sid_stack}} ({{old_cost_ms}} ms -> {{new_cost_ms}} ms)"
       }
@@ -53,22 +46,41 @@
   "panels": [
     {
       "id": 1,
-      "title": "Global Directed Topology & Active SID Stack (${direction}, Color ${color})",
+      "title": "Global Directed Topology & Active SID Stack (Color ${color})",
       "type": "geomap",
       "gridPos": { "h": 11, "w": 24, "x": 0, "y": 0 },
       "datasource": "${DS_JSON}",
       "targets": [
-        { "refId": "nodes", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "nodes" },
-        { "refId": "edges", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "edges" },
-        { "refId": "routes", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "active_routes" }
+        { "refId": "nodes", "type": "json", "source": "url", "parser": "backend", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "nodes" },
+        { "refId": "edges", "type": "json", "source": "url", "parser": "backend", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "edges" },
+        { "refId": "route_points", "type": "json", "source": "url", "parser": "backend", "url": "http://<HEADEND_MGMT_IP>:9186/v1/geomap", "root_selector": "route_points" }
       ],
       "options": {
-        "view": { "id": "zero", "lat": 37.0, "lon": -145.0, "zoom": 2 },
+        "view": { "id": "coords", "lat": 37.0, "lon": -145.0, "zoom": 2 },
         "layers": [
-          { "type": "markers", "name": "PoP Nodes", "config": { "size": { "fixed": 6 }, "color": { "fixed": "#5794F2" } } },
-          { "type": "network", "name": "Forward Edges (beta)", "config": { "show": true, "direction": "forward", "tooltip": true, "lineWidth": 2, "color": { "field": "delay_ms" } } },
-          { "type": "network", "name": "Return Edges (beta)", "config": { "show": false, "direction": "return", "tooltip": true, "lineWidth": 2, "color": { "field": "delay_ms" } } },
-          { "type": "route", "name": "Active SID Stack Route", "config": { "style": { "color": { "fixed": "#73BF69" }, "lineWidth": 4 } } }
+          {
+            "type": "markers",
+            "name": "PoP Nodes",
+            "filterData": { "id": "byRefId", "options": "nodes" },
+            "config": { "style": { "size": { "fixed": 6 }, "color": { "fixed": "#5794F2" } } }
+          },
+          {
+            "type": "network",
+            "name": "Directed Edges (beta)",
+            "filterData": { "id": "byRefId", "options": "edges" },
+            "config": {
+              "style": { "color": { "field": "delay_ms" }, "opacity": 0.7 },
+              "nodeIdField": "id",
+              "edgeSourceField": "source",
+              "edgeTargetField": "target"
+            }
+          },
+          {
+            "type": "route",
+            "name": "Active SID Stack Route",
+            "filterData": { "id": "byRefId", "options": "route_points" },
+            "config": { "style": { "color": { "fixed": "#73BF69" }, "lineWidth": 4 } }
+          }
         ]
       }
     },
@@ -79,59 +91,59 @@
       "gridPos": { "h": 7, "w": 12, "x": 0, "y": 11 },
       "datasource": "${DS_PROMETHEUS}",
       "targets": [
-        { "expr": "te_edge_delay_ms", "legendFormat": "{{src}} -> {{dst}}" }
+        { "expr": "te_edge_delay_ms{instance=~\"$headend.*\"}", "legendFormat": "{{instance}} {{src}}->{{dst}}" }
       ]
     },
     {
       "id": 3,
-      "title": "Active Policy Path Cost (ms) & Switches",
+      "title": "Active Policy Path Cost (ms)",
       "type": "timeseries",
       "gridPos": { "h": 7, "w": 12, "x": 12, "y": 11 },
       "datasource": "${DS_PROMETHEUS}",
       "targets": [
-        { "expr": "te_policy_path_cost_ms{color=\"$color\"}", "legendFormat": "{{policy}} (cost)" },
-        { "expr": "increase(te_policy_switch_total{color=\"$color\"}[5m])", "legendFormat": "{{policy}} (switches/5m)" }
+        { "expr": "te_policy_path_cost_ms{color=\"$color\"}", "legendFormat": "{{policy}}" }
       ]
     },
     {
       "id": 4,
-      "title": "Color 30 S-BFD RTT (ms) & Status",
+      "title": "Color 30 S-BFD RTT (ms) & Runtime Switches",
       "type": "timeseries",
       "gridPos": { "h": 6, "w": 8, "x": 0, "y": 18 },
       "datasource": "${DS_PROMETHEUS}",
       "targets": [
         { "expr": "te_sbfd_rtt_ms", "legendFormat": "{{policy}} {{slot}}" },
-        { "expr": "te_sbfd_primary_failed", "legendFormat": "{{policy}} pri_failed" }
+        { "expr": "increase(te_policy_runtime_switch_total[1h])", "legendFormat": "{{policy}} rt_sw/1h" }
       ]
     },
     {
       "id": 5,
-      "title": "eBPF Headend Traffic Rate (bps) & Security Drops",
+      "title": "eBPF Headend Traffic Rate (bps)",
       "type": "timeseries",
       "gridPos": { "h": 6, "w": 8, "x": 8, "y": 18 },
       "datasource": "${DS_PROMETHEUS}",
       "targets": [
-        { "expr": "rate(te_ebpf_color_bytes_total[1m]) * 8", "legendFormat": "color={{color}}" },
-        { "expr": "rate(te_ebpf_security_drops_total[1m])", "legendFormat": "sec_drops/s" }
+        { "expr": "rate(te_ebpf_color_bytes_total[1m]) * 8", "legendFormat": "{{instance}} color={{color}}" }
       ]
     },
     {
       "id": 6,
-      "title": "te-agent RSS vs 24 MB / 30 MB Guardrails",
+      "title": "te-agent RSS (MiB) vs 8 / 24 / 30 MiB",
       "type": "timeseries",
       "gridPos": { "h": 6, "w": 8, "x": 16, "y": 18 },
       "datasource": "${DS_PROMETHEUS}",
       "targets": [
-        { "expr": "te_process_rss_bytes / 1048576", "legendFormat": "{{instance}} RSS (MiB)" }
+        { "expr": "te_process_rss_bytes / 1048576", "legendFormat": "{{instance}}" }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "mbytes",
+          "unit": "decmbytes",
+          "custom": { "thresholdsStyle": { "mode": "line" } },
           "thresholds": {
+            "mode": "absolute",
             "steps": [
               { "color": "green", "value": null },
-              { "color": "orange", "value": 24 },
-              { "color": "red", "value": 30 }
+              { "color": "orange", "value": 8 },
+              { "color": "red", "value": 24 }
             ]
           }
         }
@@ -139,7 +151,7 @@
     },
     {
       "id": 7,
-      "title": "Dataplane Sync, Degraded & Cycle Inconsistency",
+      "title": "Dataplane Sync, Degraded, Drops & Shipper Health",
       "type": "stat",
       "gridPos": { "h": 5, "w": 24, "x": 0, "y": 24 },
       "datasource": "${DS_PROMETHEUS}",
@@ -147,8 +159,9 @@
         { "expr": "min(te_policy_dataplane_in_sync)", "legendFormat": "min_in_sync" },
         { "expr": "sum(te_policy_degraded)", "legendFormat": "degraded_policies" },
         { "expr": "sum(increase(te_cycle_inconsistency_total[5m]))", "legendFormat": "cycle_inconsist_5m" },
-        { "expr": "sum(te_dataplane_verify_errors_total)", "legendFormat": "verify_errors" },
-        { "expr": "sum(te_event_ship_errors_total)", "legendFormat": "vlog_ship_errors" }
+        { "expr": "sum(te_ebpf_security_drops_total)", "legendFormat": "sec_drops" },
+        { "expr": "sum(te_event_ship_errors_total)", "legendFormat": "vlog_ship_errors" },
+        { "expr": "sum(te_event_log_errors_total)", "legendFormat": "evlog_errors" }
       ]
     }
   ]

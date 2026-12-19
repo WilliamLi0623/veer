@@ -7,7 +7,7 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 ## Key Features & Verified Footprint
 
 - **3 Pluggable Kernel Data-Plane Backends** (`trait DataplaneBackend`, zero CSPF coupling):
-  - `srv6-usid` *(default)*: SRv6 NEXT-C-SID + `encap.red` single carrier (fixed 40 B overhead, no SRH, **`103.21%` of bare OCI DRG GRE throughput** — `1789.38` vs `1733.78 Mbps`).
+  - `srv6-usid` *(default)*: SRv6 NEXT-C-SID + `encap.red` single carrier (fixed 40 B overhead, no SRH; `SJC↔TYO` throughput statistically indistinguishable from bare OCI DRG GRE, meeting `≥ 90%`).
   - `srv6-full`: Full 128-bit SID + SRH (RFC 8754 / 8986), supporting `service_chain_sids` with automatic MTU recomputation.
   - `sr-mpls`: SR-MPLS over GRE (`mpls_router` / `mpls_iptunnel`) with explicit `mpls_neighbors` and label validation.
 - **3 TE Colors**:
@@ -21,7 +21,7 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
   - `te-agent`: **`1.245 MB`** (`x86_64`) / **`1.057 MB`** (`aarch64`), live RSS **`1.39–1.62 MB`** (`MemoryHigh=24M`, `MemoryMax=30M`).
   - `te-ebpf-ctl`: **`0.401 MB`** (`x86_64`) / **`0.358 MB`** (`aarch64`).
   - BPF map total `bytes_memlock`: **`71.6 KiB`** (`2 vCPU`) / **`233.3 KiB`** (`40 vCPU`).
-  - Prometheus series: **`789` total across 4 nodes** (`< 2000` budget); 15 s scrape bandwidth **`30.06 kbps`** (`< 100 kbps` budget).
+  - Prometheus series: **`789` total across 4 nodes** (`< 2000` budget); out-of-band 15 s scrape bandwidth **`30.06 kbps`** (`< 100 kbps` budget).
 
 ## Architecture & Stage History
 
@@ -31,7 +31,7 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 | **Stage 1** | `te-probe v2` one-way telemetry, gauge fixing, netlink `IFLA_STATS64`, GTSM | [`docs/stage1-telemetry.md`](docs/stage1-telemetry.md) | [`stage1-mythos-review.md`](docs/reviews/stage1-mythos-review.md) |
 | **Stage 2 / 2.1** | `te-cspf` (Suurballe, 2-phase widest), `te-dataplane`, `te-agent`, 2PC, `--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
 | **Stage 3 / 3.1** | TCX eBPF, `te-ebpf`, `End.BPF`, Multi-VRF, SC, tenant isolation, S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
-| **Stage 4** | `/v1/geomap`, VictoriaLogs shipper, Grafana Geomap, 3 alerts, runbook, 8 chaos drills | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | Pending Stage 4 Mythos review |
+| **Stage 4 / 4.1** | `/v1/geomap`, VictoriaLogs shipper, Grafana Geomap, 3 alerts, runbook, 8 chaos drills, `t0` soak freeze | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
 
 ## Quickstart & Operations
 

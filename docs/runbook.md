@@ -67,7 +67,26 @@ Verify post-rollback:
 ```bash
 ip -n srv6-lab route show table all proto 199 | wc -l    # expect 0
 ip -n srv6-lab -6 route show table all proto 199 | wc -l # expect 0
+ip -n srv6-lab -f mpls route show proto 199 | wc -l      # expect 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
+```
+
+## 5.1 Rolling Upgrade Order & Stage 4 Config Fields
+
+Upgrade order: **`KIX -> TYO -> SJC -> WAT`** (save `/usr/local/bin/te-agent.prev` before atomic `mv -f`).
+
+Optional Stage 4 config fields in `/etc/srv6-lab/agent.toml`:
+- `victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"` (must be `http://`, no CRLF/userinfo, numeric `u16` port)
+- `event_log_path = "/var/lib/srv6-lab/events.jsonl"` (managed by `StateDirectory=srv6-lab`, auto-rotates at `1 MiB` to `.1`)
+- `[node_coords]` (`"<node_id>" = [lat, lon]`, city-level coordinates for `/v1/geomap`)
+
+## 5.2 7-Day Soak Daily Audit Procedure
+
+Do NOT run chaos scripts or restart `te-agent` during the 7-day soak. Check daily:
+```bash
+systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent
+cat /sys/fs/cgroup/system.slice/te-agent.service/memory.events
+curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_start_time_seconds|te_heartbeat_unix_ms|te_policy_runtime_switch_total|te_event_ship_|te_event_log_errors_total)'
 ```
 
 ## 6. Hot eBPF Rule Management

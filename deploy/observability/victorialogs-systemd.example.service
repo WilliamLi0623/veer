@@ -1,10 +1,13 @@
 [Unit]
 Description=VictoriaLogs event store for sr-asymmetric-te path-switch annotations
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
+DynamicUser=yes
+StateDirectory=victorialogs-te
+StateDirectoryMode=0750
 ExecStart=/usr/local/bin/victoria-logs-prod \
   -storageDataPath=/var/lib/victorialogs-te \
   -httpListenAddr=<MONITORING_MGMT_IP>:9428 \
@@ -16,7 +19,6 @@ MemoryMax=256M
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/victorialogs-te
 PrivateTmp=true
 
 [Install]
