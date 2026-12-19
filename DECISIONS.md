@@ -1,0 +1,43 @@
+# ADR-001: Core Architecture Decisions (`sr-asymmetric-te`)
+
+- **Date:** 2026-12-19
+- **Status:** Accepted
+
+## Decisions
+
+### 1. Data-Plane Encoding — Pluggable (`srv6-usid` + `srv6-full` + `sr-mpls`)
+Users can select the data-plane backend per deployment (and optionally per policy where the underlay supports it) via a clean Rust trait abstraction (`trait DataplaneBackend`):
+
+| Backend ID | Encoding | Notes |
+| :--- | :--- | :--- |
+| `srv6-usid` *(default)* | SRv6 NEXT-C-SID + `encap.red` single carrier | Fixed 40 B overhead, no SRH extension header, best cloud/DRG compatibility. |
+| `srv6-full` | Full 128-bit SID + SRH (RFC 8754 / 8986) | Explicit segment list inspection; verify DRG Routing Header pass-through in Stage 0. |
+| `sr-mpls` | SR-MPLS over GRE (`mpls_router` / `mpls_iptunnel`) | Works natively over DRG GRE; public WireGuard segments require GRE-over-WG because `wireguard.ko` drops non-IP EtherTypes. |
+
+The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapping state machine remain 100% backend-agnostic and emit abstract directed hop sequences (`Vec<NodeId>` + `Color`).
+
+### 2. Control Plane — In-Band Neighbor Flooding + Headend Local CSPF
+- Each node floods authenticated in-band LSAs over point-to-point adjacencies carrying its measured incoming directed edge metrics.
+- Each headend computes paths locally for its own policies. Strict source routing guarantees loop freedom even during transient view divergence.
+- Any out-of-band Controller is strictly limited to intent distribution (TOML policies) and observability/UI — never in the forwarding critical path.
+
+### 3. Private Cloud Underlay — Plain GRE over OCI DRG
+- Start with plain GRE over OCI private DRG links to preserve jumbo MTU (`8976`) and avoid double-encryption overhead on high-speed ARM/x86 nodes.
+- Public WAN links use kernel `wireguard.ko` (one interface per neighbor, independent UDP port range `51900+`, `AllowedIPs = ::/0, 0.0.0.0/0` without auto-routes).
+- Stage 0 verifies exact GRE / native IPv6 / SRH / MPLS pass-through behavior across cross-tenancy DRG RPCs and falls back cleanly (e.g., FOU/UDP or WG) if any carrier is blocked.
+
+### 4. Service Traffic Ingress — Scoped `veth` + Specific Routes
+- Only explicitly opted-in VMs, containers, or prefixes enter `netns: te0` (or `srv6-lab` in Stage 0) via a `veth` pair and narrow static routes.
+- **Hard Isolation Guardrails**:
+  - Zero modifications to existing `netns: dn42` (`AS4242420285`, BIRD 2 / Babel / WG).
+  - Zero modifications to Tailscale (strictly read-only out-of-band management & metrics scraping).
+  - Custom route `proto` ID (e.g., `186`) for atomic rollback (`ip -n te0 route flush proto 186`).
+  - Do not enable `net.netfilter.nf_hooks_lwtunnel`.
+
+### 5. Licensing — Clean-Room Dual `MIT OR Apache-2.0`
+- All original code is dual-licensed under `MIT OR Apache-2.0`.
+- Borrow ideas and protocol concepts only from AGPL-3.0 projects (`zebra-rs`, `cradle-rs`, `swgp-go`); never copy AGPL code into this repository.
+
+## Resource Guardrails
+- Target steady-state RSS on 1 GB cloud micro instances: `8–15 MB` (`MemoryHigh=24M`, `MemoryMax=30M`).
+- Single-threaded `tokio` (`current_thread`), bounded channels, fixed-size probe buffers, `MALLOC_ARENA_MAX=1`.
