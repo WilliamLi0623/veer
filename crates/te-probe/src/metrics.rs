@@ -13,20 +13,21 @@ use tokio::net::TcpListener;
 pub struct Counters {
     pub auth_failures: u64,
     pub replay_drops: u64,
+    pub stale_epoch_drops: u64,
     pub cycle_inconsistencies: u64,
     pub cycle_inconsistencies_raw: u64,
     pub peer_epoch_resets: BTreeMap<NodeId, u64>,
     pub clock_event_resets: BTreeMap<NodeId, u64>,
     pub adj_configured_mtu: BTreeMap<(NodeId, String), u16>,
     pub adj_effective_mtu: BTreeMap<(NodeId, String), u16>,
-    pub adj_train_est_mbps: BTreeMap<(NodeId, NodeId), f64>,
+    pub adj_mtu_verified: BTreeMap<(NodeId, String), bool>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TelemetrySnapshot {
     pub node_id: u16,
     pub node_name: String,
-    pub boot_epoch: u16,
+    pub boot_epoch: u64,
     pub node_names: BTreeMap<NodeId, String>,
     pub solution: Option<GaugeSolution>,
     pub counters: Counters,
@@ -36,7 +37,7 @@ pub struct TelemetrySnapshot {
 struct GraphJson {
     node_id: u16,
     node_name: String,
-    boot_epoch: u16,
+    boot_epoch: u64,
     rss_bytes: u64,
     anchor_node: Option<u16>,
     negative_cycle: bool,
@@ -61,12 +62,15 @@ struct GraphEdgeJson {
     p95_delay_ms: f64,
     raw_offset_ms: f64,
     rtt_ms: Option<f64>,
+    indep_rtt_ms: Option<f64>,
     jitter_ms: f64,
     loss_ratio: f64,
     loss_short_ratio: f64,
     capacity_mbps: f64,
     residual_mbps: f64,
     effective_mtu: u16,
+    mtu_verified: bool,
+    link_down: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,7 +78,7 @@ struct GraphCycleJson {
     label: String,
     forward_sum_ms: f64,
     reverse_sum_ms: Option<f64>,
-    rtt_sum_ms: Option<f64>,
+    indep_rtt_sum_ms: Option<f64>,
     closure_error_ms: Option<f64>,
 }
 
@@ -87,13 +91,18 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
     );
     let _ = writeln!(
         out,
-        "# HELP te_auth_failures_total Dropped packets failing BLAKE3 auth.\n# TYPE te_auth_failures_total counter\nte_auth_failures_total {}",
+        "# HELP te_auth_failures_total Dropped packets failing per-node BLAKE3 auth.\n# TYPE te_auth_failures_total counter\nte_auth_failures_total {}",
         snap.counters.auth_failures
     );
     let _ = writeln!(
         out,
-        "# HELP te_replay_drops_total Dropped replayed or stale probe packets.\n# TYPE te_replay_drops_total counter\nte_replay_drops_total {}",
+        "# HELP te_replay_drops_total Dropped replayed probe packets.\n# TYPE te_replay_drops_total counter\nte_replay_drops_total {}",
         snap.counters.replay_drops
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_stale_epoch_drops_total Dropped packets carrying an older boot_epoch.\n# TYPE te_stale_epoch_drops_total counter\nte_stale_epoch_drops_total {}",
+        snap.counters.stale_epoch_drops
     );
     let _ = writeln!(
         out,
@@ -106,20 +115,23 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
         snap.counters.cycle_inconsistencies_raw
     );
 
-    let _ = writeln!(
-        out,
-        "# HELP te_peer_epoch_resets_total Filter resets triggered by peer boot_epoch changes.\n# TYPE te_peer_epoch_resets_total counter"
-    );
-    for (peer, count) in &snap.counters.peer_epoch_resets {
-        let _ = writeln!(out, "te_peer_epoch_resets_total{{peer=\"{peer}\"}} {count}");
+    if !snap.counters.peer_epoch_resets.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP te_peer_epoch_resets_total Filter resets triggered by strictly higher peer boot_epoch.\n# TYPE te_peer_epoch_resets_total counter"
+        );
+        for (peer, count) in &snap.counters.peer_epoch_resets {
+            let _ = writeln!(out, "te_peer_epoch_resets_total{{peer=\"{peer}\"}} {count}");
+        }
     }
-
-    let _ = writeln!(
-        out,
-        "# HELP te_clock_event_resets_total Filter resets triggered by local clock-step signatures.\n# TYPE te_clock_event_resets_total counter"
-    );
-    for (node, count) in &snap.counters.clock_event_resets {
-        let _ = writeln!(out, "te_clock_event_resets_total{{node=\"{node}\"}} {count}");
+    if !snap.counters.clock_event_resets.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP te_clock_event_resets_total Filter resets triggered by local clock-step signatures.\n# TYPE te_clock_event_resets_total counter"
+        );
+        for (node, count) in &snap.counters.clock_event_resets {
+            let _ = writeln!(out, "te_clock_event_resets_total{{node=\"{node}\"}} {count}");
+        }
     }
 
     let _ = writeln!(
@@ -127,138 +139,93 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
         "# HELP te_adj_configured_mtu Configured underlay MTU per adjacency.\n# TYPE te_adj_configured_mtu gauge"
     );
     for ((peer, iface), mtu) in &snap.counters.adj_configured_mtu {
-        let _ = writeln!(
-            out,
-            "te_adj_configured_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}"
-        );
+        let _ = writeln!(out, "te_adj_configured_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}");
     }
     let _ = writeln!(
         out,
-        "# HELP te_adj_effective_mtu Last DF-verified underlay MTU per adjacency.\n# TYPE te_adj_effective_mtu gauge"
+        "# HELP te_adj_effective_mtu Last DF-verified underlay MTU per adjacency (1280 if unverified).\n# TYPE te_adj_effective_mtu gauge"
     );
     for ((peer, iface), mtu) in &snap.counters.adj_effective_mtu {
-        let _ = writeln!(
-            out,
-            "te_adj_effective_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}"
-        );
+        let _ = writeln!(out, "te_adj_effective_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}");
     }
-
     let _ = writeln!(
         out,
-        "# HELP te_edge_train_est_mbps Packet-train dispersion bandwidth estimate.\n# TYPE te_edge_train_est_mbps gauge"
+        "# HELP te_adj_mtu_verified 1 if effective_mtu has been confirmed by matching DF probe ACK.\n# TYPE te_adj_mtu_verified gauge"
     );
-    for ((src, dst), mbps) in &snap.counters.adj_train_est_mbps {
+    for ((peer, iface), v) in &snap.counters.adj_mtu_verified {
         let _ = writeln!(
             out,
-            "te_edge_train_est_mbps{{src=\"{src}\",dst=\"{dst}\"}} {mbps:.3}"
+            "te_adj_mtu_verified{{peer=\"{peer}\",iface=\"{iface}\"}} {}",
+            u8::from(*v)
         );
     }
 
+    // Group each Prometheus metric family contiguously (exposition format compliant).
     if let Some(sol) = &snap.solution {
         let _ = writeln!(
             out,
-            "# HELP te_node_clock_potential_ms Baseline-anchored clock potential relative to anchor node.\n# TYPE te_node_clock_potential_ms gauge"
+            "# HELP te_node_clock_potential_ms Baseline-anchored clock potential relative to canonical anchor.\n# TYPE te_node_clock_potential_ms gauge"
         );
         for (node, pot) in &sol.node_potentials_ms {
-            let _ = writeln!(
-                out,
-                "te_node_clock_potential_ms{{node=\"{node}\"}} {pot:.6}"
-            );
+            let _ = writeln!(out, "te_node_clock_potential_ms{{node=\"{node}\"}} {pot:.3}");
         }
 
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_delay_ms Gauge-fixed live one-way latency in ms.\n# TYPE te_edge_delay_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_baseline_delay_ms Gauge-fixed baseline minimum one-way latency in ms.\n# TYPE te_edge_baseline_delay_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_p95_delay_ms Gauge-fixed 1s p95 one-way latency in ms.\n# TYPE te_edge_p95_delay_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_raw_offset_ms Raw un-gauged clock offset + latency in ms.\n# TYPE te_edge_raw_offset_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_rtt_ms Round-trip time m(u->v)+m(v->u) in ms.\n# TYPE te_edge_rtt_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_loss_ratio Long-window (1000 pkt) one-way loss ratio.\n# TYPE te_edge_loss_ratio gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_loss_short_ratio Short-window (100 pkt) one-way loss ratio.\n# TYPE te_edge_loss_short_ratio gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_jitter_ms RFC 3550 one-way jitter in ms.\n# TYPE te_edge_jitter_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_capacity_mbps Static link capacity in Mbps.\n# TYPE te_edge_capacity_mbps gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_edge_residual_mbps Residual link capacity in Mbps.\n# TYPE te_edge_residual_mbps gauge"
-        );
-
+        let _ = writeln!(out, "# HELP te_edge_delay_ms Gauge-fixed smoothed 1s-min one-way latency in ms.\n# TYPE te_edge_delay_ms gauge");
         for (k, e) in &sol.edges {
-            let lbl = format!("src=\"{}\",dst=\"{}\"", k.src, k.dst);
-            let _ = writeln!(out, "te_edge_delay_ms{{{lbl}}} {:.4}", e.delay_ms);
-            let _ = writeln!(
-                out,
-                "te_edge_baseline_delay_ms{{{lbl}}} {:.4}",
-                e.baseline_delay_ms
-            );
-            let _ = writeln!(out, "te_edge_p95_delay_ms{{{lbl}}} {:.4}", e.p95_delay_ms);
-            let _ = writeln!(out, "te_edge_raw_offset_ms{{{lbl}}} {:.4}", e.raw_offset_ms);
-            if let Some(rtt) = e.rtt_ms {
-                let _ = writeln!(out, "te_edge_rtt_ms{{{lbl}}} {rtt:.4}");
-            }
-            let _ = writeln!(out, "te_edge_loss_ratio{{{lbl}}} {:.6}", e.loss_long);
-            let _ = writeln!(
-                out,
-                "te_edge_loss_short_ratio{{{lbl}}} {:.6}",
-                e.loss_short
-            );
-            let _ = writeln!(out, "te_edge_jitter_ms{{{lbl}}} {:.4}", e.jitter_ms);
-            let _ = writeln!(
-                out,
-                "te_edge_capacity_mbps{{{lbl}}} {:.2}",
-                e.capacity_mbps
-            );
-            let _ = writeln!(
-                out,
-                "te_edge_residual_mbps{{{lbl}}} {:.2}",
-                e.residual_mbps
-            );
+            let _ = writeln!(out, "te_edge_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.delay_ms);
         }
-
-        let _ = writeln!(
-            out,
-            "# HELP te_cycle_sum_ms Directed cycle sum of measured one-way offsets in ms.\n# TYPE te_cycle_sum_ms gauge"
-        );
-        let _ = writeln!(
-            out,
-            "# HELP te_cycle_rtt_closure_error_ms Absolute difference between (fwd+rev cycle sum) and sum(RTT).\n# TYPE te_cycle_rtt_closure_error_ms gauge"
-        );
+        let _ = writeln!(out, "# HELP te_edge_baseline_delay_ms Gauge-fixed lower-envelope baseline latency in ms.\n# TYPE te_edge_baseline_delay_ms gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_baseline_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.baseline_delay_ms);
+        }
+        let _ = writeln!(out, "# HELP te_edge_p95_delay_ms Gauge-fixed 1s p95 latency in ms.\n# TYPE te_edge_p95_delay_ms gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_p95_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.p95_delay_ms);
+        }
+        let _ = writeln!(out, "# HELP te_edge_raw_offset_ms Un-gauged raw clock offset + latency in ms.\n# TYPE te_edge_raw_offset_ms gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_raw_offset_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.raw_offset_ms);
+        }
+        let _ = writeln!(out, "# HELP te_edge_rtt_ms Sum of opposite raw one-way offsets m(u->v)+m(v->u) in ms.\n# TYPE te_edge_rtt_ms gauge");
+        for (k, e) in &sol.edges {
+            if let Some(rtt) = e.rtt_ms {
+                let _ = writeln!(out, "te_edge_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
+            }
+        }
+        let _ = writeln!(out, "# HELP te_edge_indep_rtt_ms Independently measured 4-timestamp RTT in local monotonic domain.\n# TYPE te_edge_indep_rtt_ms gauge");
+        for (k, e) in &sol.edges {
+            if let Some(rtt) = e.indep_rtt_ms {
+                let _ = writeln!(out, "te_edge_indep_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
+            }
+        }
+        let _ = writeln!(out, "# HELP te_edge_loss_ratio Long-window (1000 pkt) one-way loss ratio.\n# TYPE te_edge_loss_ratio gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_loss_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_long);
+        }
+        let _ = writeln!(out, "# HELP te_edge_loss_short_ratio Short-window (100 pkt) one-way loss ratio.\n# TYPE te_edge_loss_short_ratio gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_loss_short_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_short);
+        }
+        let _ = writeln!(out, "# HELP te_edge_jitter_ms RFC 3550 one-way jitter in ms.\n# TYPE te_edge_jitter_ms gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_jitter_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.jitter_ms);
+        }
+        let _ = writeln!(out, "# HELP te_edge_capacity_mbps Static link capacity in Mbps.\n# TYPE te_edge_capacity_mbps gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_capacity_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.capacity_mbps);
+        }
+        let _ = writeln!(out, "# HELP te_edge_residual_mbps Residual incoming link capacity from netlink IFLA_STATS64 rx_bytes.\n# TYPE te_edge_residual_mbps gauge");
+        for (k, e) in &sol.edges {
+            let _ = writeln!(out, "te_edge_residual_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.residual_mbps);
+        }
+        let _ = writeln!(out, "# HELP te_cycle_sum_ms Directed cycle sum of measured one-way offsets in ms.\n# TYPE te_cycle_sum_ms gauge");
         for c in &sol.cycles {
-            let _ = writeln!(
-                out,
-                "te_cycle_sum_ms{{cycle=\"{}\"}} {:.4}",
-                c.label, c.forward_sum_ms
-            );
+            let _ = writeln!(out, "te_cycle_sum_ms{{cycle=\"{}\"}} {:.4}", c.label, c.forward_sum_ms);
+        }
+        let _ = writeln!(out, "# HELP te_cycle_rtt_closure_error_ms Independent |(fwd+rev)-sum(4ts_RTT)| error in ms.\n# TYPE te_cycle_rtt_closure_error_ms gauge");
+        for c in &sol.cycles {
             if let Some(err) = c.closure_error_ms {
-                let _ = writeln!(
-                    out,
-                    "te_cycle_rtt_closure_error_ms{{cycle=\"{}\"}} {err:.6}",
-                    c.label
-                );
+                let _ = writeln!(out, "te_cycle_rtt_closure_error_ms{{cycle=\"{}\"}} {err:.4}", c.label);
             }
         }
     }
@@ -297,12 +264,15 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
                 p95_delay_ms: e.p95_delay_ms,
                 raw_offset_ms: e.raw_offset_ms,
                 rtt_ms: e.rtt_ms,
+                indep_rtt_ms: e.indep_rtt_ms,
                 jitter_ms: e.jitter_ms,
                 loss_ratio: e.loss_long,
                 loss_short_ratio: e.loss_short,
                 capacity_mbps: e.capacity_mbps,
                 residual_mbps: e.residual_mbps,
                 effective_mtu: e.effective_mtu,
+                mtu_verified: e.mtu_verified,
+                link_down: e.link_down,
             });
         }
         for c in &sol.cycles {
@@ -310,7 +280,7 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
                 label: c.label.clone(),
                 forward_sum_ms: c.forward_sum_ms,
                 reverse_sum_ms: c.reverse_sum_ms,
-                rtt_sum_ms: c.rtt_sum_ms,
+                indep_rtt_sum_ms: c.indep_rtt_sum_ms,
                 closure_error_ms: c.closure_error_ms,
             });
         }
@@ -330,16 +300,19 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
     serde_json::to_string(&g).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Minimal HTTP/1.1 read-only server (zero hyper/http2 bloat, bounded concurrency).
 pub async fn serve_http(
     listener: TcpListener,
     state: Arc<RwLock<TelemetrySnapshot>>,
 ) -> Result<(), String> {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    const MAX_CONNS: usize = 16;
+    const MAX_CONNS: usize = 8;
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
+        let (mut stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         if active.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CONNS {
             drop(stream);
@@ -356,8 +329,9 @@ pub async fn serve_http(
                 }
             }
             let _guard = Guard(active_c);
+
             let mut req = [0u8; 1024];
-            let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut req)).await;
+            let read_res = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut req)).await;
             let Ok(Ok(n)) = read_res else { return };
             if n == 0 {
                 return;
@@ -366,15 +340,20 @@ pub async fn serve_http(
                 .ok()
                 .and_then(|s| s.lines().next())
                 .unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let raw_path = parts.next().unwrap_or("/");
+            let path = raw_path.split('?').next().unwrap_or("/");
+            if method != "GET" && method != "HEAD" {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
             let (status, content_type, body) = match path {
                 "/metrics" => {
                     let snap = st.read().unwrap().clone();
-                    (
-                        "200 OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        render_prometheus(&snap),
-                    )
+                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
                 }
                 "/v1/graph.json" | "/v1/graph" => {
                     let snap = st.read().unwrap().clone();
@@ -387,9 +366,11 @@ pub async fn serve_http(
                 "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
                 let _ = stream.write_all(hdr.as_bytes()).await;
-                let _ = stream.write_all(body.as_bytes()).await;
+                if method == "GET" {
+                    let _ = stream.write_all(body.as_bytes()).await;
+                }
             })
             .await;
         });

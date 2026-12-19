@@ -7,7 +7,7 @@ pub fn mono_raw_ns() -> i64 {
         tv_nsec: 0,
     };
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
-    debug_assert_eq!(rc, 0);
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC_RAW) failed");
     (ts.tv_sec as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as i64)
@@ -20,14 +20,16 @@ pub fn realtime_ns() -> i64 {
         tv_nsec: 0,
     };
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
-    debug_assert_eq!(rc, 0);
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_REALTIME) failed");
     (ts.tv_sec as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as i64)
 }
 
 /// Convert a software SO_TIMESTAMPING realtime timestamp into the local
-/// CLOCK_MONOTONIC_RAW domain using an immediate paired clock sample.
+/// CLOCK_MONOTONIC_RAW domain using a paired snapshot.
+/// Note: still inherently sensitive to a wall-clock step occurring between NIC enqueue
+/// and userspace `recvmsg`; the default mode uses pure `CLOCK_MONOTONIC_RAW`.
 #[cfg(target_os = "linux")]
 pub fn realtime_to_mono_raw_ns(sw_realtime_ns: i64) -> i64 {
     let raw_now = mono_raw_ns();
@@ -72,4 +74,19 @@ pub fn process_rss_bytes() -> u64 {
 #[cfg(not(target_os = "linux"))]
 pub fn process_rss_bytes() -> u64 {
     0
+}
+
+/// Generates a strictly monotonic-friendly 64-bit boot_epoch:
+/// upper 44 bits = Unix seconds (monotonic across restarts > 1s apart),
+/// lower 20 bits = CSPRNG random bits. Fails loudly if CSPRNG fails (Mythos C3).
+pub fn generate_boot_epoch() -> Result<u64, String> {
+    let mut r = [0u8; 4];
+    getrandom::getrandom(&mut r).map_err(|e| format!("getrandom failed: {e}"))?;
+    let rand20 = (u32::from_be_bytes(r) & 0x000f_ffff) as u64;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system time before unix epoch: {e}"))?
+        .as_secs();
+    let epoch = (secs << 20) | rand20;
+    Ok(if epoch == 0 { 1 } else { epoch })
 }
