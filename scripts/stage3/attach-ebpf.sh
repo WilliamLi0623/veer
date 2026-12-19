@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Loads & attaches Stage 3 TCX eBPF classifier, per-OIF tunnel counters, and optional End.BPF
-# strictly inside netns: srv6-lab.
+# strictly inside netns: srv6-lab (hardened per Mythos Stage 3 M9/M11).
 #
 # Usage: ./attach-ebpf.sh <wat|sjc|tyo|kix> [bpf_dir]
 set -euo pipefail
@@ -15,6 +15,10 @@ CTL_BIN="${CTL_BIN:-/usr/local/bin/te-ebpf-ctl}"
 
 if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
   echo "ERROR: refusing unsafe NETNS='$NETNS'" >&2
+  exit 1
+fi
+if [[ "$(sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo 0)" != "0" ]]; then
+  echo "ERROR: net.netfilter.nf_hooks_lwtunnel is non-zero; refusing to proceed" >&2
   exit 1
 fi
 
@@ -34,11 +38,9 @@ if [[ ! -f "${BPF_DIR}/te_tc_classifier.bpf.o" ]]; then
   exit 1
 fi
 
-# Clean any previous pins/attachments idempotently
+# Always cleanly detach previous programs first to avoid duplicate hooks (M11).
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [[ -x "${SCRIPT_DIR}/teardown-ebpf.sh" ]]; then
-  "${SCRIPT_DIR}/teardown-ebpf.sh" "$ROLE" >/dev/null 2>&1 || true
-fi
+"${SCRIPT_DIR}/teardown-ebpf.sh" "$ROLE" >/dev/null
 
 mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
 
@@ -46,12 +48,10 @@ mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
 bpftool prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${PIN_ROOT}/progs" \
   type tc pinmaps "${PIN_ROOT}/maps"
 
-# Attach Ethernet classifier on veth-te ingress inside srv6-lab (prevents skb->mark netns clear!)
-# Use nsenter --net (not ip netns exec) so the host /sys/fs/bpf mount remains visible.
+# Use nsenter --net (not ip netns exec) so host /sys/fs/bpf mount remains visible.
 nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_ingress \
   pinned "${PIN_ROOT}/progs/te_tc_classify_eth" dev veth-te
 
-# Attach L3 OIF counter on tunnel egress devices inside srv6-lab
 for dev in "${TUN_DEVS[@]}"; do
   if ip -n "$NETNS" link show "$dev" >/dev/null 2>&1; then
     nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_egress \
@@ -59,16 +59,21 @@ for dev in "${TUN_DEVS[@]}"; do
   fi
 done
 
-# Initialize default classification rules via te-ebpf-ctl
+# Initialize production default rules (no hardcoded test port 5211!).
 if [[ -x "$CTL_BIN" ]]; then
   "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" init-defaults \
-    --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010
-  # Also classify iperf3 test port 5211 explicitly into Color 20 (bulk)
-  "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" flow-set \
-    --dst 0.0.0.0 --proto tcp --dport 5211 --color 20 --rule-id 10
+    --default-color 20 --ef-color 10 --af11-color 30 \
+    --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
+  if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
+    # Optional test-only rule, e.g. "0.0.0.0 tcp 5211 20"
+    read -r f_dst f_proto f_dport f_color <<< "$EXTRA_FLOW_RULE"
+    "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" flow-set \
+      --dst "$f_dst" --proto "$f_proto" --dport "$f_dport" --color "$f_color" --rule-id 10
+  fi
 fi
 
-# Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!)
+# Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!).
+# Pin the EXACT map ID owned by te_end_bpf_prog (never global max(id) — Mythos M9!).
 if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
   mkdir -p /sys/fs/bpf/tc/globals
   ip -n "$NETNS" -6 route replace "${FULL_PREFIX}:${NODE_ID}::b0f0" \
@@ -76,9 +81,21 @@ if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.
     endpoint object "${BPF_DIR}/te_end_bpf.bpf.o" section lwt_seg6local \
     count dev sr0 metric 1024
   rm -f /sys/fs/bpf/tc/globals/end_bpf_stats
-  mid="$(bpftool -j map show 2>/dev/null | python3 -c "import json,sys; ids=[m['id'] for m in json.load(sys.stdin) if m.get('name')=='end_bpf_stats']; print(max(ids) if ids else '')" 2>/dev/null || true)"
+  mid="$(python3 - <<'PY'
+import json, subprocess
+progs = json.loads(subprocess.check_output(["bpftool", "-j", "prog", "show"], text=True))
+maps = {m["id"]: m.get("name", "") for m in json.loads(subprocess.check_output(["bpftool", "-j", "map", "show"], text=True))}
+cands = []
+for p in progs:
+    if p.get("name") == "te_end_bpf_prog":
+        for mid in p.get("map_ids", []):
+            if maps.get(mid) == "end_bpf_stats":
+                cands.append((p.get("id", 0), mid))
+print(max(cands)[1] if cands else "")
+PY
+)"
   if [[ -n "$mid" ]]; then
-    bpftool map pin id "$mid" /sys/fs/bpf/tc/globals/end_bpf_stats 2>/dev/null || true
+    bpftool map pin id "$mid" /sys/fs/bpf/tc/globals/end_bpf_stats
   fi
 fi
 

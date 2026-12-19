@@ -244,3 +244,149 @@ All 4 nodes:
   KIX temp iperf3 PID 158843 killed after guardrail check (KIX_NO_IPERF3, KIX_PORT_5211_CLEAN)
   Tailscale online (<REDACTED_MGMT_IP>, <REDACTED_ACCOUNT>)
 ```
+
+---
+
+## 9. Stage 3.1 Remediation Evidence (2026-12-20, Closing Mythos Stage 3 Review)
+
+### 9.1 `WAT` (40 vCPU) & `KIX` (2 vCPU) BPF Map Memory Audit (E6)
+```text
+KIX (2 vCPU):
+  840 array          dscp_map         max=64   memlock=776 B
+  841 hash           flow_rules       max=512  memlock=42064 B
+  842 lpm_trie       lpm_rules_v4     max=512  memlock=0 B
+  843 array          config_map       max=4    memlock=296 B
+  844 percpu_array   color_stats      max=8    memlock=584 B
+  845 percpu_hash    oif_stats        max=256  memlock=29632 B
+KIX_TOTAL=73352 B (71.6 KiB)
+
+WAT (40 vCPU):
+33923 array          dscp_map         max=64   memlock=824 B
+33924 hash           flow_rules       max=512  memlock=44736 B
+33925 lpm_trie       lpm_rules_v4     max=512  memlock=0 B
+33926 array          config_map       max=4    memlock=344 B
+33927 percpu_array   color_stats      max=8    memlock=5496 B
+33928 percpu_hash    oif_stats        max=256  memlock=185216 B
+33929 percpu_array   end_bpf_stats    max=2    memlock=2248 B
+WAT_TOTAL=238864 B (233.3 KiB)
+```
+
+### 9.2 Chrony / Clock Sync Status
+```text
+WAT: System time: 0.000028850 s fast of NTP, Last offset: +0.000051323 s, RMS offset: 0.000043374 s
+SJC: System clock synchronized: yes
+KIX: System clock synchronized: yes
+```
+
+### 9.3 Live Bidirectional S-BFD Sessions (`20/80 ms`, Explicit Overlay Binds)
+```text
+WAT:
+  te_sbfd_enabled{policy="to-kix-c30"} 1
+  te_sbfd_primary_up{policy="to-kix-c30"} 1
+  te_sbfd_backup_up{policy="to-kix-c30"} 1
+  te_sbfd_rtt_ms{policy="to-kix-c30",slot="primary"} 167.623
+  te_sbfd_rtt_ms{policy="to-kix-c30",slot="backup"} 187.972
+  te_sbfd_replay_drops_total{policy="to-kix-c30"} 0
+  te_sbfd_stale_drops_total{policy="to-kix-c30"} 0
+KIX:
+  te_sbfd_enabled{policy="to-wat-c30"} 1
+  te_sbfd_primary_up{policy="to-wat-c30"} 1
+  te_sbfd_backup_up{policy="to-wat-c30"} 1
+  te_sbfd_rtt_ms{policy="to-wat-c30",slot="primary"} 166.949
+  te_sbfd_rtt_ms{policy="to-wat-c30",slot="backup"} 169.113
+```
+
+### 9.4 V1 — C3 Negative Tenant Isolation Tests (`WAT srv6-client`)
+```text
+veth-te seg6_enabled: net.ipv6.conf.veth-te.seg6_enabled = 0
+V1a (vrf-c10 -> 10.96.4.1 vrf-c20): 3 transmitted, 0 received, 100% packet loss (Destination Net Unreachable)
+V1c (tenant UDP -> 10.97.1.1:52010 / 52030): te_ebpf_security_drops_total 0 -> 2 (+2)
+V1b (tenant IPv6 -> d020 / d050 / b0f0 via temp veth-cli v6 addr): te_ebpf_security_drops_total 2 -> 5 (+3)
+KIX fd7e:7e00:4:d020::/64 packets: 0 -> 0
+SJC fd7e:7e0f:2::d050 packets:     0 -> 0
+```
+
+### 9.5 V3 — M8 `End.BPF` `BPF_REDIRECT` (`SJC fd7e:7e0f:2::b0f0`, zero `bpf_skb_pull_data`)
+```text
+BEFORE: fd7e:7e0f:2::b0f0 packets 0 bytes 0 errors 0
+        te_end_bpf_packets_total{result="ok"} 0  err 0
+PING:   5 packets transmitted, 5 received, 0% packet loss, rtt avg 166.965 ms
+AFTER:  fd7e:7e0f:2::b0f0 packets 5 bytes 820 errors 0
+        te_end_bpf_packets_total{result="ok"} 5  err 0
+```
+
+### 9.6 V4 — E2 `SJC-ARM` 10-Pair ABAB Through `veth-te` + `gre-tyo` (GSO/TSO/GRO Disabled)
+```text
+pair  1: without=1163.19 Mbps  with=1130.81 Mbps  delta=-2.78%
+pair  2: without=923.19 Mbps   with=1274.95 Mbps  delta=+38.10%
+pair  3: without=1327.98 Mbps  with=1311.43 Mbps  delta=-1.25%
+pair  4: without=1185.25 Mbps  with=1056.59 Mbps  delta=-10.86%
+pair  5: without=1252.70 Mbps  with=1376.53 Mbps  delta=+9.89%
+pair  6: without=1237.45 Mbps  with=1249.37 Mbps  delta=+0.96%
+pair  7: without=1220.90 Mbps  with=1217.49 Mbps  delta=-0.28%
+pair  8: without=1387.02 Mbps  with=1357.52 Mbps  delta=-2.13%
+pair  9: without=1122.47 Mbps  with=964.07 Mbps   delta=-14.11%
+pair 10: without=1172.80 Mbps  with=1154.20 Mbps  delta=-1.59%
+
+WITHOUT_MEDIAN=1203.08 Mbps
+WITH_MEDIAN=1233.43 Mbps
+PAIRED_DELTA_MEAN=+1.60%  95%_CI=[-8.68%, +11.87%]  MEDIAN_PCT=-1.42%
+BPF COUNTERS:
+  color20    = { packets: 156310, bytes: 6272973599 }
+  gre_tyo_20 = { packets: 156310, bytes: 6270785259 }  (exact diff = 156310 * 14 B L2 header)
+TYO_5211_CLEAN (TYO:5201 PID 1613894 untouched)
+```
+
+### 9.7 V2 — True One-Way `2.0 ms` UDP Outage Sweep (`measure-oneway-outage.py`, Receiver `time.monotonic()`)
+*(Note: `min_hold_s=1, confirm_ticks=1` was set temporarily during the multi-run sweep and restored to `min_hold_s=30, confirm_ticks=3` immediately afterward.)*
+
+```text
+5B_REMOTE_DOWN (SJC wg-wat down, FWD --mark 30, n=5):
+  run 1: 194.27 ms (86 lost)   urgent_lsa_failover
+  run 2: 221.22 ms (101 lost)  urgent_lsa_failover
+  run 3: 228.39 ms (106 lost)  urgent_lsa_failover
+  run 4: 198.46 ms (88 lost)   urgent_lsa_failover
+  run 5: 225.17 ms (101 lost)  urgent_lsa_failover
+  SUMMARY: p50=221.22 ms  p95=228.39 ms  max=228.39 ms
+
+5C_INTERMED_DOWN (SJC gre-kix down, FWD --mark 30, n=5):
+  run 1: 262.59 ms (120 lost)  failover
+  run 2: 276.69 ms (127 lost)  failover
+  run 3: 259.00 ms (124 lost)  failover
+  run 4: 280.65 ms (123 lost)  failover
+  run 5: 276.90 ms (127 lost)  hysteresis_confirmed
+  SUMMARY: p50=276.69 ms  p95=280.65 ms  max=280.65 ms
+
+5D_SILENT_BLACKHOLE (SJC blackhole fd7e:7e00:4:d010::/64, FWD --mark 30, n=5):
+  run 1: 264.54 ms (120 lost)  fast_e2e_sbfd_failover
+  run 2: 264.83 ms (121 lost)  fast_e2e_sbfd_failover
+  run 3: 280.51 ms (129 lost)  fast_e2e_sbfd_failover
+  run 4: 268.59 ms (122 lost)  fast_e2e_sbfd_failover
+  run 5: 269.51 ms (123 lost)  fast_e2e_sbfd_failover
+  SUMMARY: p50=268.59 ms  p95=280.51 ms  max=280.51 ms
+  (Verified separate 15s hold -> 0 oscillation, primary_failed=1; blackhole removed + 10s hold -> primary_up=1, primary_failed=0.)
+
+5A_LOCAL_DOWN (WAT wg-sjc down, FWD --mark 30, post-OSError-fix n=1):
+  recv=1489 seq_span=1500 lost=11 max_gap_ms=44.28 ms  fast_link_down_failover
+
+5E_RETURN_DIR (KIX gre-tyo down, RET --mark 30, post-OSError-fix n=1):
+  recv=1085 seq_span=1091 lost=6  max_gap_ms=16.75 ms  fast_link_down_failover
+
+M5_COLOR10_LOCAL_DOWN (WAT wg-sjc down, FWD --mark 10, valid n=1):
+  recv=1583 seq_span=1600 lost=17 max_gap_ms=156.33 ms fast_link_down_failover
+```
+
+### 9.8 Final Teardown Verification & Isolation Guardrails (Post-Stage 3.1)
+```text
+WAT teardown-ebpf.sh: "Stage 3 eBPF detached and verified clean on wat" (exit 0)
+WAT attach-ebpf.sh:   re-attached cleanly, /sys/fs/bpf/tc/globals/end_bpf_stats pinned by exact prog map_ids
+WAT prod-net BIRD:
+  igp_babel         Babel  up  2026-12-17
+  ibgp_sjc          BGP    up  06:50:51.486  Established
+  ibgp_tyo          BGP    up  06:50:54.499  Established
+  ibgp_kix          BGP    up  06:50:56.326  Established
+  peer_sidereal_tor BGP    up  22:00:01.755  Established
+All 4 nodes: nf_hooks_lwtunnel=0, NO_STRAY_QDISC, NO_STRAY_BH, NO_STRAY_IPERF3
+TYO:5201 iperf3 PID 1613894 untouched
+WAT & KIX configs confirmed restored: confirm_ticks=3, min_hold_s=30
+```

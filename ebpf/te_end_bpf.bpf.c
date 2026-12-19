@@ -41,15 +41,11 @@ int te_end_bpf_prog(struct __sk_buff *skb) {
         return BPF_DROP;
 
     __u8 hl = ip6->hop_limit;
-    __u32 k_ok = 0;
-    struct end_stat *st = bpf_map_lookup_elem(&end_bpf_stats, &k_ok);
-    if (st) {
-        st->packets += 1;
-        st->bytes += skb->len;
-        st->last_hoplimit = hl;
-    }
+    __u32 pkt_len = skb->len;
 
-    /* SEG6_LOCAL_ACTION_END is rejected by kernel bpf_lwt_seg6_action(); use END_T (table=254/main). */
+    /* SEG6_LOCAL_ACTION_END is rejected by kernel bpf_lwt_seg6_action(); use END_T (table=254/main).
+     * Return BPF_REDIRECT on success so Linux input_action_end_bpf preserves the helper's
+     * routing decision instead of discarding it with a redundant default lookup (Mythos M8). */
     __u32 tbl = 254;
     int rc = bpf_lwt_seg6_action(skb, SEG6_LOCAL_ACTION_END_T, &tbl, sizeof(tbl));
     if (rc != 0) {
@@ -57,12 +53,20 @@ int te_end_bpf_prog(struct __sk_buff *skb) {
         struct end_stat *est = bpf_map_lookup_elem(&end_bpf_stats, &k_err);
         if (est) {
             est->packets += 1;
-            est->bytes += skb->len;
+            est->bytes += pkt_len;
             est->last_hoplimit = hl;
         }
         return BPF_DROP;
     }
-    return BPF_OK;
+
+    __u32 k_ok = 0;
+    struct end_stat *st = bpf_map_lookup_elem(&end_bpf_stats, &k_ok);
+    if (st) {
+        st->packets += 1;
+        st->bytes += pkt_len;
+        st->last_hoplimit = hl;
+    }
+    return BPF_REDIRECT;
 }
 
 char _license[] SEC("license") = "Dual MIT/GPL";

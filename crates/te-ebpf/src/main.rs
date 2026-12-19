@@ -4,7 +4,8 @@ use std::net::Ipv4Addr;
 use te_ebpf::{
     del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats, read_oif_stats,
     set_default_color, set_dscp_color, set_flow_rule, set_lpm_v4_rule, set_probe_port,
-    ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
+    set_sbfd_port, ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN,
+    DEFAULT_PIN_DIR,
 };
 
 fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
@@ -44,8 +45,31 @@ fn take_opt<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, Strin
     Ok(None)
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+fn validate_allowed_color(color: u32, allow_custom: bool) -> Result<(), String> {
+    if allow_custom || matches!(color, 0 | 10 | 20 | 30) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing non-standard color {color} (expected 0|10|20|30; pass --allow-custom-color to override)"
+    ))
+}
+
+fn check_unknown_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(format!("missing value for {a}"));
+            }
+            i += 2;
+        } else if bool_flags.contains(&a) {
+            i += 1;
+        } else {
+            return Err(format!("unknown argument '{a}'"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -62,6 +86,8 @@ fn print_prom(r: &StatsReport) {
     println!("te_ebpf_color_packets_total{{color=\"20\"}} {}", r.color_stats.color20.packets);
     println!("te_ebpf_color_packets_total{{color=\"30\"}} {}", r.color_stats.color30.packets);
     println!("te_ebpf_color_packets_total{{color=\"other\"}} {}", r.color_stats.other.packets);
+    println!("# TYPE te_ebpf_security_drops_total counter");
+    println!("te_ebpf_security_drops_total {}", r.color_stats.security_drops.packets);
     println!("# TYPE te_ebpf_color_bytes_total counter");
     println!("te_ebpf_color_bytes_total{{color=\"0\"}} {}", r.color_stats.unclassified.bytes);
     println!("te_ebpf_color_bytes_total{{color=\"10\"}} {}", r.color_stats.color10.bytes);
@@ -91,69 +117,88 @@ fn print_prom(r: &StatsReport) {
 
 fn usage() {
     println!("Usage: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts]");
-    println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010]");
-    println!("  dscp-set --dscp <0..63> --color <u32>");
-    println!("  lpm-set --prefix <a.b.c.d/len> --color <u32> [--rule-id <u32>]");
+    println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030]");
+    println!("  dscp-set --dscp <0..63> --color <0|10|20|30> [--allow-custom-color]");
+    println!("  lpm-set --prefix <a.b.c.d/len> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  lpm-del --prefix <a.b.c.d/len>");
-    println!("  flow-set --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16> --color <u32> [--rule-id <u32>]");
+    println!("  flow-set --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  flow-del --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16>");
     println!("  stats [--json | --prom] [--end-bpf-pin <path>]");
 }
 
 fn main() -> Result<(), String> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.is_empty() || has_flag(&raw, "-h") || has_flag(&raw, "--help") {
+    if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
         usage();
         return Ok(());
     }
-    let pin_dir = take_opt(&raw, "--pin-dir")?.unwrap_or(DEFAULT_PIN_DIR).to_string();
     let mut cmd_idx = 0;
-    if raw.first().map(|s| s.as_str()) == Some("--pin-dir") {
+    let pin_dir = if raw.first().map(|s| s.as_str()) == Some("--pin-dir") {
         cmd_idx = 2;
-    }
+        raw.get(1).ok_or("missing value for --pin-dir")?.to_string()
+    } else {
+        DEFAULT_PIN_DIR.to_string()
+    };
     let cmd = raw.get(cmd_idx).ok_or("missing subcommand")?.as_str();
     let rest = &raw[cmd_idx + 1..];
 
     match cmd {
         "init-defaults" => {
+            check_unknown_flags(rest, &["--default-color", "--ef-color", "--af11-color", "--probe-port", "--sbfd-port"], &[])?;
             let def_c: u32 = take_opt(rest, "--default-color")?.unwrap_or("20").parse().map_err(|_| "bad default-color")?;
             let ef_c: u32 = take_opt(rest, "--ef-color")?.unwrap_or("10").parse().map_err(|_| "bad ef-color")?;
             let af11_c: u32 = take_opt(rest, "--af11-color")?.unwrap_or("30").parse().map_err(|_| "bad af11-color")?;
             let pport: u16 = take_opt(rest, "--probe-port")?.unwrap_or("52010").parse().map_err(|_| "bad probe-port")?;
+            let sport: u16 = take_opt(rest, "--sbfd-port")?.unwrap_or("52030").parse().map_err(|_| "bad sbfd-port")?;
+            for c in [def_c, ef_c, af11_c] {
+                validate_allowed_color(c, false)?;
+            }
             set_default_color(&pin_dir, def_c)?;
             set_probe_port(&pin_dir, pport)?;
+            set_sbfd_port(&pin_dir, sport)?;
             set_dscp_color(&pin_dir, 46, ef_c)?;
             set_dscp_color(&pin_dir, 10, af11_c)?;
-            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport})");
+            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport} sbfd_port={sport})");
         }
         "dscp-set" => {
+            check_unknown_flags(rest, &["--dscp", "--color"], &["--allow-custom-color"])?;
             let dscp: u8 = take_opt(rest, "--dscp")?.ok_or("missing --dscp")?.parse().map_err(|_| "bad dscp")?;
             let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            validate_allowed_color(color, rest.iter().any(|a| a == "--allow-custom-color"))?;
             set_dscp_color(&pin_dir, dscp, color)?;
             println!("ok: dscp {dscp} -> color {color}");
         }
         "lpm-set" => {
+            check_unknown_flags(rest, &["--prefix", "--color", "--rule-id"], &["--allow-custom-color"])?;
             let (ip, len) = parse_cidr(take_opt(rest, "--prefix")?.ok_or("missing --prefix")?)?;
             let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            validate_allowed_color(color, rest.iter().any(|a| a == "--allow-custom-color"))?;
             let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
             set_lpm_v4_rule(&pin_dir, ip, len, color, rule_id)?;
             println!("ok: lpm {ip}/{len} -> color {color} (rule_id={rule_id})");
         }
         "lpm-del" => {
+            check_unknown_flags(rest, &["--prefix"], &[])?;
             let (ip, len) = parse_cidr(take_opt(rest, "--prefix")?.ok_or("missing --prefix")?)?;
             del_lpm_v4_rule(&pin_dir, ip, len)?;
             println!("ok: lpm {ip}/{len} deleted");
         }
         "flow-set" => {
+            check_unknown_flags(rest, &["--dst", "--proto", "--dport", "--color", "--rule-id"], &["--allow-custom-color"])?;
             let dst: Ipv4Addr = take_opt(rest, "--dst")?.ok_or("missing --dst")?.parse().map_err(|_| "bad dst")?;
             let proto = parse_proto(take_opt(rest, "--proto")?.ok_or("missing --proto")?)?;
             let dport: u16 = take_opt(rest, "--dport")?.ok_or("missing --dport")?.parse().map_err(|_| "bad dport")?;
+            if dport == 0 || !matches!(proto, 6 | 17) {
+                return Err("flow-set requires proto tcp|udp and dport 1..=65535".to_string());
+            }
             let color: u32 = take_opt(rest, "--color")?.ok_or("missing --color")?.parse().map_err(|_| "bad color")?;
+            validate_allowed_color(color, rest.iter().any(|a| a == "--allow-custom-color"))?;
             let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
             set_flow_rule(&pin_dir, dst, proto, dport, color, rule_id)?;
             println!("ok: flow ({dst}, proto={proto}, dport={dport}) -> color {color}");
         }
         "flow-del" => {
+            check_unknown_flags(rest, &["--dst", "--proto", "--dport"], &[])?;
             let dst: Ipv4Addr = take_opt(rest, "--dst")?.ok_or("missing --dst")?.parse().map_err(|_| "bad dst")?;
             let proto = parse_proto(take_opt(rest, "--proto")?.ok_or("missing --proto")?)?;
             let dport: u16 = take_opt(rest, "--dport")?.ok_or("missing --dport")?.parse().map_err(|_| "bad dport")?;
@@ -161,6 +206,7 @@ fn main() -> Result<(), String> {
             println!("ok: flow ({dst}, proto={proto}, dport={dport}) deleted");
         }
         "stats" => {
+            check_unknown_flags(rest, &["--end-bpf-pin"], &["--json", "--prom"])?;
             let color_stats = read_color_stats(&pin_dir)?;
             let oif_stats = read_oif_stats(&pin_dir)?;
             let end_pin = take_opt(rest, "--end-bpf-pin")?.unwrap_or(DEFAULT_END_BPF_PIN);
@@ -170,7 +216,7 @@ fn main() -> Result<(), String> {
                 oif_stats,
                 end_bpf_stats,
             };
-            if has_flag(rest, "--prom") {
+            if rest.iter().any(|a| a == "--prom") {
                 print_prom(&report);
             } else {
                 println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
