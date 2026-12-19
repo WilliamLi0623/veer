@@ -74,18 +74,27 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 
 # ADR-003: Stage 3 eBPF Architecture & Color 30 E2E Keepalive (2026-12-20)
 
-- **Status:** Accepted
+- **Status:** Accepted (remediated in Stage 3.1 following Mythos Stage 3 review)
 
 ## Decisions
 
-1. **CO-RE C eBPF + Pure-Rust `SYS_bpf` Control Plane (replacing `aya` nightly toolchain):**
-   - Stage 3 compiles architecture-independent BPF bytecode (`ebpf/*.bpf.c`) using Debian/Proxmox system `clang -O2 -g -target bpf -c`, attaches TC classifiers via `bpftool` TCX (`tcx_ingress` / `tcx_egress`, with `tc clsact` fallback), and loads experimental `End.BPF` via `iproute2` (`seg6local action End.BPF`).
-   - Userspace rule hot-reload and per-CPU counter reads are implemented in `crates/te-ebpf` using direct `libc::syscall(libc::SYS_bpf, ...)` (zero C library links), preserving zero-C static `musl` cross-compilation (`x86_64` + `aarch64`), `< 2 MB` steady-state RSS, and `< 1 MB` total BPF map memory on `E2.1.Micro` nodes.
-   - `End.BPF` strictly avoids `bpf_skb_pull_data` to respect 2026 kernel hardening; core forwarding continues to rely on native kernel `End.DT46` / `End.T` with `count`.
-2. **Color 30 E2E Keepalive & Locator Self-Healing (closing Mythos Stage 2 M3 & Stage 2.1 finding):**
-   - `te-agent` opens an overlay S-BFD-style UDP reflector/probe socket bound to `vrf-c10` (`port 52030`) with BLAKE3-MAC-authenticated probes every `50 ms` (`fast_probe_interval_ms`), pre-installing Color 30 `primary_probe_table` / `backup_probe_table` routes probed via `SO_MARK`. If primary echo age exceeds `fast_probe_timeout_ms` (`180 ms`) while backup remains alive, `te-agent` immediately swaps `table 1030` via `NLM_F_REPLACE`.
-   - Local link-down transitions trigger immediate LSA broadcast and Color 10/20 recomputation without waiting for `sec_tick`.
-   - `te-agent` automatically restores static IPv6 neighbor locator routes (`${usid_prefix}:${peer_id}::/48`, `${full_prefix}:${peer_id}::/48`, `proto 4`) on startup, on `down -> up` transitions, and during the 10 s periodic audit so transient link flaps never leave locators wiped.
-3. **Multi-VRF, Service Chaining & Isolated Obfuscation Prototype:**
-   - Added Multi-VRF `vrf-c20` (`table 120`, `uDT46` `0xD020`, `full` `0xD020`) and transit Service Chaining `vrf-sc` (`table 150`, `End.T` `0xD050` on `SJC`, paired with isolated netns `srv6-sc`).
-   - Optional UDP XOR obfuscation prototype (`te_wg_obfs_proto.bpf.c`, port `51999`) is strictly confined to an isolated test `veth` pair inside `netns: srv6-lab` and never attached to physical NICs or production WireGuard ports.
+1. **Standard uAPI C eBPF + Pure-Rust `SYS_bpf` Control Plane (replacing `aya` nightly toolchain):**
+   - Stage 3 compiles BPF bytecode (`ebpf/*.bpf.c`) using Debian/Proxmox system `clang 19.1.7 -O2 -g -Wall -Werror -target bpf -c`, attaches TC classifiers via `bpftool` TCX (`tcx_ingress` / `tcx_egress`), and loads experimental `End.BPF` via `iproute2` (`seg6local action End.BPF`). *(Note: uAPI headers rather than `vmlinux.h` CO-RE relocations; `Dual MIT/GPL` license string uses the MIT branch of `MIT OR Apache-2.0`.)*
+   - `crates/te-ebpf` uses direct `libc::syscall(libc::SYS_bpf, ...)` with mandatory `BPF_OBJ_GET_INFO_BY_FD` map-shape verification (`type`, `key_size`, `value_size`) before any element access.
+   - `End.BPF` avoids `bpf_skb_pull_data`, uses `SEG6_LOCAL_ACTION_END_T` (`table=254`) returning `BPF_REDIRECT` on `rc == 0` (and `BPF_DROP` on error), and increments `ok` only after helper success.
+2. **Color 30 E2E Keepalive & Locator Self-Healing (Stage 3.1 verified live):**
+   - `te-agent` runs BLAKE3-MAC-authenticated S-BFD probes every `20 ms` (`fast_probe_timeout_ms = 80 ms`) with explicit `fast_probe_src` and `fast_probe_reflector_ip` overlay binds inside `vrf-c10` (`port 52030`), pre-derived `SbfdKey`, anti-replay/freshness checks, re-arm zeroing (`>= 3` replies), fixed `primary_slot_path` / `backup_slot_path` probe tables, `cur.hops != bk.hops` guard, and `10 s` recovery hold.
+   - `link_watch_tick` clones `last_graph`, prunes `down_now` edges for immediate Color 10/20 recompute, and emits per-peer damped urgent LSAs (`UP -> DOWN` only).
+   - Locator repair uses hex `{:x}` (`proto 4`), retries once on `ENODEV`, tracks `te_locator_repair_errors_total`, and runs on startup + `down -> up`.
+3. **Multi-VRF, Tenant Isolation, Service Chaining & Isolated Obfuscation Prototype:**
+   - Added Multi-VRF `vrf-c20` (`table 120`, `0xD020`), Service Chaining `vrf-sc` (`table 150`, `End.T 0xD050` on `SJC`), and tenant `veth-te` hardening (`seg6_enabled=0`, drops IPv6 SRH / SID-block / `52010`/`52030`, skips `flow_rules` on IPv4 fragments).
+   - Optional UDP XOR obfuscation prototype (`port 51999`) is strictly isolated to a temp `veth` pair.
+
+| Component | Implementation Status (2026-12-20, Stage 3.1) |
+| :--- | :--- |
+| TCX Classifier + Tenant Drops + Fragment Safety | Deployed & verified on 4 nodes |
+| `BPF_OBJ_GET_INFO_BY_FD` Map-Shape Checks | Deployed & verified (`42/42` tests) |
+| `End.BPF` (`END_T table=254`, `BPF_REDIRECT`) | Experimental, verified live |
+| Color 30 S-BFD (`20/80 ms`, explicit binds) | Live UP (`WAT`/`KIX`), 5D `< 300 ms` |
+| `service_chain_sids` MTU Recomputation | Implemented + unit tested |
+| `tc clsact` Fallback | Not implemented (TCX native on `6.12`/`7.0`) |
