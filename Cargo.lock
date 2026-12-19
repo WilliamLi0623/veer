@@ -269,12 +269,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "te-agent"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "te-common",
+ "te-cspf",
+ "te-dataplane",
+ "te-probe",
+ "tokio",
+]
+
+[[package]]
 name = "te-common"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "te-cspf"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-dataplane"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "te-common",
 ]
 
 [[package]]

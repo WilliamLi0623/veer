@@ -1,0 +1,32 @@
+[Unit]
+Description=sr-asymmetric-te Stage 2 control-plane and dataplane agent (te-agent)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+Restart=on-failure
+RestartSec=2
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_NET_ADMIN
+MemoryHigh=24M
+MemoryMax=30M
+MemorySwapMax=0
+TasksMax=16
+LimitNOFILE=256
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=true
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK
+RestrictNamespaces=net
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

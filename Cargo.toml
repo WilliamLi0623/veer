@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/te-common",
     "crates/te-probe",
+    "crates/te-cspf",
+    "crates/te-dataplane",
+    "crates/te-agent",
 ]
 
 [workspace.package]
