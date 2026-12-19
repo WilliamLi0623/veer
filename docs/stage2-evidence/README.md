@@ -1,85 +1,83 @@
-# Stage 2 脱敏原始证据摘录
+# Stage 2.1 脱敏原始证据摘录（Mythos 评审整改闭环版）
 
-> 本目录存放 `te-agent`（`te-cspf` + `te-dataplane` 三后端 + 原生 `AF_NETLINK` 编程器）在 4 台实验节点上的脱敏实测输出摘录。
+> 全部输出均来自真机实测（已脱敏，不含任何真实公网 IP、Tailscale IP 或 PSK）。
 
 ## 1. 二进制体积、单元测试与稳态 RSS
 
 ```text
-x86_64-unknown-linux-musl/release/te-agent   1,185,456 bytes (1.13 MB)
-aarch64-unknown-linux-musl/release/te-agent  1,006,456 bytes (0.96 MB)
-cargo clippy --workspace --all-targets -- -D warnings -> 0 warnings (te-dataplane manifest unused libc on Windows target only)
-cargo test --workspace -> 31 passed (te-common 5, te-cspf 6, te-dataplane 4, te-probe 8+8)
+x86_64-unknown-linux-musl/release/te-agent   1,240,816 bytes (1.18 MB)
+aarch64-unknown-linux-musl/release/te-agent  1,052,216 bytes (1.00 MB)
+cargo test --workspace -> 34 passed (te-common 6, te-cspf 8, te-dataplane 4, te-probe 8+8)
 
-稳态 RSS (加固 systemd 沙箱下):
-WAT:     1,316 kB (1.29 MB)
-SJC-ARM: 1,172 kB (1.14 MB)
-TYO-ARM: 1,184 kB (1.16 MB)
-KIX-x86: 1,320 kB (1.29 MB)
+4 节点加固沙箱 systemd 下稳态 RSS / 错误计数:
+wat : te_process_rss_bytes 1466368 | te_dataplane_verify_errors_total 0 | te_dataplane_apply_errors_total 0 | te_rx_channel_drops_total 0
+sjc : te_process_rss_bytes 1265664 | te_dataplane_verify_errors_total 0 | te_dataplane_apply_errors_total 0 | te_rx_channel_drops_total 0
+tyo : te_process_rss_bytes 1261568 | te_dataplane_verify_errors_total 0 | te_dataplane_apply_errors_total 0 | te_rx_channel_drops_total 0
+kix : te_process_rss_bytes 1400832 | te_dataplane_verify_errors_total 0 | te_dataplane_apply_errors_total 0 | te_rx_channel_drops_total 0
 ```
 
-## 2. 初始下发与 Color 10 / 20 / 30 端到端实测
+## 2. 三后端真机端到端 `ping` 与精确 DF 边界
 
 ```text
-WAT proto 199 routes:
-10.99.4.0/24  encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1010 mtu 1444
-10.99.4.20    encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1020 mtu 1444
-10.99.4.30    encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1030 mtu 1444
-blackhole fd7e:7e00::/32 dev lo metric 4096 pref medium
-blackhole fd7e:7e0f::/32 dev lo metric 4096 pref medium
+--- backend=srv6-usid ---
+10.99.4.0/24  encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:3:4:d010:: ] dev sr0 mtu 1444
+2 packets transmitted, 2 received, 0% packet loss, rtt min/avg/max/mdev = 168.769/169.179/169.589/0.410 ms
+DF s=1352: 1360 bytes from 10.99.4.1: icmp_seq=1 ttl=64 time=169 ms
+DF s=1353: ping: sendmsg: Message too long
 
-C10: 2/2 0% loss rtt=169.130ms
-C20: 2/2 0% loss rtt=169.569ms
-C30: 2/2 0% loss rtt=169.212ms
+--- backend=srv6-full ---
+10.99.4.0/24  encap seg6 mode encap segs 2 [ fd7e:7e0f:2::1 fd7e:7e0f:4::d010 ] dev sr0 mtu 1420
+2 packets transmitted, 2 received, 0% packet loss, rtt min/avg/max/mdev = 167.934/168.624/169.314/0.690 ms
+DF s=1312: 1320 bytes from 10.99.4.1: icmp_seq=1 ttl=64 time=168 ms
+DF s=1313: ping: sendmsg: Message too long
+
+--- backend=sr-mpls (explicit mpls_neighbors -> mgre-sjc / 10.98.112.2) ---
+10.99.4.0/24  encap mpls  2024/1104 via 10.98.112.2 dev mgre-sjc mtu 1350
+2 packets transmitted, 2 received, 0% packet loss, rtt min/avg/max/mdev = 167.688/168.099/168.511/0.411 ms
 ```
+*(说明：`sr-mpls` 在 `task-569` 实测确认 `mpls_iptunnel` 也会从 `RTAX_MTU` 扣减 `4×labels=8 B`，故 `SrMplsBackend` 已修正 `kernel_headroom = real_overhead`。`mtu 1350` 为重启初期二分爬坡中值。)*
 
-## 3. 验收 1 & 5：单向 `+30 ms`（`SJC gre-kix`）与 MBB 切换丢包
+## 3. C2 — 周期 10 s 审计自愈实证
 
 ```text
-PRE:  WAT C10 = 1->2->4 (fd7e:7e00:2:4:d010::) | KIX C10 = 4->2->1 (fd7e:7e00:2:1:d010::)
-POST: WAT C10 = 1->2->3->4 (fd7e:7e00:2:3:4:d010::) | KIX C10 = 4->2->1 (fd7e:7e00:2:1:d010::) [未变]
-
-MBB ping -i 0.02 -c 450 10.99.4.1 (跨越切换窗口):
-450 packets transmitted, 450 received, 0% packet loss, time 9422ms
-rtt min/avg/max/mdev = 170.073/192.099/257.459/14.245 ms
+$ ip -n srv6-lab route del 10.99.4.20/32 table 1020 proto 199
+AFTER DEL:
+AFTER HEAL (12s later): 10.99.4.20  encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 mtu 1444
 ```
 
-## 4. 验收 2：亚迟滞 `±2 ms`（5 s 周期）抖动
+## 4. C3 — 孤儿路由清理、`--rollback` 零残留与稳态 `kill -9`
 
 ```text
-真机 35s 窗口: C10 switches 1 -> 1 (delta=0)
-单元测试 (3600s 确定性模拟): 0 switches
+BEFORE: 10.99.4.99  encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 scope link mtu 1444
+AFTER ORPHAN RECONCILE: (empty — deleted via delete_route_with_scope!)
+
+$ /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+rollback complete: removed 7 proto 199 routes/rules from netns srv6-lab
+REMAINING v4=0 v6=0 rules=0
+
+稳态 kill -9 期间 ping -i 0.1 -c 50 10.99.4.1:
+50 packets transmitted, 49 received, 2% packet loss, time 4932ms
 ```
 
-## 5. 验收 3：`wg-sjc down` 快速倒换与 `/v1/events` JSONL
-
-```json
-{"ts_unix_s":1797702104,"node":"wat","policy":"to-kix-c10","color":10,"backend":"srv6-usid","reason":"hysteresis_confirmed","old_hops":[1,2,4],"new_hops":[1,2,3,4],"old_cost_ms":78.99,"new_cost_ms":81.76}
-{"ts_unix_s":1797702161,"node":"wat","policy":"to-kix-c30","color":30,"backend":"srv6-usid","reason":"fast_link_down_failover","old_hops":[1,2,3,4],"new_hops":[1,3,2,4],"old_cost_ms":79.76,"new_cost_ms":206.12}
-{"ts_unix_s":1797702162,"node":"wat","policy":"to-kix-c10","color":10,"backend":"srv6-usid","reason":"failover","old_hops":[1,2,3,4],"new_hops":[1,3,4],"old_cost_ms":79.76,"new_cost_ms":94.18}
-{"ts_unix_s":1797702162,"node":"wat","policy":"to-kix-c20","color":20,"backend":"srv6-usid","reason":"failover","old_hops":[1,2,3,4],"new_hops":[1,3,4],"old_cost_ms":79.76,"new_cost_ms":94.18}
-```
-```text
-wg-sjc DOWN 期间 ping 10.99.4.30: 3 packets transmitted, 3 received, 0% packet loss, rtt=187.692ms
-```
-
-## 6. 验收 6：`kill -9` 与重启幂等对账
+## 5. #5 高频 `-i 0.01 -c 1000` 与隔离红线原始输出
 
 ```text
-KILLING PID=3587782 -> NEW PID=3593177
-重启后 proto 199 路由表无重复、无遗留:
-10.99.4.30    encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1030 mtu 1444
-10.99.4.0/24  encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1010 mtu 1444
-10.99.4.20    encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 table 1020 mtu 1444
-blackhole fd7e:7e00::/32 dev lo metric 4096 pref medium
-blackhole fd7e:7e0f::/32 dev lo metric 4096 pref medium
-期间 ping -i 0.2 -c 25: 25 transmitted, 22 received (12% loss, 3 包丢于重启瞬态路由恢复窗口)
-```
+1000 packets transmitted, 1000 received, 0% packet loss, time 11588ms
+rtt min/avg/max/mdev = 167.099/197.306/266.684/6.565 ms, pipe 24
 
-## 7. 验收 7：三后端可插拔切换（均 `verify_errors_total=0`, `apply_errors_total=0`）
+WAT dn42 BIRD:
+igp_babel  Babel      ---        up     2026-12-17
+ibgp_sjc   BGP        ---        up     06:50:51.486  Established
+ibgp_tyo   BGP        ---        up     06:50:54.499  Established
+ibgp_kix   BGP        ---        up     06:50:56.326  Established
+peer_sidereal_tor BGP ---        up     22:00:01.755  Established
 
-```text
-srv6-full: 10.99.4.0/24 encap seg6 mode encap segs 3 [ fd7e:7e0f:2::1 fd7e:7e0f:3::1 fd7e:7e0f:4::d010 ] dev sr0 mtu 1420
-sr-mpls:   10.99.4.0/24 encap mpls 2024/1104 via 10.98.12.2 dev wg-sjc mtu 1412
-srv6-usid: 10.99.4.0/24 encap seg6 mode encap.red segs 1 [ fd7e:7e00:2:4:d010:: ] dev sr0 mtu 1444
+TYO-ARM:5201:
+LISTEN 0 4096 *:5201 *:* users:(("iperf3",pid=1613894,fd=3))
+
+4 节点状态:
+William-ca-Waterloo-Router:     nf_lwt=0 netem=0 te_agent=active
+oracle-sjc-arm-170-9-56-136:    nf_lwt=0 netem=0 te_agent=active
+oracle-tyo-arm-161-33-144-47:   nf_lwt=0 netem=0 te_agent=active
+oracle-kix-x86-129-225-156-99:  nf_lwt=0 netem=0 te_agent=active
 ```
-*(说明：`sr-mpls` 在公网 WG 段需要独立的 `mpls_neighbors` 映射指向 `mgre-sjc` / `10.98.112.2`，当前配置默认沿用了探针 `wg-sjc` 接口，属已知待完善项。)*

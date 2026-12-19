@@ -1,10 +1,8 @@
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use te_common::TeEvent;
-use te_probe::clock::process_rss_bytes;
 use te_probe::metrics::{render_graph_json, render_prometheus, TelemetrySnapshot};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -25,76 +23,108 @@ pub struct PolicyPathSnapshot {
     pub summary: String,
     pub switches: u64,
     pub frozen: bool,
+    pub degraded: bool,
+    pub in_sync: bool,
     pub using_backup: bool,
 }
 
+/// Pre-rendered response cache updated once per second by `sec_tick` (fixes Mythos M6:
+/// HTTP scrapes never clone state or stall the probe loop!).
 #[derive(Debug, Clone, Default)]
-pub struct AgentSnapshot {
-    pub telemetry: TelemetrySnapshot,
-    pub paths: Vec<PolicyPathSnapshot>,
-    pub events: VecDeque<TeEvent>,
-    pub dataplane_verify_errors: u64,
-    pub dataplane_apply_errors: u64,
+pub struct RenderedApi {
+    pub metrics_text: String,
+    pub graph_json: String,
+    pub paths_json: String,
+    pub events_jsonl: String,
 }
 
-pub fn render_agent_metrics(snap: &AgentSnapshot) -> String {
-    let mut out = render_prometheus(&snap.telemetry);
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub fn build_rendered_api(
+    telemetry: &TelemetrySnapshot,
+    paths: &[PolicyPathSnapshot],
+    events: &[TeEvent],
+    verify_errors: u64,
+    apply_errors: u64,
+    rx_drops: u64,
+) -> RenderedApi {
+    let mut out = render_prometheus(telemetry);
     let _ = writeln!(
         out,
-        "# HELP te_dataplane_verify_errors_total Read-back verification mismatches after route install.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {}",
-        snap.dataplane_verify_errors
+        "# HELP te_dataplane_verify_errors_total Read-back verification mismatches after route install.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {verify_errors}"
     );
     let _ = writeln!(
         out,
-        "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {}",
-        snap.dataplane_apply_errors
+        "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {apply_errors}"
     );
-    if !snap.paths.is_empty() {
-        let _ = writeln!(
-            out,
-            "# HELP te_policy_path_cost_ms Active path cost in ms per policy.\n# TYPE te_policy_path_cost_ms gauge"
-        );
-        for p in &snap.paths {
+    let _ = writeln!(
+        out,
+        "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {rx_drops}"
+    );
+    if !paths.is_empty() {
+        let _ = writeln!(out, "# HELP te_policy_path_cost_ms Active path cost in ms per policy.\n# TYPE te_policy_path_cost_ms gauge");
+        for p in paths {
             let _ = writeln!(
                 out,
                 "te_policy_path_cost_ms{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {:.4}",
-                snap.telemetry.node_id, p.color, p.endpoint, p.name, p.active_cost_ms
+                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.active_cost_ms
             );
         }
-        let _ = writeln!(
-            out,
-            "# HELP te_policy_switch_total Total path switches per policy.\n# TYPE te_policy_switch_total counter"
-        );
-        for p in &snap.paths {
+        let _ = writeln!(out, "# HELP te_policy_switch_total Total committed path switches per policy.\n# TYPE te_policy_switch_total counter");
+        for p in paths {
             let _ = writeln!(
                 out,
                 "te_policy_switch_total{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
-                snap.telemetry.node_id, p.color, p.endpoint, p.name, p.switches
+                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.switches
             );
         }
-        let _ = writeln!(
-            out,
-            "# HELP te_policy_using_backup 1 if Color 30 policy is currently running on backup path.\n# TYPE te_policy_using_backup gauge"
-        );
-        for p in &snap.paths {
+        let _ = writeln!(out, "# HELP te_policy_dataplane_in_sync 1 if kernel route matches policy intent.\n# TYPE te_policy_dataplane_in_sync gauge");
+        for p in paths {
             let _ = writeln!(
                 out,
-                "te_policy_using_backup{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
-                snap.telemetry.node_id,
-                p.color,
-                p.endpoint,
-                p.name,
-                u8::from(p.using_backup)
+                "te_policy_dataplane_in_sync{{policy=\"{}\"}} {}",
+                prom_escape(&p.name), u8::from(p.in_sync)
+            );
+        }
+        let _ = writeln!(out, "# HELP te_policy_degraded 1 if policy is running on relaxed constraint fallback.\n# TYPE te_policy_degraded gauge");
+        for p in paths {
+            let _ = writeln!(
+                out,
+                "te_policy_degraded{{policy=\"{}\"}} {}",
+                prom_escape(&p.name), u8::from(p.degraded)
+            );
+        }
+        let _ = writeln!(out, "# HELP te_policy_using_backup 1 if Color 30 policy is currently on backup path.\n# TYPE te_policy_using_backup gauge");
+        for p in paths {
+            let _ = writeln!(
+                out,
+                "te_policy_using_backup{{policy=\"{}\"}} {}",
+                prom_escape(&p.name), u8::from(p.using_backup)
             );
         }
     }
-    let _ = process_rss_bytes();
-    out
+
+    let mut events_jsonl = String::new();
+    for ev in events {
+        if let Ok(line) = serde_json::to_string(ev) {
+            events_jsonl.push_str(&line);
+            events_jsonl.push('\n');
+        }
+    }
+
+    RenderedApi {
+        metrics_text: out,
+        graph_json: render_graph_json(telemetry),
+        paths_json: serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string()),
+        events_jsonl,
+    }
 }
 
 pub async fn serve_agent_http(
     listener: TcpListener,
-    state: Arc<RwLock<AgentSnapshot>>,
+    cache: Arc<RwLock<Arc<RenderedApi>>>,
 ) -> Result<(), String> {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     const MAX_CONNS: usize = 8;
@@ -112,7 +142,7 @@ pub async fn serve_agent_http(
         }
         active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let active_c = Arc::clone(&active);
-        let st = Arc::clone(&state);
+        let c = Arc::clone(&cache);
         tokio::spawn(async move {
             struct Guard(Arc<std::sync::atomic::AtomicUsize>);
             impl Drop for Guard {
@@ -122,7 +152,7 @@ pub async fn serve_agent_http(
             }
             let _guard = Guard(active_c);
 
-            let mut req = [0u8; 2048];
+            let mut req = [0u8; 1024];
             let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut req)).await else {
                 return;
             };
@@ -136,46 +166,21 @@ pub async fn serve_agent_http(
             let mut parts = first.split_whitespace();
             let method = parts.next().unwrap_or("");
             let raw_path = parts.next().unwrap_or("/");
-            let (path, query) = raw_path
-                .split_once('?')
-                .unwrap_or((raw_path, ""));
+            let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+            let snap = Arc::clone(&c.read().unwrap());
 
             let (status, ctype, body) = match (method, path) {
-                ("GET" | "HEAD", "/metrics") => {
-                    let s = st.read().unwrap().clone();
-                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_agent_metrics(&s))
-                }
-                ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => {
-                    let s = st.read().unwrap().clone();
-                    ("200 OK", "application/json", render_graph_json(&s.telemetry))
-                }
-                ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => {
-                    let s = st.read().unwrap().clone();
-                    let j = serde_json::to_string(&s.paths).unwrap_or_else(|_| "[]".to_string());
-                    ("200 OK", "application/json", j)
-                }
-                ("GET" | "HEAD", "/v1/events") => {
-                    let s = st.read().unwrap().clone();
-                    let mut jsonl = String::new();
-                    for ev in &s.events {
-                        if let Ok(line) = serde_json::to_string(ev) {
-                            jsonl.push_str(&line);
-                            jsonl.push('\n');
-                        }
-                    }
-                    ("200 OK", "application/x-ndjson", jsonl)
-                }
-                ("POST", "/v1/policies") if query.contains("dry_run=1") => {
-                    let s = st.read().unwrap().clone();
-                    let resp = serde_json::json!({
-                        "dry_run": true,
-                        "current_paths": s.paths,
-                        "note": "Read-only dry-run validation; mutation API gated to Stage 5."
-                    });
-                    ("200 OK", "application/json", resp.to_string())
-                }
-                ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
-                _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_string()),
+                ("GET" | "HEAD", "/metrics") => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", snap.metrics_text.as_str()),
+                ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => ("200 OK", "application/json", snap.graph_json.as_str()),
+                ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => ("200 OK", "application/json", snap.paths_json.as_str()),
+                ("GET" | "HEAD", "/v1/events") => ("200 OK", "application/x-ndjson", snap.events_jsonl.as_str()),
+                ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => (
+                    "501 Not Implemented",
+                    "application/json",
+                    "{\"error\":\"dry_run policy diff API reserved for Stage 5\"}",
+                ),
+                ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n"),
+                _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n"),
             };
             let hdr = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
