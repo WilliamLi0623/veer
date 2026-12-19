@@ -10,7 +10,7 @@ use te_common::{AbstractPath, DataplaneKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncapSpec {
     Seg6 {
-        /// True = `encap.red` (mode 4), False = `encap` (mode 1).
+        /// True = `encap.red` (mode 3), False = `encap` (mode 1).
         reduced: bool,
         /// Segment list in FORWARD traversal order (`[first_hop, ..., final_service_sid]`).
         /// The netlink encoder reverses it into RFC 8754 wire order.

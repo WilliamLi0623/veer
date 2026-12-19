@@ -1,7 +1,7 @@
 use crate::config::ProbeConfig;
 use crate::types::{Color, NodeId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -30,10 +30,19 @@ impl DataplaneKind {
 pub enum ObjectiveKind {
     /// Color 10: directed Bellman-Ford shortest path on asymmetric one-way latency.
     MinLatency,
-    /// Color 20: widest path avoiding low-capacity edges (tie-break by min latency).
+    /// Color 20: two-phase widest path (max bottleneck width, tie-break by min latency).
     WidestPath,
-    /// Color 30: node-disjoint (fallback edge-disjoint) primary/backup pair (Suurballe).
+    /// Color 30: node-disjoint (fallback undirected edge-disjoint) primary/backup pair (Suurballe/Bhandari).
     DisjointPair,
+}
+
+/// Explicit MPLS carrier neighbor configuration (decouples `sr-mpls` from WireGuard probe interfaces).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MplsNeighborCfg {
+    pub iface: String,
+    pub gateway: Ipv4Addr,
+    pub mtu: u16,
 }
 
 /// A single headend SR Policy intent.
@@ -44,7 +53,7 @@ pub struct PolicyRule {
     pub endpoint: NodeId,
     pub color: Color,
     pub objective: ObjectiveKind,
-    /// Destination IPv4 prefix in CIDR form (e.g., "10.99.4.0/24" or "10.99.4.20/32").
+    /// Destination IPv4 prefix in canonical CIDR form (host bits must be zero).
     pub dst_prefix: String,
     /// Routing table ID (> 255 supported via RTA_TABLE).
     pub table_id: u32,
@@ -54,13 +63,12 @@ pub struct PolicyRule {
     /// Minimum capacity threshold (Mbps) for Color 20 pruning (soft fallback if unreachable).
     #[serde(default)]
     pub min_capacity_mbps: Option<f64>,
-    /// Maximum allowed one-way loss ratio (e.g., 0.02 = 2%) for Color 10 pruning.
+    /// Maximum allowed one-way loss ratio (e.g., 0.02 = 2%) for Color 10/20 pruning.
     #[serde(default = "default_max_loss")]
     pub max_loss_ratio: f64,
     /// Optional Color 30 fast-probe destination IP inside endpoint VRF.
     #[serde(default)]
     pub fast_probe_dst: Option<Ipv4Addr>,
-    /// Optional Color 30 primary/backup probe fwmarks & tables.
     #[serde(default)]
     pub primary_probe_table: Option<u32>,
     #[serde(default)]
@@ -77,7 +85,7 @@ fn default_max_loss() -> f64 {
 /// Abstract directed hop sequence emitted by CSPF (100% backend-agnostic).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AbstractPath {
-    pub hops: Vec<NodeId>, // includes [headend, ..., endpoint]
+    pub hops: Vec<NodeId>,
     pub cost_ms: f64,
     pub path_rtt_ms: f64,
     pub min_capacity_mbps: f64,
@@ -93,7 +101,7 @@ pub struct AgentConfig {
     pub probe: ProbeConfig,
     #[serde(default)]
     pub default_backend: DataplaneKind,
-    /// Unassigned rt_protos ID (199 avoids 186=bgp on Debian/Proxmox).
+    /// Unassigned rt_protos ID (default 199; rejects <=15, 42=babel, 186..=192).
     #[serde(default = "default_route_proto")]
     pub route_proto: u8,
     #[serde(default = "default_vrf_name")]
@@ -118,7 +126,12 @@ pub struct AgentConfig {
     pub min_hold_s: u64,
     #[serde(default = "default_max_hold_s")]
     pub max_hold_s: u64,
-    /// Optional explicit MPLS adjacency labels keyed by "src->dst" (for `sr-mpls` backend).
+    #[serde(default = "default_decay_s")]
+    pub decay_s: u64,
+    /// Optional explicit MPLS carrier neighbors keyed by peer NodeId string (e.g. "2" -> mgre-sjc).
+    #[serde(default)]
+    pub mpls_neighbors: BTreeMap<String, MplsNeighborCfg>,
+    /// Optional explicit MPLS adjacency labels keyed by "src->dst".
     #[serde(default)]
     pub mpls_adj_labels: BTreeMap<String, u32>,
     /// Optional explicit MPLS node service labels keyed by node_id string.
@@ -164,6 +177,17 @@ fn default_min_hold_s() -> u64 {
 fn default_max_hold_s() -> u64 {
     600
 }
+fn default_decay_s() -> u64 {
+    300
+}
+
+fn is_allowed_netns(ns: &str) -> bool {
+    if ns == "prod-net" || ns.is_empty() || ns.contains('/') || ns.contains("..") {
+        return false;
+    }
+    ns.starts_with("srv6-lab")
+        || (ns.starts_with("te") && ns.len() >= 3 && ns[2..].bytes().all(|b| b.is_ascii_digit()))
+}
 
 impl AgentConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
@@ -177,9 +201,19 @@ impl AgentConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.probe.validate()?;
-        if self.route_proto < 16 || self.route_proto == 186 {
+        if !is_allowed_netns(&self.probe.netns) {
             return Err(format!(
-                "invalid route_proto {} (must be >=16 and avoid 186=bgp)",
+                "refusing netns '{}': must match srv6-lab* or te<digits> (never prod-net)",
+                self.probe.netns
+            ));
+        }
+        // Reject well-known rt_protos (kernel/boot/static/babel=42/bgp=186..eigrp=192)
+        if self.route_proto <= 15
+            || self.route_proto == 42
+            || (186..=192).contains(&self.route_proto)
+        {
+            return Err(format!(
+                "invalid route_proto {}: conflicts with reserved rt_protos",
                 self.route_proto
             ));
         }
@@ -189,7 +223,56 @@ impl AgentConfig {
                 self.service_func
             ));
         }
+        if self.confirm_ticks == 0 {
+            return Err("confirm_ticks must be >= 1".to_string());
+        }
+        if self.min_hold_s > self.max_hold_s {
+            return Err("min_hold_s must be <= max_hold_s".to_string());
+        }
+        if !(self.hysteresis_abs_ms.is_finite() && self.hysteresis_abs_ms >= 0.0) {
+            return Err("hysteresis_abs_ms must be finite and >= 0".to_string());
+        }
+        if !(self.hysteresis_rtt_pct.is_finite()
+            && (0.0..=1.0).contains(&self.hysteresis_rtt_pct))
+        {
+            return Err("hysteresis_rtt_pct must be in [0.0, 1.0]".to_string());
+        }
+        // Validate explicit MPLS neighbors & labels (fail fast instead of silent fallback — Mythos M5).
+        for (k, v) in &self.mpls_neighbors {
+            let id: u16 = k
+                .parse()
+                .map_err(|_| format!("invalid mpls_neighbors key '{k}'"))?;
+            let _ = NodeId::new(id)?;
+            if v.iface.is_empty() || v.iface.len() > 15 {
+                return Err(format!("invalid mpls_neighbors iface '{}'", v.iface));
+            }
+            if v.mtu < 1280 || v.mtu > 9000 {
+                return Err(format!("invalid mpls_neighbors mtu {}", v.mtu));
+            }
+        }
+        for (k, &lbl) in &self.mpls_adj_labels {
+            let (a, b) = k
+                .split_once("->")
+                .ok_or_else(|| format!("invalid mpls_adj_labels key '{k}'"))?;
+            let _ = NodeId::new(a.parse::<u16>().map_err(|_| format!("bad node in '{k}'"))?)?;
+            let _ = NodeId::new(b.parse::<u16>().map_err(|_| format!("bad node in '{k}'"))?)?;
+            if !(16..=(1 << 20) - 1).contains(&lbl) {
+                return Err(format!("mpls label {lbl} out of valid range 16..=1048575"));
+            }
+        }
+        for (k, &lbl) in &self.mpls_node_labels {
+            let _ = NodeId::new(k.parse::<u16>().map_err(|_| format!("bad node key '{k}'"))?)?;
+            if !(16..=(1 << 20) - 1).contains(&lbl) {
+                return Err(format!("mpls label {lbl} out of valid range 16..=1048575"));
+            }
+        }
+
+        let mut names = BTreeSet::new();
+        let mut table_dsts = BTreeSet::new();
         for p in &self.policies {
+            if !names.insert(p.name.as_str()) {
+                return Err(format!("duplicate policy name '{}'", p.name));
+            }
             if p.endpoint == self.probe.node_id {
                 return Err(format!("policy '{}' endpoint cannot equal headend", p.name));
             }
@@ -199,12 +282,19 @@ impl AgentConfig {
                     p.name, p.table_id
                 ));
             }
-            let _ = parse_ipv4_cidr(&p.dst_prefix)?;
+            let (ip, plen) = parse_ipv4_cidr(&p.dst_prefix)?;
+            if !table_dsts.insert((p.table_id, ip, plen)) {
+                return Err(format!(
+                    "duplicate policy (table_id={}, dst_prefix={})",
+                    p.table_id, p.dst_prefix
+                ));
+            }
         }
         Ok(())
     }
 }
 
+/// Strictly parses a canonical IPv4 CIDR (rejects non-zero host bits like `10.99.4.1/24`).
 pub fn parse_ipv4_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), String> {
     let (ip_s, len_s) = cidr
         .split_once('/')
@@ -218,12 +308,23 @@ pub fn parse_ipv4_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), String> {
     if len > 32 {
         return Err(format!("prefix length {len} > 32 in '{cidr}'"));
     }
+    let mask = if len == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - len)
+    };
+    let raw = u32::from(ip);
+    if (raw & !mask) != 0 {
+        return Err(format!(
+            "non-canonical CIDR '{cidr}': host bits must be zero"
+        ));
+    }
     Ok((ip, len))
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TeEvent {
-    pub ts_unix_s: u64,
+    pub ts_unix_ms: u64,
     pub node: String,
     pub policy: String,
     pub color: u8,
@@ -233,4 +334,16 @@ pub struct TeEvent {
     pub new_hops: Vec<u16>,
     pub old_cost_ms: Option<f64>,
     pub new_cost_ms: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_cidr_rejects_host_bits() {
+        assert!(parse_ipv4_cidr("10.99.4.0/24").is_ok());
+        assert!(parse_ipv4_cidr("10.99.4.20/32").is_ok());
+        assert!(parse_ipv4_cidr("10.99.4.1/24").is_err());
+    }
 }

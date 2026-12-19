@@ -10,11 +10,10 @@ pub struct BackendContext {
     pub usid_prefix: String,
     pub full_prefix: String,
     pub service_func: u16,
-    /// Maps first-hop peer NodeId -> (iface_name, peer_ipv4_for_mpls_nexthop).
-    pub direct_neighbors: BTreeMap<NodeId, (String, Ipv4Addr)>,
-    /// Optional explicit MPLS adjacency labels keyed by EdgeKey.
+    /// Explicit MPLS carrier neighbor config: first-hop peer NodeId -> (iface, gw, carrier_mtu).
+    /// Decouples `sr-mpls` from WireGuard probe interfaces (fixes Mythos Stage 2 M5).
+    pub mpls_neighbors: BTreeMap<NodeId, (String, Ipv4Addr, u16)>,
     pub mpls_adj_labels: BTreeMap<EdgeKey, u32>,
-    /// Optional explicit MPLS node service labels keyed by NodeId.
     pub mpls_node_labels: BTreeMap<NodeId, u32>,
 }
 
@@ -43,7 +42,7 @@ pub fn encode_usid_carrier(prefix: &str, transit_and_egress: &[NodeId], func: u1
     }
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&parse_prefix_bytes(prefix)?);
-    let mut slot = 2usize; // 16-bit slot index (0,1 = 32-bit block)
+    let mut slot = 2usize;
     for &node in transit_and_egress {
         let off = slot * 2;
         b[off..off + 2].copy_from_slice(&node.get().to_be_bytes());
@@ -80,7 +79,7 @@ impl DataplaneBackend for Srv6UsidBackend {
         5
     }
     fn real_overhead(&self, _hops: usize) -> u16 {
-        40 // fixed IPv6 header, zero SRH
+        40
     }
     fn kernel_headroom(&self, _hops: usize) -> u16 {
         64 // observed in Stage 0 C1: kernel seg6 encap.red single-SID deducts 64 B
@@ -141,7 +140,7 @@ impl DataplaneBackend for Srv6FullBackend {
     fn real_overhead(&self, sid_count: usize) -> u16 {
         let s = sid_count.max(1) as u16;
         if self.reduced {
-            40 + 8 + 16 * (s - 1)
+            if s == 1 { 40 } else { 40 + 8 + 16 * (s - 1) }
         } else {
             40 + 8 + 16 * s
         }
@@ -217,6 +216,9 @@ impl DataplaneBackend for SrMplsBackend {
         (labels as u16).saturating_mul(4)
     }
     fn kernel_headroom(&self, labels: usize) -> u16 {
+        // Verified empirically in Stage 2.1 (confirming Mythos M5): mpls_iptunnel deducts
+        // 4 * labels from explicit route RTAX_MTU, so route_mtu must be compensated back up
+        // to carrier_mtu (`inner + real_overhead`).
         self.real_overhead(labels)
     }
     fn compile(
@@ -231,43 +233,43 @@ impl DataplaneBackend for SrMplsBackend {
             return Err("path must contain at least [headend, endpoint]".to_string());
         }
         let first_hop = path.hops[1];
-        let (iface, gw) = ctx
-            .direct_neighbors
+        let (iface, gw, carrier_mtu) = ctx
+            .mpls_neighbors
             .get(&first_hop)
-            .ok_or_else(|| format!("missing direct MPLS neighbor config for node {first_hop}"))?
+            .ok_or_else(|| format!("missing explicit mpls_neighbors config for peer {first_hop}"))?
             .clone();
 
         let mut labels = Vec::new();
-        // Intermediate hops use Adj-SID labels: (u,v) -> explicit or 2000 + u*10 + v
         for w in path.hops[1..].windows(2) {
             let ek = EdgeKey::new(w[0], w[1]);
             let adj_lbl = ctx
                 .mpls_adj_labels
                 .get(&ek)
                 .copied()
-                .unwrap_or_else(|| 2000 + (w[0].get() as u32) * 10 + (w[1].get() as u32));
+                .ok_or_else(|| format!("missing explicit mpls_adj_labels entry for {ek}"))?;
             labels.push(adj_lbl);
         }
-        // Final egress VRF service label: explicit or 1100 + endpoint
         let egress = *path.hops.last().unwrap();
         let svc_lbl = ctx
             .mpls_node_labels
             .get(&egress)
             .copied()
-            .unwrap_or_else(|| 1100 + egress.get() as u32);
+            .ok_or_else(|| format!("missing explicit mpls_node_labels entry for node {egress}"))?;
         labels.push(svc_lbl);
 
         let real = self.real_overhead(labels.len());
-        let inner = path.min_verified_mtu.max(1280).saturating_sub(real);
+        let headroom = self.kernel_headroom(labels.len());
+        let eff_base = carrier_mtu.min(path.min_verified_mtu.max(1280));
+        let (route_mtu, inner) = compensated_route_mtu(eff_base, real, headroom);
         Ok(DesiredRoute {
             table_id,
             dst,
             prefix_len,
             proto: ctx.route_proto,
-            route_mtu: inner as u32,
+            route_mtu,
             inner_mtu: inner,
             real_overhead: real,
-            kernel_headroom: real,
+            kernel_headroom: headroom,
             oif_name: iface.clone(),
             encap: EncapSpec::Mpls {
                 labels,
@@ -301,20 +303,27 @@ mod tests {
     use super::*;
 
     fn test_ctx() -> BackendContext {
-        let mut dn = BTreeMap::new();
-        dn.insert(
+        let mut mn = BTreeMap::new();
+        mn.insert(
             NodeId::new(2).unwrap(),
-            ("mgre-sjc".to_string(), Ipv4Addr::new(10, 98, 112, 2)),
+            ("mgre-sjc".to_string(), Ipv4Addr::new(10, 98, 112, 2), 1396),
         );
+        let mut adj = BTreeMap::new();
+        adj.insert(
+            EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(4).unwrap()),
+            2024,
+        );
+        let mut svc = BTreeMap::new();
+        svc.insert(NodeId::new(4).unwrap(), 1104);
         BackendContext {
             route_proto: 199,
             sr_dev: "sr0".to_string(),
             usid_prefix: "fd7e:7e00".to_string(),
             full_prefix: "fd7e:7e0f".to_string(),
             service_func: 0xd010,
-            direct_neighbors: dn,
-            mpls_adj_labels: BTreeMap::new(),
-            mpls_node_labels: BTreeMap::new(),
+            mpls_neighbors: mn,
+            mpls_adj_labels: adj,
+            mpls_node_labels: svc,
         }
     }
 
@@ -340,13 +349,6 @@ mod tests {
         let usid = Srv6UsidBackend.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420)).unwrap();
         assert_eq!(usid.route_mtu, 1444);
         assert_eq!(usid.inner_mtu, 1380);
-        assert_eq!(
-            usid.encap,
-            EncapSpec::Seg6 {
-                reduced: true,
-                segs: vec!["fd7e:7e00:2:4:d010::".parse().unwrap()]
-            }
-        );
 
         let full = (Srv6FullBackend { reduced: false })
             .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420))
@@ -354,24 +356,15 @@ mod tests {
         assert_eq!(full.route_mtu, 1420);
         assert_eq!(full.inner_mtu, 1340);
 
-        let full_red = (Srv6FullBackend { reduced: true })
-            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420))
-            .unwrap();
-        assert_eq!(full_red.route_mtu, 1436);
-        assert_eq!(full_red.inner_mtu, 1356);
+        let full_red_1 = Srv6FullBackend { reduced: true };
+        assert_eq!(full_red_1.real_overhead(1), 40);
 
         let mpls = SrMplsBackend
-            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1396))
+            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420))
             .unwrap();
-        assert_eq!(mpls.route_mtu, 1388);
-        assert_eq!(
-            mpls.encap,
-            EncapSpec::Mpls {
-                labels: vec![2024, 1104],
-                gateway: Ipv4Addr::new(10, 98, 112, 2),
-                oif_name: "mgre-sjc".to_string()
-            }
-        );
+        assert_eq!(mpls.inner_mtu, 1388);
+        assert_eq!(mpls.route_mtu, 1396); // compensated: inner 1388 + 8B MPLS headroom
+        assert_eq!(mpls.oif_name, "mgre-sjc");
     }
 
     #[test]

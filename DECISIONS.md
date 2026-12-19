@@ -50,3 +50,22 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 - Target steady-state RSS on 1 GB cloud micro instances: `8–15 MB` (`MemoryHigh=24M`, `MemoryMax=30M`). *(Measured in Stage 1: static `musl` `te-probe v2` runs at ~`1.0–1.1 MB` RSS and `0.3%–0.4%` CPU with `Threads=1`.)*
 - Single-threaded `tokio` (`current_thread`), bounded channels, fixed-size probe buffers. *(Note: `MALLOC_ARENA_MAX=1` applies to `glibc`, not static `musl` builds.)*
 - **Stage 1 Implementation Deviation (recorded for traceability):** Replaced `nix`, `hyper`, and `prometheus-client` with minimal direct `libc` bindings, a bounded HTTP/1.1 responder, and grouped Prometheus text exposition to keep static binaries `< 1.1 MB` and RSS `~1 MB`.
+
+---
+
+# ADR-002: Stage 2 Implementation Deviations & Timing Contract (2026-12-20)
+
+- **Status:** Accepted (following Mythos Stage 2 review)
+
+## Decisions
+
+1. **Direct Netlink & In-House CSPF (replacing `rtnetlink` / `petgraph`):**
+   - Implemented pure-Rust `AF_NETLINK` `NETLINK_ROUTE` encoding/decoding/verification (with `SO_RCVTIMEO`, `nlmsg_seq` matching, `NETLINK_GET_STRICT_CHK`-ready frame validation, and `rollback_all`) plus exact Bhandari/Suurballe node-splitting, two-phase Widest-Path, and hop-bounded Bellman-Ford directly in `te-dataplane` and `te-cspf`.
+   - Result: zero heavy crate dependencies; full `te-agent` static `musl` binary is `1.18 MB` (`x86_64`) / `1.00 MB` (`aarch64`) with **`1.2–1.4 MB` steady-state RSS**.
+2. **Route Protocol Ownership (`proto 199`):**
+   - Replaced `186` (aliased as `bgp` in Debian/Proxmox `/usr/share/iproute2/rt_protos`) with unassigned **`199`**. `AgentConfig::validate` rejects `<= 15`, `42` (`babel`), and `186..=192`.
+3. **Switching Time Contract Clarification:**
+   - **Non-failure latency optimization** (EWMA `alpha=0.2` over 1s window mins + `confirm_ticks=3` + hold-down): target **≤ 25 s** after sustained one-way shift (prevents jitter-induced flapping).
+   - **Failure failover** (local link down / probe timeout): bypasses hold-down, hysteresis, and negative-cycle freeze immediately; target `< 1 s` (Color 10/20) and `< 300 ms` (Color 30 with precomputed backup).
+4. **Stage 2.1 Hardening:**
+   - Mandatory two-phase commit (`propose()` → `install_route()` + `verify_route()` → `commit_install()`), 10 s periodic dataplane audit/self-healing, orphan route cleanup on startup reconciliation, `te-agent --rollback`, and explicit `mpls_neighbors` / `mpls_adj_labels` / `mpls_node_labels` for `sr-mpls`.
