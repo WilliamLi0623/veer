@@ -1,0 +1,19 @@
+[Unit]
+Description=sr-asymmetric-te Stage 1 one-way telemetry probe (te-probe)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/te-probe --config /etc/srv6-lab/probe.toml
+Restart=on-failure
+RestartSec=2
+Environment=MALLOC_ARENA_MAX=1
+MemoryHigh=24M
+MemoryMax=30M
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
