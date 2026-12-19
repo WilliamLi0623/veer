@@ -1,38 +1,61 @@
-# sr-asymmetric-te
+# README — `sr-asymmetric-te`
 
-> **EtherGuard-inspired asymmetric single-way latency Traffic Engineering** with a lightweight **Rust** control plane and **Linux kernel** pluggable data planes (**SRv6 uSID**, **SRv6 full SRH**, and **SR-MPLS**).
+Pluggable, lightweight Linux kernel **Asymmetric Segment Routing Traffic Engineering** daemon written in pure Rust (`MIT OR Apache-2.0`, clean-room design).
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+Measures true **one-way asymmetric latency, jitter, packet loss, and residual bandwidth** via authenticated in-band probes + gauge-fixing LSA flooding, runs headend-local CSPF across 3 TE Colors, and programs Linux kernel data planes through a single `trait DataplaneBackend` abstraction.
 
-## Overview
+## Key Features & Verified Footprint
 
-`sr-asymmetric-te` combines:
+- **3 Pluggable Kernel Data-Plane Backends** (`trait DataplaneBackend`, zero CSPF coupling):
+  - `srv6-usid` *(default)*: SRv6 NEXT-C-SID + `encap.red` single carrier (fixed 40 B overhead, no SRH, **`103.21%` of bare OCI DRG GRE throughput** — `1789.38` vs `1733.78 Mbps`).
+  - `srv6-full`: Full 128-bit SID + SRH (RFC 8754 / 8986), supporting `service_chain_sids` with automatic MTU recomputation.
+  - `sr-mpls`: SR-MPLS over GRE (`mpls_router` / `mpls_iptunnel`) with explicit `mpls_neighbors` and label validation.
+- **3 TE Colors**:
+  - **Color 10 (`min-latency`)**: Directed hop-bounded Bellman-Ford on asymmetric one-way delay with soft loss/negative-cycle fallback.
+  - **Color 20 (`widest-path`)**: Two-phase exact Widest-Path (max bottleneck capacity, tie-break by min latency), proven to avoid a live 50M edge (`112 Mbps` sender).
+  - **Color 30 (`disjoint-pair`)**: True Bhandari/Suurballe node-disjoint pair with pre-installed probe tables and **20 ms BLAKE3-MAC S-BFD keepalive** (`fast_e2e_sbfd_failover` on silent E2E blackhole: `p95 = 280.51 ms`, 15 s zero oscillation, 10 s recovery hold).
+- **eBPF Data-Plane Enhancements (`ebpf/`, `crates/te-ebpf`)**:
+  - TCX ingress classifier (`veth-te`) with deterministic precedence (`flow_rules` -> `dscp_map` -> `lpm_rules_v4` -> default), IPv4 fragment safety, tenant SRv6/control-plane drops (`TC_ACT_SHOT`), hot rule updates in **`12.067 ms` (`0%` loss)**, and pure-Rust `SYS_bpf` with `BPF_OBJ_GET_INFO_BY_FD` ABI checking.
+  - Experimental `End.BPF` (`SEG6_LOCAL_ACTION_END_T`, `BPF_REDIRECT`, zero `bpf_skb_pull_data`), Multi-VRF (`vrf-c20`), and Service Chaining (`SJC vrf-sc table 150`).
+- **Tiny Production Footprint** (static `musl`, zero C dependencies, `Threads=1`):
+  - `te-agent`: **`1.245 MB`** (`x86_64`) / **`1.057 MB`** (`aarch64`), live RSS **`1.39–1.62 MB`** (`MemoryHigh=24M`, `MemoryMax=30M`).
+  - `te-ebpf-ctl`: **`0.401 MB`** (`x86_64`) / **`0.358 MB`** (`aarch64`).
+  - BPF map total `bytes_memlock`: **`71.6 KiB`** (`2 vCPU`) / **`233.3 KiB`** (`40 vCPU`).
+  - Prometheus series: **`789` total across 4 nodes** (`< 2000` budget); 15 s scrape bandwidth **`30.06 kbps`** (`< 100 kbps` budget).
 
-- **Clock-offset-invariant one-way latency telemetry** (derived from `KusakabeShi/EtherGuard-VPN`'s original directed-graph math, extended with `CLOCK_MONOTONIC_RAW`, linear EWMA, gauge fixing, packet loss, jitter, and residual bandwidth estimation).
-- **In-band neighbor LSA flooding + headend local CSPF** (no central PCE in the forwarding critical path; strict source routing eliminates micro-loops even during transient view divergence).
-- **Multi-class Coloring & anti-flapping**:
-  - **Color 10 (Latency-Sensitive)**: directed shortest path (Bellman-Ford on asymmetric weights).
-  - **Color 20 (Bulk Throughput)**: widest-path routing (automatically avoids low-capacity links).
-  - **Color 30 (High Reliability)**: node/edge-disjoint primary/backup paths (Suurballe) with fast failover.
-- **Pluggable Linux kernel data-plane backends** (zero userspace packet copying, `< 30 MB` RSS budget for 1 GB cloud instances):
-  - `srv6-usid` *(default)*: SRv6 NEXT-C-SID + `encap.red` single carrier (fixed 40 B overhead, no SRH extension header).
-  - `srv6-full`: Full 128-bit SID + IPv6 Segment Routing Header (SRH).
-  - `sr-mpls`: SR-MPLS over GRE (`mpls_router` / `mpls_iptunnel`).
+## Architecture & Stage History
 
-## Documentation
+| Stage | Scope | Report & Evidence | Independent Review |
+| :--- | :--- | :--- | :--- |
+| **Stage 0** | Zero-code kernel PoC, DRG matrix, 3 backends, `seg6` `RTAX_MTU` formula | [`docs/stage0-matrix.md`](docs/stage0-matrix.md) | [`stage0-mythos-review.md`](docs/reviews/stage0-mythos-review.md) |
+| **Stage 1** | `te-probe v2` one-way telemetry, gauge fixing, netlink `IFLA_STATS64`, GTSM | [`docs/stage1-telemetry.md`](docs/stage1-telemetry.md) | [`stage1-mythos-review.md`](docs/reviews/stage1-mythos-review.md) |
+| **Stage 2 / 2.1** | `te-cspf` (Suurballe, 2-phase widest), `te-dataplane`, `te-agent`, 2PC, `--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
+| **Stage 3 / 3.1** | TCX eBPF, `te-ebpf`, `End.BPF`, Multi-VRF, SC, tenant isolation, S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
+| **Stage 4** | `/v1/geomap`, VictoriaLogs shipper, Grafana Geomap, 3 alerts, runbook, 8 chaos drills | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | Pending Stage 4 Mythos review |
 
-- [DECISIONS.md](DECISIONS.md) — ADR-001 locked-in architecture decisions & isolation guardrails.
-- [docs/architecture-and-roadmap.md](docs/architecture-and-roadmap.md) — Full deep research report and Stage 0 → Stage 5 engineering roadmap.
+## Quickstart & Operations
 
-## Roadmap
+- **Decisions:** [`DECISIONS.md`](DECISIONS.md) (ADR-001, ADR-002, ADR-003)
+- **Full Roadmap:** [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md)
+- **Operations & Atomic Rollback Runbook:** [`docs/runbook.md`](docs/runbook.md)
+- **Grafana Geomap Dashboard:** [`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
+- **Alert Rules (3 focused alerts):** [`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
 
-- **Stage 0** — Zero-code Linux kernel data-plane PoC (`srv6-usid`, `srv6-full`, `sr-mpls` in isolated `netns: srv6-lab`) & underlay capability matrix.
-- **Stage 1** — Minimal Rust asymmetric one-way probe daemon (`tokio`, `socket2`, `blake3`, Prometheus `/metrics`).
-- **Stage 2** — Rust in-band LSA flooding, multi-Color CSPF solver (`petgraph`), `rtnetlink` programmer, anti-flapping state machine.
-- **Stage 3** — eBPF data-plane enhancements (`aya` TC classifier/marker, per-Color counters, optional obfuscation, multi-VRF / service chaining).
-- **Stage 4** — Production hardening, Grafana Geomap visualization, VictoriaLogs annotations, and chaos fault-injection drills.
-- **Stage 5 (Optional)** — High-PPS Linux kernel vs XDP vs VPP benchmark and bounded AI/LLM NetOps RCA controller.
+```bash
+# Build & test
+cargo test --workspace
+cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+make -C ebpf
 
-## Hygiene & Security
+# Atomic rollback of all proto 199 state
+/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+```
 
-Never commit real public IPs, Tailscale IPs, private keys, or secrets to this repository. Use placeholder addresses in examples and keep host-specific inventories under ignored `local/` paths.
+## Isolation & Security
+
+All forwarding, probes, eBPF hooks, and routes are strictly isolated inside `netns: srv6-lab` using custom `proto 199` (never modifying host routing, `prod-net`, Tailscale, or `net.netfilter.nf_hooks_lwtunnel`). No real public IPs, Tailscale IPs, keys, or PSKs are stored in this repository.
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`**. Concepts inspired by `zebra-rs`, `cradle-rs`, and `swgp-go` (clean-room implementation; zero AGPL code copied).

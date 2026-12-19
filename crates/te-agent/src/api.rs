@@ -27,6 +27,9 @@ pub struct AgentExtraCounters {
     pub rx_drops: u64,
     pub ebpf_read_errors: u64,
     pub locator_repair_errors: u64,
+    pub event_ship_ok: u64,
+    pub event_ship_errors: u64,
+    pub event_ship_drops: u64,
     pub sbfd: Vec<SbfdMetricsSnapshot>,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,8 +62,113 @@ pub struct PolicyPathSnapshot {
 pub struct RenderedApi {
     pub metrics_text: String,
     pub graph_json: String,
+    pub geomap_json: String,
     pub paths_json: String,
     pub events_jsonl: String,
+}
+
+#[derive(Serialize)]
+struct GeomapNode {
+    id: u16,
+    name: String,
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Serialize)]
+struct GeomapEdge {
+    src: u16,
+    dst: u16,
+    src_lat: f64,
+    src_lon: f64,
+    dst_lat: f64,
+    dst_lon: f64,
+    delay_ms: f64,
+    jitter_ms: f64,
+    loss_long: f64,
+    capacity_mbps: f64,
+    residual_mbps: f64,
+    link_down: bool,
+}
+
+#[derive(Serialize)]
+struct GeomapActiveRoute<'a> {
+    policy: &'a str,
+    color: u8,
+    hops: &'a [u16],
+    sid_stack: &'a str,
+    cost_ms: f64,
+    using_backup: bool,
+}
+
+#[derive(Serialize)]
+struct GeomapFrame<'a> {
+    headend: u16,
+    nodes: Vec<GeomapNode>,
+    edges: Vec<GeomapEdge>,
+    active_routes: Vec<GeomapActiveRoute<'a>>,
+}
+
+fn build_geomap_json(
+    telemetry: &TelemetrySnapshot,
+    paths: &[PolicyPathSnapshot],
+    coords: &std::collections::BTreeMap<String, [f64; 2]>,
+) -> String {
+    let nodes: Vec<GeomapNode> = telemetry
+        .node_names
+        .iter()
+        .map(|(nid, name)| {
+            let [lat, lon] = coords
+                .get(&nid.get().to_string())
+                .copied()
+                .unwrap_or([0.0, 0.0]);
+            GeomapNode {
+                id: nid.get(),
+                name: name.clone(),
+                lat,
+                lon,
+            }
+        })
+        .collect();
+    let mut edges = Vec::new();
+    if let Some(ref sol) = telemetry.solution {
+        for (k, e) in &sol.edges {
+            let [slat, slon] = coords.get(&k.src.get().to_string()).copied().unwrap_or([0.0, 0.0]);
+            let [dlat, dlon] = coords.get(&k.dst.get().to_string()).copied().unwrap_or([0.0, 0.0]);
+            edges.push(GeomapEdge {
+                src: k.src.get(),
+                dst: k.dst.get(),
+                src_lat: slat,
+                src_lon: slon,
+                dst_lat: dlat,
+                dst_lon: dlon,
+                delay_ms: e.delay_ms,
+                jitter_ms: e.jitter_ms,
+                loss_long: e.loss_long,
+                capacity_mbps: e.capacity_mbps,
+                residual_mbps: e.residual_mbps,
+                link_down: e.link_down,
+            });
+        }
+    }
+    let active_routes: Vec<GeomapActiveRoute<'_>> = paths
+        .iter()
+        .map(|p| GeomapActiveRoute {
+            policy: &p.name,
+            color: p.color,
+            hops: &p.active_hops,
+            sid_stack: &p.summary,
+            cost_ms: p.active_cost_ms,
+            using_backup: p.using_backup,
+        })
+        .collect();
+    serde_json::to_string(&GeomapFrame {
+        headend: telemetry.node_id,
+        nodes,
+        edges,
+        active_routes,
+    })
+    .unwrap_or_else(|_| "{}".to_string())
 }
 
 fn prom_escape(s: &str) -> String {
@@ -80,6 +188,7 @@ pub fn build_rendered_api(
     events: &[TeEvent],
     extra: &AgentExtraCounters,
     ebpf: Option<&EbpfMetricsSnapshot>,
+    coords: &std::collections::BTreeMap<String, [f64; 2]>,
 ) -> RenderedApi {
     let mut out = render_prometheus(telemetry);
     let _ = writeln!(
@@ -106,6 +215,21 @@ pub fn build_rendered_api(
         out,
         "# HELP te_locator_repair_errors_total Failed static IPv6 locator route repairs.\n# TYPE te_locator_repair_errors_total counter\nte_locator_repair_errors_total {}",
         extra.locator_repair_errors
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_event_ship_ok_total Events delivered to VictoriaLogs sink.\n# TYPE te_event_ship_ok_total counter\nte_event_ship_ok_total {}",
+        extra.event_ship_ok
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_event_ship_errors_total Failed VictoriaLogs event deliveries.\n# TYPE te_event_ship_errors_total counter\nte_event_ship_errors_total {}",
+        extra.event_ship_errors
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_event_ship_drops_total Events dropped due to full shipper channel.\n# TYPE te_event_ship_drops_total counter\nte_event_ship_drops_total {}",
+        extra.event_ship_drops
     );
     if !extra.sbfd.is_empty() {
         let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
@@ -214,6 +338,7 @@ pub fn build_rendered_api(
     RenderedApi {
         metrics_text: out,
         graph_json: render_graph_json(telemetry),
+        geomap_json: build_geomap_json(telemetry, paths, coords),
         paths_json: serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string()),
         events_jsonl,
     }
@@ -269,6 +394,7 @@ pub async fn serve_agent_http(
             let (status, ctype, body) = match (method, path) {
                 ("GET" | "HEAD", "/metrics") => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", snap.metrics_text.as_str()),
                 ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => ("200 OK", "application/json", snap.graph_json.as_str()),
+                ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => ("200 OK", "application/json", snap.geomap_json.as_str()),
                 ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => ("200 OK", "application/json", snap.paths_json.as_str()),
                 ("GET" | "HEAD", "/v1/events") => ("200 OK", "application/x-ndjson", snap.events_jsonl.as_str()),
                 ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => (

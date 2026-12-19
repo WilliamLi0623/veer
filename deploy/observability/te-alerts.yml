@@ -1,0 +1,34 @@
+# Strictly 3 anti-fatigue alert rules per sr-asymmetric-te Stage 4 roadmap.
+groups:
+  - name: sr-asymmetric-te
+    interval: 30s
+    rules:
+      - alert: SrTeCycleInconsistency
+        expr: increase(te_cycle_inconsistency_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: sr-asymmetric-te
+        annotations:
+          summary: "Gauge-fixing cycle inconsistency detected on {{ $labels.instance }}"
+          description: "Directed cycle sum fell below -1.0 ms (check NTP/chrony sync or asymmetric measurement artifact). Policies fail-static unless active path fails."
+
+      - alert: SrTePolicyNoPathOrDesync
+        expr: te_policy_dataplane_in_sync == 0 or te_policy_degraded == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: sr-asymmetric-te
+        annotations:
+          summary: "SR-TE policy {{ $labels.policy }} desynced or degraded on {{ $labels.instance }}"
+          description: "Kernel route does not match controller intent (in_sync=0) or constraints were relaxed due to missing feasible path (degraded=1)."
+
+      - alert: SrTeAgentHighRss
+        expr: te_process_rss_bytes > 25165824
+        for: 5m
+        labels:
+          severity: warning
+          component: sr-asymmetric-te
+        annotations:
+          summary: "te-agent RSS exceeds 24 MiB soft limit on {{ $labels.instance }}"
+          description: "Current RSS is {{ $value | humanize1024 }}B (MemoryHigh=24M, MemoryMax=30M). Inspect active policy count and event shipper backlog."

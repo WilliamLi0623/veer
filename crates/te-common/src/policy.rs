@@ -167,6 +167,15 @@ pub struct AgentConfig {
     /// Automatically maintain static (proto 4) IPv6 locator routes across adjacency flaps.
     #[serde(default = "default_true")]
     pub manage_locator_routes: bool,
+    /// Optional VictoriaLogs JSONL ingest URL (e.g. "http://127.0.0.1:9428/insert/jsonline").
+    #[serde(default)]
+    pub victorialogs_url: Option<String>,
+    /// Optional local append-only JSONL event log path (e.g. "/var/lib/srv6-lab/events.jsonl").
+    #[serde(default)]
+    pub event_log_path: Option<String>,
+    /// Optional city-level [lat, lon] coordinates keyed by NodeId string for `/v1/geomap`.
+    #[serde(default)]
+    pub node_coords: BTreeMap<String, [f64; 2]>,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -402,6 +411,21 @@ impl AgentConfig {
         {
             return Err("fast_probe_timeout_ms must be >= 3 * fast_probe_interval_ms".to_string());
         }
+        if let Some(ref url) = self.victorialogs_url {
+            let rest = url
+                .strip_prefix("http://")
+                .ok_or_else(|| format!("victorialogs_url '{url}' must start with http://"))?;
+            let host_port = rest.split('/').next().unwrap_or("");
+            if host_port.is_empty() || !host_port.contains(':') {
+                return Err(format!("victorialogs_url '{url}' must specify host:port"));
+            }
+        }
+        for (k, &[lat, lon]) in &self.node_coords {
+            let _ = NodeId::new(k.parse::<u16>().map_err(|_| format!("bad node_coords key '{k}'"))?)?;
+            if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return Err(format!("invalid node_coords for '{k}': [{lat}, {lon}]"));
+            }
+        }
         Ok(())
     }
 }
@@ -444,6 +468,10 @@ pub struct TeEvent {
     pub reason: String,
     pub old_hops: Vec<u16>,
     pub new_hops: Vec<u16>,
+    #[serde(default)]
+    pub old_summary: String,
+    #[serde(default)]
+    pub new_summary: String,
     pub old_cost_ms: Option<f64>,
     pub new_cost_ms: f64,
 }
