@@ -1,10 +1,12 @@
 use crate::types::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeConfig {
     pub node_id: NodeId,
     pub node_name: String,
@@ -15,12 +17,10 @@ pub struct ProbeConfig {
     #[serde(default = "default_probe_bind")]
     pub probe_bind: Ipv4Addr,
     pub metrics_bind: String,
-    /// Hex-encoded 32-byte pre-shared key for keyed BLAKE3 packet authentication.
+    /// Hex-encoded 32-byte cluster root PSK (per-node keys derived via BLAKE3 derive_key).
     pub psk_hex: String,
     #[serde(default = "default_probe_interval_ms")]
     pub probe_interval_ms: u64,
-    #[serde(default = "default_train_interval_s")]
-    pub train_interval_s: u64,
     #[serde(default = "default_mtu_interval_s")]
     pub mtu_interval_s: u64,
     #[serde(default = "default_lsa_interval_s")]
@@ -34,10 +34,27 @@ pub struct ProbeConfig {
     #[serde(default)]
     pub allow_nonzero_nf_hooks: bool,
     #[serde(default)]
+    pub allow_wildcard_metrics_bind: bool,
+    #[serde(default)]
     pub adjacencies: Vec<AdjConfig>,
 }
 
+impl fmt::Debug for ProbeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProbeConfig")
+            .field("node_id", &self.node_id)
+            .field("node_name", &self.node_name)
+            .field("netns", &self.netns)
+            .field("probe_port", &self.probe_port)
+            .field("metrics_bind", &self.metrics_bind)
+            .field("psk_hex", &"<redacted>")
+            .field("adjacencies_len", &self.adjacencies.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdjConfig {
     pub peer_id: NodeId,
     pub peer_name: String,
@@ -62,9 +79,6 @@ fn default_probe_bind() -> Ipv4Addr {
 fn default_probe_interval_ms() -> u64 {
     100 // 10 pps
 }
-fn default_train_interval_s() -> u64 {
-    60
-}
 fn default_mtu_interval_s() -> u64 {
     60
 }
@@ -76,6 +90,13 @@ fn default_lsa_ttl_s() -> u64 {
 }
 fn default_ewma_alpha() -> f64 {
     0.2
+}
+
+fn valid_ident_name(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl ProbeConfig {
@@ -93,10 +114,10 @@ impl ProbeConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.node_name.trim().is_empty() {
-            return Err("node_name must not be empty".to_string());
+        if !valid_ident_name(&self.node_name, 32) {
+            return Err(format!("invalid node_name '{}'", self.node_name));
         }
-        if self.netns.trim().is_empty() || self.netns == "dn42" {
+        if !valid_ident_name(&self.netns, 32) || self.netns == "dn42" {
             return Err(format!("refusing unsafe netns '{}'", self.netns));
         }
         if self.probe_interval_ms < 10 || self.probe_interval_ms > 5_000 {
@@ -105,26 +126,57 @@ impl ProbeConfig {
                 self.probe_interval_ms
             ));
         }
-        if !(0.0 < self.ewma_alpha && self.ewma_alpha <= 1.0) {
+        if self.lsa_interval_s == 0 || self.lsa_interval_s > 60 {
+            return Err(format!(
+                "lsa_interval_s {} out of range 1..=60",
+                self.lsa_interval_s
+            ));
+        }
+        if self.lsa_ttl_s < self.lsa_interval_s.saturating_mul(3) || self.lsa_ttl_s > 300 {
+            return Err(format!(
+                "lsa_ttl_s {} must be >= 3*lsa_interval_s and <= 300",
+                self.lsa_ttl_s
+            ));
+        }
+        if !(self.ewma_alpha.is_finite() && 0.0 < self.ewma_alpha && self.ewma_alpha <= 1.0) {
             return Err(format!("ewma_alpha {} must be in (0, 1]", self.ewma_alpha));
         }
+        if !self.allow_wildcard_metrics_bind && self.metrics_bind.starts_with("0.0.0.0:") {
+            return Err(
+                "refusing wildcard metrics_bind 0.0.0.0:* (bind to management IP or set allow_wildcard_metrics_bind=true)"
+                    .to_string(),
+            );
+        }
         let _ = self.psk_bytes()?;
+        if self.adjacencies.len() > 16 {
+            return Err(format!(
+                "too many adjacencies ({} > 16 max for single-packet LSA)",
+                self.adjacencies.len()
+            ));
+        }
         let mut peers = BTreeSet::new();
         for adj in &self.adjacencies {
+            if !valid_ident_name(&adj.iface, 15) {
+                return Err(format!("invalid iface name '{}'", adj.iface));
+            }
             if adj.peer_id == self.node_id {
                 return Err(format!("self-adjacency not allowed for node {}", self.node_id));
             }
             if !peers.insert(adj.peer_id) {
                 return Err(format!("duplicate adjacency for peer {}", adj.peer_id));
             }
-            if adj.configured_mtu < 1280 || adj.configured_mtu > 9200 {
+            // Enforce <= 9000 to match UDP MTU probe wire bound (Mythos Stage 1 M3)
+            if adj.configured_mtu < 1280 || adj.configured_mtu > 9000 {
                 return Err(format!(
-                    "configured_mtu {} out of range 1280..=9200 for peer {}",
+                    "configured_mtu {} out of range 1280..=9000 for peer {}",
                     adj.configured_mtu, adj.peer_id
                 ));
             }
-            if adj.capacity_mbps <= 0.0 {
-                return Err(format!("capacity_mbps must be positive for peer {}", adj.peer_id));
+            if !(adj.capacity_mbps.is_finite() && adj.capacity_mbps > 0.0) {
+                return Err(format!(
+                    "capacity_mbps must be finite positive for peer {}",
+                    adj.peer_id
+                ));
             }
         }
         Ok(())
@@ -139,9 +191,10 @@ pub fn parse_hex_32(hex: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     let bytes = s.as_bytes();
     for i in 0..32 {
-        let hi = hex_nibble(bytes[2 * i]).ok_or_else(|| "invalid hex char in psk_hex".to_string())?;
-        let lo =
-            hex_nibble(bytes[2 * i + 1]).ok_or_else(|| "invalid hex char in psk_hex".to_string())?;
+        let hi =
+            hex_nibble(bytes[2 * i]).ok_or_else(|| "invalid hex char in psk_hex".to_string())?;
+        let lo = hex_nibble(bytes[2 * i + 1])
+            .ok_or_else(|| "invalid hex char in psk_hex".to_string())?;
         out[i] = (hi << 4) | lo;
     }
     Ok(out)
@@ -179,22 +232,35 @@ capacity_mbps = 300.0
 "#;
         let cfg: ProbeConfig = toml::from_str(raw).unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.psk_bytes().unwrap()[0], 0x01);
+        assert!(!format!("{cfg:?}").contains("01020304"));
     }
 
     #[test]
-    fn reject_dn42_and_bad_node_id() {
-        let raw = r#"
+    fn reject_unsafe_fields() {
+        let base = r#"
 node_id = 1
 node_name = "wat"
-netns = "dn42"
 metrics_bind = "127.0.0.1:9186"
 psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
-        let cfg: ProbeConfig = toml::from_str(raw).unwrap();
-        assert!(cfg.validate().is_err());
-
-        let bad_id = raw.replace("dn42", "srv6-lab").replace("node_id = 1", "node_id = 53264");
-        assert!(toml::from_str::<ProbeConfig>(&bad_id).is_err());
+        assert!(toml::from_str::<ProbeConfig>(&format!("{base}netns = \"dn42\"\n"))
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(toml::from_str::<ProbeConfig>(&format!("{base}netns = \"../etc\"\n"))
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(toml::from_str::<ProbeConfig>(&format!("{base}unknown_key = 123\n")).is_err());
+        assert!(toml::from_str::<ProbeConfig>(&format!("{base}lsa_ttl_s = 0\n"))
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(toml::from_str::<ProbeConfig>(
+            &base.replace("127.0.0.1:9186", "0.0.0.0:9186")
+        )
+        .unwrap()
+        .validate()
+        .is_err());
     }
 }

@@ -47,5 +47,6 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 - Borrow ideas and protocol concepts only from AGPL-3.0 projects (`zebra-rs`, `cradle-rs`, `swgp-go`); never copy AGPL code into this repository.
 
 ## Resource Guardrails
-- Target steady-state RSS on 1 GB cloud micro instances: `8–15 MB` (`MemoryHigh=24M`, `MemoryMax=30M`).
-- Single-threaded `tokio` (`current_thread`), bounded channels, fixed-size probe buffers, `MALLOC_ARENA_MAX=1`.
+- Target steady-state RSS on 1 GB cloud micro instances: `8–15 MB` (`MemoryHigh=24M`, `MemoryMax=30M`). *(Measured in Stage 1: static `musl` `te-probe v2` runs at ~`1.0–1.1 MB` RSS and `0.3%–0.4%` CPU with `Threads=1`.)*
+- Single-threaded `tokio` (`current_thread`), bounded channels, fixed-size probe buffers. *(Note: `MALLOC_ARENA_MAX=1` applies to `glibc`, not static `musl` builds.)*
+- **Stage 1 Implementation Deviation (recorded for traceability):** Replaced `nix`, `hyper`, and `prometheus-client` with minimal direct `libc` bindings, a bounded HTTP/1.1 responder, and grouped Prometheus text exposition to keep static binaries `< 1.1 MB` and RSS `~1 MB`.

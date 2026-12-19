@@ -3,13 +3,15 @@ mod gauge;
 mod lsa;
 mod metrics;
 mod mtu;
+mod netlink_stats;
 mod stats;
 
-use clock::mono_raw_ns;
-use gauge::{detect_clock_step_nodes, solve_gauge, DirectedObservation};
+use clock::{generate_boot_epoch, mono_raw_ns};
+use gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
 use lsa::LsaDb;
 use metrics::{serve_http, Counters, TelemetrySnapshot};
-use mtu::{run_mtu_round, MtuState};
+use mtu::{run_mtu_probe_for_adj, MtuState};
+use netlink_stats::NetnsLinkStats;
 use socket2::{Domain, Protocol, Socket, Type};
 use stats::{IfaceRateTracker, IncomingEdgeStats};
 use std::collections::BTreeMap;
@@ -18,20 +20,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use te_common::{
-    decode_packet, encode_edge_lsa, encode_mtu_probe, encode_probe, encode_train, EdgeKey,
-    EdgeLsaEntry, EdgeLsaPacket, MtuProbePacket, NodeId, Packet, ProbeConfig, ProbePacket,
-    TrainPacket,
+    decode_packet, decrement_lsa_ttl_in_place, encode_edge_lsa, encode_mtu_probe, encode_probe,
+    AdjConfig, EdgeKey, EdgeLsaEntry, EdgeLsaPacket, MtuProbePacket, NodeId, Packet, ProbeConfig,
+    ProbePacket, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use tokio::net::{TcpListener, UdpSocket};
 
-fn random_nonzero_epoch() -> u16 {
-    let mut b = [0u8; 2];
-    let _ = getrandom::getrandom(&mut b);
-    let v = u16::from_be_bytes(b);
-    if v == 0 { 1 } else { v }
-}
-
-/// Checks /proc/sys/net/netfilter/nf_hooks_lwtunnel on Linux (must stay 0 per ADR-001).
 fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -48,21 +42,23 @@ fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens a non-blocking UDP socket bound inside `netns` via a dedicated thread calling `setns`.
-/// The calling thread stays in root netns so `/metrics` binds cleanly on Tailscale.
+/// Opens ONE bound UDP socket per adjacency (with SO_BINDTODEVICE + GTSM TTL=255)
+/// AND one rtnetlink socket inside `netns` via a dedicated thread calling `setns`.
+/// Fixes Mythos Stage 1 C4 (netlink IFLA_STATS64) and M5 (SO_BINDTODEVICE + local_addr).
 #[cfg(target_os = "linux")]
-fn open_netns_udp_and_iface_stats(
+fn open_netns_resources(
     netns: &str,
-    bind_addr: SocketAddrV4,
+    adjs: &[AdjConfig],
+    probe_port: u16,
     so_timestamping: bool,
-    ifaces: Vec<String>,
-) -> Result<(std::net::UdpSocket, BTreeMap<String, std::fs::File>), String> {
+) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
     let netns = netns.to_string();
-    let handle = std::thread::spawn(move || -> Result<(std::net::UdpSocket, BTreeMap<String, std::fs::File>), String> {
+    let adjs_owned = adjs.to_vec();
+    let handle = std::thread::spawn(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+        use std::os::unix::io::AsRawFd;
         let ns_path = format!("/run/netns/{netns}");
         let ns_file = std::fs::File::open(&ns_path)
             .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        use std::os::unix::io::AsRawFd;
         let rc = unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) };
         if rc != 0 {
             return Err(format!(
@@ -71,107 +67,110 @@ fn open_netns_udp_and_iface_stats(
             ));
         }
 
-        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| format!("socket() failed: {e}"))?;
-        sock.set_reuse_address(true)
-            .map_err(|e| format!("SO_REUSEADDR failed: {e}"))?;
-        sock.set_nonblocking(true)
-            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+        let nl = NetnsLinkStats::open_in_current_netns()?;
+        let mut sockets = BTreeMap::new();
+        for adj in &adjs_owned {
+            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|e| format!("socket({}) failed: {e}", adj.iface))?;
+            sock.set_reuse_address(true)
+                .map_err(|e| format!("SO_REUSEADDR({}) failed: {e}", adj.iface))?;
+            sock.set_nonblocking(true)
+                .map_err(|e| format!("set_nonblocking({}) failed: {e}", adj.iface))?;
 
-        // Enable DF (IP_PMTUDISC_DO) so MTU probes fail cleanly with EMSGSIZE instead of fragmenting.
-        let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_MTU_DISCOVER,
-                &pmtu_do as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            eprintln!(
-                "WARN: setsockopt IP_MTU_DISCOVER=DO failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        if so_timestamping {
-            // SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE
-            let flags: libc::c_uint = (1 << 3) | (1 << 4);
+            // Bind strictly to the adjacency interface (Mythos M5).
+            let if_bytes = adj.iface.as_bytes();
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
                     libc::SOL_SOCKET,
-                    libc::SO_TIMESTAMPING,
-                    &flags as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                    libc::SO_BINDTODEVICE,
+                    if_bytes.as_ptr() as *const libc::c_void,
+                    if_bytes.len() as libc::socklen_t,
                 )
             };
             if rc != 0 {
-                eprintln!(
-                    "WARN: setsockopt SO_TIMESTAMPING failed: {}",
+                return Err(format!(
+                    "SO_BINDTODEVICE({}) failed: {}",
+                    adj.iface,
                     std::io::Error::last_os_error()
-                );
+                ));
             }
+
+            // DF bit for strict MTU probing
+            let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
+            let _ = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    &pmtu_do as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+
+            // GTSM: send TTL=255 so probes are strictly single-hop adjacency scoped.
+            let ttl_val: libc::c_int = 255;
+            let _ = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_TTL,
+                    &ttl_val as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+
+            if so_timestamping {
+                let flags: libc::c_uint =
+                    libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
+                let _ = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_TIMESTAMPING,
+                        &flags as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                    )
+                };
+            }
+
+            let bind_addr = SocketAddrV4::new(adj.local_addr, probe_port);
+            sock.bind(&SocketAddr::V4(bind_addr).into())
+                .map_err(|e| format!("bind({bind_addr}) on {} failed: {e}", adj.iface))?;
+            sockets.insert(adj.peer_id, sock.into());
         }
-
-        sock.bind(&SocketAddr::V4(bind_addr).into())
-            .map_err(|e| format!("bind({bind_addr}) inside netns {netns} failed: {e}"))?;
-
-        // Best-effort keep open handles to interface rx/tx_bytes counters inside netns.
-        let mut files = BTreeMap::new();
-        for iface in ifaces {
-            let rxp = format!("/sys/class/net/{iface}/statistics/rx_bytes");
-            let txp = format!("/sys/class/net/{iface}/statistics/tx_bytes");
-            if let Ok(f) = std::fs::File::open(&rxp) {
-                files.insert(format!("{iface}:rx"), f);
-            }
-            if let Ok(f) = std::fs::File::open(&txp) {
-                files.insert(format!("{iface}:tx"), f);
-            }
-        }
-
-        Ok((sock.into(), files))
+        Ok((sockets, nl))
     });
-
     handle
         .join()
         .map_err(|_| "netns helper thread panicked".to_string())?
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_netns_udp_and_iface_stats(
+fn open_netns_resources(
     _netns: &str,
-    bind_addr: SocketAddrV4,
+    adjs: &[AdjConfig],
+    probe_port: u16,
     _so_timestamping: bool,
-    _ifaces: Vec<String>,
-) -> Result<(std::net::UdpSocket, BTreeMap<String, std::fs::File>), String> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("socket() failed: {e}"))?;
-    sock.set_nonblocking(true)
-        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
-    sock.bind(&SocketAddr::V4(bind_addr).into())
-        .map_err(|e| format!("bind({bind_addr}) failed: {e}"))?;
-    Ok((sock.into(), BTreeMap::new()))
+) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    let mut sockets = BTreeMap::new();
+    for adj in adjs {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| format!("socket() failed: {e}"))?;
+        sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let bind_addr = SocketAddrV4::new(adj.local_addr, probe_port);
+        sock.bind(&SocketAddr::V4(bind_addr).into())
+            .map_err(|e| e.to_string())?;
+        sockets.insert(adj.peer_id, sock.into());
+    }
+    Ok((sockets, NetnsLinkStats::open_in_current_netns()?))
 }
 
+/// Properly aligned control message buffer for SO_TIMESTAMPING (eliminates UB from Mythos M6).
 #[cfg(target_os = "linux")]
-fn read_sysfs_u64(file: &mut std::fs::File) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut buf = [0u8; 64];
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let n = file.read(&mut buf).ok()?;
-    std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
-}
+#[repr(C, align(8))]
+struct AlignedCmsg([u8; 256]);
 
-#[cfg(not(target_os = "linux"))]
-#[allow(dead_code)]
-fn read_sysfs_u64(_file: &mut std::fs::File) -> Option<u64> {
-    None
-}
-
-/// Receives a UDP packet on Linux with optional SO_TIMESTAMPING extraction via recvmsg.
 #[cfg(target_os = "linux")]
 async fn recv_with_timestamp(
     sock: &UdpSocket,
@@ -191,18 +190,32 @@ async fn recv_with_timestamp(
                 iov_len: buf.len(),
             };
             let mut addr_storage: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut cmsg_buf = [0u8; 256];
+            let mut cmsg_buf = AlignedCmsg([0u8; 256]);
             let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
             hdr.msg_name = &mut addr_storage as *mut _ as *mut libc::c_void;
             hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
             hdr.msg_iov = &mut iov;
             hdr.msg_iovlen = 1;
-            hdr.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-            hdr.msg_controllen = cmsg_buf.len() as _;
+            hdr.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
+            hdr.msg_controllen = cmsg_buf.0.len() as _;
 
             let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, 0) };
             if n < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if (hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC)) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated recvmsg",
+                ));
+            }
+            if hdr.msg_namelen < std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                || addr_storage.sin_family as i32 != libc::AF_INET
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected sockaddr family",
+                ));
             }
             let fallback_rx = mono_raw_ns();
             let mut rx_ns = fallback_rx;
@@ -212,14 +225,18 @@ async fn recv_with_timestamp(
                     if (*cmsg).cmsg_level == libc::SOL_SOCKET
                         && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPING
                     {
-                        let ts_ptr = libc::CMSG_DATA(cmsg) as *const libc::timespec;
-                        // Index 0 = software timestamp (realtime domain)
-                        let sw = *ts_ptr;
-                        if sw.tv_sec != 0 || sw.tv_nsec != 0 {
-                            let sw_rt = (sw.tv_sec as i64)
-                                .saturating_mul(1_000_000_000)
-                                .saturating_add(sw.tv_nsec as i64);
-                            rx_ns = clock::realtime_to_mono_raw_ns(sw_rt);
+                        let min_len = libc::CMSG_LEN(
+                            (3 * std::mem::size_of::<libc::timespec>()) as libc::c_uint,
+                        ) as usize;
+                        if (*cmsg).cmsg_len as usize >= min_len {
+                            let ts_ptr = libc::CMSG_DATA(cmsg) as *const libc::timespec;
+                            let sw: libc::timespec = std::ptr::read_unaligned(ts_ptr);
+                            if sw.tv_sec != 0 || sw.tv_nsec != 0 {
+                                let sw_rt = (sw.tv_sec as i64)
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(sw.tv_nsec as i64);
+                                rx_ns = clock::realtime_to_mono_raw_ns(sw_rt);
+                            }
                         }
                     }
                     cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
@@ -270,6 +287,27 @@ fn parse_args() -> Result<(PathBuf, bool), String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+async fn wait_shutdown_signal() {
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn wait_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 fn main() -> Result<(), String> {
     let (cfg_path, override_so_ts) = parse_args()?;
     let mut cfg = ProbeConfig::from_file(&cfg_path)?;
@@ -279,12 +317,9 @@ fn main() -> Result<(), String> {
     check_nf_hooks_guardrail(cfg.allow_nonzero_nf_hooks)?;
 
     let psk = cfg.psk_bytes()?;
-    let boot_epoch = random_nonzero_epoch();
-    let ifaces: Vec<String> = cfg.adjacencies.iter().map(|a| a.iface.clone()).collect();
-    let probe_bind = SocketAddrV4::new(cfg.probe_bind, cfg.probe_port);
-
-    let (std_udp, mut sysfs_files) =
-        open_netns_udp_and_iface_stats(&cfg.netns, probe_bind, cfg.so_timestamping, ifaces)?;
+    let mut boot_epoch = generate_boot_epoch()?;
+    let (std_sockets, mut nl_stats) =
+        open_netns_resources(&cfg.netns, &cfg.adjacencies, cfg.probe_port, cfg.so_timestamping)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -293,8 +328,12 @@ fn main() -> Result<(), String> {
         .map_err(|e| format!("failed to build tokio current_thread runtime: {e}"))?;
 
     rt.block_on(async move {
-        let udp = UdpSocket::from_std(std_udp)
-            .map_err(|e| format!("UdpSocket::from_std failed: {e}"))?;
+        let mut adj_sockets: BTreeMap<NodeId, Arc<UdpSocket>> = BTreeMap::new();
+        for (peer_id, std_s) in std_sockets {
+            let s = UdpSocket::from_std(std_s)
+                .map_err(|e| format!("UdpSocket::from_std({peer_id}) failed: {e}"))?;
+            adj_sockets.insert(peer_id, Arc::new(s));
+        }
         let http_listener = TcpListener::bind(&cfg.metrics_bind)
             .await
             .map_err(|e| format!("failed to bind metrics {}: {e}", cfg.metrics_bind))?;
@@ -313,7 +352,10 @@ fn main() -> Result<(), String> {
                 .insert((adj.peer_id, adj.iface.clone()), adj.configured_mtu);
             counters
                 .adj_effective_mtu
-                .insert((adj.peer_id, adj.iface.clone()), adj.configured_mtu.min(1500));
+                .insert((adj.peer_id, adj.iface.clone()), 1280);
+            counters
+                .adj_mtu_verified
+                .insert((adj.peer_id, adj.iface.clone()), false);
         }
 
         let shared_state = Arc::new(RwLock::new(TelemetrySnapshot {
@@ -324,30 +366,50 @@ fn main() -> Result<(), String> {
             solution: None,
             counters: counters.clone(),
         }));
-
         let http_state = Arc::clone(&shared_state);
         tokio::spawn(async move {
             let _ = serve_http(http_listener, http_state).await;
         });
 
+        // Multiplex all per-adjacency sockets onto one bounded mpsc channel.
+        let (rx_tx, mut rx_ch) =
+            tokio::sync::mpsc::channel::<(NodeId, Vec<u8>, i64)>(256);
+        for adj in &cfg.adjacencies {
+            let sock = Arc::clone(&adj_sockets[&adj.peer_id]);
+            let tx = rx_tx.clone();
+            let peer_id = adj.peer_id;
+            let expected_ip = adj.remote_addr;
+            let use_so_ts = cfg.so_timestamping;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 9024];
+                loop {
+                    let Ok((n, src_addr, rx_ns)) = recv_with_timestamp(&sock, &mut buf, use_so_ts).await else {
+                        continue;
+                    };
+                    // Strict source IP check matching configured adjacency (Mythos M5).
+                    if src_addr.ip() != expected_ip {
+                        continue;
+                    }
+                    let _ = tx.try_send((peer_id, buf[..n].to_vec(), rx_ns));
+                }
+            });
+        }
+        drop(rx_tx);
+
         eprintln!(
-            "te-probe started: node={}({}) netns={} probe={} metrics={} epoch={} so_ts={}",
-            cfg.node_name,
-            cfg.node_id,
-            cfg.netns,
-            probe_bind,
-            cfg.metrics_bind,
-            boot_epoch,
-            cfg.so_timestamping
+            "te-probe v2 started: node={}({}) netns={} port={} metrics={} epoch={} so_ts={}",
+            cfg.node_name, cfg.node_id, cfg.netns, cfg.probe_port, cfg.metrics_bind, boot_epoch, cfg.so_timestamping
         );
 
         let mut incoming: BTreeMap<NodeId, IncomingEdgeStats> = BTreeMap::new();
         let mut tx_seq: BTreeMap<NodeId, u64> = BTreeMap::new();
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
+        let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.lsa_ttl_s);
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
-        let mut train_id: u32 = 0;
+        let mut startup_ticks: u64 = 0;
+        let mut last_lsa_sec: u64 = 0;
 
         let mut probe_tick = tokio::time::interval(Duration::from_millis(cfg.probe_interval_ms));
         probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -355,20 +417,18 @@ fn main() -> Result<(), String> {
         sec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut mtu_tick = tokio::time::interval(Duration::from_secs(cfg.mtu_interval_s.max(10)));
         mtu_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut train_tick = tokio::time::interval(Duration::from_secs(cfg.train_interval_s.max(15)));
-        train_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut recv_buf = vec![0u8; 9200];
+        let shutdown = wait_shutdown_signal();
+        tokio::pin!(shutdown);
 
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    eprintln!("te-probe shutting down on ctrl-c");
+                _ = &mut shutdown => {
+                    eprintln!("te-probe v2 shutting down cleanly");
                     break;
                 }
-                res = recv_with_timestamp(&udp, &mut recv_buf, cfg.so_timestamping) => {
-                    let Ok((n, _src_addr, rx_ns)) = res else { continue };
-                    let pkt = match decode_packet(&recv_buf[..n], &psk) {
+                Some((from_peer, data, rx_ns)) = rx_ch.recv() => {
+                    let pkt = match decode_packet(&data, &psk) {
                         Ok(p) => p,
                         Err(_) => {
                             counters.auth_failures += 1;
@@ -377,34 +437,46 @@ fn main() -> Result<(), String> {
                     };
                     match pkt {
                         Packet::Probe(p) => {
-                            if p.dst != cfg.node_id { continue; }
+                            // Strictly enforce adjacency binding (Mythos M5).
+                            if p.src != from_peer || p.dst != cfg.node_id {
+                                counters.auth_failures += 1;
+                                continue;
+                            }
                             let st = incoming
                                 .entry(p.src)
-                                .or_insert_with(|| IncomingEdgeStats::new(cfg.ewma_alpha));
+                                .or_insert_with(|| IncomingEdgeStats::new(cfg.ewma_alpha, cfg.probe_interval_ms));
                             let prev_resets = st.epoch_resets;
-                            if !st.record_probe(p.boot_epoch, p.seq, p.tx_mono_raw_ns, rx_ns) {
-                                counters.replay_drops += 1;
+                            let prev_stale = st.stale_epoch_drops;
+                            if !st.record_probe(
+                                p.boot_epoch,
+                                p.seq,
+                                p.tx_mono_raw_ns,
+                                rx_ns,
+                                boot_epoch,
+                                p.echo_peer_epoch,
+                                p.echo_seq,
+                                p.echo_dwell_ns,
+                            ) {
+                                if st.stale_epoch_drops > prev_stale {
+                                    counters.stale_epoch_drops += 1;
+                                } else {
+                                    counters.replay_drops += 1;
+                                }
                             }
                             if st.epoch_resets > prev_resets {
                                 *counters.peer_epoch_resets.entry(p.src).or_insert(0) += 1;
                             }
                         }
-                        Packet::Train(t) => {
-                            if t.dst != cfg.node_id { continue; }
-                            let st = incoming
-                                .entry(t.src)
-                                .or_insert_with(|| IncomingEdgeStats::new(cfg.ewma_alpha));
-                            st.record_train_pkt(t.train_id, usize::from(t.total_len), rx_ns);
-                        }
                         Packet::MtuProbe(mp) => {
-                            if mp.dst != cfg.node_id { continue; }
+                            if mp.src != from_peer || mp.dst != cfg.node_id {
+                                continue;
+                            }
                             if mp.is_ack {
                                 if let Some(st) = mtu_states.get_mut(&mp.src) {
-                                    st.on_ack(mp.seq, mp.probe_size);
-                                    if let Some(adj) = adj_map.get(&mp.src) {
-                                        counters
-                                            .adj_effective_mtu
-                                            .insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
+                                    if st.on_ack(boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
+                                        let adj = &adj_map[&mp.src];
+                                        counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
+                                        counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), st.verified);
                                     }
                                 }
                             } else if let Some(adj) = adj_map.get(&mp.src) {
@@ -415,20 +487,29 @@ fn main() -> Result<(), String> {
                                     boot_epoch,
                                     seq: mp.seq,
                                     probe_size: mp.probe_size,
+                                    echo_epoch: mp.boot_epoch,
                                 };
                                 if let Ok(wire) = encode_mtu_probe(&ack, &psk) {
-                                    let _ = udp.send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                                    let _ = adj_sockets[&mp.src]
+                                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                        .await;
                                 }
                             }
                         }
-                        Packet::EdgeLsa(mut lsa) => {
-                            if lsa.origin == cfg.node_id { continue; }
-                            if lsa_db.accept(lsa.clone(), rx_ns) && lsa.ttl > 1 {
-                                lsa.ttl -= 1;
-                                if let Ok(wire) = encode_edge_lsa(&lsa, &psk) {
+                        Packet::EdgeLsa(lsa) => {
+                            if lsa.origin == cfg.node_id {
+                                continue;
+                            }
+                            if lsa_db.accept(lsa.clone(), rx_ns) {
+                                // Relay raw bytes with TTL decremented in-place (origin MAC untouched!),
+                                // skipping the neighbor we received it from (fixes Mythos M5/Minor).
+                                let mut fwd_buf = data;
+                                if decrement_lsa_ttl_in_place(&mut fwd_buf).is_some() {
                                     for adj in &cfg.adjacencies {
-                                        if adj.peer_id != lsa.origin {
-                                            let _ = udp.send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                                        if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
+                                            let _ = adj_sockets[&adj.peer_id]
+                                                .send_to(&fwd_buf, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                                .await;
                                         }
                                     }
                                 }
@@ -438,112 +519,119 @@ fn main() -> Result<(), String> {
                 }
                 _ = probe_tick.tick() => {
                     for adj in &cfg.adjacencies {
-                        let seq_entry = tx_seq.entry(adj.peer_id).or_insert(0);
-                        *seq_entry += 1;
-                        let (echo_seq, echo_off, echo_cnt, echo_epoch) = incoming
+                        let next_seq = tx_seq.get(&adj.peer_id).copied().unwrap_or(0) + 1;
+                        let now_tx = mono_raw_ns();
+                        let (echo_epoch, echo_seq, echo_dwell) = incoming
                             .get(&adj.peer_id)
-                            .and_then(|s| s.snapshot())
-                            .map(|sn| (sn.last_seq, sn.last_raw_ns, sn.rx_count as u32, sn.peer_epoch))
-                            .unwrap_or((0, 0, 0, 0));
+                            .filter(|s| s.last_seq > 0 && s.peer_epoch > 0)
+                            .map(|s| {
+                                let dwell = now_tx.saturating_sub(s.last_packet_rx_raw_ns).max(0) as u64;
+                                (s.peer_epoch, s.last_seq, dwell)
+                            })
+                            .unwrap_or((0, 0, 0));
                         let pkt = ProbePacket {
                             flags: 0,
                             src: cfg.node_id,
                             dst: adj.peer_id,
                             boot_epoch,
-                            seq: *seq_entry,
-                            tx_mono_raw_ns: mono_raw_ns(),
-                            echo_seq,
-                            echo_raw_offset_ns: echo_off,
-                            echo_rx_count: echo_cnt,
+                            seq: next_seq,
+                            tx_mono_raw_ns: now_tx,
                             echo_peer_epoch: echo_epoch,
-                            reserved: 0,
+                            echo_seq,
+                            echo_dwell_ns: echo_dwell,
                         };
                         if let Ok(wire) = encode_probe(&pkt, &psk) {
-                            let _ = udp.send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                            // Only advance seq & record TX history if send_to succeeded (Mythos M2!).
+                            if adj_sockets[&adj.peer_id]
+                                .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                .await
+                                .is_ok()
+                            {
+                                tx_seq.insert(adj.peer_id, next_seq);
+                                incoming
+                                    .entry(adj.peer_id)
+                                    .or_insert_with(|| IncomingEdgeStats::new(cfg.ewma_alpha, cfg.probe_interval_ms))
+                                    .record_tx(next_seq, now_tx);
+                            }
                         }
                     }
                 }
                 _ = mtu_tick.tick() => {
-                    run_mtu_round(&udp, cfg.node_id, boot_epoch, &psk, &cfg.adjacencies, &mut mtu_states, &mut mtu_seq).await;
                     for adj in &cfg.adjacencies {
-                        if let Some(st) = mtu_states.get(&adj.peer_id) {
-                            counters
-                                .adj_effective_mtu
-                                .insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
-                        }
-                    }
-                }
-                _ = train_tick.tick() => {
-                    train_id = train_id.wrapping_add(1).max(1);
-                    for adj in &cfg.adjacencies {
-                        let target = SocketAddrV4::new(adj.remote_addr, adj.remote_port);
-                        let pkt_len = (adj.configured_mtu.saturating_sub(28) as usize).min(1200);
-                        for idx in 0..20u8 {
-                            let tp = TrainPacket {
-                                src: cfg.node_id,
-                                dst: adj.peer_id,
-                                boot_epoch,
-                                train_id,
-                                idx,
-                                count: 20,
-                                tx_mono_raw_ns: mono_raw_ns(),
-                                total_len: pkt_len as u16,
-                            };
-                            if let Ok(wire) = encode_train(&tp, pkt_len, &psk) {
-                                let _ = udp.send_to(&wire, target).await;
-                            }
-                        }
+                        let st = mtu_states.get_mut(&adj.peer_id).unwrap();
+                        run_mtu_probe_for_adj(&adj_sockets[&adj.peer_id], cfg.node_id, boot_epoch, &psk, adj, st, &mut mtu_seq).await;
+                        counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
+                        counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), st.verified);
                     }
                 }
                 _ = sec_tick.tick() => {
+                    startup_ticks += 1;
                     let now_ns = mono_raw_ns();
                     lsa_db.expire(now_ns);
 
-                    // Update interface byte utilization trackers
-                    let mut iface_util_mbps: BTreeMap<String, f64> = BTreeMap::new();
-                    for adj in &cfg.adjacencies {
-                        let mut total_rate = 0.0;
-                        for dir in ["rx", "tx"] {
-                            let key = format!("{}:{dir}", adj.iface);
-                            if let Some(f) = sysfs_files.get_mut(&key) {
-                                if let Some(b) = read_sysfs_u64(f) {
-                                    let r = rate_trackers.entry(key).or_default().update(b, now_ns);
-                                    if r > total_rate {
-                                        total_rate = r;
-                                    }
-                                }
-                            }
+                    // Periodically re-verify nf_hooks_lwtunnel guardrail
+                    if startup_ticks.is_multiple_of(60) {
+                        if let Err(e) = check_nf_hooks_guardrail(cfg.allow_nonzero_nf_hooks) {
+                            eprintln!("ERROR: {e}");
                         }
-                        iface_util_mbps.insert(adj.iface.clone(), total_rate);
                     }
 
-                    // 1s linear EWMA update on all local incoming edges + build local LSA
+                    // Fast startup DF MTU retries until verified (fixes slow initial convergence!)
+                    if startup_ticks <= 12 && startup_ticks.is_multiple_of(2) {
+                        for adj in &cfg.adjacencies {
+                            let st = mtu_states.get_mut(&adj.peer_id).unwrap();
+                            if !st.verified {
+                                run_mtu_probe_for_adj(&adj_sockets[&adj.peer_id], cfg.node_id, boot_epoch, &psk, adj, st, &mut mtu_seq).await;
+                                counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
+                                counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), st.verified);
+                            }
+                        }
+                    }
+
+                    // Read true per-interface RX bytes from netns-bound rtnetlink socket (fixes Mythos C4!).
+                    let link_bytes = nl_stats.dump_bytes().unwrap_or_default();
+                    let mut iface_rx_mbps: BTreeMap<String, f64> = BTreeMap::new();
+                    for adj in &cfg.adjacencies {
+                        if let Some(&(rx_b, _tx_b)) = link_bytes.get(&adj.iface) {
+                            let r = rate_trackers
+                                .entry(adj.iface.clone())
+                                .or_default()
+                                .update(rx_b, now_ns);
+                            iface_rx_mbps.insert(adj.iface.clone(), r);
+                        }
+                    }
+
                     let mut local_entries = Vec::new();
                     let mut observations: BTreeMap<EdgeKey, DirectedObservation> = BTreeMap::new();
+                    let mut indep_rtts: BTreeMap<EdgeKey, i64> = BTreeMap::new();
                     let mut tick_deltas: BTreeMap<EdgeKey, i64> = BTreeMap::new();
                     let ttl_ns = (cfg.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
+                    let mut any_newly_down = false;
 
                     for adj in &cfg.adjacencies {
                         let Some(st) = incoming.get_mut(&adj.peer_id) else { continue };
-                        st.tick_1s();
-                        let Some(sn) = st.snapshot() else { continue };
+                        let was_down = st.link_down;
+                        st.tick_1s(now_ns);
+                        if !was_down && st.link_down {
+                            any_newly_down = true;
+                        }
+                        let Some(sn) = st.snapshot(now_ns) else { continue };
                         if now_ns.saturating_sub(sn.last_rx_ns) > ttl_ns {
                             continue;
                         }
                         if let Some(td) = st.last_tick_delta_ns {
                             tick_deltas.insert(EdgeKey::new(adj.peer_id, cfg.node_id), td);
                         }
-                        let used = iface_util_mbps.get(&adj.iface).copied().unwrap_or(0.0);
-                        let residual = (adj.capacity_mbps - used).max(0.0);
-                        let eff_mtu = mtu_states
-                            .get(&adj.peer_id)
-                            .map(|m| m.effective_mtu)
-                            .unwrap_or(adj.configured_mtu);
-                        if sn.train_est_mbps > 0.0 {
-                            counters
-                                .adj_train_est_mbps
-                                .insert((adj.peer_id, cfg.node_id), sn.train_est_mbps);
+                        if let Some(irtt) = sn.indep_rtt_ns {
+                            indep_rtts.insert(EdgeKey::new(adj.peer_id, cfg.node_id), irtt);
                         }
+                        let rx_used = iface_rx_mbps.get(&adj.iface).copied().unwrap_or(0.0);
+                        let residual = (adj.capacity_mbps - rx_used).max(0.0);
+                        let mtu_st = &mtu_states[&adj.peer_id];
+                        let mut flags = 0u16;
+                        if sn.link_down { flags |= LSA_FLAG_LINK_DOWN; }
+                        if mtu_st.verified { flags |= LSA_FLAG_MTU_VERIFIED; }
+
                         observations.insert(
                             EdgeKey::new(adj.peer_id, cfg.node_id),
                             DirectedObservation {
@@ -555,70 +643,102 @@ fn main() -> Result<(), String> {
                                 loss_long: sn.loss_long,
                                 capacity_mbps: adj.capacity_mbps,
                                 residual_mbps: residual,
-                                effective_mtu: eff_mtu,
+                                effective_mtu: mtu_st.effective_mtu,
+                                mtu_verified: mtu_st.verified,
+                                link_down: sn.link_down,
                             },
                         );
                         local_entries.push(EdgeLsaEntry {
                             peer_id: adj.peer_id,
+                            flags,
                             peer_epoch: sn.peer_epoch,
                             raw_offset_ns: sn.raw_offset_ns,
                             baseline_offset_ns: sn.baseline_offset_ns,
+                            p95_offset_ns: sn.p95_offset_ns,
                             jitter_us: (sn.jitter_ms * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32,
-                            loss_ppm: (sn.loss_long * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32,
-                            capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u32::MAX as f64) as u32,
-                            residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u32::MAX as f64) as u32,
-                            effective_mtu: eff_mtu,
-                            flags: 0,
+                            loss_long_ppm: (sn.loss_long * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32,
+                            loss_short_ppm: (sn.loss_short * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32,
+                            capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
+                            residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
+                            effective_mtu: mtu_st.effective_mtu,
+                            indep_rtt_us: sn
+                                .indep_rtt_ns
+                                .map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32)
+                                .unwrap_or(0),
                         });
                     }
 
-                    // Flood local LSA to all neighbors (TTL=4 covers 4-8 node mesh)
-                    if !local_entries.is_empty() {
-                        lsa_seq += 1;
-                        let my_lsa = EdgeLsaPacket {
-                            origin: cfg.node_id,
-                            boot_epoch,
-                            lsa_seq,
-                            ttl: 4,
-                            entries: local_entries,
-                        };
-                        if let Ok(wire) = encode_edge_lsa(&my_lsa, &psk) {
-                            for adj in &cfg.adjacencies {
-                                let _ = udp.send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
-                            }
-                        }
-                    }
-
-                    // Merge remote LSA observations (never overwrite fresher local incoming observation)
+                    // Merge remote LSA observations & collect outgoing tick deltas for clock-step detection (Mythos M1/M4).
                     for (origin, e) in lsa_db.all_entries() {
                         let key = EdgeKey::new(e.peer_id, origin);
                         if key.dst == cfg.node_id {
                             continue;
                         }
+                        // Reject stale observations whose peer_epoch lags the origin's known epoch
+                        if let Some(known_ep) = lsa_db.current_epoch(e.peer_id) {
+                            if e.peer_epoch < known_ep {
+                                continue;
+                            }
+                        }
+                        if key.src == cfg.node_id {
+                            if let Some(&prev) = prev_remote_raw.get(&key) {
+                                tick_deltas.insert(key, e.raw_offset_ns.saturating_sub(prev));
+                            }
+                            prev_remote_raw.insert(key, e.raw_offset_ns);
+                        }
+                        if e.indep_rtt_us > 0 {
+                            indep_rtts
+                                .entry(key)
+                                .or_insert((e.indep_rtt_us as i64).saturating_mul(1000));
+                        }
                         observations.entry(key).or_insert(DirectedObservation {
                             raw_offset_ns: e.raw_offset_ns,
                             baseline_offset_ns: e.baseline_offset_ns,
-                            p95_offset_ns: e.raw_offset_ns,
+                            p95_offset_ns: e.p95_offset_ns,
                             jitter_ms: e.jitter_us as f64 / 1000.0,
-                            loss_short: e.loss_ppm as f64 / 1_000_000.0,
-                            loss_long: e.loss_ppm as f64 / 1_000_000.0,
+                            loss_short: e.loss_short_ppm as f64 / 1_000_000.0,
+                            loss_long: e.loss_long_ppm as f64 / 1_000_000.0,
                             capacity_mbps: e.capacity_mbps_x10 as f64 / 10.0,
                             residual_mbps: e.residual_mbps_x10 as f64 / 10.0,
                             effective_mtu: e.effective_mtu,
+                            mtu_verified: (e.flags & LSA_FLAG_MTU_VERIFIED) != 0,
+                            link_down: (e.flags & LSA_FLAG_LINK_DOWN) != 0,
                         });
                     }
 
-                    // Clock-step signature check (+delta in / -delta out on local node)
-                    for stepped_node in detect_clock_step_nodes(&tick_deltas) {
-                        if stepped_node == cfg.node_id {
+                    // Detect local clock-step (+delta in / -delta out) and bump boot_epoch so peers reset cleanly (Mythos M1).
+                    if detect_clock_step_on_node(cfg.node_id, &tick_deltas) {
+                        if let Ok(new_ep) = generate_boot_epoch() {
+                            boot_epoch = new_ep.max(boot_epoch + 1);
                             for st in incoming.values_mut() {
                                 st.reset_filters();
                             }
-                            *counters.clock_event_resets.entry(stepped_node).or_insert(0) += 1;
+                            *counters.clock_event_resets.entry(cfg.node_id).or_insert(0) += 1;
+                            eprintln!("WARN: local clock step detected; bumped boot_epoch={boot_epoch}");
                         }
                     }
 
-                    let solution = solve_gauge(&observations, cfg.node_id);
+                    // Honor configured lsa_interval_s (and flood immediately on link_down transition).
+                    if !local_entries.is_empty() && (any_newly_down || startup_ticks - last_lsa_sec >= cfg.lsa_interval_s) {
+                        last_lsa_sec = startup_ticks;
+                        lsa_seq += 1;
+                        let my_lsa = EdgeLsaPacket {
+                            origin: cfg.node_id,
+                            ttl: 4,
+                            boot_epoch,
+                            lsa_seq,
+                            entries: local_entries,
+                        };
+                        if let Ok(wire) = encode_edge_lsa(&my_lsa, &psk) {
+                            for adj in &cfg.adjacencies {
+                                let _ = adj_sockets[&adj.peer_id]
+                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                    .await;
+                            }
+                        }
+                    }
+
+                    let solution = solve_gauge(&observations, &indep_rtts);
                     if let Some(ref sol) = solution {
                         if sol.negative_cycle_detected {
                             counters.cycle_inconsistencies += 1;
@@ -629,6 +749,7 @@ fn main() -> Result<(), String> {
                     }
 
                     let mut snap = shared_state.write().unwrap();
+                    snap.boot_epoch = boot_epoch;
                     snap.solution = solution;
                     snap.counters = counters.clone();
                 }

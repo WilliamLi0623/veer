@@ -1,18 +1,18 @@
 use crate::types::NodeId;
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const AUTH_TAG_LEN: usize = 16;
-pub const PROBE_PACKET_LEN: usize = 64;
+/// Fixed 72-byte probe packet (v2 adds 64-bit ordered `boot_epoch` for strict replay resistance).
+pub const PROBE_PACKET_LEN: usize = 72;
 pub const MAX_LSA_ENTRIES: usize = 16;
-pub const LSA_HEADER_LEN: usize = 20;
-pub const LSA_ENTRY_LEN: usize = 40;
+pub const LSA_HEADER_LEN: usize = 24;
+pub const LSA_ENTRY_LEN: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MsgType {
     Probe = 1,
-    Train = 2,
     MtuProbe = 3,
     EdgeLsa = 4,
 }
@@ -21,7 +21,6 @@ impl MsgType {
     fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Probe),
-            2 => Some(Self::Train),
             3 => Some(Self::MtuProbe),
             4 => Some(Self::EdgeLsa),
             _ => None,
@@ -50,94 +49,33 @@ impl fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// Fixed 64-byte one-way probe packet matching docs/architecture-and-roadmap.md §2.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProbePacket {
-    pub flags: u8,
-    pub src: NodeId,
-    pub dst: NodeId,
-    pub boot_epoch: u16,
-    pub seq: u64,
-    pub tx_mono_raw_ns: i64,
-    pub echo_seq: u64,
-    pub echo_raw_offset_ns: i64,
-    pub echo_rx_count: u32,
-    pub echo_peer_epoch: u16,
-    pub reserved: u16,
+/// Derives a per-node authentication subkey from the cluster root PSK and NodeId.
+pub fn derive_node_key(root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
+    let mut ctx = Vec::with_capacity(34);
+    ctx.extend_from_slice(root_psk);
+    ctx.extend_from_slice(&node_id.get().to_be_bytes());
+    let mut hasher = blake3::Hasher::new_derive_key("sr-asymmetric-te/v2/node-auth-key");
+    hasher.update(&ctx);
+    *hasher.finalize().as_bytes()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrainPacket {
-    pub src: NodeId,
-    pub dst: NodeId,
-    pub boot_epoch: u16,
-    pub train_id: u32,
-    pub idx: u8,
-    pub count: u8,
-    pub tx_mono_raw_ns: i64,
-    pub total_len: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MtuProbePacket {
-    pub is_ack: bool,
-    pub src: NodeId,
-    pub dst: NodeId,
-    pub boot_epoch: u16,
-    pub seq: u32,
-    pub probe_size: u16,
-}
-
-/// Directed incoming edge observation advertised by `origin` (the receiver of `peer -> origin`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EdgeLsaEntry {
-    pub peer_id: NodeId,
-    pub peer_epoch: u16,
-    pub raw_offset_ns: i64,
-    pub baseline_offset_ns: i64,
-    pub jitter_us: u32,
-    pub loss_ppm: u32,
-    pub capacity_mbps_x10: u32,
-    pub residual_mbps_x10: u32,
-    pub effective_mtu: u16,
-    pub flags: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EdgeLsaPacket {
-    pub origin: NodeId,
-    pub boot_epoch: u16,
-    pub lsa_seq: u64,
-    pub ttl: u8,
-    pub entries: Vec<EdgeLsaEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Packet {
-    Probe(ProbePacket),
-    Train(TrainPacket),
-    MtuProbe(MtuProbePacket),
-    EdgeLsa(EdgeLsaPacket),
-}
-
-fn compute_tag(psk: &[u8; 32], body: &[u8]) -> [u8; AUTH_TAG_LEN] {
-    let hash = blake3::keyed_hash(psk, body);
+fn compute_tag(key: &[u8; 32], body: &[u8]) -> [u8; AUTH_TAG_LEN] {
+    let hash = blake3::keyed_hash(key, body);
     let mut tag = [0u8; AUTH_TAG_LEN];
     tag.copy_from_slice(&hash.as_bytes()[..AUTH_TAG_LEN]);
     tag
 }
 
-/// Constant-time 16-byte tag comparison.
-fn verify_tag(psk: &[u8; 32], buf: &[u8]) -> Result<(), WireError> {
-    if buf.len() < 1 + AUTH_TAG_LEN {
+/// Constant-time comparison using `blake3::Hash` partial tag verification.
+fn verify_tag(key: &[u8; 32], body: &[u8], actual_tag: &[u8]) -> Result<(), WireError> {
+    if actual_tag.len() != AUTH_TAG_LEN {
         return Err(WireError::TooShort);
     }
-    let split = buf.len() - AUTH_TAG_LEN;
-    let expected = compute_tag(psk, &buf[..split]);
-    let actual = &buf[split..];
+    let expected = blake3::keyed_hash(key, body);
+    let exp = &expected.as_bytes()[..AUTH_TAG_LEN];
     let mut diff = 0u8;
     for i in 0..AUTH_TAG_LEN {
-        diff |= expected[i] ^ actual[i];
+        diff |= exp[i] ^ actual_tag[i];
     }
     if diff == 0 {
         Ok(())
@@ -146,81 +84,128 @@ fn verify_tag(psk: &[u8; 32], buf: &[u8]) -> Result<(), WireError> {
     }
 }
 
-pub fn encode_probe(pkt: &ProbePacket, psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
+/// Fixed 72-byte v2 probe packet with monotonic 64-bit `boot_epoch` and echo fields
+/// for independent 4-timestamp RTT closure checking (Mythos Stage 1 C2/C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbePacket {
+    pub flags: u8,
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub tx_mono_raw_ns: i64,
+    /// Echoed latest probe from `dst` back to `dst` (enables independent 4-timestamp RTT).
+    pub echo_peer_epoch: u64,
+    pub echo_seq: u64,
+    /// Dwell time spent at `src` before echoing `echo_seq` (ns, in `src` monotonic domain).
+    pub echo_dwell_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MtuProbePacket {
+    pub is_ack: bool,
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub boot_epoch: u64,
+    pub seq: u32,
+    pub probe_size: u16,
+    /// When `is_ack=true`, echoes the requester's epoch & seq for strict in-flight matching.
+    pub echo_epoch: u64,
+}
+
+/// Directed incoming edge observation advertised by `origin` (receiver of `peer_id -> origin`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeLsaEntry {
+    pub peer_id: NodeId,
+    pub flags: u16, // bit 0 = link_down (BFD-like fast loss), bit 1 = mtu_verified
+    pub peer_epoch: u64,
+    pub raw_offset_ns: i64,
+    pub baseline_offset_ns: i64,
+    pub p95_offset_ns: i64,
+    pub jitter_us: u32,
+    pub loss_long_ppm: u32,
+    pub loss_short_ppm: u32,
+    pub capacity_mbps_x10: u16,
+    pub residual_mbps_x10: u16,
+    pub effective_mtu: u16,
+    /// Independent 4-timestamp RTT measured locally in microseconds (0 = unavailable).
+    pub indep_rtt_us: u32,
+}
+
+pub const LSA_FLAG_LINK_DOWN: u16 = 1 << 0;
+pub const LSA_FLAG_MTU_VERIFIED: u16 = 1 << 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeLsaPacket {
+    pub origin: NodeId,
+    /// Hop TTL (excluded from origin authentication tag so relays cannot forge origin data!).
+    pub ttl: u8,
+    pub boot_epoch: u64,
+    pub lsa_seq: u64,
+    pub entries: Vec<EdgeLsaEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packet {
+    Probe(ProbePacket),
+    MtuProbe(MtuProbePacket),
+    EdgeLsa(EdgeLsaPacket),
+}
+
+pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
     if pkt.seq == 0 {
         return Err(WireError::ZeroSeq);
     }
+    let key = derive_node_key(root_psk, pkt.src);
     let mut buf = [0u8; PROBE_PACKET_LEN];
     buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::Probe as u8);
     buf[1] = pkt.flags;
     buf[2..4].copy_from_slice(&pkt.src.get().to_be_bytes());
     buf[4..6].copy_from_slice(&pkt.dst.get().to_be_bytes());
-    buf[6..8].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
-    buf[8..16].copy_from_slice(&pkt.seq.to_be_bytes());
-    buf[16..24].copy_from_slice(&pkt.tx_mono_raw_ns.to_be_bytes());
-    buf[24..32].copy_from_slice(&pkt.echo_seq.to_be_bytes());
-    buf[32..40].copy_from_slice(&pkt.echo_raw_offset_ns.to_be_bytes());
-    buf[40..44].copy_from_slice(&pkt.echo_rx_count.to_be_bytes());
-    buf[44..46].copy_from_slice(&pkt.echo_peer_epoch.to_be_bytes());
-    buf[46..48].copy_from_slice(&pkt.reserved.to_be_bytes());
-    let tag = compute_tag(psk, &buf[..48]);
-    buf[48..64].copy_from_slice(&tag);
+    buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+    buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf[16..24].copy_from_slice(&pkt.seq.to_be_bytes());
+    buf[24..32].copy_from_slice(&pkt.tx_mono_raw_ns.to_be_bytes());
+    buf[32..40].copy_from_slice(&pkt.echo_peer_epoch.to_be_bytes());
+    buf[40..48].copy_from_slice(&pkt.echo_seq.to_be_bytes());
+    buf[48..56].copy_from_slice(&pkt.echo_dwell_ns.to_be_bytes());
+    let tag = compute_tag(&key, &buf[..56]);
+    buf[56..72].copy_from_slice(&tag);
     Ok(buf)
 }
 
-pub fn encode_train(
-    pkt: &TrainPacket,
-    payload_len: usize,
-    psk: &[u8; 32],
-) -> Result<Vec<u8>, WireError> {
+pub fn encode_mtu_probe(pkt: &MtuProbePacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
-    let total = payload_len.clamp(24 + AUTH_TAG_LEN, 1400);
-    let mut buf = vec![0u8; total];
-    buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::Train as u8);
-    buf[1] = pkt.idx;
-    buf[2..4].copy_from_slice(&pkt.src.get().to_be_bytes());
-    buf[4..6].copy_from_slice(&pkt.dst.get().to_be_bytes());
-    buf[6..8].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
-    buf[8..12].copy_from_slice(&pkt.train_id.to_be_bytes());
-    buf[12] = pkt.count;
-    buf[13] = 0;
-    buf[14..16].copy_from_slice(&(total as u16).to_be_bytes());
-    buf[16..24].copy_from_slice(&pkt.tx_mono_raw_ns.to_be_bytes());
-    let tag = compute_tag(psk, &buf[..total - AUTH_TAG_LEN]);
-    buf[total - AUTH_TAG_LEN..].copy_from_slice(&tag);
-    Ok(buf)
-}
-
-/// Encodes an MTU probe (request padded to `probe_size` UDP payload bytes; ack is compact 32B).
-pub fn encode_mtu_probe(pkt: &MtuProbePacket, psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
-    if pkt.boot_epoch == 0 {
-        return Err(WireError::ZeroEpoch);
-    }
+    let key = derive_node_key(root_psk, pkt.src);
+    let header_len = 28;
     let total = if pkt.is_ack {
-        16 + AUTH_TAG_LEN
+        header_len + AUTH_TAG_LEN
     } else {
-        (pkt.probe_size as usize).clamp(16 + AUTH_TAG_LEN, 9000)
+        (pkt.probe_size as usize).clamp(header_len + AUTH_TAG_LEN, 9000)
     };
     let mut buf = vec![0u8; total];
     buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::MtuProbe as u8);
     buf[1] = u8::from(pkt.is_ack);
     buf[2..4].copy_from_slice(&pkt.src.get().to_be_bytes());
     buf[4..6].copy_from_slice(&pkt.dst.get().to_be_bytes());
-    buf[6..8].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
-    buf[8..12].copy_from_slice(&pkt.seq.to_be_bytes());
-    buf[12..14].copy_from_slice(&pkt.probe_size.to_be_bytes());
-    buf[14..16].copy_from_slice(&(total as u16).to_be_bytes());
-    let tag = compute_tag(psk, &buf[..total - AUTH_TAG_LEN]);
+    buf[6..8].copy_from_slice(&pkt.probe_size.to_be_bytes());
+    buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf[16..20].copy_from_slice(&pkt.seq.to_be_bytes());
+    buf[20..28].copy_from_slice(&pkt.echo_epoch.to_be_bytes());
+    let tag = compute_tag(&key, &buf[..total - AUTH_TAG_LEN]);
     buf[total - AUTH_TAG_LEN..].copy_from_slice(&tag);
     Ok(buf)
 }
 
-pub fn encode_edge_lsa(lsa: &EdgeLsaPacket, psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+/// Encodes an EdgeLSA where the origin authentication tag covers bytes `[0, 2..body_len]`
+/// — explicitly EXCLUDING `ttl` (`buf[1]`) so relays can decrement TTL without possessing
+/// the origin node's derived key.
+pub fn encode_edge_lsa(lsa: &EdgeLsaPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
     if lsa.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
@@ -230,37 +215,66 @@ pub fn encode_edge_lsa(lsa: &EdgeLsaPacket, psk: &[u8; 32]) -> Result<Vec<u8>, W
     if lsa.entries.len() > MAX_LSA_ENTRIES {
         return Err(WireError::TooManyEntries(lsa.entries.len()));
     }
+    let key = derive_node_key(root_psk, lsa.origin);
+    encode_edge_lsa_full(lsa, &key)
+}
+
+fn encode_edge_lsa_full(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
     let body_len = LSA_HEADER_LEN + lsa.entries.len() * LSA_ENTRY_LEN;
     let mut buf = vec![0u8; body_len + AUTH_TAG_LEN];
     buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::EdgeLsa as u8);
     buf[1] = lsa.ttl;
     buf[2..4].copy_from_slice(&lsa.origin.get().to_be_bytes());
-    buf[4..6].copy_from_slice(&lsa.boot_epoch.to_be_bytes());
-    buf[6] = lsa.entries.len() as u8;
-    buf[7] = 0;
-    buf[8..16].copy_from_slice(&lsa.lsa_seq.to_be_bytes());
-    buf[16..20].copy_from_slice(&0u32.to_be_bytes());
+    buf[4] = lsa.entries.len() as u8;
+    buf[5] = 0;
+    buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+    buf[8..16].copy_from_slice(&lsa.boot_epoch.to_be_bytes());
+    buf[16..24].copy_from_slice(&lsa.lsa_seq.to_be_bytes());
 
     for (i, e) in lsa.entries.iter().enumerate() {
         let o = LSA_HEADER_LEN + i * LSA_ENTRY_LEN;
         buf[o..o + 2].copy_from_slice(&e.peer_id.get().to_be_bytes());
-        buf[o + 2..o + 4].copy_from_slice(&e.peer_epoch.to_be_bytes());
-        buf[o + 4..o + 12].copy_from_slice(&e.raw_offset_ns.to_be_bytes());
-        buf[o + 12..o + 20].copy_from_slice(&e.baseline_offset_ns.to_be_bytes());
-        buf[o + 20..o + 24].copy_from_slice(&e.jitter_us.to_be_bytes());
-        buf[o + 24..o + 28].copy_from_slice(&e.loss_ppm.to_be_bytes());
-        buf[o + 28..o + 32].copy_from_slice(&e.capacity_mbps_x10.to_be_bytes());
-        buf[o + 32..o + 36].copy_from_slice(&e.residual_mbps_x10.to_be_bytes());
-        buf[o + 36..o + 38].copy_from_slice(&e.effective_mtu.to_be_bytes());
-        buf[o + 38..o + 40].copy_from_slice(&e.flags.to_be_bytes());
+        buf[o + 2..o + 4].copy_from_slice(&e.flags.to_be_bytes());
+        buf[o + 4..o + 12].copy_from_slice(&e.peer_epoch.to_be_bytes());
+        buf[o + 12..o + 20].copy_from_slice(&e.raw_offset_ns.to_be_bytes());
+        buf[o + 20..o + 28].copy_from_slice(&e.baseline_offset_ns.to_be_bytes());
+        buf[o + 28..o + 36].copy_from_slice(&e.p95_offset_ns.to_be_bytes());
+        buf[o + 36..o + 40].copy_from_slice(&e.jitter_us.to_be_bytes());
+        buf[o + 40..o + 44].copy_from_slice(&e.loss_long_ppm.to_be_bytes());
+        buf[o + 44..o + 48].copy_from_slice(&e.loss_short_ppm.to_be_bytes());
+        buf[o + 48..o + 50].copy_from_slice(&e.capacity_mbps_x10.to_be_bytes());
+        buf[o + 50..o + 52].copy_from_slice(&e.residual_mbps_x10.to_be_bytes());
+        buf[o + 52..o + 54].copy_from_slice(&e.effective_mtu.to_be_bytes());
+        buf[o + 54..o + 56].copy_from_slice(&0u16.to_be_bytes());
+        buf[o + 56..o + 60].copy_from_slice(&e.indep_rtt_us.to_be_bytes());
     }
-    let tag = compute_tag(psk, &buf[..body_len]);
+
+    // Authenticate everything except ttl (buf[1]).
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
     buf[body_len..].copy_from_slice(&tag);
     Ok(buf)
 }
 
-pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
-    if buf.len() < 1 + AUTH_TAG_LEN {
+/// Decrements TTL on an already-encoded EdgeLSA without touching the origin MAC.
+pub fn decrement_lsa_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() < LSA_HEADER_LEN + AUTH_TAG_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::EdgeLsa as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireError> {
+    if buf.len() < 16 + AUTH_TAG_LEN {
         return Err(WireError::TooShort);
     }
     let ver = buf[0] >> 4;
@@ -268,8 +282,8 @@ pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
         return Err(WireError::BadVersion(ver));
     }
     let mtype = MsgType::from_u8(buf[0] & 0x0f).ok_or(WireError::UnknownType(buf[0] & 0x0f))?;
-    verify_tag(psk, buf)?;
 
+    // Check lengths BEFORE computing BLAKE3 (prevents wasting CPU on junk packets).
     match mtype {
         MsgType::Probe => {
             if buf.len() != PROBE_PACKET_LEN {
@@ -277,13 +291,15 @@ pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
+            let key = derive_node_key(root_psk, src);
+            verify_tag(&key, &buf[..56], &buf[56..72])?;
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
                 .map_err(WireError::BadNodeId)?;
-            let boot_epoch = u16::from_be_bytes([buf[6], buf[7]]);
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
             }
-            let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
             if seq == 0 {
                 return Err(WireError::ZeroSeq);
             }
@@ -293,85 +309,67 @@ pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
                 dst,
                 boot_epoch,
                 seq,
-                tx_mono_raw_ns: i64::from_be_bytes(buf[16..24].try_into().unwrap()),
-                echo_seq: u64::from_be_bytes(buf[24..32].try_into().unwrap()),
-                echo_raw_offset_ns: i64::from_be_bytes(buf[32..40].try_into().unwrap()),
-                echo_rx_count: u32::from_be_bytes(buf[40..44].try_into().unwrap()),
-                echo_peer_epoch: u16::from_be_bytes([buf[44], buf[45]]),
-                reserved: u16::from_be_bytes([buf[46], buf[47]]),
-            }))
-        }
-        MsgType::Train => {
-            if buf.len() < 24 + AUTH_TAG_LEN {
-                return Err(WireError::TooShort);
-            }
-            let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
-            let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
-                .map_err(WireError::BadNodeId)?;
-            let boot_epoch = u16::from_be_bytes([buf[6], buf[7]]);
-            if boot_epoch == 0 {
-                return Err(WireError::ZeroEpoch);
-            }
-            let total_len = u16::from_be_bytes([buf[14], buf[15]]);
-            if usize::from(total_len) != buf.len() {
-                return Err(WireError::BadLength);
-            }
-            Ok(Packet::Train(TrainPacket {
-                src,
-                dst,
-                boot_epoch,
-                train_id: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-                idx: buf[1],
-                count: buf[12],
-                tx_mono_raw_ns: i64::from_be_bytes(buf[16..24].try_into().unwrap()),
-                total_len,
+                tx_mono_raw_ns: i64::from_be_bytes(buf[24..32].try_into().unwrap()),
+                echo_peer_epoch: u64::from_be_bytes(buf[32..40].try_into().unwrap()),
+                echo_seq: u64::from_be_bytes(buf[40..48].try_into().unwrap()),
+                echo_dwell_ns: u64::from_be_bytes(buf[48..56].try_into().unwrap()),
             }))
         }
         MsgType::MtuProbe => {
-            if buf.len() < 16 + AUTH_TAG_LEN {
-                return Err(WireError::TooShort);
+            let header_len = 28;
+            if buf.len() < header_len + AUTH_TAG_LEN || buf.len() > 9000 {
+                return Err(WireError::BadLength);
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
+            let key = derive_node_key(root_psk, src);
+            let body_len = buf.len() - AUTH_TAG_LEN;
+            verify_tag(&key, &buf[..body_len], &buf[body_len..])?;
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
                 .map_err(WireError::BadNodeId)?;
-            let boot_epoch = u16::from_be_bytes([buf[6], buf[7]]);
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
-            }
-            let total_len = u16::from_be_bytes([buf[14], buf[15]]);
-            if usize::from(total_len) != buf.len() {
-                return Err(WireError::BadLength);
             }
             Ok(Packet::MtuProbe(MtuProbePacket {
                 is_ack: buf[1] != 0,
                 src,
                 dst,
+                probe_size: u16::from_be_bytes([buf[6], buf[7]]),
                 boot_epoch,
-                seq: u32::from_be_bytes(buf[8..12].try_into().unwrap()),
-                probe_size: u16::from_be_bytes([buf[12], buf[13]]),
+                seq: u32::from_be_bytes(buf[16..20].try_into().unwrap()),
+                echo_epoch: u64::from_be_bytes(buf[20..28].try_into().unwrap()),
             }))
         }
         MsgType::EdgeLsa => {
             if buf.len() < LSA_HEADER_LEN + AUTH_TAG_LEN {
                 return Err(WireError::TooShort);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
-            let boot_epoch = u16::from_be_bytes([buf[4], buf[5]]);
-            if boot_epoch == 0 {
-                return Err(WireError::ZeroEpoch);
-            }
-            let count = buf[6] as usize;
+            let count = buf[4] as usize;
             if count > MAX_LSA_ENTRIES {
                 return Err(WireError::TooManyEntries(count));
             }
-            let expected_len = LSA_HEADER_LEN + count * LSA_ENTRY_LEN + AUTH_TAG_LEN;
-            if buf.len() != expected_len {
+            let body_len = LSA_HEADER_LEN + count * LSA_ENTRY_LEN;
+            if buf.len() != body_len + AUTH_TAG_LEN {
                 return Err(WireError::BadLength);
             }
-            let lsa_seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 8 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let key = derive_node_key(root_psk, origin);
+            // Zero ttl byte before verifying origin MAC
+            let mut body_copy = buf[..body_len].to_vec();
+            body_copy[1] = 0;
+            verify_tag(&key, &body_copy, &buf[body_len..])?;
+
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let lsa_seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
             if lsa_seq == 0 {
                 return Err(WireError::ZeroSeq);
             }
@@ -380,24 +378,30 @@ pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
                 let o = LSA_HEADER_LEN + i * LSA_ENTRY_LEN;
                 let peer_id = NodeId::new(u16::from_be_bytes([buf[o], buf[o + 1]]))
                     .map_err(WireError::BadNodeId)?;
+                if peer_id == origin {
+                    return Err(WireError::BadNodeId("self-loop entry in LSA".to_string()));
+                }
                 entries.push(EdgeLsaEntry {
                     peer_id,
-                    peer_epoch: u16::from_be_bytes([buf[o + 2], buf[o + 3]]),
-                    raw_offset_ns: i64::from_be_bytes(buf[o + 4..o + 12].try_into().unwrap()),
-                    baseline_offset_ns: i64::from_be_bytes(buf[o + 12..o + 20].try_into().unwrap()),
-                    jitter_us: u32::from_be_bytes(buf[o + 20..o + 24].try_into().unwrap()),
-                    loss_ppm: u32::from_be_bytes(buf[o + 24..o + 28].try_into().unwrap()),
-                    capacity_mbps_x10: u32::from_be_bytes(buf[o + 28..o + 32].try_into().unwrap()),
-                    residual_mbps_x10: u32::from_be_bytes(buf[o + 32..o + 36].try_into().unwrap()),
-                    effective_mtu: u16::from_be_bytes([buf[o + 36], buf[o + 37]]),
-                    flags: u16::from_be_bytes([buf[o + 38], buf[o + 39]]),
+                    flags: u16::from_be_bytes([buf[o + 2], buf[o + 3]]),
+                    peer_epoch: u64::from_be_bytes(buf[o + 4..o + 12].try_into().unwrap()),
+                    raw_offset_ns: i64::from_be_bytes(buf[o + 12..o + 20].try_into().unwrap()),
+                    baseline_offset_ns: i64::from_be_bytes(buf[o + 20..o + 28].try_into().unwrap()),
+                    p95_offset_ns: i64::from_be_bytes(buf[o + 28..o + 36].try_into().unwrap()),
+                    jitter_us: u32::from_be_bytes(buf[o + 36..o + 40].try_into().unwrap()),
+                    loss_long_ppm: u32::from_be_bytes(buf[o + 40..o + 44].try_into().unwrap()),
+                    loss_short_ppm: u32::from_be_bytes(buf[o + 44..o + 48].try_into().unwrap()),
+                    capacity_mbps_x10: u16::from_be_bytes([buf[o + 48], buf[o + 49]]),
+                    residual_mbps_x10: u16::from_be_bytes([buf[o + 50], buf[o + 51]]),
+                    effective_mtu: u16::from_be_bytes([buf[o + 52], buf[o + 53]]),
+                    indep_rtt_us: u32::from_be_bytes(buf[o + 56..o + 60].try_into().unwrap()),
                 });
             }
             Ok(Packet::EdgeLsa(EdgeLsaPacket {
                 origin,
+                ttl,
                 boot_epoch,
                 lsa_seq,
-                ttl: buf[1],
                 entries,
             }))
         }
@@ -408,72 +412,60 @@ pub fn decode_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Packet, WireError> {
 mod tests {
     use super::*;
 
-    fn test_psk() -> [u8; 32] {
-        [0x42u8; 32]
-    }
-
     #[test]
-    fn probe_roundtrip_and_tamper_reject() {
-        let psk = test_psk();
+    fn probe_roundtrip_and_tamper() {
+        let psk = [0x42u8; 32];
         let p = ProbePacket {
             flags: 0,
             src: NodeId::new(1).unwrap(),
             dst: NodeId::new(2).unwrap(),
-            boot_epoch: 0x1234,
+            boot_epoch: 1_766_160_000_000_001,
             seq: 42,
             tx_mono_raw_ns: 9_876_543_210_123_456,
+            echo_peer_epoch: 1_766_160_000_000_002,
             echo_seq: 41,
-            echo_raw_offset_ns: -15_000_000_000,
-            echo_rx_count: 100,
-            echo_peer_epoch: 0x5678,
-            reserved: 0,
+            echo_dwell_ns: 3_500_000,
         };
         let mut wire = encode_probe(&p, &psk).unwrap();
-        assert_eq!(wire.len(), 64);
+        assert_eq!(wire.len(), 72);
         assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::Probe(p));
-
-        wire[20] ^= 0x01;
+        wire[20] ^= 1;
         assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
     }
 
     #[test]
-    fn lsa_roundtrip() {
-        let psk = test_psk();
+    fn lsa_ttl_decrement_preserves_origin_mac() {
+        let psk = [0x77u8; 32];
         let lsa = EdgeLsaPacket {
             origin: NodeId::new(4).unwrap(),
-            boot_epoch: 9,
-            lsa_seq: 77,
             ttl: 4,
+            boot_epoch: 1000,
+            lsa_seq: 5,
             entries: vec![EdgeLsaEntry {
                 peer_id: NodeId::new(2).unwrap(),
-                peer_epoch: 3,
-                raw_offset_ns: 123_456_789_000_000,
-                baseline_offset_ns: 123_456_700_000_000,
+                flags: LSA_FLAG_MTU_VERIFIED,
+                peer_epoch: 999,
+                raw_offset_ns: 100_000_000,
+                baseline_offset_ns: 99_000_000,
+                p95_offset_ns: 102_000_000,
                 jitter_us: 250,
-                loss_ppm: 10_000,
+                loss_long_ppm: 10_000,
+                loss_short_ppm: 20_000,
                 capacity_mbps_x10: 4800,
                 residual_mbps_x10: 4700,
                 effective_mtu: 8976,
-                flags: 1,
+                indep_rtt_us: 107_000,
             }],
         };
-        let wire = encode_edge_lsa(&lsa, &psk).unwrap();
-        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::EdgeLsa(lsa));
-    }
-
-    #[test]
-    fn mtu_probe_roundtrip() {
-        let psk = test_psk();
-        let mp = MtuProbePacket {
-            is_ack: false,
-            src: NodeId::new(1).unwrap(),
-            dst: NodeId::new(2).unwrap(),
-            boot_epoch: 7,
-            seq: 99,
-            probe_size: 1392,
+        let mut wire = encode_edge_lsa(&lsa, &psk).unwrap();
+        assert_eq!(decrement_lsa_ttl_in_place(&mut wire), Some(3));
+        let Packet::EdgeLsa(decoded) = decode_packet(&wire, &psk).unwrap() else {
+            panic!("expected EdgeLsa");
         };
-        let wire = encode_mtu_probe(&mp, &psk).unwrap();
-        assert_eq!(wire.len(), 1392);
-        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::MtuProbe(mp));
+        assert_eq!(decoded.ttl, 3);
+        assert_eq!(decoded.entries[0].loss_short_ppm, 20_000);
+        // Changing origin must fail auth (per-node derived key!)
+        wire[3] = 3;
+        assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
     }
 }

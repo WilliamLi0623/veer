@@ -1,4 +1,4 @@
-# te-probe configuration template (all sensitive values replaced with placeholders).
+# te-probe v2 configuration template (all sensitive values replaced with placeholders).
 # Copy to /etc/srv6-lab/probe.toml (chmod 600) on each node.
 
 node_id = 1                 # 0x0001..=0xCFFF (0xD000..=0xFFFF reserved for uSID functions)
@@ -8,15 +8,15 @@ probe_port = 52010
 probe_bind = "0.0.0.0"
 
 # Bind /metrics strictly to the node's out-of-band management address (root netns).
+# Wildcard 0.0.0.0:* is rejected by default.
 metrics_bind = "<NODE_MGMT_IP>:9186"
 
-# 32-byte random hex PSK for keyed BLAKE3 packet authentication (NEVER commit real keys).
+# 32-byte random hex cluster root PSK (per-node keys are derived via BLAKE3 derive_key).
 psk_hex = "<64_HEX_CHAR_PSK>"
 
 probe_interval_ms = 100     # 10 pps per directed adjacency
-train_interval_s = 60       # 20 x 1200 B packet train
-mtu_interval_s = 60         # periodic DF MTU self-check
-lsa_interval_s = 1
+mtu_interval_s = 60         # periodic DF MTU self-check (fast retries during first 12s)
+lsa_interval_s = 1          # 1 Hz edge LSA (also floods immediately on link_down)
 lsa_ttl_s = 10
 ewma_alpha = 0.2
 so_timestamping = false
