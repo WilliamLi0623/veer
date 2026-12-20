@@ -1,4 +1,4 @@
-# veerd v0.3.0 configuration template (telemetry + CSPF + pluggable DataplaneBackend).
+# veerd v0.4.0 configuration template (telemetry + CSPF + multi-transport + pluggable DataplaneBackend).
 # Preferred: generate a starter config with `sudo veerctl init --out /etc/veer/veerd.toml`.
 # Or copy this template to /etc/veer/veerd.toml (chmod 600) on each node.
 # Recommended staged rollout: execution_mode = "observe" -> "simulate" (`veerctl plan`) -> "apply".
@@ -53,6 +53,18 @@ capacity_mbps = 300.0
 # Optional for WireGuard NAT traversal:
 # wg_public_key = "<BASE64_OR_HEX_PUBKEY>"
 # peer_nat_role = "disabled"
+# Optional v0.4.0 Multi-Transport Adjacency (dual-stack IPv4/IPv6 or Multi-WAN, up to 4 transports):
+# underlay = "ipv4"
+# transport_mode = "per-direction"   # primary-only (default) | failover | per-direction
+# [[probe.adjacencies.transports]]
+# id = 2
+# name = "v6"
+# iface = "wg-b-6"
+# local_addr = "10.98.212.1"         # inner /30 inside WG tunnel (independent of outer IPv6 underlay)
+# remote_addr = "10.98.212.2"
+# configured_mtu = 1400
+# underlay = "ipv6"
+# bias_ms = 0.0                      # optional non-negative penalty (ms), e.g. for metered links
 
 # Optional Flex-Algo (RFC 9350 semantics) & Asymmetric TI-LFA (requires unique per-peer iface):
 # [[flex_algos]]

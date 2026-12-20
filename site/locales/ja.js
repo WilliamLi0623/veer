@@ -168,7 +168,7 @@ window.VEER_LOCALES['ja'] = {
   "arch.safety.probes": "<b>認証付きプローブ：</b>ポート <code>52010</code> のインバンド UDP プローブ、ノードごとの BLAKE3 派生鍵、<code>boot_epoch</code> によるリプレイ防止、LSA 上の TTL を除外したオリジン MAC。",
   "arch.safety.mtu": "<b>明示的な MTU：</b><code>seg6</code> の <code>RTAX_MTU</code> 補正（<code>route_mtu = min_path_underlay_mtu − real_overhead + kernel_lwtunnel_headroom</code>）。",
   "arch.safety.isolation": "<b>厳格な隔離と段階モード：</b><code>NSFS_MAGIC</code> と非 root <code>(dev, ino)</code> で検証した隔離 netns 内で動作し、<code>proto 199</code> と <code>nf_hooks_lwtunnel = 0</code> を強制、netlink + WireGuard 書き込みファイアウォール付きの不変 <code>--mode observe|simulate|apply</code> を提供します。",
-  "arch.safety.2pc": "<b>2相コミットと事前診断：</b><code>veerctl init</code>（<code>0600</code>・<code>observe</code> モード）、<code>veerctl doctor</code>（12 項目診断）、<code>veerctl plan</code> で安全に開始できます。アクティブ経路更新は <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自己修復、起動時孤児整理、スコープ付き <code>--rollback</code> を実行します。",
+  "arch.safety.2pc": "<b>2相コミット・マルチトランスポート・事前診断：</b><code>veerctl init</code>（<code>0600</code>・<code>observe</code> モード・<code>wg-&lt;peer&gt;-&lt;tx&gt;</code> 自動グループ化）、<code>veerctl doctor</code>（13 項目診断）、<code>veerctl plan</code> で安全に開始できます。IPv4/IPv6 デュアルスタックおよび Multi-WAN は参照分離 Gauge と <code>RTM_NEWNEXTHOP</code> 原子置換で方向別に切り替え、アクティブ更新は <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自己修復、起動時孤児整理、スコープ付き <code>--rollback</code> を実行します。",
   "arch.ebpf.title": "eBPF による分類",
   "arch.ebpf.tcx": "<b>TCX イングレス分類器：</b>パケットは <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> の順に照合されます。",
   "arch.ebpf.safety": "<b>デフォルトで安全：</b>IPv4 フラグメントは安全に処理され、SRv6 やコントロールプレーン宛てのテナントパケットは破棄されます (<code>TC_ACT_SHOT</code>)。",

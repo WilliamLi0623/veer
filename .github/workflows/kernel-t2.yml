@@ -128,6 +128,9 @@ jobs:
           echo "=== [T2-7] RTM_NEWNEXTHOP replace atomicity & SRv6 dst_cache refresh ==="
           sudo bash ./scripts/ci/test-nexthop-replace-atomicity.sh
 
+          echo "=== [T2-8] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
+
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)
     runs-on: ubuntu-latest
@@ -275,6 +278,9 @@ jobs:
 
           echo "=== [6.12 T2-5] RTM_NEWNEXTHOP replace atomicity & SRv6 dst_cache refresh ==="
           bash ./scripts/ci/test-nexthop-replace-atomicity.sh
+
+          echo "=== [6.12 T2-6] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
+          VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
           echo "ALL_T2_612_LTS_CHECKS_PASSED"
           EOF
           chmod +x "$PWD/.t2-guest.sh"
