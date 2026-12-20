@@ -106,36 +106,36 @@ jobs:
             sleep 0.25
           done
 
-          echo "--- Debian 12 (APT) ---"
-          docker run --rm --network host debian:12-slim sh -eu -c '
+          echo "--- Debian 13 (APT) ---"
+          docker run --rm --network host debian:13-slim sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
 
-          echo "--- Ubuntu 24.04 (APT) ---"
-          docker run --rm --network host ubuntu:24.04 sh -eu -c '
+          echo "--- Ubuntu 26.04 LTS (APT) ---"
+          docker run --rm --network host ubuntu:26.04 sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
 
-          echo "--- Rocky Linux 9 (DNF) ---"
-          docker run --rm --network host rockylinux:9 sh -eu -c '
+          echo "--- Rocky Linux 10 (DNF) ---"
+          docker run --rm --network host rockylinux/rockylinux:10 sh -eu -c '
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
 
-          echo "--- Fedora 41 (DNF5) ---"
-          docker run --rm --network host fedora:41 sh -eu -c '
+          echo "--- Fedora 45 (DNF5) ---"
+          docker run --rm --network host fedora:45 sh -eu -c '
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
 
-          echo "--- Alpine 3.21 (APK) ---"
-          docker run --rm --network host alpine:3.21 sh -eu -c '
+          echo "--- Alpine 3.25 (APK) ---"
+          docker run --rm --network host alpine:3.25 sh -eu -c '
             wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
@@ -146,8 +146,8 @@ jobs:
             veerd --version && veerctl --version
           '
 
-          echo "--- openSUSE Leap 15.6 (Zypper) ---"
-          docker run --rm --network host opensuse/leap:15.6 sh -eu -c '
+          echo "--- openSUSE Leap 16.0 (Zypper) ---"
+          docker run --rm --network host opensuse/leap:16.0 sh -eu -c '
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '
