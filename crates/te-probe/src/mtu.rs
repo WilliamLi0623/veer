@@ -88,6 +88,37 @@ impl MtuState {
             self.verified = false;
         }
     }
+
+    /// Handles a synchronous local `EMSGSIZE` from `send_to` during a DF MTU probe.
+    ///
+    /// Invalidates any previously verified MTU that now exceeds `failed_l3 - 1` so runtime
+    /// interface MTU reductions (for example, lowering a WireGuard interface MTU when moving
+    /// from IPv4 to IPv6 outer transport) drop `effective_mtu` immediately instead of staying
+    /// stuck at a stale value until daemon restart.
+    ///
+    /// Returns `Some(next_candidate)` to continue binary-searching within the same round, or
+    /// `None` if even the minimum IPv6 MTU (1280 B) failed locally.
+    pub fn on_local_emsgsize(&mut self, failed_l3: u16) -> Option<u16> {
+        self.pending_ack = false;
+        if failed_l3 <= 1280 {
+            self.high_mtu = 1280;
+            self.low_mtu = 1280;
+            self.effective_mtu = 1280;
+            self.verified = false;
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            return None;
+        }
+        self.high_mtu = failed_l3.saturating_sub(1).max(1280);
+        if self.low_mtu > self.high_mtu || self.effective_mtu > self.high_mtu {
+            self.low_mtu = 1280;
+            self.effective_mtu = 1280;
+            self.verified = false;
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+        }
+        let next = (self.low_mtu + self.high_mtu).div_ceil(2);
+        debug_assert!(next < failed_l3);
+        Some(next)
+    }
 }
 
 pub async fn run_mtu_probe_for_adj(
@@ -103,8 +134,10 @@ pub async fn run_mtu_probe_for_adj(
     let target = SocketAddrV4::new(adj.remote_addr, adj.remote_port);
     let mut candidate = st.next_probe_l3_mtu();
 
-    // Up to 6 local EMSGSIZE binary-search steps within a single round
-    for _ in 0..6 {
+    // Up to 24 local EMSGSIZE binary-search steps within a single round (pure local errors,
+    // zero packets on the wire) so even a 9000 -> 1280 runtime drop with mid-range reset
+    // finds a sendable candidate immediately.
+    for _ in 0..24 {
         let payload_len = candidate.saturating_sub(28).max(64);
         *seq_counter = seq_counter.wrapping_add(1).max(1);
         let pkt = MtuProbePacket {
@@ -127,11 +160,10 @@ pub async fn run_mtu_probe_for_adj(
                 return;
             }
             Err(e) if e.raw_os_error() == Some(err_msgsize()) => {
-                st.high_mtu = candidate.saturating_sub(1).max(1280);
-                if candidate <= 1280 {
+                let Some(next) = st.on_local_emsgsize(candidate) else {
                     return;
-                }
-                candidate = (st.low_mtu + st.high_mtu).div_ceil(2);
+                };
+                candidate = next;
             }
             Err(_) => return,
         }
@@ -181,5 +213,99 @@ mod tests {
         assert!(st.on_ack(999, 999, 11, 1392));
         assert!(st.verified);
         assert_eq!(st.effective_mtu, 1420);
+    }
+
+    /// Simulates one `run_mtu_probe_for_adj` round + peer ACK against a local `iface_mtu` cap.
+    fn simulate_round(st: &mut MtuState, iface_mtu: u16, seq: &mut u32) -> Option<u16> {
+        st.on_miss();
+        let mut candidate = st.next_probe_l3_mtu();
+        for _ in 0..24 {
+            *seq += 1;
+            if candidate > iface_mtu {
+                candidate = st.on_local_emsgsize(candidate)?;
+                continue;
+            }
+            let payload_len = candidate.saturating_sub(28).max(64);
+            st.in_flight_seq = *seq;
+            st.in_flight_size = payload_len;
+            st.pending_ack = true;
+            assert!(st.on_ack(42, 42, *seq, payload_len));
+            return Some(candidate);
+        }
+        panic!("MTU local EMSGSIZE binary search failed to converge within 24 steps");
+    }
+
+    #[test]
+    fn runtime_emsgsize_invalidates_stale_verified_mtu_and_reconverges() {
+        let mut st = MtuState::new(1440);
+        let mut seq = 0u32;
+
+        // Initial verification at 1440 succeeds.
+        assert_eq!(simulate_round(&mut st, 1440, &mut seq), Some(1440));
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1440);
+
+        // Runtime interface MTU drops from 1440 to 1420 (e.g., migrating WG underlay v4 -> v6).
+        // First EMSGSIZE on 1440 must immediately invalidate the stale verified 1440 state.
+        let next = st.on_local_emsgsize(1440).expect("should keep searching");
+        assert!(!st.verified, "stale verified flag must clear on EMSGSIZE <= low_mtu");
+        assert_eq!(st.effective_mtu, 1280);
+        assert_eq!(st.low_mtu, 1280);
+        assert_eq!(st.high_mtu, 1439);
+        assert!((1280..1440).contains(&next));
+
+        // Complete reconvergence rounds under the new 1420 interface MTU.
+        for _ in 0..8 {
+            let sent = simulate_round(&mut st, 1420, &mut seq).expect("should send probe");
+            assert!(sent <= 1420);
+        }
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1420);
+
+        // Subsequent steady-state rounds probe above 1420, hit EMSGSIZE, and settle on 1420
+        // without dropping `verified` or `effective_mtu`.
+        let sent = simulate_round(&mut st, 1420, &mut seq);
+        assert_eq!(sent, Some(1420));
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1420);
+
+        // Mid-range drop (1420 -> 1400) while effective_mtu < configured_mtu also reconverges.
+        for _ in 0..8 {
+            let sent = simulate_round(&mut st, 1400, &mut seq).expect("should send probe");
+            assert!(sent <= 1400);
+        }
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1400);
+
+        // Raising interface MTU back to 1440 reconverges upward cleanly.
+        for _ in 0..8 {
+            simulate_round(&mut st, 1440, &mut seq).expect("should send probe");
+        }
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1440);
+    }
+
+    #[test]
+    fn runtime_emsgsize_handles_jumbo_drop_and_1280_floor() {
+        let mut st = MtuState::new(8976);
+        let mut seq = 0u32;
+        assert_eq!(simulate_round(&mut st, 8976, &mut seq), Some(8976));
+        assert_eq!(st.effective_mtu, 8976);
+
+        // Sudden jumbo -> 1420 drop finds a sendable packet in a single round.
+        let sent = simulate_round(&mut st, 1420, &mut seq).expect("single-round fallback");
+        assert!((1280..=1420).contains(&sent));
+        for _ in 0..14 {
+            simulate_round(&mut st, 1420, &mut seq).expect("reconverge to 1420");
+        }
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1420);
+
+        // Interface broken below 1280: EMSGSIZE at 1280 clears verified and stops cleanly.
+        assert_eq!(simulate_round(&mut st, 1200, &mut seq), None);
+        assert!(!st.verified);
+        assert_eq!(st.effective_mtu, 1280);
+        assert_eq!(st.low_mtu, 1280);
+        assert_eq!(st.high_mtu, 1280);
     }
 }
