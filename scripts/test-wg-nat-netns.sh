@@ -109,7 +109,7 @@ connect_lan() {
   ip netns exec "$nat_ns" sysctl -qw net.ipv4.ip_forward=1
   local masq_rule="masquerade"
   if [[ "$MODE" == "symmetric" ]]; then
-    masq_rule="masquerade random-fully"
+    masq_rule="masquerade fully-random"
   fi
   ip netns exec "$nat_ns" nft -f - <<EOF
 table ip nat {
@@ -125,25 +125,35 @@ connect_lan srv6-lab-wg-nata srv6-lab-wg-pa pa 1
 connect_lan srv6-lab-wg-natb srv6-lab-wg-pb pb 2
 
 # Generate WireGuard keys strictly in temp WORK_DIR (never committed).
+umask 077
+chmod 700 "$WORK_DIR"
 for name in ref1 ref2 pa pb; do
   wg genkey >"${WORK_DIR}/${name}.key"
+  chmod 600 "${WORK_DIR}/${name}.key"
   wg pubkey <"${WORK_DIR}/${name}.key" >"${WORK_DIR}/${name}.pub"
 done
 
+REF1_KEY="$(cat "${WORK_DIR}/ref1.key")"
+REF2_KEY="$(cat "${WORK_DIR}/ref2.key")"
+PA_KEY="$(cat "${WORK_DIR}/pa.key")"
+PB_KEY="$(cat "${WORK_DIR}/pb.key")"
 REF1_PUB="$(cat "${WORK_DIR}/ref1.pub")"
 REF2_PUB="$(cat "${WORK_DIR}/ref2.pub")"
 PA_PUB="$(cat "${WORK_DIR}/pa.pub")"
 PB_PUB="$(cat "${WORK_DIR}/pb.pub")"
 
 # Create per-peer wg interfaces INSIDE each temporary netns (so outer UDP sockets live inside netns!).
+# Use `wg setconf <iface> /dev/stdin` via pipe so wg reads stdin directly without fopen() on /tmp.
 ip -n srv6-lab-wg-ref1 link add wg-pa type wireguard
 ip -n srv6-lab-wg-ref1 link add wg-pb type wireguard
 ip -n srv6-lab-wg-ref1 addr add 10.98.13.1/30 dev wg-pa
 ip -n srv6-lab-wg-ref1 addr add 10.98.23.1/30 dev wg-pb
 ip -n srv6-lab-wg-ref1 link set wg-pa up
 ip -n srv6-lab-wg-ref1 link set wg-pb up
-ip netns exec srv6-lab-wg-ref1 wg set wg-pa private-key "${WORK_DIR}/ref1.key" listen-port 51901 peer "$PA_PUB" allowed-ips 10.98.13.2/32
-ip netns exec srv6-lab-wg-ref1 wg set wg-pb private-key "${WORK_DIR}/ref1.key" listen-port 51902 peer "$PB_PUB" allowed-ips 10.98.23.2/32
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51901\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.13.2/32\n' \
+  "$REF1_KEY" "$PA_PUB" | ip netns exec srv6-lab-wg-ref1 wg setconf wg-pa /dev/stdin
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51902\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.23.2/32\n' \
+  "$REF1_KEY" "$PB_PUB" | ip netns exec srv6-lab-wg-ref1 wg setconf wg-pb /dev/stdin
 
 ip -n srv6-lab-wg-ref2 link add wg-pa type wireguard
 ip -n srv6-lab-wg-ref2 link add wg-pb type wireguard
@@ -151,8 +161,10 @@ ip -n srv6-lab-wg-ref2 addr add 10.98.14.1/30 dev wg-pa
 ip -n srv6-lab-wg-ref2 addr add 10.98.24.1/30 dev wg-pb
 ip -n srv6-lab-wg-ref2 link set wg-pa up
 ip -n srv6-lab-wg-ref2 link set wg-pb up
-ip netns exec srv6-lab-wg-ref2 wg set wg-pa private-key "${WORK_DIR}/ref2.key" listen-port 51901 peer "$PA_PUB" allowed-ips 10.98.14.2/32
-ip netns exec srv6-lab-wg-ref2 wg set wg-pb private-key "${WORK_DIR}/ref2.key" listen-port 51902 peer "$PB_PUB" allowed-ips 10.98.24.2/32
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51901\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.14.2/32\n' \
+  "$REF2_KEY" "$PA_PUB" | ip netns exec srv6-lab-wg-ref2 wg setconf wg-pa /dev/stdin
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51902\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.24.2/32\n' \
+  "$REF2_KEY" "$PB_PUB" | ip netns exec srv6-lab-wg-ref2 wg setconf wg-pb /dev/stdin
 
 # Peer A & Peer B: dedicated wg-pb / wg-pa with empty-AllowedIPs observer peers to ref1/ref2!
 ip -n srv6-lab-wg-pa link add wg-pb type wireguard
@@ -160,20 +172,16 @@ ip -n srv6-lab-wg-pa link add sr0 type dummy
 ip -n srv6-lab-wg-pa addr add 10.98.12.1/30 dev wg-pb
 ip -n srv6-lab-wg-pa link set wg-pb up
 ip -n srv6-lab-wg-pa link set sr0 up
-ip netns exec srv6-lab-wg-pa wg set wg-pb private-key "${WORK_DIR}/pa.key" listen-port 51910 \
-  peer "$REF1_PUB" endpoint 198.51.100.11:51901 persistent-keepalive 5 \
-  peer "$REF2_PUB" endpoint 198.51.100.12:51901 persistent-keepalive 5 \
-  peer "$PB_PUB" allowed-ips 10.98.12.2/32
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51910\n\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.11:51901\nPersistentKeepalive = 5\n\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.12:51901\nPersistentKeepalive = 5\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.12.2/32\n' \
+  "$PA_KEY" "$REF1_PUB" "$REF2_PUB" "$PB_PUB" | ip netns exec srv6-lab-wg-pa wg setconf wg-pb /dev/stdin
 
 ip -n srv6-lab-wg-pb link add wg-pa type wireguard
 ip -n srv6-lab-wg-pb link add sr0 type dummy
 ip -n srv6-lab-wg-pb addr add 10.98.12.2/30 dev wg-pa
 ip -n srv6-lab-wg-pb link set wg-pa up
 ip -n srv6-lab-wg-pb link set sr0 up
-ip netns exec srv6-lab-wg-pb wg set wg-pa private-key "${WORK_DIR}/pb.key" listen-port 51920 \
-  peer "$REF1_PUB" endpoint 198.51.100.11:51902 persistent-keepalive 5 \
-  peer "$REF2_PUB" endpoint 198.51.100.12:51902 persistent-keepalive 5 \
-  peer "$PA_PUB" allowed-ips 10.98.12.1/32
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51920\n\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.11:51902\nPersistentKeepalive = 5\n\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.12:51902\nPersistentKeepalive = 5\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.98.12.1/32\n' \
+  "$PB_KEY" "$REF1_PUB" "$REF2_PUB" "$PA_PUB" | ip netns exec srv6-lab-wg-pb wg setconf wg-pa /dev/stdin
 
 cat >"${WORK_DIR}/pa.toml" <<EOF
 nat_role = "nat-dynamic"
@@ -234,7 +242,7 @@ for idx_port in "pa:19381" "pb:19382"; do
   printf '%s\n' "$body" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert isinstance(d, dict) and "peers" in d and len(d["peers"]) >= 1, f"unexpected /v1/wg payload: {d}"
+assert isinstance(d, list) and len(d) >= 1 and d[0].get("iface") in ("wg-pa", "wg-pb"), f"unexpected /v1/wg payload: {d}"
 print(json.dumps(d, indent=2))
 '
 done

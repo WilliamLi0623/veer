@@ -132,6 +132,10 @@ jobs:
             info="$(file "$f")"
             echo "$info"
             echo "$info" | grep -qE "statically linked|static-pie linked"
+            if grep -a -q "VEER_FI" "$f"; then
+              echo "ERROR: release binary ${f} unexpectedly contains VEER_FI fault-inject symbol" >&2
+              exit 1
+            fi
             sz="$(stat -c%s "$f")"
             echo "SIZE_X86_64 ${b}=${sz} bytes"
           done
@@ -180,6 +184,10 @@ jobs:
             info="$(file "$f")"
             echo "$info"
             echo "$info" | grep -qE "statically linked|static-pie linked"
+            if grep -a -q "VEER_FI" "$f"; then
+              echo "ERROR: binary ${f} unexpectedly contains VEER_FI fault-inject symbol" >&2
+              exit 1
+            fi
             sz="$(stat -c%s "$f")"
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done

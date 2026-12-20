@@ -82,7 +82,7 @@ Verify post-rollback:
 ip -n srv6-lab route show table all proto 199 | wc -l    # expect 0
 ip -n srv6-lab -6 route show table all proto 199 | wc -l # expect 0
 ip -n srv6-lab -f mpls route show proto 199 | wc -l      # expect 0
-ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
+ip -d -n srv6-lab rule show | grep -c 'proto 199'        # expect 0
 ```
 
 ## 5.1 Rolling Upgrade Order & Optional Observability Fields

@@ -136,6 +136,10 @@ jobs:
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
             file "$f" | tee /dev/stderr | grep -qE "statically linked|static-pie linked"
+            if grep -a -q "VEER_FI" "$f"; then
+              echo "ERROR: release binary ${f} unexpectedly contains VEER_FI fault-inject symbol" >&2
+              exit 1
+            fi
             echo "SIZE_${{ matrix.nfpm_arch }} ${b}=$(stat -c%s "$f") bytes"
           done
           if [[ "${{ matrix.nfpm_arch }}" == "amd64" ]]; then
