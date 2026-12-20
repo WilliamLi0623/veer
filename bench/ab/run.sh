@@ -491,14 +491,19 @@ teardown_system() {
   done
   for ns in "$NS_A" "$NS_B" "$NS_C" "$NS_D"; do
     ip -n "$ns" route flush proto 42 2>/dev/null || true
-    ip -n "$ns" route del 10.99.1.0/24 2>/dev/null || true
-    ip -n "$ns" route del 10.99.2.0/24 2>/dev/null || true
   done
-  # Restore edge access ports out of VRF and re-ensure interface addresses.
+  # Only remove remote/static overlay routes; never delete a router's own connected access subnet!
+  ip -n "$NS_A" route del 10.99.2.0/24 2>/dev/null || true
+  ip -n "$NS_A" route del 10.99.1.0/24 proto 4 2>/dev/null || true
+  ip -n "$NS_B" route del 10.99.1.0/24 2>/dev/null || true
+  ip -n "$NS_B" route del 10.99.2.0/24 proto 4 2>/dev/null || true
+  # Restore edge access ports out of VRF and re-add addresses cleanly so kernel recreates connected routes.
   ip -n "$NS_A" link set a-ha nomaster 2>/dev/null || true
   ip -n "$NS_B" link set b-hb nomaster 2>/dev/null || true
-  ip -n "$NS_A" addr replace 10.99.1.1/24 dev a-ha
-  ip -n "$NS_B" addr replace 10.99.2.1/24 dev b-hb
+  ip -n "$NS_A" addr flush dev a-ha 2>/dev/null || true
+  ip -n "$NS_B" addr flush dev b-hb 2>/dev/null || true
+  ip -n "$NS_A" addr add 10.99.1.1/24 dev a-ha
+  ip -n "$NS_B" addr add 10.99.2.1/24 dev b-hb
   ip -n "$NS_A" link set a-ha up
   ip -n "$NS_B" link set b-hb up
 }
@@ -545,14 +550,18 @@ PY
       if [[ "$sys" == "babel-rtt-matched" ]]; then
         hi="0.5"; pen="200"; decay="64"
       fi
+      # Install explicit proto 4 (RTPROT_STATIC) overlay routes for babeld redistribution
+      # (upstream babeld filters out RTPROT_KERNEL connected routes before redistribute rules).
+      ip -n "$NS_A" route add 10.99.1.0/24 dev a-ha proto 4 metric 50
+      ip -n "$NS_B" route add 10.99.2.0/24 dev b-hb proto 4 metric 50
       cat > "${WORK_DIR}/babel-a.conf" <<EOF
 default enable-timestamps true rtt-min 10 rtt-max 120 max-rtt-penalty ${pen} rtt-decay ${decay} hello-interval ${hi}
-redistribute ip 10.99.1.0/24 eq 24 allow
+redistribute ip 10.99.1.0/24 eq 24 proto 4 allow
 redistribute local deny
 EOF
       cat > "${WORK_DIR}/babel-b.conf" <<EOF
 default enable-timestamps true rtt-min 10 rtt-max 120 max-rtt-penalty ${pen} rtt-decay ${decay} hello-interval ${hi}
-redistribute ip 10.99.2.0/24 eq 24 allow
+redistribute ip 10.99.2.0/24 eq 24 proto 4 allow
 redistribute local deny
 EOF
       cat > "${WORK_DIR}/babel-c.conf" <<EOF
@@ -577,8 +586,14 @@ EOF
       ;;
     *) echo "ERROR: unknown system '$sys'" >&2; exit 1 ;;
   esac
-  # Warm ARP between HA<->A and HB<->B.
-  ip netns exec "$NS_HA" ping -c 2 -i 0.1 -W 1 10.99.2.2 >/dev/null 2>&1 || true
+  # Warm ARP and verify end-to-end baseline reachability HA <-> HB before recording trial!
+  if ! ip netns exec "$NS_HA" ping -c 2 -i 0.1 -W 1 10.99.2.2 >/dev/null 2>&1; then
+    echo "ERROR: baseline HA->HB ping failed for system=${sys}" >&2
+    ip -n "$NS_A" route show table all >&2 || true
+    ip -n "$NS_B" route show table all >&2 || true
+    cat "${WORK_DIR}/babel-a.log" >&2 2>/dev/null || true
+    exit 1
+  fi
 }
 
 cell_meta() {

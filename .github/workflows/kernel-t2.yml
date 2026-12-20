@@ -89,14 +89,19 @@ jobs:
           import json, sys
           rep = json.load(open(sys.argv[1]))
           by_cs = {(r["cell_id"], r["system"]): r for r in rep["summary"]}
-          assert ("F1", "veer") in by_cs and ("F1", "static") in by_cs, by_cs.keys()
+          assert ("F1", "veer") in by_cs and ("F1", "static") in by_cs and ("F1", "babel-rtt-default") in by_cs, by_cs.keys()
           v_f1 = by_cs[("F1", "veer")]
           s_f1 = by_cs[("F1", "static")]
-          print("F1 veer:", v_f1["ab_p50_ms"], v_f1["ba_p50_ms"], "F1 static:", s_f1["ab_p50_ms"], s_f1["ba_p50_ms"])
+          b_f1 = by_cs[("F1", "babel-rtt-default")]
+          b_f0 = by_cs[("F0", "babel-rtt-default")]
+          print("F1 veer:", v_f1["ab_p50_ms"], v_f1["ba_p50_ms"], "static:", s_f1["ab_p50_ms"], s_f1["ba_p50_ms"], "babel:", b_f1["ab_p50_ms"], b_f1["ba_p50_ms"])
+          # Baseline sanity: babeld must actually forward on F0 with low loss
+          assert b_f0["ab_loss_pct"] is not None and b_f0["ab_loss_pct"] < 5.0, b_f0
           # On F1 (+80ms B->A only): veer keeps A->B near 20ms and steers B->A near 30ms, beating static (~100ms).
           assert v_f1["ab_p50_ms"] < 30.0, v_f1
           assert v_f1["ba_p50_ms"] < 55.0, v_f1
           assert s_f1["ba_p50_ms"] > 80.0, s_f1
+          assert b_f1["ab_p50_ms"] is not None and b_f1["ba_p50_ms"] is not None, b_f1
           print("AB_SMOKE_ASSERTIONS_OK")
           PY
           sudo rm -rf /tmp/veer-ab-smoke
