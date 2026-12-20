@@ -373,6 +373,7 @@ pub fn render_starter_config(
                 out.push_str("transport_mode = \"per-direction\"\n");
             }
 
+            let total_group_len = members.len();
             let mut used_tx_names = std::collections::BTreeSet::from(["primary".to_string()]);
             for (extra_idx, (_, raw_name, underlay, link)) in
                 members.into_iter().skip(1).take(3).enumerate()
@@ -395,6 +396,12 @@ pub fn render_starter_config(
                 if underlay != "unknown" {
                     let _ = writeln!(out, "underlay = \"{underlay}\"");
                 }
+            }
+            if total_group_len > 4 {
+                let _ = writeln!(
+                    out,
+                    "# NOTE: peer '{peer_name}' had {total_group_len} matching WireGuard interfaces; truncated to max 4 transports per adjacency"
+                );
             }
         }
 

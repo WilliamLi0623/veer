@@ -839,6 +839,15 @@ impl IncomingEdgeStats {
     pub fn last_raw_ns(&self) -> Option<i64> {
         self.last_raw_offset_ns
     }
+
+    /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
+    /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
+    /// epoch/replay/baseline state intact.
+    pub fn reset_ewma_for_recovery(&mut self) {
+        self.ewma_delta_ns = None;
+        self.prev_tick_ewma_ns = None;
+        self.last_tick_delta_ns = None;
+    }
 }
 
 /// Tracks interface RX byte counters from netlink IFLA_STATS64.

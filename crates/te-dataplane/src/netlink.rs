@@ -2348,7 +2348,7 @@ mod imp {
             }
             let mut out = BTreeMap::new();
             let mut buf = vec![0u8; 32768];
-            for _ in 0..32 {
+            for _ in 0..64 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
                     let _ = self.reconnect();
@@ -2363,14 +2363,32 @@ mod imp {
                 while off + 16 <= tot {
                     let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
                     let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
                     let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
                     if mlen < 16 || off + mlen > tot {
-                        break;
+                        let _ = self.reconnect();
+                        return Err("truncated RTM_GETNEXTHOP dump frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        let _ = self.reconnect();
+                        return Err("RTM_GETNEXTHOP dump interrupted (NLM_F_DUMP_INTR)".to_string());
                     }
                     if mseq == target_seq {
-                        if mtype == NLMSG_DONE || mtype == NLMSG_ERROR {
+                        if mtype == NLMSG_DONE {
                             done = true;
                             break;
+                        }
+                        if mtype == NLMSG_ERROR {
+                            let errno = if mlen >= 20 {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            if errno == -libc::EOPNOTSUPP {
+                                return Ok(BTreeMap::new());
+                            }
+                            let _ = self.reconnect();
+                            return Err(format!("RTM_GETNEXTHOP dump returned NLMSG_ERROR errno={errno}"));
                         }
                         if mtype == RTM_NEWNEXTHOP && mlen >= 24 {
                             let nhm = &buf[off + 16..off + 24];
@@ -2402,10 +2420,11 @@ mod imp {
                     off += align4(mlen);
                 }
                 if done {
-                    break;
+                    return Ok(out);
                 }
             }
-            Ok(out)
+            let _ = self.reconnect();
+            Err("RTM_GETNEXTHOP dump exceeded frame limit".to_string())
         }
 
         /// Verifies via kernel read-back (2PC) that IPv6 nexthop `nh` exists with exact `proto`,

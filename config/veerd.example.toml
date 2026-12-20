@@ -55,7 +55,9 @@ capacity_mbps = 300.0
 # peer_nat_role = "disabled"
 # Optional v0.4.0 Multi-Transport Adjacency (dual-stack IPv4/IPv6 or Multi-WAN, up to 4 transports):
 # underlay = "ipv4"
-# transport_mode = "per-direction"   # primary-only (default) | failover | per-direction
+# transport_mode = "per-direction"   # primary-only (default, legacy compatible)
+#                                    # failover (fail over on dead/degraded primary; damped return to primary after hold-down)
+#                                    # per-direction (independent per-direction latency/loss steering + fast failover)
 # [[probe.adjacencies.transports]]
 # id = 2
 # name = "v6"

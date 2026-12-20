@@ -224,7 +224,7 @@ min_hold_s = 3
 max_hold_s = 30
 decay_s = 30
 manage_fwmark_rules = false
-manage_locator_routes = false
+manage_locator_routes = true
 
 [probe]
 node_id = 1
@@ -283,7 +283,7 @@ min_hold_s = 3
 max_hold_s = 30
 decay_s = 30
 manage_fwmark_rules = false
-manage_locator_routes = false
+manage_locator_routes = true
 
 [probe]
 node_id = 2
@@ -423,6 +423,58 @@ assert edges[(2, 1)]["link_down"] is False, edges[(2, 1)]
 PY
 ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
 echo "PASS [MT-3]: Failover to wg-t1 in ${fo_ms} ms with logical link_down=false and uninterrupted forwarding."
+
+echo "=== [MT-3b] Silent blackholed primary underlay (wg-t1 stays UP) > lsa_ttl_s=10s (Opus P0-1 + P1-1) ==="
+ip -n "$NS_A" link set wg-t2 up
+sleep 3
+# Blackhole IPv4 underlay completely while wg-t1 remains UP/RUNNING on both nodes.
+tc -n "$NS_A" qdisc replace dev u4-a root netem loss 100%
+tc -n "$NS_B" qdisc replace dev u4-b root netem loss 100%
+# Wait 13 s (> lsa_ttl_s=10 s) so control frames MUST traverse wg-t2 and reference splice MUST hold.
+sleep 13
+nh_a_bh="$(ip -n "$NS_A" -6 nexthop show)"
+nh_b_bh="$(ip -n "$NS_B" -6 nexthop show)"
+grep -q 'dev wg-t2.*proto 199' <<<"$nh_a_bh" || { echo "FAIL: Node A did not steer to wg-t2 under primary blackhole"; echo "$nh_a_bh"; exit 1; }
+grep -q 'dev wg-t2.*proto 199' <<<"$nh_b_bh" || { echo "FAIL: Node B did not fail over to wg-t2 under primary blackhole"; echo "$nh_b_bh"; exit 1; }
+python3 - <<'PY'
+import json, urllib.request
+for port, name in [(19581, "A"), (19582, "B")]:
+    g = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/graph", timeout=2).read())
+    p = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/paths", timeout=2).read())
+    m = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2).read().decode()
+    edges = {(e["src"], e["dst"]): e for e in g.get("edges", [])}
+    assert (1, 2) in edges and (2, 1) in edges, f"{name} missing edges after >lsa_ttl_s: {edges}"
+    assert edges[(1, 2)]["link_down"] is False and edges[(2, 1)]["link_down"] is False, f"{name} link_down: {edges}"
+    assert p and p[0]["inner_mtu"] == 1360, f"{name} MTU cascaded from 1360 during primary blackhole: {p}"
+    splice_lines = [l for l in m.splitlines() if l.startswith("te_transport_reference_splice_total ")]
+    assert splice_lines and int(splice_lines[0].split()[1]) >= 1, f"{name} missing reference splice: {splice_lines}"
+PY
+ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
+echo "PASS [MT-3b]: Control plane, gauge splice, and 1360 B MTU survived 13s silent primary blackhole (>lsa_ttl_s)."
+
+echo "=== [MT-3c] Primary recovery/unsplice + wg-t1 admin-down/up flap repairs proto 4 fallback (Opus P1-2) ==="
+tc -n "$NS_A" qdisc replace dev u4-a root netem delay 40ms
+tc -n "$NS_B" qdisc replace dev u4-b root netem delay 10ms
+sleep 6
+python3 - <<'PY'
+import urllib.request
+for port, name in [(19581, "A"), (19582, "B")]:
+    m = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2).read().decode()
+    splice_lines = [l for l in m.splitlines() if l.startswith("te_transport_reference_splice_total ")]
+    assert splice_lines and int(splice_lines[0].split()[1]) >= 2, f"{name} did not unsplice on primary recovery: {splice_lines}"
+PY
+# Flap wg-t1 alone on Node A while wg-t2 remains UP (Linux NETDEV_DOWN wipes proto 4 dev wg-t1 routes).
+ip -n "$NS_A" link set wg-t1 down
+sleep 1
+ip -n "$NS_A" link set wg-t1 up
+sleep 2
+p4_repaired="$(ip -n "$NS_A" -6 route show proto 4)"
+grep -qE '^fd7e:7e00:2::/48 dev wg-t1 .*metric 1024' <<<"$p4_repaired" || {
+  echo "FAIL: veerd did not repair proto 4 fallback after single-transport wg-t1 flap" >&2
+  echo "$p4_repaired" >&2
+  exit 1
+}
+echo "PASS [MT-3c]: Primary recovery/unsplice and single-transport wg-t1 flap proto 4 self-heal verified."
 
 echo "=== [MT-4] --rollback cleanliness, untouched proto 4 fallback & zero root-netns contamination ==="
 stop_daemons

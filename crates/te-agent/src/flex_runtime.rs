@@ -697,19 +697,39 @@ fn build_flex_plan(
                         if let Some(adj) = adj_map.get(&r_nh) {
                             match rep.status {
                                 RepairStatus::DirectLfa => {
-                                    dest_routes.push(DesiredV6Route {
-                                        table_id: fa.table_id,
-                                        dst: dst48,
-                                        prefix_len: plen,
-                                        proto: fa.route_proto,
-                                        action: RouteActionV6::Unicast,
-                                        oif_name: Some(adj.iface.clone()),
-                                        gateway: adj.remote_addr6,
-                                        mtu: None,
-                                        metric: Some(256),
-                                        nexthop_id: None,
-                                        encap: EncapSpecV6::None,
-                                    });
+                                    if adj.has_extra_transports()
+                                        && adj.transport_mode != TransportMode::PrimaryOnly
+                                    {
+                                        dest_routes.push(DesiredV6Route {
+                                            table_id: fa.table_id,
+                                            dst: dst48,
+                                            prefix_len: plen,
+                                            proto: fa.route_proto,
+                                            action: RouteActionV6::Unicast,
+                                            oif_name: None,
+                                            gateway: None,
+                                            mtu: None,
+                                            metric: Some(256),
+                                            nexthop_id: Some(peer_nexthop_id(fa.route_proto, r_nh)),
+                                            encap: EncapSpecV6::None,
+                                        });
+                                    } else {
+                                        let (act_iface, act_gw, _) =
+                                            active_tx_route_endpoint(adj, active_outbound);
+                                        dest_routes.push(DesiredV6Route {
+                                            table_id: fa.table_id,
+                                            dst: dst48,
+                                            prefix_len: plen,
+                                            proto: fa.route_proto,
+                                            action: RouteActionV6::Unicast,
+                                            oif_name: Some(act_iface),
+                                            gateway: act_gw,
+                                            mtu: None,
+                                            metric: Some(256),
+                                            nexthop_id: None,
+                                            encap: EncapSpecV6::None,
+                                        });
+                                    }
                                     continue;
                                 }
                                 RepairStatus::Protected => {
@@ -722,23 +742,46 @@ fn build_flex_plan(
                                         _ => (r_nh, rep.segments.as_slice()),
                                     };
                                     let steer_adj = adj_map.get(&steer_nh).copied().unwrap_or(*adj);
+                                    let (steer_iface, steer_gw, steer_mtu) =
+                                        active_tx_route_endpoint(steer_adj, active_outbound);
                                     if seg_slice.is_empty()
                                         || (seg_slice.len() == 1
                                             && matches!(seg_slice[0], RepairSegment::NodeSid(n) if n == dst))
                                     {
-                                        dest_routes.push(DesiredV6Route {
-                                            table_id: fa.table_id,
-                                            dst: dst48,
-                                            prefix_len: plen,
-                                            proto: fa.route_proto,
-                                            action: RouteActionV6::Unicast,
-                                            oif_name: Some(steer_adj.iface.clone()),
-                                            gateway: steer_adj.remote_addr6,
-                                            mtu: None,
-                                            metric: Some(256),
-                                            nexthop_id: None,
-                                            encap: EncapSpecV6::None,
-                                        });
+                                        if steer_adj.has_extra_transports()
+                                            && steer_adj.transport_mode != TransportMode::PrimaryOnly
+                                        {
+                                            dest_routes.push(DesiredV6Route {
+                                                table_id: fa.table_id,
+                                                dst: dst48,
+                                                prefix_len: plen,
+                                                proto: fa.route_proto,
+                                                action: RouteActionV6::Unicast,
+                                                oif_name: None,
+                                                gateway: None,
+                                                mtu: None,
+                                                metric: Some(256),
+                                                nexthop_id: Some(peer_nexthop_id(
+                                                    fa.route_proto,
+                                                    steer_adj.peer_id,
+                                                )),
+                                                encap: EncapSpecV6::None,
+                                            });
+                                        } else {
+                                            dest_routes.push(DesiredV6Route {
+                                                table_id: fa.table_id,
+                                                dst: dst48,
+                                                prefix_len: plen,
+                                                proto: fa.route_proto,
+                                                action: RouteActionV6::Unicast,
+                                                oif_name: Some(steer_iface),
+                                                gateway: steer_gw,
+                                                mtu: None,
+                                                metric: Some(256),
+                                                nexthop_id: None,
+                                                encap: EncapSpecV6::None,
+                                            });
+                                        }
                                         continue;
                                     }
                                     let rhops: Vec<RepairHop> = seg_slice
@@ -754,7 +797,7 @@ fn build_flex_plan(
                                         dst,
                                         Some(cfg.service_func),
                                     ) {
-                                        let base = steer_adj.configured_mtu as u32;
+                                        let base = steer_mtu as u32;
                                         let compensated =
                                             base.saturating_sub(rep.extra_overhead_bytes as u32)
                                                 + EXTRA_TILFA_HEADROOM_B;
@@ -767,12 +810,12 @@ fn build_flex_plan(
                                             proto: fa.route_proto,
                                             action: RouteActionV6::Unicast,
                                             oif_name: Some(if uses_local_adj {
-                                                steer_adj.iface.clone()
+                                                steer_iface
                                             } else {
                                                 cfg.sr_dev.clone()
                                             }),
                                             gateway: if uses_local_adj {
-                                                steer_adj.remote_addr6
+                                                steer_gw
                                             } else {
                                                 None
                                             },
@@ -792,24 +835,44 @@ fn build_flex_plan(
                         }
                     }
                 }
-                // Opus P2-14: during PLR hold, NEVER fall back to failed primary_nh; use converged
-                // next-hop or RTN_UNREACHABLE.
+                // Opus P2-14 & P1-3: during PLR hold, NEVER fall back to failed primary_nh; use converged
+                // next-hop via active transport / per-peer nexthop or RTN_UNREACHABLE.
                 if let Some(&conv_nh) = table.ecmp_next_hops(me, dst).first() {
                     if conv_nh != primary_nh {
                         if let Some(cadj) = adj_map.get(&conv_nh) {
-                            dest_routes.push(DesiredV6Route {
-                                table_id: fa.table_id,
-                                dst: dst48,
-                                prefix_len: plen,
-                                proto: fa.route_proto,
-                                action: RouteActionV6::Unicast,
-                                oif_name: Some(cadj.iface.clone()),
-                                gateway: cadj.remote_addr6,
-                                mtu: None,
-                                metric: Some(256),
-                                nexthop_id: None,
-                                encap: EncapSpecV6::None,
-                            });
+                            if cadj.has_extra_transports()
+                                && cadj.transport_mode != TransportMode::PrimaryOnly
+                            {
+                                dest_routes.push(DesiredV6Route {
+                                    table_id: fa.table_id,
+                                    dst: dst48,
+                                    prefix_len: plen,
+                                    proto: fa.route_proto,
+                                    action: RouteActionV6::Unicast,
+                                    oif_name: None,
+                                    gateway: None,
+                                    mtu: None,
+                                    metric: Some(256),
+                                    nexthop_id: Some(peer_nexthop_id(fa.route_proto, conv_nh)),
+                                    encap: EncapSpecV6::None,
+                                });
+                            } else {
+                                let (c_iface, c_gw, _) =
+                                    active_tx_route_endpoint(cadj, active_outbound);
+                                dest_routes.push(DesiredV6Route {
+                                    table_id: fa.table_id,
+                                    dst: dst48,
+                                    prefix_len: plen,
+                                    proto: fa.route_proto,
+                                    action: RouteActionV6::Unicast,
+                                    oif_name: Some(c_iface),
+                                    gateway: c_gw,
+                                    mtu: None,
+                                    metric: Some(256),
+                                    nexthop_id: None,
+                                    encap: EncapSpecV6::None,
+                                });
+                            }
                             continue;
                         }
                     }
@@ -1662,5 +1725,134 @@ mod tests {
             .expect("expected dest route for n2");
         assert_eq!(dest_n2.nexthop_id, Some(peer_nexthop_id(fa.route_proto, n2)));
         assert_eq!(dest_n2.oif_name, None);
+
+        // P1-3: During PLR hold on another neighbor (n3), repair routes through multi-transport n2
+        // must use n2's per-peer nexthop / active transport 2 (never dead primary iface).
+        let n3 = NodeId::new(3).unwrap();
+        let mut cfg3 = cfg.clone();
+        cfg3.probe.adjacencies.push(AdjConfig {
+            peer_id: n3,
+            peer_name: "n3".to_string(),
+            iface: "veth-n3".to_string(),
+            local_addr: "10.98.13.1".parse().unwrap(),
+            remote_addr: "10.98.13.3".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            capacity_mbps: 100.0,
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+            local_addr6: Some("fd7e:7e8f:13::1".parse().unwrap()),
+            remote_addr6: Some("fd7e:7e8f:13::3".parse().unwrap()),
+            wg_public_key: None,
+            peer_nat_role: te_common::NatRole::Disabled,
+            transport_mode: TransportMode::PrimaryOnly,
+            underlay: te_common::UnderlayFamily::Unknown,
+            bias_ms: 0.0,
+            transports: Vec::new(),
+        });
+        let mut rt3 = FlexAlgoRuntime::new(&cfg3);
+        for origin in [n2, n3] {
+            rt3.adverts.accept(
+                origin,
+                128,
+                1,
+                1,
+                FlexAlgoAdvert {
+                    origin,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: fa.digest(),
+                },
+                0,
+            );
+        }
+        let mut lsa3 = LsaDb::new(10);
+        let mk_e = |p: NodeId| EdgeLsaEntry {
+            peer_id: p,
+            flags: te_common::LSA_FLAG_MTU_VERIFIED,
+            peer_epoch: 1,
+            raw_offset_ns: 0,
+            baseline_offset_ns: 0,
+            p95_offset_ns: 0,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 1,
+            indep_rtt_us: 10_000,
+        };
+        lsa3.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: te_common::LSA_CAP_FLEX_ALGO,
+                entries: vec![mk_e(n1), mk_e(n3)],
+            },
+            0,
+        );
+        lsa3.accept(
+            EdgeLsaPacket {
+                origin: n3,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: te_common::LSA_CAP_FLEX_ALGO,
+                entries: vec![mk_e(n1), mk_e(n2)],
+            },
+            0,
+        );
+        for (orig, peer, delay) in [
+            (n2, n1, 5000),
+            (n2, n3, 5000),
+            (n3, n1, 5000),
+            (n3, n2, 5000),
+        ] {
+            rt3.edge_attrs.accept(
+                orig,
+                peer,
+                1,
+                1,
+                EdgeAttrEntry {
+                    peer_id: peer,
+                    attr_gen16: 1,
+                    affinity_bits: 0,
+                    quantized_delay_us: delay,
+                    srlg_ids: Vec::new(),
+                },
+                0,
+            );
+        }
+        let mut obs3 = BTreeMap::new();
+        let mut rtts3 = BTreeMap::new();
+        for (a, b) in [(n1, n2), (n2, n1), (n1, n3), (n3, n1), (n2, n3), (n3, n2)] {
+            obs3.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts3.insert(EdgeKey::new(a, b), 10_000_000);
+        }
+        // Build steady-state table first, then trigger PLR hold on n3.
+        let _ = rt3.recompute_and_plan(&cfg3, &lsa3, &obs3, &rtts3, &BTreeSet::new(), &active, 1);
+        rt3.on_neighbor_down(&cfg3, n3, 2);
+        let mut down = BTreeSet::new();
+        down.insert(n3);
+        let (plans_hold, _) = rt3.recompute_and_plan(&cfg3, &lsa3, &obs3, &rtts3, &down, &active, 2);
+        assert_eq!(plans_hold.len(), 1);
+        let step_a = plans_hold[0]
+            .plr_first_hop_routes
+            .iter()
+            .find(|r| r.dst == "fd7e:7e80:3::".parse::<std::net::Ipv6Addr>().unwrap())
+            .expect("expected Step A PLR route for n3");
+        assert_eq!(
+            step_a.oif_name.as_deref(),
+            Some("veth-n2-6"),
+            "PLR Step A must use active transport 2"
+        );
     }
 }

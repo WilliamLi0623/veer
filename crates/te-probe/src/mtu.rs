@@ -72,6 +72,10 @@ impl MtuState {
         true
     }
 
+    /// Number of consecutive missed steady-state MTU probes required before invalidating an
+    /// already-verified MTU (prevents a single lost probe or transient outage from cascading to 1280).
+    pub const STEADY_STATE_MISS_THRESHOLD: u8 = 3;
+
     pub fn on_miss(&mut self) {
         if !self.pending_ack {
             return;
@@ -79,6 +83,14 @@ impl MtuState {
         let failed_l3 = self.in_flight_size.saturating_add(28);
         self.pending_ack = false;
         self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+        // When already verified and re-probing at or below the verified floor, tolerate random
+        // single/double probe loss before shrinking high_mtu and resetting verified.
+        if self.verified
+            && failed_l3 <= self.low_mtu
+            && self.consecutive_misses < Self::STEADY_STATE_MISS_THRESHOLD
+        {
+            return;
+        }
         if failed_l3 > 1280 {
             self.high_mtu = failed_l3.saturating_sub(1).max(1280);
         }
@@ -333,5 +345,32 @@ mod tests {
         assert_eq!(st.effective_mtu, 1280);
         assert_eq!(st.low_mtu, 1280);
         assert_eq!(st.high_mtu, 1280);
+    }
+
+    #[test]
+    fn steady_state_mtu_tolerates_two_misses_before_reset() {
+        let mut st = MtuState::new(1420);
+        let mut seq = 0u32;
+        assert_eq!(simulate_round(&mut st, 1420, &mut seq), Some(1420));
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1420);
+
+        // Two missed steady-state probes at 1420 must NOT drop verified/effective_mtu.
+        for _ in 0..2 {
+            st.in_flight_seq += 1;
+            st.in_flight_size = 1392;
+            st.pending_ack = true;
+            st.on_miss();
+            assert!(st.verified);
+            assert_eq!(st.effective_mtu, 1420);
+        }
+
+        // Third consecutive miss invalidates verified and resumes binary search.
+        st.in_flight_seq += 1;
+        st.in_flight_size = 1392;
+        st.pending_ack = true;
+        st.on_miss();
+        assert!(!st.verified);
+        assert_eq!(st.effective_mtu, 1280);
     }
 }

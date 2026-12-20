@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.08 MiB` `x86_64` / `~1.67 MiB` `aarch64`）與 `veerctl`（`~1.29 MiB` `x86_64` / `~1.08 MiB` `aarch64`），執行期記憶體約 `~1.5 MB`。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.27 MiB` `x86_64` / `~1.82 MiB` `aarch64`）與 `veerctl`（`~1.37 MiB` `x86_64` / `~1.14 MiB` `aarch64`），執行期記憶體約 `~1.5 MB`。
 
 ## 為什麼做它
 
@@ -90,17 +90,17 @@ flowchart LR
 - **3 種可插拔核心後端**：`srv6-usid`（預設，固定 `40 B`、無 SRH）、`srv6-full`（128-bit SID + SRH、服務鏈與自動 MTU 重算）、`sr-mpls`（over GRE）。
 - **無需公網或業務 IPv6**：`srv6-usid` 於純 IPv4 WireGuard/GRE 通道內封裝私有 ULA SID；核心停用 IPv6（`ipv6.disable=1`）時可改用 `sr-mpls`（詳見[快速上手](docs/i18n/zh-TW/quickstart.md)）。
 - **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
-- **多傳輸鄰接：IPv4/IPv6 雙棧與 Multi-WAN 自動選路（`v0.4.0`）**：每個鄰居最多掛載 4 條預置 WireGuard 傳輸通道（`[[probe.adjacencies.transports]]`，`primary-only` / `failover` / `per-direction`），採參考傳輸隔離 Gauge + 精確無鐘單向差值與參考拼接、能力位門控 `MsgType 9`（維持 `PROTOCOL_VERSION = 2`）、單調最小 MTU 與 `RTM_NEWNEXTHOP` 原子替換，已於 Linux `6.12 LTS` 與 `7.0` 端到端實測驗證。
+- **多傳輸鄰接：IPv4/IPv6 雙棧與 Multi-WAN 自動選路（`v0.4.0`）**：每個鄰居最多掛載 4 條預置 WireGuard 傳輸通道（`[[probe.adjacencies.transports]]`，`primary-only` / `failover`（恢復後阻尼回切）/ `per-direction`），採參考傳輸隔離 Gauge + 精確無鐘單向差值與參考拼接、靜默黑洞感知控制面選路、能力位門控 `MsgType 9`（維持 `PROTOCOL_VERSION = 2`）、單調最小 MTU、`RTM_NEWNEXTHOP` 原子替換與 `te_transport_*` / `/v1/graph.transports` 遙測，已於 Linux `6.12 LTS` 與 `7.0` 端到端實測驗證。
 - **安全執行模式、預檢與快速初始化（`v0.3.0+`）**：`veerctl init`（`0600` 權限、預設 `observe` 模式、CSPRNG PSK，並自動將 `wg-<peer>-<tx>` 分組為多傳輸設定）、`veerctl doctor`（13 項唯讀與匿名 netns 診斷，含 IPv6 rpfilter 與 WireGuard `AllowedIPs` 檢查）、`veerd --check-config`、`--mode observe|simulate|apply` 與 `veerctl plan`（netlink/WG 寫入防火牆保護）。
-- **雙軌真實核心 CI 與 A/B 套件（`v0.3.0`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、6 項故障注入與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
-- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.08 MiB`（`x86_64` `< 2.5 MiB` 門禁 / `~1.67 MiB` `aarch64`）、`veerctl ~1.29 MiB`（`x86_64` `< 1.8 MiB` 門禁 / `~1.08 MiB` `aarch64`），RSS `~1.5 MB`；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **雙軌真實核心 CI 與 A/B 套件（`v0.3.0+`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、多傳輸雙棧倒換與黑洞測試、6 項故障注入與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.27 MiB`（`x86_64` `< 2.5 MiB` 門禁 / `~1.82 MiB` `aarch64`）、`veerctl ~1.37 MiB`（`x86_64` `< 1.8 MiB` 門禁 / `~1.14 MiB` `aarch64`），RSS `~1.5 MB`；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
 - **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 
 ## 文件與可選工具
 
 - [互動式官網與模擬器](https://williamli0623.github.io/veer/) · [簽名套件庫](https://williamli0623.github.io/veer/packages/)
-- [驗證與 A/B 證據清單（`v0.3.0`，英文）](docs/evidence.md) · [長穩 Soak 測試方法（英文）](docs/soak-methodology.md)
+- [驗證與 A/B 證據清單（`v0.4.0`，英文）](docs/evidence.md) · [長穩 Soak 測試方法（英文）](docs/soak-methodology.md)
 - [量測模型（英文）](docs/measurement.md)
 - [Flex-Algo (RFC 9350) 與非對稱 TI-LFA（英文）](docs/flex-algo-tilfa.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
 - [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md)

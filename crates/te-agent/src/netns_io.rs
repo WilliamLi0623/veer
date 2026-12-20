@@ -130,20 +130,67 @@ pub(crate) fn open_agent_netns_sockets(
     Ok((socks, NetnsLinkStats::open_in_current_netns()?))
 }
 
-/// Sends a control frame (LSA, FlexAlgo, EdgeAttr, WG-NAT, EdgeTransport) to `adj`,
-/// preferring primary transport 1 when up and falling back to the lowest-ID live transport.
+/// Selects the live control-plane transport(s) for `adj`:
+/// - Picks the lowest-ID transport that is admin-UP, locally non-silent, and not reported
+///   remote-down by the peer (`EdgeTransportDb`).
+/// - If `active_outbound[peer]` is a different live transport, ALSO sends on `active_outbound`
+///   so unidirectional primary blackholes cannot drop LSAs or MsgType 9 feedback.
+/// - If all transports appear down/silent, tries all admin-UP transports (fallback: primary).
+pub(crate) fn select_control_transports(
+    my_id: NodeId,
+    adj: &AdjConfig,
+    down_txs: &BTreeSet<(NodeId, TransportId)>,
+    incoming: &BTreeMap<(NodeId, TransportId), te_probe::stats::IncomingEdgeStats>,
+    edge_tx_db: &crate::transport_runtime::EdgeTransportDb,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+) -> Vec<te_common::ResolvedTransport> {
+    let resolved = adj.resolved_transports();
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+    let is_live = |t: &te_common::ResolvedTransport| {
+        let key = (adj.peer_id, t.id);
+        !down_txs.contains(&key)
+            && !incoming.get(&key).is_some_and(|s| s.link_down)
+            && !edge_tx_db.is_outgoing_tx_remote_down(my_id, adj.peer_id, t.id)
+    };
+    let mut chosen = Vec::with_capacity(2);
+    if let Some(first_live) = resolved.iter().find(|t| is_live(t)) {
+        chosen.push(first_live.clone());
+        if let Some(&act_id) = active_outbound.get(&adj.peer_id) {
+            if act_id != first_live.id {
+                if let Some(act_tx) = resolved.iter().find(|t| t.id == act_id && is_live(t)) {
+                    chosen.push(act_tx.clone());
+                }
+            }
+        }
+    } else {
+        for t in &resolved {
+            if !down_txs.contains(&(adj.peer_id, t.id)) {
+                chosen.push(t.clone());
+            }
+        }
+        if chosen.is_empty() {
+            chosen.push(resolved[0].clone());
+        }
+    }
+    chosen
+}
+
+/// Sends a control frame (LSA, FlexAlgo, EdgeAttr, WG-NAT, EdgeTransport) to `adj`
+/// over the live control-plane transport(s) selected by `select_control_transports`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_control_to_peer(
+    my_id: NodeId,
     adj: &AdjConfig,
     adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     down_txs: &BTreeSet<(NodeId, TransportId)>,
+    incoming: &BTreeMap<(NodeId, TransportId), te_probe::stats::IncomingEdgeStats>,
+    edge_tx_db: &crate::transport_runtime::EdgeTransportDb,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
     wire: &[u8],
 ) {
-    let resolved = adj.resolved_transports();
-    let chosen = resolved
-        .iter()
-        .find(|t| !down_txs.contains(&(adj.peer_id, t.id)))
-        .or_else(|| resolved.first());
-    if let Some(tx) = chosen {
+    for tx in select_control_transports(my_id, adj, down_txs, incoming, edge_tx_db, active_outbound) {
         if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
             let _ = sock
                 .send_to(wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
@@ -281,5 +328,55 @@ mod tests {
             mk_adj(3, "wg0", "10.98.0.1", "10.98.0.2"),
         ];
         assert!(PeerTransportMap::build(&dup, 52010).is_err());
+    }
+
+    #[test]
+    fn select_control_transports_avoids_silent_primary_and_dual_sends_active() {
+        let mut adj = mk_adj(2, "wg-t1", "10.98.12.1", "10.98.12.2");
+        adj.transport_mode = te_common::TransportMode::PerDirection;
+        adj.transports.push(te_common::TransportConfig {
+            id: TransportId::new(2).unwrap(),
+            name: "v6".to_string(),
+            iface: "wg-t2".to_string(),
+            local_addr: "10.98.212.1".parse().unwrap(),
+            remote_addr: "10.98.212.2".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1400,
+            local_addr6: None,
+            remote_addr6: None,
+            underlay: te_common::UnderlayFamily::Ipv6,
+            bias_ms: 0.0,
+            capacity_mbps: None,
+            wg_public_key: None,
+            peer_nat_role: None,
+        });
+        let me = NodeId::new(1).unwrap();
+        let peer = adj.peer_id;
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let down = BTreeSet::new(); // both WG interfaces stay UP/RUNNING
+        let mut incoming = BTreeMap::new();
+        let mut s1 = te_probe::stats::IncomingEdgeStats::new(0.2, 50);
+        s1.link_down = true; // ISP blackhole on primary (iface still UP!)
+        let mut s2 = te_probe::stats::IncomingEdgeStats::new(0.2, 50);
+        s2.link_down = false;
+        incoming.insert((peer, t1), s1);
+        incoming.insert((peer, t2), s2);
+        let db = crate::transport_runtime::EdgeTransportDb::new(10);
+        let mut active = BTreeMap::new();
+        active.insert(peer, t2);
+
+        // Silently dead primary -> control plane switches cleanly to tx2!
+        let picked = select_control_transports(me, &adj, &down, &incoming, &db, &active);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, t2);
+
+        // Both live but active_outbound=tx2 -> dual-sends on [tx1, tx2] so unidirectional
+        // primary blackhole cannot drop control traffic.
+        incoming.get_mut(&(peer, t1)).unwrap().link_down = false;
+        let picked2 = select_control_transports(me, &adj, &down, &incoming, &db, &active);
+        assert_eq!(picked2.len(), 2);
+        assert_eq!(picked2[0].id, t1);
+        assert_eq!(picked2[1].id, t2);
     }
 }
