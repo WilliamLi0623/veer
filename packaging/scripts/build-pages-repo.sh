@@ -153,18 +153,36 @@ for arch in x86_64 aarch64; do
   mkdir -p "${SITE_DIR}/apk/${arch}"
   cp "${DIST_DIR}"/*"${arch}"*.apk "${SITE_DIR}/apk/${arch}/"
   chmod -R a+rX "${SITE_DIR}/apk/${arch}"
-  docker run --rm \
+  docker run --rm -i \
     -v "${SITE_DIR}/apk/${arch}:/repo" \
     -v "${TMP_ROOT}/apkkeys:/signkeys:ro" \
-    alpine:3.21 sh -eu -c "
-      apk add --no-cache abuild >/dev/null
-      cp /signkeys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
-      cd /repo
-      apk index --rewrite-arch '${arch}' -o APKINDEX.tar.gz *.apk
-      abuild-sign -k /signkeys/veer-release.rsa -p /signkeys/veer-release.rsa.pub APKINDEX.tar.gz
-      chown '${HOST_UID_GID}' APKINDEX.tar.gz
-      chmod 644 APKINDEX.tar.gz
-    "
+    -e "ARCH=${arch}" \
+    -e "HOST_UID_GID=${HOST_UID_GID}" \
+    alpine:3.21 sh -eu <<'EOF'
+apk add --no-cache abuild >/dev/null
+cp /signkeys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
+cd /repo
+for f in *.apk; do
+  apk index -o /tmp/one.tar.gz "$f"
+  info="$(tar -xOzf /tmp/one.tar.gz APKINDEX)"
+  pkgname="$(printf '%s\n' "$info" | awk -F: '$1=="P"{print $2; exit}')"
+  pkgver="$(printf '%s\n' "$info" | awk -F: '$1=="V"{print $2; exit}')"
+  rm -f /tmp/one.tar.gz
+  if [ -z "$pkgname" ] || [ -z "$pkgver" ]; then
+    echo "ERROR: failed to read pkgname/pkgver from $f" >&2
+    exit 1
+  fi
+  target="${pkgname}-${pkgver}.apk"
+  if [ "$f" != "$target" ]; then
+    mv "$f" "$target"
+    chown "$HOST_UID_GID" "$target"
+  fi
+done
+apk index --rewrite-arch "$ARCH" -o APKINDEX.tar.gz *.apk
+abuild-sign -k /signkeys/veer-release.rsa -p /signkeys/veer-release.rsa.pub APKINDEX.tar.gz
+chown "$HOST_UID_GID" APKINDEX.tar.gz
+chmod 644 *.apk APKINDEX.tar.gz
+EOF
 done
 
 # ---------------------------------------------------------------------------
