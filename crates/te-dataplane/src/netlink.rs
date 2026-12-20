@@ -634,7 +634,7 @@ mod imp {
     enum NlErr {
         Kernel(i32),
         Io(String),
-        WriteBlocked(u16),
+        WriteBlocked(#[allow(dead_code)] u16),
     }
 
     pub struct NetnsRouteProgrammer {
