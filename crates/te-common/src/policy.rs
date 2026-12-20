@@ -176,6 +176,15 @@ pub struct AgentConfig {
     /// Optional city-level [lat, lon] coordinates keyed by NodeId string for `/v1/geomap`.
     #[serde(default)]
     pub node_coords: BTreeMap<String, [f64; 2]>,
+    /// Stage 5 bounded-write AI TE Agent API toggle (default false = strictly read-only).
+    #[serde(default)]
+    pub agent_write_enabled: bool,
+    /// Bearer token required for `POST /v1/policies?dry_run=1` and `POST /v1/policies/tune`.
+    #[serde(default)]
+    pub api_write_token: Option<String>,
+    /// Minimum interval between committed bounded-write parameter tunes (seconds).
+    #[serde(default = "default_write_min_interval_s")]
+    pub write_min_interval_s: u64,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -227,6 +236,9 @@ fn default_fast_probe_timeout_ms() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_write_min_interval_s() -> u64 {
+    30
 }
 
 fn is_allowed_netns(ns: &str) -> bool {

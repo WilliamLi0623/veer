@@ -1,4 +1,5 @@
 mod api;
+mod policy_guard;
 mod sbfd;
 mod shipper;
 
@@ -6,6 +7,7 @@ use api::{
     build_rendered_api, serve_agent_http, AgentExtraCounters, EbpfMetricsSnapshot,
     PolicyPathSnapshot, RenderedApi, SbfdMetricsSnapshot,
 };
+use policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
 use shipper::{spawn_event_shipper, EventShipperHandle};
 use sbfd::{
     decode_sbfd, encode_sbfd, open_sbfd_reflector_in_netns, open_sbfd_tx_pair_in_netns, SbfdKey,
@@ -576,10 +578,33 @@ fn main() -> Result<(), String> {
             .await
             .map_err(|e| format!("failed to bind API {}: {e}", cfg.probe.metrics_bind))?;
 
+        let mut initial_tune_snaps = BTreeMap::new();
+        for p in &cfg.policies {
+            initial_tune_snaps.insert(
+                p.name.clone(),
+                PolicyTuneSnapshot {
+                    hysteresis_abs_ms: cfg.hysteresis_abs_ms,
+                    hysteresis_rtt_pct: cfg.hysteresis_rtt_pct,
+                    confirm_ticks: cfg.confirm_ticks,
+                    min_hold_s: cfg.min_hold_s,
+                    max_hold_s: cfg.max_hold_s,
+                    max_loss_ratio: p.max_loss_ratio,
+                },
+            );
+        }
+        let policy_guard = Arc::new(PolicyGuard::new(
+            cfg.agent_write_enabled,
+            cfg.api_write_token.clone(),
+            cfg.write_min_interval_s,
+            initial_tune_snaps,
+        ));
+        let (tune_tx, mut tune_rx) = tokio::sync::mpsc::channel::<TuneCommand>(16);
+
         let api_cache = Arc::new(RwLock::new(Arc::new(RenderedApi::default())));
         let http_cache = Arc::clone(&api_cache);
+        let http_guard = Arc::clone(&policy_guard);
         tokio::spawn(async move {
-            let _ = serve_agent_http(http_listener, http_cache).await;
+            let _ = serve_agent_http(http_listener, http_cache, http_guard, tune_tx).await;
         });
 
         let shipper = spawn_event_shipper(cfg.victorialogs_url.clone(), cfg.event_log_path.clone());
@@ -776,6 +801,40 @@ fn main() -> Result<(), String> {
                 _ = &mut shutdown => {
                     eprintln!("te-agent shutting down cleanly (installed proto {} routes stay intact)", cfg.route_proto);
                     break;
+                }
+                Some(tcmd) = tune_rx.recv() => {
+                    if let Some(p) = policies.iter_mut().find(|p| p.rule.name == tcmd.req.policy) {
+                        p.sm.update_config(
+                            tcmd.req.hysteresis_abs_ms,
+                            tcmd.req.hysteresis_rtt_pct,
+                            tcmd.req.confirm_ticks,
+                            tcmd.req.min_hold_s,
+                            tcmd.req.max_hold_s,
+                        );
+                        if let Some(v) = tcmd.req.max_loss_ratio {
+                            p.rule.max_loss_ratio = v;
+                        }
+                        let hops: Vec<u16> = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
+                        let cost = p.sm.active.as_ref().map(|a| a.cost_ms).unwrap_or(0.0);
+                        let ev = TeEvent {
+                            ts_unix_ms: now_unix_ms(),
+                            node: cfg.probe.node_name.clone(),
+                            policy: p.rule.name.clone(),
+                            color: p.rule.color.0,
+                            backend: p.rule.backend.unwrap_or(cfg.default_backend).as_str().to_string(),
+                            reason: "bounded_agent_tune".to_string(),
+                            old_hops: hops.clone(),
+                            new_hops: hops,
+                            old_summary: format!("tune: {}", tcmd.diff_summary),
+                            new_summary: format!("reason: {}", tcmd.req.reason),
+                            old_cost_ms: Some(cost),
+                            new_cost_ms: cost,
+                        };
+                        eprintln!("AUDIT bounded_agent_tune '{}' [{}]: {}", p.rule.name, tcmd.diff_summary, tcmd.req.reason);
+                        shipper.try_ship(ev.clone());
+                        events.push_back(ev);
+                        while events.len() > 64 { events.pop_front(); }
+                    }
                 }
                 Some((from_peer, data, rx_ns)) = rx_ch.recv() => {
                     let pkt = match decode_packet(&data, &psk) {
@@ -1504,6 +1563,8 @@ fn main() -> Result<(), String> {
                         event_log_errors: shipper.counters.log_errors.load(Ordering::Relaxed),
                         start_time_unix_s,
                         heartbeat_unix_ms: now_unix_ms(),
+                        write_commits: policy_guard.counters.commits.load(Ordering::Relaxed),
+                        write_rejects: policy_guard.counters.snapshot_rejects(),
                         sbfd: sbfd_snaps,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
