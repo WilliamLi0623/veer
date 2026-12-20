@@ -1,70 +1,107 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | **繁體中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-# veer
+<p align="center">
+  <img src="docs/assets/veer-banner.svg" alt="veer" width="680">
+</p>
 
-可插拔、輕量的純 Rust Linux 核心**非對稱 Segment Routing 流量工程**常駐程式（`MIT OR Apache-2.0`，潔淨室自研）。
+<p align="center">
+  <b>看清是哪個方向變慢了——並且只讓慢的那個方向改道。</b>
+</p>
 
-透過帶內認證探針與規範固定（gauge fixing）LSA 泛洪，實測**真實單向非對稱延遲、抖動、封包遺失與剩餘頻寬**，於頭端本機執行 3 種 Color 的 CSPF 算路，並透過統一抽象 `trait DataplaneBackend` 下發 Linux 核心資料面。
+<p align="center">
+  <a href="https://github.com/WilliamLi0623/veer/actions/workflows/ci.yml"><img src="https://github.com/WilliamLi0623/veer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/WilliamLi0623/veer/releases"><img src="https://img.shields.io/github/v/release/WilliamLi0623/veer" alt="Release"></a>
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License">
+  <img src="https://img.shields.io/badge/linux-%E2%89%A5%206.12-informational" alt="Linux">
+  <img src="https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey" alt="Arch">
+</p>
 
-## 核心能力與實測開銷
+**veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-- **3 種可插拔核心資料面後端**（`trait DataplaneBackend`，與 CSPF 完全解耦）：
-  - `srv6-usid` *（預設）*：SRv6 NEXT-C-SID + `encap.red` 單一載體（固定 `40 B` 開銷、無 SRH；跨區域雲端 DRG Color 20 吞吐量中位數 `1789.38 Mbps` 對比裸 GRE `1733.78 Mbps`，符合 `≥ 90%`）。
-  - `srv6-full`：完整 128-bit SID + SRH（RFC 8754 / 8986），支援 `service_chain_sids` 服務鏈與自動 MTU 重算。
-  - `sr-mpls`：SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`），支援明確的 `mpls_neighbors` 與標籤驗證。
-- **3 種 TE Color**：
-  - **Color 10 (`min-latency`)**：基於單向延遲的有界跳數有向 Bellman-Ford，支援高遺失率與負環軟回退。
-  - **Color 20 (`widest-path`)**：兩階段精確最寬路徑（最大化瓶頸頻寬，相同時以最小延遲打破平手）。
-  - **Color 30 (`disjoint-pair`)**：Bhandari/Suurballe 節點分離主備路徑對，搭配 **`20 ms / 80 ms` BLAKE3-MAC S-BFD 保活**（靜默端到端黑洞倒換 `p95 = 280.51 ms`，`10 s` 恢復保持期）。
-- **eBPF 資料面增強（`ebpf/`、`crates/te-ebpf`）**：
-  - `veth-te` TCX 入向分類器（優先順序 `flow_rules` → `dscp_map` → `lpm_rules_v4` → 預設），具備 IPv4 分片安全與租戶 SRv6／控制面丟棄（`TC_ACT_SHOT`），熱更新耗時 **`12.067 ms`（`0%` 遺失）**，純 Rust `SYS_bpf` 存取前執行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校驗。
-  - 實驗性 `End.BPF`（`SEG6_LOCAL_ACTION_END_T`、`BPF_REDIRECT`、無 `bpf_skb_pull_data`）、Multi-VRF（`vrf-c20`）與服務鏈（`vrf-sc`，`table 150`）。
-- **極小靜態資源佔用**（靜態 `musl`，零 C 相依性，`Threads=1`）：
-  - `te-agent`：**`1.245 MB`**（`x86_64`）／**`1.057 MB`**（`aarch64`），線上 RSS **`1.39–1.62 MB`**（`MemoryHigh=24M`、`MemoryMax=30M`）。
-  - `te-ebpf-ctl`：**`0.401 MB`**（`x86_64`）／**`0.358 MB`**（`aarch64`）。
-  - BPF map 總 `bytes_memlock`：**`71.6 KiB`**（`2 vCPU`）／**`233.3 KiB`**（`40 vCPU`）。
-  - 4 節點 Prometheus 序列總數：**`789`**（預算 `< 2000`）；帶外 15 s 擷取頻寬：**`30.06 kbps`**（預算 `< 100 kbps`）。
-- **AI 維運與護欄（`crates/te-rca`、`policy_guard.rs`）**：
-  - **唯讀 RCA**：在去洩漏的 12 例混沌測試集中，決定性 `heuristic` 達 **`12/12`**，加固隔離的 `local-claude` 達 **`11/12`**。
-  - **有界寫入護欄**：正式環境預設 `agent_write_enabled = false`（完全唯讀）；啟用時強制迴環位址監聽、`≥ 32 B` Bearer 權杖、欄位白名單、硬數值邊界與兩步驟 dry-run／commit（`12/12` 精確對抗拒絕）。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。單一 `~1.2 MB` 靜態執行檔，執行期記憶體僅 `~1.5 MB`。
 
-## 核心文件
+> **狀態：早期版本（`v0.1`）。** 已於 3 個雲端區域的 4 節點實驗網完成 7 天浸泡與 8 場景混沌演練，尚未用於正式環境。`1.0` 前組態與 CLI 可能調整。目前執行檔暫名為 `te-agent` / `te-ebpf-ctl`，預計於 `v0.2` 統一切換為 `veerd` / `veerctl`（見 [ADR-004](DECISIONS.md)）。
 
-- [系統架構詳解](docs/i18n/zh-TW/architecture.md)
-- [快速上手與組態參考](docs/i18n/zh-TW/quickstart.md)
-- [維運手冊與原子回滾](docs/i18n/zh-TW/runbook.md)
-- [架構決策摘要（ADR-001 至 ADR-005）](docs/i18n/zh-TW/decisions.md)
-- [參與貢獻](CONTRIBUTING.md)
-- [安全政策](SECURITY.md)
+## 為什麼做它
 
-## 快速建置
+`ping` 只測往返延遲（RTT）。當 RTT 從 `40 ms` 升至 `120 ms` 時，你無法分辨是 `A → B` 還是 `B → A` 變慢——OSPF、IS-IS 與 RTT 路由協定也無法分辨，因為它們將每條鏈路壓縮為單一數值。
 
-```bash
-# 執行工作區全部單元測試
-cargo test --workspace
-
-# 交叉編譯靜態 musl 執行檔
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
-
-# 編譯 eBPF 目的檔
-make -C ebpf
-
-# 原子回滾所有 proto 199 路由與規則
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+```text
+            正常時        僅 B → A 增加 +80 ms 後
+A → B       20 ms         20 ms     ✓ 保留直連路徑
+B → A       20 ms        100 ms     ✗ 僅將 B → A 改走中繼 C（~30 ms）
+ping RTT    40 ms        120 ms     ← 平常唯一看得到的往返總和
 ```
 
-## 相關資源
+## 60 秒單機體驗（不需多台雲端主機）
 
-- **架構決策全文**：[`DECISIONS.md`](DECISIONS.md)
-- **Grafana Geomap 儀表板**：[`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
-- **告警規則（3 條防疲勞告警）**：[`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
-- **跨發行版安裝套件（`deb` / `rpm` / `apk` / `archlinux`，`amd64` 與 `arm64`）**：[`packaging/nfpm.yaml`](packaging/nfpm.yaml) 與 [`packaging/selinux/README.md`](packaging/selinux/README.md)
+```bash
+git clone https://github.com/WilliamLi0623/veer && cd veer
+cargo build --release -p te-agent
+sudo ./demo/run.sh        # 自動建立 3 個隔離 netns，僅對 B → A 增加 +80 ms
+```
 
-## 隔離與安全
+<p align="center">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="sudo ./demo/run.sh 於 Linux 7.0.14 上的真實終端輸出">
+</p>
 
-所有轉發、探針、eBPF 掛鉤與路由嚴格隔離於 `netns: srv6-lab` 內，並使用自訂未指派協定 `proto 199`，不修改宿主路由、現有網路命名空間、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（維持為 `0`）。儲存庫不包含任何真實公網 IP、Tailscale IP、私鑰或 PSK。
+需要 **Linux `>= 6.12`** 並啟用 SRv6 `next-csid`（**Debian 13**、**Fedora 41+**、**Arch Linux** 開箱即用；**Ubuntu 24.04** 預設為 `6.8` 核心，需安裝 `linux-generic-hwe-24.04`）。macOS / Windows 可使用 [`demo/lima.yaml`](demo/lima.yaml)。詳見 [`demo/README.md`](demo/README.md)。
 
-## 開源授權
+## 運作原理
 
-雙授權 **`MIT OR Apache-2.0`**。僅借鏡 `zebra-rs`、`cradle-rs`、`swgp-go` 的架構概念（潔淨室實作，未複製任何 AGPL 程式碼）。
+```mermaid
+flowchart LR
+  subgraph A["節點 A — veer"]
+    P["帶內探針<br/>(BLAKE3 認證)"] --> E["分方向指標<br/>延遲 · 抖動 · 遺失 · 頻寬"]
+    E --> F["簽章鏈路狀態泛洪"]
+    F --> C["頭端本機 CSPF<br/>Color 10 / 20 / 30"]
+    C --> D["DataplaneBackend"]
+  end
+  D -->|"srv6-usid · srv6-full · sr-mpls"| K[("Linux 核心<br/>seg6 / mpls 路由<br/>+ TCX eBPF 分類器")]
+  A <-. 探針 .-> B["節點 B — veer"]
+  A <-. 探針 .-> R["中繼 C — veer"]
+```
+
+1. **量測**：透過帶內認證 UDP 探針追蹤各方向延遲變化、抖動、遺失率、路徑 MTU 與介面 RX 速率。
+2. **泛洪**：以簽章 LSA 於點對點鄰接間傳播各方向指標。
+3. **算路**：頭端本機執行 3 種策略（Color）：**10 `min-latency`**、**20 `widest-path`**、**30 `disjoint-pair`**（Bhandari/Suurballe 主備分離 + `20 ms` S-BFD）。
+4. **下發**：透過 `AF_NETLINK` 兩階段提交寫入核心路由，TCX eBPF 分類器支援無遺失熱更新。
+
+## veer 量測什麼，以及不能測什麼
+
+沒有同步時鐘時，**絕對單向延遲在數學上無法觀測**。**veer** 錨定至滾動下包絡基線（假設閒置雙向基線對稱）：
+
+- **直接可信**：`A→B` 與 `B→A` 相對基線的變化、同起終點路徑差、有向環總和、4 時間戳獨立 RTT 交叉校驗、分方向遺失與抖動。
+- **依賴假設**：絕對單向延遲（取決於閒置基線對稱假設）、剩餘頻寬估算（Color 20 預設關閉）。
+
+完整推導與限制請見 **[docs/measurement.md](docs/measurement.md)**（英文）。
+
+## 與現有工具的定位
+
+| 工具 | 主要用途 | 分方向延遲感知？ | 與 veer 的關係 |
+| :--- | :--- | :--- | :--- |
+| **FRR** (`pathd` / PCEP) | 完整路由套件 | 使用 IGP/TE 度量 | 保留給 BGP/IGP；veer 補充實測方向選路 |
+| **BIRD** | BGP / OSPF / Babel | 否 | 可共存，以獨立協定號管理路由 |
+| **babeld** (Babel-RTT) | RTT 敏感 Mesh 路由 | 僅往返 RTT | 理念接近；veer 拆分雙向並採用 SR |
+| **VPP** | 使用者態 DPDK 資料面 | 不適用 | veer 直接使用原生核心 |
+| **Cilium** | Kubernetes eBPF 網路 | 不適用 | 場景不同（叢集內 vs 跨站 WAN/Overlay） |
+| **Tailscale / WireGuard** | 加密組網 | 選可達路徑 | 互補；已驗證同機隔離共存 |
+
+## 核心特性與資源佔用
+
+- **3 種可插拔核心後端**：`srv6-usid`（預設，固定 `40 B`、無 SRH）、`srv6-full`（128-bit SID + SRH、服務鏈與自動 MTU 重算）、`sr-mpls`（over GRE）。
+- **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
+- **極小體積**：靜態 `musl` 執行檔 `~1.2 MB`（`x86_64`）／`~1.1 MB`（`aarch64`），RSS `~1.5 MB`，`2 vCPU` BPF map `~72 KiB`；支援 `te-agent --rollback` 原子回滾。
+- **可觀測性與打包**：Prometheus 指標（4 節點 `789` 序列）、3 條告警、Grafana Geomap、VictoriaLogs；提供 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
+- **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)**。
+
+## 文件與可選工具
+
+- [量測模型（英文）](docs/measurement.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
+- [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md) · [`DECISIONS.md`](DECISIONS.md)
+- 可選元件（預設關閉）：[唯讀 RCA 輔助工具 `te-rca`（英文）](docs/optional/te-rca.md)
+- [參與貢獻](CONTRIBUTING.md) · [安全政策](SECURITY.md)
+
+## 授權
+
+雙授權 **`MIT OR Apache-2.0`**。開發審查過程使用了 LLM 輔助，所有數據皆來自可重現腳本與單元測試。潔淨室實作，未複製任何 AGPL 程式碼。

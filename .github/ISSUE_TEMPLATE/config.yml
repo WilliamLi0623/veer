@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Q&A and usage help
+    url: https://github.com/WilliamLi0623/veer/discussions/categories/q-a
+    about: Ask installation, kernel, or configuration questions in Discussions.
+  - name: Show your topology
+    url: https://github.com/WilliamLi0623/veer/discussions/categories/show-your-topology
+    about: Share your lab topology, demo output, or Grafana Geomap screenshots.
+  - name: Security vulnerabilities
+    url: https://github.com/WilliamLi0623/veer/security/advisories/new
+    about: Report security issues privately via GitHub Security Advisories.

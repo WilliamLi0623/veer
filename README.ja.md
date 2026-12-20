@@ -1,70 +1,95 @@
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | **日本語** | [한국어](README.ko.md)
 
-# veer
+<p align="center">
+  <img src="docs/assets/veer-banner.svg" alt="veer" width="680">
+</p>
 
-プラガブルかつ軽量な純 Rust 製 Linux カーネル **非対称 Segment Routing トラフィックエンジニアリング** デーモンです（`MIT OR Apache-2.0`、クリーンルーム実装）。
+<p align="center">
+  <b>どちらの方向が遅くなったのかを特定し、その方向だけを迂回させる。</b>
+</p>
 
-認証付きインバンドプローブとゲージ固定（gauge fixing）LSA フラッディングにより、**実測の片道非対称遅延・ジッター・パケットロス・残余帯域**を計測し、ヘッドエンドローカルの 3 Color CSPF で算路したうえで、統一抽象 `trait DataplaneBackend` を通じて Linux カーネルデータプレーンへ反映します。
+<p align="center">
+  <a href="https://github.com/WilliamLi0623/veer/actions/workflows/ci.yml"><img src="https://github.com/WilliamLi0623/veer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/WilliamLi0623/veer/releases"><img src="https://img.shields.io/github/v/release/WilliamLi0623/veer" alt="Release"></a>
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License">
+  <img src="https://img.shields.io/badge/linux-%E2%89%A5%206.12-informational" alt="Linux">
+  <img src="https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-lightgrey" alt="Arch">
+</p>
 
-## 主な機能と実測フットプリント
+**veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-- **3 種類のプラガブルデータプレーンバックエンド**（`trait DataplaneBackend`、CSPF と完全分離）：
-  - `srv6-usid` *（デフォルト）*：SRv6 NEXT-C-SID + `encap.red` 単一キャリア（固定 `40 B` オーバーヘッド、SRH なし。リージョン間クラウド DRG Color 20 スループット中央値は `1789.38 Mbps` vs 素の GRE `1733.78 Mbps`、`≥ 90%` を達成）。
-  - `srv6-full`：フル 128-bit SID + SRH（RFC 8754 / 8986）。`service_chain_sids` サービスチェインと MTU 自動再計算に対応します。
-  - `sr-mpls`：SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`）。明示的な `mpls_neighbors` とラベル検証に対応します。
-- **3 つの TE Color**：
-  - **Color 10 (`min-latency`)**：片道遅延に対するホップ制限付き有向 Bellman-Ford。高ロス・負閉路時のソフトフォールバックを備えます。
-  - **Color 20 (`widest-path`)**：2 段階の厳密な最広経路（ボトルネック帯域を最大化し、同率時は最小遅延でタイブレーク）。
-  - **Color 30 (`disjoint-pair`)**：Bhandari/Suurballe によるノードディスジョイント主・予備ペアと、**`20 ms / 80 ms` BLAKE3-MAC S-BFD キープアライブ**（サイレントな E2E ブラックホール時の切り替え `p95 = 280.51 ms`、`10 s` の復旧ホールド）。
-- **eBPF データプレーン拡張（`ebpf/`、`crates/te-ebpf`）**：
-  - `veth-te` TCX イングレス分類器（優先順位 `flow_rules` → `dscp_map` → `lpm_rules_v4` → デフォルト）。IPv4 フラグメント安全性とテナント SRv6／制御プレーンドロップ（`TC_ACT_SHOT`）を実装し、ホットルール更新は **`12.067 ms`（`0%` ロス）** です。純 Rust の `SYS_bpf` 呼び出し前に `BPF_OBJ_GET_INFO_BY_FD` で ABI を検証します。
-  - 実験的 `End.BPF`（`SEG6_LOCAL_ACTION_END_T`、`BPF_REDIRECT`、`bpf_skb_pull_data` 不使用）、Multi-VRF（`vrf-c20`）、サービスチェイン（`vrf-sc`、`table 150`）に対応します。
-- **極小の静的リソース消費**（静的 `musl`、C 依存ゼロ、`Threads=1`）：
-  - `te-agent`：**`1.245 MB`**（`x86_64`）／**`1.057 MB`**（`aarch64`）、実運用 RSS **`1.39–1.62 MB`**（`MemoryHigh=24M`、`MemoryMax=30M`）。
-  - `te-ebpf-ctl`：**`0.401 MB`**（`x86_64`）／**`0.358 MB`**（`aarch64`）。
-  - BPF map 合計 `bytes_memlock`：**`71.6 KiB`**（`2 vCPU`）／**`233.3 KiB`**（`40 vCPU`）。
-  - 4 ノード合計 Prometheus 時系列数：**`789`**（予算 `< 2000`）。帯域外 15 s スクレイプ帯域：**`30.06 kbps`**（予算 `< 100 kbps`）。
-- **AI 運用とガードレール（`crates/te-rca`、`policy_guard.rs`）**：
-  - **読み取り専用 RCA**：リーク除去済みの 12 件カオス評価セットで、決定論的 `heuristic` が **`12/12`**、隔離強化された `local-claude` が **`11/12`** を達成しました。
-  - **境界付き書き込みガードレール**：本番デフォルトは `agent_write_enabled = false`（完全読み取り専用）です。有効化時はループバック待受、`≥ 32 B` Bearer トークン、許可リスト、数値上限・下限、2 段階 dry-run／commit を強制します（`12/12` の敵対的リクエストを完全拒否）。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。`~1.2 MB` の静的バイナリ、RSS `~1.5 MB`。
 
-## コアドキュメント
+> **ステータス：初期リリース（`v0.1`）。** 3 クラウドリージョン・4 ノードの実験環境で 7 日間のソークテストと 8 種のカオス試験を実施済みですが、本番運用実績はまだありません。バイナリ名は現在 `te-agent` / `te-ebpf-ctl` で、`v0.2` で `veerd` / `veerctl` へ移行予定です（[ADR-004](DECISIONS.md)）。
 
-- [アーキテクチャ詳細](docs/i18n/ja/architecture.md)
-- [クイックスタートと設定リファレンス](docs/i18n/ja/quickstart.md)
-- [運用ランブックとアトミックロールバック](docs/i18n/ja/runbook.md)
-- [設計判断サマリー（ADR-001〜ADR-005）](docs/i18n/ja/decisions.md)
-- [コントリビューションガイド](CONTRIBUTING.md)
-- [セキュリティポリシー](SECURITY.md)
+## なぜ必要か
 
-## クイックビルド
+`ping` が測れるのは往復遅延（RTT）だけです。`40 ms` から `120 ms` へ悪化しても、`A → B` と `B → A` のどちらが遅くなったかは分かりません。OSPF・IS-IS・RTT ベースのルーティングも同様です。
 
-```bash
-# ワークスペース全体のユニットテストを実行
-cargo test --workspace
-
-# 静的 musl バイナリをクロスコンパイル
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
-
-# eBPF オブジェクトをコンパイル
-make -C ebpf
-
-# すべての proto 199 ルートとルールをアトミックロールバック
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+```text
+            通常時        B → A のみに +80 ms 遅延を注入
+A → B       20 ms         20 ms     ✓ 直接経路を維持
+B → A       20 ms        100 ms     ✗ B → A のみ中継 C 経由（~30 ms）へ迂回
+ping RTT    40 ms        120 ms     ← 通常見えるのは往復の合計だけ
 ```
 
-## 関連リソース
+## 60 秒で単機デモを試す
 
-- **設計判断全文**：[`DECISIONS.md`](DECISIONS.md)
-- **Grafana Geomap ダッシュボード**：[`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
-- **アラートルール（疲労防止の 3 ルール）**：[`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
-- **クロスディストロパッケージ（`deb` / `rpm` / `apk` / `archlinux`、`amd64`・`arm64`）**：[`packaging/nfpm.yaml`](packaging/nfpm.yaml)・[`packaging/selinux/README.md`](packaging/selinux/README.md)
+```bash
+git clone https://github.com/WilliamLi0623/veer && cd veer
+cargo build --release -p te-agent
+sudo ./demo/run.sh        # 一時的な 3 つの netns を作成し、B → A のみ +80 ms を注入
+```
 
-## 分離とセキュリティ
+<p align="center">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="Linux 7.0.14 での sudo ./demo/run.sh 実測出力">
+</p>
 
-すべての転送・プローブ・eBPF フック・ルートは `netns: srv6-lab` 内に厳格に隔離され、未割り当てプロトコル `proto 199` を使用します。ホストルート、既存のルーティング名前空間、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）には一切触れません。本リポジトリには実パブリック IP・Tailscale IP・秘密鍵・PSK は一切含まれません。
+**Linux `>= 6.12`**（SRv6 `next-csid` 有効）が必要です（Debian 13 / Fedora 41+ / Arch は標準対応。Ubuntu 24.04 は `linux-generic-hwe-24.04` が必要）。macOS / Windows では [`demo/lima.yaml`](demo/lima.yaml) を利用してください。
+
+## 動作概要
+
+```mermaid
+flowchart LR
+  subgraph A["ノード A — veer"]
+    P["インバンドプローブ<br/>(BLAKE3 認証)"] --> E["方向別メトリクス<br/>遅延 · ジッター · ロス · 帯域"]
+    E --> F["署名付き LSA フラッディング"]
+    F --> C["ヘッドエンド CSPF<br/>Color 10 / 20 / 30"]
+    C --> D["DataplaneBackend"]
+  end
+  D -->|"srv6-usid · srv6-full · sr-mpls"| K[("Linux カーネル<br/>seg6 / mpls ルート<br/>+ TCX eBPF 分類器")]
+  A <-. プローブ .-> B["ノード B — veer"]
+  A <-. プローブ .-> R["中継 C — veer"]
+```
+
+## 計測できるものとできないもの
+
+同期クロックがない限り、**絶対的な片道遅延は数学的に識別不能**です。**veer** はローリング下包絡ベースラインにアンカーし、アイドル時の双方向対称性を仮定します：
+
+- **直接信頼可能**：`A→B` と `B→A` のベースラインからの変化量、同一始点/終点の経路差、有向閉路和、4 タイムスタンプ独立 RTT 照合、方向別ロス・ジッター。
+- **仮定に依存**：絶対片道遅延、残余帯域推定（Color 20 ではデフォルト無効）。
+
+数式と制約は **[docs/measurement.md](docs/measurement.md)**（英語）を参照してください。
+
+## 既存ツールとの関係
+
+| ツール | 主な用途 | 方向別遅延の認識 | veer との関係 |
+| :--- | :--- | :--- | :--- |
+| **FRR** (`pathd` / PCEP) | 総合ルーティングスイート | IGP/TE メトリック | BGP/IGP と併用し、veer が方向別制御を追加 |
+| **BIRD** | BGP / OSPF / Babel | なし | 共存可能（独立プロトコル番号で経路管理） |
+| **babeld** (Babel-RTT) | RTT メッシュルーティング | 往復のみ | 思想が近い。veer は方向分離 + SR を利用 |
+| **VPP** | ユーザー空間 DPDK | 対象外 | veer は標準カーネルデータプレーンを利用 |
+| **Cilium** | Kubernetes eBPF | 対象外 | 対象領域が異なる（クラスタ内 vs 拠点間 WAN） |
+| **Tailscale / WireGuard** | 暗号化メッシュ | 到達性重視 | 補完関係（同一ホストでの共存を確認済み） |
+
+## 主な特徴とドキュメント
+
+- **3 つのカーネルバックエンド**：`srv6-usid`（デフォルト・固定 `40 B`）、`srv6-full`（128-bit SID + SRH）、`sr-mpls`（over GRE）。
+- **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
+- **極小フットプリント**：静的 `musl` `~1.2 MB`（`x86_64`）／`~1.1 MB`（`aarch64`）、RSS `~1.5 MB`、`te-agent --rollback` によるアトミックロールバック。
+- **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)**。
+- **ドキュメント**：[計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · [`DECISIONS.md`](DECISIONS.md) · オプション（デフォルト無効）：[`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## ライセンス
 
-デュアルライセンス **`MIT OR Apache-2.0`**。`zebra-rs`・`cradle-rs`・`swgp-go` からは設計アイデアのみを参照しています（クリーンルーム実装、AGPL コードのコピーはありません）。
+デュアルライセンス **`MIT OR Apache-2.0`**。設計・コードレビューには LLM を補助的に利用していますが、全数値はリポジトリ内の再現可能スクリプトと単体テストで検証済みです。クリーンルーム実装であり、AGPL コードは一切含みません。
