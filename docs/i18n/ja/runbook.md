@@ -23,8 +23,8 @@
 
 1. 静的 `musl` バイナリをクロスコンパイルします：
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. `clang` と `libbpf-dev` が入ったホストで eBPF オブジェクトをビルドします：
    ```bash

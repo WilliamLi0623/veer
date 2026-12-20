@@ -27,11 +27,11 @@ For structured telemetry inputs, the deterministic `heuristic` backend is faster
 
 ```bash
 # Run the deterministic heuristic evaluation
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
 
 # Verify bounded-write guardrails against an isolated loopback test instance
 export TE_WRITE_TOKEN="<random-48-char-token>"
-cargo run --release -p te-rca -- test-guardrails \
+cargo run --release -p veerctl -- test-guardrails \
   --agent-url http://127.0.0.1:19186 \
   --token-env TE_WRITE_TOKEN \
   --lifecycle \

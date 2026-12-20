@@ -12,8 +12,8 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 
 1. Cross-compile static `musl` binaries (`veerd` and `veerctl`; legacy `te-*` names are transitional symlinks):
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-rca
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-rca
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. Compile eBPF objects on a host with `clang` + `libbpf-dev`:
    ```bash

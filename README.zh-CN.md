@@ -18,7 +18,7 @@
 
 **veer** 是一个用纯 Rust 编写的小巧 Linux 守护进程：感知节点之间**每个方向**的时延、丢包与带宽变化，在头端本地算路，并直接写入 Linux 原生 Segment Routing 数据面（SRv6 或 SR-MPLS）。
 
-无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`，CI 门禁 `< 2.0 MiB`）与 `veerctl`（`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`，CI 门禁 `< 1.2 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
+无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.0 MiB`）与 `veerctl`（`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.2 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
 
 ## 为什么做它
 
@@ -121,7 +121,7 @@ flowchart LR
 - **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护（过期目标 Flex-Algo 路由撤回与 CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积（`v0.2.1`）**：`veerd` `~1.94 MiB`（`x86_64`）/ `~1.57 MiB`（`aarch64`，CI 门禁 `< 2.0 MiB`），`veerctl` `~0.85 MiB`（`x86_64`）/ `~0.74 MiB`（`aarch64`，CI 门禁 `< 1.2 MiB`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **极小静态体积（`v0.2.1`）**：`veerd` `~1.94 MiB`（`x86_64`，CI 门禁 `< 2.0 MiB`）/ `~1.57 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
 - **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则，有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口
 - **可观测性**：Prometheus 指标、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
 - **跨发行版打包**：签名 `deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明
@@ -139,8 +139,9 @@ sudo apt-get update && sudo apt-get install -y veer
 sudo apt install ./veer_*.deb
 # Fedora / RHEL / AlmaLinux / Rocky
 sudo dnf install ./veer-*.rpm
-# Alpine
-sudo apk add --allow-untrusted ./veer_*.apk
+# Alpine（先导入发布公钥验签）
+curl -fsSL https://williamli0623.github.io/veer/veer-release.rsa.pub | sudo tee /etc/apk/keys/veer-release.rsa.pub >/dev/null
+sudo apk add ./veer_*.apk
 # Arch Linux
 sudo pacman -U ./veer-*.pkg.tar.zst
 

@@ -58,13 +58,13 @@ Core repository constraints:
    ```
 3. **Cross-builds & eBPF** (when relevant files change):
    ```sh
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    make -C ebpf   # on Linux host with clang
    ```
 4. **RCA evaluation** (when `crates/te-rca` or `eval/` changes):
    ```sh
-   cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+   cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
    ```
 5. **Redaction & secrets:** Never commit real public IPs, Tailscale IPs, private keys, PSKs, tokens, or personal hostnames. Keep local inventories in `local/` (gitignored).
 6. **Formatting & modes:** Keep LF line endings (`.gitattributes`) and ensure shell scripts under `scripts/` are marked executable (`git update-index --chmod=+x <script>`).

@@ -3,6 +3,7 @@ name = "veerd"
 description = "Veer directional traffic-engineering daemon (SRv6/SR-MPLS, Flex-Algo TI-LFA, and kernel WireGuard NAT traversal)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

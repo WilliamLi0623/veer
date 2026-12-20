@@ -2,7 +2,7 @@
 window.VEER_LOCALES = window.VEER_LOCALES || {};
 window.VEER_LOCALES.en = {
   "meta.title": "veer: asymmetric one-way SRv6 traffic engineering for Linux",
-  "meta.description": "veer is a permissively licensed, Linux-kernel-native SRv6 traffic-engineering daemon that routes on true one-way delay without synchronized clocks.",
+  "meta.description": "veer is a permissively licensed, Linux-kernel-native SRv6 traffic-engineering daemon that routes on per-direction delay changes without synchronized clocks.",
 
   "a11y.skip": "Skip to content",
   "nav.label": "Sections",
@@ -142,7 +142,7 @@ window.VEER_LOCALES.en = {
   "ref.arpanet": "The Revised ARPANET Routing Metric: mitigating delay oscillation with smoothing and hysteresis",
 
   "arch.title": "Architecture",
-  "arch.lede": "Each headend computes its own paths in pure Rust (<code>te-cspf</code>) and programs the kernel. There is no central PCE in the forwarding path.",
+  "arch.lede": "Each headend computes its own paths in pure Rust (<code>veer-cspf</code>) and programs the kernel. There is no central PCE in the forwarding path.",
   "arch.backends.title": "Three pluggable data-plane backends",
   "arch.backends.lede": "All three implement <code>trait DataplaneBackend</code>.",
   "arch.backends.col.name": "Backend",

@@ -23,8 +23,8 @@
 
 1. 交叉编译静态 `musl` 二进制：
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. 在装有 `clang` 与 `libbpf-dev` 的主机上编译 eBPF 目标文件：
    ```bash

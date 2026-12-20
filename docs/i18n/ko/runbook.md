@@ -23,8 +23,8 @@
 
 1. 정적 `musl` 바이너리를 크로스 컴파일합니다:
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. `clang`과 `libbpf-dev`가 설치된 호스트에서 eBPF 오브젝트를 컴파일합니다:
    ```bash

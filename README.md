@@ -18,7 +18,7 @@
 
 **veer** is a small Linux daemon written in pure Rust. It measures how latency, loss, and available bandwidth change **in each direction** between your nodes, computes paths locally at each headend, and installs them into the Linux kernel's native Segment Routing data plane (SRv6 or SR-MPLS).
 
-No PTP or GPS clocks. No SDN controller. No DPDK. Ships as two static `musl` binaries: `veerd` (`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`, `< 2.0 MiB` CI gate) and `veerctl` (`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`, `< 1.2 MiB` CI gate), with compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`).
+No PTP or GPS clocks. No SDN controller. No DPDK. Ships as two static `musl` binaries: `veerd` (`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`, `< 2.0 MiB` `x86_64` CI gate) and `veerctl` (`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`, `< 1.2 MiB` `x86_64` CI gate), with compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`).
 
 ## Why
 
@@ -119,7 +119,7 @@ The clock-offset cancellation insight itself is not new: it appears in [`Kusakab
 - **Flex-Algo (RFC 9350 semantics), Asymmetric TI-LFA (Option A1), and kernel `wireguard.ko` NAT traversal (`v0.2.x`):** integrated into `veerd` behind explicit config and capability gates (stale-destination Flex-Algo route withdrawal and CI kernel integration remain pending; see [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md))
 - **3 TE Colors & damping:** event-driven `RTMGRP_LINK`, urgent LSAs, and `20 ms` S-BFD keepalives (author-reported lab failover figures in [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown); raw logs are not archived in-repo)
 - **eBPF/TCX classifier:** loaded/attached via `scripts/ebpf/attach-ebpf.sh` (`bpftool`); `veerd` / `veerctl` perform pure-Rust `SYS_bpf` `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot rule map updates, and per-CPU counter reads
-- **Tiny static footprint (`v0.2.1`):** `veerd` `~1.94 MiB` (`x86_64`) / `~1.57 MiB` (`aarch64`, `< 2.0 MiB` CI gate), `veerctl` `~0.85 MiB` (`x86_64`) / `~0.74 MiB` (`aarch64`, `< 1.2 MiB` CI gate), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
+- **Tiny static footprint (`v0.2.1`):** `veerd` `~1.94 MiB` (`x86_64`, `< 2.0 MiB` CI gate) / `~1.57 MiB` (`aarch64`), `veerctl` `~0.85 MiB` (`x86_64`, `< 1.2 MiB` CI gate) / `~0.74 MiB` (`aarch64`), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
 - **Scoped rollback:** `veerd --rollback` removes policy routes and rules tagged with `veer`'s configured `route_proto` (and Flex-Algo protos), intentionally preserving `RTPROT_STATIC` neighbor locator routes and underlay interfaces
 - **Observability:** Prometheus metrics, 3 alerting rules, Grafana Geomap dashboard, and VictoriaLogs event shipper
 - **Packaging:** signed `deb` / `rpm` / `apk` / `archlinux` (`amd64` & `arm64`) with SELinux guidance
@@ -137,8 +137,9 @@ sudo apt-get update && sudo apt-get install -y veer
 sudo apt install ./veer_*.deb
 # Fedora / RHEL / AlmaLinux / Rocky
 sudo dnf install ./veer-*.rpm
-# Alpine
-sudo apk add --allow-untrusted ./veer_*.apk
+# Alpine (verify signature with release public key)
+curl -fsSL https://williamli0623.github.io/veer/veer-release.rsa.pub | sudo tee /etc/apk/keys/veer-release.rsa.pub >/dev/null
+sudo apk add ./veer_*.apk
 # Arch Linux
 sudo pacman -U ./veer-*.pkg.tar.zst
 

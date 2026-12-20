@@ -54,8 +54,8 @@ sudo pacman -U ./veer-*.pkg.tar.zst
 cargo test --workspace
 
 # 静的 musl バイナリをクロスコンパイル
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 
 # eBPF オブジェクトをコンパイル（clang + libbpf-dev が導入された Linux 上で実行）
 make -C ebpf clean all
@@ -237,12 +237,12 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 12 件のカオス RCA 評価セットを実行（目標 >= 75%）
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 隔離されたループバックテストインスタンスで境界付き書き込み護欄を検証
 export TE_WRITE_TOKEN="<random-48-char-token>"
-cargo run --release -p te-rca -- test-guardrails \
+cargo run --release -p veerctl -- test-guardrails \
   --agent-url http://127.0.0.1:19186 \
   --token-env TE_WRITE_TOKEN \
   --lifecycle \

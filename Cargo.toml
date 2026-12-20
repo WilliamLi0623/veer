@@ -13,6 +13,7 @@ members = [
 [workspace.package]
 version = "0.2.1"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/WilliamLi0623/veer"
 homepage = "https://williamli0623.github.io/veer/"

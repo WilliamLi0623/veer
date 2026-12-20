@@ -35,7 +35,7 @@ ping RTT    40 ms        120 ms     ← 通常見えるのは往復の合計だ�
 
 ```bash
 git clone https://github.com/WilliamLi0623/veer && cd veer
-cargo build --release -p te-agent
+cargo build --release -p veerd
 sudo ./demo/run.sh        # 一時的な 3 つの netns を作成し、B → A のみ +80 ms を注入
 ```
 

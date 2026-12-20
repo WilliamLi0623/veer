@@ -23,13 +23,17 @@ provision:
       #!/bin/bash
       set -eux
       apt-get update
-      apt-get install -y --no-install-recommends iproute2 curl python3 openssl iputils-ping ca-certificates
+      apt-get install -y --no-install-recommends build-essential iproute2 curl python3 openssl iputils-ping ca-certificates
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-      echo 'export PATH="$HOME/.cargo/bin:$PATH"' > /etc/profile.d/rust.sh
 
 message: |
   VM ready (Debian 13, kernel >= 6.12). Inside the VM, build and run the demo:
     limactl shell veer-demo
-    cd ~/veer  # or copy from mounted repo
-    cargo build --release -p te-agent
-    sudo ./demo/run.sh
+    export PATH="$HOME/.cargo/bin:$PATH"
+    export CARGO_TARGET_DIR="$HOME/veer-target"
+    cargo build --release -p veerd
+    VEERD_BIN="$HOME/veer-target/release/veerd" sudo -E ./demo/run.sh

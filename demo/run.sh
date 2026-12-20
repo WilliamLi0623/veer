@@ -18,7 +18,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-for tool in ip tc curl python3 openssl; do
+for tool in ip tc curl python3 openssl ping sysctl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: missing required command '$tool'" >&2
     exit 1
@@ -116,6 +116,9 @@ echo "Topology:     A <-> B direct (20 ms each way)"
 echo "              A <-> C <-> B relay (15 ms + 15 ms = 30 ms each way)"
 echo ""
 
+# Ensure vrf kernel module is loaded before setting net.vrf.strict_mode
+modprobe vrf 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # Create 3 isolated network namespaces + veth links + tc netem delays
 # ---------------------------------------------------------------------------
@@ -129,12 +132,13 @@ for ns in "$NS_A" "$NS_B" "$NS_C"; do
     net.ipv6.conf.default.seg6_enabled=1 \
     net.ipv4.ip_forward=1 \
     net.ipv4.conf.all.rp_filter=0 \
-    net.ipv4.conf.default.rp_filter=0 \
-    net.vrf.strict_mode=1
+    net.ipv4.conf.default.rp_filter=0
   ip -n "$ns" link add sr0 type dummy
   ip -n "$ns" link set sr0 up
   ip -n "$ns" link add vrf-c10 type vrf table 1010
   ip -n "$ns" link set vrf-c10 up
+  ip netns exec "$ns" sysctl -q -w net.vrf.strict_mode=1
+  ip -n "$ns" route replace unreachable default metric 4278198272 table 1010
 done
 
 # Verify seg6local next-csid works on this kernel
@@ -412,11 +416,20 @@ label, underlay_rtt, vrf_rtt = sys.argv[1], sys.argv[2], sys.argv[3]
 def get(port, path):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as r:
         return json.loads(r.read().decode())
-pa = get(19281, "/v1/paths")[0]
-pb = get(19282, "/v1/paths")[0]
-ga = get(19281, "/v1/graph")
+try:
+    pa = get(19281, "/v1/paths")[0]
+    pb = get(19282, "/v1/paths")[0]
+    ga = get(19281, "/v1/graph")
+    a_hops = pa.get("active_hops", [])
+    b_hops = pb.get("active_hops", [])
+    edges = {(e["src"], e["dst"]): e["delay_ms"] for e in ga.get("edges", [])}
+except Exception as exc:
+    print(f"--- {label} ---")
+    print(f"  underlay ping A<->B RTT : {underlay_rtt}")
+    print(f"  VRF SRv6 ping A<->B RTT : {vrf_rtt}")
+    print(f"  veer status             : (converging: {exc})")
+    raise SystemExit(0)
 names = {1: "A", 2: "B", 3: "C"}
-edges = {(e["src"], e["dst"]): e["delay_ms"] for e in ga.get("edges", [])}
 def fmt_hops(h):
     return " -> ".join(names.get(x, str(x)) for x in h) if h else "(converging)"
 def path_est(h):
@@ -430,13 +443,13 @@ def path_est(h):
     return total
 def fmt_ms(v):
     return f"{v:5.1f} ms" if v is not None else "  n/a   "
-a_direct, a_sel = edges.get((1, 2)), path_est(pa["active_hops"])
-b_direct, b_sel = edges.get((2, 1)), path_est(pb["active_hops"])
+a_direct, a_sel = edges.get((1, 2)), path_est(a_hops)
+b_direct, b_sel = edges.get((2, 1)), path_est(b_hops)
 print(f"--- {label} ---")
 print(f"  underlay ping A<->B RTT : {underlay_rtt}")
 print(f"  VRF SRv6 ping A<->B RTT : {vrf_rtt}")
-print(f"  veer A -> B             : direct_edge={fmt_ms(a_direct)}  selected_path={fmt_ms(a_sel)}  path=[{fmt_hops(pa['active_hops'])}]")
-print(f"  veer B -> A             : direct_edge={fmt_ms(b_direct)}  selected_path={fmt_ms(b_sel)}  path=[{fmt_hops(pb['active_hops'])}]")
+print(f"  veer A -> B             : direct_edge={fmt_ms(a_direct)}  selected_path={fmt_ms(a_sel)}  path=[{fmt_hops(a_hops)}]")
+print(f"  veer B -> A             : direct_edge={fmt_ms(b_direct)}  selected_path={fmt_ms(b_sel)}  path=[{fmt_hops(b_hops)}]")
 PY
 }
 

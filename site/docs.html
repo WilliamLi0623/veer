@@ -168,8 +168,8 @@
 cargo test --workspace
 
 # Cross-compile static musl binaries
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-probe -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-probe -p te-ebpf -p te-rca
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 
 # Compile eBPF objects (Linux with clang + libbpf-dev)
 make -C ebpf clean all</code></pre><button type="button" class="copy js-only" data-copy="dcmd-src" data-i18n="docs.copy">Copy</button></div>
@@ -616,12 +616,12 @@ curl -s http://&lt;NODE_MGMT_IP&gt;:9186/metrics | grep -E '^(te_policy_dataplan
       <h3 data-i18n="api.rca.title">Read-only RCA and guardrail test CLI (<code>te-rca</code>)</h3>
       <p data-i18n="api.rca.body"><code>te-rca</code> runs root-cause analysis on anonymized telemetry with zero write authority, and includes a loopback harness for verifying bounded-write guardrails.</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-rca"># Evaluate the 12-case anonymized RCA suite
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # Verify bounded-write guardrails against an isolated loopback test agent
 export TE_WRITE_TOKEN="&lt;random-48-char-token&gt;"
-cargo run --release -p te-rca -- test-guardrails \
+cargo run --release -p veerctl -- test-guardrails \
   --agent-url http://127.0.0.1:19186 \
   --token-env TE_WRITE_TOKEN \
   --lifecycle \
