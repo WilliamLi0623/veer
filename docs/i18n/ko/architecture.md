@@ -1,0 +1,110 @@
+[English](../en/architecture.md) | [简体中文](../zh-CN/architecture.md) | [繁體中文](../zh-TW/architecture.md) | [日本語](../ja/architecture.md) | **한국어**
+
+[README](../../../README.ko.md)로 돌아가기 | [빠른 시작](quickstart.md) | [운영 런북](runbook.md) | [설계 결정](decisions.md)
+
+# 아키텍처 상세
+
+`veer`(이전 이름: `sr-asymmetric-te`)는 격리된 Linux 호스트 간 방향성 단방향 네트워크 품질을 실측하고, 헤드엔드 로컬에서 루프 없는 비대칭 Segment Routing 경로를 계산하여 단일 `trait DataplaneBackend` 인터페이스로 Linux 커널 데이터플레인에 적용하는 클린룸 순수 Rust 데몬입니다.
+
+## 설계 원칙
+
+- **시각 동기화 불필요 단방향 지연 측정**: 방향성 인접 프로브가 4개의 타임스탬프를 교환하고 플러딩된 그래프에 게이지 고정(gauge fixing)을 수행하여, 서브밀리초 PTP/NTP 동기화 없이 순방향과 역방향 지연을 구분합니다.
+- **포워딩 임계 경로에 중앙 PCE 없음**: 각 노드는 점대점 인접성에서 인증된 인밴드 LSA를 플러딩하고 헤드엔드 로컬에서 CSPF를 실행합니다. 엄격한 소스 라우팅으로 일시적 수렴 중에도 포워딩 루프를 방지합니다.
+- **엄격하게 격리된 서비스 유입**: 모든 포워딩, 프로브, eBPF 분류기, 라우트는 `netns: srv6-lab` 내부와 미할당 `proto 199`로 제한됩니다. 호스트 라우팅, `netns: dn42`, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 고정)은 변경하지 않습니다.
+- **초경량 정적 리소스 점유**: 단일 스레드 `tokio`(`current_thread`), 직접 `AF_NETLINK`/`SYS_bpf` 호출, 정적 `musl` 빌드로 `te-agent` 바이너리는 `1.245 MB`(`x86_64`) / `1.057 MB`(`aarch64`), 운영 RSS는 `1.39–1.62 MB`(`MemoryHigh=24M`, `MemoryMax=30M`)입니다.
+
+## 종단 간 아키텍처
+
+```mermaid
+flowchart LR
+    subgraph Control["제어플레인 (te-agent, Threads=1)"]
+        P["te-probe v2 (UDP 52010)<br/>4-TS 프로브 + MTU + GTSM"]
+        G["게이지 고정 솔버<br/>방향성 지연 / 지터 / 손실"]
+        C["te-cspf<br/>Color 10 / 20 / 30 솔버"]
+        H["2PC 안티플랩 상태머신<br/>propose -> install -> verify -> commit"]
+        S["S-BFD 킵얼라이브 (UDP 52030)<br/>20 ms 주기 / 80 ms 타임아웃"]
+        P --> G --> C --> H
+        S --> H
+    end
+
+    subgraph Data["Linux 커널 데이터플레인 (netns: srv6-lab, proto 199)"]
+        E["TCX eBPF 인그레스 분류기<br/>flow -> dscp -> lpm_v4 -> default"]
+        B1["srv6-usid (기본값)<br/>NEXT-C-SID + encap.red (40 B)"]
+        B2["srv6-full<br/>128-bit SID + SRH"]
+        B3["sr-mpls<br/>MPLS over GRE"]
+        E --> B1
+        E --> B2
+        E --> B3
+    end
+
+    subgraph Obs["대역 외 관측성 및 AI 운영"]
+        M["HTTP/1.1 API<br/>/metrics, /v1/graph, /v1/geomap,<br/>/v1/paths, /v1/events, /healthz"]
+        V["VictoriaLogs 전송기<br/>제한된 비동기 mpsc(128)"]
+        R["te-rca (읽기 전용)<br/>heuristic / local-claude"]
+        PG["PolicyGuard (기본 비활성)<br/>루프백 + >=32 B 토큰 + dry-run"]
+        M --> R
+        PG --> H
+    end
+
+    H -->|"AF_NETLINK"| Data
+    Control --> M
+    H --> V
+```
+
+## 텔레메트리 및 게이지 고정(`te-probe`)
+
+모든 인접 링크는 노드별 BLAKE3 파생 키를 사용하는 인증된 UDP 프로브(`probe_port = 52010`)를 실행하며, 리플레이 방지 및 `boot_epoch` 검증을 수행합니다.
+
+- **방향성 지표**: 각 노드는 수신 방향 지연, EWMA 기준선, 지터, 단기/장기 패킷 손실률, 이진 탐색 경로 MTU, netlink `IFLA_STATS64` 기반 잔여 대역폭을 측정합니다.
+- **게이지 고정(Gauge Fixing)**: 인접 링크 관측값으로 노드별 상대 시계 오프셋 퍼텐셜을 계산하여 시각 편차를 제거하면서 실제 비대칭 차이(`A->B` vs `B->A`)를 보존합니다. 시각 점프 감지 시 `boot_epoch`를 자동 재설정하고 필터를 초기화합니다.
+- **LSA 플러딩**: 인증된 `EdgeLsaPacket`을 TTL 감소와 함께 플러딩하고, `UP -> DOWN` 전환 시에만 피어별 지수 백오프가 적용된 긴급 LSA를 전송합니다.
+
+## 로컬 CSPF 및 TE Color(`te-cspf`)
+
+솔버는 방향성 그래프만 입력받아 데이터플레인 독립적인 `AbstractPath`(`Vec<NodeId>`, 비용, RTT, 병목 대역폭, 검증된 MTU)를 출력합니다.
+
+| Color | 목적 | 알고리즘 | 주요 용도 |
+| :--- | :--- | :--- | :--- |
+| **10** | `min-latency` | 단방향 지연 기반 홉 제한 방향성 Bellman-Ford(고손실·음수 사이클 소프트 폴백) | 대화형, 음성, 지연 민감 트래픽 |
+| **20** | `widest-path` | 2단계 정확 최광 경로(병목 대역폭 최대화, 동률 시 최소 지연) | 대용량 전송(`SJC↔TYO` 중앙값 `1789.38 Mbps` vs 순수 DRG GRE `1733.78 Mbps`) |
+| **30** | `disjoint-pair` | Bhandari/Suurballe 노드 분리 주/백업 경로 쌍(불가 시 무방향 엣지 분리 폴백) | 손실 민감 핵심 경로(`20 ms / 80 ms` S-BFD 병행) |
+
+### 전환 시간 계약 및 2PC 안티플랩
+
+- **비장애 최적화**: EWMA 평활화(`alpha = 0.2`), `confirm_ticks = 3`, 히스테리시스 임계값(`hysteresis_abs_ms`, `hysteresis_rtt_pct`), 단계적 지수 감쇠 홀드다운을 적용해 지속적 지연 변화 후 **`≤ 25 s`** 내 전환을 목표로 합니다.
+- **장애 페일오버**: 로컬 링크 다운, `LINK_DOWN` 포함 긴급 LSA, Color 30 S-BFD 타임아웃은 홀드다운, 히스테리시스, 음수 사이클 동결을 즉시 우회합니다. 무음 종단 간 블랙홀에서 Color 30 S-BFD 전환은 **`p95 = 280.51 ms`**, 복구 홀드는 **`10 s`**입니다.
+- **2단계 커밋(2PC)**: `propose()`는 활성 상태를 수정하지 않습니다. `install_route()`와 `verify_route()`가 모두 성공한 뒤에만 `commit_install()`을 호출합니다. `10 s` 주기 커널 감사가 드리프트된 `proto 199` 라우트를 자동 복구합니다.
+
+## 플러거블 데이터플레인 백엔드(`te-dataplane`)
+
+모든 백엔드는 `trait DataplaneBackend`를 구현하며 `netns: srv6-lab`(`proto 199`)에서 직접 `AF_NETLINK` `NETLINK_ROUTE`로 라우트를 관리합니다.
+
+| 백엔드 ID | 인코딩 | 오버헤드 | 비고 |
+| :--- | :--- | :--- | :--- |
+| `srv6-usid` *(기본값)* | SRv6 NEXT-C-SID + `encap.red` 단일 캐리어 | 고정 `40 B`(SRH 없음) | `lblen 32 nflen 16`으로 6슬롯(최대 5 노드 홉 + 기능 슬롯 `0xD000..0xFFFF`). 클라우드/DRG 호환성이 가장 우수합니다. |
+| `srv6-full` | 전체 128-bit SID + SRH(RFC 8754 / 8986) | `40 B + 8 B + 16 B × N` | `service_chain_sids`(추가 최대 4 SID) 및 자동 MTU 재계산을 지원합니다. |
+| `sr-mpls` | SR-MPLS over GRE(`mpls_router` / `mpls_iptunnel`) | 레이블 스택 + GRE | 명시적 `mpls_neighbors`, `mpls_adj_labels`, `mpls_node_labels`(범위 `16..=1048575`)를 사용합니다. |
+
+- **MTU 명시 보정**: `seg6` 라우트는 `dev sr0`의 암묵적 PMTUD에 의존하지 않고 `route_mtu = min_path_underlay_mtu - real_overhead + kernel_lwtunnel_headroom`을 명시적으로 설정합니다.
+- **SID 블록 보호**: 높은 우선순위의 `ip -6 rule pref 100 to <SID_BLOCK>/32 lookup main`으로 외부 룩업이 `skb->mark`에 의해 가로채어지는 것을 방지합니다.
+
+## eBPF 확장(`ebpf/`, `crates/te-ebpf`)
+
+- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트에서 발생한 SRv6 SRH, SID 블록, 프로브 포트(`52010`/`52030`) 트래픽을 드롭(`TC_ACT_SHOT`)합니다.
+- **핫 갱신 및 ABI 안전성**: `te-ebpf-ctl`은 순수 Rust에서 `SYS_bpf`를 직접 호출하며, 접근 전 반드시 `BPF_OBJ_GET_INFO_BY_FD`로 map의 `type`, `key_size`, `value_size`를 검증합니다. 핫 갱신은 `12.067 ms`, `0%` 손실이며 BPF map 총 `bytes_memlock`은 `71.6 KiB`(`2 vCPU`) / `233.3 KiB`(`40 vCPU`)입니다.
+- **실험적 `End.BPF`(`te_end_bpf.bpf.c`)**: `SEG6_LOCAL_ACTION_END_T`(`table=254`)를 사용하며 `bpf_skb_pull_data` 없이 헬퍼 성공 시 `BPF_REDIRECT`를 반환합니다.
+- **Multi-VRF 및 서비스 체인**: `vrf-c20`(`table 120`, 기능 `0xD020`)과 `vrf-sc`(`table 150`, `End.T 0xD050`)를 지원합니다.
+
+## 관측성, 읽기 전용 RCA 및 제한적 쓰기
+
+- **관측성 비용**: 4개 노드 실시간 Prometheus 시계열 총합은 `789`(예산 `< 2000`), 대역 외 스크레이프 대역폭은 `30.06 kbps`(예산 `< 100 kbps`)입니다. `EventShipperHandle`은 제한된 `mpsc::channel(128)`, 논블로킹 `try_send`, `2 s` HTTP 타임아웃으로 로컬 로테이션 JSONL과 VictoriaLogs에 전송합니다.
+- **읽기 전용 LLM RCA(`crates/te-rca`)**: Stage 5.1의 누출 제거된 12개 평가 세트(`case_id`, `node_name`, 정책명을 제거한 원본 익명 텔레메트리)에서 결정론적 `heuristic`이 **`12/12`(`100.0%`)**, 격리 강화된 `local-claude`가 **`11/12`(`91.7%`)**를 기록했습니다. LLM 출력은 라우트 변경에 직접 연결되지 않습니다.
+- **제한적 쓰기 가드레일(`policy_guard.rs`)**: 기본값은 `agent_write_enabled = false`(완전 읽기 전용)입니다. 활성화 시 `AgentConfig::validate`가 루프백 `metrics_bind`와 `32 B` 이상의 `api_write_token`을 강제합니다. 모든 변경은 Bearer 인증, `#[serde(deny_unknown_fields)]`, 수치 범위, 제어 문자 없는 `reason`, 2단계 dry-run/commit(일회용 BLAKE3 `dry_run_token`), 커밋 전 채널 permit 예약, 단조 시계 기반 속도 제한, 감사 로그가 필수입니다.
+
+## 추가 문서
+
+- [빠른 시작 및 설정 참조](quickstart.md)
+- [운영 런북 및 원자적 롤백](runbook.md)
+- [아키텍처 결정 요약(ADR-001~ADR-005)](decisions.md)
+- 단계별 보고서 원문: [Stage 0](../../stage0-matrix.md), [Stage 1](../../stage1-telemetry.md), [Stage 2](../../stage2-control-plane.md), [Stage 3](../../stage3-ebpf.md), [Stage 4](../../stage4-hardening-and-chaos.md), [Stage 5](../../stage5-benchmark-and-ai-agent.md)
+- 독립 리뷰 원문: [Stage 0](../../reviews/stage0-mythos-review.md), [Stage 1](../../reviews/stage1-mythos-review.md), [Stage 2](../../reviews/stage2-mythos-review.md), [Stage 3](../../reviews/stage3-mythos-review.md), [Stage 4](../../reviews/stage4-mythos-review.md), [Stage 5](../../reviews/stage5-mythos-review.md)
