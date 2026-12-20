@@ -217,86 +217,10 @@ for arch in x86_64 aarch64; do
 done
 
 # ---------------------------------------------------------------------------
-# 5) Static landing page (index.html)
+# 5) Static repo config files, binary keyring, install.sh & /packages/index.html
 # ---------------------------------------------------------------------------
-UPDATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-mkdir -p "${SITE_DIR}/packages"
-cat > "${SITE_DIR}/packages/index.html" <<HTML
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>veer — Signed Linux Package Repository</title>
-  <style>
-    :root { color-scheme: light dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { max-width: 860px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.55; }
-    h1 { margin-bottom: 0.25rem; }
-    .meta { color: #667; font-size: 0.92rem; margin-bottom: 1.5rem; }
-    pre { background: #161b22; color: #e6edf3; padding: 0.9rem 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.86rem; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    h2 { margin-top: 1.8rem; border-bottom: 1px solid #8883; padding-bottom: 0.25rem; }
-    ul { padding-left: 1.3rem; }
-    .badge { display: inline-block; background: #1f6feb22; color: #1f6feb; padding: 0.15rem 0.5rem; border-radius: 999px; font-size: 0.82rem; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <h1>veer <span class="badge">v${VERSION}</span></h1>
-  <p class="meta"><a href="../">&larr; Back to veer documentation &amp; interactive simulator</a></p>
-  <p class="meta">Signed multi-distro Linux package repository (<code>amd64</code> / <code>arm64</code>) &middot; Updated <code>${UPDATED_UTC}</code></p>
-
-  <h2>Signing Keys</h2>
-  <ul>
-    <li>OpenPGP public key: <a href="${SITE_URL}/veer-release.asc"><code>${SITE_URL}/veer-release.asc</code></a> (fingerprint <code>${GPG_FPR}</code>)</li>
-    <li>Alpine APK public key: <a href="${SITE_URL}/veer-release.rsa.pub"><code>${SITE_URL}/veer-release.rsa.pub</code></a></li>
-    <li>Checksums: <a href="${SITE_URL}/SHA256SUMS"><code>SHA256SUMS</code></a> &middot; <a href="${SITE_URL}/SHA256SUMS.asc"><code>SHA256SUMS.asc</code></a></li>
-  </ul>
-
-  <h2>Debian / Ubuntu (APT)</h2>
-  <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL ${SITE_URL}/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc &gt;/dev/null
-sudo tee /etc/apt/sources.list.d/veer.sources &gt;/dev/null &lt;&lt;'EOF'
-Types: deb
-URIs: ${SITE_URL}/apt
-Suites: stable
-Components: main
-Signed-By: /etc/apt/keyrings/veer.asc
-EOF
-sudo apt-get update &amp;&amp; sudo apt-get install -y veer</code></pre>
-
-  <h2>Rocky Linux / Fedora (DNF)</h2>
-  <pre><code>sudo tee /etc/yum.repos.d/veer.repo &gt;/dev/null &lt;&lt;'EOF'
-[veer]
-name=veer signed packages
-baseurl=${SITE_URL}/rpm/\$basearch
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=${SITE_URL}/veer-release.asc
-EOF
-sudo dnf install -y veer</code></pre>
-
-  <h2>Alpine Linux (APK)</h2>
-  <pre><code>wget -qO /etc/apk/keys/veer-release.rsa.pub ${SITE_URL}/veer-release.rsa.pub
-echo "${SITE_URL}/apk" | tee -a /etc/apk/repositories
-apk update &amp;&amp; apk add veer</code></pre>
-
-  <h2>Arch Linux (Pacman)</h2>
-  <pre><code>curl -fsSL ${SITE_URL}/veer-release.asc -o /tmp/veer-release.asc
-sudo pacman-key --add /tmp/veer-release.asc
-sudo pacman-key --lsign-key ${GPG_FPR}
-sudo tee -a /etc/pacman.conf &gt;/dev/null &lt;&lt;'EOF'
-
-[veer]
-SigLevel = Required DatabaseRequired
-Server = ${SITE_URL}/arch/\$arch
-EOF
-sudo pacman -Sy --noconfirm veer/veer</code></pre>
-
-  <p class="meta">Dual-licensed <code>MIT OR Apache-2.0</code> &middot; Packages include <code>te-agent</code>, <code>te-probe</code>, <code>te-ebpf-ctl</code>, <code>te-rca</code>, eBPF objects, systemd units, and example configs.</p>
-</body>
-</html>
-HTML
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+bash "${SCRIPT_DIR}/write-repo-helpers.sh" "${KEYS_DIR}" "${SITE_DIR}" "${SITE_URL}" "${VERSION}" "${GPG_FPR}"
 
 if [[ -n "${WEB_SITE_DIR:-}" && -d "${WEB_SITE_DIR}" ]]; then
   echo "Overlaying website from ${WEB_SITE_DIR} into ${SITE_DIR}"

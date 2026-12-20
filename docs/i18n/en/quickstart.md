@@ -32,17 +32,29 @@ Public IPv6, cloud VPC IPv6, and tenant IPv6 are **not** required to run `veer`.
 Cross-distro Linux packages (`amd64` and `arm64`) are defined in [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml):
 
 ```bash
-# Debian / Ubuntu
-sudo apt install ./veer_*.deb
+# One-line signed install (all supported Linux distros; supports --repo-only / --dry-run)
+curl -fsSL https://williamli0623.github.io/veer/install.sh | sh
 
-# RHEL / Fedora / AlmaLinux / Rocky
-sudo dnf install ./veer-*.rpm
+# Debian / Ubuntu (signed APT repo)
+curl -fsSL https://williamli0623.github.io/veer/veer-archive-keyring.gpg | sudo tee /usr/share/keyrings/veer-archive-keyring.gpg >/dev/null
+curl -fsSL https://williamli0623.github.io/veer/apt/veer.list | sudo tee /etc/apt/sources.list.d/veer.list >/dev/null
+sudo apt-get update && sudo apt-get install -y veer
 
-# Alpine
-sudo apk add --allow-untrusted ./veer_*.apk
+# RHEL / Fedora / AlmaLinux / Rocky (signed DNF repo)
+curl -fsSL https://williamli0623.github.io/veer/rpm/veer.repo | sudo tee /etc/yum.repos.d/veer.repo >/dev/null
+sudo dnf install -y veer
 
-# Arch Linux
-sudo pacman -U ./veer-*.pkg.tar.zst
+# Alpine (signed APK repo)
+wget -qO /etc/apk/keys/veer-release.rsa.pub https://williamli0623.github.io/veer/veer-release.rsa.pub
+grep -qxF "https://williamli0623.github.io/veer/apk" /etc/apk/repositories || echo "https://williamli0623.github.io/veer/apk" | sudo tee -a /etc/apk/repositories >/dev/null
+sudo apk update && sudo apk add veer
+
+# Arch Linux (signed Pacman repo)
+curl -fsSL https://williamli0623.github.io/veer/veer-release.asc -o /tmp/veer-release.asc
+sudo pacman-key --add /tmp/veer-release.asc && sudo pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
+curl -fsSL https://williamli0623.github.io/veer/arch/veer.conf | sudo tee /etc/pacman.d/veer.conf >/dev/null
+grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include = /etc/pacman.d/veer.conf" | sudo tee -a /etc/pacman.conf >/dev/null
+sudo pacman -Sy --noconfirm veer/veer
 ```
 
 Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, and `/etc/srv6-lab/agent.toml.example`. For enforcing SELinux hosts, see [`packaging/selinux/README.md`](../../../packaging/selinux/README.md).

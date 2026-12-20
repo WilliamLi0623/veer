@@ -6,6 +6,9 @@ on:
     branches: ["main"]
     paths:
       - "site/**"
+      - "packaging/scripts/install.sh"
+      - "packaging/scripts/write-repo-helpers.sh"
+      - "packaging/scripts/build-pages-repo.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -32,6 +35,7 @@ jobs:
       - name: Assemble unified _site directory
         env:
           GH_TOKEN: ${{ github.token }}
+          PAGES_SITE_URL: ${{ vars.PAGES_SITE_URL }}
           PAGES_CNAME: ${{ vars.PAGES_CNAME }}
         run: |
           set -euo pipefail
@@ -47,14 +51,94 @@ jobs:
             echo "No veer-pkg-repo.tar.gz asset in latest release; deploying website only."
           fi
 
-          # Overlay interactive 5-language site at root (preserves /packages, /apt, /rpm, /apk, /arch).
+          # Refresh static repo helper configs (veer.list, veer.sources, veer.repo, veer.conf,
+          # dearmored APT keyring, install.sh, and /packages/index.html) for the active site URL.
+          cname="${PAGES_CNAME:-}"
+          cname="${cname#https://}"
+          cname="${cname#http://}"
+          cname="${cname%%/*}"
+          cname="$(printf '%s' "$cname" | tr -d '[:space:]')"
+          if [[ -n "${PAGES_SITE_URL:-}" ]]; then
+            site_url="${PAGES_SITE_URL%/}"
+          elif [[ -n "$cname" ]]; then
+            site_url="https://${cname}"
+          else
+            owner_lower="$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+            repo_name="${GITHUB_REPOSITORY#*/}"
+            if [[ "${repo_name,,}" == "${owner_lower}.github.io" ]]; then
+              site_url="https://${owner_lower}.github.io"
+            else
+              site_url="https://${owner_lower}.github.io/${repo_name}"
+            fi
+          fi
+          ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ -d _site/apt ]]; then
+            bash packaging/scripts/write-repo-helpers.sh packaging/keys _site "$site_url" "$ver"
+          fi
+
+          # Overlay interactive 5-language site at root (preserves /packages, /apt, /rpm, /apk, /arch, /install.sh).
           cp -a site/. _site/
 
-          if [[ -n "${PAGES_CNAME}" ]]; then
-            printf '%s\n' "${PAGES_CNAME}" > _site/CNAME
+          if [[ -n "$cname" ]]; then
+            printf '%s\n' "$cname" > _site/CNAME
           fi
 
           ls -la _site
+
+      - name: Smoke test install.sh across APT, DNF, APK, and Pacman
+        run: |
+          set -euo pipefail
+          if [[ ! -f _site/apt/dists/stable/InRelease ]]; then
+            echo "Skipping install.sh smoke test (no package repo restored)"
+            exit 0
+          fi
+          python3 -m http.server 18080 --bind 127.0.0.1 --directory _site >/tmp/pages-http.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18080/install.sh >/dev/null && break
+            sleep 0.25
+          done
+
+          echo "--- Debian 12 (APT) ---"
+          docker run --rm --network host debian:12-slim sh -eu -c '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Ubuntu 24.04 (APT) ---"
+          docker run --rm --network host ubuntu:24.04 sh -eu -c '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Rocky Linux 9 (DNF) ---"
+          docker run --rm --network host rockylinux:9 sh -eu -c '
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Fedora 41 (DNF5) ---"
+          docker run --rm --network host fedora:41 sh -eu -c '
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Alpine 3.21 (APK) ---"
+          docker run --rm --network host alpine:3.21 sh -eu -c '
+            wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Arch Linux (Pacman) ---"
+          docker run --rm --network host archlinux:base sh -eu -c '
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -127,21 +127,30 @@ The clock-offset cancellation insight itself is not new: it appears in [`Kusakab
 ## Install
 
 ```bash
-# Signed APT repository (Debian / Ubuntu)
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://williamli0623.github.io/veer/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc >/dev/null
-printf 'Types: deb\nURIs: https://williamli0623.github.io/veer/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/veer.asc\n' | sudo tee /etc/apt/sources.list.d/veer.sources >/dev/null
+# One-line signed install (auto-detects Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, openSUSE, Alpine, Arch; supports --repo-only / --dry-run)
+curl -fsSL https://williamli0623.github.io/veer/install.sh | sh
+
+# Or add the signed repository manually (2-line curl):
+# Debian / Ubuntu (APT)
+curl -fsSL https://williamli0623.github.io/veer/veer-archive-keyring.gpg | sudo tee /usr/share/keyrings/veer-archive-keyring.gpg >/dev/null
+curl -fsSL https://williamli0623.github.io/veer/apt/veer.list | sudo tee /etc/apt/sources.list.d/veer.list >/dev/null
 sudo apt-get update && sudo apt-get install -y veer
 
-# Or install local packages from Releases
-sudo apt install ./veer_*.deb
-# Fedora / RHEL / AlmaLinux / Rocky
-sudo dnf install ./veer-*.rpm
-# Alpine (verify signature with release public key)
-curl -fsSL https://williamli0623.github.io/veer/veer-release.rsa.pub | sudo tee /etc/apk/keys/veer-release.rsa.pub >/dev/null
-sudo apk add ./veer_*.apk
-# Arch Linux
-sudo pacman -U ./veer-*.pkg.tar.zst
+# Fedora / RHEL / AlmaLinux / Rocky (DNF)
+curl -fsSL https://williamli0623.github.io/veer/rpm/veer.repo | sudo tee /etc/yum.repos.d/veer.repo >/dev/null
+sudo dnf install -y veer
+
+# Alpine Linux (APK)
+wget -qO /etc/apk/keys/veer-release.rsa.pub https://williamli0623.github.io/veer/veer-release.rsa.pub
+grep -qxF "https://williamli0623.github.io/veer/apk" /etc/apk/repositories || echo "https://williamli0623.github.io/veer/apk" | sudo tee -a /etc/apk/repositories >/dev/null
+sudo apk update && sudo apk add veer
+
+# Arch Linux (Pacman)
+curl -fsSL https://williamli0623.github.io/veer/veer-release.asc -o /tmp/veer-release.asc
+sudo pacman-key --add /tmp/veer-release.asc && sudo pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
+curl -fsSL https://williamli0623.github.io/veer/arch/veer.conf | sudo tee /etc/pacman.d/veer.conf >/dev/null
+grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include = /etc/pacman.d/veer.conf" | sudo tee -a /etc/pacman.conf >/dev/null
+sudo pacman -Sy --noconfirm veer/veer
 
 # Or build static musl binaries from source
 cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
