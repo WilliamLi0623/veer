@@ -314,6 +314,109 @@ fn main() -> Result<(), String> {
                 .transpose()?;
             run_guardrail_tests(url, &token, lifecycle, wait_replay_s)?;
         }
+        "verify-k1" => {
+            // Stage 6A out-of-process k=1 exhaustive SID-simulation verifier (never blocks te-agent!).
+            let self_test = rest.iter().any(|a| a == "--self-test");
+            if self_test {
+                let fad = te_common::FlexAlgoDef {
+                    algo: 128,
+                    priority: 128,
+                    metric: te_common::FlexMetricKind::QuantizedBaselineDelay,
+                    include_any_affinity: 0,
+                    exclude_any_affinity: 0,
+                    exclude_srlg: Vec::new(),
+                    cycle_epsilon_ms: 0.1,
+                    usid_slot_budget: 5,
+                    plr_hold_s: 3,
+                    ula_prefix: "fd7e:7e80".to_string(),
+                    route_proto: 201,
+                    table_id: 1601,
+                };
+                let (input, _) = te_cspf::build_random_asymmetric_flex_input(20261220, 12, &fad);
+                let report = te_cspf::verify_flex_algo_k1(&fad, &input);
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !report.passed() {
+                    return Err("verify-k1 self-test FAILED".to_string());
+                }
+            } else {
+                let path = take_opt(rest, "--input")?.ok_or("missing --input <path> (or pass --self-test)")?;
+                let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+                let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+                let fad: te_common::FlexAlgoDef = serde_json::from_value(v["fad"].clone())
+                    .map_err(|e| format!("invalid fad: {e}"))?;
+                fad.validate()?;
+                let mut nodes = Vec::new();
+                if let Some(arr) = v["nodes"].as_array() {
+                    for x in arr {
+                        let raw_id = x.as_u64().ok_or("node id must be u16")?;
+                        let id = u16::try_from(raw_id).map_err(|_| format!("node id {raw_id} out of u16 range"))?;
+                        nodes.push(te_common::NodeId::new(id)?);
+                    }
+                }
+                let mut adverts = std::collections::BTreeMap::new();
+                let digest = fad.digest();
+                if let Some(arr) = v["adverts"].as_array() {
+                    for a in arr {
+                        let raw_o = a["origin"].as_u64().ok_or("advert origin")?;
+                        let origin = te_common::NodeId::new(u16::try_from(raw_o).map_err(|_| format!("advert origin {raw_o} out of u16"))?)?;
+                        let participating = a["participating"].as_bool().unwrap_or(true);
+                        let raw_p = a["priority"].as_u64().unwrap_or(fad.priority as u64);
+                        let priority = u8::try_from(raw_p).map_err(|_| format!("advert priority {raw_p} out of u8"))?;
+                        let mismatch = a["digest_mismatch"].as_bool().unwrap_or(false);
+                        let mut fd = digest;
+                        if mismatch {
+                            fd[0] ^= 0xff;
+                        }
+                        adverts.insert(origin, te_common::FlexAlgoAdvert {
+                            origin,
+                            algo: fad.algo,
+                            participating,
+                            priority,
+                            fad_digest: fd,
+                        });
+                    }
+                } else {
+                    for &nid in &nodes {
+                        adverts.insert(nid, te_common::FlexAlgoAdvert {
+                            origin: nid,
+                            algo: fad.algo,
+                            participating: true,
+                            priority: fad.priority,
+                            fad_digest: digest,
+                        });
+                    }
+                }
+                let mut edges = std::collections::BTreeMap::new();
+                if let Some(arr) = v["edges"].as_array() {
+                    for e in arr {
+                        let raw_s = e["src"].as_u64().ok_or("edge src")?;
+                        let raw_d = e["dst"].as_u64().ok_or("edge dst")?;
+                        let src = te_common::NodeId::new(u16::try_from(raw_s).map_err(|_| format!("edge src {raw_s} out of u16"))?)?;
+                        let dst = te_common::NodeId::new(u16::try_from(raw_d).map_err(|_| format!("edge dst {raw_d} out of u16"))?)?;
+                        let raw_aff = e["affinity_bits"].as_u64().unwrap_or(0);
+                        let affinity_bits = u32::try_from(raw_aff).map_err(|_| format!("affinity_bits {raw_aff} out of u32"))?;
+                        let meta = te_common::EdgeFlexMeta {
+                            owner: dst,
+                            affinity_bits,
+                            srlg_ids: e["srlg_ids"]
+                                .as_array()
+                                .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                                .unwrap_or_default(),
+                            quantized_delay_ms: e["delay_ms"].as_f64().ok_or("edge delay_ms")?,
+                            loss_ratio: e["loss_ratio"].as_f64().unwrap_or(0.0),
+                            rtt_ms: e["rtt_ms"].as_f64().unwrap_or(20.0),
+                        };
+                        edges.insert(te_common::EdgeKey::new(src, dst), meta);
+                    }
+                }
+                let input = te_cspf::FlexGraphInput { nodes, edges, adverts };
+                let report = te_cspf::verify_flex_algo_k1(&fad, &input);
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                if !report.passed() {
+                    return Err("verify-k1 FAILED".to_string());
+                }
+            }
+        }
         other => return Err(format!("unknown subcommand '{other}'")),
     }
     Ok(())

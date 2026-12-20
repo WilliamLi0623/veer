@@ -1,6 +1,6 @@
 # 3 anti-fatigue alert rules for veer (job="sr-asymmetric-te" retained per ADR-004).
 groups:
-  - name: sr-asymmetric-te
+  - name: veer
     interval: 30s
     rules:
       - alert: SrTeCycleInconsistency
@@ -8,7 +8,7 @@ groups:
         for: 0m
         labels:
           severity: warning
-          component: sr-asymmetric-te
+          component: veer
         annotations:
           summary: "Gauge-fixing cycle inconsistency detected on {{ $labels.instance }}"
           description: "Directed cycle sum fell below -1.0 ms (steady clock offsets cancel in cycles; investigate transient asymmetric measurement noise, packet reordering, or clock steps). Policies fail-static unless active path fails."
@@ -18,7 +18,7 @@ groups:
         for: 1m
         labels:
           severity: critical
-          component: sr-asymmetric-te
+          component: veer
         annotations:
           summary: "SR-TE agent down or policy desynced on {{ $labels.instance }}"
           description: "Either the Prometheus scrape target is down (up==0) or kernel routing state diverges from intent (in_sync==0). Temporary constraint relaxation (degraded==1) is tracked on the dashboard without paging."
@@ -28,7 +28,7 @@ groups:
         for: 2m
         labels:
           severity: warning
-          component: sr-asymmetric-te
+          component: veer
         annotations:
           summary: "te-agent RSS > 8 MiB or unexpected restart on {{ $labels.instance }}"
           description: "Steady-state RSS is ~1.4-1.6 MiB (MemoryHigh=24M, MemoryMax=30M). Check cgroup memory.peak/oom_kill, NRestarts, and te_event_ship_drops_total."

@@ -3,8 +3,8 @@ use serde::Serialize;
 use std::net::Ipv4Addr;
 use te_ebpf::{
     build_xdp_bench_packet, del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats,
-    read_oif_stats, run_xdp_test_run, set_default_color, set_dscp_color, set_flow_rule,
-    set_lpm_v4_rule, set_probe_port, set_sbfd_port, verify_xdp_test_run_output,
+    read_oif_stats, run_xdp_test_run_opts, set_default_color, set_dscp_color, set_flow_rule,
+    set_lpm_v4_rule, set_probe_port, set_sbfd_port, sync_feature_flags, verify_xdp_test_run_output,
     ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
 };
 
@@ -123,8 +123,9 @@ fn usage() {
     println!("  lpm-del --prefix <a.b.c.d/len>");
     println!("  flow-set --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  flow-del --dst <a.b.c.d> --proto <tcp|udp|icmp|u8> --dport <u16>");
+    println!("  sync-flags");
     println!("  stats [--json | --prom] [--end-bpf-pin <path>]");
-    println!("  xdp-test-run --prog <pinned_prog> --mode <ipv6|encap|end> [--repeat 1000000]");
+    println!("  xdp-test-run --prog <pinned_prog> --mode <ipv6|encap|end> [--repeat 1000000] [--live]");
 }
 
 fn main() -> Result<(), String> {
@@ -176,12 +177,14 @@ fn main() -> Result<(), String> {
             validate_allowed_color(color, rest.iter().any(|a| a == "--allow-custom-color"))?;
             let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
             set_lpm_v4_rule(&pin_dir, ip, len, color, rule_id)?;
+            sync_feature_flags(&pin_dir)?;
             println!("ok: lpm {ip}/{len} -> color {color} (rule_id={rule_id})");
         }
         "lpm-del" => {
             check_unknown_flags(rest, &["--prefix"], &[])?;
             let (ip, len) = parse_cidr(take_opt(rest, "--prefix")?.ok_or("missing --prefix")?)?;
             del_lpm_v4_rule(&pin_dir, ip, len)?;
+            sync_feature_flags(&pin_dir)?;
             println!("ok: lpm {ip}/{len} deleted");
         }
         "flow-set" => {
@@ -196,6 +199,7 @@ fn main() -> Result<(), String> {
             validate_allowed_color(color, rest.iter().any(|a| a == "--allow-custom-color"))?;
             let rule_id: u32 = take_opt(rest, "--rule-id")?.unwrap_or("1").parse().map_err(|_| "bad rule-id")?;
             set_flow_rule(&pin_dir, dst, proto, dport, color, rule_id)?;
+            sync_feature_flags(&pin_dir)?;
             println!("ok: flow ({dst}, proto={proto}, dport={dport}) -> color {color}");
         }
         "flow-del" => {
@@ -204,7 +208,13 @@ fn main() -> Result<(), String> {
             let proto = parse_proto(take_opt(rest, "--proto")?.ok_or("missing --proto")?)?;
             let dport: u16 = take_opt(rest, "--dport")?.ok_or("missing --dport")?.parse().map_err(|_| "bad dport")?;
             del_flow_rule(&pin_dir, dst, proto, dport)?;
+            sync_feature_flags(&pin_dir)?;
             println!("ok: flow ({dst}, proto={proto}, dport={dport}) deleted");
+        }
+        "sync-flags" => {
+            check_unknown_flags(rest, &[], &[])?;
+            let mask = sync_feature_flags(&pin_dir)?;
+            println!("ok: config_map[3] known_empty_mask=0x{mask:x}");
         }
         "stats" => {
             check_unknown_flags(rest, &["--end-bpf-pin"], &["--json", "--prom"])?;
@@ -224,14 +234,40 @@ fn main() -> Result<(), String> {
             }
         }
         "xdp-test-run" => {
-            check_unknown_flags(rest, &["--prog", "--mode", "--repeat"], &[])?;
+            check_unknown_flags(rest, &["--prog", "--mode", "--repeat"], &["--live"])?;
             let prog = take_opt(rest, "--prog")?.ok_or("missing --prog")?;
             let mode = take_opt(rest, "--mode")?.ok_or("missing --mode")?;
             let repeat: u32 = take_opt(rest, "--repeat")?.unwrap_or("1000000").parse().map_err(|_| "bad repeat")?;
+            let live = rest.iter().any(|a| a == "--live");
+            #[cfg(target_os = "linux")]
+            if live {
+                use std::os::unix::fs::MetadataExt;
+                let self_ns = std::fs::metadata("/proc/self/ns/net")
+                    .map_err(|e| format!("failed to stat /proc/self/ns/net: {e}"))?;
+                let mut allowed = false;
+                if let Ok(rd) = std::fs::read_dir("/run/netns") {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name();
+                        if name.to_string_lossy().starts_with("srv6-lab") {
+                            if let Ok(m) = std::fs::metadata(ent.path()) {
+                                if m.dev() == self_ns.dev() && m.ino() == self_ns.ino() {
+                                    allowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !allowed {
+                    return Err("refusing xdp-test-run --live outside an isolated srv6-lab* netns".to_string());
+                }
+            }
             let pkt = build_xdp_bench_packet(mode)?;
-            let mut res = run_xdp_test_run(prog, &pkt, repeat)?;
-            verify_xdp_test_run_output(mode, repeat, res.retval, &res.data_out_head)?;
-            res.data_out_verified = true;
+            let mut res = run_xdp_test_run_opts(prog, &pkt, repeat, live)?;
+            if !live {
+                verify_xdp_test_run_output(mode, repeat, res.retval, &res.data_out_head)?;
+                res.data_out_verified = true;
+            }
             println!("{}", serde_json::to_string(&res).map_err(|e| e.to_string())?);
         }
         other => return Err(format!("unknown subcommand '{other}'")),

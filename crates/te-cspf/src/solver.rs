@@ -1,4 +1,5 @@
-use crate::graph::{GraphEdge, TopologyGraph};
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::graph::{DenseGraph, TopologyGraph};
 use std::collections::{BTreeMap, BTreeSet};
 use te_common::{AbstractPath, EdgeKey, NodeId};
 
@@ -15,6 +16,131 @@ pub struct DisjointPaths {
 pub struct WidestResult {
     pub path: AbstractPath,
     pub degraded: bool, // true if min_capacity_mbps constraint had to be relaxed
+}
+
+/// P2-1: Per-tick single-source shortest-path DP table shared across policies with identical
+/// `(src, max_hops, max_loss_ratio, unit_cost)` keys (turns 100-policy solve from O(P·H·E) into O(H·E)).
+#[derive(Debug, Clone)]
+struct SsTable {
+    n: usize,
+    max_hops: usize,
+    src_idx: usize,
+    best_dist: Vec<f64>,
+    parent: Vec<usize>,
+}
+
+impl SsTable {
+    fn extract_hops(&self, dg: &DenseGraph, dst: NodeId) -> Option<Vec<NodeId>> {
+        let dst_idx = dg.idx(dst)?;
+        if dst_idx == self.src_idx {
+            return None;
+        }
+        let n = self.n;
+        let mut best_k = None;
+        let mut best_cost = f64::INFINITY;
+        for k in 1..=self.max_hops {
+            let c = self.best_dist[k * n + dst_idx];
+            if c < best_cost {
+                best_cost = c;
+                best_k = Some(k);
+            }
+        }
+        let mut cur_k = best_k?;
+        let mut cur = dst_idx;
+        let mut hops = Vec::with_capacity(cur_k + 1);
+        hops.push(dg.nodes[cur]);
+        while cur_k > 0 {
+            let prev = self.parent[cur_k * n + cur];
+            if prev == usize::MAX {
+                return None;
+            }
+            let pnode = dg.nodes[prev];
+            if hops.contains(&pnode) {
+                return None;
+            }
+            hops.push(pnode);
+            cur = prev;
+            cur_k -= 1;
+        }
+        hops.reverse();
+        Some(hops)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SingleSourceCache {
+    tables: BTreeMap<(NodeId, usize, u64, bool), Option<SsTable>>,
+}
+
+impl SingleSourceCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_color10_hops(
+        &mut self,
+        dg: &DenseGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        unit_cost: bool,
+    ) -> Option<Vec<NodeId>> {
+        let key = (src, max_hops, max_loss_ratio.to_bits(), unit_cost);
+        let entry = self
+            .tables
+            .entry(key)
+            .or_insert_with(|| compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost));
+        entry.as_ref()?.extract_hops(dg, dst)
+    }
+}
+
+fn compute_ss_table(
+    dg: &DenseGraph,
+    src: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    unit_cost: bool,
+) -> Option<SsTable> {
+    let n = dg.len();
+    if n == 0 || max_hops == 0 {
+        return None;
+    }
+    let src_idx = dg.idx(src)?;
+    let size = (max_hops + 1) * n;
+    let mut best_dist = vec![f64::INFINITY; size];
+    let mut parent = vec![usize::MAX; size];
+    best_dist[src_idx] = 0.0;
+
+    for k in 1..=max_hops {
+        let prev_row = (k - 1) * n;
+        let cur_row = k * n;
+        for u in 0..n {
+            let pd = best_dist[prev_row + u];
+            if !pd.is_finite() {
+                continue;
+            }
+            for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
+                if e.loss_ratio > max_loss_ratio {
+                    continue;
+                }
+                let w = if unit_cost { 1.0 } else { e.cost };
+                let cand = pd + w;
+                let slot = cur_row + e.dst;
+                if cand < best_dist[slot] - 1e-9 {
+                    best_dist[slot] = cand;
+                    parent[slot] = u;
+                }
+            }
+        }
+    }
+    Some(SsTable {
+        n,
+        max_hops,
+        src_idx,
+        best_dist,
+        parent,
+    })
 }
 
 /// Color 10: hop-bounded Bellman-Ford shortest path on asymmetric directed edge costs.
@@ -43,10 +169,7 @@ pub fn solve_color10_bellman_ford(
     )
 }
 
-/// Color 10 with soft degradation & emergency negative-cycle bypass (Mythos C1):
-/// 1) Strict loss cap (`max_loss_ratio`);
-/// 2) Relaxed loss cap (1.0) if unreachable;
-/// 3) Emergency hop-count routing (`unit_cost=true`) if a negative cycle artifact freezes normal weights.
+/// Color 10 with soft degradation & emergency negative-cycle bypass (Mythos C1).
 pub fn solve_color10_with_fallback(
     graph: &TopologyGraph,
     src: NodeId,
@@ -55,19 +178,42 @@ pub fn solve_color10_with_fallback(
     max_loss_ratio: f64,
     emergency: bool,
 ) -> Option<(AbstractPath, bool)> {
-    let empty_n = BTreeSet::new();
-    let empty_e = BTreeSet::new();
+    let dg = graph.to_dense();
+    let mut cache = SingleSourceCache::new();
+    solve_color10_cached(graph, &dg, &mut cache, src, dst, max_hops, max_loss_ratio, emergency)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color10_cached(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    emergency: bool,
+) -> Option<(AbstractPath, bool)> {
+    if src == dst || max_hops == 0 {
+        return None;
+    }
     if !graph.negative_cycle {
-        if let Some(p) = bellman_ford_cost(graph, src, dst, max_hops, max_loss_ratio, &empty_n, &empty_e, false) {
-            return Some((p, false));
+        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, max_loss_ratio, false) {
+            if let Some(p) = graph.summarize_path(&hops) {
+                return Some((p, false));
+            }
         }
-        if let Some(p) = bellman_ford_cost(graph, src, dst, max_hops, 1.0, &empty_n, &empty_e, false) {
-            return Some((p, true));
+        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, 1.0, false) {
+            if let Some(p) = graph.summarize_path(&hops) {
+                return Some((p, true));
+            }
         }
     }
     if emergency {
-        if let Some(p) = bellman_ford_cost(graph, src, dst, max_hops, 1.0, &empty_n, &empty_e, true) {
-            return Some((p, true));
+        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, 1.0, true) {
+            if let Some(p) = graph.summarize_path(&hops) {
+                return Some((p, true));
+            }
         }
     }
     None
@@ -84,37 +230,52 @@ fn bellman_ford_cost(
     excluded_edges: &BTreeSet<EdgeKey>,
     unit_cost: bool,
 ) -> Option<AbstractPath> {
-    let active: Vec<(EdgeKey, &GraphEdge)> = graph
-        .edges
-        .iter()
-        .filter(|(&k, e)| {
-            !e.link_down
-                && e.loss_ratio <= max_loss_ratio
-                && !excluded_edges.contains(&k)
-                && !excluded_nodes.contains(&k.src)
-                && !excluded_nodes.contains(&k.dst)
-        })
-        .map(|(&k, e)| (k, e))
-        .collect();
+    let nodes = graph.nodes();
+    let n = nodes.len();
+    if n == 0 || src == dst || max_hops == 0 {
+        return None;
+    }
+    let mut node_idx = BTreeMap::new();
+    for (i, &nid) in nodes.iter().enumerate() {
+        node_idx.insert(nid, i);
+    }
+    let s_i = *node_idx.get(&src)?;
+    let d_i = *node_idx.get(&dst)?;
+
+    let mut active = Vec::with_capacity(graph.edges.len());
+    for (&k, e) in &graph.edges {
+        if e.link_down
+            || e.loss_ratio > max_loss_ratio
+            || excluded_edges.contains(&k)
+            || excluded_nodes.contains(&k.src)
+            || excluded_nodes.contains(&k.dst)
+        {
+            continue;
+        }
+        let w = if unit_cost { 1.0 } else { e.color10_cost() };
+        active.push((node_idx[&k.src], node_idx[&k.dst], w));
+    }
     if active.is_empty() {
         return None;
     }
 
-    let mut best_dist: BTreeMap<(usize, NodeId), f64> = BTreeMap::new();
-    let mut parent: BTreeMap<(usize, NodeId), NodeId> = BTreeMap::new();
-    best_dist.insert((0, src), 0.0);
+    let mut best_dist = vec![f64::INFINITY; (max_hops + 1) * n];
+    let mut parent = vec![usize::MAX; (max_hops + 1) * n];
+    best_dist[s_i] = 0.0;
 
     for k in 1..=max_hops {
-        for &(ek, e) in &active {
-            let Some(&prev_d) = best_dist.get(&(k - 1, ek.src)) else {
+        let prev_row = (k - 1) * n;
+        let cur_row = k * n;
+        for &(u, v, w) in &active {
+            let pd = best_dist[prev_row + u];
+            if !pd.is_finite() {
                 continue;
-            };
-            let w = if unit_cost { 1.0 } else { e.color10_cost() };
-            let cand = prev_d + w;
-            let entry = best_dist.entry((k, ek.dst)).or_insert(f64::INFINITY);
-            if cand < *entry - 1e-9 {
-                *entry = cand;
-                parent.insert((k, ek.dst), ek.src);
+            }
+            let cand = pd + w;
+            let slot = cur_row + v;
+            if cand < best_dist[slot] - 1e-9 {
+                best_dist[slot] = cand;
+                parent[slot] = u;
             }
         }
     }
@@ -122,22 +283,26 @@ fn bellman_ford_cost(
     let mut best_k = None;
     let mut best_cost = f64::INFINITY;
     for k in 1..=max_hops {
-        if let Some(&c) = best_dist.get(&(k, dst)) {
-            if c < best_cost {
-                best_cost = c;
-                best_k = Some(k);
-            }
+        let c = best_dist[k * n + d_i];
+        if c < best_cost {
+            best_cost = c;
+            best_k = Some(k);
         }
     }
     let mut cur_k = best_k?;
-    let mut hops = vec![dst];
-    let mut cur = dst;
+    let mut cur = d_i;
+    let mut hops = Vec::with_capacity(cur_k + 1);
+    hops.push(nodes[cur]);
     while cur_k > 0 {
-        let prev = *parent.get(&(cur_k, cur))?;
-        if hops.contains(&prev) {
+        let prev = parent[cur_k * n + cur];
+        if prev == usize::MAX {
             return None;
         }
-        hops.push(prev);
+        let pnode = nodes[prev];
+        if hops.contains(&pnode) {
+            return None;
+        }
+        hops.push(pnode);
         cur = prev;
         cur_k -= 1;
     }
@@ -145,11 +310,24 @@ fn bellman_ford_cost(
     graph.summarize_path(&hops)
 }
 
-/// Color 20: Exact two-phase Widest-Path (fixes Mythos M2 optimal-substructure bug):
-/// 1) Find maximum achievable bottleneck bandwidth `W` using pruned edges (soft fallback if unreachable);
-/// 2) Run hop-bounded Bellman-Ford keeping only edges with bandwidth >= `W` to pick min latency.
+/// Color 20: Exact two-phase Widest-Path using dense flat DP (P2-1).
 pub fn solve_color20_widest_path(
     graph: &TopologyGraph,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    min_capacity_mbps: Option<f64>,
+    max_loss_ratio: f64,
+    use_residual_bw: bool,
+) -> Option<WidestResult> {
+    let dg = graph.to_dense();
+    solve_color20_dense(graph, &dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color20_dense(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
     src: NodeId,
     dst: NodeId,
     max_hops: usize,
@@ -161,22 +339,24 @@ pub fn solve_color20_widest_path(
         return None;
     }
     if let Some(min_cap) = min_capacity_mbps {
-        if let Some(p) = two_phase_widest(graph, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw) {
+        if let Some(p) = two_phase_widest(graph, dg, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw) {
             return Some(WidestResult { path: p, degraded: false });
         }
     }
-    if let Some(p) = two_phase_widest(graph, src, dst, max_hops, 0.0, max_loss_ratio, use_residual_bw) {
+    if let Some(p) = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, max_loss_ratio, use_residual_bw) {
         return Some(WidestResult {
             path: p,
             degraded: min_capacity_mbps.is_some(),
         });
     }
-    let p = two_phase_widest(graph, src, dst, max_hops, 0.0, 1.0, use_residual_bw)?;
+    let p = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, 1.0, use_residual_bw)?;
     Some(WidestResult { path: p, degraded: true })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn two_phase_widest(
     graph: &TopologyGraph,
+    dg: &DenseGraph,
     src: NodeId,
     dst: NodeId,
     max_hops: usize,
@@ -184,51 +364,116 @@ fn two_phase_widest(
     max_loss: f64,
     use_residual: bool,
 ) -> Option<AbstractPath> {
-    // Phase 1: exact widest bottleneck bandwidth W via hop-bounded DP (width only).
-    let bw_of = |e: &GraphEdge| {
-        if use_residual { e.residual_mbps } else { e.capacity_mbps }
-    };
-    let mut best_w: BTreeMap<(usize, NodeId), f64> = BTreeMap::new();
-    best_w.insert((0, src), f64::INFINITY);
+    let n = dg.len();
+    let s_i = dg.idx(src)?;
+    let d_i = dg.idx(dst)?;
+
+    // Phase 1: exact widest bottleneck bandwidth W via flat hop-bounded DP.
+    let mut best_w = vec![-1.0f64; (max_hops + 1) * n];
+    best_w[s_i] = f64::INFINITY;
     for k in 1..=max_hops {
-        for (&ek, e) in &graph.edges {
-            if e.link_down || e.capacity_mbps < min_cap || e.loss_ratio > max_loss {
+        let prev_row = (k - 1) * n;
+        let cur_row = k * n;
+        for u in 0..n {
+            let pw = best_w[prev_row + u];
+            if pw < 0.0 {
                 continue;
             }
-            let Some(&pw) = best_w.get(&(k - 1, ek.src)) else { continue };
-            let w = pw.min(bw_of(e));
-            let entry = best_w.entry((k, ek.dst)).or_insert(-1.0);
-            if w > *entry {
-                *entry = w;
+            for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
+                if e.capacity_mbps < min_cap || e.loss_ratio > max_loss {
+                    continue;
+                }
+                let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
+                let w = pw.min(bw);
+                let slot = cur_row + e.dst;
+                if w > best_w[slot] {
+                    best_w[slot] = w;
+                }
             }
         }
     }
     let max_width = (1..=max_hops)
-        .filter_map(|k| best_w.get(&(k, dst)).copied())
+        .map(|k| best_w[k * n + d_i])
         .fold(-1.0f64, f64::max);
     if max_width < 0.0 {
         return None;
     }
 
-    // Phase 2: min-cost shortest path restricted to edges with bandwidth >= max_width.
-    let mut excl = BTreeSet::new();
-    for (&ek, e) in &graph.edges {
-        if e.capacity_mbps < min_cap || bw_of(e) < max_width - 1e-6 || e.loss_ratio > max_loss {
-            excl.insert(ek);
+    // Phase 2: flat min-cost DP restricted to edges with bandwidth >= max_width.
+    let mut best_d = vec![f64::INFINITY; (max_hops + 1) * n];
+    let mut parent = vec![usize::MAX; (max_hops + 1) * n];
+    best_d[s_i] = 0.0;
+    for k in 1..=max_hops {
+        let prev_row = (k - 1) * n;
+        let cur_row = k * n;
+        for u in 0..n {
+            let pd = best_d[prev_row + u];
+            if !pd.is_finite() {
+                continue;
+            }
+            for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
+                let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
+                if e.capacity_mbps < min_cap || bw < max_width - 1e-6 || e.loss_ratio > max_loss {
+                    continue;
+                }
+                let w = if dg.negative_cycle { 1.0 } else { e.cost };
+                let cand = pd + w;
+                let slot = cur_row + e.dst;
+                if cand < best_d[slot] - 1e-9 {
+                    best_d[slot] = cand;
+                    parent[slot] = u;
+                }
+            }
         }
     }
-    bellman_ford_cost(graph, src, dst, max_hops, max_loss, &BTreeSet::new(), &excl, graph.negative_cycle)
+    let mut best_k = None;
+    let mut best_cost = f64::INFINITY;
+    for k in 1..=max_hops {
+        let c = best_d[k * n + d_i];
+        if c < best_cost {
+            best_cost = c;
+            best_k = Some(k);
+        }
+    }
+    let mut cur_k = best_k?;
+    let mut cur = d_i;
+    let mut hops = Vec::with_capacity(cur_k + 1);
+    hops.push(dg.nodes[cur]);
+    while cur_k > 0 {
+        let prev = parent[cur_k * n + cur];
+        if prev == usize::MAX {
+            return None;
+        }
+        let pnode = dg.nodes[prev];
+        if hops.contains(&pnode) {
+            return None;
+        }
+        hops.push(pnode);
+        cur = prev;
+        cur_k -= 1;
+    }
+    hops.reverse();
+    graph.summarize_path(&hops)
 }
 
-/// Color 30: True minimum-total-cost pair via **Bhandari / Suurballe augmenting path**
-/// with **node splitting** for node-disjointness (fixes Mythos Stage 2 M1!).
-///
-/// Guarantees finding a minimum-total-cost pair of node-disjoint paths even on trap graphs
-/// (e.g., 1->2->3->4 shortest single path, where greedy fails and Bhandari finds 1->2->4 + 1->3->4).
-/// If no node-disjoint pair exists, falls back to undirected edge-disjoint pair, and if still
-/// none exists, returns `backup: None` so the primary remains usable (fixes Mythos C1).
+/// Color 30: True minimum-total-cost disjoint pair via Bhandari/Suurballe with node splitting
+/// and hop-bounded residual search (P2-1).
 pub fn solve_color30_disjoint_pair(
     graph: &TopologyGraph,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+) -> Option<DisjointPaths> {
+    let dg = graph.to_dense();
+    let mut cache = SingleSourceCache::new();
+    solve_color30_cached(graph, &dg, &mut cache, src, dst, max_hops, max_loss_ratio)
+}
+
+pub fn solve_color30_cached(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
     src: NodeId,
     dst: NodeId,
     max_hops: usize,
@@ -238,8 +483,7 @@ pub fn solve_color30_disjoint_pair(
         return None;
     }
 
-    // 1) Try exact node-disjoint pair via Bhandari (node-splitting + negative residual arcs).
-    if let Some((p1, p2)) = bhandari_disjoint(graph, src, dst, max_hops, max_loss_ratio, true) {
+    if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, max_loss_ratio, true) {
         return Some(DisjointPaths {
             primary: p1,
             backup: Some(p2),
@@ -247,8 +491,7 @@ pub fn solve_color30_disjoint_pair(
             edge_disjoint: true,
         });
     }
-    // 2) Try undirected edge-disjoint pair via Bhandari (no node splitting, removes reverse link!).
-    if let Some((p1, p2)) = bhandari_disjoint(graph, src, dst, max_hops, max_loss_ratio, false) {
+    if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, max_loss_ratio, false) {
         return Some(DisjointPaths {
             primary: p1,
             backup: Some(p2),
@@ -256,9 +499,8 @@ pub fn solve_color30_disjoint_pair(
             edge_disjoint: true,
         });
     }
-    // 3) Relax loss cap and retry node-disjoint, then edge-disjoint.
     if max_loss_ratio < 1.0 {
-        if let Some((p1, p2)) = bhandari_disjoint(graph, src, dst, max_hops, 1.0, true) {
+        if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, 1.0, true) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -266,7 +508,7 @@ pub fn solve_color30_disjoint_pair(
                 edge_disjoint: true,
             });
         }
-        if let Some((p1, p2)) = bhandari_disjoint(graph, src, dst, max_hops, 1.0, false) {
+        if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, 1.0, false) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -275,8 +517,7 @@ pub fn solve_color30_disjoint_pair(
             });
         }
     }
-    // 4) Single-path fallback: NEVER return None and freeze on a dead primary (Mythos C1)!
-    let (primary, _) = solve_color10_with_fallback(graph, src, dst, max_hops, max_loss_ratio, true)?;
+    let (primary, _) = solve_color10_cached(graph, dg, cache, src, dst, max_hops, max_loss_ratio, true)?;
     Some(DisjointPaths {
         primary,
         backup: None,
@@ -285,76 +526,89 @@ pub fn solve_color30_disjoint_pair(
     })
 }
 
-/// Bhandari's algorithm on a compact split-vertex network (vertex id `usize`):
-/// - For node-disjoint mode: each intermediate node `v` is split into `(v_in, v_out)` with
-///   a zero-cost directed edge `v_in -> v_out`.
-/// - Find shortest path `P1` via Bellman-Ford; build residual graph reversing every arc `(a,b)`
-///   on `P1` into `(b,a)` with cost `-w(a,b)` and removing `(a,b)`.
-/// - Find shortest path `P2` via Bellman-Ford in residual graph (handles negative arcs cleanly!).
-/// - Take symmetric difference of arc sets (canceling oppositely traversed arcs) and trace 2 paths.
 fn bhandari_disjoint(
     graph: &TopologyGraph,
+    dg: &DenseGraph,
     src: NodeId,
     dst: NodeId,
     max_hops: usize,
     max_loss_ratio: f64,
     node_disjoint: bool,
 ) -> Option<(AbstractPath, AbstractPath)> {
-    let nodes = graph.nodes();
-    if !nodes.contains(&src) || !nodes.contains(&dst) {
-        return None;
-    }
-    // Build vertex mapping
-    let mut node_to_in = BTreeMap::new();
-    let mut node_to_out = BTreeMap::new();
-    let mut vert_to_node = Vec::new();
-    let mut arcs: Vec<(usize, usize, f64)> = Vec::new();
+    let n = dg.len();
+    let s_idx = dg.idx(src)?;
+    let d_idx = dg.idx(dst)?;
 
-    for &n in &nodes {
+    let mut node_to_in = vec![0usize; n];
+    let mut node_to_out = vec![0usize; n];
+    let mut vert_to_node = Vec::with_capacity(if node_disjoint { n * 2 } else { n });
+    let mut arcs: Vec<(usize, usize, f64, u8)> = Vec::with_capacity(dg.edges.len() + n); // (u, v, w, real_hop)
+
+    for (i, &nid) in dg.nodes.iter().enumerate() {
         let vin = vert_to_node.len();
-        vert_to_node.push(n);
-        node_to_in.insert(n, vin);
-        if node_disjoint && n != src && n != dst {
+        vert_to_node.push(nid);
+        node_to_in[i] = vin;
+        if node_disjoint && i != s_idx && i != d_idx {
             let vout = vert_to_node.len();
-            vert_to_node.push(n);
-            node_to_out.insert(n, vout);
-            arcs.push((vin, vout, 0.0));
+            vert_to_node.push(nid);
+            node_to_out[i] = vout;
+            arcs.push((vin, vout, 0.0, 0));
         } else {
-            node_to_out.insert(n, vin);
+            node_to_out[i] = vin;
         }
     }
-    let s_v = node_to_out[&src];
-    let t_v = node_to_in[&dst];
+    let s_v = node_to_out[s_idx];
+    let t_v = node_to_in[d_idx];
     let n_verts = vert_to_node.len();
 
-    for (&ek, e) in &graph.edges {
-        if e.link_down || e.loss_ratio > max_loss_ratio {
+    for e in &dg.edges {
+        if e.loss_ratio > max_loss_ratio {
             continue;
         }
-        let u_out = node_to_out[&ek.src];
-        let v_in = node_to_in[&ek.dst];
-        let cost = if graph.negative_cycle { 1.0 } else { e.color10_cost() };
-        arcs.push((u_out, v_in, cost));
+        let u_out = node_to_out[e.src];
+        let v_in = node_to_in[e.dst];
+        let cost = if dg.negative_cycle { 1.0 } else { e.cost };
+        arcs.push((u_out, v_in, cost, 1));
     }
 
-    // 1st shortest path P1 in split graph
-    let p1_arcs = sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs)?;
+    // 1st shortest path P1 (preferring hop-bounded first, falling back to unbounded so trap graphs stay optimal).
+    let max_split_steps = if node_disjoint { max_hops * 2 + 1 } else { max_hops };
+    let p1_arcs = sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs, Some(max_split_steps))
+        .or_else(|| sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs, None))?;
 
-    // Build residual graph: reverse arcs of P1 with negated cost
     let p1_set: BTreeSet<(usize, usize)> = p1_arcs.iter().map(|&(u, v, _)| (u, v)).collect();
-    let mut res_arcs: Vec<(usize, usize, f64)> = Vec::new();
-    for &(u, v, w) in &arcs {
+    let mut res_arcs: Vec<(usize, usize, f64, u8)> = Vec::with_capacity(arcs.len());
+    for &(u, v, w, h) in &arcs {
         if p1_set.contains(&(u, v)) {
-            res_arcs.push((v, u, -w));
+            res_arcs.push((v, u, -w, h));
         } else {
-            res_arcs.push((u, v, w));
+            res_arcs.push((u, v, w, h));
         }
     }
 
-    // 2nd shortest path P2 in residual graph
-    let p2_arcs = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs)?;
+    // 2nd shortest path P2 in residual graph (hop-bounded first so valid pairs aren't discarded!).
+    sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, None)
+        .and_then(|p2| {
+            if let Some(pair) = trace_pair_from_arcs(graph, &vert_to_node, s_v, t_v, &p1_arcs, &p2, max_hops, node_disjoint) {
+                return Some(pair);
+            }
+            // Retry with hop-bounded residual search when unbounded P2 yielded over-hop pair (P2-1).
+            let p2b = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, Some(max_split_steps + 2))?;
+            trace_pair_from_arcs(graph, &vert_to_node, s_v, t_v, &p1_arcs, &p2b, max_hops, node_disjoint)
+        })
+}
 
-    // Symmetric difference: cancel opposing pairs `(u,v)` and `(v,u)`
+#[allow(clippy::too_many_arguments)]
+fn trace_pair_from_arcs(
+    graph: &TopologyGraph,
+    vert_to_node: &[NodeId],
+    s_v: usize,
+    t_v: usize,
+    p1_arcs: &[(usize, usize, f64)],
+    p2_arcs: &[(usize, usize, f64)],
+    max_hops: usize,
+    node_disjoint: bool,
+) -> Option<(AbstractPath, AbstractPath)> {
     let mut combined: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for &(u, v, _) in p1_arcs.iter().chain(p2_arcs.iter()) {
         if let Some(cnt) = combined.get_mut(&(v, u)) {
@@ -367,15 +621,12 @@ fn bhandari_disjoint(
             *combined.entry((u, v)).or_insert(0) += 1;
         }
     }
-
-    // Trace 2 vertex-disjoint/edge-disjoint paths from s_v to t_v in split graph
     let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&(u, v), &cnt) in &combined {
         for _ in 0..cnt {
             adj.entry(u).or_default().push(v);
         }
     }
-
     let path_a_v = trace_path(s_v, t_v, &mut adj)?;
     let path_b_v = trace_path(s_v, t_v, &mut adj)?;
 
@@ -389,13 +640,11 @@ fn bhandari_disjoint(
         }
         out
     };
-    let mut na = to_nodes(&path_a_v);
-    let mut nb = to_nodes(&path_b_v);
+    let na = to_nodes(&path_a_v);
+    let nb = to_nodes(&path_b_v);
     if na.len() - 1 > max_hops || nb.len() - 1 > max_hops {
         return None;
     }
-
-    // Enforce undirected physical-link disjointness in edge-disjoint mode
     if !node_disjoint {
         let undir = |p: &[NodeId]| -> BTreeSet<(NodeId, NodeId)> {
             p.windows(2)
@@ -406,11 +655,8 @@ fn bhandari_disjoint(
             return None;
         }
     }
-
     let pa = graph.summarize_path(&na)?;
     let pb = graph.summarize_path(&nb)?;
-    let _ = (&mut na, &mut nb);
-    // Order cheaper path as primary
     if pa.cost_ms <= pb.cost_ms {
         Some((pa, pb))
     } else {
@@ -422,14 +668,16 @@ fn sp_bellman_ford_verts(
     n: usize,
     src: usize,
     dst: usize,
-    arcs: &[(usize, usize, f64)],
+    arcs: &[(usize, usize, f64, u8)],
+    max_steps: Option<usize>,
 ) -> Option<Vec<(usize, usize, f64)>> {
+    let limit = max_steps.unwrap_or_else(|| n.saturating_sub(1));
     let mut dist = vec![f64::INFINITY; n];
     let mut parent: Vec<Option<(usize, f64)>> = vec![None; n];
     dist[src] = 0.0;
-    for _ in 0..n.saturating_sub(1) {
+    for _ in 0..limit {
         let mut changed = false;
-        for &(u, v, w) in arcs {
+        for &(u, v, w, _h) in arcs {
             if dist[u].is_finite() && dist[u] + w < dist[v] - 1e-9 {
                 dist[v] = dist[u] + w;
                 parent[v] = Some((u, w));
@@ -480,6 +728,7 @@ fn trace_path(src: usize, dst: usize, adj: &mut BTreeMap<usize, Vec<usize>>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GraphEdge;
 
     fn mk(delay_ms: f64, cap: f64, loss: f64) -> GraphEdge {
         GraphEdge {
@@ -497,8 +746,6 @@ mod tests {
 
     #[test]
     fn suurballe_solves_stage2_trap_graph_node_disjoint() {
-        // Exact Stage 2 trap graph where greedy picked [1,2,3,4] + [1,3,2,4]!
-        // True Bhandari/Suurballe MUST return [1,2,4] (109 ms) + [1,3,4] (99 ms) = 208 ms!
         let (n1, n2, n3, n4) = (
             NodeId::new(1).unwrap(),
             NodeId::new(2).unwrap(),
@@ -512,7 +759,7 @@ mod tests {
         g.insert_edge(n3, n2, mk(53.0, 1700.0, 0.0));
         g.insert_edge(n3, n4, mk(5.0, 480.0, 0.0));
         g.insert_edge(n4, n3, mk(3.0, 480.0, 0.0));
-        g.insert_edge(n2, n4, mk(82.0, 480.0, 0.0)); // +30ms injected
+        g.insert_edge(n2, n4, mk(82.0, 480.0, 0.0));
         g.insert_edge(n4, n2, mk(55.0, 480.0, 0.0));
         g.insert_edge(n1, n3, mk(94.0, 200.0, 0.0));
         g.insert_edge(n3, n1, mk(85.0, 300.0, 0.0));
@@ -526,7 +773,7 @@ mod tests {
 
     #[test]
     fn color30_returns_primary_even_when_no_backup_exists() {
-        let (n1, n2, n3, n4) = (
+        let (n1, _n2, n3, n4) = (
             NodeId::new(1).unwrap(),
             NodeId::new(2).unwrap(),
             NodeId::new(3).unwrap(),
@@ -535,8 +782,6 @@ mod tests {
         let mut g = TopologyGraph::new();
         g.insert_edge(n1, n3, mk(90.0, 200.0, 0.0));
         g.insert_edge(n3, n4, mk(5.0, 480.0, 0.0));
-        // Only one path exists (2->4 down) -> must NOT return None (fixes Mythos C1)!
-        let _ = n2;
         let pair = solve_color30_disjoint_pair(&g, n1, n4, 5, 0.02).unwrap();
         assert_eq!(pair.primary.hops, vec![n1, n3, n4]);
         assert!(pair.backup.is_none());
@@ -551,8 +796,6 @@ mod tests {
             NodeId::new(4).unwrap(),
         );
         let mut g = TopologyGraph::new();
-        // Path A: 1->2 (500M, 100ms) -> 2->3 (500M, 10ms) -> 3->4 (200M, 1ms) => width=200M, cost=111
-        // Path B: 1->3 (300M, 10ms) -> 3->4 (200M, 1ms) => width=200M, cost=11 (MUST win!)
         g.insert_edge(n1, n2, mk(100.0, 500.0, 0.0));
         g.insert_edge(n2, n3, mk(10.0, 500.0, 0.0));
         g.insert_edge(n1, n3, mk(10.0, 300.0, 0.0));
@@ -566,7 +809,7 @@ mod tests {
     fn color10_fallback_handles_high_loss_and_negative_cycle() {
         let (n1, n2) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap());
         let mut g = TopologyGraph::new();
-        g.insert_edge(n1, n2, mk(10.0, 100.0, 0.05)); // 5% loss > 2% cap
+        g.insert_edge(n1, n2, mk(10.0, 100.0, 0.05));
         assert!(solve_color10_bellman_ford(&g, n1, n2, 5, 0.02, &BTreeSet::new(), &BTreeSet::new()).is_none());
         let (p, degraded) = solve_color10_with_fallback(&g, n1, n2, 5, 0.02, true).unwrap();
         assert_eq!(p.hops, vec![n1, n2]);
@@ -576,5 +819,63 @@ mod tests {
         let (p2, deg2) = solve_color10_with_fallback(&g, n1, n2, 5, 0.02, true).unwrap();
         assert_eq!(p2.hops, vec![n1, n2]);
         assert!(deg2);
+    }
+
+    #[test]
+    fn dense_single_source_100_pop_100_policy_scale() {
+        let mut g = TopologyGraph::new();
+        for i in 1u16..=100u16 {
+            let u = NodeId::new(i).unwrap();
+            for step in [1u16, 2, 5, 10, 20, 50] {
+                let j = ((i - 1 + step) % 100) + 1;
+                if j != i {
+                    let v = NodeId::new(j).unwrap();
+                    let d = 5.0 + ((i * 7 + j * 3) % 40) as f64;
+                    let cap = 200.0 + ((i * 11 + j) % 800) as f64;
+                    g.insert_edge(u, v, mk(d, cap, 0.0));
+                }
+            }
+        }
+        let src = NodeId::new(1).unwrap();
+        let dg = g.to_dense();
+        let mut cache = SingleSourceCache::new();
+        let t0 = std::time::Instant::now();
+        let mut ok_count = 0usize;
+        for dst_i in 2u16..=100u16 {
+            let dst = NodeId::new(dst_i).unwrap();
+            if solve_color10_cached(&g, &dg, &mut cache, src, dst, 6, 0.02, false).is_some() {
+                ok_count += 1;
+            }
+        }
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "BENCH dense_single_source_100_pop_100_policy: ok={ok_count}/99 elapsed={elapsed:?} ({:.1} us/policy)",
+            elapsed.as_micros() as f64 / 99.0
+        );
+        assert_eq!(ok_count, 99);
+        // Debug mode is slower; assert generous bound in debug and print exact elapsed.
+        assert!(elapsed.as_millis() < 500, "dense 100-PoP solve too slow: {elapsed:?}");
+    }
+
+    #[test]
+    fn to_dense_and_summarize_skip_link_down_edges() {
+        let (n1, n2, n3, n4) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+        );
+        let mut g = TopologyGraph::new();
+        g.insert_edge(n1, n2, mk(15.0, 1000.0, 0.0));
+        g.insert_edge(n2, n4, mk(25.0, 1000.0, 0.0));
+        g.insert_edge(n1, n3, mk(40.0, 1000.0, 0.0));
+        g.insert_edge(n3, n4, mk(5.0, 1000.0, 0.0));
+
+        // Mutate link_down in place (matches urgent LSA / RTMGRP_LINK / silent timeout paths).
+        g.edges.get_mut(&EdgeKey::new(n2, n4)).unwrap().link_down = true;
+        let (p, deg) = solve_color10_with_fallback(&g, n1, n4, 5, 0.02, true).unwrap();
+        assert_eq!(p.hops, vec![n1, n3, n4]);
+        assert!(!deg);
+        assert!(g.summarize_path(&[n1, n2, n4]).is_none());
     }
 }

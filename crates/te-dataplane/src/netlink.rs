@@ -186,6 +186,11 @@ mod imp {
     use std::os::unix::io::RawFd;
 
     const NETLINK_ROUTE: libc::c_int = 0;
+    const SOL_NETLINK: libc::c_int = 270;
+    const NETLINK_GET_STRICT_CHK: libc::c_int = 12;
+    const RTMGRP_LINK: u32 = 1;
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_DELLINK: u16 = 17;
     const NLM_F_REQUEST: u16 = 1;
     const NLM_F_ACK: u16 = 4;
     const NLM_F_EXCL: u16 = 0x200;
@@ -195,6 +200,8 @@ mod imp {
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
     const AF_MPLS: u8 = 28;
+    const IFF_UP: u32 = 0x1;
+    const IFF_RUNNING: u32 = 0x40;
 
     #[derive(Debug)]
     enum NlErr {
@@ -209,6 +216,8 @@ mod imp {
         netns: String,
         watched_ifaces: Vec<String>,
         if_indices: BTreeMap<String, u32>,
+        dump_buf: Vec<u8>,
+        strict_chk: bool,
     }
 
     impl Drop for NetnsRouteProgrammer {
@@ -219,9 +228,9 @@ mod imp {
 
     unsafe impl Send for NetnsRouteProgrammer {}
 
-    fn open_nl_in_netns(netns: &str) -> Result<RawFd, String> {
+    fn open_nl_in_netns(netns: &str) -> Result<(RawFd, bool), String> {
         let netns = netns.to_string();
-        let h = std::thread::spawn(move || -> Result<RawFd, String> {
+        let h = std::thread::spawn(move || -> Result<(RawFd, bool), String> {
             use std::os::unix::io::AsRawFd;
             let ns_path = format!("/run/netns/{netns}");
             let ns_file = std::fs::File::open(&ns_path)
@@ -235,6 +244,17 @@ mod imp {
             if fd < 0 {
                 return Err(format!("netlink socket failed: {}", std::io::Error::last_os_error()));
             }
+            // P0-4: Enable kernel-side strict dump filtering by rtm_protocol + RTA_TABLE.
+            let one: libc::c_int = 1;
+            let strict_ok = unsafe {
+                libc::setsockopt(
+                    fd,
+                    SOL_NETLINK,
+                    NETLINK_GET_STRICT_CHK,
+                    &one as *const _ as *const _,
+                    std::mem::size_of::<libc::c_int>() as _,
+                )
+            } == 0;
             // Enforce 200ms SO_RCVTIMEO so netlink calls can never hang the daemon (Mythos C4).
             let tv = libc::timeval { tv_sec: 0, tv_usec: 200_000 };
             let _ = unsafe {
@@ -256,14 +276,80 @@ mod imp {
                 unsafe { libc::close(fd); }
                 return Err(format!("netlink bind failed: {e}"));
             }
-            Ok(fd)
+            Ok((fd, strict_ok))
         });
         h.join().map_err(|_| "netlink helper panicked".to_string())?
     }
 
+    /// P0-2: Opens a non-blocking `RTMGRP_LINK` multicast netlink socket inside `netns`
+    /// for event-driven interface UP/DOWN detection (replacing 50 ms ioctl polling).
+    pub fn open_link_events_in_netns(netns: &str) -> Result<RawFd, String> {
+        let netns = netns.to_string();
+        let h = std::thread::spawn(move || -> Result<RawFd, String> {
+            use std::os::unix::io::AsRawFd;
+            let ns_path = format!("/run/netns/{netns}");
+            let ns_file = std::fs::File::open(&ns_path)
+                .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
+            if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                return Err(format!("setns({ns_path}) failed: {}", std::io::Error::last_os_error()));
+            }
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    NETLINK_ROUTE,
+                )
+            };
+            if fd < 0 {
+                return Err(format!("link-event netlink socket failed: {}", std::io::Error::last_os_error()));
+            }
+            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            addr.nl_family = libc::AF_NETLINK as _;
+            addr.nl_groups = RTMGRP_LINK;
+            if unsafe {
+                libc::bind(fd, &addr as *const _ as *const _, std::mem::size_of::<libc::sockaddr_nl>() as _)
+            } != 0
+            {
+                let e = std::io::Error::last_os_error();
+                unsafe { libc::close(fd); }
+                return Err(format!("link-event netlink bind failed: {e}"));
+            }
+            Ok(fd)
+        });
+        h.join().map_err(|_| "link-event helper panicked".to_string())?
+    }
+
+    /// Parses `RTM_NEWLINK`/`RTM_DELLINK` frames into `(ifname, is_up)` transitions.
+    pub fn parse_link_event_frame(frame: &[u8]) -> Vec<(String, bool)> {
+        let mut events = Vec::new();
+        let mut off = 0usize;
+        while off + 16 <= frame.len() {
+            let mlen = u32::from_ne_bytes(frame[off..off + 4].try_into().unwrap()) as usize;
+            let mtype = u16::from_ne_bytes([frame[off + 4], frame[off + 5]]);
+            if mlen < 16 || off + mlen > frame.len() {
+                break;
+            }
+            if (mtype == RTM_NEWLINK || mtype == RTM_DELLINK) && mlen >= 32 {
+                let ifi_flags = u32::from_ne_bytes(frame[off + 24..off + 28].try_into().unwrap());
+                let is_up = mtype == RTM_NEWLINK && (ifi_flags & IFF_UP) != 0 && (ifi_flags & IFF_RUNNING) != 0;
+                for (t, v) in parse_nlas(&frame[off + 32..off + mlen]) {
+                    if t == 3 && !v.is_empty() {
+                        if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
+                            if let Ok(name) = cs.to_str() {
+                                events.push((name.to_string(), is_up));
+                            }
+                        }
+                    }
+                }
+            }
+            off += align4(mlen);
+        }
+        events
+    }
+
     impl NetnsRouteProgrammer {
         pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
-            let fd = open_nl_in_netns(netns)?;
+            let (fd, strict_chk) = open_nl_in_netns(netns)?;
             let mut p = Self {
                 fd,
                 seq: 0,
@@ -271,6 +357,8 @@ mod imp {
                 netns: netns.to_string(),
                 watched_ifaces: ifaces.to_vec(),
                 if_indices: BTreeMap::new(),
+                dump_buf: vec![0u8; 65536],
+                strict_chk,
             };
             p.refresh_if_indices()?;
             if !p.if_indices.contains_key(sr_dev) {
@@ -280,9 +368,10 @@ mod imp {
         }
 
         pub fn reconnect(&mut self) -> Result<(), String> {
-            let new_fd = open_nl_in_netns(&self.netns)?;
+            let (new_fd, strict_chk) = open_nl_in_netns(&self.netns)?;
             unsafe { libc::close(self.fd); }
             self.fd = new_fd;
+            self.strict_chk = strict_chk;
             self.refresh_if_indices()
         }
 
@@ -485,7 +574,7 @@ mod imp {
                 .map_err(|e| format!("{e:?}"))
         }
 
-        pub fn install_route(&mut self, route: &DesiredRoute) -> Result<(), String> {
+        fn encode_route_body(&mut self, route: &DesiredRoute) -> Result<Vec<u8>, String> {
             let oif = match self.ifindex(&route.oif_name) {
                 Ok(i) => i,
                 Err(_) => {
@@ -525,7 +614,11 @@ mod imp {
                     });
                 }
             }
+            Ok(body)
+        }
 
+        pub fn install_route(&mut self, route: &DesiredRoute) -> Result<(), String> {
+            let body = self.encode_route_body(route)?;
             match self.send_and_ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body) {
                 Ok(()) => Ok(()),
                 Err(NlErr::Kernel(-19)) => {
@@ -539,6 +632,90 @@ mod imp {
                 }
                 Err(e) => Err(format!("{e:?}")),
             }
+        }
+
+        /// P1-3: Batched multi-policy `RTM_NEWROUTE` installation in a single socket flush,
+        /// attributing each `NLMSG_ERROR` ACK back to its exact route index via `nlmsg_seq`.
+        pub fn install_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
+            if routes.len() <= 1 {
+                return routes.iter().map(|r| self.install_route(r)).collect();
+            }
+            let mut results: Vec<Result<(), String>> = (0..routes.len())
+                .map(|_| Err("missing netlink ACK".to_string()))
+                .collect();
+            let mut seq_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut batch_pkt = Vec::with_capacity(routes.len() * 192);
+            for (i, r) in routes.iter().enumerate() {
+                let body = match self.encode_route_body(r) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        results[i] = Err(e);
+                        continue;
+                    }
+                };
+                self.seq = self.seq.wrapping_add(1).max(1);
+                let seq = self.seq;
+                let total = (16 + body.len()) as u32;
+                batch_pkt.extend_from_slice(&total.to_ne_bytes());
+                batch_pkt.extend_from_slice(&RTM_NEWROUTE.to_ne_bytes());
+                batch_pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes());
+                batch_pkt.extend_from_slice(&seq.to_ne_bytes());
+                batch_pkt.extend_from_slice(&0u32.to_ne_bytes());
+                batch_pkt.extend_from_slice(&body);
+                seq_to_idx.insert(seq, i);
+            }
+            if seq_to_idx.is_empty() {
+                return results;
+            }
+            if unsafe { libc::send(self.fd, batch_pkt.as_ptr() as *const _, batch_pkt.len(), 0) } < 0 {
+                let e = format!("batch send failed: {}", std::io::Error::last_os_error());
+                let _ = self.reconnect();
+                for &idx in seq_to_idx.values() {
+                    results[idx] = Err(e.clone());
+                }
+                return results;
+            }
+            let mut pending = seq_to_idx.len();
+            let mut resp = [0u8; 8192];
+            for _ in 0..(seq_to_idx.len() * 2 + 8) {
+                if pending == 0 {
+                    break;
+                }
+                let n = unsafe { libc::recv(self.fd, resp.as_mut_ptr() as *mut _, resp.len(), 0) };
+                if n <= 0 {
+                    let e = format!("batch recv timeout/error: {}", std::io::Error::last_os_error());
+                    let _ = self.reconnect();
+                    for &idx in seq_to_idx.values() {
+                        if results[idx].as_ref().is_err_and(|s| s == "missing netlink ACK") {
+                            results[idx] = Err(e.clone());
+                        }
+                    }
+                    break;
+                }
+                let mut off = 0usize;
+                let tot = n as usize;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(resp[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([resp[off + 4], resp[off + 5]]);
+                    let mseq = u32::from_ne_bytes(resp[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        break;
+                    }
+                    if let Some(&idx) = seq_to_idx.get(&mseq) {
+                        if mtype == NLMSG_ERROR && mlen >= 20 {
+                            let errno = i32::from_ne_bytes(resp[off + 16..off + 20].try_into().unwrap());
+                            results[idx] = if errno == 0 {
+                                Ok(())
+                            } else {
+                                Err(format!("Kernel({errno})"))
+                            };
+                            pending = pending.saturating_sub(1);
+                        }
+                    }
+                    off += align4(mlen);
+                }
+            }
+            results
         }
 
         pub fn delete_route(&mut self, key: &RouteKey) -> Result<(), String> {
@@ -561,14 +738,33 @@ mod imp {
         }
 
         pub fn dump_managed_v4_routes(&mut self) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
-            self.dump_routes_family(libc::AF_INET as u8)
+            self.dump_routes_family(libc::AF_INET as u8, None)
         }
 
-        fn dump_routes_family(&mut self, family: u8) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+        /// P0-4: Kernel-filtered route dump (`NETLINK_GET_STRICT_CHK` by `rtm_protocol` + `RTA_TABLE`).
+        pub fn dump_managed_v4_routes_in_table(
+            &mut self,
+            table_id: Option<u32>,
+        ) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+            self.dump_routes_family(libc::AF_INET as u8, table_id)
+        }
+
+        fn dump_routes_family(
+            &mut self,
+            family: u8,
+            table_id: Option<u32>,
+        ) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let mut body = vec![0u8; 12];
             body[0] = family;
+            if self.strict_chk {
+                // Under NETLINK_GET_STRICT_CHK, only rtm_family, rtm_protocol, and RTA_TABLE are set.
+                body[5] = self.proto;
+                if let Some(tid) = table_id {
+                    push_nla(&mut body, RTA_TABLE, &tid.to_ne_bytes());
+                }
+            }
             let total = (16 + body.len()) as u32;
             let mut pkt = Vec::with_capacity(total as usize);
             pkt.extend_from_slice(&total.to_ne_bytes());
@@ -583,13 +779,20 @@ mod imp {
             }
 
             let mut out = BTreeMap::new();
-            let mut buf = vec![0u8; 65536];
             for _ in 0..64 {
-                let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+                let n = unsafe {
+                    libc::recv(
+                        self.fd,
+                        self.dump_buf.as_mut_ptr() as *mut _,
+                        self.dump_buf.len(),
+                        0,
+                    )
+                };
                 if n <= 0 {
                     let _ = self.reconnect();
                     return Err(format!("netlink dump recv timeout/error: {}", std::io::Error::last_os_error()));
                 }
+                let buf = &self.dump_buf;
                 let mut off = 0usize;
                 let tot = n as usize;
                 let mut done = false;
@@ -700,10 +903,37 @@ mod imp {
             Err("netlink dump exceeded frame limit".to_string())
         }
 
-        /// Full field-by-field read-back verification (includes MPLS gateway, rtm_type, scope).
+        /// Full field-by-field read-back verification using a table-filtered kernel dump (P0-4).
         pub fn verify_route(&mut self, desired: &DesiredRoute) -> Result<(), String> {
             let expected_oif = self.ifindex(&desired.oif_name)?;
-            let routes = self.dump_managed_v4_routes()?;
+            let routes = self.dump_managed_v4_routes_in_table(Some(desired.table_id))?;
+            Self::check_observed_route(desired, expected_oif, &routes)
+        }
+
+        /// P1-3: Verifies multiple desired routes using at most one filtered dump per unique `table_id`.
+        pub fn verify_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
+            let mut table_dumps: BTreeMap<u32, Result<BTreeMap<RouteKey, ObservedRoute>, String>> =
+                BTreeMap::new();
+            for r in routes {
+                if let std::collections::btree_map::Entry::Vacant(e) = table_dumps.entry(r.table_id) {
+                    e.insert(self.dump_managed_v4_routes_in_table(Some(r.table_id)));
+                }
+            }
+            routes
+                .iter()
+                .map(|r| {
+                    let expected_oif = self.ifindex(&r.oif_name)?;
+                    let tbl = table_dumps[&r.table_id].as_ref().map_err(Clone::clone)?;
+                    Self::check_observed_route(r, expected_oif, tbl)
+                })
+                .collect()
+        }
+
+        fn check_observed_route(
+            desired: &DesiredRoute,
+            expected_oif: u32,
+            routes: &BTreeMap<RouteKey, ObservedRoute>,
+        ) -> Result<(), String> {
             let key = RouteKey {
                 table_id: desired.table_id,
                 dst: desired.dst,
@@ -886,6 +1116,9 @@ mod imp {
         pub fn install_route(&mut self, _route: &DesiredRoute) -> Result<(), String> {
             Ok(())
         }
+        pub fn install_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
+            routes.iter().map(|_| Ok(())).collect()
+        }
         pub fn delete_route(&mut self, _key: &RouteKey) -> Result<(), String> {
             Ok(())
         }
@@ -896,16 +1129,29 @@ mod imp {
             let _ = self.proto;
             Ok(BTreeMap::new())
         }
+        pub fn dump_managed_v4_routes_in_table(&mut self, _table_id: Option<u32>) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+            let _ = self.proto;
+            Ok(BTreeMap::new())
+        }
         pub fn verify_route(&mut self, _desired: &DesiredRoute) -> Result<(), String> {
             Ok(())
+        }
+        pub fn verify_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
+            routes.iter().map(|_| Ok(())).collect()
         }
         pub fn rollback_all(&mut self) -> Result<usize, String> {
             Ok(0)
         }
     }
+    pub fn open_link_events_in_netns(_netns: &str) -> Result<i32, String> {
+        Err("RTMGRP_LINK requires Linux".to_string())
+    }
+    pub fn parse_link_event_frame(_frame: &[u8]) -> Vec<(String, bool)> {
+        Vec::new()
+    }
 }
 
-pub use imp::NetnsRouteProgrammer;
+pub use imp::{open_link_events_in_netns, parse_link_event_frame, NetnsRouteProgrammer};
 
 #[cfg(test)]
 mod tests {

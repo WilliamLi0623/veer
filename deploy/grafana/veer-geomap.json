@@ -4,7 +4,7 @@
     { "name": "DS_VICTORIALOGS", "label": "VictoriaLogs", "type": "datasource", "pluginId": "victoriametrics-logs-datasource" },
     { "name": "DS_JSON", "label": "Infinity / JSON API (/v1/geomap)", "type": "datasource", "pluginId": "yesoreyeram-infinity-datasource" }
   ],
-  "title": "sr-asymmetric-te — Asymmetric SRv6/SR-MPLS TE & Geomap",
+  "title": "veer — Asymmetric SRv6/SR-MPLS TE & Geomap",
   "uid": "sr-asymmetric-te-v1",
   "schemaVersion": 39,
   "version": 2,

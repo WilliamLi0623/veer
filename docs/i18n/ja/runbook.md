@@ -7,7 +7,7 @@
 本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 定常運用試験の日次確認手順を説明します。
 
 > [!NOTE]
-> **ADR-004**（v0.1 互換境界）に基づき、の既存 crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は、v0.2 移行後の v0.2 移行まで維持されます。
+> **ADR-004**（v0.1 互換境界）に基づき、既存の crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は v0.2 移行まで維持されます。
 
 ## 1. 分離境界
 

@@ -1,0 +1,730 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>veer documentation: install, configure, operate &amp; roll back</title>
+<meta name="description" content="Complete usage and operations guide for veer: installation, agent.toml configuration templates, pluggable backends, hot eBPF rules, HTTP API, alerts, and atomic rollback.">
+<meta name="theme-color" content="#F2F5F7">
+<meta name="color-scheme" content="light">
+<meta property="og:type" content="website">
+<meta property="og:title" content="veer documentation: install, configure, operate &amp; roll back">
+<meta property="og:description" content="Install, configure, operate, and atomically roll back veer inside an isolated Linux network namespace.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='5' fill='%23F2F5F7'/%3E%3Cpath d='M15 20h8' stroke='%2342566D' stroke-width='1.6' stroke-dasharray='2 2.4' fill='none'/%3E%3Cpath d='M8 20h7l6.4-10' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M16.6 9.6l5.4-.6.4 5.4' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='5.5' cy='20' r='3' fill='%230B1F33'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&family=Noto+Sans+TC:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="docs.css">
+<script defer src="locales/docs-en.js"></script>
+<script defer src="locales/docs-zh-CN.js"></script>
+<script defer src="locales/docs-zh-TW.js"></script>
+<script defer src="locales/docs-ja.js"></script>
+<script defer src="locales/docs-ko.js"></script>
+<script defer src="docs.js"></script>
+</head>
+<body id="top">
+<a class="skip" href="#main" data-i18n="a11y.skip">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="index.html" data-site-page="index.html" translate="no" aria-label="veer">
+      <svg class="brand-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true" focusable="false">
+        <path class="bm-straight" d="M15 20h8"/>
+        <path class="bm-veer" d="M8 20h7l6.4-10"/>
+        <path class="bm-veer" d="M16.6 9.6l5.4-.6.4 5.4"/>
+        <circle class="bm-node" cx="5.5" cy="20" r="3"/>
+      </svg>
+      <span class="brand-name">veer</span>
+    </a>
+    <nav class="site-nav" aria-label="Sections" data-i18n-attr="aria-label:nav.label">
+      <a href="index.html" data-site-page="index.html" data-i18n="nav.overview">Overview</a>
+      <a href="#install" data-i18n="nav.install">Install</a>
+      <a href="#config" data-i18n="nav.config">Config</a>
+      <a href="#ebpf" data-i18n="nav.ebpf">eBPF &amp; API</a>
+      <a href="#ops" data-i18n="nav.ops">Operations</a>
+      <a href="#rollback" data-i18n="nav.rollback">Rollback</a>
+    </nav>
+    <div class="header-tools">
+      <label class="vh" for="lang-select" data-i18n="lang.label">Language</label>
+      <select id="lang-select" name="lang" autocomplete="off">
+        <option value="en" lang="en">English</option>
+        <option value="zh-CN" lang="zh-CN">简体中文</option>
+        <option value="zh-TW" lang="zh-TW">繁體中文</option>
+        <option value="ja" lang="ja">日本語</option>
+        <option value="ko" lang="ko">한국어</option>
+      </select>
+      <a class="gh-link" href="https://github.com/WilliamLi0623/veer" rel="noopener">
+        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+        <span class="gh-text" translate="no">GitHub</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="docs-hero">
+  <div class="wrap">
+    <p class="docs-kicker" data-i18n="docs.kicker">Usage &amp; operations manual</p>
+    <h1 data-i18n="docs.title">Install, configure, operate, and roll back veer.</h1>
+    <p class="docs-lede" data-i18n="docs.lede">This guide covers running <code>te-agent</code>, <code>te-ebpf-ctl</code>, and <code>te-rca</code> inside an isolated <code>netns: srv6-lab</code> namespace, with copyable node templates, full configuration references, hot eBPF commands, and atomic rollback steps.</p>
+    <div class="docs-jumps">
+      <a class="jump-pill" href="#install" data-i18n="jump.install">Install &amp; build</a>
+      <a class="jump-pill" href="#config" data-i18n="jump.config">agent.toml templates</a>
+      <a class="jump-pill" href="#ebpf" data-i18n="jump.ebpf">Hot eBPF rules</a>
+      <a class="jump-pill" href="#rollback" data-i18n="jump.rollback">Atomic rollback</a>
+    </div>
+  </div>
+</section>
+
+<div class="wrap docs-shell">
+  <aside class="docs-toc" aria-label="On this page" data-i18n-attr="aria-label:toc.title">
+    <p class="toc-title" data-i18n="toc.title">On this page</p>
+    <ul class="toc-list">
+      <li><a href="#prereqs" data-i18n="toc.prereqs">Prerequisites &amp; isolation</a></li>
+      <li><a href="#install" data-i18n="toc.install">Install &amp; build</a></li>
+      <li><a href="#config" data-i18n="toc.config">Configuration (agent.toml)</a></li>
+      <li><a href="#backends" data-i18n="toc.backends">Backends &amp; TE Colors</a></li>
+      <li><a href="#ebpf" data-i18n="toc.ebpf">eBPF classifier &amp; hot rules</a></li>
+      <li><a href="#api" data-i18n="toc.api">HTTP API, metrics &amp; RCA</a></li>
+      <li><a href="#ops" data-i18n="toc.ops">Operations &amp; alert playbooks</a></li>
+      <li><a href="#rollback" data-i18n="toc.rollback">Atomic rollback &amp; troubleshooting</a></li>
+    </ul>
+  </aside>
+
+  <details class="toc-mobile">
+    <summary data-i18n="toc.title">On this page</summary>
+    <ul class="toc-list">
+      <li><a href="#prereqs" data-i18n="toc.prereqs">Prerequisites &amp; isolation</a></li>
+      <li><a href="#install" data-i18n="toc.install">Install &amp; build</a></li>
+      <li><a href="#config" data-i18n="toc.config">Configuration (agent.toml)</a></li>
+      <li><a href="#backends" data-i18n="toc.backends">Backends &amp; TE Colors</a></li>
+      <li><a href="#ebpf" data-i18n="toc.ebpf">eBPF classifier &amp; hot rules</a></li>
+      <li><a href="#api" data-i18n="toc.api">HTTP API, metrics &amp; RCA</a></li>
+      <li><a href="#ops" data-i18n="toc.ops">Operations &amp; alert playbooks</a></li>
+      <li><a href="#rollback" data-i18n="toc.rollback">Atomic rollback &amp; troubleshooting</a></li>
+    </ul>
+  </details>
+
+  <article class="docs-main">
+    <p class="vh" id="copy-status" role="status" aria-live="polite"></p>
+
+    <!-- 1. Prerequisites & isolation -->
+    <section id="prereqs" class="doc-sec" aria-labelledby="h-prereqs">
+      <h2 id="h-prereqs" data-i18n="prereqs.title">Prerequisites &amp; isolation boundaries</h2>
+      <p data-i18n="prereqs.lede">Prepare a Linux host meeting these baseline requirements before deploying packages or building from source.</p>
+      <ul class="ruled">
+        <li data-i18n="prereqs.1"><b>OS and kernel.</b> Linux <code>6.12+</code> or <code>7.0+</code> on <code>x86_64</code> or <code>aarch64</code>, with <code>iproute2</code> <code>6.15+</code>.</li>
+        <li data-i18n="prereqs.2"><b>Kernel setting.</b> Keep <code>net.netfilter.nf_hooks_lwtunnel = 0</code> on both the host and every lab network namespace.</li>
+        <li data-i18n="prereqs.3"><b>Build toolchain (from source).</b> Rust stable with <code>x86_64-unknown-linux-musl</code> or <code>aarch64-unknown-linux-musl</code> targets; <code>clang</code> and <code>libbpf-dev</code> when compiling <code>ebpf/*.bpf.c</code>.</li>
+        <li data-i18n="prereqs.4"><b>Placeholders.</b> Replace <code>&lt;NODE_MGMT_IP&gt;</code>, <code>&lt;MONITORING_MGMT_IP&gt;</code>, and <code>&lt;64-hex-char-psk&gt;</code> from your private inventory outside Git.</li>
+      </ul>
+
+      <div class="callout callout-danger">
+        <p class="callout-title" data-i18n="prereqs.warn.title">Hard isolation boundaries</p>
+        <ul>
+          <li data-i18n="prereqs.warn.1">All forwarding, probing, eBPF hooks, and routes run inside isolated <code>netns: srv6-lab</code> using unassigned <code>proto 199</code>.</li>
+          <li data-i18n="prereqs.warn.2">Never modify host routing, existing routing namespaces, Tailscale, physical NICs, or <code>net.netfilter.nf_hooks_lwtunnel</code>.</li>
+          <li data-i18n="prereqs.warn.3">Never attach <code>te_wg_obfs_proto.bpf.o</code> to physical NICs or production WireGuard ports.</li>
+          <li data-i18n="prereqs.warn.4">Keep <code>agent_write_enabled = false</code> on production nodes. Enable bounded writes only on ephemeral loopback test instances.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- 2. Install & build -->
+    <section id="install" class="doc-sec" aria-labelledby="h-install">
+      <h2 id="h-install" data-i18n="install.title">Install &amp; build</h2>
+      <p data-i18n="install.lede">Install a prebuilt Linux package for <code>amd64</code> or <code>arm64</code>, or cross-compile static <code>musl</code> binaries directly from source.</p>
+
+      <div class="tabs" id="docs-install-tabs" data-param="pkg">
+        <div class="tablist js-only" role="tablist" aria-label="Install method" data-i18n-attr="aria-label:install.tabs.label">
+          <button type="button" role="tab" id="dtab-deb" data-tab="deb" aria-controls="dpanel-deb" aria-selected="true" translate="no">.deb</button>
+          <button type="button" role="tab" id="dtab-rpm" data-tab="rpm" aria-controls="dpanel-rpm" aria-selected="false" tabindex="-1" translate="no">.rpm</button>
+          <button type="button" role="tab" id="dtab-apk" data-tab="apk" aria-controls="dpanel-apk" aria-selected="false" tabindex="-1" translate="no">.apk</button>
+          <button type="button" role="tab" id="dtab-arch" data-tab="arch" aria-controls="dpanel-arch" aria-selected="false" tabindex="-1" translate="no">Arch</button>
+          <button type="button" role="tab" id="dtab-src" data-tab="src" aria-controls="dpanel-src" aria-selected="false" tabindex="-1" data-i18n="install.tab.src">Cargo &amp; eBPF</button>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="dpanel-deb" aria-labelledby="dtab-deb">
+          <p class="panel-note" data-i18n="install.deb.note">Debian and Ubuntu. Replace the wildcard or placeholder with the <code>.deb</code> file for your architecture.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-deb">sudo apt install ./veer_*.deb</code></pre><button type="button" class="copy js-only" data-copy="dcmd-deb" data-i18n="docs.copy">Copy</button></div>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="dpanel-rpm" aria-labelledby="dtab-rpm">
+          <p class="panel-note" data-i18n="install.rpm.note">RHEL, Fedora, AlmaLinux, and Rocky. Replace the placeholder with the <code>.rpm</code> file for your architecture.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-rpm">sudo dnf install ./veer-*.rpm</code></pre><button type="button" class="copy js-only" data-copy="dcmd-rpm" data-i18n="docs.copy">Copy</button></div>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="dpanel-apk" aria-labelledby="dtab-apk">
+          <p class="panel-note" data-i18n="install.apk.note">Alpine Linux. Replace the placeholder with the <code>.apk</code> file for your architecture.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-apk">sudo apk add --allow-untrusted ./veer_*.apk</code></pre><button type="button" class="copy js-only" data-copy="dcmd-apk" data-i18n="docs.copy">Copy</button></div>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="dpanel-arch" aria-labelledby="dtab-arch">
+          <p class="panel-note" data-i18n="install.arch.note">Arch Linux. Replace the placeholder with the <code>pkg.tar.zst</code> file for your architecture.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-arch">sudo pacman -U ./veer-*.pkg.tar.zst</code></pre><button type="button" class="copy js-only" data-copy="dcmd-arch" data-i18n="docs.copy">Copy</button></div>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="dpanel-src" aria-labelledby="dtab-src">
+          <p class="panel-note" data-i18n="install.src.note">Run the workspace test suite, cross-compile static <code>musl</code> binaries, and build eBPF objects on Linux with <code>clang</code> and <code>libbpf-dev</code>.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-src"># Run all workspace unit tests
+cargo test --workspace
+
+# Cross-compile static musl binaries
+cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-probe -p te-ebpf -p te-rca
+cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-probe -p te-ebpf -p te-rca
+
+# Compile eBPF objects (Linux with clang + libbpf-dev)
+make -C ebpf clean all</code></pre><button type="button" class="copy js-only" data-copy="dcmd-src" data-i18n="docs.copy">Copy</button></div>
+        </div>
+      </div>
+
+      <h3 data-i18n="install.layout.title">Installed package layout</h3>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Installed package layout" data-i18n-attr="aria-label:install.layout.title">
+        <table class="data doc-table">
+          <thead><tr>
+            <th scope="col" data-i18n="install.col.path">Path</th>
+            <th scope="col" data-i18n="install.col.purpose">Contents</th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row" translate="no"><code>/usr/bin/te-{agent,probe,ebpf-ctl,rca}</code></th><td data-i18n="install.path.bin">Static <code>musl</code> binaries (daemon, probe, eBPF controller, read-only RCA CLI).</td></tr>
+            <tr><th scope="row" translate="no"><code>/usr/lib/veer/*.bpf.o</code></th><td data-i18n="install.path.bpf">Compiled eBPF bytecode objects (<code>te_tc_classifier</code>, <code>te_end_bpf</code>, <code>te_wg_obfs_proto</code>, <code>te_xdp_bench</code>).</td></tr>
+            <tr><th scope="row" translate="no"><code>/usr/lib/systemd/system/te-{agent,probe}.service</code></th><td data-i18n="install.path.svc">Hardened systemd units (<code>Nice=-5</code>, memory bounds).</td></tr>
+            <tr><th scope="row" translate="no"><code>/etc/srv6-lab/agent.toml.example</code></th><td data-i18n="install.path.cfg">Starter agent and probe TOML configuration templates.</td></tr>
+            <tr><th scope="row" translate="no"><code>/usr/share/veer/observability/</code></th><td data-i18n="install.path.obs">Prometheus scrape example, alert rules (<code>te-alerts.yml</code>), and Grafana Geomap JSON.</td></tr>
+            <tr><th scope="row" translate="no"><code>/usr/share/doc/veer/SELINUX.md</code></th><td data-i18n="install.path.selinux">Policy guidance for enforcing SELinux hosts, plus <code>runbook.md</code> and license texts.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <p class="callout-title" data-i18n="install.profile.title">Release build profile</p>
+        <p data-i18n="install.profile.body">The workspace builds with global <code>opt-level = "s"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = "abort"</code>, and <code>strip = true</code> for minimal binary size, while overriding <code>te-cspf</code>, <code>te-probe</code>, and <code>blake3</code> to <code>opt-level = 3</code> for hot-path solver, telemetry, and MAC speed.</p>
+      </div>
+    </section>
+
+    <!-- 3. Configuration -->
+    <section id="config" class="doc-sec" aria-labelledby="h-config">
+      <h2 id="h-config" data-i18n="config.title">Configuration (<code>agent.toml</code>)</h2>
+      <p data-i18n="config.lede">Copy the matching role template below to <code>/etc/srv6-lab/agent.toml</code> with <code>chmod 600</code> and replace placeholder addresses and PSKs.</p>
+
+      <div class="callout callout-warn">
+        <p class="callout-title" data-i18n="config.strict.title">Strict schema validation</p>
+        <p data-i18n="config.strict.body"><code>AgentConfig</code> uses <code>#[serde(deny_unknown_fields)]</code>, so any typo or unknown key fails startup immediately before touching kernel routes.</p>
+      </div>
+
+      <h3 data-i18n="config.tpl.title">Role templates</h3>
+      <div class="tabs" id="docs-role-tabs" data-param="role">
+        <div class="tablist js-only" role="tablist" aria-label="Node role template" data-i18n-attr="aria-label:config.tpl.title">
+          <button type="button" role="tab" id="rtab-headend" data-tab="headend" aria-controls="rpanel-headend" aria-selected="true" data-i18n="config.role.headend">Headend (Node A)</button>
+          <button type="button" role="tab" id="rtab-relay" data-tab="relay" aria-controls="rpanel-relay" aria-selected="false" tabindex="-1" data-i18n="config.role.relay">Transit relay (Node B)</button>
+          <button type="button" role="tab" id="rtab-endpoint" data-tab="endpoint" aria-controls="rpanel-endpoint" aria-selected="false" tabindex="-1" data-i18n="config.role.endpoint">Endpoint (Node D)</button>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="rpanel-headend" aria-labelledby="rtab-headend">
+          <p class="panel-note" data-i18n="config.role.headend.note">Steers Color 10 / 20 / 30 traffic from the headend toward Node D using SRv6 NEXT-C-SID. All IP addresses and keys are documentation placeholders.</p>
+          <div class="codebox"><pre translate="no"><code id="rcmd-headend">default_backend = "srv6-usid"
+route_proto = 199
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 0xd010
+
+# Anti-flapping and Color 30 S-BFD keepalive
+hysteresis_abs_ms = 3.5
+hysteresis_rtt_pct = 0.08
+confirm_ticks = 3
+min_hold_s = 30
+max_hold_s = 300
+decay_s = 120
+fast_probe_port = 52030
+fast_probe_interval_ms = 20
+fast_probe_timeout_ms = 80
+
+# Optional eBPF and observability integrations
+ebpf_pin_dir = "/sys/fs/bpf/te_tc"
+end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
+victorialogs_url = "http://&lt;MONITORING_MGMT_IP&gt;:9428/insert/jsonline"
+event_log_path = "/var/lib/srv6-lab/events.jsonl"
+manage_fwmark_rules = true
+manage_locator_routes = true
+
+# Keep read-only on production nodes
+agent_write_enabled = false
+write_min_interval_s = 30
+
+[node_coords]
+"1" = [43.46, -80.52]
+"4" = [34.69, 135.50]
+
+[probe]
+node_id = 1
+node_name = "node-a"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "&lt;NODE_MGMT_IP&gt;:9186"
+psk_hex = "&lt;64-hex-char-psk&gt;"
+probe_interval_ms = 100
+mtu_interval_s = 60
+lsa_interval_s = 1
+lsa_ttl_s = 10
+ewma_alpha = 0.2
+allow_nonzero_nf_hooks = false
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "node-b"
+iface = "wg-b"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[probe.adjacencies]]
+peer_id = 3
+peer_name = "node-c"
+iface = "wg-c"
+local_addr = "10.98.13.1"
+remote_addr = "10.98.13.2"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[policies]]
+name = "to-node-d-c10"
+endpoint = 4
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.4.0/24"
+table_id = 1010
+max_loss_ratio = 0.02
+use_residual_bw = false
+
+[[policies]]
+name = "to-node-d-c20"
+endpoint = 4
+color = 20
+objective = "widest-path"
+dst_prefix = "10.99.4.20/32"
+table_id = 1020
+min_capacity_mbps = 250.0
+use_residual_bw = false
+
+[[policies]]
+name = "to-node-d-c30"
+endpoint = 4
+color = 30
+objective = "disjoint-pair"
+dst_prefix = "10.99.4.30/32"
+table_id = 1030
+fast_probe_src = "10.99.1.2"
+fast_probe_dst = "10.99.4.2"
+primary_probe_table = 1230
+backup_probe_table = 1231</code></pre><button type="button" class="copy js-only" data-copy="rcmd-headend" data-i18n="docs.copy">Copy</button></div>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="rpanel-relay" aria-labelledby="rtab-relay">
+          <p class="panel-note" data-i18n="config.role.relay.note">Minimal transit node: maintains static locator routes, probes neighbors, and floods authenticated LSAs without headend policies.</p>
+          <div class="codebox"><pre translate="no"><code id="rcmd-relay">default_backend = "srv6-usid"
+route_proto = 199
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+manage_locator_routes = true
+agent_write_enabled = false
+
+[probe]
+node_id = 2
+node_name = "node-b"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "&lt;NODE_MGMT_IP&gt;:9186"
+psk_hex = "&lt;64-hex-char-psk&gt;"
+probe_interval_ms = 100
+lsa_interval_s = 1
+lsa_ttl_s = 10
+ewma_alpha = 0.2
+
+[[probe.adjacencies]]
+peer_id = 1
+peer_name = "node-a"
+iface = "wg-a"
+local_addr = "10.98.12.2"
+remote_addr = "10.98.12.1"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[probe.adjacencies]]
+peer_id = 4
+peer_name = "node-d"
+iface = "gre-d"
+local_addr = "10.98.24.1"
+remote_addr = "10.98.24.2"
+remote_port = 52010
+configured_mtu = 8976
+capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" data-copy="rcmd-relay" data-i18n="docs.copy">Copy</button></div>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="rpanel-endpoint" aria-labelledby="rtab-endpoint">
+          <p class="panel-note" data-i18n="config.role.endpoint.note">Egress endpoint: binds the S-BFD reflector inside <code>vrf-c10</code> and optionally installs return policies back to Node A.</p>
+          <div class="codebox"><pre translate="no"><code id="rcmd-endpoint">default_backend = "srv6-usid"
+route_proto = 199
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 0xd010
+
+# S-BFD reflector address inside vrf-c10
+fast_probe_port = 52030
+fast_probe_reflector_ip = "10.99.4.2"
+manage_fwmark_rules = true
+manage_locator_routes = true
+agent_write_enabled = false
+
+[probe]
+node_id = 4
+node_name = "node-d"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "&lt;NODE_MGMT_IP&gt;:9186"
+psk_hex = "&lt;64-hex-char-psk&gt;"
+probe_interval_ms = 100
+lsa_interval_s = 1
+lsa_ttl_s = 10
+ewma_alpha = 0.2
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "node-b"
+iface = "gre-b"
+local_addr = "10.98.24.2"
+remote_addr = "10.98.24.1"
+remote_port = 52010
+configured_mtu = 8976
+capacity_mbps = 1500.0
+
+[[probe.adjacencies]]
+peer_id = 3
+peer_name = "node-c"
+iface = "gre-c"
+local_addr = "10.98.34.2"
+remote_addr = "10.98.34.1"
+remote_port = 52010
+configured_mtu = 8976
+capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" data-copy="rcmd-endpoint" data-i18n="docs.copy">Copy</button></div>
+        </div>
+      </div>
+
+      <h3 data-i18n="config.ref.title">Configuration reference</h3>
+      <div class="tabs" id="docs-ref-tabs" data-param="ref">
+        <div class="tablist js-only" role="tablist" aria-label="Configuration section" data-i18n-attr="aria-label:config.ref.title">
+          <button type="button" role="tab" id="ftab-agent" data-tab="agent" aria-controls="fpanel-agent" aria-selected="true" translate="no">AgentConfig</button>
+          <button type="button" role="tab" id="ftab-probe" data-tab="probe" aria-controls="fpanel-probe" aria-selected="false" tabindex="-1" translate="no">[probe]</button>
+          <button type="button" role="tab" id="ftab-policies" data-tab="policies" aria-controls="fpanel-policies" aria-selected="false" tabindex="-1" translate="no">[[policies]]</button>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="fpanel-agent" aria-labelledby="ftab-agent">
+          <div class="table-scroll" tabindex="0" role="region" aria-label="AgentConfig reference">
+            <table class="data doc-table">
+              <thead><tr>
+                <th scope="col" data-i18n="cfg.col.key">Key</th>
+                <th scope="col" data-i18n="cfg.col.type">Type</th>
+                <th scope="col" data-i18n="cfg.col.def">Default</th>
+                <th scope="col" data-i18n="cfg.col.desc">Description</th>
+              </tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>default_backend</code></th><td class="type">string</td><td class="def"><code>"srv6-usid"</code></td><td data-i18n="cfg.a.backend">Data-plane backend: <code>"srv6-usid"</code>, <code>"srv6-full"</code>, or <code>"sr-mpls"</code>.</td></tr>
+                <tr><th scope="row"><code>route_proto</code></th><td class="type">u8</td><td class="def"><code>199</code></td><td data-i18n="cfg.a.proto">Unassigned <code>rt_protos</code> owner ID. Rejects <code>&le; 15</code>, <code>42</code> (<code>babel</code>), and <code>186–192</code>.</td></tr>
+                <tr><th scope="row"><code>vrf_name</code> / <code>sr_dev</code></th><td class="type">string</td><td class="def"><code>"vrf-c10"</code> / <code>"sr0"</code></td><td data-i18n="cfg.a.vrf">Primary tenant VRF interface and dummy device carrying SRv6 locator routes.</td></tr>
+                <tr><th scope="row"><code>usid_prefix</code> / <code>full_prefix</code></th><td class="type">string</td><td class="def"><code>fd7e:7e00</code> / <code>7e0f</code></td><td data-i18n="cfg.a.prefix">Locator prefixes for <code>srv6-usid</code> and <code>srv6-full</code> (including <code>service_chain_sids</code>).</td></tr>
+                <tr><th scope="row"><code>service_func</code></th><td class="type">u16</td><td class="def"><code>0xd010</code></td><td data-i18n="cfg.a.func">Default SRv6 function slot (<code>0xD000–0xFFFF</code>).</td></tr>
+                <tr><th scope="row"><code>hysteresis_abs_ms</code> / <code>hysteresis_rtt_pct</code></th><td class="type">f64</td><td class="def"><code>3.5</code> / <code>0.08</code></td><td data-i18n="cfg.a.hyst">Gauge-invariant switching thresholds: minimum absolute gain (ms) and relative RTT gain.</td></tr>
+                <tr><th scope="row"><code>confirm_ticks</code></th><td class="type">u32</td><td class="def"><code>3</code></td><td data-i18n="cfg.a.confirm">Consecutive improving ticks required before committing an optimization switch.</td></tr>
+                <tr><th scope="row"><code>min_hold_s</code> / <code>max_hold_s</code> / <code>decay_s</code></th><td class="type">u64</td><td class="def"><code>30</code> / <code>300</code> / <code>120</code></td><td data-i18n="cfg.a.hold">Exponential hold-down window bounds and step-wise halving interval.</td></tr>
+                <tr><th scope="row"><code>fast_probe_port</code></th><td class="type">u16</td><td class="def"><code>52030</code></td><td data-i18n="cfg.a.fport">UDP port for Color 30 BLAKE3-MAC S-BFD keepalives.</td></tr>
+                <tr><th scope="row"><code>fast_probe_interval_ms</code> / <code>timeout_ms</code></th><td class="type">u64</td><td class="def"><code>20</code> / <code>80</code></td><td data-i18n="cfg.a.ftime">S-BFD transmit interval and failover timeout (ms).</td></tr>
+                <tr><th scope="row"><code>fast_probe_reflector_ip</code></th><td class="type">IPv4</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.frefl">Explicit VRF bind address for the S-BFD reflector socket.</td></tr>
+                <tr><th scope="row"><code>lsa_flood_ttl</code> / <code>lsa_full_refresh_s</code></th><td class="type">u8 / u64</td><td class="def"><code>4</code> / <code>4</code></td><td data-i18n="cfg.a.lsa">LSA flood TTL (<code>1–16</code>) and full-refresh interval (s), clamped to <code>&le; lsa_ttl_s / 2</code>.</td></tr>
+                <tr><th scope="row"><code>offload_compute_thread</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.offload">Offload heavy gauge and CSPF work to a dedicated worker thread.</td></tr>
+                <tr><th scope="row"><code>sbfd_shared_socket</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.shared">Experimental shared <code>SO_MARK</code>-cmsg <code>sendmmsg</code> socket for S-BFD TX.</td></tr>
+                <tr><th scope="row"><code>prometheus_local_edges_only</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.promlocal">Export only local incident edges on <code>/metrics</code> to bound series count on large meshes.</td></tr>
+                <tr><th scope="row"><code>ebpf_pin_dir</code> / <code>end_bpf_pin_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.ebpf">Pinned TCX map directory (<code>/sys/fs/bpf/te_tc</code>) and optional <code>End.BPF</code> stats path.</td></tr>
+                <tr><th scope="row"><code>victorialogs_url</code> / <code>event_log_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.log">Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).</td></tr>
+                <tr><th scope="row"><code>agent_write_enabled</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.write">Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.</td></tr>
+                <tr><th scope="row"><code>write_min_interval_s</code></th><td class="type">u64</td><td class="def"><code>30</code></td><td data-i18n="cfg.a.wint">Minimum monotonic interval between committed bounded-write tunes.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="fpanel-probe" aria-labelledby="ftab-probe">
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Probe and adjacency reference">
+            <table class="data doc-table">
+              <thead><tr>
+                <th scope="col" data-i18n="cfg.col.key">Key</th>
+                <th scope="col" data-i18n="cfg.col.type">Type</th>
+                <th scope="col" data-i18n="cfg.col.def">Default</th>
+                <th scope="col" data-i18n="cfg.col.desc">Description</th>
+              </tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>node_id</code> / <code>node_name</code></th><td class="type">u16 / string</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.id">Unique node identifier and human-readable label.</td></tr>
+                <tr><th scope="row"><code>netns</code></th><td class="type">string</td><td class="def"><code>"srv6-lab"</code></td><td data-i18n="cfg.p.netns">Isolated Linux network namespace used for probing and routing.</td></tr>
+                <tr><th scope="row"><code>probe_port</code> / <code>probe_bind</code></th><td class="type">u16 / IP</td><td class="def"><code>52010</code> / <code>0.0.0.0</code></td><td data-i18n="cfg.p.port">In-band UDP probe port and bind address inside <code>netns</code>.</td></tr>
+                <tr><th scope="row"><code>metrics_bind</code></th><td class="type">host:port</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.metrics">Out-of-band HTTP API and Prometheus bind address (use loopback if write API is enabled).</td></tr>
+                <tr><th scope="row"><code>psk_hex</code></th><td class="type">string</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.psk">64-hex-char shared secret used to derive per-node BLAKE3 probe/LSA keys.</td></tr>
+                <tr><th scope="row"><code>probe_interval_ms</code> / <code>mtu_interval_s</code></th><td class="type">u64</td><td class="def"><code>100</code> / <code>60</code></td><td data-i18n="cfg.p.int">Directed probe interval (ms) and binary-search MTU probe interval (s).</td></tr>
+                <tr><th scope="row"><code>lsa_interval_s</code> / <code>lsa_ttl_s</code></th><td class="type">u64</td><td class="def"><code>1</code> / <code>10</code></td><td data-i18n="cfg.p.lsa">Neighbor LSA flood interval and expiration TTL (s).</td></tr>
+                <tr><th scope="row"><code>ewma_alpha</code></th><td class="type">f64</td><td class="def"><code>0.2</code></td><td data-i18n="cfg.p.ewma">Smoothing factor for one-way delay EWMA baselines.</td></tr>
+                <tr><th scope="row"><code>allow_nonzero_nf_hooks</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.p.nf">Refuses startup if <code>net.netfilter.nf_hooks_lwtunnel != 0</code> unless explicitly overridden.</td></tr>
+                <tr><th scope="row"><code>adjacencies.peer_id</code> / <code>iface</code></th><td class="type">u16 / string</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.adj">Peer NodeID and point-to-point underlay interface (WireGuard or GRE).</td></tr>
+                <tr><th scope="row"><code>adjacencies.local_addr</code> / <code>remote_addr</code></th><td class="type">IPv4</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.addr">Underlay probe endpoint addresses on the adjacency.</td></tr>
+                <tr><th scope="row"><code>adjacencies.configured_mtu</code> / <code>capacity_mbps</code></th><td class="type">u32 / f64</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.p.cap">Link MTU and nominal capacity used by Color 20 widest-path CSPF.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="tabpanel" role="tabpanel" id="fpanel-policies" aria-labelledby="ftab-policies">
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Policy rule reference">
+            <table class="data doc-table">
+              <thead><tr>
+                <th scope="col" data-i18n="cfg.col.key">Key</th>
+                <th scope="col" data-i18n="cfg.col.type">Type</th>
+                <th scope="col" data-i18n="cfg.col.def">Default</th>
+                <th scope="col" data-i18n="cfg.col.desc">Description</th>
+              </tr></thead>
+              <tbody>
+                <tr><th scope="row"><code>name</code></th><td class="type">string</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.name">Unique policy identifier exposed on APIs and Prometheus labels.</td></tr>
+                <tr><th scope="row"><code>endpoint</code></th><td class="type">u16</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.ep">Destination NodeID (must differ from headend <code>node_id</code>).</td></tr>
+                <tr><th scope="row"><code>color</code></th><td class="type">u8</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.color">TE Color (<code>10</code>, <code>20</code>, or <code>30</code>).</td></tr>
+                <tr><th scope="row"><code>objective</code></th><td class="type">string</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.obj"><code>"min-latency"</code>, <code>"widest-path"</code>, or <code>"disjoint-pair"</code>.</td></tr>
+                <tr><th scope="row"><code>dst_prefix</code></th><td class="type">CIDR</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.dst">Canonical IPv4 destination prefix (host bits must be zero).</td></tr>
+                <tr><th scope="row"><code>table_id</code></th><td class="type">u32</td><td class="def" data-i18n="cfg.req">required</td><td data-i18n="cfg.pol.tbl">Policy routing table ID (must be <code>&gt; 255</code>).</td></tr>
+                <tr><th scope="row"><code>backend</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.pol.bk">Optional per-policy backend override.</td></tr>
+                <tr><th scope="row"><code>min_capacity_mbps</code> / <code>max_loss_ratio</code></th><td class="type">f64</td><td class="def"><code>null</code> / <code>0.02</code></td><td data-i18n="cfg.pol.thr">Soft capacity floor for Color 20 and maximum one-way loss ratio before pruning.</td></tr>
+                <tr><th scope="row"><code>fast_probe_src</code> / <code>fast_probe_dst</code></th><td class="type">IPv4</td><td class="def"><code>null</code></td><td data-i18n="cfg.pol.sbfd">Overlay source and destination IPs for Color 30 S-BFD probes.</td></tr>
+                <tr><th scope="row"><code>primary_probe_table</code> / <code>backup_probe_table</code></th><td class="type">u32</td><td class="def"><code>null</code></td><td data-i18n="cfg.pol.ptbl">Distinct routing tables (<code>&gt; 255</code>) isolating S-BFD primary and backup probes.</td></tr>
+                <tr><th scope="row"><code>use_residual_bw</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.pol.res">Use live residual bandwidth in Color 20 (disabled by default to prevent oscillation).</td></tr>
+                <tr><th scope="row"><code>service_func</code> / <code>service_chain_sids</code></th><td class="type">u16 / list</td><td class="def"><code>null</code> / <code>[]</code></td><td data-i18n="cfg.pol.sc">Per-policy function slot (<code>0xD000–0xFFFF</code>) or up to 4 extra SIDs (<code>srv6-full</code> only).</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Backends & TE Colors -->
+    <section id="backends" class="doc-sec" aria-labelledby="h-backends">
+      <h2 id="h-backends" data-i18n="bk.title">Backends &amp; TE Colors</h2>
+      <p data-i18n="bk.lede">Choose the encapsulation backend that matches your underlay fabric, then bind policies to the appropriate TE Color.</p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Backend selection guide" data-i18n-attr="aria-label:bk.title">
+        <table class="data doc-table">
+          <thead><tr>
+            <th scope="col" data-i18n="bk.col.name">Backend</th>
+            <th scope="col" data-i18n="bk.col.overhead">Overhead</th>
+            <th scope="col" data-i18n="bk.col.when">When to choose</th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row"><code translate="no">srv6-usid</code> <span class="tag" data-i18n="bk.default">default</span></th><td class="num" data-i18n="bk.usid.oh">Fixed 40&nbsp;B</td><td data-i18n="bk.usid.when">Best default for cloud private fabrics and WireGuard underlays: no SRH extension header, up to 5 node hops + 1 function slot (<code>0xD000–0xFFFF</code>).</td></tr>
+            <tr><th scope="row"><code translate="no">srv6-full</code></th><td class="num"><code>40 + 8 + 16*N</code>&nbsp;B</td><td data-i18n="bk.full.when">When you need explicit 128-bit SIDs or up to 4 <code>service_chain_sids</code>. MTU is recomputed automatically.</td></tr>
+            <tr><th scope="row"><code translate="no">sr-mpls</code></th><td class="num" data-i18n="bk.mpls.oh">Label stack + GRE</td><td data-i18n="bk.mpls.when">For GRE-only MPLS fabrics with <code>mpls_router</code> / <code>mpls_iptunnel</code>. Configure explicit <code>mpls_neighbors</code> and labels in <code>16–1,048,575</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 data-i18n="bk.colors.title">TE Color guidance</h3>
+      <ul class="ruled">
+        <li data-i18n="bk.c10"><span class="swatch sw-10" aria-hidden="true"></span><b>Color 10 (<code>min-latency</code>).</b> Latency-sensitive or interactive flows. Routes on directed one-way delay with soft loss pruning and negative-cycle fallback.</li>
+        <li data-i18n="bk.c20"><span class="swatch sw-20" aria-hidden="true"></span><b>Color 20 (<code>widest-path</code>).</b> Bulk transfers. Maximizes bottleneck capacity and breaks ties by lowest delay; keep <code>use_residual_bw = false</code> unless you explicitly tune damping.</li>
+        <li data-i18n="bk.c30"><span class="swatch sw-30" aria-hidden="true"></span><b>Color 30 (<code>disjoint-pair</code>).</b> Loss-sensitive critical traffic. Requires distinct <code>primary_probe_table</code> / <code>backup_probe_table</code> values (<code>&gt; 255</code>) and a matching <code>fast_probe_reflector_ip</code> on the endpoint.</li>
+      </ul>
+    </section>
+
+    <!-- 5. eBPF classifier & hot rules -->
+    <section id="ebpf" class="doc-sec" aria-labelledby="h-ebpf">
+      <h2 id="h-ebpf" data-i18n="ebpf.title">eBPF classifier &amp; hot rules (<code>te-ebpf-ctl</code>)</h2>
+      <p data-i18n="ebpf.lede">The TCX ingress classifier runs on <code>veth-te</code> inside <code>srv6-lab</code> and steers packets without restarting <code>te-agent</code>. Precedence is strictly deterministic:</p>
+
+      <div class="flow-strip" role="list" aria-label="TCX classifier precedence" data-i18n-attr="aria-label:ebpf.flow.aria">
+        <span class="flow-step" role="listitem"><span class="flow-num">1</span><code>flow_rules</code></span>
+        <span class="flow-arrow" aria-hidden="true">&rarr;</span>
+        <span class="flow-step" role="listitem"><span class="flow-num">2</span><code>dscp_map</code></span>
+        <span class="flow-arrow" aria-hidden="true">&rarr;</span>
+        <span class="flow-step" role="listitem"><span class="flow-num">3</span><code>lpm_rules_v4</code></span>
+        <span class="flow-arrow" aria-hidden="true">&rarr;</span>
+        <span class="flow-step" role="listitem"><span class="flow-num">4</span><code>default_color</code></span>
+      </div>
+
+      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, the SID block, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags.</p>
+
+      <p class="codebox-label" data-i18n="ebpf.cmd.label">Common hot-rule and inspection commands</p>
+      <div class="codebox"><pre translate="no"><code id="dcmd-ebpf"># Initialize default DSCP and control-plane probe-port mappings
+te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+
+# Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting te-agent
+te-ebpf-ctl dscp-set --dscp 46 --color 10
+te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+
+# Delete rules and inspect per-Color / per-OIF counters
+te-ebpf-ctl lpm-del --prefix 10.97.4.2/32
+te-ebpf-ctl flow-del --dst 10.97.4.2 --proto tcp --dport 443
+te-ebpf-ctl sync-flags
+te-ebpf-ctl stats --prom</code></pre><button type="button" class="copy js-only" data-copy="dcmd-ebpf" data-i18n="docs.copy">Copy</button></div>
+    </section>
+
+    <!-- 6. HTTP API, observability & read-only RCA -->
+    <section id="api" class="doc-sec" aria-labelledby="h-api">
+      <h2 id="h-api" data-i18n="api.title">HTTP API, observability &amp; read-only RCA</h2>
+      <p data-i18n="api.lede">Each agent exposes a lightweight out-of-band HTTP/1.1 API on <code>metrics_bind</code>. Write endpoints stay disabled unless <code>agent_write_enabled = true</code>.</p>
+
+      <div class="table-scroll" tabindex="0" role="region" aria-label="HTTP API endpoints" data-i18n-attr="aria-label:api.title">
+        <table class="data doc-table">
+          <thead><tr>
+            <th scope="col" data-i18n="api.col.method">Method</th>
+            <th scope="col" data-i18n="api.col.path">Endpoint</th>
+            <th scope="col" data-i18n="api.col.purpose">Purpose</th>
+          </tr></thead>
+          <tbody>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/healthz</code></td><td data-i18n="api.healthz">Liveness check (<code>ok</code>); also accepts <code>HEAD</code>.</td></tr>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/metrics</code></td><td data-i18n="api.metrics">Prometheus exposition (<code>text/plain; version=0.0.4</code>).</td></tr>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/v1/graph</code></td><td data-i18n="api.graph">Directed gauge-fixed topology snapshot (alias: <code>/v1/graph.json</code>).</td></tr>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/v1/geomap</code></td><td data-i18n="api.geomap">City coordinates, directed edges, and active SID stacks for Grafana Geomap.</td></tr>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/v1/paths</code></td><td data-i18n="api.paths">Current policy paths, MTUs, sync flags, and switch counters (alias: <code>/v1/policies</code>).</td></tr>
+            <tr><td><span class="method-badge m-get">GET</span></td><td class="mono"><code>/v1/events</code></td><td data-i18n="api.events">Last 64 path-switch and audit events (<code>application/x-ndjson</code>).</td></tr>
+            <tr><td><span class="method-badge m-post">POST</span></td><td class="mono"><code>/v1/policies?dry_run=1</code></td><td data-i18n="api.dryrun">Guarded write step 1: validates bounds, returns diff and single-use <code>dry_run_token</code> (TTL 60&nbsp;s).</td></tr>
+            <tr><td><span class="method-badge m-post">POST</span></td><td class="mono"><code>/v1/policies/tune</code></td><td data-i18n="api.tune">Guarded write step 2: commits exact dry-run diff after Bearer auth, token match, and rate limit.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="codebox-label" data-i18n="api.curl.label">Start the agent and verify endpoints</p>
+      <div class="codebox"><pre translate="no"><code id="dcmd-api"># Start te-agent inside isolated netns
+/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+
+# Verify health, policy state, geomap, and Prometheus metrics
+curl -s http://&lt;NODE_MGMT_IP&gt;:9186/healthz
+curl -s http://&lt;NODE_MGMT_IP&gt;:9186/v1/paths | jq .
+curl -s http://&lt;NODE_MGMT_IP&gt;:9186/v1/geomap | jq '.nodes, .active_routes'
+curl -s http://&lt;NODE_MGMT_IP&gt;:9186/metrics | grep -E '^(te_policy_dataplane_in_sync|te_sec_tick_duration_us|te_sbfd_|te_process_rss_bytes|te_ebpf_security_drops_total)'</code></pre><button type="button" class="copy js-only" data-copy="dcmd-api" data-i18n="docs.copy">Copy</button></div>
+
+      <h3 data-i18n="api.rca.title">Read-only RCA and guardrail test CLI (<code>te-rca</code>)</h3>
+      <p data-i18n="api.rca.body"><code>te-rca</code> runs root-cause analysis on anonymized telemetry with zero write authority, and includes a loopback harness for verifying bounded-write guardrails.</p>
+      <div class="codebox"><pre translate="no"><code id="dcmd-rca"># Evaluate the 12-case anonymized RCA suite
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
+
+# Verify bounded-write guardrails against an isolated loopback test agent
+export TE_WRITE_TOKEN="&lt;random-48-char-token&gt;"
+cargo run --release -p te-rca -- test-guardrails \
+  --agent-url http://127.0.0.1:19186 \
+  --token-env TE_WRITE_TOKEN \
+  --lifecycle \
+  --wait-replay-s 3</code></pre><button type="button" class="copy js-only" data-copy="dcmd-rca" data-i18n="docs.copy">Copy</button></div>
+    </section>
+
+    <!-- 7. Operations & alert playbooks -->
+    <section id="ops" class="doc-sec" aria-labelledby="h-ops">
+      <h2 id="h-ops" data-i18n="ops.title">Operations, rolling upgrades &amp; alert playbooks</h2>
+      <p data-i18n="ops.upgrade.intro">Always upgrade in <b>egress / transit &rarr; headend</b> order and preserve <code>te-agent.prev</code> for instant binary fallback.</p>
+
+      <p class="codebox-label" data-i18n="ops.upgrade.label">Atomic binary replacement and health check</p>
+      <div class="codebox"><pre translate="no"><code id="dcmd-ops"># 1) Stage binary atomically and keep previous build
+install -m 755 te-agent.new /usr/local/bin/te-agent.new
+cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
+mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
+
+# 2) Refresh matching eBPF objects and restart agent
+./scripts/ebpf/setup-client-veth.sh &lt;role&gt;
+./scripts/ebpf/attach-ebpf.sh &lt;role&gt; /usr/lib/veer
+systemctl daemon-reload &amp;&amp; systemctl restart te-agent
+
+# 3) Verify service, routes, hooks, and sysctl guardrail
+systemctl is-active te-agent
+ip -n srv6-lab route show proto 199
+nsenter --net=/run/netns/srv6-lab bpftool net show
+sysctl net.netfilter.nf_hooks_lwtunnel</code></pre><button type="button" class="copy js-only" data-copy="dcmd-ops" data-i18n="docs.copy">Copy</button></div>
+
+      <h3 data-i18n="ops.alerts.title">Alert playbooks (<code>deploy/observability/te-alerts.yml</code>)</h3>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Alert playbooks" data-i18n-attr="aria-label:ops.alerts.title">
+        <table class="data doc-table">
+          <thead><tr>
+            <th scope="col" data-i18n="ops.col.alert">Alert</th>
+            <th scope="col" data-i18n="ops.col.trigger">Trigger</th>
+            <th scope="col" data-i18n="ops.col.action">Action</th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row"><code translate="no">SrTeCycleInconsistency</code></th><td class="mono"><code>increase(te_cycle_inconsistency_total[5m]) &gt; 0</code> (2&nbsp;m)</td><td data-i18n="ops.alert.cycle">Check <code>chronyc tracking</code> across PoPs and inspect <code>te_node_clock_potential_ms</code> plus <code>/v1/graph.json</code> closure errors. Agents stay fail-static unless the active path fails.</td></tr>
+            <tr><th scope="row"><code translate="no">SrTePolicyNoPathOrDesync</code></th><td class="mono"><code>in_sync == 0</code> / <code>degraded == 1</code> (1&nbsp;m)</td><td data-i18n="ops.alert.desync">Check <code>journalctl -u te-agent -n 50</code>, <code>te_dataplane_verify_errors_total</code>, and <code>ip -n srv6-lab -br link</code>. Restore <code>te-agent.prev</code> or run <code>--rollback</code> if verify errors climb.</td></tr>
+            <tr><th scope="row"><code translate="no">SrTeAgentHighRss</code></th><td class="mono"><code>te_process_rss_bytes &gt; 24 MiB</code> (5&nbsp;m)</td><td data-i18n="ops.alert.rss">Inspect <code>te_event_ship_drops_total</code>, policy count, and <code>bpftool map show</code>. Restarting <code>te-agent</code> is safe; existing <code>proto 199</code> routes persist.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 8. Atomic rollback & troubleshooting -->
+    <section id="rollback" class="doc-sec" aria-labelledby="h-rollback">
+      <h2 id="h-rollback" data-i18n="rb.title">Atomic rollback &amp; troubleshooting</h2>
+      <p data-i18n="rb.lede">Rollback removes only <code>proto 199</code> routes, rules, and lab eBPF hooks, leaving host routing, existing routing namespaces, and Tailscale completely untouched.</p>
+
+      <div class="codebox"><pre translate="no"><code id="dcmd-rb"># 1) Stop agent and remove all proto 199 routes (v4, v6, MPLS) and policy rules
+systemctl stop te-agent
+/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+
+# 2) Detach TCX / End.BPF hooks (optional: clear QoS and client veth)
+./scripts/ebpf/teardown-ebpf.sh &lt;role&gt;
+./scripts/chaos/apply-qos-prio.sh &lt;role&gt; clear
+./scripts/ebpf/teardown-client-veth.sh &lt;role&gt;
+
+# 3) Verify zero remaining proto 199 state (each line must print 0)
+ip -n srv6-lab route show table all proto 199 | wc -l
+ip -n srv6-lab -6 route show table all proto 199 | wc -l
+ip -n srv6-lab -f mpls route show proto 199 | wc -l
+ip -n srv6-lab rule show protocol 199 | wc -l</code></pre><button type="button" class="copy js-only" data-copy="dcmd-rb" data-i18n="docs.copy">Copy</button></div>
+
+      <h3 data-i18n="rb.faq.title">Common failure modes</h3>
+      <ul class="ruled">
+        <li data-i18n="rb.faq.1"><b>S-BFD <code>primary_up = 0</code> after config change.</b> Verify both <code>fast_probe_src</code> and the peer's <code>fast_probe_reflector_ip</code> (<code>fast_probe_dst</code>) are assigned inside <code>vrf-c10</code>, with return policy rules matching <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>.</li>
+        <li data-i18n="rb.faq.2"><b>BPF ABI mismatch or <code>te_ebpf_read_errors_total</code> rising.</b> The pinned <code>.bpf.o</code> object and userspace binary drifted. Re-run <code>attach-ebpf.sh</code> with the matching object files.</li>
+        <li data-i18n="rb.faq.3"><b><code>DF=1</code> TCP stalls from a client namespace.</b> Cap the client default route MTU to the inner SRv6-uSID-over-WireGuard MTU (<code>1380</code>).</li>
+        <li data-i18n="rb.faq.4"><b>Bounded-write agent refuses startup.</b> When <code>agent_write_enabled = true</code>, <code>metrics_bind</code> must be a loopback address and <code>api_write_token</code> must be at least 32 bytes.</li>
+        <li data-i18n="rb.faq.5"><b><code>oif_stats</code> label flaps on hosts with many interfaces.</b> <code>oif_slot_ifindex</code> hashes slots by <code>ifindex mod 32</code>, so two active interfaces sharing the same remainder share a label slot.</li>
+      </ul>
+    </section>
+  </article>
+</div>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="footer-brand" translate="no">veer</p>
+      <p data-i18n="footer.license">Dual-licensed <code>MIT OR Apache-2.0</code>. A clean-room Rust implementation; zero AGPL code copied.</p>
+      <p data-i18n="footer.credit">The clock-sync-free one-way delay idea is credited to <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a> (MIT).</p>
+    </div>
+    <div>
+      <p data-i18n="footer.redaction">Node A–D, <code>fd7e:7e00::/32</code>, <code>fd7e:7e0f::/32</code>, <code>10.98.x.x</code>, <code>10.99.4.0/24</code>, and <code>&lt;NODE_MGMT_IP&gt;</code> are documentation placeholders.</p>
+      <ul class="footer-links">
+        <li><a href="index.html" data-site-page="index.html" data-i18n="footer.home">Overview page</a></li>
+        <li><a href="https://github.com/WilliamLi0623/veer" data-i18n="footer.repo">GitHub repository</a></li>
+        <li><a data-doc="quickstart" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/quickstart.md" data-i18n="doc.quickstart">Quickstart Markdown</a></li>
+        <li><a data-doc="runbook" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/runbook.md" data-i18n="doc.runbook">Runbook Markdown</a></li>
+      </ul>
+      <ul class="footer-langs" aria-label="Language" data-i18n-attr="aria-label:lang.label">
+        <li><a href="?lang=en" hreflang="en" lang="en" data-lang="en">English</a></li>
+        <li><a href="?lang=zh-CN" hreflang="zh-CN" lang="zh-CN" data-lang="zh-CN">简体中文</a></li>
+        <li><a href="?lang=zh-TW" hreflang="zh-TW" lang="zh-TW" data-lang="zh-TW">繁體中文</a></li>
+        <li><a href="?lang=ja" hreflang="ja" lang="ja" data-lang="ja">日本語</a></li>
+        <li><a href="?lang=ko" hreflang="ko" lang="ko" data-lang="ko">한국어</a></li>
+      </ul>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

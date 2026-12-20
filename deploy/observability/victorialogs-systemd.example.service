@@ -1,5 +1,5 @@
 [Unit]
-Description=VictoriaLogs event store for sr-asymmetric-te path-switch annotations
+Description=VictoriaLogs event store for veer path-switch annotations
 After=network-online.target tailscaled.service
 Wants=network-online.target
 

@@ -1,0 +1,25 @@
+name: Measurement / gauge-fixing question
+description: Ask about one-way delay estimation, baseline anchoring, clock skew, or RTT closure
+labels: ["question", "measurement"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question or observation
+      description: Describe the asymmetry, clock behavior, or metric you want to understand.
+    validations:
+      required: true
+  - type: input
+    id: topology
+    attributes:
+      label: Link / topology summary
+      description: Number of nodes, link types (WireGuard / GRE / veth), and approximate RTT.
+      placeholder: "3 nodes, WG + GRE, ~40-170 ms RTT"
+    validations:
+      required: false
+  - type: textarea
+    id: data
+    attributes:
+      label: Sanitized /v1/graph or /metrics excerpt
+      description: Do NOT post real public IPs, Tailscale IPs, keys, or PSKs.
+      render: text

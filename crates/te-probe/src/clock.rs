@@ -36,7 +36,11 @@ pub fn realtime_ns() -> i64 {
 pub fn realtime_to_mono_raw_ns(sw_realtime_ns: i64) -> i64 {
     let raw_now = mono_raw_ns();
     let rt_now = realtime_ns();
-    raw_now.saturating_sub(rt_now.saturating_sub(sw_realtime_ns))
+    let delta = rt_now.saturating_sub(sw_realtime_ns);
+    // Clamp against wall-clock steps between NIC enqueue and recvmsg (2 s window).
+    raw_now
+        .saturating_sub(delta)
+        .clamp(raw_now.saturating_sub(2_000_000_000), raw_now.saturating_add(1_000_000))
 }
 
 #[cfg(not(target_os = "linux"))]
