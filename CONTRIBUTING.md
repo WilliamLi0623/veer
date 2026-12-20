@@ -71,6 +71,22 @@ See [DECISIONS.md](DECISIONS.md) (ADR-001 through ADR-005) for the full rational
 
 ## Commit & PR Conventions
 
+- **Mandatory signing:** All commits and release tags targeting `main` / `v*` must be cryptographically signed (GPG or SSH) and verified by GitHub. Enable locally:
+  ```sh
+  git config --local commit.gpgsign true
+  git config --local tag.gpgsign true
+  git config --local user.signingkey <YOUR_KEY_ID>
+  ```
+- **PR-only merges:** Direct pushes, force-pushes, and branch deletions on `main` are blocked; merge via pull request after required checks (including `Commit Signature Guard`) pass.
+- **Release package verification:** Release workflows mandatorily sign `.deb` (origin GPG), `.rpm` (OpenPGP), `.apk` (RSA PEM), `.pkg.tar.zst` (detached `.sig`), `.tar.gz` (detached `.asc`), and `SHA256SUMS` (`SHA256SUMS.asc`) using the dedicated keys published in `packaging/keys/`:
+  - OpenPGP public key: `packaging/keys/veer-release.asc`
+  - Alpine APK public key: `packaging/keys/veer-release.rsa.pub`
+  ```sh
+  gpg --import packaging/keys/veer-release.asc
+  gpg --verify SHA256SUMS.asc SHA256SUMS
+  gpg --verify veer-*.pkg.tar.zst.sig veer-*.pkg.tar.zst
+  rpm --import packaging/keys/veer-release.asc && rpm --checksig veer-*.rpm
+  ```
 - Use Conventional Commits: `feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`, `chore(scope): ...`.
 - Keep PRs focused on a single concern and include unit tests for behavioral changes or bug fixes.
 - When changing architecture, wire formats, security boundaries, or benchmark methodology, add an ADR entry in [DECISIONS.md](DECISIONS.md).

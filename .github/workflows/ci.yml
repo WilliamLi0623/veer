@@ -105,3 +105,43 @@ jobs:
             fail=1
           fi
           exit "$fail"
+
+  signature-guard:
+    name: Commit Signature Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify every commit in PR/push is cryptographically signed and verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            commits="$(git rev-list "${PR_BASE}..${PR_HEAD}")"
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            commits="$(git rev-list "${PUSH_BEFORE}..${PUSH_AFTER}")"
+          else
+            commits="$(git rev-parse HEAD)"
+          fi
+          if [[ -z "$commits" ]]; then
+            echo "No commits to check."
+            exit 0
+          fi
+          fail=0
+          for sha in $commits; do
+            info="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}" --jq '.commit.verification | "\(.verified) \(.reason)"')"
+            echo "${sha:0:12} -> ${info}"
+            if [[ "$info" != true\ * ]]; then
+              echo "ERROR: unsigned or unverified commit ${sha}: ${info}" >&2
+              fail=1
+            fi
+          done
+          exit "$fail"
