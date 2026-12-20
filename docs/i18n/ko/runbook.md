@@ -14,7 +14,7 @@
 모든 포워딩, 프로브, eBPF 분류기, SRv6/SR-MPLS 라우트는 격리된 `netns: srv6-lab` 내부(필요 시 테스트 클라이언트 `srv6-client`, 서비스 체인 `srv6-sc`)에서만 동작하며 미할당 프로토콜 `proto 199`를 사용합니다.
 
 - **변경 금지**: existing host routing namespaces, Tailscale, 물리 NIC, `net.netfilter.nf_hooks_lwtunnel`(`0` 유지).
-- **`te_wg_obfs_proto.bpf.o` 부착 금지**: 난독화 프로토타입을 물리 NIC나 운영 WireGuard 포트에 부착하지 마세요.
+- **`ebpf/experimental/te_wg_obfs_proto.bpf.o` 부착 금지**: 보관된 실험용 난독화 프로토타입을 물리 NIC나 운영 WireGuard 포트에 부착하지 마세요.
 - **`agent_write_enabled = false` 유지**: 운영 v0.1 노드는 완전 읽기 전용으로 유지하고, 제한적 쓰기는 임시 루프백 테스트 인스턴스에서만 활성화하세요.
 
 ## 2. 배포 및 롤링 업그레이드

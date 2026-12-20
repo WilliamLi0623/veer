@@ -14,7 +14,7 @@
 すべての転送・プローブ・eBPF 分類器・SRv6／SR-MPLS ルートは、隔離された `netns: srv6-lab` 内で動作し（必要に応じてテストクライアント `srv6-client` およびサービスチェイン `srv6-sc` を使用）、未割り当てプロトコル `proto 199` を利用します。
 
 - **変更禁止**：existing host routing namespaces、Tailscale、物理 NIC、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）。
-- **`te_wg_obfs_proto.bpf.o` のアタッチ禁止**：難読化プロトタイプを物理 NIC や本番 WireGuard ポートへアタッチしないでください。
+- **`ebpf/experimental/te_wg_obfs_proto.bpf.o` のアタッチ禁止**：アーカイブ済みの実験用難読化プロトタイプを物理 NIC や本番 WireGuard ポートへアタッチしないでください。
 - **`agent_write_enabled = false` を維持**：本番v0.1ノードは厳格な読み取り専用のままにします。境界付き書き込みは一時的なループバック検証インスタンスのみで有効化してください。
 
 ## 2. デプロイとローリングアップグレード

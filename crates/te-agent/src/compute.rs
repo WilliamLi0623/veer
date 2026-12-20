@@ -79,7 +79,16 @@ pub(crate) struct SbfdFailoverNotice {
     pub(crate) verify_errors: u64,
 }
 
-pub(crate) type ComputePolicySpec = (usize, NodeId, ObjectiveKind, usize, f64, Option<f64>, bool, bool);
+pub(crate) type ComputePolicySpec = (
+    usize,
+    NodeId,
+    ObjectiveKind,
+    usize,
+    f64,
+    Option<f64>,
+    bool,
+    Option<Vec<NodeId>>,
+);
 pub(crate) type ComputeCandidate = (Option<AbstractPath>, Option<AbstractPath>, Option<AbstractPath>, bool);
 
 pub(crate) struct ComputeReq {
@@ -141,13 +150,17 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     let dg = graph.to_dense();
     let mut cache = SingleSourceCache::new();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
-    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, emergency)) in
+    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, active_hops)) in
         req.policy_specs.iter().enumerate()
     {
         let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
+        let emergency = match active_hops.as_deref() {
+            Some(hops) => !hops_valid_in_graph(hops, &graph),
+            None => true,
+        };
         let res = match obj {
             ObjectiveKind::MinLatency => match solve_color10_cached(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, *emergency,
+                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, emergency,
             ) {
                 Some((path, deg)) => (Some(path), None, None, deg),
                 None => (None, None, None, true),
@@ -204,6 +217,7 @@ pub(crate) fn lsa_entries_changed(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -
             || a.flags != b.flags
             || a.effective_mtu != b.effective_mtu
             || a.capacity_mbps_x10 != b.capacity_mbps_x10
+            || a.attr_gen16 != b.attr_gen16
         {
             return true;
         }
@@ -232,23 +246,41 @@ pub(crate) struct UrgentLsaDamp {
     pub(crate) backoff_s: u64,
 }
 
-pub(crate) fn eval_path_in_graph(path: &AbstractPath, g: &TopologyGraph, down_peers: &BTreeSet<NodeId>) -> Option<(f64, f64)> {
+fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph) -> bool {
+    if hops.len() < 2 {
+        return false;
+    }
+    hops.windows(2)
+        .all(|w| g.edges.get(&EdgeKey::new(w[0], w[1])).is_some_and(|e| !e.link_down))
+}
+
+pub(crate) fn eval_path_in_graph(
+    path: &AbstractPath,
+    g: &TopologyGraph,
+    down_peers: &BTreeSet<NodeId>,
+    use_residual_bw: bool,
+) -> Option<(f64, f64)> {
     if path.hops.len() < 2 || down_peers.contains(&path.hops[1]) {
         return None;
     }
     let mut cost = 0.0;
-    let mut min_cap = f64::INFINITY;
+    let mut min_bw = f64::INFINITY;
     for w in path.hops.windows(2) {
         let e = g.edges.get(&EdgeKey::new(w[0], w[1]))?;
         if e.link_down {
             return None;
         }
         cost += e.color10_cost();
-        if e.capacity_mbps < min_cap {
-            min_cap = e.capacity_mbps;
+        let bw = if use_residual_bw {
+            e.residual_mbps
+        } else {
+            e.capacity_mbps
+        };
+        if bw < min_bw {
+            min_bw = bw;
         }
     }
-    Some((cost, min_cap))
+    Some((cost, min_bw))
 }
 
 /// Sums clock-free upward latency excursion `(delay_ms - baseline_delay_ms).max(0.0)`
@@ -430,5 +462,67 @@ mod tests {
         };
         assert_eq!(eval_path_excursion_ms(&path, Some(&sol)), Some(35.0));
         assert_eq!(eval_path_excursion_ms(&mk_path(&[1, 2, 4]), Some(&sol)), None);
+    }
+
+    #[test]
+    fn offloaded_compute_finds_backup_on_active_failure_despite_negative_cycle() {
+        let (n1, n2, n3, n4) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+        );
+        let mk_o = |raw_ms: i64, down: bool| DirectedObservation {
+            raw_offset_ns: raw_ms * 1_000_000,
+            baseline_offset_ns: raw_ms * 1_000_000,
+            p95_offset_ns: raw_ms * 1_000_000,
+            jitter_ms: 0.2,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: down,
+        };
+        let mut obs = BTreeMap::new();
+        // Active path 1 -> 2 -> 4 has link 2 -> 4 down.
+        obs.insert(EdgeKey::new(n1, n2), mk_o(10, false));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(10, false));
+        obs.insert(EdgeKey::new(n2, n4), mk_o(10, true));
+        obs.insert(EdgeKey::new(n4, n2), mk_o(10, true));
+        // Healthy alternate path 1 -> 3 -> 4 exists, while unrelated cycle 1<->3 has negative sum (-10ms).
+        obs.insert(EdgeKey::new(n1, n3), mk_o(-5, false));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(-5, false));
+        obs.insert(EdgeKey::new(n3, n4), mk_o(15, false));
+        obs.insert(EdgeKey::new(n4, n3), mk_o(15, false));
+
+        let req = ComputeReq {
+            topology_gen: 1,
+            stats_tick_gen: 1,
+            now_ns: 1_000_000_000,
+            my_id: n1,
+            reset_nodes: Vec::new(),
+            admin_down: BTreeSet::new(),
+            silent_down: BTreeSet::new(),
+            observations: obs,
+            indep_rtts: BTreeMap::new(),
+            policy_specs: vec![(
+                0,
+                n4,
+                ObjectiveKind::MinLatency,
+                5,
+                0.02,
+                None,
+                false,
+                Some(vec![n1, n2, n4]),
+            )],
+            sbfd_pri_failed: vec![false],
+        };
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(req, &mut warm);
+        assert!(resp.graph.negative_cycle);
+        let cand = resp.candidates[0].0.as_ref().expect("expected emergency backup path");
+        assert_eq!(cand.hops, vec![n1, n3, n4]);
     }
 }

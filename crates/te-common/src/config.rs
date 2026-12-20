@@ -144,9 +144,7 @@ impl ProbeConfig {
         if !valid_ident_name(&self.node_name, 32) {
             return Err(format!("invalid node_name '{}'", self.node_name));
         }
-        if !valid_ident_name(&self.netns, 32) || self.netns == "prod-net" {
-            return Err(format!("refusing unsafe netns '{}'", self.netns));
-        }
+        crate::netns::validate_netns_name(&self.netns, &[], false)?;
         if self.probe_interval_ms < 10 || self.probe_interval_ms > 5_000 {
             return Err(format!(
                 "probe_interval_ms {} out of range 10..=5000",

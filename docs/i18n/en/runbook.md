@@ -14,7 +14,7 @@ This runbook covers deployment, health verification, alert response, atomic roll
 All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly inside isolated `netns: srv6-lab` (with test client netns `srv6-client` and transit service-chain netns `srv6-sc` where enabled). All agent-owned routes and policy rules use unassigned `proto 199`.
 
 - **Never modify:** existing host routing namespaces, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
-- **Never attach `te_wg_obfs_proto.bpf.o`:** Keep the obfuscation prototype off physical NICs and production WireGuard ports.
+- **Never attach `ebpf/experimental/te_wg_obfs_proto.bpf.o`:** Keep the archived experimental obfuscation prototype off physical NICs and production WireGuard ports.
 - **Keep `agent_write_enabled = false`:** Leave production v0.1 nodes strictly read-only. Enable bounded writes only on ephemeral loopback test instances.
 
 ## 2. Deployment and rolling upgrades

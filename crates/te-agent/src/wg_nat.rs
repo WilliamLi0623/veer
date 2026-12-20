@@ -57,6 +57,31 @@ struct SavedEndpointState {
     entries: BTreeMap<String, String>,
 }
 
+pub(crate) trait WgDeviceOps {
+    fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String>;
+    fn set_peer_endpoint(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        endpoint: SocketAddr,
+    ) -> Result<(), String>;
+}
+
+impl WgDeviceOps for WgNetlinkClient {
+    fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+        WgNetlinkClient::get_device(self, ifname)
+    }
+
+    fn set_peer_endpoint(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        endpoint: SocketAddr,
+    ) -> Result<(), String> {
+        WgNetlinkClient::set_peer_endpoint(self, ifname, pubkey, endpoint)
+    }
+}
+
 /// Returns full endpoint string only when explicitly allowed (loopback API); otherwise redacts IP.
 pub(crate) fn redact_endpoint(ep: Option<SocketAddr>, allow_full: bool) -> Option<String> {
     ep.map(|addr| {
@@ -308,7 +333,10 @@ impl WgNatRuntime {
     }
 
     /// Restores any pre-mutation WireGuard peer endpoints recorded before `--rollback`.
-    pub(crate) fn rollback_saved_endpoints(netns: &str, state_path: &str) -> Result<usize, String> {
+    pub(crate) fn rollback_saved_endpoints(
+        ns: &te_common::NetnsHandle,
+        state_path: &str,
+    ) -> Result<usize, String> {
         let raw = match std::fs::read_to_string(state_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -316,7 +344,7 @@ impl WgNatRuntime {
         };
         let st: SavedEndpointState = serde_json::from_str(&raw)
             .map_err(|e| format!("parse wg state '{state_path}': {e}"))?;
-        let mut client = WgNetlinkClient::open(netns)?;
+        let mut client = WgNetlinkClient::open_with_handle(ns)?;
         let mut restored = 0usize;
         let mut skipped = 0usize;
         for (key, ep_str) in &st.entries {
@@ -434,6 +462,28 @@ impl WgNatRuntime {
         allow_full_ip: bool,
         mono_s: u64,
     ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
+        self.evaluate_and_act_with_ops(
+            cfg,
+            lsa_db,
+            wg_client,
+            boot_epoch,
+            my_auth_key,
+            allow_full_ip,
+            mono_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_and_act_with_ops<C: WgDeviceOps>(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        wg_client: Option<&mut C>,
+        boot_epoch: u64,
+        my_auth_key: &[u8; 32],
+        allow_full_ip: bool,
+        mono_s: u64,
+    ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
         if cfg.nat_role == NatRole::Disabled {
             return (Vec::new(), Vec::new());
         }
@@ -480,7 +530,8 @@ impl WgNatRuntime {
             if let Some(ref pk_str) = adj.wg_public_key {
                 if let Ok(pk) = parse_wg_key_32(pk_str) {
                     let pk_hash = wg_pubkey_hash16(&pk);
-                    if let Some(peer) = dev_cache.get(&adj.iface).and_then(|d| d.peers.get(&pk)) {
+                    let peer_observed = dev_cache.get(&adj.iface).and_then(|d| d.peers.get(&pk));
+                    if let Some(peer) = peer_observed {
                         kernel_ep = peer.endpoint;
                         hs_age = peer.last_handshake_age_s;
                         rx_b = peer.rx_bytes;
@@ -497,8 +548,12 @@ impl WgNatRuntime {
                             }
                         }
                         let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
+                        // Fail-closed: NEVER mutate endpoint when get_device failed or peer was not
+                        // observed in kernel state (prevents clobbering unrecorded original endpoint
+                        // and bypassing FRESH_HANDSHAKE_GUARD_S).
                         if cap_ready
                             && cfg.wg_write_enabled
+                            && peer_observed.is_some()
                             && !is_fresh
                             && nat_type == NatClassification::ConeEim
                         {
@@ -827,6 +882,76 @@ mod tests {
             .persist_original_if_needed(Some(&path_str), "wg-a", "pkA", Some(ep))
             .is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn get_device_failure_refuses_endpoint_mutation() {
+        struct FailingGetDevice {
+            set_calls: usize,
+        }
+        impl WgDeviceOps for FailingGetDevice {
+            fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+                Err(format!("simulated get_device failure on {ifname}"))
+            }
+            fn set_peer_endpoint(
+                &mut self,
+                _ifname: &str,
+                _pubkey: &[u8; 32],
+                _endpoint: SocketAddr,
+            ) -> Result<(), String> {
+                self.set_calls += 1;
+                Ok(())
+            }
+        }
+
+        let (mut cfg, pk) = mk_cfg(true, NatRole::NatDynamic);
+        let path = std::env::temp_dir().join(format!(
+            "veer-wg-failget-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        cfg.wg_state_path = Some(path.to_string_lossy().to_string());
+
+        let mut rt = WgNatRuntime::new(&cfg);
+        let n2 = NodeId::new(2).unwrap();
+        let r3 = NodeId::new(3).unwrap();
+        let r4 = NodeId::new(4).unwrap();
+        let pk_hash = wg_pubkey_hash16(&pk);
+        for (idx, refl) in [r3, r4].iter().enumerate() {
+            rt.accept_observe(
+                &EndpointObservePacket {
+                    origin: *refl,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    seq: 1,
+                    target_node: n2,
+                    observed_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 77)),
+                    observed_port: 51900,
+                    handshake_age_s: 10,
+                    reflector_ip_hash: [idx as u8 + 1; 12],
+                    pubkey_hash: pk_hash,
+                },
+                0,
+            );
+        }
+        let lsa_db = LsaDb::new(30);
+        let psk = cfg.probe.psk_bytes().unwrap();
+        let key = te_common::derive_node_key(&psk, cfg.probe.node_id);
+        let mut mock = FailingGetDevice { set_calls: 0 };
+        let (_, nudges) = rt.evaluate_and_act_with_ops(
+            &cfg,
+            &lsa_db,
+            Some(&mut mock),
+            1,
+            &key,
+            true,
+            10,
+        );
+        assert_eq!(mock.set_calls, 0, "must NOT mutate endpoint when get_device failed");
+        assert_eq!(rt.endpoint_updates, 0);
+        assert!(rt.netlink_errors >= 1);
+        assert!(nudges.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 }

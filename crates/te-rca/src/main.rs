@@ -113,7 +113,7 @@ fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");
-    println!("  wg     [--agent-url <http://127.0.0.1:9186> | --netns <ns> --iface <wg-if>]");
+    println!("  wg     [--agent-url <http://127.0.0.1:9186> | --netns <ns> --iface <wg-if> [--show-endpoints]]");
     println!("  ebpf   [--pin-dir <dir>] <init-defaults|dscp-set|lpm-set|lpm-del|flow-set|flow-del|sync-flags|stats|xdp-test-run> ...");
     println!("  analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
     println!("  eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
@@ -134,16 +134,20 @@ fn fetch_and_print_endpoint(args: &[String], endpoint: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn format_wg_endpoint(ep: Option<std::net::SocketAddr>, show_endpoints: bool) -> Option<String> {
+    ep.map(|addr| {
+        if show_endpoints {
+            addr.to_string()
+        } else {
+            "<redacted>".to_string()
+        }
+    })
+}
+
 fn run_wg_diag(args: &[String]) -> Result<(), String> {
     if let (Some(netns), Some(iface)) = (take_opt(args, "--netns")?, take_opt(args, "--iface")?) {
-        if netns.is_empty()
-            || netns == "prod-net"
-            || netns.contains('/')
-            || netns.contains("..")
-            || !netns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(format!("refusing unsafe netns '{netns}'"));
-        }
+        te_common::validate_netns_name(netns, &[], false)?;
+        let show_endpoints = args.iter().any(|a| a == "--show-endpoints");
         let mut client = te_dataplane::WgNetlinkClient::open(netns)?;
         let dev = client.get_device(iface)?;
         let peers: Vec<serde_json::Value> = dev
@@ -153,7 +157,7 @@ fn run_wg_diag(args: &[String]) -> Result<(), String> {
                 let h = te_common::wg_pubkey_hash16(&p.public_key);
                 serde_json::json!({
                     "pubkey_hash": format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]),
-                    "endpoint": p.endpoint.map(|e| e.to_string()),
+                    "endpoint": format_wg_endpoint(p.endpoint, show_endpoints),
                     "last_handshake_age_s": p.last_handshake_age_s,
                     "rx_bytes": p.rx_bytes,
                     "tx_bytes": p.tx_bytes,
@@ -176,7 +180,7 @@ fn run_wg_diag(args: &[String]) -> Result<(), String> {
 
 fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
     let Some(ref gt) = case.ground_truth else {
-        return (true, "no ground_truth".to_string());
+        return (false, "missing ground_truth".to_string());
     };
     let rc_ok = v.root_cause_type == gt.expected_root_cause;
     let dir_ok = v.direction == gt.expected_direction;
@@ -386,6 +390,9 @@ fn main() -> Result<(), String> {
                 .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
                 .collect();
             entries.sort();
+            if entries.is_empty() {
+                return Err(format!("eval-suite found no .json cases in '{dir}'"));
+            }
             let mut passed = 0usize;
             let total = entries.len();
             for p in &entries {
@@ -406,9 +413,9 @@ fn main() -> Result<(), String> {
                 );
                 println!("    reasoning: {}", verdict.reasoning);
             }
-            let pct = if total > 0 { (passed as f64) * 100.0 / (total as f64) } else { 0.0 };
+            let pct = (passed as f64) * 100.0 / (total as f64);
             println!("EVAL_SCORE = {passed}/{total} ({pct:.1}%, target >= 75%)");
-            if total > 0 && passed * 4 < total * 3 {
+            if passed * 4 < total * 3 {
                 return Err(format!("eval-suite below 75% target: {passed}/{total}"));
             }
         }
@@ -617,5 +624,29 @@ mod tests {
         assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-ebpf-ctl")), CtlMode::LegacyEbpfCtl);
         assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-rca")), CtlMode::LegacyRca);
         assert_eq!(resolve_ctl_invocation(Some("te-rca.exe")), CtlMode::LegacyRca);
+    }
+
+    #[test]
+    fn wg_diag_redacts_endpoints_by_default_and_grade_requires_ground_truth() {
+        let ep: Option<std::net::SocketAddr> = Some("203.0.113.10:51900".parse().unwrap());
+        assert_eq!(format_wg_endpoint(ep, false).as_deref(), Some("<redacted>"));
+        assert_eq!(
+            format_wg_endpoint(ep, true).as_deref(),
+            Some("203.0.113.10:51900")
+        );
+        assert_eq!(format_wg_endpoint(None, false), None);
+
+        let unlabelled = RcaCase {
+            case_id: "unlabelled".to_string(),
+            description: "missing ground_truth".to_string(),
+            edges: vec![],
+            events: vec![],
+            nodes: vec![],
+            ground_truth: None,
+        };
+        let v = analyze(&unlabelled, &correlate_case(&unlabelled), &RcaBackend::Heuristic).unwrap();
+        let (ok, detail) = grade_verdict(&unlabelled, &v);
+        assert!(!ok, "cases missing ground_truth must not be graded as pass");
+        assert!(detail.contains("missing ground_truth"));
     }
 }

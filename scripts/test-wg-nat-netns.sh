@@ -226,6 +226,16 @@ PIDS+=("$!")
 PIDS+=("$!")
 
 sleep 4
-echo "Checking /v1/wg status on pa (loopback):"
-curl -sf http://127.0.0.1:19381/v1/wg | python3 -m json.tool || true
-echo "PASS: testbed setup & /v1/wg check complete (mode=${MODE})."
+for idx_port in "pa:19381" "pb:19382"; do
+  name="${idx_port%:*}"
+  port="${idx_port#*:}"
+  echo "Checking /v1/wg status on ${name} (loopback :${port}):"
+  body="$(curl -sf "http://127.0.0.1:${port}/v1/wg")"
+  printf '%s\n' "$body" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert isinstance(d, dict) and "peers" in d and len(d["peers"]) >= 1, f"unexpected /v1/wg payload: {d}"
+print(json.dumps(d, indent=2))
+'
+done
+echo "PASS: testbed setup & /v1/wg assertions passed (mode=${MODE})."

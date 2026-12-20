@@ -9,6 +9,7 @@ pub struct AntiFlapConfig {
     pub max_hold_s: u64,
     pub decay_s: u64,
     pub severe_hold_override: bool,
+    pub use_residual_bw: bool,
 }
 
 impl Default for AntiFlapConfig {
@@ -21,6 +22,7 @@ impl Default for AntiFlapConfig {
             max_hold_s: 600,
             decay_s: 300,
             severe_hold_override: false,
+            use_residual_bw: false,
         }
     }
 }
@@ -233,13 +235,23 @@ impl AntiFlapState {
 
         // Objective-aware improvement test (fixes Mythos M2) with T1-7 margin-scaled confirm ticks.
         let cur_cost = current_path_updated_cost.unwrap_or(cur.cost_ms);
-        let cur_bw = current_path_updated_bw.unwrap_or(cur.min_capacity_mbps);
+        let cur_bw_fallback = if self.cfg.use_residual_bw {
+            cur.min_residual_mbps
+        } else {
+            cur.min_capacity_mbps
+        };
+        let cur_bw = current_path_updated_bw.unwrap_or(cur_bw_fallback);
+        let cand_bw = if self.cfg.use_residual_bw {
+            cand.min_residual_mbps
+        } else {
+            cand.min_capacity_mbps
+        };
         let mut req_confirms = self.cfg.confirm_ticks;
         let better = match objective {
             ObjectiveKind::WidestPath => {
-                if cand.min_capacity_mbps > cur_bw + 1.0 {
+                if cand_bw > cur_bw + 1.0 {
                     true
-                } else if (cand.min_capacity_mbps - cur_bw).abs() <= 1.0 {
+                } else if (cand_bw - cur_bw).abs() <= 1.0 {
                     let threshold = self
                         .cfg
                         .abs_hysteresis_ms
@@ -417,6 +429,7 @@ mod tests {
             max_hold_s: 120,
             decay_s: 60,
             severe_hold_override: false,
+            use_residual_bw: false,
         });
         assert!(sm.update_config(Some(5.0), None, None, Some(45), Some(100)).is_ok());
         assert_eq!(sm.current_hold_s, 45);
@@ -512,5 +525,33 @@ mod tests {
         // An unrelated failover commit must NOT stamp last_severe_override_s.
         sm.commit_install(46, mk_path(&[1, 5, 2], 35.0, 70.0, 100.0), true);
         assert_eq!(sm.last_severe_override_s, None);
+    }
+
+    #[test]
+    fn widest_path_switches_on_residual_bandwidth_when_enabled() {
+        let cfg = AntiFlapConfig {
+            confirm_ticks: 3,
+            min_hold_s: 10,
+            use_residual_bw: true,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        let mut cur = mk_path(&[1, 2, 4], 20.0, 40.0, 500.0);
+        cur.min_residual_mbps = 5.0;
+        let mut cand = mk_path(&[1, 3, 4], 30.0, 60.0, 450.0);
+        cand.min_residual_mbps = 450.0;
+        sm.commit_install(0, cur, false);
+        assert!(matches!(
+            sm.propose(20, ObjectiveKind::WidestPath, Some(cand.clone()), true, Some(20.0), Some(5.0), false),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            sm.propose(21, ObjectiveKind::WidestPath, Some(cand.clone()), true, Some(20.0), Some(5.0), false),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            sm.propose(22, ObjectiveKind::WidestPath, Some(cand), true, Some(20.0), Some(5.0), false),
+            Proposal::Install { .. }
+        ));
     }
 }

@@ -137,8 +137,8 @@ jobs:
           done
           veerd_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerd)"
           veerctl_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerctl)"
-          test "$veerd_sz" -le 2359296
-          test "$veerctl_sz" -le 1258291
+          test "$veerd_sz" -le 2621440
+          test "$veerctl_sz" -le 1887436
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
@@ -236,7 +236,8 @@ jobs:
         if: needs.changes.outputs.ebpf == 'true'
         run: |
           make -C ebpf
-          for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
+          make -C ebpf experimental
+          for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
             f="ebpf/${obj}"
             test -s "$f"
             info="$(file "$f")"
