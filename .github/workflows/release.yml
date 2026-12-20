@@ -258,14 +258,14 @@ jobs:
                 "/usr/bin/${b}" --help >/dev/null
               done
               for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
-                test -s "/usr/lib/sr-asymmetric-te/${obj}"
+                test -s "/usr/lib/veer/${obj}"
               done
               test -f /usr/lib/systemd/system/te-agent.service
               test -f /usr/lib/systemd/system/te-probe.service
               test -f /etc/srv6-lab/agent.toml.example
               test -f /etc/srv6-lab/probe.toml.example
               test -f /usr/share/veer/observability/te-alerts.yml
-              test -f /usr/share/veer/observability/sr-asymmetric-te-geomap.json
+              test -f /usr/share/veer/observability/veer-geomap.json
             }
 
             case "${{ matrix.kind }}" in
@@ -385,6 +385,8 @@ jobs:
   pages-repo:
     name: Build & Verify Package Repository
     needs: [publish]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -393,6 +395,7 @@ jobs:
             Cargo.toml
             packaging/keys
             packaging/scripts/build-pages-repo.sh
+            site
 
       - uses: actions/download-artifact@v4
         with:
@@ -443,7 +446,7 @@ jobs:
           printf 'RESOLVED_SITE_URL=%s\n' "$site_url" >> "$GITHUB_ENV"
           printf 'RESOLVED_CNAME=%s\n' "$cname" >> "$GITHUB_ENV"
           chmod +x packaging/scripts/build-pages-repo.sh
-          PAGES_CNAME="$cname" ./packaging/scripts/build-pages-repo.sh \
+          WEB_SITE_DIR="${PWD}/site" PAGES_CNAME="$cname" ./packaging/scripts/build-pages-repo.sh \
             release-dist \
             packaging/keys \
             _site \
@@ -551,6 +554,27 @@ jobs:
             echo "PACMAN_REPO_OK"
           '
 
+      - name: Archive signed package repository for Pages coexistence
+        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-pages-repo
+          tar -C _site -czf dist-pages-repo/veer-pkg-repo.tar.gz \
+            packages apt rpm apk arch veer-release.asc veer-release.rsa.pub SHA256SUMS SHA256SUMS.asc
+          if [[ "${GITHUB_REF}" == refs/tags/v* || "${{ inputs.publish_release }}" == "true" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              ver="${{ inputs.version }}"
+              if [[ -z "$ver" ]]; then
+                ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+              fi
+              tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
+            fi
+            gh release upload "$tag" dist-pages-repo/veer-pkg-repo.tar.gz --clobber
+          fi
+
       - name: Upload GitHub Pages artifact
         if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         uses: actions/upload-pages-artifact@v3
@@ -558,9 +582,12 @@ jobs:
           path: _site
 
   deploy-pages:
-    name: Deploy GitHub Pages Repository
+    name: Deploy GitHub Pages Site & Package Repository
     needs: [pages-repo]
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

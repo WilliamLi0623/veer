@@ -5,7 +5,8 @@
 #   - RPM/DNF (Rocky/Fedora): <site>/rpm/{x86_64,aarch64}/ (repomd.xml.asc)
 #   - Alpine APK:            <site>/apk/{x86_64,aarch64}/ (abuild-signed APKINDEX.tar.gz)
 #   - Arch Pacman:           <site>/arch/{x86_64,aarch64}/ (signed veer.db + veer.files)
-#   - Root assets:           index.html, .nojekyll, veer-release.asc, veer-release.rsa.pub, SHA256SUMS(.asc)
+#   - Package guide:         packages/index.html (copied to index.html only if WEB_SITE_DIR is unset)
+#   - Root assets:           site/* (when WEB_SITE_DIR is set), .nojekyll, veer-release.asc, veer-release.rsa.pub, SHA256SUMS(.asc)
 #
 # Usage:
 #   build-pages-repo.sh <dist_dir> <keys_dir> <site_dir> <site_url> <version>
@@ -14,6 +15,7 @@
 #   RELEASE_APK_PRIVATE_KEY, RELEASE_APK_PASSPHRASE
 # Optional env:
 #   PAGES_CNAME (custom domain written to <site>/CNAME when non-empty)
+#   WEB_SITE_DIR (optional static website directory copied to <site>/ while preserving package repos)
 set -euo pipefail
 
 if [[ $# -ne 5 ]]; then
@@ -218,7 +220,8 @@ done
 # 5) Static landing page (index.html)
 # ---------------------------------------------------------------------------
 UPDATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-cat > "${SITE_DIR}/index.html" <<HTML
+mkdir -p "${SITE_DIR}/packages"
+cat > "${SITE_DIR}/packages/index.html" <<HTML
 <!doctype html>
 <html lang="en">
 <head>
@@ -239,6 +242,7 @@ cat > "${SITE_DIR}/index.html" <<HTML
 </head>
 <body>
   <h1>veer <span class="badge">v${VERSION}</span></h1>
+  <p class="meta"><a href="../">&larr; Back to veer documentation &amp; interactive simulator</a></p>
   <p class="meta">Signed multi-distro Linux package repository (<code>amd64</code> / <code>arm64</code>) &middot; Updated <code>${UPDATED_UTC}</code></p>
 
   <h2>Signing Keys</h2>
@@ -293,6 +297,13 @@ sudo pacman -Sy --noconfirm veer/veer</code></pre>
 </body>
 </html>
 HTML
+
+if [[ -n "${WEB_SITE_DIR:-}" && -d "${WEB_SITE_DIR}" ]]; then
+  echo "Overlaying website from ${WEB_SITE_DIR} into ${SITE_DIR}"
+  cp -a "${WEB_SITE_DIR}/." "${SITE_DIR}/"
+else
+  cp "${SITE_DIR}/packages/index.html" "${SITE_DIR}/index.html"
+fi
 
 echo "=== Site built at ${SITE_DIR} ==="
 find "$SITE_DIR" -maxdepth 4 -type f | sort

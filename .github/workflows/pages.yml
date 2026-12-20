@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build & Deploy Website (Preserving Package Repos)
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assemble unified _site directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_CNAME: ${{ vars.PAGES_CNAME }}
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site
+
+          # Preserve signed package repositories from the latest release asset when available.
+          if gh release download --repo "${GITHUB_REPOSITORY}" --pattern "veer-pkg-repo.tar.gz" --dir _tmp_repo 2>/dev/null; then
+            echo "Restoring signed package repository from latest GitHub Release"
+            tar -xzf _tmp_repo/veer-pkg-repo.tar.gz -C _site
+            rm -rf _tmp_repo
+          else
+            echo "No veer-pkg-repo.tar.gz asset in latest release; deploying website only."
+          fi
+
+          # Overlay interactive 5-language site at root (preserves /packages, /apt, /rpm, /apk, /arch).
+          cp -a site/. _site/
+
+          if [[ -n "${PAGES_CNAME}" ]]; then
+            printf '%s\n' "${PAGES_CNAME}" > _site/CNAME
+          fi
+
+          ls -la _site
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
