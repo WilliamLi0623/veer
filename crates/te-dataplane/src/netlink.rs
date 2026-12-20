@@ -796,8 +796,10 @@ mod imp {
             })
         }
 
-        /// Lists all links `(ifname, ifindex, mtu)` visible on this netlink socket (`RTM_GETLINK`).
-        pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32)>, String> {
+        /// Lists all links `(ifname, ifindex, mtu, is_virtual)` visible on this netlink socket (`RTM_GETLINK`).
+        /// Physical NICs lack `IFLA_LINKINFO` (and are not `lo`), whereas virtual devices (`veth`, `dummy`,
+        /// `wireguard`, `vrf`, `gre`, `bridge`, etc.) carry `IFLA_LINKINFO`.
+        pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let mut req = [0u8; 32];
@@ -834,10 +836,13 @@ mod imp {
                             return Err("RTM_GETLINK returned NLMSG_ERROR".to_string());
                         }
                         if mtype == RTM_NEWLINK && mlen >= 32 {
+                            let ifi_type =
+                                u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
                             let ifi_index =
                                 i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap()) as u32;
                             let mut name = None;
                             let mut mtu = 0u32;
+                            let mut has_linkinfo = false;
                             for (t, v) in parse_nlas(&buf[off + 32..off + mlen]) {
                                 if t == IFLA_IFNAME && !v.is_empty() {
                                     if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
@@ -847,10 +852,21 @@ mod imp {
                                     }
                                 } else if t == IFLA_MTU && v.len() == 4 {
                                     mtu = u32::from_ne_bytes(v.try_into().unwrap());
+                                } else if t == IFLA_LINKINFO {
+                                    has_linkinfo = true;
                                 }
                             }
                             if let Some(nm) = name {
-                                links.push((nm, ifi_index, mtu));
+                                // ARPHRD_LOOPBACK = 772, ARPHRD_NONE = 65534 (tun/wg), ARPHRD_TUNNEL/IPGRE/SIT
+                                let is_virtual = has_linkinfo
+                                    || nm == "lo"
+                                    || ifi_type == 772
+                                    || ifi_type == 65534
+                                    || ifi_type == 768
+                                    || ifi_type == 769
+                                    || ifi_type == 776
+                                    || ifi_type == 778;
+                                links.push((nm, ifi_index, mtu, is_virtual));
                             }
                         }
                     }
@@ -2404,7 +2420,7 @@ mod imp {
         ) -> Result<Self, String> {
             Ok(Self { proto })
         }
-        pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32)>, String> {
+        pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
             Ok(Vec::new())
         }
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {

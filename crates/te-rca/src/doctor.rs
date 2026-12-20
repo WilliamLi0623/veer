@@ -582,19 +582,18 @@ fn check_netns_identity(
                 let id = handle.identity().unwrap();
                 let mut phys_ifaces: Vec<String> = Vec::new();
                 if has_sys_admin {
-                    if let Ok(list) = handle.run(|| -> Result<Vec<String>, String> {
-                        let mut found = Vec::new();
-                        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-                            for ent in rd.flatten() {
-                                let p = ent.path().join("device");
-                                if p.exists() {
-                                    found.push(ent.file_name().to_string_lossy().into_owned());
+                    // Inspect interfaces via RTM_GETLINK inside the target netns (not host /sys/class/net,
+                    // which belongs to the host mount namespace even after setns(CLONE_NEWNET)!).
+                    if let Ok(mut prog) =
+                        te_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(handle.clone(), 199)
+                    {
+                        if let Ok(links) = prog.list_all_links() {
+                            for (name, _, _, is_virtual) in links {
+                                if !is_virtual {
+                                    phys_ifaces.push(name);
                                 }
                             }
                         }
-                        Ok(found)
-                    }) {
-                        phys_ifaces = list;
                     }
                 }
                 let init_note = if init_readable {
@@ -609,7 +608,7 @@ fn check_netns_identity(
                             name: "Target netns identity",
                             status: CheckStatus::Warn,
                             detail: format!(
-                                "netns '{ns}' verified nsfs (dev={}, ino={}, {init_note}); heuristic WARN: physical NICs visible in /sys/class/net: {:?}",
+                                "netns '{ns}' verified nsfs (dev={}, ino={}, {init_note}); heuristic WARN: non-virtual NICs in netns: {:?}",
                                 id.dev, id.ino, phys_ifaces
                             ),
                             remediation: Some(
@@ -729,16 +728,20 @@ fn check_netns_sysctls(
             Ok((fails, warns))
         });
         match res {
-            Ok((fails, warns)) if !fails.is_empty() => DoctorCheck {
-                id: "netns_sysctls",
-                name: "Netns forwarding & SRv6 sysctls",
-                status: CheckStatus::Fail,
-                detail: format!("missing/invalid sysctls in '{}': {}", ns.name(), fails.join("; ")),
-                remediation: Some(format!(
-                    "Enable forwarding/seg6_enabled inside `ip netns exec {} sysctl -w ...`",
-                    ns.name()
-                )),
-            },
+            Ok((fails, warns)) if !fails.is_empty() => {
+                let mut all = fails;
+                all.extend(warns);
+                DoctorCheck {
+                    id: "netns_sysctls",
+                    name: "Netns forwarding & SRv6 sysctls",
+                    status: CheckStatus::Fail,
+                    detail: format!("missing/invalid sysctls in '{}': {}", ns.name(), all.join("; ")),
+                    remediation: Some(format!(
+                        "Enable forwarding/seg6_enabled inside `ip netns exec {} sysctl -w ...`",
+                        ns.name()
+                    )),
+                }
+            }
             Ok((_, warns)) if !warns.is_empty() => DoctorCheck {
                 id: "netns_sysctls",
                 name: "Netns forwarding & SRv6 sysctls",
@@ -1067,7 +1070,7 @@ fn check_conflicts_readonly(
                 }
             }
             if let Ok(links) = prog.list_all_links() {
-                if links.iter().any(|(n, _, _)| n == "tailscale0") {
+                if links.iter().any(|(n, _, _, _)| n == "tailscale0") {
                     warns.push(format!("tailscale0 exists inside target netns '{}'", ns.name()));
                 }
             }
@@ -1135,7 +1138,7 @@ fn check_mtu_overhead(
             te_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(ns.clone(), c.route_proto)
         {
             if let Ok(links) = prog.list_all_links() {
-                for (name, _, mtu) in links {
+                for (name, _, mtu, _) in links {
                     iface_mtus.insert(name, mtu);
                 }
             }
