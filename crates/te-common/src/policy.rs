@@ -513,24 +513,26 @@ impl AgentConfig {
         if !self.flex_algos.is_empty() {
             let mut seen_ifaces = BTreeSet::new();
             for adj in &self.probe.adjacencies {
-                if !seen_ifaces.insert(adj.iface.as_str()) {
-                    return Err(format!(
-                        "flex_algos requires unique per-peer iface names; duplicate iface '{}'",
-                        adj.iface
-                    ));
-                }
                 if adj.peer_id.get() > 0x0FFF {
                     return Err(format!(
                         "flex_algos requires peer_id <= 4095 (got {}) to avoid uA slot aliasing",
                         adj.peer_id
                     ));
                 }
-                if let Some(nh6) = adj.remote_addr6 {
-                    if nh6.is_unicast_link_local() {
+                for tx in adj.resolved_transports() {
+                    if !seen_ifaces.insert(tx.iface.clone()) {
                         return Err(format!(
-                            "flex_algos rejects link-local remote_addr6 '{nh6}' for peer {} (use ULA/GUA for End.X nh6)",
-                            adj.peer_id
+                            "flex_algos requires unique per-transport iface names; duplicate iface '{}'",
+                            tx.iface
                         ));
+                    }
+                    if let Some(nh6) = tx.remote_addr6 {
+                        if nh6.is_unicast_link_local() {
+                            return Err(format!(
+                                "flex_algos rejects link-local remote_addr6 '{nh6}' for peer {} transport {} (use ULA/GUA for End.X nh6)",
+                                adj.peer_id, tx.id
+                            ));
+                        }
                     }
                 }
             }
@@ -540,6 +542,24 @@ impl AgentConfig {
                     self.service_func
                 ));
             }
+        }
+        // v0.4.0 boundary: pure sr-mpls nodes bind mgre to primary /30 and cannot steer across WG transports.
+        let any_active_multi_tx = self
+            .probe
+            .adjacencies
+            .iter()
+            .any(|a| a.transport_mode != crate::config::TransportMode::PrimaryOnly);
+        if any_active_multi_tx
+            && self.default_backend == DataplaneKind::SrMpls
+            && self
+                .policies
+                .iter()
+                .all(|p| p.backend.unwrap_or(self.default_backend) == DataplaneKind::SrMpls)
+        {
+            return Err(
+                "transport_mode='failover'/'per-direction' is not supported on pure sr-mpls nodes in v0.4.0 (use srv6-usid/srv6-full or primary-only)"
+                    .to_string(),
+            );
         }
         let mut table_dsts = BTreeSet::new();
         let mut probe_tables = BTreeSet::new();
@@ -995,5 +1015,51 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert!(!ExecutionMode::Observe.allows_dataplane_writes());
         assert!(!ExecutionMode::Simulate.allows_dataplane_writes());
         assert!(ExecutionMode::Apply.allows_dataplane_writes());
+    }
+
+    #[test]
+    fn agent_validate_enforces_multi_transport_boundaries() {
+        let base = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2-4"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_addr6 = "fd7e:7e01:12::2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+transport_mode = "per-direction"
+
+[[probe.adjacencies.transports]]
+id = 2
+name = "v6"
+iface = "wg-n2-6"
+local_addr = "10.98.212.1"
+remote_addr = "10.98.212.2"
+remote_addr6 = "fd7e:7e01:212::2"
+configured_mtu = 1400
+underlay = "ipv6"
+"#;
+        AgentConfig::from_toml_str(base).unwrap();
+
+        // Pure sr-mpls with non-primary-only transport_mode must fail fast.
+        let mpls = base.replace("srv6-usid", "sr-mpls");
+        assert!(AgentConfig::from_toml_str(&mpls).is_err());
+
+        // Flex-Algo rejects link-local remote_addr6 on extra transports too.
+        let flex_ll = format!(
+            "{}\n[[flex_algos]]\nalgo = 128\nula_prefix = \"fd7e:7e80\"\ntable_id = 1128\nroute_proto = 200\n",
+            base.replace("fd7e:7e01:212::2", "fe80::2")
+        );
+        assert!(AgentConfig::from_toml_str(&flex_ll).is_err());
     }
 }

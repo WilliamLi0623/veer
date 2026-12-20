@@ -6,7 +6,10 @@ pub mod policy;
 pub mod types;
 pub mod wire;
 
-pub use config::{parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig};
+pub use config::{
+    parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig, ResolvedTransport,
+    TransportConfig, TransportMode, UnderlayFamily,
+};
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::FloodDb;
 pub use netns::{
@@ -17,7 +20,10 @@ pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
     ObjectiveKind, PolicyRule, TeEvent,
 };
-pub use types::{Color, EdgeKey, NodeId, MAX_NODE_ID, MIN_NODE_ID};
+pub use types::{
+    Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,
+    MIN_NODE_ID, PRIMARY_TRANSPORT_ID,
+};
 pub use wire::{
     decode_packet, decode_packet_with_cache, decrement_edge_attr_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_flex_algo_ttl_in_place,

@@ -183,6 +183,8 @@ struct CheckConfigOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     adjacencies: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    multi_transport_adjacencies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     policies: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flex_algos: Option<usize>,
@@ -198,6 +200,7 @@ struct ValidatedCfgSummary {
     backend: Option<&'static str>,
     execution_mode: Option<&'static str>,
     adjacencies: usize,
+    multi_transport_adjacencies: usize,
     policies: Option<usize>,
     flex_algos: Option<usize>,
     allow_nonzero_nf_hooks: bool,
@@ -229,6 +232,11 @@ fn check_config_report(
             backend: None,
             execution_mode: Some(te_common::ExecutionMode::Observe.as_str()),
             adjacencies: c.adjacencies.len(),
+            multi_transport_adjacencies: c
+                .adjacencies
+                .iter()
+                .filter(|a| a.has_extra_transports())
+                .count(),
             policies: None,
             flex_algos: None,
             allow_nonzero_nf_hooks: c.allow_nonzero_nf_hooks,
@@ -243,6 +251,12 @@ fn check_config_report(
                 te_common::ExecutionMode::effective(cli_mode, c.execution_mode).as_str(),
             ),
             adjacencies: c.probe.adjacencies.len(),
+            multi_transport_adjacencies: c
+                .probe
+                .adjacencies
+                .iter()
+                .filter(|a| a.has_extra_transports())
+                .count(),
             policies: Some(c.policies.len()),
             flex_algos: Some(c.flex_algos.len()),
             allow_nonzero_nf_hooks: c.probe.allow_nonzero_nf_hooks,
@@ -264,6 +278,7 @@ fn check_config_report(
                         backend: s.backend,
                         execution_mode: s.execution_mode,
                         adjacencies: Some(s.adjacencies),
+                        multi_transport_adjacencies: Some(s.multi_transport_adjacencies),
                         policies: s.policies,
                         flex_algos: s.flex_algos,
                         warnings,
@@ -292,6 +307,7 @@ fn check_config_report(
                 backend: s.backend,
                 execution_mode: s.execution_mode,
                 adjacencies: Some(s.adjacencies),
+                multi_transport_adjacencies: Some(s.multi_transport_adjacencies),
                 policies: s.policies,
                 flex_algos: s.flex_algos,
                 warnings,
@@ -308,6 +324,7 @@ fn check_config_report(
             backend: None,
             execution_mode: None,
             adjacencies: None,
+            multi_transport_adjacencies: None,
             policies: None,
             flex_algos: None,
             warnings,

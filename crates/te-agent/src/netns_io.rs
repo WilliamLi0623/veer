@@ -214,6 +214,10 @@ mod tests {
             remote_addr6: None,
             wg_public_key: None,
             peer_nat_role: te_common::NatRole::Disabled,
+            transport_mode: te_common::TransportMode::PrimaryOnly,
+            underlay: te_common::UnderlayFamily::Unknown,
+            bias_ms: 0.0,
+            transports: Vec::new(),
         }
     }
 
