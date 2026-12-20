@@ -84,19 +84,54 @@ jobs:
         with:
           key: release-${{ matrix.rust_target }}
 
-      - name: Install eBPF build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
-
-      - name: Compile eBPF objects
-        run: make -C ebpf
-
-      - name: Build static musl binaries
+      - name: Build static musl binaries, eBPF objects, and install nFPM v${{ env.NFPM_VERSION }}
         run: |
           set -euo pipefail
+          WORK_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WORK_TMP"' EXIT
+
+          (
+            set -euo pipefail
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+            make -C ebpf
+          ) >"${WORK_TMP}/ebpf.log" 2>&1 &
+          ebpf_pid=$!
+
+          (
+            set -euo pipefail
+            base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+            tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+            mkdir -p "${WORK_TMP}/nfpm"
+            curl -fsSL "${base}/${tarball}" -o "${WORK_TMP}/nfpm/${tarball}"
+            curl -fsSL "${base}/checksums.txt" -o "${WORK_TMP}/nfpm/checksums.txt"
+            (cd "${WORK_TMP}/nfpm" && grep " ${tarball}$" checksums.txt | sha256sum -c -)
+            tar -xzf "${WORK_TMP}/nfpm/${tarball}" -C "${WORK_TMP}/nfpm" nfpm
+            sudo install -m 0755 "${WORK_TMP}/nfpm/nfpm" /usr/local/bin/nfpm
+            nfpm --version
+          ) >"${WORK_TMP}/nfpm.log" 2>&1 &
+          nfpm_pid=$!
+
+          cargo_rc=0
           cargo build --release --locked --target "${{ matrix.rust_target }}" \
-            -p veerd -p veerctl
+            -p veerd -p veerctl || cargo_rc=$?
+
+          ebpf_rc=0
+          wait "$ebpf_pid" || ebpf_rc=$?
+          echo "=== eBPF build log (rc=${ebpf_rc}) ==="
+          cat "${WORK_TMP}/ebpf.log"
+
+          nfpm_rc=0
+          wait "$nfpm_pid" || nfpm_rc=$?
+          echo "=== nFPM install log (rc=${nfpm_rc}) ==="
+          cat "${WORK_TMP}/nfpm.log"
+
+          if [[ "$cargo_rc" -ne 0 || "$ebpf_rc" -ne 0 || "$nfpm_rc" -ne 0 ]]; then
+            echo "ERROR: parallel build failed (cargo=${cargo_rc}, ebpf=${ebpf_rc}, nfpm=${nfpm_rc})" >&2
+            exit 1
+          fi
+
+          ls -lh ebpf/*.bpf.o
           for b in veerd veerctl; do
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
@@ -107,20 +142,6 @@ jobs:
             test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2359296
             test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1258291
           fi
-
-      - name: Install pinned nFPM v${{ env.NFPM_VERSION }}
-        run: |
-          set -euo pipefail
-          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
-          tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL "${base}/${tarball}" -o "${tmp}/${tarball}"
-          curl -fsSL "${base}/checksums.txt" -o "${tmp}/checksums.txt"
-          (cd "$tmp" && grep " ${tarball}$" checksums.txt | sha256sum -c -)
-          tar -xzf "${tmp}/${tarball}" -C "$tmp" nfpm
-          sudo install -m 0755 "${tmp}/nfpm" /usr/local/bin/nfpm
-          nfpm --version
 
       - name: Build, sign, and verify .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz
         env:
@@ -544,54 +565,47 @@ jobs:
           done
           echo "ALL_REPO_METADATA_SIGS_VERIFIED"
 
-      - name: End-to-end HTTP repo smoke test (APT, DNF, APK, Pacman)
+      - name: End-to-end HTTP repo smoke test (APT, DNF, APK, Pacman in parallel)
         run: |
           set -euo pipefail
-          python3 -m http.server 18080 --bind 127.0.0.1 --directory _site >/tmp/repo-http.log 2>&1 &
+          python3 -c "import functools, http.server; http.server.ThreadingHTTPServer(('127.0.0.1', 18080), functools.partial(http.server.SimpleHTTPRequestHandler, directory='_site')).serve_forever()" >/tmp/repo-http.log 2>&1 &
           HTTP_PID=$!
-          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          LOG_DIR="$(mktemp -d)"
+          trap 'kill "$HTTP_PID" 2>/dev/null || true; rm -rf "$LOG_DIR"' EXIT
           for _ in $(seq 1 20); do
             curl -fsS http://127.0.0.1:18080/veer-release.asc >/dev/null && break
             sleep 0.25
           done
 
-          echo "--- APT via install.sh (Debian 13) ---"
-          docker run --rm --network host debian:13-slim sh -eu -c '
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version
-            veerctl --version
-            te-agent --help >/dev/null
-            echo "APT_REPO_OK"
-          '
+          run_box() {
+            local name="$1" image="$2" cmd="$3"
+            docker run --rm --network host "$image" sh -eu -c "$cmd" >"${LOG_DIR}/${name}.log" 2>&1
+          }
 
-          echo "--- DNF via install.sh (Rocky Linux 10) ---"
-          docker run --rm --network host rockylinux/rockylinux:10 sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version
-            veerctl --version
-            te-agent --help >/dev/null
-            echo "DNF_REPO_OK"
-          '
+          APT_CMD='apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null && curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version && te-agent --help >/dev/null && echo APT_REPO_OK'
+          DNF_CMD='curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version && te-agent --help >/dev/null && echo DNF_REPO_OK'
+          APK_CMD='wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version && te-agent --help >/dev/null && echo APK_REPO_OK'
+          PAC_CMD='curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version && te-agent --help >/dev/null && echo PACMAN_REPO_OK'
 
-          echo "--- APK via install.sh (Alpine 3.25, no --allow-untrusted) ---"
-          docker run --rm --network host alpine:3.25 sh -eu -c '
-            wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version
-            veerctl --version
-            te-agent --help >/dev/null
-            echo "APK_REPO_OK"
-          '
+          names=("debian-13" "rocky-10" "alpine-325" "archlinux")
+          pids=()
+          run_box "debian-13"  "debian:13-slim"           "$APT_CMD" & pids+=($!)
+          run_box "rocky-10"   "rockylinux/rockylinux:10" "$DNF_CMD" & pids+=($!)
+          run_box "alpine-325" "alpine:3.25"              "$APK_CMD" & pids+=($!)
+          run_box "archlinux"  "archlinux:base"           "$PAC_CMD" & pids+=($!)
 
-          echo "--- Pacman via install.sh (Arch Linux, SigLevel = Required DatabaseRequired) ---"
-          docker run --rm --network host archlinux:base sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version
-            veerctl --version
-            te-agent --help >/dev/null
-            echo "PACMAN_REPO_OK"
-          '
+          fail=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "=== FAIL: ${names[$i]} ==="
+              cat "${LOG_DIR}/${names[$i]}.log"
+              fail=1
+            else
+              echo "=== PASS: ${names[$i]} ==="
+              tail -n 4 "${LOG_DIR}/${names[$i]}.log"
+            fi
+          done
+          exit "$fail"
 
       - name: Archive signed package repository for Pages coexistence
         if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
