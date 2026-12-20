@@ -109,7 +109,7 @@ connect_lan() {
   ip netns exec "$nat_ns" sysctl -qw net.ipv4.ip_forward=1
   local masq_rule="masquerade"
   if [[ "$MODE" == "symmetric" ]]; then
-    masq_rule="masquerade random-fully"
+    masq_rule="masquerade fully-random"
   fi
   ip netns exec "$nat_ns" nft -f - <<EOF
 table ip nat {

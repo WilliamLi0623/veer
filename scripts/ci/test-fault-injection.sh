@@ -148,13 +148,7 @@ count_rules_for_proto() {
   local ns="$1"
   local fam_flag="$2"
   local proto="$3"
-  ip -j -d -n "$ns" "$fam_flag" rule show | python3 - "$proto" <<'PY'
-import json, sys
-p = int(sys.argv[1])
-targets = {str(p), f"0x{p:x}"}
-rs = json.load(sys.stdin)
-print(sum(1 for r in rs if str(r.get("protocol", "")).lower() in targets))
-PY
+  ip -j -d -n "$ns" "$fam_flag" rule show | python3 -c 'import json,sys; p=int(sys.argv[1]); t={str(p), f"0x{p:x}"}; rs=json.load(sys.stdin); print(sum(1 for r in rs if str(r.get("protocol","")).lower() in t))' "$proto"
 }
 
 # ---------------------------------------------------------------------------
