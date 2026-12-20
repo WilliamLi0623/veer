@@ -139,28 +139,42 @@
 
       <div class="tabs" id="docs-install-tabs" data-param="pkg">
         <div class="tablist js-only" role="tablist" aria-label="Install method" data-i18n-attr="aria-label:install.tabs.label">
-          <button type="button" role="tab" id="dtab-deb" data-tab="deb" aria-controls="dpanel-deb" aria-selected="true" translate="no">.deb</button>
-          <button type="button" role="tab" id="dtab-rpm" data-tab="rpm" aria-controls="dpanel-rpm" aria-selected="false" tabindex="-1" translate="no">.rpm</button>
-          <button type="button" role="tab" id="dtab-apk" data-tab="apk" aria-controls="dpanel-apk" aria-selected="false" tabindex="-1" translate="no">.apk</button>
+          <button type="button" role="tab" id="dtab-sh" data-tab="sh" aria-controls="dpanel-sh" aria-selected="true" translate="no">install.sh</button>
+          <button type="button" role="tab" id="dtab-deb" data-tab="deb" aria-controls="dpanel-deb" aria-selected="false" tabindex="-1" translate="no">APT (.deb)</button>
+          <button type="button" role="tab" id="dtab-rpm" data-tab="rpm" aria-controls="dpanel-rpm" aria-selected="false" tabindex="-1" translate="no">DNF (.rpm)</button>
+          <button type="button" role="tab" id="dtab-apk" data-tab="apk" aria-controls="dpanel-apk" aria-selected="false" tabindex="-1" translate="no">Alpine (.apk)</button>
           <button type="button" role="tab" id="dtab-arch" data-tab="arch" aria-controls="dpanel-arch" aria-selected="false" tabindex="-1" translate="no">Arch</button>
           <button type="button" role="tab" id="dtab-src" data-tab="src" aria-controls="dpanel-src" aria-selected="false" tabindex="-1" data-i18n="install.tab.src">Cargo &amp; eBPF</button>
         </div>
 
+        <div class="tabpanel" role="tabpanel" id="dpanel-sh" aria-labelledby="dtab-sh">
+          <p class="panel-note" data-i18n="install.sh.note">One-line signed repository installer for Debian, Ubuntu, Fedora, RHEL, Rocky, AlmaLinux, openSUSE, Alpine, and Arch Linux (<code>amd64</code> / <code>arm64</code>). Supports <code>--repo-only</code> and <code>--dry-run</code>.</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-sh">curl -fsSL https://williamli0623.github.io/veer/install.sh | sh</code></pre><button type="button" class="copy js-only" data-copy="dcmd-sh" data-i18n="docs.copy">Copy</button></div>
+        </div>
         <div class="tabpanel" role="tabpanel" id="dpanel-deb" aria-labelledby="dtab-deb">
-          <p class="panel-note" data-i18n="install.deb.note">Debian and Ubuntu. Replace the wildcard or placeholder with the <code>.deb</code> file for your architecture.</p>
-          <div class="codebox"><pre translate="no"><code id="dcmd-deb">sudo apt install ./veer_*.deb</code></pre><button type="button" class="copy js-only" data-copy="dcmd-deb" data-i18n="docs.copy">Copy</button></div>
+          <p class="panel-note" data-i18n="install.deb.note">Debian and Ubuntu (signed APT repository, <code>amd64</code> &amp; <code>arm64</code>).</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-deb">curl -fsSL https://williamli0623.github.io/veer/veer-archive-keyring.gpg | sudo tee /usr/share/keyrings/veer-archive-keyring.gpg &gt;/dev/null
+curl -fsSL https://williamli0623.github.io/veer/apt/veer.list | sudo tee /etc/apt/sources.list.d/veer.list &gt;/dev/null
+sudo apt-get update &amp;&amp; sudo apt-get install -y veer</code></pre><button type="button" class="copy js-only" data-copy="dcmd-deb" data-i18n="docs.copy">Copy</button></div>
         </div>
         <div class="tabpanel" role="tabpanel" id="dpanel-rpm" aria-labelledby="dtab-rpm">
-          <p class="panel-note" data-i18n="install.rpm.note">RHEL, Fedora, AlmaLinux, and Rocky. Replace the placeholder with the <code>.rpm</code> file for your architecture.</p>
-          <div class="codebox"><pre translate="no"><code id="dcmd-rpm">sudo dnf install ./veer-*.rpm</code></pre><button type="button" class="copy js-only" data-copy="dcmd-rpm" data-i18n="docs.copy">Copy</button></div>
+          <p class="panel-note" data-i18n="install.rpm.note">RHEL, Fedora, AlmaLinux, Rocky, and openSUSE (signed RPM repository, <code>x86_64</code> &amp; <code>aarch64</code>).</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-rpm">curl -fsSL https://williamli0623.github.io/veer/rpm/veer.repo | sudo tee /etc/yum.repos.d/veer.repo &gt;/dev/null
+sudo dnf install -y veer</code></pre><button type="button" class="copy js-only" data-copy="dcmd-rpm" data-i18n="docs.copy">Copy</button></div>
         </div>
         <div class="tabpanel" role="tabpanel" id="dpanel-apk" aria-labelledby="dtab-apk">
-          <p class="panel-note" data-i18n="install.apk.note">Alpine Linux. Replace the placeholder with the <code>.apk</code> file for your architecture.</p>
-          <div class="codebox"><pre translate="no"><code id="dcmd-apk">sudo apk add --allow-untrusted ./veer_*.apk</code></pre><button type="button" class="copy js-only" data-copy="dcmd-apk" data-i18n="docs.copy">Copy</button></div>
+          <p class="panel-note" data-i18n="install.apk.note">Alpine Linux (abuild-signed APK repository, no <code>--allow-untrusted</code>).</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-apk">wget -qO /etc/apk/keys/veer-release.rsa.pub https://williamli0623.github.io/veer/veer-release.rsa.pub
+grep -qxF "https://williamli0623.github.io/veer/apk" /etc/apk/repositories || echo "https://williamli0623.github.io/veer/apk" | sudo tee -a /etc/apk/repositories &gt;/dev/null
+sudo apk update &amp;&amp; sudo apk add veer</code></pre><button type="button" class="copy js-only" data-copy="dcmd-apk" data-i18n="docs.copy">Copy</button></div>
         </div>
         <div class="tabpanel" role="tabpanel" id="dpanel-arch" aria-labelledby="dtab-arch">
-          <p class="panel-note" data-i18n="install.arch.note">Arch Linux. Replace the placeholder with the <code>pkg.tar.zst</code> file for your architecture.</p>
-          <div class="codebox"><pre translate="no"><code id="dcmd-arch">sudo pacman -U ./veer-*.pkg.tar.zst</code></pre><button type="button" class="copy js-only" data-copy="dcmd-arch" data-i18n="docs.copy">Copy</button></div>
+          <p class="panel-note" data-i18n="install.arch.note">Arch Linux (signed Pacman repository with <code>SigLevel = Required DatabaseRequired</code>).</p>
+          <div class="codebox"><pre translate="no"><code id="dcmd-arch">curl -fsSL https://williamli0623.github.io/veer/veer-release.asc -o /tmp/veer-release.asc
+sudo pacman-key --add /tmp/veer-release.asc &amp;&amp; sudo pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
+curl -fsSL https://williamli0623.github.io/veer/arch/veer.conf | sudo tee /etc/pacman.d/veer.conf &gt;/dev/null
+grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include = /etc/pacman.d/veer.conf" | sudo tee -a /etc/pacman.conf &gt;/dev/null
+sudo pacman -Sy --noconfirm veer/veer</code></pre><button type="button" class="copy js-only" data-copy="dcmd-arch" data-i18n="docs.copy">Copy</button></div>
         </div>
         <div class="tabpanel" role="tabpanel" id="dpanel-src" aria-labelledby="dtab-src">
           <p class="panel-note" data-i18n="install.src.note">Run the workspace test suite, cross-compile static <code>musl</code> binaries, and build eBPF objects on Linux with <code>clang</code> and <code>libbpf-dev</code>.</p>

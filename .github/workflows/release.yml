@@ -451,6 +451,8 @@ jobs:
             Cargo.toml
             packaging/keys
             packaging/scripts/build-pages-repo.sh
+            packaging/scripts/write-repo-helpers.sh
+            packaging/scripts/install.sh
             site
 
       - uses: actions/download-artifact@v4
@@ -515,6 +517,13 @@ jobs:
           set -euo pipefail
           test -s _site/index.html
           test -s _site/packages/index.html
+          test -s _site/veer-archive-keyring.gpg
+          test -s _site/apt/veer.list
+          test -s _site/apt/veer.sources
+          test -s _site/rpm/veer.repo
+          test -s _site/arch/veer.conf
+          test -s _site/install.sh
+          sh -n _site/install.sh
           grep -Fq "${RESOLVED_SITE_URL}/veer-release.asc" _site/packages/index.html
           if [[ -n "${RESOLVED_CNAME:-}" ]]; then
             grep -Fxq "${RESOLVED_CNAME}" _site/CNAME
@@ -550,72 +559,40 @@ jobs:
             sleep 0.25
           done
 
-          echo "--- APT (Debian 12) ---"
+          echo "--- APT via install.sh (Debian 12) ---"
           docker run --rm --network host debian:12-slim sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
-            mkdir -p /etc/apt/keyrings
-            curl -fsSL http://127.0.0.1:18080/veer-release.asc -o /etc/apt/keyrings/veer.asc
-            cat > /etc/apt/sources.list.d/veer.sources <<EOF
-          Types: deb
-          URIs: http://127.0.0.1:18080/apt
-          Suites: stable
-          Components: main
-          Signed-By: /etc/apt/keyrings/veer.asc
-          EOF
-            apt-get update -qq
-            apt-get install -y -qq veer >/dev/null
-            veerd --help >/dev/null
-            veerctl --help >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version
+            veerctl --version
             te-agent --help >/dev/null
             echo "APT_REPO_OK"
           '
 
-          echo "--- DNF (Rocky Linux 9) ---"
+          echo "--- DNF via install.sh (Rocky Linux 9) ---"
           docker run --rm --network host rockylinux:9 sh -eu -c '
-            cat > /etc/yum.repos.d/veer.repo <<EOF
-          [veer]
-          name=veer signed packages
-          baseurl=http://127.0.0.1:18080/rpm/\$basearch
-          enabled=1
-          gpgcheck=1
-          repo_gpgcheck=1
-          gpgkey=http://127.0.0.1:18080/veer-release.asc
-          EOF
-            dnf install -y --disablerepo="*" --enablerepo=veer veer
-            veerd --help >/dev/null
-            veerctl --help >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version
+            veerctl --version
             te-agent --help >/dev/null
             echo "DNF_REPO_OK"
           '
 
-          echo "--- APK (Alpine 3.21, no --allow-untrusted) ---"
+          echo "--- APK via install.sh (Alpine 3.21, no --allow-untrusted) ---"
           docker run --rm --network host alpine:3.21 sh -eu -c '
-            wget -qO /etc/apk/keys/veer-release.rsa.pub http://127.0.0.1:18080/veer-release.rsa.pub
-            apk add --no-cache --repository http://127.0.0.1:18080/apk veer
-            veerd --help >/dev/null
-            veerctl --help >/dev/null
+            wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version
+            veerctl --version
             te-agent --help >/dev/null
             echo "APK_REPO_OK"
           '
 
-          echo "--- Pacman (Arch Linux, SigLevel = Required DatabaseRequired) ---"
+          echo "--- Pacman via install.sh (Arch Linux, SigLevel = Required DatabaseRequired) ---"
           docker run --rm --network host archlinux:base sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/veer-release.asc -o /tmp/veer-release.asc
-            pacman-key --init
-            pacman-key --add /tmp/veer-release.asc
-            pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
-            cat > /tmp/veer-pacman.conf <<EOF
-          [options]
-          Architecture = auto
-
-          [veer]
-          SigLevel = Required DatabaseRequired
-          Server = http://127.0.0.1:18080/arch/\$arch
-          EOF
-            pacman --config /tmp/veer-pacman.conf -Sy --noconfirm veer/veer
-            veerd --help >/dev/null
-            veerctl --help >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version
+            veerctl --version
             te-agent --help >/dev/null
             echo "PACMAN_REPO_OK"
           '
@@ -630,7 +607,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist-pages-repo
           tar -C _site -czf dist-pages-repo/veer-pkg-repo.tar.gz \
-            packages apt rpm apk arch veer-release.asc veer-release.rsa.pub SHA256SUMS SHA256SUMS.asc
+            packages apt rpm apk arch veer-release.asc veer-archive-keyring.gpg veer-release.rsa.pub install.sh SHA256SUMS SHA256SUMS.asc
           if [[ "${GITHUB_REF}" == refs/tags/v* || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
             tag="${GITHUB_REF_NAME}"
             if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then

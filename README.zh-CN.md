@@ -129,21 +129,30 @@ flowchart LR
 ## 安装与构建
 
 ```bash
-# 签名 APT 软件源（Debian / Ubuntu）
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://williamli0623.github.io/veer/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc >/dev/null
-printf 'Types: deb\nURIs: https://williamli0623.github.io/veer/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/veer.asc\n' | sudo tee /etc/apt/sources.list.d/veer.sources >/dev/null
+# 全发行版一键签名安装（自动识别 Debian/Ubuntu、Fedora/RHEL/Rocky/Alma、openSUSE、Alpine、Arch；支持 --repo-only / --dry-run）
+curl -fsSL https://williamli0623.github.io/veer/install.sh | sh
+
+# 或手动添加签名软件源（两行 curl）：
+# Debian / Ubuntu（APT）
+curl -fsSL https://williamli0623.github.io/veer/veer-archive-keyring.gpg | sudo tee /usr/share/keyrings/veer-archive-keyring.gpg >/dev/null
+curl -fsSL https://williamli0623.github.io/veer/apt/veer.list | sudo tee /etc/apt/sources.list.d/veer.list >/dev/null
 sudo apt-get update && sudo apt-get install -y veer
 
-# 或安装本地 Release 包
-sudo apt install ./veer_*.deb
-# Fedora / RHEL / AlmaLinux / Rocky
-sudo dnf install ./veer-*.rpm
-# Alpine（先导入发布公钥验签）
-curl -fsSL https://williamli0623.github.io/veer/veer-release.rsa.pub | sudo tee /etc/apk/keys/veer-release.rsa.pub >/dev/null
-sudo apk add ./veer_*.apk
-# Arch Linux
-sudo pacman -U ./veer-*.pkg.tar.zst
+# Fedora / RHEL / AlmaLinux / Rocky（DNF）
+curl -fsSL https://williamli0623.github.io/veer/rpm/veer.repo | sudo tee /etc/yum.repos.d/veer.repo >/dev/null
+sudo dnf install -y veer
+
+# Alpine Linux（APK）
+wget -qO /etc/apk/keys/veer-release.rsa.pub https://williamli0623.github.io/veer/veer-release.rsa.pub
+grep -qxF "https://williamli0623.github.io/veer/apk" /etc/apk/repositories || echo "https://williamli0623.github.io/veer/apk" | sudo tee -a /etc/apk/repositories >/dev/null
+sudo apk update && sudo apk add veer
+
+# Arch Linux（Pacman）
+curl -fsSL https://williamli0623.github.io/veer/veer-release.asc -o /tmp/veer-release.asc
+sudo pacman-key --add /tmp/veer-release.asc && sudo pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
+curl -fsSL https://williamli0623.github.io/veer/arch/veer.conf | sudo tee /etc/pacman.d/veer.conf >/dev/null
+grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include = /etc/pacman.d/veer.conf" | sudo tee -a /etc/pacman.conf >/dev/null
+sudo pacman -Sy --noconfirm veer/veer
 
 # 或从源码编译静态 musl 二进制
 cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
