@@ -1,0 +1,33 @@
+[Unit]
+Description=veer one-way telemetry probe (te-probe v2)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/te-probe --config /etc/srv6-lab/probe.toml
+Restart=on-failure
+RestartSec=2
+# Hardened sandbox (setns requires CAP_SYS_ADMIN only; CAP_NET_RAW for SO_BINDTODEVICE/netlink)
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_NET_ADMIN
+MemoryHigh=24M
+MemoryMax=30M
+MemorySwapMax=0
+TasksMax=16
+LimitNOFILE=256
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=true
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK
+RestrictNamespaces=net
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
