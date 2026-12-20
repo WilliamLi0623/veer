@@ -18,7 +18,7 @@
 
 **veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。`~1.66 MiB` の静的バイナリ、RSS `~1.5 MB`。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。`~2.00 MiB` の静的バイナリ、RSS `~1.5 MB`。
 
 ## なぜ必要か
 
@@ -85,7 +85,7 @@ flowchart LR
 - **3 つのカーネルバックエンド**：`srv6-usid`（デフォルト・固定 `40 B`）、`srv6-full`（128-bit SID + SRH）、`sr-mpls`（over GRE）。
 - **パブリック/業務 IPv6 不要**：`srv6-usid` は IPv4 の WireGuard/GRE トンネル内にプライベート ULA SID をカプセル化します。カーネルで IPv6 を無効化（`ipv6.disable=1`）した環境では `sr-mpls` を利用できます（[クイックスタート](docs/i18n/ja/quickstart.md)参照）。
 - **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
-- **極小フットプリント**：静的 `musl` `~1.66 MiB`（`x86_64`）／`~1.39 MiB`（`aarch64`）、RSS `~1.5 MB`、`te-agent --rollback` によるアトミックロールバック。
+- **極小フットプリント**：静的 `musl` `~2.00 MiB`（`x86_64`）／`~1.61 MiB`（`aarch64`）、RSS `~1.5 MB`、`te-agent --rollback` によるアトミックロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)**。
 - **ドキュメント**：[計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 

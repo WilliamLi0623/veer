@@ -8,8 +8,8 @@ pub use backends::{
     Srv6FullBackend, Srv6UsidBackend,
 };
 pub use netlink::{
-    check_observed_v6_route, encode_seg6_local_nlas, parse_seg6_local_nlas, NetnsRouteProgrammer,
-    RouteKey,
+    check_observed_v4_route, check_observed_v6_route, encode_seg6_local_nlas,
+    parse_seg6_local_nlas, NetnsRouteProgrammer, RouteKey,
 };
 pub use wg_netlink::{
     encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,

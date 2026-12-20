@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "install.path.obs": "Prometheus 抓取示例、告警规则（<code>te-alerts.yml</code>）与 Grafana Geomap 仪表盘 JSON。",
   "install.path.selinux": "SELinux 强制模式主机策略指引，以及 <code>runbook.md</code> 和许可证文本。",
   "install.profile.title": "Release 编译参数说明",
-  "install.profile.body": "工作区默认使用 <code>opt-level = \"z\"</code>、<code>lto = true</code>、<code>codegen-units = 1</code>、<code>panic = \"abort\"</code> 与 <code>strip = true</code> 以压缩体积，并仅将热点 crate（<code>veer-cspf</code> 与 <code>blake3</code>）覆盖为 <code>opt-level = 3</code>（<code>veer-probe</code> 保持 <code>\"z\"</code> 以控制 <code>x86_64</code> <code>veerd</code> 在 <code>2.0 MiB</code> CI 门禁以内）。",
+  "install.profile.body": "工作区默认使用 <code>opt-level = \"z\"</code>、<code>lto = true</code>、<code>codegen-units = 1</code>、<code>panic = \"abort\"</code> 与 <code>strip = true</code> 以压缩体积，并仅将热点 crate（<code>veer-cspf</code> 与 <code>blake3</code>）覆盖为 <code>opt-level = 3</code>（<code>veer-probe</code> 保持 <code>\"z\"</code> 以控制 <code>x86_64</code> <code>veerd</code> 在 <code>2.25 MiB</code> CI 门禁以内）。",
 
   "config.title": "配置说明（<code>agent.toml</code>）",
   "config.lede": "将对应角色的模板复制到 <code>/etc/srv6-lab/agent.toml</code>（权限设为 <code>chmod 600</code>），并替换其中的占位地址与 PSK。",

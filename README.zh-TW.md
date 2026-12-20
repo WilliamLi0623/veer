@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。單一 `~1.66 MiB` 靜態執行檔，執行期記憶體僅 `~1.5 MB`。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。單一 `~2.00 MiB` 靜態執行檔，執行期記憶體僅 `~1.5 MB`。
 
 ## 為什麼做它
 
@@ -90,7 +90,7 @@ flowchart LR
 - **3 種可插拔核心後端**：`srv6-usid`（預設，固定 `40 B`、無 SRH）、`srv6-full`（128-bit SID + SRH、服務鏈與自動 MTU 重算）、`sr-mpls`（over GRE）。
 - **無需公網或業務 IPv6**：`srv6-usid` 於純 IPv4 WireGuard/GRE 通道內封裝私有 ULA SID；核心停用 IPv6（`ipv6.disable=1`）時可改用 `sr-mpls`（詳見[快速上手](docs/i18n/zh-TW/quickstart.md)）。
 - **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
-- **極小體積**：靜態 `musl` 執行檔 `~1.66 MiB`（`x86_64`）／`~1.39 MiB`（`aarch64`），RSS `~1.5 MB`，`2 vCPU` BPF map `~72 KiB`；支援 `te-agent --rollback` 原子回滾。
+- **極小體積**：靜態 `musl` 執行檔 `~2.00 MiB`（`x86_64`）／`~1.61 MiB`（`aarch64`），RSS `~1.5 MB`，`2 vCPU` BPF map `~72 KiB`；支援 `te-agent --rollback` 原子回滾。
 - **可觀測性與打包**：Prometheus 指標（4 節點 `789` 序列）、3 條告警、Grafana Geomap、VictoriaLogs；提供 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)**。
 

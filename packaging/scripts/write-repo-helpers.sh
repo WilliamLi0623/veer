@@ -120,9 +120,13 @@ cat > "${SITE_DIR}/packages/index.html" <<HTML
 curl -fsSL ${SITE_URL}/apt/veer.list | sudo tee /etc/apt/sources.list.d/veer.list &gt;/dev/null
 sudo apt-get update &amp;&amp; sudo apt-get install -y veer</code></pre>
 
-  <h2>Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE (DNF / Zypper)</h2>
+  <h2>Fedora / RHEL / Rocky Linux / AlmaLinux (DNF)</h2>
   <pre><code>curl -fsSL ${SITE_URL}/rpm/veer.repo | sudo tee /etc/yum.repos.d/veer.repo &gt;/dev/null
 sudo dnf install -y veer</code></pre>
+
+  <h2>openSUSE (Zypper)</h2>
+  <pre><code>curl -fsSL ${SITE_URL}/rpm/veer.repo | sudo tee /etc/zypp/repos.d/veer.repo &gt;/dev/null
+sudo zypper --gpg-auto-import-keys refresh veer &amp;&amp; sudo zypper install -y veer</code></pre>
 
   <h2>Alpine Linux (APK)</h2>
   <pre><code>wget -qO /etc/apk/keys/veer-release.rsa.pub ${SITE_URL}/veer-release.rsa.pub

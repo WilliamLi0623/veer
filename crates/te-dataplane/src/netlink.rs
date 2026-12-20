@@ -1,9 +1,7 @@
 use crate::{
-    DesiredRoute, DesiredV6Route, EncapSpecV6, NexthopV6Spec, ObservedV6Route,
+    DesiredRoute, DesiredV6Route, EncapSpec, EncapSpecV6, NexthopV6Spec, ObservedV6Route,
     ResilientNhGroupSpec, RouteActionV6, RouteKeyV6, Seg6LocalSpec,
 };
-#[cfg(target_os = "linux")]
-use crate::EncapSpec;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -87,7 +85,6 @@ const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 
 #[cfg(target_os = "linux")]
 const RTAX_MTU: u16 = 2;
-#[cfg(target_os = "linux")]
 const LWTUNNEL_ENCAP_MPLS: u16 = 1;
 const LWTUNNEL_ENCAP_SEG6: u16 = 5;
 const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 7;
@@ -134,7 +131,6 @@ const FRA_PROTOCOL: u16 = 21;
 const RTN_UNICAST: u8 = 1;
 const RTN_BLACKHOLE: u8 = 6;
 const RTN_UNREACHABLE: u8 = 7;
-#[cfg(target_os = "linux")]
 const RT_SCOPE_UNIVERSE: u8 = 0;
 #[cfg(target_os = "linux")]
 const RT_SCOPE_NOWHERE: u8 = 255;
@@ -344,6 +340,85 @@ pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
         SEG6_LOCAL_ACTION_END_DT46 => Some(Seg6LocalSpec::EndDt46VrfTable { vrftable: vrftable? }),
         _ => None,
     }
+}
+
+/// Cross-platform pure validator checking an observed IPv4 kernel route against a `DesiredRoute`
+/// (verifies type, scope, oif, mtu, and full SRv6/MPLS encap attributes).
+pub fn check_observed_v4_route(
+    desired: &DesiredRoute,
+    expected_oif: u32,
+    routes: &BTreeMap<RouteKey, ObservedRoute>,
+) -> Result<(), String> {
+    let key = RouteKey {
+        table_id: desired.table_id,
+        dst: desired.dst,
+        prefix_len: desired.prefix_len,
+    };
+    let obs = routes
+        .get(&key)
+        .ok_or_else(|| format!("read-back missing route {key:?}"))?;
+    if obs.rtm_type != RTN_UNICAST || obs.scope != RT_SCOPE_UNIVERSE {
+        return Err(format!(
+            "type/scope mismatch: type={} scope={}",
+            obs.rtm_type, obs.scope
+        ));
+    }
+    if obs.oif_index != expected_oif {
+        return Err(format!(
+            "oif mismatch: expected {expected_oif}, got {}",
+            obs.oif_index
+        ));
+    }
+    if obs.mtu != Some(desired.route_mtu) {
+        return Err(format!(
+            "mtu mismatch: expected {}, got {:?}",
+            desired.route_mtu, obs.mtu
+        ));
+    }
+    match &desired.encap {
+        EncapSpec::Seg6 { reduced, segs } => {
+            let exp_mode = if *reduced {
+                SEG6_IPTUN_MODE_ENCAP_RED
+            } else {
+                SEG6_IPTUN_MODE_ENCAP
+            };
+            if obs.encap_type != Some(LWTUNNEL_ENCAP_SEG6) {
+                return Err(format!("encap_type mismatch: got {:?}", obs.encap_type));
+            }
+            if obs.seg6_mode != Some(exp_mode) {
+                return Err(format!(
+                    "seg6 mode mismatch: expected {exp_mode}, got {:?}",
+                    obs.seg6_mode
+                ));
+            }
+            if &obs.seg6_segs != segs {
+                return Err(format!(
+                    "seg6 segs mismatch: expected {segs:?}, got {:?}",
+                    obs.seg6_segs
+                ));
+            }
+        }
+        EncapSpec::Mpls {
+            labels, gateway, ..
+        } => {
+            if obs.encap_type != Some(LWTUNNEL_ENCAP_MPLS) {
+                return Err(format!("encap_type mismatch: got {:?}", obs.encap_type));
+            }
+            if obs.gateway != Some(*gateway) {
+                return Err(format!(
+                    "mpls gateway mismatch: expected {gateway}, got {:?}",
+                    obs.gateway
+                ));
+            }
+            if &obs.mpls_labels != labels {
+                return Err(format!(
+                    "mpls labels mismatch: expected {labels:?}, got {:?}",
+                    obs.mpls_labels
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies an observed IPv6 route against a desired IPv6 route specification (2PC read-back).
@@ -1137,7 +1212,17 @@ mod imp {
         pub fn verify_route(&mut self, desired: &DesiredRoute) -> Result<(), String> {
             let expected_oif = self.ifindex(&desired.oif_name)?;
             let routes = self.dump_managed_v4_routes_in_table(Some(desired.table_id))?;
-            Self::check_observed_route(desired, expected_oif, &routes)
+            check_observed_v4_route(desired, expected_oif, &routes)
+        }
+
+        /// Verifies a `DesiredRoute` against an already-fetched kernel dump (deep audit: oif + mtu + encap).
+        pub fn verify_route_in_dump(
+            &self,
+            desired: &DesiredRoute,
+            routes: &BTreeMap<RouteKey, ObservedRoute>,
+        ) -> Result<(), String> {
+            let expected_oif = self.ifindex(&desired.oif_name)?;
+            check_observed_v4_route(desired, expected_oif, routes)
         }
 
         /// P1-3: Verifies multiple desired routes using at most one filtered dump per unique `table_id`.
@@ -1154,63 +1239,31 @@ mod imp {
                 .map(|r| {
                     let expected_oif = self.ifindex(&r.oif_name)?;
                     let tbl = table_dumps[&r.table_id].as_ref().map_err(Clone::clone)?;
-                    Self::check_observed_route(r, expected_oif, tbl)
+                    check_observed_v4_route(r, expected_oif, tbl)
                 })
                 .collect()
         }
 
-        fn check_observed_route(
-            desired: &DesiredRoute,
-            expected_oif: u32,
-            routes: &BTreeMap<RouteKey, ObservedRoute>,
+        /// Deletes a specific protocol-owned IPv6 route (`-ESRCH` is treated as idempotent success).
+        pub fn delete_v6_route(
+            &mut self,
+            key: &RouteKeyV6,
+            proto: u8,
+            scope: u8,
         ) -> Result<(), String> {
-            let key = RouteKey {
-                table_id: desired.table_id,
-                dst: desired.dst,
-                prefix_len: desired.prefix_len,
-            };
-            let obs = routes
-                .get(&key)
-                .ok_or_else(|| format!("read-back missing route {key:?}"))?;
-            if obs.rtm_type != RTN_UNICAST || obs.scope != RT_SCOPE_UNIVERSE {
-                return Err(format!("type/scope mismatch: type={} scope={}", obs.rtm_type, obs.scope));
+            validate_rollback_protos(&[proto])?;
+            let mut dbody = vec![0u8; 12];
+            dbody[0] = libc::AF_INET6 as u8;
+            dbody[1] = key.prefix_len;
+            dbody[4] = RT_TABLE_UNSPEC;
+            dbody[5] = proto;
+            dbody[6] = scope;
+            push_nla(&mut dbody, RTA_TABLE, &key.table_id.to_ne_bytes());
+            push_nla(&mut dbody, RTA_DST, &key.dst.octets());
+            match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
+                Ok(()) | Err(NlErr::Kernel(-3)) => Ok(()),
+                Err(e) => Err(format!("v6 delete {key:?}: {e:?}")),
             }
-            if obs.oif_index != expected_oif {
-                return Err(format!("oif mismatch: expected {expected_oif}, got {}", obs.oif_index));
-            }
-            if obs.mtu != Some(desired.route_mtu) {
-                return Err(format!("mtu mismatch: expected {}, got {:?}", desired.route_mtu, obs.mtu));
-            }
-            match &desired.encap {
-                EncapSpec::Seg6 { reduced, segs } => {
-                    let exp_mode = if *reduced {
-                        SEG6_IPTUN_MODE_ENCAP_RED
-                    } else {
-                        SEG6_IPTUN_MODE_ENCAP
-                    };
-                    if obs.encap_type != Some(LWTUNNEL_ENCAP_SEG6) {
-                        return Err(format!("encap_type mismatch: got {:?}", obs.encap_type));
-                    }
-                    if obs.seg6_mode != Some(exp_mode) {
-                        return Err(format!("seg6 mode mismatch: expected {exp_mode}, got {:?}", obs.seg6_mode));
-                    }
-                    if &obs.seg6_segs != segs {
-                        return Err(format!("seg6 segs mismatch: expected {segs:?}, got {:?}", obs.seg6_segs));
-                    }
-                }
-                EncapSpec::Mpls { labels, gateway, .. } => {
-                    if obs.encap_type != Some(LWTUNNEL_ENCAP_MPLS) {
-                        return Err(format!("encap_type mismatch: got {:?}", obs.encap_type));
-                    }
-                    if obs.gateway != Some(*gateway) {
-                        return Err(format!("mpls gateway mismatch: expected {gateway}, got {:?}", obs.gateway));
-                    }
-                    if &obs.mpls_labels != labels {
-                        return Err(format!("mpls labels mismatch: expected {labels:?}, got {:?}", obs.mpls_labels));
-                    }
-                }
-            }
-            Ok(())
         }
 
         /// Atomic rollback of all routes (v4/v6/MPLS), policy rules, and nexthop objects tagged with `self.proto`.
@@ -1235,24 +1288,13 @@ mod imp {
                 // 2) IPv6 routes via strict dump_v6_routes, plus MPLS routes owned by proto
                 let v6 = self.dump_v6_routes(proto, None)?;
                 for (key, obs) in &v6 {
-                    let mut dbody = vec![0u8; 12];
-                    dbody[0] = libc::AF_INET6 as u8;
-                    dbody[1] = key.prefix_len;
-                    dbody[4] = RT_TABLE_UNSPEC;
-                    dbody[5] = proto;
-                    dbody[6] = obs.scope;
-                    push_nla(&mut dbody, RTA_TABLE, &key.table_id.to_ne_bytes());
-                    push_nla(&mut dbody, RTA_DST, &key.dst.octets());
-                    match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
-                        Ok(()) => removed += 1,
-                        Err(NlErr::Kernel(-3)) => {}
-                        Err(e) => return Err(format!("rollback v6 delete {key:?}: {e:?}")),
-                    }
+                    self.delete_v6_route(key, proto, obs.scope)?;
+                    removed += 1;
                 }
                 removed += self.rollback_family_routes(AF_MPLS)?;
                 // 3) Policy rules owned by proto (v4 & v6)
                 for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-                    for _ in 0..32 {
+                    for _ in 0..4096 {
                         let mut body = vec![0u8; 12];
                         body[0] = fam;
                         push_nla(&mut body, FRA_PROTOCOL, &[proto]);
@@ -1770,6 +1812,21 @@ mod imp {
         pub fn verify_route(&mut self, _desired: &DesiredRoute) -> Result<(), String> {
             Ok(())
         }
+        pub fn verify_route_in_dump(
+            &self,
+            _desired: &DesiredRoute,
+            _routes: &BTreeMap<RouteKey, ObservedRoute>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn delete_v6_route(
+            &mut self,
+            _key: &RouteKeyV6,
+            proto: u8,
+            _scope: u8,
+        ) -> Result<(), String> {
+            validate_rollback_protos(&[proto])
+        }
         pub fn verify_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
             routes.iter().map(|_| Ok(())).collect()
         }
@@ -1974,5 +2031,62 @@ mod tests {
         assert!(validate_rollback_protos(&[4]).is_err());
         assert!(validate_rollback_protos(&[15]).is_err());
         assert!(validate_rollback_protos(&[199, 201]).is_ok());
+    }
+
+    #[test]
+    fn check_observed_v4_route_detects_oif_mtu_and_encap_drift() {
+        let seg_a: Ipv6Addr = "fd7e:7e00:2:4:d010::".parse().unwrap();
+        let seg_b: Ipv6Addr = "fd7e:7e00:3:4:d010::".parse().unwrap();
+        let key = RouteKey {
+            table_id: 1010,
+            dst: Ipv4Addr::new(10, 99, 4, 0),
+            prefix_len: 24,
+        };
+        let desired = DesiredRoute {
+            backend: te_common::DataplaneKind::Srv6Usid,
+            table_id: 1010,
+            dst: Ipv4Addr::new(10, 99, 4, 0),
+            prefix_len: 24,
+            proto: 199,
+            oif_name: "sr0".to_string(),
+            encap: EncapSpec::Seg6 {
+                reduced: true,
+                segs: vec![seg_a],
+            },
+            route_mtu: 1444,
+            inner_mtu: 1380,
+            real_overhead: 40,
+            kernel_headroom: 64,
+        };
+        let mut map = BTreeMap::new();
+        assert!(check_observed_v4_route(&desired, 5, &map).is_err());
+
+        let base_obs = ObservedRoute {
+            key: key.clone(),
+            proto: 199,
+            rtm_type: RTN_UNICAST,
+            scope: RT_SCOPE_UNIVERSE,
+            oif_index: 5,
+            gateway: None,
+            mtu: Some(1444),
+            encap_type: Some(LWTUNNEL_ENCAP_SEG6),
+            seg6_mode: Some(SEG6_IPTUN_MODE_ENCAP_RED),
+            seg6_segs: vec![seg_a],
+            mpls_labels: Vec::new(),
+        };
+        map.insert(key.clone(), base_obs.clone());
+        assert!(check_observed_v4_route(&desired, 5, &map).is_ok());
+        // OIF drift caught
+        assert!(check_observed_v4_route(&desired, 6, &map).is_err());
+        // Seg6 segment drift caught (same key present, different path!)
+        let mut drifted_seg = base_obs.clone();
+        drifted_seg.seg6_segs = vec![seg_b];
+        map.insert(key.clone(), drifted_seg);
+        assert!(check_observed_v4_route(&desired, 5, &map).is_err());
+        // MTU drift caught
+        let mut drifted_mtu = base_obs;
+        drifted_mtu.mtu = Some(1380);
+        map.insert(key, drifted_mtu);
+        assert!(check_observed_v4_route(&desired, 5, &map).is_err());
     }
 }

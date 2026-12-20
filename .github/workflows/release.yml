@@ -413,7 +413,7 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [publish]
+    needs: [publish, pages-repo]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: crates-io
@@ -424,10 +424,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: publish-crates
 
       - name: Authenticate with crates.io (OIDC)
         id: auth
