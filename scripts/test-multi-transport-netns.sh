@@ -234,6 +234,7 @@ probe_port = 52010
 metrics_bind = "127.0.0.1:19581"
 psk_hex = "${PSK}"
 probe_interval_ms = 50
+mtu_interval_s = 10
 lsa_interval_s = 1
 lsa_ttl_s = 10
 
@@ -293,6 +294,7 @@ probe_port = 52010
 metrics_bind = "127.0.0.1:19582"
 psk_hex = "${PSK}"
 probe_interval_ms = 50
+mtu_interval_s = 10
 lsa_interval_s = 1
 lsa_ttl_s = 10
 
@@ -424,14 +426,15 @@ PY
 ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
 echo "PASS [MT-3]: Failover to wg-t1 in ${fo_ms} ms with logical link_down=false and uninterrupted forwarding."
 
-echo "=== [MT-3b] Silent blackholed primary underlay (wg-t1 stays UP) > lsa_ttl_s=10s (Opus P0-1 + P1-1) ==="
+echo "=== [MT-3b] Silent blackholed primary underlay (wg-t1 stays UP) > 3x mtu_interval_s & > lsa_ttl_s (Opus P0-1 + P1-1) ==="
 ip -n "$NS_A" link set wg-t2 up
 sleep 3
 # Blackhole IPv4 underlay completely while wg-t1 remains UP/RUNNING on both nodes.
 tc -n "$NS_A" qdisc replace dev u4-a root netem loss 100%
 tc -n "$NS_B" qdisc replace dev u4-b root netem loss 100%
-# Wait 13 s (> lsa_ttl_s=10 s) so control frames MUST traverse wg-t2 and reference splice MUST hold.
-sleep 13
+# Wait 35 s (> 3 * mtu_interval_s=10s AND > lsa_ttl_s=10s) so control frames traverse wg-t2,
+# reference splice holds, and MTU binary search is NOT poisoned by outage timeouts.
+sleep 35
 nh_a_bh="$(ip -n "$NS_A" -6 nexthop show)"
 nh_b_bh="$(ip -n "$NS_B" -6 nexthop show)"
 grep -q 'dev wg-t2.*proto 199' <<<"$nh_a_bh" || { echo "FAIL: Node A did not steer to wg-t2 under primary blackhole"; echo "$nh_a_bh"; exit 1; }
@@ -450,16 +453,19 @@ for port, name in [(19581, "A"), (19582, "B")]:
     assert splice_lines and int(splice_lines[0].split()[1]) >= 1, f"{name} missing reference splice: {splice_lines}"
 PY
 ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
-echo "PASS [MT-3b]: Control plane, gauge splice, and 1360 B MTU survived 13s silent primary blackhole (>lsa_ttl_s)."
+echo "PASS [MT-3b]: Control plane, gauge splice, and 1360 B MTU survived 35s silent primary blackhole (>3x mtu_interval_s)."
 
-echo "=== [MT-3c] Primary recovery/unsplice + wg-t1 admin-down/up flap repairs proto 4 fallback (Opus P1-2) ==="
+echo "=== [MT-3c] Primary recovery/unsplice, post-recovery MTU stability & wg-t1 flap proto 4 self-heal (Opus P1-1 + P1-2) ==="
 tc -n "$NS_A" qdisc replace dev u4-a root netem delay 40ms
 tc -n "$NS_B" qdisc replace dev u4-b root netem delay 10ms
-sleep 6
+# Wait 14 s (> 1 full mtu_interval_s=10s after recovery) and verify MTU NEVER cascades to 1280 B on recovery!
+sleep 14
 python3 - <<'PY'
-import urllib.request
+import json, urllib.request
 for port, name in [(19581, "A"), (19582, "B")]:
+    p = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/paths", timeout=2).read())
     m = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2).read().decode()
+    assert p and p[0]["inner_mtu"] == 1360, f"{name} MTU cascaded from 1360 after primary recovery: {p}"
     splice_lines = [l for l in m.splitlines() if l.startswith("te_transport_reference_splice_total ")]
     assert splice_lines and int(splice_lines[0].split()[1]) >= 2, f"{name} did not unsplice on primary recovery: {splice_lines}"
 PY

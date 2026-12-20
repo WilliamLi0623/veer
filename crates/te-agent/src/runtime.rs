@@ -2350,6 +2350,13 @@ pub(crate) fn run_agent(
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
                             let key = (adj.peer_id, tx_cfg.id);
+                            // Opus re-audit P1: never run DF MTU binary search on a down/silent
+                            // transport, or prolonged outages shrink high_mtu down to 1280 B.
+                            if down_tx_ifaces.contains(&key)
+                                || incoming.get(&key).is_some_and(|s| s.link_down)
+                            {
+                                continue;
+                            }
                             let st = mtu_states.get_mut(&key).unwrap();
                             run_mtu_probe_for_transport(
                                 &adj_sockets[&key],
@@ -2390,6 +2397,11 @@ pub(crate) fn run_agent(
                         for adj in &cfg.probe.adjacencies {
                             for tx_cfg in adj.resolved_transports() {
                                 let key = (adj.peer_id, tx_cfg.id);
+                                if down_tx_ifaces.contains(&key)
+                                    || incoming.get(&key).is_some_and(|s| s.link_down)
+                                {
+                                    continue;
+                                }
                                 let st = mtu_states.get_mut(&key).unwrap();
                                 if !st.verified {
                                     run_mtu_probe_for_transport(

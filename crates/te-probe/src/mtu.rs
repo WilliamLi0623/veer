@@ -101,6 +101,15 @@ impl MtuState {
         }
     }
 
+    /// Resets the binary-search upper bound and pending miss counter when a transport recovers
+    /// from `link_down`, preventing outage-time timeouts from pinning the post-recovery probe at
+    /// 1280 B and cascading logical edge MTU downward.
+    pub fn reset_search_on_recovery(&mut self) {
+        self.high_mtu = self.configured_mtu;
+        self.pending_ack = false;
+        self.consecutive_misses = 0;
+    }
+
     /// Handles a synchronous local `EMSGSIZE` from `send_to` during a DF MTU probe.
     ///
     /// Invalidates any previously verified MTU that now exceeds `failed_l3 - 1` so runtime
@@ -372,5 +381,11 @@ mod tests {
         st.on_miss();
         assert!(!st.verified);
         assert_eq!(st.effective_mtu, 1280);
+
+        // Recovery resets search window back to configured_mtu so next probe checks full MTU first.
+        st.reset_search_on_recovery();
+        assert_eq!(st.high_mtu, 1420);
+        assert_eq!(st.consecutive_misses, 0);
+        assert_eq!(st.next_probe_l3_mtu(), 1420);
     }
 }
