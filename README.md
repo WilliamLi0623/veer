@@ -43,7 +43,7 @@ sudo ./demo/run.sh        # 3 ephemeral netns, adds +80 ms to B -> A only
 ```
 
 <p align="center">
-  <img src="docs/assets/demo-preview.svg" width="760" alt="Terminal preview from an earlier demo run">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="Real terminal output from sudo ./demo/run.sh on Linux 7.0.14">
 </p>
 
 Requires **Linux `>= 6.12`** with SRv6 `next-csid` enabled (**Debian 13**, **Fedora 41+**, and **Arch Linux** work out of the box; **Ubuntu 24.04** ships kernel `6.8` by default and needs `linux-generic-hwe-24.04`). On macOS or Windows, use [`demo/lima.yaml`](demo/lima.yaml). See [`demo/README.md`](demo/README.md) for details.
@@ -79,7 +79,7 @@ Without synchronized clocks, **absolute** one-way delay is mathematically uniden
 | :--- | :--- | :--- |
 | **Same-src / same-dst path differences** | Gauge potentials telescope and cancel out | Path selection (strictly clock-independent, even under permanent static asymmetry) |
 | **Directed cycle sums** | Gauge potentials cancel around any closed cycle | Consistency checks and negative-cycle detection |
-| **Displayed `A->B` vs `B->A` change** | Measured against the 2-hour rolling lower-envelope baseline | Reliable shortly after a shift; a sustained step lasting 10-40+ minutes is gradually absorbed into the rolling baseline (affecting displayed per-direction numbers, not path comparison) |
+| **Displayed `A->B` vs `B->A` change** | RTT-gated `(offset, drift)` gauge model + 24-hour exact-timestamp baseline | Accurate across sustained steps in synthetic clock tests (`<= 2.2 ms` max steady error); carries an explicit `attribution_valid` horizon (`1 h` when disconnected from quiet anchor) and `gauge_inconsistency_ms` alert (`cargo run --release -p veer-clock-harness -- --assert`) |
 | **Absolute one-way delay** | Baseline-anchored gauge estimate | Only as accurate as the symmetric-baseline assumption |
 | **RTT** | Independent 4-timestamp echo | Non-tautological cross-check of the gauge solution |
 | **Loss & jitter** | Per direction, directly | Directly observed |
@@ -119,7 +119,7 @@ The clock-offset cancellation insight itself is not new: it appears in [`Kusakab
 - **Flex-Algo (RFC 9350 semantics), Asymmetric TI-LFA (Option A1), and kernel `wireguard.ko` NAT traversal (`v0.2.x`):** integrated into `veerd` behind explicit config and capability gates (stale-destination Flex-Algo route withdrawal and CI kernel integration remain pending; see [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md))
 - **3 TE Colors & damping:** event-driven `RTMGRP_LINK`, urgent LSAs, and `20 ms` S-BFD keepalives (author-reported lab failover figures in [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown); raw logs are not archived in-repo)
 - **eBPF/TCX classifier:** loaded/attached via `scripts/ebpf/attach-ebpf.sh` (`bpftool`); `veerd` / `veerctl` perform pure-Rust `SYS_bpf` `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot rule map updates, and per-CPU counter reads
-- **Tiny static footprint (`v0.2.1`):** `veerd` `~1.94 MiB` (`x86_64`, `< 2.0 MiB` CI gate) / `~1.57 MiB` (`aarch64`), `veerctl` `~0.85 MiB` (`x86_64`, `< 1.2 MiB` CI gate) / `~0.74 MiB` (`aarch64`), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
+- **Tiny static footprint (`v0.2.1`):** `veerd` `~1.96 MiB` (`x86_64`, `< 2.0 MiB` CI gate) / `~1.57 MiB` (`aarch64`), `veerctl` `~0.85 MiB` (`x86_64`, `< 1.2 MiB` CI gate) / `~0.74 MiB` (`aarch64`), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
 - **Scoped rollback:** `veerd --rollback` removes policy routes and rules tagged with `veer`'s configured `route_proto` (and Flex-Algo protos), intentionally preserving `RTPROT_STATIC` neighbor locator routes and underlay interfaces
 - **Observability:** Prometheus metrics, 3 alerting rules, Grafana Geomap dashboard, and VictoriaLogs event shipper
 - **Packaging:** signed `deb` / `rpm` / `apk` / `archlinux` (`amd64` & `arm64`) with SELinux guidance
