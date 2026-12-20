@@ -394,11 +394,22 @@ pub(crate) async fn handle_rx_frame(
                         .iter()
                         .find(|a| a.peer_id == pc.origin)
                         .and_then(|a| {
-                            let pk_s = a.wg_public_key.as_deref()?;
-                            let pk = te_common::parse_wg_key_32(pk_s).ok()?;
-                            let dev = client.get_device(&a.iface).ok()?;
-                            let peer = dev.peers.get(&pk)?;
-                            Some((dev.public_key, peer.endpoint, peer.last_handshake_age_s, pk_s.to_string()))
+                            for tx in a.resolved_transports() {
+                                let Some(pk_s) = tx.wg_public_key.as_deref() else { continue };
+                                let Ok(pk) = te_common::parse_wg_key_32(pk_s) else { continue };
+                                if te_common::wg_pubkey_hash16(&pk) != pc.initiator_pubkey_hash {
+                                    continue;
+                                }
+                                let dev = client.get_device(&tx.iface).ok()?;
+                                let peer = dev.peers.get(&pk)?;
+                                return Some((
+                                    dev.public_key,
+                                    peer.endpoint,
+                                    peer.last_handshake_age_s,
+                                    pk_s.to_string(),
+                                ));
+                            }
+                            None
                         })
                         .unwrap_or((None, None, None, String::new()));
                     if let Some((ifname, pk, ep)) = ctx.wg_nat.validate_inbound_punch(

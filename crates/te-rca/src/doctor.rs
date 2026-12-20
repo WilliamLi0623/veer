@@ -258,8 +258,8 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     // 12. Pinned eBPF map ABI check
     checks.push(check_pinned_bpf_abi(loaded_cfg.as_ref()));
 
-    // 13. Static multi-transport adjacency config checks (v0.4.0 PR 0)
-    checks.push(check_multi_transport_static(loaded_cfg.as_ref()));
+    // 13. Multi-transport adjacency config & live netns checks (v0.4.0)
+    checks.push(check_multi_transport(ns_handle.as_ref(), loaded_cfg.as_ref()));
 
     let summary = summarize_checks(&checks);
     DoctorReport {
@@ -684,7 +684,17 @@ fn check_netns_sysctls(
             };
         };
         let adj_ifaces: Vec<String> = cfg
-            .map(|c| c.probe.adjacencies.iter().map(|a| a.iface.clone()).collect())
+            .map(|c| {
+                let mut v = Vec::new();
+                for a in &c.probe.adjacencies {
+                    for tx in a.resolved_transports() {
+                        if !v.contains(&tx.iface) {
+                            v.push(tx.iface);
+                        }
+                    }
+                }
+                v
+            })
             .unwrap_or_default();
         let need_mpls = cfg.is_some_and(|c| {
             c.default_backend == DataplaneKind::SrMpls
@@ -716,6 +726,12 @@ fn check_netns_sysctls(
                 let path = format!("/proc/sys/net/ipv6/conf/{ifn}/seg6_enabled");
                 if read_s(&path).as_deref() != Some("1") {
                     fails.push(format!("net.ipv6.conf.{ifn}.seg6_enabled != 1"));
+                }
+                let rpf_path = format!("/proc/sys/net/ipv4/conf/{ifn}/rp_filter");
+                if read_s(&rpf_path).as_deref() == Some("1") {
+                    warns.push(format!(
+                        "net.ipv4.conf.{ifn}.rp_filter=1 (strict RPF breaks asymmetric return paths; recommend 0 or 2)"
+                    ));
                 }
             }
             if need_mpls {
@@ -1245,31 +1261,35 @@ fn check_mtu_overhead(
 
     let mut warns = Vec::new();
     let mut min_inner = u16::MAX;
+    let mut total_checked = 0usize;
     for adj in &c.probe.adjacencies {
-        let eff_base = if let Some(&real_mtu) = iface_mtus.get(&adj.iface) {
-            if real_mtu < adj.configured_mtu as u32 {
+        for tx in adj.resolved_transports() {
+            total_checked += 1;
+            let eff_base = if let Some(&real_mtu) = iface_mtus.get(&tx.iface) {
+                if real_mtu < tx.configured_mtu as u32 {
+                    warns.push(format!(
+                        "iface '{}' real MTU {} < configured_mtu {}",
+                        tx.iface, real_mtu, tx.configured_mtu
+                    ));
+                }
+                (real_mtu as u16).min(tx.configured_mtu)
+            } else {
+                tx.configured_mtu
+            };
+            let inner = eff_base.saturating_sub(worst_oh);
+            if inner < min_inner {
+                min_inner = inner;
+            }
+            if inner < 1280 {
                 warns.push(format!(
-                    "iface '{}' real MTU {} < configured_mtu {}",
-                    adj.iface, real_mtu, adj.configured_mtu
+                    "iface '{}' worst-case inner MTU {} B < 1280 B (base={}, {} max-hop overhead={} B)",
+                    tx.iface,
+                    inner,
+                    eff_base,
+                    c.default_backend.as_str(),
+                    worst_oh
                 ));
             }
-            (real_mtu as u16).min(adj.configured_mtu)
-        } else {
-            adj.configured_mtu
-        };
-        let inner = eff_base.saturating_sub(worst_oh);
-        if inner < min_inner {
-            min_inner = inner;
-        }
-        if inner < 1280 {
-            warns.push(format!(
-                "iface '{}' worst-case inner MTU {} B < 1280 B (base={}, {} max-hop overhead={} B)",
-                adj.iface,
-                inner,
-                eff_base,
-                c.default_backend.as_str(),
-                worst_oh
-            ));
         }
     }
     if !warns.is_empty() {
@@ -1286,7 +1306,7 @@ fn check_mtu_overhead(
             name: "Underlay MTU & encap overhead",
             status: CheckStatus::Pass,
             detail: format!(
-                "{} adjacencies checked ({} worst-case overhead={} B, min inner MTU={} B)",
+                "{} adjacencies ({total_checked} transport(s)) checked ({} worst-case overhead={} B, min inner MTU={} B)",
                 c.probe.adjacencies.len(),
                 c.default_backend.as_str(),
                 worst_oh,
@@ -1360,7 +1380,62 @@ fn check_pinned_bpf_abi(cfg: Option<&AgentConfig>) -> DoctorCheck {
     }
 }
 
-fn check_multi_transport_static(cfg: Option<&AgentConfig>) -> DoctorCheck {
+/// Detects nftables / firewalld IPv6 reverse-path filter expressions (`fib saddr ... oif`)
+/// that drop asymmetric dual-stack SRv6 return packets arriving on a different WG device.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn detect_nft_ipv6_rpfilter(ruleset: &str) -> bool {
+    for line in ruleset.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("fib") && low.contains("saddr") && low.contains("oif") && low.contains("drop") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true iff `allowed_ips` contains an IPv6 CIDR covering `block/block_len` (e.g. `::/0` or `fd7e:7e00::/32`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn allowed_ips_covers_v6_block(
+    allowed_ips: &[(std::net::IpAddr, u8)],
+    block: std::net::Ipv6Addr,
+    block_len: u8,
+) -> bool {
+    let target = u128::from(block);
+    for &(ip, plen) in allowed_ips {
+        let std::net::IpAddr::V6(v6) = ip else {
+            continue;
+        };
+        if plen > block_len {
+            continue;
+        }
+        if plen == 0 {
+            return true;
+        }
+        let mask = !0u128 << (128 - plen);
+        if (u128::from(v6) & mask) == (target & mask) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether an observed WireGuard endpoint address family matches the configured `underlay` tag.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn endpoint_matches_underlay(
+    ep: std::net::SocketAddr,
+    underlay: te_common::UnderlayFamily,
+) -> bool {
+    match underlay {
+        te_common::UnderlayFamily::Unknown => true,
+        te_common::UnderlayFamily::Ipv4 => ep.is_ipv4(),
+        te_common::UnderlayFamily::Ipv6 => ep.is_ipv6(),
+    }
+}
+
+fn check_multi_transport(
+    ns_handle: Option<&te_common::NetnsHandle>,
+    cfg: Option<&AgentConfig>,
+) -> DoctorCheck {
     let Some(c) = cfg else {
         return DoctorCheck {
             id: "multi_transport_config",
@@ -1402,11 +1477,6 @@ fn check_multi_transport_static(cfg: Option<&AgentConfig>) -> DoctorCheck {
     }
     for adj in &multi_adjs {
         let resolved = adj.resolved_transports();
-        let min_mtu = resolved.iter().map(|t| t.configured_mtu).min().unwrap_or(adj.configured_mtu);
-        let max_mtu = resolved.iter().map(|t| t.configured_mtu).max().unwrap_or(adj.configured_mtu);
-        if max_mtu > min_mtu {
-            // Informational only unless Flex/per-direction lacks addr6
-        }
         if !c.flex_algos.is_empty()
             && adj.transport_mode != te_common::TransportMode::PrimaryOnly
             && resolved.iter().any(|t| t.remote_addr6.is_none())
@@ -1418,6 +1488,60 @@ fn check_multi_transport_static(cfg: Option<&AgentConfig>) -> DoctorCheck {
             ));
         }
     }
+
+    #[cfg(target_os = "linux")]
+    if let Some(ns) = ns_handle {
+        // 1) Check nftables inside target netns for IPv6 rpfilter rules that break asymmetric dual-stack.
+        if let Ok(Ok(out)) = ns.run(|| {
+            std::process::Command::new("nft")
+                .args(["list", "ruleset"])
+                .output()
+        }) {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if detect_nft_ipv6_rpfilter(&text) {
+                    warnings.push(
+                        "nftables IPv6 rpfilter rule (fib saddr ... oif drop) detected in netns; asymmetric dual-stack return traffic will be dropped"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        // 2) Cross-check WireGuard AllowedIPs (SRv6 tunsrc coverage) & endpoint family vs underlay tag.
+        if let Ok(mut wg) = te_dataplane::WgNetlinkClient::open_with_handle(ns) {
+            let usid_block = te_dataplane::format_v6_block_32(&c.usid_prefix).ok();
+            for adj in &multi_adjs {
+                for tx in adj.resolved_transports() {
+                    if let Ok(dev) = wg.get_device(&tx.iface) {
+                        for peer in dev.peers.values() {
+                            if let Some(ep) = peer.endpoint {
+                                if !endpoint_matches_underlay(ep, tx.underlay) {
+                                    warnings.push(format!(
+                                        "peer {} transport {} ('{}') declares underlay={} but live WG endpoint family mismatches",
+                                        adj.peer_id,
+                                        tx.id,
+                                        tx.iface,
+                                        tx.underlay.as_str()
+                                    ));
+                                }
+                            }
+                            if let Some((blk, blen)) = usid_block {
+                                if !allowed_ips_covers_v6_block(&peer.allowed_ips, blk, blen) {
+                                    warnings.push(format!(
+                                        "peer {} transport {} ('{}') WG AllowedIPs does not cover SRv6 block {blk}/{blen} (recommend ::/0)",
+                                        adj.peer_id, tx.id, tx.iface
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ns_handle;
+
     if warnings.is_empty() {
         DoctorCheck {
             id: "multi_transport_config",
@@ -1436,7 +1560,7 @@ fn check_multi_transport_static(cfg: Option<&AgentConfig>) -> DoctorCheck {
             status: CheckStatus::Warn,
             detail: warnings.join("; "),
             remediation: Some(
-                "Add ULA/GUA remote_addr6 on every transport when combining Flex-Algo with multi-transport; use srv6-usid/srv6-full for multi-transport policies"
+                "Disable IPv6 rpfilter inside target netns, ensure WG AllowedIPs covers ::/0 (or SRv6 uSID block), align underlay tags with WG endpoint families, and add remote_addr6 when using Flex-Algo"
                     .to_string(),
             ),
         }
@@ -1551,7 +1675,7 @@ configured_mtu = 1400
 underlay = "ipv6"
 "#;
         let cfg = AgentConfig::from_toml_str(ok_toml).unwrap();
-        let chk = check_multi_transport_static(Some(&cfg));
+        let chk = check_multi_transport(None, Some(&cfg));
         assert_eq!(chk.status, CheckStatus::Pass);
 
         // Missing remote_addr6 with flex_algos triggers Warn.
@@ -1560,7 +1684,43 @@ underlay = "ipv6"
             ok_toml.replace("remote_addr6 = \"fd7e:7e01:212::2\"\n", "")
         );
         let warn_cfg = AgentConfig::from_toml_str(&warn_toml).unwrap();
-        let warn_chk = check_multi_transport_static(Some(&warn_cfg));
+        let warn_chk = check_multi_transport(None, Some(&warn_cfg));
         assert_eq!(warn_chk.status, CheckStatus::Warn);
+
+        // Helper tests for nft IPv6 rpfilter, AllowedIPs coverage, and endpoint family match.
+        assert!(detect_nft_ipv6_rpfilter(
+            "table inet filter { chain prerouting { fib saddr . iif oif missing drop } }"
+        ));
+        assert!(!detect_nft_ipv6_rpfilter("table inet filter { chain input { accept } }"));
+
+        let blk: std::net::Ipv6Addr = "fd7e:7e00::".parse().unwrap();
+        assert!(allowed_ips_covers_v6_block(
+            &[(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)],
+            blk,
+            32
+        ));
+        assert!(allowed_ips_covers_v6_block(
+            &[(std::net::IpAddr::V6(blk), 32)],
+            blk,
+            32
+        ));
+        assert!(!allowed_ips_covers_v6_block(
+            &[(std::net::IpAddr::V6("fd7e:7e00:1::".parse().unwrap()), 48)],
+            blk,
+            32
+        ));
+
+        assert!(endpoint_matches_underlay(
+            "198.51.100.1:51900".parse().unwrap(),
+            te_common::UnderlayFamily::Ipv4
+        ));
+        assert!(!endpoint_matches_underlay(
+            "198.51.100.1:51900".parse().unwrap(),
+            te_common::UnderlayFamily::Ipv6
+        ));
+        assert!(endpoint_matches_underlay(
+            "[2001:db8::1]:51900".parse().unwrap(),
+            te_common::UnderlayFamily::Ipv6
+        ));
     }
 }

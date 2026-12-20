@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use te_common::{
     encode_endpoint_observe_with_key, encode_punch_coord_with_key, parse_wg_key_32,
     wg_pubkey_hash16, AgentConfig, EndpointObservePacket, FloodDb, NatRole, NodeId,
-    PunchCoordPacket, LSA_CAP_WG_NAT,
+    PunchCoordPacket, UnderlayFamily, LSA_CAP_WG_NAT,
 };
 use te_dataplane::{WgDeviceInfo, WgNetlinkClient};
 use te_probe::lsa::LsaDb;
@@ -105,18 +105,29 @@ fn reflector_ip_hash12(node_id: NodeId, ip: IpAddr) -> [u8; 12] {
     out
 }
 
+fn ip_matches_underlay(ip: IpAddr, family: UnderlayFamily) -> bool {
+    match family {
+        UnderlayFamily::Unknown => true,
+        UnderlayFamily::Ipv4 => ip.is_ipv4(),
+        UnderlayFamily::Ipv6 => ip.is_ipv6(),
+    }
+}
+
 pub(crate) struct WgNatRuntime {
-    pub(crate) observations: FloodDb<NodeId, EndpointObservePacket>,
-    /// Keyed by `(origin, dst_node)` to prevent unbounded cardinality exhaustion (Opus P1-11).
-    pub(crate) punch_seen: FloodDb<NodeId, PunchCoordPacket>,
+    /// Keyed by `(origin, (target_node, pubkey_hash))` so multi-transport peers with distinct
+    /// per-transport WireGuard keys never overwrite each other's reflector observations.
+    pub(crate) observations: FloodDb<(NodeId, [u8; 16]), EndpointObservePacket>,
+    /// Keyed by `(origin, (dst_node, initiator_pubkey_hash))` to isolate per-transport punches
+    /// while remaining bounded against cardinality exhaustion.
+    pub(crate) punch_seen: FloodDb<(NodeId, [u8; 16]), PunchCoordPacket>,
     obs_seq: u64,
     punch_seq: u64,
     punch_id_seq: u64,
-    last_obs_sent: BTreeMap<NodeId, (u64, SocketAddr)>,
-    last_punch_s: BTreeMap<NodeId, u64>,
-    punch_backoff_idx: BTreeMap<NodeId, usize>,
-    last_consensus_ep: BTreeMap<NodeId, SocketAddr>,
-    punch_window_counts: BTreeMap<NodeId, (u64, u32)>,
+    last_obs_sent: BTreeMap<(NodeId, String), (u64, SocketAddr)>,
+    last_punch_s: BTreeMap<(NodeId, String), u64>,
+    punch_backoff_idx: BTreeMap<(NodeId, String), usize>,
+    last_consensus_ep: BTreeMap<(NodeId, String), SocketAddr>,
+    punch_window_counts: BTreeMap<(NodeId, String), (u64, u32)>,
     saved_originals: BTreeMap<String, SocketAddr>,
     state_load_error: Option<String>,
     pub(crate) punch_attempts: u64,
@@ -187,7 +198,7 @@ impl WgNatRuntime {
     pub(crate) fn accept_observe(&mut self, pkt: &EndpointObservePacket, now_ns: i64) -> bool {
         self.observations.accept(
             pkt.origin,
-            pkt.target_node,
+            (pkt.target_node, pkt.pubkey_hash),
             pkt.boot_epoch,
             pkt.seq,
             *pkt,
@@ -198,7 +209,7 @@ impl WgNatRuntime {
     pub(crate) fn accept_punch_coord(&mut self, pkt: &PunchCoordPacket, now_ns: i64) -> bool {
         self.punch_seen.accept(
             pkt.origin,
-            pkt.dst_node,
+            (pkt.dst_node, pkt.initiator_pubkey_hash),
             pkt.boot_epoch,
             pkt.seq,
             *pkt,
@@ -211,15 +222,17 @@ impl WgNatRuntime {
         self.punch_seen.expire(now_ns);
     }
 
-    /// Requires at least 2 distinct reflectors (by `reflector_ip_hash`) matching `expected_pk_hash`.
-    /// Same IP + identical port => `ConeEim`; same IP + differing ports => `Symmetric`.
+    /// Requires at least 2 distinct reflectors (by `reflector_ip_hash`) matching `expected_pk_hash`
+    /// and `underlay` address family. Same IP + identical port => `ConeEim`; same IP + differing
+    /// ports => `Symmetric`.
     pub(crate) fn classify_and_consensus(
         &self,
         target: NodeId,
         expected_pk_hash: [u8; 16],
+        underlay: UnderlayFamily,
     ) -> (NatClassification, Option<SocketAddr>, usize) {
         let mut by_reflector: BTreeMap<[u8; 12], SocketAddr> = BTreeMap::new();
-        for (&(_, t), pkt) in self.observations.iter() {
+        for (&(_, (t, _)), pkt) in self.observations.iter() {
             if t != target {
                 continue;
             }
@@ -227,6 +240,9 @@ impl WgNatRuntime {
                 continue;
             }
             if pkt.pubkey_hash != expected_pk_hash {
+                continue;
+            }
+            if !ip_matches_underlay(pkt.observed_ip, underlay) {
                 continue;
             }
             let ep = SocketAddr::from((pkt.observed_ip, pkt.observed_port));
@@ -257,16 +273,25 @@ impl WgNatRuntime {
         }
     }
 
-    fn check_and_record_punch_rate(&mut self, peer: NodeId, mono_s: u64) -> bool {
-        if let Some(&prev_ep_s) = self.last_punch_s.get(&peer) {
-            let step_idx = self.punch_backoff_idx.get(&peer).copied().unwrap_or(1).saturating_sub(1);
+    fn check_and_record_punch_rate(&mut self, peer: NodeId, iface: &str, mono_s: u64) -> bool {
+        let key = (peer, iface.to_string());
+        if let Some(&prev_ep_s) = self.last_punch_s.get(&key) {
+            let step_idx = self
+                .punch_backoff_idx
+                .get(&key)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1);
             let base = PUNCH_BACKOFF_STEPS_S[step_idx.min(PUNCH_BACKOFF_STEPS_S.len() - 1)];
             let jitter = (peer.get() as u64) % 5;
             if mono_s < prev_ep_s.saturating_add(base + jitter) {
                 return false;
             }
         }
-        let entry = self.punch_window_counts.entry(peer).or_insert((mono_s, 0));
+        let entry = self
+            .punch_window_counts
+            .entry(key.clone())
+            .or_insert((mono_s, 0));
         if mono_s.saturating_sub(entry.0) >= PUNCH_RATE_WINDOW_S {
             *entry = (mono_s, 0);
         }
@@ -274,10 +299,10 @@ impl WgNatRuntime {
             return false;
         }
         entry.1 += 1;
-        self.last_punch_s.insert(peer, mono_s);
-        let next_idx = (self.punch_backoff_idx.get(&peer).copied().unwrap_or(0) + 1)
+        self.last_punch_s.insert(key.clone(), mono_s);
+        let next_idx = (self.punch_backoff_idx.get(&key).copied().unwrap_or(0) + 1)
             .min(PUNCH_BACKOFF_STEPS_S.len());
-        self.punch_backoff_idx.insert(peer, next_idx);
+        self.punch_backoff_idx.insert(key, next_idx);
         true
     }
 
@@ -390,7 +415,9 @@ impl WgNatRuntime {
         } else {
             let mut uniq = BTreeSet::new();
             for adj in &cfg.probe.adjacencies {
-                uniq.insert(adj.iface.clone());
+                for tx in adj.resolved_transports() {
+                    uniq.insert(tx.iface);
+                }
             }
             uniq.into_iter().collect()
         };
@@ -406,44 +433,47 @@ impl WgNatRuntime {
         let ttl = cfg.lsa_flood_ttl.clamp(1, 16);
         let mut out = Vec::new();
         for adj in &cfg.probe.adjacencies {
-            if adj.peer_nat_role != NatRole::NatDynamic {
-                continue;
-            }
-            let Some(ref pk_str) = adj.wg_public_key else { continue };
-            let Ok(pk) = parse_wg_key_32(pk_str) else { continue };
-            let Some(dev) = dev_map.get(&adj.iface) else { continue };
-            let Some(peer) = dev.peers.get(&pk) else { continue };
-            let Some(ep) = peer.endpoint else { continue };
-            let Some(age_s) = peer.last_handshake_age_s else { continue };
-            if age_s > OBS_MAX_HANDSHAKE_AGE_S {
-                continue;
-            }
-            let due = match self.last_obs_sent.get(&adj.peer_id).copied() {
-                None => true,
-                Some((prev_s, prev_ep)) => {
-                    let elapsed = mono_s.saturating_sub(prev_s);
-                    (prev_ep != ep && elapsed >= OBS_DAMP_S) || elapsed >= OBS_HEARTBEAT_S
+            for tx in adj.resolved_transports() {
+                if tx.peer_nat_role != NatRole::NatDynamic {
+                    continue;
                 }
-            };
-            if !due {
-                continue;
-            }
-            self.last_obs_sent.insert(adj.peer_id, (mono_s, ep));
-            self.obs_seq += 1;
-            let pkt = EndpointObservePacket {
-                origin: cfg.probe.node_id,
-                ttl,
-                target_node: adj.peer_id,
-                boot_epoch,
-                seq: self.obs_seq,
-                observed_ip: ep.ip(),
-                observed_port: ep.port(),
-                handshake_age_s: age_s.min(u16::MAX as u32) as u16,
-                pubkey_hash: wg_pubkey_hash16(&pk),
-                reflector_ip_hash: reflector_ip_hash12(cfg.probe.node_id, IpAddr::V4(adj.local_addr)),
-            };
-            if let Ok(wire) = encode_endpoint_observe_with_key(&pkt, my_auth_key) {
-                out.push(wire);
+                let Some(ref pk_str) = tx.wg_public_key else { continue };
+                let Ok(pk) = parse_wg_key_32(pk_str) else { continue };
+                let Some(dev) = dev_map.get(&tx.iface) else { continue };
+                let Some(peer) = dev.peers.get(&pk) else { continue };
+                let Some(ep) = peer.endpoint else { continue };
+                let Some(age_s) = peer.last_handshake_age_s else { continue };
+                if age_s > OBS_MAX_HANDSHAKE_AGE_S {
+                    continue;
+                }
+                let obs_key = (adj.peer_id, tx.iface.clone());
+                let due = match self.last_obs_sent.get(&obs_key).copied() {
+                    None => true,
+                    Some((prev_s, prev_ep)) => {
+                        let elapsed = mono_s.saturating_sub(prev_s);
+                        (prev_ep != ep && elapsed >= OBS_DAMP_S) || elapsed >= OBS_HEARTBEAT_S
+                    }
+                };
+                if !due {
+                    continue;
+                }
+                self.last_obs_sent.insert(obs_key, (mono_s, ep));
+                self.obs_seq += 1;
+                let pkt = EndpointObservePacket {
+                    origin: cfg.probe.node_id,
+                    ttl,
+                    target_node: adj.peer_id,
+                    boot_epoch,
+                    seq: self.obs_seq,
+                    observed_ip: ep.ip(),
+                    observed_port: ep.port(),
+                    handshake_age_s: age_s.min(u16::MAX as u32) as u16,
+                    pubkey_hash: wg_pubkey_hash16(&pk),
+                    reflector_ip_hash: reflector_ip_hash12(cfg.probe.node_id, IpAddr::V4(tx.local_addr)),
+                };
+                if let Ok(wire) = encode_endpoint_observe_with_key(&pkt, my_auth_key) {
+                    out.push(wire);
+                }
             }
         }
         out
@@ -497,8 +527,10 @@ impl WgNatRuntime {
         if let Some(ref mut client) = client_opt {
             let mut uniq = BTreeSet::new();
             for adj in &cfg.probe.adjacencies {
-                if adj.wg_public_key.is_some() {
-                    uniq.insert(adj.iface.clone());
+                for tx in adj.resolved_transports() {
+                    if tx.wg_public_key.is_some() {
+                        uniq.insert(tx.iface);
+                    }
                 }
             }
             for ifname in uniq {
@@ -516,96 +548,106 @@ impl WgNatRuntime {
         let mut snaps = Vec::with_capacity(cfg.probe.adjacencies.len());
 
         for adj in &cfg.probe.adjacencies {
-            let mut nat_type = if adj.peer_nat_role == NatRole::StaticPublic {
-                NatClassification::StaticPublic
-            } else {
-                NatClassification::Unknown
-            };
-            let mut reflector_count = 0usize;
-            let mut kernel_ep = None;
-            let mut hs_age = None;
-            let mut rx_b = 0u64;
-            let mut tx_b = 0u64;
+            for tx in adj.resolved_transports() {
+                let mut nat_type = if tx.peer_nat_role == NatRole::StaticPublic {
+                    NatClassification::StaticPublic
+                } else {
+                    NatClassification::Unknown
+                };
+                let mut reflector_count = 0usize;
+                let mut kernel_ep = None;
+                let mut hs_age = None;
+                let mut rx_b = 0u64;
+                let mut tx_b = 0u64;
+                let scope_key = (adj.peer_id, tx.iface.clone());
 
-            if let Some(ref pk_str) = adj.wg_public_key {
-                if let Ok(pk) = parse_wg_key_32(pk_str) {
-                    let pk_hash = wg_pubkey_hash16(&pk);
-                    let peer_observed = dev_cache.get(&adj.iface).and_then(|d| d.peers.get(&pk));
-                    if let Some(peer) = peer_observed {
-                        kernel_ep = peer.endpoint;
-                        hs_age = peer.last_handshake_age_s;
-                        rx_b = peer.rx_bytes;
-                        tx_b = peer.tx_bytes;
-                    }
-                    if adj.peer_nat_role == NatRole::NatDynamic {
-                        let (cls, consensus_ep, rcnt) = self.classify_and_consensus(adj.peer_id, pk_hash);
-                        nat_type = cls;
-                        reflector_count = rcnt;
-                        // Reset backoff when peer endpoint changed (roaming).
-                        if let Some(ep) = consensus_ep {
-                            if self.last_consensus_ep.insert(adj.peer_id, ep) != Some(ep) {
-                                self.punch_backoff_idx.remove(&adj.peer_id);
-                            }
+                if let Some(ref pk_str) = tx.wg_public_key {
+                    if let Ok(pk) = parse_wg_key_32(pk_str) {
+                        let pk_hash = wg_pubkey_hash16(&pk);
+                        let peer_observed = dev_cache.get(&tx.iface).and_then(|d| d.peers.get(&pk));
+                        if let Some(peer) = peer_observed {
+                            kernel_ep = peer.endpoint;
+                            hs_age = peer.last_handshake_age_s;
+                            rx_b = peer.rx_bytes;
+                            tx_b = peer.tx_bytes;
                         }
-                        let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
-                        // Fail-closed: NEVER mutate endpoint when get_device failed or peer was not
-                        // observed in kernel state (prevents clobbering unrecorded original endpoint
-                        // and bypassing FRESH_HANDSHAKE_GUARD_S).
-                        if cap_ready
-                            && cfg.wg_write_enabled
-                            && peer_observed.is_some()
-                            && !is_fresh
-                            && nat_type == NatClassification::ConeEim
-                        {
-                            if let Some(target_ep) = consensus_ep {
-                                if kernel_ep != Some(target_ep) {
-                                    if let Err(e) = self.persist_original_if_needed(
-                                        cfg.wg_state_path.as_deref(),
-                                        &adj.iface,
-                                        pk_str,
-                                        kernel_ep,
-                                    ) {
-                                        eprintln!("WARN wg persist failed (refusing mutation): {e}");
-                                        self.netlink_errors += 1;
-                                    } else if let Some(ref mut client) = client_opt {
-                                        match client.set_peer_endpoint(&adj.iface, &pk, target_ep) {
-                                            Ok(()) => {
-                                                self.endpoint_updates += 1;
-                                                kernel_ep = Some(target_ep);
-                                                nudge.push(adj.peer_id);
+                        if tx.peer_nat_role == NatRole::NatDynamic {
+                            let (cls, consensus_ep, rcnt) =
+                                self.classify_and_consensus(adj.peer_id, pk_hash, tx.underlay);
+                            nat_type = cls;
+                            reflector_count = rcnt;
+                            if let Some(ep) = consensus_ep {
+                                if self.last_consensus_ep.insert(scope_key.clone(), ep) != Some(ep) {
+                                    self.punch_backoff_idx.remove(&scope_key);
+                                }
+                            }
+                            let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
+                            if cap_ready
+                                && cfg.wg_write_enabled
+                                && peer_observed.is_some()
+                                && !is_fresh
+                                && nat_type == NatClassification::ConeEim
+                            {
+                                if let Some(target_ep) = consensus_ep {
+                                    if kernel_ep != Some(target_ep) {
+                                        if let Err(e) = self.persist_original_if_needed(
+                                            cfg.wg_state_path.as_deref(),
+                                            &tx.iface,
+                                            pk_str,
+                                            kernel_ep,
+                                        ) {
+                                            eprintln!("WARN wg persist failed (refusing mutation): {e}");
+                                            self.netlink_errors += 1;
+                                        } else if let Some(ref mut client) = client_opt {
+                                            match client.set_peer_endpoint(&tx.iface, &pk, target_ep) {
+                                                Ok(()) => {
+                                                    self.endpoint_updates += 1;
+                                                    kernel_ep = Some(target_ep);
+                                                    nudge.push(adj.peer_id);
+                                                }
+                                                Err(_) => self.netlink_errors += 1,
                                             }
-                                            Err(_) => self.netlink_errors += 1,
                                         }
                                     }
-                                }
-                                // Deterministic initiator coordinates simultaneous open using distinct local/peer keys (Opus P0-2).
-                                let local_pk_opt = dev_cache.get(&adj.iface).and_then(|d| d.public_key);
-                                if cfg.probe.node_id < adj.peer_id {
-                                    if let Some(my_pk) = local_pk_opt {
-                                        let my_pk_hash = wg_pubkey_hash16(&my_pk);
-                                        let (my_cls, my_ep_opt, _) =
-                                            self.classify_and_consensus(cfg.probe.node_id, my_pk_hash);
-                                        if my_cls == NatClassification::ConeEim {
-                                            if let Some(my_ep) = my_ep_opt {
-                                                if self.check_and_record_punch_rate(adj.peer_id, mono_s) {
-                                                    self.punch_attempts += 1;
-                                                    self.punch_seq += 1;
-                                                    self.punch_id_seq += 1;
-                                                    let pc = PunchCoordPacket {
-                                                        origin: cfg.probe.node_id,
-                                                        ttl: cfg.lsa_flood_ttl.clamp(1, 16),
-                                                        dst_node: adj.peer_id,
-                                                        boot_epoch,
-                                                        seq: self.punch_seq,
-                                                        punch_id: self.punch_id_seq,
-                                                        initiator_ip: my_ep.ip(),
-                                                        initiator_port: my_ep.port(),
-                                                        window_ms: PUNCH_WINDOW_MS,
-                                                        initiator_pubkey_hash: my_pk_hash,
-                                                        target_pubkey_hash: pk_hash,
-                                                    };
-                                                    if let Ok(wire) = encode_punch_coord_with_key(&pc, my_auth_key) {
-                                                        outbound.push(wire);
+                                    let local_pk_opt =
+                                        dev_cache.get(&tx.iface).and_then(|d| d.public_key);
+                                    if cfg.probe.node_id < adj.peer_id {
+                                        if let Some(my_pk) = local_pk_opt {
+                                            let my_pk_hash = wg_pubkey_hash16(&my_pk);
+                                            let (my_cls, my_ep_opt, _) = self.classify_and_consensus(
+                                                cfg.probe.node_id,
+                                                my_pk_hash,
+                                                tx.underlay,
+                                            );
+                                            if my_cls == NatClassification::ConeEim {
+                                                if let Some(my_ep) = my_ep_opt {
+                                                    if self.check_and_record_punch_rate(
+                                                        adj.peer_id,
+                                                        &tx.iface,
+                                                        mono_s,
+                                                    ) {
+                                                        self.punch_attempts += 1;
+                                                        self.punch_seq += 1;
+                                                        self.punch_id_seq += 1;
+                                                        let pc = PunchCoordPacket {
+                                                            origin: cfg.probe.node_id,
+                                                            ttl: cfg.lsa_flood_ttl.clamp(1, 16),
+                                                            dst_node: adj.peer_id,
+                                                            boot_epoch,
+                                                            seq: self.punch_seq,
+                                                            punch_id: self.punch_id_seq,
+                                                            initiator_ip: my_ep.ip(),
+                                                            initiator_port: my_ep.port(),
+                                                            window_ms: PUNCH_WINDOW_MS,
+                                                            initiator_pubkey_hash: my_pk_hash,
+                                                            target_pubkey_hash: pk_hash,
+                                                        };
+                                                        if let Ok(wire) = encode_punch_coord_with_key(
+                                                            &pc,
+                                                            my_auth_key,
+                                                        ) {
+                                                            outbound.push(wire);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -616,27 +658,27 @@ impl WgNatRuntime {
                         }
                     }
                 }
-            }
 
-            snaps.push(WgPeerStatusSnapshot {
-                peer_id: adj.peer_id.get(),
-                peer_name: adj.peer_name.clone(),
-                iface: adj.iface.clone(),
-                nat_type,
-                reflector_count,
-                endpoint: redact_endpoint(kernel_ep, allow_full_ip),
-                last_handshake_age_s: hs_age,
-                rx_bytes: rx_b,
-                tx_bytes: tx_b,
-            });
+                snaps.push(WgPeerStatusSnapshot {
+                    peer_id: adj.peer_id.get(),
+                    peer_name: adj.peer_name.clone(),
+                    iface: tx.iface,
+                    nat_type,
+                    reflector_count,
+                    endpoint: redact_endpoint(kernel_ep, allow_full_ip),
+                    last_handshake_age_s: hs_age,
+                    rx_bytes: rx_b,
+                    tx_bytes: tx_b,
+                });
+            }
         }
 
         self.last_snapshots = snaps;
         (outbound, nudge)
     }
 
-    /// Validates an inbound `PunchCoord` addressed to `my_id` against ALL Opus P0-2 & P0-5 invariants.
-    /// Verifies BOTH `initiator_pubkey_hash == hash(peer_pubkey)` AND `target_pubkey_hash == hash(local_pubkey)`.
+    /// Validates an inbound `PunchCoord` addressed to `my_id` against ALL Opus P0-2 & P0-5 invariants,
+    /// matching across all resolved transports of `pkt.origin` by `(initiator_pubkey_hash, target_pubkey_hash)`.
     pub(crate) fn validate_inbound_punch(
         &mut self,
         cfg: &AgentConfig,
@@ -654,18 +696,24 @@ impl WgNatRuntime {
             return None;
         }
         let adj = cfg.probe.adjacencies.iter().find(|a| a.peer_id == pkt.origin)?;
-        if adj.peer_nat_role != NatRole::NatDynamic {
-            return None;
+        let mut matched: Option<(String, [u8; 32], [u8; 16], UnderlayFamily)> = None;
+        for tx in adj.resolved_transports() {
+            if tx.peer_nat_role != NatRole::NatDynamic {
+                continue;
+            }
+            let Some(ref pk_str) = tx.wg_public_key else { continue };
+            let Ok(peer_pk) = parse_wg_key_32(pk_str) else { continue };
+            let peer_pk_hash = wg_pubkey_hash16(&peer_pk);
+            if pkt.initiator_pubkey_hash == peer_pk_hash {
+                matched = Some((tx.iface, peer_pk, peer_pk_hash, tx.underlay));
+                break;
+            }
         }
-        let peer_pk = parse_wg_key_32(adj.wg_public_key.as_deref()?).ok()?;
-        let peer_pk_hash = wg_pubkey_hash16(&peer_pk);
-        if pkt.initiator_pubkey_hash != peer_pk_hash {
-            return None;
-        }
+        let (iface, peer_pk, peer_pk_hash, underlay) = matched?;
         if kernel_handshake_age_s.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S) {
             return None;
         }
-        let (cls, consensus_ep, _) = self.classify_and_consensus(pkt.origin, peer_pk_hash);
+        let (cls, consensus_ep, _) = self.classify_and_consensus(pkt.origin, peer_pk_hash, underlay);
         if cls != NatClassification::ConeEim {
             return None;
         }
@@ -673,11 +721,11 @@ impl WgNatRuntime {
         if consensus_ep != Some(claimed) {
             return None;
         }
-        if !self.check_and_record_punch_rate(pkt.origin, mono_s) {
+        if !self.check_and_record_punch_rate(pkt.origin, &iface, mono_s) {
             return None;
         }
         self.punch_attempts += 1;
-        Some((adj.iface.clone(), peer_pk, claimed))
+        Some((iface, peer_pk, claimed))
     }
 }
 
@@ -748,20 +796,31 @@ mod tests {
 
         // Single reflector -> Unknown.
         rt.accept_observe(&mk_obs(3, 1, "198.51.100.1", 51900, pkh, 0xaa), 0);
-        assert_eq!(rt.classify_and_consensus(n1, pkh), (NatClassification::Unknown, None, 1));
+        assert_eq!(
+            rt.classify_and_consensus(n1, pkh, UnderlayFamily::Unknown),
+            (NatClassification::Unknown, None, 1)
+        );
 
         // Second distinct reflector agreeing -> ConeEim.
         rt.accept_observe(&mk_obs(4, 1, "198.51.100.1", 51900, pkh, 0xbb), 0);
         assert_eq!(
-            rt.classify_and_consensus(n1, pkh),
+            rt.classify_and_consensus(n1, pkh, UnderlayFamily::Ipv4),
             (NatClassification::ConeEim, Some("198.51.100.1:51900".parse().unwrap()), 2)
+        );
+        // Family filter rejects v4 consensus when underlay is explicitly ipv6.
+        assert_eq!(
+            rt.classify_and_consensus(n1, pkh, UnderlayFamily::Ipv6),
+            (NatClassification::Unknown, None, 0)
         );
 
         // Symmetric case: same IP, different ports.
         let mut rt2 = WgNatRuntime::new(&cfg);
         rt2.accept_observe(&mk_obs(3, 1, "198.51.100.1", 51900, pkh, 0xaa), 0);
         rt2.accept_observe(&mk_obs(4, 1, "198.51.100.1", 54321, pkh, 0xbb), 0);
-        assert_eq!(rt2.classify_and_consensus(n1, pkh), (NatClassification::Symmetric, None, 2));
+        assert_eq!(
+            rt2.classify_and_consensus(n1, pkh, UnderlayFamily::Ipv4),
+            (NatClassification::Symmetric, None, 2)
+        );
     }
 
     #[test]
@@ -819,13 +878,14 @@ mod tests {
         let (cfg, _) = mk_cfg(true, NatRole::NatDynamic);
         let n1 = NodeId::new(1).unwrap();
         let mut rt = WgNatRuntime::new(&cfg);
-        assert!(rt.check_and_record_punch_rate(n1, 100)); // #1 -> wait 31s
-        assert!(!rt.check_and_record_punch_rate(n1, 110)); // inside 30+1 backoff
-        assert!(rt.check_and_record_punch_rate(n1, 132)); // #2 -> wait 61s
-        assert!(rt.check_and_record_punch_rate(n1, 194)); // #3 -> wait 301s
-        assert!(rt.check_and_record_punch_rate(n1, 496)); // #4 -> hits rate cap 4/600s
-        assert!(!rt.check_and_record_punch_rate(n1, 690)); // blocked inside 301s backoff & window
-        assert!(!rt.check_and_record_punch_rate(n1, 500)); // blocked by rate cap & backoff
+        assert!(rt.check_and_record_punch_rate(n1, "wg-n1", 100)); // #1 -> wait 31s
+        assert!(!rt.check_and_record_punch_rate(n1, "wg-n1", 110)); // inside 30+1 backoff
+        assert!(rt.check_and_record_punch_rate(n1, "wg-n1-6", 110)); // distinct transport iface is independent!
+        assert!(rt.check_and_record_punch_rate(n1, "wg-n1", 132)); // #2 -> wait 61s
+        assert!(rt.check_and_record_punch_rate(n1, "wg-n1", 194)); // #3 -> wait 301s
+        assert!(rt.check_and_record_punch_rate(n1, "wg-n1", 496)); // #4 -> hits rate cap 4/600s
+        assert!(!rt.check_and_record_punch_rate(n1, "wg-n1", 690)); // blocked inside 301s backoff & window
+        assert!(!rt.check_and_record_punch_rate(n1, "wg-n1", 500)); // blocked by rate cap & backoff
     }
 
     #[test]
@@ -957,5 +1017,44 @@ mod tests {
         assert!(rt.netlink_errors >= 1);
         assert!(nudges.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn multi_transport_wg_nat_isolates_v4_and_v6_observations_per_iface() {
+        let (mut cfg, pk4) = mk_cfg(true, NatRole::NatDynamic);
+        let pk6_hex = "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+        let pk6 = parse_wg_key_32(pk6_hex).unwrap();
+        cfg.probe.adjacencies[0].underlay = UnderlayFamily::Ipv4;
+        cfg.probe.adjacencies[0].transports.push(te_common::TransportConfig {
+            id: te_common::TransportId::new(2).unwrap(),
+            name: "v6".to_string(),
+            iface: "wg-n1-6".to_string(),
+            local_addr: "10.98.212.2".parse().unwrap(),
+            remote_addr: "10.98.212.1".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1400,
+            local_addr6: None,
+            remote_addr6: None,
+            underlay: UnderlayFamily::Ipv6,
+            bias_ms: 0.0,
+            capacity_mbps: None,
+            wg_public_key: Some(pk6_hex.to_string()),
+            peer_nat_role: Some(NatRole::NatDynamic),
+        });
+        let pkh4 = wg_pubkey_hash16(&pk4);
+        let pkh6 = wg_pubkey_hash16(&pk6);
+        let n1 = NodeId::new(1).unwrap();
+        let mut rt = WgNatRuntime::new(&cfg);
+        rt.accept_observe(&mk_obs(3, 1, "198.51.100.1", 51900, pkh4, 0xaa), 0);
+        rt.accept_observe(&mk_obs(4, 1, "198.51.100.1", 51900, pkh4, 0xbb), 0);
+        rt.accept_observe(&mk_obs(3, 1, "2001:db8:1::1", 51901, pkh6, 0xaa), 0);
+        rt.accept_observe(&mk_obs(4, 1, "2001:db8:1::1", 51901, pkh6, 0xbb), 0);
+
+        let (c4, ep4, _) = rt.classify_and_consensus(n1, pkh4, UnderlayFamily::Ipv4);
+        let (c6, ep6, _) = rt.classify_and_consensus(n1, pkh6, UnderlayFamily::Ipv6);
+        assert_eq!(c4, NatClassification::ConeEim);
+        assert_eq!(ep4, Some("198.51.100.1:51900".parse().unwrap()));
+        assert_eq!(c6, NatClassification::ConeEim);
+        assert_eq!(ep6, Some("[2001:db8:1::1]:51901".parse().unwrap()));
     }
 }

@@ -577,9 +577,17 @@ jobs:
           test "$before_rt" = "$after_rt"
           echo "T1_OBSERVE_SIMULATE_BYTE_IDENTICAL_OK"
 
-          echo "--- 6) Live veerctl init starter config, 0600 perms, wg-* discovery & spoof guard ---"
+          echo "--- 6) Live veerctl init starter config, 0600 perms, wg-* multi-transport discovery & spoof guard ---"
           sudo ip -n srv6-lab-t1 link add wg-peer2 type dummy
           sudo ip -n srv6-lab-t1 link set wg-peer2 mtu 1420 up
+          sudo ip -n srv6-lab-t1 link add wg-sjc-4 type dummy
+          sudo ip -n srv6-lab-t1 link set wg-sjc-4 mtu 1420 up
+          sudo ip -n srv6-lab-t1 link add wg-sjc-6 type dummy
+          sudo ip -n srv6-lab-t1 link set wg-sjc-6 mtu 1400 up
+          sudo ip netns exec srv6-lab-t1 sysctl -qw \
+            net.ipv6.conf.wg-peer2.seg6_enabled=1 \
+            net.ipv6.conf.wg-sjc-4.seg6_enabled=1 \
+            net.ipv6.conf.wg-sjc-6.seg6_enabled=1
           "$VEERCTL" init --out "$TMP/init-unpriv.toml" --netns srv6-lab-t1 --node-id 1 --node-name t1-unpriv > "$TMP/init-unpriv-stdout.txt"
           test "$(stat -c %a "$TMP/init-unpriv.toml")" = "600"
           # Second run to same --out must fail (overwrite refused)
@@ -588,7 +596,7 @@ jobs:
             exit 1
           fi
           grep -q "refusing to overwrite" "$TMP/init-dup.err"
-          # Privileged init with live wg-peer2 discovery
+          # Privileged init with live wg-peer2 + multi-transport wg-sjc-4/wg-sjc-6 discovery
           sudo "$VEERCTL" init --out "$TMP/init-priv.toml" --netns srv6-lab-t1 --node-id 1 --node-name t1-priv > "$TMP/init-priv-stdout.txt"
           test "$(sudo stat -c %a "$TMP/init-priv.toml")" = "600"
           sudo "$VEERD" --config "$TMP/init-priv.toml" --check-config --json > "$TMP/init-chk.json"
@@ -607,10 +615,14 @@ jobs:
           assert psk not in stdout_raw, "PSK leaked onto veerctl init stdout!"
           assert 'execution_mode = "observe"' in cfg_raw
           assert 'iface = "wg-peer2"' in cfg_raw
+          assert 'iface = "wg-sjc-4"' in cfg_raw and 'iface = "wg-sjc-6"' in cfg_raw
+          assert '[[probe.adjacencies.transports]]' in cfg_raw
           assert chk["ok"] is True and chk["execution_mode"] == "observe", chk
+          assert chk["multi_transport_adjacencies"] == 1, chk
           by_id = {c["id"]: c for c in doc["checks"]}
           assert by_id["config_validation"]["status"] == "pass", by_id["config_validation"]
           assert by_id["netns_identity"]["status"] == "pass", by_id["netns_identity"]
+          assert by_id["multi_transport_config"]["status"] == "pass", by_id["multi_transport_config"]
           print("VEERCTL_INIT_PRIV_OK:", chk)
           PY
           # Spoofed bind-mount netns must be rejected hard by veerctl init

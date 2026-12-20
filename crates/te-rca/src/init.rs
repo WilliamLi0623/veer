@@ -173,6 +173,40 @@ fn clamp_wg_mtu(mtu: u32) -> u16 {
     }
 }
 
+/// Parses `wg-<peer>-<suffix>` naming convention (e.g. `wg-sjc-4`, `wg-sjc-6`, `wg-tyo-isp2`)
+/// into `(peer_base, transport_name, inferred_underlay, primary_sort_rank)`.
+fn split_wg_transport_name(iface: &str) -> Option<(String, String, &'static str, u8)> {
+    let body = iface.strip_prefix("wg-")?;
+    let (peer_raw, suffix_raw) = body.rsplit_once('-')?;
+    if peer_raw.is_empty() || suffix_raw.is_empty() {
+        return None;
+    }
+    let low = suffix_raw.to_ascii_lowercase();
+    let (underlay, rank) = match low.as_str() {
+        "4" | "v4" | "ipv4" => ("ipv4", 0),
+        "6" | "v6" | "ipv6" => ("ipv6", 1),
+        "pri" | "primary" | "t1" | "isp1" | "wan1" => ("unknown", 0),
+        "sec" | "bak" | "backup" | "t2" | "isp2" | "wan2" => ("unknown", 2),
+        "t3" | "isp3" | "wan3" => ("unknown", 3),
+        "t4" | "isp4" | "wan4" => ("unknown", 4),
+        _ => return None,
+    };
+    let peer: String = peer_raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let tx_name: String = low
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if peer.is_empty() || tx_name.is_empty() {
+        return None;
+    }
+    Some((peer, tx_name, underlay, rank))
+}
+
 #[cfg(target_os = "linux")]
 fn discover_wg_links(netns: &str) -> Result<Vec<DiscoveredWgLink>, String> {
     let handle = te_common::NetnsHandle::open_checked(netns)?;
@@ -263,23 +297,114 @@ pub fn render_starter_config(
     } else {
         out.push_str("\n# Auto-discovered wg-* links from target netns.\n");
         out.push_str("# TODO: verify peer_id, tunnel local_addr/remote_addr, and capacity_mbps.\n");
-        let mut next_peer_id: u16 = 1;
-        for (idx, link) in wg_links.iter().take(256).enumerate() {
+
+        // Group links matching `wg-<peer>-<tx>` when >= 2 transports share the same `<peer>`.
+        let mut grouped_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for link in wg_links.iter().take(256) {
             if !is_valid_iface_name(&link.iface) {
                 continue;
             }
-            if next_peer_id == opts.node_id {
-                next_peer_id = next_peer_id.saturating_add(1);
+            if let Some((peer, _, _, _)) = split_wg_transport_name(&link.iface) {
+                *grouped_counts.entry(peer).or_insert(0) += 1;
             }
-            if next_peer_id == 0 {
+        }
+        let mut multi_groups: std::collections::BTreeMap<
+            String,
+            Vec<(u8, String, &'static str, &DiscoveredWgLink)>,
+        > = std::collections::BTreeMap::new();
+        let mut single_links: Vec<&DiscoveredWgLink> = Vec::new();
+        for link in wg_links.iter().take(256) {
+            if !is_valid_iface_name(&link.iface) {
+                continue;
+            }
+            if let Some((peer, tx_name, underlay, rank)) = split_wg_transport_name(&link.iface) {
+                if grouped_counts.get(&peer).copied().unwrap_or(0) >= 2 {
+                    multi_groups
+                        .entry(peer)
+                        .or_default()
+                        .push((rank, tx_name, underlay, link));
+                    continue;
+                }
+            }
+            single_links.push(link);
+        }
+
+        let mut next_peer_id: u16 = 1;
+        let mut subnet_idx: u16 = 0;
+        let alloc_peer_id = |next: &mut u16| -> Option<u16> {
+            if *next == opts.node_id {
+                *next = next.saturating_add(1);
+            }
+            if *next == 0 {
+                return None;
+            }
+            let pid = *next;
+            *next = next.saturating_add(1);
+            Some(pid)
+        };
+        let alloc_subnet = |sidx: &mut u16| -> (u16, u16) {
+            let cur = *sidx;
+            *sidx = sidx.saturating_add(1);
+            (200u16 + (cur / 254), (cur % 254) + 1)
+        };
+
+        for (peer_name, mut members) in multi_groups {
+            let Some(pid) = alloc_peer_id(&mut next_peer_id) else {
                 break;
+            };
+            members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.iface.cmp(&b.3.iface)));
+            let (_, _, pri_underlay, pri_link) = members[0];
+            let pri_mtu = clamp_wg_mtu(pri_link.mtu);
+            let (o2, o3) = alloc_subnet(&mut subnet_idx);
+
+            out.push_str("\n[[probe.adjacencies]]\n");
+            let _ = writeln!(out, "peer_id = {pid}");
+            let _ = writeln!(out, "peer_name = \"{peer_name}\"");
+            let _ = writeln!(out, "iface = \"{}\"", pri_link.iface);
+            let _ = writeln!(out, "local_addr = \"10.{o2}.{o3}.1\"");
+            let _ = writeln!(out, "remote_addr = \"10.{o2}.{o3}.2\"");
+            let _ = writeln!(out, "configured_mtu = {pri_mtu}");
+            out.push_str("capacity_mbps = 1000.0\n");
+            if pri_underlay != "unknown" {
+                let _ = writeln!(out, "underlay = \"{pri_underlay}\"");
             }
-            let pid = next_peer_id;
-            next_peer_id = next_peer_id.saturating_add(1);
+            if opts.backend != DataplaneKind::SrMpls {
+                out.push_str("transport_mode = \"per-direction\"\n");
+            }
+
+            let mut used_tx_names = std::collections::BTreeSet::from(["primary".to_string()]);
+            for (extra_idx, (_, raw_name, underlay, link)) in
+                members.into_iter().skip(1).take(3).enumerate()
+            {
+                let tx_id = (extra_idx + 2) as u8;
+                let tx_name = if used_tx_names.insert(raw_name.clone()) {
+                    raw_name
+                } else {
+                    format!("tx{tx_id}")
+                };
+                let mtu = clamp_wg_mtu(link.mtu);
+                let (eo2, eo3) = alloc_subnet(&mut subnet_idx);
+                out.push_str("\n[[probe.adjacencies.transports]]\n");
+                let _ = writeln!(out, "id = {tx_id}");
+                let _ = writeln!(out, "name = \"{tx_name}\"");
+                let _ = writeln!(out, "iface = \"{}\"", link.iface);
+                let _ = writeln!(out, "local_addr = \"10.{eo2}.{eo3}.1\"");
+                let _ = writeln!(out, "remote_addr = \"10.{eo2}.{eo3}.2\"");
+                let _ = writeln!(out, "configured_mtu = {mtu}");
+                if underlay != "unknown" {
+                    let _ = writeln!(out, "underlay = \"{underlay}\"");
+                }
+            }
+        }
+
+        for link in single_links {
+            let Some(pid) = alloc_peer_id(&mut next_peer_id) else {
+                break;
+            };
             let peer_name = sanitize_peer_name(&link.iface, pid);
             let mtu = clamp_wg_mtu(link.mtu);
-            let octet2 = 200u16 + (idx as u16 / 254);
-            let octet3 = (idx as u16 % 254) + 1;
+            let (octet2, octet3) = alloc_subnet(&mut subnet_idx);
 
             out.push_str("\n[[probe.adjacencies]]\n");
             let _ = writeln!(out, "peer_id = {pid}");
@@ -491,6 +616,48 @@ mod tests {
         assert_eq!(parsed.probe.adjacencies[0].configured_mtu, 1420);
         assert_eq!(parsed.probe.adjacencies[1].configured_mtu, 9000);
         assert_eq!(parsed.probe.adjacencies[2].configured_mtu, 1420);
+    }
+
+    #[test]
+    fn discovered_wg_peer_tx_links_auto_group_into_multi_transport_adjacencies() {
+        let psk = generate_psk_hex().unwrap();
+        let opts = InitOptions {
+            out: PathBuf::from("/tmp/unused.toml"),
+            node_id: 1,
+            ..InitOptions::default()
+        };
+        let links = vec![
+            DiscoveredWgLink {
+                iface: "wg-sjc-6".to_string(),
+                mtu: 1400,
+            },
+            DiscoveredWgLink {
+                iface: "wg-sjc-4".to_string(),
+                mtu: 1420,
+            },
+            DiscoveredWgLink {
+                iface: "wg-tyo".to_string(),
+                mtu: 1420,
+            },
+        ];
+        let rendered = render_starter_config(&opts, &psk, &links).unwrap();
+        let parsed = AgentConfig::from_toml_str(&rendered).unwrap();
+        assert_eq!(parsed.probe.adjacencies.len(), 2);
+        let sjc = &parsed.probe.adjacencies[0];
+        assert_eq!(sjc.peer_name, "sjc");
+        assert_eq!(sjc.iface, "wg-sjc-4");
+        assert_eq!(sjc.underlay, te_common::UnderlayFamily::Ipv4);
+        assert_eq!(sjc.transport_mode, te_common::TransportMode::PerDirection);
+        assert_eq!(sjc.transports.len(), 1);
+        assert_eq!(sjc.transports[0].id.get(), 2);
+        assert_eq!(sjc.transports[0].iface, "wg-sjc-6");
+        assert_eq!(sjc.transports[0].configured_mtu, 1400);
+        assert_eq!(sjc.transports[0].underlay, te_common::UnderlayFamily::Ipv6);
+
+        let tyo = &parsed.probe.adjacencies[1];
+        assert_eq!(tyo.peer_name, "tyo");
+        assert!(tyo.transports.is_empty());
+        assert_eq!(tyo.transport_mode, te_common::TransportMode::PrimaryOnly);
     }
 
     #[test]
