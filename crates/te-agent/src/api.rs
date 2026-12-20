@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::policy_guard::{PolicyGuard, TuneCommand};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -434,6 +435,11 @@ pub fn build_rendered_api(
     }
 }
 
+fn mono_secs_since_boot() -> u64 {
+    static BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
 pub async fn serve_agent_http(
     listener: TcpListener,
     cache: Arc<RwLock<Arc<RenderedApi>>>,
@@ -469,91 +475,129 @@ pub async fn serve_agent_http(
             }
             let _guard = Guard(active_c);
 
-            let mut buf = Vec::with_capacity(2048);
-            let mut tmp = [0u8; 2048];
-            let header_end = loop {
-                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp)).await else {
-                    return;
-                };
-                if n == 0 {
-                    return;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                if buf.len() >= MAX_REQ_BYTES {
-                    return;
-                }
-            };
-            let (method, path, query, auth_header, content_len) = {
-                let hdr_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
-                let first = hdr_str.lines().next().unwrap_or("");
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let raw_path = parts.next().unwrap_or("/");
-                let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+            let (method, path, query, auth_header, req_body, framing_err) = {
+                let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 { return None; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        if buf.len() >= MAX_REQ_BYTES {
+                            return Some((String::new(), String::new(), String::new(), None, String::new(), Some(("413 Payload Too Large", "payload_too_large"))));
+                        }
+                    };
+                    let (method, path, query, auth_header, content_len, framing_err) = {
+                        let hdr_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+                        let first = hdr_str.lines().next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let raw_path = parts.next().unwrap_or("/");
+                        let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
-                let mut auth_header: Option<String> = None;
-                let mut content_len: usize = 0;
-                for line in hdr_str.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let kl = k.trim().to_ascii_lowercase();
-                        if kl == "authorization" {
-                            auth_header = Some(v.trim().to_string());
-                        } else if kl == "content-length" {
-                            content_len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_REQ_BYTES);
+                        let mut auth_header: Option<String> = None;
+                        let mut content_len: usize = 0;
+                        let mut has_chunked = false;
+                        let mut bad_cl: Option<(&'static str, &'static str)> = None;
+                        for line in hdr_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                if kl == "authorization" {
+                                    auth_header = Some(v.trim().to_string());
+                                } else if kl == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                                    has_chunked = true;
+                                } else if kl == "content-length" {
+                                    match v.trim().parse::<usize>() {
+                                        Ok(n) if n > MAX_REQ_BYTES => {
+                                            bad_cl = Some(("413 Payload Too Large", "payload_too_large"));
+                                        }
+                                        Ok(n) => content_len = n,
+                                        Err(_) => {
+                                            bad_cl = Some(("400 Bad Request", "invalid_content_length"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let ferr = if method == "POST" && has_chunked {
+                            Some(("411 Length Required", "chunked_unsupported"))
+                        } else {
+                            bad_cl
+                        };
+                        (method, path.to_string(), query.to_string(), auth_header, content_len, ferr)
+                    };
+                    if framing_err.is_some() {
+                        return Some((method, path, query, auth_header, String::new(), framing_err));
+                    }
+                    while method == "POST" && buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() > header_end + MAX_REQ_BYTES {
+                            return Some((method, path, query, auth_header, String::new(), Some(("413 Payload Too Large", "payload_too_large"))));
                         }
                     }
+                    let body = if method == "POST" && buf.len() >= header_end {
+                        std::str::from_utf8(&buf[header_end..buf.len().min(header_end + content_len)])
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
+                    Some((method, path, query, auth_header, body, None))
+                })
+                .await;
+                match read_res {
+                    Ok(Some(v)) => v,
+                    _ => return,
                 }
-                (method, path.to_string(), query.to_string(), auth_header, content_len)
             };
-            while method == "POST" && buf.len() < header_end + content_len {
-                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp)).await else {
-                    return;
-                };
-                if n == 0 { break; }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.len() > header_end + MAX_REQ_BYTES {
-                    return;
-                }
-            }
-            let req_body = if method == "POST" && buf.len() >= header_end {
-                std::str::from_utf8(&buf[header_end..buf.len().min(header_end + content_len)]).unwrap_or("")
-            } else {
-                ""
-            };
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now_mono_s = mono_secs_since_boot();
 
             let snap = Arc::clone(&c.read().unwrap());
             let owned_body: String;
-            let (status, ctype, body) = match (method.as_str(), path.as_str()) {
-                ("GET" | "HEAD", "/metrics") => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", snap.metrics_text.as_str()),
-                ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => ("200 OK", "application/json", snap.graph_json.as_str()),
-                ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => ("200 OK", "application/json", snap.geomap_json.as_str()),
-                ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => ("200 OK", "application/json", snap.paths_json.as_str()),
-                ("GET" | "HEAD", "/v1/events") => ("200 OK", "application/x-ndjson", snap.events_jsonl.as_str()),
-                ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
-                    match g.dry_run(auth_header.as_deref(), req_body, now_s) {
-                        Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
-                        Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
-                    }
-                }
-                ("POST", "/v1/policies/tune") => {
-                    match g.commit(auth_header.as_deref(), req_body, now_s) {
-                        Ok((cmd, j)) => {
-                            let _ = tx.try_send(cmd);
-                            owned_body = j;
-                            ("200 OK", "application/json", owned_body.as_str())
+            let (status, ctype, body) = if let Some((st, code)) = framing_err {
+                owned_body = format!("{{\"error\":\"{code}\"}}");
+                (st, "application/json", owned_body.as_str())
+            } else {
+                match (method.as_str(), path.as_str()) {
+                    ("GET" | "HEAD", "/metrics") => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", snap.metrics_text.as_str()),
+                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => ("200 OK", "application/json", snap.graph_json.as_str()),
+                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => ("200 OK", "application/json", snap.geomap_json.as_str()),
+                    ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => ("200 OK", "application/json", snap.paths_json.as_str()),
+                    ("GET" | "HEAD", "/v1/events") => ("200 OK", "application/x-ndjson", snap.events_jsonl.as_str()),
+                    ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
+                        match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
+                            Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
+                            Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
                         }
-                        Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
                     }
+                    ("POST", "/v1/policies/tune") if query.split('&').any(|kv| kv == "dry_run=1") => {
+                        owned_body = "{\"error\":\"invalid_query\",\"message\":\"dry_run=1 is only valid on POST /v1/policies\"}".to_string();
+                        ("400 Bad Request", "application/json", owned_body.as_str())
+                    }
+                    ("POST", "/v1/policies/tune") => {
+                        match tx.try_reserve() {
+                            Ok(permit) => match g.commit(auth_header.as_deref(), &req_body, now_mono_s) {
+                                Ok((cmd, j)) => {
+                                    permit.send(cmd);
+                                    owned_body = j;
+                                    ("200 OK", "application/json", owned_body.as_str())
+                                }
+                                Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
+                            },
+                            Err(_) => {
+                                owned_body = "{\"error\":\"queue_full\",\"message\":\"agent tune queue full; token not consumed\"}".to_string();
+                                ("503 Service Unavailable", "application/json", owned_body.as_str())
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n"),
+                    _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n"),
                 }
-                ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n"),
-                _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n"),
             };
             let hdr = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

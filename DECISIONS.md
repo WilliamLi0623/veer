@@ -114,18 +114,18 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 
 ---
 
-# ADR-005: Stage 5 Benchmark Methodology & AI TE Agent Guardrails (2026-12-20)
+# ADR-005: Stage 5 / 5.1 Benchmark Methodology & AI TE Agent Guardrails (2026-12-20)
 
-- **Status:** Accepted
+- **Status:** Accepted (updated in Stage 5.1 after independent Mythos review)
 
 ## Decisions
 
-1. **R430 64 B Single-Core PPS Benchmark Methodology (No 10GbE NIC):**
-   - `Proxmox-WAT` (Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz`, Kernel `7.0.14-34-pve`) has 4× Broadcom BCM5720 1GbE NICs (`eno1/3/4` unplugged; `eno2` hosts `vmbr0`), with no physical X520/X710 10GbE NIC.
-   - To compare Linux Kernel `7.0.14`, native XDP, and VPP `26.06-release` fairly on NUMA-0 core `10` (3 trials per cell, target spread `(max - min) / mean < 5%`), Stage 5 reports TWO strictly separated measurement tiers:
-     1. **Shared `pktgen.ko` + `veth` virtual-wire harness** (`TX=8`, `DUT=10`, `RX=12`): identical end-to-end packet injection across Linux Kernel `7.0.14`, native XDP (`XDP_REDIRECT`), and VPP `26.06` (`af_packet`).
-     2. **Pure single-core CPU dataplane ceilings**: XDP via `BPF_PROG_TEST_RUN` (`1,000,000` repeats on core `10`) vs VPP `26.06` native vector `packet-generator` (`pg0`, worker core `10`). These isolate CPU forwarding cost from virtual NIC/veth I/O and are explicitly NOT physical 10GbE RFC 2544 NDR/PDR.
-   - **Isolation:** VPP `26.06-release` is installed ONLY on `Proxmox-WAT` (`vpp.service` disabled, `dpdk_plugin.so` disabled, zero physical NICs touched, never installed on cloud nodes). Temporary hugepages (`512 × 2 MiB = 1 GiB`) and `bench-s5-*` netns are cleaned up immediately after benchmarking.
+1. **R430 64 B Single-Core Benchmark Methodology (No 10GbE NIC):**
+   - `<NODE-A>` (Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz`, Kernel `7.0.14-34-pve`) has 4× Broadcom BCM5720 1GbE NICs (`eno1/3/4` unplugged; `eno2` hosts `vmbr0`), with no physical X520/X710 10GbE NIC.
+   - Stage 5 / 5.1 strictly separates TWO non-RFC-2544 measurement tiers (NUMA-0 core `10`, 3 trials per cell, target spread `(max - min) / mean < 5%`):
+     1. **Tier 1 — Closed-loop `pktgen.ko` + `veth` virtual-wire harness** (`TX=8`, `DUT=10`, `RX=12`): NOT a decoupled DUT-core benchmark (per-CPU `/proc/stat` confirms native XDP runs in the peer NAPI synchronously on `CPU 8`, while kernel RPS and VPP `af_packet` engage `CPU 10`). Recorded with measured `wire_avg` bytes, `loss%`, and CPU utilization; no cross-backend ranking claim is made from Tier 1 alone.
+     2. **Tier 2 — Pure single-core CPU microbenchmarks / ceilings**: XDP `xdp_tr_*` microbenchmark via `BPF_PROG_TEST_RUN` (`1,000,000` warmup, `10,000,000` timed repeats on core `10`, `Instant` wall-clock timing, `retval` & `data_out` rotation verified, no FIB lookup / no NIC driver) vs VPP `26.06-release` full vector `packet-generator` (`pg0`, `worker 0` pinned to `lcore 10`, exact `64 B` `.pcap` frames, per-node `Packet-Clocks` recorded).
+   - **Isolation:** VPP `26.06-release` is installed ONLY on `<NODE-A>` (`vpp.service` disabled, `dpdk_plugin.so` disabled, zero physical NICs touched, never installed on cloud nodes). Temporary hugepages (`512 × 2 MiB = 1 GiB`) restore the pre-test `vm.nr_hugepages` value immediately after VPP runs.
 2. **Read-Only LLM RCA & Mandatory 2-Step Bounded-Write Guardrails:**
-   - `crates/te-rca` separates read-only anomaly correlation (`correlator.rs`) from pluggable reasoning (`heuristic`, `local-claude`, `openai-compat`), outputting strict JSON `{ root_cause_type, faulty_edges, direction, affected_node, confidence, reasoning, suggested_bounded_tune }`.
-   - `crates/te-agent/src/policy_guard.rs` keeps `agent_write_enabled = false` by default so the 4-node 7-day soak remains 100% read-only. When enabled in an isolated test instance, every write requires Bearer auth, strict `#[serde(deny_unknown_fields)]` (rejecting scope/topology/security keys), hard numeric bounds (`hysteresis_abs_ms` ∈ `[1, 20]`, `hysteresis_rtt_pct` ∈ `[0.02, 0.30]`, `confirm_ticks` ∈ `[1, 10]`, `min_hold_s` ∈ `[10, 120]`, `max_hold_s` ∈ `[60, 1800]`, `min_hold_s <= max_hold_s`, `max_loss_ratio` ∈ `[0.005, 0.10]`), rate limiting (`write_min_interval_s = 30`), and a single-use BLAKE3-bound `dry_run_token` (`TTL = 60 s`) issued by `POST /v1/policies?dry_run=1` before `POST /v1/policies/tune`.
+   - `crates/te-rca` implements two read-only backends: `heuristic` (deterministic correlator) and `local-claude` (`claude -p`, `env_clear()` + allowlist, `--tools ""`, `--setting-sources ""`, `--strict-mcp-config`, 45 s timeout, raw anonymized telemetry with zero `case_id`/`node_name`/`policy` names). Output is strict JSON `{ root_cause_type, faulty_edges, direction, affected_node, confidence, reasoning, suggested_bounded_tune }`.
+   - `crates/te-agent/src/policy_guard.rs` keeps `agent_write_enabled = false` by default so the 4-node 7-day soak remains 100% read-only. When enabled in an isolated test instance, `AgentConfig::validate()` refuses non-loopback `metrics_bind` or `api_write_token.len() < 32`; every write requires Bearer auth, strict `#[serde(deny_unknown_fields)]`, control-char-free `reason`, hard numeric bounds, `try_reserve()` before commit (no silent drop after token consumption), monotonic `Instant` TTL/rate limiting (`write_min_interval_s`), and a single-use BLAKE3-bound `dry_run_token` (`TTL = 60 s`) issued by `POST /v1/policies?dry_run=1` before `POST /v1/policies/tune`.

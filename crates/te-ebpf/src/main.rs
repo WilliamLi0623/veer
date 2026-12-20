@@ -4,8 +4,8 @@ use std::net::Ipv4Addr;
 use te_ebpf::{
     build_xdp_bench_packet, del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats,
     read_oif_stats, run_xdp_test_run, set_default_color, set_dscp_color, set_flow_rule,
-    set_lpm_v4_rule, set_probe_port, set_sbfd_port, ColorStatsSnapshot, EndBpfStats, OifStatEntry,
-    DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
+    set_lpm_v4_rule, set_probe_port, set_sbfd_port, verify_xdp_test_run_output,
+    ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
 };
 
 fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
@@ -229,7 +229,9 @@ fn main() -> Result<(), String> {
             let mode = take_opt(rest, "--mode")?.ok_or("missing --mode")?;
             let repeat: u32 = take_opt(rest, "--repeat")?.unwrap_or("1000000").parse().map_err(|_| "bad repeat")?;
             let pkt = build_xdp_bench_packet(mode)?;
-            let res = run_xdp_test_run(prog, &pkt, repeat)?;
+            let mut res = run_xdp_test_run(prog, &pkt, repeat)?;
+            verify_xdp_test_run_output(mode, repeat, res.retval, &res.data_out_head)?;
+            res.data_out_verified = true;
             println!("{}", serde_json::to_string(&res).map_err(|e| e.to_string())?);
         }
         other => return Err(format!("unknown subcommand '{other}'")),

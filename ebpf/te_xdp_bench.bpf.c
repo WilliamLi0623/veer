@@ -339,4 +339,4 @@ int xdp_tr_srv6_end(struct xdp_md *ctx) {
     return bpf_redirect_map(&tx_port, 0, XDP_DROP);
 }
 
-char _license[] SEC("license") = "Dual MIT/GPL";
+char _license[] SEC("license") = "MIT";

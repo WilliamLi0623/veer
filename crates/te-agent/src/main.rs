@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 mod api;
 mod policy_guard;
 mod sbfd;
@@ -804,13 +805,16 @@ fn main() -> Result<(), String> {
                 }
                 Some(tcmd) = tune_rx.recv() => {
                     if let Some(p) = policies.iter_mut().find(|p| p.rule.name == tcmd.req.policy) {
-                        p.sm.update_config(
+                        if let Err(e) = p.sm.update_config(
                             tcmd.req.hysteresis_abs_ms,
                             tcmd.req.hysteresis_rtt_pct,
                             tcmd.req.confirm_ticks,
                             tcmd.req.min_hold_s,
                             tcmd.req.max_hold_s,
-                        );
+                        ) {
+                            eprintln!("ERROR bounded_agent_tune '{}' rejected by state machine: {e}", p.rule.name);
+                            continue;
+                        }
                         if let Some(v) = tcmd.req.max_loss_ratio {
                             p.rule.max_loss_ratio = v;
                         }

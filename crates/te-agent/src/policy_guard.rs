@@ -170,7 +170,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 fn canonical_diff_hash(req: &TuneRequest) -> [u8; 32] {
-    let s = serde_json::to_string(req).unwrap_or_default();
+    let s = serde_json::to_string(req).expect("TuneRequest serialization is infallible");
     let mut h = blake3::Hasher::new();
     h.update(b"veer-policy-guard-v1:");
     h.update(s.as_bytes());
@@ -178,11 +178,14 @@ fn canonical_diff_hash(req: &TuneRequest) -> [u8; 32] {
 }
 
 fn validate_bounds(req: &TuneRequest, cur: &PolicyTuneSnapshot) -> Result<Vec<ParamDiff>, GuardError> {
-    if req.reason.trim().is_empty() || req.reason.len() > 256 {
+    if req.reason.trim().is_empty()
+        || req.reason.len() > 256
+        || req.reason.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(GuardError {
             status: "400 Bad Request",
             reason: "invalid_reason",
-            message: "reason must be non-empty and <= 256 bytes".to_string(),
+            message: "reason must be non-empty, <= 256 bytes, and contain no control characters".to_string(),
         });
     }
     let mut diffs = Vec::new();
@@ -344,16 +347,16 @@ impl PolicyGuard {
         Ok(())
     }
 
-    pub fn dry_run(&self, auth_header: Option<&str>, body: &str, now_unix_s: u64) -> Result<String, GuardError> {
+    pub fn dry_run(&self, auth_header: Option<&str>, body: &str, now_mono_s: u64) -> Result<String, GuardError> {
         self.check_auth(auth_header)?;
         let req: TuneRequest = serde_json::from_str(body).map_err(|e| {
-            let reason = if e.to_string().contains("unknown field") {
-                "forbidden_field"
+            let (status, reason) = if e.to_string().contains("unknown field") {
+                ("403 Forbidden", "forbidden_field")
             } else {
-                "malformed_json"
+                ("400 Bad Request", "malformed_json")
             };
             self.reject(GuardError {
-                status: "403 Forbidden",
+                status,
                 reason,
                 message: e.to_string(),
             })
@@ -373,18 +376,18 @@ impl PolicyGuard {
         let diff_hash = canonical_diff_hash(&req);
         let mut h = blake3::Hasher::new();
         h.update(&diff_hash);
-        h.update(&now_unix_s.to_be_bytes());
+        h.update(&now_mono_s.to_be_bytes());
         h.update(&g.nonce.to_be_bytes());
         let token_hex = h.finalize().to_hex()[..24].to_string();
 
-        g.pending.retain(|p| p.expires_unix_s > now_unix_s);
+        g.pending.retain(|p| p.expires_unix_s > now_mono_s);
         while g.pending.len() >= MAX_PENDING_TOKENS {
             g.pending.pop_front();
         }
         g.pending.push_back(PendingToken {
             token: token_hex.clone(),
             diff_hash,
-            expires_unix_s: now_unix_s + DRY_RUN_TTL_S,
+            expires_unix_s: now_mono_s + DRY_RUN_TTL_S,
         });
 
         Ok(serde_json::json!({
@@ -397,7 +400,7 @@ impl PolicyGuard {
         .to_string())
     }
 
-    pub fn commit(&self, auth_header: Option<&str>, body: &str, now_unix_s: u64) -> Result<(TuneCommand, String), GuardError> {
+    pub fn commit(&self, auth_header: Option<&str>, body: &str, now_mono_s: u64) -> Result<(TuneCommand, String), GuardError> {
         self.check_auth(auth_header)?;
         let raw_val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
             self.reject(GuardError {
@@ -414,13 +417,13 @@ impl PolicyGuard {
             }));
         }
         let creq: CommitTuneRequest = serde_json::from_str(body).map_err(|e| {
-            let reason = if e.to_string().contains("unknown field") {
-                "forbidden_field"
+            let (status, reason) = if e.to_string().contains("unknown field") {
+                ("403 Forbidden", "forbidden_field")
             } else {
-                "malformed_json"
+                ("400 Bad Request", "malformed_json")
             };
             self.reject(GuardError {
-                status: "403 Forbidden",
+                status,
                 reason,
                 message: e.to_string(),
             })
@@ -430,7 +433,7 @@ impl PolicyGuard {
 
         let mut g = self.inner.lock().unwrap();
         if let Some(last) = g.last_commit_unix_s {
-            if now_unix_s.saturating_sub(last) < self.min_interval_s {
+            if now_mono_s.saturating_sub(last) < self.min_interval_s {
                 return Err(self.reject(GuardError {
                     status: "429 Too Many Requests",
                     reason: "rate_limited",
@@ -447,7 +450,7 @@ impl PolicyGuard {
         })?.clone();
         let diffs = validate_bounds(&req, &cur).map_err(|e| self.reject(e))?;
 
-        g.pending.retain(|p| p.expires_unix_s > now_unix_s);
+        g.pending.retain(|p| p.expires_unix_s > now_mono_s);
         let pos = g
             .pending
             .iter()
@@ -470,7 +473,7 @@ impl PolicyGuard {
             if let Some(v) = req.max_hold_s { snap.max_hold_s = v; }
             if let Some(v) = req.max_loss_ratio { snap.max_loss_ratio = v; }
         }
-        g.last_commit_unix_s = Some(now_unix_s);
+        g.last_commit_unix_s = Some(now_mono_s);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
 
         let diff_summary = diffs
@@ -585,5 +588,51 @@ mod tests {
         let tok2 = dr2["dry_run_token"].as_str().unwrap();
         let exp_body = format!(r#"{{"dry_run_token":"{tok2}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}}"#);
         assert_eq!(g.commit(auth, &exp_body, 400).unwrap_err().reason, "token_mismatch_or_expired");
+    }
+
+    #[test]
+    fn rejects_control_chars_nonfinite_and_evicts_old_tokens() {
+        let g = mk_guard(true);
+        let auth = Some("Bearer secret-tok");
+        assert_eq!(
+            g.dry_run(auth, r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"bad\nAUDIT forged"}"#, 100)
+                .unwrap_err()
+                .reason,
+            "invalid_reason"
+        );
+        let snap = PolicyTuneSnapshot {
+            hysteresis_abs_ms: 3.0,
+            hysteresis_rtt_pct: 0.1,
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            max_loss_ratio: 0.02,
+        };
+        let nan_req = TuneRequest {
+            policy: "to-kix-c10".to_string(),
+            hysteresis_abs_ms: Some(f64::NAN),
+            hysteresis_rtt_pct: None,
+            confirm_ticks: None,
+            min_hold_s: None,
+            max_hold_s: None,
+            max_loss_ratio: None,
+            reason: "nan check".to_string(),
+        };
+        assert_eq!(validate_bounds(&nan_req, &snap).unwrap_err().reason, "out_of_bounds");
+        let inf_req = TuneRequest {
+            hysteresis_abs_ms: Some(f64::INFINITY),
+            ..nan_req
+        };
+        assert_eq!(validate_bounds(&inf_req, &snap).unwrap_err().reason, "out_of_bounds");
+
+        // Queue eviction: issuing > MAX_PENDING_TOKENS evicts the oldest token.
+        let req_json = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"evict"}"#;
+        let first: serde_json::Value = serde_json::from_str(&g.dry_run(auth, req_json, 100).unwrap()).unwrap();
+        let first_tok = first["dry_run_token"].as_str().unwrap().to_string();
+        for i in 0..MAX_PENDING_TOKENS {
+            let _ = g.dry_run(auth, req_json, 101 + i as u64).unwrap();
+        }
+        let body = format!(r#"{{"dry_run_token":"{first_tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"evict"}}"#);
+        assert_eq!(g.commit(auth, &body, 120).unwrap_err().reason, "token_mismatch_or_expired");
     }
 }

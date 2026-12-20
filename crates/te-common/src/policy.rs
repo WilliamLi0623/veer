@@ -450,6 +450,27 @@ impl AgentConfig {
                 return Err(format!("invalid node_coords for '{k}': [{lat}, {lon}]"));
             }
         }
+        if self.agent_write_enabled {
+            let bind_addr: std::net::SocketAddr = self
+                .probe
+                .metrics_bind
+                .parse()
+                .map_err(|e| format!("agent_write_enabled requires valid loopback metrics_bind '{}': {e}", self.probe.metrics_bind))?;
+            if !bind_addr.ip().is_loopback() {
+                return Err(format!(
+                    "agent_write_enabled requires loopback metrics_bind (got '{}')",
+                    self.probe.metrics_bind
+                ));
+            }
+            match self.api_write_token.as_deref() {
+                Some(t) if t.len() >= 32 => {}
+                _ => {
+                    return Err(
+                        "agent_write_enabled requires api_write_token with length >= 32 bytes".to_string(),
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -509,5 +530,30 @@ mod tests {
         assert!(parse_ipv4_cidr("10.99.4.0/24").is_ok());
         assert!(parse_ipv4_cidr("10.99.4.20/32").is_ok());
         assert!(parse_ipv4_cidr("10.99.4.1/24").is_err());
+    }
+
+    #[test]
+    fn agent_write_requires_loopback_and_strong_token() {
+        let base_toml = |bind: &str, tok: &str| {
+            format!(
+                r#"
+agent_write_enabled = true
+api_write_token = "{tok}"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-s5"
+metrics_bind = "{bind}"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+adjacencies = []
+"#
+            )
+        };
+        let non_loop: AgentConfig = toml::from_str(&base_toml("192.0.2.1:9186", "a".repeat(32).as_str())).unwrap();
+        assert!(non_loop.validate().is_err());
+        let short_tok: AgentConfig = toml::from_str(&base_toml("127.0.0.1:19186", "too-short")).unwrap();
+        assert!(short_tok.validate().is_err());
+        let ok_cfg: AgentConfig = toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
+        assert!(ok_cfg.validate().is_ok());
     }
 }

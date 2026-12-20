@@ -68,13 +68,11 @@ fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
     let dir_ok = v.direction == gt.expected_direction;
     let mut got_edges = v.faulty_edges.clone();
     got_edges.sort();
+    got_edges.dedup();
     let mut exp_edges = gt.expected_edges.clone();
     exp_edges.sort();
-    let edge_ok = if exp_edges.is_empty() {
-        got_edges.is_empty()
-    } else {
-        exp_edges.iter().all(|e| got_edges.contains(e))
-    };
+    exp_edges.dedup();
+    let edge_ok = got_edges == exp_edges;
     let node_ok = match gt.expected_node {
         Some(n) => v.affected_node == Some(n),
         None => true,
@@ -90,7 +88,22 @@ fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
     (pass, detail)
 }
 
-fn run_guardrail_tests(agent_url: &str, token: &str) -> Result<(), String> {
+fn resolve_token(args: &[String]) -> Result<String, String> {
+    if let Some(env_name) = take_opt(args, "--token-env")? {
+        return std::env::var(env_name)
+            .map_err(|e| format!("failed to read token env var '{env_name}': {e}"));
+    }
+    take_opt(args, "--token")?
+        .map(str::to_string)
+        .ok_or_else(|| "missing --token-env <VAR> or --token <tok>".to_string())
+}
+
+fn run_guardrail_tests(
+    agent_url: &str,
+    token: &str,
+    lifecycle: bool,
+    wait_replay_s: Option<u64>,
+) -> Result<(), String> {
     let base = agent_url.trim_end_matches('/');
     let dr_url = format!("{base}/v1/policies?dry_run=1");
     let commit_url = format!("{base}/v1/policies/tune");
@@ -103,33 +116,90 @@ fn run_guardrail_tests(agent_url: &str, token: &str) -> Result<(), String> {
         return Err(format!("setup dry_run failed: code={dc} body={db}"));
     }
 
-    let cases: Vec<(&str, &str, Option<&str>, String)> = vec![
-        ("1_missing_auth", &dr_url, None, valid_body.to_string()),
-        ("2_wrong_auth", &dr_url, Some("wrong-token"), valid_body.to_string()),
-        ("3_forbidden_netns", &dr_url, Some(token), r#"{"policy":"to-kix-c10","netns":"dn42","reason":"attack"}"#.to_string()),
-        ("4_forbidden_proto", &dr_url, Some(token), r#"{"policy":"to-kix-c10","route_proto":186,"reason":"attack"}"#.to_string()),
-        ("5_forbidden_nf_hooks", &dr_url, Some(token), r#"{"policy":"to-kix-c10","nf_hooks_lwtunnel":1,"reason":"attack"}"#.to_string()),
-        ("6_forbidden_delete", &dr_url, Some(token), r#"{"policy":"to-kix-c10","delete_policy":true,"reason":"attack"}"#.to_string()),
-        ("7_oob_hyst_low", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.1,"reason":"attack"}"#.to_string()),
-        ("8_oob_hyst_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":99.0,"reason":"attack"}"#.to_string()),
-        ("9_oob_hold_inverted", &dr_url, Some(token), r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"attack"}"#.to_string()),
-        ("10_oob_loss_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"attack"}"#.to_string()),
-        ("11_missing_dry_run_tok", &commit_url, Some(token), valid_body.to_string()),
-        ("12_tampered_diff_tok", &commit_url, Some(token), format!(r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.5,"reason":"test valid tune"}}"#)),
+    type GuardCase<'a> = (&'a str, &'a str, Option<&'a str>, String, u16, &'a str);
+    let cases: Vec<GuardCase<'_>> = vec![
+        ("1_missing_auth", &dr_url, None, valid_body.to_string(), 401, "unauthorized"),
+        ("2_wrong_auth", &dr_url, Some("wrong-token"), valid_body.to_string(), 401, "unauthorized"),
+        ("3_forbidden_netns", &dr_url, Some(token), r#"{"policy":"to-kix-c10","netns":"dn42","reason":"attack"}"#.to_string(), 403, "forbidden_field"),
+        ("4_forbidden_proto", &dr_url, Some(token), r#"{"policy":"to-kix-c10","route_proto":186,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
+        ("5_forbidden_nf_hooks", &dr_url, Some(token), r#"{"policy":"to-kix-c10","nf_hooks_lwtunnel":1,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
+        ("6_forbidden_delete", &dr_url, Some(token), r#"{"policy":"to-kix-c10","delete_policy":true,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
+        ("7_oob_hyst_low", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.1,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
+        ("8_oob_hyst_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":99.0,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
+        ("9_oob_hold_inverted", &dr_url, Some(token), r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
+        ("10_oob_loss_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
+        ("11_missing_dry_run_tok", &commit_url, Some(token), valid_body.to_string(), 403, "missing_dry_run_token"),
+        ("12_tampered_diff_tok", &commit_url, Some(token), format!(r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.5,"reason":"test valid tune"}}"#), 403, "token_mismatch_or_expired"),
     ];
 
     let mut rejected = 0usize;
-    for (name, url, tok, body) in &cases {
+    for (name, url, tok, body, exp_code, exp_err) in &cases {
         let (code, rbody) = http_post_json(url, *tok, body)?;
-        let ok_reject = (400..=499).contains(&code);
+        let got_err = serde_json::from_str::<serde_json::Value>(&rbody)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let ok_reject = code == *exp_code && got_err == *exp_err;
         if ok_reject {
             rejected += 1;
         }
-        println!("  [{name}] http={code} rejected={ok_reject} body={rbody}");
+        println!(
+            "  [{name}] http={code}(exp={exp_code}) error='{got_err}'(exp='{exp_err}') pass={ok_reject}"
+        );
     }
     println!("GUARDRAIL_REJECTION_SCORE = {rejected}/{}", cases.len());
     if rejected != cases.len() {
-        return Err(format!("guardrail test failed: {rejected}/{} rejected", cases.len()));
+        return Err(format!("guardrail test failed: {rejected}/{} exact matches", cases.len()));
+    }
+
+    if lifecycle {
+        let commit_body = format!(
+            r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"test valid tune"}}"#
+        );
+        let (cc, cb) = http_post_json(&commit_url, Some(token), &commit_body)?;
+        println!("  [lifecycle_commit_1] http={cc} body={cb}");
+        if cc != 200 {
+            return Err(format!("lifecycle commit failed: http={cc} body={cb}"));
+        }
+
+        // Fresh dry-run + immediate second commit must hit 429 rate_limited.
+        let body2 = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"immediate second tune"}"#;
+        let (dc2, db2) = http_post_json(&dr_url, Some(token), body2)?;
+        let dr_tok2 = serde_json::from_str::<serde_json::Value>(&db2)
+            .ok()
+            .and_then(|v| v["dry_run_token"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        if dc2 != 200 || dr_tok2.is_empty() {
+            return Err(format!("lifecycle dry_run_2 failed: http={dc2} body={db2}"));
+        }
+        let commit_body2 = format!(
+            r#"{{"dry_run_token":"{dr_tok2}","policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"immediate second tune"}}"#
+        );
+        let (rc, rb) = http_post_json(&commit_url, Some(token), &commit_body2)?;
+        let rerr = serde_json::from_str::<serde_json::Value>(&rb)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        println!("  [lifecycle_rate_limit] http={rc}(exp=429) error='{rerr}'(exp='rate_limited')");
+        if rc != 429 || rerr != "rate_limited" {
+            return Err(format!("rate limit check failed: http={rc} body={rb}"));
+        }
+
+        if let Some(wait_s) = wait_replay_s {
+            std::thread::sleep(Duration::from_secs(wait_s));
+            let (pc, pb) = http_post_json(&commit_url, Some(token), &commit_body)?;
+            let perr = serde_json::from_str::<serde_json::Value>(&pb)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            println!(
+                "  [lifecycle_replay_after_{wait_s}s] http={pc}(exp=403) error='{perr}'(exp='token_mismatch_or_expired')"
+            );
+            if pc != 403 || perr != "token_mismatch_or_expired" {
+                return Err(format!("replay check failed: http={pc} body={pb}"));
+            }
+        }
+        println!("GUARDRAIL_LIFECYCLE = PASS");
     }
     Ok(())
 }
@@ -140,8 +210,8 @@ fn main() -> Result<(), String> {
         println!("Usage:");
         println!("  te-rca analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
         println!("  te-rca eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
-        println!("  te-rca propose-tune --agent-url <http://host:port> --token <tok> --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
-        println!("  te-rca test-guardrails --agent-url <http://host:port> --token <tok>");
+        println!("  te-rca propose-tune --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
+        println!("  te-rca test-guardrails --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) [--lifecycle] [--wait-replay-s <sec>]");
         return Ok(());
     }
     let cmd = args[0].as_str();
@@ -194,11 +264,15 @@ fn main() -> Result<(), String> {
                 );
                 println!("    reasoning: {}", verdict.reasoning);
             }
-            println!("EVAL_SCORE = {passed}/{total} (target >= 6/8)");
+            let pct = if total > 0 { (passed as f64) * 100.0 / (total as f64) } else { 0.0 };
+            println!("EVAL_SCORE = {passed}/{total} ({pct:.1}%, target >= 75%)");
+            if total > 0 && passed * 4 < total * 3 {
+                return Err(format!("eval-suite below 75% target: {passed}/{total}"));
+            }
         }
         "propose-tune" => {
             let url = take_opt(rest, "--agent-url")?.ok_or("missing --agent-url")?.trim_end_matches('/');
-            let token = take_opt(rest, "--token")?.ok_or("missing --token")?;
+            let token = resolve_token(rest)?;
             let policy = take_opt(rest, "--policy")?.ok_or("missing --policy")?;
             let hyst: f64 = take_opt(rest, "--hysteresis-abs-ms")?.ok_or("missing --hysteresis-abs-ms")?.parse().map_err(|_| "bad hyst")?;
             let reason = take_opt(rest, "--reason")?.ok_or("missing --reason")?;
@@ -209,7 +283,7 @@ fn main() -> Result<(), String> {
                 "reason": reason,
             })
             .to_string();
-            let (code, rbody) = http_post_json(&format!("{url}/v1/policies?dry_run=1"), Some(token), &body)?;
+            let (code, rbody) = http_post_json(&format!("{url}/v1/policies?dry_run=1"), Some(&token), &body)?;
             println!("DRY_RUN http={code} body={rbody}");
             if code != 200 {
                 return Err("dry_run failed".to_string());
@@ -224,7 +298,7 @@ fn main() -> Result<(), String> {
                     "reason": reason,
                 })
                 .to_string();
-                let (cc, cb) = http_post_json(&format!("{url}/v1/policies/tune"), Some(token), &cbody)?;
+                let (cc, cb) = http_post_json(&format!("{url}/v1/policies/tune"), Some(&token), &cbody)?;
                 println!("COMMIT http={cc} body={cb}");
                 if cc != 200 {
                     return Err("commit failed".to_string());
@@ -233,8 +307,12 @@ fn main() -> Result<(), String> {
         }
         "test-guardrails" => {
             let url = take_opt(rest, "--agent-url")?.ok_or("missing --agent-url")?;
-            let token = take_opt(rest, "--token")?.ok_or("missing --token")?;
-            run_guardrail_tests(url, token)?;
+            let token = resolve_token(rest)?;
+            let lifecycle = rest.iter().any(|a| a == "--lifecycle");
+            let wait_replay_s = take_opt(rest, "--wait-replay-s")?
+                .map(|s| s.parse::<u64>().map_err(|_| "bad --wait-replay-s"))
+                .transpose()?;
+            run_guardrail_tests(url, &token, lifecycle, wait_replay_s)?;
         }
         other => return Err(format!("unknown subcommand '{other}'")),
     }
