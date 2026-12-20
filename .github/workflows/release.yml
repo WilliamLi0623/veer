@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-name: Release Packages
+name: Release & Linux Packages
 
 on:
   push:
@@ -29,7 +29,7 @@ env:
 
 jobs:
   build:
-    name: Build packages (${{ matrix.nfpm_arch }})
+    name: Package (${{ matrix.nfpm_arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -143,7 +143,7 @@ jobs:
           if-no-files-found: error
 
   smoke-test:
-    name: Container install smoke test (${{ matrix.name }})
+    name: Distro Smoke Test (${{ matrix.name }})
     needs: build
     runs-on: ubuntu-latest
     strategy:
@@ -232,7 +232,7 @@ jobs:
           '
 
   publish:
-    name: Assemble SHA256SUMS & Release
+    name: Checksums & GitHub Release
     needs: [build, smoke-test]
     runs-on: ubuntu-latest
     steps:
