@@ -16,6 +16,11 @@ on:
         required: false
         default: false
         type: boolean
+      deploy_pages:
+        description: "Deploy signed multi-distro package repository to GitHub Pages"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -376,3 +381,158 @@ jobs:
             tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
           fi
           gh release create "$tag" release-dist/* --title "veer ${tag}" --generate-notes
+
+  pages-repo:
+    name: Build & Verify Package Repository
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            Cargo.toml
+            packaging/keys
+            packaging/scripts/build-pages-repo.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: veer-packages
+          path: release-dist
+
+      - name: Install repo metadata tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c
+
+      - name: Build signed APT, RPM, APK, and Arch repositories
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_APK_PRIVATE_KEY: ${{ secrets.RELEASE_APK_PRIVATE_KEY }}
+          RELEASE_APK_PASSPHRASE: ${{ secrets.RELEASE_APK_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          else
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          chmod +x packaging/scripts/build-pages-repo.sh
+          ./packaging/scripts/build-pages-repo.sh \
+            release-dist \
+            packaging/keys \
+            _site \
+            "https://williamli0623.github.io/veer" \
+            "$ver"
+
+      - name: Verify arm64 metadata & GPG signatures on host
+        run: |
+          set -euo pipefail
+          test -s _site/apt/dists/stable/main/binary-arm64/Packages.gz
+          test -s _site/rpm/aarch64/repodata/repomd.xml.asc
+          test -s _site/apk/aarch64/APKINDEX.tar.gz
+          test -s _site/arch/aarch64/veer.db.sig
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --import _site/veer-release.asc
+          gpg --verify _site/apt/dists/stable/InRelease
+          gpg --verify _site/apt/dists/stable/Release.gpg _site/apt/dists/stable/Release
+          for arch in x86_64 aarch64; do
+            gpg --verify "_site/rpm/${arch}/repodata/repomd.xml.asc" "_site/rpm/${arch}/repodata/repomd.xml"
+            gpg --verify "_site/arch/${arch}/veer.db.sig" "_site/arch/${arch}/veer.db"
+          done
+          echo "ALL_REPO_METADATA_SIGS_VERIFIED"
+
+      - name: End-to-end HTTP repo smoke test (APT, DNF, APK, Pacman)
+        run: |
+          set -euo pipefail
+          python3 -m http.server 18080 --bind 127.0.0.1 --directory _site >/tmp/repo-http.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18080/veer-release.asc >/dev/null && break
+            sleep 0.25
+          done
+
+          echo "--- APT (Debian 12) ---"
+          docker run --rm --network host debian:12-slim sh -eu -c '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+            mkdir -p /etc/apt/keyrings
+            curl -fsSL http://127.0.0.1:18080/veer-release.asc -o /etc/apt/keyrings/veer.asc
+            cat > /etc/apt/sources.list.d/veer.sources <<EOF
+          Types: deb
+          URIs: http://127.0.0.1:18080/apt
+          Suites: stable
+          Components: main
+          Signed-By: /etc/apt/keyrings/veer.asc
+          EOF
+            apt-get update -qq
+            apt-get install -y -qq veer >/dev/null
+            te-agent --help >/dev/null
+            echo "APT_REPO_OK"
+          '
+
+          echo "--- DNF (Rocky Linux 9) ---"
+          docker run --rm --network host rockylinux:9 sh -eu -c '
+            cat > /etc/yum.repos.d/veer.repo <<EOF
+          [veer]
+          name=veer signed packages
+          baseurl=http://127.0.0.1:18080/rpm/\$basearch
+          enabled=1
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=http://127.0.0.1:18080/veer-release.asc
+          EOF
+            dnf install -y --disablerepo="*" --enablerepo=veer veer
+            te-agent --help >/dev/null
+            echo "DNF_REPO_OK"
+          '
+
+          echo "--- APK (Alpine 3.21, no --allow-untrusted) ---"
+          docker run --rm --network host alpine:3.21 sh -eu -c '
+            wget -qO /etc/apk/keys/veer-release.rsa.pub http://127.0.0.1:18080/veer-release.rsa.pub
+            apk add --no-cache --repository http://127.0.0.1:18080/apk veer
+            te-agent --help >/dev/null
+            echo "APK_REPO_OK"
+          '
+
+          echo "--- Pacman (Arch Linux, SigLevel = Required DatabaseRequired) ---"
+          docker run --rm --network host archlinux:base sh -eu -c '
+            curl -fsSL http://127.0.0.1:18080/veer-release.asc -o /tmp/veer-release.asc
+            pacman-key --init
+            pacman-key --add /tmp/veer-release.asc
+            pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
+            cat >> /etc/pacman.conf <<EOF
+
+          [veer]
+          SigLevel = Required DatabaseRequired
+          Server = http://127.0.0.1:18080/arch/\$arch
+          EOF
+            pacman -Sy --noconfirm veer/veer
+            te-agent --help >/dev/null
+            echo "PACMAN_REPO_OK"
+          '
+
+      - name: Upload GitHub Pages artifact
+        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy-pages:
+    name: Deploy GitHub Pages Repository
+    needs: [pages-repo]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
