@@ -843,7 +843,7 @@ EOF
   teardown_system
 done < <(python3 -c 'import json,sys
 for x in json.load(open(sys.argv[1])):
-    print(f"{x[\"idx\"]}|{x[\"cell\"]}|{x[\"system\"]}|{x[\"repeat\"]}")
+    print(x["idx"], x["cell"], x["system"], x["repeat"], sep="|")
 ' "$SCHEDULE_JSON")
 
 echo "=== Running statistical analyzer (bench/ab/analyze.py) ==="
