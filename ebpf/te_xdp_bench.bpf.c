@@ -101,12 +101,26 @@ int xdp_srv6_encap(struct xdp_md *ctx) {
         nexthdr = 41; /* IPv6-in-IPv6 */
         payload_len = bpf_ntohs(inner6->payload_len) + sizeof(*inner6);
     } else if (inner_proto == bpf_htons(ETH_P_IP)) {
-        if ((void *)((__u8 *)(old_eth + 1) + 20) > data_end)
+        const __u8 *ip4 = (const __u8 *)(old_eth + 1);
+        if ((void *)(ip4 + 20) > data_end)
             return XDP_DROP;
         nexthdr = 4; /* IPv4-in-IPv6 */
-        payload_len = (__u16)(data_end - (void *)(old_eth + 1));
+        /* P2-7: Read IPv4 tot_len instead of data_end so 64 B padded frames stay exact. */
+        __u16 tot_len = ((__u16)ip4[2] << 8) | ip4[3];
+        payload_len = (tot_len >= 20) ? tot_len : (__u16)(data_end - (void *)ip4);
     } else {
         return XDP_PASS;
+    }
+
+    /* P2-7: Lightweight flow label hash over inner header bytes for ECMP/RSS spread. */
+    __u32 inner_hash = 0;
+    {
+        const __u8 *l3 = (const __u8 *)(old_eth + 1);
+        if ((void *)(l3 + 20) <= data_end) {
+            __u32 s = ((__u32)l3[12] << 24) | ((__u32)l3[13] << 16) | ((__u32)l3[14] << 8) | l3[15];
+            __u32 d = ((__u32)l3[16] << 24) | ((__u32)l3[17] << 16) | ((__u32)l3[18] << 8) | l3[19];
+            inner_hash = (s ^ (d * 2654435761u)) & 0x000fffffu;
+        }
     }
 
     __u8 saved_macs[12];
@@ -145,9 +159,9 @@ int xdp_srv6_encap(struct xdp_md *ctx) {
     eth->h_proto = bpf_htons(ETH_P_IPV6);
     outer->version = 6;
     outer->priority = 0;
-    outer->flow_lbl[0] = 0;
-    outer->flow_lbl[1] = 0;
-    outer->flow_lbl[2] = 0;
+    outer->flow_lbl[0] = (__u8)((inner_hash >> 16) & 0x0f);
+    outer->flow_lbl[1] = (__u8)((inner_hash >> 8) & 0xff);
+    outer->flow_lbl[2] = (__u8)(inner_hash & 0xff);
     outer->payload_len = bpf_htons(payload_len);
     outer->nexthdr = nexthdr;
     outer->hop_limit = 64;
@@ -173,15 +187,19 @@ int xdp_srv6_end(struct xdp_md *ctx) {
     if (ip6->hop_limit <= 1)
         return XDP_DROP;
 
-    /* RFC 8986 NEXT-C-SID (lblen=32, nflen=16): shift uSID container left by 16 bits. */
+    /* P2-7: RFC 8986 NEXT-C-SID (lblen=32, nflen=16).
+     * Hand off to kernel seg6local when next uSID is 0 or a local uDT/service function (>= 0xD000). */
     if (ip6->daddr.in6_u.u6_addr16[0] == bpf_htons(0xfd7e) &&
         ip6->daddr.in6_u.u6_addr16[1] == bpf_htons(0x7e00) &&
         ip6->daddr.in6_u.u6_addr16[2] == bpf_htons(0x0001)) {
-        ip6->daddr.in6_u.u6_addr16[2] = ip6->daddr.in6_u.u6_addr16[3];
-        ip6->daddr.in6_u.u6_addr16[3] = ip6->daddr.in6_u.u6_addr16[4];
-        ip6->daddr.in6_u.u6_addr16[4] = ip6->daddr.in6_u.u6_addr16[5];
-        ip6->daddr.in6_u.u6_addr16[5] = ip6->daddr.in6_u.u6_addr16[6];
-        ip6->daddr.in6_u.u6_addr16[6] = ip6->daddr.in6_u.u6_addr16[7];
+        __u16 next_usid = bpf_ntohs(ip6->daddr.in6_u.u6_addr16[3]);
+        if (next_usid == 0 || next_usid >= 0xD000)
+            return XDP_PASS;
+        __u64 tail = 0;
+        __builtin_memcpy(&tail, &ip6->daddr.in6_u.u6_addr8[6], 8);
+        __builtin_memcpy(&ip6->daddr.in6_u.u6_addr8[4], &tail, 8);
+        __u16 last = ip6->daddr.in6_u.u6_addr16[7];
+        ip6->daddr.in6_u.u6_addr16[6] = last;
         ip6->daddr.in6_u.u6_addr16[7] = 0;
     }
     ip6->hop_limit -= 1;
@@ -253,9 +271,16 @@ int xdp_tr_srv6_encap(struct xdp_md *ctx) {
         return XDP_DROP;
     if (old_eth->h_proto != bpf_htons(ETH_P_IP))
         return XDP_DROP;
-    if ((void *)((__u8 *)(old_eth + 1) + 20) > data_end)
+    __u8 *l3 = (__u8 *)(old_eth + 1);
+    if ((void *)(l3 + 20) > data_end)
         return XDP_DROP;
-    __u16 payload_len = (__u16)(data_end - (void *)(old_eth + 1));
+    __u16 payload_len = (__u16)(data_end - (void *)l3);
+    __u32 tot_len = ((__u32)l3[2] << 8) | l3[3];
+    if (tot_len >= 20 && tot_len <= payload_len)
+        payload_len = (__u16)tot_len;
+    __u32 s = ((__u32)l3[12] << 24) | ((__u32)l3[13] << 16) | ((__u32)l3[14] << 8) | l3[15];
+    __u32 d = ((__u32)l3[16] << 24) | ((__u32)l3[17] << 16) | ((__u32)l3[18] << 8) | l3[19];
+    __u32 inner_hash = (s ^ (d * 2654435761u)) & 0x000fffffu;
 
     if (bpf_xdp_adjust_head(ctx, -40) != 0)
         return XDP_DROP;
@@ -277,9 +302,9 @@ int xdp_tr_srv6_encap(struct xdp_md *ctx) {
     eth->h_proto = bpf_htons(ETH_P_IPV6);
     outer->version = 6;
     outer->priority = 0;
-    outer->flow_lbl[0] = 0;
-    outer->flow_lbl[1] = 0;
-    outer->flow_lbl[2] = 0;
+    outer->flow_lbl[0] = (__u8)((inner_hash >> 16) & 0x0f);
+    outer->flow_lbl[1] = (__u8)((inner_hash >> 8) & 0xff);
+    outer->flow_lbl[2] = (__u8)(inner_hash & 0xff);
     outer->payload_len = bpf_htons(payload_len);
     outer->nexthdr = 4; /* IPv4-in-IPv6 */
     outer->hop_limit = 64;

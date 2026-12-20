@@ -8,6 +8,8 @@ pub const PROBE_PACKET_LEN: usize = 72;
 pub const MAX_LSA_ENTRIES: usize = 16;
 pub const LSA_HEADER_LEN: usize = 24;
 pub const LSA_ENTRY_LEN: usize = 60;
+/// Fixed 60-byte Flex-Algo FAD-digest advertisement packet (MsgType 5: 44 B body + 16 B MAC).
+pub const FLEX_ALGO_PACKET_LEN: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -15,6 +17,7 @@ pub enum MsgType {
     Probe = 1,
     MtuProbe = 3,
     EdgeLsa = 4,
+    FlexAlgo = 5,
 }
 
 impl MsgType {
@@ -23,6 +26,7 @@ impl MsgType {
             1 => Some(Self::Probe),
             3 => Some(Self::MtuProbe),
             4 => Some(Self::EdgeLsa),
+            5 => Some(Self::FlexAlgo),
             _ => None,
         }
     }
@@ -49,14 +53,57 @@ impl fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// Derives a per-node authentication subkey from the cluster root PSK and NodeId.
+/// Derives a per-node authentication subkey from the cluster root PSK and NodeId (zero-alloc stack buffer).
 pub fn derive_node_key(root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
-    let mut ctx = Vec::with_capacity(34);
-    ctx.extend_from_slice(root_psk);
-    ctx.extend_from_slice(&node_id.get().to_be_bytes());
+    let mut ctx = [0u8; 34];
+    ctx[..32].copy_from_slice(root_psk);
+    ctx[32..34].copy_from_slice(&node_id.get().to_be_bytes());
     let mut hasher = blake3::Hasher::new_derive_key("sr-asymmetric-te/v2/node-auth-key");
     hasher.update(&ctx);
     *hasher.finalize().as_bytes()
+}
+
+/// Per-node derived BLAKE3 key cache (P0-6): avoids re-deriving keys on every probe/LSA packet.
+#[derive(Debug, Default)]
+pub struct NodeKeyCache {
+    keys: std::collections::BTreeMap<NodeId, [u8; 32]>,
+}
+
+impl NodeKeyCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_or_derive(&mut self, root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
+        if let Some(&k) = self.keys.get(&node_id) {
+            return k;
+        }
+        let k = derive_node_key(root_psk, node_id);
+        self.keys.insert(node_id, k);
+        k
+    }
+}
+
+/// Segmented keyed BLAKE3 verifier skipping `buf[1]` (TTL byte) with zero heap allocation (P0-6).
+fn verify_lsa_tag(key: &[u8; 32], body: &[u8], actual_tag: &[u8]) -> Result<(), WireError> {
+    if actual_tag.len() != AUTH_TAG_LEN || body.len() < 2 {
+        return Err(WireError::TooShort);
+    }
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(&body[..1]);
+    hasher.update(&[0u8]);
+    hasher.update(&body[2..]);
+    let expected = hasher.finalize();
+    let exp = &expected.as_bytes()[..AUTH_TAG_LEN];
+    let mut diff = 0u8;
+    for i in 0..AUTH_TAG_LEN {
+        diff |= exp[i] ^ actual_tag[i];
+    }
+    if diff == 0 {
+        Ok(())
+    } else {
+        Err(WireError::BadAuth)
+    }
 }
 
 fn compute_tag(key: &[u8; 32], body: &[u8]) -> [u8; AUTH_TAG_LEN] {
@@ -134,6 +181,9 @@ pub struct EdgeLsaEntry {
 
 pub const LSA_FLAG_LINK_DOWN: u16 = 1 << 0;
 pub const LSA_FLAG_MTU_VERIFIED: u16 = 1 << 1;
+/// P0-1: Set ONLY on admin/carrier interface down (bidirectional failure guaranteed);
+/// never set on unidirectional probe silence.
+pub const LSA_FLAG_IFACE_DOWN: u16 = 1 << 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeLsaPacket {
@@ -142,7 +192,25 @@ pub struct EdgeLsaPacket {
     pub ttl: u8,
     pub boot_epoch: u64,
     pub lsa_seq: u64,
+    /// P2-3: Optional fragmentation metadata stored in reserved header bytes `buf[5]`/`buf[6]`.
+    /// `frag_cnt == 0` or `1` is byte-for-byte compatible with legacy unfragmented v2 LSAs.
+    pub frag_idx: u8,
+    pub frag_cnt: u8,
     pub entries: Vec<EdgeLsaEntry>,
+}
+
+/// Stage 6A compact Flex-Algo advertisement (RFC 9350 semantics, MsgType 5).
+/// Floods only `(algo, participating, priority, fad_digest)` so full FADs stay in static config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlexAlgoPacket {
+    pub origin: NodeId,
+    pub ttl: u8,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub algo: u8,
+    pub participating: bool,
+    pub priority: u8,
+    pub fad_digest: [u8; 16],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,16 +218,21 @@ pub enum Packet {
     Probe(ProbePacket),
     MtuProbe(MtuProbePacket),
     EdgeLsa(EdgeLsaPacket),
+    FlexAlgo(FlexAlgoPacket),
 }
 
 pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
+    let key = derive_node_key(root_psk, pkt.src);
+    encode_probe_with_key(pkt, &key)
+}
+
+pub fn encode_probe_with_key(pkt: &ProbePacket, key: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
     if pkt.seq == 0 {
         return Err(WireError::ZeroSeq);
     }
-    let key = derive_node_key(root_psk, pkt.src);
     let mut buf = [0u8; PROBE_PACKET_LEN];
     buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::Probe as u8);
     buf[1] = pkt.flags;
@@ -172,7 +245,7 @@ pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE
     buf[32..40].copy_from_slice(&pkt.echo_peer_epoch.to_be_bytes());
     buf[40..48].copy_from_slice(&pkt.echo_seq.to_be_bytes());
     buf[48..56].copy_from_slice(&pkt.echo_dwell_ns.to_be_bytes());
-    let tag = compute_tag(&key, &buf[..56]);
+    let tag = compute_tag(key, &buf[..56]);
     buf[56..72].copy_from_slice(&tag);
     Ok(buf)
 }
@@ -206,6 +279,11 @@ pub fn encode_mtu_probe(pkt: &MtuProbePacket, root_psk: &[u8; 32]) -> Result<Vec
 /// — explicitly EXCLUDING `ttl` (`buf[1]`) so relays can decrement TTL without possessing
 /// the origin node's derived key.
 pub fn encode_edge_lsa(lsa: &EdgeLsaPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, lsa.origin);
+    encode_edge_lsa_with_key(lsa, &key)
+}
+
+pub fn encode_edge_lsa_with_key(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
     if lsa.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
@@ -215,8 +293,40 @@ pub fn encode_edge_lsa(lsa: &EdgeLsaPacket, root_psk: &[u8; 32]) -> Result<Vec<u
     if lsa.entries.len() > MAX_LSA_ENTRIES {
         return Err(WireError::TooManyEntries(lsa.entries.len()));
     }
-    let key = derive_node_key(root_psk, lsa.origin);
-    encode_edge_lsa_full(lsa, &key)
+    encode_edge_lsa_full(lsa, key)
+}
+
+/// P2-3: Encodes arbitrarily many LSA entries into <= 16-entry wire fragments sharing `(boot_epoch, lsa_seq)`.
+pub fn encode_edge_lsa_fragments(
+    origin: NodeId,
+    ttl: u8,
+    boot_epoch: u64,
+    lsa_seq: u64,
+    entries: &[EdgeLsaEntry],
+    key: &[u8; 32],
+) -> Result<Vec<Vec<u8>>, WireError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunks: Vec<&[EdgeLsaEntry]> = entries.chunks(MAX_LSA_ENTRIES).collect();
+    if chunks.len() > u8::MAX as usize {
+        return Err(WireError::TooManyEntries(entries.len()));
+    }
+    let frag_cnt = chunks.len() as u8;
+    let mut out = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let pkt = EdgeLsaPacket {
+            origin,
+            ttl,
+            boot_epoch,
+            lsa_seq,
+            frag_idx: if frag_cnt == 1 { 0 } else { idx as u8 },
+            frag_cnt: if frag_cnt == 1 { 0 } else { frag_cnt },
+            entries: chunk.to_vec(),
+        };
+        out.push(encode_edge_lsa_with_key(&pkt, key)?);
+    }
+    Ok(out)
 }
 
 fn encode_edge_lsa_full(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
@@ -226,8 +336,9 @@ fn encode_edge_lsa_full(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, 
     buf[1] = lsa.ttl;
     buf[2..4].copy_from_slice(&lsa.origin.get().to_be_bytes());
     buf[4] = lsa.entries.len() as u8;
-    buf[5] = 0;
-    buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+    buf[5] = lsa.frag_idx;
+    buf[6] = lsa.frag_cnt;
+    buf[7] = 0;
     buf[8..16].copy_from_slice(&lsa.boot_epoch.to_be_bytes());
     buf[16..24].copy_from_slice(&lsa.lsa_seq.to_be_bytes());
 
@@ -273,7 +384,67 @@ pub fn decrement_lsa_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
     Some(buf[1])
 }
 
+/// Decrements TTL on an already-encoded FlexAlgo (MsgType 5) packet without touching the origin MAC.
+pub fn decrement_flex_algo_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() != FLEX_ALGO_PACKET_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::FlexAlgo as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+pub fn encode_flex_algo(pkt: &FlexAlgoPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, pkt.origin);
+    encode_flex_algo_with_key(pkt, &key)
+}
+
+pub fn encode_flex_algo_with_key(pkt: &FlexAlgoPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    if pkt.boot_epoch == 0 {
+        return Err(WireError::ZeroEpoch);
+    }
+    if pkt.seq == 0 {
+        return Err(WireError::ZeroSeq);
+    }
+    if pkt.ttl == 0 || pkt.ttl > 16 {
+        return Err(WireError::BadLength);
+    }
+    let body_len = FLEX_ALGO_PACKET_LEN - AUTH_TAG_LEN; // 44
+    let mut buf = vec![0u8; FLEX_ALGO_PACKET_LEN];
+    buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::FlexAlgo as u8);
+    buf[1] = pkt.ttl;
+    buf[2..4].copy_from_slice(&pkt.origin.get().to_be_bytes());
+    buf[4] = pkt.algo;
+    buf[5] = u8::from(pkt.participating);
+    buf[6] = pkt.priority;
+    buf[7] = 0;
+    buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf[16..24].copy_from_slice(&pkt.seq.to_be_bytes());
+    buf[24..40].copy_from_slice(&pkt.fad_digest);
+    // Authenticate everything except ttl (buf[1]).
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
+    buf[body_len..].copy_from_slice(&tag);
+    Ok(buf)
+}
+
 pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireError> {
+    let mut cache = NodeKeyCache::new();
+    decode_packet_with_cache(buf, root_psk, &mut cache)
+}
+
+pub fn decode_packet_with_cache(
+    buf: &[u8],
+    root_psk: &[u8; 32],
+    cache: &mut NodeKeyCache,
+) -> Result<Packet, WireError> {
     if buf.len() < 16 + AUTH_TAG_LEN {
         return Err(WireError::TooShort);
     }
@@ -291,7 +462,7 @@ pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireErro
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = derive_node_key(root_psk, src);
+            let key = cache.get_or_derive(root_psk, src);
             verify_tag(&key, &buf[..56], &buf[56..72])?;
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
                 .map_err(WireError::BadNodeId)?;
@@ -322,7 +493,7 @@ pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireErro
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = derive_node_key(root_psk, src);
+            let key = cache.get_or_derive(root_psk, src);
             let body_len = buf.len() - AUTH_TAG_LEN;
             verify_tag(&key, &buf[..body_len], &buf[body_len..])?;
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
@@ -349,21 +520,24 @@ pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireErro
             if count > MAX_LSA_ENTRIES {
                 return Err(WireError::TooManyEntries(count));
             }
+            let frag_idx = buf[5];
+            let frag_cnt = buf[6];
+            if frag_cnt > 1 && frag_idx >= frag_cnt {
+                return Err(WireError::BadLength);
+            }
             let body_len = LSA_HEADER_LEN + count * LSA_ENTRY_LEN;
             if buf.len() != body_len + AUTH_TAG_LEN {
                 return Err(WireError::BadLength);
             }
             let ttl = buf[1];
-            if ttl == 0 || ttl > 8 {
+            if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
             let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = derive_node_key(root_psk, origin);
-            // Zero ttl byte before verifying origin MAC
-            let mut body_copy = buf[..body_len].to_vec();
-            body_copy[1] = 0;
-            verify_tag(&key, &body_copy, &buf[body_len..])?;
+            let key = cache.get_or_derive(root_psk, origin);
+            // Zero-alloc segmented verification skipping ttl byte (buf[1]).
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
 
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
@@ -402,7 +576,43 @@ pub fn decode_packet(buf: &[u8], root_psk: &[u8; 32]) -> Result<Packet, WireErro
                 ttl,
                 boot_epoch,
                 lsa_seq,
+                frag_idx,
+                frag_cnt,
                 entries,
+            }))
+        }
+        MsgType::FlexAlgo => {
+            if buf.len() != FLEX_ALGO_PACKET_LEN {
+                return Err(WireError::BadLength);
+            }
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 16 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let key = cache.get_or_derive(root_psk, origin);
+            let body_len = FLEX_ALGO_PACKET_LEN - AUTH_TAG_LEN;
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            if seq == 0 {
+                return Err(WireError::ZeroSeq);
+            }
+            let mut fad_digest = [0u8; 16];
+            fad_digest.copy_from_slice(&buf[24..40]);
+            Ok(Packet::FlexAlgo(FlexAlgoPacket {
+                origin,
+                ttl,
+                boot_epoch,
+                seq,
+                algo: buf[4],
+                participating: buf[5] != 0,
+                priority: buf[6],
+                fad_digest,
             }))
         }
     }
@@ -441,6 +651,8 @@ mod tests {
             ttl: 4,
             boot_epoch: 1000,
             lsa_seq: 5,
+            frag_idx: 0,
+            frag_cnt: 0,
             entries: vec![EdgeLsaEntry {
                 peer_id: NodeId::new(2).unwrap(),
                 flags: LSA_FLAG_MTU_VERIFIED,
@@ -466,6 +678,73 @@ mod tests {
         assert_eq!(decoded.entries[0].loss_short_ppm, 20_000);
         // Changing origin must fail auth (per-node derived key!)
         wire[3] = 3;
+        assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
+    }
+
+    #[test]
+    fn fragmented_lsa_and_key_cache_roundtrip() {
+        let psk = [0x99u8; 32];
+        let origin = NodeId::new(1).unwrap();
+        let mut cache = NodeKeyCache::new();
+        let key = cache.get_or_derive(&psk, origin);
+        let entries: Vec<EdgeLsaEntry> = (2u16..=21u16)
+            .map(|pid| EdgeLsaEntry {
+                peer_id: NodeId::new(pid).unwrap(),
+                flags: LSA_FLAG_IFACE_DOWN | LSA_FLAG_LINK_DOWN,
+                peer_epoch: 1,
+                raw_offset_ns: 10_000_000,
+                baseline_offset_ns: 10_000_000,
+                p95_offset_ns: 11_000_000,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 900,
+                effective_mtu: 1420,
+                indep_rtt_us: 20_000,
+            })
+            .collect();
+        let frags = encode_edge_lsa_fragments(origin, 12, 55, 7, &entries, &key).unwrap();
+        assert_eq!(frags.len(), 2);
+        let mut decoded_entries = Vec::new();
+        for (i, f) in frags.iter().enumerate() {
+            let Packet::EdgeLsa(d) = decode_packet_with_cache(f, &psk, &mut cache).unwrap() else {
+                panic!("expected EdgeLsa");
+            };
+            assert_eq!(d.frag_idx, i as u8);
+            assert_eq!(d.frag_cnt, 2);
+            assert_eq!(d.ttl, 12);
+            assert_eq!(d.entries[0].flags & LSA_FLAG_IFACE_DOWN, LSA_FLAG_IFACE_DOWN);
+            decoded_entries.extend(d.entries);
+        }
+        assert_eq!(decoded_entries.len(), 20);
+    }
+
+    #[test]
+    fn flex_algo_packet_roundtrip_and_ttl_decrement() {
+        let psk = [0x55u8; 32];
+        let pkt = FlexAlgoPacket {
+            origin: NodeId::new(3).unwrap(),
+            ttl: 6,
+            boot_epoch: 12345,
+            seq: 9,
+            algo: 128,
+            participating: true,
+            priority: 200,
+            fad_digest: [0xab; 16],
+        };
+        let mut wire = encode_flex_algo(&pkt, &psk).unwrap();
+        assert_eq!(wire.len(), FLEX_ALGO_PACKET_LEN);
+        assert_eq!(decrement_flex_algo_ttl_in_place(&mut wire), Some(5));
+        let Packet::FlexAlgo(dec) = decode_packet(&wire, &psk).unwrap() else {
+            panic!("expected FlexAlgo");
+        };
+        assert_eq!(dec.ttl, 5);
+        assert_eq!(dec.algo, 128);
+        assert!(dec.participating);
+        assert_eq!(dec.priority, 200);
+        assert_eq!(dec.fad_digest, [0xab; 16]);
+        wire[30] ^= 0xff;
         assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
     }
 }

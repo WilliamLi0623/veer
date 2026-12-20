@@ -65,6 +65,9 @@ struct BaselineWindow {
     anchor_bucket: Option<i64>,
     anchor_val: i64,
     pending_outlier: Option<(i64, u8)>,
+    // P0-6: Cached robust lower-envelope fit `(b0, v0, lslope, min_intercept)`.
+    cached_fit: Option<(i64, i64, f64, f64)>,
+    dirty: bool,
 }
 
 impl BaselineWindow {
@@ -74,6 +77,8 @@ impl BaselineWindow {
             anchor_bucket: None,
             anchor_val: 0,
             pending_outlier: None,
+            cached_fit: None,
+            dirty: false,
         }
     }
 
@@ -82,11 +87,13 @@ impl BaselineWindow {
         self.anchor_bucket = None;
         self.anchor_val = 0;
         self.pending_outlier = None;
+        self.cached_fit = None;
+        self.dirty = false;
     }
 
     fn record(&mut self, now_ns: i64, raw_offset_ns: i64) {
         let bucket = now_ns / BASELINE_BUCKET_NS;
-        if let Some(est) = self.estimate_at(now_ns) {
+        if let Some(est) = self.estimate_at_cached(now_ns) {
             // Reject isolated downward glitch > 50 ms unless confirmed by 3 consecutive samples.
             if raw_offset_ns < est.saturating_sub(MAX_OUTLIER_DROP_NS) {
                 match self.pending_outlier {
@@ -115,6 +122,7 @@ impl BaselineWindow {
             if *last_b == bucket {
                 if raw_offset_ns < *min_v {
                     *min_v = raw_offset_ns;
+                    self.dirty = true;
                 }
                 return;
             }
@@ -130,22 +138,16 @@ impl BaselineWindow {
                 break;
             }
         }
+        self.dirty = true;
     }
 
-    /// Estimates the lower-envelope baseline offset at `now_ns`.
-    /// When >= 4 buckets exist, fits a linear trend across the lower envelope to cancel
-    /// monotonic crystal skew (prevents +/- rho*W/2 artificial asymmetry bias!).
-    fn estimate_at(&self, now_ns: i64) -> Option<i64> {
-        if self.buckets.is_empty() {
-            return None;
-        }
+    fn recompute_fit(&self) -> Option<(i64, i64, f64, f64)> {
         if self.buckets.len() < 4 {
-            return self.buckets.iter().map(|(_, v)| *v).min();
+            return None;
         }
         let b0 = self.anchor_bucket?;
         let v0 = self.anchor_val;
-        // Take the lower half (or lower quantile) of points to resist sustained congestion buckets!
-        let mut pts: Vec<(f64, f64)> = self
+        let pts: Vec<(f64, f64)> = self
             .buckets
             .iter()
             .map(|&(b, v)| ((b - b0) as f64, (v - v0) as f64))
@@ -162,9 +164,8 @@ impl BaselineWindow {
         } else {
             0.0
         };
-        // Refine on residuals below median (robust against sustained one-way congestion!)
         let mut resids: Vec<(f64, f64, f64)> = pts
-            .drain(..)
+            .into_iter()
             .map(|(x, y)| (x, y, y - (mean_y + slope * (x - mean_x))))
             .collect();
         resids.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
@@ -178,45 +179,175 @@ impl BaselineWindow {
                 .iter()
                 .map(|(x, y, _)| (x - lx) * (y - ly))
                 .sum::<f64>();
-            // Clamp unreasonable skew (> 500 ppm = 30 ms / 60s bucket)
             (lcov / lvar).clamp(-30_000_000.0, 30_000_000.0)
         } else {
             0.0
         };
-        // Anchor the line at the lowest residual point inside the lower envelope (lower bound).
         let min_intercept = lower
             .iter()
             .map(|(x, y, _)| y - lslope * x)
             .fold(f64::INFINITY, f64::min);
+        Some((b0, v0, lslope, min_intercept))
+    }
+
+    fn eval_fit(fit: (i64, i64, f64, f64), now_ns: i64) -> i64 {
+        let (b0, v0, lslope, min_intercept) = fit;
         let x_now = (now_ns as f64 / BASELINE_BUCKET_NS as f64) - b0 as f64;
-        let est = v0.saturating_add((min_intercept + lslope * x_now).round() as i64);
-        Some(est)
+        v0.saturating_add((min_intercept + lslope * x_now).round() as i64)
+    }
+
+    fn estimate_at_cached(&mut self, now_ns: i64) -> Option<i64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        if self.buckets.len() < 4 {
+            return self.buckets.iter().map(|(_, v)| *v).min();
+        }
+        if self.dirty || self.cached_fit.is_none() {
+            self.cached_fit = self.recompute_fit();
+            self.dirty = false;
+        }
+        self.cached_fit.map(|f| Self::eval_fit(f, now_ns))
+    }
+
+    /// Estimates the lower-envelope baseline offset at `now_ns` (uses cached fit when clean).
+    fn estimate_at(&self, now_ns: i64) -> Option<i64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        if self.buckets.len() < 4 {
+            return self.buckets.iter().map(|(_, v)| *v).min();
+        }
+        if !self.dirty {
+            if let Some(fit) = self.cached_fit {
+                return Some(Self::eval_fit(fit, now_ns));
+            }
+        }
+        self.recompute_fit().map(|f| Self::eval_fit(f, now_ns))
     }
 }
 
-/// Out-of-order-aware, time-advancing loss tracker over 100-pkt and 1000-pkt windows
-/// (fixes Mythos Stage 1 M2: blackhole loss now climbs to 1.0 and out-of-order packets recover).
-#[derive(Debug, Default, Clone)]
+/// P2-8: Compact fixed-size bitmap ring tracker (O(1) push, O(1) OOO recovery, O(1) ratio).
+/// Long window (1000 bits) takes 128 B instead of ~16 KB `VecDeque<(u64, bool)>`.
+#[derive(Debug, Clone)]
+struct BitRing<const WORDS: usize> {
+    bits: [u64; WORDS], // 1 = received, 0 = lost
+    cap: usize,
+    head: usize, // next write slot
+    len: usize,
+    lost: usize,
+    head_seq: Option<u64>,
+}
+
+impl<const WORDS: usize> BitRing<WORDS> {
+    fn new(cap: usize) -> Self {
+        assert!(cap <= WORDS * 64);
+        Self {
+            bits: [0u64; WORDS],
+            cap,
+            head: 0,
+            len: 0,
+            lost: 0,
+            head_seq: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bits = [0u64; WORDS];
+        self.head = 0;
+        self.len = 0;
+        self.lost = 0;
+        self.head_seq = None;
+    }
+
+    #[inline]
+    fn get_bit(&self, idx: usize) -> bool {
+        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set_bit(&mut self, idx: usize, val: bool) {
+        let mask = 1u64 << (idx & 63);
+        if val {
+            self.bits[idx >> 6] |= mask;
+        } else {
+            self.bits[idx >> 6] &= !mask;
+        }
+    }
+
+    fn push(&mut self, seq: u64, received: bool) {
+        if self.len == self.cap {
+            let old = self.get_bit(self.head);
+            if !old {
+                self.lost -= 1;
+            }
+        } else {
+            self.len += 1;
+        }
+        self.set_bit(self.head, received);
+        if !received {
+            self.lost += 1;
+        }
+        self.head = (self.head + 1) % self.cap;
+        self.head_seq = Some(seq);
+    }
+
+    fn mark_received_ooo(&mut self, seq: u64) {
+        let Some(latest) = self.head_seq else {
+            return;
+        };
+        if seq > latest {
+            return;
+        }
+        let age = latest - seq;
+        if age as usize >= self.len {
+            return;
+        }
+        let idx = (self.head + self.cap - 1 - age as usize) % self.cap;
+        if !self.get_bit(idx) {
+            self.set_bit(idx, true);
+            self.lost -= 1;
+        }
+    }
+
+    #[inline]
+    fn ratio(&self) -> f64 {
+        if self.len == 0 {
+            0.0
+        } else {
+            self.lost as f64 / self.len as f64
+        }
+    }
+}
+
+/// Out-of-order-aware, time-advancing loss tracker over 100-pkt and 1000-pkt bitmap rings.
+#[derive(Debug, Clone)]
 struct LossWindow {
     last_seq: Option<u64>,
-    short_ring: VecDeque<(u64, bool)>,
-    long_ring: VecDeque<(u64, bool)>,
+    short_ring: BitRing<2>,  // 100 slots = 16 B
+    long_ring: BitRing<16>,  // 1000 slots = 128 B
+}
+
+impl Default for LossWindow {
+    fn default() -> Self {
+        Self {
+            last_seq: None,
+            short_ring: BitRing::new(SHORT_LOSS_WINDOW),
+            long_ring: BitRing::new(LONG_LOSS_WINDOW),
+        }
+    }
 }
 
 impl LossWindow {
     fn reset(&mut self) {
-        *self = Self::default();
+        self.last_seq = None;
+        self.short_ring.reset();
+        self.long_ring.reset();
     }
 
     fn push(&mut self, seq: u64, received: bool) {
-        self.short_ring.push_back((seq, received));
-        while self.short_ring.len() > SHORT_LOSS_WINDOW {
-            self.short_ring.pop_front();
-        }
-        self.long_ring.push_back((seq, received));
-        while self.long_ring.len() > LONG_LOSS_WINDOW {
-            self.long_ring.pop_front();
-        }
+        self.short_ring.push(seq, received);
+        self.long_ring.push(seq, received);
     }
 
     fn record_seq(&mut self, seq: u64) {
@@ -235,19 +366,9 @@ impl LossWindow {
                 self.last_seq = Some(seq);
             }
             Some(_prev) => {
-                // Out-of-order arrival: flip previously assumed loss back to received!
-                for (s, r) in self.short_ring.iter_mut().rev() {
-                    if *s == seq {
-                        *r = true;
-                        break;
-                    }
-                }
-                for (s, r) in self.long_ring.iter_mut().rev() {
-                    if *s == seq {
-                        *r = true;
-                        break;
-                    }
-                }
+                // O(1) out-of-order recovery: flip previously assumed loss bit back to received.
+                self.short_ring.mark_received_ooo(seq);
+                self.long_ring.mark_received_ooo(seq);
             }
         }
     }
@@ -264,52 +385,42 @@ impl LossWindow {
         self.last_seq = Some(prev + n as u64);
     }
 
-    fn ratio(ring: &VecDeque<(u64, bool)>) -> f64 {
-        if ring.is_empty() {
-            return 0.0;
-        }
-        let lost = ring.iter().filter(|&&(_, r)| !r).count();
-        lost as f64 / ring.len() as f64
-    }
-
+    #[inline]
     fn short_ratio(&self) -> f64 {
-        Self::ratio(&self.short_ring)
+        self.short_ring.ratio()
     }
 
+    #[inline]
     fn long_ratio(&self) -> f64 {
-        Self::ratio(&self.long_ring)
+        self.long_ring.ratio()
     }
 }
 
-/// Fixed-size ring recording local TX timestamps for independent 4-timestamp RTT calculation.
+/// P0-6: Fixed-size direct-mapped ring recording local TX timestamps (O(1), zero heap alloc).
 #[derive(Debug, Clone)]
 struct TxHistory {
-    slots: Vec<(u64, i64)>, // (seq, tx_mono_raw_ns)
-    cursor: usize,
+    slots: [(u64, i64); 128], // (seq, tx_mono_raw_ns)
 }
 
 impl TxHistory {
     fn new() -> Self {
         Self {
-            slots: vec![(0, 0); 128],
-            cursor: 0,
+            slots: [(0, 0); 128],
         }
     }
 
+    #[inline]
     fn record(&mut self, seq: u64, tx_ns: i64) {
-        let idx = self.cursor % self.slots.len();
-        self.slots[idx] = (seq, tx_ns);
-        self.cursor = self.cursor.wrapping_add(1);
+        self.slots[(seq as usize) & 127] = (seq, tx_ns);
     }
 
+    #[inline]
     fn lookup(&self, seq: u64) -> Option<i64> {
         if seq == 0 {
             return None;
         }
-        self.slots
-            .iter()
-            .find(|&&(s, _)| s == seq)
-            .map(|&(_, ts)| ts)
+        let (s, ts) = self.slots[(seq as usize) & 127];
+        if s == seq { Some(ts) } else { None }
     }
 }
 
@@ -364,6 +475,7 @@ pub struct IncomingEdgeStats {
     expected_pps: usize,
     got_sample_this_tick: bool,
     silent_ticks: u32,
+    consecutive_rx_after_down: u32,
 }
 
 impl IncomingEdgeStats {
@@ -397,6 +509,7 @@ impl IncomingEdgeStats {
             expected_pps: pps,
             got_sample_this_tick: false,
             silent_ticks: 0,
+            consecutive_rx_after_down: 0,
         }
     }
 
@@ -419,6 +532,30 @@ impl IncomingEdgeStats {
         self.indep_rtt_ewma_ns = None;
         self.link_down = false;
         self.silent_ticks = 0;
+        self.consecutive_rx_after_down = 0;
+    }
+
+    /// P0-3: Returns the monotonic deadline at which this adjacency is considered silently dead.
+    #[allow(dead_code)]
+    pub fn silent_deadline_ns(&self, threshold_ns: i64) -> Option<i64> {
+        if self.rx_count == 0 || self.link_down || self.last_packet_rx_raw_ns <= 0 {
+            return None;
+        }
+        Some(self.last_packet_rx_raw_ns.saturating_add(threshold_ns))
+    }
+
+    /// P0-3: Sub-second silent timeout check (returns `true` strictly on the UP -> DOWN edge).
+    #[allow(dead_code)]
+    pub fn check_silent_timeout(&mut self, now_ns: i64, threshold_ns: i64) -> bool {
+        if self.rx_count == 0 || self.link_down || self.last_packet_rx_raw_ns <= 0 {
+            return false;
+        }
+        if now_ns.saturating_sub(self.last_packet_rx_raw_ns) >= threshold_ns {
+            self.link_down = true;
+            self.consecutive_rx_after_down = 0;
+            return true;
+        }
+        false
     }
 
     /// Strict monotonic epoch check (Mythos Stage 1 C3):
@@ -491,7 +628,14 @@ impl IncomingEdgeStats {
         self.last_seq = seq;
         self.got_sample_this_tick = true;
         self.silent_ticks = 0;
-        self.link_down = false;
+        if self.link_down {
+            // P0-3: Require >= 3 consecutive received probes before clearing silent link_down.
+            self.consecutive_rx_after_down = self.consecutive_rx_after_down.saturating_add(1);
+            if self.consecutive_rx_after_down >= 3 {
+                self.link_down = false;
+                self.consecutive_rx_after_down = 0;
+            }
+        }
         true
     }
 
@@ -499,6 +643,7 @@ impl IncomingEdgeStats {
         if !self.got_sample_this_tick || self.sec_samples.is_empty() {
             if self.rx_count > 0 {
                 self.loss.advance_missed(self.expected_pps);
+                self.consecutive_rx_after_down = 0;
                 self.silent_ticks = self.silent_ticks.saturating_add(1);
                 if self.silent_ticks >= 3 {
                     self.link_down = true;
@@ -647,5 +792,48 @@ mod tests {
         st.tick_1s(t_g);
         let sn = st.snapshot(t_g).unwrap();
         assert!((sn.baseline_offset_ns - (base + 5_000_000)).abs() < 1_000_000);
+    }
+
+    #[test]
+    fn cached_baseline_matches_full_recompute_and_loss_ring_is_compact() {
+        let mut bw = BaselineWindow::new();
+        let base = 5_000_000_000i64;
+        for min in 0..80i64 {
+            let t = min * 60_000_000_000;
+            let sample = base + min * 10_000 + ((min % 5) * 100_000);
+            bw.record(t, sample);
+            // Mid-bucket update that does NOT lower min must preserve exact fit without recompute.
+            bw.record(t + 10_000_000_000, sample + 5_000_000);
+            let cached = bw.estimate_at_cached(t + 15_000_000_000);
+            let full = bw.recompute_fit().map(|f| BaselineWindow::eval_fit(f, t + 15_000_000_000));
+            if min >= 3 {
+                assert_eq!(cached, full);
+            }
+        }
+        // Compact struct size verification (P2-8)
+        assert!(
+            std::mem::size_of::<IncomingEdgeStats>() < 6144,
+            "IncomingEdgeStats too large: {}",
+            std::mem::size_of::<IncomingEdgeStats>()
+        );
+    }
+
+    #[test]
+    fn sub_second_silent_timeout_and_three_probe_recovery() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(1, 1, 0, 1_000_000_000, 1, 0, 0, 0));
+        let thr = 300_000_000i64; // 300 ms
+        assert_eq!(st.silent_deadline_ns(thr), Some(1_300_000_000));
+        assert!(!st.check_silent_timeout(1_299_000_000, thr));
+        assert!(st.check_silent_timeout(1_300_000_000, thr));
+        assert!(!st.check_silent_timeout(1_400_000_000, thr)); // edge-triggered only once
+        assert!(st.link_down);
+        // Requires 3 consecutive probes to recover
+        assert!(st.record_probe(1, 2, 0, 1_500_000_000, 1, 0, 0, 0));
+        assert!(st.link_down);
+        assert!(st.record_probe(1, 3, 0, 1_600_000_000, 1, 0, 0, 0));
+        assert!(st.link_down);
+        assert!(st.record_probe(1, 4, 0, 1_700_000_000, 1, 0, 0, 0));
+        assert!(!st.link_down);
     }
 }

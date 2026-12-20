@@ -65,6 +65,9 @@ impl TopologyGraph {
 
         for w in hops.windows(2) {
             let e = self.edges.get(&EdgeKey::new(w[0], w[1]))?;
+            if e.link_down {
+                return None;
+            }
             cost_ms += e.color10_cost();
             path_rtt_ms += e.rtt_ms.max(0.0);
             if e.capacity_mbps < min_cap {
@@ -90,5 +93,103 @@ impl TopologyGraph {
             min_verified_mtu: if min_mtu == u16::MAX { 1280 } else { min_mtu },
             all_mtu_verified: all_verified,
         })
+    }
+
+    /// P2-1: Builds a compact dense CSR representation once per tick for cache-friendly CSPF.
+    pub fn to_dense(&self) -> DenseGraph {
+        let nodes = self.nodes();
+        let n = nodes.len();
+        let mut node_to_idx = BTreeMap::new();
+        for (i, &nid) in nodes.iter().enumerate() {
+            node_to_idx.insert(nid, i);
+        }
+        let mut counts = vec![0usize; n];
+        for (&k, e) in &self.edges {
+            if e.link_down {
+                continue;
+            }
+            counts[node_to_idx[&k.src]] += 1;
+        }
+        let mut offsets = vec![0usize; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let mut cursor = offsets[..n].to_vec();
+        let total = offsets[n];
+        let mut dsts = vec![0usize; total];
+        let mut edges = vec![
+            DenseEdge {
+                src: 0,
+                dst: 0,
+                cost: 0.0,
+                loss_ratio: 0.0,
+                capacity_mbps: 0.0,
+                residual_mbps: 0.0,
+            };
+            total
+        ];
+        for (&k, e) in &self.edges {
+            if e.link_down {
+                continue;
+            }
+            let u = node_to_idx[&k.src];
+            let v = node_to_idx[&k.dst];
+            let pos = cursor[u];
+            cursor[u] += 1;
+            dsts[pos] = v;
+            edges[pos] = DenseEdge {
+                src: u,
+                dst: v,
+                cost: e.color10_cost(),
+                loss_ratio: e.loss_ratio,
+                capacity_mbps: e.capacity_mbps,
+                residual_mbps: e.residual_mbps,
+            };
+        }
+        DenseGraph {
+            nodes,
+            node_to_idx,
+            offsets,
+            dsts,
+            edges,
+            negative_cycle: self.negative_cycle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DenseEdge {
+    pub src: usize,
+    pub dst: usize,
+    pub cost: f64,
+    pub loss_ratio: f64,
+    pub capacity_mbps: f64,
+    pub residual_mbps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseGraph {
+    pub nodes: Vec<NodeId>,
+    pub node_to_idx: BTreeMap<NodeId, usize>,
+    pub offsets: Vec<usize>,
+    pub dsts: Vec<usize>,
+    pub edges: Vec<DenseEdge>,
+    pub negative_cycle: bool,
+}
+
+impl DenseGraph {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    pub fn idx(&self, nid: NodeId) -> Option<usize> {
+        self.node_to_idx.get(&nid).copied()
     }
 }
