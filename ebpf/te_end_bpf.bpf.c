@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Clean-room experimental End.BPF SID program for sr-asymmetric-te Stage 3.
+// Clean-room experimental End.BPF SID program for veer.
 //
 // Loaded via iproute2:
 //   ip -n srv6-lab -6 route add fd7e:7e0f:<id>::b0f0 \

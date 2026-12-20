@@ -31,3 +31,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# P0-9: Optimize hot-path solver, telemetry, and MAC crates for speed while keeping overall size small.
+[profile.release.package.te-cspf]
+opt-level = 3
+
+[profile.release.package.te-probe]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3

@@ -44,9 +44,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 | Alert | Trigger | Action |
 | :--- | :--- | :--- |
-| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `2m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` & `/v1/graph.json` closure errors. Agents fail-static unless active path fails. |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` or `degraded == 1` for `1m` | Inspect `journalctl -u te-agent -n 50`, `te_dataplane_verify_errors_total`, and underlay link state (`ip -n srv6-lab -br link`). If `verify_errors` climbs, roll back to previous binary or run `--rollback`. |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` for `5m` | Check `te_event_ship_drops_total`, policy count, and `oif_stats` entries (`bpftool map show`). Restart `te-agent` safely (active `proto 199` forwarding routes persist across restarts). |
+| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `0m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` & `/v1/graph.json` closure errors. Agents fail-static unless active path fails. |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` or `up{job="sr-asymmetric-te"} == 0` for `1m` | Inspect `journalctl -u te-agent -n 50`, `te_dataplane_verify_errors_total`, and underlay link state (`ip -n srv6-lab -br link`). If `verify_errors` climbs, roll back to previous binary or run `--rollback`. |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` or `changes(te_start_time_seconds[1h]) > 0` for `2m` | Check `te_event_ship_drops_total`, policy count, cgroup `memory.peak`/`oom_kill`, and `oif_stats` entries (`bpftool map show`). Restart `te-agent` safely (active `proto 199` forwarding routes persist across restarts). |
 
 ## 5. Atomic Rollback (Zero Impact to Host / Tailscale)
 

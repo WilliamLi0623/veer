@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use te_common::{EdgeKey, NodeId};
 
@@ -39,9 +40,7 @@ pub struct CycleReport {
     pub label: String,
     pub forward_sum_ms: f64,
     pub reverse_sum_ms: Option<f64>,
-    /// Independent 4-timestamp RTT sum across edges on the cycle (when available).
     pub indep_rtt_sum_ms: Option<f64>,
-    /// Non-tautological closure error: |(fwd_sum + rev_sum) - indep_rtt_sum| (Mythos Stage 1 C2).
     pub closure_error_ms: Option<f64>,
 }
 
@@ -55,16 +54,31 @@ pub struct GaugeSolution {
     pub negative_cycle_raw_detected: bool,
 }
 
-/// Solves Baseline-Anchored Gauge Fixing with:
-/// - Strict two-way check (only bidirectional live edges enter the potential solver — Mythos M4).
-/// - Global canonical anchor (smallest NodeId — Mythos M9) so all nodes compute identical gauges.
-/// - Inverse-jitter weighting and explicit convergence tolerance (Mythos M9).
-/// - Non-tautological independent 4-timestamp RTT closure verification (Mythos C2).
+/// P2-2: Warm-start state retaining last tick's potentials so ppm-level clock drift
+/// converges in 1–3 iterations instead of up to 400 cold-start iterations.
+#[derive(Debug, Default, Clone)]
+pub struct GaugeWarmState {
+    pub nodes: Vec<NodeId>,
+    pub potentials_ns: Vec<f64>,
+    pub last_iterations: usize,
+}
+
+/// Cold-start compatibility wrapper.
 pub fn solve_gauge(
     observations: &BTreeMap<EdgeKey, DirectedObservation>,
     indep_rtts_ns: &BTreeMap<EdgeKey, i64>,
 ) -> Option<GaugeSolution> {
-    // Filter to strictly bidirectional live edges (two-way check).
+    let mut warm = GaugeWarmState::default();
+    solve_gauge_warm(observations, indep_rtts_ns, &mut warm)
+}
+
+/// P2-2: Dense warm-started Baseline-Anchored Gauge Fixing with exact O(V·E)
+/// virtual-source Bellman-Ford negative-cycle detection across ALL nodes.
+pub fn solve_gauge_warm(
+    observations: &BTreeMap<EdgeKey, DirectedObservation>,
+    indep_rtts_ns: &BTreeMap<EdgeKey, i64>,
+    warm: &mut GaugeWarmState,
+) -> Option<GaugeSolution> {
     let mut live_pairs: BTreeSet<(NodeId, NodeId)> = BTreeSet::new();
     let mut bidir_obs: BTreeMap<EdgeKey, DirectedObservation> = BTreeMap::new();
     for (&k, &obs) in observations {
@@ -90,103 +104,111 @@ pub fn solve_gauge(
         nodes_set.insert(k.dst);
     }
     let nodes: Vec<NodeId> = nodes_set.into_iter().collect();
-    // Canonical cluster-wide anchor: smallest NodeId (guarantees identical views across nodes).
+    let n = nodes.len();
     let anchor = nodes[0];
-
-    let mut tree_adj: BTreeMap<NodeId, Vec<(NodeId, i128)>> = BTreeMap::new();
-    for &(a, b) in &live_pairs {
-        let f = bidir_obs[&EdgeKey::new(a, b)];
-        let r = bidir_obs[&EdgeKey::new(b, a)];
-        let diff_ab: i128 = (f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2;
-        tree_adj.entry(a).or_default().push((b, diff_ab));
-        tree_adj.entry(b).or_default().push((a, -diff_ab));
+    let mut node_idx: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for (i, &nid) in nodes.iter().enumerate() {
+        node_idx.insert(nid, i);
     }
 
-    let mut coarse: BTreeMap<NodeId, i128> = BTreeMap::new();
-    for &start in &nodes {
-        if coarse.contains_key(&start) {
-            continue;
+    // Initialize dense potentials from warm state if node set matches, else BFS spanning tree.
+    let mut pot_f = if warm.nodes == nodes && warm.potentials_ns.len() == n {
+        warm.potentials_ns.clone()
+    } else {
+        let mut tree_adj: Vec<Vec<(usize, i128)>> = vec![Vec::new(); n];
+        for &(a, b) in &live_pairs {
+            let f = bidir_obs[&EdgeKey::new(a, b)];
+            let r = bidir_obs[&EdgeKey::new(b, a)];
+            let diff_ab: i128 = (f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2;
+            let ai = node_idx[&a];
+            let bi = node_idx[&b];
+            tree_adj[ai].push((bi, diff_ab));
+            tree_adj[bi].push((ai, -diff_ab));
         }
-        coarse.insert(start, 0);
-        let mut q = VecDeque::new();
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            let tu = coarse[&u];
-            if let Some(nbrs) = tree_adj.get(&u) {
-                for &(v, d_uv) in nbrs {
-                    if let std::collections::btree_map::Entry::Vacant(e) = coarse.entry(v) {
-                        e.insert(tu + d_uv);
+        let mut coarse = vec![None; n];
+        for start in 0..n {
+            if coarse[start].is_some() {
+                continue;
+            }
+            coarse[start] = Some(0i128);
+            let mut q = VecDeque::new();
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                let tu = coarse[u].unwrap();
+                for &(v, d_uv) in &tree_adj[u] {
+                    if coarse[v].is_none() {
+                        coarse[v] = Some(tu + d_uv);
                         q.push_back(v);
                     }
                 }
             }
         }
-    }
+        coarse.into_iter().map(|v| v.unwrap_or(0) as f64).collect()
+    };
 
-    // Weighted least-squares refinement with explicit convergence criterion (tol = 1 ns).
-    let mut delta: BTreeMap<NodeId, f64> = nodes.iter().map(|&n| (n, 0.0)).collect();
-    let mut constraints: Vec<(NodeId, NodeId, f64, f64)> = Vec::new();
+    // Dense WLS constraints `(ai, bi, target_ns, weight)`.
+    let mut constraints: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(live_pairs.len());
     for &(a, b) in &live_pairs {
         let f = bidir_obs[&EdgeKey::new(a, b)];
         let r = bidir_obs[&EdgeKey::new(b, a)];
-        let target: i128 = (f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2;
-        let residual = (target - (coarse[&b] - coarse[&a])) as f64;
-        // Inverse-jitter weighting (stable GRE links carry higher weight than jittery WG links).
+        let target = ((f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2) as f64;
         let j = (f.jitter_ms + r.jitter_ms).max(0.2);
         let weight = 1.0 / (j * j);
-        constraints.push((a, b, residual, weight));
+        constraints.push((node_idx[&a], node_idx[&b], target, weight));
     }
+
+    let mut acc = vec![0.0f64; n];
+    let mut wsum = vec![0.0f64; n];
+    let mut iters = 0usize;
     if !constraints.is_empty() {
-        for _ in 0..400 {
-            let mut sum_acc: BTreeMap<NodeId, (f64, f64)> = BTreeMap::new();
-            for &(a, b, res, w) in &constraints {
-                let da = delta[&a];
-                let db = delta[&b];
-                let eb = sum_acc.entry(b).or_insert((0.0, 0.0));
-                eb.0 += w * (da + res);
-                eb.1 += w;
-                let ea = sum_acc.entry(a).or_insert((0.0, 0.0));
-                ea.0 += w * (db - res);
-                ea.1 += w;
+        for iter in 1..=400 {
+            iters = iter;
+            acc.fill(0.0);
+            wsum.fill(0.0);
+            for &(ai, bi, target, w) in &constraints {
+                let pa = pot_f[ai];
+                let pb = pot_f[bi];
+                acc[bi] += w * (pa + target);
+                wsum[bi] += w;
+                acc[ai] += w * (pb - target);
+                wsum[ai] += w;
             }
             let mut max_step = 0.0f64;
-            for &n in &nodes {
-                if n == anchor {
-                    delta.insert(n, 0.0);
-                    continue;
-                }
-                if let Some(&(acc, wsum)) = sum_acc.get(&n) {
-                    if wsum > 0.0 {
-                        let next = 0.6 * (acc / wsum) + 0.4 * delta[&n];
-                        let step = (next - delta[&n]).abs();
-                        if step > max_step {
-                            max_step = step;
-                        }
-                        delta.insert(n, next);
+            for i in 1..n {
+                if wsum[i] > 0.0 {
+                    let next = 0.6 * (acc[i] / wsum[i]) + 0.4 * pot_f[i];
+                    let step = (next - pot_f[i]).abs();
+                    if step > max_step {
+                        max_step = step;
                     }
+                    pot_f[i] = next;
                 }
             }
-            let shift = delta[&anchor];
-            for v in delta.values_mut() {
-                *v -= shift;
-            }
+            pot_f[0] = 0.0;
             if max_step < 1.0 {
                 break;
             }
         }
     }
+    warm.nodes = nodes.clone();
+    warm.potentials_ns = pot_f.clone();
+    warm.last_iterations = iters;
 
-    let mut potentials_ns: BTreeMap<NodeId, i128> = BTreeMap::new();
-    let mut potentials_ms: BTreeMap<NodeId, f64> = BTreeMap::new();
-    for &n in &nodes {
-        let p = coarse[&n] + delta[&n].round() as i128;
-        potentials_ns.insert(n, p);
-        potentials_ms.insert(n, p as f64 / 1_000_000.0);
+    let mut potentials_ns = vec![0i128; n];
+    let mut potentials_ms = BTreeMap::new();
+    for (i, &nid) in nodes.iter().enumerate() {
+        let p = pot_f[i].round() as i128;
+        potentials_ns[i] = p;
+        potentials_ms.insert(nid, p as f64 / 1_000_000.0);
     }
 
     let mut edges = BTreeMap::new();
+    let mut bf_edges: Vec<(usize, usize, i128)> = Vec::with_capacity(bidir_obs.len());
     for (&k, &obs) in &bidir_obs {
-        let gauge_ns = potentials_ns[&k.dst] - potentials_ns[&k.src];
+        let si = node_idx[&k.src];
+        let di = node_idx[&k.dst];
+        bf_edges.push((si, di, obs.raw_offset_ns as i128));
+        let gauge_ns = potentials_ns[di] - potentials_ns[si];
         let delay_ms = (obs.raw_offset_ns as i128 - gauge_ns) as f64 / 1_000_000.0;
         let baseline_delay_ms = (obs.baseline_offset_ns as i128 - gauge_ns) as f64 / 1_000_000.0;
         let p95_delay_ms = (obs.p95_offset_ns as i128 - gauge_ns) as f64 / 1_000_000.0;
@@ -217,21 +239,75 @@ pub fn solve_gauge(
         );
     }
 
-    let cycles = evaluate_cycles(&nodes, &bidir_obs, indep_rtts_ns);
-    let neg_detected = cycles.iter().any(|c| c.forward_sum_ms < -1.0);
-    let neg_raw_detected = cycles.iter().any(|c| c.forward_sum_ms < 0.0);
+    // P2-2: Exact O(V·E) virtual-source Bellman-Ford negative-cycle detection across ALL nodes!
+    let (neg_raw_detected, neg_bf_1ms) = find_negative_cycle_bf(n, &bf_edges);
+    // Report short cycles (len <= 4, max 16) for observability display only.
+    let cycles = evaluate_cycles_display(&nodes, &bidir_obs, indep_rtts_ns);
+    let cycle_neg_1ms = cycles.iter().any(|c| c.forward_sum_ms < -1.0);
 
     Some(GaugeSolution {
         anchor_node: anchor,
         node_potentials_ms: potentials_ms,
         edges,
         cycles,
-        negative_cycle_detected: neg_detected,
+        negative_cycle_detected: neg_bf_1ms || cycle_neg_1ms,
         negative_cycle_raw_detected: neg_raw_detected,
     })
 }
 
-fn evaluate_cycles(
+/// Virtual-source Bellman-Ford: returns `(has_neg_raw, has_neg_below_1ms)`.
+/// When pass `n` relaxes vertex `x`, walks back `n` parent hops to guarantee landing on
+/// the negative cycle and sums its exact `i128` edge weights.
+fn find_negative_cycle_bf(n: usize, edges: &[(usize, usize, i128)]) -> (bool, bool) {
+    if n < 2 || edges.is_empty() {
+        return (false, false);
+    }
+    let mut dist = vec![0i128; n];
+    let mut parent: Vec<Option<(usize, i128)>> = vec![None; n];
+    let mut last_relaxed = None;
+    for iter in 0..n {
+        let mut changed = false;
+        for &(u, v, w) in edges {
+            let cand = dist[u].saturating_add(w);
+            if cand < dist[v] {
+                dist[v] = cand;
+                parent[v] = Some((u, w));
+                changed = true;
+                if iter + 1 == n {
+                    last_relaxed = Some(v);
+                }
+            }
+        }
+        if !changed {
+            return (false, false);
+        }
+    }
+    let Some(mut cur) = last_relaxed else {
+        return (false, false);
+    };
+    for _ in 0..n {
+        if let Some((u, _)) = parent[cur] {
+            cur = u;
+        } else {
+            return (true, false);
+        }
+    }
+    let start = cur;
+    let mut sum_ns: i128 = 0;
+    for _ in 0..=n {
+        let Some((u, w)) = parent[cur] else {
+            return (true, false);
+        };
+        sum_ns = sum_ns.saturating_add(w);
+        cur = u;
+        if cur == start {
+            break;
+        }
+    }
+    (true, sum_ns < -1_000_000)
+}
+
+fn evaluate_cycles_display(
     nodes: &[NodeId],
     observations: &BTreeMap<EdgeKey, DirectedObservation>,
     indep_rtts_ns: &BTreeMap<EdgeKey, i64>,
@@ -242,10 +318,13 @@ fn evaluate_cycles(
     }
     let mut found: Vec<Vec<NodeId>> = Vec::new();
     for &start in nodes {
+        if found.len() >= 16 {
+            break;
+        }
         let mut path = vec![start];
         let mut visited = BTreeSet::new();
         visited.insert(start);
-        dfs_cycles(start, start, &adj, &mut path, &mut visited, &mut found, 64);
+        dfs_cycles_short(start, start, &adj, &mut path, &mut visited, &mut found, 16);
     }
 
     let mut reports = Vec::new();
@@ -293,7 +372,7 @@ fn evaluate_cycles(
     reports
 }
 
-fn dfs_cycles(
+fn dfs_cycles_short(
     start: NodeId,
     cur: NodeId,
     adj: &BTreeMap<NodeId, Vec<NodeId>>,
@@ -302,7 +381,7 @@ fn dfs_cycles(
     out: &mut Vec<Vec<NodeId>>,
     max_cycles: usize,
 ) {
-    if out.len() >= max_cycles || path.len() > 8 {
+    if out.len() >= max_cycles || path.len() > 4 {
         return;
     }
     let Some(nbrs) = adj.get(&cur) else {
@@ -316,7 +395,7 @@ fn dfs_cycles(
         if nxt > start && !visited.contains(&nxt) {
             visited.insert(nxt);
             path.push(nxt);
-            dfs_cycles(start, nxt, adj, path, visited, out, max_cycles);
+            dfs_cycles_short(start, nxt, adj, path, visited, out, max_cycles);
             path.pop();
             visited.remove(&nxt);
         }
@@ -393,10 +472,9 @@ mod tests {
         ] {
             obs.insert(EdgeKey::new(u, v), mk(d, d));
         }
-        // Unidirectional dangling edge must NOT enter solved graph!
         obs.insert(EdgeKey::new(n3, n4), mk(10.0, 10.0));
         let mut indep = BTreeMap::new();
-        indep.insert(EdgeKey::new(n1, n2), 60_500_000); // 0.5 ms diff from 60.0
+        indep.insert(EdgeKey::new(n1, n2), 60_500_000);
         indep.insert(EdgeKey::new(n2, n3), 100_000_000);
         indep.insert(EdgeKey::new(n1, n3), 170_000_000);
 
@@ -417,5 +495,42 @@ mod tests {
         deltas.insert(EdgeKey::new(n2, n1), -500_200_000);
         deltas.insert(EdgeKey::new(n2, n3), -499_800_000);
         assert!(detect_clock_step_on_node(n2, &deltas));
+    }
+
+    #[test]
+    fn warm_start_converges_fast_and_bf_catches_high_node_negative_cycle() {
+        let mut obs = BTreeMap::new();
+        for i in 1u16..=100u16 {
+            let u = NodeId::new(i).unwrap();
+            let v = NodeId::new((i % 100) + 1).unwrap();
+            obs.insert(EdgeKey::new(u, v), mk(10.0, 10.0));
+            obs.insert(EdgeKey::new(v, u), mk(10.0, 10.0));
+        }
+        // Inject a negative cycle strictly at high node IDs 95->96->97->95 (would be missed by 64-cycle DFS!).
+        let (n95, n96, n97) = (NodeId::new(95).unwrap(), NodeId::new(96).unwrap(), NodeId::new(97).unwrap());
+        obs.insert(EdgeKey::new(n95, n96), mk(-5.0, 10.0));
+        obs.insert(EdgeKey::new(n96, n95), mk(15.0, 10.0));
+        obs.insert(EdgeKey::new(n96, n97), mk(-5.0, 10.0));
+        obs.insert(EdgeKey::new(n97, n96), mk(15.0, 10.0));
+        obs.insert(EdgeKey::new(n97, n95), mk(-5.0, 10.0));
+        obs.insert(EdgeKey::new(n95, n97), mk(15.0, 10.0));
+
+        let mut warm = GaugeWarmState::default();
+        let t1 = std::time::Instant::now();
+        let sol1 = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        let cold_elapsed = t1.elapsed();
+        let cold_iters = warm.last_iterations;
+        assert!(sol1.negative_cycle_raw_detected);
+        assert!(sol1.negative_cycle_detected);
+
+        let t2 = std::time::Instant::now();
+        let sol2 = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        let warm_elapsed = t2.elapsed();
+        eprintln!(
+            "BENCH gauge_100_node_neg_cycle: cold={cold_elapsed:?} (iters={cold_iters}) warm={warm_elapsed:?} (iters={})",
+            warm.last_iterations
+        );
+        assert!(warm.last_iterations <= 3, "expected warm-start <=3 iters, got {}", warm.last_iterations);
+        assert!(sol2.negative_cycle_raw_detected);
     }
 }

@@ -185,6 +185,27 @@ pub struct AgentConfig {
     /// Minimum interval between committed bounded-write parameter tunes (seconds).
     #[serde(default = "default_write_min_interval_s")]
     pub write_min_interval_s: u64,
+    /// Stage 6 (P2-6): Export only local incoming/outgoing edges in Prometheus `/metrics` (O(E) total).
+    #[serde(default)]
+    pub prometheus_local_edges_only: bool,
+    /// Stage 6 (P2-3): Configurable LSA flood TTL (1..=16, default 4).
+    #[serde(default = "default_lsa_flood_ttl")]
+    pub lsa_flood_ttl: u8,
+    /// Stage 6 (P2-3): Interval for unconditional full-refresh LSA broadcast (seconds, default 4; clamped <= lsa_ttl_s / 2).
+    #[serde(default = "default_lsa_full_refresh_s")]
+    pub lsa_full_refresh_s: u64,
+    /// Stage 6 (P2-5): Offload heavy gauge + CSPF computation to a dedicated worker thread (default false).
+    #[serde(default)]
+    pub offload_compute_thread: bool,
+    /// Stage 6 (P2-4, experimental): Use a single shared `SO_MARK`-cmsg `sendmmsg` socket for S-BFD TX.
+    #[serde(default)]
+    pub sbfd_shared_socket: bool,
+    /// Stage 6A: Optional Flex-Algo definitions (RFC 9350 semantics; isolated proto/table/ULA).
+    #[serde(default)]
+    pub flex_algos: Vec<crate::flex_algo::FlexAlgoDef>,
+    /// Stage 6A: Log shadow-mode edge risk scores (`te_edge_shadow_risk_score`); never enters SPF.
+    #[serde(default)]
+    pub shadow_risk_logging: bool,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -240,6 +261,12 @@ fn default_true() -> bool {
 fn default_write_min_interval_s() -> u64 {
     30
 }
+fn default_lsa_flood_ttl() -> u8 {
+    4
+}
+fn default_lsa_full_refresh_s() -> u64 {
+    4
+}
 
 fn is_allowed_netns(ns: &str) -> bool {
     if ns == "dn42" || ns.is_empty() || ns.contains('/') || ns.contains("..") {
@@ -286,6 +313,12 @@ impl AgentConfig {
         if self.confirm_ticks == 0 {
             return Err("confirm_ticks must be >= 1".to_string());
         }
+        if !(1..=16).contains(&self.lsa_flood_ttl) {
+            return Err(format!("lsa_flood_ttl {} must be in 1..=16", self.lsa_flood_ttl));
+        }
+        if self.lsa_full_refresh_s == 0 {
+            return Err("lsa_full_refresh_s must be >= 1".to_string());
+        }
         if self.min_hold_s > self.max_hold_s {
             return Err("min_hold_s must be <= max_hold_s".to_string());
         }
@@ -328,6 +361,48 @@ impl AgentConfig {
         }
 
         let mut names = BTreeSet::new();
+        let mut flex_algos_seen = BTreeSet::new();
+        let mut flex_tables_seen = BTreeSet::new();
+        let mut flex_protos_seen = BTreeSet::new();
+        let mut flex_prefixes_seen = BTreeSet::new();
+        for fa in &self.flex_algos {
+            fa.validate()?;
+            if !flex_algos_seen.insert(fa.algo) {
+                return Err(format!("duplicate flex_algo id {}", fa.algo));
+            }
+            if fa.route_proto == self.route_proto {
+                return Err(format!(
+                    "flex_algo {} route_proto {} conflicts with AgentConfig route_proto",
+                    fa.algo, fa.route_proto
+                ));
+            }
+            if !flex_protos_seen.insert(fa.route_proto) {
+                return Err(format!(
+                    "duplicate flex_algo route_proto {}",
+                    fa.route_proto
+                ));
+            }
+            if !flex_tables_seen.insert(fa.table_id) {
+                return Err(format!("duplicate flex_algo table_id {}", fa.table_id));
+            }
+            let pfx_norm = fa.ula_prefix.trim_end_matches(':').to_ascii_lowercase();
+            let probe_addr = format!("{pfx_norm}::");
+            if probe_addr.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!(
+                    "flex_algo {} invalid ula_prefix '{}'",
+                    fa.algo, fa.ula_prefix
+                ));
+            }
+            if pfx_norm == self.usid_prefix.trim_end_matches(':').to_ascii_lowercase()
+                || pfx_norm == self.full_prefix.trim_end_matches(':').to_ascii_lowercase()
+                || !flex_prefixes_seen.insert(pfx_norm)
+            {
+                return Err(format!(
+                    "flex_algo {} ula_prefix '{}' conflicts with existing SRv6 prefix",
+                    fa.algo, fa.ula_prefix
+                ));
+            }
+        }
         let mut table_dsts = BTreeSet::new();
         let mut probe_tables = BTreeSet::new();
         let full_pfx_norm = format!("{}:", self.full_prefix.to_ascii_lowercase());
@@ -341,6 +416,12 @@ impl AgentConfig {
             if p.table_id <= 255 {
                 return Err(format!(
                     "policy '{}' table_id {} must be > 255",
+                    p.name, p.table_id
+                ));
+            }
+            if flex_tables_seen.contains(&p.table_id) {
+                return Err(format!(
+                    "policy '{}' table_id {} conflicts with flex_algo table_id",
                     p.name, p.table_id
                 ));
             }

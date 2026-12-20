@@ -83,6 +83,12 @@ struct GraphCycleJson {
 }
 
 pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
+    render_prometheus_scoped(snap, false)
+}
+
+/// P2-6: When `local_edges_only = true`, exports only directed edges incident to `snap.node_id`
+/// (reducing cluster-wide Prometheus series from O(N·E) to O(E)).
+pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool) -> String {
     let mut out = String::with_capacity(4096);
     let rss = process_rss_bytes();
     let _ = writeln!(
@@ -170,52 +176,55 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
             let _ = writeln!(out, "te_node_clock_potential_ms{{node=\"{node}\"}} {pot:.3}");
         }
 
+        let edge_keep = |k: &te_common::EdgeKey| {
+            !local_edges_only || k.src.get() == snap.node_id || k.dst.get() == snap.node_id
+        };
         let _ = writeln!(out, "# HELP te_edge_delay_ms Gauge-fixed smoothed 1s-min one-way latency in ms.\n# TYPE te_edge_delay_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.delay_ms);
         }
         let _ = writeln!(out, "# HELP te_edge_baseline_delay_ms Gauge-fixed lower-envelope baseline latency in ms.\n# TYPE te_edge_baseline_delay_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_baseline_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.baseline_delay_ms);
         }
         let _ = writeln!(out, "# HELP te_edge_p95_delay_ms Gauge-fixed 1s p95 latency in ms.\n# TYPE te_edge_p95_delay_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_p95_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.p95_delay_ms);
         }
         let _ = writeln!(out, "# HELP te_edge_raw_offset_ms Un-gauged raw clock offset + latency in ms.\n# TYPE te_edge_raw_offset_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_raw_offset_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.raw_offset_ms);
         }
         let _ = writeln!(out, "# HELP te_edge_rtt_ms Sum of opposite raw one-way offsets m(u->v)+m(v->u) in ms.\n# TYPE te_edge_rtt_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             if let Some(rtt) = e.rtt_ms {
                 let _ = writeln!(out, "te_edge_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
             }
         }
         let _ = writeln!(out, "# HELP te_edge_indep_rtt_ms Independently measured 4-timestamp RTT in local monotonic domain.\n# TYPE te_edge_indep_rtt_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             if let Some(rtt) = e.indep_rtt_ms {
                 let _ = writeln!(out, "te_edge_indep_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
             }
         }
         let _ = writeln!(out, "# HELP te_edge_loss_ratio Long-window (1000 pkt) one-way loss ratio.\n# TYPE te_edge_loss_ratio gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_loss_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_long);
         }
         let _ = writeln!(out, "# HELP te_edge_loss_short_ratio Short-window (100 pkt) one-way loss ratio.\n# TYPE te_edge_loss_short_ratio gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_loss_short_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_short);
         }
         let _ = writeln!(out, "# HELP te_edge_jitter_ms RFC 3550 one-way jitter in ms.\n# TYPE te_edge_jitter_ms gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_jitter_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.jitter_ms);
         }
         let _ = writeln!(out, "# HELP te_edge_capacity_mbps Static link capacity in Mbps.\n# TYPE te_edge_capacity_mbps gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_capacity_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.capacity_mbps);
         }
         let _ = writeln!(out, "# HELP te_edge_residual_mbps Residual incoming link capacity from netlink IFLA_STATS64 rx_bytes.\n# TYPE te_edge_residual_mbps gauge");
-        for (k, e) in &sol.edges {
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             let _ = writeln!(out, "te_edge_residual_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.residual_mbps);
         }
         let _ = writeln!(out, "# HELP te_cycle_sum_ms Directed cycle sum of measured one-way offsets in ms.\n# TYPE te_cycle_sum_ms gauge");

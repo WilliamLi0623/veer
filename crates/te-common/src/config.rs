@@ -65,6 +65,12 @@ pub struct AdjConfig {
     pub remote_port: u16,
     pub configured_mtu: u16,
     pub capacity_mbps: f64,
+    /// Optional Stage 6A Flex-Algo link affinity bitmask (default 0).
+    #[serde(default)]
+    pub affinity_bits: u32,
+    /// Optional Stage 6A Flex-Algo SRLG IDs (default empty).
+    #[serde(default)]
+    pub srlg_ids: Vec<u32>,
 }
 
 fn default_netns() -> String {
@@ -148,9 +154,9 @@ impl ProbeConfig {
             );
         }
         let _ = self.psk_bytes()?;
-        if self.adjacencies.len() > 16 {
+        if self.adjacencies.len() > 256 {
             return Err(format!(
-                "too many adjacencies ({} > 16 max for single-packet LSA)",
+                "too many adjacencies ({} > 256 max for fragmented LSA)",
                 self.adjacencies.len()
             ));
         }

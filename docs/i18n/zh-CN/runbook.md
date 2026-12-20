@@ -7,7 +7,7 @@
 本手册覆盖 `veer` 的部署升级、健康检查、告警排查、原子回滚与 日常健康巡检。
 
 > [!NOTE]
-> 根据 **ADR-004**（v0.1 兼容边界），现有 crate/二进制名（`te-agent`、`te-ebpf-ctl`）、路径（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）与 VictoriaLogs 标签（`app="sr-asymmetric-te"`）在 日常稳定运行期间保持不变，待v0.1 结束后在 v0.2 统一迁移。
+> 根据 **ADR-004**（v0.1 兼容边界），现有 crate/二进制名（`te-agent`、`te-ebpf-ctl`）、路径（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）与 VictoriaLogs 标签（`app="sr-asymmetric-te"`）在 v0.1 期间保持不变，待 v0.2 统一迁移。
 
 ## 1. 隔离边界
 

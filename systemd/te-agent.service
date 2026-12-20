@@ -10,6 +10,7 @@ Type=simple
 ExecStart=/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
 Restart=on-failure
 RestartSec=2
+Nice=-5
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_NET_ADMIN CAP_BPF
 MemoryHigh=24M
 MemoryMax=30M

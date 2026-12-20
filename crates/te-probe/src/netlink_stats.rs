@@ -1,8 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use std::collections::BTreeMap;
 
+pub type LinkBytesMap = BTreeMap<String, (u64, u64)>;
+
 /// Reads per-interface 64-bit RX/TX byte counters directly from a netlink socket
-/// bound INSIDE the target netns (fixes Mythos Stage 1 C4 where `/sys/class/net`
-/// ignored `setns(CLONE_NEWNET)` and silently left `residual == capacity`).
+/// bound INSIDE the target netns.
+///
+/// Stage 6 (P1-2):
+/// - Enforces `200 ms SO_RCVTIMEO`, `nlmsg_seq` validation, `NLM_F_DUMP_INTR`, and max-frame bound
+///   so a dropped `NLMSG_DONE` can never hang the reactor indefinitely.
+/// - Reuses a single receive buffer across ticks.
+/// - Prefers `RTM_GETSTATS` (`IFLA_STATS_LINK_64`) (~85% smaller dump than `RTM_GETLINK`) with
+///   automatic fallback to `RTM_GETLINK` on kernels returning `EOPNOTSUPP`.
 #[cfg(target_os = "linux")]
 pub mod imp {
     use super::*;
@@ -10,13 +19,20 @@ pub mod imp {
     use std::os::unix::io::RawFd;
 
     const NETLINK_ROUTE: libc::c_int = 0;
+    const RTM_NEWLINK: u16 = 16;
     const RTM_GETLINK: u16 = 18;
+    const RTM_NEWSTATS: u16 = 92;
+    const RTM_GETSTATS: u16 = 94;
     const NLM_F_REQUEST: u16 = 1;
     const NLM_F_DUMP: u16 = 0x300;
-    const NLMSG_DONE: u16 = 3;
+    const NLM_F_DUMP_INTR: u16 = 0x10;
     const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
     const IFLA_IFNAME: u16 = 3;
     const IFLA_STATS64: u16 = 23;
+    const IFLA_STATS_LINK_64: u16 = 1;
+    const FILTER_MASK_LINK_64: u32 = 1 << 0; // IFLA_STATS_FILTER_BIT(IFLA_STATS_LINK_64)
+    const MAX_DUMP_FRAMES: usize = 64;
 
     #[repr(C)]
     struct NlMsgHdr {
@@ -38,6 +54,15 @@ pub mod imp {
     }
 
     #[repr(C)]
+    struct IfStatsMsg {
+        family: u8,
+        pad1: u8,
+        pad2: u16,
+        ifindex: u32,
+        filter_mask: u32,
+    }
+
+    #[repr(C)]
     struct RtAttr {
         rta_len: u16,
         rta_type: u16,
@@ -46,6 +71,9 @@ pub mod imp {
     pub struct NetnsLinkStats {
         fd: RawFd,
         seq: u32,
+        buf: Vec<u8>,
+        ifnames: BTreeMap<u32, String>,
+        use_getstats: bool,
     }
 
     impl Drop for NetnsLinkStats {
@@ -62,7 +90,11 @@ pub mod imp {
         /// Must be called on the helper thread AFTER `setns(CLONE_NEWNET)`.
         pub fn open_in_current_netns() -> Result<Self, String> {
             let fd = unsafe {
-                libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_ROUTE)
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    NETLINK_ROUTE,
+                )
             };
             if fd < 0 {
                 return Err(format!(
@@ -70,6 +102,19 @@ pub mod imp {
                     std::io::Error::last_os_error()
                 ));
             }
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 200_000,
+            };
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    &tv as *const _ as *const _,
+                    std::mem::size_of::<libc::timeval>() as _,
+                )
+            };
             let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
             addr.nl_family = libc::AF_NETLINK as _;
             let rc = unsafe {
@@ -84,12 +129,112 @@ pub mod imp {
                 unsafe { libc::close(fd) };
                 return Err(format!("netlink bind failed: {err}"));
             }
-            Ok(Self { fd, seq: 0 })
+            let mut st = Self {
+                fd,
+                seq: 0,
+                buf: vec![0u8; 32768],
+                ifnames: BTreeMap::new(),
+                use_getstats: true,
+            };
+            let _ = st.refresh_ifnames();
+            Ok(st)
+        }
+
+        fn refresh_ifnames(&mut self) -> Result<BTreeMap<String, (u64, u64)>, String> {
+            let (out, names) = self.dump_getlink()?;
+            if !names.is_empty() {
+                self.ifnames = names;
+            }
+            Ok(out)
         }
 
         /// Queries `rx_bytes` and `tx_bytes` for all links inside the bound netns.
-        pub fn dump_bytes(&mut self) -> Result<BTreeMap<String, (u64, u64)>, String> {
+        pub fn dump_bytes(&mut self) -> Result<LinkBytesMap, String> {
+            if self.use_getstats {
+                match self.dump_getstats() {
+                    Ok((out, unknown_idx)) => {
+                        if unknown_idx {
+                            let _ = self.refresh_ifnames();
+                        }
+                        return Ok(out);
+                    }
+                    Err(err) if err.contains("EOPNOTSUPP") || err.contains("errno=-95") || err.contains("errno=-22") => {
+                        self.use_getstats = false;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.refresh_ifnames()
+        }
+
+        fn dump_getstats(&mut self) -> Result<(LinkBytesMap, bool), String> {
             self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            #[repr(C)]
+            struct Req {
+                hdr: NlMsgHdr,
+                msg: IfStatsMsg,
+            }
+            let req = Req {
+                hdr: NlMsgHdr {
+                    nlmsg_len: std::mem::size_of::<Req>() as u32,
+                    nlmsg_type: RTM_GETSTATS,
+                    nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
+                    nlmsg_seq: target_seq,
+                    nlmsg_pid: 0,
+                },
+                msg: IfStatsMsg {
+                    family: libc::AF_UNSPEC as u8,
+                    pad1: 0,
+                    pad2: 0,
+                    ifindex: 0,
+                    filter_mask: FILTER_MASK_LINK_64,
+                },
+            };
+            let sent = unsafe {
+                libc::send(
+                    self.fd,
+                    &req as *const _ as *const libc::c_void,
+                    std::mem::size_of::<Req>(),
+                    0,
+                )
+            };
+            if sent < 0 {
+                return Err(format!(
+                    "netlink RTM_GETSTATS send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut out = BTreeMap::new();
+            let mut unknown_idx = false;
+            for _ in 0..MAX_DUMP_FRAMES {
+                let n = unsafe {
+                    libc::recv(
+                        self.fd,
+                        self.buf.as_mut_ptr() as *mut libc::c_void,
+                        self.buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    return Err(format!(
+                        "netlink RTM_GETSTATS recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let (done, saw_unknown) =
+                    parse_stats_frame(&self.buf[..n as usize], target_seq, &self.ifnames, &mut out)?;
+                unknown_idx |= saw_unknown;
+                if done {
+                    return Ok((out, unknown_idx));
+                }
+            }
+            Err("netlink RTM_GETSTATS exceeded max frames".to_string())
+        }
+
+        fn dump_getlink(&mut self) -> Result<(LinkBytesMap, BTreeMap<u32, String>), String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
             #[repr(C)]
             struct Req {
                 hdr: NlMsgHdr,
@@ -100,7 +245,7 @@ pub mod imp {
                     nlmsg_len: std::mem::size_of::<Req>() as u32,
                     nlmsg_type: RTM_GETLINK,
                     nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
-                    nlmsg_seq: self.seq,
+                    nlmsg_seq: target_seq,
                     nlmsg_pid: 0,
                 },
                 msg: IfInfoMsg {
@@ -128,45 +273,158 @@ pub mod imp {
             }
 
             let mut out = BTreeMap::new();
-            let mut buf = vec![0u8; 32768];
-            let mut done = false;
-            while !done {
+            let mut names = BTreeMap::new();
+            for _ in 0..MAX_DUMP_FRAMES {
                 let n = unsafe {
-                    libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                    libc::recv(
+                        self.fd,
+                        self.buf.as_mut_ptr() as *mut libc::c_void,
+                        self.buf.len(),
+                        0,
+                    )
                 };
-                if n < 0 {
+                if n <= 0 {
                     return Err(format!(
-                        "netlink recv failed: {}",
+                        "netlink recv timeout/error: {}",
                         std::io::Error::last_os_error()
                     ));
                 }
                 let mut offset = 0usize;
                 let total = n as usize;
+                let mut done = false;
                 while offset + std::mem::size_of::<NlMsgHdr>() <= total {
                     let hdr = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const NlMsgHdr)
+                        std::ptr::read_unaligned(self.buf.as_ptr().add(offset) as *const NlMsgHdr)
                     };
                     let msg_len = hdr.nlmsg_len as usize;
                     if msg_len < std::mem::size_of::<NlMsgHdr>() || offset + msg_len > total {
                         break;
                     }
-                    if hdr.nlmsg_type == NLMSG_DONE {
-                        done = true;
-                        break;
+                    if hdr.nlmsg_seq == target_seq {
+                        if (hdr.nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+                            return Err("netlink RTM_GETLINK dump interrupted".to_string());
+                        }
+                        if hdr.nlmsg_type == NLMSG_DONE {
+                            done = true;
+                            break;
+                        }
+                        if hdr.nlmsg_type == NLMSG_ERROR {
+                            return Err("netlink RTM_GETLINK returned NLMSG_ERROR".to_string());
+                        }
+                        if hdr.nlmsg_type == RTM_NEWLINK {
+                            let ifinfo_off = offset + std::mem::size_of::<NlMsgHdr>();
+                            let attr_start = ifinfo_off + std::mem::size_of::<IfInfoMsg>();
+                            let msg_end = offset + msg_len;
+                            if attr_start <= msg_end {
+                                let ifi = unsafe {
+                                    std::ptr::read_unaligned(
+                                        self.buf.as_ptr().add(ifinfo_off) as *const IfInfoMsg,
+                                    )
+                                };
+                                let mut aoff = attr_start;
+                                let mut name: Option<String> = None;
+                                let mut rx_tx: Option<(u64, u64)> = None;
+                                while aoff + std::mem::size_of::<RtAttr>() <= msg_end {
+                                    let rta = unsafe {
+                                        std::ptr::read_unaligned(
+                                            self.buf.as_ptr().add(aoff) as *const RtAttr,
+                                        )
+                                    };
+                                    let rlen = rta.rta_len as usize;
+                                    if rlen < std::mem::size_of::<RtAttr>() || aoff + rlen > msg_end {
+                                        break;
+                                    }
+                                    let val_off = aoff + std::mem::size_of::<RtAttr>();
+                                    let val_len = rlen - std::mem::size_of::<RtAttr>();
+                                    match rta.rta_type {
+                                        IFLA_IFNAME if val_len > 0 => {
+                                            let slice = &self.buf[val_off..val_off + val_len];
+                                            if let Ok(cs) = CStr::from_bytes_until_nul(slice) {
+                                                name = cs.to_str().ok().map(|s| s.to_string());
+                                            }
+                                        }
+                                        IFLA_STATS64 if val_len >= 32 => {
+                                            let rx = u64::from_ne_bytes(
+                                                self.buf[val_off + 16..val_off + 24]
+                                                    .try_into()
+                                                    .unwrap(),
+                                            );
+                                            let tx = u64::from_ne_bytes(
+                                                self.buf[val_off + 24..val_off + 32]
+                                                    .try_into()
+                                                    .unwrap(),
+                                            );
+                                            rx_tx = Some((rx, tx));
+                                        }
+                                        _ => {}
+                                    }
+                                    aoff += (rlen + 3) & !3;
+                                }
+                                if let Some(ref n_s) = name {
+                                    if ifi.ifi_index > 0 {
+                                        names.insert(ifi.ifi_index as u32, n_s.clone());
+                                    }
+                                }
+                                if let (Some(n_s), Some(rt)) = (name, rx_tx) {
+                                    out.insert(n_s, rt);
+                                }
+                            }
+                        }
                     }
-                    if hdr.nlmsg_type == NLMSG_ERROR {
-                        return Err("netlink returned NLMSG_ERROR".to_string());
-                    }
-                    let ifinfo_off = offset + std::mem::size_of::<NlMsgHdr>();
-                    let attr_start = ifinfo_off + std::mem::size_of::<IfInfoMsg>();
+                    offset += (msg_len + 3) & !3;
+                }
+                if done {
+                    return Ok((out, names));
+                }
+            }
+            Err("netlink RTM_GETLINK exceeded max frames".to_string())
+        }
+    }
+
+    pub(crate) fn parse_stats_frame(
+        frame: &[u8],
+        target_seq: u32,
+        ifnames: &BTreeMap<u32, String>,
+        out: &mut BTreeMap<String, (u64, u64)>,
+    ) -> Result<(bool, bool), String> {
+        let mut offset = 0usize;
+        let total = frame.len();
+        let mut unknown_idx = false;
+        while offset + std::mem::size_of::<NlMsgHdr>() <= total {
+            let hdr = unsafe {
+                std::ptr::read_unaligned(frame.as_ptr().add(offset) as *const NlMsgHdr)
+            };
+            let msg_len = hdr.nlmsg_len as usize;
+            if msg_len < std::mem::size_of::<NlMsgHdr>() || offset + msg_len > total {
+                return Err("truncated netlink stats frame".to_string());
+            }
+            if hdr.nlmsg_seq == target_seq {
+                if (hdr.nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+                    return Err("netlink RTM_GETSTATS dump interrupted".to_string());
+                }
+                if hdr.nlmsg_type == NLMSG_DONE {
+                    return Ok((true, unknown_idx));
+                }
+                if hdr.nlmsg_type == NLMSG_ERROR {
+                    let errno = if msg_len >= 20 {
+                        i32::from_ne_bytes(frame[offset + 16..offset + 20].try_into().unwrap())
+                    } else {
+                        -1
+                    };
+                    return Err(format!("netlink RTM_GETSTATS NLMSG_ERROR errno={errno}"));
+                }
+                if hdr.nlmsg_type == RTM_NEWSTATS {
+                    let st_off = offset + std::mem::size_of::<NlMsgHdr>();
+                    let attr_start = st_off + std::mem::size_of::<IfStatsMsg>();
                     let msg_end = offset + msg_len;
                     if attr_start <= msg_end {
+                        let ism = unsafe {
+                            std::ptr::read_unaligned(frame.as_ptr().add(st_off) as *const IfStatsMsg)
+                        };
                         let mut aoff = attr_start;
-                        let mut name: Option<String> = None;
-                        let mut rx_tx: Option<(u64, u64)> = None;
                         while aoff + std::mem::size_of::<RtAttr>() <= msg_end {
                             let rta = unsafe {
-                                std::ptr::read_unaligned(buf.as_ptr().add(aoff) as *const RtAttr)
+                                std::ptr::read_unaligned(frame.as_ptr().add(aoff) as *const RtAttr)
                             };
                             let rlen = rta.rta_len as usize;
                             if rlen < std::mem::size_of::<RtAttr>() || aoff + rlen > msg_end {
@@ -174,38 +432,27 @@ pub mod imp {
                             }
                             let val_off = aoff + std::mem::size_of::<RtAttr>();
                             let val_len = rlen - std::mem::size_of::<RtAttr>();
-                            match rta.rta_type {
-                                IFLA_IFNAME if val_len > 0 => {
-                                    let slice = &buf[val_off..val_off + val_len];
-                                    if let Ok(cs) = CStr::from_bytes_until_nul(slice) {
-                                        name = cs.to_str().ok().map(|s| s.to_string());
-                                    }
+                            if rta.rta_type == IFLA_STATS_LINK_64 && val_len >= 32 {
+                                let rx = u64::from_ne_bytes(
+                                    frame[val_off + 16..val_off + 24].try_into().unwrap(),
+                                );
+                                let tx = u64::from_ne_bytes(
+                                    frame[val_off + 24..val_off + 32].try_into().unwrap(),
+                                );
+                                if let Some(name) = ifnames.get(&ism.ifindex) {
+                                    out.insert(name.clone(), (rx, tx));
+                                } else {
+                                    unknown_idx = true;
                                 }
-                                IFLA_STATS64 if val_len >= 32 => {
-                                    // struct rtnl_link_stats64 layout:
-                                    // [0..8] rx_packets, [8..16] tx_packets,
-                                    // [16..24] rx_bytes, [24..32] tx_bytes
-                                    let rx = u64::from_ne_bytes(
-                                        buf[val_off + 16..val_off + 24].try_into().unwrap(),
-                                    );
-                                    let tx = u64::from_ne_bytes(
-                                        buf[val_off + 24..val_off + 32].try_into().unwrap(),
-                                    );
-                                    rx_tx = Some((rx, tx));
-                                }
-                                _ => {}
                             }
                             aoff += (rlen + 3) & !3;
                         }
-                        if let (Some(n), Some(rt)) = (name, rx_tx) {
-                            out.insert(n, rt);
-                        }
                     }
-                    offset += (msg_len + 3) & !3;
                 }
             }
-            Ok(out)
+            offset += (msg_len + 3) & !3;
         }
+        Ok((false, unknown_idx))
     }
 }
 
@@ -217,7 +464,7 @@ pub mod imp {
         pub fn open_in_current_netns() -> Result<Self, String> {
             Ok(Self)
         }
-        pub fn dump_bytes(&mut self) -> Result<BTreeMap<String, (u64, u64)>, String> {
+        pub fn dump_bytes(&mut self) -> Result<LinkBytesMap, String> {
             Ok(BTreeMap::new())
         }
     }

@@ -298,6 +298,7 @@ dependencies = [
 name = "te-cspf"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "te-common",
 ]
 
@@ -337,6 +338,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "te-common",
+ "te-cspf",
 ]
 
 [[package]]

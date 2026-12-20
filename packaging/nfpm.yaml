@@ -62,21 +62,21 @@ contents:
     file_info:
       mode: 0755
 
-  # ADR-004 soak-safe path compatibility for eBPF objects.
+  # Compiled eBPF bytecode objects.
   - src: "./ebpf/te_tc_classifier.bpf.o"
-    dst: "/usr/lib/sr-asymmetric-te/te_tc_classifier.bpf.o"
+    dst: "/usr/lib/veer/te_tc_classifier.bpf.o"
     file_info:
       mode: 0644
   - src: "./ebpf/te_end_bpf.bpf.o"
-    dst: "/usr/lib/sr-asymmetric-te/te_end_bpf.bpf.o"
+    dst: "/usr/lib/veer/te_end_bpf.bpf.o"
     file_info:
       mode: 0644
   - src: "./ebpf/te_wg_obfs_proto.bpf.o"
-    dst: "/usr/lib/sr-asymmetric-te/te_wg_obfs_proto.bpf.o"
+    dst: "/usr/lib/veer/te_wg_obfs_proto.bpf.o"
     file_info:
       mode: 0644
   - src: "./ebpf/te_xdp_bench.bpf.o"
-    dst: "/usr/lib/sr-asymmetric-te/te_xdp_bench.bpf.o"
+    dst: "/usr/lib/veer/te_xdp_bench.bpf.o"
     file_info:
       mode: 0644
 
@@ -112,8 +112,8 @@ contents:
     dst: "/usr/share/veer/observability/prometheus-scrape.example.yml"
     file_info:
       mode: 0644
-  - src: "./deploy/grafana/sr-asymmetric-te-geomap.json"
-    dst: "/usr/share/veer/observability/sr-asymmetric-te-geomap.json"
+  - src: "./deploy/grafana/veer-geomap.json"
+    dst: "/usr/share/veer/observability/veer-geomap.json"
     file_info:
       mode: 0644
 

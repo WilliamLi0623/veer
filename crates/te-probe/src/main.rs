@@ -20,8 +20,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use te_common::{
-    decode_packet, decrement_lsa_ttl_in_place, encode_edge_lsa, encode_mtu_probe, encode_probe,
-    AdjConfig, EdgeKey, EdgeLsaEntry, EdgeLsaPacket, MtuProbePacket, NodeId, Packet, ProbeConfig,
+    decode_packet, decrement_lsa_ttl_in_place, derive_node_key, encode_edge_lsa_fragments,
+    encode_mtu_probe, encode_probe,
+    AdjConfig, EdgeKey, EdgeLsaEntry, MtuProbePacket, NodeId, Packet, ProbeConfig,
     ProbePacket, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use tokio::net::{TcpListener, UdpSocket};
@@ -515,6 +516,9 @@ fn main() -> Result<(), String> {
                                 }
                             }
                         }
+                        Packet::FlexAlgo(_) => {
+                            // Standalone te-probe ignores Flex-Algo control-plane adverts (handled by te-agent).
+                        }
                     }
                 }
                 _ = probe_tick.tick() => {
@@ -722,18 +726,14 @@ fn main() -> Result<(), String> {
                     if !local_entries.is_empty() && (any_newly_down || startup_ticks - last_lsa_sec >= cfg.lsa_interval_s) {
                         last_lsa_sec = startup_ticks;
                         lsa_seq += 1;
-                        let my_lsa = EdgeLsaPacket {
-                            origin: cfg.node_id,
-                            ttl: 4,
-                            boot_epoch,
-                            lsa_seq,
-                            entries: local_entries,
-                        };
-                        if let Ok(wire) = encode_edge_lsa(&my_lsa, &psk) {
-                            for adj in &cfg.adjacencies {
-                                let _ = adj_sockets[&adj.peer_id]
-                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                    .await;
+                        let my_key = derive_node_key(&psk, cfg.node_id);
+                        if let Ok(frags) = encode_edge_lsa_fragments(cfg.node_id, 4, boot_epoch, lsa_seq, &local_entries, &my_key) {
+                            for wire in frags {
+                                for adj in &cfg.adjacencies {
+                                    let _ = adj_sockets[&adj.peer_id]
+                                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                        .await;
+                                }
                             }
                         }
                     }
