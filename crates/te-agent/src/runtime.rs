@@ -31,8 +31,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments, encode_probe_with_key, parse_ipv4_cidr, AbstractPath, AgentConfig,
-    EdgeKey, EdgeLsaEntry, NodeId, NodeKeyCache, ObjectiveKind, ProbePacket, TeEvent,
-    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    EdgeKey, EdgeLsaEntry, FlexAlgoPacket, FloodDb, NodeId, NodeKeyCache, ObjectiveKind,
+    ProbePacket, TeEvent, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -320,7 +320,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
-        let mut flex_algo_seen: BTreeMap<(NodeId, u8), (u64, u64)> = BTreeMap::new();
+        let mut flex_algo_seen: FloodDb<u8, FlexAlgoPacket> =
+            FloodDb::new(cfg.probe.lsa_ttl_s.max(30), 2048);
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -873,7 +874,6 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         reason: String,
                         is_failover: bool,
                         live_old_cost_ms: Option<f64>,
-                        pri_failed: bool,
                     }
                     let mut staged: Vec<StagedComputeInstall> = Vec::new();
                     let mut routes: Vec<DesiredRoute> = Vec::new();
@@ -893,6 +893,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         }
                         p.backup = new_backup;
                         p.degraded = degraded;
+                        p.refresh_using_backup();
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
                             Some(cur) => match eval_path_in_graph(cur, &last_graph, &all_down) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
@@ -918,10 +919,10 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                         Ok(desired) => {
                                             let old_hops = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
                                             let summary = backend.human_summary(&desired);
-                                            let pri_failed = sbfd_pri_failed_now.get(pidx).copied().unwrap_or(false);
+                                            let _ = &sbfd_pri_failed_now;
                                             routes.push(desired.clone());
                                             staged.push(StagedComputeInstall {
-                                                pidx, old_hops, chosen, desired, summary, reason, is_failover, live_old_cost_ms, pri_failed,
+                                                pidx, old_hops, chosen, desired, summary, reason, is_failover, live_old_cost_ms,
                                             });
                                         }
                                         Err(e) => {
@@ -968,7 +969,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                 p.last_route_mtu = s.desired.route_mtu;
                                 p.last_inner_mtu = s.desired.inner_mtu;
                                 p.last_desired = Some(s.desired.clone());
-                                p.using_backup = s.pri_failed;
+                                p.refresh_using_backup();
                                 p.frozen = false;
                                 p.in_sync = true;
                                 if s.reason != "initial" {
@@ -1448,6 +1449,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let now_ns = mono_raw_ns();
                     let mono_s = (now_ns / 1_000_000_000).max(0) as u64;
                     lsa_db.expire(now_ns);
+                    flex_algo_seen.expire(now_ns);
 
                     if startup_ticks.is_multiple_of(30) {
                         nf_frozen = check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks).is_err();
@@ -1521,6 +1523,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             effective_mtu: mtu_st.effective_mtu,
+                            attr_gen16: 0,
                             indep_rtt_us: sn.indep_rtt_ns.map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
                         });
                     }
@@ -1804,6 +1807,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         }
                         p.backup = new_backup;
                         p.degraded = degraded;
+                        p.refresh_using_backup();
 
                         // Two-phase commit: propose does NOT mutate `p.sm.active`!
                         let old_hops: Vec<u16> = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
@@ -1830,7 +1834,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                                 p.last_route_mtu = desired.route_mtu;
                                                 p.last_inner_mtu = desired.inner_mtu;
                                                 p.last_desired = Some(desired);
-                                                p.using_backup = sbfd_pri_failed;
+                                                p.refresh_using_backup();
                                                 p.frozen = false;
                                                 p.in_sync = true;
                                                 if reason != "initial" {

@@ -3,7 +3,7 @@
 use crate::sbfd::enable_so_timestampns;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{SystemTime, UNIX_EPOCH};
 use te_common::{AdjConfig, NodeId};
 use te_probe::netlink_stats::NetnsLinkStats;
@@ -72,16 +72,9 @@ pub(crate) fn open_agent_netns_sockets(
     adjs: &[AdjConfig],
     probe_port: u16,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
-    let netns = netns.to_string();
     let adjs_owned = adjs.to_vec();
-    let handle = std::thread::spawn(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    te_common::run_in_netns(netns, move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
         use std::os::unix::io::AsRawFd;
-        let ns_path = format!("/run/netns/{netns}");
-        let ns_file = std::fs::File::open(&ns_path)
-            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(format!("setns failed: {}", std::io::Error::last_os_error()));
-        }
         let nl = NetnsLinkStats::open_in_current_netns()?;
         let mut socks = BTreeMap::new();
         for adj in &adjs_owned {
@@ -111,8 +104,7 @@ pub(crate) fn open_agent_netns_sockets(
             socks.insert(adj.peer_id, s.into());
         }
         Ok((socks, nl))
-    });
-    handle.join().map_err(|_| "netns thread panicked".to_string())?
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -150,4 +142,107 @@ pub(crate) async fn wait_shutdown_signal() {
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Deduplicated socket bind table with bijective `src_ip -> NodeId` demultiplexing per bind spec.
+/// Prevents silent unicast drops when multiple peers share the same `(iface, local_addr, port)`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct PeerTransportMap {
+    pub(crate) bind_specs: Vec<(String, Ipv4Addr, u16)>,
+    pub(crate) peer_by_src: Vec<BTreeMap<Ipv4Addr, NodeId>>,
+    pub(crate) bind_index_for_peer: BTreeMap<NodeId, usize>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PeerTransportMap {
+    pub(crate) fn build(adjs: &[AdjConfig], probe_port: u16) -> Result<Self, String> {
+        let mut bind_specs: Vec<(String, Ipv4Addr, u16)> = Vec::new();
+        let mut bind_lookup: BTreeMap<(String, Ipv4Addr, u16), usize> = BTreeMap::new();
+        let mut peer_by_src: Vec<BTreeMap<Ipv4Addr, NodeId>> = Vec::new();
+        let mut bind_index_for_peer: BTreeMap<NodeId, usize> = BTreeMap::new();
+
+        for adj in adjs {
+            let key = (adj.iface.clone(), adj.local_addr, probe_port);
+            let idx = if let Some(&existing) = bind_lookup.get(&key) {
+                existing
+            } else {
+                let next = bind_specs.len();
+                bind_specs.push(key.clone());
+                bind_lookup.insert(key, next);
+                peer_by_src.push(BTreeMap::new());
+                next
+            };
+            if let Some(prev) = peer_by_src[idx].insert(adj.remote_addr, adj.peer_id) {
+                return Err(format!(
+                    "duplicate remote_addr {} on ({}, {}, {}) shared by peer {} and peer {}",
+                    adj.remote_addr, adj.iface, adj.local_addr, probe_port, prev, adj.peer_id
+                ));
+            }
+            bind_index_for_peer.insert(adj.peer_id, idx);
+        }
+
+        Ok(Self {
+            bind_specs,
+            peer_by_src,
+            bind_index_for_peer,
+        })
+    }
+
+    pub(crate) fn resolve_peer(&self, bind_idx: usize, src_ip: Ipv4Addr) -> Option<NodeId> {
+        self.peer_by_src.get(bind_idx)?.get(&src_ip).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_adj(peer_id: u16, iface: &str, local: &str, remote: &str) -> AdjConfig {
+        AdjConfig {
+            peer_id: NodeId::new(peer_id).unwrap(),
+            peer_name: format!("n{peer_id}"),
+            iface: iface.to_string(),
+            local_addr: local.parse().unwrap(),
+            remote_addr: remote.parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            capacity_mbps: 100.0,
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn peer_transport_map_dedups_and_enforces_bijection() {
+        // Distinct per-peer interfaces -> 1 socket per peer.
+        let distinct = vec![
+            mk_adj(2, "wg-sjc", "10.98.12.1", "10.98.12.2"),
+            mk_adj(3, "wg-tyo", "10.98.13.1", "10.98.13.3"),
+        ];
+        let m1 = PeerTransportMap::build(&distinct, 52010).unwrap();
+        assert_eq!(m1.bind_specs.len(), 2);
+        assert_eq!(m1.resolve_peer(0, "10.98.12.2".parse().unwrap()), Some(NodeId::new(2).unwrap()));
+        assert_eq!(m1.resolve_peer(1, "10.98.13.3".parse().unwrap()), Some(NodeId::new(3).unwrap()));
+        assert_eq!(m1.resolve_peer(0, "10.98.13.3".parse().unwrap()), None);
+
+        // Shared interface with distinct remote IPs -> 1 shared socket with exact demux.
+        let shared = vec![
+            mk_adj(2, "wg0", "10.98.0.1", "10.98.0.2"),
+            mk_adj(3, "wg0", "10.98.0.1", "10.98.0.3"),
+        ];
+        let m2 = PeerTransportMap::build(&shared, 52010).unwrap();
+        assert_eq!(m2.bind_specs.len(), 1);
+        assert_eq!(m2.bind_index_for_peer[&NodeId::new(2).unwrap()], 0);
+        assert_eq!(m2.bind_index_for_peer[&NodeId::new(3).unwrap()], 0);
+        assert_eq!(m2.resolve_peer(0, "10.98.0.2".parse().unwrap()), Some(NodeId::new(2).unwrap()));
+        assert_eq!(m2.resolve_peer(0, "10.98.0.3".parse().unwrap()), Some(NodeId::new(3).unwrap()));
+
+        // Duplicate remote_addr on same bind spec -> rejected.
+        let dup = vec![
+            mk_adj(2, "wg0", "10.98.0.1", "10.98.0.2"),
+            mk_adj(3, "wg0", "10.98.0.1", "10.98.0.2"),
+        ];
+        assert!(PeerTransportMap::build(&dup, 52010).is_err());
+    }
 }

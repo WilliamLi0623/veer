@@ -1,4 +1,7 @@
-use crate::DesiredRoute;
+use crate::{
+    DesiredRoute, DesiredV6Route, EncapSpecV6, NexthopV6Spec, ObservedV6Route,
+    ResilientNhGroupSpec, RouteActionV6, RouteKeyV6, Seg6LocalSpec,
+};
 #[cfg(target_os = "linux")]
 use crate::EncapSpec;
 use std::collections::BTreeMap;
@@ -26,7 +29,6 @@ pub struct ObservedRoute {
     pub mpls_labels: Vec<u32>,
 }
 
-#[cfg(target_os = "linux")]
 const NLA_F_NESTED: u16 = 0x8000;
 #[cfg(target_os = "linux")]
 const RTM_NEWROUTE: u16 = 24;
@@ -40,6 +42,12 @@ const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 #[cfg(target_os = "linux")]
 const RTM_GETRULE: u16 = 34;
+#[cfg(target_os = "linux")]
+const RTM_NEWNEXTHOP: u16 = 104;
+#[cfg(target_os = "linux")]
+const RTM_DELNEXTHOP: u16 = 105;
+#[cfg(target_os = "linux")]
+const RTM_GETNEXTHOP: u16 = 106;
 
 #[cfg(target_os = "linux")]
 const RTA_DST: u16 = 1;
@@ -48,6 +56,8 @@ const RTA_OIF: u16 = 4;
 #[cfg(target_os = "linux")]
 const RTA_GATEWAY: u16 = 5;
 #[cfg(target_os = "linux")]
+const RTA_PRIORITY: u16 = 6;
+#[cfg(target_os = "linux")]
 const RTA_METRICS: u16 = 8;
 #[cfg(target_os = "linux")]
 const RTA_TABLE: u16 = 15;
@@ -55,12 +65,31 @@ const RTA_TABLE: u16 = 15;
 const RTA_ENCAP_TYPE: u16 = 21;
 #[cfg(target_os = "linux")]
 const RTA_ENCAP: u16 = 22;
+#[cfg(target_os = "linux")]
+const RTA_NH_ID: u16 = 30;
+
+#[cfg(target_os = "linux")]
+const NHA_ID: u16 = 1;
+#[cfg(target_os = "linux")]
+const NHA_GROUP: u16 = 2;
+#[cfg(target_os = "linux")]
+const NHA_GROUP_TYPE: u16 = 3;
+#[cfg(target_os = "linux")]
+const NHA_OIF: u16 = 5;
+#[cfg(target_os = "linux")]
+const NHA_GATEWAY: u16 = 6;
+#[cfg(target_os = "linux")]
+const NHA_RES_GROUP: u16 = 10;
+#[cfg(target_os = "linux")]
+const NHA_RES_GROUP_BUCKETS: u16 = 1;
+#[cfg(target_os = "linux")]
+const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 
 #[cfg(target_os = "linux")]
 const RTAX_MTU: u16 = 2;
 #[cfg(target_os = "linux")]
 const LWTUNNEL_ENCAP_MPLS: u16 = 1;
-#[cfg(target_os = "linux")]
+const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 4;
 const LWTUNNEL_ENCAP_SEG6: u16 = 5;
 #[cfg(target_os = "linux")]
 const MPLS_IPTUNNEL_DST: u16 = 1;
@@ -69,6 +98,27 @@ const SEG6_IPTUNNEL_SRH: u16 = 1;
 // Per <linux/seg6_iptunnel.h>: 0=INLINE, 1=ENCAP, 2=L2ENCAP, 3=ENCAP_RED, 4=L2ENCAP_RED.
 const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
 const SEG6_IPTUN_MODE_ENCAP_RED: u32 = 3;
+
+// Per <linux/seg6_local.h> (Linux 6.12+/7.0).
+const SEG6_LOCAL_ACTION: u16 = 1;
+const SEG6_LOCAL_NH6: u16 = 4;
+const SEG6_LOCAL_TABLE: u16 = 6;
+const SEG6_LOCAL_VRFTABLE: u16 = 9;
+const SEG6_LOCAL_FLAVORS: u16 = 11;
+
+const SEG6_LOCAL_ACTION_END: u32 = 1;
+const SEG6_LOCAL_ACTION_END_X: u32 = 2;
+const SEG6_LOCAL_ACTION_END_DT4: u32 = 5;
+const SEG6_LOCAL_ACTION_END_DT6: u32 = 6;
+const SEG6_LOCAL_ACTION_END_DT46: u32 = 16;
+
+const SEG6_LOCAL_FLV_OPERATION: u16 = 1;
+const SEG6_LOCAL_FLV_LCBLOCK_BITS: u16 = 2;
+const SEG6_LOCAL_FLV_LCNODE_FCT_BITS: u16 = 3;
+const SEG6_LOCAL_FLV_OP_NEXT_CSID: u32 = 3;
+const SEG6_LOCAL_FLV_NEXT_CSID_MASK: u32 = 1 << SEG6_LOCAL_FLV_OP_NEXT_CSID;
+const NEXT_CSID_LCBLOCK_BITS: u8 = 32;
+const NEXT_CSID_LCNODE_FCT_BITS: u8 = 16;
 
 #[cfg(target_os = "linux")]
 const FRA_DST: u16 = 1;
@@ -81,10 +131,9 @@ const FRA_TABLE: u16 = 15;
 #[cfg(target_os = "linux")]
 const FRA_PROTOCOL: u16 = 21;
 
-#[cfg(target_os = "linux")]
 const RTN_UNICAST: u8 = 1;
-#[cfg(target_os = "linux")]
 const RTN_BLACKHOLE: u8 = 6;
+const RTN_UNREACHABLE: u8 = 7;
 #[cfg(target_os = "linux")]
 const RT_SCOPE_UNIVERSE: u8 = 0;
 #[cfg(target_os = "linux")]
@@ -96,12 +145,10 @@ const RT_TABLE_MAIN: u8 = 254;
 #[cfg(target_os = "linux")]
 const NLM_F_DUMP_INTR: u16 = 0x10;
 
-#[cfg(target_os = "linux")]
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-#[cfg(target_os = "linux")]
 fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
     let len = (4 + payload.len()) as u16;
     buf.extend_from_slice(&len.to_ne_bytes());
@@ -111,7 +158,6 @@ fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
     buf.resize(buf.len() + pad, 0);
 }
 
-#[cfg(target_os = "linux")]
 fn push_nested_nla<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, nla_type: u16, build: F) {
     let start = buf.len();
     buf.extend_from_slice(&[0u8; 4]);
@@ -164,7 +210,6 @@ pub fn encode_mpls_label_stack(labels: &[u32]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
 fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     let mut off = 0;
@@ -178,6 +223,202 @@ fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
         off += align4(len);
     }
     out
+}
+
+/// Ensures rollback operations never target reserved kernel/static protocol IDs (e.g. `RTPROT_STATIC = 4`).
+pub fn validate_rollback_protos(protos: &[u8]) -> Result<(), String> {
+    for &p in protos {
+        if p <= 15 {
+            return Err(format!("refusing rollback for reserved rt_proto {p} (must be > 15)"));
+        }
+    }
+    Ok(())
+}
+
+/// Encodes nested `SEG6_LOCAL_*` attributes for Linux `LWTUNNEL_ENCAP_SEG6_LOCAL`.
+pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    match *spec {
+        Seg6LocalSpec::EndNextCsid => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END.to_ne_bytes());
+            push_nested_nla(&mut buf, SEG6_LOCAL_FLAVORS, |f| {
+                push_nla(f, SEG6_LOCAL_FLV_OPERATION, &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes());
+                push_nla(f, SEG6_LOCAL_FLV_LCBLOCK_BITS, &[NEXT_CSID_LCBLOCK_BITS]);
+                push_nla(f, SEG6_LOCAL_FLV_LCNODE_FCT_BITS, &[NEXT_CSID_LCNODE_FCT_BITS]);
+            });
+        }
+        Seg6LocalSpec::EndXNextCsid { nh6 } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_X.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_NH6, &nh6.octets());
+            push_nested_nla(&mut buf, SEG6_LOCAL_FLAVORS, |f| {
+                push_nla(f, SEG6_LOCAL_FLV_OPERATION, &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes());
+                push_nla(f, SEG6_LOCAL_FLV_LCBLOCK_BITS, &[NEXT_CSID_LCBLOCK_BITS]);
+                push_nla(f, SEG6_LOCAL_FLV_LCNODE_FCT_BITS, &[NEXT_CSID_LCNODE_FCT_BITS]);
+            });
+        }
+        Seg6LocalSpec::EndDt6Table { table } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_TABLE, &table.to_ne_bytes());
+        }
+        Seg6LocalSpec::EndDt6VrfTable { vrftable } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
+        }
+        Seg6LocalSpec::EndDt4VrfTable { vrftable } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT4.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
+        }
+        Seg6LocalSpec::EndDt46VrfTable { vrftable } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT46.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
+        }
+    }
+    buf
+}
+
+/// Parses nested `SEG6_LOCAL_*` attributes back into a `Seg6LocalSpec` for 2PC verification.
+pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
+    let mut action = None;
+    let mut nh6 = None;
+    let mut table = None;
+    let mut vrftable = None;
+    let mut has_next_csid = false;
+    let mut lcblock = None;
+    let mut lcnode = None;
+
+    for (t, v) in parse_nlas(data) {
+        match t {
+            SEG6_LOCAL_ACTION if v.len() == 4 => {
+                action = Some(u32::from_ne_bytes(v.try_into().ok()?));
+            }
+            SEG6_LOCAL_NH6 if v.len() == 16 => {
+                let b: [u8; 16] = v.try_into().ok()?;
+                nh6 = Some(Ipv6Addr::from(b));
+            }
+            SEG6_LOCAL_TABLE if v.len() == 4 => {
+                table = Some(u32::from_ne_bytes(v.try_into().ok()?));
+            }
+            SEG6_LOCAL_VRFTABLE if v.len() == 4 => {
+                vrftable = Some(u32::from_ne_bytes(v.try_into().ok()?));
+            }
+            SEG6_LOCAL_FLAVORS => {
+                for (ft, fv) in parse_nlas(v) {
+                    match ft {
+                        SEG6_LOCAL_FLV_OPERATION if fv.len() == 4 => {
+                            let op = u32::from_ne_bytes(fv.try_into().ok()?);
+                            has_next_csid = (op & SEG6_LOCAL_FLV_NEXT_CSID_MASK) != 0;
+                        }
+                        SEG6_LOCAL_FLV_LCBLOCK_BITS if !fv.is_empty() => lcblock = Some(fv[0]),
+                        SEG6_LOCAL_FLV_LCNODE_FCT_BITS if !fv.is_empty() => lcnode = Some(fv[0]),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match action? {
+        SEG6_LOCAL_ACTION_END
+            if has_next_csid
+                && lcblock == Some(NEXT_CSID_LCBLOCK_BITS)
+                && lcnode == Some(NEXT_CSID_LCNODE_FCT_BITS) =>
+        {
+            Some(Seg6LocalSpec::EndNextCsid)
+        }
+        SEG6_LOCAL_ACTION_END_X
+            if has_next_csid
+                && lcblock == Some(NEXT_CSID_LCBLOCK_BITS)
+                && lcnode == Some(NEXT_CSID_LCNODE_FCT_BITS) =>
+        {
+            Some(Seg6LocalSpec::EndXNextCsid { nh6: nh6? })
+        }
+        SEG6_LOCAL_ACTION_END_DT6 => {
+            if let Some(vt) = vrftable {
+                Some(Seg6LocalSpec::EndDt6VrfTable { vrftable: vt })
+            } else {
+                Some(Seg6LocalSpec::EndDt6Table { table: table? })
+            }
+        }
+        SEG6_LOCAL_ACTION_END_DT4 => Some(Seg6LocalSpec::EndDt4VrfTable { vrftable: vrftable? }),
+        SEG6_LOCAL_ACTION_END_DT46 => Some(Seg6LocalSpec::EndDt46VrfTable { vrftable: vrftable? }),
+        _ => None,
+    }
+}
+
+/// Verifies an observed IPv6 route against a desired IPv6 route specification (2PC read-back).
+pub fn check_observed_v6_route(
+    desired: &DesiredV6Route,
+    expected_oif: Option<u32>,
+    routes: &BTreeMap<RouteKeyV6, ObservedV6Route>,
+) -> Result<(), String> {
+    let key = RouteKeyV6 {
+        table_id: desired.table_id,
+        dst: desired.dst,
+        prefix_len: desired.prefix_len,
+    };
+    let obs = routes
+        .get(&key)
+        .ok_or_else(|| format!("read-back missing v6 route {key:?}"))?;
+    let exp_type = match desired.action {
+        RouteActionV6::Unicast => RTN_UNICAST,
+        RouteActionV6::Unreachable => RTN_UNREACHABLE,
+        RouteActionV6::Blackhole => RTN_BLACKHOLE,
+    };
+    if obs.rtm_type != exp_type {
+        return Err(format!("v6 rtm_type mismatch: expected {exp_type}, got {}", obs.rtm_type));
+    }
+    if obs.proto != desired.proto {
+        return Err(format!("v6 proto mismatch: expected {}, got {}", desired.proto, obs.proto));
+    }
+    if let Some(oif) = expected_oif {
+        if obs.oif_index != oif {
+            return Err(format!("v6 oif mismatch: expected {oif}, got {}", obs.oif_index));
+        }
+    }
+    if let Some(gw) = desired.gateway {
+        if obs.gateway != Some(gw) {
+            return Err(format!("v6 gateway mismatch: expected {gw}, got {:?}", obs.gateway));
+        }
+    }
+    if let Some(mtu) = desired.mtu {
+        if obs.mtu != Some(mtu) {
+            return Err(format!("v6 mtu mismatch: expected {mtu}, got {:?}", obs.mtu));
+        }
+    }
+    if let Some(nh_id) = desired.nexthop_id {
+        if obs.nexthop_id != Some(nh_id) {
+            return Err(format!("v6 nexthop_id mismatch: expected {nh_id}, got {:?}", obs.nexthop_id));
+        }
+    }
+    match &desired.encap {
+        EncapSpecV6::None => {}
+        EncapSpecV6::Seg6 { reduced, segs } => {
+            let exp_mode = if *reduced {
+                SEG6_IPTUN_MODE_ENCAP_RED
+            } else {
+                SEG6_IPTUN_MODE_ENCAP
+            };
+            if obs.encap_type != Some(LWTUNNEL_ENCAP_SEG6) {
+                return Err(format!("v6 encap_type mismatch: got {:?}", obs.encap_type));
+            }
+            if obs.seg6_mode != Some(exp_mode) {
+                return Err(format!("v6 seg6 mode mismatch: expected {exp_mode}, got {:?}", obs.seg6_mode));
+            }
+            if &obs.seg6_segs != segs {
+                return Err(format!("v6 seg6 segs mismatch: expected {segs:?}, got {:?}", obs.seg6_segs));
+            }
+        }
+        EncapSpecV6::Seg6Local(spec) => {
+            if obs.encap_type != Some(LWTUNNEL_ENCAP_SEG6_LOCAL) {
+                return Err(format!("v6 encap_type mismatch: expected SEG6_LOCAL, got {:?}", obs.encap_type));
+            }
+            if obs.seg6_local.as_ref() != Some(spec) {
+                return Err(format!("v6 seg6local mismatch: expected {spec:?}, got {:?}", obs.seg6_local));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -229,15 +470,7 @@ mod imp {
     unsafe impl Send for NetnsRouteProgrammer {}
 
     fn open_nl_in_netns(netns: &str) -> Result<(RawFd, bool), String> {
-        let netns = netns.to_string();
-        let h = std::thread::spawn(move || -> Result<(RawFd, bool), String> {
-            use std::os::unix::io::AsRawFd;
-            let ns_path = format!("/run/netns/{netns}");
-            let ns_file = std::fs::File::open(&ns_path)
-                .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-            if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                return Err(format!("setns({ns_path}) failed: {}", std::io::Error::last_os_error()));
-            }
+        te_common::run_in_netns(netns, move || -> Result<(RawFd, bool), String> {
             let fd = unsafe {
                 libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_ROUTE)
             };
@@ -277,22 +510,13 @@ mod imp {
                 return Err(format!("netlink bind failed: {e}"));
             }
             Ok((fd, strict_ok))
-        });
-        h.join().map_err(|_| "netlink helper panicked".to_string())?
+        })
     }
 
     /// P0-2: Opens a non-blocking `RTMGRP_LINK` multicast netlink socket inside `netns`
     /// for event-driven interface UP/DOWN detection (replacing 50 ms ioctl polling).
     pub fn open_link_events_in_netns(netns: &str) -> Result<RawFd, String> {
-        let netns = netns.to_string();
-        let h = std::thread::spawn(move || -> Result<RawFd, String> {
-            use std::os::unix::io::AsRawFd;
-            let ns_path = format!("/run/netns/{netns}");
-            let ns_file = std::fs::File::open(&ns_path)
-                .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-            if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                return Err(format!("setns({ns_path}) failed: {}", std::io::Error::last_os_error()));
-            }
+        te_common::run_in_netns(netns, move || -> Result<RawFd, String> {
             let fd = unsafe {
                 libc::socket(
                     libc::AF_NETLINK,
@@ -315,8 +539,7 @@ mod imp {
                 return Err(format!("link-event netlink bind failed: {e}"));
             }
             Ok(fd)
-        });
-        h.join().map_err(|_| "link-event helper panicked".to_string())?
+        })
     }
 
     /// Parses `RTM_NEWLINK`/`RTM_DELLINK` frames into `(ifname, is_up)` transitions.
@@ -983,34 +1206,417 @@ mod imp {
             Ok(())
         }
 
-        /// Atomic rollback of all routes (v4/v6/MPLS) and rules tagged with `self.proto` (Mythos C3).
+        /// Atomic rollback of all routes (v4/v6/MPLS), policy rules, and nexthop objects tagged with `self.proto`.
         pub fn rollback_all(&mut self) -> Result<usize, String> {
+            self.rollback_protos(&[self.proto])
+        }
+
+        /// Rolls back all routes (v4/v6/MPLS), policy rules (v4/v6), and nexthop objects matching any
+        /// protocol ID in `protos`. Refuses reserved protocol IDs (`<= 15`, protecting `RTPROT_STATIC = 4`).
+        pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
+            validate_rollback_protos(protos)?;
+            let saved_proto = self.proto;
             let mut removed = 0usize;
-            // 1) IPv4 routes across all tables
-            let v4 = self.dump_managed_v4_routes()?;
-            for (key, obs) in &v4 {
-                self.delete_route_with_scope(key, obs.scope)?;
-                removed += 1;
-            }
-            // 2) IPv6 & MPLS routes owned by self.proto (dump raw & delete each)
-            for fam in [libc::AF_INET6 as u8, AF_MPLS] {
-                removed += self.rollback_family_routes(fam)?;
-            }
-            // 3) Policy rules owned by self.proto (v4 & v6)
-            for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-                for _ in 0..32 {
-                    let mut body = vec![0u8; 12];
-                    body[0] = fam;
-                    push_nla(&mut body, FRA_PROTOCOL, &[self.proto]);
-                    match self.send_and_ack(RTM_DELRULE, 0, &body) {
-                        Ok(()) => removed += 1,
-                        Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => break, // ENOENT/ESRCH
-                        Err(_) => break,
+            for &proto in protos {
+                self.proto = proto;
+                // 1) IPv4 routes across all tables
+                let v4 = self.dump_managed_v4_routes()?;
+                for (key, obs) in &v4 {
+                    self.delete_route_with_scope(key, obs.scope)?;
+                    removed += 1;
+                }
+                // 2) IPv6 & MPLS routes owned by proto
+                for fam in [libc::AF_INET6 as u8, AF_MPLS] {
+                    removed += self.rollback_family_routes(fam)?;
+                }
+                // 3) Policy rules owned by proto (v4 & v6)
+                for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+                    for _ in 0..32 {
+                        let mut body = vec![0u8; 12];
+                        body[0] = fam;
+                        push_nla(&mut body, FRA_PROTOCOL, &[proto]);
+                        match self.send_and_ack(RTM_DELRULE, 0, &body) {
+                            Ok(()) => removed += 1,
+                            Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => break, // ENOENT/ESRCH
+                            Err(_) => break,
+                        }
                     }
                 }
+                // 4) Nexthop objects owned by proto (RTM_GETNEXTHOP / RTM_DELNEXTHOP)
+                removed += self.rollback_nexthops_for_proto(proto)?;
             }
+            self.proto = saved_proto;
             let _ = RTM_GETRULE;
             Ok(removed)
+        }
+
+        pub fn ensure_v6_table_rule(
+            &mut self,
+            pref: u32,
+            prefix: Ipv6Addr,
+            len: u8,
+            table_id: u32,
+            proto: u8,
+        ) -> Result<(), String> {
+            let mut body = vec![0u8; 12];
+            body[0] = libc::AF_INET6 as u8;
+            body[1] = len;
+            body[4] = RT_TABLE_UNSPEC;
+            body[7] = 1; // FR_ACT_TO_TBL
+            push_nla(&mut body, FRA_PRIORITY, &pref.to_ne_bytes());
+            push_nla(&mut body, FRA_TABLE, &table_id.to_ne_bytes());
+            push_nla(&mut body, FRA_PROTOCOL, &[proto]);
+            push_nla(&mut body, FRA_DST, &prefix.octets());
+            match self.send_and_ack(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &body) {
+                Ok(()) | Err(NlErr::Kernel(-17)) => Ok(()), // -EEXIST
+                Err(e) => Err(format!("{e:?}")),
+            }
+        }
+
+        pub fn install_v6_route(&mut self, route: &DesiredV6Route) -> Result<(), String> {
+            let (rtm_type, scope) = match route.action {
+                RouteActionV6::Unicast => (RTN_UNICAST, RT_SCOPE_UNIVERSE),
+                RouteActionV6::Unreachable => (RTN_UNREACHABLE, RT_SCOPE_UNIVERSE),
+                RouteActionV6::Blackhole => (RTN_BLACKHOLE, RT_SCOPE_NOWHERE),
+            };
+            let mut body = vec![0u8; 12];
+            body[0] = libc::AF_INET6 as u8;
+            body[1] = route.prefix_len;
+            body[4] = RT_TABLE_UNSPEC;
+            body[5] = route.proto;
+            body[6] = scope;
+            body[7] = rtm_type;
+            push_nla(&mut body, RTA_TABLE, &route.table_id.to_ne_bytes());
+            push_nla(&mut body, RTA_DST, &route.dst.octets());
+            if let Some(ref oif_name) = route.oif_name {
+                let oif = match self.ifindex(oif_name) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        self.refresh_if_indices()?;
+                        self.ifindex(oif_name)?
+                    }
+                };
+                push_nla(&mut body, RTA_OIF, &oif.to_ne_bytes());
+            }
+            if let Some(gw) = route.gateway {
+                push_nla(&mut body, RTA_GATEWAY, &gw.octets());
+            }
+            if let Some(metric) = route.metric {
+                push_nla(&mut body, RTA_PRIORITY, &metric.to_ne_bytes());
+            }
+            if let Some(nh_id) = route.nexthop_id {
+                push_nla(&mut body, RTA_NH_ID, &nh_id.to_ne_bytes());
+            }
+            if let Some(mtu) = route.mtu {
+                push_nested_nla(&mut body, RTA_METRICS, |m| {
+                    push_nla(m, RTAX_MTU, &mtu.to_ne_bytes());
+                });
+            }
+            match &route.encap {
+                EncapSpecV6::None => {}
+                EncapSpecV6::Seg6 { reduced, segs } => {
+                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+                    let srh = encode_seg6_iptunnel_srh(*reduced, segs)?;
+                    push_nested_nla(&mut body, RTA_ENCAP, |e| {
+                        push_nla(e, SEG6_IPTUNNEL_SRH, &srh);
+                    });
+                }
+                EncapSpecV6::Seg6Local(spec) => {
+                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6_LOCAL.to_ne_bytes());
+                    let local_nlas = encode_seg6_local_nlas(spec);
+                    push_nested_nla(&mut body, RTA_ENCAP, |e| {
+                        e.extend_from_slice(&local_nlas);
+                    });
+                }
+            }
+            match self.send_and_ack(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &body) {
+                Ok(()) => Ok(()),
+                Err(NlErr::Kernel(-19)) => {
+                    self.refresh_if_indices()?;
+                    Err("netlink v6 ENODEV (ifindex cache refreshed)".to_string())
+                }
+                Err(NlErr::Io(msg)) => {
+                    let _ = self.reconnect();
+                    Err(msg)
+                }
+                Err(e) => Err(format!("{e:?}")),
+            }
+        }
+
+        pub fn dump_v6_routes(
+            &mut self,
+            proto: u8,
+            table_id: Option<u32>,
+        ) -> Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            let mut body = vec![0u8; 12];
+            body[0] = libc::AF_INET6 as u8;
+            if self.strict_chk {
+                body[5] = proto;
+                if let Some(tid) = table_id {
+                    push_nla(&mut body, RTA_TABLE, &tid.to_ne_bytes());
+                }
+            }
+            let total = (16 + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_ne_bytes());
+            pkt.extend_from_slice(&RTM_GETROUTE.to_ne_bytes());
+            pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            pkt.extend_from_slice(&target_seq.to_ne_bytes());
+            pkt.extend_from_slice(&0u32.to_ne_bytes());
+            pkt.extend_from_slice(&body);
+            if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
+                return Err(format!("netlink v6 dump send failed: {}", std::io::Error::last_os_error()));
+            }
+            let mut out = BTreeMap::new();
+            for _ in 0..64 {
+                let n = unsafe {
+                    libc::recv(self.fd, self.dump_buf.as_mut_ptr() as *mut _, self.dump_buf.len(), 0)
+                };
+                if n <= 0 {
+                    let _ = self.reconnect();
+                    return Err(format!("netlink v6 dump recv timeout/error: {}", std::io::Error::last_os_error()));
+                }
+                let buf = &self.dump_buf;
+                let mut off = 0usize;
+                let tot = n as usize;
+                let mut done = false;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
+                    let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        let _ = self.reconnect();
+                        return Err("truncated netlink v6 dump frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        return Err("netlink v6 dump interrupted (NLM_F_DUMP_INTR)".to_string());
+                    }
+                    if mseq == target_seq {
+                        if mtype == NLMSG_DONE {
+                            done = true;
+                            break;
+                        }
+                        if mtype == NLMSG_ERROR {
+                            return Err("netlink v6 dump returned NLMSG_ERROR".to_string());
+                        }
+                        if mtype == RTM_NEWROUTE && mlen >= 28 {
+                            let rtm = &buf[off + 16..off + 28];
+                            if rtm[5] == proto {
+                                let prefix_len = rtm[1];
+                                let scope = rtm[6];
+                                let rtm_type = rtm[7];
+                                let mut tid = rtm[4] as u32;
+                                let mut dst = Ipv6Addr::UNSPECIFIED;
+                                let mut oif_index = 0u32;
+                                let mut gateway = None;
+                                let mut mtu = None;
+                                let mut nexthop_id = None;
+                                let mut encap_type = None;
+                                let mut encap_raw: Option<&[u8]> = None;
+                                let mut seg6_mode = None;
+                                let mut seg6_segs = Vec::new();
+                                let mut seg6_local = None;
+                                for (t, v) in parse_nlas(&buf[off + 28..off + mlen]) {
+                                    match t {
+                                        RTA_TABLE if v.len() == 4 => tid = u32::from_ne_bytes(v.try_into().unwrap()),
+                                        RTA_DST if v.len() == 16 => {
+                                            let b: [u8; 16] = v.try_into().unwrap();
+                                            dst = Ipv6Addr::from(b);
+                                        }
+                                        RTA_GATEWAY if v.len() == 16 => {
+                                            let b: [u8; 16] = v.try_into().unwrap();
+                                            gateway = Some(Ipv6Addr::from(b));
+                                        }
+                                        RTA_OIF if v.len() == 4 => oif_index = u32::from_ne_bytes(v.try_into().unwrap()),
+                                        RTA_NH_ID if v.len() == 4 => nexthop_id = Some(u32::from_ne_bytes(v.try_into().unwrap())),
+                                        RTA_METRICS => {
+                                            for (mt, mv) in parse_nlas(v) {
+                                                if mt == RTAX_MTU && mv.len() == 4 {
+                                                    mtu = Some(u32::from_ne_bytes(mv.try_into().unwrap()));
+                                                }
+                                            }
+                                        }
+                                        RTA_ENCAP_TYPE if v.len() == 2 => encap_type = Some(u16::from_ne_bytes([v[0], v[1]])),
+                                        RTA_ENCAP => encap_raw = Some(v),
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(v) = encap_raw {
+                                    if encap_type == Some(LWTUNNEL_ENCAP_SEG6_LOCAL) {
+                                        seg6_local = parse_seg6_local_nlas(v);
+                                    } else if encap_type == Some(LWTUNNEL_ENCAP_SEG6) {
+                                        for (et, ev) in parse_nlas(v) {
+                                            if et == SEG6_IPTUNNEL_SRH && ev.len() >= 12 {
+                                                seg6_mode = Some(u32::from_ne_bytes(ev[0..4].try_into().unwrap()));
+                                                let srh = &ev[4..];
+                                                let count = (srh[1] as usize) / 2;
+                                                let mut rev = Vec::with_capacity(count);
+                                                for i in 0..count {
+                                                    let so = 8 + i * 16;
+                                                    if so + 16 <= srh.len() {
+                                                        let b: [u8; 16] = srh[so..so + 16].try_into().unwrap();
+                                                        rev.push(Ipv6Addr::from(b));
+                                                    }
+                                                }
+                                                rev.reverse();
+                                                seg6_segs = rev;
+                                            }
+                                        }
+                                    }
+                                }
+                                if table_id.is_none_or(|want| want == tid) {
+                                    let key = RouteKeyV6 { table_id: tid, dst, prefix_len };
+                                    out.insert(
+                                        key.clone(),
+                                        ObservedV6Route {
+                                            key,
+                                            proto,
+                                            rtm_type,
+                                            scope,
+                                            oif_index,
+                                            gateway,
+                                            mtu,
+                                            nexthop_id,
+                                            encap_type,
+                                            seg6_mode,
+                                            seg6_segs,
+                                            seg6_local,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    off += align4(mlen);
+                }
+                if done {
+                    return Ok(out);
+                }
+            }
+            Err("netlink v6 dump exceeded frame limit".to_string())
+        }
+
+        pub fn verify_v6_route(&mut self, desired: &DesiredV6Route) -> Result<(), String> {
+            let expected_oif = match desired.oif_name {
+                Some(ref name) => Some(self.ifindex(name)?),
+                None => None,
+            };
+            let routes = self.dump_v6_routes(desired.proto, Some(desired.table_id))?;
+            check_observed_v6_route(desired, expected_oif, &routes)
+        }
+
+        /// Installs or atomically replaces an IPv6 nexthop object (`RTM_NEWNEXTHOP`, `struct nhmsg` = 8 B).
+        pub fn install_nexthop_v6(&mut self, nh: &NexthopV6Spec) -> Result<(), String> {
+            let oif = match self.ifindex(&nh.oif_name) {
+                Ok(i) => i,
+                Err(_) => {
+                    self.refresh_if_indices()?;
+                    self.ifindex(&nh.oif_name)?
+                }
+            };
+            let mut body = vec![0u8; 8];
+            body[0] = libc::AF_INET6 as u8;
+            body[1] = RT_SCOPE_UNIVERSE;
+            body[2] = nh.proto;
+            push_nla(&mut body, NHA_ID, &nh.id.to_ne_bytes());
+            push_nla(&mut body, NHA_OIF, &oif.to_ne_bytes());
+            if let Some(gw) = nh.gateway {
+                push_nla(&mut body, NHA_GATEWAY, &gw.octets());
+            }
+            self.send_and_ack(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_REPLACE, &body)
+                .map_err(|e| format!("{e:?}"))
+        }
+
+        /// Installs or atomically replaces a resilient nexthop group (`NEXTHOP_GRP_TYPE_RES`).
+        pub fn install_resilient_nh_group(&mut self, grp: &ResilientNhGroupSpec) -> Result<(), String> {
+            if grp.members.is_empty() {
+                return Err("resilient nexthop group requires at least one member".to_string());
+            }
+            let mut body = vec![0u8; 8];
+            body[2] = grp.proto; // nh_protocol
+            push_nla(&mut body, NHA_ID, &grp.id.to_ne_bytes());
+            let mut members_bytes = Vec::with_capacity(grp.members.len() * 8);
+            for &(nh_id, weight) in &grp.members {
+                members_bytes.extend_from_slice(&nh_id.to_ne_bytes());
+                members_bytes.push(weight);
+                members_bytes.extend_from_slice(&[0u8; 3]);
+            }
+            push_nla(&mut body, NHA_GROUP, &members_bytes);
+            push_nla(&mut body, NHA_GROUP_TYPE, &NEXTHOP_GRP_TYPE_RES.to_ne_bytes());
+            push_nested_nla(&mut body, NHA_RES_GROUP, |rg| {
+                push_nla(rg, NHA_RES_GROUP_BUCKETS, &grp.buckets.to_ne_bytes());
+            });
+            self.send_and_ack(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_REPLACE, &body)
+                .map_err(|e| format!("{e:?}"))
+        }
+
+        fn rollback_nexthops_for_proto(&mut self, proto: u8) -> Result<usize, String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            let body = [0u8; 8]; // struct nhmsg
+            let total = (16 + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_ne_bytes());
+            pkt.extend_from_slice(&RTM_GETNEXTHOP.to_ne_bytes());
+            pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            pkt.extend_from_slice(&target_seq.to_ne_bytes());
+            pkt.extend_from_slice(&0u32.to_ne_bytes());
+            pkt.extend_from_slice(&body);
+            if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
+                return Ok(0);
+            }
+            let mut ids = Vec::new();
+            let mut buf = vec![0u8; 32768];
+            for _ in 0..32 {
+                let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+                if n <= 0 {
+                    break;
+                }
+                let mut off = 0usize;
+                let tot = n as usize;
+                let mut done = false;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        break;
+                    }
+                    if mseq == target_seq {
+                        if mtype == NLMSG_DONE || mtype == NLMSG_ERROR {
+                            done = true;
+                            break;
+                        }
+                        if mtype == RTM_NEWNEXTHOP && mlen >= 24 {
+                            let nhm = &buf[off + 16..off + 24];
+                            if nhm[2] == proto {
+                                for (t, v) in parse_nlas(&buf[off + 24..off + mlen]) {
+                                    if t == NHA_ID && v.len() == 4 {
+                                        ids.push(u32::from_ne_bytes(v.try_into().unwrap()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off += align4(mlen);
+                }
+                if done {
+                    break;
+                }
+            }
+            let mut cnt = 0usize;
+            for id in ids {
+                let mut dbody = vec![0u8; 8];
+                dbody[2] = proto;
+                push_nla(&mut dbody, NHA_ID, &id.to_ne_bytes());
+                if self.send_and_ack(RTM_DELNEXTHOP, 0, &dbody).is_ok() {
+                    cnt += 1;
+                }
+            }
+            Ok(cnt)
         }
 
         fn rollback_family_routes(&mut self, family: u8) -> Result<usize, String> {
@@ -1140,7 +1746,40 @@ mod imp {
             routes.iter().map(|_| Ok(())).collect()
         }
         pub fn rollback_all(&mut self) -> Result<usize, String> {
+            self.rollback_protos(&[self.proto])
+        }
+        pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
+            validate_rollback_protos(protos)?;
             Ok(0)
+        }
+        pub fn ensure_v6_table_rule(
+            &mut self,
+            _pref: u32,
+            _prefix: Ipv6Addr,
+            _len: u8,
+            _table_id: u32,
+            _proto: u8,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn install_v6_route(&mut self, _route: &DesiredV6Route) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn dump_v6_routes(
+            &mut self,
+            _proto: u8,
+            _table_id: Option<u32>,
+        ) -> Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String> {
+            Ok(BTreeMap::new())
+        }
+        pub fn verify_v6_route(&mut self, _desired: &DesiredV6Route) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn install_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn install_resilient_nh_group(&mut self, _grp: &ResilientNhGroupSpec) -> Result<(), String> {
+            Ok(())
         }
     }
     pub fn open_link_events_in_netns(_netns: &str) -> Result<i32, String> {
@@ -1183,5 +1822,111 @@ mod tests {
         assert_eq!((l0 >> 8) & 1, 0);
         assert_eq!(l1 >> 12, 1104);
         assert_eq!((l1 >> 8) & 1, 1);
+    }
+
+    #[test]
+    fn seg6_local_nlas_roundtrip_all_variants() {
+        let nh6: Ipv6Addr = "fd7e:7e80:2::1".parse().unwrap();
+        let specs = [
+            Seg6LocalSpec::EndNextCsid,
+            Seg6LocalSpec::EndXNextCsid { nh6 },
+            Seg6LocalSpec::EndDt6Table { table: 255 },
+            Seg6LocalSpec::EndDt6VrfTable { vrftable: 1010 },
+            Seg6LocalSpec::EndDt4VrfTable { vrftable: 1010 },
+            Seg6LocalSpec::EndDt46VrfTable { vrftable: 1020 },
+        ];
+        for spec in specs {
+            let encoded = encode_seg6_local_nlas(&spec);
+            assert_eq!(parse_seg6_local_nlas(&encoded), Some(spec));
+        }
+    }
+
+    #[test]
+    fn check_observed_v6_route_verifies_unreachable_and_seg6local() {
+        let (blk, plen) = crate::format_v6_block_32("fd7e:7e80:").unwrap();
+        assert_eq!(blk, "fd7e:7e80::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(plen, 32);
+
+        let key = RouteKeyV6 {
+            table_id: 1601,
+            dst: blk,
+            prefix_len: 32,
+        };
+        let desired_unreach = DesiredV6Route {
+            table_id: 1601,
+            dst: blk,
+            prefix_len: 32,
+            proto: 201,
+            action: RouteActionV6::Unreachable,
+            oif_name: None,
+            gateway: None,
+            mtu: None,
+            metric: None,
+            nexthop_id: None,
+            encap: EncapSpecV6::None,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(
+            key.clone(),
+            ObservedV6Route {
+                key: key.clone(),
+                proto: 201,
+                rtm_type: RTN_UNREACHABLE,
+                scope: 0,
+                oif_index: 0,
+                gateway: None,
+                mtu: None,
+                nexthop_id: None,
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: None,
+            },
+        );
+        assert!(check_observed_v6_route(&desired_unreach, None, &map).is_ok());
+
+        let sid: Ipv6Addr = "fd7e:7e80:1::d010".parse().unwrap();
+        let lkey = RouteKeyV6 {
+            table_id: 1601,
+            dst: sid,
+            prefix_len: 128,
+        };
+        let desired_local = DesiredV6Route {
+            table_id: 1601,
+            dst: sid,
+            prefix_len: 128,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("sr0".to_string()),
+            gateway: None,
+            mtu: None,
+            metric: None,
+            nexthop_id: None,
+            encap: EncapSpecV6::Seg6Local(Seg6LocalSpec::EndDt6Table { table: 255 }),
+        };
+        map.insert(
+            lkey.clone(),
+            ObservedV6Route {
+                key: lkey,
+                proto: 201,
+                rtm_type: RTN_UNICAST,
+                scope: 0,
+                oif_index: 9,
+                gateway: None,
+                mtu: None,
+                nexthop_id: None,
+                encap_type: Some(LWTUNNEL_ENCAP_SEG6_LOCAL),
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: Some(Seg6LocalSpec::EndDt6Table { table: 255 }),
+            },
+        );
+        assert!(check_observed_v6_route(&desired_local, Some(9), &map).is_ok());
+        assert!(check_observed_v6_route(&desired_local, Some(10), &map).is_err());
+
+        // Guard against rolling back reserved protocols such as RTPROT_STATIC (4).
+        assert!(validate_rollback_protos(&[4]).is_err());
+        assert!(validate_rollback_protos(&[15]).is_err());
+        assert!(validate_rollback_protos(&[199, 201]).is_ok());
     }
 }

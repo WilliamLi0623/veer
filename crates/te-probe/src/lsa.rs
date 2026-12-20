@@ -91,6 +91,28 @@ impl LsaDb {
     pub fn current_epoch(&self, node: NodeId) -> Option<u64> {
         self.highest_seen_epoch.get(&node).map(|&(ep, _, _, _)| ep)
     }
+
+    /// Returns the capability bitmask (`buf[7]`) advertised by active LSA fragments of `node`.
+    pub fn origin_caps(&self, node: NodeId) -> u8 {
+        self.by_origin_frag
+            .values()
+            .find(|s| s.packet.origin == node)
+            .map(|s| s.packet.caps)
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` iff at least one active origin exists and every active origin advertises
+    /// all bits in `cap_mask` (prevents enabling v0.2 control-plane features over v0.1 relays).
+    pub fn all_origins_support(&self, cap_mask: u8) -> bool {
+        let mut seen_any = false;
+        for s in self.by_origin_frag.values() {
+            seen_any = true;
+            if (s.packet.caps & cap_mask) != cap_mask {
+                return false;
+            }
+        }
+        seen_any
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +134,7 @@ mod tests {
             capacity_mbps_x10: 1000,
             residual_mbps_x10: 900,
             effective_mtu: 1420,
+            attr_gen16: 0,
             indep_rtt_us: 20_000,
         }
     }
@@ -127,6 +150,7 @@ mod tests {
             lsa_seq: 5,
             frag_idx: 0,
             frag_cnt: 0,
+            caps: 0,
             entries: vec![],
         };
         assert!(db.accept(l_old.clone(), 0));
@@ -157,6 +181,7 @@ mod tests {
             lsa_seq: 1,
             frag_idx: 0,
             frag_cnt: 2,
+            caps: 0,
             entries: (2u16..=17u16).map(mk_entry).collect(),
         };
         let f1 = EdgeLsaPacket {
@@ -166,6 +191,7 @@ mod tests {
             lsa_seq: 1,
             frag_idx: 1,
             frag_cnt: 2,
+            caps: 0,
             entries: (18u16..=21u16).map(mk_entry).collect(),
         };
         assert!(db.accept(f0, 0));
@@ -181,6 +207,7 @@ mod tests {
             lsa_seq: 2,
             frag_idx: 0,
             frag_cnt: 0,
+            caps: 0,
             entries: vec![mk_entry(2)],
         };
         assert!(db.accept(f_new, 300));
@@ -198,6 +225,7 @@ mod tests {
             lsa_seq: 5,
             frag_idx: 0,
             frag_cnt: 0,
+            caps: 0,
             entries: vec![mk_entry(2)],
         };
         assert!(db.accept(single.clone(), 0));
@@ -215,6 +243,7 @@ mod tests {
             lsa_seq: 1,
             frag_idx: 0,
             frag_cnt: 2,
+            caps: 0,
             entries: vec![mk_entry(3)],
         };
         let f1 = EdgeLsaPacket {
@@ -226,5 +255,43 @@ mod tests {
         db.expire(11_000_000_000);
         assert!(!db.accept(f0, 12_000_000_000));
         assert!(db.accept(f1, 12_000_000_000));
+    }
+
+    #[test]
+    fn capability_gating_detects_mixed_cluster() {
+        use te_common::LSA_CAP_FLEX_ALGO;
+        let mut db = LsaDb::new(10);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        assert!(!db.all_origins_support(LSA_CAP_FLEX_ALGO));
+
+        let l1 = EdgeLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 1,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: LSA_CAP_FLEX_ALGO,
+            entries: vec![],
+        };
+        assert!(db.accept(l1, 0));
+        assert_eq!(db.origin_caps(n1), LSA_CAP_FLEX_ALGO);
+        assert!(db.all_origins_support(LSA_CAP_FLEX_ALGO));
+
+        // Introducing a v0.1 node (caps = 0) gates off cluster-wide feature enablement.
+        let l2 = EdgeLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: 1,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![],
+        };
+        assert!(db.accept(l2, 0));
+        assert_eq!(db.origin_caps(n2), 0);
+        assert!(!db.all_origins_support(LSA_CAP_FLEX_ALGO));
     }
 }

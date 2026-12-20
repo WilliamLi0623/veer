@@ -31,6 +31,24 @@ pub(crate) struct PolicyRuntime {
     pub(crate) in_sync: bool,
 }
 
+impl PolicyRuntime {
+    /// Recomputes `using_backup` from the currently active path and primary/backup slots.
+    /// Prevents sticky `using_backup = true` across `Proposal::NoChange`/`Frozen` or role flips.
+    pub(crate) fn refresh_using_backup(&mut self) {
+        if self.rule.objective != ObjectiveKind::DisjointPair {
+            self.using_backup = false;
+            return;
+        }
+        let active_hops = self.sm.active.as_ref().map(|a| a.hops.as_slice());
+        let pri_hops = self.primary_slot_path.as_ref().map(|a| a.hops.as_slice());
+        let bk_hops = self.backup.as_ref().map(|a| a.hops.as_slice());
+        self.using_backup = match (active_hops, bk_hops) {
+            (Some(act), Some(bk)) => act == bk && pri_hops != Some(act),
+            _ => false,
+        };
+    }
+}
+
 pub(crate) struct SbfdRuntime {
     pub(crate) policy_indices: Vec<usize>, // P2-4: Deduplicated across policies sharing (endpoint, dst_ip, probe tables).
     pub(crate) dst_id: NodeId,
@@ -207,4 +225,100 @@ pub(crate) fn eval_path_in_graph(path: &AbstractPath, g: &TopologyGraph, down_pe
         }
     }
     Some((cost, min_cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use te_common::{Color, PolicyRule};
+    use te_cspf::AntiFlapConfig;
+
+    fn mk_path(hops: &[u16]) -> AbstractPath {
+        AbstractPath {
+            hops: hops.iter().map(|&h| NodeId::new(h).unwrap()).collect(),
+            cost_ms: 10.0,
+            path_rtt_ms: 20.0,
+            min_capacity_mbps: 100.0,
+            min_residual_mbps: 100.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        }
+    }
+
+    fn mk_runtime(objective: ObjectiveKind) -> PolicyRuntime {
+        PolicyRuntime {
+            rule: PolicyRule {
+                name: "test".to_string(),
+                endpoint: NodeId::new(4).unwrap(),
+                color: Color(30),
+                objective,
+                dst_prefix: "10.99.4.0/24".to_string(),
+                table_id: 1030,
+                backend: None,
+                min_capacity_mbps: None,
+                max_loss_ratio: 0.02,
+                fast_probe_dst: None,
+                fast_probe_src: None,
+                primary_probe_table: None,
+                backup_probe_table: None,
+                use_residual_bw: false,
+                service_func: None,
+                service_chain_sids: Vec::new(),
+            },
+            route_key: RouteKey {
+                table_id: 1030,
+                dst: Ipv4Addr::new(10, 99, 4, 0),
+                prefix_len: 24,
+            },
+            sm: AntiFlapState::new(AntiFlapConfig::default()),
+            primary_slot_path: None,
+            backup: None,
+            pri_path_gen: 0,
+            bk_path_gen: 0,
+            using_backup: true,
+            last_desired: None,
+            last_summary: String::new(),
+            last_route_mtu: 0,
+            last_inner_mtu: 0,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: true,
+        }
+    }
+
+    #[test]
+    fn refresh_using_backup_clears_sticky_flag() {
+        // Non-DisjointPair always clears using_backup.
+        let mut c10 = mk_runtime(ObjectiveKind::MinLatency);
+        c10.sm.commit_install(1, mk_path(&[1, 2, 4]), false);
+        c10.refresh_using_backup();
+        assert!(!c10.using_backup);
+
+        // Active on backup != primary -> true.
+        let mut p = mk_runtime(ObjectiveKind::DisjointPair);
+        p.primary_slot_path = Some(mk_path(&[1, 2, 4]));
+        p.backup = Some(mk_path(&[1, 3, 4]));
+        p.sm.commit_install(1, mk_path(&[1, 3, 4]), true);
+        p.refresh_using_backup();
+        assert!(p.using_backup);
+
+        // Role flip without reinstall: active == primary != backup -> false.
+        p.primary_slot_path = Some(mk_path(&[1, 3, 4]));
+        p.backup = Some(mk_path(&[1, 2, 4]));
+        p.refresh_using_backup();
+        assert!(!p.using_backup);
+
+        // Degenerate primary == backup == active -> false.
+        p.backup = Some(mk_path(&[1, 3, 4]));
+        p.refresh_using_backup();
+        assert!(!p.using_backup);
+
+        // Missing backup -> false.
+        p.using_backup = true;
+        p.backup = None;
+        p.refresh_using_backup();
+        assert!(!p.using_backup);
+    }
 }

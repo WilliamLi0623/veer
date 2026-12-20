@@ -7,8 +7,8 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 use te_common::{
     decode_packet_with_cache, decrement_lsa_ttl_in_place, encode_mtu_probe, AdjConfig,
-    AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent,
-    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    AgentConfig, EdgeKey, FlexAlgoPacket, FloodDb, MtuProbePacket, NodeId, NodeKeyCache,
+    ObjectiveKind, Packet, TeEvent, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
@@ -34,7 +34,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) adj_map: &'a BTreeMap<NodeId, AdjConfig>,
     pub(crate) adj_sockets: &'a BTreeMap<NodeId, Arc<UdpSocket>>,
     pub(crate) lsa_db: &'a mut LsaDb,
-    pub(crate) flex_algo_seen: &'a mut BTreeMap<(NodeId, u8), (u64, u64)>,
+    pub(crate) flex_algo_seen: &'a mut FloodDb<u8, FlexAlgoPacket>,
     pub(crate) topology_gen: &'a mut u64,
     pub(crate) last_graph: &'a mut TopologyGraph,
     pub(crate) policies: &'a mut [PolicyRuntime],
@@ -258,12 +258,9 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if fa.origin == ctx.cfg.probe.node_id || fa.algo < 128 {
                 return;
             }
-            let ver = (fa.boot_epoch, fa.seq);
-            let key = (fa.origin, fa.algo);
-            if ctx.flex_algo_seen.get(&key).is_some_and(|&seen| ver <= seen) {
+            if !ctx.flex_algo_seen.accept(fa.origin, fa.algo, fa.boot_epoch, fa.seq, fa, rx_ns) {
                 return;
             }
-            ctx.flex_algo_seen.insert(key, ver);
             let mut fwd = data;
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {

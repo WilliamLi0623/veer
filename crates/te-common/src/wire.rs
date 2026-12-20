@@ -175,6 +175,8 @@ pub struct EdgeLsaEntry {
     pub capacity_mbps_x10: u16,
     pub residual_mbps_x10: u16,
     pub effective_mtu: u16,
+    /// Reserved u16 (`o+54..o+56`) repurposed as `EdgeAttr` generation binding (0 = v0.1 / unsupported).
+    pub attr_gen16: u16,
     /// Independent 4-timestamp RTT measured locally in microseconds (0 = unavailable).
     pub indep_rtt_us: u32,
 }
@@ -184,6 +186,10 @@ pub const LSA_FLAG_MTU_VERIFIED: u16 = 1 << 1;
 /// P0-1: Set ONLY on admin/carrier interface down (bidirectional failure guaranteed);
 /// never set on unidirectional probe silence.
 pub const LSA_FLAG_IFACE_DOWN: u16 = 1 << 2;
+
+/// Capability bitmask carried in `EdgeLsa` header reserved byte `buf[7]` (0 in v0.1.0).
+pub const LSA_CAP_FLEX_ALGO: u8 = 1 << 0;
+pub const LSA_CAP_WG_NAT: u8 = 1 << 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeLsaPacket {
@@ -196,6 +202,8 @@ pub struct EdgeLsaPacket {
     /// `frag_cnt == 0` or `1` is byte-for-byte compatible with legacy unfragmented v2 LSAs.
     pub frag_idx: u8,
     pub frag_cnt: u8,
+    /// Capability bitmask stored in header byte `buf[7]` (0 in v0.1.0; covered by BLAKE3 MAC).
+    pub caps: u8,
     pub entries: Vec<EdgeLsaEntry>,
 }
 
@@ -305,6 +313,19 @@ pub fn encode_edge_lsa_fragments(
     entries: &[EdgeLsaEntry],
     key: &[u8; 32],
 ) -> Result<Vec<Vec<u8>>, WireError> {
+    encode_edge_lsa_fragments_with_caps(origin, ttl, boot_epoch, lsa_seq, 0, entries, key)
+}
+
+/// Encodes fragmented EdgeLSAs with explicit capability bitmask in header byte `buf[7]`.
+pub fn encode_edge_lsa_fragments_with_caps(
+    origin: NodeId,
+    ttl: u8,
+    boot_epoch: u64,
+    lsa_seq: u64,
+    caps: u8,
+    entries: &[EdgeLsaEntry],
+    key: &[u8; 32],
+) -> Result<Vec<Vec<u8>>, WireError> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -322,6 +343,7 @@ pub fn encode_edge_lsa_fragments(
             lsa_seq,
             frag_idx: if frag_cnt == 1 { 0 } else { idx as u8 },
             frag_cnt: if frag_cnt == 1 { 0 } else { frag_cnt },
+            caps,
             entries: chunk.to_vec(),
         };
         out.push(encode_edge_lsa_with_key(&pkt, key)?);
@@ -338,7 +360,7 @@ fn encode_edge_lsa_full(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, 
     buf[4] = lsa.entries.len() as u8;
     buf[5] = lsa.frag_idx;
     buf[6] = lsa.frag_cnt;
-    buf[7] = 0;
+    buf[7] = lsa.caps;
     buf[8..16].copy_from_slice(&lsa.boot_epoch.to_be_bytes());
     buf[16..24].copy_from_slice(&lsa.lsa_seq.to_be_bytes());
 
@@ -356,7 +378,7 @@ fn encode_edge_lsa_full(lsa: &EdgeLsaPacket, key: &[u8; 32]) -> Result<Vec<u8>, 
         buf[o + 48..o + 50].copy_from_slice(&e.capacity_mbps_x10.to_be_bytes());
         buf[o + 50..o + 52].copy_from_slice(&e.residual_mbps_x10.to_be_bytes());
         buf[o + 52..o + 54].copy_from_slice(&e.effective_mtu.to_be_bytes());
-        buf[o + 54..o + 56].copy_from_slice(&0u16.to_be_bytes());
+        buf[o + 54..o + 56].copy_from_slice(&e.attr_gen16.to_be_bytes());
         buf[o + 56..o + 60].copy_from_slice(&e.indep_rtt_us.to_be_bytes());
     }
 
@@ -568,6 +590,7 @@ pub fn decode_packet_with_cache(
                     capacity_mbps_x10: u16::from_be_bytes([buf[o + 48], buf[o + 49]]),
                     residual_mbps_x10: u16::from_be_bytes([buf[o + 50], buf[o + 51]]),
                     effective_mtu: u16::from_be_bytes([buf[o + 52], buf[o + 53]]),
+                    attr_gen16: u16::from_be_bytes([buf[o + 54], buf[o + 55]]),
                     indep_rtt_us: u32::from_be_bytes(buf[o + 56..o + 60].try_into().unwrap()),
                 });
             }
@@ -578,6 +601,7 @@ pub fn decode_packet_with_cache(
                 lsa_seq,
                 frag_idx,
                 frag_cnt,
+                caps: buf[7],
                 entries,
             }))
         }
@@ -653,6 +677,7 @@ mod tests {
             lsa_seq: 5,
             frag_idx: 0,
             frag_cnt: 0,
+            caps: 0,
             entries: vec![EdgeLsaEntry {
                 peer_id: NodeId::new(2).unwrap(),
                 flags: LSA_FLAG_MTU_VERIFIED,
@@ -666,6 +691,7 @@ mod tests {
                 capacity_mbps_x10: 4800,
                 residual_mbps_x10: 4700,
                 effective_mtu: 8976,
+                attr_gen16: 0,
                 indep_rtt_us: 107_000,
             }],
         };
@@ -701,10 +727,20 @@ mod tests {
                 capacity_mbps_x10: 1000,
                 residual_mbps_x10: 900,
                 effective_mtu: 1420,
+                attr_gen16: 42,
                 indep_rtt_us: 20_000,
             })
             .collect();
-        let frags = encode_edge_lsa_fragments(origin, 12, 55, 7, &entries, &key).unwrap();
+        let frags = encode_edge_lsa_fragments_with_caps(
+            origin,
+            12,
+            55,
+            7,
+            LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT,
+            &entries,
+            &key,
+        )
+        .unwrap();
         assert_eq!(frags.len(), 2);
         let mut decoded_entries = Vec::new();
         for (i, f) in frags.iter().enumerate() {
@@ -714,10 +750,16 @@ mod tests {
             assert_eq!(d.frag_idx, i as u8);
             assert_eq!(d.frag_cnt, 2);
             assert_eq!(d.ttl, 12);
+            assert_eq!(d.caps, LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT);
+            assert_eq!(d.entries[0].attr_gen16, 42);
             assert_eq!(d.entries[0].flags & LSA_FLAG_IFACE_DOWN, LSA_FLAG_IFACE_DOWN);
             decoded_entries.extend(d.entries);
         }
         assert_eq!(decoded_entries.len(), 20);
+        // Tampering with caps (buf[7]) must fail MAC verification.
+        let mut tampered = frags[0].clone();
+        tampered[7] ^= 0x01;
+        assert_eq!(decode_packet_with_cache(&tampered, &psk, &mut cache), Err(WireError::BadAuth));
     }
 
     #[test]
