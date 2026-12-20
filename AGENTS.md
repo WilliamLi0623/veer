@@ -34,6 +34,7 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 
 ## Hard Guardrails & Gotchas
 
+- **Branch & PR workflow (MUST)**: Never commit or push directly to `main`. Always branch off `origin/main` (e.g., `feat/<topic>`, `fix/<topic>`, `docs/<topic>`), push the branch, and open a Pull Request via `gh pr create`. Merge to `main` only after all required CI checks (`Rust Test, Clippy & Static Musl`, `eBPF Bytecode`, `Secret & Leak Guard`, `Commit Signature Guard`) pass.
 - **Namespace & route-proto isolation (MUST)**: Never touch `netns: dn42`, Tailscale, or host default routes, and keep `net.netfilter.nf_hooks_lwtunnel = 0`. Scope runtime/lab changes to `netns: srv6-lab` (or ephemeral `srv6-lab-*` / `bench-s5-*`) with route protocol `199` (never `<= 15`, `42`, or `186..=192`; Debian aliases `186` as `bgp`).
 - **Soak-safe compatibility boundary (ADR-004)**: Keep existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF strings (`"sr-asymmetric-te sbfd v1"`, `"sr-asymmetric-te/v2/node-auth-key"`), Prometheus `job="sr-asymmetric-te"`, and VictoriaLogs `app="sr-asymmetric-te"` unchanged until a coordinated v0.2 cutover.
 - **Backend-agnostic control plane**: Keep `te-probe` and `te-cspf` free of SID/MPLS encoding logic; emit `AbstractPath` (`Vec<NodeId>` + `Color`) and implement kernel specifics behind `trait DataplaneBackend` in `crates/te-dataplane`.
