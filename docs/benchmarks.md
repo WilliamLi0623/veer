@@ -3,7 +3,7 @@
 > **Important scope note:** Our test server has **4× Broadcom BCM5720 1GbE NICs and no physical 10GbE NIC**. Every throughput figure below is either a **single-host `veth` harness** or a **single-core CPU microbenchmark**. None of these numbers are physical 10GbE line-rate or RFC 2544 NDR/PDR results.
 >
 > **Reproducibility & raw data note:**
-> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (113 unit tests, including 100-node CSPF & 200-node PCG gauge micro-timings), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (or `--release` locally), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
+> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (115 unit tests, including 100-node CSPF & 200-node PCG gauge micro-timings), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (or `--release` locally), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
 > - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), Prometheus cardinality (`789` series), and live RSS. Treat them as author-reported point-in-time lab notes, not independently verified benchmarks.
 
 ## 1. Environment
@@ -80,7 +80,7 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
   - Synthetic 9-scenario clock harness (`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` in CI; `--release` locally): **`12 / 222,240 (0.0054%)`** wrong route-seconds vs RTT/2 **`60,158 (27.1%)`**; max steady-state reading error **`0.27-2.17 ms`**; plus fast-attack and oscillation gates (`24h false=0`, `clk=0`, `spk=0`, `20-headend total_sw=280 max/he=14 <= 15`) (see [`docs/measurement.md`](measurement.md)).
   - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`** (author-reported `v0.1` run).
   - Flex-Algo + asymmetric TI-LFA verifier (`veerctl verify-k1`): 50/50 deterministic random asymmetric graphs (`9,954` failure cases checked: `9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures, `~1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
-- **Daemon & eBPF footprint (`v0.2.2`, static `musl`):**
+- **Daemon & eBPF footprint (`v0.2.3`, static `musl`):**
   - `veerd`: **`~2.00 MiB`** (`x86_64`, `2,096,936 B` / CI gate `<= 2,359,296 B`) / **`~1.61 MiB`** (`aarch64`, `1,692,344 B`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, and the RTT-gated clock/drift model were integrated.
   - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,752 B` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`, `773,056 B`).
   - Live RSS (author-reported `v0.1` lab measurement): `~1.4-1.6 MB` (`MemoryMax=30M`).

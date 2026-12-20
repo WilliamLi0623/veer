@@ -71,7 +71,13 @@ jobs:
               site_url="https://${owner_lower}.github.io/${repo_name}"
             fi
           fi
-          ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          ver=""
+          if [[ -f _site/apt/dists/stable/main/binary-amd64/Packages ]]; then
+            ver="$(awk '/^Version:/{sub(/-.*/,"",$2); print $2; exit}' _site/apt/dists/stable/main/binary-amd64/Packages)"
+          fi
+          if [[ -z "$ver" ]]; then
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
           if [[ -d _site/apt ]]; then
             bash packaging/scripts/write-repo-helpers.sh packaging/keys _site "$site_url" "$ver"
           fi
@@ -136,6 +142,12 @@ jobs:
 
           echo "--- Arch Linux (Pacman) ---"
           docker run --rm --network host archlinux:base sh -eu -c '
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            veerd --version && veerctl --version
+          '
+
+          echo "--- openSUSE Leap 15.6 (Zypper) ---"
+          docker run --rm --network host opensuse/leap:15.6 sh -eu -c '
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version && veerctl --version
           '

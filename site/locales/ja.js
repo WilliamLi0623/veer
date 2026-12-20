@@ -17,7 +17,7 @@ window.VEER_LOCALES['ja'] = {
   "lang.label": "言語",
 
   "hero.title": "時刻同期なしで、片道遅延に基づいてルーティング。",
-  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、経路比較でクロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。デーモンは <span class=\"num\">2&nbsp;MiB</span> 未満の静的バイナリです。",
+  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、経路比較でクロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。デーモンは約 <span class=\"num\">2&nbsp;MiB</span> の静的バイナリです。",
   "hero.cta.sim": "経路シミュレーターを試す",
   "hero.cta.qs": "クイックスタート",
   "hero.cta.gh": "GitHub でソースを見る",
@@ -253,7 +253,7 @@ window.VEER_LOCALES['ja'] = {
   "perf.scale.xdp.c": "IPv6 転送 / SRv6 カプセル化 / End.uN（純 BPF <span class=\"num\">37.9 / 72.8 / 40.8&nbsp;ns</span>）、<code>--live</code>: <span class=\"num\">7.68 / 6.62&nbsp;Mpps</span>",
   "perf.scale.caveat.1": "同じデュアル Xeon E5-2630 v4 @ 2.20&nbsp;GHz ホスト（カーネル <code>7.0.14</code>、<code>schedutil</code>）の隔離 4-netns ひし形テストベッド（<span class=\"num\">40&nbsp;ms / 45&nbsp;ms</span> <code>tc netem</code>）で測定しました。マルチリージョン WAN RTT とは異なり、物理 10GbE の RFC 2544 NDR/PDR では<b>ありません</b>。",
   "perf.scale.caveat.2": "<code>bpftool prog run</code> では同一の全有効 TC パスに実行ごとのばらつきが見られました（<span class=\"num\">104&nbsp;ns</span> 対 <span class=\"num\">121&nbsp;ns</span>、ショートサーキットは <span class=\"num\">82&nbsp;ns</span>）。効果は主にルールを持たないノードに出ます。二重障害時も <code>te-agent</code> は 1 コアの約 1.3%（2 jiffies / <span class=\"num\">1.5&nbsp;s</span>）に収まり、ビジースピンはありません。",
-  "perf.scale.caveat.3": "Flex-Algo/TI-LFA・カーネル WireGuard NAT 越え・RTT ゲート付き PCG クロック/ドリフトモデル・専用 S-BFD/netlink/compute OS スレッド統合後 (<code>v0.2.2</code>)、全体 <code>opt-level = \"z\"</code> で <code>veer-cspf</code> と <code>blake3</code> のみ <code>opt-level = 3</code> とした静的 <code>musl</code> <code>veerd</code> は約 <span class=\"num\">2.00&nbsp;MiB</span> (<code>x86_64</code>) / <span class=\"num\">1.61&nbsp;MiB</span> (<code>aarch64</code>)、<code>veerctl</code> は約 <span class=\"num\">0.85&nbsp;MiB</span> / <span class=\"num\">0.74&nbsp;MiB</span>。全 <span class=\"num\">113/113</span> ワークスペーステスト・<code>veer-clock-harness --assert</code> (fast-attack および 20 ヘッドエンド発振防止ゲート含む)・3 ターゲット <code>clippy -D warnings</code> が合格しています。実験数値の生ログはリポジトリ未収録です (<code>docs/benchmarks.md</code> 参照)。",
+  "perf.scale.caveat.3": "Flex-Algo/TI-LFA・カーネル WireGuard NAT 越え・RTT ゲート付き PCG クロック/ドリフトモデル・専用 S-BFD/netlink/compute OS スレッド統合後 (<code>v0.2.3</code>)、全体 <code>opt-level = \"z\"</code> で <code>veer-cspf</code> と <code>blake3</code> のみ <code>opt-level = 3</code> とした静的 <code>musl</code> <code>veerd</code> は約 <span class=\"num\">2.00&nbsp;MiB</span> (<code>x86_64</code>) / <span class=\"num\">1.61&nbsp;MiB</span> (<code>aarch64</code>)、<code>veerctl</code> は約 <span class=\"num\">0.85&nbsp;MiB</span> / <span class=\"num\">0.74&nbsp;MiB</span>。全 <span class=\"num\">115/115</span> ワークスペーステスト・<code>veer-clock-harness --assert</code> (fast-attack および 20 ヘッドエンド発振防止ゲート含む)・3 ターゲット <code>clippy -D warnings</code> が合格しています。実験数値の生ログはリポジトリ未収録です (<code>docs/benchmarks.md</code> 参照)。",
   "perf.t2.h": "ティア 2: 純粋なシングルコア CPU 上限とマイクロベンチマーク",
   "perf.t2.g.vpp": "VPP <code>26.06-release</code>、<code>pg0</code> パケットジェネレーター、完全なベクトルグラフ",
   "perf.t2.g.xdp": "ネイティブ XDP マイクロベンチマーク、<code>BPF_PROG_TEST_RUN</code>、1,000 万回反復",

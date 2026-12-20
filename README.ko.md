@@ -18,7 +18,7 @@
 
 **veer**는 순수 Rust로 작성된 가벼운 Linux 데몬입니다. 노드 간 **각 방향의** 지연·손실·대역폭 변화를 측정하고, 헤드엔드에서 로컬로 경로를 계산하여 Linux 커널 기본 Segment Routing 데이터플레인(SRv6 / SR-MPLS)에 설치합니다.
 
-PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. `~1.66 MiB` 정적 바이너리, RSS `~1.5 MB`.
+PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. `~2.00 MiB` 정적 바이너리, RSS `~1.5 MB`.
 
 ## 왜 필요한가
 
@@ -85,7 +85,7 @@ flowchart LR
 - **3종 커널 백엔드**: `srv6-usid`(기본, 고정 `40 B`), `srv6-full`(128-bit SID + SRH), `sr-mpls`(over GRE).
 - **공인/서비스 IPv6 불필요**: `srv6-usid`는 IPv4 WireGuard/GRE 터널 내부에 사설 ULA SID를 캡슐화합니다. 커널에서 IPv6를 비활성화(`ipv6.disable=1`)한 환경에서는 `sr-mpls`를 사용할 수 있습니다([빠른 시작](docs/i18n/ko/quickstart.md) 참조).
 - **eBPF/TCX 분류기**: `~12 ms`·손실 `0%` 핫 업데이트, `BPF_OBJ_GET_INFO_BY_FD` ABI 검증, 테넌트 SRv6 주입 차단, 실험적 `End.BPF`.
-- **초경량 리소스**: 정적 `musl` `~1.66 MiB`(`x86_64`) / `~1.39 MiB`(`aarch64`), RSS `~1.5 MB`, `te-agent --rollback` 원자적 롤백.
+- **초경량 리소스**: 정적 `musl` `~2.00 MiB`(`x86_64`) / `~1.61 MiB`(`aarch64`), RSS `~1.5 MB`, `te-agent --rollback` 원자적 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 참조.
 - **문서**: [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 

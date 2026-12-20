@@ -12,8 +12,8 @@ use te_cspf::{
 };
 use te_dataplane::{
     encode_tilfa_repair_carrier, flex_adj_func, flex_func_48, flex_node_locator_48, flex_sid_64,
-    format_v6_block_32, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, RepairHop,
-    RouteActionV6, Seg6LocalSpec,
+    format_v6_block_32, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, ObservedV6Route,
+    RepairHop, RouteActionV6, RouteKeyV6, Seg6LocalSpec,
 };
 use te_probe::gauge::DirectedObservation;
 use te_probe::lsa::LsaDb;
@@ -447,6 +447,11 @@ impl FlexAlgoRuntime {
                     plr_hold_active: false,
                     plr_failed_neighbors: Vec::new(),
                 });
+                if cap_ready {
+                    if let Ok(plan) = build_withdraw_only_flex_plan(fa) {
+                        plans.push(plan);
+                    }
+                }
                 continue;
             };
 
@@ -816,9 +821,59 @@ fn build_flex_plan(
     })
 }
 
-/// Applies ordered Flex-Algo plans using strict 2PC (`install_v6_route` + `verify_v6_route`).
+fn build_withdraw_only_flex_plan(fa: &FlexAlgoDef) -> Result<FlexDataplanePlan, String> {
+    let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
+    let pref = 110u32.saturating_add((fa.algo.saturating_sub(128)) as u32);
+    Ok(FlexDataplanePlan {
+        rule: (pref, block_addr, block_len, fa.table_id, fa.route_proto),
+        unreachable_guard: DesiredV6Route {
+            table_id: fa.table_id,
+            dst: block_addr,
+            prefix_len: block_len,
+            proto: fa.route_proto,
+            action: RouteActionV6::Unreachable,
+            oif_name: None,
+            gateway: None,
+            mtu: None,
+            metric: Some(4096),
+            nexthop_id: None,
+            encap: EncapSpecV6::None,
+        },
+        local_sids: Vec::new(),
+        plr_first_hop_routes: Vec::new(),
+        dest_routes: Vec::new(),
+    })
+}
+
+/// Computes existing protocol-owned IPv6 routes in `existing` that are no longer part of `plan`
+/// (preserving `unreachable_guard`, `local_sids`, `plr_first_hop_routes`, and `dest_routes`).
+pub(crate) fn compute_stale_v6_keys(
+    plan: &FlexDataplanePlan,
+    existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
+) -> Vec<(RouteKeyV6, u8)> {
+    let mut desired_keys = BTreeSet::new();
+    for route in std::iter::once(&plan.unreachable_guard)
+        .chain(plan.local_sids.iter())
+        .chain(plan.plr_first_hop_routes.iter())
+        .chain(plan.dest_routes.iter())
+    {
+        desired_keys.insert(RouteKeyV6 {
+            table_id: route.table_id,
+            dst: route.dst,
+            prefix_len: route.prefix_len,
+        });
+    }
+    existing
+        .iter()
+        .filter(|(k, _)| !desired_keys.contains(*k))
+        .map(|(k, obs)| (k.clone(), obs.scope))
+        .collect()
+}
+
+/// Applies ordered Flex-Algo plans using strict 2PC (`install_v6_route` + `verify_v6_route`),
+/// then withdraws stale routes no longer present in the plan while keeping `unreachable_guard`.
 /// Dumps each table once to skip unchanged routes (avoids fib6 sernum churn, Opus P1-5).
-/// Fails closed: if ANY `plr_first_hop_routes` entry fails, skips `dest_routes` (Opus P0-3).
+/// Fails closed: if ANY `plr_first_hop_routes` entry fails, skips `dest_routes` and withdrawal (Opus P0-3).
 pub(crate) fn apply_flex_plans(
     programmer: &mut NetnsRouteProgrammer,
     plans: &[FlexDataplanePlan],
@@ -831,7 +886,9 @@ pub(crate) fn apply_flex_plans(
             eprintln!("WARN flex rule {prefix}/{plen} -> table {tid} proto {proto}: {e}");
             continue;
         }
-        let existing = programmer.dump_v6_routes(proto, Some(tid)).unwrap_or_default();
+        let existing_res = programmer.dump_v6_routes(proto, Some(tid));
+        let existing_ok = existing_res.is_ok();
+        let existing = existing_res.unwrap_or_default();
         let mut step_a_ok = true;
         for route in std::iter::once(&plan.unreachable_guard)
             .chain(plan.local_sids.iter())
@@ -867,6 +924,17 @@ pub(crate) fn apply_flex_plans(
             if let Err(ve) = programmer.verify_v6_route(route) {
                 errs += 1;
                 eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+            }
+        }
+        if existing_ok {
+            for (stale_key, scope) in compute_stale_v6_keys(plan, &existing) {
+                if let Err(e) = programmer.delete_v6_route(&stale_key, proto, scope) {
+                    errs += 1;
+                    eprintln!(
+                        "WARN flex withdraw {:?}/{}: {e}",
+                        stale_key.dst, stale_key.prefix_len
+                    );
+                }
             }
         }
     }
@@ -1105,5 +1173,135 @@ mod tests {
             plans[0].plr_first_hop_routes[0].dst,
             "fd7e:7e80:2::".parse::<std::net::Ipv6Addr>().unwrap()
         );
+    }
+
+    #[test]
+    fn stale_flex_v6_routes_withdrawn_while_unreachable_guard_preserved() {
+        let fa = mk_fad();
+        let cfg = mk_cfg(vec![fa.clone()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let d = fa.digest();
+        for peer in [n2, n3] {
+            rt.adverts.accept(
+                peer,
+                128,
+                1,
+                1,
+                FlexAlgoAdvert {
+                    origin: peer,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: d,
+                },
+                0,
+            );
+        }
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for (a, b) in [(n1, n2), (n2, n1), (n1, n3), (n3, n1)] {
+            obs.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts.insert(EdgeKey::new(a, b), 10_000_000);
+        }
+        for (o, p) in [(n2, n1), (n3, n1)] {
+            rt.edge_attrs.accept(
+                o,
+                p,
+                1,
+                1,
+                EdgeAttrEntry {
+                    peer_id: p,
+                    attr_gen16: 1,
+                    affinity_bits: 0,
+                    quantized_delay_us: 5000,
+                    srlg_ids: Vec::new(),
+                },
+                0,
+            );
+        }
+        let lsa_db = LsaDb::new(10);
+        let (plans_full, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 1);
+        assert_eq!(plans_full.len(), 1);
+        // Simulate kernel table holding full plan's routes.
+        let mut existing = BTreeMap::new();
+        for r in std::iter::once(&plans_full[0].unreachable_guard)
+            .chain(plans_full[0].local_sids.iter())
+            .chain(plans_full[0].dest_routes.iter())
+        {
+            let k = RouteKeyV6 {
+                table_id: r.table_id,
+                dst: r.dst,
+                prefix_len: r.prefix_len,
+            };
+            existing.insert(
+                k.clone(),
+                ObservedV6Route {
+                    key: k,
+                    proto: r.proto,
+                    rtm_type: 1,
+                    scope: 0,
+                    oif_index: 0,
+                    gateway: None,
+                    mtu: None,
+                    nexthop_id: None,
+                    encap_type: None,
+                    seg6_mode: None,
+                    seg6_segs: Vec::new(),
+                    seg6_local: None,
+                },
+            );
+        }
+        assert!(compute_stale_v6_keys(&plans_full[0], &existing).is_empty());
+
+        // Now n3 departs Flex-Algo (participating = false).
+        rt.adverts.accept(
+            n3,
+            128,
+            1,
+            2,
+            FlexAlgoAdvert {
+                origin: n3,
+                algo: 128,
+                participating: false,
+                priority: 128,
+                fad_digest: d,
+            },
+            1,
+        );
+        let (plans_after, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 2);
+        let stale = compute_stale_v6_keys(&plans_after[0], &existing);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            stale[0].0.dst,
+            "fd7e:7e80:3::".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+        assert_eq!(stale[0].0.prefix_len, 48);
+
+        // On local FAD mismatch (table = None), withdraw-only plan withdraws all SIDs & dests
+        // while keeping the /32 unreachable_guard intact.
+        let mut wrong_d = d;
+        wrong_d[0] ^= 0xff;
+        rt.adverts.accept(
+            n2,
+            128,
+            1,
+            2,
+            FlexAlgoAdvert {
+                origin: n2,
+                algo: 128,
+                participating: true,
+                priority: 255, // wins election over local priority 128
+                fad_digest: wrong_d,
+            },
+            2,
+        );
+        let (plans_mismatch, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 3);
+        assert_eq!(plans_mismatch.len(), 1);
+        let stale_all = compute_stale_v6_keys(&plans_mismatch[0], &existing);
+        assert!(!stale_all.is_empty());
+        assert!(!stale_all.iter().any(|(k, _)| k.prefix_len == 32));
     }
 }

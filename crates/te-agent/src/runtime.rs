@@ -681,10 +681,13 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     let sbfd_key = SbfdKey::from_psk(&psk);
 
     // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback).
+    // S-BFD probe rules occupy dedicated band 500..=798 (higher priority than color rules at 800+).
     let mut sbfd_init_specs: Vec<(usize, NodeId, std::net::Ipv4Addr, std::net::Ipv4Addr, u32, u32)> = Vec::new();
     if cfg.manage_fwmark_rules {
         let mut seen_color_table = BTreeSet::new();
+        let mut seen_sbfd_tables = BTreeSet::new();
         let mut pref = 800u32;
+        let mut sbfd_pref = 500u32;
         for (idx, p) in cfg.policies.iter().enumerate() {
             if seen_color_table.insert((p.color.0, p.table_id)) {
                 if let Err(e) = programmer.ensure_v4_fwmark_rule(pref, p.color.0 as u32, p.table_id) {
@@ -699,9 +702,18 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     p.fast_probe_dst,
                     p.fast_probe_src,
                 ) {
-                    let sbfd_i = sbfd_init_specs.len() as u32;
-                    let _ = programmer.ensure_v4_fwmark_rule(790 + sbfd_i * 2, pt, pt);
-                    let _ = programmer.ensure_v4_fwmark_rule(791 + sbfd_i * 2, bt, bt);
+                    if seen_sbfd_tables.insert(pt) && sbfd_pref < 799 {
+                        if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, pt, pt) {
+                            eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={pt} failed: {e}");
+                        }
+                        sbfd_pref += 1;
+                    }
+                    if seen_sbfd_tables.insert(bt) && sbfd_pref < 799 {
+                        if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, bt, bt) {
+                            eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={bt} failed: {e}");
+                        }
+                        sbfd_pref += 1;
+                    }
                     sbfd_init_specs.push((idx, p.endpoint, dst_ip, src_ip, pt, bt));
                 }
             }
@@ -2196,7 +2208,13 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                             p.route_key.dst, p.route_key.prefix_len, p.rule.endpoint, sf, min_mtu,
                                         ) {
                                             let changed = p.last_desired.as_ref() != Some(&desired);
-                                            if changed || !p.in_sync {
+                                            let audit_mismatch = kernel_snapshot
+                                                .as_ref()
+                                                .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
+                                            if changed || !p.in_sync || audit_mismatch.is_some() {
+                                                if let Some(ref reason) = audit_mismatch {
+                                                    eprintln!("AUDIT: self-healing flex policy '{}': {reason}", p.rule.name);
+                                                }
                                                 match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
                                                     Ok(()) => {
                                                         p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
@@ -2244,13 +2262,13 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         if offload_active {
                             if let Some(ref active) = p.sm.active {
                                 if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
-                                    let audit_missing = kernel_snapshot
+                                    let audit_mismatch = kernel_snapshot
                                         .as_ref()
-                                        .is_some_and(|ks| !ks.contains_key(&p.route_key));
-                                    let need_heal = !p.in_sync || audit_missing || desired.route_mtu != p.last_route_mtu;
+                                        .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
+                                    let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
                                     if need_heal && !nf_frozen {
-                                        if audit_missing {
-                                            eprintln!("AUDIT: self-healing missing route for policy '{}'", p.rule.name);
+                                        if let Some(ref reason) = audit_mismatch {
+                                            eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
                                         }
                                         if programmer.install_route(&desired).is_ok() && programmer.verify_route(&desired).is_ok() {
                                             p.in_sync = true;
@@ -2422,13 +2440,13 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                 // Refresh MTU on change OR self-heal missing/tampered kernel route!
                                 if let Some(ref active) = p.sm.active {
                                     if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
-                                        let audit_missing = kernel_snapshot
+                                        let audit_mismatch = kernel_snapshot
                                             .as_ref()
-                                            .is_some_and(|ks| !ks.contains_key(&p.route_key));
-                                        let need_heal = !p.in_sync || audit_missing || desired.route_mtu != p.last_route_mtu;
+                                            .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
+                                        let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
                                         if need_heal && !nf_frozen {
-                                            if audit_missing {
-                                                eprintln!("AUDIT: self-healing missing route for policy '{}'", p.rule.name);
+                                            if let Some(ref reason) = audit_mismatch {
+                                                eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
                                             }
                                             if programmer.install_route(&desired).is_ok() && programmer.verify_route(&desired).is_ok() {
                                                 p.in_sync = true;

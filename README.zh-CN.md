@@ -118,11 +118,11 @@ flowchart LR
   - `srv6-full`：128-bit SID + SRH（RFC 8754 / 8986），支持服务链与自动 MTU 重算
   - `sr-mpls`：SR-MPLS over GRE（显式邻居与标签校验）
 - **无需公网或业务 IPv6**：`srv6-usid` 在纯 IPv4 WireGuard/GRE 隧道内封装私有 ULA SID，业务流量也可为纯 IPv4；内核禁用 IPv6（`ipv6.disable=1`）时可切换至 `sr-mpls`（详见[无 IPv6 / 纯 IPv4 部署说明](docs/i18n/zh-CN/quickstart.md)）
-- **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护（过期目标 Flex-Algo 路由撤回与 CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
+- **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回（CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积（`v0.2.2`）**：`veerd` `~2.00 MiB`（`x86_64`，CI 门禁 `< 2.25 MiB`）/ `~1.61 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
-- **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则，有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口
+- **极小静态体积（`v0.2.3`）**：`veerd` `~2.00 MiB`（`x86_64`，CI 门禁 `< 2.25 MiB`）/ `~1.61 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则（含 `500..=798` 段 S-BFD 探测规则与 `800+` 段 Color 规则），有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口（从 `<= v0.2.2` 原地升级且启用 `manage_fwmark_rules = true` 时建议先执行一次 `--rollback`）
 - **可观测性**：Prometheus 指标、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
 - **跨发行版打包**：签名 `deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明
 
@@ -164,7 +164,7 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 
 ## 基准测试说明
 
-实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（113 个单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)**（英文）。
+实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（115 个单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)**（英文）。
 
 ## 文档导航
 

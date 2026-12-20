@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "install.path.obs": "Prometheus 스크레이프 예시, 알림 규칙 (<code>te-alerts.yml</code>), Grafana Geomap JSON.",
   "install.path.selinux": "SELinux Enforcing 호스트용 정책 가이드, <code>runbook.md</code> 및 라이선스 전문.",
   "install.profile.title": "Release 빌드 프로파일",
-  "install.profile.body": "워크스페이스 전체는 최소 크기를 위해 <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, <code>strip = true</code>를 사용하고, <code>veer-cspf</code>와 <code>blake3</code>만 <code>opt-level = 3</code>으로 오버라이드합니다(<code>veer-probe</code>는 <code>x86_64</code> <code>veerd</code> <code>2.0 MiB</code> CI 게이트 유지를 위해 <code>\"z\"</code> 유지).",
+  "install.profile.body": "워크스페이스 전체는 최소 크기를 위해 <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, <code>strip = true</code>를 사용하고, <code>veer-cspf</code>와 <code>blake3</code>만 <code>opt-level = 3</code>으로 오버라이드합니다(<code>veer-probe</code>는 <code>x86_64</code> <code>veerd</code> <code>2.25 MiB</code> CI 게이트 유지를 위해 <code>\"z\"</code> 유지).",
 
   "config.title": "설정 (<code>agent.toml</code>)",
   "config.lede": "역할에 맞는 템플릿을 <code>/etc/srv6-lab/agent.toml</code>(<code>chmod 600</code>)에 복사하고 플레이스홀더 IP와 PSK를 교체하세요.",

@@ -2,7 +2,7 @@
 
 This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric TI-LFA (Option A1)** repair computation, the independent **`k=1` exhaustive simulation verifier** (`veerctl verify-k1`), and the Linux `6.12` / `7.0` kernel probe matrix backing the design.
 
-> **Naming & `v0.2.x` Runtime Scope:** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). Starting in `v0.2.0`, `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation, and PLR hold timers behind explicit config (`flex_algos`) and the isolated test harness `scripts/test-flex-tilfa-netns.sh`. Remaining gaps: automatic withdrawal of stale-destination Flex-Algo routes and running netns kernel-integration tests in CI.
+> **Naming & `v0.2.x` Runtime Scope:** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). Starting in `v0.2.0` (with stale-destination IPv6 route withdrawal added in `v0.2.3`), `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation and withdrawal, and PLR hold timers behind explicit config (`flex_algos`) and the isolated test harness `scripts/test-flex-tilfa-netns.sh`. Remaining gap: running netns kernel-integration tests in CI.
 
 ## 1. Architecture Summary
 
@@ -58,6 +58,6 @@ Executed inside isolated temporary network namespaces (`proto 201`, ULA `fd7e:7e
     - `1412 B` DF payload (`+48 B = 1460 B` inner, `+40 B = 1500 B` wire): `3/3` received, `0%` loss on both kernels.
     - `1413 B` DF payload (`> 1460 B` inner): `0/1` received, `+1` errors on both kernels.
     - `Icmp6InTimeExcds` delta during `3 s` hold timer: `0` on both kernels.
-- **Dual-arch static `musl` binaries (`v0.2.2`, `< 2.0 MiB` `veerd` / `< 1.2 MiB` `veerctl` `x86_64` CI gates):**
-  - `veerd`: **`~1.98 MiB`** (`x86_64`) / **`~1.57 MiB`** (`aarch64`).
+- **Dual-arch static `musl` binaries (`v0.2.3`, `< 2.25 MiB` `veerd` / `< 1.2 MiB` `veerctl` `x86_64` CI gates):**
+  - `veerd`: **`~2.00 MiB`** (`x86_64`) / **`~1.61 MiB`** (`aarch64`).
   - `veerctl`: **`~0.85 MiB`** (`x86_64`) / **`~0.74 MiB`** (`aarch64`).

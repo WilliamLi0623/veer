@@ -77,6 +77,8 @@ ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
 
 Upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/te-agent.prev` before atomic `mv -f`).
 
+- **Upgrading from `<= v0.2.2` with `manage_fwmark_rules = true`**: starting in `v0.2.3`, S-BFD probe fwmark rules use dedicated priorities **`500..=798`** (separate from Color policy rules starting at **`800+`**) to avoid priority collisions with 6+ S-BFD sessions. Run `veerd --config /etc/srv6-lab/agent.toml --rollback` once before starting `v0.2.3` so legacy `790+` proto-owned S-BFD rules are cleanly removed rather than left as duplicates.
+
 Optional observability config fields in `/etc/srv6-lab/agent.toml`:
 - `victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"` (must be `http://`, no CRLF/userinfo, numeric `u16` port)
 - `event_log_path = "/var/lib/srv6-lab/events.jsonl"` (managed by `StateDirectory=srv6-lab`, auto-rotates at `1 MiB` to `.1`)
