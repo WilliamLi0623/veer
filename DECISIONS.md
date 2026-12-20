@@ -1,4 +1,4 @@
-# ADR-001: Core Architecture Decisions (`sr-asymmetric-te`)
+# ADR-001: Core Architecture Decisions (`veer`, formerly `sr-asymmetric-te`)
 
 - **Date:** 2026-12-19
 - **Status:** Accepted
@@ -98,3 +98,15 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 | Color 30 S-BFD (`20/80 ms`, explicit binds) | Live UP (`WAT`/`KIX`), 5D `< 300 ms` |
 | `service_chain_sids` MTU Recomputation | Implemented + unit tested |
 | `tc clsact` Fallback | Not implemented (TCX native on `6.12`/`7.0`) |
+
+---
+
+# ADR-004: Project Rename to `veer` (2026-12-20)
+
+- **Status:** Accepted
+
+## Decisions
+
+1. **Project & Repository Name:** Renamed from placeholder `sr-asymmetric-te` to **`veer`** (`WilliamLi0623/veer`).
+2. **Future Crates & Binaries:** `veerd`, `veerctl`, `veer-net`, `veer-te`, and `veer-sr` are reserved/target names for future releases (`veer` is taken on crates.io).
+3. **Soak-Safe Compatibility Boundary:** Existing Stage 1–4 Rust crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF domain-separation strings (`"sr-asymmetric-te sbfd v1"`, `"sr-asymmetric-te/v2/node-auth-key"`), VictoriaLogs stream label (`app="sr-asymmetric-te"`), Prometheus scrape job (`job="sr-asymmetric-te"`), and `/usr/local/lib/sr-asymmetric-te/` paths are intentionally kept unchanged during the active Stage 4 7-day soak to preserve live wire compatibility and observability continuity; they can be migrated in a coordinated v0.2 cutover after soak completion.
