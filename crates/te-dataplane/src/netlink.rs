@@ -4,6 +4,24 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Defense-in-depth dataplane write firewall mode enforced inside `NetnsRouteProgrammer`
+/// and `WgNetlinkClient`. In `Blocked` mode every mutating netlink request returns `Err`
+/// (never faking `Ok(())`, so 2PC can never commit a simulated write) and increments the
+/// shared `te_write_blocked_total` counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteMode {
+    #[default]
+    Apply,
+    Blocked,
+}
+
+/// Returns true for mutating rtnetlink message types (`RTM_{NEW,DEL}{ROUTE,RULE,NEXTHOP}`).
+pub fn is_mutating_rtnetlink_msg(msg_type: u16) -> bool {
+    matches!(msg_type, 24 | 25 | 32 | 33 | 104 | 105)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteKey {
@@ -616,6 +634,7 @@ mod imp {
     enum NlErr {
         Kernel(i32),
         Io(String),
+        WriteBlocked(#[allow(dead_code)] u16),
     }
 
     pub struct NetnsRouteProgrammer {
@@ -627,6 +646,8 @@ mod imp {
         if_indices: BTreeMap<String, u32>,
         dump_buf: Vec<u8>,
         strict_chk: bool,
+        write_mode: WriteMode,
+        blocked_writes: Arc<AtomicU64>,
     }
 
     impl Drop for NetnsRouteProgrammer {
@@ -767,6 +788,8 @@ mod imp {
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
                 strict_chk,
+                write_mode: WriteMode::Apply,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             p.refresh_if_indices()?;
             if !p.if_indices.contains_key(sr_dev) {
@@ -793,7 +816,43 @@ mod imp {
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
                 strict_chk,
+                write_mode: WriteMode::Blocked,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
             })
+        }
+
+        /// Opens a read-only netlink handle in `WriteMode::Blocked` with `watched_ifaces` cached
+        /// (for `Observe` / `Simulate` modes where `sr0` may not yet exist and all mutations are blocked).
+        pub fn open_readonly_with_handle(
+            ns: te_common::NetnsHandle,
+            proto: u8,
+            ifaces: &[String],
+            blocked_writes: Arc<AtomicU64>,
+        ) -> Result<Self, String> {
+            let (fd, strict_chk) = open_nl_with_handle(&ns)?;
+            let mut p = Self {
+                fd,
+                seq: 0,
+                proto,
+                ns,
+                watched_ifaces: ifaces.to_vec(),
+                if_indices: BTreeMap::new(),
+                dump_buf: vec![0u8; 65536],
+                strict_chk,
+                write_mode: WriteMode::Blocked,
+                blocked_writes,
+            };
+            let _ = p.refresh_if_indices();
+            Ok(p)
+        }
+
+        pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
+            self.write_mode = mode;
+            self.blocked_writes = blocked_writes;
+        }
+
+        pub fn write_mode(&self) -> WriteMode {
+            self.write_mode
         }
 
         /// Lists all links `(ifname, ifindex, mtu, is_virtual)` visible on this netlink socket (`RTM_GETLINK`).
@@ -963,6 +1022,10 @@ mod imp {
         }
 
         fn send_and_ack(&mut self, msg_type: u16, flags: u16, body: &[u8]) -> Result<(), NlErr> {
+            if self.write_mode == WriteMode::Blocked && is_mutating_rtnetlink_msg(msg_type) {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err(NlErr::WriteBlocked(msg_type));
+            }
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let total = (16 + body.len()) as u32;
@@ -1151,6 +1214,13 @@ mod imp {
         pub fn install_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
             if routes.len() <= 1 {
                 return routes.iter().map(|r| self.install_route(r)).collect();
+            }
+            if self.write_mode == WriteMode::Blocked {
+                self.blocked_writes
+                    .fetch_add(routes.len() as u64, Ordering::Relaxed);
+                return (0..routes.len())
+                    .map(|_| Err("WriteBlocked(RTM_NEWROUTE)".to_string()))
+                    .collect();
             }
             let mut results: Vec<Result<(), String>> = (0..routes.len())
                 .map(|_| Err("missing netlink ACK".to_string()))
@@ -2276,6 +2346,8 @@ mod imp {
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
                 strict_chk,
+                write_mode: WriteMode::Apply,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             let _ = prog.refresh_if_indices();
 
@@ -2400,8 +2472,17 @@ mod imp {
     use super::*;
     pub struct NetnsRouteProgrammer {
         proto: u8,
+        write_mode: WriteMode,
+        blocked_writes: Arc<AtomicU64>,
     }
     impl NetnsRouteProgrammer {
+        fn check_write(&self, msg_type: u16) -> Result<(), String> {
+            if self.write_mode == WriteMode::Blocked && is_mutating_rtnetlink_msg(msg_type) {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err(format!("WriteBlocked({msg_type})"));
+            }
+            Ok(())
+        }
         pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
             let ns = te_common::NetnsHandle::open_checked(netns)?;
             Self::open_with_handle(ns, proto, sr_dev, ifaces)
@@ -2412,19 +2493,46 @@ mod imp {
             _sr_dev: &str,
             _ifaces: &[String],
         ) -> Result<Self, String> {
-            Ok(Self { proto })
+            Ok(Self {
+                proto,
+                write_mode: WriteMode::Apply,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
+            })
         }
         pub fn open_inspect_with_handle(
             _ns: te_common::NetnsHandle,
             proto: u8,
         ) -> Result<Self, String> {
-            Ok(Self { proto })
+            Ok(Self {
+                proto,
+                write_mode: WriteMode::Blocked,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
+            })
+        }
+        pub fn open_readonly_with_handle(
+            _ns: te_common::NetnsHandle,
+            proto: u8,
+            _ifaces: &[String],
+            blocked_writes: Arc<AtomicU64>,
+        ) -> Result<Self, String> {
+            Ok(Self {
+                proto,
+                write_mode: WriteMode::Blocked,
+                blocked_writes,
+            })
+        }
+        pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
+            self.write_mode = mode;
+            self.blocked_writes = blocked_writes;
+        }
+        pub fn write_mode(&self) -> WriteMode {
+            self.write_mode
         }
         pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
             Ok(Vec::new())
         }
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
-            Ok(())
+            self.check_write(32)
         }
         pub fn ifindex(&self, name: &str) -> Result<u32, String> {
             Err(format!("unknown interface index for '{name}'"))
@@ -2433,25 +2541,25 @@ mod imp {
             None
         }
         pub fn ensure_v4_fwmark_rule(&mut self, _pref: u32, _fwmark: u32, _table_id: u32) -> Result<(), String> {
-            Ok(())
+            self.check_write(32)
         }
         pub fn ensure_v6_locator_route(&mut self, _prefix: Ipv6Addr, _len: u8, _iface: &str) -> Result<(), String> {
-            Ok(())
+            self.check_write(24)
         }
         pub fn ensure_v6_blackhole(&mut self, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
-            Ok(())
+            self.check_write(24)
         }
         pub fn install_route(&mut self, _route: &DesiredRoute) -> Result<(), String> {
-            Ok(())
+            self.check_write(24)
         }
         pub fn install_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
-            routes.iter().map(|_| Ok(())).collect()
+            routes.iter().map(|_| self.check_write(24)).collect()
         }
         pub fn delete_route(&mut self, _key: &RouteKey) -> Result<(), String> {
-            Ok(())
+            self.check_write(25)
         }
         pub fn delete_route_with_scope(&mut self, _key: &RouteKey, _scope: u8) -> Result<(), String> {
-            Ok(())
+            self.check_write(25)
         }
         pub fn dump_managed_v4_routes(&mut self) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
             let _ = self.proto;
@@ -2477,7 +2585,8 @@ mod imp {
             proto: u8,
             _scope: u8,
         ) -> Result<(), String> {
-            validate_rollback_protos(&[proto])
+            validate_rollback_protos(&[proto])?;
+            self.check_write(25)
         }
         pub fn verify_routes_batch(&mut self, routes: &[DesiredRoute]) -> Vec<Result<(), String>> {
             routes.iter().map(|_| Ok(())).collect()
@@ -2487,6 +2596,7 @@ mod imp {
         }
         pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
             validate_rollback_protos(protos)?;
+            self.check_write(25)?;
             Ok(0)
         }
         pub fn dump_rules(
@@ -2497,13 +2607,15 @@ mod imp {
             Ok(Vec::new())
         }
         pub fn delete_rule(&mut self, rule: &ObservedRule) -> Result<(), String> {
-            validate_rollback_protos(&[rule.proto])
+            validate_rollback_protos(&[rule.proto])?;
+            self.check_write(33)
         }
         pub fn dump_nexthops_for_proto(&mut self, _proto: u8) -> Result<Vec<u32>, String> {
             Ok(Vec::new())
         }
         pub fn delete_nexthop(&mut self, _id: u32, proto: u8) -> Result<(), String> {
-            validate_rollback_protos(&[proto])
+            validate_rollback_protos(&[proto])?;
+            self.check_write(105)
         }
         pub fn ensure_v6_table_rule(
             &mut self,
@@ -2513,10 +2625,10 @@ mod imp {
             _table_id: u32,
             _proto: u8,
         ) -> Result<(), String> {
-            Ok(())
+            self.check_write(32)
         }
         pub fn install_v6_route(&mut self, _route: &DesiredV6Route) -> Result<(), String> {
-            Ok(())
+            self.check_write(24)
         }
         pub fn dump_v6_routes(
             &mut self,
@@ -2529,10 +2641,10 @@ mod imp {
             Ok(())
         }
         pub fn install_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
-            Ok(())
+            self.check_write(104)
         }
         pub fn install_resilient_nh_group(&mut self, _grp: &ResilientNhGroupSpec) -> Result<(), String> {
-            Ok(())
+            self.check_write(104)
         }
     }
     pub fn open_link_events_with_handle(_ns: &te_common::NetnsHandle) -> Result<i32, String> {
@@ -2802,5 +2914,15 @@ mod tests {
         assert_eq!(r6.table_id, 1601);
         assert_eq!(r6.proto, 201);
         assert_eq!(r6.dst_v6, Some(dst6));
+    }
+
+    #[test]
+    fn write_firewall_classifies_all_mutating_rtnetlink_msgs() {
+        for m in [24u16, 25, 32, 33, 104, 105] {
+            assert!(is_mutating_rtnetlink_msg(m), "expected mutating for {m}");
+        }
+        for r in [18u16, 26, 34, 106] {
+            assert!(!is_mutating_rtnetlink_msg(r), "expected read-only for {r}");
+        }
     }
 }

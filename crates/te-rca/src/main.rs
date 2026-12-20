@@ -113,6 +113,7 @@ fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
 fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
+    println!("  plan   [--agent-url <http://127.0.0.1:9186>]");
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");
     println!("  wg     [--agent-url <http://127.0.0.1:9186> | --netns <ns> --iface <wg-if> [--show-endpoints]]");
@@ -401,6 +402,7 @@ fn main() -> Result<(), String> {
             "ebpf" => return te_ebpf::run_ebpf_cli(&args[1..]),
             "--pin-dir" => return te_ebpf::run_ebpf_cli(&args),
             "status" => return fetch_and_print_endpoint(&args[1..], "/v1/paths"),
+            "plan" => return fetch_and_print_endpoint(&args[1..], "/v1/plan"),
             "flex" => return fetch_and_print_endpoint(&args[1..], "/v1/flex"),
             "wg" => return run_wg_diag(&args[1..]),
             _ => {}

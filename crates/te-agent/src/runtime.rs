@@ -18,6 +18,7 @@ use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
     wait_shutdown_signal,
 };
+use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
 use crate::rx::{handle_rx_frame, RxFrameCtx};
 use crate::sbfd::{
@@ -35,9 +36,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
-    AgentConfig, EdgeKey, EdgeLsaEntry, NatRole, NodeId, NodeKeyCache, ObjectiveKind, ProbePacket,
-    TeEvent, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
-    LSA_FLAG_MTU_VERIFIED,
+    AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
+    ObjectiveKind, ProbePacket, TeEvent, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN,
+    LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -45,6 +46,7 @@ use te_cspf::{
 };
 use te_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
+    WriteMode,
 };
 use te_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use te_probe::gauge::{
@@ -214,6 +216,8 @@ async fn handle_fast_delay_triggers(
     my_auth_key: &[u8; 32],
     adj_sockets: &BTreeMap<NodeId, Arc<UdpSocket>>,
     policies: &[PolicyRuntime],
+    shadow_planner: &ShadowPlanner,
+    effective_mode: ExecutionMode,
     sbfd_handles: &[SbfdSessionHandle],
     topology_gen: u64,
     stats_tick_gen: u64,
@@ -274,19 +278,28 @@ async fn handle_fast_delay_triggers(
                     if pidx < pf_v.len() { pf_v[pidx] = pf; }
                 }
             }
-            let policy_specs: Vec<_> = policies.iter().enumerate().map(|(pidx, p)| {
-                let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                (
-                    pidx,
-                    p.rule.endpoint,
-                    p.rule.objective,
-                    mh,
-                    p.rule.max_loss_ratio,
-                    p.rule.min_capacity_mbps,
-                    p.rule.use_residual_bw,
-                    p.sm.active.as_ref().map(|a| a.hops.clone()),
-                )
-            }).collect();
+            let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
+                Vec::new()
+            } else {
+                policies.iter().enumerate().map(|(pidx, p)| {
+                    let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                    let active_h = if effective_mode == ExecutionMode::Simulate {
+                        shadow_planner.active_hops(pidx)
+                    } else {
+                        p.sm.active.as_ref().map(|a| a.hops.clone())
+                    };
+                    (
+                        pidx,
+                        p.rule.endpoint,
+                        p.rule.objective,
+                        mh,
+                        p.rule.max_loss_ratio,
+                        p.rule.min_capacity_mbps,
+                        p.rule.use_residual_bw,
+                        active_h,
+                    )
+                }).collect()
+            };
             let req = ComputeReq {
                 topology_gen,
                 stats_tick_gen,
@@ -630,9 +643,22 @@ fn run_sbfd_worker(
     }
 }
 
-pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), String> {
-    let cfg = AgentConfig::from_file(&cfg_path)?;
+pub(crate) fn run_agent(
+    cfg_path: PathBuf,
+    rollback_mode: bool,
+    cli_mode: Option<ExecutionMode>,
+) -> Result<(), String> {
+    let mut cfg = AgentConfig::from_file(&cfg_path)?;
     check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks)?;
+
+    // Effective mode is immutable for process lifetime; CLI --mode can only downgrade privilege.
+    let effective_mode = ExecutionMode::effective(cli_mode, cfg.execution_mode);
+    let allow_writes = effective_mode.allows_dataplane_writes();
+    if !allow_writes {
+        cfg.wg_write_enabled = false;
+        cfg.agent_write_enabled = false;
+    }
+    let write_blocked_total = Arc::new(AtomicU64::new(0));
 
     // Pin the isolated network namespace descriptor ONCE at startup (verifying NSFS_MAGIC and
     // non-init/non-self identity) so subsequent sockets and netlink reconnects have zero TOCTOU.
@@ -648,12 +674,23 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
             nl_ifaces.push(m.iface.clone());
         }
     }
-    let mut programmer = NetnsRouteProgrammer::open_with_handle(
-        ns_handle.clone(),
-        cfg.route_proto,
-        &cfg.sr_dev,
-        &nl_ifaces,
-    )?;
+    let mut programmer = if rollback_mode || allow_writes {
+        let mut p = NetnsRouteProgrammer::open_with_handle(
+            ns_handle.clone(),
+            cfg.route_proto,
+            &cfg.sr_dev,
+            &nl_ifaces,
+        )?;
+        p.set_write_mode(WriteMode::Apply, Arc::clone(&write_blocked_total));
+        p
+    } else {
+        NetnsRouteProgrammer::open_readonly_with_handle(
+            ns_handle.clone(),
+            cfg.route_proto,
+            &nl_ifaces,
+            Arc::clone(&write_blocked_total),
+        )?
+    };
 
     if rollback_mode {
         if let Some(ref state_path) = cfg.wg_state_path {
@@ -687,25 +724,28 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     let async_nl_stats = AsyncNetnsLinkStats::spawn(nl_stats);
     async_nl_stats.trigger();
 
-    // Protect SID blocks from skb->mark hijacking + blackhole guard.
+    // Protect SID blocks from skb->mark hijacking + blackhole guard (Apply mode only).
     let usid_block: Ipv6Addr = format!("{}::", cfg.usid_prefix).parse().map_err(|e| format!("{e}"))?;
     let full_block: Ipv6Addr = format!("{}::", cfg.full_prefix).parse().map_err(|e| format!("{e}"))?;
-    programmer.ensure_v6_main_rule(100, usid_block, 32)?;
-    programmer.ensure_v6_main_rule(101, full_block, 32)?;
-    programmer.ensure_v6_blackhole(usid_block, 32)?;
-    programmer.ensure_v6_blackhole(full_block, 32)?;
+    let mut locator_repair_errors = 0u64;
+    if allow_writes {
+        programmer.ensure_v6_main_rule(100, usid_block, 32)?;
+        programmer.ensure_v6_main_rule(101, full_block, 32)?;
+        programmer.ensure_v6_blackhole(usid_block, 32)?;
+        programmer.ensure_v6_blackhole(full_block, 32)?;
 
-    // Ensure static neighbor IPv6 locator routes exist (prevents wipe on link flap).
-    let mut locator_repair_errors = ensure_neighbor_locators(&mut programmer, &cfg);
+        // Ensure static neighbor IPv6 locator routes exist (prevents wipe on link flap).
+        locator_repair_errors = ensure_neighbor_locators(&mut programmer, &cfg);
+    }
 
     // Pre-derive S-BFD BLAKE3 key ONCE at startup (Mythos M3).
     let sbfd_key = SbfdKey::from_psk(&psk);
 
-    // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback).
+    // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback; Apply mode only).
     // S-BFD probe rules occupy dedicated band 500..=798 (higher priority than color rules at 800+).
     let mut sbfd_init_specs: Vec<(usize, NodeId, std::net::Ipv4Addr, std::net::Ipv4Addr, u32, u32)> = Vec::new();
     let mut desired_v4_rules: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
-    if cfg.manage_fwmark_rules {
+    if allow_writes && cfg.manage_fwmark_rules {
         let mut seen_color_table = BTreeSet::new();
         let mut seen_sbfd_tables = BTreeSet::new();
         let mut pref = 800u32;
@@ -745,7 +785,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         }
     }
 
-    // Graceful degradation (Mythos M4): optional S-BFD socket failure never aborts te-agent startup!
+    // Graceful degradation (Mythos M4): keep S-BFD reflector running even in Observe/Simulate so
+    // remote Color 30 headends never false-failover. S-BFD TX sessions are Apply-mode only.
     let refl_ip = cfg.fast_probe_reflector_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
     let sbfd_refl_std = match open_sbfd_reflector_in_netns(&ns_handle, &cfg.vrf_name, refl_ip, cfg.fast_probe_port) {
         Ok(s) => Some(s),
@@ -755,10 +796,12 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         }
     };
     let mut sbfd_tx_pairs = Vec::new();
-    for spec in &sbfd_init_specs {
-        match open_sbfd_tx_pair_in_netns(&ns_handle, &cfg.vrf_name, spec.3, spec.4, spec.5) {
-            Ok((sp, sb)) => sbfd_tx_pairs.push((*spec, sp, sb)),
-            Err(e) => eprintln!("WARN S-BFD session for policy idx={} disabled: {e}", spec.0),
+    if allow_writes {
+        for spec in &sbfd_init_specs {
+            match open_sbfd_tx_pair_in_netns(&ns_handle, &cfg.vrf_name, spec.3, spec.4, spec.5) {
+                Ok((sp, sb)) => sbfd_tx_pairs.push((*spec, sp, sb)),
+                Err(e) => eprintln!("WARN S-BFD session for policy idx={} disabled: {e}", spec.0),
+            }
         }
     }
 
@@ -967,9 +1010,15 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
         let mut wg_nat = WgNatRuntime::new(&cfg);
         let mut wg_nudge_peers: Vec<NodeId> = Vec::new();
+        let mut shadow_planner = ShadowPlanner::new(&cfg);
         let mut wg_client: Option<te_dataplane::WgNetlinkClient> = if cfg.nat_role != NatRole::Disabled {
             match te_dataplane::WgNetlinkClient::open_with_handle(&ns_handle) {
-                Ok(c) => Some(c),
+                Ok(mut c) => {
+                    if !allow_writes {
+                        c.set_write_mode(WriteMode::Blocked, Arc::clone(&write_blocked_total));
+                    }
+                    Some(c)
+                }
                 Err(e) => {
                     eprintln!("WARN WireGuard genl unavailable (NAT traversal disabled): {e}");
                     None
@@ -1240,8 +1289,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         mtu_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         eprintln!(
-            "veerd {} started: node={}({}) backend={} proto={} policies={} epoch={}",
-            env!("CARGO_PKG_VERSION"), cfg.probe.node_name, cfg.probe.node_id, cfg.default_backend.as_str(), cfg.route_proto, policies.len(), boot_epoch
+            "veerd {} started: mode={} node={}({}) backend={} proto={} policies={} epoch={}",
+            env!("CARGO_PKG_VERSION"), effective_mode.as_str(), cfg.probe.node_name, cfg.probe.node_id, cfg.default_backend.as_str(), cfg.route_proto, policies.len(), boot_epoch
         );
 
         let shutdown = wait_shutdown_signal();
@@ -1355,6 +1404,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             pending_reset_nodes: &mut pending_reset_nodes,
                             fast_attack_triggered: &mut fast_attack_triggered,
                             urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
+                            allow_writes,
                         };
                         handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
                     }
@@ -1365,7 +1415,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
-                        &my_auth_key, &adj_sockets, &policies, &sbfd_handles, topology_gen,
+                        &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -1405,19 +1455,21 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             }
                         }
                         let pruned_graph = last_graph.clone();
-                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_silent {
                                 flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
-                        let _ = apply_failovers_batch_2pc(
-                            &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
-                            "fast_silent_probe_failover", mono_s, &mut events, &shipper,
-                            &mut verify_errors, &mut apply_errors, &mut events_gen,
-                        );
-                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        if allow_writes {
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
+                            let _ = apply_failovers_batch_2pc(
+                                &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
+                                "fast_silent_probe_failover", mono_s, &mut events, &shipper,
+                                &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        }
                         // Urgent LSA: damped, set ONLY LSA_FLAG_LINK_DOWN (never LSA_FLAG_IFACE_DOWN on probe silence!).
                         if !last_local_entries.is_empty() {
                             let now_u = now_i.max(0) as u64;
@@ -1479,6 +1531,22 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                     let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
+                    if effective_mode == ExecutionMode::Observe {
+                        continue;
+                    }
+                    if effective_mode == ExecutionMode::Simulate {
+                        for (pidx, (cand, _, _, degraded)) in resp.candidates.into_iter().enumerate() {
+                            if pidx >= policies.len() { break; }
+                            if policies[pidx].rule.objective == ObjectiveKind::FlexAlgo {
+                                continue;
+                            }
+                            shadow_planner.step_policy(
+                                pidx, &cfg, &backend_ctx, mono_s, resp.stats_tick_gen,
+                                &last_graph, last_solution.as_ref(), &all_down, cand, degraded, nf_frozen,
+                            );
+                        }
+                        continue;
+                    }
                     struct StagedComputeInstall {
                         pidx: usize,
                         old_hops: Vec<u16>,
@@ -1697,6 +1765,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         pending_reset_nodes: &mut pending_reset_nodes,
                         fast_attack_triggered: &mut fast_attack_triggered,
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
+                        allow_writes,
                     };
                     handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
                     if events_gen != prev_ev_gen {
@@ -1706,7 +1775,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
-                        &my_auth_key, &adj_sockets, &policies, &sbfd_handles, topology_gen,
+                        &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -1748,7 +1817,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
                         eprintln!("LINK_CHANGE [rtmgrp]: newly_down={newly_down:?} newly_up={newly_up:?}");
                         topology_gen = topology_gen.wrapping_add(1);
-                        if !newly_up.is_empty() {
+                        if allow_writes && !newly_up.is_empty() {
                             locator_repair_errors += ensure_neighbor_locators(&mut programmer, &cfg);
                         }
                         let mut all_down = down_now.clone();
@@ -1757,19 +1826,21 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         for &pid in &all_down {
                             if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) { ge.link_down = true; }
                         }
-                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
                                 flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
-                        let _ = apply_failovers_batch_2pc(
-                            &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
-                            "fast_link_down_failover", mono_s, &mut events, &shipper,
-                            &mut verify_errors, &mut apply_errors, &mut events_gen,
-                        );
-                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        if allow_writes {
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
+                            let _ = apply_failovers_batch_2pc(
+                                &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
+                                "fast_link_down_failover", mono_s, &mut events, &shipper,
+                                &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        }
                         if !newly_down.is_empty() && !last_local_entries.is_empty() {
                             let now_u = mono_raw_ns().max(0) as u64;
                             let mut should_send = false;
@@ -1821,8 +1892,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
                         eprintln!("LINK_CHANGE [poll]: newly_down={newly_down:?} newly_up={newly_up:?}");
                         topology_gen = topology_gen.wrapping_add(1);
-                        // If any peer came back UP, restore static IPv6 locator routes immediately!
-                        if !newly_up.is_empty() {
+                        // If any peer came back UP, restore static IPv6 locator routes immediately (Apply only)!
+                        if allow_writes && !newly_up.is_empty() {
                             locator_repair_errors += ensure_neighbor_locators(&mut programmer, &cfg);
                         }
                         let mut all_down = down_now.clone();
@@ -1837,13 +1908,15 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                 flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
-                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
-                        let _ = apply_failovers_batch_2pc(
-                            &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
-                            "fast_link_down_failover", mono_s, &mut events, &shipper,
-                            &mut verify_errors, &mut apply_errors, &mut events_gen,
-                        );
-                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        if allow_writes {
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
+                            let _ = apply_failovers_batch_2pc(
+                                &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
+                                "fast_link_down_failover", mono_s, &mut events, &shipper,
+                                &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                        }
                         // Urgent LSA ONLY on UP->DOWN transitions, with per-peer exponential damping,
                         // and NEVER clearing LINK_DOWN flags of other peers (Mythos M6!).
                         if !newly_down.is_empty() && !last_local_entries.is_empty() {
@@ -2111,23 +2184,32 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         } else {
                             (observations.clone(), indep_rtts.clone())
                         };
-                        let policy_specs: Vec<_> = policies
-                            .iter()
-                            .enumerate()
-                            .map(|(pidx, p)| {
-                                let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                (
-                                    pidx,
-                                    p.rule.endpoint,
-                                    p.rule.objective,
-                                    mh,
-                                    p.rule.max_loss_ratio,
-                                    p.rule.min_capacity_mbps,
-                                    p.rule.use_residual_bw,
-                                    p.sm.active.as_ref().map(|a| a.hops.clone()),
-                                )
-                            })
-                            .collect();
+                        let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
+                            Vec::new()
+                        } else {
+                            policies
+                                .iter()
+                                .enumerate()
+                                .map(|(pidx, p)| {
+                                    let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                                    let active_h = if effective_mode == ExecutionMode::Simulate {
+                                        shadow_planner.active_hops(pidx)
+                                    } else {
+                                        p.sm.active.as_ref().map(|a| a.hops.clone())
+                                    };
+                                    (
+                                        pidx,
+                                        p.rule.endpoint,
+                                        p.rule.objective,
+                                        mh,
+                                        p.rule.max_loss_ratio,
+                                        p.rule.min_capacity_mbps,
+                                        p.rule.use_residual_bw,
+                                        active_h,
+                                    )
+                                })
+                                .collect()
+                        };
                         let req = ComputeReq {
                             topology_gen,
                             stats_tick_gen,
@@ -2185,15 +2267,17 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
 
-                    // Orphan route, rule, and nexthop cleanup once converged!
+                    // Orphan route, rule, and nexthop cleanup once converged (Apply mode only)!
                     // (Locator routes are repaired on startup and down->up transitions, not clobbered every 10 s.)
-                    if converged && !reconciled_orphans {
+                    if allow_writes && converged && !reconciled_orphans {
                         reconciled_orphans = true;
                         reconcile_startup_orphans(&mut programmer, &boot_snap, &startup_desired);
                     }
 
-                    // Periodic 10s dataplane audit & self-healing (Mythos C2).
-                    let kernel_snapshot = if startup_ticks.is_multiple_of(10) {
+                    // Periodic 10s dataplane audit & self-healing (Apply) or live read-only diff dump (Simulate).
+                    let kernel_snapshot = if effective_mode == ExecutionMode::Simulate
+                        || (allow_writes && startup_ticks.is_multiple_of(10))
+                    {
                         programmer.dump_managed_v4_routes().ok()
                     } else {
                         None
@@ -2204,6 +2288,91 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let backend = create_backend(kind);
                         let max_hops = backend.max_hops();
+
+                        if effective_mode == ExecutionMode::Observe {
+                            path_snaps.push(PolicyPathSnapshot {
+                                name: p.rule.name.clone(), endpoint: p.rule.endpoint.get(), color: p.rule.color.0,
+                                table_id: p.rule.table_id, dst_prefix: p.rule.dst_prefix.clone(),
+                                backend: kind.as_str().to_string(), active_hops: vec![], backup_hops: vec![],
+                                active_cost_ms: 0.0, route_mtu: 0, inner_mtu: 0,
+                                summary: "observe mode (dataplane writes disabled)".to_string(),
+                                switches: 0, runtime_switches: 0, frozen: false, degraded: false, in_sync: true, using_backup: false,
+                            });
+                            continue;
+                        }
+
+                        if effective_mode == ExecutionMode::Simulate {
+                            if p.rule.objective == ObjectiveKind::FlexAlgo {
+                                if let Some(aid) = p.rule.flex_algo {
+                                    let ready = last_flex_snaps.iter().any(|s| {
+                                        s.algo == aid
+                                            && s.capability_ready
+                                            && s.participants.contains(&p.rule.endpoint.get())
+                                    });
+                                    if ready {
+                                        if let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == aid) {
+                                            let min_mtu = cfg
+                                                .probe
+                                                .adjacencies
+                                                .iter()
+                                                .map(|a| {
+                                                    mtu_states
+                                                        .get(&a.peer_id)
+                                                        .filter(|m| m.verified)
+                                                        .map(|m| m.effective_mtu)
+                                                        .unwrap_or(a.configured_mtu)
+                                                })
+                                                .min()
+                                                .unwrap_or(1420);
+                                            shadow_planner.step_flex_policy(pidx, &cfg, &backend_ctx, fa, min_mtu);
+                                        }
+                                    }
+                                }
+                            } else if !offload_active {
+                                let (cand, degraded) = match p.rule.objective {
+                                    ObjectiveKind::MinLatency => {
+                                        let emergency = shadow_planner.active_hops(pidx).is_none_or(|h| {
+                                            h.windows(2).any(|w| {
+                                                graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| e.link_down)
+                                            })
+                                        });
+                                        match solve_color10_with_fallback(
+                                            &graph, cfg.probe.node_id, p.rule.endpoint, max_hops, p.rule.max_loss_ratio, emergency,
+                                        ) {
+                                            Some((path, deg)) => (Some(path), deg),
+                                            None => (None, true),
+                                        }
+                                    }
+                                    ObjectiveKind::WidestPath => match solve_color20_widest_path(
+                                        &graph, cfg.probe.node_id, p.rule.endpoint, max_hops,
+                                        p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw,
+                                    ) {
+                                        Some(w) => (Some(w.path), w.degraded),
+                                        None => (None, true),
+                                    },
+                                    ObjectiveKind::DisjointPair => match solve_color30_disjoint_pair(
+                                        &graph, cfg.probe.node_id, p.rule.endpoint, max_hops, p.rule.max_loss_ratio,
+                                    ) {
+                                        Some(pair) => (Some(pair.primary), pair.backup.is_none()),
+                                        None => (None, true),
+                                    },
+                                    ObjectiveKind::FlexAlgo => (None, false),
+                                };
+                                shadow_planner.step_policy(
+                                    pidx, &cfg, &backend_ctx, mono_s, stats_tick_gen,
+                                    &graph, solution.as_ref(), &all_down_now, cand, degraded, nf_frozen,
+                                );
+                            }
+                            path_snaps.push(PolicyPathSnapshot {
+                                name: p.rule.name.clone(), endpoint: p.rule.endpoint.get(), color: p.rule.color.0,
+                                table_id: p.rule.table_id, dst_prefix: p.rule.dst_prefix.clone(),
+                                backend: kind.as_str().to_string(), active_hops: vec![], backup_hops: vec![],
+                                active_cost_ms: 0.0, route_mtu: 0, inner_mtu: 0,
+                                summary: "simulate mode (inspect /v1/plan)".to_string(),
+                                switches: 0, runtime_switches: 0, frozen: false, degraded: false, in_sync: true, using_backup: false,
+                            });
+                            continue;
+                        }
 
                         let sbfd_pri_failed = sbfd_pri_failed_vec.get(pidx).copied().unwrap_or(false);
 
@@ -2532,10 +2701,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             using_backup: p.using_backup,
                         });
                     }
-                    if !offload_active {
+                    if allow_writes && !offload_active {
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
 
+                    let mut latest_flex_plans = Vec::new();
                     if !cfg.flex_algos.is_empty() {
                         let mut outgoing_delay_us: BTreeMap<NodeId, i32> = BTreeMap::new();
                         if let Some(ref sol) = last_solution {
@@ -2571,9 +2741,10 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             &all_down_now,
                             mono_s,
                         );
-                        if !nf_frozen && !flex_plans.is_empty() {
+                        if allow_writes && !nf_frozen && !flex_plans.is_empty() {
                             flex_rt.dataplane_errors += apply_flex_plans(&mut programmer, &flex_plans);
                         }
+                        latest_flex_plans = flex_plans;
                         last_flex_snaps = flex_snaps;
                     }
 
@@ -2712,6 +2883,38 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     } else {
                         Vec::new()
                     };
+                    let blocked_now = write_blocked_total.load(Ordering::Relaxed);
+                    let plan_snap = if effective_mode == ExecutionMode::Simulate {
+                        let kv4 = kernel_snapshot.unwrap_or_default();
+                        let mut kv6_by_algo = BTreeMap::new();
+                        for fa in &cfg.flex_algos {
+                            let m = programmer
+                                .dump_v6_routes(fa.route_proto, Some(fa.table_id))
+                                .unwrap_or_default();
+                            kv6_by_algo.insert(fa.algo, m);
+                        }
+                        shadow_planner.build_snapshot(
+                            &cfg,
+                            converged,
+                            blocked_now,
+                            &startup_desired.v4_routes,
+                            &kv4,
+                            &latest_flex_plans,
+                            &kv6_by_algo,
+                            |name| programmer.ifindex(name).ok(),
+                        )
+                    } else {
+                        let kv4 = kernel_snapshot.unwrap_or_default();
+                        build_non_simulate_plan_snapshot(
+                            effective_mode,
+                            &cfg,
+                            converged,
+                            blocked_now,
+                            &policies,
+                            &startup_desired.v4_routes,
+                            &kv4,
+                        )
+                    };
                     let extra = AgentExtraCounters {
                         verify_errors,
                         apply_errors,
@@ -2739,6 +2942,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         wg_punch_success: wg_nat.punch_success,
                         wg_endpoint_updates: wg_nat.endpoint_updates,
                         wg_netlink_errors: wg_nat.netlink_errors,
+                        execution_mode_val: effective_mode.as_metric_value(),
+                        write_blocked_total: blocked_now,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {
@@ -2752,6 +2957,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         coords: cfg.node_coords.clone(),
                         flex_algos: last_flex_snaps.clone(),
                         wg_peers: wg_nat.last_snapshots.clone(),
+                        plan: plan_snap,
                     });
                     timings_us.render = t_pub_start.elapsed().as_micros() as u64;
                 }

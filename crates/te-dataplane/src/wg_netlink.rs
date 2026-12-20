@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::WriteMode;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 // Linux Generic Netlink & WireGuard uapi constants (<linux/genetlink.h>, <linux/wireguard.h>).
 #[cfg(target_os = "linux")]
@@ -309,6 +312,8 @@ mod imp {
         seq: u32,
         family_id: u16,
         buf: Vec<u8>,
+        write_mode: WriteMode,
+        blocked_writes: Arc<AtomicU64>,
     }
 
     impl Drop for WgNetlinkClient {
@@ -337,9 +342,16 @@ mod imp {
                 seq: 0,
                 family_id: 0,
                 buf: vec![0u8; 65536],
+                write_mode: WriteMode::Apply,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             client.family_id = client.resolve_family_id("wireguard")?;
             Ok(client)
+        }
+
+        pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
+            self.write_mode = mode;
+            self.blocked_writes = blocked_writes;
         }
 
         /// Probes whether the kernel `wireguard` Generic Netlink family is available in the
@@ -351,6 +363,8 @@ mod imp {
                 seq: 0,
                 family_id: 0,
                 buf: vec![0u8; 65536],
+                write_mode: WriteMode::Blocked,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             client.resolve_family_id("wireguard")
         }
@@ -588,6 +602,10 @@ mod imp {
             pubkey: &[u8; 32],
             endpoint: SocketAddr,
         ) -> Result<(), String> {
+            if self.write_mode == WriteMode::Blocked {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
+            }
             let body = encode_wg_set_endpoint_body(ifname, pubkey, endpoint);
             let (seq, pkt) = self.build_genl_pkt(
                 self.family_id,
@@ -646,14 +664,24 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
-    pub struct WgNetlinkClient;
+    pub struct WgNetlinkClient {
+        write_mode: WriteMode,
+        blocked_writes: Arc<AtomicU64>,
+    }
     impl WgNetlinkClient {
         pub fn open(netns: &str) -> Result<Self, String> {
             let ns = te_common::NetnsHandle::open_checked(netns)?;
             Self::open_with_handle(&ns)
         }
         pub fn open_with_handle(_ns: &te_common::NetnsHandle) -> Result<Self, String> {
-            Ok(Self)
+            Ok(Self {
+                write_mode: WriteMode::Apply,
+                blocked_writes: Arc::new(AtomicU64::new(0)),
+            })
+        }
+        pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
+            self.write_mode = mode;
+            self.blocked_writes = blocked_writes;
         }
         pub fn probe_family() -> Result<u16, String> {
             Err("WireGuard genl probe requires Linux".to_string())
@@ -670,6 +698,10 @@ mod imp {
             _pubkey: &[u8; 32],
             _endpoint: SocketAddr,
         ) -> Result<(), String> {
+            if self.write_mode == WriteMode::Blocked {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
+            }
             Ok(())
         }
     }
