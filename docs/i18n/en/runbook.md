@@ -7,7 +7,7 @@ Back to [README](../../../README.md) | [Architecture](architecture.md) | [Quicks
 This runbook covers deployment, health verification, alert response, atomic rollback, and daily v0.1 checks for `veer`.
 
 > [!NOTE]
-> **v0.1 compatibility:** live crates, binaries (`te-agent`, `te-ebpf-ctl`), paths (`/usr/local/lib/sr-asymmetric-te/`), KDF domain strings, Prometheus job (`job="sr-asymmetric-te"`), and VictoriaLogs label (`app="sr-asymmetric-te"`) keep their original names until the post-v0.1 v0.2 cutover.
+> **v0.1 compatibility:** crate and binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`) keep their names until a coordinated v0.2 cutover; KDF domain strings, eBPF paths (`/usr/local/lib/veer/`, `/usr/lib/veer/`), Prometheus job (`job="veer"`), and VictoriaLogs label (`app="veer"`) now use `veer`.
 
 ## 1. Isolation boundaries
 
@@ -35,9 +35,9 @@ Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/t
    install -m 755 te-agent.new /usr/local/bin/te-agent.new
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
-   # Copy *.bpf.o to /usr/local/lib/sr-asymmetric-te/
+   # Copy *.bpf.o to /usr/local/lib/veer/
    ./scripts/ebpf/setup-client-veth.sh <role>
-   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
    systemctl daemon-reload && systemctl restart te-agent
    ```
    Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.

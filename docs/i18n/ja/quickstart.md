@@ -31,7 +31,7 @@ sudo apk add --allow-untrusted ./veer_*.apk
 sudo pacman -U ./veer-*.pkg.tar.zst
 ```
 
-インストール先：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/sr-asymmetric-te/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service`、`/etc/srv6-lab/agent.toml.example`。SELinux enforcing 環境では [`packaging/selinux/README.md`](../../../packaging/selinux/README.md) を参照してください。
+インストール先：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/veer/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service`、`/etc/srv6-lab/agent.toml.example`。SELinux enforcing 環境では [`packaging/selinux/README.md`](../../../packaging/selinux/README.md) を参照してください。
 
 ## ビルドとテスト
 

@@ -9,10 +9,10 @@ set -euo pipefail
 ROLE="${1:-}"
 if [[ -n "${2:-}" ]]; then
   BPF_DIR="$2"
-elif [[ -d /usr/local/lib/sr-asymmetric-te ]]; then
-  BPF_DIR="/usr/local/lib/sr-asymmetric-te"
+elif [[ -d /usr/local/lib/veer ]]; then
+  BPF_DIR="/usr/local/lib/veer"
 else
-  BPF_DIR="/usr/lib/sr-asymmetric-te"
+  BPF_DIR="/usr/lib/veer"
 fi
 NETNS="${NETNS:-srv6-lab}"
 PIN_ROOT="/sys/fs/bpf/te_stage3"
