@@ -1,6 +1,9 @@
-# veerd v0.2.0 configuration template (telemetry + CSPF + pluggable DataplaneBackend).
-# Copy to /etc/veer/veerd.toml (chmod 600) on each node.
+# veerd v0.3.0 configuration template (telemetry + CSPF + pluggable DataplaneBackend).
+# Preferred: generate a starter config with `sudo veerctl init --out /etc/veer/veerd.toml`.
+# Or copy this template to /etc/veer/veerd.toml (chmod 600) on each node.
+# Recommended staged rollout: execution_mode = "observe" -> "simulate" (`veerctl plan`) -> "apply".
 
+execution_mode = "observe"      # observe | simulate | apply (safe read-only default in template)
 default_backend = "srv6-usid"   # srv6-usid | srv6-full | sr-mpls
 route_proto = 199               # unassigned rt_protos ID (avoids 186=bgp, 4=static)
 vrf_name = "vrf-c10"

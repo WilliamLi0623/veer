@@ -165,7 +165,7 @@ pub struct AbstractPath {
 }
 
 /// Complete `te-agent` configuration file schema.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub probe: ProbeConfig,
@@ -291,6 +291,27 @@ pub struct AgentConfig {
     pub allowed_custom_netns: Vec<String>,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("probe", &self.probe)
+            .field("execution_mode", &self.execution_mode)
+            .field("default_backend", &self.default_backend)
+            .field("route_proto", &self.route_proto)
+            .field("vrf_name", &self.vrf_name)
+            .field("sr_dev", &self.sr_dev)
+            .field("agent_write_enabled", &self.agent_write_enabled)
+            .field(
+                "api_write_token",
+                &self.api_write_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("wg_write_enabled", &self.wg_write_enabled)
+            .field("policies_len", &self.policies.len())
+            .field("flex_algos_len", &self.flex_algos.len())
+            .finish()
+    }
 }
 
 fn default_route_proto() -> u8 {

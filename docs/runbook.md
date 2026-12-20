@@ -64,6 +64,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. Atomic Rollback (Zero Impact to Host / Tailscale)
 
+> **Note:** `--rollback` is an explicit operator teardown command that always removes routes/rules/nexthops tagged with Veer's configured protocol IDs (and restores saved WireGuard peer endpoints from `wg_state_path` if present), regardless of whether the config file sets `execution_mode = "observe"` or `"simulate"`.
+
 ```bash
 # 1) Stop agent
 systemctl stop te-agent

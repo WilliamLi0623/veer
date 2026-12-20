@@ -18,7 +18,7 @@
 
 **veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。`~2.00 MiB` の静的バイナリ、RSS `~1.5 MB`。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.08 MiB` `x86_64` / `~1.67 MiB` `aarch64`）・`veerctl`（`~1.29 MiB` `x86_64` / `~1.08 MiB` `aarch64`）、RSS `~1.5 MB`。
 
 ## なぜ必要か
 
@@ -87,7 +87,7 @@ flowchart LR
 - **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
 - **段階的安全モード・事前診断・初期設定生成（`v0.3.0`）**：`veerctl init`（`0600`・デフォルト `observe`・CSPRNG PSK）、`veerctl doctor`（12 項目の読み取り専用／匿名 netns 診断）、`veerd --check-config`、`--mode observe|simulate|apply` と `veerctl plan`（netlink/WG 書き込みファイアウォール）。
 - **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、6 種の障害注入、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
-- **極小フットプリント**：静的 `musl` `veerd ~2.08 MiB`（`< 2.5 MiB` ゲート）、`veerctl ~1.27 MiB`（`< 1.8 MiB` ゲート）、RSS `~1.5 MB`、`veerd --rollback` によるスコープ付きロールバック。
+- **極小フットプリント**：静的 `musl` `veerd ~2.08 MiB`（`x86_64` `< 2.5 MiB` ゲート / `~1.67 MiB` `aarch64`）、`veerctl ~1.29 MiB`（`x86_64` `< 1.8 MiB` ゲート / `~1.08 MiB` `aarch64`）、RSS `~1.5 MB`、`veerd --rollback` によるスコープ付きロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
 - **ドキュメント**：[検証・A/B 根拠（`v0.3.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 

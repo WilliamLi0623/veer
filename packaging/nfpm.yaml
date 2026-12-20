@@ -125,6 +125,10 @@ contents:
     dst: "/usr/share/veer/observability/te-alerts.yml"
     file_info:
       mode: 0644
+  - src: "./deploy/observability/te-recording-rules.yml"
+    dst: "/usr/share/veer/observability/te-recording-rules.yml"
+    file_info:
+      mode: 0644
   - src: "./deploy/observability/prometheus-scrape.example.yml"
     dst: "/usr/share/veer/observability/prometheus-scrape.example.yml"
     file_info:

@@ -77,18 +77,20 @@ def analyze_direction(sent_rows, recv_map, fault_start_ns, fault_end_ns, oracle_
         if fault_start_ns <= tx_ns <= fault_end_ns
     ]
     if not win_sent:
+        dur_ms = max(0.0, (fault_end_ns - fault_start_ns) / 1_000_000.0)
+        dur_s = dur_ms / 1000.0
         return {
             "sent": 0,
             "recv": 0,
-            "loss_pct": None,
+            "loss_pct": 100.0,
             "p50_ms": None,
             "p95_ms": None,
             "p99_ms": None,
             "p999_ms": None,
-            "max_outage_ms": 0.0,
+            "max_outage_ms": round(dur_ms, 2),
             "time_to_steer_ms": None,
-            "wrong_route_s": 0.0,
-            "regret_ms_s": 0.0,
+            "wrong_route_s": round(dur_s, 3),
+            "regret_ms_s": round(100.0 * dur_s, 2),
         }
 
     owds = []

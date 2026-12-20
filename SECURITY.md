@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` | Yes |
+| `0.3.x` | Yes |
+| `<= 0.2.x` | No |
 
 ## Reporting a Vulnerability
 
@@ -15,7 +16,7 @@ Use GitHub's private vulnerability reporting form instead:
 
 Include, where applicable:
 
-- Affected component (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`, or `ebpf/*.bpf.c`)
+- Affected component (`veerd`, `veerctl`, `ebpf/*.bpf.c`, or packaging scripts)
 - Kernel version, architecture, and data-plane backend (`srv6-usid`, `srv6-full`, or `sr-mpls`)
 - Reproduction steps or proof of concept (with all real IPs, keys, PSKs, and tokens redacted)
 - Potential impact (for example, netns isolation escape, auth bypass, denial of service, or route hijacking)
@@ -28,7 +29,8 @@ Include, where applicable:
 ## Security Design Highlights
 
 - **Wire authentication:** In-band probes, LSAs, and S-BFD keepalives use BLAKE3-derived per-node keys with `boot_epoch` anti-replay checks.
-- **Kernel & namespace isolation:** Forwarding, probes, and eBPF hooks are scoped to an isolated `netns` using unassigned `proto 199`; `net.netfilter.nf_hooks_lwtunnel` remains `0`.
+- **Kernel & namespace isolation:** Forwarding, probes, and eBPF hooks are scoped to an identity-verified isolated `netns` (`NSFS_MAGIC` + `(st_dev, st_ino)` distinct from `/proc/1/ns/net` and `/proc/self/ns/net`, pinned fd preventing TOCTOU) using unassigned `proto 199`; `net.netfilter.nf_hooks_lwtunnel` remains `0`.
+- **Execution mode write firewall:** Immutable per-process `--mode observe|simulate|apply` (CLI can only downgrade privilege) enforces a netlink and WireGuard write firewall in `Observe` and `Simulate` modes (`te_write_blocked_total == 0` invariant).
 - **eBPF safety:** Userspace verifies map `type`, `key_size`, and `value_size` via `BPF_OBJ_GET_INFO_BY_FD` before element access. Tenant ingress classifiers drop spoofed SRv6 SRH, SID-block, and control-port packets.
-- **Read-only by default:** `agent_write_enabled` defaults to `false`. Enabling bounded writes enforces loopback `metrics_bind`, `>= 32 B` Bearer authentication, strict allowlists, hard numeric bounds, single-use BLAKE3-bound dry-run tokens, and monotonic rate limiting.
-- **Hardened LLM RCA:** `te-rca` runs `local-claude` with cleared environment allowlist, zero built-in tools (`--tools ""`), disabled settings/MCP loading, and a 45 s timeout; LLM output never directly mutates routes.
+- **Read-only by default:** `agent_write_enabled` defaults to `false`, and `veerctl init` generates `0600` configs defaulting to `execution_mode = "observe"`. Enabling bounded writes enforces loopback `metrics_bind`, `>= 32 B` Bearer authentication, strict allowlists, hard numeric bounds, single-use BLAKE3-bound dry-run tokens, and monotonic rate limiting.
+- **Hardened LLM RCA:** `veerctl` (`te-rca`) runs `local-claude` with cleared environment allowlist, zero built-in tools (`--tools ""`), disabled settings/MCP loading, and a 45 s timeout; LLM output never directly mutates routes.

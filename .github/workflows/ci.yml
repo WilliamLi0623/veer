@@ -82,10 +82,14 @@ jobs:
           cache-all-crates: true
 
       - name: Run unit tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test -p veer-dataplane --features fault-inject --locked
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p veerd --features fault-inject --all-targets --locked -- -D warnings
 
   rust-clock-harness:
     name: Synthetic Clock & Gauge Harness

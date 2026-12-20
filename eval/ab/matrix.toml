@@ -54,7 +54,7 @@ max_hold_s = 30
 max_loss_ratio = 0.05
 
 [systems.babel-rtt-default]
-description = "Upstream babeld with RFC 9616 RTT extension using default hello interval (4 s)."
+description = "Upstream babeld with RFC 9616 defaults (hello 4 s, rtt-min 10 ms, rtt-max 120 ms, max-rtt-penalty 96). Note: with max-rtt-penalty 96 on wired cost 96, a 1-hop link caps at metric 192 vs ~227 for a 2-hop 30 ms relay, so default Babel-RTT cannot reroute around 1-hop delay faults; include babel-rtt-matched for reroute-capable comparison."
 hello_interval_s = 4.0
 rtt_min_ms = 10
 rtt_max_ms = 120
@@ -62,7 +62,7 @@ max_rtt_penalty = 96
 rtt_decay = 42
 
 [systems.babel-rtt-matched]
-description = "Upstream babeld with RFC 9616 RTT extension tuned to higher probe cadence (0.5 s hello) and stronger RTT penalty to match control-plane responsiveness."
+description = "Upstream babeld tuned for active RTT steering (hello 0.5 s, max-rtt-penalty 200, rtt-decay 64) so a degraded 1-hop direct link (96+200=296) exceeds a healthy 2-hop relay (~265) and Babel-RTT can actively reroute on symmetric/asymmetric delay faults."
 hello_interval_s = 0.5
 rtt_min_ms = 10
 rtt_max_ms = 120
@@ -116,7 +116,7 @@ expect_veer_advantage = "veer"
 id = "F3"
 name = "sym_delay_both_40ms_tie"
 category = "symmetric_delay"
-description = "Symmetric +40 ms delay on BOTH A->B and B->A (60 ms direct each way vs 30 ms relay C). Parity/tie cell where RTT-based Babel-RTT should also reroute both directions."
+description = "Symmetric +40 ms delay on BOTH A->B and B->A (60 ms direct each way vs 30 ms relay C). Parity/tie cell where veer and reroute-capable babel-rtt-matched both steer both directions onto relay C (babel-rtt-default stays direct due to max-rtt-penalty 96)."
 fault_kind = "netem_delay_both"
 delay_ms = 60
 degraded_direction = "both"

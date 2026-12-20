@@ -80,9 +80,9 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
   - Synthetic 9-scenario clock harness (`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` in CI; `--release` locally): **`12 / 222,240 (0.0054%)`** wrong route-seconds vs RTT/2 **`60,158 (27.1%)`**; max steady-state reading error **`0.27-2.17 ms`**; plus fast-attack and oscillation gates (`24h false=0`, `clk=0`, `spk=0`, `20-headend total_sw=280 max/he=14 <= 15`) (see [`docs/measurement.md`](measurement.md)).
   - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`** (author-reported `v0.1` run).
   - Flex-Algo + asymmetric TI-LFA verifier (`veerctl verify-k1`): 50/50 deterministic random asymmetric graphs (`9,954` failure cases checked: `9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures, `~1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
-- **Daemon & eBPF footprint (`v0.2.3`, static `musl`):**
-  - `veerd`: **`~2.00 MiB`** (`x86_64`, `2,096,936 B` / CI gate `<= 2,359,296 B`) / **`~1.61 MiB`** (`aarch64`, `1,692,344 B`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, and the RTT-gated clock/drift model were integrated.
-  - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,752 B` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`, `773,056 B`).
+- **Daemon & eBPF footprint (`v0.3.0`, static `musl`):**
+  - `veerd`: **`~2.08 MiB`** (`x86_64`, `2,178,984 B` / CI gate `<= 2,621,440 B` / `2.5 MiB`) / **`~1.67 MiB`** (`aarch64`, `1,754,352 B`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, the RTT-gated clock/drift model, and `Observe`/`Simulate` `ShadowPlanner` were integrated.
+  - `veerctl`: **`~1.29 MiB`** (`x86_64`, `1,350,888 B` / CI gate `<= 1,887,436 B` / `1.8 MiB`) / **`~1.08 MiB`** (`aarch64`, `1,130,720 B`), including native `AgentConfig`/`toml` validation for `veerctl doctor --config` and `veerctl init` with zero `tokio` dependency.
   - Live RSS (author-reported `v0.1` lab measurement): `~1.4-1.6 MB` (`MemoryMax=30M`).
   - TCX BPF maps `bytes_memlock` (40 vCPU): **`152.3 KiB`** (`155,960 B`, down `-34.1%` from `231.1 KiB`); `oif_stats` `PERCPU_ARRAY`: `-43.9%`.
   - TCX all-empty feature-bitmap fast path (`config_map[3]`): `te_tc_classify_eth` **`82 ns` vs `104 ns` (`-21.2%`)**, `te_tc_classify_ip` **`82 ns` vs `121 ns` (`-32.2%`)**.

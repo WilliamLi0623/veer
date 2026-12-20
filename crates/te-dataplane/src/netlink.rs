@@ -1060,6 +1060,9 @@ mod imp {
         }
 
         pub fn reconnect(&mut self) -> Result<(), String> {
+            if self.ns.name() == "<anon>" {
+                return Err("refusing netlink reconnect on single-use anonymous probe handle".to_string());
+            }
             let (new_fd, strict_chk) = open_nl_with_handle(&self.ns)?;
             unsafe { libc::close(self.fd); }
             self.fd = new_fd;
@@ -2456,10 +2459,11 @@ mod imp {
             }
 
             // Build a temporary programmer owning `fd` inside this anonymous netns.
-            // Note: `ns` handle is never used for reconnect because this netns is single-use.
-            let self_file = std::fs::File::open("/proc/self/ns/net")
-                .map_err(|e| format!("open /proc/self/ns/net: {e}"))?;
-            let dummy_handle = te_common::NetnsHandle::from_anon_fd_for_probe(self_file);
+            // Open `/proc/thread-self/ns/net` (NOT `/proc/self/ns/net`, which resolves to the main
+            // thread's host netns), and `reconnect()` also refuses `<anon>` handles as defense-in-depth.
+            let thread_ns_file = std::fs::File::open("/proc/thread-self/ns/net")
+                .map_err(|e| format!("open /proc/thread-self/ns/net: {e}"))?;
+            let dummy_handle = te_common::NetnsHandle::from_anon_fd_for_probe(thread_ns_file);
             let mut prog = NetnsRouteProgrammer {
                 fd,
                 seq,

@@ -18,7 +18,7 @@
 
 **veer** 是一个用纯 Rust 编写的小巧 Linux 守护进程：感知节点之间**每个方向**的时延、丢包与带宽变化，在头端本地算路，并直接写入 Linux 原生 Segment Routing 数据面（SRv6 或 SR-MPLS）。
 
-无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.00 MiB` `x86_64` / `~1.61 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.5 MiB`）与 `veerctl`（`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.8 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
+无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.08 MiB` `x86_64` / `~1.67 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.5 MiB`）与 `veerctl`（`~1.29 MiB` `x86_64` / `~1.08 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.8 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
 
 ## 为什么做它
 
@@ -121,7 +121,7 @@ flowchart LR
 - **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回，并在 Linux `6.12 LTS` 与 `7.0` 双轨真实内核 T2 CI 中端到端自动验证（见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积**：`veerd` `~2.08 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.7 MiB`（`aarch64`），`veerctl` `~1.27 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **极小静态体积**：`veerd` `~2.08 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.67 MiB`（`aarch64`），`veerctl` `~1.29 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`）/ `~1.08 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
 - **分阶段安全执行模式（`v0.3.0`）**：`veerd --mode observe|simulate|apply`（或配置项 `execution_mode`；CLI 仅允许权限降级、进程期内不可变、严禁 HTTP API 提权）。`Observe` 保留探测、LSA 泛洪、gauge 与 S-BFD 反射器且零写入；`Simulate` 运行完整 CSPF 与类型隔离的 `ShadowPlanner`，通过 `GET /v1/plan` 与 `veerctl plan` 展示与内核路由表的差异，底层由 netlink + WireGuard 写防火墙双保险兜底（`te_write_blocked_total == 0` 不变量与 `te_execution_mode` 指标）
 - **部署前兼容性预检、配置生成与校验（`v0.3.0`）**：`veerctl init --out <path> [--netns <ns>]` 生成权限 `0600`、默认 `execution_mode = "observe"`、操作系统 CSPRNG 32 字节 PSK 的最小安全起手配置（拒绝覆盖已有文件，支持自动扫描 `wg-*` 邻接）；`veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]` 执行 12 项只读 / 临时匿名 netns 诊断（退出码 `0` PASS / `2` WARN / `1` FAIL，默认脱敏）；`veerd --check-config [--json]` 原生校验配置，便于接入 `systemd` `ExecStartPre`
 - **双轨真实内核 T1/T2 CI 与 6 项故障注入验证（`v0.3.0`）**：GitHub Actions T1（`doctor` + 全 4 个 eBPF 对象 `bpftool prog loadall` 验证器实测）与双内核 T2（托管 `Linux 7.0` + `virtme-ng` KVM `Linux 6.12 LTS`）自动跑通 `demo/run.sh`、Flex-Algo TI-LFA、WireGuard Cone+Symmetric NAT、6 项故障注入（`SIGKILL` + v4/v6/rule/nexthop 孤儿清理、`VEER_FI_NETLINK` `ENOBUFS` 2PC + 真实 `ENODEV` 自愈、`nft` UDP 52010 单向分区、`--rollback`、宿主 root netns 零污染、`Observe`/`Simulate` 零写入）以及 `static` / `veer` / `babeld` A/B 烟雾验证
@@ -167,7 +167,7 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 
 ## 基准测试说明
 
-实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（115 个单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)**（英文）。
+实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（145+ 单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test`、双轨真实内核 T2 CI（`Linux 6.12 LTS` + 托管 `ubuntu-latest`）、`bench/ab/run.sh` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)** 与 **[docs/evidence.md](docs/evidence.md)**（英文）。
 
 ## 文档导航
 

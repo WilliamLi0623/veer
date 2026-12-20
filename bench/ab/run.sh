@@ -51,9 +51,9 @@ CELLS_CSV=""
 REPEATS=""
 SEED=20261220
 PROBE_PPS=50
-WARMUP_S=10
-FAULT_S=24
-RECOVERY_S=8
+WARMUP_S=12
+FAULT_S=30
+RECOVERY_S=15
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -162,6 +162,8 @@ for ns in "${ALL_NSS[@]}"; do
   ip netns exec "$ns" sysctl -q -w \
     net.ipv4.ip_forward=1 \
     net.ipv6.conf.all.forwarding=1 \
+    net.ipv6.conf.all.keep_addr_on_down=1 \
+    net.ipv6.conf.default.keep_addr_on_down=1 \
     net.ipv4.conf.all.rp_filter=0 \
     net.ipv4.conf.default.rp_filter=0
 done
@@ -231,8 +233,13 @@ add_link "$NS_D" v-db 10.98.24.1/30 fd7e:98:24::1/64 "$NS_B" v-bd 10.98.24.2/30 
 restore_baseline_links() {
   ip -n "$NS_A" link set v-ab up 2>/dev/null || true
   ip -n "$NS_B" link set v-ba up 2>/dev/null || true
+  ip -n "$NS_A" -6 addr replace fd7e:98:12::1/64 nodad dev v-ab 2>/dev/null || true
+  ip -n "$NS_B" -6 addr replace fd7e:98:12::2/64 nodad dev v-ba 2>/dev/null || true
   ip netns exec "$NS_B" nft delete table inet ab_fault 2>/dev/null || true
   ip netns exec "$NS_A" nft delete table inet ab_fault 2>/dev/null || true
+  # Delete root qdisc on v-ab/v-ba first so any child tbf (handle 10: from F6) is removed completely.
+  tc -n "$NS_A" qdisc del dev v-ab root 2>/dev/null || true
+  tc -n "$NS_B" qdisc del dev v-ba root 2>/dev/null || true
   tc -n "$NS_A" qdisc replace dev v-ab root netem delay 20ms
   tc -n "$NS_B" qdisc replace dev v-ba root netem delay 20ms
   tc -n "$NS_A" qdisc replace dev v-ac root netem delay 15ms
@@ -645,6 +652,8 @@ run_fault_window() {
       sleep "$dur"
       ;;
     F6)
+      tc -n "$NS_A" qdisc del dev v-ab root 2>/dev/null || true
+      tc -n "$NS_B" qdisc del dev v-ba root 2>/dev/null || true
       tc -n "$NS_A" qdisc replace dev v-ab root handle 1: netem delay 20ms
       tc -n "$NS_A" qdisc add dev v-ab parent 1:1 handle 10: tbf rate 2mbit burst 32kbit latency 80ms
       tc -n "$NS_B" qdisc replace dev v-ba root handle 1: netem delay 20ms

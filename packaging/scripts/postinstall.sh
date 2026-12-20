@@ -12,5 +12,8 @@ if [ -f /etc/srv6-lab/agent.toml ] && [ ! -f /etc/veer/veerd.toml ]; then
     echo "  To migrate: cp /etc/srv6-lab/agent.toml /etc/veer/veerd.toml && chmod 600 /etc/veer/veerd.toml"
     echo "  Then switch units: systemctl disable --now te-agent.service && systemctl enable --now veerd.service"
 elif [ ! -f /etc/veer/veerd.toml ]; then
-    echo "veer installed. Copy /etc/veer/veerd.toml.example to /etc/veer/veerd.toml (chmod 600), configure psk_hex and adjacencies, then enable veerd.service."
+    echo "veer installed. Generate a safe observe-mode starter config with:"
+    echo "  sudo veerctl init --out /etc/veer/veerd.toml --netns srv6-lab"
+    echo "  sudo veerctl doctor --config /etc/veer/veerd.toml"
+    echo "(Full annotated template also available at /etc/veer/veerd.toml.example.)"
 fi

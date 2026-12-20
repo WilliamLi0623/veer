@@ -2904,7 +2904,6 @@ pub(crate) fn run_agent(
                             |name| programmer.ifindex(name).ok(),
                         )
                     } else {
-                        let kv4 = kernel_snapshot.unwrap_or_default();
                         build_non_simulate_plan_snapshot(
                             effective_mode,
                             &cfg,
@@ -2912,7 +2911,7 @@ pub(crate) fn run_agent(
                             blocked_now,
                             &policies,
                             &startup_desired.v4_routes,
-                            &kv4,
+                            kernel_snapshot.as_ref(),
                         )
                     };
                     let extra = AgentExtraCounters {

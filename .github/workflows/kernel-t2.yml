@@ -61,7 +61,19 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== Kernel: $(uname -r) ==="
-          sudo ./target/ci-fast/veerctl doctor --json | head -n 60 || true
+          set +e
+          sudo ./target/ci-fast/veerctl doctor --json > /tmp/doctor-hosted.json
+          doc_rc=$?
+          set -e
+          echo "hosted doctor exit_code=${doc_rc}"
+          python3 - /tmp/doctor-hosted.json <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          by_id = {c["id"]: c for c in d["checks"]}
+          assert by_id["kernel_version"]["status"] == "pass", by_id["kernel_version"]
+          assert by_id["functional_dataplane"]["status"] == "pass", by_id["functional_dataplane"]
+          print("HOSTED_DOCTOR_OK:", by_id["kernel_version"]["detail"])
+          PY
 
           echo "=== [T2-1] 3-node asymmetric SRv6 uSID demo ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./demo/run.sh
@@ -105,6 +117,13 @@ jobs:
           print("AB_SMOKE_ASSERTIONS_OK")
           PY
           sudo rm -rf /tmp/veer-ab-smoke
+
+          echo "=== [T2-6] A/B harness F6 (tbf) & F7 (link-down) repeat restoration check ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
+               bash ./bench/ab/run.sh --smoke --cells F6,F7 --repeats 2 --systems static --out /tmp/veer-ab-f67
+          sudo rm -rf /tmp/veer-ab-f67
 
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)
@@ -263,4 +282,5 @@ jobs:
             --force-9p \
             --append "panic=-1" \
             --rwdir "$PWD" \
-            -- bash "$PWD/.t2-guest.sh" </dev/null
+            -- bash "$PWD/.t2-guest.sh" </dev/null | tee /tmp/t2-612.log
+          grep -q "ALL_T2_612_LTS_CHECKS_PASSED" /tmp/t2-612.log
