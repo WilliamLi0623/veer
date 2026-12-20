@@ -2,6 +2,7 @@
 Description=veer asymmetric SRv6 TE control-plane and dataplane agent (te-agent)
 After=network-online.target
 Wants=network-online.target
+Conflicts=veerd.service
 StartLimitIntervalSec=120
 StartLimitBurst=10
 
@@ -19,7 +20,7 @@ TasksMax=16
 LimitNOFILE=256
 NoNewPrivileges=true
 ProtectSystem=strict
-StateDirectory=srv6-lab
+StateDirectory=veer srv6-lab
 StateDirectoryMode=0750
 ProtectHome=true
 ProtectKernelModules=yes
@@ -30,7 +31,7 @@ RestrictRealtime=yes
 SystemCallArchitectures=native
 PrivateTmp=true
 PrivateDevices=yes
-RestrictAddressFamilies=AF_INET AF_NETLINK
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=net
 MemoryDenyWriteExecute=yes
 LockPersonality=yes

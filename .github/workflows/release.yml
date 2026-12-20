@@ -86,12 +86,17 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --target "${{ matrix.rust_target }}" \
-            -p te-agent -p te-probe -p te-ebpf -p te-rca
-          for b in te-agent te-probe te-ebpf-ctl te-rca; do
+            -p te-agent -p te-rca
+          for b in veerd veerctl; do
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
             file "$f" | tee /dev/stderr | grep -qE "statically linked|static-pie linked"
+            echo "SIZE_${{ matrix.nfpm_arch }} ${b}=$(stat -c%s "$f") bytes"
           done
+          if [[ "${{ matrix.nfpm_arch }}" == "amd64" ]]; then
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2097152
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1258291
+          fi
 
       - name: Install pinned nFPM v${{ env.NFPM_VERSION }}
         run: |
@@ -136,10 +141,8 @@ jobs:
           export NFPM_APK_PASSPHRASE="$RELEASE_APK_PASSPHRASE"
 
           mkdir -p dist dist-bin
-          cp "target/${RUST_TARGET}/release/te-agent" \
-             "target/${RUST_TARGET}/release/te-probe" \
-             "target/${RUST_TARGET}/release/te-ebpf-ctl" \
-             "target/${RUST_TARGET}/release/te-rca" \
+          cp "target/${RUST_TARGET}/release/veerd" \
+             "target/${RUST_TARGET}/release/veerctl" \
              dist-bin/
           for fmt in deb rpm archlinux apk; do
             nfpm package -f packaging/nfpm.yaml -p "$fmt" -t dist/
@@ -148,11 +151,13 @@ jobs:
 
           stage="veer-${VERSION}-linux-${NFPM_ARCH}"
           mkdir -p "dist/${stage}/bin" "dist/${stage}/ebpf" "dist/${stage}/systemd" "dist/${stage}/config" "dist/${stage}/keys"
-          cp "target/${RUST_TARGET}/release/te-agent" \
-             "target/${RUST_TARGET}/release/te-probe" \
-             "target/${RUST_TARGET}/release/te-ebpf-ctl" \
-             "target/${RUST_TARGET}/release/te-rca" \
+          cp "target/${RUST_TARGET}/release/veerd" \
+             "target/${RUST_TARGET}/release/veerctl" \
              "dist/${stage}/bin/"
+          ln -s veerd "dist/${stage}/bin/te-agent"
+          ln -s veerd "dist/${stage}/bin/te-probe"
+          ln -s veerctl "dist/${stage}/bin/te-ebpf-ctl"
+          ln -s veerctl "dist/${stage}/bin/te-rca"
           cp ebpf/*.bpf.o "dist/${stage}/ebpf/"
           cp packaging/systemd/*.service "dist/${stage}/systemd/"
           cp config/*.example.toml "dist/${stage}/config/"
@@ -253,15 +258,22 @@ jobs:
           ls -lh dist/
           docker run --rm -v "${PWD}/dist:/dist:ro" -v "${PWD}/packaging/keys:/keys:ro" "${{ matrix.image }}" sh -eu -c '
             verify() {
-              for b in te-agent te-probe te-ebpf-ctl te-rca; do
+              for b in veerd veerctl; do
                 test -x "/usr/bin/${b}"
                 "/usr/bin/${b}" --help >/dev/null
+                "/usr/bin/${b}" --version >/dev/null
+              done
+              for sym in te-agent te-probe te-ebpf-ctl te-rca; do
+                test -L "/usr/bin/${sym}"
+                "/usr/bin/${sym}" --help >/dev/null
               done
               for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
                 test -s "/usr/lib/veer/${obj}"
               done
+              test -f /usr/lib/systemd/system/veerd.service
               test -f /usr/lib/systemd/system/te-agent.service
               test -f /usr/lib/systemd/system/te-probe.service
+              test -f /etc/veer/veerd.toml.example
               test -f /etc/srv6-lab/agent.toml.example
               test -f /etc/srv6-lab/probe.toml.example
               test -f /usr/share/veer/observability/te-alerts.yml
@@ -272,7 +284,11 @@ jobs:
               deb)
                 pkg=$(ls /dist/*.deb)
                 dpkg-deb -c "$pkg" | grep -q "/usr/share/doc/veer/SELINUX.md"
-                dpkg -i "$pkg"
+                mkdir -p /etc/srv6-lab
+                printf "node_id = 1\n" > /etc/srv6-lab/agent.toml
+                dpkg -i "$pkg" | tee /tmp/postinst.log
+                grep -q "migration notice" /tmp/postinst.log
+                test "$(cat /etc/srv6-lab/agent.toml)" = "node_id = 1"
                 verify
                 dpkg -r veer
                 ;;
@@ -508,6 +524,8 @@ jobs:
           EOF
             apt-get update -qq
             apt-get install -y -qq veer >/dev/null
+            veerd --help >/dev/null
+            veerctl --help >/dev/null
             te-agent --help >/dev/null
             echo "APT_REPO_OK"
           '
@@ -524,6 +542,8 @@ jobs:
           gpgkey=http://127.0.0.1:18080/veer-release.asc
           EOF
             dnf install -y --disablerepo="*" --enablerepo=veer veer
+            veerd --help >/dev/null
+            veerctl --help >/dev/null
             te-agent --help >/dev/null
             echo "DNF_REPO_OK"
           '
@@ -532,6 +552,8 @@ jobs:
           docker run --rm --network host alpine:3.21 sh -eu -c '
             wget -qO /etc/apk/keys/veer-release.rsa.pub http://127.0.0.1:18080/veer-release.rsa.pub
             apk add --no-cache --repository http://127.0.0.1:18080/apk veer
+            veerd --help >/dev/null
+            veerctl --help >/dev/null
             te-agent --help >/dev/null
             echo "APK_REPO_OK"
           '
@@ -551,6 +573,8 @@ jobs:
           Server = http://127.0.0.1:18080/arch/\$arch
           EOF
             pacman --config /tmp/veer-pacman.conf -Sy --noconfirm veer/veer
+            veerd --help >/dev/null
+            veerctl --help >/dev/null
             te-agent --help >/dev/null
             echo "PACMAN_REPO_OK"
           '

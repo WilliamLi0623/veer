@@ -1,11 +1,11 @@
 use socket2::{Domain, Protocol, Socket, Type};
-use te_probe::clock::{generate_boot_epoch, mono_raw_ns};
-use te_probe::gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
-use te_probe::lsa::LsaDb;
-use te_probe::metrics::{serve_http, Counters, TelemetrySnapshot};
-use te_probe::mtu::{run_mtu_probe_for_adj, MtuState};
-use te_probe::netlink_stats::NetnsLinkStats;
-use te_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
+use crate::clock::{generate_boot_epoch, mono_raw_ns};
+use crate::gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
+use crate::lsa::LsaDb;
+use crate::metrics::{serve_http, Counters, TelemetrySnapshot};
+use crate::mtu::{run_mtu_probe_for_adj, MtuState};
+use crate::netlink_stats::NetnsLinkStats;
+use crate::stats::{IfaceRateTracker, IncomingEdgeStats};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
@@ -213,7 +213,7 @@ async fn recv_with_timestamp(
                                 let sw_rt = (sw.tv_sec as i64)
                                     .saturating_mul(1_000_000_000)
                                     .saturating_add(sw.tv_nsec as i64);
-                                rx_ns = te_probe::clock::realtime_to_mono_raw_ns(sw_rt);
+                                rx_ns = crate::clock::realtime_to_mono_raw_ns(sw_rt);
                             }
                         }
                     }
@@ -241,29 +241,6 @@ async fn recv_with_timestamp(
     Ok((n, src, mono_raw_ns()))
 }
 
-fn parse_args() -> Result<(PathBuf, bool), String> {
-    let mut cfg_path: Option<PathBuf> = None;
-    let mut override_so_ts = false;
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-c" | "--config" => {
-                let p = it.next().ok_or_else(|| "missing value for --config".to_string())?;
-                cfg_path = Some(PathBuf::from(p));
-            }
-            "--so-timestamping" => override_so_ts = true,
-            "-h" | "--help" => {
-                println!("te-probe --config <path/to/probe.toml> [--so-timestamping]");
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-    Ok((
-        cfg_path.unwrap_or_else(|| PathBuf::from("/etc/srv6-lab/probe.toml")),
-        override_so_ts,
-    ))
-}
 
 #[cfg(target_os = "linux")]
 async fn wait_shutdown_signal() {
@@ -286,8 +263,8 @@ async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn main() -> Result<(), String> {
-    let (cfg_path, override_so_ts) = parse_args()?;
+
+pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), String> {
     let mut cfg = ProbeConfig::from_file(&cfg_path)?;
     if override_so_ts {
         cfg.so_timestamping = true;

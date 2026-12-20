@@ -3,6 +3,9 @@
 //! Uses direct `libc::syscall(libc::SYS_bpf, ...)` on Linux with zero C library
 //! dependencies, preserving static `musl` cross-compilation (`x86_64` + `aarch64`).
 
+pub mod cli;
+pub use cli::run_ebpf_cli;
+
 use serde::Serialize;
 use std::net::Ipv4Addr;
 

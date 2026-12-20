@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "te-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libc",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "te-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "libc",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "te-cspf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "te-common",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "te-dataplane"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "te-common",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "te-ebpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "te-probe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "libc",
@@ -335,12 +335,14 @@ dependencies = [
 
 [[package]]
 name = "te-rca"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
  "te-common",
  "te-cspf",
+ "te-dataplane",
+ "te-ebpf",
 ]
 
 [[package]]

@@ -60,6 +60,112 @@ fn http_post_json(url: &str, token: Option<&str>, body: &str) -> Result<(u16, St
     Ok((code, rbody.to_string()))
 }
 
+fn http_get(url: &str) -> Result<(u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only http:// supported in veerctl client, got '{url}'"))?;
+    let (hp, path) = match rest.split_once('/') {
+        Some((a, b)) => (a, format!("/{b}")),
+        None => (rest, "/".to_string()),
+    };
+    let mut stream = TcpStream::connect(hp).map_err(|e| format!("connect {hp}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {hp}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let (hdr, rbody) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((code, rbody.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtlMode {
+    Veerctl,
+    LegacyEbpfCtl,
+    LegacyRca,
+}
+
+fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
+    let base = arg0
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("veerctl");
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
+    match stem {
+        "te-ebpf-ctl" => CtlMode::LegacyEbpfCtl,
+        "te-rca" => CtlMode::LegacyRca,
+        _ => CtlMode::Veerctl,
+    }
+}
+
+fn print_veerctl_usage() {
+    println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
+    println!("  status [--agent-url <http://127.0.0.1:9186>]");
+    println!("  flex   [--agent-url <http://127.0.0.1:9186>]");
+    println!("  wg     [--agent-url <http://127.0.0.1:9186> | --netns <ns> --iface <wg-if>]");
+    println!("  ebpf   [--pin-dir <dir>] <init-defaults|dscp-set|lpm-set|lpm-del|flow-set|flow-del|sync-flags|stats|xdp-test-run> ...");
+    println!("  analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
+    println!("  eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
+    println!("  propose-tune --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
+    println!("  test-guardrails --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) [--lifecycle] [--wait-replay-s <sec>]");
+    println!("  verify-k1 (--self-test | --input <topo.json>)");
+}
+
+fn fetch_and_print_endpoint(args: &[String], endpoint: &str) -> Result<(), String> {
+    let base = take_opt(args, "--agent-url")?
+        .unwrap_or("http://127.0.0.1:9186")
+        .trim_end_matches('/');
+    let (code, body) = http_get(&format!("{base}{endpoint}"))?;
+    if code != 200 {
+        return Err(format!("GET {base}{endpoint} returned HTTP {code}: {body}"));
+    }
+    println!("{body}");
+    Ok(())
+}
+
+fn run_wg_diag(args: &[String]) -> Result<(), String> {
+    if let (Some(netns), Some(iface)) = (take_opt(args, "--netns")?, take_opt(args, "--iface")?) {
+        let mut client = te_dataplane::WgNetlinkClient::open(netns)?;
+        let dev = client.get_device(iface)?;
+        let peers: Vec<serde_json::Value> = dev
+            .peers
+            .values()
+            .map(|p| {
+                let h = te_common::wg_pubkey_hash16(&p.public_key);
+                serde_json::json!({
+                    "pubkey_hash": format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]),
+                    "endpoint": p.endpoint.map(|e| e.to_string()),
+                    "last_handshake_age_s": p.last_handshake_age_s,
+                    "rx_bytes": p.rx_bytes,
+                    "tx_bytes": p.tx_bytes,
+                    "persistent_keepalive_s": p.persistent_keepalive_s,
+                    "allowed_ips_count": p.allowed_ips.len(),
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "ifindex": dev.ifindex,
+            "ifname": dev.ifname,
+            "listen_port": dev.listen_port,
+            "peers": peers,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    fetch_and_print_endpoint(args, "/v1/wg")
+}
+
 fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
     let Some(ref gt) = case.ground_truth else {
         return (true, "no ground_truth".to_string());
@@ -205,15 +311,43 @@ fn run_guardrail_tests(
 }
 
 fn main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut it = std::env::args();
+    let arg0 = it.next();
+    let args: Vec<String> = it.collect();
+    let mode = resolve_ctl_invocation(arg0.as_deref());
+
+    if mode == CtlMode::LegacyEbpfCtl {
+        return te_ebpf::run_ebpf_cli(&args);
+    }
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("Usage:");
-        println!("  te-rca analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
-        println!("  te-rca eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
-        println!("  te-rca propose-tune --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
-        println!("  te-rca test-guardrails --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) [--lifecycle] [--wait-replay-s <sec>]");
+        if mode == CtlMode::LegacyRca {
+            println!("Usage:");
+            println!("  te-rca analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
+            println!("  te-rca eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
+            println!("  te-rca propose-tune --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
+            println!("  te-rca test-guardrails --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) [--lifecycle] [--wait-replay-s <sec>]");
+            println!("  te-rca verify-k1 (--self-test | --input <topo.json>)");
+        } else {
+            print_veerctl_usage();
+        }
         return Ok(());
     }
+    if args[0] == "-V" || args[0] == "--version" {
+        println!("veerctl {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if mode == CtlMode::Veerctl {
+        match args[0].as_str() {
+            "ebpf" => return te_ebpf::run_ebpf_cli(&args[1..]),
+            "--pin-dir" => return te_ebpf::run_ebpf_cli(&args),
+            "status" => return fetch_and_print_endpoint(&args[1..], "/v1/paths"),
+            "flex" => return fetch_and_print_endpoint(&args[1..], "/v1/flex"),
+            "wg" => return run_wg_diag(&args[1..]),
+            _ => {}
+        }
+    }
+
     let cmd = args[0].as_str();
     let rest = &args[1..];
     let backend = match take_opt(rest, "--backend")?.unwrap_or("heuristic") {
@@ -467,5 +601,13 @@ mod tests {
         };
         let v6 = analyze(&c6, &correlate_case(&c6), &RcaBackend::Heuristic).unwrap();
         assert!(grade_verdict(&c6, &v6).0);
+    }
+
+    #[test]
+    fn multicall_ctl_resolution() {
+        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/veerctl")), CtlMode::Veerctl);
+        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-ebpf-ctl")), CtlMode::LegacyEbpfCtl);
+        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-rca")), CtlMode::LegacyRca);
+        assert_eq!(resolve_ctl_invocation(Some("te-rca.exe")), CtlMode::LegacyRca);
     }
 }

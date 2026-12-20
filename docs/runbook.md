@@ -10,10 +10,10 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 
 ## 2. Deployment & Upgrades
 
-1. Cross-compile static `musl` binaries:
+1. Cross-compile static `musl` binaries (`veerd` and `veerctl`; legacy `te-*` names are transitional symlinks):
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-rca
+   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-rca
    ```
 2. Compile eBPF objects on a host with `clang` + `libbpf-dev`:
    ```bash
@@ -33,6 +33,8 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 systemctl is-active te-agent
 curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
+curl -s http://<NODE_MGMT_IP>:9186/v1/flex | jq .
+curl -s http://<NODE_MGMT_IP>:9186/v1/wg | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
 ip -n srv6-lab route show proto 199
