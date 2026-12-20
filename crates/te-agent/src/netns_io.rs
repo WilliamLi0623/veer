@@ -2,10 +2,11 @@
 #[cfg(target_os = "linux")]
 use crate::sbfd::enable_so_timestampns;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use te_common::{AdjConfig, NodeId};
+use te_common::{AdjConfig, NodeId, TransportId};
 use te_probe::netlink_stats::NetnsLinkStats;
 use tokio::net::UdpSocket;
 
@@ -66,42 +67,46 @@ pub(crate) fn check_iface_up(_sock: &UdpSocket, _ifname: &str) -> Option<bool> {
     Some(true)
 }
 
+pub(crate) type TransportSocketMap = BTreeMap<(NodeId, TransportId), std::net::UdpSocket>;
+
 #[cfg(target_os = "linux")]
 pub(crate) fn open_agent_netns_sockets(
     ns: &te_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
-) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+) -> Result<(TransportSocketMap, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
-    ns.run(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    ns.run(move || -> Result<(TransportSocketMap, NetnsLinkStats), String> {
         use std::os::unix::io::AsRawFd;
         let nl = NetnsLinkStats::open_in_current_netns()?;
         let mut socks = BTreeMap::new();
         for adj in &adjs_owned {
-            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-                .map_err(|e| format!("socket({}) failed: {e}", adj.iface))?;
-            s.set_reuse_address(true).map_err(|e| e.to_string())?;
-            s.set_nonblocking(true).map_err(|e| e.to_string())?;
-            let ifb = adj.iface.as_bytes();
-            if unsafe {
-                libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
-            } != 0
-            {
-                return Err(format!("SO_BINDTODEVICE({}) failed: {}", adj.iface, std::io::Error::last_os_error()));
+            for tx in adj.resolved_transports() {
+                let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                    .map_err(|e| format!("socket({}) failed: {e}", tx.iface))?;
+                s.set_reuse_address(true).map_err(|e| e.to_string())?;
+                s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let ifb = tx.iface.as_bytes();
+                if unsafe {
+                    libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
+                } != 0
+                {
+                    return Err(format!("SO_BINDTODEVICE({}) failed: {}", tx.iface, std::io::Error::last_os_error()));
+                }
+                let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
+                let _ = unsafe {
+                    libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &pmtu_do as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
+                };
+                let ttl_val: libc::c_int = 255;
+                let _ = unsafe {
+                    libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &ttl_val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
+                };
+                // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
+                let _ = enable_so_timestampns(s.as_raw_fd());
+                s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into())
+                    .map_err(|e| format!("bind({}) failed: {e}", tx.iface))?;
+                socks.insert((adj.peer_id, tx.id), s.into());
             }
-            let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
-            let _ = unsafe {
-                libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &pmtu_do as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
-            };
-            let ttl_val: libc::c_int = 255;
-            let _ = unsafe {
-                libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &ttl_val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
-            };
-            // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
-            let _ = enable_so_timestampns(s.as_raw_fd());
-            s.bind(&SocketAddr::V4(SocketAddrV4::new(adj.local_addr, probe_port)).into())
-                .map_err(|e| format!("bind({}) failed: {e}", adj.iface))?;
-            socks.insert(adj.peer_id, s.into());
         }
         Ok((socks, nl))
     })
@@ -112,15 +117,39 @@ pub(crate) fn open_agent_netns_sockets(
     _ns: &te_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
-) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+) -> Result<(TransportSocketMap, NetnsLinkStats), String> {
     let mut socks = BTreeMap::new();
     for adj in adjs {
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
-        s.set_nonblocking(true).map_err(|e| e.to_string())?;
-        s.bind(&SocketAddr::V4(SocketAddrV4::new(adj.local_addr, probe_port)).into()).map_err(|e| e.to_string())?;
-        socks.insert(adj.peer_id, s.into());
+        for tx in adj.resolved_transports() {
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+            s.set_nonblocking(true).map_err(|e| e.to_string())?;
+            s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into()).map_err(|e| e.to_string())?;
+            socks.insert((adj.peer_id, tx.id), s.into());
+        }
     }
     Ok((socks, NetnsLinkStats::open_in_current_netns()?))
+}
+
+/// Sends a control frame (LSA, FlexAlgo, EdgeAttr, WG-NAT, EdgeTransport) to `adj`,
+/// preferring primary transport 1 when up and falling back to the lowest-ID live transport.
+pub(crate) async fn send_control_to_peer(
+    adj: &AdjConfig,
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+    down_txs: &BTreeSet<(NodeId, TransportId)>,
+    wire: &[u8],
+) {
+    let resolved = adj.resolved_transports();
+    let chosen = resolved
+        .iter()
+        .find(|t| !down_txs.contains(&(adj.peer_id, t.id)))
+        .or_else(|| resolved.first());
+    if let Some(tx) = chosen {
+        if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
+            let _ = sock
+                .send_to(wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
+                .await;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

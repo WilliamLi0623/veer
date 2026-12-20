@@ -2,7 +2,9 @@
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
+use crate::netns_io::send_control_to_peer;
 use crate::shipper::EventShipperHandle;
+use crate::transport_runtime::TransportMeasurementTracker;
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
@@ -11,8 +13,8 @@ use te_common::{
     decode_packet_with_cache, decrement_edge_attr_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
     decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey,
-    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, LSA_FLAG_IFACE_DOWN,
-    LSA_FLAG_LINK_DOWN,
+    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, TransportId,
+    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
@@ -31,12 +33,14 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) boot_epoch: u64,
     pub(crate) key_cache: &'a mut NodeKeyCache,
     pub(crate) counters: &'a mut Counters,
-    pub(crate) incoming: &'a mut BTreeMap<NodeId, IncomingEdgeStats>,
+    pub(crate) incoming: &'a mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
-    pub(crate) mtu_states: &'a mut BTreeMap<NodeId, MtuState>,
+    pub(crate) down_tx_ifaces: &'a BTreeSet<(NodeId, TransportId)>,
+    pub(crate) mtu_states: &'a mut BTreeMap<(NodeId, TransportId), MtuState>,
+    pub(crate) tx_tracker: &'a mut TransportMeasurementTracker,
     pub(crate) adj_map: &'a BTreeMap<NodeId, AdjConfig>,
-    pub(crate) adj_sockets: &'a BTreeMap<NodeId, Arc<UdpSocket>>,
+    pub(crate) adj_sockets: &'a BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     pub(crate) lsa_db: &'a mut LsaDb,
     pub(crate) flex_rt: &'a mut FlexAlgoRuntime,
     pub(crate) wg_nat: &'a mut WgNatRuntime,
@@ -60,7 +64,13 @@ pub(crate) struct RxFrameCtx<'a> {
 
 /// N1: Single shared handler for all incoming probe, MTU-probe, EdgeLSA, and FlexAlgo frames
 /// (called from both the `rx_ch.recv()` arm and the `silent_wait_dur` drain loop).
-pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64, ctx: &mut RxFrameCtx<'_>) {
+pub(crate) async fn handle_rx_frame(
+    from_peer: NodeId,
+    from_tx: TransportId,
+    data: Vec<u8>,
+    rx_ns: i64,
+    ctx: &mut RxFrameCtx<'_>,
+) {
     let pkt = match decode_packet_with_cache(&data, ctx.psk, ctx.key_cache) {
         Ok(p) => p,
         Err(_) => {
@@ -74,9 +84,15 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 ctx.counters.auth_failures += 1;
                 return;
             }
+            if p.probe_tx_id != 0 && p.probe_tx_id != from_tx.get() {
+                ctx.counters.transport_id_mismatch += 1;
+                ctx.tx_tracker.record_mismatch(from_peer);
+                return;
+            }
+            ctx.tx_tracker.record_probe_active_tx(from_peer, p.active_tx_id);
             let st = ctx
                 .incoming
-                .entry(p.src)
+                .entry((p.src, from_tx))
                 .or_insert_with(|| IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms));
             let pr = st.epoch_resets;
             let ps = st.stale_epoch_drops;
@@ -100,11 +116,11 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 if was_down && !st.link_down {
                     ctx.silent_down_peers.remove(&p.src);
                 }
-                if st.check_fast_attack() {
+                if from_tx.is_primary() && st.check_fast_attack() {
                     *ctx.fast_attack_triggered = true;
                 }
             }
-            if st.epoch_resets > pr {
+            if from_tx.is_primary() && st.epoch_resets > pr {
                 *ctx.counters.peer_epoch_resets.entry(p.src).or_insert(0) += 1;
                 if !ctx.pending_reset_nodes.contains(&p.src) {
                     ctx.pending_reset_nodes.push(p.src);
@@ -116,18 +132,19 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 return;
             }
             if mp.is_ack {
-                if let Some(st) = ctx.mtu_states.get_mut(&mp.src) {
+                if let Some(st) = ctx.mtu_states.get_mut(&(mp.src, from_tx)) {
                     if st.on_ack(ctx.boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
-                        let adj = &ctx.adj_map[&mp.src];
-                        ctx.counters
-                            .adj_effective_mtu
-                            .insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
-                        ctx.counters
-                            .adj_mtu_verified
-                            .insert((adj.peer_id, adj.iface.clone()), st.verified);
+                        if let Some(tx) = ctx.adj_map.get(&mp.src).and_then(|a| a.transport_by_id(from_tx)) {
+                            ctx.counters
+                                .adj_effective_mtu
+                                .insert((mp.src, tx.iface.clone()), st.effective_mtu);
+                            ctx.counters
+                                .adj_mtu_verified
+                                .insert((mp.src, tx.iface), st.verified);
+                        }
                     }
                 }
-            } else if let Some(adj) = ctx.adj_map.get(&mp.src) {
+            } else if let Some(tx) = ctx.adj_map.get(&mp.src).and_then(|a| a.transport_by_id(from_tx)) {
                 let ack = MtuProbePacket {
                     is_ack: true,
                     src: ctx.cfg.probe.node_id,
@@ -138,9 +155,11 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                     echo_epoch: mp.boot_epoch,
                 };
                 if let Ok(wire) = encode_mtu_probe(&ack, ctx.psk) {
-                    let _ = ctx.adj_sockets[&mp.src]
-                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                        .await;
+                    if let Some(sock) = ctx.adj_sockets.get(&(mp.src, from_tx)) {
+                        let _ = sock
+                            .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
+                            .await;
+                    }
                 }
             }
         }
@@ -167,9 +186,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
                     for adj in &ctx.cfg.probe.adjacencies {
                         if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
-                            let _ = ctx.adj_sockets[&adj.peer_id]
-                                .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                .await;
+                            send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                         }
                     }
                 }
@@ -316,9 +333,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != fa.origin {
-                        let _ = ctx.adj_sockets[&adj.peer_id]
-                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                            .await;
+                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                     }
                 }
             }
@@ -335,9 +350,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != ea.origin {
-                        let _ = ctx.adj_sockets[&adj.peer_id]
-                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                            .await;
+                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                     }
                 }
             }
@@ -353,9 +366,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != eo.origin {
-                        let _ = ctx.adj_sockets[&adj.peer_id]
-                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                            .await;
+                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                     }
                 }
             }
@@ -419,9 +430,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != pc.origin {
-                        let _ = ctx.adj_sockets[&adj.peer_id]
-                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                            .await;
+                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                     }
                 }
             }

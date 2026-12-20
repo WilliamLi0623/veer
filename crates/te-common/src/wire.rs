@@ -167,6 +167,10 @@ pub struct ProbePacket {
     pub flags: u8,
     pub src: NodeId,
     pub dst: NodeId,
+    /// Sender's currently committed outbound active transport ID (`buf[6]`; 0 = legacy/primary).
+    pub active_tx_id: u8,
+    /// Transport ID carrying this probe packet (`buf[7]`; 0 = legacy/primary).
+    pub probe_tx_id: u8,
     pub boot_epoch: u64,
     pub seq: u64,
     pub tx_mono_raw_ns: i64,
@@ -332,7 +336,8 @@ pub fn encode_probe_with_key(pkt: &ProbePacket, key: &[u8; 32]) -> Result<[u8; P
     buf[1] = pkt.flags;
     buf[2..4].copy_from_slice(&pkt.src.get().to_be_bytes());
     buf[4..6].copy_from_slice(&pkt.dst.get().to_be_bytes());
-    buf[6..8].copy_from_slice(&0u16.to_be_bytes());
+    buf[6] = pkt.active_tx_id;
+    buf[7] = pkt.probe_tx_id;
     buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
     buf[16..24].copy_from_slice(&pkt.seq.to_be_bytes());
     buf[24..32].copy_from_slice(&pkt.tx_mono_raw_ns.to_be_bytes());
@@ -808,6 +813,8 @@ pub fn decode_packet_with_cache(
                 flags: buf[1],
                 src,
                 dst,
+                active_tx_id: buf[6],
+                probe_tx_id: buf[7],
                 boot_epoch,
                 seq,
                 tx_mono_raw_ns: i64::from_be_bytes(buf[24..32].try_into().unwrap()),
@@ -1158,6 +1165,8 @@ mod tests {
             flags: 0,
             src: NodeId::new(1).unwrap(),
             dst: NodeId::new(2).unwrap(),
+            active_tx_id: 0,
+            probe_tx_id: 0,
             boot_epoch: 1_766_160_000_000_001,
             seq: 42,
             tx_mono_raw_ns: 9_876_543_210_123_456,
@@ -1167,9 +1176,26 @@ mod tests {
         };
         let mut wire = encode_probe(&p, &psk).unwrap();
         assert_eq!(wire.len(), 72);
+        assert_eq!(wire[6..8], [0, 0]);
         assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::Probe(p));
         wire[20] ^= 1;
         assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
+
+        // v0.4.0 transport bytes in buf[6..8] round-trip and are MAC-protected.
+        let p_mt = ProbePacket {
+            active_tx_id: 2,
+            probe_tx_id: 3,
+            ..p
+        };
+        let mut wire_mt = encode_probe(&p_mt, &psk).unwrap();
+        assert_eq!(wire_mt[6], 2);
+        assert_eq!(wire_mt[7], 3);
+        assert_eq!(decode_packet(&wire_mt, &psk).unwrap(), Packet::Probe(p_mt));
+        wire_mt[6] ^= 1;
+        assert_eq!(decode_packet(&wire_mt, &psk), Err(WireError::BadAuth));
+        wire_mt[6] ^= 1;
+        wire_mt[7] ^= 1;
+        assert_eq!(decode_packet(&wire_mt, &psk), Err(WireError::BadAuth));
     }
 
     #[test]
@@ -1405,6 +1431,8 @@ mod tests {
                 flags: 0,
                 src: NodeId::new(id).unwrap(),
                 dst: NodeId::new(1).unwrap(),
+                active_tx_id: 0,
+                probe_tx_id: 0,
                 boot_epoch: 1,
                 seq: 1,
                 tx_mono_raw_ns: 0,
@@ -1423,6 +1451,8 @@ mod tests {
             flags: 0,
             src: good_src,
             dst: NodeId::new(1).unwrap(),
+            active_tx_id: 0,
+            probe_tx_id: 0,
             boot_epoch: 1,
             seq: 1,
             tx_mono_raw_ns: 0,

@@ -16,7 +16,7 @@ use crate::dataplane_sync::{
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
-    wait_shutdown_signal,
+    send_control_to_peer, wait_shutdown_signal,
 };
 use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
@@ -27,6 +27,7 @@ use crate::sbfd::{
     SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
 };
 use crate::shipper::spawn_event_shipper;
+use crate::transport_runtime::{residual_capacity_mbps, TransportMeasurementTracker};
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV4};
@@ -36,9 +37,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
-    AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    ObjectiveKind, ProbePacket, TeEvent, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN,
-    LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
+    ObjectiveKind, ProbePacket, TeEvent, TransportId, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT,
+    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -55,7 +56,7 @@ use te_probe::gauge::{
 };
 use te_probe::lsa::LsaDb;
 use te_probe::metrics::{Counters, TelemetrySnapshot};
-use te_probe::mtu::{run_mtu_probe_for_adj, MtuState};
+use te_probe::mtu::{run_mtu_probe_for_transport, MtuState};
 use te_probe::netlink_stats::AsyncNetnsLinkStats;
 use te_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
 use tokio::net::{TcpListener, UdpSocket};
@@ -164,24 +165,80 @@ fn collect_link_down_plans(
     plans
 }
 
+fn compute_silent_down_peers(
+    adjs: &[AdjConfig],
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    for adj in adjs {
+        let mut any_down = false;
+        let mut any_alive = false;
+        for tx in adj.resolved_transports() {
+            if let Some(st) = incoming.get(&(adj.peer_id, tx.id)) {
+                if st.link_down {
+                    any_down = true;
+                } else {
+                    any_alive = true;
+                }
+            }
+        }
+        if any_down && !any_alive {
+            out.insert(adj.peer_id);
+        }
+    }
+    out
+}
+
+fn scan_down_interfaces(
+    adjs: &[AdjConfig],
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+) -> (BTreeSet<NodeId>, BTreeSet<(NodeId, TransportId)>) {
+    let mut down_peers = BTreeSet::new();
+    let mut down_txs = BTreeSet::new();
+    for adj in adjs {
+        let resolved = adj.resolved_transports();
+        let mut down_cnt = 0usize;
+        for tx in &resolved {
+            if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
+                if check_iface_up(sock, &tx.iface) == Some(false) {
+                    down_txs.insert((adj.peer_id, tx.id));
+                    down_cnt += 1;
+                }
+            }
+        }
+        if !resolved.is_empty() && down_cnt == resolved.len() {
+            down_peers.insert(adj.peer_id);
+        }
+    }
+    (down_peers, down_txs)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_wg_nudges(
     peers: impl IntoIterator<Item = NodeId>,
     adj_map: &BTreeMap<NodeId, te_common::AdjConfig>,
-    adj_sockets: &BTreeMap<NodeId, Arc<UdpSocket>>,
-    tx_seq: &mut BTreeMap<NodeId, u64>,
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+    tx_seq: &mut BTreeMap<(NodeId, TransportId), u64>,
     my_id: NodeId,
     boot_epoch: u64,
     my_auth_key: &[u8; 32],
 ) {
     for peer_id in peers {
         if let Some(adj) = adj_map.get(&peer_id) {
-            let seq = tx_seq.entry(peer_id).or_insert(0);
+            let key = (peer_id, TransportId::PRIMARY);
+            let seq = tx_seq.entry(key).or_insert(0);
             *seq += 1;
+            let (active_tx_id, probe_tx_id) = if adj.has_extra_transports() {
+                (TransportId::PRIMARY.get(), TransportId::PRIMARY.get())
+            } else {
+                (0, 0)
+            };
             let pkt = ProbePacket {
                 flags: 0,
                 src: my_id,
                 dst: adj.peer_id,
+                active_tx_id,
+                probe_tx_id,
                 boot_epoch,
                 seq: *seq,
                 tx_mono_raw_ns: mono_raw_ns(),
@@ -190,9 +247,11 @@ async fn send_wg_nudges(
                 echo_dwell_ns: 0,
             };
             if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
-                let _ = adj_sockets[&peer_id]
-                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                    .await;
+                if let Some(sock) = adj_sockets.get(&key) {
+                    let _ = sock
+                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                        .await;
+                }
             }
         }
     }
@@ -203,10 +262,13 @@ async fn handle_fast_delay_triggers(
     fast_attack_triggered: bool,
     urgent_delay_lsa_rx: bool,
     cfg: &AgentConfig,
-    incoming: &BTreeMap<NodeId, IncomingEdgeStats>,
-    mtu_states: &BTreeMap<NodeId, MtuState>,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+    tx_tracker: &mut TransportMeasurementTracker,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
     prev_down_peers: &BTreeSet<NodeId>,
     silent_down_peers: &BTreeSet<NodeId>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     lsa_db: &LsaDb,
     attr_gen16: u16,
@@ -214,7 +276,7 @@ async fn handle_fast_delay_triggers(
     boot_epoch: u64,
     lsa_caps: u8,
     my_auth_key: &[u8; 32],
-    adj_sockets: &BTreeMap<NodeId, Arc<UdpSocket>>,
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     policies: &[PolicyRuntime],
     shadow_planner: &ShadowPlanner,
     effective_mode: ExecutionMode,
@@ -244,7 +306,7 @@ async fn handle_fast_delay_triggers(
         return;
     }
     let (fe, fobs, frtts) = build_snapshot_maps(
-        cfg, incoming, mtu_states, prev_down_peers, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
+        cfg, incoming, mtu_states, tx_tracker, active_outbound, prev_down_peers, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
     );
     if send_lsa && !fe.is_empty() {
         *last_delay_lsa_ns = now_fu;
@@ -260,7 +322,7 @@ async fn handle_fast_delay_triggers(
                 for wire in frags {
                     for adj in &cfg.probe.adjacencies {
                         if !all_d.contains(&adj.peer_id) {
-                            let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                            send_control_to_peer(adj, adj_sockets, down_tx_ifaces, &wire).await;
                         }
                     }
                 }
@@ -336,8 +398,10 @@ async fn handle_fast_delay_triggers(
 #[allow(clippy::too_many_arguments)]
 fn build_snapshot_maps(
     cfg: &AgentConfig,
-    incoming: &BTreeMap<NodeId, IncomingEdgeStats>,
-    mtu_states: &BTreeMap<NodeId, MtuState>,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+    tx_tracker: &mut TransportMeasurementTracker,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
     prev_down_peers: &BTreeSet<NodeId>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     lsa_db: &LsaDb,
@@ -349,28 +413,33 @@ fn build_snapshot_maps(
     let mut observations = BTreeMap::new();
     let mut indep_rtts = BTreeMap::new();
     for adj in &cfg.probe.adjacencies {
-        let Some(st) = incoming.get(&adj.peer_id) else { continue };
+        // Gauge isolation (P0): feed ONLY reference transport (PRIMARY) into global gauge and LSA.
+        let Some(st) = incoming.get(&(adj.peer_id, TransportId::PRIMARY)) else { continue };
         let Some(sn) = st.snapshot(now_ns) else { continue };
         if now_ns.saturating_sub(sn.last_rx_ns) > ttl_ns { continue; }
         if let Some(irtt) = sn.indep_rtt_ns {
             indep_rtts.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), irtt);
         }
-        let rx_used = last_iface_rx_mbps.get(&adj.iface).copied().unwrap_or(0.0);
-        let residual = (adj.capacity_mbps - rx_used).max(0.0);
-        let mtu_st = &mtu_states[&adj.peer_id];
+        let active_tx = active_outbound
+            .get(&adj.peer_id)
+            .copied()
+            .unwrap_or(TransportId::PRIMARY);
+        let residual = residual_capacity_mbps(adj, active_tx, last_iface_rx_mbps);
+        let (eff_mtu, mtu_ver) = tx_tracker.effective_logical_mtu(adj, mtu_states);
+        let all_silent = compute_silent_down_peers(std::slice::from_ref(adj), incoming).contains(&adj.peer_id);
         let mut flags = 0u16;
         if prev_down_peers.contains(&adj.peer_id) {
             flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-        } else if sn.link_down {
+        } else if all_silent {
             flags |= LSA_FLAG_LINK_DOWN;
         }
-        if mtu_st.verified { flags |= LSA_FLAG_MTU_VERIFIED; }
+        if mtu_ver { flags |= LSA_FLAG_MTU_VERIFIED; }
         observations.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), DirectedObservation {
             raw_offset_ns: sn.raw_offset_ns, baseline_offset_ns: sn.baseline_offset_ns,
             p95_offset_ns: sn.p95_offset_ns, jitter_ms: sn.jitter_ms,
             loss_short: sn.loss_short, loss_long: sn.loss_long,
             capacity_mbps: adj.capacity_mbps, residual_mbps: residual,
-            effective_mtu: mtu_st.effective_mtu, mtu_verified: mtu_st.verified,
+            effective_mtu: eff_mtu, mtu_verified: mtu_ver,
             link_down: (flags & LSA_FLAG_LINK_DOWN) != 0,
         });
         local_entries.push(EdgeLsaEntry {
@@ -382,7 +451,7 @@ fn build_snapshot_maps(
             loss_short_ppm: (sn.loss_short * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32,
             capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
             residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
-            effective_mtu: mtu_st.effective_mtu,
+            effective_mtu: eff_mtu,
             attr_gen16,
             indep_rtt_us: sn.indep_rtt_ns.map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
         });
@@ -664,10 +733,14 @@ pub(crate) fn run_agent(
     // non-init/non-self identity) so subsequent sockets and netlink reconnects have zero TOCTOU.
     let ns_handle = te_common::NetnsHandle::open_checked(&cfg.probe.netns)?;
 
-    // Build list of all interfaces we need indices for (sr0 + adj ifaces + mpls carrier ifaces).
+    // Build list of all interfaces we need indices for (sr0 + all transport ifaces + mpls carrier ifaces).
     let mut nl_ifaces: Vec<String> = vec![cfg.sr_dev.clone()];
     for adj in &cfg.probe.adjacencies {
-        nl_ifaces.push(adj.iface.clone());
+        for tx in adj.resolved_transports() {
+            if !nl_ifaces.contains(&tx.iface) {
+                nl_ifaces.push(tx.iface);
+            }
+        }
     }
     for m in cfg.mpls_neighbors.values() {
         if !nl_ifaces.contains(&m.iface) {
@@ -894,9 +967,9 @@ pub(crate) fn run_agent(
         .map_err(|e| format!("tokio init failed: {e}"))?;
 
     rt.block_on(async move {
-        let mut adj_sockets: BTreeMap<NodeId, Arc<UdpSocket>> = BTreeMap::new();
-        for (peer_id, std_s) in std_sockets {
-            adj_sockets.insert(peer_id, Arc::new(UdpSocket::from_std(std_s).map_err(|e| e.to_string())?));
+        let mut adj_sockets: BTreeMap<(NodeId, TransportId), Arc<UdpSocket>> = BTreeMap::new();
+        for (key, std_s) in std_sockets {
+            adj_sockets.insert(key, Arc::new(UdpSocket::from_std(std_s).map_err(|e| e.to_string())?));
         }
         let http_listener = TcpListener::bind(&cfg.probe.metrics_bind)
             .await
@@ -934,44 +1007,49 @@ pub(crate) fn run_agent(
         let shipper = spawn_event_shipper(cfg.victorialogs_url.clone(), cfg.event_log_path.clone());
 
         let rx_drops = Arc::new(AtomicU64::new(0));
-        let (rx_tx, mut rx_ch) = tokio::sync::mpsc::channel::<(NodeId, Vec<u8>, i64)>(256);
+        let (rx_tx, mut rx_ch) = tokio::sync::mpsc::channel::<(NodeId, TransportId, Vec<u8>, i64)>(256);
         for adj in &cfg.probe.adjacencies {
-            let sock = Arc::clone(&adj_sockets[&adj.peer_id]);
-            let tx = rx_tx.clone();
-            let drops = Arc::clone(&rx_drops);
-            let peer_id = adj.peer_id;
-            let expected_ip = adj.remote_addr;
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 9024];
-                loop {
-                    match recv_udp_with_kernel_ts(&sock, &mut buf).await {
-                        Ok((n, src, rx_ns)) => {
-                            if src.ip() != expected_ip { continue; }
-                            if tx.try_send((peer_id, buf[..n].to_vec(), rx_ns)).is_err() {
-                                drops.fetch_add(1, Ordering::Relaxed);
+            for tx_cfg in adj.resolved_transports() {
+                let sock = Arc::clone(&adj_sockets[&(adj.peer_id, tx_cfg.id)]);
+                let tx = rx_tx.clone();
+                let drops = Arc::clone(&rx_drops);
+                let peer_id = adj.peer_id;
+                let tx_id = tx_cfg.id;
+                let expected_ip = tx_cfg.remote_addr;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 9024];
+                    loop {
+                        match recv_udp_with_kernel_ts(&sock, &mut buf).await {
+                            Ok((n, src, rx_ns)) => {
+                                if src.ip() != expected_ip { continue; }
+                                if tx.try_send((peer_id, tx_id, buf[..n].to_vec(), rx_ns)).is_err() {
+                                    drops.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         }
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
                     }
-                }
-            });
+                });
+            }
         }
         drop(rx_tx);
 
         let mut node_names = BTreeMap::new();
         node_names.insert(cfg.probe.node_id, cfg.probe.node_name.clone());
         let mut adj_map = BTreeMap::new();
-        let mut mtu_states = BTreeMap::new();
+        let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut counters = Counters::default();
         for adj in &cfg.probe.adjacencies {
             node_names.insert(adj.peer_id, adj.peer_name.clone());
             adj_map.insert(adj.peer_id, adj.clone());
-            mtu_states.insert(adj.peer_id, MtuState::new(adj.configured_mtu));
-            counters.adj_configured_mtu.insert((adj.peer_id, adj.iface.clone()), adj.configured_mtu);
-            counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), 1280);
-            counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), false);
+            for tx_cfg in adj.resolved_transports() {
+                mtu_states.insert((adj.peer_id, tx_cfg.id), MtuState::new(tx_cfg.configured_mtu));
+                counters.adj_configured_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), tx_cfg.configured_mtu);
+                counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), 1280);
+                counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), false);
+            }
         }
 
         let mut policies: Vec<PolicyRuntime> = cfg
@@ -1010,8 +1088,16 @@ pub(crate) fn run_agent(
             })
             .collect();
 
-        let mut incoming: BTreeMap<NodeId, IncomingEdgeStats> = BTreeMap::new();
-        let mut tx_seq: BTreeMap<NodeId, u64> = BTreeMap::new();
+        let mut incoming: BTreeMap<(NodeId, TransportId), IncomingEdgeStats> = BTreeMap::new();
+        let mut tx_seq: BTreeMap<(NodeId, TransportId), u64> = BTreeMap::new();
+        let mut down_tx_ifaces: BTreeSet<(NodeId, TransportId)> = BTreeSet::new();
+        let mut tx_tracker = TransportMeasurementTracker::default();
+        let active_outbound: BTreeMap<NodeId, TransportId> = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .map(|a| (a.peer_id, TransportId::PRIMARY))
+            .collect();
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
@@ -1382,7 +1468,7 @@ pub(crate) fn run_agent(
                     let mut urgent_delay_lsa_rx = false;
                     let prev_ev_gen = events_gen;
                     for _ in 0..256 {
-                        let Ok((from_peer, data, rx_ns)) = rx_ch.try_recv() else { break };
+                        let Ok((from_peer, from_tx, data, rx_ns)) = rx_ch.try_recv() else { break };
                         let mut rctx = RxFrameCtx {
                             cfg: &cfg,
                             psk: &psk,
@@ -1392,7 +1478,9 @@ pub(crate) fn run_agent(
                             incoming: &mut incoming,
                             silent_down_peers: &mut silent_down_peers,
                             prev_down_peers: &prev_down_peers,
+                            down_tx_ifaces: &down_tx_ifaces,
                             mtu_states: &mut mtu_states,
+                            tx_tracker: &mut tx_tracker,
                             adj_map: &adj_map,
                             adj_sockets: &adj_sockets,
                             lsa_db: &mut lsa_db,
@@ -1415,14 +1503,15 @@ pub(crate) fn run_agent(
                             urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                             allow_writes,
                         };
-                        handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
+                        handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
                     }
                     if events_gen != prev_ev_gen {
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
-                        &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
+                        &mut tx_tracker, &active_outbound,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
                         &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -1445,15 +1534,20 @@ pub(crate) fn run_agent(
                     if now_i < probe_stall_grace_until_ns {
                         continue;
                     }
-                    let mut newly_silent = Vec::new();
+                    let prev_silent = silent_down_peers.clone();
                     for adj in &cfg.probe.adjacencies {
-                        if let Some(st) = incoming.get_mut(&adj.peer_id) {
-                            if st.check_silent_timeout(now_i, probe_silent_thr_ns) {
-                                newly_silent.push(adj.peer_id);
+                        for tx_cfg in adj.resolved_transports() {
+                            if let Some(st) = incoming.get_mut(&(adj.peer_id, tx_cfg.id)) {
+                                st.check_silent_timeout(now_i, probe_silent_thr_ns);
                             }
                         }
                     }
-                    silent_down_peers = incoming.iter().filter(|(_, st)| st.link_down).map(|(&id, _)| id).collect();
+                    silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    let newly_silent: Vec<NodeId> = silent_down_peers
+                        .iter()
+                        .copied()
+                        .filter(|pid| !prev_silent.contains(pid))
+                        .collect();
                     if !newly_silent.is_empty() {
                         topology_gen = topology_gen.wrapping_add(1);
                         let mut all_down = prev_down_peers.clone();
@@ -1505,7 +1599,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !all_down.contains(&adj.peer_id) {
-                                                    let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                                                    send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                                                 }
                                             }
                                         }
@@ -1538,7 +1632,11 @@ pub(crate) fn run_agent(
                     let mut all_down = prev_down_peers.clone();
                     for pid in &silent_down_peers { all_down.insert(*pid); }
                     let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
-                    let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
+                    let all_mtus_verified = cfg
+                        .probe
+                        .adjacencies
+                        .iter()
+                        .all(|a| mtu_states[&(a.peer_id, TransportId::PRIMARY)].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
                     if effective_mode == ExecutionMode::Observe {
                         continue;
@@ -1740,7 +1838,7 @@ pub(crate) fn run_agent(
                         events_gen = events_gen.wrapping_add(1);
                     }
                 }
-                Some((from_peer, data, rx_ns)) = rx_ch.recv() => {
+                Some((from_peer, from_tx, data, rx_ns)) = rx_ch.recv() => {
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
                     let prev_ev_gen = events_gen;
@@ -1753,7 +1851,9 @@ pub(crate) fn run_agent(
                         incoming: &mut incoming,
                         silent_down_peers: &mut silent_down_peers,
                         prev_down_peers: &prev_down_peers,
+                        down_tx_ifaces: &down_tx_ifaces,
                         mtu_states: &mut mtu_states,
+                        tx_tracker: &mut tx_tracker,
                         adj_map: &adj_map,
                         adj_sockets: &adj_sockets,
                         lsa_db: &mut lsa_db,
@@ -1776,13 +1876,14 @@ pub(crate) fn run_agent(
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                         allow_writes,
                     };
-                    handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
+                    handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
                     if events_gen != prev_ev_gen {
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
-                        &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
+                        &mut tx_tracker, &active_outbound,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
                         &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -1815,12 +1916,8 @@ pub(crate) fn run_agent(
                     std::future::pending::<()>().await;
                 } => {
                     // P0-2: Immediate RTMGRP_LINK event -> re-check watched interfaces right away!
-                    let mut down_now = BTreeSet::new();
-                    for adj in &cfg.probe.adjacencies {
-                        if check_iface_up(&adj_sockets[&adj.peer_id], &adj.iface) == Some(false) {
-                            down_now.insert(adj.peer_id);
-                        }
-                    }
+                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    down_tx_ifaces = down_tx_now;
                     if down_now != prev_down_peers {
                         let newly_down: Vec<NodeId> = down_now.iter().copied().filter(|pid| !prev_down_peers.contains(pid)).collect();
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
@@ -1876,7 +1973,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
-                                                    let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                                                    send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                                                 }
                                             }
                                         }
@@ -1889,13 +1986,8 @@ pub(crate) fn run_agent(
                     }
                 }
                 _ = link_watch_tick.tick() => {
-                    let mut down_now = BTreeSet::new();
-                    for adj in &cfg.probe.adjacencies {
-                        // Only treat explicit false as down (ignore transient ioctl error — Mythos M3).
-                        if check_iface_up(&adj_sockets[&adj.peer_id], &adj.iface) == Some(false) {
-                            down_now.insert(adj.peer_id);
-                        }
-                    }
+                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    down_tx_ifaces = down_tx_now;
                     if down_now != prev_down_peers {
                         let newly_down: Vec<NodeId> = down_now.iter().copied().filter(|pid| !prev_down_peers.contains(pid)).collect();
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
@@ -1954,9 +2046,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
-                                                    let _ = adj_sockets[&adj.peer_id]
-                                                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                                        .await;
+                                                    send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                                                 }
                                             }
                                         }
@@ -1983,34 +2073,62 @@ pub(crate) fn run_agent(
                         probe_stall_grace_until_ns = (p_now as i64).saturating_add(probe_silent_thr_ns);
                     }
                     for adj in &cfg.probe.adjacencies {
-                        let next_seq = tx_seq.get(&adj.peer_id).copied().unwrap_or(0) + 1;
-                        let now_tx = mono_raw_ns();
-                        let (echo_epoch, echo_seq, echo_dwell) = incoming
+                        let has_extra = adj.has_extra_transports();
+                        let active_id = active_outbound
                             .get(&adj.peer_id)
-                            .filter(|s| s.last_seq > 0 && s.peer_epoch > 0)
-                            .map(|s| (s.peer_epoch, s.last_seq, now_tx.saturating_sub(s.last_packet_rx_raw_ns).max(0) as u64))
-                            .unwrap_or((0, 0, 0));
-                        let pkt = ProbePacket {
-                            flags: 0, src: cfg.probe.node_id, dst: adj.peer_id, boot_epoch,
-                            seq: next_seq, tx_mono_raw_ns: now_tx,
-                            echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
-                        };
-                        if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                            if adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await.is_ok() {
-                                tx_seq.insert(adj.peer_id, next_seq);
-                                incoming.entry(adj.peer_id)
-                                    .or_insert_with(|| IncomingEdgeStats::new(cfg.probe.ewma_alpha, cfg.probe.probe_interval_ms))
-                                    .record_tx(next_seq, now_tx);
+                            .copied()
+                            .unwrap_or(TransportId::PRIMARY);
+                        for tx_cfg in adj.resolved_transports() {
+                            let key = (adj.peer_id, tx_cfg.id);
+                            let next_seq = tx_seq.get(&key).copied().unwrap_or(0) + 1;
+                            let now_tx = mono_raw_ns();
+                            let (echo_epoch, echo_seq, echo_dwell) = incoming
+                                .get(&key)
+                                .filter(|s| s.last_seq > 0 && s.peer_epoch > 0)
+                                .map(|s| (s.peer_epoch, s.last_seq, now_tx.saturating_sub(s.last_packet_rx_raw_ns).max(0) as u64))
+                                .unwrap_or((0, 0, 0));
+                            let (active_tx_id, probe_tx_id) = if has_extra {
+                                (active_id.get(), tx_cfg.id.get())
+                            } else {
+                                (0, 0)
+                            };
+                            let pkt = ProbePacket {
+                                flags: 0, src: cfg.probe.node_id, dst: adj.peer_id,
+                                active_tx_id, probe_tx_id,
+                                boot_epoch, seq: next_seq, tx_mono_raw_ns: now_tx,
+                                echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
+                            };
+                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                                if adj_sockets[&key].send_to(&wire, SocketAddrV4::new(tx_cfg.remote_addr, tx_cfg.remote_port)).await.is_ok() {
+                                    tx_seq.insert(key, next_seq);
+                                    incoming.entry(key)
+                                        .or_insert_with(|| IncomingEdgeStats::new(cfg.probe.ewma_alpha, cfg.probe.probe_interval_ms))
+                                        .record_tx(next_seq, now_tx);
+                                }
                             }
                         }
                     }
                 }
                 _ = mtu_tick.tick() => {
                     for adj in &cfg.probe.adjacencies {
-                        let st = mtu_states.get_mut(&adj.peer_id).unwrap();
-                        run_mtu_probe_for_adj(&adj_sockets[&adj.peer_id], cfg.probe.node_id, boot_epoch, &psk, adj, st, &mut mtu_seq).await;
-                        counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
-                        counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), st.verified);
+                        for tx_cfg in adj.resolved_transports() {
+                            let key = (adj.peer_id, tx_cfg.id);
+                            let st = mtu_states.get_mut(&key).unwrap();
+                            run_mtu_probe_for_transport(
+                                &adj_sockets[&key],
+                                cfg.probe.node_id,
+                                adj.peer_id,
+                                tx_cfg.remote_addr,
+                                tx_cfg.remote_port,
+                                boot_epoch,
+                                &psk,
+                                st,
+                                &mut mtu_seq,
+                            )
+                            .await;
+                            counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
+                            counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
+                        }
                     }
                 }
                 _ = sec_tick.tick() => {
@@ -2032,11 +2150,25 @@ pub(crate) fn run_agent(
                     }
                     if startup_ticks <= 12 && startup_ticks.is_multiple_of(2) {
                         for adj in &cfg.probe.adjacencies {
-                            let st = mtu_states.get_mut(&adj.peer_id).unwrap();
-                            if !st.verified {
-                                run_mtu_probe_for_adj(&adj_sockets[&adj.peer_id], cfg.probe.node_id, boot_epoch, &psk, adj, st, &mut mtu_seq).await;
-                                counters.adj_effective_mtu.insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
-                                counters.adj_mtu_verified.insert((adj.peer_id, adj.iface.clone()), st.verified);
+                            for tx_cfg in adj.resolved_transports() {
+                                let key = (adj.peer_id, tx_cfg.id);
+                                let st = mtu_states.get_mut(&key).unwrap();
+                                if !st.verified {
+                                    run_mtu_probe_for_transport(
+                                        &adj_sockets[&key],
+                                        cfg.probe.node_id,
+                                        adj.peer_id,
+                                        tx_cfg.remote_addr,
+                                        tx_cfg.remote_port,
+                                        boot_epoch,
+                                        &psk,
+                                        st,
+                                        &mut mtu_seq,
+                                    )
+                                    .await;
+                                    counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
+                                    counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
+                                }
                             }
                         }
                     }
@@ -2046,9 +2178,11 @@ pub(crate) fn run_agent(
                     let rate_ts_ns = if stats_ts_ns > 0 { stats_ts_ns } else { now_ns };
                     let mut iface_rx_mbps = BTreeMap::new();
                     for adj in &cfg.probe.adjacencies {
-                        if let Some(&(rx_b, _)) = link_bytes.get(&adj.iface) {
-                            let r = rate_trackers.entry(adj.iface.clone()).or_default().update(rx_b, rate_ts_ns);
-                            iface_rx_mbps.insert(adj.iface.clone(), r);
+                        for tx_cfg in adj.resolved_transports() {
+                            if let Some(&(rx_b, _)) = link_bytes.get(&tx_cfg.iface) {
+                                let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(rx_b, rate_ts_ns);
+                                iface_rx_mbps.insert(tx_cfg.iface, r);
+                            }
                         }
                     }
                     last_iface_rx_mbps = iface_rx_mbps.clone();
@@ -2058,13 +2192,28 @@ pub(crate) fn run_agent(
                     let mut indep_rtts = BTreeMap::new();
                     let mut tick_deltas = BTreeMap::new();
                     let ttl_ns = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
-                    let mut any_newly_down = false;
+                    let prev_silent_sec = silent_down_peers.clone();
+
+                    for st in incoming.values_mut() {
+                        st.tick_1s(now_ns);
+                    }
+                    silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    let any_newly_down = silent_down_peers.iter().any(|pid| !prev_silent_sec.contains(pid));
+                    let transport_snaps = tx_tracker.update_and_build_snapshots(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        &mtu_states,
+                        &down_tx_ifaces,
+                        &iface_rx_mbps,
+                        &active_outbound,
+                        cfg.probe.ewma_alpha,
+                        now_ns,
+                        ttl_ns,
+                    );
 
                     for adj in &cfg.probe.adjacencies {
-                        let Some(st) = incoming.get_mut(&adj.peer_id) else { continue };
-                        let was_down = st.link_down;
-                        st.tick_1s(now_ns);
-                        if !was_down && st.link_down { any_newly_down = true; }
+                        // Gauge isolation (P0): feed ONLY reference transport (PRIMARY) into global gauge and LSA.
+                        let Some(st) = incoming.get(&(adj.peer_id, TransportId::PRIMARY)) else { continue };
                         let Some(sn) = st.snapshot(now_ns) else { continue };
                         if now_ns.saturating_sub(sn.last_rx_ns) > ttl_ns { continue; }
                         if let Some(td) = st.last_tick_delta_ns {
@@ -2073,23 +2222,26 @@ pub(crate) fn run_agent(
                         if let Some(irtt) = sn.indep_rtt_ns {
                             indep_rtts.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), irtt);
                         }
-                        let rx_used = iface_rx_mbps.get(&adj.iface).copied().unwrap_or(0.0);
-                        let residual = (adj.capacity_mbps - rx_used).max(0.0);
-                        let mtu_st = &mtu_states[&adj.peer_id];
+                        let active_tx = active_outbound
+                            .get(&adj.peer_id)
+                            .copied()
+                            .unwrap_or(TransportId::PRIMARY);
+                        let residual = residual_capacity_mbps(adj, active_tx, &iface_rx_mbps);
+                        let (eff_mtu, mtu_ver) = tx_tracker.effective_logical_mtu(adj, &mtu_states);
                         let mut flags = 0u16;
                         if prev_down_peers.contains(&adj.peer_id) {
                             flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-                        } else if sn.link_down {
+                        } else if silent_down_peers.contains(&adj.peer_id) {
                             flags |= LSA_FLAG_LINK_DOWN;
                         }
-                        if mtu_st.verified { flags |= LSA_FLAG_MTU_VERIFIED; }
+                        if mtu_ver { flags |= LSA_FLAG_MTU_VERIFIED; }
 
                         observations.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), DirectedObservation {
                             raw_offset_ns: sn.raw_offset_ns, baseline_offset_ns: sn.baseline_offset_ns,
                             p95_offset_ns: sn.p95_offset_ns, jitter_ms: sn.jitter_ms,
                             loss_short: sn.loss_short, loss_long: sn.loss_long,
                             capacity_mbps: adj.capacity_mbps, residual_mbps: residual,
-                            effective_mtu: mtu_st.effective_mtu, mtu_verified: mtu_st.verified,
+                            effective_mtu: eff_mtu, mtu_verified: mtu_ver,
                             link_down: (flags & LSA_FLAG_LINK_DOWN) != 0,
                         });
                         local_entries.push(EdgeLsaEntry {
@@ -2101,7 +2253,7 @@ pub(crate) fn run_agent(
                             loss_short_ppm: (sn.loss_short * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32,
                             capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
-                            effective_mtu: mtu_st.effective_mtu,
+                            effective_mtu: eff_mtu,
                             attr_gen16: flex_rt.local_attr_gen16(&cfg),
                             indep_rtt_us: sn.indep_rtt_ns.map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
                         });
@@ -2161,9 +2313,7 @@ pub(crate) fn run_agent(
                             Ok(frags) => {
                                 for wire in frags {
                                     for adj in &cfg.probe.adjacencies {
-                                        let _ = adj_sockets[&adj.peer_id]
-                                            .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                            .await;
+                                        send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                                     }
                                 }
                             }
@@ -2172,7 +2322,6 @@ pub(crate) fn run_agent(
                     }
 
                     let t_gauge_start = Instant::now();
-                    silent_down_peers = incoming.iter().filter(|(_, st)| st.link_down).map(|(&id, _)| id).collect();
                     let mut all_down_now = prev_down_peers.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
                     let mut sbfd_pri_failed_vec = vec![false; policies.len()];
@@ -2273,7 +2422,11 @@ pub(crate) fn run_agent(
 
                     // Startup convergence gate (Mythos C3): protect pre-existing kernel routes until
                     // all adjacencies verify MTU (or 8s grace expires).
-                    let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
+                    let all_mtus_verified = cfg
+                        .probe
+                        .adjacencies
+                        .iter()
+                        .all(|a| mtu_states[&(a.peer_id, TransportId::PRIMARY)].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
 
                     // Orphan route, rule, and nexthop cleanup once converged (Apply mode only)!
@@ -2326,7 +2479,7 @@ pub(crate) fn run_agent(
                                                 .iter()
                                                 .map(|a| {
                                                     mtu_states
-                                                        .get(&a.peer_id)
+                                                        .get(&(a.peer_id, TransportId::PRIMARY))
                                                         .filter(|m| m.verified)
                                                         .map(|m| m.effective_mtu)
                                                         .unwrap_or(a.configured_mtu)
@@ -2417,7 +2570,7 @@ pub(crate) fn run_agent(
                                             .iter()
                                             .map(|a| {
                                                 mtu_states
-                                                    .get(&a.peer_id)
+                                                    .get(&(a.peer_id, TransportId::PRIMARY))
                                                     .filter(|m| m.verified)
                                                     .map(|m| m.effective_mtu)
                                                     .unwrap_or(a.configured_mtu)
@@ -2737,9 +2890,7 @@ pub(crate) fn run_agent(
                         );
                         for wire in outbound {
                             for adj in &cfg.probe.adjacencies {
-                                let _ = adj_sockets[&adj.peer_id]
-                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                    .await;
+                                send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                             }
                         }
                         let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan(
@@ -2782,9 +2933,7 @@ pub(crate) fn run_agent(
                         wg_out.extend(punch_out);
                         for wire in wg_out {
                             for adj in &cfg.probe.adjacencies {
-                                let _ = adj_sockets[&adj.peer_id]
-                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                    .await;
+                                send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
                             }
                         }
                         send_wg_nudges(
@@ -2865,6 +3014,7 @@ pub(crate) fn run_agent(
                         node_names: node_names.clone(),
                         solution,
                         counters: counters.clone(),
+                        transports: transport_snaps,
                     };
                     let shadow_risk_scores: Vec<((u16, u16), f64)> = if cfg.shadow_risk_logging {
                         last_solution

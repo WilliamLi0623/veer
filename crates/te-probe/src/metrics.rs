@@ -14,6 +14,7 @@ pub struct Counters {
     pub auth_failures: u64,
     pub replay_drops: u64,
     pub stale_epoch_drops: u64,
+    pub transport_id_mismatch: u64,
     pub cycle_inconsistencies: u64,
     pub cycle_inconsistencies_raw: u64,
     pub peer_epoch_resets: BTreeMap<NodeId, u64>,
@@ -21,6 +22,32 @@ pub struct Counters {
     pub adj_configured_mtu: BTreeMap<(NodeId, String), u16>,
     pub adj_effective_mtu: BTreeMap<(NodeId, String), u16>,
     pub adj_mtu_verified: BTreeMap<(NodeId, String), bool>,
+}
+
+/// Per-transport measurement snapshot for multi-transport adjacencies (v0.4.0).
+#[derive(Debug, Clone, Serialize)]
+pub struct TransportMetricSnapshot {
+    pub peer_id: u16,
+    pub peer_name: String,
+    pub transport_id: u8,
+    pub transport_name: String,
+    pub iface: String,
+    pub underlay: String,
+    pub is_reference: bool,
+    pub active_outbound: bool,
+    pub delta_ms_vs_ref: Option<f64>,
+    pub jitter_ms: f64,
+    pub loss_short: f64,
+    pub loss_long: f64,
+    pub indep_rtt_ms: Option<f64>,
+    pub asymmetry_divergence_ms: Option<f64>,
+    pub effective_mtu: u16,
+    pub mtu_verified: bool,
+    pub rx_mbps: f64,
+    pub link_down: bool,
+    pub iface_down: bool,
+    pub peer_reported_active_tx: u8,
+    pub mismatch_fallback: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -31,6 +58,7 @@ pub struct TelemetrySnapshot {
     pub node_names: BTreeMap<NodeId, String>,
     pub solution: Option<GaugeSolution>,
     pub counters: Counters,
+    pub transports: Vec<TransportMetricSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +74,8 @@ struct GraphJson {
     nodes: Vec<GraphNodeJson>,
     edges: Vec<GraphEdgeJson>,
     cycles: Vec<GraphCycleJson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transports: Vec<TransportMetricSnapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +143,11 @@ pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool
         out,
         "# HELP te_stale_epoch_drops_total Dropped packets carrying an older boot_epoch.\n# TYPE te_stale_epoch_drops_total counter\nte_stale_epoch_drops_total {}",
         snap.counters.stale_epoch_drops
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_transport_id_mismatch_total Dropped probes whose wire transport ID mismatched the receiving socket.\n# TYPE te_transport_id_mismatch_total counter\nte_transport_id_mismatch_total {}",
+        snap.counters.transport_id_mismatch
     );
     let _ = writeln!(
         out,
@@ -263,6 +298,87 @@ pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool
         }
     }
 
+    if !snap.transports.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_delta_ms Clock-free one-way delay delta relative to reference transport in ms.\n# TYPE te_transport_delta_ms gauge"
+        );
+        for t in &snap.transports {
+            if let Some(d) = t.delta_ms_vs_ref {
+                let _ = writeln!(
+                    out,
+                    "te_transport_delta_ms{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {d:.4}",
+                    t.peer_id, t.transport_id, t.iface, t.underlay
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_jitter_ms Per-transport RFC 3550 one-way jitter in ms.\n# TYPE te_transport_jitter_ms gauge"
+        );
+        for t in &snap.transports {
+            let _ = writeln!(
+                out,
+                "te_transport_jitter_ms{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {:.4}",
+                t.peer_id, t.transport_id, t.iface, t.underlay, t.jitter_ms
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_loss_short_ratio Per-transport short-window one-way loss ratio.\n# TYPE te_transport_loss_short_ratio gauge"
+        );
+        for t in &snap.transports {
+            let _ = writeln!(
+                out,
+                "te_transport_loss_short_ratio{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {:.6}",
+                t.peer_id, t.transport_id, t.iface, t.underlay, t.loss_short
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_asymmetry_divergence_ms Exact clock-free asymmetry divergence (target^ref - target^k) in ms.\n# TYPE te_transport_asymmetry_divergence_ms gauge"
+        );
+        for t in &snap.transports {
+            if let Some(div) = t.asymmetry_divergence_ms {
+                let _ = writeln!(
+                    out,
+                    "te_transport_asymmetry_divergence_ms{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {div:.4}",
+                    t.peer_id, t.transport_id, t.iface, t.underlay
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_active 1 if this transport is the active outbound selection for the peer.\n# TYPE te_transport_active gauge"
+        );
+        for t in &snap.transports {
+            let _ = writeln!(
+                out,
+                "te_transport_active{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {}",
+                t.peer_id,
+                t.transport_id,
+                t.iface,
+                t.underlay,
+                u8::from(t.active_outbound)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP te_transport_link_down 1 if this transport is down (silent or carrier down).\n# TYPE te_transport_link_down gauge"
+        );
+        for t in &snap.transports {
+            let _ = writeln!(
+                out,
+                "te_transport_link_down{{peer=\"{}\",transport=\"{}\",iface=\"{}\",underlay=\"{}\"}} {}",
+                t.peer_id,
+                t.transport_id,
+                t.iface,
+                t.underlay,
+                u8::from(t.link_down || t.iface_down)
+            );
+        }
+    }
+
     out
 }
 
@@ -337,6 +453,7 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
         nodes,
         edges,
         cycles,
+        transports: snap.transports.clone(),
     };
     serde_json::to_string(&g).unwrap_or_else(|_| "{}".to_string())
 }
@@ -415,5 +532,57 @@ pub async fn serve_http(
             })
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_metrics_omitted_when_empty_and_rendered_when_present() {
+        let mut snap = TelemetrySnapshot {
+            node_id: 1,
+            node_name: "a".to_string(),
+            boot_epoch: 1,
+            ..Default::default()
+        };
+        let prom0 = render_prometheus(&snap);
+        assert!(prom0.contains("te_transport_id_mismatch_total 0"));
+        assert!(!prom0.contains("te_transport_delta_ms"));
+        let g0 = render_graph_json(&snap);
+        assert!(!g0.contains("\"transports\""));
+
+        snap.counters.transport_id_mismatch = 2;
+        snap.transports.push(TransportMetricSnapshot {
+            peer_id: 2,
+            peer_name: "b".to_string(),
+            transport_id: 2,
+            transport_name: "v6".to_string(),
+            iface: "wg-b-6".to_string(),
+            underlay: "ipv6".to_string(),
+            is_reference: false,
+            active_outbound: false,
+            delta_ms_vs_ref: Some(-4.5),
+            jitter_ms: 0.3,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            indep_rtt_ms: Some(36.0),
+            asymmetry_divergence_ms: Some(2.5),
+            effective_mtu: 1400,
+            mtu_verified: true,
+            rx_mbps: 12.5,
+            link_down: false,
+            iface_down: false,
+            peer_reported_active_tx: 1,
+            mismatch_fallback: false,
+        });
+        let prom1 = render_prometheus(&snap);
+        assert!(prom1.contains("te_transport_id_mismatch_total 2"));
+        assert!(prom1.contains("te_transport_delta_ms{peer=\"2\",transport=\"2\",iface=\"wg-b-6\",underlay=\"ipv6\"} -4.5000"));
+        assert!(prom1.contains("te_transport_asymmetry_divergence_ms{peer=\"2\",transport=\"2\",iface=\"wg-b-6\",underlay=\"ipv6\"} 2.5000"));
+        let g1 = render_graph_json(&snap);
+        assert!(g1.contains("\"transports\""));
+        assert!(g1.contains("\"wg-b-6\""));
     }
 }

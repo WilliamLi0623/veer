@@ -121,17 +121,20 @@ impl MtuState {
     }
 }
 
-pub async fn run_mtu_probe_for_adj(
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mtu_probe_for_transport(
     sock: &UdpSocket,
     my_id: NodeId,
+    peer_id: NodeId,
+    remote_addr: std::net::Ipv4Addr,
+    remote_port: u16,
     boot_epoch: u64,
     psk: &[u8; 32],
-    adj: &AdjConfig,
     st: &mut MtuState,
     seq_counter: &mut u32,
 ) {
     st.on_miss();
-    let target = SocketAddrV4::new(adj.remote_addr, adj.remote_port);
+    let target = SocketAddrV4::new(remote_addr, remote_port);
     let mut candidate = st.next_probe_l3_mtu();
 
     // Up to 24 local EMSGSIZE binary-search steps within a single round (pure local errors,
@@ -143,7 +146,7 @@ pub async fn run_mtu_probe_for_adj(
         let pkt = MtuProbePacket {
             is_ack: false,
             src: my_id,
-            dst: adj.peer_id,
+            dst: peer_id,
             boot_epoch,
             seq: *seq_counter,
             probe_size: payload_len,
@@ -168,6 +171,29 @@ pub async fn run_mtu_probe_for_adj(
             Err(_) => return,
         }
     }
+}
+
+pub async fn run_mtu_probe_for_adj(
+    sock: &UdpSocket,
+    my_id: NodeId,
+    boot_epoch: u64,
+    psk: &[u8; 32],
+    adj: &AdjConfig,
+    st: &mut MtuState,
+    seq_counter: &mut u32,
+) {
+    run_mtu_probe_for_transport(
+        sock,
+        my_id,
+        adj.peer_id,
+        adj.remote_addr,
+        adj.remote_port,
+        boot_epoch,
+        psk,
+        st,
+        seq_counter,
+    )
+    .await;
 }
 
 pub fn _unused_map(_: &BTreeMap<NodeId, MtuState>) {}
