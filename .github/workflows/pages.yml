@@ -106,19 +106,33 @@ jobs:
             sleep 0.25
           done
 
-          echo "--- Debian 13 (APT) ---"
+          echo "--- Debian 13 (APT -> DEB822 .sources) ---"
           docker run --rm --network host debian:13-slim sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            test -f /etc/apt/sources.list.d/veer.sources
+            test ! -e /etc/apt/sources.list.d/veer.list
             veerd --version && veerctl --version
           '
 
-          echo "--- Ubuntu 26.04 LTS (APT) ---"
+          echo "--- Ubuntu 26.04 LTS (APT -> DEB822 .sources) ---"
           docker run --rm --network host ubuntu:26.04 sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            test -f /etc/apt/sources.list.d/veer.sources
+            test ! -e /etc/apt/sources.list.d/veer.list
+            veerd --version && veerctl --version
+          '
+
+          echo "--- Ubuntu 22.04 LTS (APT -> classic .list fallback) ---"
+          docker run --rm --network host ubuntu:22.04 sh -eu -c '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
+            test -f /etc/apt/sources.list.d/veer.list
+            test ! -e /etc/apt/sources.list.d/veer.sources
             veerd --version && veerctl --version
           '
 
