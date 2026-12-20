@@ -716,6 +716,10 @@ mod tests {
             remote_addr6: None,
             wg_public_key: Some(pk_hex.to_string()),
             peer_nat_role: peer_role,
+            transport_mode: te_common::TransportMode::PrimaryOnly,
+            underlay: te_common::UnderlayFamily::Unknown,
+            bias_ms: 0.0,
+            transports: Vec::new(),
         });
         (cfg, pk)
     }

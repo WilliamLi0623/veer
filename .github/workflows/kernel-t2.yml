@@ -125,6 +125,9 @@ jobs:
                bash ./bench/ab/run.sh --smoke --cells F6,F7 --repeats 2 --systems static --out /tmp/veer-ab-f67
           sudo rm -rf /tmp/veer-ab-f67
 
+          echo "=== [T2-7] RTM_NEWNEXTHOP replace atomicity & SRv6 dst_cache refresh ==="
+          sudo bash ./scripts/ci/test-nexthop-replace-atomicity.sh
+
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)
     runs-on: ubuntu-latest
@@ -269,6 +272,9 @@ jobs:
             VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
             VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
             bash ./scripts/ci/test-fault-injection.sh
+
+          echo "=== [6.12 T2-5] RTM_NEWNEXTHOP replace atomicity & SRv6 dst_cache refresh ==="
+          bash ./scripts/ci/test-nexthop-replace-atomicity.sh
           echo "ALL_T2_612_LTS_CHECKS_PASSED"
           EOF
           chmod +x "$PWD/.t2-guest.sh"

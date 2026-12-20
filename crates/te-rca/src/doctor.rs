@@ -258,6 +258,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     // 12. Pinned eBPF map ABI check
     checks.push(check_pinned_bpf_abi(loaded_cfg.as_ref()));
 
+    // 13. Static multi-transport adjacency config checks (v0.4.0 PR 0)
+    checks.push(check_multi_transport_static(loaded_cfg.as_ref()));
+
     let summary = summarize_checks(&checks);
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -1357,6 +1360,89 @@ fn check_pinned_bpf_abi(cfg: Option<&AgentConfig>) -> DoctorCheck {
     }
 }
 
+fn check_multi_transport_static(cfg: Option<&AgentConfig>) -> DoctorCheck {
+    let Some(c) = cfg else {
+        return DoctorCheck {
+            id: "multi_transport_config",
+            name: "Multi-transport adjacency config",
+            status: CheckStatus::Skip,
+            detail: "no valid config loaded".to_string(),
+            remediation: None,
+        };
+    };
+    let multi_adjs: Vec<_> = c
+        .probe
+        .adjacencies
+        .iter()
+        .filter(|a| a.has_extra_transports())
+        .collect();
+    if multi_adjs.is_empty() {
+        return DoctorCheck {
+            id: "multi_transport_config",
+            name: "Multi-transport adjacency config",
+            status: CheckStatus::Pass,
+            detail: "single-transport (primary-only) topology; legacy v0.3 mode".to_string(),
+            remediation: None,
+        };
+    }
+    let mut warnings = Vec::new();
+    let total_tx: usize = multi_adjs
+        .iter()
+        .map(|a| a.resolved_transports().len())
+        .sum();
+    let has_mixed_mpls = c.default_backend == DataplaneKind::SrMpls
+        || c.policies
+            .iter()
+            .any(|p| p.backend == Some(DataplaneKind::SrMpls));
+    if has_mixed_mpls {
+        warnings.push(
+            "sr-mpls policies always use primary mpls_neighbors in v0.4.0 (only srv6-usid/srv6-full steer across extra transports)"
+                .to_string(),
+        );
+    }
+    for adj in &multi_adjs {
+        let resolved = adj.resolved_transports();
+        let min_mtu = resolved.iter().map(|t| t.configured_mtu).min().unwrap_or(adj.configured_mtu);
+        let max_mtu = resolved.iter().map(|t| t.configured_mtu).max().unwrap_or(adj.configured_mtu);
+        if max_mtu > min_mtu {
+            // Informational only unless Flex/per-direction lacks addr6
+        }
+        if !c.flex_algos.is_empty()
+            && adj.transport_mode != te_common::TransportMode::PrimaryOnly
+            && resolved.iter().any(|t| t.remote_addr6.is_none())
+        {
+            warnings.push(format!(
+                "peer {} enables flex_algos with transport_mode={} but lacks remote_addr6 on >=1 transport (End.X requires ULA/GUA remote_addr6)",
+                adj.peer_id,
+                adj.transport_mode.as_str()
+            ));
+        }
+    }
+    if warnings.is_empty() {
+        DoctorCheck {
+            id: "multi_transport_config",
+            name: "Multi-transport adjacency config",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} multi-transport adjacency(ies) ({total_tx} total transports) validated",
+                multi_adjs.len()
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "multi_transport_config",
+            name: "Multi-transport adjacency config",
+            status: CheckStatus::Warn,
+            detail: warnings.join("; "),
+            remediation: Some(
+                "Add ULA/GUA remote_addr6 on every transport when combining Flex-Algo with multi-transport; use srv6-usid/srv6-full for multi-transport policies"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,5 +1516,51 @@ mod tests {
         assert_eq!(well_known_external_table_name(51820), Some("wg-quick"));
         assert_eq!(well_known_external_table_name(52), Some("tailscale"));
         assert_eq!(well_known_external_table_name(1010), None);
+    }
+
+    #[test]
+    fn multi_transport_static_check_passes_and_warns_appropriately() {
+        let ok_toml = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2-4"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_addr6 = "fd7e:7e01:12::2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+transport_mode = "per-direction"
+
+[[probe.adjacencies.transports]]
+id = 2
+name = "v6"
+iface = "wg-n2-6"
+local_addr = "10.98.212.1"
+remote_addr = "10.98.212.2"
+remote_addr6 = "fd7e:7e01:212::2"
+configured_mtu = 1400
+underlay = "ipv6"
+"#;
+        let cfg = AgentConfig::from_toml_str(ok_toml).unwrap();
+        let chk = check_multi_transport_static(Some(&cfg));
+        assert_eq!(chk.status, CheckStatus::Pass);
+
+        // Missing remote_addr6 with flex_algos triggers Warn.
+        let warn_toml = format!(
+            "{}\n[[flex_algos]]\nalgo = 128\nula_prefix = \"fd7e:7e80\"\ntable_id = 1128\nroute_proto = 200\n",
+            ok_toml.replace("remote_addr6 = \"fd7e:7e01:212::2\"\n", "")
+        );
+        let warn_cfg = AgentConfig::from_toml_str(&warn_toml).unwrap();
+        let warn_chk = check_multi_transport_static(Some(&warn_cfg));
+        assert_eq!(warn_chk.status, CheckStatus::Warn);
     }
 }

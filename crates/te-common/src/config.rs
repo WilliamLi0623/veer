@@ -1,6 +1,6 @@
-use crate::types::NodeId;
+use crate::types::{NodeId, TransportId, MAX_TRANSPORTS_PER_ADJ};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -62,6 +62,98 @@ pub enum NatRole {
     NatDynamic,
 }
 
+/// Multi-transport selection policy for a peer adjacency (v0.4.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportMode {
+    /// Legacy v0.3 behavior: always use transport 1 (primary) for forwarding.
+    #[default]
+    PrimaryOnly,
+    /// Switch off primary only when the active transport fails or degrades severely.
+    Failover,
+    /// Independently select the best transport per direction using clock-free OWD deltas.
+    PerDirection,
+}
+
+impl TransportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PrimaryOnly => "primary-only",
+            Self::Failover => "failover",
+            Self::PerDirection => "per-direction",
+        }
+    }
+}
+
+/// Informational underlay address-family tag for `doctor` cross-checks and metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnderlayFamily {
+    #[default]
+    Unknown,
+    Ipv4,
+    Ipv6,
+}
+
+impl UnderlayFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+        }
+    }
+}
+
+/// Additional pre-provisioned transport (`id = 2..=4`) under a logical peer adjacency.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportConfig {
+    pub id: TransportId,
+    pub name: String,
+    pub iface: String,
+    pub local_addr: Ipv4Addr,
+    pub remote_addr: Ipv4Addr,
+    #[serde(default = "default_probe_port")]
+    pub remote_port: u16,
+    pub configured_mtu: u16,
+    #[serde(default)]
+    pub local_addr6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub remote_addr6: Option<Ipv6Addr>,
+    #[serde(default)]
+    pub underlay: UnderlayFamily,
+    /// Optional non-negative administrative cost penalty (ms), e.g. for metered uplinks.
+    #[serde(default)]
+    pub bias_ms: f64,
+    /// Optional per-transport capacity cap (Mbps); falls back to adjacency `capacity_mbps`.
+    #[serde(default)]
+    pub capacity_mbps: Option<f64>,
+    #[serde(default)]
+    pub wg_public_key: Option<String>,
+    #[serde(default)]
+    pub peer_nat_role: Option<NatRole>,
+}
+
+/// Normalized view of any transport (`id = 1` primary or `id = 2..=4` extra) on an adjacency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTransport {
+    pub id: TransportId,
+    pub name: String,
+    pub iface: String,
+    pub local_addr: Ipv4Addr,
+    pub remote_addr: Ipv4Addr,
+    pub remote_port: u16,
+    pub configured_mtu: u16,
+    pub local_addr6: Option<Ipv6Addr>,
+    pub remote_addr6: Option<Ipv6Addr>,
+    pub underlay: UnderlayFamily,
+    pub bias_ms: f64,
+    pub capacity_mbps: f64,
+    pub wg_public_key: Option<String>,
+    pub peer_nat_role: NatRole,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjConfig {
@@ -92,6 +184,69 @@ pub struct AdjConfig {
     /// Peer NAT role; only `nat-dynamic` peers with `wg_public_key` may ever be updated via genl.
     #[serde(default)]
     pub peer_nat_role: NatRole,
+    /// Multi-transport selection mode (default `primary-only`, byte-compatible with v0.3).
+    #[serde(default)]
+    pub transport_mode: TransportMode,
+    /// Informational underlay family tag for transport 1 (primary).
+    #[serde(default)]
+    pub underlay: UnderlayFamily,
+    /// Optional non-negative administrative cost penalty (ms) for transport 1 (primary).
+    #[serde(default)]
+    pub bias_ms: f64,
+    /// Optional additional pre-provisioned transports (`id = 2..=4`) toward the same peer.
+    #[serde(default)]
+    pub transports: Vec<TransportConfig>,
+}
+
+impl AdjConfig {
+    /// Returns all transports (`id = 1` primary plus any `id = 2..=4` extras), sorted by `id`.
+    pub fn resolved_transports(&self) -> Vec<ResolvedTransport> {
+        let mut out = Vec::with_capacity(1 + self.transports.len());
+        out.push(ResolvedTransport {
+            id: TransportId::PRIMARY,
+            name: "primary".to_string(),
+            iface: self.iface.clone(),
+            local_addr: self.local_addr,
+            remote_addr: self.remote_addr,
+            remote_port: self.remote_port,
+            configured_mtu: self.configured_mtu,
+            local_addr6: self.local_addr6,
+            remote_addr6: self.remote_addr6,
+            underlay: self.underlay,
+            bias_ms: self.bias_ms,
+            capacity_mbps: self.capacity_mbps,
+            wg_public_key: self.wg_public_key.clone(),
+            peer_nat_role: self.peer_nat_role,
+        });
+        for t in &self.transports {
+            out.push(ResolvedTransport {
+                id: t.id,
+                name: t.name.clone(),
+                iface: t.iface.clone(),
+                local_addr: t.local_addr,
+                remote_addr: t.remote_addr,
+                remote_port: t.remote_port,
+                configured_mtu: t.configured_mtu,
+                local_addr6: t.local_addr6,
+                remote_addr6: t.remote_addr6,
+                underlay: t.underlay,
+                bias_ms: t.bias_ms,
+                capacity_mbps: t.capacity_mbps.unwrap_or(self.capacity_mbps),
+                wg_public_key: t.wg_public_key.clone(),
+                peer_nat_role: t.peer_nat_role.unwrap_or(self.peer_nat_role),
+            });
+        }
+        out.sort_by_key(|t| t.id);
+        out
+    }
+
+    pub fn has_extra_transports(&self) -> bool {
+        !self.transports.is_empty()
+    }
+
+    pub fn transport_by_id(&self, id: TransportId) -> Option<ResolvedTransport> {
+        self.resolved_transports().into_iter().find(|t| t.id == id)
+    }
 }
 
 fn default_netns() -> String {
@@ -191,6 +346,13 @@ impl ProbeConfig {
         }
         let mut peers = BTreeSet::new();
         let mut iface_pubkeys: BTreeSet<(String, [u8; 32])> = BTreeSet::new();
+        let mut global_iface_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for adj in &self.adjacencies {
+            *global_iface_counts.entry(adj.iface.as_str()).or_insert(0) += 1;
+            for t in &adj.transports {
+                *global_iface_counts.entry(t.iface.as_str()).or_insert(0) += 1;
+            }
+        }
         for adj in &self.adjacencies {
             if !valid_ident_name(&adj.iface, 15) {
                 return Err(format!("invalid iface name '{}'", adj.iface));
@@ -201,6 +363,7 @@ impl ProbeConfig {
             if !peers.insert(adj.peer_id) {
                 return Err(format!("duplicate adjacency for peer {}", adj.peer_id));
             }
+            let mut peer_pubkeys: BTreeSet<[u8; 32]> = BTreeSet::new();
             if let Some(ref pk_str) = adj.wg_public_key {
                 let pk = parse_wg_key_32(pk_str)?;
                 if !iface_pubkeys.insert((adj.iface.clone(), pk)) {
@@ -209,6 +372,7 @@ impl ProbeConfig {
                         adj.iface, adj.peer_id
                     ));
                 }
+                peer_pubkeys.insert(pk);
             }
             // Enforce <= 9000 to match UDP MTU probe wire bound (Mythos Stage 1 M3)
             if adj.configured_mtu < 1280 || adj.configured_mtu > 9000 {
@@ -222,6 +386,136 @@ impl ProbeConfig {
                     "capacity_mbps must be finite positive for peer {}",
                     adj.peer_id
                 ));
+            }
+            if !(adj.bias_ms.is_finite() && (0.0..=10_000.0).contains(&adj.bias_ms)) {
+                return Err(format!(
+                    "bias_ms {} must be finite in [0.0, 10000.0] for peer {}",
+                    adj.bias_ms, adj.peer_id
+                ));
+            }
+            if adj.transports.len() > MAX_TRANSPORTS_PER_ADJ - 1 {
+                return Err(format!(
+                    "peer {} defines {} extra transports (max {} total transports per adjacency)",
+                    adj.peer_id,
+                    adj.transports.len(),
+                    MAX_TRANSPORTS_PER_ADJ
+                ));
+            }
+            if adj.transport_mode != TransportMode::PrimaryOnly && adj.transports.is_empty() {
+                return Err(format!(
+                    "peer {} sets transport_mode='{}' without any [[probe.adjacencies.transports]] entries",
+                    adj.peer_id,
+                    adj.transport_mode.as_str()
+                ));
+            }
+            if !adj.transports.is_empty() {
+                if global_iface_counts.get(adj.iface.as_str()).copied().unwrap_or(0) > 1 {
+                    return Err(format!(
+                        "multi-transport peer {} primary iface '{}' must be globally unique across all adjacencies and transports",
+                        adj.peer_id, adj.iface
+                    ));
+                }
+                if adj.local_addr == adj.remote_addr {
+                    return Err(format!(
+                        "multi-transport peer {} primary local_addr equals remote_addr ({})",
+                        adj.peer_id, adj.local_addr
+                    ));
+                }
+                let mut seen_ids = BTreeSet::from([TransportId::PRIMARY]);
+                let mut seen_names = BTreeSet::from(["primary".to_string()]);
+                let mut seen_locals = BTreeSet::from([adj.local_addr]);
+                let mut seen_remotes = BTreeSet::from([adj.remote_addr]);
+                for t in &adj.transports {
+                    if t.id.is_primary() {
+                        return Err(format!(
+                            "peer {} extra transport '{}' cannot use reserved id 1 (primary)",
+                            adj.peer_id, t.name
+                        ));
+                    }
+                    if !seen_ids.insert(t.id) {
+                        return Err(format!(
+                            "peer {} duplicate transport id {}",
+                            adj.peer_id, t.id
+                        ));
+                    }
+                    if !valid_ident_name(&t.name, 32) {
+                        return Err(format!(
+                            "peer {} invalid transport name '{}'",
+                            adj.peer_id, t.name
+                        ));
+                    }
+                    if !seen_names.insert(t.name.to_ascii_lowercase()) {
+                        return Err(format!(
+                            "peer {} duplicate transport name '{}'",
+                            adj.peer_id, t.name
+                        ));
+                    }
+                    if !valid_ident_name(&t.iface, 15) {
+                        return Err(format!(
+                            "peer {} transport '{}' invalid iface '{}'",
+                            adj.peer_id, t.name, t.iface
+                        ));
+                    }
+                    if global_iface_counts.get(t.iface.as_str()).copied().unwrap_or(0) > 1 {
+                        return Err(format!(
+                            "peer {} transport '{}' iface '{}' must be globally unique across all adjacencies and transports",
+                            adj.peer_id, t.name, t.iface
+                        ));
+                    }
+                    if t.local_addr == t.remote_addr {
+                        return Err(format!(
+                            "peer {} transport '{}' local_addr equals remote_addr ({})",
+                            adj.peer_id, t.name, t.local_addr
+                        ));
+                    }
+                    if !seen_locals.insert(t.local_addr) {
+                        return Err(format!(
+                            "peer {} transport '{}' reuses local_addr {}",
+                            adj.peer_id, t.name, t.local_addr
+                        ));
+                    }
+                    if !seen_remotes.insert(t.remote_addr) {
+                        return Err(format!(
+                            "peer {} transport '{}' reuses remote_addr {}",
+                            adj.peer_id, t.name, t.remote_addr
+                        ));
+                    }
+                    if t.configured_mtu < 1280 || t.configured_mtu > 9000 {
+                        return Err(format!(
+                            "peer {} transport '{}' configured_mtu {} out of range 1280..=9000",
+                            adj.peer_id, t.name, t.configured_mtu
+                        ));
+                    }
+                    if !(t.bias_ms.is_finite() && (0.0..=10_000.0).contains(&t.bias_ms)) {
+                        return Err(format!(
+                            "peer {} transport '{}' bias_ms {} must be finite in [0.0, 10000.0]",
+                            adj.peer_id, t.name, t.bias_ms
+                        ));
+                    }
+                    if let Some(cap) = t.capacity_mbps {
+                        if !(cap.is_finite() && cap > 0.0) {
+                            return Err(format!(
+                                "peer {} transport '{}' capacity_mbps must be finite positive",
+                                adj.peer_id, t.name
+                            ));
+                        }
+                    }
+                    if let Some(ref pk_str) = t.wg_public_key {
+                        let pk = parse_wg_key_32(pk_str)?;
+                        if !iface_pubkeys.insert((t.iface.clone(), pk)) {
+                            return Err(format!(
+                                "duplicate wg_public_key on iface '{}' (peer {}, transport '{}')",
+                                t.iface, adj.peer_id, t.name
+                            ));
+                        }
+                        if !peer_pubkeys.insert(pk) {
+                            return Err(format!(
+                                "peer {} transport '{}' reuses wg_public_key already assigned to another transport on the same peer",
+                                adj.peer_id, t.name
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -375,5 +669,99 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert_eq!(wg_pubkey_hash16(&k_hex), wg_pubkey_hash16(&k_b64));
         assert!(parse_wg_key_32("not-a-valid-key").is_err());
         assert!(parse_wg_key_32("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=").is_err());
+    }
+
+    #[test]
+    fn multi_transport_config_validation_and_resolution() {
+        let valid = r#"
+node_id = 1
+node_name = "wat"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[adjacencies]]
+peer_id = 2
+peer_name = "sjc"
+iface = "wg-sjc-4"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_addr6 = "fd7e:7e01:12::2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+underlay = "ipv4"
+transport_mode = "per-direction"
+
+[[adjacencies.transports]]
+id = 2
+name = "v6"
+iface = "wg-sjc-6"
+local_addr = "10.98.212.1"
+remote_addr = "10.98.212.2"
+remote_addr6 = "fd7e:7e01:212::2"
+configured_mtu = 1400
+underlay = "ipv6"
+bias_ms = 0.5
+capacity_mbps = 200.0
+"#;
+        let cfg: ProbeConfig = toml::from_str(valid).unwrap();
+        cfg.validate().unwrap();
+        let resolved = cfg.adjacencies[0].resolved_transports();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].id, TransportId::PRIMARY);
+        assert_eq!(resolved[0].iface, "wg-sjc-4");
+        assert_eq!(resolved[0].underlay, UnderlayFamily::Ipv4);
+        assert_eq!(resolved[1].id, TransportId::new(2).unwrap());
+        assert_eq!(resolved[1].iface, "wg-sjc-6");
+        assert_eq!(resolved[1].underlay, UnderlayFamily::Ipv6);
+        assert_eq!(resolved[1].capacity_mbps, 200.0);
+
+        // Reject per-direction without extra transports
+        let missing_tx = r#"
+node_id = 1
+node_name = "wat"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[adjacencies]]
+peer_id = 2
+peer_name = "sjc"
+iface = "wg-sjc-4"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+transport_mode = "per-direction"
+"#;
+        assert!(toml::from_str::<ProbeConfig>(missing_tx).unwrap().validate().is_err());
+
+        // Reject id = 1 in extra transports
+        let bad_id = valid.replace("id = 2", "id = 1");
+        assert!(toml::from_str::<ProbeConfig>(&bad_id).unwrap().validate().is_err());
+
+        // Reject id = 5 (out of range at parse time)
+        let bad_id5 = valid.replace("id = 2", "id = 5");
+        assert!(toml::from_str::<ProbeConfig>(&bad_id5).is_err());
+
+        // Reject duplicate iface across transports
+        let dup_iface = valid.replace("wg-sjc-6", "wg-sjc-4");
+        assert!(toml::from_str::<ProbeConfig>(&dup_iface).unwrap().validate().is_err());
+
+        // Reject duplicate inner remote_addr across transports
+        let dup_ip = valid.replace("10.98.212.2", "10.98.12.2");
+        assert!(toml::from_str::<ProbeConfig>(&dup_ip).unwrap().validate().is_err());
+
+        // Reject negative bias_ms
+        let neg_bias = valid.replace("bias_ms = 0.5", "bias_ms = -1.0");
+        assert!(toml::from_str::<ProbeConfig>(&neg_bias).unwrap().validate().is_err());
+
+        // Reject duplicate wg_public_key across transports of the same peer
+        let dup_pk = format!(
+            "{valid}wg_public_key = \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"\n"
+        )
+        .replace(
+            "underlay = \"ipv4\"",
+            "underlay = \"ipv4\"\nwg_public_key = \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"",
+        );
+        assert!(toml::from_str::<ProbeConfig>(&dup_pk).unwrap().validate().is_err());
     }
 }

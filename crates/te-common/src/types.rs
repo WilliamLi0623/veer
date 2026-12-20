@@ -6,6 +6,62 @@ use std::fmt;
 pub const MIN_NODE_ID: u16 = 0x0001;
 pub const MAX_NODE_ID: u16 = 0xCFFF;
 
+/// Valid per-adjacency transport ID range (`1` = legacy primary/reference, `2..=4` = extra transports).
+pub const PRIMARY_TRANSPORT_ID: u8 = 1;
+pub const MAX_TRANSPORT_ID: u8 = 4;
+pub const MAX_TRANSPORTS_PER_ADJ: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct TransportId(u8);
+
+impl TransportId {
+    pub const PRIMARY: Self = Self(PRIMARY_TRANSPORT_ID);
+
+    pub fn new(id: u8) -> Result<Self, String> {
+        if (PRIMARY_TRANSPORT_ID..=MAX_TRANSPORT_ID).contains(&id) {
+            Ok(Self(id))
+        } else {
+            Err(format!(
+                "invalid TransportId {id}: must be in {PRIMARY_TRANSPORT_ID}..={MAX_TRANSPORT_ID}"
+            ))
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_primary(self) -> bool {
+        self.0 == PRIMARY_TRANSPORT_ID
+    }
+}
+
+impl Default for TransportId {
+    fn default() -> Self {
+        Self::PRIMARY
+    }
+}
+
+impl TryFrom<u8> for TransportId {
+    type Error = String;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<TransportId> for u8 {
+    fn from(id: TransportId) -> Self {
+        id.0
+    }
+}
+
+impl fmt::Display for TransportId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct NodeId(u16);
