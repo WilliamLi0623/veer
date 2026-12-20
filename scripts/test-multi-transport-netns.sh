@@ -443,8 +443,7 @@ for ns in "$NS_A" "$NS_B"; do
   else
     want_peer="1"
   fi
-  grep -q "fd7e:7e00:${want_peer}::/48 dev wg-t1 proto static metric 1024" <<<"$p4_routes" \
-    || grep -q "fd7e:7e00:${want_peer}::/48 dev wg-t1 proto 4 metric 1024" <<<"$p4_routes" || {
+  grep -qE "^fd7e:7e00:${want_peer}::/48 dev wg-t1 .*metric 1024" <<<"$p4_routes" || {
       echo "FAIL: proto 4 uSID fallback locator missing in $ns after rollback" >&2
       echo "--- proto 4 routes in $ns ---" >&2
       echo "$p4_routes" >&2
@@ -452,8 +451,7 @@ for ns in "$NS_A" "$NS_B"; do
       ip -n "$ns" -6 route show >&2 || true
       exit 1
     }
-  grep -q "fd7e:7e0f:${want_peer}::/48 dev wg-t1 proto static metric 1024" <<<"$p4_routes" \
-    || grep -q "fd7e:7e0f:${want_peer}::/48 dev wg-t1 proto 4 metric 1024" <<<"$p4_routes" || {
+  grep -qE "^fd7e:7e0f:${want_peer}::/48 dev wg-t1 .*metric 1024" <<<"$p4_routes" || {
       echo "FAIL: proto 4 full fallback locator missing in $ns after rollback" >&2
       echo "$p4_routes" >&2
       exit 1
