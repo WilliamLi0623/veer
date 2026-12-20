@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Why you can't measure one-way delay without synced clocks (and what you can)</title>
+<meta name="description" content="Absolute one-way delay is unidentifiable without synchronized clocks, yet three routing quantities remain strictly gauge-invariant. Here is the derivation, an interactive clock-skew proof, and how we implement baseline-anchored gauge fixing in Rust.">
+<meta property="og:title" content="Why you can't measure one-way delay without synced clocks (and what you can)">
+<meta property="og:description" content="The identifiability limit, three strictly gauge-invariant quantities, an interactive clock-skew proof, and baseline-anchored gauge fixing in Rust.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://williamli0623.github.io/veer/blog/one-way-delay.html">
+<meta property="og:image" content="https://raw.githubusercontent.com/WilliamLi0623/veer/main/docs/assets/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root {
+  --paper: #F2F5F7;
+  --plate: #F8FAFB;
+  --ink: #0B1F33;
+  --ink-2: #1A3550;
+  --shoal: #DDE9F0;
+  --rule: #C3D3DE;
+  --sec: #42566D;
+  --c10: #A80F62;
+  --c20: #0A6B70;
+  --c30: #3A3FB0;
+  --amber: #9A4B00;
+  --amber-bg: #FBF2E8;
+  --sans: "Archivo", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 1.05rem;
+  line-height: 1.72;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--c20); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+a:hover { color: var(--ink); }
+code, pre, .num { font-family: var(--mono); }
+code {
+  font-size: 0.9em;
+  background: var(--shoal);
+  padding: 0.12em 0.36em;
+  border-radius: 3px;
+}
+pre {
+  background: var(--ink);
+  color: #EAF1F6;
+  padding: 1rem 1.15rem;
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 0.88rem;
+  line-height: 1.55;
+  margin: 1.25rem 0;
+}
+pre code { background: transparent; padding: 0; color: inherit; font-size: inherit; }
+
+.topbar {
+  border-bottom: 1px solid var(--rule);
+  background: rgba(248, 250, 251, 0.92);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  backdrop-filter: blur(8px);
+}
+.topbar-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 0.72rem 1.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 0.92rem;
+}
+.brand {
+  font-weight: 700;
+  color: var(--ink);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.brand-mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--c20);
+  display: inline-block;
+}
+.navlinks { display: flex; gap: 1.1rem; flex-wrap: wrap; }
+.navlinks a { color: var(--sec); text-decoration: none; font-weight: 500; }
+.navlinks a:hover { color: var(--ink); }
+
+main {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 2.8rem 1.25rem 4.2rem;
+}
+.kicker {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--c20);
+  font-weight: 600;
+  margin-bottom: 0.75rem;
+}
+h1 {
+  font-size: clamp(1.85rem, 4vw, 2.55rem);
+  line-height: 1.14;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.85rem;
+  color: var(--ink);
+  text-wrap: balance;
+}
+.meta {
+  color: var(--sec);
+  font-size: 0.92rem;
+  margin: 0 0 2rem;
+  padding-bottom: 1.4rem;
+  border-bottom: 1px solid var(--rule);
+}
+h2 {
+  font-size: 1.45rem;
+  line-height: 1.25;
+  margin: 2.6rem 0 0.85rem;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+h3 {
+  font-size: 1.1rem;
+  margin: 1.6rem 0 0.5rem;
+  color: var(--ink-2);
+}
+p { margin: 0 0 1.05rem; }
+ul, ol { margin: 0 0 1.2rem; padding-left: 1.35rem; }
+li { margin-bottom: 0.45rem; }
+
+.eq-card {
+  background: var(--plate);
+  border: 1px solid var(--rule);
+  border-left: 4px solid var(--c30);
+  border-radius: 4px;
+  padding: 0.95rem 1.2rem;
+  margin: 1.25rem 0;
+  font-family: var(--mono);
+  font-size: 0.96rem;
+  line-height: 1.75;
+  overflow-x: auto;
+}
+.callout {
+  background: var(--amber-bg);
+  border: 1px solid #E5CBA8;
+  border-left: 4px solid var(--amber);
+  border-radius: 4px;
+  padding: 0.95rem 1.15rem;
+  margin: 1.35rem 0;
+  font-size: 0.97rem;
+}
+.callout strong { color: var(--amber); }
+
+.demo-box {
+  background: var(--plate);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 1.25rem;
+  margin: 1.6rem 0;
+}
+.demo-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+}
+.demo-head strong { font-size: 1rem; color: var(--ink); }
+.demo-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  margin-bottom: 1rem;
+  font-size: 0.92rem;
+}
+.demo-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-weight: 600;
+}
+.demo-controls input[type="range"] { width: 175px; accent-color: var(--c30); }
+button.ctrl {
+  font-family: var(--sans);
+  font-size: 0.88rem;
+  font-weight: 600;
+  padding: 0.42rem 0.82rem;
+  border-radius: 4px;
+  border: 1px solid var(--c10);
+  background: #fff;
+  color: var(--c10);
+  cursor: pointer;
+}
+button.ctrl[aria-pressed="true"] {
+  background: var(--c10);
+  color: #fff;
+}
+button.ctrl:hover { opacity: 0.9; }
+
+.svg-wrap {
+  background: #fff;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0.5rem;
+  margin-bottom: 0.95rem;
+}
+.readout-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+@media (max-width: 600px) {
+  .readout-grid { grid-template-columns: 1fr; }
+}
+.readout {
+  background: #fff;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 0.75rem 0.9rem;
+  font-size: 0.88rem;
+}
+.readout h4 {
+  margin: 0 0 0.45rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--sec);
+}
+.readout.raw h4 { color: var(--amber); }
+.readout.inv h4 { color: var(--c20); }
+.readout table { width: 100%; border-collapse: collapse; margin: 0; font-size: 0.86rem; }
+.readout td { padding: 0.22rem 0; border-bottom: 1px dotted var(--rule); }
+.readout tr:last-child td { border-bottom: 0; }
+.readout td.val { text-align: right; font-family: var(--mono); font-weight: 600; }
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.35rem 0;
+  font-size: 0.92rem;
+  background: var(--plate);
+  border: 1px solid var(--rule);
+}
+.data-table th, .data-table td {
+  padding: 0.65rem 0.8rem;
+  text-align: left;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: top;
+}
+.data-table thead th {
+  background: var(--shoal);
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 0.82rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.data-table tr:last-child td { border-bottom: 0; }
+
+.pill-yes { color: var(--c20); font-weight: 700; }
+.pill-cond { color: var(--amber); font-weight: 700; }
+
+footer {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+  border-top: 1px solid var(--rule);
+  color: var(--sec);
+  font-size: 0.9rem;
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span><span>veer</span></a>
+    <nav class="navlinks" aria-label="Primary">
+      <a href="../#simulator">Path simulator</a>
+      <a href="../docs.html">Docs</a>
+      <a href="https://github.com/WilliamLi0623/veer">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <p class="kicker">Systems &amp; Network Measurement</p>
+  <h1>Why you can't measure one-way delay without synced clocks (and what you can)</h1>
+  <p class="meta">December 2026 · Engineering notes from building <a href="https://github.com/WilliamLi0623/veer">veer</a></p>
+
+  <p>When <code>ping</code> jumps from <code>40 ms</code> to <code>120 ms</code> across a long-haul link, round-trip time hides the most useful operational fact: did <code>A &rarr; B</code> degrade, or did <code>B &rarr; A</code>? On multi-cloud and inter-region paths, forward and return routes frequently cross different AS paths and congest independently. Standard IGP metrics and RTT-based routing protocols collapse each link into one number, so they reroute both directions or neither.</p>
+
+  <p>The natural fix is to timestamp each packet at sender and receiver and measure one-way delay directly. That runs straight into a hard physical limit: without synchronized clocks (PTP or GPS-disciplined oscillators), <strong>absolute one-way delay is mathematically unidentifiable</strong>. Yet three closely related quantities remain strictly invariant to arbitrary constant clock offsets, and those three quantities are enough to drive loop-free asymmetric routing.</p>
+
+  <h2>1. The identifiability limit</h2>
+
+  <p>Suppose node <code>u</code> sends a probe at local clock time <code>t1</code>, and node <code>v</code> receives it at local clock time <code>t2</code>. Let <code>&theta; = clock<sub>v</sub> &minus; clock<sub>u</sub></code> be the clock offset between the two hosts, and let <code>d<sub>u&rarr;v</sub></code> and <code>d<sub>v&rarr;u</sub></code> be the true physical one-way propagation plus queueing delays. The raw measurements in each direction are:</p>
+
+  <div class="eq-card">
+    m<sub>u&rarr;v</sub> = t2 &minus; t1 = d<sub>u&rarr;v</sub> + &theta;<br>
+    m<sub>v&rarr;u</sub> = d<sub>v&rarr;u</sub> &minus; &theta;
+  </div>
+
+  <p>Adding the two equations eliminates <code>&theta;</code> and gives round-trip time:</p>
+
+  <div class="eq-card">
+    m<sub>u&rarr;v</sub> + m<sub>v&rarr;u</sub> = d<sub>u&rarr;v</sub> + d<sub>v&rarr;u</sub> = RTT
+  </div>
+
+  <p>Subtracting them mixes clock offset and static path asymmetry into one inseparable degree of freedom:</p>
+
+  <div class="eq-card">
+    (m<sub>u&rarr;v</sub> &minus; m<sub>v&rarr;u</sub>) / 2 = (d<sub>u&rarr;v</sub> &minus; d<sub>v&rarr;u</sub>) / 2 + &theta;
+  </div>
+
+  <p>Every pair <code>(d<sub>u&rarr;v</sub> + c, d<sub>v&rarr;u</sub> &minus; c, &theta; &minus; c)</code> produces identical wire timestamps for every packet ever exchanged between <code>u</code> and <code>v</code>. No software filter, neural network, or solver can separate <code>&theta;</code> from a permanent static asymmetry <code>(d<sub>u&rarr;v</sub> &minus; d<sub>v&rarr;u</sub>) / 2</code> without an external time reference. Any tool that claims "true absolute one-way delay with unsynchronized clocks" is making an unstated assumption about that constant <code>c</code>.</p>
+
+  <h2>2. Three quantities that remain strictly gauge-invariant</h2>
+
+  <p>Viewing node clock offsets as a scalar potential <code>&phi;<sub>i</sub></code> on every node in the graph reveals what <em>is</em> observable. Adding an arbitrary constant <code>&phi;<sub>i</sub></code> to every host's clock shifts every incoming edge by <code>+&phi;<sub>v</sub></code> and every outgoing edge by <code>&minus;&phi;<sub>u</sub></code>. That is a textbook gauge transformation, and three routing quantities are invariant under it:</p>
+
+  <ol>
+    <li><strong>Same-source, same-destination path differences:</strong> Along any candidate directed path <code>P = (v<sub>0</sub>, v<sub>1</sub>, ..., v<sub>k</sub>)</code> from <code>s = v<sub>0</sub></code> to <code>t = v<sub>k</sub></code>, the clock offsets telescope:<br>
+      <code>&sum; m(v<sub>i</sub> &rarr; v<sub>i+1</sub>) = &sum; d(v<sub>i</sub> &rarr; v<sub>i+1</sub>) + (&phi;<sub>t</sub> &minus; &phi;<sub>s</sub>)</code>.<br>
+      Because <code>(&phi;<sub>t</sub> &minus; &phi;<sub>s</sub>)</code> depends only on the endpoints <code>s</code> and <code>t</code>, it adds the exact same constant to every candidate path between them. Comparing <code>cost(P1) &lt; cost(P2)</code> yields the same winner regardless of how far the clocks drift apart.</li>
+    <li><strong>Directed cycle sums:</strong> Around any closed directed cycle <code>C</code>, <code>s = t</code>, so <code>&phi;<sub>t</sub> &minus; &phi;<sub>s</sub> = 0</code>. The sum of raw one-way measurements equals the sum of true physical delays around the cycle: <code>&sum;<sub>e&isin;C</sub> m<sub>e</sub> = &sum;<sub>e&isin;C</sub> d<sub>e</sub></code>. This gives both a direct physical consistency check and exact negative-cycle detection.</li>
+    <li><strong>Per-direction delay deltas relative to a baseline:</strong> If each directed edge tracks a skew-compensated quiet-period lower-envelope baseline <code>b<sub>u&rarr;v</sub>(t)</code>, subtracting it cancels the static offset <code>&theta;</code> and isolates queueing or reroute shifts directly: <code>&Delta;<sub>u&rarr;v</sub>(t) = m<sub>u&rarr;v</sub>(t) &minus; b<sub>u&rarr;v</sub>(t)</code>.</li>
+  </ol>
+
+  <h2>3. Interactive proof: skew Node B's clock</h2>
+
+  <p>Drag Node B's clock offset <code>&theta;<sub>B</sub></code> anywhere from <code>&minus;200 ms</code> to <code>+200 ms</code>. Every raw timestamp touching B swings wildly (even going negative!), yet the path difference, the closed cycle sum, and the winning asymmetric route stay invariant to <code>0.0 ms</code>. Then click the injection button to add <code>+80 ms</code> on <code>B &rarr; A</code> only.</p>
+
+  <section class="demo-box" aria-label="Interactive clock-skew invariance demonstration">
+    <div class="demo-head">
+      <strong>3-node directed graph (A, B, relay C)</strong>
+      <span style="font-size:0.84rem;color:var(--sec);">Direct: 20 ms each way · Relay via C: 15 ms + 15 ms</span>
+    </div>
+    <div class="demo-controls">
+      <label for="skew-range">Node B clock offset &theta;<sub>B</sub>:
+        <input id="skew-range" type="range" min="-200" max="200" step="1" value="65">
+        <span id="skew-val" class="num" style="min-width:68px;">+65 ms</span>
+      </label>
+      <button id="inject-btn" class="ctrl" type="button" aria-pressed="false">Inject +80 ms on B &rarr; A</button>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 680 230" width="100%" height="auto" role="img" aria-label="Directed three-node graph showing raw vs invariant delays">
+        <defs>
+          <marker id="arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#0A6B70"/></marker>
+          <marker id="arr-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#A80F62"/></marker>
+          <marker id="arr-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8597A8"/></marker>
+        </defs>
+        <!-- A -> B direct (always teal) -->
+        <line x1="128" y1="62" x2="552" y2="62" stroke="#0A6B70" stroke-width="3" marker-end="url(#arr-g)"/>
+        <text id="lbl-ab" x="340" y="47" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="600" fill="#0A6B70">A &rarr; B  raw: +85 ms (true 20 ms)</text>
+        <!-- B -> A direct -->
+        <line id="edge-ba" x1="552" y1="88" x2="128" y2="88" stroke="#0A6B70" stroke-width="3" marker-end="url(#arr-g)"/>
+        <text id="lbl-ba" x="340" y="109" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="600" fill="#0A6B70">B &rarr; A  raw: -45 ms (true 20 ms)</text>
+        <!-- B -> C & C -> A relay -->
+        <line id="edge-bc" x1="564" y1="101" x2="368" y2="177" stroke="#8597A8" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arr-d)"/>
+        <line id="edge-ca" x1="312" y1="177" x2="116" y2="101" stroke="#8597A8" stroke-width="2.2" stroke-dasharray="6 4" marker-end="url(#arr-d)"/>
+        <text id="lbl-bc" x="498" y="156" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#42566D">B&rarr;C raw: -50 ms</text>
+        <text id="lbl-ca" x="182" y="156" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#42566D">C&rarr;A raw: +15 ms</text>
+        <!-- Nodes -->
+        <circle cx="96" cy="76" r="28" fill="#F8FAFB" stroke="#0B1F33" stroke-width="2.5"/>
+        <text x="96" y="81" text-anchor="middle" font-family="Archivo, sans-serif" font-size="16" font-weight="700" fill="#0B1F33">A</text>
+        <text x="96" y="122" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="#42566D">&theta;A = 0 ms</text>
+
+        <circle cx="584" cy="76" r="28" fill="#F8FAFB" stroke="#3A3FB0" stroke-width="2.5"/>
+        <text x="584" y="81" text-anchor="middle" font-family="Archivo, sans-serif" font-size="16" font-weight="700" fill="#0B1F33">B</text>
+        <text id="node-b-lbl" x="584" y="122" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="#3A3FB0">&theta;B = +65 ms</text>
+
+        <circle cx="340" cy="188" r="26" fill="#F8FAFB" stroke="#42566D" stroke-width="2.2"/>
+        <text x="340" y="193" text-anchor="middle" font-family="Archivo, sans-serif" font-size="15" font-weight="700" fill="#0B1F33">C</text>
+        <text x="340" y="226" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" fill="#42566D">&theta;C = 0 ms</text>
+      </svg>
+    </div>
+
+    <div class="readout-grid">
+      <div class="readout raw">
+        <h4>Raw timestamps (shift with &theta;<sub>B</sub>)</h4>
+        <table>
+          <tr><td>m<sub>A&rarr;B</sub></td><td id="r-ab" class="val">+85.0 ms</td></tr>
+          <tr><td>m<sub>B&rarr;A</sub></td><td id="r-ba" class="val">-45.0 ms</td></tr>
+          <tr><td>m<sub>B&rarr;C</sub></td><td id="r-bc" class="val">-50.0 ms</td></tr>
+          <tr><td>m<sub>C&rarr;A</sub></td><td id="r-ca" class="val">+15.0 ms</td></tr>
+        </table>
+      </div>
+      <div class="readout inv">
+        <h4>Gauge invariants (0.0 ms drift)</h4>
+        <table>
+          <tr><td>cost(B&rarr;C&rarr;A) &minus; cost(B&rarr;A)</td><td id="i-diff" class="val">+10.0 ms</td></tr>
+          <tr><td>Cycle A&rarr;B&rarr;C&rarr;A</td><td id="i-cyc" class="val">50.0 ms</td></tr>
+          <tr><td>A&rarr;B winner</td><td id="i-win-ab" class="val">[A &rarr; B]</td></tr>
+          <tr><td>B&rarr;A winner</td><td id="i-win-ba" class="val">[B &rarr; A]</td></tr>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <h2>4. Turning invariance into a practical estimator</h2>
+
+  <p>In <a href="https://github.com/WilliamLi0623/veer">veer</a>, we make the baseline assumption explicit and build a four-stage pipeline around these invariants (full Rust source in <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/stats.rs"><code>stats.rs</code></a> and <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/gauge.rs"><code>gauge.rs</code></a>):</p>
+
+  <h3>4.1 Skew-compensated rolling lower envelope (<code>BaselineWindow</code>)</h3>
+  <p>Real quartz oscillators drift by tens of parts per million, so a static baseline goes stale within hours. Each incoming directed edge maintains a <strong>2-hour rolling window</strong> of <code>120 &times; 60 s</code> buckets recording the minimum raw offset <code>rx_mono_raw_ns &minus; tx_mono_raw_ns</code> in each bucket. Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals (Paxson / Moon-Skelly-Towsley style) fits the crystal frequency skew, clamped to <code>&plusmn;500 ppm</code>. Taking the lower envelope prevents sustained congestion from pulling the baseline upward.</p>
+
+  <p>A single spurious downward sample can corrupt any minimum tracker. <code>BaselineWindow</code> rejects isolated downward glitches more than <code>50 ms</code> below the fitted envelope unless confirmed by 3 consecutive samples, in which case the window resets cleanly to track the real path or clock shift.</p>
+
+  <h3>4.2 Symmetric quiet-period gauge fixing (<code>solve_gauge_warm</code>)</h3>
+  <p>To give every headend in a multi-node cluster one canonical coordinate frame, we state the single explicit assumption that for each live bidirectional pair <code>(a, b)</code>, the quiet-period baseline is symmetric. That defines a target relative clock potential:</p>
+
+  <div class="eq-card">
+    &Delta;&theta;<sub>ab</sub> = (b<sub>a&rarr;b</sub> &minus; b<sub>b&rarr;a</sub>) / 2
+  </div>
+
+  <p><code>solve_gauge_warm</code> anchors the smallest <code>NodeId</code> at <code>&phi; = 0</code> (so every headend computes the exact same gauge without a central coordinator). On cold start it initializes potentials with a BFS spanning tree, then refines them via damped inverse-jitter weighted least squares:</p>
+
+  <pre><code>let j = (f.jitter_ms + r.jitter_ms).max(0.2);
+let weight = 1.0 / (j * j);
+// ...
+let next = 0.6 * (acc[i] / wsum[i]) + 0.4 * pot_f[i];</code></pre>
+
+  <p>Stable links dominate noisy links automatically. Keeping the previous tick's potentials in <code>GaugeWarmState</code> lets ppm-level clock drift converge in <strong>1 to 3 iterations</strong> (versus up to 400 iterations on cold start). Subtracting <code>&phi;<sub>v</sub> &minus; &phi;<sub>u</sub></code> from every directed edge yields globally consistent edge delays for shortest-path computation.</p>
+
+  <h3>4.3 Non-tautological 4-timestamp RTT cross-check</h3>
+  <p>Every probe echoes the peer's latest <code>(boot_epoch, seq, dwell_ns)</code>. Each sender independently computes 4-timestamp RTT strictly inside its own <code>CLOCK_MONOTONIC_RAW</code> domain:</p>
+
+  <div class="eq-card">
+    RTT<sub>4-TS</sub> = (t4 &minus; t1) &minus; (t3 &minus; t2)
+  </div>
+
+  <p>This number never touches the baseline anchor or the peer's clock rate. For every directed cycle, the solver reports closure error <code>&epsilon; = |(&sum; m<sub>fwd</sub> + &sum; m<sub>rev</sub>) &minus; &sum; RTT<sub>4-TS</sub>|</code>. When a host clock steps, the offset flips with opposite signs across incoming (<code>+&delta;</code>) and outgoing (<code>&minus;&delta;</code>) edges simultaneously, bumping <code>boot_epoch</code> and resetting the baseline filters.</p>
+
+  <h3>4.4 Exact negative-cycle detection and fail-static guard</h3>
+  <p>Because gauge fixing uses a relaxed least-squares solve, a transient measurement artifact or sudden clock step could momentarily push a directed cycle sum below zero and break Dijkstra. Every tick runs an exact <code>O(V &middot; E)</code> virtual-source Bellman-Ford check across all nodes. If any directed cycle drops below <code>&minus;1.0 ms</code>, normal latency re-optimization freezes (fail-static), while failure failover (interface down or S-BFD timeout) bypasses the freeze so traffic never blackholes.</p>
+
+  <h2>5. What you can trust, and where it breaks</h2>
+
+  <table class="data-table">
+    <thead>
+      <tr><th>Quantity</th><th>How it is obtained</th><th>Use it for</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Change in <code>A&rarr;B</code> vs <code>B&rarr;A</code> delay</strong></td>
+        <td>Raw offset minus rolling lower-envelope baseline</td>
+        <td><span class="pill-yes">Directly measured.</span> Detecting which direction degraded, and by how much.</td>
+      </tr>
+      <tr>
+        <td><strong>Same-src / same-dst path differences</strong></td>
+        <td>Gauge potentials telescope and cancel</td>
+        <td><span class="pill-yes">Strictly invariant.</span> Selecting the faster directed SR path.</td>
+      </tr>
+      <tr>
+        <td><strong>Directed cycle sums</strong></td>
+        <td>Gauge potentials sum to zero around any cycle</td>
+        <td><span class="pill-yes">Strictly invariant.</span> Consistency checks and negative-cycle detection.</td>
+      </tr>
+      <tr>
+        <td><strong>Absolute one-way delay</strong></td>
+        <td>Baseline-anchored gauge estimate</td>
+        <td><span class="pill-cond">Conditional.</span> Only as accurate as the symmetric quiet-period assumption.</td>
+      </tr>
+      <tr>
+        <td><strong>RTT</strong></td>
+        <td>Independent 4-timestamp echo in local clock</td>
+        <td><span class="pill-yes">Independent.</span> Non-tautological cross-check of the gauge solution.</td>
+      </tr>
+      <tr>
+        <td><strong>Loss &amp; jitter</strong></td>
+        <td>Sequence-tracked 100/1000-pkt windows, RFC 3550</td>
+        <td><span class="pill-yes">Directly observed.</span> Per direction.</td>
+      </tr>
+      <tr>
+        <td><strong>Residual bandwidth</strong></td>
+        <td>Configured capacity minus <code>IFLA_STATS64</code> RX</td>
+        <td><span class="pill-cond">Estimate.</span> Reflects total interface RX (disabled by default in Color 20).</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <strong>Known failure modes:</strong>
+    <ul>
+      <li><strong>Permanently asymmetric idle baseline:</strong> If <code>A&rarr;B</code> is always <code>10 ms</code> and <code>B&rarr;A</code> is always <code>50 ms</code> even when completely idle, gauge fixing absorbs the <code>20 ms</code> half-difference into node potentials, making the idle state read <code>30 ms</code> each way. Sudden degradations on either direction are still detected accurately as <code>+&Delta; ms</code>.</li>
+      <li><strong>Hypervisor pauses and clock steps:</strong> If a VM pauses or <code>CLOCK_MONOTONIC_RAW</code> steps abruptly, <code>boot_epoch</code> resets discard stale offsets, producing brief conservatism until the 4-bucket minimum fit warms back up.</li>
+      <li><strong>Transient negative cycles:</strong> During rare asymmetric spikes, the <code>&lt; &minus;1.0 ms</code> cycle check holds existing latency-optimized routes steady instead of chasing noise.</li>
+    </ul>
+  </div>
+
+  <h2>6. Where STAMP and TWAMP fit</h2>
+
+  <p>RFC 8762 (STAMP) and RFC 5357 (TWAMP) are well-engineered standards for path measurement, and the 4-timestamp echo above follows the same principle. For read-only monitoring across heterogeneous vendor routers, STAMP or TWAMP is the right tool. We wrote a small custom UDP probe inside <code>veer</code> because we needed per-node BLAKE3 authentication with monotonic <code>boot_epoch</code> anti-replay, piggybacked path-MTU discovery, and in-band link-state flooding wired straight into a headend CSPF and two-phase-commit Linux netlink loop inside a single <code>1.66 MiB</code> static binary.</p>
+
+  <h2>Code and interactive 4-node simulator</h2>
+
+  <p>All code quoted here is dual-licensed <code>MIT OR Apache-2.0</code>:</p>
+  <ul>
+    <li>Gauge-fixing WLS solver &amp; Bellman-Ford cycle check: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/gauge.rs"><code>crates/te-probe/src/gauge.rs</code></a></li>
+    <li>Skew-compensated <code>BaselineWindow</code> &amp; glitch filter: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/stats.rs"><code>crates/te-probe/src/stats.rs</code></a></li>
+    <li>Interactive 4-node asymmetric path simulator: <a href="../#simulator"><code>williamli0623.github.io/veer/#simulator</code></a></li>
+    <li>Full repository (single-machine 3-netns demo in <code>sudo ./demo/run.sh</code>, Linux &ge; 6.12): <a href="https://github.com/WilliamLi0623/veer"><code>github.com/WilliamLi0623/veer</code></a></li>
+  </ul>
+</main>
+
+<footer>
+  <a href="../">&larr; Back to veer</a> &middot; <a href="../docs.html">Documentation</a> &middot; <a href="https://github.com/WilliamLi0623/veer">Source on GitHub</a>
+</footer>
+
+<script>
+(function () {
+  var slider = document.getElementById("skew-range");
+  var btn = document.getElementById("inject-btn");
+  var skewVal = document.getElementById("skew-val");
+  var nodeBLbl = document.getElementById("node-b-lbl");
+  var lblAB = document.getElementById("lbl-ab");
+  var lblBA = document.getElementById("lbl-ba");
+  var lblBC = document.getElementById("lbl-bc");
+  var lblCA = document.getElementById("lbl-ca");
+  var edgeBA = document.getElementById("edge-ba");
+  var edgeBC = document.getElementById("edge-bc");
+  var edgeCA = document.getElementById("edge-ca");
+  var rAB = document.getElementById("r-ab");
+  var rBA = document.getElementById("r-ba");
+  var rBC = document.getElementById("r-bc");
+  var rCA = document.getElementById("r-ca");
+  var iDiff = document.getElementById("i-diff");
+  var iCyc = document.getElementById("i-cyc");
+  var iWinAB = document.getElementById("i-win-ab");
+  var iWinBA = document.getElementById("i-win-ba");
+
+  var injected = false;
+  function fmt(v, d) {
+    var s = v.toFixed(d === undefined ? 1 : d);
+    return (v > 0 ? "+" : "") + s + " ms";
+  }
+  function update() {
+    var thetaB = parseFloat(slider.value);
+    var dAB = 20;
+    var dBA = injected ? 100 : 20;
+    var dBC = 15;
+    var dCA = 15;
+
+    var mAB = dAB + thetaB;
+    var mBA = dBA - thetaB;
+    var mBC = dBC - thetaB;
+    var mCA = dCA;
+
+    var diff = (mBC + mCA) - mBA;
+    var cyc = mAB + mBC + mCA;
+    var reroute = diff < 0;
+
+    skewVal.textContent = fmt(thetaB, 0);
+    nodeBLbl.textContent = "θB = " + fmt(thetaB, 0);
+    lblAB.textContent = "A → B  raw: " + fmt(mAB, 0) + " (true " + dAB + " ms)";
+    lblBA.textContent = "B → A  raw: " + fmt(mBA, 0) + " (true " + dBA + " ms)";
+    lblBC.textContent = "B→C raw: " + fmt(mBC, 0);
+    lblCA.textContent = "C→A raw: " + fmt(mCA, 0);
+
+    rAB.textContent = fmt(mAB);
+    rBA.textContent = fmt(mBA);
+    rBC.textContent = fmt(mBC);
+    rCA.textContent = fmt(mCA);
+
+    iDiff.textContent = fmt(diff);
+    iCyc.textContent = cyc.toFixed(1) + " ms";
+    iWinAB.textContent = "[A → B]";
+    iWinBA.textContent = reroute ? "[B → C → A]" : "[B → A]";
+    iWinBA.style.color = reroute ? "#A80F62" : "#0A6B70";
+
+    if (reroute) {
+      edgeBA.setAttribute("stroke", "#B3261E");
+      edgeBA.setAttribute("stroke-dasharray", "7 5");
+      edgeBA.setAttribute("marker-end", "url(#arr-d)");
+      lblBA.setAttribute("fill", "#B3261E");
+      edgeBC.setAttribute("stroke", "#A80F62");
+      edgeBC.setAttribute("stroke-width", "3.2");
+      edgeBC.removeAttribute("stroke-dasharray");
+      edgeBC.setAttribute("marker-end", "url(#arr-m)");
+      edgeCA.setAttribute("stroke", "#A80F62");
+      edgeCA.setAttribute("stroke-width", "3.2");
+      edgeCA.removeAttribute("stroke-dasharray");
+      edgeCA.setAttribute("marker-end", "url(#arr-m)");
+      lblBC.setAttribute("fill", "#A80F62");
+      lblCA.setAttribute("fill", "#A80F62");
+    } else {
+      edgeBA.setAttribute("stroke", "#0A6B70");
+      edgeBA.removeAttribute("stroke-dasharray");
+      edgeBA.setAttribute("marker-end", "url(#arr-g)");
+      lblBA.setAttribute("fill", "#0A6B70");
+      edgeBC.setAttribute("stroke", "#8597A8");
+      edgeBC.setAttribute("stroke-width", "2.2");
+      edgeBC.setAttribute("stroke-dasharray", "6 4");
+      edgeBC.setAttribute("marker-end", "url(#arr-d)");
+      edgeCA.setAttribute("stroke", "#8597A8");
+      edgeCA.setAttribute("stroke-width", "2.2");
+      edgeCA.setAttribute("stroke-dasharray", "6 4");
+      edgeCA.setAttribute("marker-end", "url(#arr-d)");
+      lblBC.setAttribute("fill", "#42566D");
+      lblCA.setAttribute("fill", "#42566D");
+    }
+  }
+  slider.addEventListener("input", update);
+  btn.addEventListener("click", function () {
+    injected = !injected;
+    btn.setAttribute("aria-pressed", injected ? "true" : "false");
+    btn.textContent = injected ? "Clear +80 ms on B → A" : "Inject +80 ms on B → A";
+    update();
+  });
+  update();
+})();
+</script>
+</body>
+</html>
