@@ -1492,10 +1492,11 @@ fn check_multi_transport(
     #[cfg(target_os = "linux")]
     if let Some(ns) = ns_handle {
         // 1) Check nftables inside target netns for IPv6 rpfilter rules that break asymmetric dual-stack.
-        if let Ok(Ok(out)) = ns.run(|| {
+        if let Ok(out) = ns.run(|| {
             std::process::Command::new("nft")
                 .args(["list", "ruleset"])
                 .output()
+                .map_err(|e| e.to_string())
         }) {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
