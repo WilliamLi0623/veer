@@ -109,8 +109,8 @@ snapshot_root_netns() {
     ip rule show
     echo "=== ip -6 rule ==="
     ip -6 rule show
-    echo "=== nft ruleset ==="
-    nft list ruleset 2>/dev/null || true
+    echo "=== nft ruleset (stateless) ==="
+    nft -s list ruleset 2>/dev/null || true
     echo "=== nf_hooks_lwtunnel ==="
     sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo missing
   } > "$out"

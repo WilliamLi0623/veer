@@ -1,0 +1,15 @@
+[package]
+name = "veer-ab-probe"
+description = "Ground-truth UDP one-way delay and outage probe for Veer A/B netns benchmarks."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veer-ab-probe"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

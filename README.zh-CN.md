@@ -93,7 +93,7 @@ flowchart LR
 
 ## 运行前提说明
 
-- **netns 安全白名单**：当前配置校验要求 `probe.netns` 必须匹配 `srv6-lab*` 或 `te<数字>`（拒绝 `prod-net`）。
+- **netns 白名单与防冒名校验**：配置校验要求 `probe.netns` 匹配 `srv6-lab*`、`te<数字>` 或显式列在 `allowed_custom_netns` 中的非保留名（始终拒绝 `default`/`host`/`root`/`init`/`prod*`），并校验 `NSFS_MAGIC` 与 `/proc/1/ns/net`、`/proc/self/ns/net` 的 `(st_dev, st_ino)` 拦截 bind-mount 冒名。
 - **底层拓扑需预置**：`veerd` 只负责下发头端 TE 路由/策略规则（及可选 WireGuard 对端 endpoint）；底层隧道（`wg-*` / `gre`）、`sr0`、VRF 与本地 SID 端点需预先创建。`scripts/lab/setup-node.sh` 是面向 4 节点实验拓扑的参考脚本，不是通用集群安装器。
 
 ## 与常用网络工具的关系
@@ -118,12 +118,13 @@ flowchart LR
   - `srv6-full`：128-bit SID + SRH（RFC 8754 / 8986），支持服务链与自动 MTU 重算
   - `sr-mpls`：SR-MPLS over GRE（显式邻居与标签校验）
 - **无需公网或业务 IPv6**：`srv6-usid` 在纯 IPv4 WireGuard/GRE 隧道内封装私有 ULA SID，业务流量也可为纯 IPv4；内核禁用 IPv6（`ipv6.disable=1`）时可切换至 `sr-mpls`（详见[无 IPv6 / 纯 IPv4 部署说明](docs/i18n/zh-CN/quickstart.md)）
-- **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回（CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
+- **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回，并在 Linux `6.12 LTS` 与 `7.0` 双轨真实内核 T2 CI 中端到端自动验证（见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积（`v0.2.3+`）**：`veerd` `~2.00 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.61 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`）/ `~0.74 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
-- **分阶段安全执行模式（`v0.3.0-dev`）**：`veerd --mode observe|simulate|apply`（或配置项 `execution_mode`；CLI 仅允许权限降级、进程期内不可变、严禁 HTTP API 提权）。`Observe` 保留探测、LSA 泛洪、gauge 与 S-BFD 反射器且零写入；`Simulate` 运行完整 CSPF 与类型隔离的 `ShadowPlanner`，通过 `GET /v1/plan` 与 `veerctl plan` 展示与内核路由表的差异（`missing`/`extra`/`mismatch`/`planned_switches`），底层由 netlink + WireGuard 写防火墙双保险兜底（`te_write_blocked_total == 0` 不变量与 `te_execution_mode` 指标）
-- **部署前兼容性预检、配置生成与校验（`v0.3.0-dev`）**：`veerctl init --out <path> [--netns <ns>]` 生成权限 `0600`、默认 `execution_mode = "observe"`、操作系统 CSPRNG 32 字节 PSK 的最小安全起手配置（拒绝覆盖已有文件，支持自动扫描 `wg-*` 邻接）；`veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]` 执行 12 项只读 / 临时匿名 netns 诊断（内核 >= 6.12、`CapEff`、`nf_hooks_lwtunnel`、nsfs 身份防冒名、netns sysctl、SRv6 NEXT-C-SID / VRF / nexthop 功能探测、WireGuard genl、eBPF TCX 加载与挂载、只读冲突检测、MTU 核算、已 pin map ABI；退出码 `0` PASS / `2` WARN / `1` FAIL，默认脱敏）；`veerd --check-config [--json]` 原生校验配置，便于接入 `systemd` `ExecStartPre`
+- **极小静态体积**：`veerd` `~2.08 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.7 MiB`（`aarch64`），`veerctl` `~1.27 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **分阶段安全执行模式（`v0.3.0`）**：`veerd --mode observe|simulate|apply`（或配置项 `execution_mode`；CLI 仅允许权限降级、进程期内不可变、严禁 HTTP API 提权）。`Observe` 保留探测、LSA 泛洪、gauge 与 S-BFD 反射器且零写入；`Simulate` 运行完整 CSPF 与类型隔离的 `ShadowPlanner`，通过 `GET /v1/plan` 与 `veerctl plan` 展示与内核路由表的差异，底层由 netlink + WireGuard 写防火墙双保险兜底（`te_write_blocked_total == 0` 不变量与 `te_execution_mode` 指标）
+- **部署前兼容性预检、配置生成与校验（`v0.3.0`）**：`veerctl init --out <path> [--netns <ns>]` 生成权限 `0600`、默认 `execution_mode = "observe"`、操作系统 CSPRNG 32 字节 PSK 的最小安全起手配置（拒绝覆盖已有文件，支持自动扫描 `wg-*` 邻接）；`veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]` 执行 12 项只读 / 临时匿名 netns 诊断（退出码 `0` PASS / `2` WARN / `1` FAIL，默认脱敏）；`veerd --check-config [--json]` 原生校验配置，便于接入 `systemd` `ExecStartPre`
+- **双轨真实内核 T1/T2 CI 与 6 项故障注入验证（`v0.3.0`）**：GitHub Actions T1（`doctor` + 全 4 个 eBPF 对象 `bpftool prog loadall` 验证器实测）与双内核 T2（托管 `Linux 7.0` + `virtme-ng` KVM `Linux 6.12 LTS`）自动跑通 `demo/run.sh`、Flex-Algo TI-LFA、WireGuard Cone+Symmetric NAT、6 项故障注入（`SIGKILL` + v4/v6/rule/nexthop 孤儿清理、`VEER_FI_NETLINK` `ENOBUFS` 2PC + 真实 `ENODEV` 自愈、`nft` UDP 52010 单向分区、`--rollback`、宿主 root netns 零污染、`Observe`/`Simulate` 零写入）以及 `static` / `veer` / `babeld` A/B 烟雾验证
 - **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则（含 `500..=798` 段 S-BFD 探测规则与 `800+` 段 Color 规则），有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口（从 `<= v0.2.2` 原地升级且启用 `manage_fwmark_rules = true` 时建议先执行一次 `--rollback`）
 - **可观测性**：Prometheus 指标、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
 - **跨发行版打包**：签名 `deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明
@@ -171,11 +172,12 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 ## 文档导航
 
 - [交互式官网与模拟器](https://williamli0623.github.io/veer/) · [多发行版签名包源](https://williamli0623.github.io/veer/packages/)
+- [验证与 A/B 证据清单（`v0.3.0`，英文）](docs/evidence.md) · [多节点长稳 Soak 测试方法（英文）](docs/soak-methodology.md)
 - [测量模型与规范固定（英文）](docs/measurement.md)
-- [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（`v0.2.x` 主循环集成，英文）](docs/flex-algo-tilfa.md)
-- [基准测试与切换耗时拆解（英文）](docs/benchmarks.md)
+- [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（英文）](docs/flex-algo-tilfa.md)
+- [基准测试与切换耗时拆解（英文）](docs/benchmarks.md) · [预注册 A/B 故障矩阵（`eval/ab/matrix.toml`）](eval/ab/matrix.toml)
 - [架构详解](docs/i18n/zh-CN/architecture.md) · [快速上手与配置](docs/i18n/zh-CN/quickstart.md) · [运维手册](docs/i18n/zh-CN/runbook.md)
-- [打包配置](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [告警规则](deploy/observability/te-alerts.yml)
+- [打包配置](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [告警与记录规则](deploy/observability/te-recording-rules.yml)
 - 可选组件（默认关闭）：[只读 RCA 辅助工具 `veerctl` / `te-rca`（英文）](docs/optional/te-rca.md)
 - [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 

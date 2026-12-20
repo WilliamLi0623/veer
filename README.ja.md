@@ -85,9 +85,11 @@ flowchart LR
 - **3 つのカーネルバックエンド**：`srv6-usid`（デフォルト・固定 `40 B`）、`srv6-full`（128-bit SID + SRH）、`sr-mpls`（over GRE）。
 - **パブリック/業務 IPv6 不要**：`srv6-usid` は IPv4 の WireGuard/GRE トンネル内にプライベート ULA SID をカプセル化します。カーネルで IPv6 を無効化（`ipv6.disable=1`）した環境では `sr-mpls` を利用できます（[クイックスタート](docs/i18n/ja/quickstart.md)参照）。
 - **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
-- **極小フットプリント**：静的 `musl` `~2.00 MiB`（`x86_64`）／`~1.61 MiB`（`aarch64`）、RSS `~1.5 MB`、`te-agent --rollback` によるアトミックロールバック。
-- **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)**。
-- **ドキュメント**：[計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **段階的安全モード・事前診断・初期設定生成（`v0.3.0`）**：`veerctl init`（`0600`・デフォルト `observe`・CSPRNG PSK）、`veerctl doctor`（12 項目の読み取り専用／匿名 netns 診断）、`veerd --check-config`、`--mode observe|simulate|apply` と `veerctl plan`（netlink/WG 書き込みファイアウォール）。
+- **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、6 種の障害注入、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
+- **極小フットプリント**：静的 `musl` `veerd ~2.08 MiB`（`< 2.5 MiB` ゲート）、`veerctl ~1.27 MiB`（`< 1.8 MiB` ゲート）、RSS `~1.5 MB`、`veerd --rollback` によるスコープ付きロールバック。
+- **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
+- **ドキュメント**：[検証・A/B 根拠（`v0.3.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## ライセンス
 
