@@ -161,6 +161,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                 }
                 None => (None, None, None, true),
             },
+            ObjectiveKind::FlexAlgo => (None, None, None, false),
         };
         candidates.push(res);
     }
@@ -265,6 +266,7 @@ mod tests {
                 use_residual_bw: false,
                 service_func: None,
                 service_chain_sids: Vec::new(),
+                flex_algo: None,
             },
             route_key: RouteKey {
                 table_id: 1030,

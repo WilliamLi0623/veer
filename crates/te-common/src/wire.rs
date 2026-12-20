@@ -10,6 +10,10 @@ pub const LSA_HEADER_LEN: usize = 24;
 pub const LSA_ENTRY_LEN: usize = 60;
 /// Fixed 60-byte Flex-Algo FAD-digest advertisement packet (MsgType 5: 44 B body + 16 B MAC).
 pub const FLEX_ALGO_PACKET_LEN: usize = 60;
+/// Stage 6B owner-quantized EdgeAttr advertisement limits (MsgType 8).
+pub const MAX_EDGE_ATTR_ENTRIES: usize = 16;
+pub const MAX_SRLG_PER_EDGE: usize = 8;
+pub const EDGE_ATTR_HEADER_LEN: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -18,6 +22,7 @@ pub enum MsgType {
     MtuProbe = 3,
     EdgeLsa = 4,
     FlexAlgo = 5,
+    EdgeAttr = 8,
 }
 
 impl MsgType {
@@ -27,6 +32,7 @@ impl MsgType {
             3 => Some(Self::MtuProbe),
             4 => Some(Self::EdgeLsa),
             5 => Some(Self::FlexAlgo),
+            8 => Some(Self::EdgeAttr),
             _ => None,
         }
     }
@@ -221,12 +227,34 @@ pub struct FlexAlgoPacket {
     pub fad_digest: [u8; 16],
 }
 
+/// Stage 6B owner-originated directed edge attribute entry (MsgType 8).
+/// Originated by the sender (tail) of `origin -> peer_id` per RFC 9350 ASLA semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeAttrEntry {
+    pub peer_id: NodeId,
+    pub attr_gen16: u16,
+    pub affinity_bits: u32,
+    pub quantized_delay_us: i32,
+    pub srlg_ids: Vec<u32>,
+}
+
+/// Stage 6B owner-originated directed edge attribute packet (MsgType 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeAttrPacket {
+    pub origin: NodeId,
+    pub ttl: u8,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub entries: Vec<EdgeAttrEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
     Probe(ProbePacket),
     MtuProbe(MtuProbePacket),
     EdgeLsa(EdgeLsaPacket),
     FlexAlgo(FlexAlgoPacket),
+    EdgeAttr(EdgeAttrPacket),
 }
 
 pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
@@ -419,6 +447,80 @@ pub fn decrement_flex_algo_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
     }
     buf[1] -= 1;
     Some(buf[1])
+}
+
+/// Decrements TTL on an already-encoded EdgeAttr (MsgType 8) packet without touching the origin MAC.
+pub fn decrement_edge_attr_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() < EDGE_ATTR_HEADER_LEN + AUTH_TAG_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::EdgeAttr as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+pub fn encode_edge_attr(pkt: &EdgeAttrPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, pkt.origin);
+    encode_edge_attr_with_key(pkt, &key)
+}
+
+pub fn encode_edge_attr_with_key(pkt: &EdgeAttrPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    if pkt.boot_epoch == 0 {
+        return Err(WireError::ZeroEpoch);
+    }
+    if pkt.seq == 0 {
+        return Err(WireError::ZeroSeq);
+    }
+    if pkt.ttl == 0 || pkt.ttl > 16 {
+        return Err(WireError::BadLength);
+    }
+    if pkt.entries.len() > MAX_EDGE_ATTR_ENTRIES {
+        return Err(WireError::TooManyEntries(pkt.entries.len()));
+    }
+    for e in &pkt.entries {
+        if e.peer_id == pkt.origin {
+            return Err(WireError::BadNodeId("self-loop entry in EdgeAttr".to_string()));
+        }
+        if e.srlg_ids.len() > MAX_SRLG_PER_EDGE {
+            return Err(WireError::TooManyEntries(e.srlg_ids.len()));
+        }
+    }
+    let body_len = EDGE_ATTR_HEADER_LEN
+        + pkt.entries
+            .iter()
+            .map(|e| 16 + e.srlg_ids.len() * 4)
+            .sum::<usize>();
+    let mut buf = Vec::with_capacity(body_len + AUTH_TAG_LEN);
+    buf.push((PROTOCOL_VERSION << 4) | (MsgType::EdgeAttr as u8));
+    buf.push(pkt.ttl);
+    buf.extend_from_slice(&pkt.origin.get().to_be_bytes());
+    buf.push(pkt.entries.len() as u8);
+    buf.extend_from_slice(&[0u8; 3]);
+    buf.extend_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf.extend_from_slice(&pkt.seq.to_be_bytes());
+    for e in &pkt.entries {
+        buf.extend_from_slice(&e.peer_id.get().to_be_bytes());
+        buf.extend_from_slice(&e.attr_gen16.to_be_bytes());
+        buf.extend_from_slice(&e.affinity_bits.to_be_bytes());
+        buf.extend_from_slice(&e.quantized_delay_us.to_be_bytes());
+        buf.push(e.srlg_ids.len() as u8);
+        buf.extend_from_slice(&[0u8; 3]);
+        for &s in &e.srlg_ids {
+            buf.extend_from_slice(&s.to_be_bytes());
+        }
+    }
+    debug_assert_eq!(buf.len(), body_len);
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
+    buf.extend_from_slice(&tag);
+    Ok(buf)
 }
 
 pub fn encode_flex_algo(pkt: &FlexAlgoPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
@@ -639,6 +741,80 @@ pub fn decode_packet_with_cache(
                 fad_digest,
             }))
         }
+        MsgType::EdgeAttr => {
+            if buf.len() < EDGE_ATTR_HEADER_LEN + AUTH_TAG_LEN {
+                return Err(WireError::TooShort);
+            }
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 16 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let count = buf[4] as usize;
+            if count > MAX_EDGE_ATTR_ENTRIES {
+                return Err(WireError::TooManyEntries(count));
+            }
+            let body_len = buf.len() - AUTH_TAG_LEN;
+            let key = cache.get_or_derive(root_psk, origin);
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            if seq == 0 {
+                return Err(WireError::ZeroSeq);
+            }
+            let mut off = EDGE_ATTR_HEADER_LEN;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                if off + 16 > body_len {
+                    return Err(WireError::BadLength);
+                }
+                let peer_id = NodeId::new(u16::from_be_bytes([buf[off], buf[off + 1]]))
+                    .map_err(WireError::BadNodeId)?;
+                if peer_id == origin {
+                    return Err(WireError::BadNodeId("self-loop entry in EdgeAttr".to_string()));
+                }
+                let attr_gen16 = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+                let affinity_bits = u32::from_be_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                let quantized_delay_us =
+                    i32::from_be_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                let srlg_cnt = buf[off + 12] as usize;
+                if srlg_cnt > MAX_SRLG_PER_EDGE {
+                    return Err(WireError::TooManyEntries(srlg_cnt));
+                }
+                off += 16;
+                let srlg_bytes = srlg_cnt * 4;
+                if off + srlg_bytes > body_len {
+                    return Err(WireError::BadLength);
+                }
+                let mut srlg_ids = Vec::with_capacity(srlg_cnt);
+                for i in 0..srlg_cnt {
+                    let so = off + i * 4;
+                    srlg_ids.push(u32::from_be_bytes(buf[so..so + 4].try_into().unwrap()));
+                }
+                off += srlg_bytes;
+                entries.push(EdgeAttrEntry {
+                    peer_id,
+                    attr_gen16,
+                    affinity_bits,
+                    quantized_delay_us,
+                    srlg_ids,
+                });
+            }
+            if off != body_len {
+                return Err(WireError::BadLength);
+            }
+            Ok(Packet::EdgeAttr(EdgeAttrPacket {
+                origin,
+                ttl,
+                boot_epoch,
+                seq,
+                entries,
+            }))
+        }
     }
 }
 
@@ -788,5 +964,51 @@ mod tests {
         assert_eq!(dec.fad_digest, [0xab; 16]);
         wire[30] ^= 0xff;
         assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
+    }
+
+    #[test]
+    fn edge_attr_roundtrip_ttl_decrement_and_limits() {
+        let psk = [0x42u8; 32];
+        let origin = NodeId::new(1).unwrap();
+        let pkt = EdgeAttrPacket {
+            origin,
+            ttl: 6,
+            boot_epoch: 100,
+            seq: 3,
+            entries: vec![EdgeAttrEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                attr_gen16: 7,
+                affinity_bits: 0x05,
+                quantized_delay_us: -1500,
+                srlg_ids: vec![10, 20, 30],
+            }],
+        };
+        let mut wire = encode_edge_attr(&pkt, &psk).unwrap();
+        assert_eq!(wire.len(), EDGE_ATTR_HEADER_LEN + 16 + 12 + AUTH_TAG_LEN);
+        assert_eq!(decrement_edge_attr_ttl_in_place(&mut wire), Some(5));
+        let Packet::EdgeAttr(dec) = decode_packet(&wire, &psk).unwrap() else {
+            panic!("expected EdgeAttr");
+        };
+        assert_eq!(dec.ttl, 5);
+        assert_eq!(dec.entries.len(), 1);
+        assert_eq!(dec.entries[0].attr_gen16, 7);
+        assert_eq!(dec.entries[0].affinity_bits, 0x05);
+        assert_eq!(dec.entries[0].quantized_delay_us, -1500);
+        assert_eq!(dec.entries[0].srlg_ids, vec![10, 20, 30]);
+
+        wire[28] ^= 0x01;
+        assert_eq!(decode_packet(&wire, &psk), Err(WireError::BadAuth));
+
+        let bad = EdgeAttrPacket {
+            entries: vec![EdgeAttrEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                attr_gen16: 1,
+                affinity_bits: 0,
+                quantized_delay_us: 0,
+                srlg_ids: vec![1; MAX_SRLG_PER_EDGE + 1],
+            }],
+            ..pkt
+        };
+        assert!(matches!(encode_edge_attr(&bad, &psk), Err(WireError::TooManyEntries(_))));
     }
 }

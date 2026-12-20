@@ -199,7 +199,7 @@ impl AntiFlapState {
                     false
                 }
             }
-            ObjectiveKind::MinLatency | ObjectiveKind::DisjointPair => {
+            ObjectiveKind::MinLatency | ObjectiveKind::DisjointPair | ObjectiveKind::FlexAlgo => {
                 let threshold = self
                     .cfg
                     .abs_hysteresis_ms

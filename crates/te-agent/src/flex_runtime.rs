@@ -1,0 +1,980 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use te_common::{
+    encode_edge_attr_with_key, encode_flex_algo_with_key, AgentConfig, EdgeAttrEntry,
+    EdgeAttrPacket, EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, FlexAlgoPacket,
+    FlexMetricKind, FloodDb, NodeId, LSA_CAP_FLEX_ALGO,
+};
+use te_cspf::{
+    compute_flex_algo_table, compute_tilfa_repair, FlexAlgoTable, FlexGraphInput, RepairSegment,
+    RepairStatus, TiLfaRepair,
+};
+use te_dataplane::{
+    encode_tilfa_repair_carrier, flex_adj_func, flex_node_locator_48, flex_sid_64,
+    format_v6_block_32, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, RepairHop,
+    RouteActionV6, Seg6LocalSpec,
+};
+use te_probe::gauge::DirectedObservation;
+use te_probe::lsa::LsaDb;
+
+const DELAY_QUANT_STEP_US: i32 = 500; // 0.5 ms
+const DELAY_QUANT_HYST_US: i32 = 250; // 0.25 ms
+const FLEX_ADVERT_REFRESH_S: u64 = 15;
+const EDGE_ATTR_REFRESH_S: u64 = 30;
+const EXTRA_TILFA_HEADROOM_B: u32 = 64; // Matches Linux seg6 encap.red single-SID headroom
+
+/// Tracks owner-quantized baseline one-way delay (microseconds) with hysteresis per peer.
+#[derive(Debug, Default)]
+pub(crate) struct DelayQuantizer {
+    last_us: BTreeMap<NodeId, i32>,
+}
+
+impl DelayQuantizer {
+    /// Returns `(quantized_delay_us, changed)`. Changes only when delta exceeds hysteresis.
+    pub(crate) fn update(&mut self, peer: NodeId, raw_delay_us: i32) -> (i32, bool) {
+        let q = ((raw_delay_us as f64 / DELAY_QUANT_STEP_US as f64).round() as i32)
+            .saturating_mul(DELAY_QUANT_STEP_US);
+        match self.last_us.get(&peer).copied() {
+            Some(prev) if (raw_delay_us.saturating_sub(prev)).abs() < DELAY_QUANT_HYST_US => {
+                (prev, false)
+            }
+            Some(prev) if q == prev => (prev, false),
+            _ => {
+                self.last_us.insert(peer, q);
+                (q, true)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlrHoldState {
+    pub(crate) failed_nh: NodeId,
+    pub(crate) entered_mono_s: u64,
+    pub(crate) hold_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlexAlgoStatusSnapshot {
+    pub algo: u8,
+    pub table_id: u32,
+    pub route_proto: u8,
+    pub capability_ready: bool,
+    pub participating: bool,
+    pub participants: Vec<u16>,
+    pub used_rtt_fallback: bool,
+    pub min_cycle_weight: f64,
+    pub repairs_direct_lfa: usize,
+    pub repairs_protected: usize,
+    pub repairs_budget_exceeded: usize,
+    pub repairs_unreachable: usize,
+    pub plr_hold_active: bool,
+    pub plr_failed_neighbors: Vec<u16>,
+}
+
+/// Ordered per-algo kernel dataplane plan.
+/// `plr_first_hop_routes` MUST be installed and verified BEFORE `dest_routes` (Opus P0-3 / Probe #3).
+#[derive(Debug, Clone)]
+pub(crate) struct FlexDataplanePlan {
+    pub(crate) rule: (u32, std::net::Ipv6Addr, u8, u32, u8),
+    pub(crate) unreachable_guard: DesiredV6Route,
+    pub(crate) local_sids: Vec<DesiredV6Route>,
+    pub(crate) plr_first_hop_routes: Vec<DesiredV6Route>,
+    pub(crate) dest_routes: Vec<DesiredV6Route>,
+}
+
+pub(crate) struct FlexAlgoRuntime {
+    pub(crate) adverts: FloodDb<u8, FlexAlgoAdvert>,
+    pub(crate) edge_attrs: FloodDb<NodeId, EdgeAttrEntry>,
+    pub(crate) quantizer: DelayQuantizer,
+    flex_seq: u64,
+    edge_attr_seq: u64,
+    attr_gen16: u16,
+    last_flex_tx_s: Option<u64>,
+    last_attr_tx_s: Option<u64>,
+    pub(crate) tables: BTreeMap<u8, FlexAlgoTable>,
+    pub(crate) repairs: BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
+    pub(crate) plr_holds: BTreeMap<(u8, NodeId), PlrHoldState>,
+    pub(crate) dataplane_errors: u64,
+}
+
+impl FlexAlgoRuntime {
+    pub(crate) fn new(cfg: &AgentConfig) -> Self {
+        let ttl_s = cfg.probe.lsa_ttl_s.max(30);
+        Self {
+            adverts: FloodDb::new(ttl_s, 2048),
+            edge_attrs: FloodDb::new(ttl_s, 4096),
+            quantizer: DelayQuantizer::default(),
+            flex_seq: 0,
+            edge_attr_seq: 0,
+            attr_gen16: 1,
+            last_flex_tx_s: None,
+            last_attr_tx_s: None,
+            tables: BTreeMap::new(),
+            repairs: BTreeMap::new(),
+            plr_holds: BTreeMap::new(),
+            dataplane_errors: 0,
+        }
+    }
+
+    pub(crate) fn local_attr_gen16(&self, cfg: &AgentConfig) -> u16 {
+        if cfg.flex_algos.is_empty() {
+            0
+        } else {
+            self.attr_gen16
+        }
+    }
+
+    pub(crate) fn accept_advert(&mut self, pkt: &FlexAlgoPacket, now_ns: i64) -> bool {
+        let adv = FlexAlgoAdvert {
+            origin: pkt.origin,
+            algo: pkt.algo,
+            participating: pkt.participating,
+            priority: pkt.priority,
+            fad_digest: pkt.fad_digest,
+        };
+        self.adverts
+            .accept(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns)
+    }
+
+    pub(crate) fn accept_edge_attr(&mut self, pkt: &EdgeAttrPacket, now_ns: i64) -> bool {
+        let mut any_new = false;
+        for entry in &pkt.entries {
+            if self.edge_attrs.accept(
+                pkt.origin,
+                entry.peer_id,
+                pkt.boot_epoch,
+                pkt.seq,
+                entry.clone(),
+                now_ns,
+            ) {
+                any_new = true;
+            }
+        }
+        any_new
+    }
+
+    pub(crate) fn expire(&mut self, now_ns: i64) {
+        self.adverts.expire(now_ns);
+        self.edge_attrs.expire(now_ns);
+    }
+
+    /// Generates outbound `MsgType::FlexAlgo` and `MsgType::EdgeAttr` wire frames when due.
+    pub(crate) fn maybe_build_outbound_packets(
+        &mut self,
+        cfg: &AgentConfig,
+        boot_epoch: u64,
+        my_auth_key: &[u8; 32],
+        outgoing_delay_us: &BTreeMap<NodeId, i32>,
+        mono_s: u64,
+    ) -> Vec<Vec<u8>> {
+        if cfg.flex_algos.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let ttl = cfg.lsa_flood_ttl.clamp(1, 16);
+
+        let flex_due = self
+            .last_flex_tx_s
+            .is_none_or(|last| mono_s.saturating_sub(last) >= FLEX_ADVERT_REFRESH_S);
+        if flex_due {
+            self.last_flex_tx_s = Some(mono_s);
+            for fa in &cfg.flex_algos {
+                self.flex_seq += 1;
+                let pkt = FlexAlgoPacket {
+                    origin: cfg.probe.node_id,
+                    ttl,
+                    boot_epoch,
+                    seq: self.flex_seq,
+                    algo: fa.algo,
+                    participating: true,
+                    priority: fa.priority,
+                    fad_digest: fa.digest(),
+                };
+                if let Ok(wire) = encode_flex_algo_with_key(&pkt, my_auth_key) {
+                    out.push(wire);
+                }
+            }
+        }
+
+        let mut quant_changed = false;
+        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len());
+        for adj in &cfg.probe.adjacencies {
+            let raw_us = outgoing_delay_us.get(&adj.peer_id).copied().unwrap_or(0);
+            let (q_us, changed) = self.quantizer.update(adj.peer_id, raw_us);
+            if changed {
+                quant_changed = true;
+            }
+            entries.push(EdgeAttrEntry {
+                peer_id: adj.peer_id,
+                attr_gen16: self.attr_gen16,
+                affinity_bits: adj.affinity_bits,
+                quantized_delay_us: q_us,
+                srlg_ids: adj.srlg_ids.iter().copied().take(te_common::MAX_SRLG_PER_EDGE).collect(),
+            });
+        }
+        let attr_due = quant_changed
+            || self
+                .last_attr_tx_s
+                .is_none_or(|last| mono_s.saturating_sub(last) >= EDGE_ATTR_REFRESH_S);
+        if attr_due && !entries.is_empty() {
+            if quant_changed {
+                self.attr_gen16 = self.attr_gen16.wrapping_add(1).max(1);
+                for e in &mut entries {
+                    e.attr_gen16 = self.attr_gen16;
+                }
+            }
+            self.last_attr_tx_s = Some(mono_s);
+            self.edge_attr_seq += 1;
+            let pkt = EdgeAttrPacket {
+                origin: cfg.probe.node_id,
+                ttl,
+                boot_epoch,
+                seq: self.edge_attr_seq,
+                entries,
+            };
+            if let Ok(wire) = encode_edge_attr_with_key(&pkt, my_auth_key) {
+                out.push(wire);
+            }
+        }
+        out
+    }
+
+    /// Triggers PLR hold state for any configured Flex-Algo where `failed_nh` is an active next-hop.
+    pub(crate) fn on_neighbor_down(&mut self, cfg: &AgentConfig, failed_nh: NodeId, mono_s: u64) {
+        let me = cfg.probe.node_id;
+        for fa in &cfg.flex_algos {
+            let Some(table) = self.tables.get(&fa.algo) else {
+                continue;
+            };
+            let uses_nh = table
+                .participants
+                .iter()
+                .any(|&dst| dst != me && table.ecmp_next_hops(me, dst).contains(&failed_nh));
+            if uses_nh {
+                self.plr_holds.entry((fa.algo, failed_nh)).or_insert(PlrHoldState {
+                    failed_nh,
+                    entered_mono_s: mono_s,
+                    hold_s: fa.plr_hold_s,
+                });
+            }
+        }
+    }
+
+    /// Builds a deterministic `FlexGraphInput` using ONLY flooded `EdgeAttr` owner values.
+    /// Fails closed (excludes edges lacking owner attributes) for constrained or delay-metric algos.
+    pub(crate) fn build_flex_graph_input(
+        &self,
+        cfg: &AgentConfig,
+        observations: &BTreeMap<EdgeKey, DirectedObservation>,
+        indep_rtts: &BTreeMap<EdgeKey, i64>,
+        down_peers: &BTreeSet<NodeId>,
+        fad: &FlexAlgoDef,
+    ) -> FlexGraphInput {
+        let mut nodes_set = BTreeSet::new();
+        nodes_set.insert(cfg.probe.node_id);
+
+        let mut adverts = BTreeMap::new();
+        adverts.insert(
+            cfg.probe.node_id,
+            FlexAlgoAdvert {
+                origin: cfg.probe.node_id,
+                algo: fad.algo,
+                participating: true,
+                priority: fad.priority,
+                fad_digest: fad.digest(),
+            },
+        );
+        for (&(origin, algo), adv) in self.adverts.iter() {
+            if algo == fad.algo {
+                nodes_set.insert(origin);
+                if origin != cfg.probe.node_id {
+                    adverts.insert(origin, *adv);
+                }
+            }
+        }
+
+        let has_constraints = fad.include_any_affinity != 0
+            || fad.exclude_any_affinity != 0
+            || !fad.exclude_srlg.is_empty();
+        let needs_attr = has_constraints || fad.metric == FlexMetricKind::QuantizedBaselineDelay;
+
+        let local_adjs: BTreeMap<NodeId, &te_common::AdjConfig> = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .map(|a| (a.peer_id, a))
+            .collect();
+
+        let mut edges = BTreeMap::new();
+        for (&ek, obs) in observations {
+            nodes_set.insert(ek.src);
+            nodes_set.insert(ek.dst);
+            if obs.link_down || (ek.src == cfg.probe.node_id && down_peers.contains(&ek.dst)) {
+                continue;
+            }
+            let rtt_ms = indep_rtts
+                .get(&ek)
+                .map(|&ns| ns as f64 / 1_000_000.0)
+                .unwrap_or(0.0);
+
+            let attr_meta = if ek.src == cfg.probe.node_id {
+                local_adjs.get(&ek.dst).map(|adj| EdgeFlexMeta {
+                    owner: ek.src,
+                    affinity_bits: adj.affinity_bits,
+                    srlg_ids: adj.srlg_ids.clone(),
+                    quantized_delay_ms: self
+                        .quantizer
+                        .last_us
+                        .get(&ek.dst)
+                        .copied()
+                        .unwrap_or(0) as f64
+                        / 1000.0,
+                    loss_ratio: obs.loss_long,
+                    rtt_ms,
+                })
+            } else {
+                self.edge_attrs.get(ek.src, &ek.dst).map(|ea| EdgeFlexMeta {
+                    owner: ek.src,
+                    affinity_bits: ea.affinity_bits,
+                    srlg_ids: ea.srlg_ids.clone(),
+                    quantized_delay_ms: ea.quantized_delay_us as f64 / 1000.0,
+                    loss_ratio: obs.loss_long,
+                    rtt_ms,
+                })
+            };
+
+            let meta = match attr_meta {
+                Some(m) => m,
+                None if needs_attr => continue, // Fail-closed when owner EdgeAttr is missing (Opus P0-4).
+                None => EdgeFlexMeta {
+                    owner: ek.src,
+                    affinity_bits: 0,
+                    srlg_ids: Vec::new(),
+                    quantized_delay_ms: 0.0,
+                    loss_ratio: obs.loss_long,
+                    rtt_ms,
+                },
+            };
+            edges.insert(ek, meta);
+        }
+
+        FlexGraphInput {
+            nodes: nodes_set.into_iter().collect(),
+            edges,
+            adverts,
+        }
+    }
+
+    pub(crate) fn recompute_and_plan(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        observations: &BTreeMap<EdgeKey, DirectedObservation>,
+        indep_rtts: &BTreeMap<EdgeKey, i64>,
+        down_peers: &BTreeSet<NodeId>,
+        mono_s: u64,
+    ) -> (Vec<FlexDataplanePlan>, Vec<FlexAlgoStatusSnapshot>) {
+        if cfg.flex_algos.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        // Expire completed PLR hold timers (RFC 8333 style).
+        self.plr_holds
+            .retain(|_, h| mono_s < h.entered_mono_s.saturating_add(h.hold_s));
+
+        // Capability gate: only enable live Flex-Algo dataplane when all active remote LSA origins support it.
+        let has_remote_origins = lsa_db
+            .all_entries()
+            .any(|(origin, _)| origin != cfg.probe.node_id);
+        let cap_ready = !has_remote_origins || lsa_db.all_origins_support(LSA_CAP_FLEX_ALGO);
+
+        let me = cfg.probe.node_id;
+        let adj_map: BTreeMap<NodeId, &te_common::AdjConfig> = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .map(|a| (a.peer_id, a))
+            .collect();
+
+        let mut plans = Vec::new();
+        let mut snaps = Vec::new();
+
+        for (idx, fa) in cfg.flex_algos.iter().enumerate() {
+            let input = self.build_flex_graph_input(cfg, observations, indep_rtts, down_peers, fa);
+            let Some(table) = compute_flex_algo_table(fa, &input) else {
+                snaps.push(FlexAlgoStatusSnapshot {
+                    algo: fa.algo,
+                    table_id: fa.table_id,
+                    route_proto: fa.route_proto,
+                    capability_ready: cap_ready,
+                    participating: false,
+                    participants: Vec::new(),
+                    used_rtt_fallback: false,
+                    min_cycle_weight: 0.0,
+                    repairs_direct_lfa: 0,
+                    repairs_protected: 0,
+                    repairs_budget_exceeded: 0,
+                    repairs_unreachable: 0,
+                    plr_hold_active: false,
+                    plr_failed_neighbors: Vec::new(),
+                });
+                continue;
+            };
+
+            let participating = table.is_participating(me);
+            let mut direct_lfa = 0usize;
+            let mut protected = 0usize;
+            let mut budget_exceeded = 0usize;
+            let mut unreachable = 0usize;
+
+            for &dst in &table.participants {
+                if dst == me {
+                    continue;
+                }
+                if let Some(&primary_nh) = table.ecmp_next_hops(me, dst).first() {
+                    let rep = compute_tilfa_repair(&table, me, primary_nh, dst);
+                    match rep.status {
+                        RepairStatus::DirectLfa => direct_lfa += 1,
+                        RepairStatus::Protected => protected += 1,
+                        RepairStatus::UnprotectedSlotBudgetExceeded { .. } => budget_exceeded += 1,
+                        RepairStatus::Unreachable => unreachable += 1,
+                    }
+                    self.repairs.insert((fa.algo, primary_nh, dst), rep);
+                }
+            }
+
+            let active_holds: Vec<PlrHoldState> = self
+                .plr_holds
+                .iter()
+                .filter(|&(&(a, _), _)| a == fa.algo)
+                .map(|(_, &h)| h)
+                .collect();
+
+            snaps.push(FlexAlgoStatusSnapshot {
+                algo: fa.algo,
+                table_id: fa.table_id,
+                route_proto: fa.route_proto,
+                capability_ready: cap_ready,
+                participating,
+                participants: table.participants.iter().map(|n| n.get()).collect(),
+                used_rtt_fallback: table.used_rtt_fallback,
+                min_cycle_weight: table.min_cycle_weight,
+                repairs_direct_lfa: direct_lfa,
+                repairs_protected: protected,
+                repairs_budget_exceeded: budget_exceeded,
+                repairs_unreachable: unreachable,
+                plr_hold_active: !active_holds.is_empty(),
+                plr_failed_neighbors: active_holds.iter().map(|h| h.failed_nh.get()).collect(),
+            });
+
+            if cap_ready {
+                if let Ok(plan) =
+                    build_flex_plan(cfg, fa, idx, &table, &self.repairs, &active_holds, &adj_map)
+                {
+                    plans.push(plan);
+                }
+            }
+            self.tables.insert(fa.algo, table);
+        }
+
+        (plans, snaps)
+    }
+}
+
+fn build_flex_plan(
+    cfg: &AgentConfig,
+    fa: &FlexAlgoDef,
+    idx: usize,
+    table: &FlexAlgoTable,
+    repairs: &BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
+    active_holds: &[PlrHoldState],
+    adj_map: &BTreeMap<NodeId, &te_common::AdjConfig>,
+) -> Result<FlexDataplanePlan, String> {
+    let me = cfg.probe.node_id;
+    let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
+    let pref = 110u32.saturating_add(idx as u32);
+    let unreachable_guard = DesiredV6Route {
+        table_id: fa.table_id,
+        dst: block_addr,
+        prefix_len: block_len,
+        proto: fa.route_proto,
+        action: RouteActionV6::Unreachable,
+        oif_name: None,
+        gateway: None,
+        mtu: None,
+        metric: Some(4096),
+        nexthop_id: None,
+        encap: EncapSpecV6::None,
+    };
+
+    let mut local_sids = Vec::new();
+    let mut plr_first_hop_routes = Vec::new();
+    let mut dest_routes = Vec::new();
+
+    if table.is_participating(me) {
+        let (my_loc, my_loc_len) = flex_node_locator_48(&fa.ula_prefix, me)?;
+        local_sids.push(DesiredV6Route {
+            table_id: fa.table_id,
+            dst: my_loc,
+            prefix_len: my_loc_len,
+            proto: fa.route_proto,
+            action: RouteActionV6::Unicast,
+            oif_name: Some(cfg.sr_dev.clone()),
+            gateway: None,
+            mtu: None,
+            metric: Some(128),
+            nexthop_id: None,
+            encap: EncapSpecV6::Seg6Local(Seg6LocalSpec::EndNextCsid),
+        });
+
+        for adj in &cfg.probe.adjacencies {
+            if let Some(nh6) = adj.remote_addr6 {
+                let (adj_sid, adj_len) =
+                    flex_sid_64(&fa.ula_prefix, me, flex_adj_func(adj.peer_id))?;
+                local_sids.push(DesiredV6Route {
+                    table_id: fa.table_id,
+                    dst: adj_sid,
+                    prefix_len: adj_len,
+                    proto: fa.route_proto,
+                    action: RouteActionV6::Unicast,
+                    oif_name: Some(cfg.sr_dev.clone()),
+                    gateway: None,
+                    mtu: None,
+                    metric: Some(128),
+                    nexthop_id: None,
+                    encap: EncapSpecV6::Seg6Local(Seg6LocalSpec::EndXNextCsid { nh6 }),
+                });
+            }
+        }
+
+        let (dt6_sid, dt6_len) = flex_sid_64(&fa.ula_prefix, me, cfg.service_func)?;
+        let dt6_spec = match fa.flex_vrf_table {
+            Some(vt) => Seg6LocalSpec::EndDt6VrfTable { vrftable: vt },
+            None => Seg6LocalSpec::EndDt6Table { table: 255 },
+        };
+        local_sids.push(DesiredV6Route {
+            table_id: fa.table_id,
+            dst: dt6_sid,
+            prefix_len: dt6_len,
+            proto: fa.route_proto,
+            action: RouteActionV6::Unicast,
+            oif_name: Some(cfg.sr_dev.clone()),
+            gateway: None,
+            mtu: None,
+            metric: Some(128),
+            nexthop_id: None,
+            encap: EncapSpecV6::Seg6Local(dt6_spec),
+        });
+
+        if let Some(vt) = fa.flex_vrf_table {
+            let dt4_func = (cfg.service_func.saturating_add(1)).max(0xD000);
+            let (dt4_sid, dt4_len) = flex_sid_64(&fa.ula_prefix, me, dt4_func)?;
+            local_sids.push(DesiredV6Route {
+                table_id: fa.table_id,
+                dst: dt4_sid,
+                prefix_len: dt4_len,
+                proto: fa.route_proto,
+                action: RouteActionV6::Unicast,
+                oif_name: Some(cfg.sr_dev.clone()),
+                gateway: None,
+                mtu: None,
+                metric: Some(128),
+                nexthop_id: None,
+                encap: EncapSpecV6::Seg6Local(Seg6LocalSpec::EndDt4VrfTable { vrftable: vt }),
+            });
+        }
+
+        let held_set: BTreeSet<NodeId> = active_holds.iter().map(|h| h.failed_nh).collect();
+
+        // Step A (strictly first): rewrite held failed_nh /48 inside fa.table_id ONLY (never main / proto 4!).
+        for &failed_nh in &held_set {
+            let Some(rep) = repairs.get(&(fa.algo, failed_nh, failed_nh)) else {
+                continue;
+            };
+            let Some(r_nh) = rep.first_hop else {
+                continue;
+            };
+            let Some(adj) = adj_map.get(&r_nh) else {
+                continue;
+            };
+            let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, failed_nh)?;
+            plr_first_hop_routes.push(DesiredV6Route {
+                table_id: fa.table_id,
+                dst: dst48,
+                prefix_len: plen,
+                proto: fa.route_proto,
+                action: RouteActionV6::Unicast,
+                oif_name: Some(adj.iface.clone()),
+                gateway: adj.remote_addr6,
+                mtu: None,
+                metric: Some(256),
+                nexthop_id: None,
+                encap: EncapSpecV6::None,
+            });
+        }
+
+        // Step B (strictly second): install destination /48 routes (PLR repair or steady-state).
+        for &dst in &table.participants {
+            if dst == me {
+                continue;
+            }
+            let Some(&primary_nh) = table.ecmp_next_hops(me, dst).first() else {
+                continue;
+            };
+            let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, dst)?;
+            if held_set.contains(&primary_nh) {
+                if let Some(rep) = repairs.get(&(fa.algo, primary_nh, dst)) {
+                    if let Some(r_nh) = rep.first_hop {
+                        if let Some(adj) = adj_map.get(&r_nh) {
+                            match rep.status {
+                                RepairStatus::DirectLfa => {
+                                    dest_routes.push(DesiredV6Route {
+                                        table_id: fa.table_id,
+                                        dst: dst48,
+                                        prefix_len: plen,
+                                        proto: fa.route_proto,
+                                        action: RouteActionV6::Unicast,
+                                        oif_name: Some(adj.iface.clone()),
+                                        gateway: adj.remote_addr6,
+                                        mtu: None,
+                                        metric: Some(256),
+                                        nexthop_id: None,
+                                        encap: EncapSpecV6::None,
+                                    });
+                                    continue;
+                                }
+                                RepairStatus::Protected => {
+                                    let rhops: Vec<RepairHop> = rep
+                                        .segments
+                                        .iter()
+                                        .map(|s| match *s {
+                                            RepairSegment::NodeSid(n) => RepairHop::Node(n),
+                                            RepairSegment::AdjSid(u, v) => RepairHop::Adj(u, v),
+                                        })
+                                        .collect();
+                                    if let Ok(carrier) = encode_tilfa_repair_carrier(
+                                        &fa.ula_prefix,
+                                        &rhops,
+                                        dst,
+                                        Some(cfg.service_func),
+                                    ) {
+                                        let base = (adj.configured_mtu as u32).max(1280);
+                                        let compensated =
+                                            base.saturating_sub(rep.extra_overhead_bytes as u32)
+                                                + EXTRA_TILFA_HEADROOM_B;
+                                        dest_routes.push(DesiredV6Route {
+                                            table_id: fa.table_id,
+                                            dst: dst48,
+                                            prefix_len: plen,
+                                            proto: fa.route_proto,
+                                            action: RouteActionV6::Unicast,
+                                            oif_name: Some(cfg.sr_dev.clone()),
+                                            gateway: None,
+                                            mtu: Some(compensated),
+                                            metric: Some(256),
+                                            nexthop_id: None,
+                                            encap: EncapSpecV6::Seg6 {
+                                                reduced: true,
+                                                segs: vec![carrier],
+                                            },
+                                        });
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(adj) = adj_map.get(&primary_nh) {
+                dest_routes.push(DesiredV6Route {
+                    table_id: fa.table_id,
+                    dst: dst48,
+                    prefix_len: plen,
+                    proto: fa.route_proto,
+                    action: RouteActionV6::Unicast,
+                    oif_name: Some(adj.iface.clone()),
+                    gateway: adj.remote_addr6,
+                    mtu: None,
+                    metric: Some(256),
+                    nexthop_id: None,
+                    encap: EncapSpecV6::None,
+                });
+            }
+        }
+    }
+
+    Ok(FlexDataplanePlan {
+        rule: (pref, block_addr, block_len, fa.table_id, fa.route_proto),
+        unreachable_guard,
+        local_sids,
+        plr_first_hop_routes,
+        dest_routes,
+    })
+}
+
+/// Applies ordered Flex-Algo plans using strict 2PC (`install_v6_route` + `verify_v6_route`).
+/// Guarantees `plr_first_hop_routes` complete before `dest_routes`.
+pub(crate) fn apply_flex_plans(
+    programmer: &mut NetnsRouteProgrammer,
+    plans: &[FlexDataplanePlan],
+) -> u64 {
+    let mut errs = 0u64;
+    for plan in plans {
+        let (pref, prefix, plen, tid, proto) = plan.rule;
+        if let Err(e) = programmer.ensure_v6_table_rule(pref, prefix, plen, tid, proto) {
+            errs += 1;
+            eprintln!("WARN flex rule {prefix}/{plen} -> table {tid} proto {proto}: {e}");
+            continue;
+        }
+        for route in std::iter::once(&plan.unreachable_guard)
+            .chain(plan.local_sids.iter())
+            .chain(plan.plr_first_hop_routes.iter())
+            .chain(plan.dest_routes.iter())
+        {
+            if let Err(e) = programmer.install_v6_route(route) {
+                errs += 1;
+                eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
+                continue;
+            }
+            if let Err(ve) = programmer.verify_v6_route(route) {
+                errs += 1;
+                eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+            }
+        }
+    }
+    errs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use te_common::{AdjConfig, EdgeLsaEntry, EdgeLsaPacket, ProbeConfig};
+
+    fn mk_obs(loss: f64) -> DirectedObservation {
+        DirectedObservation {
+            raw_offset_ns: 0,
+            baseline_offset_ns: 0,
+            p95_offset_ns: 0,
+            jitter_ms: 0.1,
+            loss_short: loss,
+            loss_long: loss,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        }
+    }
+
+    fn mk_cfg(flex_algos: Vec<FlexAlgoDef>) -> AgentConfig {
+        let raw = r#"{
+            "probe": {
+                "node_id": 1,
+                "node_name": "n1",
+                "netns": "srv6-lab-fa",
+                "metrics_bind": "127.0.0.1:19186",
+                "psk_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            }
+        }"#;
+        let mut cfg: AgentConfig = serde_json::from_str(raw).unwrap();
+        cfg.flex_algos = flex_algos;
+        cfg.probe.adjacencies = vec![
+            AdjConfig {
+                peer_id: NodeId::new(2).unwrap(),
+                peer_name: "n2".to_string(),
+                iface: "veth-n2".to_string(),
+                local_addr: "10.98.12.1".parse().unwrap(),
+                remote_addr: "10.98.12.2".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1500,
+                capacity_mbps: 100.0,
+                affinity_bits: 0,
+                srlg_ids: Vec::new(),
+                local_addr6: Some("fe80::1".parse().unwrap()),
+                remote_addr6: Some("fe80::2".parse().unwrap()),
+            },
+            AdjConfig {
+                peer_id: NodeId::new(3).unwrap(),
+                peer_name: "n3".to_string(),
+                iface: "veth-n3".to_string(),
+                local_addr: "10.98.13.1".parse().unwrap(),
+                remote_addr: "10.98.13.3".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1500,
+                capacity_mbps: 100.0,
+                affinity_bits: 0,
+                srlg_ids: Vec::new(),
+                local_addr6: Some("fe80::1".parse().unwrap()),
+                remote_addr6: Some("fe80::3".parse().unwrap()),
+            },
+        ];
+        let _ = ProbeConfig::from_file;
+        cfg
+    }
+
+    fn mk_fad() -> FlexAlgoDef {
+        FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        }
+    }
+
+    #[test]
+    fn delay_quantizer_hysteresis_suppresses_jitter() {
+        let mut q = DelayQuantizer::default();
+        let n2 = NodeId::new(2).unwrap();
+        assert_eq!(q.update(n2, 10_000), (10_000, true));
+        assert_eq!(q.update(n2, 10_150), (10_000, false));
+        assert_eq!(q.update(n2, 10_400), (10_500, true));
+        assert_eq!(q.update(n2, 10_350), (10_500, false));
+    }
+
+    #[test]
+    fn fail_closed_excludes_edges_missing_edge_attr() {
+        let fad = mk_fad();
+        let cfg = mk_cfg(vec![fad.clone()]);
+        let rt = FlexAlgoRuntime::new(&cfg);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let mut obs = BTreeMap::new();
+        obs.insert(EdgeKey::new(n1, n2), mk_obs(0.0));
+        obs.insert(EdgeKey::new(n2, n3), mk_obs(0.0)); // missing owner EdgeAttr from n2!
+        let rtts = BTreeMap::new();
+        let down = BTreeSet::new();
+        let input = rt.build_flex_graph_input(&cfg, &obs, &rtts, &down, &fad);
+        assert!(input.edges.contains_key(&EdgeKey::new(n1, n2)));
+        assert!(!input.edges.contains_key(&EdgeKey::new(n2, n3)));
+    }
+
+    #[test]
+    fn capability_gate_blocks_dataplane_with_v01_peer() {
+        let fad = mk_fad();
+        let cfg = mk_cfg(vec![fad.clone()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut lsa_db = LsaDb::new(10);
+        let n2 = NodeId::new(2).unwrap();
+        // Remote v0.1 LSA (caps = 0)
+        assert!(lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: 0,
+                entries: vec![EdgeLsaEntry {
+                    peer_id: NodeId::new(1).unwrap(),
+                    flags: 0,
+                    peer_epoch: 1,
+                    raw_offset_ns: 0,
+                    baseline_offset_ns: 0,
+                    p95_offset_ns: 0,
+                    jitter_us: 0,
+                    loss_long_ppm: 0,
+                    loss_short_ppm: 0,
+                    capacity_mbps_x10: 1000,
+                    residual_mbps_x10: 1000,
+                    effective_mtu: 1500,
+                    attr_gen16: 0,
+                    indep_rtt_us: 10_000,
+                }],
+            },
+            0,
+        ));
+        let (plans, snaps) =
+            rt.recompute_and_plan(&cfg, &lsa_db, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), 1);
+        assert!(plans.is_empty());
+        assert_eq!(snaps.len(), 1);
+        assert!(!snaps[0].capability_ready);
+    }
+
+    #[test]
+    fn plr_plan_orders_failed_neighbor_48_before_encap_and_never_touches_main() {
+        let fad = mk_fad();
+        let cfg = mk_cfg(vec![fad.clone()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        rt.quantizer.update(n2, 5_000);
+        rt.quantizer.update(n3, 15_000);
+        for origin in [n2, n3] {
+            rt.adverts.accept(
+                origin,
+                fad.algo,
+                1,
+                1,
+                FlexAlgoAdvert {
+                    origin,
+                    algo: fad.algo,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: fad.digest(),
+                },
+                0,
+            );
+        }
+        // Triangle 1-2-3 with owner-quantized EdgeAttrs from n2 and n3.
+        for (o, p, d) in [(n2, n1, 5_000), (n2, n3, 5_000), (n3, n1, 15_000), (n3, n2, 5_000)] {
+            rt.edge_attrs.accept(
+                o,
+                p,
+                1,
+                1,
+                EdgeAttrEntry {
+                    peer_id: p,
+                    attr_gen16: 1,
+                    affinity_bits: 0,
+                    quantized_delay_us: d,
+                    srlg_ids: Vec::new(),
+                },
+                0,
+            );
+        }
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for (a, b, r) in [
+            (n1, n2, 10_000_000),
+            (n2, n1, 10_000_000),
+            (n1, n3, 30_000_000),
+            (n3, n1, 30_000_000),
+            (n2, n3, 10_000_000),
+            (n3, n2, 10_000_000),
+        ] {
+            obs.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts.insert(EdgeKey::new(a, b), r);
+        }
+        let lsa_db = LsaDb::new(10); // No remote LSAs -> cap_ready = true
+        let _ = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 1);
+        rt.on_neighbor_down(&cfg, n2, 2);
+        let (plans, snaps) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 2);
+        assert!(snaps[0].plr_hold_active);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].unreachable_guard.table_id, 1601);
+        assert_eq!(plans[0].unreachable_guard.proto, 201);
+        assert_eq!(plans[0].plr_first_hop_routes.len(), 1);
+        assert_eq!(plans[0].plr_first_hop_routes[0].table_id, 1601);
+        assert_eq!(plans[0].plr_first_hop_routes[0].proto, 201);
+        assert_eq!(
+            plans[0].plr_first_hop_routes[0].dst,
+            "fd7e:7e80:2::".parse::<std::net::Ipv6Addr>().unwrap()
+        );
+    }
+}

@@ -34,6 +34,8 @@ pub enum ObjectiveKind {
     WidestPath,
     /// Color 30: node-disjoint (fallback undirected edge-disjoint) primary/backup pair (Suurballe/Bhandari).
     DisjointPair,
+    /// Stage 6B: steer IPv4 policy traffic into a configured Flex-Algo (`flex_algo = Some(128..=255)`).
+    FlexAlgo,
 }
 
 /// Explicit MPLS carrier neighbor configuration (decouples `sr-mpls` from WireGuard probe interfaces).
@@ -85,6 +87,9 @@ pub struct PolicyRule {
     /// Optional extra IPv6 SIDs prepended for srv6-full service chaining.
     #[serde(default)]
     pub service_chain_sids: Vec<String>,
+    /// Required Flex-Algo ID (`128..=255`) when `objective = "flex-algo"`; must be omitted otherwise.
+    #[serde(default)]
+    pub flex_algo: Option<u8>,
 }
 
 fn default_max_loss() -> f64 {
@@ -403,6 +408,18 @@ impl AgentConfig {
                 ));
             }
         }
+        // Opus P0-1: Flex-Algo / TI-LFA require per-peer interfaces because WireGuard AllowedIPs overrides FIB gateways.
+        if !self.flex_algos.is_empty() {
+            let mut seen_ifaces = BTreeSet::new();
+            for adj in &self.probe.adjacencies {
+                if !seen_ifaces.insert(adj.iface.as_str()) {
+                    return Err(format!(
+                        "flex_algos requires unique per-peer iface names; duplicate iface '{}'",
+                        adj.iface
+                    ));
+                }
+            }
+        }
         let mut table_dsts = BTreeSet::new();
         let mut probe_tables = BTreeSet::new();
         let full_pfx_norm = format!("{}:", self.full_prefix.to_ascii_lowercase());
@@ -466,6 +483,25 @@ impl AgentConfig {
                         p.name, sf
                     ));
                 }
+            }
+            if p.objective == ObjectiveKind::FlexAlgo {
+                let Some(aid) = p.flex_algo else {
+                    return Err(format!(
+                        "policy '{}' with objective=flex-algo requires flex_algo ID",
+                        p.name
+                    ));
+                };
+                if !flex_algos_seen.contains(&aid) {
+                    return Err(format!(
+                        "policy '{}' references unconfigured flex_algo {aid}",
+                        p.name
+                    ));
+                }
+            } else if p.flex_algo.is_some() {
+                return Err(format!(
+                    "policy '{}' sets flex_algo without objective=flex-algo",
+                    p.name
+                ));
             }
             if !p.service_chain_sids.is_empty() {
                 let eff_backend = p.backend.unwrap_or(self.default_backend);
@@ -636,5 +672,66 @@ adjacencies = []
         assert!(short_tok.validate().is_err());
         let ok_cfg: AgentConfig = toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
         assert!(ok_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn flex_algo_rejects_shared_iface_and_validates_policy_binding() {
+        let dup_iface = r#"
+[[flex_algos]]
+algo = 128
+
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-fa"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg0"
+local_addr = "10.98.0.1"
+remote_addr = "10.98.0.2"
+configured_mtu = 1420
+capacity_mbps = 100.0
+
+[[probe.adjacencies]]
+peer_id = 3
+peer_name = "n3"
+iface = "wg0"
+local_addr = "10.98.0.1"
+remote_addr = "10.98.0.3"
+configured_mtu = 1420
+capacity_mbps = 100.0
+"#;
+        let cfg: AgentConfig = toml::from_str(dup_iface).unwrap();
+        assert!(cfg.validate().is_err());
+
+        let bad_pol = r#"
+[[flex_algos]]
+algo = 128
+
+[[policies]]
+name = "fa-missing"
+endpoint = 4
+color = 10
+objective = "flex-algo"
+dst_prefix = "10.99.4.0/24"
+table_id = 1040
+
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-fa"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let cfg2: AgentConfig = toml::from_str(bad_pol).unwrap();
+        assert!(cfg2.validate().is_err());
+
+        let ok_pol = bad_pol.replace("table_id = 1040", "table_id = 1040\nflex_algo = 128");
+        let cfg3: AgentConfig = toml::from_str(&ok_pol).unwrap();
+        assert!(cfg3.validate().is_ok());
     }
 }

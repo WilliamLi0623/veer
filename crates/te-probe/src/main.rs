@@ -493,8 +493,8 @@ fn main() -> Result<(), String> {
                                 }
                             }
                         }
-                        Packet::FlexAlgo(_) => {
-                            // Standalone te-probe ignores Flex-Algo control-plane adverts (handled by te-agent).
+                        Packet::FlexAlgo(_) | Packet::EdgeAttr(_) => {
+                            // Standalone te-probe ignores Flex-Algo/EdgeAttr adverts (handled by te-agent).
                         }
                     }
                 }

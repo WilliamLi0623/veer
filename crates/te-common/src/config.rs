@@ -2,7 +2,7 @@ use crate::types::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -71,6 +71,12 @@ pub struct AdjConfig {
     /// Optional Stage 6A Flex-Algo SRLG IDs (default empty).
     #[serde(default)]
     pub srlg_ids: Vec<u32>,
+    /// Optional IPv6 link address on the adjacency interface (used for Flex-Algo `End.X` / `via <gw>`).
+    #[serde(default)]
+    pub local_addr6: Option<Ipv6Addr>,
+    /// Optional peer IPv6 link address on the adjacency interface (used for Flex-Algo `End.X` / `via <gw>`).
+    #[serde(default)]
+    pub remote_addr6: Option<Ipv6Addr>,
 }
 
 fn default_netns() -> String {
