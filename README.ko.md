@@ -83,6 +83,7 @@ flowchart LR
 ## 주요 기능 및 문서
 
 - **3종 커널 백엔드**: `srv6-usid`(기본, 고정 `40 B`), `srv6-full`(128-bit SID + SRH), `sr-mpls`(over GRE).
+- **공인/서비스 IPv6 불필요**: `srv6-usid`는 IPv4 WireGuard/GRE 터널 내부에 사설 ULA SID를 캡슐화합니다. 커널에서 IPv6를 비활성화(`ipv6.disable=1`)한 환경에서는 `sr-mpls`를 사용할 수 있습니다([빠른 시작](docs/i18n/ko/quickstart.md) 참조).
 - **eBPF/TCX 분류기**: `~12 ms`·손실 `0%` 핫 업데이트, `BPF_OBJ_GET_INFO_BY_FD` ABI 검증, 테넌트 SRv6 주입 차단, 실험적 `End.BPF`.
 - **초경량 리소스**: 정적 `musl` `~1.66 MiB`(`x86_64`) / `~1.39 MiB`(`aarch64`), RSS `~1.5 MB`, `te-agent --rollback` 원자적 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 참조.

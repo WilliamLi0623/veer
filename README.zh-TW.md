@@ -88,6 +88,7 @@ flowchart LR
 ## 核心特性與資源佔用
 
 - **3 種可插拔核心後端**：`srv6-usid`（預設，固定 `40 B`、無 SRH）、`srv6-full`（128-bit SID + SRH、服務鏈與自動 MTU 重算）、`sr-mpls`（over GRE）。
+- **無需公網或業務 IPv6**：`srv6-usid` 於純 IPv4 WireGuard/GRE 通道內封裝私有 ULA SID；核心停用 IPv6（`ipv6.disable=1`）時可改用 `sr-mpls`（詳見[快速上手](docs/i18n/zh-TW/quickstart.md)）。
 - **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
 - **極小體積**：靜態 `musl` 執行檔 `~1.66 MiB`（`x86_64`）／`~1.39 MiB`（`aarch64`），RSS `~1.5 MB`，`2 vCPU` BPF map `~72 KiB`；支援 `te-agent --rollback` 原子回滾。
 - **可觀測性與打包**：Prometheus 指標（4 節點 `789` 序列）、3 條告警、Grafana Geomap、VictoriaLogs；提供 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。

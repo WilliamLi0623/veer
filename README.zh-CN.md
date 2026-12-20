@@ -105,6 +105,7 @@ flowchart LR
   - `srv6-usid` *（默认）*：NEXT-C-SID + `encap.red`（固定 `40 B` 开销、无 SRH，云厂商/DRG 兼容性最佳）
   - `srv6-full`：128-bit SID + SRH（RFC 8754 / 8986），支持服务链与自动 MTU 重算
   - `sr-mpls`：SR-MPLS over GRE（显式邻居与标签校验）
+- **无需公网或业务 IPv6**：`srv6-usid` 在纯 IPv4 WireGuard/GRE 隧道内封装私有 ULA SID，业务流量也可为纯 IPv4；内核禁用 IPv6（`ipv6.disable=1`）时可切换至 `sr-mpls`（详见[无 IPv6 / 纯 IPv4 部署说明](docs/i18n/zh-CN/quickstart.md)）
 - **3 种 TE Color 与 2PC 防抖**：本地链路断开 **`5 ms`**、中间链路紧急 LSA **`20 ms`**、隔离 4-netns E2E S-BFD **`174 ms`**（共享 socket `176 ms`），跨洋实验网（RTT ~170 ms）实测 `p95 ≈ 280.5 ms`（[耗时拆解](docs/benchmarks.md#4-color-30-failover-breakdown)）
 - **eBPF/TCX 分类器**：规则热更新 `~12 ms`（`0%` 丢包）；纯 Rust `SYS_bpf` + `BPF_OBJ_GET_INFO_BY_FD` ABI 校验；租户 SRv6 SRH/控制端口丢弃；实验性 `End.BPF`
 - **极小静态体积**：静态 `musl` 二进制 `~1.66 MiB`（`x86_64`）/ `~1.39 MiB`（`aarch64`；热路径 crate 开启 `opt-level = 3`，纯 `"s"` 约 `1.25 MB`），线上 RSS `~1.5 MB`，`40 vCPU` TC BPF map `152.3 KiB`（`-34.1%`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
