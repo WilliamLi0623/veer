@@ -318,14 +318,30 @@ impl WgNatRuntime {
             .map_err(|e| format!("parse wg state '{state_path}': {e}"))?;
         let mut client = WgNetlinkClient::open(netns)?;
         let mut restored = 0usize;
+        let mut skipped = 0usize;
         for (key, ep_str) in &st.entries {
-            let Some((ifname, pk_str)) = key.split_once(':') else { continue };
-            let Ok(pk) = parse_wg_key_32(pk_str) else { continue };
-            let Ok(ep) = ep_str.parse::<SocketAddr>() else { continue };
+            let Some((ifname, pk_str)) = key.split_once(':') else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(pk) = parse_wg_key_32(pk_str) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(ep) = ep_str.parse::<SocketAddr>() else {
+                skipped += 1;
+                continue;
+            };
             client.set_peer_endpoint(ifname, &pk, ep)?;
             restored += 1;
         }
-        let _ = std::fs::remove_file(state_path);
+        if skipped == 0 {
+            let _ = std::fs::remove_file(state_path);
+        } else {
+            eprintln!(
+                "WARN wg rollback skipped {skipped} malformed entry/entries in '{state_path}'; preserving state file"
+            );
+        }
         Ok(restored)
     }
 

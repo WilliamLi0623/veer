@@ -2,7 +2,7 @@
 window.VEER_LOCALES = window.VEER_LOCALES || {};
 window.VEER_LOCALES['ko'] = {
   "meta.title": "veer: Linux용 비대칭 단방향 SRv6 트래픽 엔지니어링",
-  "meta.description": "veer는 관대한 라이선스로 배포되는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬으로, 시계 동기화 없이 실제 단방향 지연을 기준으로 라우팅합니다.",
+  "meta.description": "veer는 관대한 라이선스로 배포되는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬으로, 시계 동기화 없이 방향별 지연 변화를 기준으로 라우팅합니다.",
 
   "a11y.skip": "본문으로 건너뛰기",
   "nav.label": "섹션",
@@ -17,7 +17,7 @@ window.VEER_LOCALES['ko'] = {
   "lang.label": "언어",
 
   "hero.title": "시계 동기화 없이 단방향 지연으로 라우팅합니다.",
-  "hero.lede": "<span translate=\"no\">veer</span>는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬입니다. 모든 링크의 각 방향을 따로 측정하고, 시계 오프셋을 수학적으로 상쇄하며, 헤드엔드에서 Color별로 트래픽을 조향합니다. 에이전트는 <span class=\"num\">2&nbsp;MB</span> 미만의 정적 바이너리입니다.",
+  "hero.lede": "<span translate=\"no\">veer</span>는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬입니다. 모든 링크의 각 방향을 따로 측정하고, 경로 비교에서 시계 오프셋을 수학적으로 상쇄하며, 헤드엔드에서 Color별로 트래픽을 조향합니다. 데몬은 <span class=\"num\">2&nbsp;MiB</span> 미만의 정적 바이너리입니다.",
   "hero.cta.sim": "경로 시뮬레이터 체험하기",
   "hero.cta.qs": "빠른 시작",
   "hero.cta.gh": "GitHub에서 소스 보기",
@@ -142,7 +142,7 @@ window.VEER_LOCALES['ko'] = {
   "ref.arpanet": "개정된 ARPANET 라우팅 메트릭: 평활화와 히스테리시스로 지연 진동 완화",
 
   "arch.title": "아키텍처",
-  "arch.lede": "각 헤드엔드는 순수 Rust(<code>te-cspf</code>)로 자체 경로를 계산하고 커널을 프로그래밍합니다. 포워딩 경로에 중앙 PCE는 없습니다.",
+  "arch.lede": "각 헤드엔드는 순수 Rust(<code>veer-cspf</code>)로 자체 경로를 계산하고 커널을 프로그래밍합니다. 포워딩 경로에 중앙 PCE는 없습니다.",
   "arch.backends.title": "교체 가능한 세 가지 데이터 플레인 백엔드",
   "arch.backends.lede": "세 백엔드 모두 <code>trait DataplaneBackend</code>를 구현합니다.",
   "arch.backends.col.name": "백엔드",
@@ -222,8 +222,8 @@ window.VEER_LOCALES['ko'] = {
   "perf.scale.g.cp": "컨트롤 플레인 솔버 및 리액터 (핫 crate <code>opt-level = 3</code>)",
   "perf.scale.cspf": "100 PoP, 100 정책 CSR CSPF",
   "perf.scale.cspf.c": "99/99 정책 계산 완료, 정책당 <span class=\"num\">0.3&nbsp;µs</span>, 단일 출발지 캐시",
-  "perf.scale.gauge.w": "100 노드 게이지 고정 (웜 스타트)",
-  "perf.scale.gauge.w.c": "1회 반복; <code>i128</code> Bellman-Ford로 고 ID 음의 사이클 탐지",
+  "perf.scale.gauge.w": "100 노드 게이지 고정 (비고정 앵커 WLS)",
+  "perf.scale.gauge.w.c": "희소 차수 8 메시 약 68회 반복(&le;100 및 &le;0.5 ms 검증) / 완전 그래프 K<sub>100</sub> 약 12회. 이전 140.1 µs / 1회 값은 <code>v0.1</code> <code>opt-level = 3</code> 동일 입력 기준",
   "perf.scale.gauge.c": "100 노드 게이지 고정 (콜드 스타트)",
   "perf.scale.gauge.c.c": "밀집 가중 최소제곱 + 가상 출발지 Bellman-Ford",
   "perf.scale.tick": "실측 1&nbsp;s 컨트롤 플레인 주기",
@@ -253,7 +253,7 @@ window.VEER_LOCALES['ko'] = {
   "perf.scale.xdp.c": "IPv6 포워딩 / SRv6 캡슐화 / End.uN (순수 BPF <span class=\"num\">37.9 / 72.8 / 40.8&nbsp;ns</span>); <code>--live</code>: <span class=\"num\">7.68 / 6.62&nbsp;Mpps</span>",
   "perf.scale.caveat.1": "동일한 듀얼 Xeon E5-2630 v4 @ 2.20&nbsp;GHz 호스트 (커널 <code>7.0.14</code>, <code>schedutil</code>)의 격리 4-netns 마름모 테스트베드 (<span class=\"num\">40&nbsp;ms / 45&nbsp;ms</span> <code>tc netem</code>)에서 측정되었습니다. 다중 리전 WAN RTT와 다르며 물리 10GbE RFC 2544 NDR/PDR이 <b>아닙니다</b>.",
   "perf.scale.caveat.2": "<code>bpftool prog run</code>에서 동일한 전체 활성 TC 경로에 실행 간 편차(<span class=\"num\">104&nbsp;ns</span> 대 <span class=\"num\">121&nbsp;ns</span>, 단락 경로 <span class=\"num\">82&nbsp;ns</span>)가 관찰되었으며, 이득은 주로 규칙이 없는 노드에 해당합니다. 이중 장애에서도 <code>te-agent</code>는 1코어의 약 1.3% (2 jiffies / <span class=\"num\">1.5&nbsp;s</span>)를 유지하며 바쁜 대기(busy-spin)가 없습니다.",
-  "perf.scale.caveat.3": "<code>te-cspf</code>, <code>te-probe</code>, <code>blake3</code>에 <code>opt-level = 3</code>을 적용한 <code>x86_64</code> 정적 <code>musl</code> <code>te-agent</code>는 약 <span class=\"num\">1.66&nbsp;MiB</span>입니다 (첫 번째 탭은 순수 <code>opt-level = \"s\"</code> 빌드 <span class=\"num\">1.245&nbsp;MB</span>). 워크스페이스 테스트 <span class=\"num\">81/81</span> (고유 68개) 및 <code>musl</code> <code>clippy -D warnings</code>가 모두 통과했습니다.",
+  "perf.scale.caveat.3": "Flex-Algo/TI-LFA, 커널 WireGuard NAT 통과, RTT 게이트 시계/드리프트 모델 통합 후(<code>v0.2.2</code>), 전역 <code>opt-level = \"z\"</code> 및 <code>veer-cspf</code>·<code>blake3</code>만 <code>opt-level = 3</code>으로 빌드한 정적 <code>musl</code> <code>veerd</code>는 약 <span class=\"num\">1.98&nbsp;MiB</span>(<code>x86_64</code>) / <span class=\"num\">1.57&nbsp;MiB</span>(<code>aarch64</code>), <code>veerctl</code>은 약 <span class=\"num\">0.85&nbsp;MiB</span> / <span class=\"num\">0.74&nbsp;MiB</span>입니다. 워크스페이스 테스트 <span class=\"num\">103/103</span>, <code>veer-clock-harness --assert</code> 및 3타깃 <code>clippy -D warnings</code>가 모두 통과했습니다. 실험 수치 원본 로그는 저장소에 아카이브되어 있지 않습니다(<code>docs/benchmarks.md</code> 참고).",
   "perf.t2.h": "Tier 2: 순수 단일 코어 CPU 상한과 마이크로벤치마크",
   "perf.t2.g.vpp": "VPP <code>26.06-release</code>, <code>pg0</code> 패킷 생성기, 전체 벡터 그래프",
   "perf.t2.g.xdp": "네이티브 XDP 마이크로벤치마크, <code>BPF_PROG_TEST_RUN</code>, 10M회 반복",
@@ -290,7 +290,7 @@ window.VEER_LOCALES['ko'] = {
   "qs.rpm.note": "RHEL, Fedora, AlmaLinux, Rocky. 자리표시자를 사용 중인 아키텍처의 <code>.rpm</code> 파일로 바꾸세요.",
   "qs.apk.note": "Alpine. 자리표시자를 사용 중인 아키텍처의 <code>.apk</code> 파일로 바꾸세요.",
   "qs.arch.note": "Arch Linux. 자리표시자를 사용 중인 아키텍처의 <code>pkg.tar.zst</code> 파일로 바꾸세요.",
-  "qs.cargo.note": "Rust 툴체인으로 소스에서 빌드합니다. 결과물은 <code>te-agent</code>와 <code>te-ebpf-ctl</code> 바이너리입니다.",
+  "qs.cargo.note": "Rust 툴체인으로 소스에서 빌드합니다. 결과물은 <code>veerd</code>와 <code>veerctl</code> 바이너리입니다.",
   "qs.copy": "복사",
   "qs.next": "그런 다음 빠른 시작 가이드에 따라 노드를 구성하세요. 저장소 문서는 지금 읽고 있는 언어로 제공됩니다.",
   "doc.guide": "전체 사용 및 운영 가이드",

@@ -19,6 +19,8 @@ pub struct DirectedObservation {
 
 const ATTRIBUTION_VALIDITY_S: u64 = 3600; // 1h validity when disconnected from quiet anchor
 const QUIET_RTT_EXCESS_NS: i128 = 3_000_000; // 3.0 ms above pair RTT floor
+const RTT_WINDOW_HOURS: usize = 24; // 24-hour rolling RTT floor per pair
+const HOUR_NS: i64 = 3_600_000_000_000;
 const DRIFT_SAMPLE_INTERVAL_NS: i64 = 60_000_000_000; // sample node clock model every 60 s
 const DRIFT_HISTORY_MAX: usize = 60; // keep up to 60 min of quiet snapshots per node
 const DRIFT_MIN_SAMPLES: usize = 4;
@@ -69,10 +71,53 @@ pub struct GaugeSolution {
 
 #[derive(Debug, Clone)]
 struct PairClockState {
-    rtt_min_ns: i128,
+    rtt_hour_buckets: VecDeque<(i64, i128)>,
     smooth_jitter_ms: f64,
     quiet_ticks: u64,
     last_quiet_ns: i64,
+}
+
+impl PairClockState {
+    fn new(now_ns: i64, seed_rtt_ns: i128, inst_j: f64) -> Self {
+        let mut buckets = VecDeque::with_capacity(RTT_WINDOW_HOURS);
+        buckets.push_back((now_ns.div_euclid(HOUR_NS), seed_rtt_ns));
+        Self {
+            rtt_hour_buckets: buckets,
+            smooth_jitter_ms: inst_j,
+            quiet_ticks: 0,
+            last_quiet_ns: now_ns,
+        }
+    }
+
+    fn update_rtt(&mut self, now_ns: i64, rtt_ns: i128) -> i128 {
+        let hour = now_ns.div_euclid(HOUR_NS);
+        if let Some((last_h, min_v)) = self.rtt_hour_buckets.back_mut() {
+            if *last_h == hour {
+                if rtt_ns < *min_v {
+                    *min_v = rtt_ns;
+                }
+            } else {
+                self.rtt_hour_buckets.push_back((hour, rtt_ns));
+            }
+        } else {
+            self.rtt_hour_buckets.push_back((hour, rtt_ns));
+        }
+        while self.rtt_hour_buckets.len() > RTT_WINDOW_HOURS {
+            self.rtt_hour_buckets.pop_front();
+        }
+        while let Some(&(front_h, _)) = self.rtt_hour_buckets.front() {
+            if hour - front_h >= RTT_WINDOW_HOURS as i64 {
+                self.rtt_hour_buckets.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.rtt_hour_buckets
+            .iter()
+            .map(|&(_, v)| v)
+            .min()
+            .unwrap_or(rtt_ns)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +193,18 @@ pub struct GaugeWarmState {
     node_models: BTreeMap<NodeId, NodeClockModel>,
 }
 
+impl GaugeWarmState {
+    /// Clears a node's drift history and removes pair RTT floors touching it (e.g. after a clock step).
+    pub fn reset_node_history(&mut self, node: NodeId) {
+        if let Some(m) = self.node_models.get_mut(&node) {
+            m.quiet_history.clear();
+            m.drift_ns_per_s = 0.0;
+            m.last_hist_ns = None;
+        }
+        self.pair_states.retain(|&(a, b), _| a != node && b != node);
+    }
+}
+
 /// Cold-start compatibility wrapper.
 pub fn solve_gauge(
     observations: &BTreeMap<EdgeKey, DirectedObservation>,
@@ -207,21 +264,33 @@ pub fn solve_gauge_warm_at(
         node_idx.insert(nid, i);
     }
 
+    // Preserve existing potentials, pair RTT floors, and node clock models across topology churn.
+    let prev_pots: BTreeMap<NodeId, f64> = warm
+        .nodes
+        .iter()
+        .copied()
+        .zip(warm.potentials_ns.iter().copied())
+        .collect();
+    let is_brand_new_graph = warm.nodes.is_empty();
     let is_cold = warm.nodes != nodes || warm.potentials_ns.len() != n;
     let dt_s = match warm.last_now_ns {
         Some(prev) if now_ns > prev => (now_ns - prev) as f64 / 1e9,
         _ => 0.0,
     };
     warm.last_now_ns = Some(now_ns);
-    if is_cold {
-        warm.pair_states.clear();
-        warm.node_models.clear();
-        for &nid in &nodes {
-            warm.node_models.insert(nid, NodeClockModel::new(now_ns));
+    if !is_brand_new_graph {
+        warm.pair_states.retain(|p, _| live_pairs.contains(p));
+        warm.node_models.retain(|nid, _| node_idx.contains_key(nid));
+    }
+    let mut is_new_node = vec![false; n];
+    for (i, &nid) in nodes.iter().enumerate() {
+        if let std::collections::btree_map::Entry::Vacant(e) = warm.node_models.entry(nid) {
+            e.insert(NodeClockModel::new(now_ns));
+            is_new_node[i] = true;
         }
     }
 
-    // Update per-pair RTT lower-envelope & minute-level robust jitter weights; classify quiet pairs.
+    // Update per-pair 24h RTT floor & minute-level robust jitter weights; classify quiet pairs.
     let mut quiet_constraints: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(live_pairs.len());
     let mut all_constraints: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(live_pairs.len());
     let mut quiet_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
@@ -229,21 +298,20 @@ pub fn solve_gauge_warm_at(
         let f = bidir_obs[&EdgeKey::new(a, b)];
         let r = bidir_obs[&EdgeKey::new(b, a)];
         let rtt_ns = f.raw_offset_ns as i128 + r.raw_offset_ns as i128;
+        let base_rtt_ns = f.baseline_offset_ns as i128 + r.baseline_offset_ns as i128;
         let inst_j = (f.jitter_ms + r.jitter_ms).max(0.2);
-        let pst = warm.pair_states.entry((a, b)).or_insert(PairClockState {
-            rtt_min_ns: rtt_ns,
-            smooth_jitter_ms: inst_j,
-            quiet_ticks: 0,
-            last_quiet_ns: now_ns,
-        });
-        if rtt_ns < pst.rtt_min_ns {
-            pst.rtt_min_ns = rtt_ns;
-        }
+        let is_new_pair = !warm.pair_states.contains_key(&(a, b));
+        let pst = warm
+            .pair_states
+            .entry((a, b))
+            .or_insert_with(|| PairClockState::new(now_ns, rtt_ns.min(base_rtt_ns), inst_j));
+        let rtt_floor_ns = pst.update_rtt(now_ns, rtt_ns);
         pst.smooth_jitter_ms = pst.smooth_jitter_ms * (59.0 / 60.0) + inst_j * (1.0 / 60.0);
-        let rtt_excess_ns = rtt_ns - pst.rtt_min_ns;
-        let is_quiet = is_cold
+        let rtt_excess_ns = rtt_ns - rtt_floor_ns;
+        let pair_cold_quiet = is_brand_new_graph || is_new_pair;
+        let is_quiet = pair_cold_quiet
             || (rtt_excess_ns <= QUIET_RTT_EXCESS_NS && f.loss_short <= 0.1 && r.loss_short <= 0.1);
-        let target = if is_cold {
+        let target = if pair_cold_quiet {
             ((f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2) as f64
         } else {
             ((f.raw_offset_ns as i128 - r.raw_offset_ns as i128) / 2) as f64
@@ -276,7 +344,8 @@ pub fn solve_gauge_warm_at(
         }
     }
 
-    // Initialize dense potentials from drift-extrapolated warm state or spanning tree on cold start.
+    // Initialize dense potentials: preserve drift-extrapolated values for known nodes,
+    // and seed genuinely new nodes via BFS spanning tree from any initialized neighbor.
     let mut pot_f = if !is_cold {
         let mut p = warm.potentials_ns.clone();
         for (i, &nid) in nodes.iter().enumerate() {
@@ -288,39 +357,64 @@ pub fn solve_gauge_warm_at(
         }
         p
     } else {
-        let mut tree_adj: Vec<Vec<(usize, i128)>> = vec![Vec::new(); n];
+        let anchor_prev = prev_pots.get(&anchor).copied().unwrap_or(0.0);
+        let mut coarse: Vec<Option<f64>> = vec![None; n];
+        let mut bq = VecDeque::new();
+        for (i, &nid) in nodes.iter().enumerate() {
+            if !is_brand_new_graph && !is_new_node[i] {
+                if let Some(&pp) = prev_pots.get(&nid) {
+                    let drift = warm
+                        .node_models
+                        .get(&nid)
+                        .map(|m| m.drift_ns_per_s * dt_s)
+                        .unwrap_or(0.0);
+                    let val = if i == 0 { 0.0 } else { (pp - anchor_prev) + drift };
+                    coarse[i] = Some(val);
+                    bq.push_back(i);
+                }
+            }
+        }
+        let mut tree_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         for &(a, b) in &live_pairs {
             let f = bidir_obs[&EdgeKey::new(a, b)];
             let r = bidir_obs[&EdgeKey::new(b, a)];
-            let diff_ab: i128 = (f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2;
+            let diff_ab = ((f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2) as f64;
             let ai = node_idx[&a];
             let bi = node_idx[&b];
             tree_adj[ai].push((bi, diff_ab));
             tree_adj[bi].push((ai, -diff_ab));
         }
-        let mut coarse = vec![None; n];
+        while let Some(u) = bq.pop_front() {
+            let tu = coarse[u].unwrap();
+            for &(v, d_uv) in &tree_adj[u] {
+                if coarse[v].is_none() {
+                    coarse[v] = Some(tu + d_uv);
+                    bq.push_back(v);
+                }
+            }
+        }
         for start in 0..n {
             if coarse[start].is_some() {
                 continue;
             }
-            coarse[start] = Some(0i128);
-            let mut bq = VecDeque::new();
-            bq.push_back(start);
-            while let Some(u) = bq.pop_front() {
+            coarse[start] = Some(0.0);
+            let mut bq2 = VecDeque::new();
+            bq2.push_back(start);
+            while let Some(u) = bq2.pop_front() {
                 let tu = coarse[u].unwrap();
                 for &(v, d_uv) in &tree_adj[u] {
                     if coarse[v].is_none() {
                         coarse[v] = Some(tu + d_uv);
-                        bq.push_back(v);
+                        bq2.push_back(v);
                     }
                 }
             }
         }
-        coarse.into_iter().map(|v| v.unwrap_or(0) as f64).collect()
+        coarse.into_iter().map(|v| v.unwrap_or(0.0)).collect()
     };
 
     // Solve WLS ONLY over quiet constraints connected to anchor; disconnected nodes hold drift extrapolation.
-    let active_constraints: Vec<(usize, usize, f64, f64)> = if is_cold {
+    let active_constraints: Vec<(usize, usize, f64, f64)> = if is_brand_new_graph {
         all_constraints
     } else {
         quiet_constraints
@@ -346,8 +440,10 @@ pub fn solve_gauge_warm_at(
                 wsum[ai] += w;
             }
             let mut max_step = 0.0f64;
-            for i in 1..n {
-                if !is_cold && !connected[i] {
+            // Leave anchor node 0 free during relaxation so common-mode offset converges
+            // in O(1) iterations instead of O(N), then shift connected nodes afterward.
+            for i in 0..n {
+                if !is_brand_new_graph && !connected[i] {
                     continue;
                 }
                 if wsum[i] > 0.0 {
@@ -359,14 +455,23 @@ pub fn solve_gauge_warm_at(
                     pot_f[i] = next;
                 }
             }
-            pot_f[0] = 0.0;
             if max_step < 1.0 {
                 break;
             }
         }
+        let anchor_shift = pot_f[0];
+        if anchor_shift != 0.0 {
+            for i in 0..n {
+                if is_brand_new_graph || connected[i] {
+                    pot_f[i] -= anchor_shift;
+                }
+            }
+        }
+        pot_f[0] = 0.0;
     }
 
     // Update per-node quiet clock models and compute attribution age per node.
+    // Never reset `last_quiet_ns` for an existing node disconnected from the quiet subgraph.
     let mut node_age_s = vec![0u64; n];
     for (i, &nid) in nodes.iter().enumerate() {
         let model = warm
@@ -376,7 +481,7 @@ pub fn solve_gauge_warm_at(
         if i == 0 {
             model.last_quiet_ns = now_ns;
             node_age_s[i] = 0;
-        } else if is_cold || connected[i] {
+        } else if is_brand_new_graph || connected[i] {
             model.record_quiet(now_ns, pot_f[i]);
             node_age_s[i] = 0;
         } else {
@@ -817,5 +922,106 @@ mod tests {
             }
         }
         assert!(expired);
+    }
+
+    #[test]
+    fn unpinned_anchor_converges_fast_on_noisy_100_node_mesh() {
+        let n = 100u16;
+        let build_obs = |phase: u64| {
+            let mut obs = BTreeMap::new();
+            for u in 1..=n {
+                // Connect ring + 3 deterministic chords per node so the graph is well-connected.
+                for step in [1u16, 7, 19, 37] {
+                    let v = ((u - 1 + step) % n) + 1;
+                    let jitter_ab = 0.2 + (((u as u64 * 31 + v as u64 * 17 + phase * 13) % 25) as f64) * 0.05;
+                    let jitter_ba = 0.2 + (((v as u64 * 29 + u as u64 * 11 + phase * 7) % 25) as f64) * 0.05;
+                    let noise_ab_ns = (((u as u64 * 19 + v as u64 * 43 + phase * 37) % 200) as i64) * 2_000;
+                    let noise_ba_ns = (((v as u64 * 23 + u as u64 * 41 + phase * 19) % 200) as i64) * 2_000;
+                    let pot_u = (u as i64 - 1) * 5_000_000;
+                    let pot_v = (v as i64 - 1) * 5_000_000;
+                    let ab_ns = 15_000_000 + (pot_v - pot_u) + noise_ab_ns;
+                    let ba_ns = 15_000_000 + (pot_u - pot_v) + noise_ba_ns;
+                    obs.entry(EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()))
+                        .or_insert(DirectedObservation {
+                            raw_offset_ns: ab_ns,
+                            baseline_offset_ns: ab_ns,
+                            p95_offset_ns: ab_ns,
+                            jitter_ms: jitter_ab,
+                            loss_short: 0.0,
+                            loss_long: 0.0,
+                            capacity_mbps: 1000.0,
+                            residual_mbps: 900.0,
+                            effective_mtu: 1420,
+                            mtu_verified: true,
+                            link_down: false,
+                        });
+                    obs.entry(EdgeKey::new(NodeId::new(v).unwrap(), NodeId::new(u).unwrap()))
+                        .or_insert(DirectedObservation {
+                            raw_offset_ns: ba_ns,
+                            baseline_offset_ns: ba_ns,
+                            p95_offset_ns: ba_ns,
+                            jitter_ms: jitter_ba,
+                            loss_short: 0.0,
+                            loss_long: 0.0,
+                            capacity_mbps: 1000.0,
+                            residual_mbps: 900.0,
+                            effective_mtu: 1420,
+                            mtu_verified: true,
+                            link_down: false,
+                        });
+                }
+            }
+            obs
+        };
+        let mut warm = GaugeWarmState::default();
+        let sol1 = solve_gauge_warm_at(&build_obs(1), &BTreeMap::new(), &mut warm, 0).unwrap();
+        let sol2 = solve_gauge_warm_at(&build_obs(2), &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
+        // Degree-8 sparse 100-node mesh converges in ~68 iters (vs hitting the 400 cap with pinned anchor;
+        // complete K_100 meshes converge in ~12 iters).
+        assert!(
+            warm.last_iterations <= 100,
+            "expected <=100 iters on noisy sparse 100-node mesh, got {}",
+            warm.last_iterations
+        );
+        assert_eq!(sol1.node_potentials_ms[&sol1.anchor_node], 0.0);
+        assert_eq!(sol2.node_potentials_ms[&sol2.anchor_node], 0.0);
+        for u in 1..=n {
+            let nid = NodeId::new(u).unwrap();
+            let expected_ms = (u as f64 - 1.0) * 5.0;
+            let got_ms = sol2.node_potentials_ms[&nid];
+            assert!(
+                (got_ms - expected_ms).abs() <= 0.5,
+                "node {u} potential {got_ms:.4} ms drifted >0.5 ms from expected {expected_ms:.4} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn topology_churn_preserves_clock_models_and_expired_attribution() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let mut warm = GaugeWarmState::default();
+        let obs_2n = |ba_extra_ms: f64| {
+            let mut m = BTreeMap::new();
+            m.insert(EdgeKey::new(n1, n2), mk(20.0, 20.0));
+            m.insert(EdgeKey::new(n2, n1), mk(20.0 + ba_extra_ms, 20.0));
+            m
+        };
+        let _ = solve_gauge_warm_at(&obs_2n(0.0), &BTreeMap::new(), &mut warm, 0).unwrap();
+        // Sustain +80 ms on B->A past 1h validity horizon.
+        for t in (60..=3720i64).step_by(60) {
+            let _ = solve_gauge_warm_at(&obs_2n(80.0), &BTreeMap::new(), &mut warm, t * 1_000_000_000).unwrap();
+        }
+        let before = solve_gauge_warm_at(&obs_2n(80.0), &BTreeMap::new(), &mut warm, 3780 * 1_000_000_000).unwrap();
+        assert!(!before.edges[&EdgeKey::new(n1, n2)].attribution_valid);
+
+        // Add unrelated leaf node 3 attached only to node 1; expired (1, 2) must stay expired!
+        let mut obs_3n = obs_2n(80.0);
+        obs_3n.insert(EdgeKey::new(n1, n3), mk(15.0, 15.0));
+        obs_3n.insert(EdgeKey::new(n3, n1), mk(15.0, 15.0));
+        let after = solve_gauge_warm_at(&obs_3n, &BTreeMap::new(), &mut warm, 3840 * 1_000_000_000).unwrap();
+        assert!(!after.edges[&EdgeKey::new(n1, n2)].attribution_valid);
+        assert!(after.edges[&EdgeKey::new(n1, n3)].attribution_valid);
     }
 }

@@ -1668,6 +1668,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         if let Ok(new_ep) = generate_boot_epoch() {
                             boot_epoch = new_ep.max(boot_epoch + 1);
                             for st in incoming.values_mut() { st.reset_filters(); }
+                            inline_warm.reset_node_history(cfg.probe.node_id);
                             *counters.clock_event_resets.entry(cfg.probe.node_id).or_insert(0) += 1;
                         }
                     }

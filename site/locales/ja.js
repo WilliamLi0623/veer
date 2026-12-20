@@ -2,7 +2,7 @@
 window.VEER_LOCALES = window.VEER_LOCALES || {};
 window.VEER_LOCALES['ja'] = {
   "meta.title": "veer: Linux 向け非対称片道 SRv6 トラフィックエンジニアリング",
-  "meta.description": "veer は寛容なライセンスで提供される Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。時刻同期なしで真の片道遅延に基づいて経路を選択します。",
+  "meta.description": "veer は寛容なライセンスで提供される Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。時刻同期なしで方向ごとの遅延変化に基づいて経路を選択します。",
 
   "a11y.skip": "本文へスキップ",
   "nav.label": "セクション",
@@ -17,7 +17,7 @@ window.VEER_LOCALES['ja'] = {
   "lang.label": "言語",
 
   "hero.title": "時刻同期なしで、片道遅延に基づいてルーティング。",
-  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、クロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。エージェントは <span class=\"num\">2&nbsp;MB</span> 未満の静的バイナリです。",
+  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、経路比較でクロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。デーモンは <span class=\"num\">2&nbsp;MiB</span> 未満の静的バイナリです。",
   "hero.cta.sim": "経路シミュレーターを試す",
   "hero.cta.qs": "クイックスタート",
   "hero.cta.gh": "GitHub でソースを見る",
@@ -142,7 +142,7 @@ window.VEER_LOCALES['ja'] = {
   "ref.arpanet": "改訂版 ARPANET ルーティングメトリック: 平滑化とヒステリシスによる遅延振動の緩和",
 
   "arch.title": "アーキテクチャ",
-  "arch.lede": "各ヘッドエンドは純粋な Rust (<code>te-cspf</code>) で自身の経路を計算し、カーネルを設定します。転送経路に中央 PCE はありません。",
+  "arch.lede": "各ヘッドエンドは純粋な Rust (<code>veer-cspf</code>) で自身の経路を計算し、カーネルを設定します。転送経路に中央 PCE はありません。",
   "arch.backends.title": "差し替え可能な 3 つのデータプレーンバックエンド",
   "arch.backends.lede": "3 つとも <code>trait DataplaneBackend</code> を実装しています。",
   "arch.backends.col.name": "バックエンド",
@@ -222,8 +222,8 @@ window.VEER_LOCALES['ja'] = {
   "perf.scale.g.cp": "コントロールプレーンのソルバーとリアクター（ホット crate に <code>opt-level = 3</code>）",
   "perf.scale.cspf": "100 PoP・100 ポリシー CSR CSPF",
   "perf.scale.cspf.c": "99/99 ポリシーを求解、<span class=\"num\">0.3&nbsp;µs</span>/ポリシー、単一始点キャッシュ",
-  "perf.scale.gauge.w": "100 ノード ゲージ固定（ウォームスタート）",
-  "perf.scale.gauge.w.c": "1 反復。<code>i128</code> Bellman-Ford で高 ID の負閉路を検出",
+  "perf.scale.gauge.w": "100 ノード ゲージ固定（アンカー非固定 WLS）",
+  "perf.scale.gauge.w.c": "疎な次数 8 メッシュで約 68 反復（&le;100・&le;0.5 ms 検証）/ 完全グラフ K<sub>100</sub> で約 12 反復。旧 140.1 µs / 1 反復は <code>v0.1</code> <code>opt-level = 3</code> 同一入力時の値",
   "perf.scale.gauge.c": "100 ノード ゲージ固定（コールドスタート）",
   "perf.scale.gauge.c.c": "密行列 WLS + 仮想始点 Bellman-Ford",
   "perf.scale.tick": "稼働時 1&nbsp;s コントロールプレーン周期",
@@ -253,7 +253,7 @@ window.VEER_LOCALES['ja'] = {
   "perf.scale.xdp.c": "IPv6 転送 / SRv6 カプセル化 / End.uN（純 BPF <span class=\"num\">37.9 / 72.8 / 40.8&nbsp;ns</span>）、<code>--live</code>: <span class=\"num\">7.68 / 6.62&nbsp;Mpps</span>",
   "perf.scale.caveat.1": "同じデュアル Xeon E5-2630 v4 @ 2.20&nbsp;GHz ホスト（カーネル <code>7.0.14</code>、<code>schedutil</code>）の隔離 4-netns ひし形テストベッド（<span class=\"num\">40&nbsp;ms / 45&nbsp;ms</span> <code>tc netem</code>）で測定しました。マルチリージョン WAN RTT とは異なり、物理 10GbE の RFC 2544 NDR/PDR では<b>ありません</b>。",
   "perf.scale.caveat.2": "<code>bpftool prog run</code> では同一の全有効 TC パスに実行ごとのばらつきが見られました（<span class=\"num\">104&nbsp;ns</span> 対 <span class=\"num\">121&nbsp;ns</span>、ショートサーキットは <span class=\"num\">82&nbsp;ns</span>）。効果は主にルールを持たないノードに出ます。二重障害時も <code>te-agent</code> は 1 コアの約 1.3%（2 jiffies / <span class=\"num\">1.5&nbsp;s</span>）に収まり、ビジースピンはありません。",
-  "perf.scale.caveat.3": "<code>te-cspf</code>・<code>te-probe</code>・<code>blake3</code> に <code>opt-level = 3</code> を適用した <code>x86_64</code> 静的 <code>musl</code> <code>te-agent</code> は約 <span class=\"num\">1.66&nbsp;MiB</span> です（先頭タブは純 <code>opt-level = \"s\"</code> ビルド <span class=\"num\">1.245&nbsp;MB</span>）。全 <span class=\"num\">81/81</span> ワークスペーステスト（重複除く 68 件）と <code>musl</code> <code>clippy -D warnings</code> が合格しています。",
+  "perf.scale.caveat.3": "Flex-Algo/TI-LFA・カーネル WireGuard NAT 越え・RTT ゲート付きクロック/ドリフトモデル統合後 (<code>v0.2.2</code>)、全体 <code>opt-level = \"z\"</code> で <code>veer-cspf</code> と <code>blake3</code> のみ <code>opt-level = 3</code> とした静的 <code>musl</code> <code>veerd</code> は約 <span class=\"num\">1.98&nbsp;MiB</span> (<code>x86_64</code>) / <span class=\"num\">1.57&nbsp;MiB</span> (<code>aarch64</code>)、<code>veerctl</code> は約 <span class=\"num\">0.85&nbsp;MiB</span> / <span class=\"num\">0.74&nbsp;MiB</span>。全 <span class=\"num\">103/103</span> ワークスペーステスト・<code>veer-clock-harness --assert</code>・3 ターゲット <code>clippy -D warnings</code> が合格しています。実験数値の生ログはリポジトリ未収録です (<code>docs/benchmarks.md</code> 参照)。",
   "perf.t2.h": "ティア 2: 純粋なシングルコア CPU 上限とマイクロベンチマーク",
   "perf.t2.g.vpp": "VPP <code>26.06-release</code>、<code>pg0</code> パケットジェネレーター、完全なベクトルグラフ",
   "perf.t2.g.xdp": "ネイティブ XDP マイクロベンチマーク、<code>BPF_PROG_TEST_RUN</code>、1,000 万回反復",
@@ -290,7 +290,7 @@ window.VEER_LOCALES['ja'] = {
   "qs.rpm.note": "RHEL、Fedora、AlmaLinux、Rocky。プレースホルダーをお使いのアーキテクチャ用の <code>.rpm</code> ファイルに置き換えてください。",
   "qs.apk.note": "Alpine。プレースホルダーをお使いのアーキテクチャ用の <code>.apk</code> ファイルに置き換えてください。",
   "qs.arch.note": "Arch Linux。プレースホルダーをお使いのアーキテクチャ用の <code>pkg.tar.zst</code> ファイルに置き換えてください。",
-  "qs.cargo.note": "Rust ツールチェーンでソースからビルドします。<code>te-agent</code> と <code>te-ebpf-ctl</code> のバイナリが生成されます。",
+  "qs.cargo.note": "Rust ツールチェーンでソースからビルドします。<code>veerd</code> と <code>veerctl</code> のバイナリが生成されます。",
   "qs.copy": "コピー",
   "qs.next": "その後、クイックスタートガイドに従ってノードを設定してください。リポジトリのドキュメントは、現在お読みの言語で提供されています:",
   "doc.guide": "利用・運用ガイド全文",

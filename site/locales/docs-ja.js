@@ -69,7 +69,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "install.path.obs": "Prometheus スクレイプ例、アラート定義（<code>te-alerts.yml</code>）、Grafana Geomap JSON。",
   "install.path.selinux": "SELinux Enforcing ホスト向けポリシーガイド、<code>runbook.md</code>、ライセンス本文。",
   "install.profile.title": "リリースビルドプロファイル",
-  "install.profile.body": "ワークスペース全体はバイナリサイズ最小化のため <code>opt-level = \"s\"</code>・<code>lto = true</code>・<code>codegen-units = 1</code>・<code>panic = \"abort\"</code>・<code>strip = true</code> を使用し、ホットパスの <code>te-cspf</code>・<code>te-probe</code>・<code>blake3</code> のみ <code>opt-level = 3</code> に上書きしています。",
+  "install.profile.body": "ワークスペース全体はバイナリサイズ最小化のため <code>opt-level = \"z\"</code>・<code>lto = true</code>・<code>codegen-units = 1</code>・<code>panic = \"abort\"</code>・<code>strip = true</code> を使用し、<code>veer-cspf</code> と <code>blake3</code> のみ <code>opt-level = 3</code> に上書きしています（<code>veer-probe</code> は <code>x86_64</code> <code>veerd</code> の <code>2.0 MiB</code> CI ゲート内に収めるため <code>\"z\"</code>）。",
 
   "config.title": "設定（<code>agent.toml</code>）",
   "config.lede": "役割に合うテンプレートを <code>/etc/srv6-lab/agent.toml</code>（<code>chmod 600</code>）にコピーし、プレースホルダーの IP と PSK を置き換えてください。",

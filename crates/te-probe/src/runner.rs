@@ -1,6 +1,6 @@
 use socket2::{Domain, Protocol, Socket, Type};
 use crate::clock::{generate_boot_epoch, mono_raw_ns};
-use crate::gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
+use crate::gauge::{detect_clock_step_on_node, solve_gauge_warm, DirectedObservation, GaugeWarmState};
 use crate::lsa::LsaDb;
 use crate::metrics::{serve_http, Counters, TelemetrySnapshot};
 use crate::mtu::{run_mtu_probe_for_adj, MtuState};
@@ -367,6 +367,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
         let mut last_lsa_sec: u64 = 0;
+        let mut gauge_warm = GaugeWarmState::default();
 
         let mut probe_tick = tokio::time::interval(Duration::from_millis(cfg.probe_interval_ms));
         probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -677,6 +678,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                             for st in incoming.values_mut() {
                                 st.reset_filters();
                             }
+                            gauge_warm.reset_node_history(cfg.node_id);
                             *counters.clock_event_resets.entry(cfg.node_id).or_insert(0) += 1;
                             eprintln!("WARN: local clock step detected; bumped boot_epoch={boot_epoch}");
                         }
@@ -698,7 +700,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                         }
                     }
 
-                    let solution = solve_gauge(&observations, &indep_rtts);
+                    let solution = solve_gauge_warm(&observations, &indep_rtts, &mut gauge_warm);
                     if let Some(ref sol) = solution {
                         if sol.negative_cycle_detected {
                             counters.cycle_inconsistencies += 1;

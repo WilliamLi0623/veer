@@ -15,8 +15,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-check:
-    name: Rust Test, Clippy & Static Musl
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      ebpf: ${{ steps.filter.outputs.ebpf }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        name: Classify changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
+            changed="$(git diff --name-only "${PR_BASE}...${PR_HEAD}")"
+            echo "Changed files:"
+            echo "$changed"
+            if echo "$changed" | grep -qE '^(crates/|tools/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$)'; then
+              echo "rust=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "rust=false" >> "$GITHUB_OUTPUT"
+            fi
+            if echo "$changed" | grep -qE '^(ebpf/|\.github/workflows/ci\.yml$)'; then
+              echo "ebpf=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "ebpf=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "ebpf=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  rust-test:
+    name: Rust Test, Clippy & Clock Harness
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,24 +64,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
         with:
+          key: rust-test
           cache-all-crates: true
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Run synthetic clock & gauge harness
-        run: cargo run --release --locked -p veer-clock-harness -- --assert
+        run: cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-musl-x86_64:
+    name: Static Musl (x86_64)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-x86_64
+          cache-all-crates: true
 
       - name: Build static musl binaries (x86_64)
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl \
+          cargo build --release --locked --target x86_64-unknown-linux-musl \
             -p veerd -p veerctl
           for b in veerd veerctl; do
             f="target/x86_64-unknown-linux-musl/release/${b}"
@@ -60,9 +117,26 @@ jobs:
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
 
+  rust-musl-aarch64:
+    name: Static Musl (aarch64)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-aarch64
+          cache-all-crates: true
+
       - name: Build static musl binaries (aarch64)
         run: |
-          cargo build --release --target aarch64-unknown-linux-musl \
+          cargo build --release --locked --target aarch64-unknown-linux-musl \
             -p veerd -p veerctl
           for b in veerd veerctl; do
             f="target/aarch64-unknown-linux-musl/release/${b}"
@@ -74,18 +148,55 @@ jobs:
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done
 
-  ebpf-build:
-    name: eBPF Bytecode
+  rust-check:
+    name: Rust Test, Clippy & Static Musl
+    needs: [changes, rust-test, rust-musl-x86_64, rust-musl-aarch64]
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Aggregate Rust CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+          TEST_RESULT: ${{ needs.rust-test.result }}
+          X86_RESULT: ${{ needs.rust-musl-x86_64.result }}
+          ARM_RESULT: ${{ needs.rust-musl-aarch64.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES_RESULT rust=$RUST_CHANGED test=$TEST_RESULT x86_64=$X86_RESULT aarch64=$ARM_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "ERROR: changes job did not succeed ($CHANGES_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$RUST_CHANGED" != "true" ]]; then
+            echo "Docs/site-only PR: skipping heavy Rust compilation."
+            exit 0
+          fi
+          if [[ "$TEST_RESULT" != "success" || "$X86_RESULT" != "success" || "$ARM_RESULT" != "success" ]]; then
+            echo "ERROR: one or more Rust CI jobs failed" >&2
+            exit 1
+          fi
+
+  ebpf-build:
+    name: eBPF Bytecode
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Skip eBPF build when unchanged
+        if: needs.changes.outputs.ebpf != 'true'
+        run: echo "No eBPF changes detected; skipping eBPF compilation."
+
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.ebpf == 'true'
 
       - name: Install eBPF build tools
+        if: needs.changes.outputs.ebpf == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
 
       - name: Compile eBPF objects
+        if: needs.changes.outputs.ebpf == 'true'
         run: |
           make -C ebpf
           for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
