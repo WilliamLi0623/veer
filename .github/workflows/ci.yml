@@ -285,6 +285,9 @@ jobs:
 
           code = r"""
           #include <stdio.h>
+          #include <linux/bpf.h>
+          #include <linux/if_addr.h>
+          #include <linux/if_link.h>
           #include <linux/lwtunnel.h>
           #include <linux/seg6_local.h>
           #include <linux/wireguard.h>
@@ -301,6 +304,18 @@ jobs:
               printf("WGDEVICE_A_FLAGS=%d\n", WGDEVICE_A_FLAGS);
               printf("WGDEVICE_A_LISTEN_PORT=%d\n", WGDEVICE_A_LISTEN_PORT);
               printf("WGDEVICE_A_FWMARK=%d\n", WGDEVICE_A_FWMARK);
+              printf("IFLA_IFNAME=%d\n", IFLA_IFNAME);
+              printf("IFLA_MTU=%d\n", IFLA_MTU);
+              printf("IFLA_LINKINFO=%d\n", IFLA_LINKINFO);
+              printf("IFLA_INFO_KIND=%d\n", IFLA_INFO_KIND);
+              printf("IFLA_INFO_DATA=%d\n", IFLA_INFO_DATA);
+              printf("IFLA_VRF_TABLE=%d\n", IFLA_VRF_TABLE);
+              printf("IFA_ADDRESS=%d\n", IFA_ADDRESS);
+              printf("IFA_LOCAL=%d\n", IFA_LOCAL);
+              printf("BPF_PROG_LOAD=%d\n", BPF_PROG_LOAD);
+              printf("BPF_LINK_CREATE=%d\n", BPF_LINK_CREATE);
+              printf("BPF_PROG_TYPE_SCHED_CLS=%d\n", BPF_PROG_TYPE_SCHED_CLS);
+              printf("BPF_TCX_INGRESS=%d\n", BPF_TCX_INGRESS);
               return 0;
           }
           """
@@ -308,13 +323,174 @@ jobs:
           subprocess.run(["cc", "/tmp/uapi_check.c", "-o", "/tmp/uapi_check"], check=True)
           out = subprocess.check_output(["/tmp/uapi_check"], text=True)
           expected = dict(line.split("=") for line in out.strip().splitlines())
-          src = pathlib.Path("crates/te-dataplane/src/netlink.rs").read_text() + "\n" + pathlib.Path("crates/te-dataplane/src/wg_netlink.rs").read_text()
+          src = (
+              pathlib.Path("crates/te-dataplane/src/netlink.rs").read_text()
+              + "\n"
+              + pathlib.Path("crates/te-dataplane/src/wg_netlink.rs").read_text()
+              + "\n"
+              + pathlib.Path("crates/te-ebpf/src/lib.rs").read_text()
+          )
           for name, val in expected.items():
-              m = re.search(rf"const {name}:\s*u\d+\s*=\s*(\d+);", src)
+              m = re.search(rf"const {name}:\s*(?:u\d+|libc::c_long)\s*=\s*(\d+);", src)
               assert m, f"missing constant {name}"
               assert m.group(1) == val, f"{name}: rust={m.group(1)} != kernel={val}"
               print(f"OK {name}={val}")
           PY
+
+  kernel-t1:
+    name: T1 Hosted Kernel Doctor & eBPF Verifier
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ebpf == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-t1
+          cache-all-crates: true
+
+      - name: Install eBPF & bpftool dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev iproute2
+          sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+
+      - name: Build veerd, veerctl (ci-fast) and eBPF objects
+        run: |
+          cargo build --profile ci-fast --locked -p veerd -p veerctl
+          make -C ebpf
+          make -C ebpf experimental
+
+      - name: Run T1 doctor, check-config, netns spoof rejection & bpftool verifier
+        run: |
+          set -euo pipefail
+          VEERD="./target/ci-fast/veerd"
+          VEERCTL="./target/ci-fast/veerctl"
+          TMP="$(mktemp -d)"
+          cleanup() {
+            set +e
+            sudo ip netns del srv6-lab-t1 2>/dev/null || true
+            sudo umount /run/netns/srv6-lab-spoof 2>/dev/null || true
+            sudo rm -f /run/netns/srv6-lab-spoof 2>/dev/null || true
+            sudo rm -rf /sys/fs/bpf/veer_ci_t1_* 2>/dev/null || true
+            rm -rf "$TMP"
+          }
+          trap cleanup EXIT
+
+          echo "--- 1) Unprivileged doctor --no-functional --json ---"
+          set +e
+          "$VEERCTL" doctor --no-functional --json > "$TMP/doc-unpriv.json"
+          rc_u=$?
+          set -e
+          echo "unprivileged doctor exit=$rc_u"
+          python3 - "$TMP/doc-unpriv.json" "$rc_u" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          rc = int(sys.argv[2])
+          assert d["summary"]["exit_code"] == rc, (d["summary"], rc)
+          assert len(d["checks"]) == 12, len(d["checks"])
+          print("UNPRIV_DOCTOR_OK:", d["summary"])
+          PY
+
+          echo "--- 2) Privileged doctor --json + zero /run/netns traces ---"
+          before_ns="$(ls -1 /run/netns 2>/dev/null || true)"
+          set +e
+          sudo "$VEERCTL" doctor --json > "$TMP/doc-priv.json"
+          rc_p=$?
+          set -e
+          after_ns="$(ls -1 /run/netns 2>/dev/null || true)"
+          test "$before_ns" = "$after_ns"
+          python3 - "$TMP/doc-priv.json" "$rc_p" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          rc = int(sys.argv[2])
+          assert d["summary"]["exit_code"] == rc
+          for c in d["checks"]:
+              print(f"  [{c['status'].upper():4}] {c['id']}: {c['detail']}")
+          by_id = {c["id"]: c for c in d["checks"]}
+          # Runner kernel may be < 6.12 (honestly reported, never fake PASS), but eBPF TCX should load on 6.6+.
+          assert by_id["ebpf_tcx"]["status"] in ("pass", "warn"), by_id["ebpf_tcx"]
+          PY
+
+          echo "--- 3) Isolated netns check + bind-mount root-netns spoof rejection ---"
+          sudo ip netns add srv6-lab-t1
+          sudo ip -n srv6-lab-t1 link set lo up
+          sudo ip netns exec srv6-lab-t1 sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv6.conf.all.seg6_enabled=1 net.ipv4.ip_forward=1
+          PSK="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+          cat > "$TMP/t1.toml" <<EOF
+          [probe]
+          node_id = 1
+          node_name = "t1"
+          netns = "srv6-lab-t1"
+          metrics_bind = "127.0.0.1:19486"
+          psk_hex = "${PSK}"
+          adjacencies = []
+          EOF
+          chmod 600 "$TMP/t1.toml"
+          "$VEERD" --config "$TMP/t1.toml" --check-config --json > "$TMP/chk.json"
+          python3 - "$TMP/chk.json" "$PSK" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          assert sys.argv[2] not in raw, "PSK leaked into --check-config output!"
+          d = json.load(open(sys.argv[1]))
+          assert d["ok"] is True and d["node_id"] == 1
+          print("CHECK_CONFIG_OK:", d)
+          PY
+
+          set +e
+          sudo "$VEERCTL" doctor --config "$TMP/t1.toml" --no-functional --json > "$TMP/doc-cfg.json"
+          set -e
+          python3 - "$TMP/doc-cfg.json" "$PSK" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          assert sys.argv[2] not in raw, "PSK leaked into doctor output!"
+          d = json.load(open(sys.argv[1]))
+          by_id = {c["id"]: c for c in d["checks"]}
+          assert by_id["config_validation"]["status"] == "pass", by_id["config_validation"]
+          assert by_id["netns_identity"]["status"] == "pass", by_id["netns_identity"]
+          print("NETNS_DOCTOR_OK")
+          PY
+
+          # Spoof /run/netns/srv6-lab-spoof -> /proc/1/ns/net and confirm hard FAIL!
+          sudo mkdir -p /run/netns
+          sudo touch /run/netns/srv6-lab-spoof
+          sudo mount --bind /proc/1/ns/net /run/netns/srv6-lab-spoof
+          set +e
+          sudo "$VEERCTL" doctor --netns srv6-lab-spoof --no-functional --json > "$TMP/doc-spoof.json"
+          rc_s=$?
+          set -e
+          test "$rc_s" -eq 1
+          python3 - "$TMP/doc-spoof.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          by_id = {c["id"]: c for c in d["checks"]}
+          assert by_id["netns_identity"]["status"] == "fail", by_id["netns_identity"]
+          assert "init/root" in by_id["netns_identity"]["detail"], by_id["netns_identity"]
+          print("SPOOF_REJECTED_OK:", by_id["netns_identity"]["detail"])
+          PY
+
+          echo "--- 4) Real kernel eBPF verifier via bpftool prog loadall ---"
+          BPFTOOL="$(command -v bpftool || ls /usr/lib/linux-tools-*/bpftool 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$BPFTOOL" ]]; then
+            echo "ERROR: bpftool binary not found on runner" >&2
+            exit 1
+          fi
+          echo "Using bpftool: $BPFTOOL ($("$BPFTOOL" version | head -n 1))"
+          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpffs /sys/fs/bpf
+          for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
+            tag="$(basename "$obj" .bpf.o)"
+            pin="/sys/fs/bpf/veer_ci_t1_${tag}"
+            sudo rm -rf "$pin"
+            sudo mkdir -p "$pin"
+            echo "Verifying ebpf/${obj}..."
+            sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin" pinmaps "${pin}/maps"
+            sudo ls -la "$pin"
+            sudo rm -rf "$pin"
+          done
+          echo "ALL_EBPF_VERIFIER_CHECKS_OK"
 
   signature-guard:
     name: Commit Signature Guard

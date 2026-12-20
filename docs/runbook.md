@@ -27,10 +27,14 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
    ```
    *(Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.)*
 
-## 3. Health Checks
+## 3. Health Checks & Pre-flight Diagnostics
 
 ```bash
-systemctl is-active te-agent
+# Pre-flight compatibility & config validation (read-only + ephemeral anon netns; exit 0=PASS, 2=WARN, 1=FAIL)
+sudo veerctl doctor --config /etc/veer/veerd.toml
+veerd --config /etc/veer/veerd.toml --check-config --json
+
+systemctl is-active veerd
 curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/flex | jq .

@@ -330,49 +330,7 @@ mod imp {
 
         pub fn open_with_handle(ns: &te_common::NetnsHandle) -> Result<Self, String> {
             let fd = ns.run(|| -> Result<RawFd, String> {
-                let fd = unsafe {
-                    libc::socket(
-                        libc::AF_NETLINK,
-                        libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                        NETLINK_GENERIC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(format!(
-                        "NETLINK_GENERIC socket failed: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                let tv = libc::timeval {
-                    tv_sec: 0,
-                    tv_usec: 200_000,
-                };
-                let _ = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_RCVTIMEO,
-                        &tv as *const _ as *const _,
-                        std::mem::size_of::<libc::timeval>() as _,
-                    )
-                };
-                let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-                addr.nl_family = libc::AF_NETLINK as _;
-                if unsafe {
-                    libc::bind(
-                        fd,
-                        &addr as *const _ as *const _,
-                        std::mem::size_of::<libc::sockaddr_nl>() as _,
-                    )
-                } != 0
-                {
-                    let e = std::io::Error::last_os_error();
-                    unsafe {
-                        libc::close(fd);
-                    }
-                    return Err(format!("NETLINK_GENERIC bind failed: {e}"));
-                }
-                Ok(fd)
+                open_genl_socket()
             })?;
             let mut client = Self {
                 fd,
@@ -383,6 +341,68 @@ mod imp {
             client.family_id = client.resolve_family_id("wireguard")?;
             Ok(client)
         }
+
+        /// Probes whether the kernel `wireguard` Generic Netlink family is available in the
+        /// current network namespace (read-only; does not require `/run/netns` or `CAP_SYS_ADMIN`).
+        pub fn probe_family() -> Result<u16, String> {
+            let fd = open_genl_socket()?;
+            let mut client = Self {
+                fd,
+                seq: 0,
+                family_id: 0,
+                buf: vec![0u8; 65536],
+            };
+            client.resolve_family_id("wireguard")
+        }
+    }
+
+    fn open_genl_socket() -> Result<RawFd, String> {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_GENERIC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "NETLINK_GENERIC socket failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 200_000,
+        };
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const _ as *const _,
+                std::mem::size_of::<libc::timeval>() as _,
+            )
+        };
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as _;
+        if unsafe {
+            libc::bind(
+                fd,
+                &addr as *const _ as *const _,
+                std::mem::size_of::<libc::sockaddr_nl>() as _,
+            )
+        } != 0
+        {
+            let e = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(format!("NETLINK_GENERIC bind failed: {e}"));
+        }
+        Ok(fd)
+    }
+
+    impl WgNetlinkClient {
 
         fn build_genl_pkt(&mut self, nl_type: u16, flags: u16, cmd: u8, ver: u8, body: &[u8]) -> (u32, Vec<u8>) {
             self.seq = self.seq.wrapping_add(1).max(1);
@@ -634,6 +654,9 @@ mod imp {
         }
         pub fn open_with_handle(_ns: &te_common::NetnsHandle) -> Result<Self, String> {
             Ok(Self)
+        }
+        pub fn probe_family() -> Result<u16, String> {
+            Err("WireGuard genl probe requires Linux".to_string())
         }
         pub fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
             Ok(WgDeviceInfo {

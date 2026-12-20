@@ -22,3 +22,6 @@ te-common.workspace = true
 te-cspf.workspace = true
 te-dataplane.workspace = true
 te-ebpf.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
