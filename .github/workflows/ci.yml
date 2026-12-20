@@ -375,7 +375,7 @@ jobs:
             sudo ip netns del srv6-lab-t1 2>/dev/null || true
             sudo umount /run/netns/srv6-lab-spoof 2>/dev/null || true
             sudo rm -f /run/netns/srv6-lab-spoof 2>/dev/null || true
-            sudo rm -rf /sys/fs/bpf/veer_ci_t1_* 2>/dev/null || true
+            sudo rm -rf /sys/fs/bpf/veer_ci_t1_* /sys/fs/bpf/end_bpf_stats 2>/dev/null || true
             rm -rf "$TMP"
           }
           trap cleanup EXIT
@@ -483,13 +483,34 @@ jobs:
           for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
             tag="$(basename "$obj" .bpf.o)"
             pin="/sys/fs/bpf/veer_ci_t1_${tag}"
-            sudo rm -rf "$pin"
+            sudo rm -rf "$pin" /sys/fs/bpf/end_bpf_stats
             sudo mkdir -p "$pin"
             echo "Verifying ebpf/${obj}..."
-            sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin" pinmaps "${pin}/maps"
+            if [[ "$tag" == "te_tc_classifier" ]]; then
+              sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin" pinmaps "${pin}/maps"
+            else
+              sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin"
+            fi
             sudo ls -la "$pin"
-            sudo rm -rf "$pin"
           done
+          # Exercise doctor check #12 (pinned_bpf_abi) live against the newly pinned maps!
+          {
+            echo 'ebpf_pin_dir = "/sys/fs/bpf/veer_ci_t1_te_tc_classifier/maps"'
+            echo 'end_bpf_pin_path = "/sys/fs/bpf/end_bpf_stats"'
+            cat "$TMP/t1.toml"
+          } > "$TMP/t1-abi.toml"
+          chmod 600 "$TMP/t1-abi.toml"
+          set +e
+          sudo "$VEERCTL" doctor --config "$TMP/t1-abi.toml" --no-functional --json > "$TMP/doc-abi.json"
+          set -e
+          python3 - "$TMP/doc-abi.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          by_id = {c["id"]: c for c in d["checks"]}
+          assert by_id["pinned_bpf_abi"]["status"] == "pass", by_id["pinned_bpf_abi"]
+          print("PINNED_BPF_ABI_OK:", by_id["pinned_bpf_abi"]["detail"])
+          PY
+          sudo rm -rf /sys/fs/bpf/veer_ci_t1_* /sys/fs/bpf/end_bpf_stats
           echo "ALL_EBPF_VERIFIER_CHECKS_OK"
 
   signature-guard:
