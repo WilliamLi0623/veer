@@ -7,7 +7,7 @@
 本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 定常運用試験の日次確認手順を説明します。
 
 > [!NOTE]
-> **v0.1 互換境界：** 既存の crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は v0.2 移行まで維持されます。
+> **v0.1 互換境界：** 既存の crate／バイナリ名（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）は v0.2 移行まで維持されます。KDF ドメイン文字列、eBPF パス（`/usr/local/lib/veer/`、`/usr/lib/veer/`）、Prometheus job（`job="veer"`）、VictoriaLogs ラベル（`app="veer"`）は `veer` に統一済みです。
 
 ## 1. 分離境界
 
@@ -35,9 +35,9 @@
    install -m 755 te-agent.new /usr/local/bin/te-agent.new
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
-   # *.bpf.o を /usr/local/lib/sr-asymmetric-te/ にコピー
+   # *.bpf.o を /usr/local/lib/veer/ にコピー
    ./scripts/ebpf/setup-client-veth.sh <role>
-   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
    systemctl daemon-reload && systemctl restart te-agent
    ```
    任意の WAN 優先制御：`./scripts/chaos/apply-qos-prio.sh <role> apply`。

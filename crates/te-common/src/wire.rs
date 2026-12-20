@@ -58,7 +58,7 @@ pub fn derive_node_key(root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
     let mut ctx = [0u8; 34];
     ctx[..32].copy_from_slice(root_psk);
     ctx[32..34].copy_from_slice(&node_id.get().to_be_bytes());
-    let mut hasher = blake3::Hasher::new_derive_key("sr-asymmetric-te/v2/node-auth-key");
+    let mut hasher = blake3::Hasher::new_derive_key("veer/v2/node-auth-key");
     hasher.update(&ctx);
     *hasher.finalize().as_bytes()
 }

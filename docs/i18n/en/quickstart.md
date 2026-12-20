@@ -31,7 +31,7 @@ sudo apk add --allow-untrusted ./veer_*.apk
 sudo pacman -U ./veer-*.pkg.tar.zst
 ```
 
-Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/sr-asymmetric-te/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, and `/etc/srv6-lab/agent.toml.example`. For enforcing SELinux hosts, see [`packaging/selinux/README.md`](../../../packaging/selinux/README.md).
+Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, and `/etc/srv6-lab/agent.toml.example`. For enforcing SELinux hosts, see [`packaging/selinux/README.md`](../../../packaging/selinux/README.md).
 
 ## Build and test
 

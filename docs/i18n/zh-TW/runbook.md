@@ -7,7 +7,7 @@
 本手冊涵蓋 `veer` 的部署升級、健康檢查、告警排查、原子回滾與 日常健康巡檢。
 
 > [!NOTE]
-> **v0.1 相容邊界：** 現有 crate／執行檔名（`te-agent`、`te-ebpf-ctl`）、路徑（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）與 VictoriaLogs 標籤（`app="sr-asymmetric-te"`）於 v0.1 期間維持不變，待 v0.2 統一遷移。
+> **v0.1 相容邊界：** 現有 crate／執行檔名（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）於 v0.1 期間維持不變，待 v0.2 統一遷移。KDF 域分隔符、eBPF 路徑（`/usr/local/lib/veer/`、`/usr/lib/veer/`）、Prometheus job（`job="veer"`）與 VictoriaLogs 標籤（`app="veer"`）已統一為 `veer`。
 
 ## 1. 隔離邊界
 
@@ -35,9 +35,9 @@
    install -m 755 te-agent.new /usr/local/bin/te-agent.new
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
-   # 將 *.bpf.o 複製至 /usr/local/lib/sr-asymmetric-te/
+   # 將 *.bpf.o 複製至 /usr/local/lib/veer/
    ./scripts/ebpf/setup-client-veth.sh <role>
-   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
    systemctl daemon-reload && systemctl restart te-agent
    ```
    選用 WAN 優先權佇列：`./scripts/chaos/apply-qos-prio.sh <role> apply`。

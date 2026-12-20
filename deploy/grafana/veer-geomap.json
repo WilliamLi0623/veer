@@ -5,7 +5,7 @@
     { "name": "DS_JSON", "label": "Infinity / JSON API (/v1/geomap)", "type": "datasource", "pluginId": "yesoreyeram-infinity-datasource" }
   ],
   "title": "veer — Asymmetric SRv6/SR-MPLS TE & Geomap",
-  "uid": "sr-asymmetric-te-v1",
+  "uid": "veer-v1",
   "schemaVersion": 39,
   "version": 2,
   "refresh": "5s",
@@ -37,7 +37,7 @@
         "datasource": "${DS_VICTORIALOGS}",
         "enable": true,
         "iconColor": "#ff9830",
-        "expr": "_stream:{app=\"sr-asymmetric-te\"} AND NOT reason:=\"initial\"",
+        "expr": "_stream:{app=\"veer\"} AND NOT reason:=\"initial\"",
         "titleFormat": "TE Switch: {{policy}} (Color {{color}}) [{{reason}}]",
         "textFormat": "{{old_sid_stack}} -> {{new_sid_stack}} ({{old_cost_ms}} ms -> {{new_cost_ms}} ms)"
       }

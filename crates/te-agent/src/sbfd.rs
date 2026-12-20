@@ -23,7 +23,7 @@ pub struct SbfdKey([u8; 32]);
 
 impl SbfdKey {
     pub fn from_psk(psk: &[u8; 32]) -> Self {
-        Self(blake3::derive_key("sr-asymmetric-te sbfd v1", psk))
+        Self(blake3::derive_key("veer sbfd v1", psk))
     }
 
     fn mac(&self, body: &[u8]) -> [u8; 16] {

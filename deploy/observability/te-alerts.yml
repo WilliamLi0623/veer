@@ -1,4 +1,4 @@
-# 3 anti-fatigue alert rules for veer (job="sr-asymmetric-te" retained for v0.1 compatibility).
+# 3 anti-fatigue alert rules for veer.
 groups:
   - name: veer
     interval: 30s
@@ -14,7 +14,7 @@ groups:
           description: "Directed cycle sum fell below -1.0 ms (steady clock offsets cancel in cycles; investigate transient asymmetric measurement noise, packet reordering, or clock steps). Policies fail-static unless active path fails."
 
       - alert: SrTePolicyDesyncOrAgentDown
-        expr: te_policy_dataplane_in_sync == 0 or up{job="sr-asymmetric-te"} == 0
+        expr: te_policy_dataplane_in_sync == 0 or up{job="veer"} == 0
         for: 1m
         labels:
           severity: critical

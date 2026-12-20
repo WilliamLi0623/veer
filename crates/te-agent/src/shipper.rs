@@ -104,7 +104,7 @@ pub fn format_victorialogs_jsonl(ev: &TeEvent) -> String {
     );
     let rec = VictoriaLogRecord {
         _msg: msg,
-        app: "sr-asymmetric-te",
+        app: "veer",
         ts_unix_ms: ev.ts_unix_ms,
         node: &ev.node,
         policy: &ev.policy,
@@ -281,7 +281,7 @@ mod tests {
         let line = format_victorialogs_jsonl(&ev);
         assert!(line.ends_with('\n'));
         let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(v["app"], "sr-asymmetric-te");
+        assert_eq!(v["app"], "veer");
         assert_eq!(v["ts_unix_ms"], 1797700000123u64);
         assert_eq!(v["old_sid_stack"], "fd7e:7e00:2:4:d010::");
         assert_eq!(v["new_sid_stack"], "fd7e:7e00:3:4:d010::");

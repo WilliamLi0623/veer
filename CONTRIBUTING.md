@@ -43,7 +43,7 @@ Core repository constraints:
 
 - **Pluggable data plane:** Keep `te-probe` and `te-cspf` backend-agnostic (`AbstractPath`). Implement kernel encoding details behind `trait DataplaneBackend` in `crates/te-dataplane`.
 - **Strict isolation:** Live lab/test traffic stays inside `netns: srv6-lab` (or ephemeral namespaces) using unassigned route protocol `199` (never `<= 15`, `42`, or `186..=192`), with `net.netfilter.nf_hooks_lwtunnel = 0`. Never alter existing host routing namespaces, Tailscale, or host default routes. See [docs/runbook.md](docs/runbook.md) for atomic rollback.
-- **v0.1 compatibility:** Do not rename existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF domain strings, Prometheus `job="sr-asymmetric-te"`, or VictoriaLogs `app="sr-asymmetric-te"` until a coordinated v0.2 cutover.
+- **v0.1 compatibility:** Do not rename existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`) until a coordinated v0.2 cutover. KDF domain strings, eBPF paths, Prometheus `job="veer"`, and VictoriaLogs `app="veer"` now use `veer`.
 - **Footprint & safety defaults:** Keep `tokio` single-threaded (`current_thread`), avoid heavy dependencies, stay under the `< 30 MB` cgroup `MemoryMax` budget for 1 GB cloud instances, and keep `agent_write_enabled = false` by default.
 
 ## Verification Checklist Before Opening a PR

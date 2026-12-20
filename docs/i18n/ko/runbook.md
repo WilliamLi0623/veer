@@ -7,7 +7,7 @@
 이 런북은 `veer`의 배포, 상태 점검, 알림 대응, 원자적 롤백, 상시 운영 일일 감사 절차를 다룹니다.
 
 > [!NOTE]
-> **v0.1 호환 경계:** 기존 crate/바이너리 이름(`te-agent`, `te-ebpf-ctl`), 경로(`/usr/local/lib/sr-asymmetric-te/`), KDF 도메인 문자열, Prometheus job(`job="sr-asymmetric-te"`), VictoriaLogs 라벨(`app="sr-asymmetric-te"`)은 v0.2 전환 전까지 유지됩니다.
+> **v0.1 호환 경계:** 기존 crate/바이너리 이름(`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`)은 v0.2 전환 전까지 유지됩니다. KDF 도메인 문자열, eBPF 경로(`/usr/local/lib/veer/`, `/usr/lib/veer/`), Prometheus job(`job="veer"`), VictoriaLogs 라벨(`app="veer"`)은 `veer`로 통일되었습니다.
 
 ## 1. 격리 경계
 
@@ -35,9 +35,9 @@
    install -m 755 te-agent.new /usr/local/bin/te-agent.new
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
-   # *.bpf.o 파일을 /usr/local/lib/sr-asymmetric-te/ 로 복사
+   # *.bpf.o 파일을 /usr/local/lib/veer/ 로 복사
    ./scripts/ebpf/setup-client-veth.sh <role>
-   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
    systemctl daemon-reload && systemctl restart te-agent
    ```
    선택적 WAN 우선순위 큐: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
