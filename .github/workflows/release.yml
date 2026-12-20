@@ -292,6 +292,9 @@ jobs:
                 ;;
               arch)
                 pkg=$(ls /dist/*.pkg.tar.zst)
+                pacman-key --init
+                pacman-key --add /keys/veer-release.asc
+                pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
                 pacman -U --noconfirm "$pkg"
                 verify
                 pacman -Ql veer | grep -q "/usr/share/doc/veer/SELINUX.md"
