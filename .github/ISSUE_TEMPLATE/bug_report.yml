@@ -24,10 +24,18 @@ body:
     id: env
     attributes:
       label: Environment
-      description: Linux kernel version, distro, architecture (x86_64 / aarch64), and veer version/commit.
-      placeholder: "Linux 6.12.x, Debian 13, aarch64, v0.1.0"
+      description: Linux kernel version, distro, architecture (x86_64 / aarch64), node count, and veer version/commit.
+      placeholder: "Linux 6.12.x, Debian 13, aarch64, 3 nodes, v0.1.0"
     validations:
       required: true
+  - type: input
+    id: coexist
+    attributes:
+      label: Coexisting networking stack
+      description: Other daemons running on the same host (e.g., FRR, BIRD, Babel, Tailscale, WireGuard, or none).
+      placeholder: "BIRD (separate netns), Tailscale"
+    validations:
+      required: false
   - type: textarea
     id: repro
     attributes:

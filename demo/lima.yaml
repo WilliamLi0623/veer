@@ -1,0 +1,35 @@
+# Lima VM template for running the veer 60-second demo on macOS / Windows (WSL2 optional)
+# Usage:
+#   limactl start --name=veer-demo demo/lima.yaml
+#   limactl shell veer-demo -- sudo ./demo/run.sh
+
+images:
+  - location: "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2"
+    arch: "x86_64"
+  - location: "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-arm64-daily.qcow2"
+    arch: "aarch64"
+
+cpus: 2
+memory: "2GiB"
+disk: "12GiB"
+
+mounts:
+  - location: ".."
+    writable: false
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      apt-get update
+      apt-get install -y --no-install-recommends iproute2 curl python3 openssl iputils-ping ca-certificates
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      echo 'export PATH="$HOME/.cargo/bin:$PATH"' > /etc/profile.d/rust.sh
+
+message: |
+  VM ready (Debian 13, kernel >= 6.12). Inside the VM, build and run the demo:
+    limactl shell veer-demo
+    cd ~/veer  # or copy from mounted repo
+    cargo build --release -p te-agent
+    sudo ./demo/run.sh
