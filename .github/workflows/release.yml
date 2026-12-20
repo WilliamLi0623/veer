@@ -194,12 +194,14 @@ jobs:
               test -f /usr/lib/systemd/system/te-probe.service
               test -f /etc/srv6-lab/agent.toml.example
               test -f /etc/srv6-lab/probe.toml.example
-              test -f /usr/share/doc/veer/SELINUX.md
+              test -f /usr/share/veer/observability/te-alerts.yml
+              test -f /usr/share/veer/observability/sr-asymmetric-te-geomap.json
             }
 
             case "${{ matrix.kind }}" in
               deb)
                 pkg=$(ls /dist/*.deb)
+                dpkg-deb -c "$pkg" | grep -q "/usr/share/doc/veer/SELINUX.md"
                 dpkg -i "$pkg"
                 verify
                 dpkg -r veer
@@ -208,18 +210,21 @@ jobs:
                 pkg=$(ls /dist/*.rpm)
                 rpm -ivh "$pkg"
                 verify
+                test -f /usr/share/doc/veer/SELINUX.md
                 rpm -e veer
                 ;;
               apk)
                 pkg=$(ls /dist/*.apk)
                 apk add --no-network --allow-untrusted "$pkg"
                 verify
+                test -f /usr/share/doc/veer/SELINUX.md
                 apk del veer
                 ;;
               arch)
                 pkg=$(ls /dist/*.pkg.tar.zst)
                 pacman -U --noconfirm "$pkg"
                 verify
+                pacman -Ql veer | grep -q "/usr/share/doc/veer/SELINUX.md"
                 pacman -R --noconfirm veer
                 ;;
             esac
