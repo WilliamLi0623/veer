@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
 # veer
 
 *(formerly `sr-asymmetric-te`)*
@@ -25,6 +27,13 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
   - BPF map total `bytes_memlock`: **`71.6 KiB`** (`2 vCPU`) / **`233.3 KiB`** (`40 vCPU`).
   - Prometheus series: **`789` total across 4 nodes** (`< 2000` budget); out-of-band 15 s scrape bandwidth **`30.06 kbps`** (`< 100 kbps` budget).
 
+## Core Documentation
+
+- [Architecture](docs/i18n/en/architecture.md)
+- [Quickstart and configuration](docs/i18n/en/quickstart.md)
+- [Operations runbook and atomic rollback](docs/i18n/en/runbook.md)
+- [Architecture decisions (ADR-001 through ADR-005)](docs/i18n/en/decisions.md)
+
 ## Architecture & Stage History
 
 | Stage | Scope | Report & Evidence | Independent Review |
@@ -43,6 +52,7 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 - **Operations & Atomic Rollback Runbook:** [`docs/runbook.md`](docs/runbook.md)
 - **Grafana Geomap Dashboard:** [`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
 - **Alert Rules (3 focused alerts):** [`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
+- **Cross-Distro Packages (`deb` / `rpm` / `apk` / `archlinux`, `amd64` & `arm64`):** [`packaging/nfpm.yaml`](packaging/nfpm.yaml) and [`packaging/selinux/README.md`](packaging/selinux/README.md)
 
 ```bash
 # Build & test
@@ -51,7 +61,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf 
 cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
 make -C ebpf
 
-# Read-only LLM RCA evaluation (8 Stage 4 chaos cases)
+# Read-only LLM RCA evaluation (12 de-leaked chaos cases)
 cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
 cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
 

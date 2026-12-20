@@ -1,0 +1,241 @@
+[English](../en/quickstart.md) | **简体中文** | [繁體中文](../zh-TW/quickstart.md) | [日本語](../ja/quickstart.md) | [한국어](../ko/quickstart.md)
+
+返回 [README](../../../README.zh-CN.md) | [系统架构](architecture.md) | [运维手册](runbook.md) | [架构决策](decisions.md)
+
+# 快速上手与配置参考
+
+本指南介绍如何构建 `veer`、配置隔离的 `netns: srv6-lab` 节点、查看遥测接口、热更新 eBPF 规则及运行只读 RCA 评估。
+
+## 前置条件
+
+- **操作系统与内核**：Linux `6.12+`（已在 Debian 13 `6.12.x` ARM64/x86_64 与 Proxmox `7.0.14-34-pve` 验证）及 `iproute2` `6.15+`。
+- **内核参数**：保持 `net.netfilter.nf_hooks_lwtunnel = 0`。
+- **构建工具链**：Rust stable 及 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` target；编译 `ebpf/*.bpf.c` 需 `clang` 与 `libbpf-dev`。
+- **占位符说明**：请使用仓库外私有清单中的真实值替换 `<NODE_MGMT_IP>`、`<MONITORING_MGMT_IP>` 与 `<64-hex-char-psk>`。
+
+## 从发行版安装包安装
+
+跨发行版 Linux 安装包（`amd64` 与 `arm64`）定义于 [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml)：
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./veer_*.deb
+
+# RHEL / Fedora / AlmaLinux / Rocky
+sudo dnf install ./veer-*.rpm
+
+# Alpine
+sudo apk add --allow-untrusted ./veer_*.apk
+
+# Arch Linux
+sudo pacman -U ./veer-*.pkg.tar.zst
+```
+
+安装路径：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/sr-asymmetric-te/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service` 与 `/etc/srv6-lab/agent.toml.example`。SELinux enforcing 主机请参阅 [`packaging/selinux/README.md`](../../../packaging/selinux/README.md)。
+
+## 构建与测试
+
+```bash
+# 运行工作区全部单元测试
+cargo test --workspace
+
+# 交叉编译静态 musl 二进制
+cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
+cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+
+# 编译 eBPF 目标文件（需在安装 clang + libbpf-dev 的 Linux 上运行）
+make -C ebpf clean all
+```
+
+## 最小 `agent.toml` 示例
+
+`AgentConfig` 启用了 `#[serde(deny_unknown_fields)]`，出现任何未知字段会在启动时立即拒绝。
+
+```toml
+default_backend = "srv6-usid"
+route_proto = 199
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 0xd010
+
+# 防震荡与快速保活
+hysteresis_abs_ms = 3.5
+hysteresis_rtt_pct = 0.08
+confirm_ticks = 3
+min_hold_s = 30
+max_hold_s = 300
+decay_s = 120
+fast_probe_port = 52030
+fast_probe_interval_ms = 20
+fast_probe_timeout_ms = 80
+fast_probe_reflector_ip = "10.99.1.2"
+
+# 可选 Stage 3 / 4 集成
+ebpf_pin_dir = "/sys/fs/bpf/te_tc"
+end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
+victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
+event_log_path = "/var/lib/srv6-lab/events.jsonl"
+manage_fwmark_rules = true
+manage_locator_routes = true
+
+# 默认严格只读（生产浸泡节点必须保持 false）
+agent_write_enabled = false
+write_min_interval_s = 30
+
+[node_coords]
+"1" = [43.46, -80.52]
+"4" = [34.69, 135.50]
+
+[probe]
+node_id = 1
+node_name = "node-a"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "<NODE_MGMT_IP>:9186"
+psk_hex = "<64-hex-char-psk>"
+probe_interval_ms = 100
+mtu_interval_s = 60
+lsa_interval_s = 1
+lsa_ttl_s = 10
+ewma_alpha = 0.2
+so_timestamping = false
+allow_nonzero_nf_hooks = false
+allow_wildcard_metrics_bind = false
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "node-b"
+iface = "wg-b"
+local_addr = "10.98.1.1"
+remote_addr = "10.98.1.2"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[policies]]
+name = "to-node-d-c10"
+endpoint = 4
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.4.0/24"
+table_id = 1010
+max_loss_ratio = 0.02
+use_residual_bw = false
+```
+
+## 配置字段参考
+
+### 顶层 `AgentConfig` 字段
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `default_backend` | string | `"srv6-usid"` | 数据面后端：`"srv6-usid"`、`"srv6-full"` 或 `"sr-mpls"`。 |
+| `route_proto` | u8 | `199` | 未分配的 `rt_protos` 归属 ID；拒绝 `<= 15`、`42`（`babel`）及 `186..=192`。 |
+| `vrf_name` | string | `"vrf-c10"` | `netns` 内的主租户 VRF 接口。 |
+| `sr_dev` | string | `"sr0"` | 承载 SRv6 locator 路由的 loopback/dummy 设备。 |
+| `usid_prefix` | string | *（配置项）* | `srv6-usid` 使用的 `/32` locator 前缀。 |
+| `full_prefix` | string | *（配置项）* | `srv6-full` 与 `service_chain_sids` 使用的 locator 前缀。 |
+| `service_func` | u16 | `0xd010` | 默认 SRv6 功能号（必须 `>= 0xD000`）。 |
+| `hysteresis_abs_ms` | f64 | `3.5` | 切换所需的最小绝对时延收益（ms）。 |
+| `hysteresis_rtt_pct` | f64 | `0.08` | 切换所需的最小相对 RTT 收益。 |
+| `confirm_ticks` | u32 | `3` | 触发切换前需连续满足改善条件的 tick 数。 |
+| `min_hold_s` / `max_hold_s` | u64 | `30` / `300` | 指数退避保持期（hold-down）的上下界（秒）。 |
+| `decay_s` | u64 | `120` | 保持期逐级减半的衰减间隔（秒）。 |
+| `fast_probe_port` | u16 | `52030` | Color 30 S-BFD 保活探测 UDP 端口。 |
+| `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 发包间隔（ms）。 |
+| `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 倒换超时（ms）。 |
+| `fast_probe_reflector_ip` | IPv4 | `null` | S-BFD 反射器在 VRF 内的显式绑定地址。 |
+| `ebpf_pin_dir` | string | `null` | TCX BPF map 固定目录（如 `/sys/fs/bpf/te_tc`）。 |
+| `end_bpf_pin_path` | string | `null` | `End.BPF` 统计 map 固定路径。 |
+| `victorialogs_url` | string | `null` | 可选 `http://` VictoriaLogs JSONL 写入地址（禁止 CRLF 与 userinfo）。 |
+| `event_log_path` | string | `null` | 可选本地 JSONL 事件日志（`1 MiB` 自动轮转为 `.1`）。 |
+| `node_coords` | map | `{}` | 供 `/v1/geomap` 使用的城市级 `[lat, lon]` 坐标。 |
+| `manage_fwmark_rules` | bool | `true` | 自动管理 `proto 199` 的 IPv4 fwmark 规则。 |
+| `manage_locator_routes` | bool | `true` | 自动维护静态 `proto 4` 的 IPv6 locator 路由。 |
+| `mpls_neighbors` | map | `{}` | `sr-mpls` 显式邻接配置（`iface`、`gateway`、`mtu`）。 |
+| `mpls_adj_labels` / `mpls_node_labels` | map | `{}` | 显式 MPLS 标签（范围 `16..=1048575`）。 |
+| `agent_write_enabled` | bool | `false` | 启用有界写 HTTP API；开启时强制回环 `metrics_bind` 与 `≥ 32 B` 令牌。 |
+| `api_write_token` | string | `null` | 有界写 API 所需 Bearer 令牌（开启时长度 `≥ 32`）。 |
+| `write_min_interval_s` | u64 | `30` | 两次有界写提交间的最小单调间隔（秒）。 |
+
+### `[[policies]]` 字段
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `name` | string | *（必填）* | 策略唯一名称。 |
+| `endpoint` | u16 | *（必填）* | 目的 NodeID（不可与头端相同）。 |
+| `color` | u8 | *（必填）* | TE Color（`10`、`20` 或 `30`）。 |
+| `objective` | string | *（必填）* | `"min-latency"`、`"widest-path"` 或 `"disjoint-pair"`。 |
+| `dst_prefix` | CIDR | *（必填）* | 规范 IPv4 目的前缀（主机位必须为 0）。 |
+| `table_id` | u32 | *（必填）* | 策略路由表 ID（必须 `> 255`）。 |
+| `backend` | string | `null` | 可选按策略覆盖后端（`"srv6-usid"` / `"srv6-full"` / `"sr-mpls"`）。 |
+| `min_capacity_mbps` | f64 | `null` | Color 20 软带宽剪枝阈值（Mbps）。 |
+| `max_loss_ratio` | f64 | `0.02` | 剪枝前的最大单向丢包率阈值。 |
+| `fast_probe_src` / `fast_probe_dst` | IPv4 | `null` | Color 30 S-BFD 显式 overlay 源/目的 IP。 |
+| `primary_probe_table` / `backup_probe_table` | u32 | `null` | S-BFD 主/备探测专用路由表（`> 255` 且互不冲突）。 |
+| `use_residual_bw` | bool | `false` | Color 20 是否使用剩余带宽（默认关闭以防自激震荡）。 |
+| `service_func` | u16 | `null` | 可选按策略覆盖 SRv6 功能号（`>= 0xD000`）。 |
+| `service_chain_sids` | list | `[]` | 最多 4 个 `full_prefix` 下的额外 IPv6 SID（仅限 `srv6-full`）。 |
+
+## 启动与验证
+
+```bash
+# 启动 te-agent
+/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+
+# 检查健康状态、路径、地图与指标
+curl -s http://<NODE_MGMT_IP>:9186/healthz
+curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
+curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
+curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
+```
+
+## HTTP API 端点
+
+| 方法 | 路径 | 用途 |
+| :--- | :--- | :--- |
+| `GET` / `HEAD` | `/healthz` | 存活检查（返回 `ok`）。 |
+| `GET` / `HEAD` | `/metrics` | Prometheus 文本指标（`text/plain; version=0.0.4`）。 |
+| `GET` / `HEAD` | `/v1/graph` (`/v1/graph.json`) | 规范固定后的有向图快照。 |
+| `GET` / `HEAD` | `/v1/geomap` (`/v1/geomap.json`) | 供 Grafana Geomap 使用的城市节点、有向边与活跃 SID 栈。 |
+| `GET` / `HEAD` | `/v1/paths` (`/v1/policies`) | 当前策略路径、MTU、同步标志与切换计数。 |
+| `GET` / `HEAD` | `/v1/events` | 最近 64 条路径切换与审计事件（`application/x-ndjson`）。 |
+| `POST` | `/v1/policies?dry_run=1` | *（需 `agent_write_enabled = true`）* 校验边界，返回 diff 与单次有效 `dry_run_token`（`TTL 60 s`）。 |
+| `POST` | `/v1/policies/tune` | *（需 `agent_write_enabled = true`）* 经 Bearer 认证、令牌匹配与限流后提交精确 dry-run diff。 |
+
+## 热更新 eBPF 规则（`te-ebpf-ctl`）
+
+```bash
+# 初始化默认 DSCP 与探针端口映射
+te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+
+# 无需重启 te-agent 即可管理 LPM、DSCP 与五元组规则
+te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+te-ebpf-ctl dscp-set --dscp 46 --color 10
+te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+te-ebpf-ctl stats --prom
+```
+
+## 只读 RCA 与护栏测试（`te-rca`）
+
+```bash
+# 运行 12 例混沌 RCA 评估集（目标 >= 75%）
+cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+
+# 对隔离的回环测试实例执行有界写护栏与生命周期验证
+export TE_WRITE_TOKEN="<random-48-char-token>"
+cargo run --release -p te-rca -- test-guardrails \
+  --agent-url http://127.0.0.1:19186 \
+  --token-env TE_WRITE_TOKEN \
+  --lifecycle \
+  --wait-replay-s 3
+```
+
+## 下一步
+
+- 参阅[运维手册与原子回滚](runbook.md)了解滚动升级、告警响应与 `--rollback`。
+- 参阅[架构决策摘要](decisions.md)了解 ADR-001 至 ADR-005。
