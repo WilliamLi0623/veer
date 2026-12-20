@@ -17,7 +17,7 @@
 set -euo pipefail
 
 MODE="${1:-cone}"
-AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/te-agent}"
+AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/veerd}"
 WORK_DIR="$(mktemp -d /tmp/veer-wg-nat.XXXXXX)"
 PSK_HEX="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 PIDS=()
