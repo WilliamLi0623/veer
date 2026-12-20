@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::flex_runtime::FlexAlgoStatusSnapshot;
 use crate::policy_guard::{PolicyGuard, TuneCommand};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -58,6 +59,8 @@ pub struct AgentExtraCounters {
     pub prometheus_local_edges_only: bool,
     /// Stage 6A shadow-mode risk scores `((src, dst), score in 0..=1)`. Logged only; never enters SPF.
     pub shadow_risk_scores: Vec<((u16, u16), f64)>,
+    /// Stage 6B failed Flex-Algo netlink operations.
+    pub flex_dataplane_errors: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -95,6 +98,7 @@ pub struct ApiSnapshot {
     pub extra: AgentExtraCounters,
     pub ebpf: Option<EbpfMetricsSnapshot>,
     pub coords: std::collections::BTreeMap<String, [f64; 2]>,
+    pub flex_algos: Vec<FlexAlgoStatusSnapshot>,
 }
 
 /// P1-6: Generation-keyed lazy response cache (eliminates 14/15 wasted per-second renders!).
@@ -106,6 +110,7 @@ pub struct LazyApiCache {
     geomap: Option<(u64, Arc<str>)>,
     paths: Option<(u64, Arc<str>)>,
     events: Option<(u64, Arc<str>)>,
+    flex: Option<(u64, Arc<str>)>,
     pub render_count: u64,
 }
 
@@ -189,6 +194,21 @@ impl LazyApiCache {
         }
         let s: Arc<str> = Arc::from(buf);
         self.events = Some((eg, Arc::clone(&s)));
+        self.render_count += 1;
+        s
+    }
+
+    pub fn get_flex(&mut self) -> Arc<str> {
+        let g = self.snapshot.generation;
+        if let Some((cg, ref s)) = self.flex {
+            if cg == g {
+                return Arc::clone(s);
+            }
+        }
+        let s: Arc<str> = Arc::from(
+            serde_json::to_string(&self.snapshot.flex_algos).unwrap_or_else(|_| "[]".to_string()),
+        );
+        self.flex = Some((g, Arc::clone(&s)));
         self.render_count += 1;
         s
     }
@@ -615,6 +635,25 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "# HELP te_event_ship_errors_total Failed VictoriaLogs event deliveries.\n# TYPE te_event_ship_errors_total counter\nte_event_ship_errors_total {}", extra.event_ship_errors);
     let _ = writeln!(out, "# HELP te_event_ship_drops_total Events dropped due to full shipper channel.\n# TYPE te_event_ship_drops_total counter\nte_event_ship_drops_total {}", extra.event_ship_drops);
     let _ = writeln!(out, "# HELP te_event_log_errors_total Local JSONL event log write errors.\n# TYPE te_event_log_errors_total counter\nte_event_log_errors_total {}", extra.event_log_errors);
+    if !snap.flex_algos.is_empty() || extra.flex_dataplane_errors > 0 {
+        let _ = writeln!(out, "# HELP te_flex_dataplane_errors_total Failed Flex-Algo netlink operations.\n# TYPE te_flex_dataplane_errors_total counter\nte_flex_dataplane_errors_total {}", extra.flex_dataplane_errors);
+    }
+    if !snap.flex_algos.is_empty() {
+        let _ = writeln!(out, "# HELP te_flex_participants Number of participating nodes in Flex-Algo.\n# TYPE te_flex_participants gauge");
+        let _ = writeln!(out, "# HELP te_flex_used_rtt_fallback 1 if Flex-Algo fell back to RTT/2 metric.\n# TYPE te_flex_used_rtt_fallback gauge");
+        let _ = writeln!(out, "# HELP te_flex_tilfa_repairs Precomputed TI-LFA repair counts by status.\n# TYPE te_flex_tilfa_repairs gauge");
+        let _ = writeln!(out, "# HELP te_flex_plr_hold_active 1 if PLR hold timer is active for Flex-Algo.\n# TYPE te_flex_plr_hold_active gauge");
+        for fa in &snap.flex_algos {
+            let a = fa.algo;
+            let _ = writeln!(out, "te_flex_participants{{algo=\"{a}\"}} {}", fa.participants.len());
+            let _ = writeln!(out, "te_flex_used_rtt_fallback{{algo=\"{a}\"}} {}", u8::from(fa.used_rtt_fallback));
+            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"direct_lfa\"}} {}", fa.repairs_direct_lfa);
+            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"protected\"}} {}", fa.repairs_protected);
+            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"budget_exceeded\"}} {}", fa.repairs_budget_exceeded);
+            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unreachable\"}} {}", fa.repairs_unreachable);
+            let _ = writeln!(out, "te_flex_plr_hold_active{{algo=\"{a}\"}} {}", u8::from(fa.plr_hold_active));
+        }
+    }
     let _ = writeln!(out, "# HELP te_start_time_seconds Process start time in unix seconds.\n# TYPE te_start_time_seconds gauge\nte_start_time_seconds {}", extra.start_time_unix_s);
     let _ = writeln!(out, "# HELP te_heartbeat_unix_ms Main loop sec_tick heartbeat timestamp in unix ms.\n# TYPE te_heartbeat_unix_ms gauge\nte_heartbeat_unix_ms {}", extra.heartbeat_unix_ms);
     let _ = writeln!(
@@ -859,6 +898,10 @@ pub async fn serve_agent_http(
                         lazy_arc = c.write().unwrap().get_events();
                         ("200 OK", "application/x-ndjson", lazy_arc.as_ref())
                     }
+                    ("GET" | "HEAD", "/v1/flex") => {
+                        lazy_arc = c.write().unwrap().get_flex();
+                        ("200 OK", "application/json", lazy_arc.as_ref())
+                    }
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
                             Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
@@ -996,5 +1039,40 @@ mod tests {
         assert_eq!(cache.render_count, 1);
         let _ = cache.get_metrics();
         assert_eq!(cache.render_count, 1);
+    }
+
+    #[test]
+    fn flex_endpoint_and_prometheus_metrics_render() {
+        let mut cache = LazyApiCache::default();
+        let mut snap = ApiSnapshot::default();
+        snap.flex_algos.push(FlexAlgoStatusSnapshot {
+            algo: 128,
+            table_id: 1601,
+            route_proto: 201,
+            capability_ready: true,
+            participating: true,
+            participants: vec![1, 2, 3],
+            used_rtt_fallback: false,
+            min_cycle_weight: 5.0,
+            repairs_direct_lfa: 2,
+            repairs_protected: 1,
+            repairs_budget_exceeded: 0,
+            repairs_unreachable: 0,
+            plr_hold_active: true,
+            plr_failed_neighbors: vec![2],
+        });
+        snap.extra.flex_dataplane_errors = 3;
+        cache.publish(snap);
+
+        let flex_json = cache.get_flex();
+        let parsed: serde_json::Value = serde_json::from_str(&flex_json).unwrap();
+        assert_eq!(parsed[0]["algo"], 128);
+        assert_eq!(parsed[0]["plr_hold_active"], true);
+
+        let prom = cache.get_metrics();
+        assert!(prom.contains("te_flex_participants{algo=\"128\"} 3"));
+        assert!(prom.contains("te_flex_plr_hold_active{algo=\"128\"} 1"));
+        assert!(prom.contains("te_flex_tilfa_repairs{algo=\"128\",status=\"protected\"} 1"));
+        assert!(prom.contains("te_flex_dataplane_errors_total 3"));
     }
 }

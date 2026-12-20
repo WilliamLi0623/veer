@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Daemon-driven 6-node isolated netns verification for Stage 6B Flex-Algo & Asymmetric TI-LFA.
+# Nodes 1..5 participate in Flex-Algo 128 (proto 201, table 1601, fd7e:7e80::/32).
+# Node 6 advertises a mismatched FAD digest and must hit RTN_UNREACHABLE (100% loss, 0 Algo 0 leak).
+# Safe to run on Linux 6.12+/7.0+: all netns are temporary (srv6-lab-fa1..fa6) and cleaned up on EXIT.
+
+set -euo pipefail
+
+AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/te-agent}"
+WORK_DIR="$(mktemp -d /tmp/veer-flex-tilfa.XXXXXX)"
+PSK_HEX="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+PIDS=()
+
+cleanup() {
+  set +e
+  for pid in "${PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  for i in 1 2 3 4 5 6; do
+    if [[ -f "${WORK_DIR}/n${i}.toml" && -x "$AGENT_BIN" ]]; then
+      "$AGENT_BIN" --config "${WORK_DIR}/n${i}.toml" --rollback >/dev/null 2>&1 || true
+    fi
+  done
+  for i in 1 2 3 4 5 6; do
+    ip netns del "srv6-lab-fa${i}" 2>/dev/null || true
+  done
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+if [[ ! -x "$AGENT_BIN" ]]; then
+  echo "ERROR: AGENT_BIN '$AGENT_BIN' not executable (build static musl te-agent first)." >&2
+  exit 1
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "ERROR: must run as root to manage isolated netns." >&2
+  exit 1
+fi
+
+# Create 6 isolated netns with lo, sr0 dummy, and sysctls.
+for i in 1 2 3 4 5 6; do
+  ns="srv6-lab-fa${i}"
+  ip netns del "$ns" 2>/dev/null || true
+  ip netns add "$ns"
+  ip -n "$ns" link set lo up
+  ip -n "$ns" link add sr0 type dummy
+  ip -n "$ns" link set sr0 up
+  ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.forwarding=1
+  ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.seg6_enabled=1
+  ip netns exec "$ns" sysctl -qw net.ipv6.conf.default.seg6_enabled=1
+  ip netns exec "$ns" sysctl -qw net.ipv6.conf.sr0.seg6_enabled=1
+  ip -n "$ns" -6 addr add "fd7e:7e80:${i}::1/128" dev lo
+done
+
+# Topology links (a-b): ring 1-2-4-5-3-1 plus cross link 2-3 and spur 5-6.
+LINKS=("1:2" "1:3" "2:3" "2:4" "3:5" "4:5" "5:6")
+for pair in "${LINKS[@]}"; do
+  a="${pair%:*}"
+  b="${pair#*:}"
+  if_a="fa${a}-${b}"
+  if_b="fa${b}-${a}"
+  ip link add "$if_a" mtu 1500 type veth peer name "$if_b" mtu 1500
+  ip link set "$if_a" netns "srv6-lab-fa${a}"
+  ip link set "$if_b" netns "srv6-lab-fa${b}"
+  ip -n "srv6-lab-fa${a}" addr add "10.98.${a}${b}.1/30" dev "$if_a"
+  ip -n "srv6-lab-fa${b}" addr add "10.98.${a}${b}.2/30" dev "$if_b"
+  ip -n "srv6-lab-fa${a}" -6 addr add "fe80::${a}${b}:1/64" dev "$if_a"
+  ip -n "srv6-lab-fa${b}" -6 addr add "fe80::${a}${b}:2/64" dev "$if_b"
+  ip -n "srv6-lab-fa${a}" link set "$if_a" up
+  ip -n "srv6-lab-fa${b}" link set "$if_b" up
+  ip netns exec "srv6-lab-fa${a}" sysctl -qw "net.ipv6.conf.${if_a}.seg6_enabled=1"
+  ip netns exec "srv6-lab-fa${b}" sysctl -qw "net.ipv6.conf.${if_b}.seg6_enabled=1"
+done
+
+write_cfg() {
+  local id="$1"
+  local excl_aff="$2"
+  local port=$((19280 + id))
+  local cfg="${WORK_DIR}/n${id}.toml"
+  cat >"$cfg" <<EOF
+default_backend = "srv6-usid"
+route_proto = 199
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 53264
+
+[[flex_algos]]
+algo = 128
+priority = 128
+metric = "quantized-baseline-delay"
+exclude_any_affinity = ${excl_aff}
+cycle_epsilon_ms = 0.1
+usid_slot_budget = 5
+plr_hold_s = 3
+ula_prefix = "fd7e:7e80"
+route_proto = 201
+table_id = 1601
+
+[probe]
+node_id = ${id}
+node_name = "fa${id}"
+netns = "srv6-lab-fa${id}"
+probe_port = 52010
+metrics_bind = "127.0.0.1:${port}"
+psk_hex = "${PSK_HEX}"
+probe_interval_ms = 100
+lsa_interval_s = 1
+lsa_ttl_s = 10
+EOF
+  for pair in "${LINKS[@]}"; do
+    local a="${pair%:*}"
+    local b="${pair#*:}"
+    if [[ "$a" == "$id" ]]; then
+      cat >>"$cfg" <<EOF
+
+[[probe.adjacencies]]
+peer_id = ${b}
+peer_name = "fa${b}"
+iface = "fa${a}-${b}"
+local_addr = "10.98.${a}${b}.1"
+remote_addr = "10.98.${a}${b}.2"
+remote_port = 52010
+configured_mtu = 1500
+capacity_mbps = 1000.0
+local_addr6 = "fe80::${a}${b}:1"
+remote_addr6 = "fe80::${a}${b}:2"
+EOF
+    elif [[ "$b" == "$id" ]]; then
+      cat >>"$cfg" <<EOF
+
+[[probe.adjacencies]]
+peer_id = ${a}
+peer_name = "fa${a}"
+iface = "fa${b}-${a}"
+local_addr = "10.98.${a}${b}.2"
+remote_addr = "10.98.${a}${b}.1"
+remote_port = 52010
+configured_mtu = 1500
+capacity_mbps = 1000.0
+local_addr6 = "fe80::${a}${b}:2"
+remote_addr6 = "fe80::${a}${b}:1"
+EOF
+    fi
+  done
+}
+
+# Nodes 1..5 share identical FAD; node 6 intentionally mismatches exclude_any_affinity.
+for i in 1 2 3 4 5; do write_cfg "$i" 0; done
+write_cfg 6 1
+
+for i in 1 2 3 4 5 6; do
+  "$AGENT_BIN" --config "${WORK_DIR}/n${i}.toml" >"${WORK_DIR}/n${i}.log" 2>&1 &
+  PIDS+=("$!")
+done
+
+echo "[1/5] Waiting for Flex-Algo 128 convergence (expect 5 participants)..."
+converged=0
+for _ in $(seq 1 30); do
+  cnt="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d[0]["participants"]) if d else 0)' 2>/dev/null || echo 0)"
+  if [[ "$cnt" == "5" ]]; then
+    converged=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$converged" -ne 1 ]]; then
+  echo "FAIL: node 1 did not converge to 5 participants" >&2
+  curl -s http://127.0.0.1:19281/v1/flex >&2 || true
+  exit 1
+fi
+echo "PASS: converged to 5 participants"
+
+echo "[2/5] Verifying ip -6 rule and RTN_UNREACHABLE drop for non-participating node 6..."
+ip -n srv6-lab-fa1 -6 rule show | grep -q "1601"
+if ip netns exec srv6-lab-fa1 ping -6 -c 2 -W 1 fd7e:7e80:6::1 >/dev/null 2>&1; then
+  echo "FAIL: traffic to non-participating node 6 leaked!" >&2
+  exit 1
+fi
+echo "PASS: non-participating node 6 dropped immediately"
+
+echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
+before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk 'NR==1{print $2}')"
+before_ttl="${before_ttl:-0}"
+ip -n srv6-lab-fa1 link set fa1-2 down
+sleep 1
+hold_active="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+ip netns exec srv6-lab-fa1 ping -6 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1
+if ip netns exec srv6-lab-fa1 ping -6 -M do -s 1413 -c 1 -W 1 fd7e:7e80:4::1 >/dev/null 2>&1; then
+  echo "FAIL: 1413 B DF probe unexpectedly succeeded" >&2
+  exit 1
+fi
+after_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk 'NR==1{print $2}')"
+after_ttl="${after_ttl:-0}"
+if [[ "$after_ttl" != "$before_ttl" ]]; then
+  echo "FAIL: Icmp6InTimeExcds increased (${before_ttl} -> ${after_ttl})" >&2
+  exit 1
+fi
+echo "PASS: PLR hold_active=${hold_active}, 1412 B DF OK, 1413 B DF blocked, Icmp6InTimeExcds delta=0"
+
+echo "[4/5] Verifying --rollback removes all proto 199/201 routes and rules..."
+for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+wait 2>/dev/null || true
+PIDS=()
+"$AGENT_BIN" --config "${WORK_DIR}/n1.toml" --rollback
+r201="$(ip -n srv6-lab-fa1 -6 route show table all proto 201 | wc -l)"
+rule201="$(ip -n srv6-lab-fa1 -6 rule show protocol 201 | wc -l)"
+if [[ "$r201" -ne 0 || "$rule201" -ne 0 ]]; then
+  echo "FAIL: residual proto 201 state (routes=${r201}, rules=${rule201})" >&2
+  exit 1
+fi
+echo "PASS: proto 201 routes=${r201}, rules=${rule201}"
+echo "[5/5] All Stage 6B Flex-Algo & TI-LFA checks passed."

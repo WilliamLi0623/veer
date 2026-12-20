@@ -298,6 +298,118 @@ pub fn create_backend(kind: DataplaneKind) -> Box<dyn DataplaneBackend> {
     }
 }
 
+/// Lightweight backend-agnostic repair hop representation (avoids coupling `te-dataplane` to `te-cspf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairHop {
+    Node(NodeId),
+    Adj(NodeId, NodeId),
+}
+
+/// Returns `<ula_prefix>:<node:x>::/48` for Flex-Algo node locators inside `fa.table_id`.
+pub fn flex_node_locator_48(ula_prefix: &str, node: NodeId) -> Result<(Ipv6Addr, u8), String> {
+    let norm = ula_prefix.trim().trim_end_matches(':');
+    let addr: Ipv6Addr = format!("{norm}:{:x}::", node.get())
+        .parse()
+        .map_err(|e| format!("invalid flex locator for '{ula_prefix}' node {node}: {e}"))?;
+    Ok((addr, 48))
+}
+
+/// Maps peer `NodeId` to its adjacency SID function slot in `0xE000..=0xEFFF`.
+pub fn flex_adj_func(peer: NodeId) -> u16 {
+    0xE000 | (peer.get() & 0x0FFF)
+}
+
+/// Returns `<ula_prefix>:<node:x>:<func:x>::/64` (enforcing reserved function range `>= 0xD000`).
+pub fn flex_sid_64(ula_prefix: &str, node: NodeId, func: u16) -> Result<(Ipv6Addr, u8), String> {
+    if func < 0xD000 {
+        return Err(format!("flex SID function 0x{func:04x} must be >= 0xD000"));
+    }
+    let norm = ula_prefix.trim().trim_end_matches(':');
+    let addr: Ipv6Addr = format!("{norm}:{:x}:{func:x}::", node.get())
+        .parse()
+        .map_err(|e| format!("invalid flex SID '{ula_prefix}:{:x}:{func:x}::': {e}", node.get()))?;
+    Ok((addr, 64))
+}
+
+/// Compiles an IPv4 policy route steering traffic into a Flex-Algo (`encap.red` single-SID carrier).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_flex_policy_route(
+    ctx: &BackendContext,
+    ula_prefix: &str,
+    table_id: u32,
+    dst: Ipv4Addr,
+    prefix_len: u8,
+    endpoint: NodeId,
+    service_func: u16,
+    min_underlay_mtu: u16,
+) -> Result<DesiredRoute, String> {
+    let (carrier, _) = flex_sid_64(ula_prefix, endpoint, service_func)?;
+    let real = 40u16;
+    let headroom = 64u16;
+    let (route_mtu, inner_mtu) = compensated_route_mtu(min_underlay_mtu, real, headroom);
+    Ok(DesiredRoute {
+        table_id,
+        dst,
+        prefix_len,
+        proto: ctx.route_proto,
+        route_mtu,
+        inner_mtu,
+        real_overhead: real,
+        kernel_headroom: headroom,
+        oif_name: ctx.sr_dev.clone(),
+        encap: EncapSpec::Seg6 {
+            reduced: true,
+            segs: vec![carrier],
+        },
+        backend: DataplaneKind::Srv6Usid,
+    })
+}
+
+/// Packs a TI-LFA repair segment list plus final destination locator (and optional tail function)
+/// into a single 128-bit NEXT-C-SID carrier (6 remaining 16-bit slots after the 32-bit block).
+/// Returns `Err` if slots exceed 6 (never truncates!).
+pub fn encode_tilfa_repair_carrier(
+    ula_prefix: &str,
+    hops: &[RepairHop],
+    dst: NodeId,
+    tail_func: Option<u16>,
+) -> Result<Ipv6Addr, String> {
+    let norm = ula_prefix.trim().trim_end_matches(':');
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&parse_prefix_bytes(norm)?);
+    let mut slot = 2usize; // slots 2..=7 -> 6 available 16-bit slots
+    let push_slot = |buf: &mut [u8; 16], s: &mut usize, val: u16| -> Result<(), String> {
+        if *s >= 8 {
+            return Err("TI-LFA repair carrier exceeds 6 uSID slots".to_string());
+        }
+        let off = *s * 2;
+        buf[off..off + 2].copy_from_slice(&val.to_be_bytes());
+        *s += 1;
+        Ok(())
+    };
+    for h in hops {
+        match *h {
+            RepairHop::Node(n) => push_slot(&mut b, &mut slot, n.get())?,
+            RepairHop::Adj(u, v) => {
+                push_slot(&mut b, &mut slot, u.get())?;
+                push_slot(&mut b, &mut slot, flex_adj_func(v))?;
+            }
+        }
+    }
+    // Append destination node if not already the last encoded Node hop.
+    let ends_at_dst = matches!(hops.last(), Some(RepairHop::Node(n)) if *n == dst);
+    if !ends_at_dst {
+        push_slot(&mut b, &mut slot, dst.get())?;
+    }
+    if let Some(f) = tail_func {
+        if f < 0xD000 {
+            return Err(format!("tail function 0x{f:04x} must be >= 0xD000"));
+        }
+        push_slot(&mut b, &mut slot, f)?;
+    }
+    Ok(Ipv6Addr::from(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +483,46 @@ mod tests {
     fn usid_rejects_more_than_5_hops() {
         let hops: Vec<NodeId> = (1..=6).map(|i| NodeId::new(i).unwrap()).collect();
         assert!(encode_usid_carrier("fd7e:7e00", &hops, 0xd010).is_err());
+    }
+
+    #[test]
+    fn flex_sid_and_tilfa_repair_carrier_encoding() {
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        let (loc, plen) = flex_node_locator_48("fd7e:7e80", n3).unwrap();
+        assert_eq!(loc, "fd7e:7e80:3::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(plen, 48);
+        assert!(flex_adj_func(n4) >= 0xD000);
+        assert!(flex_sid_64("fd7e:7e80", n2, 0x1000).is_err());
+        let (sid, slen) = flex_sid_64("fd7e:7e80", n2, flex_adj_func(n4)).unwrap();
+        assert_eq!(sid, "fd7e:7e80:2:e004::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(slen, 64);
+
+        let ctx = test_ctx();
+        let route = compile_flex_policy_route(
+            &ctx, "fd7e:7e80", 1040, Ipv4Addr::new(10, 99, 4, 0), 24, n4, 0xd010, 1420,
+        )
+        .unwrap();
+        assert_eq!(route.inner_mtu, 1380);
+        assert_eq!(route.route_mtu, 1444);
+
+        // uN(3) + uA(2->4) + dst(4) + tail(0xd010) = 5 slots -> fits in 6 slots.
+        let c = encode_tilfa_repair_carrier(
+            "fd7e:7e80",
+            &[RepairHop::Node(n3), RepairHop::Adj(n2, n4)],
+            n4,
+            Some(0xd010),
+        )
+        .unwrap();
+        assert_eq!(c, "fd7e:7e80:3:2:e004:4:d010:0".parse::<Ipv6Addr>().unwrap());
+
+        // Overflow (> 6 slots) must error instead of truncating.
+        let too_many = [
+            RepairHop::Adj(n2, n3),
+            RepairHop::Adj(n3, n4),
+            RepairHop::Adj(n2, n4),
+        ];
+        assert!(encode_tilfa_repair_carrier("fd7e:7e80", &too_many, n4, Some(0xd010)).is_err());
     }
 }

@@ -2,6 +2,7 @@
 mod api;
 mod compute;
 mod dataplane_sync;
+mod flex_runtime;
 mod netns_io;
 mod policy_guard;
 mod runtime;
@@ -71,6 +72,7 @@ mod tests {
             use_residual_bw: false,
             service_func: None,
             service_chain_sids: vec!["fd7e:7e0f:2::d050".to_string()],
+            flex_algo: None,
         };
         let path = AbstractPath {
             hops: vec![

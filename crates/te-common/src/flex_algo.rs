@@ -53,6 +53,9 @@ pub struct FlexAlgoDef {
     /// Dedicated routing table ID (default 1601; must be > 255).
     #[serde(default = "default_flex_table_id")]
     pub table_id: u32,
+    /// Optional local VRF table ID for `End.DT6`/`End.DT4` VRF termination (excluded from `digest()`).
+    #[serde(default)]
+    pub flex_vrf_table: Option<u32>,
 }
 
 fn default_flex_priority() -> u8 {
@@ -123,6 +126,14 @@ impl FlexAlgoDef {
                 "flex_algo {} table_id {} must be > 255",
                 self.algo, self.table_id
             ));
+        }
+        if let Some(vt) = self.flex_vrf_table {
+            if vt <= 255 {
+                return Err(format!(
+                    "flex_algo {} flex_vrf_table {} must be > 255",
+                    self.algo, vt
+                ));
+            }
         }
         if self.route_proto <= 15
             || self.route_proto == 42
@@ -221,6 +232,7 @@ mod tests {
             ula_prefix: "fd7e:7e80".to_string(),
             route_proto: 201,
             table_id: 1601,
+            flex_vrf_table: None,
         };
         let f2 = FlexAlgoDef {
             priority: 100,

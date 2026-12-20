@@ -331,6 +331,7 @@ fn main() -> Result<(), String> {
                     ula_prefix: "fd7e:7e80".to_string(),
                     route_proto: 201,
                     table_id: 1601,
+                    flex_vrf_table: None,
                 };
                 let (input, _) = te_cspf::build_random_asymmetric_flex_input(20261220, 12, &fad);
                 let report = te_cspf::verify_flex_algo_k1(&fad, &input);

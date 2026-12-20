@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
+use crate::flex_runtime::FlexAlgoRuntime;
 use crate::shipper::EventShipperHandle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use te_common::{
-    decode_packet_with_cache, decrement_lsa_ttl_in_place, encode_mtu_probe, AdjConfig,
-    AgentConfig, EdgeKey, FlexAlgoPacket, FloodDb, MtuProbePacket, NodeId, NodeKeyCache,
+    decode_packet_with_cache, decrement_edge_attr_ttl_in_place, decrement_lsa_ttl_in_place,
+    encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache,
     ObjectiveKind, Packet, TeEvent, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use te_cspf::{
@@ -34,7 +35,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) adj_map: &'a BTreeMap<NodeId, AdjConfig>,
     pub(crate) adj_sockets: &'a BTreeMap<NodeId, Arc<UdpSocket>>,
     pub(crate) lsa_db: &'a mut LsaDb,
-    pub(crate) flex_algo_seen: &'a mut FloodDb<u8, FlexAlgoPacket>,
+    pub(crate) flex_rt: &'a mut FlexAlgoRuntime,
     pub(crate) topology_gen: &'a mut u64,
     pub(crate) last_graph: &'a mut TopologyGraph,
     pub(crate) policies: &'a mut [PolicyRuntime],
@@ -222,6 +223,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                                         )
                                         .map(|pair| pair.primary)
                                     }
+                                    ObjectiveKind::FlexAlgo => None,
                                 }
                             });
                             if let Some(chosen) = cand {
@@ -254,17 +256,36 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             }
         }
         Packet::FlexAlgo(fa) => {
-            // Stage 6A: Deduplicate and flood authenticated MsgType 5 FAD-digest adverts (algo 128..=255) when TTL > 1.
+            // Stage 6A/6B: Deduplicate, store, and flood authenticated MsgType 5 FAD-digest adverts (algo 128..=255).
             if fa.origin == ctx.cfg.probe.node_id || fa.algo < 128 {
                 return;
             }
-            if !ctx.flex_algo_seen.accept(fa.origin, fa.algo, fa.boot_epoch, fa.seq, fa, rx_ns) {
+            if !ctx.flex_rt.accept_advert(&fa, rx_ns) {
                 return;
             }
             let mut fwd = data;
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != fa.origin {
+                        let _ = ctx.adj_sockets[&adj.peer_id]
+                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                            .await;
+                    }
+                }
+            }
+        }
+        Packet::EdgeAttr(ea) => {
+            // Stage 6B: Deduplicate, store, and flood owner-originated MsgType 8 EdgeAttr packets.
+            if ea.origin == ctx.cfg.probe.node_id {
+                return;
+            }
+            if !ctx.flex_rt.accept_edge_attr(&ea, rx_ns) {
+                return;
+            }
+            let mut fwd = data;
+            if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
+                for adj in &ctx.cfg.probe.adjacencies {
+                    if adj.peer_id != from_peer && adj.peer_id != ea.origin {
                         let _ = ctx.adj_sockets[&adj.peer_id]
                             .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
                             .await;

@@ -210,6 +210,8 @@ mod tests {
             capacity_mbps: 100.0,
             affinity_bits: 0,
             srlg_ids: Vec::new(),
+            local_addr6: None,
+            remote_addr6: None,
         }
     }
 

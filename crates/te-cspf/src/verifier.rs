@@ -535,6 +535,7 @@ mod tests {
             ula_prefix: "fd7e:7e80".to_string(),
             route_proto: 201,
             table_id: 1601,
+            flex_vrf_table: None,
         }
     }
 

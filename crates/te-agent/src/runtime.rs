@@ -11,6 +11,7 @@ use crate::dataplane_sync::{
     apply_failover_2pc, apply_failovers_batch_2pc, compile_policy_route, ensure_neighbor_locators,
     sync_probe_tables,
 };
+use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
     wait_shutdown_signal,
@@ -30,9 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use te_common::{
-    encode_edge_lsa_fragments, encode_probe_with_key, parse_ipv4_cidr, AbstractPath, AgentConfig,
-    EdgeKey, EdgeLsaEntry, FlexAlgoPacket, FloodDb, NodeId, NodeKeyCache, ObjectiveKind,
-    ProbePacket, TeEvent, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
+    AgentConfig, EdgeKey, EdgeLsaEntry, NodeId, NodeKeyCache, ObjectiveKind, ProbePacket, TeEvent,
+    LSA_CAP_FLEX_ALGO, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -68,8 +69,17 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         NetnsRouteProgrammer::open(&cfg.probe.netns, cfg.route_proto, &cfg.sr_dev, &nl_ifaces)?;
 
     if rollback_mode {
-        let removed = programmer.rollback_all()?;
-        println!("rollback complete: removed {removed} proto {} routes/rules from netns {}", cfg.route_proto, cfg.probe.netns);
+        let mut protos = vec![cfg.route_proto];
+        for fa in &cfg.flex_algos {
+            if !protos.contains(&fa.route_proto) {
+                protos.push(fa.route_proto);
+            }
+        }
+        let removed = programmer.rollback_protos(&protos)?;
+        println!(
+            "rollback complete: removed {removed} proto {protos:?} routes/rules/nexthops from netns {}",
+            cfg.probe.netns
+        );
         return Ok(());
     }
 
@@ -320,8 +330,9 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
-        let mut flex_algo_seen: FloodDb<u8, FlexAlgoPacket> =
-            FloodDb::new(cfg.probe.lsa_ttl_s.max(30), 2048);
+        let mut flex_rt = FlexAlgoRuntime::new(&cfg);
+        let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
+        let lsa_caps: u8 = if cfg.flex_algos.is_empty() { 0 } else { LSA_CAP_FLEX_ALGO };
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -725,7 +736,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             adj_map: &adj_map,
                             adj_sockets: &adj_sockets,
                             lsa_db: &mut lsa_db,
-                            flex_algo_seen: &mut flex_algo_seen,
+                            flex_rt: &mut flex_rt,
                             topology_gen: &mut topology_gen,
                             last_graph: &mut last_graph,
                             policies: &mut policies,
@@ -790,6 +801,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             }
                         }
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
+                        if !cfg.flex_algos.is_empty() {
+                            for &pid in &newly_silent {
+                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                            }
+                        }
                         let _ = apply_failovers_batch_2pc(
                             &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                             "fast_silent_probe_failover", mono_s, &mut events, &shipper,
@@ -816,7 +832,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                     }
                                 }
                                 lsa_seq += 1;
-                                match encode_edge_lsa_fragments(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
@@ -1056,7 +1072,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         adj_map: &adj_map,
                         adj_sockets: &adj_sockets,
                         lsa_db: &mut lsa_db,
-                        flex_algo_seen: &mut flex_algo_seen,
+                        flex_rt: &mut flex_rt,
                         topology_gen: &mut topology_gen,
                         last_graph: &mut last_graph,
                         policies: &mut policies,
@@ -1257,6 +1273,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             }
                         }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        if !cfg.flex_algos.is_empty() {
+                            for &pid in &newly_down {
+                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                            }
+                        }
                         let _ = apply_failovers_batch_2pc(
                             &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                             "fast_link_down_failover", mono_s, &mut events, &shipper,
@@ -1283,7 +1304,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                     }
                                 }
                                 lsa_seq += 1;
-                                match encode_edge_lsa_fragments(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
@@ -1325,6 +1346,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             }
                         }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        if !cfg.flex_algos.is_empty() {
+                            for &pid in &newly_down {
+                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                            }
+                        }
                         for p in &mut policies {
                             if let Some(cur) = p.sm.active.clone() {
                                 if cur.hops.len() >= 2 && down_now.contains(&cur.hops[1]) {
@@ -1380,7 +1406,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                     }
                                 }
                                 lsa_seq += 1;
-                                match encode_edge_lsa_fragments(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
@@ -1449,7 +1475,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let now_ns = mono_raw_ns();
                     let mono_s = (now_ns / 1_000_000_000).max(0) as u64;
                     lsa_db.expire(now_ns);
-                    flex_algo_seen.expire(now_ns);
+                    flex_rt.expire(now_ns);
 
                     if startup_ticks.is_multiple_of(30) {
                         nf_frozen = check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks).is_err();
@@ -1523,7 +1549,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             effective_mtu: mtu_st.effective_mtu,
-                            attr_gen16: 0,
+                            attr_gen16: flex_rt.local_attr_gen16(&cfg),
                             indep_rtt_us: sn.indep_rtt_ns.map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
                         });
                     }
@@ -1573,8 +1599,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         last_lsa_sec = startup_ticks;
                         last_sent_entries = local_entries.clone();
                         lsa_seq += 1;
-                        match encode_edge_lsa_fragments(
-                            cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, &local_entries, &my_auth_key,
+                        match encode_edge_lsa_fragments_with_caps(
+                            cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &local_entries, &my_auth_key,
                         ) {
                             Ok(frags) => {
                                 for wire in frags {
@@ -1796,6 +1822,39 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                 }
                                 None => (None, None, None, true),
                             },
+                            ObjectiveKind::FlexAlgo => {
+                                if !nf_frozen {
+                                    if let Some(aid) = p.rule.flex_algo {
+                                        if let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == aid) {
+                                            let sf = p.rule.service_func.unwrap_or(cfg.service_func);
+                                            let min_mtu = cfg.probe.adjacencies.iter().map(|a| a.configured_mtu).min().unwrap_or(1420);
+                                            if let Ok(desired) = te_dataplane::compile_flex_policy_route(
+                                                &backend_ctx, &fa.ula_prefix, p.rule.table_id,
+                                                p.route_key.dst, p.route_key.prefix_len, p.rule.endpoint, sf, min_mtu,
+                                            ) {
+                                                let changed = p.last_desired.as_ref() != Some(&desired);
+                                                if changed {
+                                                    match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
+                                                        Ok(()) => {
+                                                            p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
+                                                            p.last_route_mtu = desired.route_mtu;
+                                                            p.last_inner_mtu = desired.inner_mtu;
+                                                            p.last_desired = Some(desired);
+                                                            p.in_sync = true;
+                                                        }
+                                                        Err(e) => {
+                                                            apply_errors += 1;
+                                                            p.in_sync = false;
+                                                            eprintln!("WARN flex policy '{}': {e}", p.rule.name);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (None, None, None, false)
+                            }
                         };
                         // P1-6: Compare ONLY `.hops` so cost/RTT jitter never churns S-BFD path_gen!
                         if new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops) {
@@ -1935,6 +1994,47 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         });
                     }
 
+                    if !cfg.flex_algos.is_empty() {
+                        let mut outgoing_delay_us: BTreeMap<NodeId, i32> = BTreeMap::new();
+                        if let Some(ref sol) = last_solution {
+                            for adj in &cfg.probe.adjacencies {
+                                let ek = EdgeKey::new(cfg.probe.node_id, adj.peer_id);
+                                if let Some(e) = sol.edges.get(&ek) {
+                                    let us = (e.baseline_delay_ms * 1000.0)
+                                        .round()
+                                        .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32;
+                                    outgoing_delay_us.insert(adj.peer_id, us);
+                                }
+                            }
+                        }
+                        let outbound = flex_rt.maybe_build_outbound_packets(
+                            &cfg,
+                            boot_epoch,
+                            &my_auth_key,
+                            &outgoing_delay_us,
+                            mono_s,
+                        );
+                        for wire in outbound {
+                            for adj in &cfg.probe.adjacencies {
+                                let _ = adj_sockets[&adj.peer_id]
+                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                    .await;
+                            }
+                        }
+                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan(
+                            &cfg,
+                            &lsa_db,
+                            &observations,
+                            &indep_rtts,
+                            &all_down_now,
+                            mono_s,
+                        );
+                        if !nf_frozen && !flex_plans.is_empty() {
+                            flex_rt.dataplane_errors += apply_flex_plans(&mut programmer, &flex_plans);
+                        }
+                        last_flex_snaps = flex_snaps;
+                    }
+
                     timings_us.netlink = t_nl_start.elapsed().as_micros() as u64;
                     let t_ebpf_start = Instant::now();
                     // P0-7: Refresh cached eBPF counters every 5 s via persistent FDs (EbpfReader).
@@ -2055,6 +2155,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         compute_offload_drops,
                         prometheus_local_edges_only: cfg.prometheus_local_edges_only,
                         shadow_risk_scores,
+                        flex_dataplane_errors: flex_rt.dataplane_errors,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap().publish(ApiSnapshot {
@@ -2066,6 +2167,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         extra,
                         ebpf: ebpf_snap,
                         coords: cfg.node_coords.clone(),
+                        flex_algos: last_flex_snaps.clone(),
                     });
                     timings_us.render = t_pub_start.elapsed().as_micros() as u64;
                 }
