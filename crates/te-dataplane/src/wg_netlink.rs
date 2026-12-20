@@ -29,9 +29,12 @@ const WGDEVICE_A_IFINDEX: u16 = 1;
 const WGDEVICE_A_IFNAME: u16 = 2;
 #[allow(dead_code)]
 const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
-const WGDEVICE_A_LISTEN_PORT: u16 = 5;
+const WGDEVICE_A_PUBLIC_KEY: u16 = 4;
 #[allow(dead_code)]
-const WGDEVICE_A_FLAGS: u16 = 7;
+const WGDEVICE_A_FLAGS: u16 = 5;
+const WGDEVICE_A_LISTEN_PORT: u16 = 6;
+#[allow(dead_code)]
+const WGDEVICE_A_FWMARK: u16 = 7;
 const WGDEVICE_A_PEERS: u16 = 8;
 
 const WGPEER_F_UPDATE_ONLY: u32 = 1 << 2;
@@ -67,6 +70,7 @@ pub struct WgPeerInfo {
 pub struct WgDeviceInfo {
     pub ifindex: u32,
     pub ifname: String,
+    pub public_key: Option<[u8; 32]>,
     pub listen_port: u16,
     pub peers: BTreeMap<[u8; 32], WgPeerInfo>,
 }
@@ -174,6 +178,11 @@ pub fn merge_wg_device_attrs(data: &[u8], now_realtime_s: i64, dev: &mut WgDevic
                     }
                 }
             }
+            WGDEVICE_A_PUBLIC_KEY if v.len() == 32 => {
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(v);
+                dev.public_key = Some(pk);
+            }
             WGDEVICE_A_LISTEN_PORT if v.len() == 2 => {
                 dev.listen_port = u16::from_ne_bytes([v[0], v[1]]);
             }
@@ -229,24 +238,28 @@ fn merge_wg_peer_attrs(
             WGPEER_A_ALLOWEDIPS => {
                 for (_, aip_bytes) in parse_nlas(v) {
                     let mut fam = 0u16;
-                    let mut ip: Option<IpAddr> = None;
+                    let mut ip_raw: Option<&[u8]> = None;
                     let mut mask = 0u8;
                     for (at, av) in parse_nlas(aip_bytes) {
                         match at {
                             WGALLOWEDIP_A_FAMILY if av.len() == 2 => {
                                 fam = u16::from_ne_bytes([av[0], av[1]]);
                             }
-                            WGALLOWEDIP_A_IPADDR if fam == AF_INET_U16 && av.len() == 4 => {
-                                ip = Some(IpAddr::V4(Ipv4Addr::new(av[0], av[1], av[2], av[3])));
-                            }
-                            WGALLOWEDIP_A_IPADDR if fam == AF_INET6_U16 && av.len() == 16 => {
-                                let b: [u8; 16] = av.try_into().unwrap();
-                                ip = Some(IpAddr::V6(Ipv6Addr::from(b)));
-                            }
+                            WGALLOWEDIP_A_IPADDR => ip_raw = Some(av),
                             WGALLOWEDIP_A_CIDR_MASK if !av.is_empty() => mask = av[0],
                             _ => {}
                         }
                     }
+                    let ip = match (fam, ip_raw) {
+                        (AF_INET_U16, Some(av)) if av.len() == 4 => {
+                            Some(IpAddr::V4(Ipv4Addr::new(av[0], av[1], av[2], av[3])))
+                        }
+                        (AF_INET6_U16, Some(av)) if av.len() == 16 => {
+                            let b: [u8; 16] = av.try_into().unwrap();
+                            Some(IpAddr::V6(Ipv6Addr::from(b)))
+                        }
+                        _ => None,
+                    };
                     if let Some(addr) = ip {
                         if !entry.allowed_ips.contains(&(addr, mask)) {
                             entry.allowed_ips.push((addr, mask));
@@ -593,10 +606,10 @@ mod imp {
             if !ack_ok {
                 return Err("WG_CMD_SET_DEVICE missing ACK".to_string());
             }
-            // Strict 2PC read-back check.
+            // Strict 2PC read-back check (compare ip + port so IPv6 link-local scope_id never causes false mismatch).
             let observed = self.get_device(ifname)?;
             match observed.peers.get(pubkey).and_then(|p| p.endpoint) {
-                Some(ep) if ep == endpoint => Ok(()),
+                Some(ep) if ep.ip() == endpoint.ip() && ep.port() == endpoint.port() => Ok(()),
                 other => Err(format!(
                     "WG_CMD_SET_DEVICE read-back mismatch: expected {endpoint}, got {other:?}"
                 )),
@@ -657,6 +670,7 @@ mod tests {
         push_nla(&mut msg1, WGDEVICE_A_IFINDEX, &7u32.to_ne_bytes());
         push_nla(&mut msg1, WGDEVICE_A_IFNAME, b"wg-sjc\0");
         push_nla(&mut msg1, WGDEVICE_A_PRIVATE_KEY, &[0xffu8; 32]); // must be ignored
+        push_nla(&mut msg1, WGDEVICE_A_PUBLIC_KEY, &[0x44u8; 32]);
         push_nla(&mut msg1, WGDEVICE_A_LISTEN_PORT, &51900u16.to_ne_bytes());
         push_nested_nla(&mut msg1, WGDEVICE_A_PEERS, |peers| {
             push_nested_nla(peers, 0, |p| {
@@ -697,6 +711,7 @@ mod tests {
         merge_wg_device_attrs(&msg2, 1025, &mut dev);
         assert_eq!(dev.ifindex, 7);
         assert_eq!(dev.ifname, "wg-sjc");
+        assert_eq!(dev.public_key, Some([0x44u8; 32]));
         assert_eq!(dev.listen_port, 51900);
         let p = &dev.peers[&pk];
         assert_eq!(p.endpoint, Some(ep));
@@ -714,7 +729,16 @@ mod tests {
         let top = parse_nlas(&body);
         assert_eq!(top.len(), 2);
         assert!(top.iter().any(|&(t, _)| t == WGDEVICE_A_IFNAME));
-        assert!(top.iter().all(|&(t, _)| t != WGDEVICE_A_FLAGS && t != WGDEVICE_A_PRIVATE_KEY && t != WGDEVICE_A_LISTEN_PORT));
+        assert!(top.iter().all(|&(t, _)| {
+            t != WGDEVICE_A_FLAGS
+                && t != WGDEVICE_A_PRIVATE_KEY
+                && t != WGDEVICE_A_LISTEN_PORT
+                && t != WGDEVICE_A_FWMARK
+        }));
+        assert_eq!(WGDEVICE_A_PUBLIC_KEY, 4);
+        assert_eq!(WGDEVICE_A_FLAGS, 5);
+        assert_eq!(WGDEVICE_A_LISTEN_PORT, 6);
+        assert_eq!(WGDEVICE_A_FWMARK, 7);
         let peers_raw = top.iter().find(|&&(t, _)| t == WGDEVICE_A_PEERS).unwrap().1;
         let peer_entries = parse_nlas(peers_raw);
         assert_eq!(peer_entries.len(), 1);

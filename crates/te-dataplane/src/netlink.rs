@@ -79,7 +79,7 @@ const NHA_OIF: u16 = 5;
 #[cfg(target_os = "linux")]
 const NHA_GATEWAY: u16 = 6;
 #[cfg(target_os = "linux")]
-const NHA_RES_GROUP: u16 = 10;
+const NHA_RES_GROUP: u16 = 12;
 #[cfg(target_os = "linux")]
 const NHA_RES_GROUP_BUCKETS: u16 = 1;
 #[cfg(target_os = "linux")]
@@ -89,8 +89,8 @@ const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 const RTAX_MTU: u16 = 2;
 #[cfg(target_os = "linux")]
 const LWTUNNEL_ENCAP_MPLS: u16 = 1;
-const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 4;
 const LWTUNNEL_ENCAP_SEG6: u16 = 5;
+const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 7;
 #[cfg(target_os = "linux")]
 const MPLS_IPTUNNEL_DST: u16 = 1;
 #[cfg(target_os = "linux")]
@@ -99,23 +99,23 @@ const SEG6_IPTUNNEL_SRH: u16 = 1;
 const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
 const SEG6_IPTUN_MODE_ENCAP_RED: u32 = 3;
 
-// Per <linux/seg6_local.h> (Linux 6.12+/7.0).
+// Per <linux/seg6_local.h> (verified against Linux v6.12 uAPI).
 const SEG6_LOCAL_ACTION: u16 = 1;
-const SEG6_LOCAL_NH6: u16 = 4;
-const SEG6_LOCAL_TABLE: u16 = 6;
+const SEG6_LOCAL_TABLE: u16 = 3;
+const SEG6_LOCAL_NH6: u16 = 5;
 const SEG6_LOCAL_VRFTABLE: u16 = 9;
 const SEG6_LOCAL_FLAVORS: u16 = 11;
 
 const SEG6_LOCAL_ACTION_END: u32 = 1;
 const SEG6_LOCAL_ACTION_END_X: u32 = 2;
-const SEG6_LOCAL_ACTION_END_DT4: u32 = 5;
-const SEG6_LOCAL_ACTION_END_DT6: u32 = 6;
+const SEG6_LOCAL_ACTION_END_DT6: u32 = 7;
+const SEG6_LOCAL_ACTION_END_DT4: u32 = 8;
 const SEG6_LOCAL_ACTION_END_DT46: u32 = 16;
 
 const SEG6_LOCAL_FLV_OPERATION: u16 = 1;
 const SEG6_LOCAL_FLV_LCBLOCK_BITS: u16 = 2;
 const SEG6_LOCAL_FLV_LCNODE_FCT_BITS: u16 = 3;
-const SEG6_LOCAL_FLV_OP_NEXT_CSID: u32 = 3;
+const SEG6_LOCAL_FLV_OP_NEXT_CSID: u32 = 4;
 const SEG6_LOCAL_FLV_NEXT_CSID_MASK: u32 = 1 << SEG6_LOCAL_FLV_OP_NEXT_CSID;
 const NEXT_CSID_LCBLOCK_BITS: u8 = 32;
 const NEXT_CSID_LCNODE_FCT_BITS: u8 = 16;
@@ -1029,6 +1029,7 @@ mod imp {
                         return Err("truncated netlink dump frame".to_string());
                     }
                     if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        let _ = self.reconnect();
                         return Err("netlink dump interrupted (NLM_F_DUMP_INTR)".to_string());
                     }
                     if mseq == target_seq {
@@ -1037,7 +1038,13 @@ mod imp {
                             break;
                         }
                         if mtype == NLMSG_ERROR {
-                            return Err("netlink dump returned NLMSG_ERROR".to_string());
+                            let errno = if mlen >= 20 {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            let _ = self.reconnect();
+                            return Err(format!("netlink dump returned NLMSG_ERROR errno={errno}"));
                         }
                         if mtype == RTM_NEWROUTE && mlen >= 28 {
                             let rtm = &buf[off + 16..off + 28];
@@ -1225,10 +1232,24 @@ mod imp {
                     self.delete_route_with_scope(key, obs.scope)?;
                     removed += 1;
                 }
-                // 2) IPv6 & MPLS routes owned by proto
-                for fam in [libc::AF_INET6 as u8, AF_MPLS] {
-                    removed += self.rollback_family_routes(fam)?;
+                // 2) IPv6 routes via strict dump_v6_routes, plus MPLS routes owned by proto
+                let v6 = self.dump_v6_routes(proto, None)?;
+                for (key, obs) in &v6 {
+                    let mut dbody = vec![0u8; 12];
+                    dbody[0] = libc::AF_INET6 as u8;
+                    dbody[1] = key.prefix_len;
+                    dbody[4] = RT_TABLE_UNSPEC;
+                    dbody[5] = proto;
+                    dbody[6] = obs.scope;
+                    push_nla(&mut dbody, RTA_TABLE, &key.table_id.to_ne_bytes());
+                    push_nla(&mut dbody, RTA_DST, &key.dst.octets());
+                    match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
+                        Ok(()) => removed += 1,
+                        Err(NlErr::Kernel(-3)) => {}
+                        Err(e) => return Err(format!("rollback v6 delete {key:?}: {e:?}")),
+                    }
                 }
+                removed += self.rollback_family_routes(AF_MPLS)?;
                 // 3) Policy rules owned by proto (v4 & v6)
                 for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
                     for _ in 0..32 {
@@ -1392,6 +1413,7 @@ mod imp {
                         return Err("truncated netlink v6 dump frame".to_string());
                     }
                     if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        let _ = self.reconnect();
                         return Err("netlink v6 dump interrupted (NLM_F_DUMP_INTR)".to_string());
                     }
                     if mseq == target_seq {
@@ -1400,7 +1422,13 @@ mod imp {
                             break;
                         }
                         if mtype == NLMSG_ERROR {
-                            return Err("netlink v6 dump returned NLMSG_ERROR".to_string());
+                            let errno = if mlen >= 20 {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            let _ = self.reconnect();
+                            return Err(format!("netlink v6 dump returned NLMSG_ERROR errno={errno}"));
                         }
                         if mtype == RTM_NEWROUTE && mlen >= 28 {
                             let rtm = &buf[off + 16..off + 28];
@@ -1839,6 +1867,24 @@ mod tests {
             let encoded = encode_seg6_local_nlas(&spec);
             assert_eq!(parse_seg6_local_nlas(&encoded), Some(spec));
         }
+        assert!(seg6_local_nlas_roundtrip_check());
+        // Verify exact official Linux v6.12 uAPI values (Opus P0-1 cross-check).
+        assert_eq!(LWTUNNEL_ENCAP_SEG6_LOCAL, 7);
+        assert_eq!(SEG6_LOCAL_TABLE, 3);
+        assert_eq!(SEG6_LOCAL_NH6, 5);
+        assert_eq!(SEG6_LOCAL_ACTION_END_DT6, 7);
+        assert_eq!(SEG6_LOCAL_ACTION_END_DT4, 8);
+        assert_eq!(SEG6_LOCAL_FLV_OP_NEXT_CSID, 4);
+    }
+
+    fn seg6_local_nlas_roundtrip_check() -> bool {
+        let end_raw = encode_seg6_local_nlas(&Seg6LocalSpec::EndNextCsid);
+        // First NLA: len=8, type=SEG6_LOCAL_ACTION(1), val=END(1)
+        u16::from_ne_bytes([end_raw[2], end_raw[3]]) == 1
+            && u32::from_ne_bytes(end_raw[4..8].try_into().unwrap()) == 1
+            // Nested FLAVORS(11): len=20, type=11|0x8000; OP(1)=1<<4(16)
+            && (u16::from_ne_bytes([end_raw[10], end_raw[11]]) & !NLA_F_NESTED) == 11
+            && u32::from_ne_bytes(end_raw[16..20].try_into().unwrap()) == (1u32 << 4)
     }
 
     #[test]

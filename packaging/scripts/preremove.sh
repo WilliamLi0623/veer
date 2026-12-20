@@ -4,7 +4,7 @@ set -eu
 
 is_remove=0
 case "${1:-}" in
-    0|remove|purge)
+    ""|0|remove|purge)
         is_remove=1
         ;;
 esac

@@ -319,6 +319,18 @@ pub fn flex_adj_func(peer: NodeId) -> u16 {
     0xE000 | (peer.get() & 0x0FFF)
 }
 
+/// Returns `<ula_prefix>:<func:x>::/48` for locally unique 16-bit NEXT-C-SID `uA` (`End.X`) installation.
+pub fn flex_func_48(ula_prefix: &str, func: u16) -> Result<(Ipv6Addr, u8), String> {
+    if func < 0xD000 {
+        return Err(format!("flex uA function 0x{func:04x} must be >= 0xD000"));
+    }
+    let norm = ula_prefix.trim().trim_end_matches(':');
+    let addr: Ipv6Addr = format!("{norm}:{func:x}::")
+        .parse()
+        .map_err(|e| format!("invalid flex uA '{ula_prefix}:{func:x}::': {e}"))?;
+    Ok((addr, 48))
+}
+
 /// Returns `<ula_prefix>:<node:x>:<func:x>::/64` (enforcing reserved function range `>= 0xD000`).
 pub fn flex_sid_64(ula_prefix: &str, node: NodeId, func: u16) -> Result<(Ipv6Addr, u8), String> {
     if func < 0xD000 {

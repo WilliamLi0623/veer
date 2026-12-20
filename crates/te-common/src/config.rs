@@ -168,11 +168,21 @@ impl ProbeConfig {
         if !(self.ewma_alpha.is_finite() && 0.0 < self.ewma_alpha && self.ewma_alpha <= 1.0) {
             return Err(format!("ewma_alpha {} must be in (0, 1]", self.ewma_alpha));
         }
-        if !self.allow_wildcard_metrics_bind && self.metrics_bind.starts_with("0.0.0.0:") {
-            return Err(
-                "refusing wildcard metrics_bind 0.0.0.0:* (bind to management IP or set allow_wildcard_metrics_bind=true)"
-                    .to_string(),
-            );
+        if !self.allow_wildcard_metrics_bind {
+            let is_wild = self
+                .metrics_bind
+                .parse::<std::net::SocketAddr>()
+                .map(|sa| sa.ip().is_unspecified())
+                .unwrap_or_else(|_| {
+                    self.metrics_bind.starts_with("0.0.0.0:")
+                        || self.metrics_bind.starts_with("[::]:")
+                });
+            if is_wild {
+                return Err(
+                    "refusing wildcard metrics_bind (bind to management IP or set allow_wildcard_metrics_bind=true)"
+                        .to_string(),
+                );
+            }
         }
         let _ = self.psk_bytes()?;
         if self.adjacencies.len() > 256 {

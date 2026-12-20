@@ -171,6 +171,7 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                     }
                     let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
                     let mut plans = Vec::new();
+                    let mut cached_dense: Option<(te_cspf::DenseGraph, SingleSourceCache)> = None;
                     for (pidx, p) in ctx.policies.iter().enumerate() {
                         if let Some(cur) = p.sm.active.clone() {
                             let hit = cur
@@ -216,12 +217,12 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                                     )
                                     .map(|w| w.path),
                                     ObjectiveKind::DisjointPair => {
-                                        let dg = ctx.last_graph.to_dense();
-                                        let mut cc = SingleSourceCache::new();
+                                        let (dg, cc) = cached_dense
+                                            .get_or_insert_with(|| (ctx.last_graph.to_dense(), SingleSourceCache::new()));
                                         solve_color30_cached(
                                             ctx.last_graph,
-                                            &dg,
-                                            &mut cc,
+                                            dg,
+                                            cc,
                                             ctx.cfg.probe.node_id,
                                             p.rule.endpoint,
                                             max_h,
@@ -327,25 +328,37 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if pc.dst_node == ctx.cfg.probe.node_id {
                 let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
                 if let Some(ref mut client) = ctx.wg_client {
-                    let kernel_hs_age = ctx
+                    let (local_pk, kernel_ep, kernel_hs_age, pk_str) = ctx
                         .cfg
                         .probe
                         .adjacencies
                         .iter()
                         .find(|a| a.peer_id == pc.origin)
                         .and_then(|a| {
-                            let pk = te_common::parse_wg_key_32(a.wg_public_key.as_deref()?).ok()?;
-                            client
-                                .get_device(&a.iface)
-                                .ok()?
-                                .peers
-                                .get(&pk)?
-                                .last_handshake_age_s
-                        });
-                    if let Some((ifname, pk, ep)) =
-                        ctx.wg_nat
-                            .validate_inbound_punch(ctx.cfg, &pc, kernel_hs_age, mono_s)
-                    {
+                            let pk_s = a.wg_public_key.as_deref()?;
+                            let pk = te_common::parse_wg_key_32(pk_s).ok()?;
+                            let dev = client.get_device(&a.iface).ok()?;
+                            let peer = dev.peers.get(&pk)?;
+                            Some((dev.public_key, peer.endpoint, peer.last_handshake_age_s, pk_s.to_string()))
+                        })
+                        .unwrap_or((None, None, None, String::new()));
+                    if let Some((ifname, pk, ep)) = ctx.wg_nat.validate_inbound_punch(
+                        ctx.cfg,
+                        &pc,
+                        local_pk,
+                        kernel_hs_age,
+                        mono_s,
+                    ) {
+                        if let Err(e) = ctx.wg_nat.persist_original_if_needed(
+                            ctx.cfg.wg_state_path.as_deref(),
+                            &ifname,
+                            &pk_str,
+                            kernel_ep,
+                        ) {
+                            eprintln!("WARN wg persist failed on inbound punch (refusing mutation): {e}");
+                            ctx.wg_nat.netlink_errors += 1;
+                            return;
+                        }
                         match client.set_peer_endpoint(&ifname, &pk, ep) {
                             Ok(()) => {
                                 ctx.wg_nat.endpoint_updates += 1;

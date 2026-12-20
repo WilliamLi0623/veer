@@ -41,11 +41,16 @@ pub(crate) fn compile_policy_route(
     prefix_len: u8,
     path: &AbstractPath,
 ) -> Result<DesiredRoute, String> {
-    let mut ctx = base_ctx.clone();
-    if let Some(sf) = rule.service_func {
-        ctx.service_func = sf;
-    }
-    let mut route = backend.compile(&ctx, table_id, dst, prefix_len, path)?;
+    let owned_ctx;
+    let ctx = if let Some(sf) = rule.service_func {
+        let mut c = base_ctx.clone();
+        c.service_func = sf;
+        owned_ctx = c;
+        &owned_ctx
+    } else {
+        base_ctx
+    };
+    let mut route = backend.compile(ctx, table_id, dst, prefix_len, path)?;
     if !rule.service_chain_sids.is_empty() {
         if let te_dataplane::EncapSpec::Seg6 { segs, .. } = &mut route.encap {
             let mut prefix_sids = Vec::with_capacity(rule.service_chain_sids.len());
