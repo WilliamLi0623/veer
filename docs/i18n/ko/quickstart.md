@@ -13,6 +13,20 @@
 - **빌드 도구**: Rust stable 및 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` 타깃. `ebpf/*.bpf.c` 빌드는 `clang`과 `libbpf-dev`가 필요합니다.
 - **자리 표시자**: `<NODE_MGMT_IP>`, `<MONITORING_MGMT_IP>`, `<64-hex-char-psk>`를 Git 외부 개인 인벤토리의 실제 값으로 교체하세요.
 
+## IPv4 전용 / IPv6 없는 환경
+
+`veer` 실행에는 공인 IPv6, 클라우드 VPC IPv6, 서비스 트래픽 IPv6가 **필요하지 않습니다**.
+
+| 시나리오 | 지원 여부 | 권장 백엔드 |
+| :--- | :--- | :--- |
+| IPv4 전용 언더레이(ISP / 클라우드 VPC), 커널 IPv6 활성 | 지원 | `srv6-usid`(기본) |
+| IPv4 전용 서비스 / 테넌트 트래픽 | 지원 | `srv6-usid` 또는 `sr-mpls` |
+| 커널 IPv6 비활성화(`ipv6.disable=1`) | 지원(MPLS 모듈 필요) | `sr-mpls` |
+
+- **IPv4 전용 언더레이(`srv6-usid`)**: WireGuard/GRE 터널 외부는 순수 IPv4를 유지하고, `srv6-usid`는 터널 내부에서만 사설 ULA SID(`fd7e:7e00::/32`)를 캡슐화하며 `End.DT46`으로 IPv4 트래픽을 전달합니다.
+- **커널 IPv6 비활성화(`sr-mpls`)**: `default_backend = "sr-mpls"`(MPLS over GRE over IPv4, 홉당 `4 B` 라벨, 포워딩 평면 IPv6 불필요)를 사용합니다. `mpls_router` 및 `mpls_iptunnel` 모듈을 로드하고 WireGuard 링크에 GRE-over-WireGuard(`mgre-*`)를 추가하며 `manage_locator_routes = false`를 설정하세요.
+- **`v0.1.0` 시작 시 참고**: `v0.1.0`의 `te-agent`는 `sr-mpls` 모드에서도 시작 시 `fd7e:7e00::/32` IPv6 보호 규칙 2개를 등록합니다. `ipv6.disable=1` 환경에서 이를 자동 건너뛰는 기능은 `v0.2.0`에 반영될 예정입니다.
+
 ## 릴리스 패키지로 설치
 
 멀티 배포판 Linux 패키지(`amd64`·`arm64`)는 [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml)에 정의되어 있습니다:

@@ -13,6 +13,20 @@
 - **ビルド環境**：Rust stable と `x86_64-unknown-linux-musl`／`aarch64-unknown-linux-musl` ターゲット。`ebpf/*.bpf.c` のビルドには `clang` と `libbpf-dev` が必要です。
 - **プレースホルダ**：`<NODE_MGMT_IP>`・`<MONITORING_MGMT_IP>`・`<64-hex-char-psk>` は Git 管理外のプライベートインベントリの値に置き換えてください。
 
+## IPv4 のみ・IPv6 非対応環境
+
+`veer` の運用にパブリック IPv6、クラウド VPC の IPv6、業務トラフィックの IPv6 は**不要**です。
+
+| シナリオ | 対応 | 推奨バックエンド |
+| :--- | :--- | :--- |
+| IPv4 のみのアンダーレイ（ISP / クラウド VPC）、カーネル IPv6 有効 | 対応 | `srv6-usid`（デフォルト） |
+| IPv4 のみの業務 / テナントトラフィック | 対応 | `srv6-usid` または `sr-mpls` |
+| カーネルで IPv6 無効化（`ipv6.disable=1`） | 対応（MPLS モジュール必須） | `sr-mpls` |
+
+- **IPv4 のみのアンダーレイ（`srv6-usid`）**：WireGuard/GRE トンネル外層は純 IPv4 のまま、`srv6-usid` はトンネル内部でプライベート ULA SID（`fd7e:7e00::/32`）を使用し、`End.DT46` で IPv4 トラフィックを転送します。
+- **カーネル IPv6 無効化（`sr-mpls`）**：`default_backend = "sr-mpls"`（MPLS over GRE over IPv4、1 ホップ `4 B` ラベル、転送面で IPv6 不要）を指定します。`mpls_router` / `mpls_iptunnel` をロードし、WireGuard リンクには GRE-over-WireGuard（`mgre-*`）を重ね、`manage_locator_routes = false` を設定してください。
+- **`v0.1.0` 起動時の補足**：`v0.1.0` の `te-agent` は `sr-mpls` モードでも起動時に `fd7e:7e00::/32` の IPv6 保護ルールを 2 本登録します。`ipv6.disable=1` 環境で自動的にスキップする対応は `v0.2.0` で予定されています。
+
 ## リリースパッケージからのインストール
 
 クロスディストロ Linux パッケージ（`amd64`・`arm64`）は [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml) で定義されています：

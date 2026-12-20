@@ -13,6 +13,20 @@
 - **构建工具链**：Rust stable 及 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` target；编译 `ebpf/*.bpf.c` 需 `clang` 与 `libbpf-dev`。
 - **占位符说明**：请使用仓库外私有清单中的真实值替换 `<NODE_MGMT_IP>`、`<MONITORING_MGMT_IP>` 与 `<64-hex-char-psk>`。
 
+## 无 IPv6 / 纯 IPv4 环境
+
+运行 `veer` **不要求**公网 IPv6、云 VPC IPv6 或业务流量使用 IPv6。
+
+| 场景 | 是否支持 | 推荐后端 |
+| :--- | :--- | :--- |
+| 公网 / 云内网纯 IPv4，Linux 内核未禁用 IPv6 | 支持 | `srv6-usid`（默认） |
+| 业务 / 租户流量纯 IPv4 | 支持 | `srv6-usid` 或 `sr-mpls` |
+| 宿主机内核禁用 IPv6（`ipv6.disable=1`） | 支持（需加载 MPLS 模块） | `sr-mpls` |
+
+- **纯 IPv4 Underlay（`srv6-usid`）**：WireGuard 与 GRE 隧道外层保持纯 IPv4，`srv6-usid` 仅在隧道内部使用私有 ULA SID（`fd7e:7e00::/32`），对运营商和云路由器完全透明，并通过 `End.DT46` 承载纯 IPv4 业务流量。
+- **内核禁用 IPv6（`sr-mpls`）**：设置 `default_backend = "sr-mpls"`（MPLS over GRE over IPv4，每跳 `4 B` 标签，转发面零 IPv6 依赖）。需加载 `mpls_router` 与 `mpls_iptunnel` 模块，在 WireGuard 链路上叠加一层 GRE-over-WireGuard（`mgre-*`，因为 WireGuard 仅转发 IPv4/IPv6 而不直接发原始 MPLS 帧），并设置 `manage_locator_routes = false`。
+- **`v0.1.0` 启动提示**：`v0.1.0` 的 `te-agent` 在纯 `sr-mpls` 模式下启动时仍会尝试下发两条 `fd7e:7e00::/32` IPv6 保护规则；针对 `ipv6.disable=1` 节点自动跳过 IPv6 保护规则初始化将在 `v0.2.0` 中支持。
+
 ## 从发行版安装包安装
 
 跨发行版 Linux 安装包（`amd64` 与 `arm64`）定义于 [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml)：

@@ -103,6 +103,7 @@ Full derivation, failure modes, and *"Why not STAMP / TWAMP?"*: **[docs/measurem
   - `srv6-usid` *(default)* — NEXT-C-SID + `encap.red` (fixed `40 B` overhead, no SRH; best cloud/DRG compatibility)
   - `srv6-full` — 128-bit SIDs + SRH (RFC 8754 / 8986), service chaining, automatic MTU recomputation
   - `sr-mpls` — SR-MPLS over GRE with explicit neighbor & label validation
+- **No public or tenant IPv6 required:** `srv6-usid` encapsulates private ULA SIDs inside pure-IPv4 WireGuard/GRE tunnels; hosts booted with `ipv6.disable=1` can select `sr-mpls` (see [IPv4-only environments](docs/i18n/en/quickstart.md#ipv4-only-environments))
 - **3 TE Colors & 2PC anti-flapping** — local link down **`5 ms`**, mid-link urgent LSA **`20 ms`**, isolated 4-netns E2E S-BFD **`174 ms`** (`176 ms` shared socket), and trans-Pacific WAN lab `p95 ≈ 280.5 ms` ([breakdown](docs/benchmarks.md#4-color-30-failover-breakdown))
 - **eBPF/TCX classifier** — hot rule updates in `~12 ms` with `0%` packet loss; pure-Rust `SYS_bpf` with `BPF_OBJ_GET_INFO_BY_FD` ABI checks; tenant SRv6 SRH/control-port drops; experimental `End.BPF`
 - **Tiny static footprint** — `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) static `musl` binary (`opt-level = 3` hot crates; `~1.25 MB` pure `opt-level = "s"`), `~1.5 MB` live RSS, `~152.3 KiB` TC BPF maps on `40 vCPU` (`-34.1%`), single-threaded `tokio`, zero C dependencies in userspace (eBPF programs in `ebpf/*.bpf.c` are uAPI C)

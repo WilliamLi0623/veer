@@ -13,6 +13,20 @@ This guide builds `veer`, configures an isolated `netns: srv6-lab` node, exposes
 - **Build toolchain:** Rust stable toolchain with `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` targets; `clang` and `libbpf-dev` when building `ebpf/*.bpf.c`.
 - **Placeholder values:** Replace `<NODE_MGMT_IP>`, `<MONITORING_MGMT_IP>`, and `<64-hex-char-psk>` with values from your private inventory outside Git.
 
+## IPv4-only environments
+
+Public IPv6, cloud VPC IPv6, and tenant IPv6 are **not** required to run `veer`.
+
+| Scenario | Supported | Recommended backend |
+| :--- | :--- | :--- |
+| IPv4-only underlay (ISP / cloud VPC) with kernel IPv6 enabled | Yes | `srv6-usid` (default) |
+| IPv4-only tenant / service traffic | Yes | `srv6-usid` or `sr-mpls` |
+| Host booted with kernel IPv6 disabled (`ipv6.disable=1`) | Yes (requires MPLS kernel modules) | `sr-mpls` |
+
+- **IPv4-only underlay (`srv6-usid`):** WireGuard and GRE underlays stay pure IPv4. `srv6-usid` carries private ULA SIDs (`fd7e:7e00::/32`) inside those tunnels (completely opaque to ISPs and cloud routers) and decapsulates IPv4 tenant traffic with `End.DT46`.
+- **Kernel IPv6 disabled (`sr-mpls`):** Set `default_backend = "sr-mpls"` (MPLS over GRE over IPv4, `4 B` per label hop, zero IPv6 in the forwarding plane). Load `mpls_router` and `mpls_iptunnel`, add a GRE-over-WireGuard interface (`mgre-*`) on WireGuard hops (WireGuard forwards IPv4/IPv6 rather than raw MPLS frames), and set `manage_locator_routes = false`.
+- **`v0.1.0` startup note:** Even in `sr-mpls` mode, `te-agent` in `v0.1.0` still installs two `fd7e:7e00::/32` IPv6 guard rules at startup. Skipping IPv6 guard initialization automatically for pure `sr-mpls` nodes with `ipv6.disable=1` is planned for `v0.2.0`.
+
 ## Install from release packages
 
 Cross-distro Linux packages (`amd64` and `arm64`) are defined in [`packaging/nfpm.yaml`](../../../packaging/nfpm.yaml):
