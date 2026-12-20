@@ -17,9 +17,9 @@ window.VEER_LOCALES['ko'] = {
   "lang.label": "언어",
 
   "hero.title": "시계 동기화 없이 단방향 지연으로 라우팅합니다.",
-  "hero.lede": "<span translate=\"no\">veer</span>는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬입니다. 모든 링크의 각 방향을 따로 측정하고, 시계 오프셋을 수학적으로 상쇄하며, 헤드엔드에서 Color별로 트래픽을 조향합니다. 에이전트는 <code>x86_64</code>에서 <span class=\"num\">1.66&nbsp;MiB</span> 크기의 정적 바이너리입니다.",
+  "hero.lede": "<span translate=\"no\">veer</span>는 Linux 커널 네이티브 SRv6 트래픽 엔지니어링 데몬입니다. 모든 링크의 각 방향을 따로 측정하고, 시계 오프셋을 수학적으로 상쇄하며, 헤드엔드에서 Color별로 트래픽을 조향합니다. 에이전트는 <span class=\"num\">2&nbsp;MB</span> 미만의 정적 바이너리입니다.",
   "hero.cta.sim": "경로 시뮬레이터 체험하기",
-  "hero.cta.qs": "빠른 시작 읽기",
+  "hero.cta.qs": "빠른 시작",
   "hero.cta.gh": "GitHub에서 소스 보기",
   "spec.license.k": "라이선스",
   "spec.kernel.k": "커널",

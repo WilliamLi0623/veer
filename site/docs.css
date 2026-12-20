@@ -160,7 +160,7 @@ html:is(:lang(zh-CN), :lang(zh-TW), :lang(ja), :lang(ko)) .toc-title {
   margin-top: 48px;
   border-top: 1px solid var(--rule);
 }
-.doc-sec:first-child { padding-top: 0; margin-top: 0; border-top: 0; }
+.doc-sec:first-of-type { padding-top: 0; margin-top: 0; border-top: 0; }
 
 .doc-sec h2 {
   font-stretch: 116%;

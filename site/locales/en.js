@@ -17,9 +17,9 @@ window.VEER_LOCALES.en = {
   "lang.label": "Language",
 
   "hero.title": "Route on <span class=\"nowrap\">one-way</span> delay, without synchronized clocks.",
-  "hero.lede": "<span translate=\"no\">veer</span> is a Linux-kernel-native SRv6 traffic-engineering daemon. It measures each direction of every link separately, cancels clock offsets mathematically, and steers traffic per Color from the headend. The agent is a <span class=\"num\">1.66&nbsp;MiB</span> static binary on <code>x86_64</code> (<span class=\"num\">1.39&nbsp;MiB</span> on <code>aarch64</code>).",
+  "hero.lede": "<span translate=\"no\">veer</span> is a Linux-kernel-native SRv6 traffic-engineering daemon. It measures each direction of every link separately, cancels clock offsets mathematically, and steers traffic per Color from the headend. The agent ships as a static binary under <span class=\"num\">2&nbsp;MB</span>.",
   "hero.cta.sim": "Try the path simulator",
-  "hero.cta.qs": "Read the quickstart",
+  "hero.cta.qs": "Quick Start",
   "hero.cta.gh": "View the source on GitHub",
   "spec.license.k": "License",
   "spec.kernel.k": "Kernel",

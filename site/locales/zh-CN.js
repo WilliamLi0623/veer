@@ -17,9 +17,9 @@ window.VEER_LOCALES['zh-CN'] = {
   "lang.label": "语言",
 
   "hero.title": "按单向时延选路，无需时钟同步。",
-  "hero.lede": "<span translate=\"no\">veer</span> 是一款基于 Linux 内核原生数据面的 SRv6 流量工程守护进程。它对每条链路的两个方向分别测量，从数学上消去时钟偏差，并在头端按 Color 引导流量。代理程序在 <code>x86_64</code> 上是一个 <span class=\"num\">1.66&nbsp;MiB</span> 的静态二进制文件。",
+  "hero.lede": "<span translate=\"no\">veer</span> 是一款基于 Linux 内核原生数据面的 SRv6 流量工程守护进程。它对每条链路的两个方向分别测量，从数学上消去时钟偏差，并在头端按 Color 引导流量。代理程序打包为不到 <span class=\"num\">2&nbsp;MB</span> 的静态二进制文件。",
   "hero.cta.sim": "试用路径模拟器",
-  "hero.cta.qs": "阅读快速上手",
+  "hero.cta.qs": "快速开始",
   "hero.cta.gh": "在 GitHub 上查看源码",
   "spec.license.k": "许可证",
   "spec.kernel.k": "内核",
