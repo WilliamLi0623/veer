@@ -45,7 +45,7 @@ jobs:
             test -x "$f"
             info="$(file "$f")"
             echo "$info"
-            echo "$info" | grep -q "statically linked"
+            echo "$info" | grep -qE "statically linked|static-pie linked"
           done
 
       - name: Build static musl binaries (aarch64)
@@ -57,7 +57,7 @@ jobs:
             test -x "$f"
             info="$(file "$f")"
             echo "$info"
-            echo "$info" | grep -q "statically linked"
+            echo "$info" | grep -qE "statically linked|static-pie linked"
           done
 
   ebpf-build:

@@ -85,7 +85,7 @@ jobs:
           for b in te-agent te-probe te-ebpf-ctl te-rca; do
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
-            file "$f" | tee /dev/stderr | grep -q "statically linked"
+            file "$f" | tee /dev/stderr | grep -qE "statically linked|static-pie linked"
           done
 
       - name: Install pinned nFPM v${{ env.NFPM_VERSION }}
@@ -110,10 +110,16 @@ jobs:
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist dist-bin
+          cp "target/${RUST_TARGET}/release/te-agent" \
+             "target/${RUST_TARGET}/release/te-probe" \
+             "target/${RUST_TARGET}/release/te-ebpf-ctl" \
+             "target/${RUST_TARGET}/release/te-rca" \
+             dist-bin/
           for fmt in deb rpm archlinux apk; do
             nfpm package -f packaging/nfpm.yaml -p "$fmt" -t dist/
           done
+          rm -rf dist-bin
 
           stage="veer-${VERSION}-linux-${NFPM_ARCH}"
           mkdir -p "dist/${stage}/bin" "dist/${stage}/ebpf" "dist/${stage}/systemd" "dist/${stage}/config"
