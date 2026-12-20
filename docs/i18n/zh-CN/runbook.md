@@ -14,7 +14,7 @@
 所有转发、探针、eBPF 分类器与 SRv6/SR-MPLS 路由均严格隔离在 `netns: srv6-lab` 内（按需配备测试客户端 `srv6-client` 及服务链 `srv6-sc`），并使用未分配协议 `proto 199`。
 
 - **严禁修改**：existing host routing namespaces、Tailscale、物理网卡以及 `net.netfilter.nf_hooks_lwtunnel`（必须保持为 `0`）。
-- **严禁挂载 `te_wg_obfs_proto.bpf.o`**：混淆原型不得挂载到物理网卡或生产 WireGuard 端口。
+- **严禁挂载 `ebpf/experimental/te_wg_obfs_proto.bpf.o`**：已归档的实验性混淆原型不得挂载到物理网卡或生产 WireGuard 端口。
 - **保持 `agent_write_enabled = false`**：生产v0.1节点维持完全只读；仅在临时隔离的回环测试实例中开启有界写 API。
 
 ## 2. 部署与滚动升级

@@ -392,12 +392,12 @@ pub async fn recv_udp_with_kernel_ts(
 /// P2-4: Opens a single shared S-BFD TX socket (for `SO_MARK` cmsg + `sendmmsg`, Linux 5.17+).
 #[cfg(target_os = "linux")]
 pub fn open_sbfd_shared_tx_in_netns(
-    netns: &str,
+    ns: &te_common::NetnsHandle,
     vrf_name: &str,
     src_ip: Ipv4Addr,
 ) -> Result<std::net::UdpSocket, String> {
     let vrf = vrf_name.to_string();
-    te_common::run_in_netns(netns, move || -> Result<std::net::UdpSocket, String> {
+    ns.run(move || -> Result<std::net::UdpSocket, String> {
         use std::os::unix::io::AsRawFd;
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| format!("sbfd shared tx socket failed: {e}"))?;
@@ -472,13 +472,13 @@ pub fn send_sbfd_batch_marked(
 /// Opens the VRF-bound S-BFD reflector socket inside `netns`.
 #[cfg(target_os = "linux")]
 pub fn open_sbfd_reflector_in_netns(
-    netns: &str,
+    ns: &te_common::NetnsHandle,
     vrf_name: &str,
     bind_ip: Ipv4Addr,
     port: u16,
 ) -> Result<std::net::UdpSocket, String> {
     let vrf = vrf_name.to_string();
-    te_common::run_in_netns(netns, move || -> Result<std::net::UdpSocket, String> {
+    ns.run(move || -> Result<std::net::UdpSocket, String> {
         use std::os::unix::io::AsRawFd;
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| format!("sbfd reflector socket failed: {e}"))?;
@@ -509,14 +509,14 @@ pub fn open_sbfd_reflector_in_netns(
 /// Opens a pair of `SO_MARK`-tagged S-BFD TX sockets explicitly bound to `src_ip` (Mythos C2!).
 #[cfg(target_os = "linux")]
 pub fn open_sbfd_tx_pair_in_netns(
-    netns: &str,
+    ns: &te_common::NetnsHandle,
     vrf_name: &str,
     src_ip: Ipv4Addr,
     primary_mark: u32,
     backup_mark: u32,
 ) -> Result<(std::net::UdpSocket, std::net::UdpSocket), String> {
     let vrf = vrf_name.to_string();
-    te_common::run_in_netns(netns, move || -> Result<_, String> {
+    ns.run(move || -> Result<_, String> {
         use std::os::unix::io::AsRawFd;
         let make = |mark: u32| -> Result<std::net::UdpSocket, String> {
             let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -590,7 +590,7 @@ pub async fn recv_udp_with_kernel_ts(
 
 #[cfg(not(target_os = "linux"))]
 pub fn open_sbfd_shared_tx_in_netns(
-    _netns: &str,
+    _ns: &te_common::NetnsHandle,
     _vrf_name: &str,
     _src_ip: Ipv4Addr,
 ) -> Result<std::net::UdpSocket, String> {
@@ -603,7 +603,7 @@ pub fn open_sbfd_shared_tx_in_netns(
 
 #[cfg(not(target_os = "linux"))]
 pub fn open_sbfd_reflector_in_netns(
-    _netns: &str,
+    _ns: &te_common::NetnsHandle,
     _vrf_name: &str,
     _bind_ip: Ipv4Addr,
     _port: u16,
@@ -617,7 +617,7 @@ pub fn open_sbfd_reflector_in_netns(
 
 #[cfg(not(target_os = "linux"))]
 pub fn open_sbfd_tx_pair_in_netns(
-    _netns: &str,
+    _ns: &te_common::NetnsHandle,
     _vrf_name: &str,
     _src_ip: Ipv4Addr,
     _primary_mark: u32,

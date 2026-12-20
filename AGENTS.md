@@ -32,7 +32,7 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 - `crates/te-agent`: single-threaded `tokio` daemon (`current_thread`), S-BFD, HTTP/metrics/geomap, VictoriaLogs shipper, `policy_guard`.
 - `crates/te-rca`: read-only telemetry correlator, heuristic/`local-claude` RCA, and bounded-write guardrail verifier.
 - `tools/clock-harness`: deterministic 9-scenario synthetic clock/drift evaluation harness (`publish = false`, CI-enforced).
-- `ebpf/`: uAPI C eBPF programs (`te_tc_classifier.bpf.c`, `te_end_bpf.bpf.c`, `te_wg_obfs_proto.bpf.c`, `te_xdp_bench.bpf.c`).
+- `ebpf/`: uAPI C eBPF programs (`te_tc_classifier.bpf.c`, `te_end_bpf.bpf.c`, `te_xdp_bench.bpf.c`, plus archived prototype `experimental/te_wg_obfs_proto.bpf.c`).
 
 ## Hard Guardrails & Gotchas
 

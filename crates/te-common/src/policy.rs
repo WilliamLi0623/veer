@@ -226,6 +226,10 @@ pub struct AgentConfig {
     /// Optional JSON state path inside `StateDirectory` persisting original peer endpoints for `--rollback`.
     #[serde(default)]
     pub wg_state_path: Option<String>,
+    /// Optional explicit allowlist for custom isolated netns names outside `srv6-lab*` / `te<digits>`.
+    /// Reserved names (`default`, `host`, `root`, `init`, `prod*`) remain rejected unconditionally.
+    #[serde(default)]
+    pub allowed_custom_netns: Vec<String>,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -288,14 +292,6 @@ fn default_lsa_full_refresh_s() -> u64 {
     4
 }
 
-fn is_allowed_netns(ns: &str) -> bool {
-    if ns == "prod-net" || ns.is_empty() || ns.contains('/') || ns.contains("..") {
-        return false;
-    }
-    ns.starts_with("srv6-lab")
-        || (ns.starts_with("te") && ns.len() >= 3 && ns[2..].bytes().all(|b| b.is_ascii_digit()))
-}
-
 impl AgentConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
@@ -308,12 +304,12 @@ impl AgentConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.probe.validate()?;
-        if !is_allowed_netns(&self.probe.netns) {
-            return Err(format!(
-                "refusing netns '{}': must match srv6-lab* or te<digits> (never prod-net)",
-                self.probe.netns
-            ));
+        for custom in &self.allowed_custom_netns {
+            crate::netns::validate_netns_name(custom, &[], false).map_err(|e| {
+                format!("invalid allowed_custom_netns entry '{custom}': {e}")
+            })?;
         }
+        crate::netns::validate_netns_name(&self.probe.netns, &self.allowed_custom_netns, true)?;
         // Reject well-known rt_protos (kernel/boot/static/babel=42/bgp=186..eigrp=192)
         if self.route_proto <= 15
             || self.route_proto == 42
@@ -506,7 +502,14 @@ impl AgentConfig {
                         p.name
                     ));
                 };
-                if pt <= 255 || bt <= 255 || pt == bt || pt == p.table_id || bt == p.table_id {
+                if pt <= 255
+                    || bt <= 255
+                    || pt == bt
+                    || pt == p.table_id
+                    || bt == p.table_id
+                    || flex_tables_seen.contains(&pt)
+                    || flex_tables_seen.contains(&bt)
+                {
                     return Err(format!("policy '{}' has invalid/colliding probe tables ({pt}, {bt})", p.name));
                 }
                 if !probe_tables.insert(pt) || !probe_tables.insert(bt) {
@@ -519,6 +522,14 @@ impl AgentConfig {
                         p.name, p.dst_prefix
                     ));
                 }
+            } else if p.fast_probe_src.is_some()
+                || p.primary_probe_table.is_some()
+                || p.backup_probe_table.is_some()
+            {
+                return Err(format!(
+                    "policy '{}' sets fast_probe_src/primary_probe_table/backup_probe_table without fast_probe_dst",
+                    p.name
+                ));
             }
             if let Some(sf) = p.service_func {
                 if sf < 0xD000 {
@@ -577,6 +588,14 @@ impl AgentConfig {
                         ));
                     }
                 }
+            }
+        }
+        for p in &self.policies {
+            if probe_tables.contains(&p.table_id) {
+                return Err(format!(
+                    "policy '{}' table_id {} collides with another policy's probe table",
+                    p.name, p.table_id
+                ));
             }
         }
         if self.fast_probe_interval_ms == 0
@@ -803,5 +822,63 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert!(bad_loss.validate().is_err());
         bad_loss.policies[0].max_loss_ratio = f64::NAN;
         assert!(bad_loss.validate().is_err());
+    }
+
+    #[test]
+    fn allowed_custom_netns_opt_in_and_reserved_guard() {
+        let mk = |netns: &str, custom: &str| {
+            format!(
+                r#"
+allowed_custom_netns = [{custom}]
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "{netns}"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+adjacencies = []
+"#
+            )
+        };
+        assert!(toml::from_str::<AgentConfig>(&mk("corp-te1", ""))
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(toml::from_str::<AgentConfig>(&mk("corp-te1", "\"corp-te1\""))
+            .unwrap()
+            .validate()
+            .is_ok());
+        assert!(toml::from_str::<AgentConfig>(&mk("root", "\"root\""))
+            .unwrap()
+            .validate()
+            .is_err());
+        assert!(toml::from_str::<AgentConfig>(&mk("srv6-lab", "\"prod-net\""))
+            .unwrap()
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn reject_probe_tables_without_fast_probe_dst_or_reserved_table() {
+        let orphan_main = r#"
+[[policies]]
+name = "p1"
+endpoint = 2
+color = 30
+objective = "disjoint-pair"
+dst_prefix = "10.99.2.0/24"
+table_id = 1030
+primary_probe_table = 1031
+backup_probe_table = 254
+
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let cfg: AgentConfig = toml::from_str(orphan_main).unwrap();
+        assert!(cfg.validate().is_err());
     }
 }

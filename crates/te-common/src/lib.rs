@@ -9,7 +9,10 @@ pub mod wire;
 pub use config::{parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig};
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::FloodDb;
-pub use netns::run_in_netns;
+pub use netns::{
+    check_netns_identity, is_default_allowlisted_netns, is_reserved_netns_name, run_in_netns,
+    validate_netns_name, NetnsHandle, NetnsIdentity, NSFS_MAGIC,
+};
 pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, MplsNeighborCfg, ObjectiveKind,
     PolicyRule, TeEvent,

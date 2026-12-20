@@ -68,12 +68,12 @@ pub(crate) fn check_iface_up(_sock: &UdpSocket, _ifname: &str) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn open_agent_netns_sockets(
-    netns: &str,
+    ns: &te_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
-    te_common::run_in_netns(netns, move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    ns.run(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
         use std::os::unix::io::AsRawFd;
         let nl = NetnsLinkStats::open_in_current_netns()?;
         let mut socks = BTreeMap::new();
@@ -109,7 +109,7 @@ pub(crate) fn open_agent_netns_sockets(
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn open_agent_netns_sockets(
-    _netns: &str,
+    _ns: &te_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {

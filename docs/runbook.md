@@ -6,7 +6,7 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 
 - **Hard Isolation Guardrails**:
   - Never modify existing host routing namespaces, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
-  - Never attach `te_wg_obfs_proto.bpf.o` to physical NICs or production WireGuard ports.
+  - Never attach the archived experimental `ebpf/experimental/te_wg_obfs_proto.bpf.o` prototype to physical NICs or production WireGuard ports.
 
 ## 2. Deployment & Upgrades
 

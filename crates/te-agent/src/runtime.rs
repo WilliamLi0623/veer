@@ -9,7 +9,9 @@ use crate::compute::{
     SbfdSessionPlan, UrgentLsaDamp,
 };
 use crate::dataplane_sync::{
-    apply_failovers_batch_2pc, compile_policy_route, ensure_neighbor_locators, sync_probe_tables,
+    apply_failovers_batch_2pc, build_flex_desired_rules, compile_policy_route,
+    ensure_neighbor_locators, reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot,
+    StartupDesiredSpec,
 };
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::netns_io::{
@@ -41,7 +43,9 @@ use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
     AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph,
 };
-use te_dataplane::{create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey};
+use te_dataplane::{
+    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
+};
 use te_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use te_probe::gauge::{
     detect_clock_step_on_node, solve_gauge_warm_at, DirectedObservation, GaugeSolution,
@@ -272,7 +276,16 @@ async fn handle_fast_delay_triggers(
             }
             let policy_specs: Vec<_> = policies.iter().enumerate().map(|(pidx, p)| {
                 let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                (pidx, p.rule.endpoint, p.rule.objective, mh, p.rule.max_loss_ratio, p.rule.min_capacity_mbps, p.rule.use_residual_bw, p.sm.active.is_none())
+                (
+                    pidx,
+                    p.rule.endpoint,
+                    p.rule.objective,
+                    mh,
+                    p.rule.max_loss_ratio,
+                    p.rule.min_capacity_mbps,
+                    p.rule.use_residual_bw,
+                    p.sm.active.as_ref().map(|a| a.hops.clone()),
+                )
             }).collect();
             let req = ComputeReq {
                 topology_gen,
@@ -621,6 +634,10 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     let cfg = AgentConfig::from_file(&cfg_path)?;
     check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks)?;
 
+    // Pin the isolated network namespace descriptor ONCE at startup (verifying NSFS_MAGIC and
+    // non-init/non-self identity) so subsequent sockets and netlink reconnects have zero TOCTOU.
+    let ns_handle = te_common::NetnsHandle::open_checked(&cfg.probe.netns)?;
+
     // Build list of all interfaces we need indices for (sr0 + adj ifaces + mpls carrier ifaces).
     let mut nl_ifaces: Vec<String> = vec![cfg.sr_dev.clone()];
     for adj in &cfg.probe.adjacencies {
@@ -631,12 +648,16 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
             nl_ifaces.push(m.iface.clone());
         }
     }
-    let mut programmer =
-        NetnsRouteProgrammer::open(&cfg.probe.netns, cfg.route_proto, &cfg.sr_dev, &nl_ifaces)?;
+    let mut programmer = NetnsRouteProgrammer::open_with_handle(
+        ns_handle.clone(),
+        cfg.route_proto,
+        &cfg.sr_dev,
+        &nl_ifaces,
+    )?;
 
     if rollback_mode {
         if let Some(ref state_path) = cfg.wg_state_path {
-            match WgNatRuntime::rollback_saved_endpoints(&cfg.probe.netns, state_path) {
+            match WgNatRuntime::rollback_saved_endpoints(&ns_handle, state_path) {
                 Ok(n) if n > 0 => {
                     println!("rollback complete: restored {n} WireGuard peer endpoints from {state_path}");
                 }
@@ -662,7 +683,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     let psk = cfg.probe.psk_bytes()?;
     let mut boot_epoch = generate_boot_epoch()?;
     let (std_sockets, nl_stats) =
-        open_agent_netns_sockets(&cfg.probe.netns, &cfg.probe.adjacencies, cfg.probe.probe_port)?;
+        open_agent_netns_sockets(&ns_handle, &cfg.probe.adjacencies, cfg.probe.probe_port)?;
     let async_nl_stats = AsyncNetnsLinkStats::spawn(nl_stats);
     async_nl_stats.trigger();
 
@@ -683,6 +704,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback).
     // S-BFD probe rules occupy dedicated band 500..=798 (higher priority than color rules at 800+).
     let mut sbfd_init_specs: Vec<(usize, NodeId, std::net::Ipv4Addr, std::net::Ipv4Addr, u32, u32)> = Vec::new();
+    let mut desired_v4_rules: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
     if cfg.manage_fwmark_rules {
         let mut seen_color_table = BTreeSet::new();
         let mut seen_sbfd_tables = BTreeSet::new();
@@ -693,6 +715,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                 if let Err(e) = programmer.ensure_v4_fwmark_rule(pref, p.color.0 as u32, p.table_id) {
                     eprintln!("WARN fwmark rule pref={pref} failed: {e}");
                 }
+                desired_v4_rules.insert((pref, p.color.0 as u32, p.table_id));
                 pref += 1;
             }
             if p.objective == ObjectiveKind::DisjointPair {
@@ -706,12 +729,14 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, pt, pt) {
                             eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={pt} failed: {e}");
                         }
+                        desired_v4_rules.insert((sbfd_pref, pt, pt));
                         sbfd_pref += 1;
                     }
                     if seen_sbfd_tables.insert(bt) && sbfd_pref < 799 {
                         if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, bt, bt) {
                             eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={bt} failed: {e}");
                         }
+                        desired_v4_rules.insert((sbfd_pref, bt, bt));
                         sbfd_pref += 1;
                     }
                     sbfd_init_specs.push((idx, p.endpoint, dst_ip, src_ip, pt, bt));
@@ -722,7 +747,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
 
     // Graceful degradation (Mythos M4): optional S-BFD socket failure never aborts te-agent startup!
     let refl_ip = cfg.fast_probe_reflector_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-    let sbfd_refl_std = match open_sbfd_reflector_in_netns(&cfg.probe.netns, &cfg.vrf_name, refl_ip, cfg.fast_probe_port) {
+    let sbfd_refl_std = match open_sbfd_reflector_in_netns(&ns_handle, &cfg.vrf_name, refl_ip, cfg.fast_probe_port) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("WARN S-BFD reflector disabled: {e}");
@@ -731,28 +756,45 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
     };
     let mut sbfd_tx_pairs = Vec::new();
     for spec in &sbfd_init_specs {
-        match open_sbfd_tx_pair_in_netns(&cfg.probe.netns, &cfg.vrf_name, spec.3, spec.4, spec.5) {
+        match open_sbfd_tx_pair_in_netns(&ns_handle, &cfg.vrf_name, spec.3, spec.4, spec.5) {
             Ok((sp, sb)) => sbfd_tx_pairs.push((*spec, sp, sb)),
             Err(e) => eprintln!("WARN S-BFD session for policy idx={} disabled: {e}", spec.0),
         }
     }
 
-    // Startup reconciliation: record existing routes (DO NOT flush and DO NOT clobber before convergence!).
-    let boot_routes = programmer.dump_managed_v4_routes()?;
+    // Startup reconciliation: record existing routes/rules/nexthops (DO NOT flush before convergence!).
+    let boot_snap = BootDataplaneSnapshot::capture(&mut programmer, &cfg)?;
     let mut desired_keys = BTreeSet::new();
     for p in &cfg.policies {
         let (dst, prefix_len) = parse_ipv4_cidr(&p.dst_prefix)?;
         desired_keys.insert(RouteKey { table_id: p.table_id, dst, prefix_len });
-        if let Some(pt) = p.primary_probe_table {
-            desired_keys.insert(RouteKey { table_id: pt, dst, prefix_len });
-        }
-        if let Some(bt) = p.backup_probe_table {
-            desired_keys.insert(RouteKey { table_id: bt, dst, prefix_len });
+        if p.fast_probe_dst.is_some() {
+            if let Some(pt) = p.primary_probe_table {
+                desired_keys.insert(RouteKey { table_id: pt, dst, prefix_len });
+            }
+            if let Some(bt) = p.backup_probe_table {
+                desired_keys.insert(RouteKey { table_id: bt, dst, prefix_len });
+            }
         }
     }
+    let mut desired_v6_main_routes = BTreeSet::new();
+    desired_v6_main_routes.insert(RouteKeyV6 { table_id: 254, dst: usid_block, prefix_len: 32 });
+    desired_v6_main_routes.insert(RouteKeyV6 { table_id: 254, dst: full_block, prefix_len: 32 });
+    let mut desired_v6_main_rules = BTreeSet::new();
+    desired_v6_main_rules.insert((100, 254, usid_block, 32));
+    desired_v6_main_rules.insert((101, 254, full_block, 32));
+    let startup_desired = StartupDesiredSpec {
+        route_proto: cfg.route_proto,
+        manage_fwmark_rules: cfg.manage_fwmark_rules,
+        v4_routes: desired_keys,
+        v6_main_routes: desired_v6_main_routes,
+        v4_rules: desired_v4_rules,
+        v6_main_rules: desired_v6_main_rules,
+        v6_flex_rules: build_flex_desired_rules(&cfg),
+    };
     eprintln!(
-        "te-agent startup reconciliation: {} existing proto {} routes, {} configured policies",
-        boot_routes.len(), cfg.route_proto, desired_keys.len()
+        "te-agent startup reconciliation: {} existing proto {} v4 routes, {} configured route keys",
+        boot_snap.v4_routes.len(), cfg.route_proto, startup_desired.v4_routes.len()
     );
 
     // Explicit MPLS neighbor/label context (Mythos M5).
@@ -897,6 +939,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         max_hold_s: cfg.max_hold_s,
                         decay_s: cfg.decay_s,
                         severe_hold_override: cfg.severe_hold_override,
+                        use_residual_bw: r.use_residual_bw,
                     }),
                     backup: None,
                     primary_slot_path: None,
@@ -925,7 +968,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         let mut wg_nat = WgNatRuntime::new(&cfg);
         let mut wg_nudge_peers: Vec<NodeId> = Vec::new();
         let mut wg_client: Option<te_dataplane::WgNetlinkClient> = if cfg.nat_role != NatRole::Disabled {
-            match te_dataplane::WgNetlinkClient::open(&cfg.probe.netns) {
+            match te_dataplane::WgNetlinkClient::open_with_handle(&ns_handle) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     eprintln!("WARN WireGuard genl unavailable (NAT traversal disabled): {e}");
@@ -1026,7 +1069,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         #[cfg(target_os = "linux")]
         let link_ev_async: Option<tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>> = {
             use std::os::unix::io::FromRawFd;
-            match te_dataplane::netlink::open_link_events_in_netns(&cfg.probe.netns) {
+            match te_dataplane::netlink::open_link_events_with_handle(&ns_handle) {
                 Ok(raw_fd) => {
                     let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw_fd) };
                     match unsafe {
@@ -1113,7 +1156,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
             )));
             let plan = Arc::new(std::sync::Mutex::new(SbfdSessionPlan::default()));
             let shared_tx_std = if cfg.sbfd_shared_socket {
-                match open_sbfd_shared_tx_in_netns(&cfg.probe.netns, &cfg.vrf_name, src_ip) {
+                match open_sbfd_shared_tx_in_netns(&ns_handle, &cfg.vrf_name, src_ip) {
                     Ok(s_std) => Some(s_std),
                     Err(e) => {
                         eprintln!("WARN sbfd_shared_socket disabled: {e}");
@@ -1149,7 +1192,12 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         }
         let (sbfd_ev_tx, mut sbfd_ev_rx) = tokio::sync::mpsc::unbounded_channel::<SbfdFailoverNotice>();
         if !worker_sessions.is_empty() {
-            match NetnsRouteProgrammer::open(&cfg.probe.netns, cfg.route_proto, &cfg.sr_dev, &nl_ifaces) {
+            match NetnsRouteProgrammer::open_with_handle(
+                ns_handle.clone(),
+                cfg.route_proto,
+                &cfg.sr_dev,
+                &nl_ifaces,
+            ) {
                 Ok(sbfd_programmer) => {
                     let stop_s = Arc::clone(&shutdown_flag);
                     let skips_s = Arc::clone(&sbfd_stall_skips);
@@ -1449,7 +1497,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         if p.rule.objective == ObjectiveKind::FlexAlgo {
                             continue;
                         }
-                        if !converged && p.sm.active.is_none() && boot_routes.contains_key(&p.route_key) {
+                        if !converged && p.sm.active.is_none() && boot_snap.v4_routes.contains_key(&p.route_key) {
                             p.frozen = true;
                             continue;
                         }
@@ -1465,7 +1513,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         p.degraded = degraded;
                         p.refresh_using_backup();
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &all_down) {
+                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &all_down, p.rule.use_residual_bw) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },
@@ -2076,7 +2124,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                     p.rule.max_loss_ratio,
                                     p.rule.min_capacity_mbps,
                                     p.rule.use_residual_bw,
-                                    p.sm.active.is_none(),
+                                    p.sm.active.as_ref().map(|a| a.hops.clone()),
                                 )
                             })
                             .collect();
@@ -2137,16 +2185,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
 
-                    // Orphan route cleanup once converged!
+                    // Orphan route, rule, and nexthop cleanup once converged!
                     // (Locator routes are repaired on startup and down->up transitions, not clobbered every 10 s.)
                     if converged && !reconciled_orphans {
                         reconciled_orphans = true;
-                        for (key, obs) in &boot_routes {
-                            if !desired_keys.contains(key) {
-                                eprintln!("RECONCILE: deleting orphan proto {} route {:?}", cfg.route_proto, key);
-                                let _ = programmer.delete_route_with_scope(key, obs.scope);
-                            }
-                        }
+                        reconcile_startup_orphans(&mut programmer, &boot_snap, &startup_desired);
                     }
 
                     // Periodic 10s dataplane audit & self-healing (Mythos C2).
@@ -2165,7 +2208,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         let sbfd_pri_failed = sbfd_pri_failed_vec.get(pidx).copied().unwrap_or(false);
 
                         // If pre-existing route exists during cold start, hold off rewriting until converged.
-                        if !converged && p.sm.active.is_none() && boot_routes.contains_key(&p.route_key) {
+                        if !converged && p.sm.active.is_none() && boot_snap.v4_routes.contains_key(&p.route_key) {
                             path_snaps.push(PolicyPathSnapshot {
                                 name: p.rule.name.clone(), endpoint: p.rule.endpoint.get(), color: p.rule.color.0,
                                 table_id: p.rule.table_id, dst_prefix: p.rule.dst_prefix.clone(),
@@ -2311,7 +2354,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
 
                         // Compute candidate using fixed solvers (C1, M1, M2).
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &graph, &prev_down_peers) {
+                            Some(cur) => match eval_path_in_graph(cur, &graph, &all_down_now, p.rule.use_residual_bw) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },

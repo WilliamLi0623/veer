@@ -324,7 +324,12 @@ mod imp {
 
     impl WgNetlinkClient {
         pub fn open(netns: &str) -> Result<Self, String> {
-            let fd = te_common::run_in_netns(netns, || -> Result<RawFd, String> {
+            let ns = te_common::NetnsHandle::open_checked(netns)?;
+            Self::open_with_handle(&ns)
+        }
+
+        pub fn open_with_handle(ns: &te_common::NetnsHandle) -> Result<Self, String> {
+            let fd = ns.run(|| -> Result<RawFd, String> {
                 let fd = unsafe {
                     libc::socket(
                         libc::AF_NETLINK,
@@ -623,7 +628,11 @@ mod imp {
     use super::*;
     pub struct WgNetlinkClient;
     impl WgNetlinkClient {
-        pub fn open(_netns: &str) -> Result<Self, String> {
+        pub fn open(netns: &str) -> Result<Self, String> {
+            let ns = te_common::NetnsHandle::open_checked(netns)?;
+            Self::open_with_handle(&ns)
+        }
+        pub fn open_with_handle(_ns: &te_common::NetnsHandle) -> Result<Self, String> {
             Ok(Self)
         }
         pub fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {

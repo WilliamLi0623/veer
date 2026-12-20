@@ -535,6 +535,7 @@ pub struct IncomingEdgeStats {
     pub last_tick_delta_ns: Option<i64>,
     prev_tick_ewma_ns: Option<f64>,
     indep_rtt_ewma_ns: Option<f64>,
+    probe_interval_ms: u64,
     expected_pps: usize,
     got_sample_this_tick: bool,
     silent_ticks: u32,
@@ -573,6 +574,7 @@ impl IncomingEdgeStats {
             last_tick_delta_ns: None,
             prev_tick_ewma_ns: None,
             indep_rtt_ewma_ns: None,
+            probe_interval_ms: probe_interval_ms.max(10),
             expected_pps: pps,
             got_sample_this_tick: false,
             silent_ticks: 0,
@@ -760,11 +762,28 @@ impl IncomingEdgeStats {
     pub fn tick_1s(&mut self, now_ns: i64) {
         if !self.got_sample_this_tick || self.sec_samples.is_empty() {
             if self.rx_count > 0 {
-                self.loss.advance_missed(self.expected_pps);
-                self.consecutive_rx_after_down = 0;
                 self.silent_ticks = self.silent_ticks.saturating_add(1);
-                if self.silent_ticks >= 3 {
-                    self.link_down = true;
+                if self.probe_interval_ms <= 1000 {
+                    self.loss.advance_missed(self.expected_pps);
+                    self.consecutive_rx_after_down = 0;
+                    if self.silent_ticks >= 3 {
+                        self.link_down = true;
+                    }
+                } else {
+                    // For slow probe intervals (> 1 s, up to 5 s), silence within a single probe
+                    // period is normal and must not advance packet loss or reset recovery.
+                    let period_ticks = self.probe_interval_ms.div_ceil(1000) as u32;
+                    let grace_ticks = period_ticks.saturating_add(1);
+                    if self.silent_ticks >= grace_ticks {
+                        self.consecutive_rx_after_down = 0;
+                        if (self.silent_ticks - grace_ticks).is_multiple_of(period_ticks) {
+                            self.loss.advance_missed(1);
+                        }
+                    }
+                    let down_ticks = period_ticks.saturating_mul(3).saturating_add(1);
+                    if self.silent_ticks >= down_ticks {
+                        self.link_down = true;
+                    }
                 }
             }
             self.got_sample_this_tick = false;
@@ -979,5 +998,39 @@ mod tests {
         let t_end = (30 + 1500) * 60_000_000_000;
         let est_end = bw.estimate_at(t_end).unwrap();
         assert!((est_end - step_ms).abs() < 1_000_000, "expected ~15 ms at +25h, got {est_end}");
+    }
+
+    #[test]
+    fn slow_5s_probe_interval_never_false_triggers_link_down() {
+        let mut st = IncomingEdgeStats::new(0.2, 5000);
+        let mut seq = 0u64;
+        // Run 60 seconds with 1 probe every 5 seconds and 0% loss.
+        for sec in 0..60i64 {
+            let t_ns = (sec + 1) * 1_000_000_000;
+            if sec % 5 == 0 {
+                seq += 1;
+                assert!(st.record_probe(1, seq, t_ns, t_ns + 10_000_000, 1, 0, 0, 0));
+            }
+            st.tick_1s(t_ns);
+            let sn = st.snapshot(t_ns).unwrap();
+            assert!(!sn.link_down, "false link_down at sec={sec}");
+            assert_eq!(sn.loss_short, 0.0, "false loss at sec={sec}");
+        }
+        // Genuine blackout (> 3 * 5 s + 1 s = 16 s) must mark link_down.
+        for extra in 1..=17i64 {
+            let t_ns = (60 + extra) * 1_000_000_000;
+            st.tick_1s(t_ns);
+        }
+        assert!(st.link_down, "expected link_down after 17 silent seconds");
+        // Resuming 3 probes spaced 5 s apart must recover link_down cleanly.
+        for step in 0..15i64 {
+            let t_ns = (78 + step) * 1_000_000_000;
+            if step % 5 == 0 {
+                seq += 1;
+                assert!(st.record_probe(1, seq, t_ns, t_ns + 10_000_000, 1, 0, 0, 0));
+            }
+            st.tick_1s(t_ns);
+        }
+        assert!(!st.link_down, "expected recovery after 3 healthy 5 s probes");
     }
 }

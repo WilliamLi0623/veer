@@ -29,7 +29,7 @@ Thank you for contributing to **veer**.
 | `crates/te-ebpf` | Pure-Rust `SYS_bpf` map/program control and `te-ebpf-ctl` CLI |
 | `crates/te-agent` | Single-threaded `tokio` daemon, S-BFD, HTTP/metrics/geomap, shipper, `policy_guard` |
 | `crates/te-rca` | Read-only telemetry correlator, heuristic/`local-claude` RCA, guardrail verifier |
-| `ebpf/` | uAPI C eBPF programs (`te_tc_classifier`, `te_end_bpf`, `te_wg_obfs_proto`, `te_xdp_bench`) |
+| `ebpf/` | uAPI C eBPF programs (`te_tc_classifier`, `te_end_bpf`, `te_xdp_bench`, plus archived `experimental/te_wg_obfs_proto`) |
 | `config/` | Sanitized example TOML configs |
 | `deploy/` | Observability configs (Prometheus alerts, Grafana Geomap dashboard) |
 | `systemd/` | Hardened systemd unit files |

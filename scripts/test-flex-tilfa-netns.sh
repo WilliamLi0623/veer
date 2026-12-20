@@ -77,6 +77,7 @@ done
 write_cfg() {
   local id="$1"
   local excl_aff="$2"
+  local prio="$3"
   local port=$((19280 + id))
   local cfg="${WORK_DIR}/n${id}.toml"
   cat >"$cfg" <<EOF
@@ -89,7 +90,7 @@ service_func = 53264
 
 [[flex_algos]]
 algo = 128
-priority = 128
+priority = ${prio}
 metric = "quantized-baseline-delay"
 exclude_any_affinity = ${excl_aff}
 cycle_epsilon_ms = 0.1
@@ -147,20 +148,21 @@ EOF
   done
 }
 
-# Nodes 1..5 share identical FAD; node 6 intentionally mismatches exclude_any_affinity.
-for i in 1 2 3 4 5; do write_cfg "$i" 0; done
-write_cfg 6 1
+# Nodes 1..5 share identical FAD (priority 128); node 6 advertises a lower-priority mismatched FAD
+# (priority 64) so nodes 1..5 win the RFC 9350 FAD election and node 6 is excluded.
+for i in 1 2 3 4 5; do write_cfg "$i" 0 128; done
+write_cfg 6 1 64
 
 for i in 1 2 3 4 5 6; do
   "$AGENT_BIN" --config "${WORK_DIR}/n${i}.toml" >"${WORK_DIR}/n${i}.log" 2>&1 &
   PIDS+=("$!")
 done
 
-echo "[1/5] Waiting for Flex-Algo 128 convergence (expect 5 participants)..."
+echo "[1/5] Waiting for Flex-Algo 128 convergence (expect exact participants [1,2,3,4,5])..."
 converged=0
 for _ in $(seq 1 30); do
-  cnt="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d[0]["participants"]) if d else 0)' 2>/dev/null || echo 0)"
-  if [[ "$cnt" == "5" ]]; then
+  ok="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); print("OK" if d and sorted(d[0]["participants"]) == [1,2,3,4,5] else "WAIT")' 2>/dev/null || echo WAIT)"
+  if [[ "$ok" == "OK" ]]; then
     converged=1
     break
   fi

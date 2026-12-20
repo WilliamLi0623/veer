@@ -232,16 +232,18 @@ impl FlexAlgoRuntime {
                 }
             }
             self.last_attr_tx_s = Some(mono_s);
-            self.edge_attr_seq += 1;
-            let pkt = EdgeAttrPacket {
-                origin: cfg.probe.node_id,
-                ttl,
-                boot_epoch,
-                seq: self.edge_attr_seq,
-                entries,
-            };
-            if let Ok(wire) = encode_edge_attr_with_key(&pkt, my_auth_key) {
-                out.push(wire);
+            for chunk in entries.chunks(te_common::MAX_EDGE_ATTR_ENTRIES) {
+                self.edge_attr_seq += 1;
+                let pkt = EdgeAttrPacket {
+                    origin: cfg.probe.node_id,
+                    ttl,
+                    boot_epoch,
+                    seq: self.edge_attr_seq,
+                    entries: chunk.to_vec(),
+                };
+                if let Ok(wire) = encode_edge_attr_with_key(&pkt, my_auth_key) {
+                    out.push(wire);
+                }
             }
         }
         out
@@ -287,9 +289,14 @@ impl FlexAlgoRuntime {
         down_peers: &BTreeSet<NodeId>,
         fad: &FlexAlgoDef,
     ) -> FlexGraphInput {
-        let mut lsa_attr_gen: BTreeMap<EdgeKey, u16> = BTreeMap::new();
+        // Map each LSA origin (sender/owner of its own EdgeAttr packets) to its advertised attr_gen16.
+        // Note: `e.peer_id -> origin` is an incoming edge at `origin`, so `e.attr_gen16` belongs to
+        // `origin` (NOT to `e.peer_id`). Compare `ek.src`'s EdgeAttr against `ek.src`'s own LSA gen.
+        let mut lsa_origin_attr_gen: BTreeMap<NodeId, u16> = BTreeMap::new();
         for (origin, e) in lsa_db.all_entries() {
-            lsa_attr_gen.insert(EdgeKey::new(e.peer_id, origin), e.attr_gen16);
+            if e.attr_gen16 != 0 {
+                lsa_origin_attr_gen.insert(origin, e.attr_gen16);
+            }
         }
         let mut nodes_set = BTreeSet::new();
         nodes_set.insert(cfg.probe.node_id);
@@ -354,9 +361,9 @@ impl FlexAlgoRuntime {
                     rtt_ms,
                 })
             } else {
-                let expected_gen = lsa_attr_gen.get(&ek).copied().unwrap_or(0);
+                let expected_gen = lsa_origin_attr_gen.get(&ek.src).copied().unwrap_or(0);
                 self.edge_attrs.get(ek.src, &ek.dst).and_then(|ea| {
-                    // Reject stale EdgeAttr whose attr_gen16 does not match the EdgeLSA (Opus P1-3).
+                    // Reject stale EdgeAttr whose attr_gen16 does not match ek.src's own LSA (Opus P1-3).
                     if expected_gen != 0 && ea.attr_gen16 != expected_gen {
                         return None;
                     }
@@ -870,6 +877,24 @@ pub(crate) fn compute_stale_v6_keys(
         .collect()
 }
 
+fn matches_existing_v6_with_oif<F>(
+    route: &DesiredV6Route,
+    existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
+    resolve_oif: F,
+) -> bool
+where
+    F: FnOnce(&str) -> Result<u32, String>,
+{
+    let expected_oif = match route.oif_name.as_deref() {
+        Some(name) => match resolve_oif(name) {
+            Ok(idx) => Some(idx),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    te_dataplane::check_observed_v6_route(route, expected_oif, existing).is_ok()
+}
+
 /// Applies ordered Flex-Algo plans using strict 2PC (`install_v6_route` + `verify_v6_route`),
 /// then withdraws stale routes no longer present in the plan while keeping `unreachable_guard`.
 /// Dumps each table once to skip unchanged routes (avoids fib6 sernum churn, Opus P1-5).
@@ -894,7 +919,7 @@ pub(crate) fn apply_flex_plans(
             .chain(plan.local_sids.iter())
             .chain(plan.plr_first_hop_routes.iter())
         {
-            if te_dataplane::check_observed_v6_route(route, None, &existing).is_ok() {
+            if matches_existing_v6_with_oif(route, &existing, |n| programmer.ifindex(n)) {
                 continue;
             }
             if let Err(e) = programmer.install_v6_route(route) {
@@ -913,7 +938,7 @@ pub(crate) fn apply_flex_plans(
             continue;
         }
         for route in &plan.dest_routes {
-            if te_dataplane::check_observed_v6_route(route, None, &existing).is_ok() {
+            if matches_existing_v6_with_oif(route, &existing, |n| programmer.ifindex(n)) {
                 continue;
             }
             if let Err(e) = programmer.install_v6_route(route) {
@@ -1303,5 +1328,201 @@ mod tests {
         let stale_all = compute_stale_v6_keys(&plans_mismatch[0], &existing);
         assert!(!stale_all.is_empty());
         assert!(!stale_all.iter().any(|(k, _)| k.prefix_len == 32));
+    }
+
+    #[test]
+    fn matches_existing_v6_detects_egress_oif_switch() {
+        let dst: std::net::Ipv6Addr = "fd7e:7e80:4::".parse().unwrap();
+        let key = RouteKeyV6 {
+            table_id: 1601,
+            dst,
+            prefix_len: 48,
+        };
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            key.clone(),
+            ObservedV6Route {
+                key,
+                proto: 201,
+                rtm_type: 1,
+                scope: 0,
+                oif_index: 2,
+                gateway: None,
+                mtu: None,
+                nexthop_id: None,
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: None,
+            },
+        );
+        let route_same = DesiredV6Route {
+            table_id: 1601,
+            dst,
+            prefix_len: 48,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("wg-2".to_string()),
+            gateway: None,
+            mtu: None,
+            metric: Some(256),
+            nexthop_id: None,
+            encap: EncapSpecV6::None,
+        };
+        let mut route_switched = route_same.clone();
+        route_switched.oif_name = Some("wg-3".to_string());
+        let resolver = |name: &str| match name {
+            "wg-2" => Ok(2u32),
+            "wg-3" => Ok(3u32),
+            other => Err(format!("unknown {other}")),
+        };
+        assert!(matches_existing_v6_with_oif(&route_same, &existing, resolver));
+        assert!(!matches_existing_v6_with_oif(&route_switched, &existing, resolver));
+    }
+
+    #[test]
+    fn attr_gen16_tracks_sender_origin_not_receiver_and_chunks_over_16_peers() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let mut cfg = mk_cfg(vec![fad.clone()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut lsa_db = LsaDb::new(30);
+        let mk_lsa_e = |peer: NodeId, gen16: u16| EdgeLsaEntry {
+            peer_id: peer,
+            flags: 0,
+            peer_epoch: 1,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 10_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: gen16,
+            indep_rtt_us: 20_000,
+        };
+        // Node 2 (sender of 2->3) stays at attr_gen16 = 1; Node 3 (receiver of 2->3) bumps to attr_gen16 = 2.
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_FLEX_ALGO,
+                entries: vec![mk_lsa_e(n1, 1), mk_lsa_e(n3, 1)],
+            },
+            0,
+        );
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n3,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_FLEX_ALGO,
+                entries: vec![mk_lsa_e(n2, 2)],
+            },
+            0,
+        );
+        rt.accept_edge_attr(
+            &EdgeAttrPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                seq: 1,
+                entries: vec![EdgeAttrEntry {
+                    peer_id: n3,
+                    attr_gen16: 1,
+                    affinity_bits: 0,
+                    quantized_delay_us: 10_000,
+                    srlg_ids: Vec::new(),
+                }],
+            },
+            0,
+        );
+        let mut obs = BTreeMap::new();
+        obs.insert(EdgeKey::new(n2, n3), mk_obs(0.0));
+        let input = rt.build_flex_graph_input(&cfg, &lsa_db, &obs, &BTreeMap::new(), &BTreeSet::new(), &fad);
+        assert!(
+            input.edges.contains_key(&EdgeKey::new(n2, n3)),
+            "receiver n3 attr_gen16 bump must NOT drop sender n2's edge 2->3"
+        );
+
+        // When sender n2 bumps its own LSA to attr_gen16=2 while EdgeAttr is still gen=1 -> stale edge rejected.
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 2,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_FLEX_ALGO,
+                entries: vec![mk_lsa_e(n1, 2), mk_lsa_e(n3, 2)],
+            },
+            1,
+        );
+        let input_stale = rt.build_flex_graph_input(&cfg, &lsa_db, &obs, &BTreeMap::new(), &BTreeSet::new(), &fad);
+        assert!(!input_stale.edges.contains_key(&EdgeKey::new(n2, n3)));
+
+        // > 16 measured adjacencies (17 peers) must emit 2 fragmented EdgeAttr packets instead of 0.
+        cfg.probe.adjacencies.clear();
+        let mut delays = BTreeMap::new();
+        for p in 2u16..=18u16 {
+            let pid = NodeId::new(p).unwrap();
+            cfg.probe.adjacencies.push(AdjConfig {
+                peer_id: pid,
+                peer_name: format!("n{p}"),
+                iface: format!("wg{p}"),
+                local_addr: std::net::Ipv4Addr::new(10, 98, p as u8, 1),
+                remote_addr: std::net::Ipv4Addr::new(10, 98, p as u8, 2),
+                remote_port: 52010,
+                configured_mtu: 1420,
+                capacity_mbps: 100.0,
+                affinity_bits: 0,
+                srlg_ids: Vec::new(),
+                local_addr6: None,
+                remote_addr6: None,
+                wg_public_key: None,
+                peer_nat_role: te_common::NatRole::Disabled,
+            });
+            delays.insert(pid, 10_000);
+        }
+        let psk = cfg.probe.psk_bytes().unwrap();
+        let key = te_common::derive_node_key(&psk, n1);
+        let pkts = rt.maybe_build_outbound_packets(&cfg, 1, &key, &delays, 1);
+        let mut kc = te_common::NodeKeyCache::new();
+        let mut attr_entries_decoded = 0usize;
+        let mut attr_pkt_cnt = 0usize;
+        for wire in &pkts {
+            if let Ok(te_common::Packet::EdgeAttr(ea)) = te_common::decode_packet_with_cache(wire, &psk, &mut kc) {
+                attr_pkt_cnt += 1;
+                attr_entries_decoded += ea.entries.len();
+            }
+        }
+        assert_eq!(attr_pkt_cnt, 2, "expected 2 EdgeAttr packets for 17 peers");
+        assert_eq!(attr_entries_decoded, 17, "expected all 17 EdgeAttr entries decoded");
     }
 }

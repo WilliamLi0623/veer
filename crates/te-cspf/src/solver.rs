@@ -572,30 +572,105 @@ fn bhandari_disjoint(
     }
 
     // 1st shortest path P1 (preferring hop-bounded first, falling back to unbounded so trap graphs stay optimal).
-    let max_split_steps = if node_disjoint { max_hops * 2 + 1 } else { max_hops };
+    // In a node-split graph, a k-hop real path has (2*k - 1) arcs: k real arcs + (k-1) split arcs.
+    let max_split_steps = if node_disjoint {
+        max_hops.saturating_mul(2).saturating_sub(1)
+    } else {
+        max_hops
+    };
     let p1_arcs = sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs, Some(max_split_steps))
-        .or_else(|| sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs, None))?;
+        .or_else(|| sp_bellman_ford_verts(n_verts, s_v, t_v, &arcs, None));
 
-    let p1_set: BTreeSet<(usize, usize)> = p1_arcs.iter().map(|&(u, v, _)| (u, v)).collect();
-    let mut res_arcs: Vec<(usize, usize, f64, u8)> = Vec::with_capacity(arcs.len());
-    for &(u, v, w, h) in &arcs {
-        if p1_set.contains(&(u, v)) {
-            res_arcs.push((v, u, -w, h));
-        } else {
-            res_arcs.push((u, v, w, h));
+    if let Some(p1_arcs) = p1_arcs {
+        let p1_set: BTreeSet<(usize, usize)> = p1_arcs.iter().map(|&(u, v, _)| (u, v)).collect();
+        let mut res_arcs: Vec<(usize, usize, f64, u8)> = Vec::with_capacity(arcs.len());
+        for &(u, v, w, h) in &arcs {
+            if p1_set.contains(&(u, v)) {
+                res_arcs.push((v, u, -w, h));
+            } else {
+                res_arcs.push((u, v, w, h));
+            }
+        }
+
+        // 2nd shortest path P2 in residual graph: try unbounded first (handles Suurballe trap
+        // augmentations), then strict hop-bounded DP if unbounded pair exceeded max_hops.
+        if let Some(p2) = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, None) {
+            if let Some(pair) = trace_pair_from_arcs(
+                graph,
+                &vert_to_node,
+                s_v,
+                t_v,
+                &p1_arcs,
+                &p2,
+                max_hops,
+                node_disjoint,
+            ) {
+                return Some(pair);
+            }
+        }
+        if let Some(p2b) = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, Some(max_split_steps)) {
+            if let Some(pair) = trace_pair_from_arcs(
+                graph,
+                &vert_to_node,
+                s_v,
+                t_v,
+                &p1_arcs,
+                &p2b,
+                max_hops,
+                node_disjoint,
+            ) {
+                return Some(pair);
+            }
         }
     }
 
-    // 2nd shortest path P2 in residual graph (hop-bounded first so valid pairs aren't discarded!).
-    sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, None)
-        .and_then(|p2| {
-            if let Some(pair) = trace_pair_from_arcs(graph, &vert_to_node, s_v, t_v, &p1_arcs, &p2, max_hops, node_disjoint) {
-                return Some(pair);
-            }
-            // Retry with hop-bounded residual search when unbounded P2 yielded over-hop pair (P2-1).
-            let p2b = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, Some(max_split_steps + 2))?;
-            trace_pair_from_arcs(graph, &vert_to_node, s_v, t_v, &p1_arcs, &p2b, max_hops, node_disjoint)
-        })
+    // Fallback: explicit hop-bounded secondary search excluding P1's intermediate nodes or
+    // undirected edges (catches cases where cheaper over-hop paths or reverse-edge collisions
+    // caused residual augmentation to be rejected).
+    let empty_nodes = BTreeSet::new();
+    let empty_edges = BTreeSet::new();
+    let p1 = bellman_ford_cost(
+        graph,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        &empty_nodes,
+        &empty_edges,
+        dg.negative_cycle,
+    )?;
+    let mut ex_nodes = BTreeSet::new();
+    let mut ex_edges = BTreeSet::new();
+    if node_disjoint {
+        for &mid in p1.hops.iter().skip(1).take(p1.hops.len().saturating_sub(2)) {
+            ex_nodes.insert(mid);
+        }
+        // Prevent reusing the exact same direct edge when p1 has 1 hop.
+        if p1.hops.len() == 2 {
+            ex_edges.insert(EdgeKey::new(p1.hops[0], p1.hops[1]));
+            ex_edges.insert(EdgeKey::new(p1.hops[1], p1.hops[0]));
+        }
+    } else {
+        for w in p1.hops.windows(2) {
+            ex_edges.insert(EdgeKey::new(w[0], w[1]));
+            ex_edges.insert(EdgeKey::new(w[1], w[0]));
+        }
+    }
+    let p2 = bellman_ford_cost(
+        graph,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        &ex_nodes,
+        &ex_edges,
+        dg.negative_cycle,
+    )?;
+    if p1.cost_ms <= p2.cost_ms {
+        Some((p1, p2))
+    } else {
+        Some((p2, p1))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,7 +746,51 @@ fn sp_bellman_ford_verts(
     arcs: &[(usize, usize, f64, u8)],
     max_steps: Option<usize>,
 ) -> Option<Vec<(usize, usize, f64)>> {
-    let limit = max_steps.unwrap_or_else(|| n.saturating_sub(1));
+    if let Some(limit) = max_steps {
+        if limit == 0 || n == 0 {
+            return None;
+        }
+        // True step-bounded 2D DP so `limit` strictly bounds arc count (no in-place cascade).
+        let mut best_dist = vec![f64::INFINITY; (limit + 1) * n];
+        let mut parent: Vec<Option<(usize, f64)>> = vec![None; (limit + 1) * n];
+        best_dist[src] = 0.0;
+        for k in 1..=limit {
+            let prev_row = (k - 1) * n;
+            let cur_row = k * n;
+            for &(u, v, w, _h) in arcs {
+                let du = best_dist[prev_row + u];
+                if du.is_finite() && du + w < best_dist[cur_row + v] - 1e-9 {
+                    best_dist[cur_row + v] = du + w;
+                    parent[cur_row + v] = Some((u, w));
+                }
+            }
+        }
+        let mut best_k = None;
+        let mut best_cost = f64::INFINITY;
+        for k in 1..=limit {
+            let c = best_dist[k * n + dst];
+            if c < best_cost {
+                best_cost = c;
+                best_k = Some(k);
+            }
+        }
+        let mut cur_k = best_k?;
+        let mut cur = dst;
+        let mut out = Vec::with_capacity(cur_k);
+        while cur_k > 0 {
+            let (u, w) = parent[cur_k * n + cur]?;
+            out.push((u, cur, w));
+            cur = u;
+            cur_k -= 1;
+        }
+        if cur != src {
+            return None;
+        }
+        out.reverse();
+        return Some(out);
+    }
+
+    let limit = n.saturating_sub(1);
     let mut dist = vec![f64::INFINITY; n];
     let mut parent: Vec<Option<(usize, f64)>> = vec![None; n];
     dist[src] = 0.0;
@@ -877,5 +996,28 @@ mod tests {
         assert_eq!(p.hops, vec![n1, n3, n4]);
         assert!(!deg);
         assert!(g.summarize_path(&[n1, n2, n4]).is_none());
+    }
+
+    #[test]
+    fn color30_finds_hop_bounded_backup_despite_cheaper_overhop_path() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut g = TopologyGraph::new();
+        // P1: 1 -> 2 -> 4 (2 hops, cost 10)
+        g.insert_edge(n(1), n(2), mk(5.0, 100.0, 0.0));
+        g.insert_edge(n(2), n(4), mk(5.0, 100.0, 0.0));
+        // Over-hop cheaper path: 1 -> 3 -> 5 -> 6 -> 4 (4 hops > max_hops=3, cost 12)
+        g.insert_edge(n(1), n(3), mk(3.0, 100.0, 0.0));
+        g.insert_edge(n(3), n(5), mk(3.0, 100.0, 0.0));
+        g.insert_edge(n(5), n(6), mk(3.0, 100.0, 0.0));
+        g.insert_edge(n(6), n(4), mk(3.0, 100.0, 0.0));
+        // Valid hop-bounded backup: 1 -> 7 -> 4 (2 hops <= max_hops=3, cost 20)
+        g.insert_edge(n(1), n(7), mk(10.0, 100.0, 0.0));
+        g.insert_edge(n(7), n(4), mk(10.0, 100.0, 0.0));
+
+        let pair = solve_color30_disjoint_pair(&g, n(1), n(4), 3, 0.02).unwrap();
+        assert!(pair.node_disjoint);
+        assert_eq!(pair.primary.hops, vec![n(1), n(2), n(4)]);
+        let bk = pair.backup.expect("expected hop-bounded disjoint backup [1, 7, 4]");
+        assert_eq!(bk.hops, vec![n(1), n(7), n(4)]);
     }
 }

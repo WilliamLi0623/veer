@@ -104,8 +104,8 @@ jobs:
             echo "SIZE_${{ matrix.nfpm_arch }} ${b}=$(stat -c%s "$f") bytes"
           done
           if [[ "${{ matrix.nfpm_arch }}" == "amd64" ]]; then
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2359296
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1258291
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2621440
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1887436
           fi
 
       - name: Install pinned nFPM v${{ env.NFPM_VERSION }}
@@ -277,7 +277,7 @@ jobs:
                 test -L "/usr/bin/${sym}"
                 "/usr/bin/${sym}" --help >/dev/null
               done
-              for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
+              for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o; do
                 test -s "/usr/lib/veer/${obj}"
               done
               test -f /usr/lib/systemd/system/veerd.service

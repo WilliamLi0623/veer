@@ -271,6 +271,8 @@ pub fn solve_gauge_warm_at(
     }
 
     // Preserve existing potentials, pair RTT floors, and node clock models across topology churn.
+    let prev_anchor = warm.nodes.first().copied();
+    let anchor_changed = prev_anchor.is_some() && prev_anchor != Some(anchor);
     let prev_pots: BTreeMap<NodeId, f64> = warm
         .nodes
         .iter()
@@ -293,6 +295,29 @@ pub fn solve_gauge_warm_at(
         if let std::collections::btree_map::Entry::Vacant(e) = warm.node_models.entry(nid) {
             e.insert(NodeClockModel::new(now_ns));
             is_new_node[i] = true;
+        }
+    }
+    // Rebase node clock models whenever the reference anchor changes (e.g., anchor exits or a
+    // lower-ID node joins) so old-anchor potentials in `quiet_history` never look like a huge
+    // clock-drift step in the new anchor frame.
+    if anchor_changed {
+        let anchor_prev_drift = if !is_new_node[0] {
+            warm.node_models
+                .get(&anchor)
+                .map(|m| m.drift_ns_per_s)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        for (&nid, m) in &mut warm.node_models {
+            if is_new_node[0] || nid == anchor {
+                m.drift_ns_per_s = 0.0;
+            } else {
+                m.drift_ns_per_s = (m.drift_ns_per_s - anchor_prev_drift)
+                    .clamp(-MAX_DRIFT_NS_PER_S, MAX_DRIFT_NS_PER_S);
+            }
+            m.quiet_history.clear();
+            m.last_hist_ns = None;
         }
     }
 
@@ -441,7 +466,16 @@ pub fn solve_gauge_warm_at(
                 }
             }
         }
-        coarse.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+        let mut out: Vec<f64> = coarse.into_iter().map(|v| v.unwrap_or(0.0)).collect();
+        // Always normalize so anchor (index 0) starts at 0.0 even when a new lower-ID node joins.
+        let c0 = out[0];
+        if c0 != 0.0 {
+            for v in &mut out {
+                *v -= c0;
+            }
+            out[0] = 0.0;
+        }
+        out
     };
 
     // T1-5 + T2-3: Delta-form i128-anchored Jacobi-Preconditioned Conjugate Gradient (PCG)
@@ -1276,5 +1310,92 @@ mod tests {
         let e23 = &s.edges[&EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap())];
         assert!((e23.delay_ms - 10.0).abs() <= 0.5, "non-anchor quiet component drifted: {}", e23.delay_ms);
         assert!(!e23.attribution_valid, "disconnected quiet component must expire attribution after 1h");
+    }
+
+    #[test]
+    fn anchor_exit_does_not_corrupt_drift_or_asymmetric_delay() {
+        // Reproduces 3-node zero-drift graph where original anchor (node 1) exits,
+        // followed by a 90/10 ms asymmetric delay shift on 2 <-> 3 for 5 minutes.
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
+        // Non-zero static clock offsets (zero drift): c1=0, c2=+1000ms, c3=+2000ms.
+        let off_ns = |id: u16| -> i64 {
+            match id {
+                1 => 0,
+                2 => 1_000_000_000,
+                3 => 2_000_000_000,
+                _ => 0,
+            }
+        };
+        let mk_obs = |u: u16, v: u16, owd_ms: f64, base_ms: f64| -> DirectedObservation {
+            let clk_diff = off_ns(v) - off_ns(u);
+            let raw = (owd_ms * 1_000_000.0) as i64 + clk_diff;
+            let base = (base_ms * 1_000_000.0) as i64 + clk_diff;
+            DirectedObservation {
+                raw_offset_ns: raw,
+                baseline_offset_ns: base,
+                p95_offset_ns: raw,
+                jitter_ms: 0.2,
+                loss_short: 0.0,
+                loss_long: 0.0,
+                capacity_mbps: 1000.0,
+                residual_mbps: 900.0,
+                effective_mtu: 1420,
+                mtu_verified: true,
+                link_down: false,
+            }
+        };
+
+        let mut warm = GaugeWarmState::default();
+        // 5 minutes quiet with all 3 nodes at symmetric 20/20 ms (populates quiet_history under anchor 1).
+        for sec in (0..=300i64).step_by(10) {
+            let mut obs = BTreeMap::new();
+            for (u, v) in [(1, 2), (2, 1), (2, 3), (3, 2), (1, 3), (3, 1)] {
+                obs.insert(
+                    EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()),
+                    mk_obs(u, v, 20.0, 20.0),
+                );
+            }
+            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000).unwrap();
+        }
+
+        // Original anchor (node 1) exits; 1 quiet minute on {2, 3}, then 5 minutes at true 90/10 ms.
+        for sec in (310..=370i64).step_by(10) {
+            let mut obs = BTreeMap::new();
+            obs.insert(EdgeKey::new(n2, n3), mk_obs(2, 3, 20.0, 20.0));
+            obs.insert(EdgeKey::new(n3, n2), mk_obs(3, 2, 20.0, 20.0));
+            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000).unwrap();
+        }
+        let mut last_sol = None;
+        for sec in (380..=680i64).step_by(10) {
+            let mut obs = BTreeMap::new();
+            obs.insert(EdgeKey::new(n2, n3), mk_obs(2, 3, 90.0, 20.0));
+            obs.insert(EdgeKey::new(n3, n2), mk_obs(3, 2, 10.0, 20.0));
+            last_sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000);
+        }
+        let sol = last_sol.unwrap();
+        assert_eq!(sol.anchor_node, n2);
+        let d23 = sol.edges[&EdgeKey::new(n2, n3)].delay_ms;
+        let d32 = sol.edges[&EdgeKey::new(n3, n2)].delay_ms;
+        assert!((d23 - 90.0).abs() <= 0.5, "expected ~90 ms on 2->3 after anchor exit, got {d23}");
+        assert!((d32 - 10.0).abs() <= 0.5, "expected ~10 ms on 3->2 after anchor exit, got {d32}");
+        assert!(sol.edges[&EdgeKey::new(n2, n3)].attribution_valid);
+
+        // Lower-ID node 1 re-joining must also keep potentials normalized with anchor=0.
+        let mut rejoin_obs = BTreeMap::new();
+        for (u, v) in [(1, 2), (2, 1), (2, 3), (3, 2)] {
+            rejoin_obs.insert(
+                EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()),
+                mk_obs(u, v, 20.0, 20.0),
+            );
+        }
+        let s_rejoin = solve_gauge_warm_at(&rejoin_obs, &BTreeMap::new(), &mut warm, 690 * 1_000_000_000).unwrap();
+        assert_eq!(s_rejoin.anchor_node, n1);
+        assert_eq!(s_rejoin.node_potentials_ms[&n1], 0.0);
+        let r23 = s_rejoin.edges[&EdgeKey::new(n2, n3)].delay_ms;
+        assert!((r23 - 20.0).abs() <= 0.5, "expected ~20 ms after anchor rejoin, got {r23}");
     }
 }

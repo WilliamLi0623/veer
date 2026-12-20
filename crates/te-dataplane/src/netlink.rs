@@ -27,6 +27,19 @@ pub struct ObservedRoute {
     pub mpls_labels: Vec<u32>,
 }
 
+/// Parsed Linux FIB policy rule (`RTM_NEWRULE` / `RTM_GETRULE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedRule {
+    pub family: u8,
+    pub dst_len: u8,
+    pub proto: u8,
+    pub priority: Option<u32>,
+    pub fwmark: Option<u32>,
+    pub table_id: u32,
+    pub dst_v4: Option<Ipv4Addr>,
+    pub dst_v6: Option<Ipv6Addr>,
+}
+
 const NLA_F_NESTED: u16 = 0x8000;
 #[cfg(target_os = "linux")]
 const RTM_NEWROUTE: u16 = 24;
@@ -117,16 +130,15 @@ const SEG6_LOCAL_FLV_NEXT_CSID_MASK: u32 = 1 << SEG6_LOCAL_FLV_OP_NEXT_CSID;
 const NEXT_CSID_LCBLOCK_BITS: u8 = 32;
 const NEXT_CSID_LCNODE_FCT_BITS: u8 = 16;
 
-#[cfg(target_os = "linux")]
 const FRA_DST: u16 = 1;
-#[cfg(target_os = "linux")]
 const FRA_PRIORITY: u16 = 6;
-#[cfg(target_os = "linux")]
 const FRA_FWMARK: u16 = 10;
-#[cfg(target_os = "linux")]
 const FRA_TABLE: u16 = 15;
-#[cfg(target_os = "linux")]
 const FRA_PROTOCOL: u16 = 21;
+pub const AF_INET_NL: u8 = 2;
+pub const AF_INET6_NL: u8 = 10;
+const AF_INET_RULE: u8 = AF_INET_NL;
+const AF_INET6_RULE: u8 = AF_INET6_NL;
 
 const RTN_UNICAST: u8 = 1;
 const RTN_BLACKHOLE: u8 = 6;
@@ -219,6 +231,55 @@ fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
         off += align4(len);
     }
     out
+}
+
+/// Parses a Linux `fib_rule_hdr` (12 bytes) + trailing netlink attributes into `ObservedRule`.
+pub fn parse_rule_msg(hdr: &[u8], attrs: &[u8]) -> Option<ObservedRule> {
+    if hdr.len() < 12 {
+        return None;
+    }
+    let family = hdr[0];
+    let dst_len = hdr[1];
+    let mut table_id = hdr[4] as u32;
+    let mut proto = 0u8;
+    let mut priority = None;
+    let mut fwmark = None;
+    let mut dst_v4 = None;
+    let mut dst_v6 = None;
+    for (t, v) in parse_nlas(attrs) {
+        match t {
+            FRA_PRIORITY if v.len() == 4 => {
+                priority = Some(u32::from_ne_bytes(v.try_into().unwrap()));
+            }
+            FRA_FWMARK if v.len() == 4 => {
+                fwmark = Some(u32::from_ne_bytes(v.try_into().unwrap()));
+            }
+            FRA_TABLE if v.len() == 4 => {
+                table_id = u32::from_ne_bytes(v.try_into().unwrap());
+            }
+            FRA_PROTOCOL if !v.is_empty() => {
+                proto = v[0];
+            }
+            FRA_DST if family == AF_INET_RULE && v.len() == 4 => {
+                dst_v4 = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3]));
+            }
+            FRA_DST if family == AF_INET6_RULE && v.len() == 16 => {
+                let b: [u8; 16] = v.try_into().unwrap();
+                dst_v6 = Some(Ipv6Addr::from(b));
+            }
+            _ => {}
+        }
+    }
+    Some(ObservedRule {
+        family,
+        dst_len,
+        proto,
+        priority,
+        fwmark,
+        table_id,
+        dst_v4,
+        dst_v6,
+    })
 }
 
 /// Ensures rollback operations never target reserved kernel/static protocol IDs (e.g. `RTPROT_STATIC = 4`).
@@ -529,7 +590,7 @@ mod imp {
         fd: RawFd,
         seq: u32,
         proto: u8,
-        netns: String,
+        ns: te_common::NetnsHandle,
         watched_ifaces: Vec<String>,
         if_indices: BTreeMap<String, u32>,
         dump_buf: Vec<u8>,
@@ -544,8 +605,8 @@ mod imp {
 
     unsafe impl Send for NetnsRouteProgrammer {}
 
-    fn open_nl_in_netns(netns: &str) -> Result<(RawFd, bool), String> {
-        te_common::run_in_netns(netns, move || -> Result<(RawFd, bool), String> {
+    fn open_nl_with_handle(ns: &te_common::NetnsHandle) -> Result<(RawFd, bool), String> {
+        ns.run(move || -> Result<(RawFd, bool), String> {
             let fd = unsafe {
                 libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_ROUTE)
             };
@@ -588,10 +649,10 @@ mod imp {
         })
     }
 
-    /// P0-2: Opens a non-blocking `RTMGRP_LINK` multicast netlink socket inside `netns`
+    /// P0-2: Opens a non-blocking `RTMGRP_LINK` multicast netlink socket inside `ns`
     /// for event-driven interface UP/DOWN detection (replacing 50 ms ioctl polling).
-    pub fn open_link_events_in_netns(netns: &str) -> Result<RawFd, String> {
-        te_common::run_in_netns(netns, move || -> Result<RawFd, String> {
+    pub fn open_link_events_with_handle(ns: &te_common::NetnsHandle) -> Result<RawFd, String> {
+        ns.run(move || -> Result<RawFd, String> {
             let fd = unsafe {
                 libc::socket(
                     libc::AF_NETLINK,
@@ -615,6 +676,11 @@ mod imp {
             }
             Ok(fd)
         })
+    }
+
+    pub fn open_link_events_in_netns(netns: &str) -> Result<RawFd, String> {
+        let ns = te_common::NetnsHandle::open_checked(netns)?;
+        open_link_events_with_handle(&ns)
     }
 
     /// Parses `RTM_NEWLINK`/`RTM_DELLINK` frames into `(ifname, is_up)` transitions.
@@ -647,12 +713,22 @@ mod imp {
 
     impl NetnsRouteProgrammer {
         pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
-            let (fd, strict_chk) = open_nl_in_netns(netns)?;
+            let ns = te_common::NetnsHandle::open_checked(netns)?;
+            Self::open_with_handle(ns, proto, sr_dev, ifaces)
+        }
+
+        pub fn open_with_handle(
+            ns: te_common::NetnsHandle,
+            proto: u8,
+            sr_dev: &str,
+            ifaces: &[String],
+        ) -> Result<Self, String> {
+            let (fd, strict_chk) = open_nl_with_handle(&ns)?;
             let mut p = Self {
                 fd,
                 seq: 0,
                 proto,
-                netns: netns.to_string(),
+                ns,
                 watched_ifaces: ifaces.to_vec(),
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
@@ -660,13 +736,16 @@ mod imp {
             };
             p.refresh_if_indices()?;
             if !p.if_indices.contains_key(sr_dev) {
-                return Err(format!("required SR device '{sr_dev}' missing in netns '{netns}'"));
+                return Err(format!(
+                    "required SR device '{sr_dev}' missing in netns '{}'",
+                    p.ns.name()
+                ));
             }
             Ok(p)
         }
 
         pub fn reconnect(&mut self) -> Result<(), String> {
-            let (new_fd, strict_chk) = open_nl_in_netns(&self.netns)?;
+            let (new_fd, strict_chk) = open_nl_with_handle(&self.ns)?;
             unsafe { libc::close(self.fd); }
             self.fd = new_fd;
             self.strict_chk = strict_chk;
@@ -1276,41 +1355,165 @@ mod imp {
         pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
             validate_rollback_protos(protos)?;
             let saved_proto = self.proto;
-            let mut removed = 0usize;
-            for &proto in protos {
-                self.proto = proto;
-                // 1) IPv4 routes across all tables
-                let v4 = self.dump_managed_v4_routes()?;
-                for (key, obs) in &v4 {
-                    self.delete_route_with_scope(key, obs.scope)?;
-                    removed += 1;
-                }
-                // 2) IPv6 routes via strict dump_v6_routes, plus MPLS routes owned by proto
-                let v6 = self.dump_v6_routes(proto, None)?;
-                for (key, obs) in &v6 {
-                    self.delete_v6_route(key, proto, obs.scope)?;
-                    removed += 1;
-                }
-                removed += self.rollback_family_routes(AF_MPLS)?;
-                // 3) Policy rules owned by proto (v4 & v6)
-                for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-                    for _ in 0..4096 {
-                        let mut body = vec![0u8; 12];
-                        body[0] = fam;
-                        push_nla(&mut body, FRA_PROTOCOL, &[proto]);
-                        match self.send_and_ack(RTM_DELRULE, 0, &body) {
-                            Ok(()) => removed += 1,
-                            Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => break, // ENOENT/ESRCH
-                            Err(_) => break,
+            let res = (|| -> Result<usize, String> {
+                let mut removed = 0usize;
+                for &proto in protos {
+                    self.proto = proto;
+                    // 1) IPv4 routes across all tables
+                    let v4 = self.dump_managed_v4_routes()?;
+                    for (key, obs) in &v4 {
+                        self.delete_route_with_scope(key, obs.scope)?;
+                        removed += 1;
+                    }
+                    // 2) IPv6 routes via strict dump_v6_routes, plus MPLS routes owned by proto
+                    let v6 = self.dump_v6_routes(proto, None)?;
+                    for (key, obs) in &v6 {
+                        self.delete_v6_route(key, proto, obs.scope)?;
+                        removed += 1;
+                    }
+                    removed += self.rollback_family_routes(AF_MPLS)?;
+                    // 3) Policy rules owned by proto (v4 & v6)
+                    for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+                        for _ in 0..4096 {
+                            let mut body = vec![0u8; 12];
+                            body[0] = fam;
+                            push_nla(&mut body, FRA_PROTOCOL, &[proto]);
+                            match self.send_and_ack(RTM_DELRULE, 0, &body) {
+                                Ok(()) => removed += 1,
+                                Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => break, // ENOENT/ESRCH
+                                Err(e) => {
+                                    return Err(format!(
+                                        "rollback RTM_DELRULE failed (family={fam}, proto={proto}): {e:?}"
+                                    ));
+                                }
+                            }
                         }
                     }
+                    // 4) Nexthop objects owned by proto (RTM_GETNEXTHOP / RTM_DELNEXTHOP)
+                    removed += self.rollback_nexthops_for_proto(proto)?;
                 }
-                // 4) Nexthop objects owned by proto (RTM_GETNEXTHOP / RTM_DELNEXTHOP)
-                removed += self.rollback_nexthops_for_proto(proto)?;
-            }
+                Ok(removed)
+            })();
             self.proto = saved_proto;
-            let _ = RTM_GETRULE;
-            Ok(removed)
+            res
+        }
+
+        /// Dumps IPv4 or IPv6 FIB policy rules (`RTM_GETRULE`), optionally filtered by `FRA_PROTOCOL`.
+        pub fn dump_rules(
+            &mut self,
+            family: u8,
+            proto_filter: Option<u8>,
+        ) -> Result<Vec<ObservedRule>, String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            let mut body = vec![0u8; 12];
+            body[0] = family;
+            let total = (16 + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_ne_bytes());
+            pkt.extend_from_slice(&RTM_GETRULE.to_ne_bytes());
+            pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            pkt.extend_from_slice(&target_seq.to_ne_bytes());
+            pkt.extend_from_slice(&0u32.to_ne_bytes());
+            pkt.extend_from_slice(&body);
+            if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
+                return Err(format!(
+                    "RTM_GETRULE send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut out = Vec::new();
+            for _ in 0..32 {
+                let n = unsafe {
+                    libc::recv(
+                        self.fd,
+                        self.dump_buf.as_mut_ptr() as *mut _,
+                        self.dump_buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    let _ = self.reconnect();
+                    return Err(format!(
+                        "RTM_GETRULE recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let buf = &self.dump_buf;
+                let mut off = 0usize;
+                let tot = n as usize;
+                let mut done = false;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
+                    let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        let _ = self.reconnect();
+                        return Err("truncated RTM_GETRULE frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        let _ = self.reconnect();
+                        return Err("RTM_GETRULE interrupted (NLM_F_DUMP_INTR)".to_string());
+                    }
+                    if mseq == target_seq {
+                        if mtype == NLMSG_DONE {
+                            done = true;
+                            break;
+                        }
+                        if mtype == NLMSG_ERROR {
+                            let errno = if mlen >= 20 {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            let _ = self.reconnect();
+                            return Err(format!("RTM_GETRULE returned NLMSG_ERROR errno={errno}"));
+                        }
+                        if mtype == RTM_NEWRULE && mlen >= 28 {
+                            if let Some(rule) =
+                                parse_rule_msg(&buf[off + 16..off + 28], &buf[off + 28..off + mlen])
+                            {
+                                if proto_filter.is_none_or(|p| rule.proto == p) {
+                                    out.push(rule);
+                                }
+                            }
+                        }
+                    }
+                    off += align4(mlen);
+                }
+                if done {
+                    return Ok(out);
+                }
+            }
+            Err("RTM_GETRULE exceeded frame limit".to_string())
+        }
+
+        /// Deletes a specific protocol-owned FIB policy rule (refuses reserved `proto <= 15`).
+        pub fn delete_rule(&mut self, rule: &ObservedRule) -> Result<(), String> {
+            validate_rollback_protos(&[rule.proto])?;
+            let mut body = vec![0u8; 12];
+            body[0] = rule.family;
+            body[1] = rule.dst_len;
+            body[4] = RT_TABLE_UNSPEC;
+            body[7] = 1; // FR_ACT_TO_TBL
+            if let Some(pref) = rule.priority {
+                push_nla(&mut body, FRA_PRIORITY, &pref.to_ne_bytes());
+            }
+            if let Some(mark) = rule.fwmark {
+                push_nla(&mut body, FRA_FWMARK, &mark.to_ne_bytes());
+            }
+            push_nla(&mut body, FRA_TABLE, &rule.table_id.to_ne_bytes());
+            push_nla(&mut body, FRA_PROTOCOL, &[rule.proto]);
+            if let Some(v4) = rule.dst_v4 {
+                push_nla(&mut body, FRA_DST, &v4.octets());
+            } else if let Some(v6) = rule.dst_v6 {
+                push_nla(&mut body, FRA_DST, &v6.octets());
+            }
+            match self.send_and_ack(RTM_DELRULE, 0, &body) {
+                Ok(()) | Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => Ok(()),
+                Err(e) => Err(format!("delete_rule {rule:?}: {e:?}")),
+            }
         }
 
         pub fn ensure_v6_table_rule(
@@ -1623,7 +1826,8 @@ mod imp {
                 .map_err(|e| format!("{e:?}"))
         }
 
-        fn rollback_nexthops_for_proto(&mut self, proto: u8) -> Result<usize, String> {
+        /// Dumps nexthop object IDs tagged with `nh_protocol == proto`.
+        pub fn dump_nexthops_for_proto(&mut self, proto: u8) -> Result<Vec<u32>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let body = [0u8; 8]; // struct nhmsg
@@ -1636,7 +1840,7 @@ mod imp {
             pkt.extend_from_slice(&0u32.to_ne_bytes());
             pkt.extend_from_slice(&body);
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-                return Ok(0);
+                return Ok(Vec::new());
             }
             let mut ids = Vec::new();
             let mut buf = vec![0u8; 32768];
@@ -1677,14 +1881,27 @@ mod imp {
                     break;
                 }
             }
+            Ok(ids)
+        }
+
+        /// Deletes a single protocol-owned nexthop object (`RTM_DELNEXTHOP`).
+        pub fn delete_nexthop(&mut self, id: u32, proto: u8) -> Result<(), String> {
+            validate_rollback_protos(&[proto])?;
+            let mut dbody = vec![0u8; 8];
+            dbody[2] = proto;
+            push_nla(&mut dbody, NHA_ID, &id.to_ne_bytes());
+            match self.send_and_ack(RTM_DELNEXTHOP, 0, &dbody) {
+                Ok(()) | Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => Ok(()),
+                Err(e) => Err(format!("delete_nexthop id={id} proto={proto}: {e:?}")),
+            }
+        }
+
+        fn rollback_nexthops_for_proto(&mut self, proto: u8) -> Result<usize, String> {
+            let ids = self.dump_nexthops_for_proto(proto)?;
             let mut cnt = 0usize;
             for id in ids {
-                let mut dbody = vec![0u8; 8];
-                dbody[2] = proto;
-                push_nla(&mut dbody, NHA_ID, &id.to_ne_bytes());
-                if self.send_and_ack(RTM_DELNEXTHOP, 0, &dbody).is_ok() {
-                    cnt += 1;
-                }
+                self.delete_nexthop(id, proto)?;
+                cnt += 1;
             }
             Ok(cnt)
         }
@@ -1755,8 +1972,15 @@ mod imp {
                 if !dst_b.is_empty() {
                     push_nla(&mut dbody, RTA_DST, &dst_b);
                 }
-                if self.send_and_ack(RTM_DELROUTE, 0, &dbody).is_ok() {
-                    cnt += 1;
+                match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
+                    Ok(()) => cnt += 1,
+                    Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "rollback family={family} table={tid} proto={} failed: {e:?}",
+                            self.proto
+                        ));
+                    }
                 }
             }
             Ok(cnt)
@@ -1771,11 +1995,23 @@ mod imp {
         proto: u8,
     }
     impl NetnsRouteProgrammer {
-        pub fn open(_netns: &str, proto: u8, _sr_dev: &str, _ifaces: &[String]) -> Result<Self, String> {
+        pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
+            let ns = te_common::NetnsHandle::open_checked(netns)?;
+            Self::open_with_handle(ns, proto, sr_dev, ifaces)
+        }
+        pub fn open_with_handle(
+            _ns: te_common::NetnsHandle,
+            proto: u8,
+            _sr_dev: &str,
+            _ifaces: &[String],
+        ) -> Result<Self, String> {
             Ok(Self { proto })
         }
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
             Ok(())
+        }
+        pub fn ifindex(&self, name: &str) -> Result<u32, String> {
+            Err(format!("unknown interface index for '{name}'"))
         }
         pub fn ifname_by_index(&self, _idx: u32) -> Option<String> {
             None
@@ -1837,6 +2073,22 @@ mod imp {
             validate_rollback_protos(protos)?;
             Ok(0)
         }
+        pub fn dump_rules(
+            &mut self,
+            _family: u8,
+            _proto_filter: Option<u8>,
+        ) -> Result<Vec<ObservedRule>, String> {
+            Ok(Vec::new())
+        }
+        pub fn delete_rule(&mut self, rule: &ObservedRule) -> Result<(), String> {
+            validate_rollback_protos(&[rule.proto])
+        }
+        pub fn dump_nexthops_for_proto(&mut self, _proto: u8) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+        pub fn delete_nexthop(&mut self, _id: u32, proto: u8) -> Result<(), String> {
+            validate_rollback_protos(&[proto])
+        }
         pub fn ensure_v6_table_rule(
             &mut self,
             _pref: u32,
@@ -1867,6 +2119,9 @@ mod imp {
             Ok(())
         }
     }
+    pub fn open_link_events_with_handle(_ns: &te_common::NetnsHandle) -> Result<i32, String> {
+        Err("RTMGRP_LINK requires Linux".to_string())
+    }
     pub fn open_link_events_in_netns(_netns: &str) -> Result<i32, String> {
         Err("RTMGRP_LINK requires Linux".to_string())
     }
@@ -1875,7 +2130,10 @@ mod imp {
     }
 }
 
-pub use imp::{open_link_events_in_netns, parse_link_event_frame, NetnsRouteProgrammer};
+pub use imp::{
+    open_link_events_in_netns, open_link_events_with_handle, parse_link_event_frame,
+    NetnsRouteProgrammer,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2088,5 +2346,40 @@ mod tests {
         drifted_mtu.mtu = Some(1380);
         map.insert(key, drifted_mtu);
         assert!(check_observed_v4_route(&desired, 5, &map).is_err());
+    }
+
+    #[test]
+    fn parse_rule_msg_decodes_v4_fwmark_and_v6_dst_rules() {
+        let mut hdr4 = [0u8; 12];
+        hdr4[0] = AF_INET_RULE;
+        let mut attrs4 = Vec::new();
+        push_nla(&mut attrs4, FRA_PRIORITY, &800u32.to_ne_bytes());
+        push_nla(&mut attrs4, FRA_FWMARK, &10u32.to_ne_bytes());
+        push_nla(&mut attrs4, FRA_TABLE, &1010u32.to_ne_bytes());
+        push_nla(&mut attrs4, FRA_PROTOCOL, &[199u8]);
+        let r4 = parse_rule_msg(&hdr4, &attrs4).unwrap();
+        assert_eq!(r4.family, AF_INET_RULE);
+        assert_eq!(r4.priority, Some(800));
+        assert_eq!(r4.fwmark, Some(10));
+        assert_eq!(r4.table_id, 1010);
+        assert_eq!(r4.proto, 199);
+
+        let dst6: Ipv6Addr = "fd7e:7e80::".parse().unwrap();
+        let mut hdr6 = [0u8; 12];
+        hdr6[0] = AF_INET6_RULE;
+        hdr6[1] = 32;
+        hdr6[4] = 254;
+        let mut attrs6 = Vec::new();
+        push_nla(&mut attrs6, FRA_PRIORITY, &110u32.to_ne_bytes());
+        push_nla(&mut attrs6, FRA_TABLE, &1601u32.to_ne_bytes());
+        push_nla(&mut attrs6, FRA_PROTOCOL, &[201u8]);
+        push_nla(&mut attrs6, FRA_DST, &dst6.octets());
+        let r6 = parse_rule_msg(&hdr6, &attrs6).unwrap();
+        assert_eq!(r6.family, AF_INET6_RULE);
+        assert_eq!(r6.dst_len, 32);
+        assert_eq!(r6.priority, Some(110));
+        assert_eq!(r6.table_id, 1601);
+        assert_eq!(r6.proto, 201);
+        assert_eq!(r6.dst_v6, Some(dst6));
     }
 }
