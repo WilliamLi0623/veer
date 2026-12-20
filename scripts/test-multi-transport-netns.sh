@@ -364,8 +364,10 @@ if [[ "$CONVERGED" -ne 1 ]]; then
   exit 1
 fi
 
-ip -n "$NS_A" -6 nexthop show | grep -q 'dev wg-t2.*proto 199' || { echo "FAIL: Node A nexthop not on wg-t2 proto 199"; ip -n "$NS_A" -6 nexthop show; exit 1; }
-ip -n "$NS_B" -6 nexthop show | grep -q 'dev wg-t1.*proto 199' || { echo "FAIL: Node B nexthop not on wg-t1 proto 199"; ip -n "$NS_B" -6 nexthop show; exit 1; }
+nh_a="$(ip -n "$NS_A" -6 nexthop show)"
+nh_b="$(ip -n "$NS_B" -6 nexthop show)"
+grep -q 'dev wg-t2.*proto 199' <<<"$nh_a" || { echo "FAIL: Node A nexthop not on wg-t2 proto 199"; echo "$nh_a"; exit 1; }
+grep -q 'dev wg-t1.*proto 199' <<<"$nh_b" || { echo "FAIL: Node B nexthop not on wg-t1 proto 199"; echo "$nh_b"; exit 1; }
 echo "PASS [MT-1]: Node A selected wg-t2 (IPv6) while Node B kept wg-t1 (IPv4), monotonic min inner_mtu=1360."
 
 echo "=== [MT-2] Verifying live asymmetric dual-stack byte split & 1360/1361 B DF MTU ==="
@@ -399,7 +401,8 @@ t_down_start=$(date +%s%3N)
 ip -n "$NS_A" link set wg-t2 down
 FO_OK=0
 for _ in $(seq 1 20); do
-  if ip -n "$NS_A" -6 nexthop show | grep -q 'dev wg-t1.*proto 199'; then
+  nh_a_fo="$(ip -n "$NS_A" -6 nexthop show)"
+  if grep -q 'dev wg-t1.*proto 199' <<<"$nh_a_fo"; then
     FO_OK=1
     break
   fi
@@ -434,10 +437,34 @@ for ns in "$NS_A" "$NS_B"; do
     echo "FAIL: residual proto 199 state in $ns (v4=$rem_v4 v6=$rem_v6 nh=$rem_nh)" >&2
     exit 1
   }
-  ip -n "$ns" -6 route show proto 4 | grep -q 'dev wg-t1' || {
-    echo "FAIL: proto 4 fallback locator missing in $ns after rollback" >&2
-    exit 1
-  }
+  p4_routes="$(ip -n "$ns" -6 route show proto 4)"
+  if [[ "$ns" == "$NS_A" ]]; then
+    want_peer="2"
+  else
+    want_peer="1"
+  fi
+  grep -q "fd7e:7e00:${want_peer}::/48 dev wg-t1 proto static metric 1024" <<<"$p4_routes" \
+    || grep -q "fd7e:7e00:${want_peer}::/48 dev wg-t1 proto 4 metric 1024" <<<"$p4_routes" || {
+      echo "FAIL: proto 4 uSID fallback locator missing in $ns after rollback" >&2
+      echo "--- proto 4 routes in $ns ---" >&2
+      echo "$p4_routes" >&2
+      echo "--- all v6 routes in $ns ---" >&2
+      ip -n "$ns" -6 route show >&2 || true
+      exit 1
+    }
+  grep -q "fd7e:7e0f:${want_peer}::/48 dev wg-t1 proto static metric 1024" <<<"$p4_routes" \
+    || grep -q "fd7e:7e0f:${want_peer}::/48 dev wg-t1 proto 4 metric 1024" <<<"$p4_routes" || {
+      echo "FAIL: proto 4 full fallback locator missing in $ns after rollback" >&2
+      echo "$p4_routes" >&2
+      exit 1
+    }
+  for dst in "fd7e:7e00:${want_peer}::1" "fd7e:7e0f:${want_peer}::1"; do
+    rget="$(ip -n "$ns" -6 route get "$dst")"
+    grep -q 'dev wg-t1' <<<"$rget" || {
+      echo "FAIL: route get $dst in $ns did not resolve to wg-t1 after rollback: $rget" >&2
+      exit 1
+    }
+  done
 done
 
 cleanup_netns

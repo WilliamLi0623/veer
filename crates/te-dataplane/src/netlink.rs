@@ -236,17 +236,14 @@ const IFA_ADDRESS: u16 = 1;
 #[cfg(target_os = "linux")]
 const IFA_LOCAL: u16 = 2;
 
-#[cfg(target_os = "linux")]
 const RTA_DST: u16 = 1;
 #[cfg(target_os = "linux")]
 const RTA_OIF: u16 = 4;
 #[cfg(target_os = "linux")]
 const RTA_GATEWAY: u16 = 5;
-#[cfg(target_os = "linux")]
 const RTA_PRIORITY: u16 = 6;
 #[cfg(target_os = "linux")]
 const RTA_METRICS: u16 = 8;
-#[cfg(target_os = "linux")]
 const RTA_TABLE: u16 = 15;
 #[cfg(target_os = "linux")]
 const RTA_ENCAP_TYPE: u16 = 21;
@@ -322,7 +319,6 @@ const RTN_UNREACHABLE: u8 = 7;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 #[cfg(target_os = "linux")]
 const RT_SCOPE_NOWHERE: u8 = 255;
-#[cfg(target_os = "linux")]
 const RT_TABLE_UNSPEC: u8 = 0;
 #[cfg(target_os = "linux")]
 const RT_TABLE_MAIN: u8 = 254;
@@ -466,6 +462,29 @@ pub fn validate_rollback_protos(protos: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Encodes an `RTM_DELROUTE` payload for an IPv6 route, preserving exact `rtm_protocol` and
+/// optional `RTA_PRIORITY` (metric) so deleting e.g. `proto 199 metric 512` never touches a
+/// sibling `proto 4 metric 1024` fallback route.
+pub fn encode_v6_delroute_body(
+    key: &RouteKeyV6,
+    proto: u8,
+    scope: u8,
+    metric: Option<u32>,
+) -> Vec<u8> {
+    let mut dbody = vec![0u8; 12];
+    dbody[0] = AF_INET6_NL;
+    dbody[1] = key.prefix_len;
+    dbody[4] = RT_TABLE_UNSPEC;
+    dbody[5] = proto;
+    dbody[6] = scope;
+    push_nla(&mut dbody, RTA_TABLE, &key.table_id.to_ne_bytes());
+    push_nla(&mut dbody, RTA_DST, &key.dst.octets());
+    if let Some(m) = metric.filter(|&m| m > 0) {
+        push_nla(&mut dbody, RTA_PRIORITY, &m.to_ne_bytes());
+    }
+    dbody
 }
 
 /// Encodes nested `SEG6_LOCAL_*` attributes for Linux `LWTUNNEL_ENCAP_SEG6_LOCAL`.
@@ -696,6 +715,11 @@ pub fn check_observed_v6_route(
     if let Some(mtu) = desired.mtu {
         if obs.mtu != Some(mtu) {
             return Err(format!("v6 mtu mismatch: expected {mtu}, got {:?}", obs.mtu));
+        }
+    }
+    if let Some(metric) = desired.metric {
+        if obs.metric != Some(metric) {
+            return Err(format!("v6 metric mismatch: expected {metric}, got {:?}", obs.metric));
         }
     }
     if let Some(nh_id) = desired.nexthop_id {
@@ -1798,15 +1822,19 @@ mod imp {
             proto: u8,
             scope: u8,
         ) -> Result<(), String> {
+            self.delete_v6_route_with_metric(key, proto, scope, None)
+        }
+
+        /// Deletes a specific protocol-owned IPv6 route with optional exact `RTA_PRIORITY` (metric).
+        pub fn delete_v6_route_with_metric(
+            &mut self,
+            key: &RouteKeyV6,
+            proto: u8,
+            scope: u8,
+            metric: Option<u32>,
+        ) -> Result<(), String> {
             validate_rollback_protos(&[proto])?;
-            let mut dbody = vec![0u8; 12];
-            dbody[0] = libc::AF_INET6 as u8;
-            dbody[1] = key.prefix_len;
-            dbody[4] = RT_TABLE_UNSPEC;
-            dbody[5] = proto;
-            dbody[6] = scope;
-            push_nla(&mut dbody, RTA_TABLE, &key.table_id.to_ne_bytes());
-            push_nla(&mut dbody, RTA_DST, &key.dst.octets());
+            let dbody = encode_v6_delroute_body(key, proto, scope, metric);
             match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
                 Ok(()) | Err(NlErr::Kernel(-3)) => Ok(()),
                 Err(e) => Err(format!("v6 delete {key:?}: {e:?}")),
@@ -1836,7 +1864,7 @@ mod imp {
                     // 2) IPv6 routes via strict dump_v6_routes, plus MPLS routes owned by proto
                     let v6 = self.dump_v6_routes(proto, None)?;
                     for (key, obs) in &v6 {
-                        self.delete_v6_route(key, proto, obs.scope)?;
+                        self.delete_v6_route_with_metric(key, proto, obs.scope, obs.metric)?;
                         removed += 1;
                     }
                     removed += self.rollback_family_routes(AF_MPLS)?;
@@ -2145,6 +2173,7 @@ mod imp {
                                 let mut oif_index = 0u32;
                                 let mut gateway = None;
                                 let mut mtu = None;
+                                let mut metric = None;
                                 let mut nexthop_id = None;
                                 let mut encap_type = None;
                                 let mut encap_raw: Option<&[u8]> = None;
@@ -2163,6 +2192,7 @@ mod imp {
                                             gateway = Some(Ipv6Addr::from(b));
                                         }
                                         RTA_OIF if v.len() == 4 => oif_index = u32::from_ne_bytes(v.try_into().unwrap()),
+                                        RTA_PRIORITY if v.len() == 4 => metric = Some(u32::from_ne_bytes(v.try_into().unwrap())),
                                         RTA_NH_ID if v.len() == 4 => nexthop_id = Some(u32::from_ne_bytes(v.try_into().unwrap())),
                                         RTA_METRICS => {
                                             for (mt, mv) in parse_nlas(v) {
@@ -2211,6 +2241,7 @@ mod imp {
                                             oif_index,
                                             gateway,
                                             mtu,
+                                            metric,
                                             nexthop_id,
                                             encap_type,
                                             seg6_mode,
@@ -2904,9 +2935,18 @@ mod imp {
         }
         pub fn delete_v6_route(
             &mut self,
+            key: &RouteKeyV6,
+            proto: u8,
+            scope: u8,
+        ) -> Result<(), String> {
+            self.delete_v6_route_with_metric(key, proto, scope, None)
+        }
+        pub fn delete_v6_route_with_metric(
+            &mut self,
             _key: &RouteKeyV6,
             proto: u8,
             _scope: u8,
+            _metric: Option<u32>,
         ) -> Result<(), String> {
             validate_rollback_protos(&[proto])?;
             self.check_write(25)
@@ -3102,6 +3142,7 @@ mod tests {
                 oif_index: 0,
                 gateway: None,
                 mtu: None,
+                metric: None,
                 nexthop_id: None,
                 encap_type: None,
                 seg6_mode: None,
@@ -3140,6 +3181,7 @@ mod tests {
                 oif_index: 9,
                 gateway: None,
                 mtu: None,
+                metric: None,
                 nexthop_id: None,
                 encap_type: Some(LWTUNNEL_ENCAP_SEG6_LOCAL),
                 seg6_mode: None,
@@ -3154,6 +3196,62 @@ mod tests {
         assert!(validate_rollback_protos(&[4]).is_err());
         assert!(validate_rollback_protos(&[15]).is_err());
         assert!(validate_rollback_protos(&[199, 201]).is_ok());
+
+        // Exact metric check in 2PC read-back and RTM_DELROUTE RTA_PRIORITY encoding.
+        let ov_dst: Ipv6Addr = "fd7e:7e00:2::".parse().unwrap();
+        let ov_key = RouteKeyV6 {
+            table_id: 254,
+            dst: ov_dst,
+            prefix_len: 48,
+        };
+        let desired_ov = DesiredV6Route {
+            table_id: 254,
+            dst: ov_dst,
+            prefix_len: 48,
+            proto: 199,
+            action: RouteActionV6::Unicast,
+            oif_name: None,
+            gateway: None,
+            mtu: None,
+            metric: Some(512),
+            nexthop_id: Some(0x00c7_0002),
+            encap: EncapSpecV6::None,
+        };
+        map.insert(
+            ov_key.clone(),
+            ObservedV6Route {
+                key: ov_key.clone(),
+                proto: 199,
+                rtm_type: RTN_UNICAST,
+                scope: 0,
+                oif_index: 0,
+                gateway: None,
+                mtu: None,
+                metric: Some(512),
+                nexthop_id: Some(0x00c7_0002),
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: None,
+            },
+        );
+        assert!(check_observed_v6_route(&desired_ov, None, &map).is_ok());
+        map.get_mut(&ov_key).unwrap().metric = Some(1024);
+        assert!(check_observed_v6_route(&desired_ov, None, &map).is_err());
+
+        let del_body = encode_v6_delroute_body(&ov_key, 199, 0, Some(512));
+        assert_eq!(del_body[0], AF_INET6_NL);
+        assert_eq!(del_body[1], 48);
+        assert_eq!(del_body[5], 199);
+        let prio = parse_nlas(&del_body[12..])
+            .into_iter()
+            .find(|(t, _)| *t == RTA_PRIORITY)
+            .map(|(_, v)| u32::from_ne_bytes(v.try_into().unwrap()));
+        assert_eq!(prio, Some(512));
+        let del_no_metric = encode_v6_delroute_body(&ov_key, 199, 0, None);
+        assert!(parse_nlas(&del_no_metric[12..])
+            .into_iter()
+            .all(|(t, _)| t != RTA_PRIORITY));
     }
 
     #[test]

@@ -89,6 +89,7 @@ pub struct ObservedV6Route {
     pub oif_index: u32,
     pub gateway: Option<Ipv6Addr>,
     pub mtu: Option<u32>,
+    pub metric: Option<u32>,
     pub nexthop_id: Option<u32>,
     pub encap_type: Option<u16>,
     pub seg6_mode: Option<u32>,
