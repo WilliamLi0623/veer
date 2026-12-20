@@ -342,7 +342,7 @@ mod imp {
                 seq: 0,
                 family_id: 0,
                 buf: vec![0u8; 65536],
-                write_mode: WriteMode::Apply,
+                write_mode: WriteMode::apply_unrestricted(),
                 blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             client.family_id = client.resolve_family_id("wireguard")?;
@@ -602,7 +602,7 @@ mod imp {
             pubkey: &[u8; 32],
             endpoint: SocketAddr,
         ) -> Result<(), String> {
-            if self.write_mode == WriteMode::Blocked {
+            if self.write_mode.is_blocked() {
                 self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                 return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
             }
@@ -675,7 +675,7 @@ mod imp {
         }
         pub fn open_with_handle(_ns: &te_common::NetnsHandle) -> Result<Self, String> {
             Ok(Self {
-                write_mode: WriteMode::Apply,
+                write_mode: WriteMode::apply_unrestricted(),
                 blocked_writes: Arc::new(AtomicU64::new(0)),
             })
         }
@@ -698,7 +698,7 @@ mod imp {
             _pubkey: &[u8; 32],
             _endpoint: SocketAddr,
         ) -> Result<(), String> {
-            if self.write_mode == WriteMode::Blocked {
+            if self.write_mode.is_blocked() {
                 self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                 return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
             }

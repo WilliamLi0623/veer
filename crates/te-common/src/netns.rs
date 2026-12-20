@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use serde::{Deserialize, Serialize};
 
 /// Linux `NSFS_MAGIC` (`<linux/magic.h>`), identifying real namespace filesystem inodes.
 pub const NSFS_MAGIC: i64 = 0x6e73_6673;
+
+/// Namespace execution topology mode.
+///
+/// `v0.3.0` runs strictly in `Isolated` mode; `Host` is forward-reserved for explicit opt-in
+/// underlay split / experimental host modes in `v0.4+` behind dedicated `WriteScope` and SID ACL
+/// guardrails (never selected via a `"host"` string sentinel in `probe.netns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetnsMode {
+    #[default]
+    Isolated,
+    Host,
+}
 
 /// Kernel filesystem + inode identity of a network namespace file descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,15 +141,25 @@ mod imp {
         stat_ns_fd(file.as_raw_fd(), &path)
     }
 
+    #[derive(Clone, Debug)]
+    enum NetnsTarget {
+        Isolated {
+            name: String,
+            file: Arc<File>,
+            identity: NetnsIdentity,
+        },
+        #[allow(dead_code)]
+        Host,
+    }
+
     /// Pinned, identity-verified handle to `/run/netns/<name>`.
     ///
     /// Opening once at startup and calling `setns(2)` on the held descriptor eliminates
     /// path-swap TOCTOU races and bind-mount spoofing onto the host/init network namespace.
+    /// Internally backed by `NetnsTarget` to support future explicit opt-in `v0.4+` host/split modes.
     #[derive(Clone, Debug)]
     pub struct NetnsHandle {
-        name: String,
-        file: Arc<File>,
-        identity: NetnsIdentity,
+        target: NetnsTarget,
     }
 
     impl NetnsHandle {
@@ -149,18 +173,42 @@ mod imp {
             let init_ns = stat_proc_netns(Some(1)).ok();
             check_netns_identity(netns, target, init_ns, self_ns)?;
             Ok(Self {
-                name: netns.to_string(),
-                file: Arc::new(ns_file),
-                identity: target,
+                target: NetnsTarget::Isolated {
+                    name: netns.to_string(),
+                    file: Arc::new(ns_file),
+                    identity: target,
+                },
             })
         }
 
+        /// Forward-reserved constructor for explicit opt-in host netns mode (disabled in `v0.3.0`).
+        pub fn open_host_unsupported() -> Result<Self, String> {
+            Err("host netns mode is not enabled in v0.3.0 (planned behind explicit opt-in WriteScope and SID ACL guardrails in v0.4+)".to_string())
+        }
+
+        pub fn mode(&self) -> NetnsMode {
+            match self.target {
+                NetnsTarget::Isolated { .. } => NetnsMode::Isolated,
+                NetnsTarget::Host => NetnsMode::Host,
+            }
+        }
+
+        pub fn is_isolated(&self) -> bool {
+            self.mode() == NetnsMode::Isolated
+        }
+
         pub fn name(&self) -> &str {
-            &self.name
+            match &self.target {
+                NetnsTarget::Isolated { name, .. } => name,
+                NetnsTarget::Host => "<host>",
+            }
         }
 
         pub fn identity(&self) -> Option<NetnsIdentity> {
-            Some(self.identity)
+            match &self.target {
+                NetnsTarget::Isolated { identity, .. } => Some(*identity),
+                NetnsTarget::Host => None,
+            }
         }
 
         /// Internal constructor for a throwaway anonymous `unshare(CLONE_NEWNET)` probe handle.
@@ -172,9 +220,11 @@ mod imp {
                 ino: 0,
             });
             Self {
-                name: "<anon>".to_string(),
-                file: Arc::new(file),
-                identity,
+                target: NetnsTarget::Isolated {
+                    name: "<anon>".to_string(),
+                    file: Arc::new(file),
+                    identity,
+                },
             }
         }
 
@@ -184,8 +234,12 @@ mod imp {
             T: Send + 'static,
             F: FnOnce() -> Result<T, String> + Send + 'static,
         {
-            let file = Arc::clone(&self.file);
-            let name = self.name.clone();
+            let (file, name) = match &self.target {
+                NetnsTarget::Isolated { file, name, .. } => (Arc::clone(file), name.clone()),
+                NetnsTarget::Host => {
+                    return Err("host netns execution is disabled in v0.3.0".to_string());
+                }
+            };
             let handle = std::thread::spawn(move || -> Result<T, String> {
                 if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
                     return Err(format!(
@@ -215,20 +269,47 @@ mod imp {
     use super::*;
 
     #[derive(Clone, Debug)]
+    enum NetnsTarget {
+        Isolated { name: String },
+        #[allow(dead_code)]
+        Host,
+    }
+
+    #[derive(Clone, Debug)]
     pub struct NetnsHandle {
-        name: String,
+        target: NetnsTarget,
     }
 
     impl NetnsHandle {
         pub fn open_checked(netns: &str) -> Result<Self, String> {
             validate_netns_name(netns, &[], false)?;
             Ok(Self {
-                name: netns.to_string(),
+                target: NetnsTarget::Isolated {
+                    name: netns.to_string(),
+                },
             })
         }
 
+        pub fn open_host_unsupported() -> Result<Self, String> {
+            Err("host netns mode is not enabled in v0.3.0 (planned behind explicit opt-in WriteScope and SID ACL guardrails in v0.4+)".to_string())
+        }
+
+        pub fn mode(&self) -> NetnsMode {
+            match self.target {
+                NetnsTarget::Isolated { .. } => NetnsMode::Isolated,
+                NetnsTarget::Host => NetnsMode::Host,
+            }
+        }
+
+        pub fn is_isolated(&self) -> bool {
+            self.mode() == NetnsMode::Isolated
+        }
+
         pub fn name(&self) -> &str {
-            &self.name
+            match &self.target {
+                NetnsTarget::Isolated { name } => name,
+                NetnsTarget::Host => "<host>",
+            }
         }
 
         pub fn identity(&self) -> Option<NetnsIdentity> {
@@ -239,6 +320,9 @@ mod imp {
         where
             F: FnOnce() -> Result<T, String>,
         {
+            if !self.is_isolated() {
+                return Err("host netns execution is disabled in v0.3.0".to_string());
+            }
             f()
         }
     }
@@ -339,5 +423,9 @@ mod tests {
         // Non-nsfs regular file / tmpfs -> rejected!
         let err_fs = check_netns_identity("srv6-lab", fake_tmpfs, Some(init_ns), self_ns).unwrap_err();
         assert!(err_fs.contains("nsfs"));
+
+        // Host mode remains explicitly disabled in v0.3.0 (forward-reserved enum, never string sentinel).
+        assert!(NetnsHandle::open_host_unsupported().is_err());
+        assert_eq!(NetnsMode::default(), NetnsMode::Isolated);
     }
 }

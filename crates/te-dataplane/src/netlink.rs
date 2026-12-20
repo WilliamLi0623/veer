@@ -7,20 +7,145 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Defense-in-depth dataplane write firewall mode enforced inside `NetnsRouteProgrammer`
-/// and `WgNetlinkClient`. In `Blocked` mode every mutating netlink request returns `Err`
-/// (never faking `Ok(())`, so 2PC can never commit a simulated write) and increments the
-/// shared `te_write_blocked_total` counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WriteMode {
-    #[default]
-    Apply,
-    Blocked,
+/// Protocol and route-scope allowlist enforced by `NetnsRouteProgrammer` when writing.
+///
+/// Empty `allowed_protos` permits isolated-netns probes (`apply_unrestricted()`); a non-empty
+/// allowlist restricts every mutating rtnetlink route/rule/nexthop message to explicitly owned
+/// `RTPROT_*` IDs (and optional `RTPROT_STATIC` IPv6 `/48` locators), forming the groundwork
+/// for future opt-in `v0.4+` underlay split and host modes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WriteScope {
+    pub allowed_protos: Vec<u8>,
+    pub allow_static_v6_locators: bool,
 }
 
-/// Returns true for mutating rtnetlink message types (`RTM_{NEW,DEL}{ROUTE,RULE,NEXTHOP}`).
+impl WriteScope {
+    pub fn unrestricted() -> Self {
+        Self {
+            allowed_protos: Vec::new(),
+            allow_static_v6_locators: true,
+        }
+    }
+
+    pub fn for_protos(mut allowed_protos: Vec<u8>, allow_static_v6_locators: bool) -> Self {
+        allowed_protos.sort_unstable();
+        allowed_protos.dedup();
+        Self {
+            allowed_protos,
+            allow_static_v6_locators,
+        }
+    }
+}
+
+/// Defense-in-depth dataplane write firewall mode enforced inside `NetnsRouteProgrammer`
+/// and `WgNetlinkClient`. Defaults fail-closed to `Blocked`. In `Blocked` mode (or on any
+/// out-of-scope mutation under `Apply(WriteScope)`), mutating netlink requests return `Err`
+/// (never faking `Ok(())`, so 2PC can never commit a blocked write) and increment the shared
+/// `te_write_blocked_total` counter.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WriteMode {
+    #[default]
+    Blocked,
+    Apply(WriteScope),
+}
+
+impl WriteMode {
+    pub fn apply_unrestricted() -> Self {
+        Self::Apply(WriteScope::unrestricted())
+    }
+
+    pub fn apply_scoped(allowed_protos: Vec<u8>, allow_static_v6_locators: bool) -> Self {
+        Self::Apply(WriteScope::for_protos(
+            allowed_protos,
+            allow_static_v6_locators,
+        ))
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+}
+
+/// Returns true for mutating rtnetlink message types (`RTM_{NEW,DEL}{LINK,ADDR,ROUTE,NEIGH,RULE,NEXTHOP}`).
 pub fn is_mutating_rtnetlink_msg(msg_type: u16) -> bool {
-    matches!(msg_type, 24 | 25 | 32 | 33 | 104 | 105)
+    matches!(msg_type, 16 | 17 | 20 | 21 | 24 | 25 | 28 | 29 | 32 | 33 | 104 | 105)
+}
+
+/// Validates whether a netlink message `(msg_type, body)` is permitted under `mode`.
+pub fn check_rtnetlink_write_allowed(
+    mode: &WriteMode,
+    msg_type: u16,
+    body: &[u8],
+) -> Result<(), String> {
+    if !is_mutating_rtnetlink_msg(msg_type) {
+        return Ok(());
+    }
+    let WriteMode::Apply(scope) = mode else {
+        return Err(format!("WriteBlocked(msg={msg_type})"));
+    };
+    if scope.allowed_protos.is_empty() {
+        return Ok(());
+    }
+    match msg_type {
+        // RTM_NEWROUTE (24) / RTM_DELROUTE (25): rtm_family=body[0], rtm_dst_len=body[1],
+        // rtm_table=body[4], rtm_protocol=body[5].
+        24 | 25 => {
+            let proto = body.get(5).copied().unwrap_or(0);
+            if scope.allowed_protos.contains(&proto) {
+                return Ok(());
+            }
+            if msg_type == 24
+                && scope.allow_static_v6_locators
+                && proto == 4
+                && body.first().copied() == Some(AF_INET6_NL)
+                && body.get(1).copied() == Some(48)
+                && body.get(4).copied() == Some(254)
+            {
+                return Ok(());
+            }
+            Err(format!(
+                "WriteScopeBlocked(msg={msg_type}, proto={proto}, allowed={:?})",
+                scope.allowed_protos
+            ))
+        }
+        // RTM_NEWRULE (32) / RTM_DELRULE (33): FRA_PROTOCOL (21) in rule NLAs (&body[12..]).
+        32 | 33 => {
+            let mut proto = None;
+            if body.len() >= 12 {
+                for (t, v) in parse_nlas(&body[12..]) {
+                    if t == 21 && !v.is_empty() {
+                        proto = Some(v[0]);
+                        break;
+                    }
+                }
+            }
+            if proto.is_some_and(|p| scope.allowed_protos.contains(&p)) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "WriteScopeBlocked(msg={msg_type}, rule_proto={proto:?}, allowed={:?})",
+                    scope.allowed_protos
+                ))
+            }
+        }
+        // RTM_NEWNEXTHOP (104): nh_protocol=body[2].
+        104 => {
+            let proto = body.get(2).copied().unwrap_or(0);
+            if scope.allowed_protos.contains(&proto) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "WriteScopeBlocked(msg={msg_type}, nh_proto={proto}, allowed={:?})",
+                    scope.allowed_protos
+                ))
+            }
+        }
+        // RTM_DELNEXTHOP (105): Linux requires zeroed nhmsg header; protocol ownership is enforced
+        // by validate_rollback_protos + dump_nexthops_for_proto prior to sending.
+        105 => Ok(()),
+        // Scoped runtime never mutates links, addresses, or neighbor tables via NetnsRouteProgrammer.
+        _ => Err(format!("WriteScopeBlocked(non_route_msg={msg_type})")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -909,7 +1034,7 @@ mod imp {
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
                 strict_chk,
-                write_mode: WriteMode::Apply,
+                write_mode: WriteMode::apply_scoped(vec![proto], true),
                 blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             p.refresh_if_indices()?;
@@ -972,8 +1097,8 @@ mod imp {
             self.blocked_writes = blocked_writes;
         }
 
-        pub fn write_mode(&self) -> WriteMode {
-            self.write_mode
+        pub fn write_mode(&self) -> &WriteMode {
+            &self.write_mode
         }
 
         /// Lists all links `(ifname, ifindex, mtu, is_virtual)` visible on this netlink socket (`RTM_GETLINK`).
@@ -1146,7 +1271,7 @@ mod imp {
         }
 
         fn send_and_ack(&mut self, msg_type: u16, flags: u16, body: &[u8]) -> Result<(), NlErr> {
-            if self.write_mode == WriteMode::Blocked && is_mutating_rtnetlink_msg(msg_type) {
+            if check_rtnetlink_write_allowed(&self.write_mode, msg_type, body).is_err() {
                 self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                 return Err(NlErr::WriteBlocked(msg_type));
             }
@@ -1343,7 +1468,7 @@ mod imp {
             if routes.len() <= 1 {
                 return routes.iter().map(|r| self.install_route(r)).collect();
             }
-            if self.write_mode == WriteMode::Blocked {
+            if self.write_mode.is_blocked() {
                 self.blocked_writes
                     .fetch_add(routes.len() as u64, Ordering::Relaxed);
                 return (0..routes.len())
@@ -1363,6 +1488,11 @@ mod imp {
                         continue;
                     }
                 };
+                if let Err(e) = check_rtnetlink_write_allowed(&self.write_mode, RTM_NEWROUTE, &body) {
+                    self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                    results[i] = Err(e);
+                    continue;
+                }
                 #[cfg(feature = "fault-inject")]
                 if let Some(errno) = fault_inject::check_env(RTM_NEWROUTE, &body) {
                     results[i] = Err(format!("Kernel({errno})"));
@@ -2473,7 +2603,7 @@ mod imp {
                 if_indices: BTreeMap::new(),
                 dump_buf: vec![0u8; 65536],
                 strict_chk,
-                write_mode: WriteMode::Apply,
+                write_mode: WriteMode::apply_unrestricted(),
                 blocked_writes: Arc::new(AtomicU64::new(0)),
             };
             let _ = prog.refresh_if_indices();
@@ -2604,7 +2734,7 @@ mod imp {
     }
     impl NetnsRouteProgrammer {
         fn check_write(&self, msg_type: u16) -> Result<(), String> {
-            if self.write_mode == WriteMode::Blocked && is_mutating_rtnetlink_msg(msg_type) {
+            if self.write_mode.is_blocked() && is_mutating_rtnetlink_msg(msg_type) {
                 self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                 return Err(format!("WriteBlocked({msg_type})"));
             }
@@ -2622,7 +2752,7 @@ mod imp {
         ) -> Result<Self, String> {
             Ok(Self {
                 proto,
-                write_mode: WriteMode::Apply,
+                write_mode: WriteMode::apply_scoped(vec![proto], true),
                 blocked_writes: Arc::new(AtomicU64::new(0)),
             })
         }
@@ -2652,8 +2782,8 @@ mod imp {
             self.write_mode = mode;
             self.blocked_writes = blocked_writes;
         }
-        pub fn write_mode(&self) -> WriteMode {
-            self.write_mode
+        pub fn write_mode(&self) -> &WriteMode {
+            &self.write_mode
         }
         pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
             Ok(Vec::new())
@@ -3044,13 +3174,51 @@ mod tests {
     }
 
     #[test]
-    fn write_firewall_classifies_all_mutating_rtnetlink_msgs() {
-        for m in [24u16, 25, 32, 33, 104, 105] {
+    fn write_firewall_classifies_all_mutating_rtnetlink_msgs_and_enforces_scope() {
+        for m in [16u16, 17, 20, 21, 24, 25, 28, 29, 32, 33, 104, 105] {
             assert!(is_mutating_rtnetlink_msg(m), "expected mutating for {m}");
         }
-        for r in [18u16, 26, 34, 106] {
+        for r in [18u16, 22, 26, 30, 34, 106] {
             assert!(!is_mutating_rtnetlink_msg(r), "expected read-only for {r}");
         }
+
+        // Default WriteMode is fail-closed Blocked.
+        assert_eq!(WriteMode::default(), WriteMode::Blocked);
+
+        let scoped = WriteMode::apply_scoped(vec![199, 201], true);
+        // Owned proto 199 IPv4 route -> allowed
+        let mut r199 = [0u8; 12];
+        r199[0] = AF_INET_NL;
+        r199[5] = 199;
+        assert!(check_rtnetlink_write_allowed(&scoped, 24, &r199).is_ok());
+
+        // Foreign proto 186 (BGP) route -> blocked even in Apply(WriteScope)!
+        let mut r186 = [0u8; 12];
+        r186[0] = AF_INET_NL;
+        r186[5] = 186;
+        assert!(check_rtnetlink_write_allowed(&scoped, 24, &r186).is_err());
+
+        // Static proto 4 IPv6 /48 main locator -> allowed only when allow_static_v6_locators=true
+        let mut loc6 = [0u8; 12];
+        loc6[0] = AF_INET6_NL;
+        loc6[1] = 48;
+        loc6[4] = 254;
+        loc6[5] = 4;
+        assert!(check_rtnetlink_write_allowed(&scoped, 24, &loc6).is_ok());
+        let scoped_no_loc = WriteMode::apply_scoped(vec![199], false);
+        assert!(check_rtnetlink_write_allowed(&scoped_no_loc, 24, &loc6).is_err());
+
+        // Foreign rule (proto 42) -> blocked; owned rule (proto 201) -> allowed
+        let mut ru42 = vec![0u8; 12];
+        push_nla(&mut ru42, 21, &[42u8]);
+        assert!(check_rtnetlink_write_allowed(&scoped, 32, &ru42).is_err());
+        let mut ru201 = vec![0u8; 12];
+        push_nla(&mut ru201, 21, &[201u8]);
+        assert!(check_rtnetlink_write_allowed(&scoped, 32, &ru201).is_ok());
+
+        // Link/addr/neigh mutations blocked under scoped Apply
+        assert!(check_rtnetlink_write_allowed(&scoped, 16, &[0u8; 16]).is_err());
+        assert!(check_rtnetlink_write_allowed(&scoped, 20, &[0u8; 16]).is_err());
     }
 
     #[cfg(feature = "fault-inject")]

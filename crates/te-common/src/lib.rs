@@ -11,7 +11,7 @@ pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, Fle
 pub use flood::FloodDb;
 pub use netns::{
     check_netns_identity, is_default_allowlisted_netns, is_reserved_netns_name, run_in_netns,
-    validate_netns_name, NetnsHandle, NetnsIdentity, NSFS_MAGIC,
+    validate_netns_name, NetnsHandle, NetnsIdentity, NetnsMode, NSFS_MAGIC,
 };
 pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,

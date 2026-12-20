@@ -983,6 +983,32 @@ fn check_ebpf_tcx(no_functional: bool, has_privs: bool) -> DoctorCheck {
     }
 }
 
+/// Returns true if an IPv4 policy rule priority falls in Veer's managed bands:
+/// S-BFD probe fwmark rules (`500..=798`) and Color/client fwmark rules (`800..=901`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_veer_v4_rule_pref(pref: u32) -> bool {
+    (500..=798).contains(&pref) || (800..=901).contains(&pref)
+}
+
+/// Returns true if an IPv6 policy rule priority falls in Veer's managed bands:
+/// SID block main rules (`100..=101`) and Flex-Algo rules (`110..=237` for algos `128..=255`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_veer_v6_rule_pref(pref: u32) -> bool {
+    (100..=101).contains(&pref) || (110..=237).contains(&pref)
+}
+
+/// Identifies well-known external routing tables that commonly collide on Linux hosts.
+pub fn well_known_external_table_name(table_id: u32) -> Option<&'static str> {
+    match table_id {
+        52 => Some("tailscale"),
+        253 => Some("default"),
+        254 => Some("main"),
+        255 => Some("local"),
+        51820 => Some("wg-quick"),
+        _ => None,
+    }
+}
+
 fn check_conflicts_readonly(
     ns_handle: Option<&te_common::NetnsHandle>,
     cfg: Option<&AgentConfig>,
@@ -1011,16 +1037,60 @@ fn check_conflicts_readonly(
                 check_protos.push(fa.route_proto);
             }
         }
+        // Check configured policy/probe/flex tables against common host tables (e.g. 51820 wg-quick).
+        let mut cfg_tables = Vec::new();
+        for p in &c.policies {
+            cfg_tables.push(p.table_id);
+            if let Some(pt) = p.primary_probe_table {
+                cfg_tables.push(pt);
+            }
+            if let Some(bt) = p.backup_probe_table {
+                cfg_tables.push(bt);
+            }
+        }
+        for fa in &c.flex_algos {
+            cfg_tables.push(fa.table_id);
+        }
+        for tid in cfg_tables {
+            if let Some(ext) = well_known_external_table_name(tid) {
+                warns.push(format!(
+                    "configured table_id {tid} collides with well-known external table '{ext}'"
+                ));
+            }
+        }
     }
     for &p in &check_protos {
         if let Some(name) = proto_names.get(&p) {
-            warns.push(format!("route_proto {p} is already named '{name}' in /etc/iproute2/rt_protos"));
+            warns.push(format!("route_proto {p} is already named '{name}' in iproute2 rt_protos"));
         }
     }
 
-    // 2. Host tailscale0 presence (read-only informational note).
+    // 2. Host root-netns underlay coexistence & sysctl awareness (strictly read-only).
     if Path::new("/sys/class/net/tailscale0").exists() {
-        notes.push("host tailscale0 detected (Veer stays isolated in target netns)".to_string());
+        notes.push("host tailscale0 detected (isolated netns keeps Veer separate)".to_string());
+    }
+    if Path::new("/sys/class/net/docker0").exists() {
+        notes.push("host docker0 detected (note: Docker FORWARD DROP applies in root netns)".to_string());
+    }
+    if Path::new("/run/systemd/netif/state").exists() {
+        notes.push("host systemd-networkd active (ManageForeignRoutes=no recommended if sharing host tables)".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rp) = std::fs::read_to_string("/proc/sys/net/ipv4/conf/all/rp_filter") {
+            if rp.trim() == "1" {
+                notes.push("host ipv4.conf.all.rp_filter=1 (strict RPF can drop asymmetric underlay return traffic on multi-homed hosts)".to_string());
+            }
+        }
+        let fwd6 = std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding")
+            .ok()
+            .map(|s| s.trim().to_string());
+        let ra6 = std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/accept_ra")
+            .ok()
+            .map(|s| s.trim().to_string());
+        if fwd6.as_deref() == Some("1") && ra6.as_deref() == Some("1") {
+            notes.push("host ipv6 forwarding=1 with accept_ra=1 (use accept_ra=2 on RA-provisioned cloud VPSes)".to_string());
+        }
     }
 
     // 3. Non-destructive TCP bindability check for metrics_bind if config provided.
@@ -1039,7 +1109,8 @@ fn check_conflicts_readonly(
         }
     }
 
-    // 4. Inside verified netns: inspect existing proto-owned routes/rules and pref 790..=899 rules.
+    // 4. Inside verified netns: inspect existing proto-owned routes and foreign rules across all
+    // Veer priority bands (v4: 500..=798 S-BFD & 800..=901 Color; v6: 100..=101 SID & 110..=237 Flex).
     #[cfg(target_os = "linux")]
     if let Some(ns) = ns_handle {
         let route_proto = cfg.map(|c| c.route_proto).unwrap_or(199);
@@ -1056,7 +1127,7 @@ fn check_conflicts_readonly(
                     .iter()
                     .filter_map(|r| {
                         let pref = r.priority?;
-                        if (790..=899).contains(&pref) && r.proto != route_proto {
+                        if is_veer_v4_rule_pref(pref) && !check_protos.contains(&r.proto) {
                             Some(pref)
                         } else {
                             None
@@ -1065,9 +1136,29 @@ fn check_conflicts_readonly(
                     .collect();
                 if !foreign.is_empty() {
                     warns.push(format!(
-                        "foreign IPv4 policy rules occupy Veer pref band 790..=899 in '{}': {:?}",
+                        "foreign IPv4 policy rules occupy Veer pref bands (500..=798, 800..=901) in '{}': {:?}",
                         ns.name(),
                         foreign
+                    ));
+                }
+            }
+            if let Ok(rules6) = prog.dump_rules(te_dataplane::AF_INET6_NL, None) {
+                let foreign6: Vec<u32> = rules6
+                    .iter()
+                    .filter_map(|r| {
+                        let pref = r.priority?;
+                        if is_veer_v6_rule_pref(pref) && !check_protos.contains(&r.proto) {
+                            Some(pref)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !foreign6.is_empty() {
+                    warns.push(format!(
+                        "foreign IPv6 policy rules occupy Veer pref bands (100..=101, 110..=237) in '{}': {:?}",
+                        ns.name(),
+                        foreign6
                     ));
                 }
             }
@@ -1318,5 +1409,26 @@ mod tests {
         assert_eq!(summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Skip)]).exit_code, 0);
         assert_eq!(summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Warn)]).exit_code, 2);
         assert_eq!(summarize_checks(&[mk(CheckStatus::Warn), mk(CheckStatus::Fail)]).exit_code, 1);
+    }
+
+    #[test]
+    fn rule_pref_bands_and_external_table_detection() {
+        assert!(is_veer_v4_rule_pref(500));
+        assert!(is_veer_v4_rule_pref(798));
+        assert!(!is_veer_v4_rule_pref(799));
+        assert!(is_veer_v4_rule_pref(800));
+        assert!(is_veer_v4_rule_pref(901));
+        assert!(!is_veer_v4_rule_pref(902));
+
+        assert!(is_veer_v6_rule_pref(100));
+        assert!(is_veer_v6_rule_pref(101));
+        assert!(!is_veer_v6_rule_pref(105));
+        assert!(is_veer_v6_rule_pref(110));
+        assert!(is_veer_v6_rule_pref(237));
+        assert!(!is_veer_v6_rule_pref(238));
+
+        assert_eq!(well_known_external_table_name(51820), Some("wg-quick"));
+        assert_eq!(well_known_external_table_name(52), Some("tailscale"));
+        assert_eq!(well_known_external_table_name(1010), None);
     }
 }
