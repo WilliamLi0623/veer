@@ -134,6 +134,16 @@ pub struct EndBpfStats {
     pub err: EndStat,
 }
 
+/// Result of a live `BPF_PROG_LOAD` + `BPF_LINK_CREATE(BPF_TCX_INGRESS)` probe inside an
+/// isolated anonymous network namespace (auto-destroyed on thread exit).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BpfTcxProbeReport {
+    pub prog_load_ok: bool,
+    pub tcx_link_ok: bool,
+    pub prog_load_err: Option<String>,
+    pub tcx_link_err: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct XdpTestRunResult {
     pub prog_pin: String,
@@ -322,11 +332,50 @@ mod imp {
     const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
     const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
     const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
+    const BPF_PROG_LOAD: libc::c_long = 5;
     const BPF_OBJ_GET: libc::c_long = 7;
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
     const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+    const BPF_LINK_CREATE: libc::c_long = 28;
+    const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+    const BPF_TCX_INGRESS: u32 = 46;
     const BPF_F_TEST_XDP_LIVE_FRAMES: u32 = 1 << 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfInsn {
+        code: u8,
+        regs: u8,
+        off: i16,
+        imm: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrProgLoad {
+        prog_type: u32,
+        insn_cnt: u32,
+        insns: u64,
+        license: u64,
+        log_level: u32,
+        log_size: u32,
+        log_buf: u64,
+        kern_version: u32,
+        prog_flags: u32,
+        prog_name: [u8; 16],
+        prog_ifindex: u32,
+        expected_attach_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrLinkCreate {
+        prog_fd: u32,
+        target_ifindex: u32,
+        attach_type: u32,
+        flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -403,6 +452,8 @@ mod imp {
         map: BpfAttrMapElem,
         test: BpfAttrTestRun,
         batch: BpfAttrBatch,
+        prog_load: BpfAttrProgLoad,
+        link_create: BpfAttrLinkCreate,
         pad: [u8; 128],
     }
 
@@ -1180,6 +1231,143 @@ mod imp {
             data_out_head: pkt_out[..out_len].to_vec(),
         })
     }
+
+    /// Probes `BPF_PROG_LOAD` (minimal 2-instruction `SCHED_CLS`) and `BPF_LINK_CREATE(BPF_TCX_INGRESS)`
+    /// on `lo` inside a throwaway `unshare(CLONE_NEWNET)` thread (zero host or `/run/netns` traces).
+    pub fn probe_ebpf_tcx_in_anon_netns() -> Result<BpfTcxProbeReport, String> {
+        let handle = std::thread::spawn(move || -> Result<BpfTcxProbeReport, String> {
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return Err(format!(
+                    "unshare(CLONE_NEWNET) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut rep = BpfTcxProbeReport::default();
+            // Minimal valid SCHED_CLS program: r0 = 0 (TC_ACT_OK); exit.
+            let insns = [
+                BpfInsn {
+                    code: 0xb7,
+                    regs: 0,
+                    off: 0,
+                    imm: 0,
+                },
+                BpfInsn {
+                    code: 0x95,
+                    regs: 0,
+                    off: 0,
+                    imm: 0,
+                },
+            ];
+            let lic = b"MIT\0";
+            let mut name = [0u8; 16];
+            name[..11].copy_from_slice(b"veer_doctor");
+            let mut pattr = BpfAttr { pad: [0u8; 128] };
+            pattr.prog_load = BpfAttrProgLoad {
+                prog_type: BPF_PROG_TYPE_SCHED_CLS,
+                insn_cnt: insns.len() as u32,
+                insns: insns.as_ptr() as usize as u64,
+                license: lic.as_ptr() as usize as u64,
+                log_level: 0,
+                log_size: 0,
+                log_buf: 0,
+                kern_version: 0,
+                prog_flags: 0,
+                prog_name: name,
+                prog_ifindex: 0,
+                expected_attach_type: 0,
+            };
+            let pfd = match sys_bpf(BPF_PROG_LOAD, &mut pattr, std::mem::size_of::<BpfAttrProgLoad>()) {
+                Ok(fd) => {
+                    rep.prog_load_ok = true;
+                    BpfFd(fd as RawFd)
+                }
+                Err(e) => {
+                    rep.prog_load_err = Some(format!("BPF_PROG_LOAD(SCHED_CLS) failed: {e}"));
+                    return Ok(rep);
+                }
+            };
+
+            let lo_idx = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+            if lo_idx == 0 {
+                rep.tcx_link_err = Some("if_nametoindex(lo) failed in anon netns".to_string());
+                return Ok(rep);
+            }
+            let mut lattr = BpfAttr { pad: [0u8; 128] };
+            lattr.link_create = BpfAttrLinkCreate {
+                prog_fd: pfd.0 as u32,
+                target_ifindex: lo_idx,
+                attach_type: BPF_TCX_INGRESS,
+                flags: 0,
+            };
+            match sys_bpf(BPF_LINK_CREATE, &mut lattr, 64) {
+                Ok(lfd) => {
+                    let _link = BpfFd(lfd as RawFd);
+                    rep.tcx_link_ok = true;
+                }
+                Err(e) => {
+                    rep.tcx_link_err = Some(format!("BPF_LINK_CREATE(BPF_TCX_INGRESS) failed: {e}"));
+                }
+            }
+            Ok(rep)
+        });
+        handle
+            .join()
+            .map_err(|_| "ebpf tcx probe thread panicked".to_string())?
+    }
+
+    /// Checks pinned Stage 3 / End.BPF maps against expected kernel ABI via `BPF_OBJ_GET_INFO_BY_FD`.
+    pub fn verify_pinned_maps_abi(
+        pin_dir: Option<&str>,
+        end_bpf_pin: Option<&str>,
+    ) -> Vec<(String, Result<String, String>)> {
+        let mut out = Vec::new();
+        if let Some(dir) = pin_dir {
+            let checks: [(&str, u32, usize, usize); 5] = [
+                ("config_map", BPF_MAP_TYPE_ARRAY, 4, 4),
+                ("dscp_map", BPF_MAP_TYPE_ARRAY, 4, 4),
+                (
+                    "lpm_rules_v4",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV4Key>(),
+                    std::mem::size_of::<RuleVal>(),
+                ),
+                (
+                    "flow_rules",
+                    BPF_MAP_TYPE_HASH,
+                    std::mem::size_of::<FlowKey>(),
+                    std::mem::size_of::<RuleVal>(),
+                ),
+                (
+                    "color_stats",
+                    BPF_MAP_TYPE_PERCPU_ARRAY,
+                    4,
+                    std::mem::size_of::<PktStat>(),
+                ),
+            ];
+            for (name, mtype, ks, vs) in checks {
+                let p = map_path(dir, name);
+                let res = open_pinned_map_checked(&p, true, mtype, ks, vs)
+                    .map(|_| format!("ABI ok (type={mtype}, ks={ks}, vs={vs})"));
+                out.push((p, res));
+            }
+            let op = map_path(dir, "oif_stats");
+            let ores = open_oif_stats_any(dir)
+                .map(|(_, mt)| format!("ABI ok (type={mt}, vs={})", std::mem::size_of::<PktStat>()));
+            out.push((op, ores));
+        }
+        if let Some(ep) = end_bpf_pin {
+            let res = open_pinned_map_checked(
+                ep,
+                true,
+                BPF_MAP_TYPE_PERCPU_ARRAY,
+                4,
+                std::mem::size_of::<EndStat>(),
+            )
+            .map(|_| format!("ABI ok (type={BPF_MAP_TYPE_PERCPU_ARRAY}, ks=4, vs={})", std::mem::size_of::<EndStat>()));
+            out.push((ep.to_string(), res));
+        }
+        out
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1255,6 +1443,15 @@ mod imp {
         _live_frames: bool,
     ) -> Result<XdpTestRunResult, String> {
         Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn probe_ebpf_tcx_in_anon_netns() -> Result<BpfTcxProbeReport, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn verify_pinned_maps_abi(
+        _pin_dir: Option<&str>,
+        _end_bpf_pin: Option<&str>,
+    ) -> Vec<(String, Result<String, String>)> {
+        Vec::new()
     }
 }
 

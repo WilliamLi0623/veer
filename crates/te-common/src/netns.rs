@@ -163,6 +163,21 @@ mod imp {
             Some(self.identity)
         }
 
+        /// Internal constructor for a throwaway anonymous `unshare(CLONE_NEWNET)` probe handle.
+        #[doc(hidden)]
+        pub fn from_anon_fd_for_probe(file: File) -> Self {
+            let identity = stat_ns_fd(file.as_raw_fd(), "<anon>").unwrap_or(NetnsIdentity {
+                fs_type: NSFS_MAGIC,
+                dev: 0,
+                ino: 0,
+            });
+            Self {
+                name: "<anon>".to_string(),
+                file: Arc::new(file),
+                identity,
+            }
+        }
+
         /// Runs `f` on a dedicated OS thread after entering the pinned netns fd via `setns(CLONE_NEWNET)`.
         pub fn run<T, F>(&self, f: F) -> Result<T, String>
         where

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 mod correlator;
+mod doctor;
 mod llm;
 
 use correlator::{correlate_case, RcaCase};
@@ -111,6 +112,7 @@ fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
 
 fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
+    println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");
     println!("  wg     [--agent-url <http://127.0.0.1:9186> | --netns <ns> --iface <wg-if> [--show-endpoints]]");
@@ -120,6 +122,43 @@ fn print_veerctl_usage() {
     println!("  propose-tune --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
     println!("  test-guardrails --agent-url <http://host:port> (--token-env <VAR> | --token <tok>) [--lifecycle] [--wait-replay-s <sec>]");
     println!("  verify-k1 (--self-test | --input <topo.json>)");
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<doctor::DoctorOptions, String> {
+    let mut opts = doctor::DoctorOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-c" | "--config" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --config".to_string())?;
+                opts.config_path = Some(v.clone());
+                i += 2;
+            }
+            "--netns" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --netns".to_string())?;
+                opts.netns_override = Some(v.clone());
+                i += 2;
+            }
+            "--no-functional" => {
+                opts.no_functional = true;
+                i += 1;
+            }
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!("veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown doctor arg: {other}")),
+        }
+    }
+    Ok(opts)
 }
 
 fn fetch_and_print_endpoint(args: &[String], endpoint: &str) -> Result<(), String> {
@@ -351,6 +390,14 @@ fn main() -> Result<(), String> {
 
     if mode == CtlMode::Veerctl {
         match args[0].as_str() {
+            "doctor" => {
+                let opts = parse_doctor_args(&args[1..])?;
+                let code = doctor::run_doctor(&opts)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             "ebpf" => return te_ebpf::run_ebpf_cli(&args[1..]),
             "--pin-dir" => return te_ebpf::run_ebpf_cli(&args),
             "status" => return fetch_and_print_endpoint(&args[1..], "/v1/paths"),
@@ -648,5 +695,20 @@ mod tests {
         let (ok, detail) = grade_verdict(&unlabelled, &v);
         assert!(!ok, "cases missing ground_truth must not be graded as pass");
         assert!(detail.contains("missing ground_truth"));
+
+        let d_opts = parse_doctor_args(&[
+            "--config".to_string(),
+            "/etc/veer/veerd.toml".to_string(),
+            "--netns".to_string(),
+            "srv6-lab".to_string(),
+            "--no-functional".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(d_opts.config_path.as_deref(), Some("/etc/veer/veerd.toml"));
+        assert_eq!(d_opts.netns_override.as_deref(), Some("srv6-lab"));
+        assert!(d_opts.no_functional);
+        assert!(d_opts.json);
+        assert!(parse_doctor_args(&["--bogus".to_string()]).is_err());
     }
 }

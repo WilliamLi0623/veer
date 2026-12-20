@@ -9,8 +9,8 @@ pub use backends::{
 };
 pub use netlink::{
     check_observed_v4_route, check_observed_v6_route, encode_seg6_local_nlas,
-    parse_seg6_local_nlas, NetnsRouteProgrammer, ObservedRoute, ObservedRule, RouteKey,
-    AF_INET6_NL, AF_INET_NL,
+    parse_seg6_local_nlas, probe_kernel_features_in_anon_netns, KernelFeatureProbe,
+    NetnsRouteProgrammer, ObservedRoute, ObservedRule, RouteKey, AF_INET6_NL, AF_INET_NL,
 };
 pub use wg_netlink::{
     encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,

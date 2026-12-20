@@ -39,6 +39,8 @@ struct ParsedArgs {
     rollback: bool,
     probe_only: bool,
     so_timestamping: bool,
+    check_config: bool,
+    json: bool,
     used_default_veerd_cfg: bool,
 }
 
@@ -50,13 +52,13 @@ enum ParseOutcome {
 fn print_usage(mode: InvocationMode) {
     match mode {
         InvocationMode::LegacyProbe => {
-            println!("te-probe --config <path/to/probe.toml> [--so-timestamping]");
+            println!("te-probe --config <path/to/probe.toml> [--so-timestamping] [--check-config [--json]]");
         }
         InvocationMode::LegacyAgent => {
-            println!("te-agent --config <path/to/agent.toml> [--rollback]");
+            println!("te-agent --config <path/to/agent.toml> [--rollback] [--check-config [--json]]");
         }
         InvocationMode::Veerd => {
-            println!("veerd --config <path/to/veerd.toml> [--rollback] [--probe-only] [--so-timestamping]");
+            println!("veerd --config <path/to/veerd.toml> [--rollback] [--check-config [--json]] [--probe-only] [--so-timestamping]");
             println!("  (multi-call compat: symlink as te-agent or te-probe)");
         }
     }
@@ -67,6 +69,8 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
     let mut rollback = false;
     let mut probe_only = mode == InvocationMode::LegacyProbe;
     let mut so_timestamping = false;
+    let mut check_config = false;
+    let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -89,6 +93,14 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
                 so_timestamping = true;
                 i += 1;
             }
+            "--check-config" => {
+                check_config = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             "-V" | "--version" => {
                 let name = match mode {
                     InvocationMode::Veerd => "veerd",
@@ -108,6 +120,12 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
     if probe_only && rollback {
         return Err("--rollback is not supported with --probe-only".to_string());
     }
+    if check_config && rollback {
+        return Err("--check-config cannot be combined with --rollback".to_string());
+    }
+    if json && !check_config {
+        return Err("--json is only valid with --check-config".to_string());
+    }
     if so_timestamping && !probe_only {
         return Err("--so-timestamping is only valid with --probe-only (or te-probe)".to_string());
     }
@@ -124,8 +142,178 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
         rollback,
         probe_only,
         so_timestamping,
+        check_config,
+        json,
         used_default_veerd_cfg,
     }))
+}
+
+#[derive(serde::Serialize)]
+struct CheckConfigOutput {
+    ok: bool,
+    schema: &'static str,
+    config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    netns: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjacencies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flex_algos: Option<usize>,
+    warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct ValidatedCfgSummary {
+    node_id: u16,
+    node_name: String,
+    netns: String,
+    backend: Option<&'static str>,
+    adjacencies: usize,
+    policies: Option<usize>,
+    flex_algos: Option<usize>,
+    allow_nonzero_nf_hooks: bool,
+}
+
+fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
+    let schema = if probe_only { "probe" } else { "agent" };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut warnings = Vec::new();
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(config) {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o077) != 0 {
+            warnings.push(format!(
+                "config file permissions {:04o} are group/world accessible (recommend chmod 600)",
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    let res: Result<ValidatedCfgSummary, String> = if probe_only {
+        te_common::ProbeConfig::from_file(config).map(|c| ValidatedCfgSummary {
+            node_id: c.node_id.get(),
+            node_name: c.node_name,
+            netns: c.netns,
+            backend: None,
+            adjacencies: c.adjacencies.len(),
+            policies: None,
+            flex_algos: None,
+            allow_nonzero_nf_hooks: c.allow_nonzero_nf_hooks,
+        })
+    } else {
+        te_common::AgentConfig::from_file(config).map(|c| ValidatedCfgSummary {
+            node_id: c.probe.node_id.get(),
+            node_name: c.probe.node_name,
+            netns: c.probe.netns,
+            backend: Some(c.default_backend.as_str()),
+            adjacencies: c.probe.adjacencies.len(),
+            policies: Some(c.policies.len()),
+            flex_algos: Some(c.flex_algos.len()),
+            allow_nonzero_nf_hooks: c.probe.allow_nonzero_nf_hooks,
+        })
+    };
+
+    match res {
+        Ok(s) => {
+            #[cfg(target_os = "linux")]
+            match std::fs::read_to_string("/proc/sys/net/netfilter/nf_hooks_lwtunnel") {
+                Ok(raw) if raw.trim() != "0" && !s.allow_nonzero_nf_hooks => {
+                    return CheckConfigOutput {
+                        ok: false,
+                        schema,
+                        config: config.display().to_string(),
+                        node_id: Some(s.node_id),
+                        node_name: Some(s.node_name),
+                        netns: Some(s.netns),
+                        backend: s.backend,
+                        adjacencies: Some(s.adjacencies),
+                        policies: s.policies,
+                        flex_algos: s.flex_algos,
+                        warnings,
+                        error: Some(format!(
+                            "guardrail tripped: net.netfilter.nf_hooks_lwtunnel={}",
+                            raw.trim()
+                        )),
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    warnings.push(
+                        "net.netfilter.nf_hooks_lwtunnel not present (nf_conntrack not loaded)"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+            let _ = s.allow_nonzero_nf_hooks;
+            CheckConfigOutput {
+                ok: true,
+                schema,
+                config: config.display().to_string(),
+                node_id: Some(s.node_id),
+                node_name: Some(s.node_name),
+                netns: Some(s.netns),
+                backend: s.backend,
+                adjacencies: Some(s.adjacencies),
+                policies: s.policies,
+                flex_algos: s.flex_algos,
+                warnings,
+                error: None,
+            }
+        }
+        Err(err) => CheckConfigOutput {
+            ok: false,
+            schema,
+            config: config.display().to_string(),
+            node_id: None,
+            node_name: None,
+            netns: None,
+            backend: None,
+            adjacencies: None,
+            policies: None,
+            flex_algos: None,
+            warnings,
+            error: Some(err),
+        },
+    }
+}
+
+fn run_check_config(config: &Path, probe_only: bool, json: bool) -> Result<(), String> {
+    let out = check_config_report(config, probe_only);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        if !out.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if out.ok {
+        println!(
+            "CONFIG OK ({}): node={}({}) netns={} adjs={} policies={}",
+            out.schema,
+            out.node_id.unwrap_or(0),
+            out.node_name.as_deref().unwrap_or(""),
+            out.netns.as_deref().unwrap_or(""),
+            out.adjacencies.unwrap_or(0),
+            out.policies.unwrap_or(0),
+        );
+        for w in &out.warnings {
+            eprintln!("WARN: {w}");
+        }
+        Ok(())
+    } else {
+        Err(out.error.unwrap_or_else(|| "config validation failed".to_string()))
+    }
 }
 
 fn main() -> Result<(), String> {
@@ -137,6 +325,9 @@ fn main() -> Result<(), String> {
         ParseOutcome::ExitZero => return Ok(()),
         ParseOutcome::Run(p) => p,
     };
+    if parsed.check_config {
+        return run_check_config(&parsed.config, parsed.probe_only, parsed.json);
+    }
     if parsed.used_default_veerd_cfg
         && !parsed.config.exists()
         && Path::new("/etc/srv6-lab/agent.toml").exists()
@@ -272,5 +463,52 @@ mod tests {
             &["--probe-only".to_string(), "--rollback".to_string()]
         )
         .is_err());
+
+        assert!(parse_args_from(
+            InvocationMode::Veerd,
+            &["--check-config".to_string(), "--rollback".to_string()]
+        )
+        .is_err());
+        assert!(parse_args_from(InvocationMode::Veerd, &["--json".to_string()]).is_err());
+
+        let ParseOutcome::Run(cc) = parse_args_from(
+            InvocationMode::Veerd,
+            &[
+                "--config".to_string(),
+                "/tmp/a.toml".to_string(),
+                "--check-config".to_string(),
+                "--json".to_string(),
+            ],
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(cc.check_config);
+        assert!(cc.json);
+
+        // Validate real check_config_report on a valid and an invalid temp file.
+        let p_ok = std::env::temp_dir().join(format!("veer-chk-ok-{}.toml", std::process::id()));
+        let valid_toml = r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+adjacencies = []
+"#;
+        std::fs::write(&p_ok, valid_toml).unwrap();
+        let rep_ok = check_config_report(&p_ok, false);
+        assert!(rep_ok.ok, "expected ok, got {:?}", rep_ok.error);
+        assert_eq!(rep_ok.node_id, Some(1));
+        assert!(!serde_json::to_string(&rep_ok).unwrap().contains("01020304"));
+        let _ = std::fs::remove_file(&p_ok);
+
+        let p_bad = std::env::temp_dir().join(format!("veer-chk-bad-{}.toml", std::process::id()));
+        std::fs::write(&p_bad, "not valid toml = = =").unwrap();
+        let rep_bad = check_config_report(&p_bad, false);
+        assert!(!rep_bad.ok);
+        assert!(rep_bad.error.is_some());
+        let _ = std::fs::remove_file(&p_bad);
     }
 }
