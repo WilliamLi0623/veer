@@ -102,14 +102,34 @@ jobs:
           sudo install -m 0755 "${tmp}/nfpm" /usr/local/bin/nfpm
           nfpm --version
 
-      - name: Build .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz
+      - name: Build, sign, and verify .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           RELEASE: ${{ steps.meta.outputs.release }}
           NFPM_ARCH: ${{ matrix.nfpm_arch }}
           RUST_TARGET: ${{ matrix.rust_target }}
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_APK_PRIVATE_KEY: ${{ secrets.RELEASE_APK_PRIVATE_KEY }}
+          RELEASE_APK_PASSPHRASE: ${{ secrets.RELEASE_APK_PASSPHRASE }}
         run: |
           set -euo pipefail
+          for v in RELEASE_GPG_PRIVATE_KEY RELEASE_GPG_PASSPHRASE RELEASE_APK_PRIVATE_KEY RELEASE_APK_PASSPHRASE; do
+            if [[ -z "${!v}" ]]; then
+              echo "ERROR: mandatory signing secret '${v}' is missing or empty" >&2
+              exit 1
+            fi
+          done
+
+          umask 077
+          printf '%s' "$RELEASE_GPG_PRIVATE_KEY" > "${RUNNER_TEMP}/nfpm-gpg.key"
+          printf '%s' "$RELEASE_APK_PRIVATE_KEY" > "${RUNNER_TEMP}/nfpm-apk.rsa"
+          export NFPM_GPG_KEY_FILE="${RUNNER_TEMP}/nfpm-gpg.key"
+          export NFPM_APK_KEY_FILE="${RUNNER_TEMP}/nfpm-apk.rsa"
+          export NFPM_DEB_PASSPHRASE="$RELEASE_GPG_PASSPHRASE"
+          export NFPM_RPM_PASSPHRASE="$RELEASE_GPG_PASSPHRASE"
+          export NFPM_APK_PASSPHRASE="$RELEASE_APK_PASSPHRASE"
+
           mkdir -p dist dist-bin
           cp "target/${RUST_TARGET}/release/te-agent" \
              "target/${RUST_TARGET}/release/te-probe" \
@@ -122,7 +142,7 @@ jobs:
           rm -rf dist-bin
 
           stage="veer-${VERSION}-linux-${NFPM_ARCH}"
-          mkdir -p "dist/${stage}/bin" "dist/${stage}/ebpf" "dist/${stage}/systemd" "dist/${stage}/config"
+          mkdir -p "dist/${stage}/bin" "dist/${stage}/ebpf" "dist/${stage}/systemd" "dist/${stage}/config" "dist/${stage}/keys"
           cp "target/${RUST_TARGET}/release/te-agent" \
              "target/${RUST_TARGET}/release/te-probe" \
              "target/${RUST_TARGET}/release/te-ebpf-ctl" \
@@ -131,10 +151,28 @@ jobs:
           cp ebpf/*.bpf.o "dist/${stage}/ebpf/"
           cp packaging/systemd/*.service "dist/${stage}/systemd/"
           cp config/*.example.toml "dist/${stage}/config/"
+          cp packaging/keys/veer-release.asc packaging/keys/veer-release.rsa.pub "dist/${stage}/keys/"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${stage}/"
           tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
           rm -rf "dist/${stage}"
+
+          # Detached GPG signatures for Arch package (.sig) and source/binary tarball (.asc)
+          export GNUPGHOME="${RUNNER_TEMP}/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --import "${RUNNER_TEMP}/nfpm-gpg.key"
+          for pkg in dist/*.pkg.tar.zst; do
+            printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output "${pkg}.sig" "$pkg"
+          done
+          for tgz in dist/*.tar.gz; do
+            printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --armor --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output "${tgz}.asc" "$tgz"
+          done
           ls -lh dist/
+
+      - name: Clean up ephemeral signing keys
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/nfpm-gpg.key" "${RUNNER_TEMP}/nfpm-apk.rsa" "${RUNNER_TEMP}/gnupg"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -172,16 +210,43 @@ jobs:
             image: archlinux:base
             kind: arch
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/keys
+
       - uses: actions/download-artifact@v4
         with:
           name: dist-amd64
           path: dist
 
-      - name: Install, verify binaries/files, and uninstall in ${{ matrix.image }}
+      - name: Verify detached/embedded GPG signatures on host (.deb / .pkg.tar.zst)
+        if: matrix.kind == 'deb' || matrix.kind == 'arch'
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          gpg --batch --import packaging/keys/veer-release.asc
+          if [[ "${{ matrix.kind }}" == "deb" ]]; then
+            pkg="$(ls dist/*.deb)"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$GNUPGHOME" "$tmp"' EXIT
+            (cd "$tmp" && ar x "${OLDPWD}/${pkg}")
+            test -s "${tmp}/_gpgorigin"
+            cat "${tmp}/debian-binary" "${tmp}"/control.tar.* "${tmp}"/data.tar.* > "${tmp}/payload"
+            gpg --verify "${tmp}/_gpgorigin" "${tmp}/payload"
+            echo "DEB_SIGNATURE_VERIFIED: ${pkg}"
+          elif [[ "${{ matrix.kind }}" == "arch" ]]; then
+            pkg="$(ls dist/*.pkg.tar.zst)"
+            test -s "${pkg}.sig"
+            gpg --verify "${pkg}.sig" "$pkg"
+            echo "ARCH_SIGNATURE_VERIFIED: ${pkg}"
+          fi
+
+      - name: Verify signature, install, verify binaries/files, and uninstall in ${{ matrix.image }}
         run: |
           set -euo pipefail
           ls -lh dist/
-          docker run --rm -v "${PWD}/dist:/dist:ro" "${{ matrix.image }}" sh -eu -c '
+          docker run --rm -v "${PWD}/dist:/dist:ro" -v "${PWD}/packaging/keys:/keys:ro" "${{ matrix.image }}" sh -eu -c '
             verify() {
               for b in te-agent te-probe te-ebpf-ctl te-rca; do
                 test -x "/usr/bin/${b}"
@@ -208,6 +273,8 @@ jobs:
                 ;;
               rpm)
                 pkg=$(ls /dist/*.rpm)
+                rpm --import /keys/veer-release.asc
+                rpm --checksig "$pkg" | tee /dev/stderr | grep -q "digests signatures OK"
                 rpm -ivh "$pkg"
                 verify
                 test -f /usr/share/doc/veer/SELINUX.md
@@ -215,13 +282,19 @@ jobs:
                 ;;
               apk)
                 pkg=$(ls /dist/*.apk)
-                apk add --no-network --allow-untrusted "$pkg"
+                echo "APK signature members:"
+                tar -tzf "$pkg" 2>/dev/null | grep "^\.SIGN\.RSA\." || true
+                cp /keys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
+                apk add --no-network "$pkg"
                 verify
                 test -f /usr/share/doc/veer/SELINUX.md
                 apk del veer
                 ;;
               arch)
                 pkg=$(ls /dist/*.pkg.tar.zst)
+                pacman-key --init
+                pacman-key --add /keys/veer-release.asc
+                pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
                 pacman -U --noconfirm "$pkg"
                 verify
                 pacman -Ql veer | grep -q "/usr/share/doc/veer/SELINUX.md"
@@ -236,29 +309,57 @@ jobs:
     needs: [build, smoke-test]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            Cargo.toml
+            packaging/keys
+
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           path: release-dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Generate and sign SHA256SUMS
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
+          if [[ -z "$RELEASE_GPG_PRIVATE_KEY" || -z "$RELEASE_GPG_PASSPHRASE" ]]; then
+            echo "ERROR: mandatory GPG signing secrets missing" >&2
+            exit 1
+          fi
+          cp packaging/keys/veer-release.asc packaging/keys/veer-release.rsa.pub release-dist/
           cd release-dist
           sha256sum * > SHA256SUMS
+
+          export GNUPGHOME="${RUNNER_TEMP}/gnupg-publish"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          umask 077
+          printf '%s' "$RELEASE_GPG_PRIVATE_KEY" > "${RUNNER_TEMP}/pub-gpg.key"
+          printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --import "${RUNNER_TEMP}/pub-gpg.key"
+          printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --armor --pinentry-mode loopback --passphrase-fd 0 --detach-sign --output SHA256SUMS.asc SHA256SUMS
+
+          # Verify signature against repo public key in a clean keyring
+          verify_home="$(mktemp -d)"
+          trap 'rm -rf "$verify_home"' EXIT
+          GNUPGHOME="$verify_home" gpg --batch --import veer-release.asc
+          GNUPGHOME="$verify_home" gpg --verify SHA256SUMS.asc SHA256SUMS
           cat SHA256SUMS
+
+      - name: Clean up ephemeral publish signing keys
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/pub-gpg.key" "${RUNNER_TEMP}/gnupg-publish"
 
       - uses: actions/upload-artifact@v4
         with:
           name: veer-packages
           path: release-dist/*
           if-no-files-found: error
-
-      - uses: actions/checkout@v4
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
-        with:
-          sparse-checkout: Cargo.toml
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
