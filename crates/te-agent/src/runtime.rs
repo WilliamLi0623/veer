@@ -24,6 +24,7 @@ use crate::sbfd::{
     SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
 };
 use crate::shipper::spawn_event_shipper;
+use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV4};
 use std::path::PathBuf;
@@ -32,8 +33,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
-    AgentConfig, EdgeKey, EdgeLsaEntry, NodeId, NodeKeyCache, ObjectiveKind, ProbePacket, TeEvent,
-    LSA_CAP_FLEX_ALGO, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    AgentConfig, EdgeKey, EdgeLsaEntry, NatRole, NodeId, NodeKeyCache, ObjectiveKind, ProbePacket,
+    TeEvent, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -69,6 +71,15 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         NetnsRouteProgrammer::open(&cfg.probe.netns, cfg.route_proto, &cfg.sr_dev, &nl_ifaces)?;
 
     if rollback_mode {
+        if let Some(ref state_path) = cfg.wg_state_path {
+            match WgNatRuntime::rollback_saved_endpoints(&cfg.probe.netns, state_path) {
+                Ok(n) if n > 0 => {
+                    println!("rollback complete: restored {n} WireGuard peer endpoints from {state_path}");
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("WARN WireGuard endpoint rollback failed: {e}"),
+            }
+        }
         let mut protos = vec![cfg.route_proto];
         for fa in &cfg.flex_algos {
             if !protos.contains(&fa.route_proto) {
@@ -332,7 +343,26 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
         let mut flex_rt = FlexAlgoRuntime::new(&cfg);
         let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
-        let lsa_caps: u8 = if cfg.flex_algos.is_empty() { 0 } else { LSA_CAP_FLEX_ALGO };
+        let mut wg_nat = WgNatRuntime::new(&cfg);
+        let mut wg_nudge_peers: Vec<NodeId> = Vec::new();
+        let mut wg_client: Option<te_dataplane::WgNetlinkClient> = if cfg.nat_role != NatRole::Disabled {
+            match te_dataplane::WgNetlinkClient::open(&cfg.probe.netns) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("WARN WireGuard genl unavailable (NAT traversal disabled): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let allow_full_wg_ip = cfg
+            .probe
+            .metrics_bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sa| sa.ip().is_loopback());
+        let lsa_caps: u8 = (if cfg.flex_algos.is_empty() { 0 } else { LSA_CAP_FLEX_ALGO })
+            | (if cfg.nat_role == NatRole::Disabled { 0 } else { LSA_CAP_WG_NAT });
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -737,6 +767,9 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             adj_sockets: &adj_sockets,
                             lsa_db: &mut lsa_db,
                             flex_rt: &mut flex_rt,
+                            wg_nat: &mut wg_nat,
+                            wg_client: wg_client.as_mut(),
+                            wg_nudge_peers: &mut wg_nudge_peers,
                             topology_gen: &mut topology_gen,
                             last_graph: &mut last_graph,
                             policies: &mut policies,
@@ -749,6 +782,26 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             events_gen: &mut events_gen,
                         };
                         handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
+                    }
+                    for peer_id in wg_nudge_peers.drain(..) {
+                        if let Some(adj) = adj_map.get(&peer_id) {
+                            let pkt = ProbePacket {
+                                flags: 0,
+                                src: cfg.probe.node_id,
+                                dst: adj.peer_id,
+                                boot_epoch,
+                                seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                tx_mono_raw_ns: mono_raw_ns(),
+                                echo_peer_epoch: 0,
+                                echo_seq: 0,
+                                echo_dwell_ns: 0,
+                            };
+                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                                let _ = adj_sockets[&peer_id]
+                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                    .await;
+                            }
+                        }
                     }
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
@@ -1073,6 +1126,9 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         adj_sockets: &adj_sockets,
                         lsa_db: &mut lsa_db,
                         flex_rt: &mut flex_rt,
+                        wg_nat: &mut wg_nat,
+                        wg_client: wg_client.as_mut(),
+                        wg_nudge_peers: &mut wg_nudge_peers,
                         topology_gen: &mut topology_gen,
                         last_graph: &mut last_graph,
                         policies: &mut policies,
@@ -1085,6 +1141,26 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         events_gen: &mut events_gen,
                     };
                     handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
+                    for peer_id in wg_nudge_peers.drain(..) {
+                        if let Some(adj) = adj_map.get(&peer_id) {
+                            let pkt = ProbePacket {
+                                flags: 0,
+                                src: cfg.probe.node_id,
+                                dst: adj.peer_id,
+                                boot_epoch,
+                                seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                tx_mono_raw_ns: mono_raw_ns(),
+                                echo_peer_epoch: 0,
+                                echo_seq: 0,
+                                echo_dwell_ns: 0,
+                            };
+                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                                let _ = adj_sockets[&peer_id]
+                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                    .await;
+                            }
+                        }
+                    }
                 }
                 _ = sbfd_tick.tick() => {
                     let now_u = mono_raw_ns().max(0) as u64;
@@ -1476,6 +1552,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let mono_s = (now_ns / 1_000_000_000).max(0) as u64;
                     lsa_db.expire(now_ns);
                     flex_rt.expire(now_ns);
+                    wg_nat.expire(now_ns);
 
                     if startup_ticks.is_multiple_of(30) {
                         nf_frozen = check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks).is_err();
@@ -2035,6 +2112,58 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         last_flex_snaps = flex_snaps;
                     }
 
+                    if cfg.nat_role != NatRole::Disabled {
+                        let mut wg_out = Vec::new();
+                        if cfg.nat_role == NatRole::StaticPublic {
+                            if let Some(ref mut client) = wg_client {
+                                wg_out.extend(wg_nat.poll_reflector_observations(
+                                    &cfg,
+                                    client,
+                                    boot_epoch,
+                                    &my_auth_key,
+                                    mono_s,
+                                ));
+                            }
+                        }
+                        let (punch_out, nudge_peers) = wg_nat.evaluate_and_act(
+                            &cfg,
+                            &lsa_db,
+                            wg_client.as_mut(),
+                            boot_epoch,
+                            &my_auth_key,
+                            allow_full_wg_ip,
+                            mono_s,
+                        );
+                        wg_out.extend(punch_out);
+                        for wire in wg_out {
+                            for adj in &cfg.probe.adjacencies {
+                                let _ = adj_sockets[&adj.peer_id]
+                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                    .await;
+                            }
+                        }
+                        for peer_id in nudge_peers {
+                            if let Some(adj) = adj_map.get(&peer_id) {
+                                let pkt = ProbePacket {
+                                    flags: 0,
+                                    src: cfg.probe.node_id,
+                                    dst: adj.peer_id,
+                                    boot_epoch,
+                                    seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                    tx_mono_raw_ns: mono_raw_ns(),
+                                    echo_peer_epoch: 0,
+                                    echo_seq: 0,
+                                    echo_dwell_ns: 0,
+                                };
+                                if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                                    let _ = adj_sockets[&peer_id]
+                                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+
                     timings_us.netlink = t_nl_start.elapsed().as_micros() as u64;
                     let t_ebpf_start = Instant::now();
                     // P0-7: Refresh cached eBPF counters every 5 s via persistent FDs (EbpfReader).
@@ -2156,6 +2285,10 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         prometheus_local_edges_only: cfg.prometheus_local_edges_only,
                         shadow_risk_scores,
                         flex_dataplane_errors: flex_rt.dataplane_errors,
+                        wg_punch_attempts: wg_nat.punch_attempts,
+                        wg_punch_success: wg_nat.punch_success,
+                        wg_endpoint_updates: wg_nat.endpoint_updates,
+                        wg_netlink_errors: wg_nat.netlink_errors,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap().publish(ApiSnapshot {
@@ -2168,6 +2301,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         ebpf: ebpf_snap,
                         coords: cfg.node_coords.clone(),
                         flex_algos: last_flex_snaps.clone(),
+                        wg_peers: wg_nat.last_snapshots.clone(),
                     });
                     timings_us.render = t_pub_start.elapsed().as_micros() as u64;
                 }

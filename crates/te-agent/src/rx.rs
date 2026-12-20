@@ -3,13 +3,16 @@ use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
 use crate::shipper::EventShipperHandle;
+use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use te_common::{
-    decode_packet_with_cache, decrement_edge_attr_ttl_in_place, decrement_lsa_ttl_in_place,
-    encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache,
-    ObjectiveKind, Packet, TeEvent, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    decode_packet_with_cache, decrement_edge_attr_ttl_in_place,
+    decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
+    decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey,
+    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, LSA_FLAG_IFACE_DOWN,
+    LSA_FLAG_LINK_DOWN,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
@@ -36,6 +39,9 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) adj_sockets: &'a BTreeMap<NodeId, Arc<UdpSocket>>,
     pub(crate) lsa_db: &'a mut LsaDb,
     pub(crate) flex_rt: &'a mut FlexAlgoRuntime,
+    pub(crate) wg_nat: &'a mut WgNatRuntime,
+    pub(crate) wg_client: Option<&'a mut te_dataplane::WgNetlinkClient>,
+    pub(crate) wg_nudge_peers: &'a mut Vec<NodeId>,
     pub(crate) topology_gen: &'a mut u64,
     pub(crate) last_graph: &'a mut TopologyGraph,
     pub(crate) policies: &'a mut [PolicyRuntime],
@@ -286,6 +292,75 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != ea.origin {
+                        let _ = ctx.adj_sockets[&adj.peer_id]
+                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                            .await;
+                    }
+                }
+            }
+        }
+        Packet::EndpointObserve(eo) => {
+            if eo.origin == ctx.cfg.probe.node_id {
+                return;
+            }
+            if !ctx.wg_nat.accept_observe(&eo, rx_ns) {
+                return;
+            }
+            let mut fwd = data;
+            if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
+                for adj in &ctx.cfg.probe.adjacencies {
+                    if adj.peer_id != from_peer && adj.peer_id != eo.origin {
+                        let _ = ctx.adj_sockets[&adj.peer_id]
+                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                            .await;
+                    }
+                }
+            }
+        }
+        Packet::PunchCoord(pc) => {
+            if pc.origin == ctx.cfg.probe.node_id {
+                return;
+            }
+            if !ctx.wg_nat.accept_punch_coord(&pc, rx_ns) {
+                return;
+            }
+            if pc.dst_node == ctx.cfg.probe.node_id {
+                let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
+                if let Some(ref mut client) = ctx.wg_client {
+                    let kernel_hs_age = ctx
+                        .cfg
+                        .probe
+                        .adjacencies
+                        .iter()
+                        .find(|a| a.peer_id == pc.origin)
+                        .and_then(|a| {
+                            let pk = te_common::parse_wg_key_32(a.wg_public_key.as_deref()?).ok()?;
+                            client
+                                .get_device(&a.iface)
+                                .ok()?
+                                .peers
+                                .get(&pk)?
+                                .last_handshake_age_s
+                        });
+                    if let Some((ifname, pk, ep)) =
+                        ctx.wg_nat
+                            .validate_inbound_punch(ctx.cfg, &pc, kernel_hs_age, mono_s)
+                    {
+                        match client.set_peer_endpoint(&ifname, &pk, ep) {
+                            Ok(()) => {
+                                ctx.wg_nat.endpoint_updates += 1;
+                                ctx.wg_nudge_peers.push(pc.origin);
+                            }
+                            Err(_) => ctx.wg_nat.netlink_errors += 1,
+                        }
+                    }
+                }
+                return;
+            }
+            let mut fwd = data;
+            if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
+                for adj in &ctx.cfg.probe.adjacencies {
+                    if adj.peer_id != from_peer && adj.peer_id != pc.origin {
                         let _ = ctx.adj_sockets[&adj.peer_id]
                             .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
                             .await;

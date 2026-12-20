@@ -796,6 +796,8 @@ mod tests {
                 srlg_ids: Vec::new(),
                 local_addr6: Some("fe80::1".parse().unwrap()),
                 remote_addr6: Some("fe80::2".parse().unwrap()),
+                wg_public_key: None,
+                peer_nat_role: te_common::NatRole::Disabled,
             },
             AdjConfig {
                 peer_id: NodeId::new(3).unwrap(),
@@ -810,6 +812,8 @@ mod tests {
                 srlg_ids: Vec::new(),
                 local_addr6: Some("fe80::1".parse().unwrap()),
                 remote_addr6: Some("fe80::3".parse().unwrap()),
+                wg_public_key: None,
+                peer_nat_role: te_common::NatRole::Disabled,
             },
         ];
         let _ = ProbeConfig::from_file;

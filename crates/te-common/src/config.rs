@@ -53,6 +53,15 @@ impl fmt::Debug for ProbeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum NatRole {
+    #[default]
+    Disabled,
+    StaticPublic,
+    NatDynamic,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdjConfig {
@@ -77,6 +86,12 @@ pub struct AdjConfig {
     /// Optional peer IPv6 link address on the adjacency interface (used for Flex-Algo `End.X` / `via <gw>`).
     #[serde(default)]
     pub remote_addr6: Option<Ipv6Addr>,
+    /// Optional WireGuard public key (64-char hex or 44-char standard base64) for NAT traversal.
+    #[serde(default)]
+    pub wg_public_key: Option<String>,
+    /// Peer NAT role; only `nat-dynamic` peers with `wg_public_key` may ever be updated via genl.
+    #[serde(default)]
+    pub peer_nat_role: NatRole,
 }
 
 fn default_netns() -> String {
@@ -167,6 +182,7 @@ impl ProbeConfig {
             ));
         }
         let mut peers = BTreeSet::new();
+        let mut iface_pubkeys: BTreeSet<(String, [u8; 32])> = BTreeSet::new();
         for adj in &self.adjacencies {
             if !valid_ident_name(&adj.iface, 15) {
                 return Err(format!("invalid iface name '{}'", adj.iface));
@@ -176,6 +192,15 @@ impl ProbeConfig {
             }
             if !peers.insert(adj.peer_id) {
                 return Err(format!("duplicate adjacency for peer {}", adj.peer_id));
+            }
+            if let Some(ref pk_str) = adj.wg_public_key {
+                let pk = parse_wg_key_32(pk_str)?;
+                if !iface_pubkeys.insert((adj.iface.clone(), pk)) {
+                    return Err(format!(
+                        "duplicate wg_public_key on iface '{}' (peer {})",
+                        adj.iface, adj.peer_id
+                    ));
+                }
             }
             // Enforce <= 9000 to match UDP MTU probe wire bound (Mythos Stage 1 M3)
             if adj.configured_mtu < 1280 || adj.configured_mtu > 9000 {
@@ -219,6 +244,62 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Parses a 32-byte WireGuard key in either 64-char hex or standard 44-char base64 (`...=`).
+pub fn parse_wg_key_32(raw: &str) -> Result<[u8; 32], String> {
+    let s = raw.trim();
+    if s.len() == 64 {
+        return parse_hex_32(s);
+    }
+    if s.len() != 44 || !s.ends_with('=') {
+        return Err(format!(
+            "wg_public_key must be 64 hex chars or 44 base64 chars, got len {}",
+            s.len()
+        ));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    let mut o = 0usize;
+    for chunk in bytes[..40].as_chunks::<4>().0 {
+        let a = b64_val(chunk[0]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+        let b = b64_val(chunk[1]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+        let c = b64_val(chunk[2]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+        let d = b64_val(chunk[3]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+        out[o] = (a << 2) | (b >> 4);
+        out[o + 1] = ((b & 0x0f) << 4) | (c >> 2);
+        out[o + 2] = ((c & 0x03) << 6) | d;
+        o += 3;
+    }
+    let a = b64_val(bytes[40]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+    let b = b64_val(bytes[41]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+    let c = b64_val(bytes[42]).ok_or_else(|| "invalid base64 in wg_public_key".to_string())?;
+    if (c & 0x03) != 0 {
+        return Err("non-zero trailing padding bits in wg_public_key".to_string());
+    }
+    out[30] = (a << 2) | (b >> 4);
+    out[31] = ((b & 0x0f) << 4) | (c >> 2);
+    Ok(out)
+}
+
+/// Computes a compact 16-byte BLAKE3 digest of a WireGuard public key for control-plane binding.
+pub fn wg_pubkey_hash16(pubkey: &[u8; 32]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key("veer/v2/wg-pubkey-hash");
+    h.update(pubkey);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
 }
 
 #[cfg(test)]
@@ -274,5 +355,17 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         .unwrap()
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn parse_wg_key_hex_and_base64() {
+        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let k_hex = parse_wg_key_32(hex).unwrap();
+        let k_b64 = parse_wg_key_32(b64).unwrap();
+        assert_eq!(k_hex, k_b64);
+        assert_eq!(wg_pubkey_hash16(&k_hex), wg_pubkey_hash16(&k_b64));
+        assert!(parse_wg_key_32("not-a-valid-key").is_err());
+        assert!(parse_wg_key_32("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=").is_err());
     }
 }
