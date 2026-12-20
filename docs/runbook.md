@@ -4,9 +4,10 @@
 
 All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly inside isolated **`netns: srv6-lab`** (with isolated test client netns `srv6-client` and optional transit service-chain netns `srv6-sc`). All agent-owned routes and policy rules use custom unassigned protocol **`proto 199`**.
 
-- **Hard Isolation Guardrails**:
+- **Isolation Guardrails (`v0.3.0`)**:
+  - `v0.3.0` runs strictly inside an identity-verified isolated network namespace (`NSFS_MAGIC` + non-root `(dev, ino)`) with `WriteMode::Apply(WriteScope)` restricting netlink mutations to Veer's own configured `route_proto` IDs (and optional `RTPROT_STATIC` IPv6 `/48` locators). Host netns execution is disabled in `v0.3.0`; explicit opt-in underlay split (for Multi-WAN) is planned for `v0.4.0` behind `WriteScope` and SID ingress ACL guardrails.
   - Never modify existing host routing namespaces, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
-  - Never attach the archived experimental `ebpf/experimental/te_wg_obfs_proto.bpf.o` prototype to physical NICs or production WireGuard ports.
+  - Never attach the archived experimental `ebpf/experimental/te_wg_obfs_proto.bpf.o` prototype to physical NICs or production WireGuard ports (Veer remains transport-agnostic at L3).
 
 ## 2. Deployment & Upgrades
 

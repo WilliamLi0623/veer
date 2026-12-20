@@ -100,15 +100,32 @@ trap cleanup_all EXIT
 
 snapshot_root_netns() {
   local out="$1"
+  local ignore_protos="${IGNORE_ROOT_PROTOS:-}"
   {
     echo "=== ip route ==="
-    ip route show table all | sort
+    if [[ -n "$ignore_protos" ]]; then
+      ip route show table all | grep -vE "proto (${ignore_protos//,/|})([[:space:]]|$)" | sort
+    else
+      ip route show table all | sort
+    fi
     echo "=== ip -6 route ==="
-    ip -6 route show table all | sort
+    if [[ -n "$ignore_protos" ]]; then
+      ip -6 route show table all | grep -vE "proto (${ignore_protos//,/|})([[:space:]]|$)" | sort
+    else
+      ip -6 route show table all | sort
+    fi
     echo "=== ip rule ==="
-    ip rule show
+    if [[ -n "$ignore_protos" ]]; then
+      ip -d rule show | grep -vE "proto (${ignore_protos//,/|})([[:space:]]|$)"
+    else
+      ip rule show
+    fi
     echo "=== ip -6 rule ==="
-    ip -6 rule show
+    if [[ -n "$ignore_protos" ]]; then
+      ip -d -6 rule show | grep -vE "proto (${ignore_protos//,/|})([[:space:]]|$)"
+    else
+      ip -6 rule show
+    fi
     echo "=== nft ruleset (stateless) ==="
     nft -s list ruleset 2>/dev/null || true
     echo "=== nf_hooks_lwtunnel ==="

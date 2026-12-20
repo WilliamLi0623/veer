@@ -8,10 +8,10 @@ pub use backends::{
     Srv6FullBackend, Srv6UsidBackend,
 };
 pub use netlink::{
-    check_observed_v4_route, check_observed_v6_route, encode_seg6_local_nlas,
-    is_mutating_rtnetlink_msg, parse_seg6_local_nlas, probe_kernel_features_in_anon_netns,
-    KernelFeatureProbe, NetnsRouteProgrammer, ObservedRoute, ObservedRule, RouteKey, WriteMode,
-    AF_INET6_NL, AF_INET_NL,
+    check_observed_v4_route, check_observed_v6_route, check_rtnetlink_write_allowed,
+    encode_seg6_local_nlas, is_mutating_rtnetlink_msg, parse_seg6_local_nlas,
+    probe_kernel_features_in_anon_netns, KernelFeatureProbe, NetnsRouteProgrammer, ObservedRoute,
+    ObservedRule, RouteKey, WriteMode, WriteScope, AF_INET6_NL, AF_INET_NL,
 };
 pub use wg_netlink::{
     encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,

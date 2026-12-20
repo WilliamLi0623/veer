@@ -674,6 +674,12 @@ pub(crate) fn run_agent(
             nl_ifaces.push(m.iface.clone());
         }
     }
+    let mut allowed_write_protos = vec![cfg.route_proto];
+    for fa in &cfg.flex_algos {
+        if !allowed_write_protos.contains(&fa.route_proto) {
+            allowed_write_protos.push(fa.route_proto);
+        }
+    }
     let mut programmer = if rollback_mode || allow_writes {
         let mut p = NetnsRouteProgrammer::open_with_handle(
             ns_handle.clone(),
@@ -681,7 +687,10 @@ pub(crate) fn run_agent(
             &cfg.sr_dev,
             &nl_ifaces,
         )?;
-        p.set_write_mode(WriteMode::Apply, Arc::clone(&write_blocked_total));
+        p.set_write_mode(
+            WriteMode::apply_scoped(allowed_write_protos.clone(), cfg.manage_locator_routes),
+            Arc::clone(&write_blocked_total),
+        );
         p
     } else {
         NetnsRouteProgrammer::open_readonly_with_handle(
