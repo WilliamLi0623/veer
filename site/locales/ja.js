@@ -17,9 +17,9 @@ window.VEER_LOCALES['ja'] = {
   "lang.label": "言語",
 
   "hero.title": "時刻同期なしで、片道遅延に基づいてルーティング。",
-  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、クロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。エージェントは <code>x86_64</code> で <span class=\"num\">1.66&nbsp;MiB</span> の静的バイナリです。",
+  "hero.lede": "<span translate=\"no\">veer</span> は Linux カーネルネイティブの SRv6 トラフィックエンジニアリングデーモンです。各リンクを方向ごとに個別に測定し、クロックオフセットを数学的に相殺し、ヘッドエンドから Color ごとにトラフィックを誘導します。エージェントは <span class=\"num\">2&nbsp;MB</span> 未満の静的バイナリです。",
   "hero.cta.sim": "経路シミュレーターを試す",
-  "hero.cta.qs": "クイックスタートを読む",
+  "hero.cta.qs": "クイックスタート",
   "hero.cta.gh": "GitHub でソースを見る",
   "spec.license.k": "ライセンス",
   "spec.kernel.k": "カーネル",

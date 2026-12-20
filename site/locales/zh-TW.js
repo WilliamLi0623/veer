@@ -17,9 +17,9 @@ window.VEER_LOCALES['zh-TW'] = {
   "lang.label": "語言",
 
   "hero.title": "依單向延遲路由，無需時鐘同步。",
-  "hero.lede": "<span translate=\"no\">veer</span> 是原生於 Linux 核心的 SRv6 流量工程常駐程式。它分別量測每條鏈路的每個方向，以數學方式消去時鐘偏移，並由頭端依 Color 導引流量。代理程式在 <code>x86_64</code> 上是 <span class=\"num\">1.66&nbsp;MiB</span> 的靜態執行檔。",
+  "hero.lede": "<span translate=\"no\">veer</span> 是原生於 Linux 核心的 SRv6 流量工程常駐程式。它分別量測每條鏈路的每個方向，以數學方式消去時鐘偏移，並由頭端依 Color 導引流量。代理程式為不到 <span class=\"num\">2&nbsp;MB</span> 的靜態執行檔。",
   "hero.cta.sim": "試用路徑模擬器",
-  "hero.cta.qs": "閱讀快速入門",
+  "hero.cta.qs": "快速開始",
   "hero.cta.gh": "在 GitHub 檢視原始碼",
   "spec.license.k": "授權",
   "spec.kernel.k": "核心",
