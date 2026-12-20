@@ -212,19 +212,19 @@ jobs:
             image: debian:12-slim
             kind: deb
           - name: Debian 13
-            image: debian:trixie-slim
+            image: debian:13-slim
             kind: deb
-          - name: Ubuntu 24.04
-            image: ubuntu:24.04
+          - name: Ubuntu 26.04
+            image: ubuntu:26.04
             kind: deb
-          - name: Rocky Linux 9
-            image: rockylinux:9
+          - name: Rocky Linux 10
+            image: rockylinux/rockylinux:10
             kind: rpm
-          - name: Fedora 41
-            image: fedora:41
+          - name: Fedora 45
+            image: fedora:45
             kind: rpm
-          - name: Alpine 3.21
-            image: alpine:3.21
+          - name: Alpine 3.25
+            image: alpine:3.25
             kind: apk
           - name: Arch Linux
             image: archlinux:base
@@ -555,8 +555,8 @@ jobs:
             sleep 0.25
           done
 
-          echo "--- APT via install.sh (Debian 12) ---"
-          docker run --rm --network host debian:12-slim sh -eu -c '
+          echo "--- APT via install.sh (Debian 13) ---"
+          docker run --rm --network host debian:13-slim sh -eu -c '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
@@ -566,8 +566,8 @@ jobs:
             echo "APT_REPO_OK"
           '
 
-          echo "--- DNF via install.sh (Rocky Linux 9) ---"
-          docker run --rm --network host rockylinux:9 sh -eu -c '
+          echo "--- DNF via install.sh (Rocky Linux 10) ---"
+          docker run --rm --network host rockylinux/rockylinux:10 sh -eu -c '
             curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version
             veerctl --version
@@ -575,8 +575,8 @@ jobs:
             echo "DNF_REPO_OK"
           '
 
-          echo "--- APK via install.sh (Alpine 3.21, no --allow-untrusted) ---"
-          docker run --rm --network host alpine:3.21 sh -eu -c '
+          echo "--- APK via install.sh (Alpine 3.25, no --allow-untrusted) ---"
+          docker run --rm --network host alpine:3.25 sh -eu -c '
             wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
             veerd --version
             veerctl --version

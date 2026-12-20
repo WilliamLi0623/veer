@@ -100,7 +100,7 @@ if [[ -f "${DIST_DIR}/SHA256SUMS.asc" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1) APT repository (Debian 12/13, Ubuntu 24.04)
+# 1) APT repository (Debian 12/13, Ubuntu 24.04/26.04)
 # ---------------------------------------------------------------------------
 echo "=== Building APT repository ==="
 mkdir -p "${SITE_DIR}/apt/pool/main" \
@@ -133,7 +133,7 @@ cp "${DIST_DIR}"/*.deb "${SITE_DIR}/apt/pool/main/"
 )
 
 # ---------------------------------------------------------------------------
-# 2) RPM / DNF repository (Rocky Linux 9, Fedora 41)
+# 2) RPM / DNF repository (Rocky Linux 10, Fedora 45, openSUSE Leap 16.0)
 # ---------------------------------------------------------------------------
 echo "=== Building RPM repository ==="
 for arch in x86_64 aarch64; do
@@ -160,7 +160,7 @@ for arch in x86_64 aarch64; do
     -v "${TMP_ROOT}/apkkeys:/signkeys:ro" \
     -e "ARCH=${arch}" \
     -e "HOST_UID_GID=${HOST_UID_GID}" \
-    alpine:3.21 sh -eu <<'EOF'
+    alpine:3.25 sh -eu <<'EOF'
 apk add --no-cache abuild >/dev/null
 cp /signkeys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
 cd /repo

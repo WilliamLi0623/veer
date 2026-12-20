@@ -46,7 +46,7 @@ sudo ./demo/run.sh        # 自动创建 3 个隔离 netns，仅给 B -> A 加 +
   <img src="docs/assets/demo-preview.svg" width="760" alt="sudo ./demo/run.sh 在 Linux 7.0.14 上的真实终端输出">
 </p>
 
-需要 **Linux `>= 6.12`** 并启用 SRv6 `next-csid`（**Debian 13**、**Fedora 41+**、**Arch Linux** 开箱即用；**Ubuntu 24.04** 默认 `6.8` 内核，需先装 `linux-generic-hwe-24.04`）。macOS / Windows 用户可使用 [`demo/lima.yaml`](demo/lima.yaml)。详见 [`demo/README.md`](demo/README.md)。
+需要 **Linux `>= 6.12`** 并启用 SRv6 `next-csid`（**Debian 13**、**Ubuntu 26.04 LTS**、**Rocky Linux 10**、**Fedora 45**、**openSUSE Leap 16.0** 与 **Arch Linux** 开箱即用；较旧的 **Ubuntu 24.04** 默认 `6.8` 内核，需先装 `linux-generic-hwe-24.04`）。macOS / Windows 用户可使用 [`demo/lima.yaml`](demo/lima.yaml)。详见 [`demo/README.md`](demo/README.md)。
 
 ## 工作原理
 

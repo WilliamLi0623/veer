@@ -251,7 +251,7 @@ main() {
         say "Would import OpenPGP key from ${REPO_URL}/veer-release.asc"
         say "Would install Zypper repo -> /etc/zypp/repos.d/veer.repo"
         if [ "$REPO_ONLY" -eq 0 ]; then
-          say "Would run: zypper --non-interactive refresh veer && zypper --non-interactive install veer"
+          say "Would run: zypper --non-interactive refresh veer && zypper --non-interactive --no-refresh install --from veer veer"
         fi
         exit 0
       fi
@@ -263,7 +263,7 @@ main() {
       run_root install -m 0644 "${TMP_DIR}/veer.repo" /etc/zypp/repos.d/veer.repo
       if [ "$REPO_ONLY" -eq 0 ]; then
         run_root zypper --non-interactive --gpg-auto-import-keys refresh veer
-        run_root zypper --non-interactive install veer
+        run_root zypper --non-interactive --no-refresh install --from veer veer
       fi
       ;;
 

@@ -46,7 +46,7 @@ sudo ./demo/run.sh        # 3 ephemeral netns, adds +80 ms to B -> A only
   <img src="docs/assets/demo-preview.svg" width="760" alt="Real terminal output from sudo ./demo/run.sh on Linux 7.0.14">
 </p>
 
-Requires **Linux `>= 6.12`** with SRv6 `next-csid` enabled (**Debian 13**, **Fedora 41+**, and **Arch Linux** work out of the box; **Ubuntu 24.04** ships kernel `6.8` by default and needs `linux-generic-hwe-24.04`). On macOS or Windows, use [`demo/lima.yaml`](demo/lima.yaml). See [`demo/README.md`](demo/README.md) for details.
+Requires **Linux `>= 6.12`** with SRv6 `next-csid` enabled (**Debian 13**, **Ubuntu 26.04 LTS**, **Rocky Linux 10**, **Fedora 45**, **openSUSE Leap 16.0**, and **Arch Linux** work out of the box; older **Ubuntu 24.04** ships kernel `6.8` by default and needs `linux-generic-hwe-24.04`). On macOS or Windows, use [`demo/lima.yaml`](demo/lima.yaml). See [`demo/README.md`](demo/README.md) for details.
 
 ## How it works
 

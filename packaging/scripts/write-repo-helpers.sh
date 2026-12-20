@@ -126,7 +126,7 @@ sudo dnf install -y veer</code></pre>
 
   <h2>openSUSE (Zypper)</h2>
   <pre><code>curl -fsSL ${SITE_URL}/rpm/veer.repo | sudo tee /etc/zypp/repos.d/veer.repo &gt;/dev/null
-sudo zypper --gpg-auto-import-keys refresh veer &amp;&amp; sudo zypper install -y veer</code></pre>
+sudo zypper --gpg-auto-import-keys refresh veer &amp;&amp; sudo zypper --no-refresh install -y --from veer veer</code></pre>
 
   <h2>Alpine Linux (APK)</h2>
   <pre><code>wget -qO /etc/apk/keys/veer-release.rsa.pub ${SITE_URL}/veer-release.rsa.pub
