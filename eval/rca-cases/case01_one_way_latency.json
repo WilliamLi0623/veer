@@ -1,6 +1,6 @@
 {
   "case_id": "chaos01_one_way_latency",
-  "description": "Stage 4 Chaos #1: +40 ms one-way latency injected on SJC gre-kix (2->4); return path unchanged.",
+  "description": "+40 ms one-way latency injected on forward link (2->4); return path unchanged.",
   "edges": [
     {"src": 1, "dst": 2, "delay_ms": 27.5, "baseline_delay_ms": 27.2, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
     {"src": 2, "dst": 1, "delay_ms": 27.4, "baseline_delay_ms": 27.3, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
@@ -10,12 +10,12 @@
     {"src": 3, "dst": 4, "delay_ms": 6.4, "baseline_delay_ms": 6.3, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false}
   ],
   "events": [
-    {"node": "wat", "policy": "to-kix-c10", "color": 10, "reason": "hysteresis_confirmed", "old_hops": [1, 2, 4], "new_hops": [1, 2, 3, 4]}
+    {"node": "n1", "policy": "p-c10", "color": 10, "reason": "hysteresis_confirmed", "old_hops": [1, 2, 4], "new_hops": [1, 2, 3, 4]}
   ],
   "nodes": [
-    {"node_id": 1, "node_name": "wat", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 1, "in_sync": true, "degraded": false},
-    {"node_id": 2, "node_name": "sjc", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false},
-    {"node_id": 4, "node_name": "kix", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false}
+    {"node_id": 1, "node_name": "n1", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 1, "in_sync": true, "degraded": false},
+    {"node_id": 2, "node_name": "n2", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false},
+    {"node_id": 4, "node_name": "n4", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false}
   ],
   "ground_truth": {
     "expected_root_cause": "one_way_latency",

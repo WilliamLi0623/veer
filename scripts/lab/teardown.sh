@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Atomic rollback / teardown for Stage 0 netns srv6-lab (hardened per Mythos review).
+# Atomic rollback / teardown for lab netns srv6-lab.
 # Never touches root routing tables, netns: prod-net, Tailscale, or host services.
 set -euo pipefail
 

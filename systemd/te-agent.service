@@ -1,5 +1,5 @@
 [Unit]
-Description=sr-asymmetric-te Stage 2 control-plane and dataplane agent (te-agent)
+Description=veer asymmetric SRv6 TE control-plane and dataplane agent (te-agent)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=120

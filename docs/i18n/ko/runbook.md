@@ -4,22 +4,22 @@
 
 # 운영 런북 및 원자적 롤백
 
-이 런북은 `veer`의 배포, 상태 점검, 알림 대응, 원자적 롤백, 7일 소크 일일 감사 절차를 다룹니다.
+이 런북은 `veer`의 배포, 상태 점검, 알림 대응, 원자적 롤백, 상시 운영 일일 감사 절차를 다룹니다.
 
 > [!NOTE]
-> **ADR-004**(소크 안전 호환성 경계)에 따라 Stage 1~4의 기존 crate/바이너리 이름(`te-agent`, `te-ebpf-ctl`), 경로(`/usr/local/lib/sr-asymmetric-te/`), KDF 도메인 문자열, Prometheus job(`job="sr-asymmetric-te"`), VictoriaLogs 라벨(`app="sr-asymmetric-te"`)은 소크 종료 후 v0.2 전환 전까지 유지됩니다.
+> **ADR-004**(v0.1 호환성 경계)에 따라 기존 crate/바이너리 이름(`te-agent`, `te-ebpf-ctl`), 경로(`/usr/local/lib/sr-asymmetric-te/`), KDF 도메인 문자열, Prometheus job(`job="sr-asymmetric-te"`), VictoriaLogs 라벨(`app="sr-asymmetric-te"`)은 v0.2 전환 전까지 유지됩니다.
 
 ## 1. 격리 경계
 
 모든 포워딩, 프로브, eBPF 분류기, SRv6/SR-MPLS 라우트는 격리된 `netns: srv6-lab` 내부(필요 시 테스트 클라이언트 `srv6-client`, 서비스 체인 `srv6-sc`)에서만 동작하며 미할당 프로토콜 `proto 199`를 사용합니다.
 
-- **변경 금지**: `netns: prod-net`, Tailscale, 물리 NIC, `net.netfilter.nf_hooks_lwtunnel`(`0` 유지).
+- **변경 금지**: existing host routing namespaces, Tailscale, 물리 NIC, `net.netfilter.nf_hooks_lwtunnel`(`0` 유지).
 - **`te_wg_obfs_proto.bpf.o` 부착 금지**: 난독화 프로토타입을 물리 NIC나 운영 WireGuard 포트에 부착하지 마세요.
-- **`agent_write_enabled = false` 유지**: 운영 소크 노드는 완전 읽기 전용으로 유지하고, 제한적 쓰기는 임시 루프백 테스트 인스턴스에서만 활성화하세요.
+- **`agent_write_enabled = false` 유지**: 운영 v0.1 노드는 완전 읽기 전용으로 유지하고, 제한적 쓰기는 임시 루프백 테스트 인스턴스에서만 활성화하세요.
 
 ## 2. 배포 및 롤링 업그레이드
 
-롤링 업그레이드 순서: **`KIX → TYO → SJC → WAT`**(원자적 교체 전에 `/usr/local/bin/te-agent.prev`를 백업하세요).
+롤링 업그레이드 순서: **`egress / transit → headend`**(원자적 교체 전에 `/usr/local/bin/te-agent.prev`를 백업하세요).
 
 1. 정적 `musl` 바이너리를 크로스 컴파일합니다:
    ```bash
@@ -36,11 +36,11 @@
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
    # *.bpf.o 파일을 /usr/local/lib/sr-asymmetric-te/ 로 복사
-   /usr/local/share/sr-asymmetric-te/stage3/setup-client-veth.sh <role>
-   /usr/local/share/sr-asymmetric-te/stage3/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/setup-client-veth.sh <role>
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
    systemctl daemon-reload && systemctl restart te-agent
    ```
-   선택적 WAN 우선순위 큐: `/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> apply`.
+   선택적 WAN 우선순위 큐: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
 
 ## 3. 상태 점검
 
@@ -67,7 +67,7 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 원자적 롤백
 
-롤백은 호스트 라우팅, `netns: prod-net`, Tailscale에 영향을 주지 않습니다.
+롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다.
 
 ```bash
 # 1) 에이전트 중지
@@ -75,11 +75,11 @@ systemctl stop te-agent
 # 2) 모든 proto 199 라우트(IPv4/IPv6/MPLS) 및 정책 규칙 제거
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 # 3) TCX / End.BPF 훅 분리 및 0개 확인
-/usr/local/share/sr-asymmetric-te/stage3/teardown-ebpf.sh <role>
-# 4) 선택: Stage 4 QoS qdisc 제거
-/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> clear
+./scripts/ebpf/teardown-ebpf.sh <role>
+# 4) 선택: QoS qdisc 제거
+./scripts/chaos/apply-qos-prio.sh <role> clear
 # 5) 선택: 클라이언트 veth, vrf-c20, vrf-sc 제거
-/usr/local/share/sr-asymmetric-te/stage3/teardown-client-veth.sh <role>
+./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
 잔여 `proto 199` 상태가 0인지 확인합니다:
@@ -91,9 +91,9 @@ ip -n srv6-lab -f mpls route show proto 199 | wc -l      # 기대값 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # 기대값 0
 ```
 
-## 6. 7일 소크 일일 감사
+## 6. 상시 운영 일일 감사
 
-소크 기간 중에는 카오스 스크립트 실행이나 `te-agent` 재시작을 금지하고, 읽기 전용 점검만 매일 수행합니다.
+v0.1 기간 중에는 카오스 스크립트 실행이나 `te-agent` 재시작을 금지하고, 읽기 전용 점검만 매일 수행합니다.
 
 ```bash
 systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent

@@ -4,13 +4,13 @@
 
 # 系統架構詳解
 
-`veer`（原名 `sr-asymmetric-te`）是一款潔淨室純 Rust 常駐程式：在隔離的 Linux 主機之間實測有向單向連線品質，於頭端本機計算無迴圈非對稱 Segment Routing 路徑，並透過統一的 `trait DataplaneBackend` 介面下發 Linux 核心資料面。
+`veer` 是一款潔淨室純 Rust 常駐程式：在隔離的 Linux 主機之間實測有向單向連線品質，於頭端本機計算無迴圈非對稱 Segment Routing 路徑，並透過統一的 `trait DataplaneBackend` 介面下發 Linux 核心資料面。
 
 ## 設計原則
 
 - **免時鐘同步的單向延遲量測**：有向鄰接探針交換 4 個時間戳記，並在泛洪圖上執行規範固定（gauge fixing），無需次毫秒級 PTP／NTP 同步即可區分去程與回程延遲。
 - **轉發關鍵路徑無中心 PCE**：各節點透過點對點鄰接泛洪經認證的帶內 LSA，頭端本機執行 CSPF；嚴格來源路由確保暫態收斂期間天然無迴圈。
-- **嚴格隔離的服務存取**：所有轉發、探針、eBPF 分類器與路由皆限制在 `netns: srv6-lab` 內並使用未指派協定 `proto 199`，不更動宿主路由、`netns: prod-net`、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（恆為 `0`）。
+- **嚴格隔離的服務存取**：所有轉發、探針、eBPF 分類器與路由皆限制在 `netns: srv6-lab` 內並使用未指派協定 `proto 199`，不更動宿主路由、現有網路命名空間、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（恆為 `0`）。
 - **極小靜態資源佔用**：單執行緒 `tokio`（`current_thread`）、直接 `AF_NETLINK` 與 `SYS_bpf` 系統呼叫及靜態 `musl` 建置，使 `te-agent` 體積僅 `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`），線上 RSS `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）。
 
 ## 端到端架構
@@ -66,7 +66,7 @@ flowchart LR
 | Color | 最佳化目標 | 演算法 | 典型情境 |
 | :--- | :--- | :--- | :--- |
 | **10** | `min-latency` | 基於單向延遲的有界跳數有向 Bellman-Ford（支援高遺失率與負環軟回退） | 互動式、語音、延遲敏感流量 |
-| **20** | `widest-path` | 兩階段精確最寬路徑（先最大化瓶頸頻寬，再以最小延遲打破平手） | 大吞吐量傳輸（`SJC↔TYO` 中位數 `1789.38 Mbps` 對比裸 DRG GRE `1733.78 Mbps`） |
+| **20** | `widest-path` | 兩階段精確最寬路徑（先最大化瓶頸頻寬，再以最小延遲打破平手） | 大吞吐量傳輸（跨區域雲端 DRG 中位數 `1789.38 Mbps` 對比裸 DRG GRE `1733.78 Mbps`） |
 | **30** | `disjoint-pair` | Bhandari/Suurballe 節點分離主備路徑對（無解時回退無向邊分離） | 對遺失敏感的關鍵服務，搭配 `20 ms / 80 ms` S-BFD |
 
 ### 轉切時間契約與 2PC 防震盪
@@ -98,7 +98,7 @@ flowchart LR
 ## 可觀測性、唯讀 RCA 與有界寫入護欄
 
 - **可觀測性開銷**：4 節點即時 Prometheus 序列總數 `789`（預算 `< 2000`），帶外擷取頻寬 `30.06 kbps`（預算 `< 100 kbps`）。`EventShipperHandle` 使用有界通道 `mpsc::channel(128)`、`try_send` 非阻塞投遞與 `2 s` HTTP 逾時，同時寫入本機輪替 JSONL 與 VictoriaLogs。
-- **唯讀 LLM RCA（`crates/te-rca`）**：在 Stage 5.1 去洩漏 12 例混沌測試集（剝離 `case_id`、`node_name` 與原則名稱，直讀原始匿名邊／節點／事件）上，決定性 `heuristic` 達 **`12/12`（`100.0%`）**，加固隔離的 `local-claude` 達 **`11/12`（`91.7%`）**。LLM 輸出絕不直接驅動路由變更。
+- **唯讀 LLM RCA（`crates/te-rca`）**：在去洩漏 12 例混沌測試集（剝離 `case_id`、`node_name` 與原則名稱，直讀原始匿名邊／節點／事件）上，決定性 `heuristic` 達 **`12/12`（`100.0%`）**，加固隔離的 `local-claude` 達 **`11/12`（`91.7%`）**。LLM 輸出絕不直接驅動路由變更。
 - **有界寫入護欄（`policy_guard.rs`）**：預設 `agent_write_enabled = false`（嚴格唯讀）。啟用時 `AgentConfig::validate` 強制 `metrics_bind` 為迴環位址且 `api_write_token` 長度 `≥ 32 B`；每次寫入皆須經 Bearer 認證、`#[serde(deny_unknown_fields)]`、硬數值邊界、無控制字元 `reason`、兩步驟 dry-run／commit（單次有效 BLAKE3 `dry_run_token`）、commit 前通道 permit 預留、單調時鐘限流與稽核日誌。
 
 ## 延伸閱讀
@@ -106,5 +106,3 @@ flowchart LR
 - [快速上手與組態參考](quickstart.md)
 - [維運手冊與原子回滾](runbook.md)
 - [架構決策摘要（ADR-001 至 ADR-005）](decisions.md)
-- 階段報告原文：[Stage 0](../../stage0-matrix.md)、[Stage 1](../../stage1-telemetry.md)、[Stage 2](../../stage2-control-plane.md)、[Stage 3](../../stage3-ebpf.md)、[Stage 4](../../stage4-hardening-and-chaos.md)、[Stage 5](../../stage5-benchmark-and-ai-agent.md)
-- 獨立審查原文：[Stage 0](../../reviews/stage0-mythos-review.md)、[Stage 1](../../reviews/stage1-mythos-review.md)、[Stage 2](../../reviews/stage2-mythos-review.md)、[Stage 3](../../reviews/stage3-mythos-review.md)、[Stage 4](../../reviews/stage4-mythos-review.md)、[Stage 5](../../reviews/stage5-mythos-review.md)

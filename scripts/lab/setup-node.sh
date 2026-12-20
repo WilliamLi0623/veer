@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent Stage 0 node bootstrap for sr-asymmetric-te (hardened per Mythos Stage 0 review).
+# Idempotent lab node bootstrap for veer.
 # Sets up isolated netns srv6-lab, underlay links (WG 51900+ range and DRG GRE),
 # and all three pluggable data-plane backends (srv6-usid, srv6-full, sr-mpls).
 #
@@ -11,11 +11,11 @@
 #   - Never modifies netns: prod-net, Tailscale, host firewall, or physical NICs.
 #   - Never enables net.netfilter.nf_hooks_lwtunnel.
 #   - Marks routes, MPLS routes, and policy rules with protocol ROUTE_PROTO (default 186;
-#     note 186 is aliased as "bgp" in Debian/Proxmox rt_protos; Stage 2 uses unassigned 199).
+#     note 186 is aliased as "bgp" in Debian/Proxmox rt_protos; production uses unassigned 199).
 #
 # Usage:
-#   ./setup-node.sh --keygen-only [path/to/stage0.env]
-#   ./setup-node.sh <wat|sjc|tyo|kix> <path/to/stage0.env>
+#   ./setup-node.sh --keygen-only [path/to/lab.env]
+#   ./setup-node.sh <wat|sjc|tyo|kix> <path/to/lab.env>
 set -euo pipefail
 
 KEYGEN_ONLY=0
@@ -29,7 +29,7 @@ else
 fi
 
 if [[ -z "$ROLE" || -z "$ENV_FILE" ]]; then
-  echo "Usage: $0 <wat|sjc|tyo|kix|--keygen-only> <path/to/stage0.env>" >&2
+  echo "Usage: $0 <wat|sjc|tyo|kix|--keygen-only> <path/to/lab.env>" >&2
   exit 1
 fi
 
@@ -387,4 +387,4 @@ case "$ROLE" in
     ;;
 esac
 
-echo "Stage 0 setup complete for role=${ROLE} (node_id=${NODE_ID}, netns=${NETNS}, prefix=${IF_PREFIX})"
+echo "Lab setup complete for role=${ROLE} (node_id=${NODE_ID}, netns=${NETNS}, prefix=${IF_PREFIX})"

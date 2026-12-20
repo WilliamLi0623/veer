@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Stage 5.1 isolated single-core 64 B benchmark on <NODE-A> (Dual Xeon E5-2630 v4).
+# Isolated single-core 64 B benchmark on a Linux host (default NUMA-0 cores: TX=8, DUT=10, RX=12).
 # Strictly isolated inside temporary netns `bench-s5-{tx,dut,rx}` on NUMA-0 cores:
 #   TX = CPU 8, DUT = CPU 10, RX = CPU 12.
-# NEVER touches netns: srv6-lab, netns: prod-net, Tailscale, vmbr0, or physical NICs.
+# NEVER touches netns: srv6-lab, existing host routing namespaces, Tailscale, vmbr0, or physical NICs.
 # Restores original vm.nr_hugepages, stops VPP by PID, unloads pktgen, removes mktemp dir.
 #
-# Usage: ./bench-stage5-r430.sh [all|xdp-test-run|vpp-pg|kernel-veth|xdp-veth|vpp-veth]
+# Usage: ./bench-64b.sh [all|xdp-test-run|vpp-pg|kernel-veth|xdp-veth|vpp-veth]
 set -euo pipefail
 
 MODE="${1:-all}"
 BPF_OBJ="${BPF_OBJ:-/usr/local/lib/veer-bench/te_xdp_bench.bpf.o}"
 CTL_BIN="${CTL_BIN:-/usr/local/bin/te-ebpf-ctl-s5}"
 PIN_DIR="/sys/fs/bpf/bench_s5"
-OUT_DIR="${OUT_DIR:-/tmp/stage5-bench}"
+OUT_DIR="${OUT_DIR:-/tmp/veer-bench}"
 TRIALS="${TRIALS:-3}"
 DUR_S="${DUR_S:-4}"
 CPU_TX=8
@@ -25,13 +25,6 @@ chmod 700 "$WORK_DIR"
 ORIG_HUGEPAGES="$(sysctl -n vm.nr_hugepages)"
 TOUCHED_HUGEPAGES=0
 VPP_PID=""
-
-mkdir -p "$OUT_DIR"
-
-if [[ "$(sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo 0)" != "0" ]]; then
-  echo "ERROR: nf_hooks_lwtunnel != 0; refusing to run" >&2
-  exit 1
-fi
 
 stop_vpp() {
   if [[ -n "${VPP_PID:-}" ]]; then
@@ -59,6 +52,13 @@ cleanup() {
   modprobe -r pktgen 2>/dev/null || true
 }
 trap cleanup EXIT
+
+mkdir -p "$OUT_DIR"
+
+if [[ "$(sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo 0)" != "0" ]]; then
+  echo "ERROR: nf_hooks_lwtunnel != 0; refusing to run" >&2
+  exit 1
+fi
 
 stats_py() {
   python3 - "$1" "$2" <<'PY'
@@ -293,7 +293,7 @@ PY
   stats_py "$label" "$vals"
 }
 
-echo "=== STAGE 5.1 R430 BENCHMARK (CPU_TX=$CPU_TX CPU_DUT=$CPU_DUT CPU_RX=$CPU_RX TRIALS=$TRIALS DUR=${DUR_S}s) ==="
+echo "=== VEER 64B BENCHMARK (CPU_TX=$CPU_TX CPU_DUT=$CPU_DUT CPU_RX=$CPU_RX TRIALS=$TRIALS DUR=${DUR_S}s) ==="
 lscpu | grep -E 'Model name|CPU\(s\):' | head -n 2
 lscpu -e=CPU,NODE,SOCKET,CORE | head -n 22
 cat /sys/devices/system/cpu/cpu${CPU_DUT}/cpufreq/scaling_governor 2>/dev/null || true
@@ -398,7 +398,7 @@ udp_v4 = struct.pack('!HHHH', 50000, 50001, 30, 0) + b'\x00' * 22
 write_pcap(os.path.join(wdir, 'encap.pcap'), eth_v4 + hdr + udp_v4)
 PY
     TOUCHED_HUGEPAGES=1
-    sysctl -q -w vm.nr_hugepages=512
+    sysctl -q -w "vm.nr_hugepages=$((ORIG_HUGEPAGES + 512))"
     mkdir -p /run/vpp
     cat > "${WORK_DIR}/vpp.conf" <<VPPCONF
 unix {
@@ -524,7 +524,7 @@ if [[ "$MODE" == "all" || "$MODE" == "vpp-veth" ]]; then
       net.ipv4.ip_forward=0
     ip netns exec bench-s5-dut sh -c 'echo 0 > /sys/class/net/vdut_in/queues/rx-0/rps_cpus'
     TOUCHED_HUGEPAGES=1
-    sysctl -q -w vm.nr_hugepages=512
+    sysctl -q -w "vm.nr_hugepages=$((ORIG_HUGEPAGES + 512))"
     mkdir -p /run/vpp
     cat > "${WORK_DIR}/vpp.conf" <<VPPCONF
 unix {
@@ -586,4 +586,4 @@ ip route add fd7e:7e00:2::/48 via fd7e:7e01:2::2 host-vdut_out"
   fi
 fi
 
-echo "=== STAGE 5.1 BENCHMARK COMPLETE ==="
+echo "=== VEER 64B BENCHMARK COMPLETE ==="

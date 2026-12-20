@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Hardened idempotent Stage 3 client veth, Multi-VRF (vrf-c20), and Service Chaining (vrf-sc) setup.
-# Hardened per Mythos Stage 3 review (closes C3, M11):
+# Hardened idempotent client veth, Multi-VRF (vrf-c20), and Service Chaining (vrf-sc) setup.
 #   - Whitelist regex checks on NETNS, CLI_NS, and SC_NS.
 #   - Checks net.netfilter.nf_hooks_lwtunnel == 0 BEFORE making any changes.
 #   - Creates veth pairs directly across target netns (never lands in root netns).
@@ -134,4 +133,4 @@ if [[ "$ROLE" == "sjc" ]]; then
     encap seg6local action End.T table 150 count dev vrf-sc metric 1024
 fi
 
-echo "Stage 3 client/multi-VRF/SC setup complete on $ROLE (node_id=$NODE_ID)"
+echo "Client/multi-VRF/SC setup complete on $ROLE (node_id=$NODE_ID)"

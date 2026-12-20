@@ -8,7 +8,7 @@
 
 ## 사전 요구 사항
 
-- **OS 및 커널**: Linux `6.12+`(Debian 13 `6.12.x` ARM64/x86_64 및 Proxmox `7.0.14-34-pve` 검증 완료), `iproute2` `6.15+`.
+- **OS 및 커널**: Linux `6.12+`(Debian 13 `6.12.x` ARM64/x86_64 및 Linux `7.0.x` 검증 완료), `iproute2` `6.15+`.
 - **커널 설정**: `net.netfilter.nf_hooks_lwtunnel = 0`을 유지해야 합니다.
 - **빌드 도구**: Rust stable 및 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` 타깃. `ebpf/*.bpf.c` 빌드는 `clang`과 `libbpf-dev`가 필요합니다.
 - **자리 표시자**: `<NODE_MGMT_IP>`, `<MONITORING_MGMT_IP>`, `<64-hex-char-psk>`를 Git 외부 개인 인벤토리의 실제 값으로 교체하세요.
@@ -72,7 +72,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
-# 선택적 Stage 3 / 4 연동
+# 선택적 eBPF / 관측성 연동
 ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
@@ -80,7 +80,7 @@ event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
 manage_locator_routes = true
 
-# 기본값은 완전 읽기 전용(운영 소크 노드는 반드시 false 유지)
+# 기본값은 완전 읽기 전용(운영 운영 노드는 반드시 false 유지)
 agent_write_enabled = false
 write_min_interval_s = 30
 
@@ -223,8 +223,8 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 12개 카오스 RCA 평가 세트 실행(목표 >= 75%)
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 격리된 루프백 테스트 인스턴스에 대해 제한적 쓰기 가드레일 검증
 export TE_WRITE_TOKEN="<random-48-char-token>"

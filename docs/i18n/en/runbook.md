@@ -4,22 +4,22 @@ Back to [README](../../../README.md) | [Architecture](architecture.md) | [Quicks
 
 # Operations runbook
 
-This runbook covers deployment, health verification, alert response, atomic rollback, and daily soak checks for `veer`.
+This runbook covers deployment, health verification, alert response, atomic rollback, and daily v0.1 checks for `veer`.
 
 > [!NOTE]
-> Under **ADR-004** (soak-safe compatibility boundary), live Stage 1-4 crates, binaries (`te-agent`, `te-ebpf-ctl`), paths (`/usr/local/lib/sr-asymmetric-te/`), KDF domain strings, Prometheus job (`job="sr-asymmetric-te"`), and VictoriaLogs label (`app="sr-asymmetric-te"`) keep their original names until the post-soak v0.2 cutover.
+> Under **ADR-004** (v0.1 compatibility boundary), live crates, binaries (`te-agent`, `te-ebpf-ctl`), paths (`/usr/local/lib/sr-asymmetric-te/`), KDF domain strings, Prometheus job (`job="sr-asymmetric-te"`), and VictoriaLogs label (`app="sr-asymmetric-te"`) keep their original names until the post-v0.1 v0.2 cutover.
 
 ## 1. Isolation boundaries
 
 All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly inside isolated `netns: srv6-lab` (with test client netns `srv6-client` and transit service-chain netns `srv6-sc` where enabled). All agent-owned routes and policy rules use unassigned `proto 199`.
 
-- **Never modify:** `netns: prod-net`, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
+- **Never modify:** existing host routing namespaces, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
 - **Never attach `te_wg_obfs_proto.bpf.o`:** Keep the obfuscation prototype off physical NICs and production WireGuard ports.
-- **Keep `agent_write_enabled = false`:** Leave production soak nodes strictly read-only. Enable bounded writes only on ephemeral loopback test instances.
+- **Keep `agent_write_enabled = false`:** Leave production v0.1 nodes strictly read-only. Enable bounded writes only on ephemeral loopback test instances.
 
 ## 2. Deployment and rolling upgrades
 
-Rolling upgrade order: **`KIX -> TYO -> SJC -> WAT`** (save `/usr/local/bin/te-agent.prev` before atomic replacement).
+Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/te-agent.prev` before atomic replacement).
 
 1. Cross-compile static `musl` binaries:
    ```bash
@@ -36,11 +36,11 @@ Rolling upgrade order: **`KIX -> TYO -> SJC -> WAT`** (save `/usr/local/bin/te-a
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
    # Copy *.bpf.o to /usr/local/lib/sr-asymmetric-te/
-   /usr/local/share/sr-asymmetric-te/stage3/setup-client-veth.sh <role>
-   /usr/local/share/sr-asymmetric-te/stage3/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/setup-client-veth.sh <role>
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
    systemctl daemon-reload && systemctl restart te-agent
    ```
-   Optional WAN priority queueing: `/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> apply`.
+   Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
 
 ## 3. Health checks
 
@@ -67,7 +67,7 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 
 ## 5. Atomic rollback
 
-Rollback leaves host routing, `netns: prod-net`, and Tailscale untouched.
+Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched.
 
 ```bash
 # 1) Stop agent
@@ -75,11 +75,11 @@ systemctl stop te-agent
 # 2) Remove all proto 199 routes (v4, v6, MPLS) and policy rules
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 # 3) Detach and verify zero TCX / End.BPF hooks
-/usr/local/share/sr-asymmetric-te/stage3/teardown-ebpf.sh <role>
-# 4) Optional: remove Stage 4 QoS qdisc
-/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> clear
+./scripts/ebpf/teardown-ebpf.sh <role>
+# 4) Optional: remove QoS qdisc
+./scripts/chaos/apply-qos-prio.sh <role> clear
 # 5) Optional: remove client veth, vrf-c20, and vrf-sc
-/usr/local/share/sr-asymmetric-te/stage3/teardown-client-veth.sh <role>
+./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
 Verify zero remaining `proto 199` state:
@@ -91,9 +91,9 @@ ip -n srv6-lab -f mpls route show proto 199 | wc -l      # expect 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
 ```
 
-## 6. Daily 7-day soak audit
+## 6. Daily steady-state operation audit
 
-Do not run chaos scripts or restart `te-agent` during an active soak window. Run read-only checks daily:
+Do not run chaos scripts or restart `te-agent` during an steady-state operation window. Run read-only checks daily:
 
 ```bash
 systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent

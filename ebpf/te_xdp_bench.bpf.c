@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Clean-room Stage 5 single-core 64 B XDP benchmark programs for lab-node-a (R430).
+// Clean-room single-core 64 B XDP benchmark programs.
 // Three workloads:
 //   1) xdp_ipv6_fwd:   IPv6 hop_limit decrement + L2 rewrite + DEVMAP redirect
 //   2) xdp_srv6_encap: bpf_xdp_adjust_head(-40) SRv6 NEXT-C-SID encap + DEVMAP redirect

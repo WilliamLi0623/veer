@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Rollback companion for setup-client-veth.sh (closes Mythos Stage 3 M11).
+# Rollback companion for setup-client-veth.sh.
 # Usage: ./teardown-client-veth.sh <wat|sjc|tyo|kix>
 set -euo pipefail
 
@@ -56,4 +56,4 @@ if [[ "$ROLE" == "sjc" ]]; then
   ip netns del "$SC_NS" 2>/dev/null || true
 fi
 
-echo "Stage 3 client/multi-VRF/SC torn down cleanly on $ROLE"
+echo "Client/multi-VRF/SC torn down cleanly on $ROLE"

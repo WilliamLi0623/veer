@@ -2,8 +2,6 @@
 
 # veer
 
-*(이전 이름: `sr-asymmetric-te`)*
-
 플러거블하고 가벼운 순수 Rust 기반 Linux 커널 **비대칭 Segment Routing 트래픽 엔지니어링** 데몬입니다(`MIT OR Apache-2.0`, 클린룸 구현).
 
 인증된 인밴드 프로브와 게이지 고정(gauge fixing) LSA 플러딩으로 **실제 단방향 비대칭 지연, 지터, 패킷 손실, 잔여 대역폭**을 측정하고, 헤드엔드 로컬에서 3개 Color의 CSPF 경로를 계산하여 단일 추상화 `trait DataplaneBackend`를 통해 Linux 커널 데이터플레인에 반영합니다.
@@ -11,7 +9,7 @@
 ## 주요 기능 및 실측 리소스
 
 - **3종의 플러거블 데이터플레인 백엔드**(`trait DataplaneBackend`, CSPF와 완전 분리):
-  - `srv6-usid` *(기본값)*: SRv6 NEXT-C-SID + `encap.red` 단일 캐리어(고정 `40 B` 오버헤드, SRH 없음; `SJC↔TYO` Color 20 처리량 중앙값 `1789.38 Mbps` vs 순수 DRG GRE `1733.78 Mbps`, `≥ 90%` 충족).
+  - `srv6-usid` *(기본값)*: SRv6 NEXT-C-SID + `encap.red` 단일 캐리어(고정 `40 B` 오버헤드, SRH 없음; 리전 간 클라우드 DRG Color 20 처리량 중앙값 `1789.38 Mbps` vs 순수 GRE `1733.78 Mbps`, `≥ 90%` 충족).
   - `srv6-full`: 전체 128-bit SID + SRH(RFC 8754 / 8986). `service_chain_sids` 서비스 체인과 자동 MTU 재계산을 지원합니다.
   - `sr-mpls`: SR-MPLS over GRE(`mpls_router` / `mpls_iptunnel`). 명시적 `mpls_neighbors`와 레이블 검증을 지원합니다.
 - **3개 TE Color**:
@@ -36,6 +34,8 @@
 - [빠른 시작 및 설정 참조](docs/i18n/ko/quickstart.md)
 - [운영 런북 및 원자적 롤백](docs/i18n/ko/runbook.md)
 - [아키텍처 결정 요약(ADR-001~ADR-005)](docs/i18n/ko/decisions.md)
+- [기여 가이드](CONTRIBUTING.md)
+- [보안 정책](SECURITY.md)
 
 ## 빠른 빌드
 
@@ -54,28 +54,16 @@ make -C ebpf
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 ```
 
-## 단계별 보고서 및 독립 리뷰(원문 아카이브)
-
-| 단계 | 범위 | 보고서 | 독립 리뷰 |
-| :--- | :--- | :--- | :--- |
-| **Stage 0** | 무코드 커널 PoC, DRG 매트릭스, 3종 백엔드, `seg6` MTU 보정식 | [`docs/stage0-matrix.md`](docs/stage0-matrix.md) | [`stage0-mythos-review.md`](docs/reviews/stage0-mythos-review.md) |
-| **Stage 1** | `te-probe v2` 단방향 텔레메트리, 게이지 고정, netlink `IFLA_STATS64`, GTSM | [`docs/stage1-telemetry.md`](docs/stage1-telemetry.md) | [`stage1-mythos-review.md`](docs/reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | `te-cspf`(Suurballe, 2단계 최광), `te-dataplane`, `te-agent`, 2PC, `--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | TCX eBPF, `te-ebpf`, `End.BPF`, Multi-VRF, 서비스 체인, 테넌트 격리, S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | `/v1/geomap`, VictoriaLogs 전송, Grafana 지도, 3개 알림, 8개 카오스 시나리오 | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | R430 2계층 커널/XDP/VPP `26.06` 벤치마크(VPP `pg0`: `15.04 / 8.86 / 8.30 Mpps`, XDP 마이크로벤치: `30.93 / 17.24* / 29.57 Mpps`), 누출 제거 12건 RCA(`heuristic 12/12`, `local-claude 11/12`), 강화 가드레일(`12/12` + 실기 리플레이/속도 제한) | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](docs/reviews/stage5.1-mythos-review.md) |
-
 ## 관련 리소스
 
 - **아키텍처 결정 전문**: [`DECISIONS.md`](DECISIONS.md)
-- **전체 로드맵**: [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md)
 - **Grafana Geomap 대시보드**: [`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
 - **알림 규칙(피로 방지 3개 알림)**: [`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
 - **멀티 배포판 패키지(`deb` / `rpm` / `apk` / `archlinux`, `amd64`·`arm64`)**: [`packaging/nfpm.yaml`](packaging/nfpm.yaml), [`packaging/selinux/README.md`](packaging/selinux/README.md)
 
 ## 격리 및 보안
 
-모든 포워딩, 프로브, eBPF 훅, 라우트는 `netns: srv6-lab` 내부에 엄격히 격리되며 미할당 프로토콜 `proto 199`를 사용합니다. 호스트 라우팅, `prod-net`, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 유지)은 변경하지 않습니다. 저장소에는 실제 공인 IP, Tailscale IP, 개인키, PSK가 포함되지 않습니다.
+모든 포워딩, 프로브, eBPF 훅, 라우트는 `netns: srv6-lab` 내부에 엄격히 격리되며 미할당 프로토콜 `proto 199`를 사용합니다. 호스트 라우팅, 기존 라우팅 네임스페이스, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 유지)은 변경하지 않습니다. 저장소에는 실제 공인 IP, Tailscale IP, 개인키, PSK가 포함되지 않습니다.
 
 ## 라이선스
 

@@ -4,13 +4,13 @@ Back to [README](../../../README.md) | [Quickstart](quickstart.md) | [Runbook](r
 
 # Architecture
 
-`veer` (formerly `sr-asymmetric-te`) is a clean-room Rust daemon that measures directed one-way network quality across isolated Linux hosts, computes loop-free asymmetric Segment Routing paths locally on each headend, and programs Linux kernel data planes through a single `trait DataplaneBackend` interface.
+`veer` is a clean-room Rust daemon that measures directed one-way network quality across isolated Linux hosts, computes loop-free asymmetric Segment Routing paths locally on each headend, and programs Linux kernel data planes through a single `trait DataplaneBackend` interface.
 
 ## Design principles
 
 - **Clock-sync-free one-way delay:** Directed edge probes exchange four timestamps and run gauge fixing on the flooded graph so forward and return delays remain distinct without requiring sub-millisecond PTP or NTP accuracy.
 - **No central PCE in the forwarding path:** Each node floods authenticated in-band LSAs over point-to-point adjacencies and runs headend-local CSPF. Strict source routing prevents forwarding loops during transient convergence.
-- **Isolated service ingress:** All forwarding, probing, eBPF classifiers, and routes stay inside `netns: srv6-lab` using unassigned `proto 199`. Host routing, `netns: prod-net`, Tailscale, and `net.netfilter.nf_hooks_lwtunnel` (kept at `0`) are untouched.
+- **Isolated service ingress:** All forwarding, probing, eBPF classifiers, and routes stay inside `netns: srv6-lab` using unassigned `proto 199`. Host routing, existing routing namespaces, Tailscale, and `net.netfilter.nf_hooks_lwtunnel` (kept at `0`) are untouched.
 - **Tiny static footprint:** Single-threaded `tokio` (`current_thread`), direct `AF_NETLINK` and `SYS_bpf` calls, and static `musl` builds produce `te-agent` at `1.245 MB` (`x86_64`) / `1.057 MB` (`aarch64`) with `1.39-1.62 MB` live RSS (`MemoryHigh=24M`, `MemoryMax=30M`).
 
 ## End-to-end architecture
@@ -66,7 +66,7 @@ The solver consumes only the directed graph and outputs backend-agnostic `Abstra
 | Color | Objective | Algorithm | Typical use |
 | :--- | :--- | :--- | :--- |
 | **10** | `min-latency` | Hop-bounded directed Bellman-Ford on one-way delay with soft loss/negative-cycle fallback | Interactive, voice, latency-sensitive traffic |
-| **20** | `widest-path` | Two-phase widest path (maximize bottleneck capacity, tie-break by min latency) | Bulk transfers, high-throughput flows (`SJC<->TYO` median `1789.38 Mbps` vs bare DRG GRE `1733.78 Mbps`) |
+| **20** | `widest-path` | Two-phase widest path (maximize bottleneck capacity, tie-break by min latency) | Bulk transfers, high-throughput flows (inter-region cloud DRG median `1789.38 Mbps` vs bare GRE `1733.78 Mbps`) |
 | **30** | `disjoint-pair` | Bhandari/Suurballe node-disjoint primary/backup pair (undirected edge-disjoint fallback) | Loss-sensitive critical paths backed by `20 ms / 80 ms` S-BFD |
 
 ### Switching time contract and 2PC anti-flapping
@@ -98,7 +98,7 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 ## Observability, read-only RCA, and bounded writes
 
 - **Observability footprint:** Across 4 live nodes, Prometheus scrapes `789` total series (`< 2000` budget) at `30.06 kbps` out-of-band bandwidth (`< 100 kbps` budget). `EventShipperHandle` uses a bounded `mpsc::channel(128)` with non-blocking `try_send` and `2 s` HTTP timeout to feed local rotating JSONL and VictoriaLogs.
-- **Read-only LLM RCA (`crates/te-rca`):** Evaluates telemetry over 12 cases (Stage 5.1, zero ground-truth leakage, anonymized raw edges/nodes/events). The deterministic `heuristic` backend scores `12/12` (`100.0%`), and the isolated `local-claude` backend scores `11/12` (`91.7%`). LLM output is never wired directly to route mutations.
+- **Read-only LLM RCA (`crates/te-rca`):** Evaluates telemetry over 12 cases (zero ground-truth leakage, anonymized raw edges/nodes/events). The deterministic `heuristic` backend scores `12/12` (`100.0%`), and the isolated `local-claude` backend scores `11/12` (`91.7%`). LLM output is never wired directly to route mutations.
 - **Bounded-write guardrails (`policy_guard.rs`):** `agent_write_enabled` defaults to `false` (strictly read-only). When enabled, `AgentConfig::validate` requires a loopback `metrics_bind` and an `api_write_token` of at least 32 bytes. Every change requires Bearer auth, strict `#[serde(deny_unknown_fields)]`, hard numeric bounds, control-character-free `reason`, mandatory 2-step dry-run (`POST /v1/policies?dry_run=1` -> single-use BLAKE3-bound `dry_run_token` -> `POST /v1/policies/tune`), channel-permit reservation before commit, monotonic rate limiting, and audit event logging.
 
 ## Further reading
@@ -106,5 +106,3 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 - [Quickstart and configuration](quickstart.md)
 - [Operations runbook and atomic rollback](runbook.md)
 - [Architecture decisions (ADR-001 through ADR-005)](decisions.md)
-- Canonical reports: [Stage 0](../../stage0-matrix.md), [Stage 1](../../stage1-telemetry.md), [Stage 2](../../stage2-control-plane.md), [Stage 3](../../stage3-ebpf.md), [Stage 4](../../stage4-hardening-and-chaos.md), [Stage 5](../../stage5-benchmark-and-ai-agent.md)
-- Independent reviews: [Stage 0](../../reviews/stage0-mythos-review.md), [Stage 1](../../reviews/stage1-mythos-review.md), [Stage 2](../../reviews/stage2-mythos-review.md), [Stage 3](../../reviews/stage3-mythos-review.md), [Stage 4](../../reviews/stage4-mythos-review.md), [Stage 5](../../reviews/stage5-mythos-review.md)

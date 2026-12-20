@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# EXPERIMENTAL Stage 4 QoS helper inside netns: srv6-lab.
-# Note (Mythos M5): virtual WireGuard devices do not generate backpressure on their own;
+# EXPERIMENTAL QoS helper inside netns: srv6-lab.
+# Note: virtual WireGuard devices do not generate backpressure on their own;
 # without a shaper slightly below the physical uplink capacity, queueing occurs upstream
 # (e.g. ISP modem). Treat this script as an experimental template — do not claim SLA isolation
 # without pairing an explicit HTB/CAKE shaper and outer DSCP/IPv6 matching.

@@ -1,4 +1,4 @@
-# te-agent configuration template (Stage 2: telemetry + CSPF + pluggable DataplaneBackend).
+# te-agent configuration template (telemetry + CSPF + pluggable DataplaneBackend).
 # Copy to /etc/srv6-lab/agent.toml (chmod 600) on each node.
 
 default_backend = "srv6-usid"   # srv6-usid | srv6-full | sr-mpls
@@ -16,7 +16,7 @@ max_hold_s = 600
 
 [probe]
 node_id = 1
-node_name = "wat"
+node_name = "node-a"
 netns = "srv6-lab"
 probe_port = 52010
 probe_bind = "0.0.0.0"
@@ -25,8 +25,8 @@ psk_hex = "<64_HEX_CHAR_PSK>"
 
 [[probe.adjacencies]]
 peer_id = 2
-peer_name = "sjc"
-iface = "wg-sjc"
+peer_name = "node-b"
+iface = "wg-b"
 local_addr = "10.98.12.1"
 remote_addr = "10.98.12.2"
 remote_port = 52010
@@ -34,7 +34,7 @@ configured_mtu = 1420
 capacity_mbps = 300.0
 
 [[policies]]
-name = "to-kix-c10"
+name = "to-node-d-c10"
 endpoint = 4
 color = 10
 objective = "min-latency"
@@ -42,7 +42,7 @@ dst_prefix = "10.99.4.0/24"
 table_id = 1010
 
 [[policies]]
-name = "to-kix-c20"
+name = "to-node-d-c20"
 endpoint = 4
 color = 20
 objective = "widest-path"
@@ -51,7 +51,7 @@ table_id = 1020
 min_capacity_mbps = 250.0
 
 [[policies]]
-name = "to-kix-c30"
+name = "to-node-d-c30"
 endpoint = 4
 color = 30
 objective = "disjoint-pair"

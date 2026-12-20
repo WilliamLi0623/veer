@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 0 verification script (run from WAT for end-to-end checks, or any node with --local).
+# Lab verification script (run from headend for end-to-end checks, or any node with --local).
 # Validates:
 #   - Guardrails: nf_hooks_lwtunnel=0, no stray temp iperf3 on 5211, prod-net/tailscale present
 #   - LPM coexistence: uDT46 /64 -> End.DT46, uN /48 -> End next-csid
@@ -9,7 +9,7 @@
 #   - sr-mpls over GRE/GRE-over-WG + exact EMSGSIZE DF MTU 1388/1389
 #
 # Usage:
-#   ./verify-dataplanes.sh [--env <stage0.env>] [--local <node_id>]
+#   ./verify-dataplanes.sh [--env <lab.env>] [--local <node_id>]
 set -euo pipefail
 
 NETNS="${NETNS:-srv6-lab}"

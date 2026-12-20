@@ -4,22 +4,22 @@
 
 # 運用ランブックとアトミックロールバック
 
-本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 7 日間ソーク試験の日次確認手順を説明します。
+本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 定常運用試験の日次確認手順を説明します。
 
 > [!NOTE]
-> **ADR-004**（ソーク安全互換境界）に基づき、Stage 1〜4 の既存 crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は、ソーク完了後の v0.2 移行まで維持されます。
+> **ADR-004**（v0.1 互換境界）に基づき、の既存 crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は、v0.2 移行後の v0.2 移行まで維持されます。
 
 ## 1. 分離境界
 
 すべての転送・プローブ・eBPF 分類器・SRv6／SR-MPLS ルートは、隔離された `netns: srv6-lab` 内で動作し（必要に応じてテストクライアント `srv6-client` およびサービスチェイン `srv6-sc` を使用）、未割り当てプロトコル `proto 199` を利用します。
 
-- **変更禁止**：`netns: prod-net`、Tailscale、物理 NIC、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）。
+- **変更禁止**：existing host routing namespaces、Tailscale、物理 NIC、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）。
 - **`te_wg_obfs_proto.bpf.o` のアタッチ禁止**：難読化プロトタイプを物理 NIC や本番 WireGuard ポートへアタッチしないでください。
-- **`agent_write_enabled = false` を維持**：本番ソークノードは厳格な読み取り専用のままにします。境界付き書き込みは一時的なループバック検証インスタンスのみで有効化してください。
+- **`agent_write_enabled = false` を維持**：本番v0.1ノードは厳格な読み取り専用のままにします。境界付き書き込みは一時的なループバック検証インスタンスのみで有効化してください。
 
 ## 2. デプロイとローリングアップグレード
 
-ローリングアップグレード順序：**`KIX → TYO → SJC → WAT`**（アトミック置換前に `/usr/local/bin/te-agent.prev` を保存してください）。
+ローリングアップグレード順序：**`egress / transit → headend`**（アトミック置換前に `/usr/local/bin/te-agent.prev` を保存してください）。
 
 1. 静的 `musl` バイナリをクロスコンパイルします：
    ```bash
@@ -36,11 +36,11 @@
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
    # *.bpf.o を /usr/local/lib/sr-asymmetric-te/ にコピー
-   /usr/local/share/sr-asymmetric-te/stage3/setup-client-veth.sh <role>
-   /usr/local/share/sr-asymmetric-te/stage3/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/setup-client-veth.sh <role>
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
    systemctl daemon-reload && systemctl restart te-agent
    ```
-   任意の WAN 優先制御：`/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> apply`。
+   任意の WAN 優先制御：`./scripts/chaos/apply-qos-prio.sh <role> apply`。
 
 ## 3. ヘルスチェック
 
@@ -67,7 +67,7 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. アトミックロールバック
 
-ロールバックはホストルート、`netns: prod-net`、Tailscale に一切影響しません。
+ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。
 
 ```bash
 # 1) エージェント停止
@@ -75,11 +75,11 @@ systemctl stop te-agent
 # 2) proto 199 の全ルート（IPv4/IPv6/MPLS）とポリシールールを削除
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 # 3) TCX / End.BPF フックをデタッチし残存ゼロを確認
-/usr/local/share/sr-asymmetric-te/stage3/teardown-ebpf.sh <role>
-# 4) 任意：Stage 4 QoS qdisc を削除
-/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> clear
+./scripts/ebpf/teardown-ebpf.sh <role>
+# 4) 任意：QoS qdisc を削除
+./scripts/chaos/apply-qos-prio.sh <role> clear
 # 5) 任意：クライアント veth、vrf-c20、vrf-sc を削除
-/usr/local/share/sr-asymmetric-te/stage3/teardown-client-veth.sh <role>
+./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
 `proto 199` の残存がゼロであることを確認します：
@@ -91,9 +91,9 @@ ip -n srv6-lab -f mpls route show proto 199 | wc -l      # 期待値 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # 期待値 0
 ```
 
-## 6. 7 日間ソーク日次監査
+## 6. 日次ヘルス監査
 
-ソーク期間中はカオススクリプトの実行や `te-agent` の再起動を行わず、読み取り専用で毎日確認します。
+v0.1 期間中はカオススクリプトの実行や `te-agent` の再起動を行わず、読み取り専用で毎日確認します。
 
 ```bash
 systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent

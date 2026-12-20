@@ -1,6 +1,6 @@
 # Contributing to veer
 
-Thank you for contributing to **veer** (formerly `sr-asymmetric-te`).
+Thank you for contributing to **veer**.
 
 ## License & Clean-Room Policy
 
@@ -42,8 +42,8 @@ Thank you for contributing to **veer** (formerly `sr-asymmetric-te`).
 See [DECISIONS.md](DECISIONS.md) (ADR-001 through ADR-005) for the full rationale:
 
 - **Pluggable data plane:** Keep `te-probe` and `te-cspf` backend-agnostic (`AbstractPath`). Implement kernel encoding details behind `trait DataplaneBackend` in `crates/te-dataplane`.
-- **Strict isolation:** Live lab/test traffic stays inside `netns: srv6-lab` (or ephemeral namespaces) using unassigned route protocol `199` (never `<= 15`, `42`, or `186..=192`), with `net.netfilter.nf_hooks_lwtunnel = 0`. Never alter `netns: prod-net`, Tailscale, or host default routes. See [docs/runbook.md](docs/runbook.md) for atomic rollback.
-- **Soak-safe compatibility (ADR-004):** Do not rename existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF domain strings, Prometheus `job="sr-asymmetric-te"`, or VictoriaLogs `app="sr-asymmetric-te"` until a coordinated v0.2 cutover.
+- **Strict isolation:** Live lab/test traffic stays inside `netns: srv6-lab` (or ephemeral namespaces) using unassigned route protocol `199` (never `<= 15`, `42`, or `186..=192`), with `net.netfilter.nf_hooks_lwtunnel = 0`. Never alter existing host routing namespaces, Tailscale, or host default routes. See [docs/runbook.md](docs/runbook.md) for atomic rollback.
+- **v0.1 compatibility (ADR-004):** Do not rename existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF domain strings, Prometheus `job="sr-asymmetric-te"`, or VictoriaLogs `app="sr-asymmetric-te"` until a coordinated v0.2 cutover.
 - **Footprint & safety defaults:** Keep `tokio` single-threaded (`current_thread`), avoid heavy dependencies, stay under the `< 30 MB` cgroup `MemoryMax` budget for 1 GB cloud instances, and keep `agent_write_enabled = false` by default.
 
 ## Verification Checklist Before Opening a PR
@@ -64,7 +64,7 @@ See [DECISIONS.md](DECISIONS.md) (ADR-001 through ADR-005) for the full rational
    ```
 4. **RCA evaluation** (when `crates/te-rca` or `eval/` changes):
    ```sh
-   cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
+   cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
    ```
 5. **Redaction & secrets:** Never commit real public IPs, Tailscale IPs, private keys, PSKs, tokens, or personal hostnames. Keep local inventories in `local/` (gitignored).
 6. **Formatting & modes:** Keep LF line endings (`.gitattributes`) and ensure shell scripts under `scripts/` are marked executable (`git update-index --chmod=+x <script>`).
