@@ -1,6 +1,6 @@
 [English](../en/quickstart.md) | [简体中文](../zh-CN/quickstart.md) | **繁體中文** | [日本語](../ja/quickstart.md) | [한국어](../ko/quickstart.md)
 
-返回 [README](../../../README.zh-TW.md) | [系統架構](architecture.md) | [維運手冊](runbook.md) | [架構決策](decisions.md)
+返回 [README](../../../README.zh-TW.md) | [系統架構](architecture.md) | [維運手冊](runbook.md)
 
 # 快速上手與組態參考
 
@@ -238,4 +238,3 @@ cargo run --release -p te-rca -- test-guardrails \
 ## 下一步
 
 - 參閱[維運手冊與原子回滾](runbook.md)瞭解滾動升級、告警處理與 `--rollback`。
-- 參閱[架構決策摘要](decisions.md)瞭解 ADR-001 至 ADR-005。

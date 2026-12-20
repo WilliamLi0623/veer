@@ -298,7 +298,6 @@ window.VEER_LOCALES['ko'] = {
   "doc.quickstart": "빠른 시작 가이드",
   "doc.architecture": "아키텍처",
   "doc.runbook": "운영 런북",
-  "doc.decisions": "설계 결정",
 
   "footer.license": "<code>MIT OR Apache-2.0</code> 이중 라이선스. 클린룸 Rust 구현이며, AGPL 코드는 복사하지 않았습니다.",
   "footer.credit": "시계 동기화 없는 단방향 지연 아이디어는 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>(MIT)에서 비롯되었습니다.",

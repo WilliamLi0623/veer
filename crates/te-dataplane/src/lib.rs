@@ -43,7 +43,7 @@ pub struct DesiredRoute {
     pub backend: DataplaneKind,
 }
 
-/// Pluggable Linux kernel data-plane backend abstraction (ADR-001 Decision 1).
+/// Pluggable Linux kernel data-plane backend abstraction.
 /// Keeps CSPF and anti-flapping 100% backend-agnostic while exposing exact
 /// Mythos Stage 0 C1 MTU compensation parameters.
 pub trait DataplaneBackend: Send + Sync {

@@ -1,13 +1,13 @@
 [English](../en/runbook.md) | [简体中文](../zh-CN/runbook.md) | [繁體中文](../zh-TW/runbook.md) | [日本語](../ja/runbook.md) | **한국어**
 
-[README](../../../README.ko.md)로 돌아가기 | [아키텍처](architecture.md) | [빠른 시작](quickstart.md) | [설계 결정](decisions.md)
+[README](../../../README.ko.md)로 돌아가기 | [아키텍처](architecture.md) | [빠른 시작](quickstart.md)
 
 # 운영 런북 및 원자적 롤백
 
 이 런북은 `veer`의 배포, 상태 점검, 알림 대응, 원자적 롤백, 상시 운영 일일 감사 절차를 다룹니다.
 
 > [!NOTE]
-> **ADR-004**(v0.1 호환성 경계)에 따라 기존 crate/바이너리 이름(`te-agent`, `te-ebpf-ctl`), 경로(`/usr/local/lib/sr-asymmetric-te/`), KDF 도메인 문자열, Prometheus job(`job="sr-asymmetric-te"`), VictoriaLogs 라벨(`app="sr-asymmetric-te"`)은 v0.2 전환 전까지 유지됩니다.
+> **v0.1 호환 경계:** 기존 crate/바이너리 이름(`te-agent`, `te-ebpf-ctl`), 경로(`/usr/local/lib/sr-asymmetric-te/`), KDF 도메인 문자열, Prometheus job(`job="sr-asymmetric-te"`), VictoriaLogs 라벨(`app="sr-asymmetric-te"`)은 v0.2 전환 전까지 유지됩니다.
 
 ## 1. 격리 경계
 

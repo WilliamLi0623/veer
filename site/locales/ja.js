@@ -298,7 +298,6 @@ window.VEER_LOCALES['ja'] = {
   "doc.quickstart": "クイックスタートガイド",
   "doc.architecture": "アーキテクチャ",
   "doc.runbook": "運用手順書",
-  "doc.decisions": "設計判断",
 
   "footer.license": "<code>MIT OR Apache-2.0</code> のデュアルライセンス。クリーンルームの Rust 実装で、AGPL コードのコピーはゼロです。",
   "footer.credit": "時刻同期不要の片道遅延のアイデアは <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a> (MIT) によるものです。",

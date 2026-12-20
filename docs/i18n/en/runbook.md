@@ -1,13 +1,13 @@
 **English** | [简体中文](../zh-CN/runbook.md) | [繁體中文](../zh-TW/runbook.md) | [日本語](../ja/runbook.md) | [한국어](../ko/runbook.md)
 
-Back to [README](../../../README.md) | [Architecture](architecture.md) | [Quickstart](quickstart.md) | [Decisions](decisions.md)
+Back to [README](../../../README.md) | [Architecture](architecture.md) | [Quickstart](quickstart.md)
 
 # Operations runbook
 
 This runbook covers deployment, health verification, alert response, atomic rollback, and daily v0.1 checks for `veer`.
 
 > [!NOTE]
-> Under **ADR-004** (v0.1 compatibility boundary), live crates, binaries (`te-agent`, `te-ebpf-ctl`), paths (`/usr/local/lib/sr-asymmetric-te/`), KDF domain strings, Prometheus job (`job="sr-asymmetric-te"`), and VictoriaLogs label (`app="sr-asymmetric-te"`) keep their original names until the post-v0.1 v0.2 cutover.
+> **v0.1 compatibility:** live crates, binaries (`te-agent`, `te-ebpf-ctl`), paths (`/usr/local/lib/sr-asymmetric-te/`), KDF domain strings, Prometheus job (`job="sr-asymmetric-te"`), and VictoriaLogs label (`app="sr-asymmetric-te"`) keep their original names until the post-v0.1 v0.2 cutover.
 
 ## 1. Isolation boundaries
 

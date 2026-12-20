@@ -1,4 +1,4 @@
-# 3 anti-fatigue alert rules for veer (job="sr-asymmetric-te" retained per ADR-004).
+# 3 anti-fatigue alert rules for veer (job="sr-asymmetric-te" retained for v0.1 compatibility).
 groups:
   - name: veer
     interval: 30s

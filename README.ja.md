@@ -20,8 +20,6 @@
 
 PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。`~1.66 MiB` の静的バイナリ、RSS `~1.5 MB`。
 
-> **ステータス：初期リリース（`v0.1`）。** 3 クラウドリージョン・4 ノードの実験環境で 7 日間のソークテストと 8 種のカオス試験を実施済みですが、本番運用実績はまだありません。バイナリ名は現在 `te-agent` / `te-ebpf-ctl` で、`v0.2` で `veerd` / `veerctl` へ移行予定です（[ADR-004](DECISIONS.md)）。
-
 ## なぜ必要か
 
 `ping` が測れるのは往復遅延（RTT）だけです。`40 ms` から `120 ms` へ悪化しても、`A → B` と `B → A` のどちらが遅くなったかは分かりません。OSPF・IS-IS・RTT ベースのルーティングも同様です。
@@ -88,7 +86,7 @@ flowchart LR
 - **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
 - **極小フットプリント**：静的 `musl` `~1.66 MiB`（`x86_64`）／`~1.39 MiB`（`aarch64`）、RSS `~1.5 MB`、`te-agent --rollback` によるアトミックロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)**。
-- **ドキュメント**：[計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · [`DECISIONS.md`](DECISIONS.md) · オプション（デフォルト無効）：[`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **ドキュメント**：[計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## ライセンス
 

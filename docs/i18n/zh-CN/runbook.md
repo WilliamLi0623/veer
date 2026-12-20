@@ -1,13 +1,13 @@
 [English](../en/runbook.md) | **简体中文** | [繁體中文](../zh-TW/runbook.md) | [日本語](../ja/runbook.md) | [한국어](../ko/runbook.md)
 
-返回 [README](../../../README.zh-CN.md) | [系统架构](architecture.md) | [快速上手](quickstart.md) | [架构决策](decisions.md)
+返回 [README](../../../README.zh-CN.md) | [系统架构](architecture.md) | [快速上手](quickstart.md)
 
 # 运维手册与原子回滚
 
 本手册覆盖 `veer` 的部署升级、健康检查、告警排查、原子回滚与 日常健康巡检。
 
 > [!NOTE]
-> 根据 **ADR-004**（v0.1 兼容边界），现有 crate/二进制名（`te-agent`、`te-ebpf-ctl`）、路径（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）与 VictoriaLogs 标签（`app="sr-asymmetric-te"`）在 v0.1 期间保持不变，待 v0.2 统一迁移。
+> **v0.1 兼容边界：** 现有 crate/二进制名（`te-agent`、`te-ebpf-ctl`）、路径（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）与 VictoriaLogs 标签（`app="sr-asymmetric-te"`）在 v0.1 期间保持不变，待 v0.2 统一迁移。
 
 ## 1. 隔离边界
 

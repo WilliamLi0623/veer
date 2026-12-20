@@ -1,13 +1,13 @@
 [English](../en/runbook.md) | [简体中文](../zh-CN/runbook.md) | [繁體中文](../zh-TW/runbook.md) | **日本語** | [한국어](../ko/runbook.md)
 
-[README](../../../README.ja.md) に戻る | [アーキテクチャ](architecture.md) | [クイックスタート](quickstart.md) | [設計判断](decisions.md)
+[README](../../../README.ja.md) に戻る | [アーキテクチャ](architecture.md) | [クイックスタート](quickstart.md)
 
 # 運用ランブックとアトミックロールバック
 
 本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 定常運用試験の日次確認手順を説明します。
 
 > [!NOTE]
-> **ADR-004**（v0.1 互換境界）に基づき、既存の crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は v0.2 移行まで維持されます。
+> **v0.1 互換境界：** 既存の crate／バイナリ名（`te-agent`、`te-ebpf-ctl`）、パス（`/usr/local/lib/sr-asymmetric-te/`）、KDF ドメイン文字列、Prometheus job（`job="sr-asymmetric-te"`）、VictoriaLogs ラベル（`app="sr-asymmetric-te"`）は v0.2 移行まで維持されます。
 
 ## 1. 分離境界
 
