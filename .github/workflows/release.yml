@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Release Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override package version (default: Cargo.toml version)"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with generated packages"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NFPM_VERSION: "2.49.2"
+
+jobs:
+  build:
+    name: Build packages (${{ matrix.nfpm_arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nfpm_arch: amd64
+            rust_target: x86_64-unknown-linux-musl
+          - nfpm_arch: arm64
+            rust_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and release
+        id: meta
+        run: |
+          set -euo pipefail
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            rel="1"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+            rel="1"
+          else
+            ver="${cargo_ver}"
+            rel="0.ci${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "release=${rel}" >> "$GITHUB_OUTPUT"
+          echo "Resolved VERSION=${ver} RELEASE=${rel}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
+
+      - name: Install eBPF build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev linux-libc-dev
+
+      - name: Compile eBPF objects
+        run: make -C ebpf
+
+      - name: Build static musl binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.rust_target }}" \
+            -p te-agent -p te-probe -p te-ebpf -p te-rca
+          for b in te-agent te-probe te-ebpf-ctl te-rca; do
+            f="target/${{ matrix.rust_target }}/release/${b}"
+            test -x "$f"
+            file "$f" | tee /dev/stderr | grep -q "statically linked"
+          done
+
+      - name: Install pinned nFPM v${{ env.NFPM_VERSION }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${tarball}" -o "${tmp}/${tarball}"
+          curl -fsSL "${base}/checksums.txt" -o "${tmp}/checksums.txt"
+          (cd "$tmp" && grep " ${tarball}$" checksums.txt | sha256sum -c -)
+          tar -xzf "${tmp}/${tarball}" -C "$tmp" nfpm
+          sudo install -m 0755 "${tmp}/nfpm" /usr/local/bin/nfpm
+          nfpm --version
+
+      - name: Build .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE: ${{ steps.meta.outputs.release }}
+          NFPM_ARCH: ${{ matrix.nfpm_arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for fmt in deb rpm archlinux apk; do
+            nfpm package -f packaging/nfpm.yaml -p "$fmt" -t dist/
+          done
+
+          stage="veer-${VERSION}-linux-${NFPM_ARCH}"
+          mkdir -p "dist/${stage}/bin" "dist/${stage}/ebpf" "dist/${stage}/systemd" "dist/${stage}/config"
+          cp "target/${RUST_TARGET}/release/te-agent" \
+             "target/${RUST_TARGET}/release/te-probe" \
+             "target/${RUST_TARGET}/release/te-ebpf-ctl" \
+             "target/${RUST_TARGET}/release/te-rca" \
+             "dist/${stage}/bin/"
+          cp ebpf/*.bpf.o "dist/${stage}/ebpf/"
+          cp packaging/systemd/*.service "dist/${stage}/systemd/"
+          cp config/*.example.toml "dist/${stage}/config/"
+          cp LICENSE-MIT LICENSE-APACHE README.md "dist/${stage}/"
+          tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+          rm -rf "dist/${stage}"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.nfpm_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  smoke-test:
+    name: Container install smoke test (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Debian 12
+            image: debian:12-slim
+            kind: deb
+          - name: Debian 13
+            image: debian:trixie-slim
+            kind: deb
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            kind: deb
+          - name: Rocky Linux 9
+            image: rockylinux:9
+            kind: rpm
+          - name: Fedora 41
+            image: fedora:41
+            kind: rpm
+          - name: Alpine 3.21
+            image: alpine:3.21
+            kind: apk
+          - name: Arch Linux
+            image: archlinux:base
+            kind: arch
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-amd64
+          path: dist
+
+      - name: Install, verify binaries/files, and uninstall in ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          docker run --rm -v "${PWD}/dist:/dist:ro" "${{ matrix.image }}" sh -eu -c '
+            verify() {
+              for b in te-agent te-probe te-ebpf-ctl te-rca; do
+                test -x "/usr/bin/${b}"
+                "/usr/bin/${b}" --help >/dev/null
+              done
+              for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_wg_obfs_proto.bpf.o te_xdp_bench.bpf.o; do
+                test -s "/usr/lib/sr-asymmetric-te/${obj}"
+              done
+              test -f /usr/lib/systemd/system/te-agent.service
+              test -f /usr/lib/systemd/system/te-probe.service
+              test -f /etc/srv6-lab/agent.toml.example
+              test -f /etc/srv6-lab/probe.toml.example
+              test -f /usr/share/doc/veer/SELINUX.md
+            }
+
+            case "${{ matrix.kind }}" in
+              deb)
+                pkg=$(ls /dist/*.deb)
+                dpkg -i "$pkg"
+                verify
+                dpkg -r veer
+                ;;
+              rpm)
+                pkg=$(ls /dist/*.rpm)
+                rpm -ivh "$pkg"
+                verify
+                rpm -e veer
+                ;;
+              apk)
+                pkg=$(ls /dist/*.apk)
+                apk add --no-network --allow-untrusted "$pkg"
+                verify
+                apk del veer
+                ;;
+              arch)
+                pkg=$(ls /dist/*.pkg.tar.zst)
+                pacman -U --noconfirm "$pkg"
+                verify
+                pacman -R --noconfirm veer
+                ;;
+            esac
+            echo "SMOKE_TEST_OK: ${{ matrix.name }}"
+          '
+
+  publish:
+    name: Assemble SHA256SUMS & Release
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: veer-packages
+          path: release-dist/*
+          if-no-files-found: error
+
+      - uses: actions/checkout@v4
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        with:
+          sparse-checkout: Cargo.toml
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            ver="${{ inputs.version }}"
+            if [[ -z "$ver" ]]; then
+              ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            fi
+            tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          gh release create "$tag" release-dist/* --title "veer ${tag}" --generate-notes

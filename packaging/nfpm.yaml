@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: "veer"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${VERSION}"
+release: "${RELEASE}"
+section: "net"
+priority: "optional"
+maintainer: "veer maintainers <maintainers@example.invalid>"
+description: |
+  Asymmetric Segment Routing Traffic Engineering daemon (formerly sr-asymmetric-te).
+  Includes pure Rust static musl binaries (te-agent, te-probe, te-ebpf-ctl, te-rca),
+  compiled eBPF bytecode objects, systemd units, example configs, and observability assets.
+  TCX eBPF requires Linux 6.6+; SRv6 NEXT-C-SID requires Linux 5.15+.
+vendor: "veer"
+homepage: "https://github.com/WilliamLi0623/veer"
+license: "MIT OR Apache-2.0"
+
+rpm:
+  group: "System Environment/Daemons"
+  compression: "gzip"
+
+overrides:
+  deb:
+    recommends:
+      - iproute2
+    suggests:
+      - bpftool
+  rpm:
+    recommends:
+      - iproute
+    suggests:
+      - bpftool
+
+contents:
+  - src: "./target/${RUST_TARGET}/release/te-agent"
+    dst: "/usr/bin/te-agent"
+    file_info:
+      mode: 0755
+  - src: "./target/${RUST_TARGET}/release/te-probe"
+    dst: "/usr/bin/te-probe"
+    file_info:
+      mode: 0755
+  - src: "./target/${RUST_TARGET}/release/te-ebpf-ctl"
+    dst: "/usr/bin/te-ebpf-ctl"
+    file_info:
+      mode: 0755
+  - src: "./target/${RUST_TARGET}/release/te-rca"
+    dst: "/usr/bin/te-rca"
+    file_info:
+      mode: 0755
+
+  # ADR-004 soak-safe path compatibility for eBPF objects.
+  - src: "./ebpf/te_tc_classifier.bpf.o"
+    dst: "/usr/lib/sr-asymmetric-te/te_tc_classifier.bpf.o"
+    file_info:
+      mode: 0644
+  - src: "./ebpf/te_end_bpf.bpf.o"
+    dst: "/usr/lib/sr-asymmetric-te/te_end_bpf.bpf.o"
+    file_info:
+      mode: 0644
+  - src: "./ebpf/te_wg_obfs_proto.bpf.o"
+    dst: "/usr/lib/sr-asymmetric-te/te_wg_obfs_proto.bpf.o"
+    file_info:
+      mode: 0644
+  - src: "./ebpf/te_xdp_bench.bpf.o"
+    dst: "/usr/lib/sr-asymmetric-te/te_xdp_bench.bpf.o"
+    file_info:
+      mode: 0644
+
+  - src: "./packaging/systemd/te-agent.service"
+    dst: "/usr/lib/systemd/system/te-agent.service"
+    file_info:
+      mode: 0644
+  - src: "./packaging/systemd/te-probe.service"
+    dst: "/usr/lib/systemd/system/te-probe.service"
+    file_info:
+      mode: 0644
+
+  - dst: "/etc/srv6-lab"
+    type: dir
+    file_info:
+      mode: 0750
+  - src: "./config/te-agent.example.toml"
+    dst: "/etc/srv6-lab/agent.toml.example"
+    type: "config|noreplace"
+    file_info:
+      mode: 0640
+  - src: "./config/te-probe.example.toml"
+    dst: "/etc/srv6-lab/probe.toml.example"
+    type: "config|noreplace"
+    file_info:
+      mode: 0640
+
+  - src: "./deploy/observability/te-alerts.yml"
+    dst: "/usr/share/veer/observability/te-alerts.yml"
+    file_info:
+      mode: 0644
+  - src: "./deploy/observability/prometheus-scrape.example.yml"
+    dst: "/usr/share/veer/observability/prometheus-scrape.example.yml"
+    file_info:
+      mode: 0644
+  - src: "./deploy/grafana/sr-asymmetric-te-geomap.json"
+    dst: "/usr/share/veer/observability/sr-asymmetric-te-geomap.json"
+    file_info:
+      mode: 0644
+
+  - src: "./packaging/selinux/README.md"
+    dst: "/usr/share/doc/veer/SELINUX.md"
+    file_info:
+      mode: 0644
+  - src: "./docs/runbook.md"
+    dst: "/usr/share/doc/veer/runbook.md"
+    file_info:
+      mode: 0644
+  - src: "./LICENSE-MIT"
+    dst: "/usr/share/doc/veer/LICENSE-MIT"
+    file_info:
+      mode: 0644
+  - src: "./LICENSE-APACHE"
+    dst: "/usr/share/doc/veer/LICENSE-APACHE"
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: "./packaging/scripts/postinstall.sh"
+  preremove: "./packaging/scripts/preremove.sh"
+  postremove: "./packaging/scripts/postremove.sh"
