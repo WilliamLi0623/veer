@@ -1,4 +1,6 @@
-# README — `sr-asymmetric-te`
+# veer
+
+*(formerly `sr-asymmetric-te`)*
 
 Pluggable, lightweight Linux kernel **Asymmetric Segment Routing Traffic Engineering** daemon written in pure Rust (`MIT OR Apache-2.0`, clean-room design).
 
