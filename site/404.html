@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Off the chart · veer</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#F2F5F7">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='5' fill='%23F2F5F7'/%3E%3Cpath d='M15 20h8' stroke='%2342566D' stroke-width='1.6' stroke-dasharray='2 2.4' fill='none'/%3E%3Cpath d='M8 20h7l6.4-10' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M16.6 9.6l5.4-.6.4 5.4' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='5.5' cy='20' r='3' fill='%230B1F33'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="styles.css" id="site-css">
+<script>
+  /* GitHub Pages serves this file at any missing path; point assets and links at the site root. */
+  (function () {
+    var seg = location.hostname.slice(-10) === 'github.io' ? location.pathname.split('/')[1] : '';
+    var base = seg ? '/' + seg + '/' : null;
+    if (!base) return;
+    document.getElementById('site-css').href = base + 'styles.css';
+    document.addEventListener('DOMContentLoaded', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('a[data-home]'), function (a) { a.href = base; });
+    });
+  })();
+</script>
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="./" data-home translate="no" aria-label="veer">
+      <svg class="brand-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true" focusable="false">
+        <path class="bm-straight" d="M15 20h8"/>
+        <path class="bm-veer" d="M8 20h7l6.4-10"/>
+        <path class="bm-veer" d="M16.6 9.6l5.4-.6.4 5.4"/>
+        <circle class="bm-node" cx="5.5" cy="20" r="3"/>
+      </svg>
+      <span class="brand-name">veer</span>
+    </a>
+  </div>
+</header>
+
+<main id="main" class="wrap lost-page">
+  <svg class="lost-chart" viewBox="0 0 420 180" role="img" aria-label="A route that leaves the edge of the chart">
+    <defs>
+      <pattern id="grat" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#DDE9F0" stroke-width="1"/></pattern>
+      <marker id="ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0.8L10 5L0 9.2z" fill="#A80F62"/></marker>
+    </defs>
+    <rect width="420" height="180" fill="#F8FAFB"/>
+    <rect width="420" height="180" fill="url(#grat)"/>
+    <path d="M70 120 Q 200 40 330 70" fill="none" stroke="#A80F62" stroke-width="3.4" stroke-linecap="round" marker-end="url(#ah)"/>
+    <path d="M330 70 L 410 52" fill="none" stroke="#42566D" stroke-width="1.6" stroke-dasharray="3 4"/>
+    <circle cx="70" cy="120" r="16" fill="#F2F5F7" stroke="#0B1F33" stroke-width="2"/>
+    <text x="70" y="121" text-anchor="middle" dominant-baseline="central" font-family="Archivo, sans-serif" font-weight="700" font-size="15" fill="#0B1F33">A</text>
+    <text x="300" y="150" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" fill="#42566D" style="paint-order:stroke;stroke:#F8FAFB;stroke-width:4px">m(A→?) = ∞</text>
+  </svg>
+  <h1>Off the chart.</h1>
+  <p>There is no page at this address. The route you followed ends past the neatline: it may have moved, or the link may be mistyped.</p>
+  <p class="hero-actions">
+    <a class="btn btn-primary" href="./" data-home>Back to the veer site</a>
+    <a class="btn" href="https://github.com/WilliamLi0623/veer" rel="noopener">View the source on GitHub</a>
+  </p>
+</main>
+</body>
+</html>

@@ -1,0 +1,656 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>veer: asymmetric one-way SRv6 traffic engineering for Linux</title>
+<meta name="description" content="veer is a permissively licensed, Linux-kernel-native SRv6 traffic-engineering daemon that routes on true one-way delay without synchronized clocks.">
+<meta name="theme-color" content="#F2F5F7">
+<meta name="color-scheme" content="light">
+<meta property="og:type" content="website">
+<meta property="og:title" content="veer: asymmetric one-way SRv6 traffic engineering for Linux">
+<meta property="og:description" content="Route on true one-way delay without synchronized clocks. Linux-kernel-native SRv6, MIT OR Apache-2.0.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='5' fill='%23F2F5F7'/%3E%3Cpath d='M15 20h8' stroke='%2342566D' stroke-width='1.6' stroke-dasharray='2 2.4' fill='none'/%3E%3Cpath d='M8 20h7l6.4-10' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Cpath d='M16.6 9.6l5.4-.6.4 5.4' stroke='%23A80F62' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='5.5' cy='20' r='3' fill='%230B1F33'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&family=Noto+Sans+TC:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="styles.css">
+<script defer src="locales/en.js"></script>
+<script defer src="locales/zh-CN.js"></script>
+<script defer src="locales/zh-TW.js"></script>
+<script defer src="locales/ja.js"></script>
+<script defer src="locales/ko.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body id="top">
+<a class="skip" href="#main" data-i18n="a11y.skip">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap header-row">
+    <a class="brand" href="#top" translate="no" aria-label="veer">
+      <svg class="brand-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true" focusable="false">
+        <path class="bm-straight" d="M15 20h8"/>
+        <path class="bm-veer" d="M8 20h7l6.4-10"/>
+        <path class="bm-veer" d="M16.6 9.6l5.4-.6.4 5.4"/>
+        <circle class="bm-node" cx="5.5" cy="20" r="3"/>
+      </svg>
+      <span class="brand-name">veer</span>
+    </a>
+    <nav class="site-nav" aria-label="Sections" data-i18n-attr="aria-label:nav.label">
+      <a href="#simulator" data-i18n="nav.sim">Simulator</a>
+      <a href="#why" data-i18n="nav.why">Why</a>
+      <a href="#math" data-i18n="nav.math">Math</a>
+      <a href="#prior-art" data-i18n="nav.prior">Prior art</a>
+      <a href="#architecture" data-i18n="nav.arch">Architecture</a>
+      <a href="#performance" data-i18n="nav.perf">Performance</a>
+      <a href="#quickstart" data-i18n="nav.qs">Quickstart</a>
+      <a href="docs.html" data-site-page="docs.html" data-i18n="nav.docs">Docs</a>
+    </nav>
+    <div class="header-tools">
+      <label class="vh" for="lang-select" data-i18n="lang.label">Language</label>
+      <select id="lang-select" name="lang" autocomplete="off">
+        <option value="en" lang="en">English</option>
+        <option value="zh-CN" lang="zh-CN">简体中文</option>
+        <option value="zh-TW" lang="zh-TW">繁體中文</option>
+        <option value="ja" lang="ja">日本語</option>
+        <option value="ko" lang="ko">한국어</option>
+      </select>
+      <a class="gh-link" href="https://github.com/WilliamLi0623/veer" rel="noopener">
+        <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+        <span class="gh-text" translate="no">GitHub</span>
+      </a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- Hero -->
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <h1 data-i18n="hero.title">Route on <span class="nowrap">one-way</span> delay, without synchronized clocks.</h1>
+      <p class="hero-lede" data-i18n="hero.lede"><span translate="no">veer</span> is a Linux-kernel-native SRv6 traffic-engineering daemon. It measures each direction of every link separately, cancels clock offsets mathematically, and steers traffic per Color from the headend. The agent is a <span class="num">1.66&nbsp;MiB</span> static binary on <code>x86_64</code> (<span class="num">1.39&nbsp;MiB</span> on <code>aarch64</code>).</p>
+      <p class="hero-actions">
+        <a class="btn btn-primary" href="#simulator" data-i18n="hero.cta.sim">Try the path simulator</a>
+        <a class="btn" href="docs.html#install" data-site-page="docs.html" data-site-hash="#install" data-i18n="hero.cta.qs">Read the quickstart</a>
+        <a class="btn" href="https://github.com/WilliamLi0623/veer" data-i18n="hero.cta.gh">View the source on GitHub</a>
+      </p>
+    </div>
+    <dl class="spec">
+      <div><dt data-i18n="spec.license.k">License</dt><dd><code>MIT OR Apache-2.0</code></dd></div>
+      <div><dt data-i18n="spec.kernel.k">Kernel</dt><dd data-i18n="spec.kernel.v">Linux <code>6.12+</code> / <code>7.0+</code></dd></div>
+      <div><dt data-i18n="spec.arch.k">Architectures</dt><dd><code>x86_64</code>, <code>aarch64</code></dd></div>
+      <div><dt data-i18n="spec.build.k">Build &amp; runtime</dt><dd data-i18n="spec.build.v">Static <code>musl</code>, zero C dependencies, single-threaded runtime</dd></div>
+      <div><dt data-i18n="spec.pkg.k">Packages</dt><dd data-i18n="spec.pkg.v"><code>deb</code>, <code>rpm</code>, <code>apk</code>, <code>archlinux</code>, Cargo source</dd></div>
+    </dl>
+  </div>
+</section>
+
+<!-- Simulator -->
+<section id="simulator" class="section sim" data-color="10" aria-labelledby="sim-h">
+  <div class="wrap">
+    <h2 id="sim-h" data-i18n="sim.title">Asymmetric path and gauge-fixing simulator</h2>
+    <p class="section-lede" data-i18n="sim.lede">Four nodes, ten directed links. Pick a Color, break one direction of a link, then skew Node&nbsp;B’s clock and watch the raw measurements move while the path decision does not. Link delays and capacities here are illustrative; the <span class="num">174&nbsp;ms</span> failover figure is measured.</p>
+    <noscript><p class="notice" data-i18n="sim.noscript">The simulator needs JavaScript. The rest of this page reads without it.</p></noscript>
+
+    <div class="plate js-only">
+      <div class="sim-controls">
+        <fieldset class="ctl">
+          <legend data-i18n="sim.color.legend">TE Color</legend>
+          <div class="seg">
+            <label><input type="radio" name="sim-color" value="10" checked><span><b translate="no">Color 10</b> <i data-i18n="sim.color.10">min-latency</i></span></label>
+            <label><input type="radio" name="sim-color" value="20"><span><b translate="no">Color 20</b> <i data-i18n="sim.color.20">widest-path</i></span></label>
+            <label><input type="radio" name="sim-color" value="30"><span><b translate="no">Color 30</b> <i data-i18n="sim.color.30">disjoint-pair + S-BFD</i></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="ctl">
+          <legend data-i18n="sim.scn.legend">Scenario</legend>
+          <div class="seg">
+            <label><input type="radio" name="sim-scn" value="nominal" checked><span data-i18n="sim.scn.nominal">Nominal</span></label>
+            <label><input type="radio" name="sim-scn" value="congest"><span data-i18n="sim.scn.congest">One-way congestion (B→D +40&nbsp;ms)</span></label>
+            <label><input type="radio" name="sim-scn" value="blackhole"><span data-i18n="sim.scn.blackhole">Silent blackhole (B→D)</span></label>
+          </div>
+        </fieldset>
+        <div class="ctl ctl-theta">
+          <label for="sim-theta"><span data-i18n="sim.theta.label">Clock offset of Node B</span> <output id="sim-theta-out" for="sim-theta" class="num">θ<sub>B</sub> = 0 ms</output></label>
+          <div class="theta-row">
+            <span class="num theta-end" aria-hidden="true">−200</span>
+            <input type="range" id="sim-theta" name="theta" min="-200" max="200" step="1" value="0" autocomplete="off">
+            <span class="num theta-end" aria-hidden="true">+200</span>
+            <button type="button" class="btn btn-small" id="sim-theta-reset" data-i18n="sim.theta.reset">Reset clock</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sim-body">
+        <figure class="sim-graph">
+          <svg id="sim-svg" viewBox="0 0 520 320" role="img" aria-labelledby="sim-svg-title sim-svg-desc">
+            <title id="sim-svg-title" data-i18n="sim.svg.title">Directed graph of Node A, Node B, Node C and Node D</title>
+            <desc id="sim-svg-desc"></desc>
+            <defs>
+              <marker id="ah-idle" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="ah ah-idle" d="M0 0.8L10 5L0 9.2z"/></marker>
+              <marker id="ah-fwd" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="ah ah-fwd" d="M0 0.8L10 5L0 9.2z"/></marker>
+              <marker id="ah-ret" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="ah ah-ret" d="M0 0.8L10 5L0 9.2z"/></marker>
+              <marker id="ah-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="ah ah-warn" d="M0 0.8L10 5L0 9.2z"/></marker>
+              <marker id="ah-lost" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="ah-x" d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5"/></marker>
+            </defs>
+            <g id="sim-edges"></g>
+            <g id="sim-labels"></g>
+            <g class="nodes">
+              <g class="node"><circle cx="70" cy="160" r="22"/><text class="node-letter" x="70" y="160">A</text><text class="node-id" x="70" y="199">0001</text><text class="node-role" x="70" y="213" data-i18n="sim.role.headend">headend</text></g>
+              <g class="node"><circle cx="260" cy="56" r="22"/><text class="node-letter" x="260" y="56">B</text><text class="node-id" x="260" y="11">0002</text><text class="node-role" x="260" y="25" data-i18n="sim.role.relay">relay</text></g>
+              <g class="node"><circle cx="260" cy="264" r="22"/><text class="node-letter" x="260" y="264">C</text><text class="node-id" x="260" y="301">0003</text><text class="node-role" x="260" y="315" data-i18n="sim.role.relay">relay</text></g>
+              <g class="node"><circle cx="450" cy="160" r="22"/><text class="node-letter" x="450" y="160">D</text><text class="node-id" x="450" y="199">0004</text><text class="node-role" x="450" y="213" data-i18n="sim.role.endpoint">endpoint</text></g>
+            </g>
+          </svg>
+          <figcaption>
+            <ul class="legend">
+              <li><svg viewBox="0 0 30 10" width="30" height="10" aria-hidden="true"><path class="lg lg-fwd" d="M1 5h28"/></svg><span data-i18n="sim.legend.fwd">Forward path</span></li>
+              <li><svg viewBox="0 0 30 10" width="30" height="10" aria-hidden="true"><path class="lg lg-ret" d="M1 5h28"/></svg><span data-i18n="sim.legend.ret">Return path</span></li>
+              <li><svg viewBox="0 0 30 10" width="30" height="10" aria-hidden="true"><path class="lg lg-backup" d="M1 5h28"/></svg><span data-i18n="sim.legend.backup">Backup path</span></li>
+              <li><svg viewBox="0 0 30 10" width="30" height="10" aria-hidden="true"><path class="lg lg-warn" d="M1 5h28"/></svg><span data-i18n="sim.legend.warn">Congested</span></li>
+              <li><svg viewBox="0 0 30 10" width="30" height="10" aria-hidden="true"><path class="lg lg-lost" d="M1 5h28"/></svg><span data-i18n="sim.legend.lost">Blackholed</span></li>
+            </ul>
+            <p class="fig-note" data-i18n="sim.fig.note">Edge labels are raw one-way measurements <code>m(u→v)</code> in ms, as the receiver sees them.</p>
+          </figcaption>
+
+          <div class="table-scroll">
+            <table class="mtable">
+              <caption data-i18n="sim.table.caption">All ten directed links</caption>
+              <thead><tr>
+                <th scope="col" data-i18n="sim.table.link">Link</th>
+                <th scope="col" data-i18n="sim.table.d">True delay d (ms)</th>
+                <th scope="col" data-i18n="sim.table.m">Measured m (ms)</th>
+                <th scope="col" data-i18n="sim.table.cap">Capacity (Mbps)</th>
+              </tr></thead>
+              <tbody id="sim-tbody"></tbody>
+            </table>
+          </div>
+        </figure>
+
+        <div class="sim-read">
+          <dl class="sim-status">
+            <div><dt data-i18n="sim.status.fwd">Forward path</dt><dd id="sim-fwd" translate="no">A → B → D</dd></div>
+            <div id="sim-backup-row" hidden><dt data-i18n="sim.status.backup">Backup path</dt><dd id="sim-backup" translate="no"></dd></div>
+            <div><dt data-i18n="sim.status.ret">Return path</dt><dd id="sim-ret" translate="no">D → B → A</dd></div>
+          </dl>
+          <p class="sim-note" id="sim-note" aria-live="polite"></p>
+
+          <h3 data-i18n="sim.proof.title">Clock offsets cancel</h3>
+          <dl class="proof">
+            <div><dt><code>m(A→B) = d + θ<sub>B</sub></code></dt><dd id="pf-mab">12.0 + 0 = 12.0 ms</dd></div>
+            <div><dt><code>m(B→D) = d − θ<sub>B</sub></code></dt><dd id="pf-mbd">18.0 − 0 = 18.0 ms</dd></div>
+            <div><dt><code>M(P₁)</code>, <span translate="no">A→B→D</span></dt><dd id="pf-m1">30.0 ms</dd></div>
+            <div><dt><code>M(P₂)</code>, <span translate="no">A→C→D</span></dt><dd id="pf-m2">42.0 ms</dd></div>
+            <div><dt><code>M(P₁) − M(P₂)</code></dt><dd id="pf-dm">−12.0 ms</dd></div>
+            <div><dt><code>D(P₁) − D(P₂)</code></dt><dd id="pf-dd">−12.0 ms</dd></div>
+            <div class="proof-key"><dt data-i18n="sim.proof.drift">Path-comparison drift</dt><dd id="pf-drift">0.0 ms</dd></div>
+            <div class="proof-key"><dt><span data-i18n="sim.proof.cycle">Cycle sum</span> <span translate="no">A→B→C→A</span></dt><dd id="pf-cycle">Σm = 42.0 ms = Σd, 0.0 ms</dd></div>
+          </dl>
+          <p class="sim-neg" id="pf-neg" hidden data-i18n="sim.proof.neg">A raw measurement is negative right now. That is a negative edge weight, which the hop-bounded Bellman-Ford handles. The cycle sum is still positive, so there is no negative cycle.</p>
+
+          <h3 data-i18n="car.title">Live SRv6 NEXT-C-SID carrier</h3>
+          <p class="car-text"><code id="car-text" translate="no">fd7e:7e00:0002:0004:d010::</code></p>
+          <ol class="carrier" id="car-slots" aria-label="128-bit carrier as eight 16-bit groups" data-i18n-attr="aria-label:car.aria">
+            <li class="is-block"><code>fd7e</code><span>block</span></li>
+            <li class="is-block"><code>7e00</code><span>block</span></li>
+            <li class="is-on"><code>0002</code><span>Node B</span></li>
+            <li class="is-on"><code>0004</code><span>Node D</span></li>
+            <li class="is-fn"><code>d010</code><span>function</span></li>
+            <li><code>0000</code><span>unused</span></li>
+            <li><code>0000</code><span>unused</span></li>
+            <li><code>0000</code><span>unused</span></li>
+          </ol>
+          <p class="fig-note" data-i18n="car.note"><code>lblen 32 / nflen 16</code> leaves 6 slots: up to 5 node hops plus 1 function slot (<code>0xD000–0xFFFF</code>). Fixed <span class="num">40&nbsp;B</span> overhead, no SRH. <code>d010</code> is the documented Color&nbsp;10 function; the IDs shown for Colors 20 and 30 are illustrative.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Why -->
+<section id="why" class="section" aria-labelledby="why-h">
+  <div class="wrap">
+    <h2 id="why-h" data-i18n="why.title">Five problems that had to be solved together</h2>
+    <p class="section-lede" data-i18n="why.lede">Small multi-region networks, such as a home lab behind symmetric NAT plus a few 1&nbsp;GB cloud VMs, hit all of these at once.</p>
+    <div class="pairs">
+      <div class="pairs-head" aria-hidden="true"><span data-i18n="why.col.problem">The problem</span><span data-i18n="why.col.answer">What veer does</span></div>
+
+      <article class="pair">
+        <div class="pair-problem">
+          <h3 data-i18n="why.1.title">Symmetric RTT/2 hides one-way congestion</h3>
+          <p data-i18n="why.1.problem">Real trans-regional paths often suffer delay or loss in one direction only: <code>B→D</code> is congested while <code>D→B</code> is clean. Measuring <code>RTT/2</code> collapses both directions into a single average and picks the wrong forward path.</p>
+        </div>
+        <p class="pair-answer" data-i18n="why.1.answer">Measures every link per direction and runs CSPF on the directed graph, so the forward path can detour while the return stays direct.</p>
+      </article>
+
+      <article class="pair">
+        <div class="pair-problem">
+          <h3 data-i18n="why.2.title">Sub-millisecond clock sync fails on cheap VMs and home routers</h3>
+          <p data-i18n="why.2.problem">PTP is unavailable on typical public clouds. NTP and chrony can slew up to <span class="num">83,333&nbsp;ppm</span> or step abruptly, which breaks naive one-way timestamp differences and introduces phantom negative cycles.</p>
+        </div>
+        <p class="pair-answer" data-i18n="why.2.answer">Needs no clock sync at all. Timestamps come from <code>CLOCK_MONOTONIC_RAW</code>, offsets cancel in every path comparison, and a clock step is detected by its signature and reset with <code>boot_epoch</code>.</p>
+      </article>
+
+      <article class="pair">
+        <div class="pair-problem">
+          <h3 data-i18n="why.3.title">Heavyweight routers and user-space meshes do not fit 1&nbsp;GB / 2&nbsp;vCPU nodes</h3>
+          <p data-i18n="why.3.problem">FD.io VPP defaults to <span class="num">2&nbsp;GB</span> hugepage pools plus a <span class="num">1&nbsp;GB</span> main heap with poll-mode cores. User-space <code>wireguard-go</code> + TAP meshes pay per-hop decryption, re-encryption and context switches.</p>
+        </div>
+        <p class="pair-answer" data-i18n="why.3.answer">Forwards in the Linux kernel’s native <code>seg6</code> / <code>seg6local</code> data plane. The agent’s live RSS is <span class="num">1.39–1.62&nbsp;MB</span>.</p>
+      </article>
+
+      <article class="pair">
+        <div class="pair-problem">
+          <h3 data-i18n="why.4.title">Hostile cloud fabrics, flapping, and shared-host blast radius</h3>
+          <p data-i18n="why.4.problem">Cloud private fabrics may mishandle IPv6 Routing Headers (SRH). <code>wireguard.ko</code> drops non-IP EtherTypes, which blocks raw MPLS. Pure-delay routing oscillates (ARPANET, Khanna &amp; Zinky 1989). Non-atomic route updates create blackholes, and a routing daemon on a shared host risks disrupting the networks already there.</p>
+        </div>
+        <p class="pair-answer" data-i18n="why.4.answer">Defaults to a single NEXT-C-SID carrier with no SRH, damps changes with gauge-invariant hysteresis, installs routes through a two-phase commit with atomic rollback, and isolates itself in its own network namespace.</p>
+      </article>
+
+      <article class="pair">
+        <div class="pair-problem">
+          <h3 data-i18n="why.5.title">The existing Rust options are AGPL-3.0</h3>
+          <p data-i18n="why.5.problem">Existing Rust SRv6, STAMP and eBPF efforts (<code>zebra-rs</code>, <code>cradle-rs</code>, <code>swgp-go</code>) are AGPL-3.0. There was no permissively licensed, Linux-kernel-native asymmetric one-way SRv6 TE daemon with multi-Color CSPF, hysteresis and a tiny footprint.</p>
+        </div>
+        <p class="pair-answer" data-i18n="why.5.answer">A clean-room Rust implementation under <code>MIT OR Apache-2.0</code>. Zero AGPL code was copied.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- Math -->
+<section id="math" class="section" aria-labelledby="math-h">
+  <div class="wrap">
+    <h2 id="math-h" data-i18n="math.title">Where the idea comes from, and the math that makes it safe</h2>
+    <div class="split">
+      <div class="prose">
+        <p data-i18n="math.origin">The core idea is not ours. The original <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a> (MIT) introduced the argument that one-way delay can be compared without synchronized clocks, because the clock offsets cancel.</p>
+        <p data-i18n="math.setup">Let node <math translate="no"><mi>v</mi></math>’s clock be <math translate="no"><msub><mi>C</mi><mi>v</mi></msub><mo>(</mo><mi>t</mi><mo>)</mo><mo>=</mo><mi>t</mi><mo>+</mo><msub><mi>θ</mi><mi>v</mi></msub><mo>(</mo><mi>t</mi><mo>)</mo></math> and the true directed delay be <math translate="no"><mi>d</mi><mo>(</mo><mi>u</mi><mo>→</mo><mi>v</mi><mo>)</mo><mo>&gt;</mo><mn>0</mn></math>. The receiver measures:</p>
+        <div class="eq" translate="no"><math display="block" translate="no"><mi>m</mi><mo>(</mo><mi>u</mi><mo>→</mo><mi>v</mi><mo>)</mo><mo>=</mo><msub><mi>C</mi><mi>v</mi></msub><mo>(</mo><msub><mi>t</mi><mi>rx</mi></msub><mo>)</mo><mo>−</mo><msub><mi>C</mi><mi>u</mi></msub><mo>(</mo><msub><mi>t</mi><mi>tx</mi></msub><mo>)</mo><mo>=</mo><mi>d</mi><mo>(</mo><mi>u</mi><mo>→</mo><mi>v</mi><mo>)</mo><mo>+</mo><msub><mi>θ</mi><mi>v</mi></msub><mo>−</mo><msub><mi>θ</mi><mi>u</mi></msub></math></div>
+        <p data-i18n="math.telescope">Along any directed path <math translate="no"><mi>P</mi><mo>=</mo><mo>(</mo><mi>S</mi><mo>=</mo><msub><mi>v</mi><mn>0</mn></msub><mo>,</mo><msub><mi>v</mi><mn>1</mn></msub><mo>,</mo><mo>…</mo><mo>,</mo><msub><mi>v</mi><mi>k</mi></msub><mo>=</mo><mi>T</mi><mo>)</mo></math> the intermediate offsets telescope and cancel:</p>
+        <div class="eq" translate="no"><math display="block" translate="no"><mi>M</mi><mrow><mo>(</mo><mi>P</mi><mo>)</mo></mrow><mo>=</mo><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>k</mi><mo>−</mo><mn>1</mn></mrow></munderover><mi>m</mi><mrow><mo>(</mo><msub><mi>v</mi><mi>i</mi></msub><mo>→</mo><msub><mi>v</mi><mrow><mi>i</mi><mo>+</mo><mn>1</mn></mrow></msub><mo>)</mo></mrow><mo>=</mo><mi>D</mi><mrow><mo>(</mo><mi>P</mi><mo>)</mo></mrow><mo>+</mo><msub><mi>θ</mi><mi>T</mi></msub><mo>−</mo><msub><mi>θ</mi><mi>S</mi></msub></math></div>
+        <p data-i18n="math.compare">Two paths between the same endpoints share <math translate="no"><msub><mi>θ</mi><mi>T</mi></msub><mo>−</mo><msub><mi>θ</mi><mi>S</mi></msub></math>, so their difference is independent of every clock offset, including <math translate="no"><msub><mi>θ</mi><mi>S</mi></msub></math>, <math translate="no"><msub><mi>θ</mi><mi>T</mi></msub></math> and every intermediate <math translate="no"><msub><mi>θ</mi><mi>v</mi></msub></math>:</p>
+        <div class="eq eq-key" translate="no"><math display="block" translate="no"><mi>M</mi><mo>(</mo><msub><mi>P</mi><mn>1</mn></msub><mo>)</mo><mo>−</mo><mi>M</mi><mo>(</mo><msub><mi>P</mi><mn>2</mn></msub><mo>)</mo><mo>=</mo><mi>D</mi><mo>(</mo><msub><mi>P</mi><mn>1</mn></msub><mo>)</mo><mo>−</mo><mi>D</mi><mo>(</mo><msub><mi>P</mi><mn>2</mn></msub><mo>)</mo></math></div>
+        <p data-i18n="math.cycle">Around a cycle every offset appears once with each sign. Individual edge weights can be negative, but a true negative cycle cannot exist:</p>
+        <div class="eq eq-key" translate="no"><math display="block" translate="no"><munder><mo>∑</mo><mi>cycle</mi></munder><mi>m</mi><mo>=</mo><munder><mo>∑</mo><mi>cycle</mi></munder><mi>d</mi><mo>&gt;</mo><mn>0</mn></math></div>
+      </div>
+      <div class="adds">
+        <h3 data-i18n="math.adds.title">What veer adds beyond EtherGuard</h3>
+        <ul class="ruled">
+          <li data-i18n="math.adds.1"><code>CLOCK_MONOTONIC_RAW</code> timestamps, immune to NTP slew.</li>
+          <li data-i18n="math.adds.2">Independent 4-timestamp RTT closure verification, which rejects tautological sums.</li>
+          <li data-i18n="math.adds.3">Baseline-Anchored Gauge Fixing with inverse-jitter weighted least squares.</li>
+          <li data-i18n="math.adds.4">Clock-step signature detection (<math translate="no"><mo>+</mo><mi>δ</mi></math> in, <math translate="no"><mo>−</mo><mi>δ</mi></math> out) with a <code>boot_epoch</code> reset.</li>
+          <li data-i18n="math.adds.5">Gauge-invariant hysteresis: absolute ms or RTT-normalized, never a raw <code>%</code> of <math translate="no"><mi>M</mi><mo>(</mo><mi>P</mi><mo>)</mo></math>.</li>
+          <li data-i18n="math.adds.6">Strict loop-free SRv6 source routing from the headend.</li>
+          <li data-i18n="math.adds.7">The native Linux kernel <code>seg6</code> / <code>seg6local</code> data plane.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Prior art -->
+<section id="prior-art" class="section" aria-labelledby="prior-h">
+  <div class="wrap">
+    <h2 id="prior-h" data-i18n="prior.title">Prior art and what veer borrows</h2>
+    <p class="section-lede" data-i18n="prior.lede">Everything borrowed is a concept, reimplemented clean-room. No AGPL code was copied.</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-labelledby="prior-h">
+      <table class="data prior">
+        <thead><tr>
+          <th scope="col" data-i18n="prior.col.project">Project or standard</th>
+          <th scope="col" data-i18n="prior.col.license">License</th>
+          <th scope="col" data-i18n="prior.col.has">What exists</th>
+          <th scope="col" data-i18n="prior.col.gap">Gap, or what veer borrows</th>
+        </tr></thead>
+        <tbody>
+          <tr><th scope="row" translate="no"><code>KusakabeShi/EtherGuard-VPN</code></th><td>MIT</td><td data-i18n="prior.etherguard.has">Clock-sync-free one-way delay idea; user-space <code>wireguard-go</code> + TAP L2 mesh</td><td data-i18n="prior.etherguard.gap">No loss, bandwidth or Color; L2 broadcast overhead; <code>gob</code> issues. Borrowed: the cancellation math</td></tr>
+          <tr><th scope="row" translate="no"><code>zebra-rs</code></th><td>AGPL-3.0</td><td data-i18n="prior.zebra.has">Rust IS-IS / OSPFv3 SRv6, TI-LFA, STAMP feeding Flex-Algo 128</td><td data-i18n="prior.zebra.gap">Symmetric <code>RTT/2</code>, AGPL-3.0. Borrowed: the dual-threshold damping concept only</td></tr>
+          <tr><th scope="row" translate="no"><code>cradle-rs</code></th><td>AGPL-3.0</td><td data-i18n="prior.cradle.has">Rust + <code>aya</code> Kubernetes CNI with XDP/TC SRv6, uSID and MPLS</td><td data-i18n="prior.cradle.gap">Early stage, AGPL-3.0. Concept reference only</td></tr>
+          <tr><th scope="row" translate="no"><code>holo</code></th><td>MIT</td><td data-i18n="prior.holo.has">Rust IS-IS / OSPF / BGP / BFD, SR-MPLS, RFC 8570</td><td data-i18n="prior.holo.gap">No SRv6, no STAMP, no SR Policy</td></tr>
+          <tr><th scope="row" translate="no"><code>nttcom/pola</code></th><td>MIT</td><td data-i18n="prior.pola.has">Go stateful PCE, SR-MPLS and SRv6 uSID</td><td data-i18n="prior.pola.gap">Single-metric CSPF, no host data-plane programming</td></tr>
+          <tr><th scope="row" translate="no"><code>EasyTier</code></th><td>LGPL-3.0</td><td data-i18n="prior.easytier.has">Rust decentralized mesh, <code>--latency-first</code></td><td data-i18n="prior.easytier.gap">RTT-only, user-space TUN, no SRv6 or Color</td></tr>
+          <tr><th scope="row" translate="no"><code>FD.io VPP</code></th><td>Apache-2.0</td><td data-i18n="prior.vpp.has">High-speed C vector packet processor with SRv6</td><td data-i18n="prior.vpp.gap"><span class="num">2&nbsp;GB</span> default hugepages + <span class="num">1&nbsp;GB</span> heap + poll-mode cores</td></tr>
+          <tr><th scope="row" translate="no"><code>FRR</code></th><td>GPL-2.0+</td><td data-i18n="prior.frr.has">Standard routing suite, IS-IS SRv6 / uSID</td><td data-i18n="prior.frr.gap"><code>pathd</code> is MPLS-only; static delays, no STAMP</td></tr>
+          <tr><th scope="row" translate="no"><code>swgp-go</code></th><td>AGPL-3.0</td><td data-i18n="prior.swgp.has">WireGuard obfuscation proxy</td><td data-i18n="prior.swgp.gap">Concept reference only; zero AGPL code copied</td></tr>
+          <tr><th scope="row" translate="no"><code>ROSE-SRv6 / HIKe / SREXT</code></th><td data-i18n="prior.rose.license">Research</td><td data-i18n="prior.rose.has">Academic SRv6-PM / STAMP prototypes</td><td data-i18n="prior.rose.gap">Unmaintained research code</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="sub" data-i18n="ref.title">Standards and papers</h3>
+    <dl class="refs">
+      <div><dt translate="no">RFC 8986</dt><dd data-i18n="ref.8986">SRv6 Network Programming: End, End.X, End.DT46, H.Encaps.Red</dd></div>
+      <div><dt translate="no">RFC 9800</dt><dd data-i18n="ref.9800">Compressed SRv6 Segment List: NEXT-C-SID / uSID</dd></div>
+      <div><dt translate="no">RFC 9256</dt><dd data-i18n="ref.9256">SR Policy: <code>(headend, color, endpoint)</code>, candidate paths</dd></div>
+      <div><dt translate="no">RFC 8762 / 8972 / 9503</dt><dd data-i18n="ref.stamp">STAMP active measurement and return SR path</dd></div>
+      <div><dt translate="no">RFC 7679 / 7680</dt><dd data-i18n="ref.owd">One-way delay and one-way packet loss metrics</dd></div>
+      <div><dt translate="no">RFC 9350, RFC 9855</dt><dd data-i18n="ref.flex">Flex-Algo and TI-LFA</dd></div>
+      <div><dt translate="no">Google B4, Microsoft SWAN</dt><dd data-i18n="ref.b4">SIGCOMM 2013: centralized TE intent, service classes, headroom</dd></div>
+      <div><dt translate="no">Khanna &amp; Zinky 1989</dt><dd data-i18n="ref.arpanet">The Revised ARPANET Routing Metric: mitigating delay oscillation with smoothing and hysteresis</dd></div>
+    </dl>
+  </div>
+</section>
+
+<!-- Architecture -->
+<section id="architecture" class="section" aria-labelledby="arch-h">
+  <div class="wrap">
+    <h2 id="arch-h" data-i18n="arch.title">Architecture</h2>
+    <p class="section-lede" data-i18n="arch.lede">Each headend computes its own paths in pure Rust (<code>te-cspf</code>) and programs the kernel. There is no central PCE in the forwarding path.</p>
+
+    <h3 class="sub" data-i18n="arch.backends.title">Three pluggable data-plane backends</h3>
+    <p class="prose-p" data-i18n="arch.backends.lede">All three implement <code>trait DataplaneBackend</code>.</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Data-plane backends" data-i18n-attr="aria-label:arch.backends.title">
+      <table class="data">
+        <thead><tr>
+          <th scope="col" data-i18n="arch.backends.col.name">Backend</th>
+          <th scope="col" data-i18n="arch.backends.col.encap">Encapsulation</th>
+          <th scope="col" data-i18n="arch.backends.col.overhead">Overhead</th>
+          <th scope="col" data-i18n="arch.backends.col.notes">Notes</th>
+        </tr></thead>
+        <tbody>
+          <tr><th scope="row"><code translate="no">srv6-usid</code> <span class="tag" data-i18n="arch.backends.default">default</span></th><td data-i18n="arch.usid.encap">SRv6 NEXT-C-SID + <code>encap.red</code>, single carrier, no SRH extension header</td><td class="num" data-i18n="arch.usid.overhead">Fixed <b>40&nbsp;B</b></td><td data-i18n="arch.usid.notes"><code>lblen 32 / nflen 16</code> = 6 slots: at most 5 node hops + 1 function slot (<code>0xD000–0xFFFF</code>). Example carrier A → B → C → D, Color&nbsp;10: <code>fd7e:7e00:0002:0003:0004:d010::</code></td></tr>
+          <tr><th scope="row"><code translate="no">srv6-full</code></th><td data-i18n="arch.full.encap">Full 128-bit SIDs + SRH (RFC 8754 / 8986)</td><td class="num"><code>40 + 8 + 16*N</code>&nbsp;B</td><td data-i18n="arch.full.notes">Up to 4 <code>service_chain_sids</code>, with automatic MTU recomputation</td></tr>
+          <tr><th scope="row"><code translate="no">sr-mpls</code></th><td data-i18n="arch.mpls.encap">SR-MPLS over GRE (<code>mpls_router</code> / <code>mpls_iptunnel</code>)</td><td class="num">&nbsp;</td><td data-i18n="arch.mpls.notes">Explicit <code>mpls_neighbors</code>; labels validated to <code>16–1,048,575</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="sub" data-i18n="arch.colors.title">Three TE Colors</h3>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="TE Colors" data-i18n-attr="aria-label:arch.colors.title">
+      <table class="data colors">
+        <thead><tr>
+          <th scope="col" data-i18n="arch.colors.col.color">Color</th>
+          <th scope="col" data-i18n="arch.colors.col.goal">Objective</th>
+          <th scope="col" data-i18n="arch.colors.col.algo">How it is computed</th>
+        </tr></thead>
+        <tbody>
+          <tr><th scope="row"><span class="swatch sw-10" aria-hidden="true"></span><span translate="no">Color 10</span></th><td><code translate="no">min-latency</code></td><td data-i18n="arch.c10">Hop-bounded directed Bellman-Ford on asymmetric one-way delay, with a soft loss and negative-cycle fallback</td></tr>
+          <tr><th scope="row"><span class="swatch sw-20" aria-hidden="true"></span><span translate="no">Color 20</span></th><td><code translate="no">widest-path</code></td><td data-i18n="arch.c20">Two-phase exact widest path: maximize bottleneck capacity, then break ties on minimum latency</td></tr>
+          <tr><th scope="row"><span class="swatch sw-30" aria-hidden="true"></span><span translate="no">Color 30</span></th><td><code translate="no">disjoint-pair</code></td><td data-i18n="arch.c30">Bhandari / Suurballe node-disjoint pair (edge-disjoint fallback) plus a <span class="num">20&nbsp;ms / 80&nbsp;ms</span> BLAKE3-MAC S-BFD keepalive with a <span class="num">10&nbsp;s</span> recovery hold</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="split split-even">
+      <div>
+        <h3 class="sub" data-i18n="arch.safety.title">Control plane and safety</h3>
+        <ul class="ruled">
+          <li data-i18n="arch.safety.probes"><b>Authenticated probes.</b> In-band UDP probes on port <code>52010</code>, per-node BLAKE3-derived keys, <code>boot_epoch</code> anti-replay, and TTL-excluded origin MACs on LSAs.</li>
+          <li data-i18n="arch.safety.mtu"><b>Explicit MTU.</b> <code>seg6</code> <code>RTAX_MTU</code> compensation: <code>route_mtu = min_path_underlay_mtu − real_overhead + kernel_lwtunnel_headroom</code>.</li>
+          <li data-i18n="arch.safety.isolation"><b>Strict isolation.</b> Runs in <code>netns: srv6-lab</code>, tags routes with the unassigned <code>proto 199</code>, sets <code>net.netfilter.nf_hooks_lwtunnel = 0</code>, and installs a high-priority <code>ip -6 rule pref 100 to &lt;SID_BLOCK&gt;/32 lookup main</code>.</li>
+          <li data-i18n="arch.safety.2pc"><b>Two-phase commit.</b> Every change goes through <code>propose → install → verify → commit</code>. A kernel self-heal audit runs every <span class="num">10&nbsp;s</span>, and <code>--rollback</code> is atomic.</li>
+        </ul>
+      </div>
+      <div>
+        <h3 class="sub" data-i18n="arch.ebpf.title">eBPF classification</h3>
+        <ul class="ruled">
+          <li data-i18n="arch.ebpf.tcx"><b>TCX ingress classifier.</b> Packets are matched in order: <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code>.</li>
+          <li data-i18n="arch.ebpf.safety"><b>Safe by default.</b> IPv4 fragments are handled safely, and tenant packets aimed at SRv6 or the control plane are dropped (<code>TC_ACT_SHOT</code>).</li>
+          <li data-i18n="arch.ebpf.loader"><b>Pure-Rust loader.</b> Direct <code>SYS_bpf</code> calls with <code>BPF_OBJ_GET_INFO_BY_FD</code> ABI checking.</li>
+          <li data-i18n="arch.ebpf.endbpf"><b>Experimental <code>End.BPF</code>.</b> <code>SEG6_LOCAL_ACTION_END_T</code> with <code>BPF_REDIRECT</code>.</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3 class="sub" data-i18n="arch.ai.title">AI operations, read-only first</h3>
+    <div class="split split-even">
+      <div>
+        <p class="prose-p" data-i18n="arch.ai.rca"><code>te-rca</code> does root-cause analysis on anonymized raw telemetry and has zero write authority. On 12 anonymized cases with no <code>case_id</code>, <code>node_name</code> or <code>policy</code> leak, the deterministic <code>heuristic</code> scored <span class="num">12/12 (100.0%)</span> and <code>local-claude</code> (<code>claude-haiku-4-5-20251001</code>) scored <span class="num">11/12 (91.7%)</span>. On structured cases the model offers synthesis, not higher accuracy than the heuristic.</p>
+        <p class="prose-p small" data-i18n="arch.ai.rca.how">The model ran with <code>--tools ""</code>, <code>--setting-sources ""</code>, <code>--strict-mcp-config</code> and <code>env_clear</code>.</p>
+      </div>
+      <div>
+        <p class="prose-p" data-i18n="arch.ai.guard"><code>PolicyGuard</code> is off by default (<code>agent_write_enabled = false</code>). When enabled it requires a loopback bind, a Bearer token of at least <span class="num">32&nbsp;B</span>, <code>deny_unknown_fields</code>, hard numeric bounds, <code>try_reserve()</code> before commit, a monotonic rate limit, and a single-use BLAKE3-bound <code>dry_run_token</code>.</p>
+        <p class="prose-p" data-i18n="arch.ai.guard.verify">On an isolated loopback test agent, startup refused a non-loopback <code>metrics_bind</code> and tokens under <span class="num">32&nbsp;B</span>, and <span class="num">12/12</span> adversarial payloads were rejected with the exact HTTP code and JSON <code>error</code> field. The live lifecycle went: dry-run <code>200</code>, commit <code>200</code>, an immediate second commit <code>429 rate_limited</code>, then a post-interval replay <code>403 token_mismatch_or_expired</code>. Counters ended at <code>te_write_commits_total = 1</code> and <code>te_write_guardrail_rejects_total = 14</code>, with a <code>bounded_agent_tune</code> audit event logged.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Performance -->
+<section id="performance" class="section" aria-labelledby="perf-h">
+  <div class="wrap">
+    <h2 id="perf-h" data-i18n="perf.title">Measured performance</h2>
+    <p class="section-lede" data-i18n="perf.lede">Every figure here was measured. Each tier answers a different question, so read the note beside it before comparing numbers across tiers.</p>
+
+    <div class="tabs" id="bench-tabs" data-param="tier">
+      <div class="tablist js-only" role="tablist" aria-labelledby="perf-h">
+        <button type="button" role="tab" id="tab-prod" data-tab="prod" aria-controls="panel-prod" aria-selected="true" data-i18n="perf.tab.prod">Production and WAN</button>
+        <button type="button" role="tab" id="tab-scale" data-tab="scale" aria-controls="panel-scale" aria-selected="false" tabindex="-1" data-i18n="perf.tab.scale">Scale, failover &amp; eBPF</button>
+        <button type="button" role="tab" id="tab-t2" data-tab="t2" aria-controls="panel-t2" aria-selected="false" tabindex="-1" data-i18n="perf.tab.t2">Tier 2 CPU ceilings</button>
+        <button type="button" role="tab" id="tab-t1" data-tab="t1" aria-controls="panel-t1" aria-selected="false" tabindex="-1" data-i18n="perf.tab.t1">Tier 1 closed loop (<span translate='no'>pktgen + veth</span>)</button>
+      </div>
+
+      <!-- Production -->
+      <div class="tabpanel" role="tabpanel" id="panel-prod" aria-labelledby="tab-prod">
+        <h3 class="panel-h" data-i18n="perf.prod.h">Production footprint and live multi-region WAN</h3>
+        <div class="bench-grid">
+          <table class="bench">
+            <thead><tr><th scope="col" data-i18n="perf.col.what">Measurement</th><th scope="col" data-i18n="perf.col.result">Result</th><th scope="col"><span class="vh" data-i18n="perf.col.bar">Proportion</span></th><th scope="col" data-i18n="perf.col.cond">Conditions</th></tr></thead>
+            <tbody>
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.prod.g.bin">Static musl binary size (bars scaled to the largest binary)</th></tr>
+              <tr><th scope="row"><code translate="no">te-agent</code></th><td class="num">1.245 MB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond"><code>x86_64</code></td></tr>
+              <tr><th scope="row"><code translate="no">te-agent</code></th><td class="num">1.057 MB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.849"></span></td><td class="cond"><code>aarch64</code></td></tr>
+              <tr><th scope="row"><code translate="no">te-ebpf-ctl</code></th><td class="num">0.401 MB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.322"></span></td><td class="cond"><code>x86_64</code></td></tr>
+              <tr><th scope="row"><code translate="no">te-ebpf-ctl</code></th><td class="num">0.358 MB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.288"></span></td><td class="cond"><code>aarch64</code></td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.prod.g.budget">Against its budget (bars show the share of the limit used)</th></tr>
+              <tr><th scope="row" data-i18n="perf.prod.rss">Live RSS, <code>te-agent.service</code></th><td class="num">1.39–1.62 MB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.054"></span></td><td class="cond" data-i18n="perf.prod.rss.c">Of <code>MemoryMax=30M</code>. Target was 8–15&nbsp;MB, <code>MemoryHigh=24M</code></td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.series">Prometheus series, 4 live nodes</th><td class="num">789</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.395"></span></td><td class="cond" data-i18n="perf.prod.series.c">Of a &lt; 2,000 budget</td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.scrape">Out-of-band scrape traffic</th><td class="num">30.06 kbps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.301"></span></td><td class="cond" data-i18n="perf.prod.scrape.c">15&nbsp;s scrape, of a &lt; 100&nbsp;kbps budget</td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.prod.g.tput">Inter-region cloud DRG throughput, Color 20 (median)</th></tr>
+              <tr><th scope="row"><code translate="no">srv6-usid</code></th><td class="num">1,789.38 Mbps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond" data-i18n="perf.prod.tput.c">Meets the ≥ 90% of bare GRE target</td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.gre">Bare GRE</th><td class="num">1,733.78 Mbps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.969"></span></td><td class="cond" data-i18n="perf.prod.gre.c">Baseline</td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.prod.g.time">Reaction times and stability</th></tr>
+              <tr><th scope="row" data-i18n="perf.prod.failover">Color 30 S-BFD failover, silent end-to-end blackhole</th><td class="num">174 ms</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.prod.failover.c">Isolated 4-netns (<span class="num">40&nbsp;ms</span> netem, <span class="num">120&nbsp;ms</span> timeout; <span class="num">176&nbsp;ms</span> shared socket). Local link down <span class="num">5&nbsp;ms</span>, mid-link urgent LSA <span class="num">20&nbsp;ms</span>; multi-region WAN p95 <span class="num">280.51&nbsp;ms</span></td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.hot">TCX eBPF hot rule update</th><td class="num">12.067 ms</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.prod.hot.c">0% packet loss</td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.switch">Non-failure optimization switch</th><td class="num">≤ 25 s</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.prod.switch.c">Design target, not a measurement. EWMA <code>alpha=0.2</code>, <code>confirm_ticks=3</code>, exponential hold-down damping</td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.memlock">TC BPF map <code>bytes_memlock</code></th><td class="num">152.3 KiB</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.prod.memlock.c">40&nbsp;vCPU, down from <span class="num">231.1&nbsp;KiB</span> (−34.1%); <code>oif_stats</code> <code>PERCPU_ARRAY</code> −43.9%</td></tr>
+              <tr><th scope="row" data-i18n="perf.prod.chaos">Chaos drills</th><td class="num">8/8</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.prod.chaos.c">All passed</td></tr>
+            </tbody>
+          </table>
+          <aside class="caveat">
+            <svg class="caveat-icon" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M10 2.5 18 17H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8v4.2M10 14.4v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <div>
+              <h4 data-i18n="perf.caveat.h">How to read this tier</h4>
+              <p data-i18n="perf.prod.caveat.1">These are live figures from 4 nodes: a home lab behind symmetric NAT, two cloud ARM relays and a cloud x86 endpoint.</p>
+              <p data-i18n="perf.prod.caveat.2">The <code>srv6-usid</code> and bare GRE medians are statistically indistinguishable. Read them as “no measurable penalty”, not as SRv6 being faster.</p>
+              <p data-i18n="perf.prod.caveat.3">≤ 25&nbsp;s for non-failure optimization switching is a design target, not a measurement.</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- Scale, failover & eBPF -->
+      <div class="tabpanel" role="tabpanel" id="panel-scale" aria-labelledby="tab-scale">
+        <h3 class="panel-h" data-i18n="perf.scale.h">Control-plane scale, fast failover and eBPF microbenchmarks</h3>
+        <div class="bench-grid">
+          <table class="bench">
+            <thead><tr><th scope="col" data-i18n="perf.col.what">Measurement</th><th scope="col" data-i18n="perf.col.result">Result</th><th scope="col"><span class="vh" data-i18n="perf.col.bar">Proportion</span></th><th scope="col" data-i18n="perf.col.cond">Conditions</th></tr></thead>
+            <tbody>
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.scale.g.cp">Control-plane solver &amp; reactor (<code>opt-level = 3</code> hot crates)</th></tr>
+              <tr><th scope="row" data-i18n="perf.scale.cspf">100-PoP, 100-policy CSR CSPF</th><td class="num">32.3 µs</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.123"></span></td><td class="cond" data-i18n="perf.scale.cspf.c">99/99 policies solved, <span class="num">0.3&nbsp;µs</span>/policy, single-source cache</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.gauge.w">100-node Gauge Fixing (warm start)</th><td class="num">140.1 µs</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.533"></span></td><td class="cond" data-i18n="perf.scale.gauge.w.c">1 iteration; catches high-ID negative cycle with <code>i128</code> Bellman-Ford</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.gauge.c">100-node Gauge Fixing (cold start)</th><td class="num">224.4 µs</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.853"></span></td><td class="cond" data-i18n="perf.scale.gauge.c.c">Dense WLS + virtual-source Bellman-Ford</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.tick">Live 1&nbsp;s control-plane tick</th><td class="num">197 / 263 µs</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond" data-i18n="perf.scale.tick.c">With optional offload thread (60&nbsp;s max <span class="num">334&nbsp;µs</span>) / inline default</td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.scale.g.conv">Fast failover &amp; stall resilience (isolated 4-netns testbed, Linux <code>7.0.14</code>)</th></tr>
+              <tr><th scope="row" data-i18n="perf.scale.local">Local link down (<code>RTMGRP_LINK</code>)</th><td class="num">5 ms</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.016"></span></td><td class="cond" data-i18n="perf.scale.local.c">Event-driven <code>AsyncFd</code> netlink link watch</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.mid">Mid-path link down (urgent LSA)</th><td class="num">20 ms</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.065"></span></td><td class="cond" data-i18n="perf.scale.mid.c">Color&nbsp;10 &amp; Color&nbsp;30 batched together (14× faster than earlier <span class="num">280.65&nbsp;ms</span>)</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.sbfd">Color 30 S-BFD silent blackhole</th><td class="num">174 / 176 ms</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.571"></span></td><td class="cond" data-i18n="perf.scale.sbfd.c">Probes alive, timeout <span class="num">120&nbsp;ms</span>; per-session / experimental shared socket</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.silent">Color 10 silent blackhole (100% loss)</th><td class="num">308 ms</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond" data-i18n="perf.scale.silent.c">Interface UP; strictly one-way pruning (~10× faster than <span class="num">3–4&nbsp;s</span>)</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.stall">Process stall guard (20× <code>SIGSTOP</code> 70&nbsp;ms)</th><td class="num" data-i18n="perf.scale.stall.v">0 failovers</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.scale.stall.c">20/20 stall-guarded skips; 0 local false failovers under <span class="num">400&nbsp;ms</span> <code>SIGSTOP</code></td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.batch">30-route IPv6 netlink batch replace</th><td class="num">7.07 / 18.03 ms</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.scale.batch.c">Linux <code>7.0.14</code> / Linux <code>6.12.117</code> (<code>ip -batch</code>)</td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.scale.g.ebpf">eBPF TC &amp; verified-output XDP (Linux <code>7.0.14</code>, <code>bpf_stats_enabled = 1</code>)</th></tr>
+              <tr><th scope="row" data-i18n="perf.scale.memlock">TC BPF map <code>bytes_memlock</code> (40&nbsp;vCPU)</th><td class="num">152.3 KiB</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.659"></span></td><td class="cond" data-i18n="perf.scale.memlock.c">Down from <span class="num">231.1&nbsp;KiB</span> (−34.1%); <code>oif_stats</code> <code>PERCPU_ARRAY</code> −43.9%</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.tc">TC ingress classifier short-circuit</th><td class="num">82 ns/pkt</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.678"></span></td><td class="cond" data-i18n="perf.scale.tc.c">All-empty fast path (<code>0x07</code>) vs <span class="num">104–121&nbsp;ns</span> all-enabled (−21.2% to −32.2%); 200k repeats</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.oif">TC egress counter (<code>te_tc_oif_counter_l3</code>)</th><td class="num">72 ns/pkt</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.595"></span></td><td class="cond" data-i18n="perf.scale.oif.c">Kernel avg (<span class="num">40.7&nbsp;ns/pkt</span> pure BPF runtime); 200k repeats</td></tr>
+              <tr><th scope="row" data-i18n="perf.scale.xdp">Verified XDP (<code>data_out_verified = true</code>, 2M)</th><td class="num num-stack">12.62 / 8.68 /<br>12.04 Mpps</td><td class="bar-cell"></td><td class="cond" data-i18n="perf.scale.xdp.c">IPv6 fwd / SRv6 encap / End.uN (<span class="num">37.9 / 72.8 / 40.8&nbsp;ns</span> pure BPF); <code>--live</code>: <span class="num">7.68 / 6.62&nbsp;Mpps</span></td></tr>
+            </tbody>
+          </table>
+          <aside class="caveat">
+            <svg class="caveat-icon" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M10 2.5 18 17H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8v4.2M10 14.4v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <div>
+              <h4 data-i18n="perf.caveat.h">How to read this tier</h4>
+              <p data-i18n="perf.scale.caveat.1">Measured on the same Dual Xeon E5-2630 v4 @ 2.20&nbsp;GHz host (kernel <code>7.0.14</code>, <code>schedutil</code>) with an isolated 4-netns diamond testbed (<span class="num">40&nbsp;ms / 45&nbsp;ms</span> <code>tc netem</code>) — distinct from multi-region WAN RTTs and <b>not</b> physical 10GbE RFC 2544 NDR/PDR.</p>
+              <p data-i18n="perf.scale.caveat.2"><code>bpftool prog run</code> showed run-to-run noise on the identical all-enabled TC path (<span class="num">104&nbsp;ns</span> vs <span class="num">121&nbsp;ns</span>, against <span class="num">82&nbsp;ns</span> short-circuit); the short-circuit gain mainly benefits rule-less nodes. Under double failure, <code>te-agent</code> held ~1.3% of 1 core (2 jiffies / <span class="num">1.5&nbsp;s</span>) with zero busy-spin.</p>
+              <p data-i18n="perf.scale.caveat.3">Enabling <code>opt-level = 3</code> on <code>te-cspf</code>, <code>te-probe</code> and <code>blake3</code> yields a <span class="num">1.66&nbsp;MiB</span> static <code>musl</code> <code>x86_64</code> / <span class="num">1.39&nbsp;MiB</span> <code>aarch64</code> <code>te-agent</code> (vs <span class="num">1.245&nbsp;MB</span> on the pure <code>opt-level = "s"</code> baseline above). All <span class="num">81/81</span> workspace tests (68 unique) and <code>musl</code> <code>clippy -D warnings</code> pass.</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- Tier 2 -->
+      <div class="tabpanel" role="tabpanel" id="panel-t2" aria-labelledby="tab-t2">
+        <h3 class="panel-h" data-i18n="perf.t2.h">Tier 2: pure single-core CPU ceilings and microbenchmarks</h3>
+        <div class="bench-grid">
+          <table class="bench">
+            <thead><tr><th scope="col" data-i18n="perf.col.what">Measurement</th><th scope="col" data-i18n="perf.col.result">Result</th><th scope="col"><span class="vh" data-i18n="perf.col.bar">Proportion</span></th><th scope="col" data-i18n="perf.col.cond">Conditions</th></tr></thead>
+            <tbody>
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.t2.g.vpp">VPP <code>26.06-release</code>, <code>pg0</code> packet generator, full vector graph</th></tr>
+              <tr><th scope="row"><span data-i18n="perf.w.fwd">IPv6 forward</span> <code class="sub-code">ip6-lookup</code></th><td class="num">15.04 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.486"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 15.07, <span data-i18n="perf.spread">spread</span> 5.83%. <span data-i18n="perf.clocks">Clocks/pkt:</span> <code>pg-in=44.7, eth=14.4, ip6-in=18.5, ip6-lkp=49.1</code></td></tr>
+              <tr><th scope="row"><span data-i18n="perf.w.encap">SRv6 encap</span> <code class="sub-code">sr-pl-rewrite-encaps-v4</code></th><td class="num">8.86 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.286"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 8.81, <span data-i18n="perf.spread">spread</span> 2.00%. <span data-i18n="perf.clocks">Clocks/pkt:</span> <code>sr-enc=51.8, ip6-lkp=62.2</code></td></tr>
+              <tr><th scope="row"><span data-i18n="perf.w.end">SRv6 End.uN</span> <code class="sub-code">sr-localsid-un-perf</code></th><td class="num">8.30 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.268"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 8.40, <span data-i18n="perf.spread">spread</span> 4.04%. <span data-i18n="perf.clocks">Clocks/pkt:</span> <code>sr-uN=45.0, ip6-lkp=58.9</code></td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.t2.g.xdp">Native XDP microbenchmark, <code>BPF_PROG_TEST_RUN</code>, 10M repeats</th></tr>
+              <tr><th scope="row"><code translate="no">xdp_tr_ipv6_fwd</code></th><td class="num">30.93 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 31.22, <span data-i18n="perf.spread">spread</span> 14.04% <span data-i18n="perf.t2.xdp.fwd.c">under <code>schedutil</code></span></td></tr>
+              <tr><th scope="row"><code translate="no">xdp_tr_srv6_encap</code></th><td class="num">17.24 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.557"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 17.32, <span data-i18n="perf.spread">spread</span> 1.61%. <span data-i18n="perf.t2.xdp.encap.c">Conservative lower bound: includes the <code>+40</code> buffer reset</span></td></tr>
+              <tr><th scope="row"><code translate="no">xdp_tr_srv6_end</code></th><td class="num">29.57 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.956"></span></td><td class="cond"><span data-i18n="perf.median">median</span> 29.32, <span data-i18n="perf.spread">spread</span> 2.98%. <span data-i18n="perf.t2.xdp.end.c">Exact <code>10M % 6 = 4</code> cyclic rotation verified</span></td></tr>
+            </tbody>
+          </table>
+          <aside class="caveat">
+            <svg class="caveat-icon" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M10 2.5 18 17H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8v4.2M10 14.4v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <div>
+              <h4 data-i18n="perf.caveat.h">How to read this tier</h4>
+              <p data-i18n="perf.lab.caveat">Lab host: Dual Xeon E5-2630 v4 @ 2.20&nbsp;GHz, kernel <code>7.0.14</code>, one core (<code>lcore 10</code>). There is no 10GbE NIC in this setup, so this is <b>not</b> RFC 2544 NDR/PDR.</p>
+              <p data-i18n="perf.t2.caveat.1">The VPP rows run the full vector graph with exact <code>expected_node == pg_pkts</code> and zero unexpected errors.</p>
+              <p data-i18n="perf.t2.caveat.2">The XDP rows are <code>Instant</code> wall-clock timings with no FIB lookup and no NIC driver. The two groups measure different things, so the shared bar scale shows magnitude only.</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- Tier 1 -->
+      <div class="tabpanel" role="tabpanel" id="panel-t1" aria-labelledby="tab-t1">
+        <h3 class="panel-h" data-i18n="perf.t1.h">Tier 1: closed-loop virtual-wire harness (<code>pktgen.ko</code> + <code>veth</code>)</h3>
+        <div class="bench-grid">
+          <table class="bench">
+            <thead><tr><th scope="col" data-i18n="perf.col.what">Measurement</th><th scope="col" data-i18n="perf.col.result">Result</th><th scope="col"><span class="vh" data-i18n="perf.col.bar">Proportion</span></th><th scope="col" data-i18n="perf.col.cond">Conditions</th></tr></thead>
+            <tbody>
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.t1.g.kernel">Linux kernel <code>7.0.14</code> (<code>cpu8≈92%, cpu10≈92%</code>)</th></tr>
+              <tr><th scope="row" data-i18n="perf.w.fwd">IPv6 forward</th><td class="num">0.9036 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:1"></span></td><td class="cond" data-i18n="perf.t1.c.78">78&nbsp;B, 0% loss</td></tr>
+              <tr><th scope="row" data-i18n="perf.w.encap">SRv6 encap</th><td class="num">0.7903 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.875"></span></td><td class="cond" data-i18n="perf.t1.c.60">60&nbsp;B, 0% loss</td></tr>
+              <tr><th scope="row" data-i18n="perf.w.end1">SRv6 End</th><td class="num">0.6444 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.713"></span></td><td class="cond" data-i18n="perf.t1.c.78">78&nbsp;B, 0% loss</td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.t1.g.xdp">Native XDP, <code>XDP_REDIRECT</code> (median)</th></tr>
+              <tr><th scope="row" data-i18n="perf.w.fwd">IPv6 forward</th><td class="num">0.7709 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.853"></span></td><td class="cond"><code>cpu8=93.2%, cpu10=3.1%</code></td></tr>
+              <tr><th scope="row" data-i18n="perf.w.encap">SRv6 encap</th><td class="num">0.7834 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.867"></span></td><td class="cond"><code>cpu8=93.2%, cpu10=1.4%</code></td></tr>
+              <tr><th scope="row" data-i18n="perf.w.end1">SRv6 End</th><td class="num">0.7666 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.848"></span></td><td class="cond"><code>cpu8=92.7%, cpu10=3.4%</code></td></tr>
+
+              <tr class="group"><th colspan="4" scope="colgroup" data-i18n="perf.t1.g.vpp">VPP <code>26.06</code>, <code>af_packet</code> (<code>cpu8≈92%, cpu10=80–94%</code>)</th></tr>
+              <tr><th scope="row" data-i18n="perf.w.fwd">IPv6 forward</th><td class="num">0.3772 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.417"></span></td><td class="cond" data-i18n="perf.t1.c.0">0% loss</td></tr>
+              <tr class="is-warn"><th scope="row" data-i18n="perf.w.encap">SRv6 encap</th><td class="num">0.5072 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar bar-warn" style="--v:.561"></span></td><td class="cond" data-i18n="perf.t1.c.loss"><b>21.2–21.8% loss</b></td></tr>
+              <tr><th scope="row" data-i18n="perf.w.end1">SRv6 End</th><td class="num">0.3770 Mpps</td><td class="bar-cell" aria-hidden="true"><span class="bar" style="--v:.417"></span></td><td class="cond" data-i18n="perf.t1.c.0">0% loss</td></tr>
+            </tbody>
+          </table>
+          <aside class="caveat">
+            <svg class="caveat-icon" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><path d="M10 2.5 18 17H2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 8v4.2M10 14.4v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <div>
+              <h4 data-i18n="perf.caveat.h">How to read this tier</h4>
+              <p data-i18n="perf.lab.caveat">Lab host: Dual Xeon E5-2630 v4 @ 2.20&nbsp;GHz, kernel <code>7.0.14</code>, one core (<code>lcore 10</code>). There is no 10GbE NIC in this setup, so this is <b>not</b> RFC 2544 NDR/PDR.</p>
+              <p data-i18n="perf.t1.caveat.1">The generator and the system under test share one host in a closed loop. This is <b>not</b> a decoupled DUT-core ranking, and the Mpps here are far below the Tier 2 ceilings for that reason.</p>
+              <p data-i18n="perf.t1.caveat.2">The XDP rows show <code>cpu10</code> nearly idle: native XDP on <code>veth</code> runs in the peer’s NAPI context on <code>cpu8</code>.</p>
+              <p data-i18n="perf.t1.caveat.3">The VPP encap row lost 21.2–21.8% of packets, so its rate is not comparable with the zero-loss rows.</p>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Quickstart -->
+<section id="quickstart" class="section" aria-labelledby="qs-h">
+  <div class="wrap">
+    <h2 id="qs-h" data-i18n="qs.title">Quickstart</h2>
+    <p class="section-lede" data-i18n="qs.lede">You need Linux <code>6.12+</code> or <code>7.0+</code> on <code>x86_64</code> or <code>aarch64</code>. Signed APT/RPM/APK/Arch repositories are published at <a href="packages/"><code>/packages/</code></a>; packages are built with <code>nfpm</code> and include SELinux policy guidance.</p>
+
+    <div class="tabs install" id="install-tabs" data-param="pkg">
+      <div class="tablist js-only" role="tablist" aria-label="Install method" data-i18n-attr="aria-label:qs.tabs.label">
+        <button type="button" role="tab" id="tab-deb" data-tab="deb" aria-controls="panel-deb" aria-selected="true" translate="no">.deb</button>
+        <button type="button" role="tab" id="tab-rpm" data-tab="rpm" aria-controls="panel-rpm" aria-selected="false" tabindex="-1" translate="no">.rpm</button>
+        <button type="button" role="tab" id="tab-apk" data-tab="apk" aria-controls="panel-apk" aria-selected="false" tabindex="-1" translate="no">.apk</button>
+        <button type="button" role="tab" id="tab-arch" data-tab="arch" aria-controls="panel-arch" aria-selected="false" tabindex="-1" translate="no">Arch</button>
+        <button type="button" role="tab" id="tab-cargo" data-tab="cargo" aria-controls="panel-cargo" aria-selected="false" tabindex="-1" data-i18n="qs.tab.cargo">Cargo source</button>
+      </div>
+
+      <div class="tabpanel" role="tabpanel" id="panel-deb" aria-labelledby="tab-deb">
+        <p class="panel-note" data-i18n="qs.deb.note">Debian and Ubuntu. Replace the placeholder with the <code>.deb</code> file for your architecture.</p>
+        <div class="codebox"><pre translate="no"><code id="cmd-deb">sudo apt install ./&lt;veer-package&gt;.deb</code></pre><button type="button" class="copy js-only" data-copy="cmd-deb" data-i18n="qs.copy">Copy</button></div>
+      </div>
+      <div class="tabpanel" role="tabpanel" id="panel-rpm" aria-labelledby="tab-rpm">
+        <p class="panel-note" data-i18n="qs.rpm.note">RHEL, Fedora, AlmaLinux and Rocky. Replace the placeholder with the <code>.rpm</code> file for your architecture.</p>
+        <div class="codebox"><pre translate="no"><code id="cmd-rpm">sudo dnf install ./&lt;veer-package&gt;.rpm</code></pre><button type="button" class="copy js-only" data-copy="cmd-rpm" data-i18n="qs.copy">Copy</button></div>
+      </div>
+      <div class="tabpanel" role="tabpanel" id="panel-apk" aria-labelledby="tab-apk">
+        <p class="panel-note" data-i18n="qs.apk.note">Alpine. Replace the placeholder with the <code>.apk</code> file for your architecture.</p>
+        <div class="codebox"><pre translate="no"><code id="cmd-apk">sudo apk add --allow-untrusted ./&lt;veer-package&gt;.apk</code></pre><button type="button" class="copy js-only" data-copy="cmd-apk" data-i18n="qs.copy">Copy</button></div>
+      </div>
+      <div class="tabpanel" role="tabpanel" id="panel-arch" aria-labelledby="tab-arch">
+        <p class="panel-note" data-i18n="qs.arch.note">Arch Linux. Replace the placeholder with the <code>pkg.tar.zst</code> file for your architecture.</p>
+        <div class="codebox"><pre translate="no"><code id="cmd-arch">sudo pacman -U ./&lt;veer-package&gt;.pkg.tar.zst</code></pre><button type="button" class="copy js-only" data-copy="cmd-arch" data-i18n="qs.copy">Copy</button></div>
+      </div>
+      <div class="tabpanel" role="tabpanel" id="panel-cargo" aria-labelledby="tab-cargo">
+        <p class="panel-note" data-i18n="qs.cargo.note">Build from source with a Rust toolchain. The result is the <code>te-agent</code> and <code>te-ebpf-ctl</code> binaries.</p>
+        <div class="codebox"><pre translate="no"><code id="cmd-cargo">git clone https://github.com/WilliamLi0623/veer.git
+cd veer
+cargo build --release</code></pre><button type="button" class="copy js-only" data-copy="cmd-cargo" data-i18n="qs.copy">Copy</button></div>
+      </div>
+      <p class="vh" id="copy-status" role="status" aria-live="polite"></p>
+    </div>
+
+    <p class="prose-p" data-i18n="qs.next">Then configure your nodes by following the quickstart guide. The repository documentation is available in the language you are reading now:</p>
+    <ul class="doclinks">
+      <li><a href="docs.html" data-site-page="docs.html" data-i18n="doc.guide">Full usage &amp; operations guide</a></li>
+      <li><a data-doc="readme" href="https://github.com/WilliamLi0623/veer/blob/main/README.md" data-i18n="doc.readme">README</a></li>
+      <li><a data-doc="quickstart" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/quickstart.md" data-i18n="doc.quickstart">Quickstart guide</a></li>
+      <li><a data-doc="architecture" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/architecture.md" data-i18n="doc.architecture">Architecture</a></li>
+      <li><a data-doc="runbook" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/runbook.md" data-i18n="doc.runbook">Runbook</a></li>
+      <li><a data-doc="decisions" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/decisions.md" data-i18n="doc.decisions">Design decisions</a></li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <p class="footer-brand" translate="no">veer</p>
+      <p data-i18n="footer.license">Dual-licensed <code>MIT OR Apache-2.0</code>. A clean-room Rust implementation; zero AGPL code copied.</p>
+      <p data-i18n="footer.credit">The clock-sync-free one-way delay idea is credited to <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a> (MIT).</p>
+    </div>
+    <div>
+      <p data-i18n="footer.redaction">Node A–D, <code>fd7e:7e00::/32</code>, <code>fd7e:7e0f::/32</code>, <code>10.99.4.0/24</code> and <code>&lt;NODE_MGMT_IP&gt;</code> are documentation placeholders. Simulator delays and capacities are illustrative.</p>
+      <ul class="footer-links">
+        <li><a href="https://github.com/WilliamLi0623/veer" data-i18n="footer.repo">GitHub repository</a></li>
+        <li><a data-doc="readme" href="https://github.com/WilliamLi0623/veer/blob/main/README.md" data-i18n="doc.readme">README</a></li>
+        <li><a data-doc="runbook" href="https://github.com/WilliamLi0623/veer/blob/main/docs/i18n/en/runbook.md" data-i18n="doc.runbook">Runbook</a></li>
+      </ul>
+      <ul class="footer-langs" aria-label="Language" data-i18n-attr="aria-label:lang.label">
+        <li><a href="?lang=en" hreflang="en" lang="en" data-lang="en">English</a></li>
+        <li><a href="?lang=zh-CN" hreflang="zh-CN" lang="zh-CN" data-lang="zh-CN">简体中文</a></li>
+        <li><a href="?lang=zh-TW" hreflang="zh-TW" lang="zh-TW" data-lang="zh-TW">繁體中文</a></li>
+        <li><a href="?lang=ja" hreflang="ja" lang="ja" data-lang="ja">日本語</a></li>
+        <li><a href="?lang=ko" hreflang="ko" lang="ko" data-lang="ko">한국어</a></li>
+      </ul>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
