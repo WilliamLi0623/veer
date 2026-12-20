@@ -8,7 +8,7 @@ This guide builds `veer`, configures an isolated `netns: srv6-lab` node, exposes
 
 ## Prerequisites
 
-- **OS and kernel:** Linux `6.12+` (tested on Debian 13 `6.12.x` ARM64/x86_64 and Proxmox `7.0.14-34-pve`) with `iproute2` `6.15+`.
+- **OS and kernel:** Linux `6.12+` (tested on Debian 13 `6.12.x` ARM64/x86_64 and Linux `7.0.x`) with `iproute2` `6.15+`.
 - **Kernel settings:** Keep `net.netfilter.nf_hooks_lwtunnel = 0` inside the host and lab namespaces.
 - **Build toolchain:** Rust stable toolchain with `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` targets; `clang` and `libbpf-dev` when building `ebpf/*.bpf.c`.
 - **Placeholder values:** Replace `<NODE_MGMT_IP>`, `<MONITORING_MGMT_IP>`, and `<64-hex-char-psk>` with values from your private inventory outside Git.
@@ -72,7 +72,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
-# Optional Stage 3 / 4 integrations
+# Optional eBPF and observability integrations
 ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
@@ -80,7 +80,7 @@ event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
 manage_locator_routes = true
 
-# Strictly read-only by default (keep false on production soak nodes)
+# Strictly read-only by default (keep false on production production nodes)
 agent_write_enabled = false
 write_min_interval_s = 30
 
@@ -223,8 +223,8 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # Evaluate the 12-case chaos RCA suite (target >= 75%)
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # Verify bounded-write guardrails against an isolated loopback test agent
 export TE_WRITE_TOKEN="<random-48-char-token>"

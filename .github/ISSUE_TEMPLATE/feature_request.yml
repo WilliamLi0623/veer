@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a capability or improvement for veer
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What limitation or use case are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the design, config surface, or backend abstraction changes you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Footprint / isolation considerations
+      description: Any impact on static musl footprint, single-threaded tokio, netns/proto 199 isolation, or v0.1 compatibility?

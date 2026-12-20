@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""True one-way UDP sequence outage probe (replaces iputils ping MININTERVAL=10ms bug — Mythos C1).
+"""True one-way UDP sequence outage probe (avoids iputils ping MININTERVAL=10ms limitation).
 
 Receiver stamps `time.monotonic()` on every arriving packet and reports exact
 `max_gap_ms` (measured purely on the receiver clock, zero cross-host skew!).

@@ -8,7 +8,7 @@
 
 ## 前置条件
 
-- **操作系统与内核**：Linux `6.12+`（已在 Debian 13 `6.12.x` ARM64/x86_64 与 Proxmox `7.0.14-34-pve` 验证）及 `iproute2` `6.15+`。
+- **操作系统与内核**：Linux `6.12+`（已在 Debian 13 `6.12.x` ARM64/x86_64 与 Linux `7.0.x` 验证）及 `iproute2` `6.15+`。
 - **内核参数**：保持 `net.netfilter.nf_hooks_lwtunnel = 0`。
 - **构建工具链**：Rust stable 及 `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` target；编译 `ebpf/*.bpf.c` 需 `clang` 与 `libbpf-dev`。
 - **占位符说明**：请使用仓库外私有清单中的真实值替换 `<NODE_MGMT_IP>`、`<MONITORING_MGMT_IP>` 与 `<64-hex-char-psk>`。
@@ -72,7 +72,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
-# 可选 Stage 3 / 4 集成
+# 可选 eBPF 与可观测性集成
 ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
@@ -80,7 +80,7 @@ event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
 manage_locator_routes = true
 
-# 默认严格只读（生产浸泡节点必须保持 false）
+# 默认严格只读（生产生产节点必须保持 false）
 agent_write_enabled = false
 write_min_interval_s = 30
 
@@ -223,8 +223,8 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 运行 12 例混沌 RCA 评估集（目标 >= 75%）
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 对隔离的回环测试实例执行有界写护栏与生命周期验证
 export TE_WRITE_TOKEN="<random-48-char-token>"

@@ -45,7 +45,7 @@ int te_end_bpf_prog(struct __sk_buff *skb) {
 
     /* SEG6_LOCAL_ACTION_END is rejected by kernel bpf_lwt_seg6_action(); use END_T (table=254/main).
      * Return BPF_REDIRECT on success so Linux input_action_end_bpf preserves the helper's
-     * routing decision instead of discarding it with a redundant default lookup (Mythos M8). */
+     * routing decision instead of discarding it with a redundant default lookup. */
     __u32 tbl = 254;
     int rc = bpf_lwt_seg6_action(skb, SEG6_LOCAL_ACTION_END_T, &tbl, sizeof(tbl));
     if (rc != 0) {

@@ -1,6 +1,6 @@
 {
   "case_id": "chaos08_network_partition",
-  "description": "Stage 4 Chaos #8: Endpoint KIX (node 4) isolated from both SJC (2) and TYO (3); WAT fail-static with degraded=true.",
+  "description": "Endpoint node 4 isolated from both node 2 and node 3; node 1 fail-static with degraded=true.",
   "edges": [
     {"src": 1, "dst": 2, "delay_ms": 27.3, "baseline_delay_ms": 27.2, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
     {"src": 2, "dst": 3, "delay_ms": 50.1, "baseline_delay_ms": 50.0, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
@@ -11,8 +11,8 @@
   ],
   "events": [],
   "nodes": [
-    {"node_id": 1, "node_name": "wat", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": true},
-    {"node_id": 2, "node_name": "sjc", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false}
+    {"node_id": 1, "node_name": "n1", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": true},
+    {"node_id": 2, "node_name": "n2", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false}
   ],
   "ground_truth": {
     "expected_root_cause": "network_partition",

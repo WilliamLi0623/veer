@@ -13,8 +13,8 @@
 | **ADR-001** | 2026-12-19 | 已採納 | 可插拔後端（`srv6-usid`、`srv6-full`、`sr-mpls`）、帶內 LSA 泛洪 + 頭端本機 CSPF、私網 DRG 優先明文 GRE、`veth` 隔離（`nf_hooks_lwtunnel = 0`）、潔淨室 `MIT OR Apache-2.0` 雙授權。 |
 | **ADR-002** | 2026-12-20 | 已採納 | 純 Rust 直連 `AF_NETLINK` 與自研 CSPF（取代 `rtnetlink`／`petgraph`）、改用未指派 `proto 199`（取代 `186`）、明確轉切時間契約（非故障 `≤ 25 s`、故障 `< 1 s`／`< 300 ms`）、強制 2PC 與 `--rollback`。 |
 | **ADR-003** | 2026-12-20 | 已採納 | 標準 uAPI C eBPF（`clang 19`）+ 純 Rust `SYS_bpf`（含 `BPF_OBJ_GET_INFO_BY_FD` ABI 校驗）、實驗性 `End.BPF`（`END_T table=254`、`BPF_REDIRECT`）、Color 30 S-BFD（`20 ms / 80 ms`）、Multi-VRF、服務鏈與租戶隔離。 |
-| **ADR-004** | 2026-12-20 | 已採納 | 專案與儲存庫由 `sr-asymmetric-te` 更名為 **`veer`**；7 天浸泡期間保留 Stage 1–4 現有 crate／執行檔／KDF／可觀測性識別碼以維持相容與連續性。 |
-| **ADR-005** | 2026-12-20 | 已採納 | 雙層 R430 64 B 基準測試方法論（閉環 `pktgen + veth` 與純單核 CPU 上限分離報告，不宣稱實體 RFC 2544）、唯讀 LLM RCA（`crates/te-rca`）與預設關閉的有界寫入護欄（`policy_guard.rs`）。 |
+| **ADR-004** | 2026-12-20 | 已採納 | 專案與儲存庫由 `sr-asymmetric-te` 更名為 **`veer`**；v0.1 期間保留現有 crate／執行檔／KDF／可觀測性識別碼以維持相容與連續性。 |
+| **ADR-005** | 2026-12-20 | 已採納 | 雙層單核 64 B 基準測試方法論（閉環 `pktgen + veth` 與純單核 CPU 上限分離報告，不宣稱實體 RFC 2544）、唯讀 LLM RCA（`crates/te-rca`）與預設關閉的有界寫入護欄（`policy_guard.rs`）。 |
 
 ## 關鍵權衡
 
@@ -42,16 +42,5 @@
 
 ### ADR-005：誠實基準與 AI 維運護欄
 
-- **雙層基準分離**：實驗伺服器無實體 10GbE 網卡，因此閉環 `pktgen + veth` 與純單核 CPU 上限（`BPF_PROG_TEST_RUN`／VPP `26.06-release` `pg0`）嚴格分開報告，絕不冒充實體 RFC 2544 NDR／PDR。VPP 僅於隔離實驗機按需執行，並停用 `vpp.service` 與 `dpdk_plugin.so`。Stage 5.1 實測 VPP `pg0` 為 `15.04 / 8.86 / 8.30 Mpps`（完整向量圖），XDP 微基準為 `30.93 / 17.24* / 29.57 Mpps`（`Instant` 計時、`data_out_verified=true`；Mythos 複評：`PASS WITH MINOR NOTES`）。
+- **雙層基準分離**：實驗伺服器無實體 10GbE 網卡，因此閉環 `pktgen + veth` 與純單核 CPU 上限（`BPF_PROG_TEST_RUN`／VPP `26.06-release` `pg0`）嚴格分開報告，絕不冒充實體 RFC 2544 NDR／PDR。VPP 僅於隔離實驗機按需執行，並停用 `vpp.service` 與 `dpdk_plugin.so`。參考環境實測 VPP `pg0` 為 `15.04 / 8.86 / 8.30 Mpps`（完整向量圖），XDP 微基準為 `30.93 / 17.24* / 29.57 Mpps`（`Instant` 計時、`data_out_verified=true`）。
 - **唯讀 RCA 與有界寫入**：`te-rca` 分析路徑零寫入權限。`PolicyGuard` 預設 `agent_write_enabled = false`；開啟時強制迴環位址與 `≥ 32 B` Bearer 權杖，僅允許數值邊界內的遲滯／遺失參數調整，且須經單次有效 BLAKE3 `dry_run_token` 兩步驟提交。
-
-## 階段報告與獨立審查索引
-
-| 階段 | 報告原文 | 獨立審查原文 |
-| :--- | :--- | :--- |
-| **Stage 0** | [`docs/stage0-matrix.md`](../../stage0-matrix.md) | [`stage0-mythos-review.md`](../../reviews/stage0-mythos-review.md) |
-| **Stage 1** | [`docs/stage1-telemetry.md`](../../stage1-telemetry.md) | [`stage1-mythos-review.md`](../../reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | [`docs/stage2-control-plane.md`](../../stage2-control-plane.md) | [`stage2-mythos-review.md`](../../reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | [`docs/stage3-ebpf.md`](../../stage3-ebpf.md) | [`stage3-mythos-review.md`](../../reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | [`docs/stage4-hardening-and-chaos.md`](../../stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](../../reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | [`docs/stage5-benchmark-and-ai-agent.md`](../../stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](../../reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](../../reviews/stage5.1-mythos-review.md) |
