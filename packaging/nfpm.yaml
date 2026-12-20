@@ -8,7 +8,7 @@ section: "net"
 priority: "optional"
 maintainer: "veer maintainers <maintainers@example.invalid>"
 description: |
-  Asymmetric Segment Routing Traffic Engineering daemon (formerly sr-asymmetric-te).
+  Asymmetric Segment Routing Traffic Engineering daemon.
   Includes pure Rust static musl binaries (te-agent, te-probe, te-ebpf-ctl, te-rca),
   compiled eBPF bytecode objects, systemd units, example configs, and observability assets.
   TCX eBPF requires Linux 6.6+; SRv6 NEXT-C-SID requires Linux 5.15+.

@@ -12,8 +12,8 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
   - `cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf`
 - eBPF compile (Linux host with `clang` + `/usr/include/<arch>-linux-gnu`): `make -C ebpf` (clean: `make -C ebpf clean`)
 - RCA eval suite:
-  - `cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic`
-  - `cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude`
+  - `cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic`
+  - `cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude`
 
 ## Setup
 
@@ -34,8 +34,8 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 
 ## Hard Guardrails & Gotchas
 
-- **Namespace & route-proto isolation (MUST)**: Never touch `netns: dn42`, Tailscale, or host default routes, and keep `net.netfilter.nf_hooks_lwtunnel = 0`. Scope runtime/lab changes to `netns: srv6-lab` (or ephemeral `srv6-lab-*` / `bench-s5-*`) with route protocol `199` (never `<= 15`, `42`, or `186..=192`; Debian aliases `186` as `bgp`).
-- **Soak-safe compatibility boundary (ADR-004)**: Keep existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF strings (`"sr-asymmetric-te sbfd v1"`, `"sr-asymmetric-te/v2/node-auth-key"`), Prometheus `job="sr-asymmetric-te"`, and VictoriaLogs `app="sr-asymmetric-te"` unchanged until a coordinated v0.2 cutover.
+- **Namespace & route-proto isolation (MUST)**: Never touch existing host routing namespaces, Tailscale, or host default routes, and keep `net.netfilter.nf_hooks_lwtunnel = 0`. Scope runtime/lab changes to `netns: srv6-lab` (or ephemeral `srv6-lab-*` namespaces) with route protocol `199` (never `<= 15`, `42`, or `186..=192`; Debian aliases `186` as `bgp`).
+- **v0.1 compatibility boundary (ADR-004)**: Keep existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF strings (`"sr-asymmetric-te sbfd v1"`, `"sr-asymmetric-te/v2/node-auth-key"`), Prometheus `job="sr-asymmetric-te"`, and VictoriaLogs `app="sr-asymmetric-te"` unchanged until a coordinated v0.2 cutover.
 - **Backend-agnostic control plane**: Keep `te-probe` and `te-cspf` free of SID/MPLS encoding logic; emit `AbstractPath` (`Vec<NodeId>` + `Color`) and implement kernel specifics behind `trait DataplaneBackend` in `crates/te-dataplane`.
 - **2PC & bounded-write safety**: Call `AntiFlapState::commit_install()` only after netlink `install_route()` and `verify_route()` succeed. Keep `agent_write_enabled = false` by default; reserve `tune_tx.try_reserve()` before `PolicyGuard::commit()`; keep `AgentConfig::validate()` requiring loopback `metrics_bind` and `>= 32 B` `api_write_token` when writes are enabled.
 - **eBPF ABI & verifier traps**:
@@ -50,7 +50,6 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 ## References
 
 - Decisions: `DECISIONS.md` (ADR-001 through ADR-005)
-- Architecture & roadmap: `docs/architecture-and-roadmap.md`
 - Operations & atomic rollback: `docs/runbook.md`
 - Contributor workflow: `CONTRIBUTING.md`
-- Independent stage reviews: `docs/reviews/`
+- Security policy: `SECURITY.md`

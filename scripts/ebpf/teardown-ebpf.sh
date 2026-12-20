@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Cleanly detaches all Stage 3 eBPF programs (TCX + End.BPF), removes pinned maps,
-# and VERIFIES zero residual attachments (closes Mythos Stage 3 M11).
+# Cleanly detaches all eBPF programs (TCX + End.BPF), removes pinned maps,
+# and VERIFIES zero residual attachments.
 #
 # Usage: ./teardown-ebpf.sh <wat|sjc|tyo|kix>
 set -euo pipefail
@@ -34,7 +34,7 @@ if [[ -e "/run/netns/${NETNS}" ]]; then
   done
   ip -n "$NETNS" -6 route del "${FULL_PREFIX}:${NODE_ID}::b0f0" 2>/dev/null || true
 
-  # Verify zero residual Stage 3 TCX programs remain attached.
+  # Verify zero residual TCX programs remain attached.
   rem="$(nsenter --net="/run/netns/${NETNS}" bpftool net show 2>/dev/null | grep -E 'te_tc_classify_eth|te_tc_oif_counter_l3' || true)"
   if [[ -n "$rem" ]]; then
     echo "ERROR: residual TCX eBPF programs still attached on $ROLE:" >&2
@@ -45,4 +45,4 @@ fi
 
 rm -rf "$PIN_ROOT"
 rm -f /sys/fs/bpf/tc/globals/end_bpf_stats /sys/fs/bpf/ip/globals/end_bpf_stats 2>/dev/null || true
-echo "Stage 3 eBPF detached and verified clean on $ROLE"
+echo "eBPF detached and verified clean on $ROLE"

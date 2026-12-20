@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Parameterized Stage 4 8-scenario chaos drill runner (hardened per Mythos C2/M6).
+"""Parameterized 8-scenario chaos drill runner.
 
 - No hardcoded real IPs (read from TE_WAT/TE_SJC/TE_TYO/TE_KIX env vars).
 - Uses SSH ConnectTimeout=5, verifies restorations, and exits non-zero if any scenario fails.
@@ -165,7 +165,7 @@ def main():
     if "5" in wanted:
         print("=== CHAOS 5: Real transit forwarding outage on SJC (all lab links down) ===", flush=True)
         try:
-            # Arm remote dead-man safety timer before cutting links (Mythos M6).
+            # Arm remote dead-man safety timer before cutting links.
             ssh(sjc, "systemd-run --on-active=45 --unit=te-chaos5-heal /bin/sh -c 'ip -n srv6-lab link set wg-wat up; ip -n srv6-lab link set gre-tyo up; ip -n srv6-lab link set gre-kix up' >/dev/null 2>&1 || true")
             ssh(sjc, "ip -n srv6-lab link set wg-wat down; ip -n srv6-lab link set gre-tyo down; ip -n srv6-lab link set gre-kix down")
             time.sleep(6)

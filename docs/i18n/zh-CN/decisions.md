@@ -13,8 +13,8 @@
 | **ADR-001** | 2026-12-19 | 已采纳 | 可插拔后端（`srv6-usid`、`srv6-full`、`sr-mpls`）、带内 LSA 泛洪 + 头端本地 CSPF、私网 DRG 优先明文 GRE、`veth` 隔离（`nf_hooks_lwtunnel = 0`）、洁净室 `MIT OR Apache-2.0` 双许可。 |
 | **ADR-002** | 2026-12-20 | 已采纳 | 纯 Rust 直连 `AF_NETLINK` 与自研 CSPF（替代 `rtnetlink` / `petgraph`）、改用未分配 `proto 199`（替代 `186`）、明确切换时间契约（非故障 `≤ 25 s`、故障 `< 1 s` / `< 300 ms`）、强制 2PC 与 `--rollback`。 |
 | **ADR-003** | 2026-12-20 | 已采纳 | 标准 uAPI C eBPF（`clang 19`）+ 纯 Rust `SYS_bpf`（含 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验）、实验性 `End.BPF`（`END_T table=254`、`BPF_REDIRECT`）、Color 30 S-BFD（`20 ms / 80 ms`）、Multi-VRF、服务链与租户隔离。 |
-| **ADR-004** | 2026-12-20 | 已采纳 | 项目与仓库由 `sr-asymmetric-te` 更名为 **`veer`**；7 天浸泡期间保留 Stage 1–4 现有 crate/二进制/KDF/可观测性标识以保障兼容与连续性。 |
-| **ADR-005** | 2026-12-20 | 已采纳 | 双层 R430 64 B 基准测试方法论（闭环 `pktgen + veth` 与纯单核 CPU 上限分离报告，不宣称物理 RFC 2544）、只读 LLM RCA（`crates/te-rca`）与默认关闭的有界写护栏（`policy_guard.rs`）。 |
+| **ADR-004** | 2026-12-20 | 已采纳 | 项目与仓库由 `sr-asymmetric-te` 更名为 **`veer`**；v0.1 期间保留现有 crate/二进制/KDF/可观测性标识以保障兼容与连续性。 |
+| **ADR-005** | 2026-12-20 | 已采纳 | 双层单核 64 B 基准测试方法论（闭环 `pktgen + veth` 与纯单核 CPU 上限分离报告，不宣称物理 RFC 2544）、只读 LLM RCA（`crates/te-rca`）与默认关闭的有界写护栏（`policy_guard.rs`）。 |
 
 ## 关键权衡
 
@@ -42,16 +42,5 @@
 
 ### ADR-005：诚实基准与 AI 运维护栏
 
-- **双层基准分离**：实验服务器无物理 10GbE 网卡，因此闭环 `pktgen + veth` 与纯单核 CPU 上限（`BPF_PROG_TEST_RUN` / VPP `26.06-release` `pg0`）严格分开报告，绝不冒充物理 RFC 2544 NDR/PDR。VPP 仅在隔离实验机按需运行且禁用 `vpp.service` 与 `dpdk_plugin.so`。Stage 5.1 实测 VPP `pg0` 为 `15.04 / 8.86 / 8.30 Mpps`（完整向量图），XDP 微基准为 `30.93 / 17.24* / 29.57 Mpps`（`Instant` 计时、`data_out_verified=true`；Mythos 复评：`PASS WITH MINOR NOTES`）。
+- **双层基准分离**：实验服务器无物理 10GbE 网卡，因此闭环 `pktgen + veth` 与纯单核 CPU 上限（`BPF_PROG_TEST_RUN` / VPP `26.06-release` `pg0`）严格分开报告，绝不冒充物理 RFC 2544 NDR/PDR。VPP 仅在隔离实验机按需运行且禁用 `vpp.service` 与 `dpdk_plugin.so`。参考环境实测 VPP `pg0` 为 `15.04 / 8.86 / 8.30 Mpps`（完整向量图），XDP 微基准为 `30.93 / 17.24* / 29.57 Mpps`（`Instant` 计时、`data_out_verified=true`）。
 - **只读 RCA 与有界写**：`te-rca` 分析路径零写权限。`PolicyGuard` 默认 `agent_write_enabled = false`；开启时强制回环地址与 `≥ 32 B` Bearer 令牌，仅允许数值边界内的迟滞/丢包参数调整，且须经单次有效 BLAKE3 `dry_run_token` 两步提交。
-
-## 阶段报告与独立评审索引
-
-| 阶段 | 报告原文 | 独立评审原文 |
-| :--- | :--- | :--- |
-| **Stage 0** | [`docs/stage0-matrix.md`](../../stage0-matrix.md) | [`stage0-mythos-review.md`](../../reviews/stage0-mythos-review.md) |
-| **Stage 1** | [`docs/stage1-telemetry.md`](../../stage1-telemetry.md) | [`stage1-mythos-review.md`](../../reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | [`docs/stage2-control-plane.md`](../../stage2-control-plane.md) | [`stage2-mythos-review.md`](../../reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | [`docs/stage3-ebpf.md`](../../stage3-ebpf.md) | [`stage3-mythos-review.md`](../../reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | [`docs/stage4-hardening-and-chaos.md`](../../stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](../../reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | [`docs/stage5-benchmark-and-ai-agent.md`](../../stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](../../reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](../../reviews/stage5.1-mythos-review.md) |

@@ -1,11 +1,11 @@
-# Operations Runbook — `sr-asymmetric-te`
+# Operations Runbook — `veer`
 
 ## 1. Architecture & Isolation Boundaries
 
-All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly inside isolated **`netns: srv6-lab`** (with isolated test client netns `srv6-client` and transit service-chain netns `srv6-sc` on `SJC`). All agent-owned routes and policy rules use custom unassigned protocol **`proto 199`**.
+All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly inside isolated **`netns: srv6-lab`** (with isolated test client netns `srv6-client` and optional transit service-chain netns `srv6-sc`). All agent-owned routes and policy rules use custom unassigned protocol **`proto 199`**.
 
 - **Hard Isolation Guardrails**:
-  - Never modify `netns: dn42`, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
+  - Never modify existing host routing namespaces, Tailscale, physical NICs, or `net.netfilter.nf_hooks_lwtunnel` (must remain `0`).
   - Never attach `te_wg_obfs_proto.bpf.o` to physical NICs or production WireGuard ports.
 
 ## 2. Deployment & Upgrades
@@ -21,11 +21,11 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
    ```
 3. Stage binaries atomically (`install -m 755 te-agent.new /usr/local/bin/te-agent.new && mv -f ...`), copy `*.bpf.o` to `/usr/local/lib/sr-asymmetric-te/`, run:
    ```bash
-   /usr/local/share/sr-asymmetric-te/stage3/setup-client-veth.sh <role>
-   /usr/local/share/sr-asymmetric-te/stage3/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/setup-client-veth.sh <role>
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
    systemctl daemon-reload && systemctl restart te-agent
    ```
-   *(Optional WAN priority queueing: `/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> apply`.)*
+   *(Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.)*
 
 ## 3. Health Checks
 
@@ -48,7 +48,7 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 | **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` or `degraded == 1` for `1m` | Inspect `journalctl -u te-agent -n 50`, `te_dataplane_verify_errors_total`, and underlay link state (`ip -n srv6-lab -br link`). If `verify_errors` climbs, roll back to previous binary or run `--rollback`. |
 | **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` for `5m` | Check `te_event_ship_drops_total`, policy count, and `oif_stats` entries (`bpftool map show`). Restart `te-agent` safely (active `proto 199` forwarding routes persist across restarts). |
 
-## 5. Atomic Rollback (Zero Impact to Host / `dn42` / Tailscale)
+## 5. Atomic Rollback (Zero Impact to Host / Tailscale)
 
 ```bash
 # 1) Stop agent
@@ -56,11 +56,11 @@ systemctl stop te-agent
 # 2) Remove all proto 199 routes (v4, v6, MPLS) and policy rules
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 # 3) Detach and verify zero TCX / End.BPF hooks
-/usr/local/share/sr-asymmetric-te/stage3/teardown-ebpf.sh <role>
-# 4) Optional: remove Stage 4 QoS qdisc
-/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> clear
+./scripts/ebpf/teardown-ebpf.sh <role>
+# 4) Optional: remove WAN QoS qdisc
+./scripts/chaos/apply-qos-prio.sh <role> clear
 # 5) Optional: remove client veth, vrf-c20, and vrf-sc
-/usr/local/share/sr-asymmetric-te/stage3/teardown-client-veth.sh <role>
+./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
 Verify post-rollback:
@@ -71,18 +71,18 @@ ip -n srv6-lab -f mpls route show proto 199 | wc -l      # expect 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
 ```
 
-## 5.1 Rolling Upgrade Order & Stage 4 Config Fields
+## 5.1 Rolling Upgrade Order & Optional Observability Fields
 
-Upgrade order: **`KIX -> TYO -> SJC -> WAT`** (save `/usr/local/bin/te-agent.prev` before atomic `mv -f`).
+Upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/te-agent.prev` before atomic `mv -f`).
 
-Optional Stage 4 config fields in `/etc/srv6-lab/agent.toml`:
+Optional observability config fields in `/etc/srv6-lab/agent.toml`:
 - `victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"` (must be `http://`, no CRLF/userinfo, numeric `u16` port)
 - `event_log_path = "/var/lib/srv6-lab/events.jsonl"` (managed by `StateDirectory=srv6-lab`, auto-rotates at `1 MiB` to `.1`)
 - `[node_coords]` (`"<node_id>" = [lat, lon]`, city-level coordinates for `/v1/geomap`)
 
-## 5.2 7-Day Soak Daily Audit Procedure
+## 5.2 Daily Health Audit Procedure
 
-Do NOT run chaos scripts or restart `te-agent` during the 7-day soak. Check daily:
+During steady-state operation, avoid restarting `te-agent` unnecessarily. Check daily:
 ```bash
 systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent
 cat /sys/fs/cgroup/system.slice/te-agent.service/memory.events

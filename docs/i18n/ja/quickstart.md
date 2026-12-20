@@ -8,7 +8,7 @@
 
 ## 前提条件
 
-- **OS・カーネル**：Linux `6.12+`（Debian 13 `6.12.x` ARM64/x86_64 および Proxmox `7.0.14-34-pve` で検証済み）、`iproute2` `6.15+`。
+- **OS・カーネル**：Linux `6.12+`（Debian 13 `6.12.x` ARM64/x86_64 および Linux `7.0.x` で検証済み）、`iproute2` `6.15+`。
 - **カーネル設定**：`net.netfilter.nf_hooks_lwtunnel = 0` を維持してください。
 - **ビルド環境**：Rust stable と `x86_64-unknown-linux-musl`／`aarch64-unknown-linux-musl` ターゲット。`ebpf/*.bpf.c` のビルドには `clang` と `libbpf-dev` が必要です。
 - **プレースホルダ**：`<NODE_MGMT_IP>`・`<MONITORING_MGMT_IP>`・`<64-hex-char-psk>` は Git 管理外のプライベートインベントリの値に置き換えてください。
@@ -72,7 +72,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
-# オプションの Stage 3 / 4 連携
+# オプションの eBPF / 可観測性連携
 ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
@@ -80,7 +80,7 @@ event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
 manage_locator_routes = true
 
-# デフォルトは厳格な読み取り専用（本番ソークノードでは false を維持）
+# デフォルトは厳格な読み取り専用（本番本番ノードでは false を維持）
 agent_write_enabled = false
 write_min_interval_s = 30
 
@@ -223,8 +223,8 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 12 件のカオス RCA 評価セットを実行（目標 >= 75%）
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 隔離されたループバックテストインスタンスで境界付き書き込み護欄を検証
 export TE_WRITE_TOKEN="<random-48-char-token>"
