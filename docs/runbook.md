@@ -30,6 +30,9 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 ## 3. Health Checks & Pre-flight Diagnostics
 
 ```bash
+# Generate a minimal observe-mode starter config (mode 0600, OS CSPRNG PSK, refuses overwrite)
+sudo veerctl init --out /etc/veer/veerd.toml --netns srv6-lab --node-id 1 --node-name node-1
+
 # Pre-flight compatibility & config validation (read-only + ephemeral anon netns; exit 0=PASS, 2=WARN, 1=FAIL)
 sudo veerctl doctor --config /etc/veer/veerd.toml
 veerd --config /etc/veer/veerd.toml --check-config --json

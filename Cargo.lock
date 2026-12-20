@@ -396,6 +396,7 @@ dependencies = [
 name = "veerctl"
 version = "0.2.3"
 dependencies = [
+ "getrandom",
  "libc",
  "serde",
  "serde_json",

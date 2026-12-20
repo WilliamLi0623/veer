@@ -564,6 +564,51 @@ jobs:
           test "$before_rt" = "$after_rt"
           echo "T1_OBSERVE_SIMULATE_BYTE_IDENTICAL_OK"
 
+          echo "--- 6) Live veerctl init starter config, 0600 perms, wg-* discovery & spoof guard ---"
+          sudo ip -n srv6-lab-t1 link add wg-peer2 type dummy
+          sudo ip -n srv6-lab-t1 link set wg-peer2 mtu 1420 up
+          "$VEERCTL" init --out "$TMP/init-unpriv.toml" --netns srv6-lab-t1 --node-id 1 --node-name t1-unpriv > "$TMP/init-unpriv-stdout.txt"
+          test "$(stat -c %a "$TMP/init-unpriv.toml")" = "600"
+          # Second run to same --out must fail (overwrite refused)
+          if "$VEERCTL" init --out "$TMP/init-unpriv.toml" --netns srv6-lab-t1 2>"$TMP/init-dup.err"; then
+            echo "ERROR: veerctl init unexpectedly overwrote existing file" >&2
+            exit 1
+          fi
+          grep -q "refusing to overwrite" "$TMP/init-dup.err"
+          # Privileged init with live wg-peer2 discovery
+          sudo "$VEERCTL" init --out "$TMP/init-priv.toml" --netns srv6-lab-t1 --node-id 1 --node-name t1-priv > "$TMP/init-priv-stdout.txt"
+          test "$(sudo stat -c %a "$TMP/init-priv.toml")" = "600"
+          sudo "$VEERD" --config "$TMP/init-priv.toml" --check-config --json > "$TMP/init-chk.json"
+          set +e
+          sudo "$VEERCTL" doctor --config "$TMP/init-priv.toml" --no-functional --json > "$TMP/init-doc.json"
+          set -e
+          sudo python3 - "$TMP/init-priv.toml" "$TMP/init-priv-stdout.txt" "$TMP/init-chk.json" "$TMP/init-doc.json" <<'PY'
+          import json, re, sys
+          cfg_raw = open(sys.argv[1]).read()
+          stdout_raw = open(sys.argv[2]).read()
+          chk = json.load(open(sys.argv[3]))
+          doc = json.load(open(sys.argv[4]))
+          m = re.search(r'psk_hex\s*=\s*"([0-9a-f]{64})"', cfg_raw)
+          assert m, "missing 64-hex psk_hex in generated config"
+          psk = m.group(1)
+          assert psk not in stdout_raw, "PSK leaked onto veerctl init stdout!"
+          assert 'execution_mode = "observe"' in cfg_raw
+          assert 'iface = "wg-peer2"' in cfg_raw
+          assert chk["ok"] is True and chk["execution_mode"] == "observe", chk
+          by_id = {c["id"]: c for c in doc["checks"]}
+          assert by_id["config_validation"]["status"] == "pass", by_id["config_validation"]
+          assert by_id["netns_identity"]["status"] == "pass", by_id["netns_identity"]
+          print("VEERCTL_INIT_PRIV_OK:", chk)
+          PY
+          # Spoofed bind-mount netns must be rejected hard by veerctl init
+          if sudo "$VEERCTL" init --out "$TMP/init-spoof.toml" --netns srv6-lab-spoof 2>"$TMP/init-spoof.err"; then
+            echo "ERROR: veerctl init accepted bind-mounted root netns spoof!" >&2
+            exit 1
+          fi
+          grep -q "init/root" "$TMP/init-spoof.err"
+          test ! -e "$TMP/init-spoof.toml"
+          echo "VEERCTL_INIT_ALL_CHECKS_OK"
+
   signature-guard:
     name: Commit Signature Guard
     runs-on: ubuntu-latest

@@ -179,6 +179,8 @@ struct CheckConfigOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    execution_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     adjacencies: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policies: Option<usize>,
@@ -194,13 +196,18 @@ struct ValidatedCfgSummary {
     node_name: String,
     netns: String,
     backend: Option<&'static str>,
+    execution_mode: Option<&'static str>,
     adjacencies: usize,
     policies: Option<usize>,
     flex_algos: Option<usize>,
     allow_nonzero_nf_hooks: bool,
 }
 
-fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
+fn check_config_report(
+    config: &Path,
+    probe_only: bool,
+    cli_mode: Option<te_common::ExecutionMode>,
+) -> CheckConfigOutput {
     let schema = if probe_only { "probe" } else { "agent" };
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut warnings = Vec::new();
@@ -220,6 +227,7 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
             node_name: c.node_name,
             netns: c.netns,
             backend: None,
+            execution_mode: Some(te_common::ExecutionMode::Observe.as_str()),
             adjacencies: c.adjacencies.len(),
             policies: None,
             flex_algos: None,
@@ -231,6 +239,9 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
             node_name: c.probe.node_name,
             netns: c.probe.netns,
             backend: Some(c.default_backend.as_str()),
+            execution_mode: Some(
+                te_common::ExecutionMode::effective(cli_mode, c.execution_mode).as_str(),
+            ),
             adjacencies: c.probe.adjacencies.len(),
             policies: Some(c.policies.len()),
             flex_algos: Some(c.flex_algos.len()),
@@ -251,6 +262,7 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
                         node_name: Some(s.node_name),
                         netns: Some(s.netns),
                         backend: s.backend,
+                        execution_mode: s.execution_mode,
                         adjacencies: Some(s.adjacencies),
                         policies: s.policies,
                         flex_algos: s.flex_algos,
@@ -278,6 +290,7 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
                 node_name: Some(s.node_name),
                 netns: Some(s.netns),
                 backend: s.backend,
+                execution_mode: s.execution_mode,
                 adjacencies: Some(s.adjacencies),
                 policies: s.policies,
                 flex_algos: s.flex_algos,
@@ -293,6 +306,7 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
             node_name: None,
             netns: None,
             backend: None,
+            execution_mode: None,
             adjacencies: None,
             policies: None,
             flex_algos: None,
@@ -302,8 +316,13 @@ fn check_config_report(config: &Path, probe_only: bool) -> CheckConfigOutput {
     }
 }
 
-fn run_check_config(config: &Path, probe_only: bool, json: bool) -> Result<(), String> {
-    let out = check_config_report(config, probe_only);
+fn run_check_config(
+    config: &Path,
+    probe_only: bool,
+    cli_mode: Option<te_common::ExecutionMode>,
+    json: bool,
+) -> Result<(), String> {
+    let out = check_config_report(config, probe_only, cli_mode);
     if json {
         println!(
             "{}",
@@ -343,7 +362,12 @@ fn main() -> Result<(), String> {
         ParseOutcome::Run(p) => p,
     };
     if parsed.check_config {
-        return run_check_config(&parsed.config, parsed.probe_only, parsed.json);
+        return run_check_config(
+            &parsed.config,
+            parsed.probe_only,
+            parsed.cli_mode,
+            parsed.json,
+        );
     }
     if parsed.used_default_veerd_cfg
         && !parsed.config.exists()
@@ -536,15 +560,18 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 adjacencies = []
 "#;
         std::fs::write(&p_ok, valid_toml).unwrap();
-        let rep_ok = check_config_report(&p_ok, false);
+        let rep_ok = check_config_report(&p_ok, false, None);
         assert!(rep_ok.ok, "expected ok, got {:?}", rep_ok.error);
         assert_eq!(rep_ok.node_id, Some(1));
+        assert_eq!(rep_ok.execution_mode, Some("apply"));
+        let rep_obs = check_config_report(&p_ok, false, Some(te_common::ExecutionMode::Observe));
+        assert_eq!(rep_obs.execution_mode, Some("observe"));
         assert!(!serde_json::to_string(&rep_ok).unwrap().contains("01020304"));
         let _ = std::fs::remove_file(&p_ok);
 
         let p_bad = std::env::temp_dir().join(format!("veer-chk-bad-{}.toml", std::process::id()));
         std::fs::write(&p_bad, "not valid toml = = =").unwrap();
-        let rep_bad = check_config_report(&p_bad, false);
+        let rep_bad = check_config_report(&p_bad, false, None);
         assert!(!rep_bad.ok);
         assert!(rep_bad.error.is_some());
         let _ = std::fs::remove_file(&p_bad);
