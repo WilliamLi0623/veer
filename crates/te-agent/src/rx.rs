@@ -4,17 +4,19 @@ use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
 use crate::netns_io::send_control_to_peer;
 use crate::shipper::EventShipperHandle;
-use crate::transport_runtime::TransportMeasurementTracker;
+use crate::transport_runtime::{
+    peer_supports_multi_transport, EdgeTransportDb, TransportMeasurementTracker,
+};
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use te_common::{
     decode_packet_with_cache, decrement_edge_attr_ttl_in_place,
-    decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
-    decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey,
-    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, TransportId,
-    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    decrement_edge_transport_ttl_in_place, decrement_endpoint_observe_ttl_in_place,
+    decrement_lsa_ttl_in_place, decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig,
+    AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent,
+    TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
@@ -39,6 +41,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) down_tx_ifaces: &'a BTreeSet<(NodeId, TransportId)>,
     pub(crate) mtu_states: &'a mut BTreeMap<(NodeId, TransportId), MtuState>,
     pub(crate) tx_tracker: &'a mut TransportMeasurementTracker,
+    pub(crate) edge_tx_db: &'a mut EdgeTransportDb,
     pub(crate) adj_map: &'a BTreeMap<NodeId, AdjConfig>,
     pub(crate) adj_sockets: &'a BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     pub(crate) lsa_db: &'a mut LsaDb,
@@ -430,6 +433,26 @@ pub(crate) async fn handle_rx_frame(
             if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != pc.origin {
+                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                    }
+                }
+            }
+        }
+        Packet::EdgeTransport(et) => {
+            // v0.4.0: Deduplicate, store, and capability-gated flood MsgType 9 summaries.
+            if et.origin == ctx.cfg.probe.node_id {
+                return;
+            }
+            if !ctx.edge_tx_db.accept(&et, rx_ns) {
+                return;
+            }
+            let mut fwd = data;
+            if decrement_edge_transport_ttl_in_place(&mut fwd).is_some() {
+                for adj in &ctx.cfg.probe.adjacencies {
+                    if adj.peer_id != from_peer
+                        && adj.peer_id != et.origin
+                        && peer_supports_multi_transport(ctx.lsa_db, adj.peer_id)
+                    {
                         send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
                     }
                 }

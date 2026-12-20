@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::sbfd::SbfdSessionState;
+use crate::transport_runtime::EdgeTransportAdjustment;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -101,6 +102,7 @@ pub(crate) struct ComputeReq {
     pub(crate) silent_down: BTreeSet<NodeId>,
     pub(crate) observations: BTreeMap<EdgeKey, DirectedObservation>,
     pub(crate) indep_rtts: BTreeMap<EdgeKey, i64>,
+    pub(crate) transport_adjustments: BTreeMap<EdgeKey, EdgeTransportAdjustment>,
     pub(crate) policy_specs: Vec<ComputePolicySpec>,
     pub(crate) sbfd_pri_failed: Vec<bool>,
 }
@@ -127,13 +129,21 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         for (&k, e) in &sol.edges {
             let local_down = k.src == req.my_id
                 && (req.admin_down.contains(&k.dst) || req.silent_down.contains(&k.dst));
+            let (delay_ms, jitter_ms, loss_ratio) = match req.transport_adjustments.get(&k) {
+                Some(adj) => (
+                    (e.delay_ms + adj.delta_ms).max(0.05),
+                    adj.jitter_ms,
+                    adj.loss_long,
+                ),
+                None => (e.delay_ms, e.jitter_ms, e.loss_long),
+            };
             graph.insert_edge(
                 k.src,
                 k.dst,
                 GraphEdge {
-                    delay_ms: e.delay_ms,
-                    jitter_ms: e.jitter_ms,
-                    loss_ratio: e.loss_long,
+                    delay_ms,
+                    jitter_ms,
+                    loss_ratio,
                     rtt_ms: e.rtt_ms.unwrap_or(0.0),
                     capacity_mbps: e.capacity_mbps,
                     residual_mbps: e.residual_mbps,
@@ -507,6 +517,7 @@ mod tests {
             silent_down: BTreeSet::new(),
             observations: obs,
             indep_rtts: BTreeMap::new(),
+            transport_adjustments: BTreeMap::new(),
             policy_specs: vec![(
                 0,
                 n4,
@@ -524,5 +535,69 @@ mod tests {
         assert!(resp.graph.negative_cycle);
         let cand = resp.candidates[0].0.as_ref().expect("expected emergency backup path");
         assert_eq!(cand.hops, vec![n1, n3, n4]);
+    }
+
+    #[test]
+    fn transport_adjustments_shift_cspf_graph_without_polluting_gauge_solution() {
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
+        let mk_o = |raw_ms: i64| DirectedObservation {
+            raw_offset_ns: raw_ms * 1_000_000,
+            baseline_offset_ns: raw_ms * 1_000_000,
+            p95_offset_ns: raw_ms * 1_000_000,
+            jitter_ms: 0.5,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        // Reference (v4): 1->2 = 30ms, 1->3->2 = 10+10 = 20ms (relay faster on v4).
+        obs.insert(EdgeKey::new(n1, n2), mk_o(30));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(30));
+        obs.insert(EdgeKey::new(n1, n3), mk_o(10));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(10));
+        obs.insert(EdgeKey::new(n3, n2), mk_o(10));
+        obs.insert(EdgeKey::new(n2, n3), mk_o(10));
+
+        // Active v6 transport on 1->2 has delta = -18 ms (30 - 18 = 12 ms direct < 20 ms relay).
+        let mut adjs = BTreeMap::new();
+        adjs.insert(
+            EdgeKey::new(n1, n2),
+            EdgeTransportAdjustment {
+                delta_ms: -18.0,
+                jitter_ms: 0.2,
+                loss_long: 0.0,
+            },
+        );
+        let req = ComputeReq {
+            topology_gen: 1,
+            stats_tick_gen: 1,
+            now_ns: 1_000_000_000,
+            my_id: n1,
+            reset_nodes: Vec::new(),
+            admin_down: BTreeSet::new(),
+            silent_down: BTreeSet::new(),
+            observations: obs,
+            indep_rtts: BTreeMap::new(),
+            transport_adjustments: adjs,
+            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, None)],
+            sbfd_pri_failed: vec![false],
+        };
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(req, &mut warm);
+        // GaugeSolution stays strictly at reference 30 ms (zero gauge pollution).
+        let sol = resp.solution.as_ref().unwrap();
+        assert!((sol.edges[&EdgeKey::new(n1, n2)].delay_ms - 30.0).abs() < 0.1);
+        // CSPF TopologyGraph sees adjusted 12 ms and picks direct 1 -> 2.
+        assert!((resp.graph.edges[&EdgeKey::new(n1, n2)].delay_ms - 12.0).abs() < 0.1);
+        let cand = resp.candidates[0].0.as_ref().unwrap();
+        assert_eq!(cand.hops, vec![n1, n2]);
     }
 }

@@ -9,10 +9,14 @@
 use crate::compute::{eval_path_excursion_ms, eval_path_in_graph, PolicyRuntime};
 use crate::dataplane_sync::compile_policy_route;
 use crate::flex_runtime::{compute_stale_v6_keys, FlexDataplanePlan};
+use crate::transport_runtime::{
+    PeerTransportSelector, TransportCandidateInput, TransportProposal, TransportSelectorConfig,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use te_common::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, ExecutionMode, FlexAlgoDef, NodeId, PolicyRule,
+    TransportId,
 };
 use te_cspf::{AntiFlapConfig, AntiFlapState, Proposal, TopologyGraph};
 use te_dataplane::{
@@ -53,6 +57,20 @@ pub struct PlannedFlexDiff {
     pub in_sync: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PlannedTransportDiff {
+    pub peer_id: u16,
+    pub peer_name: String,
+    pub mode: String,
+    pub current_tx_id: u8,
+    pub current_iface: String,
+    pub planned_tx_id: u8,
+    pub planned_iface: String,
+    pub planned_switches: u64,
+    pub last_reason: String,
+    pub diff_status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PlanSnapshot {
     pub execution_mode: String,
@@ -62,6 +80,8 @@ pub struct PlanSnapshot {
     pub policies: Vec<PlannedPolicyDiff>,
     pub extra_v4_routes: Vec<String>,
     pub flex_algos: Vec<PlannedFlexDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub planned_transport_switches: Vec<PlannedTransportDiff>,
 }
 
 struct ShadowPolicyState {
@@ -78,6 +98,7 @@ struct ShadowPolicyState {
 
 pub(crate) struct ShadowPlanner {
     policies: Vec<ShadowPolicyState>,
+    transport_selectors: BTreeMap<NodeId, PeerTransportSelector>,
 }
 
 impl ShadowPlanner {
@@ -113,7 +134,43 @@ impl ShadowPlanner {
                 }
             })
             .collect();
-        Self { policies }
+        let sel_cfg = TransportSelectorConfig::from_agent_config(cfg);
+        let mut transport_selectors = BTreeMap::new();
+        for adj in &cfg.probe.adjacencies {
+            if adj.has_extra_transports() {
+                transport_selectors.insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
+            }
+        }
+        Self {
+            policies,
+            transport_selectors,
+        }
+    }
+
+    /// Evaluates shadow outbound transport selection for one multi-transport adjacency (zero writes).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_transport(
+        &mut self,
+        peer_id: NodeId,
+        now_s: u64,
+        mode: te_common::TransportMode,
+        ref_delay_ms: f64,
+        mismatch_fallback: bool,
+        plr_frozen: bool,
+        candidates: &[TransportCandidateInput],
+    ) {
+        let Some(sel) = self.transport_selectors.get_mut(&peer_id) else {
+            return;
+        };
+        if let TransportProposal::Switch {
+            to,
+            reason,
+            is_failover,
+            ..
+        } = sel.propose(now_s, mode, ref_delay_ms, mismatch_fallback, plr_frozen, candidates)
+        {
+            sel.commit_switch(now_s, to, is_failover, reason);
+        }
     }
 
     pub(crate) fn active_hops(&self, pidx: usize) -> Option<Vec<NodeId>> {
@@ -374,6 +431,35 @@ impl ShadowPlanner {
             });
         }
 
+        let mut planned_transport_switches = Vec::new();
+        for adj in &cfg.probe.adjacencies {
+            if let Some(sel) = self.transport_selectors.get(&adj.peer_id) {
+                let planned_id = sel.committed;
+                let planned_iface = adj
+                    .transport_by_id(planned_id)
+                    .map(|t| t.iface)
+                    .unwrap_or_else(|| adj.iface.clone());
+                let diff_status = if planned_id == TransportId::PRIMARY {
+                    "in_sync".to_string()
+                } else {
+                    "switch_planned".to_string()
+                };
+                planned_switches_total += sel.total_switches;
+                planned_transport_switches.push(PlannedTransportDiff {
+                    peer_id: adj.peer_id.get(),
+                    peer_name: adj.peer_name.clone(),
+                    mode: adj.transport_mode.as_str().to_string(),
+                    current_tx_id: TransportId::PRIMARY.get(),
+                    current_iface: adj.iface.clone(),
+                    planned_tx_id: planned_id.get(),
+                    planned_iface,
+                    planned_switches: sel.total_switches,
+                    last_reason: sel.last_reason.to_string(),
+                    diff_status,
+                });
+            }
+        }
+
         PlanSnapshot {
             execution_mode: ExecutionMode::Simulate.as_str().to_string(),
             converged,
@@ -382,6 +468,7 @@ impl ShadowPlanner {
             policies,
             extra_v4_routes,
             flex_algos,
+            planned_transport_switches,
         }
     }
 }
@@ -459,6 +546,7 @@ pub(crate) fn build_non_simulate_plan_snapshot(
         policies: out,
         extra_v4_routes,
         flex_algos: Vec::new(),
+        planned_transport_switches: Vec::new(),
     }
 }
 

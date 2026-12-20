@@ -27,7 +27,10 @@ use crate::sbfd::{
     SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
 };
 use crate::shipper::spawn_event_shipper;
-use crate::transport_runtime::{residual_capacity_mbps, TransportMeasurementTracker};
+use crate::transport_runtime::{
+    build_outbound_candidates, peer_supports_multi_transport, residual_capacity_mbps,
+    EdgeTransportDb, TransportMeasurementTracker,
+};
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv6Addr, SocketAddrV4};
@@ -38,8 +41,8 @@ use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
     AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    ObjectiveKind, ProbePacket, TeEvent, TransportId, LSA_CAP_FLEX_ALGO, LSA_CAP_WG_NAT,
-    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    ObjectiveKind, ProbePacket, TeEvent, TransportId, LSA_CAP_FLEX_ALGO, LSA_CAP_MULTI_TRANSPORT,
+    LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -271,6 +274,7 @@ async fn handle_fast_delay_triggers(
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     lsa_db: &LsaDb,
+    edge_tx_db: &EdgeTransportDb,
     attr_gen16: u16,
     lsa_ttl_cfg: u8,
     boot_epoch: u64,
@@ -306,7 +310,7 @@ async fn handle_fast_delay_triggers(
         return;
     }
     let (fe, fobs, frtts) = build_snapshot_maps(
-        cfg, incoming, mtu_states, tx_tracker, active_outbound, prev_down_peers, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
+        cfg, incoming, mtu_states, tx_tracker, active_outbound, prev_down_peers, down_tx_ifaces, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
     );
     if send_lsa && !fe.is_empty() {
         *last_delay_lsa_ns = now_fu;
@@ -362,6 +366,8 @@ async fn handle_fast_delay_triggers(
                     )
                 }).collect()
             };
+            let transport_adjustments =
+                edge_tx_db.build_cspf_adjustments(cfg.probe.node_id, &[], active_outbound);
             let req = ComputeReq {
                 topology_gen,
                 stats_tick_gen,
@@ -372,6 +378,7 @@ async fn handle_fast_delay_triggers(
                 silent_down: silent_down_peers.clone(),
                 observations: fobs,
                 indep_rtts: frtts,
+                transport_adjustments,
                 policy_specs,
                 sbfd_pri_failed: pf_v,
             };
@@ -403,6 +410,7 @@ fn build_snapshot_maps(
     tx_tracker: &mut TransportMeasurementTracker,
     active_outbound: &BTreeMap<NodeId, TransportId>,
     prev_down_peers: &BTreeSet<NodeId>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     lsa_db: &LsaDb,
     attr_gen16: u16,
@@ -413,10 +421,13 @@ fn build_snapshot_maps(
     let mut observations = BTreeMap::new();
     let mut indep_rtts = BTreeMap::new();
     for adj in &cfg.probe.adjacencies {
-        // Gauge isolation (P0): feed ONLY reference transport (PRIMARY) into global gauge and LSA.
-        let Some(st) = incoming.get(&(adj.peer_id, TransportId::PRIMARY)) else { continue };
-        let Some(sn) = st.snapshot(now_ns) else { continue };
-        if now_ns.saturating_sub(sn.last_rx_ns) > ttl_ns { continue; }
+        // Gauge isolation (P0): feed reference transport (with constant-delta splicing if primary fails).
+        let Some(ref_obs) =
+            tx_tracker.resolve_reference_snapshot(adj, incoming, down_tx_ifaces, now_ns, ttl_ns)
+        else {
+            continue;
+        };
+        let sn = ref_obs.snapshot;
         if let Some(irtt) = sn.indep_rtt_ns {
             indep_rtts.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), irtt);
         }
@@ -1101,6 +1112,7 @@ pub(crate) fn run_agent(
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
+        let mut edge_tx_db = EdgeTransportDb::new(cfg.probe.lsa_ttl_s);
         let mut flex_rt = FlexAlgoRuntime::new(&cfg);
         let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
         let mut wg_nat = WgNatRuntime::new(&cfg);
@@ -1127,9 +1139,8 @@ pub(crate) fn run_agent(
             .metrics_bind
             .parse::<std::net::SocketAddr>()
             .is_ok_and(|sa| sa.ip().is_loopback());
-        // Opus P1-7: v0.2.0 nodes unconditionally advertise MsgType 5..=8 relay capability
-        // so non-participating v0.2.0 core relays never block cluster-wide gating.
-        let lsa_caps: u8 = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT;
+        // Advertise MsgType 5..=9 relay/multi-transport capabilities in LSA header buf[7].
+        let lsa_caps: u8 = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT | LSA_CAP_MULTI_TRANSPORT;
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -1481,6 +1492,7 @@ pub(crate) fn run_agent(
                             down_tx_ifaces: &down_tx_ifaces,
                             mtu_states: &mut mtu_states,
                             tx_tracker: &mut tx_tracker,
+                            edge_tx_db: &mut edge_tx_db,
                             adj_map: &adj_map,
                             adj_sockets: &adj_sockets,
                             lsa_db: &mut lsa_db,
@@ -1511,7 +1523,7 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
                         &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -1854,6 +1866,7 @@ pub(crate) fn run_agent(
                         down_tx_ifaces: &down_tx_ifaces,
                         mtu_states: &mut mtu_states,
                         tx_tracker: &mut tx_tracker,
+                        edge_tx_db: &mut edge_tx_db,
                         adj_map: &adj_map,
                         adj_sockets: &adj_sockets,
                         lsa_db: &mut lsa_db,
@@ -1883,7 +1896,7 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
                         &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -2138,6 +2151,7 @@ pub(crate) fn run_agent(
                     let now_ns = mono_raw_ns();
                     let mono_s = (now_ns / 1_000_000_000).max(0) as u64;
                     lsa_db.expire(now_ns);
+                    edge_tx_db.expire(now_ns);
                     flex_rt.expire(now_ns);
                     wg_nat.expire(now_ns);
 
@@ -2212,11 +2226,42 @@ pub(crate) fn run_agent(
                     );
 
                     for adj in &cfg.probe.adjacencies {
-                        // Gauge isolation (P0): feed ONLY reference transport (PRIMARY) into global gauge and LSA.
-                        let Some(st) = incoming.get(&(adj.peer_id, TransportId::PRIMARY)) else { continue };
-                        let Some(sn) = st.snapshot(now_ns) else { continue };
-                        if now_ns.saturating_sub(sn.last_rx_ns) > ttl_ns { continue; }
-                        if let Some(td) = st.last_tick_delta_ns {
+                        // Gauge isolation (P0): feed reference transport (with constant-delta splicing if primary fails).
+                        let Some(ref_obs) = tx_tracker.resolve_reference_snapshot(
+                            adj,
+                            &incoming,
+                            &down_tx_ifaces,
+                            now_ns,
+                            ttl_ns,
+                        ) else {
+                            continue;
+                        };
+                        if let Some((old_tx, new_tx, shift_ms)) = ref_obs.splice_event {
+                            let ev = TeEvent {
+                                ts_unix_ms: now_unix_ms(),
+                                node: cfg.probe.node_name.clone(),
+                                policy: format!("peer:{}", adj.peer_name),
+                                color: 0,
+                                backend: cfg.default_backend.as_str().to_string(),
+                                reason: "reference_splice".to_string(),
+                                old_hops: vec![cfg.probe.node_id.get(), adj.peer_id.get()],
+                                new_hops: vec![cfg.probe.node_id.get(), adj.peer_id.get()],
+                                old_summary: format!("ref_tx={old_tx}"),
+                                new_summary: format!("ref_tx={new_tx} shift_ms={shift_ms:+.3}"),
+                                old_cost_ms: None,
+                                new_cost_ms: shift_ms,
+                            };
+                            eprintln!(
+                                "TRANSPORT_REF_SPLICE peer={}({}) tx {} -> {} (shift={:+.3} ms)",
+                                adj.peer_name, adj.peer_id, old_tx, new_tx, shift_ms
+                            );
+                            shipper.try_ship(ev.clone());
+                            events.push_back(ev);
+                            while events.len() > 64 { events.pop_front(); }
+                            events_gen = events_gen.wrapping_add(1);
+                        }
+                        let sn = ref_obs.snapshot;
+                        if let Some(td) = ref_obs.last_tick_delta_ns {
                             tick_deltas.insert(EdgeKey::new(adj.peer_id, cfg.probe.node_id), td);
                         }
                         if let Some(irtt) = sn.indep_rtt_ns {
@@ -2321,6 +2366,37 @@ pub(crate) fn run_agent(
                         }
                     }
 
+                    // v0.4.0 PR 2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising peers.
+                    let local_tx_entries = tx_tracker.build_local_edge_transport_entries(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        &mtu_states,
+                        &down_tx_ifaces,
+                        now_ns,
+                        ttl_ns,
+                    );
+                    if !local_tx_entries.is_empty() {
+                        let tx_pkts = edge_tx_db.build_outbound_packets(
+                            cfg.probe.node_id,
+                            lsa_ttl_cfg,
+                            boot_epoch,
+                            &my_auth_key,
+                            &local_tx_entries,
+                        );
+                        for wire in tx_pkts {
+                            for adj in &cfg.probe.adjacencies {
+                                if peer_supports_multi_transport(&lsa_db, adj.peer_id) {
+                                    send_control_to_peer(adj, &adj_sockets, &down_tx_ifaces, &wire).await;
+                                }
+                            }
+                        }
+                    }
+                    let transport_adjustments = edge_tx_db.build_cspf_adjustments(
+                        cfg.probe.node_id,
+                        &local_tx_entries,
+                        &active_outbound,
+                    );
+
                     let t_gauge_start = Instant::now();
                     let mut all_down_now = prev_down_peers.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
@@ -2378,6 +2454,7 @@ pub(crate) fn run_agent(
                             silent_down: silent_down_peers.clone(),
                             observations: obs_for_req,
                             indep_rtts: rtts_for_req,
+                            transport_adjustments: transport_adjustments.clone(),
                             policy_specs,
                             sbfd_pri_failed: sbfd_pri_failed_vec.clone(),
                         };
@@ -2405,8 +2482,16 @@ pub(crate) fn run_agent(
                             if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
                             graph.negative_cycle = sol.negative_cycle_detected;
                             for (&k, e) in &sol.edges {
+                                let (delay_ms, jitter_ms, loss_ratio) = match transport_adjustments.get(&k) {
+                                    Some(adj) => (
+                                        (e.delay_ms + adj.delta_ms).max(0.05),
+                                        adj.jitter_ms,
+                                        adj.loss_long,
+                                    ),
+                                    None => (e.delay_ms, e.jitter_ms, e.loss_long),
+                                };
                                 graph.insert_edge(k.src, k.dst, GraphEdge {
-                                    delay_ms: e.delay_ms, jitter_ms: e.jitter_ms, loss_ratio: e.loss_long,
+                                    delay_ms, jitter_ms, loss_ratio,
                                     rtt_ms: e.rtt_ms.unwrap_or(0.0), capacity_mbps: e.capacity_mbps,
                                     residual_mbps: e.residual_mbps, effective_mtu: e.effective_mtu,
                                     mtu_verified: e.mtu_verified,
@@ -2874,7 +2959,17 @@ pub(crate) fn run_agent(
                             for adj in &cfg.probe.adjacencies {
                                 let ek = EdgeKey::new(cfg.probe.node_id, adj.peer_id);
                                 if let Some(e) = sol.edges.get(&ek) {
-                                    let us = (e.baseline_delay_ms * 1000.0)
+                                    let active_tx = active_outbound
+                                        .get(&adj.peer_id)
+                                        .copied()
+                                        .unwrap_or(TransportId::PRIMARY);
+                                    let active_delta = edge_tx_db.active_outgoing_delta_ms(
+                                        cfg.probe.node_id,
+                                        adj.peer_id,
+                                        active_tx,
+                                    );
+                                    let eff_delay_ms = (e.baseline_delay_ms + active_delta).max(0.05);
+                                    let us = (eff_delay_ms * 1000.0)
                                         .round()
                                         .clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32;
                                     outgoing_delay_us.insert(adj.peer_id, us);
@@ -3042,6 +3137,39 @@ pub(crate) fn run_agent(
                     } else {
                         Vec::new()
                     };
+                    if effective_mode == ExecutionMode::Simulate {
+                        let plr_frozen = latest_flex_plans
+                            .iter()
+                            .any(|p| !p.plr_first_hop_routes.is_empty());
+                        for adj in &cfg.probe.adjacencies {
+                            if !adj.has_extra_transports() {
+                                continue;
+                            }
+                            let cands = build_outbound_candidates(
+                                cfg.probe.node_id,
+                                adj,
+                                &edge_tx_db,
+                                &incoming,
+                                &mtu_states,
+                                &down_tx_ifaces,
+                            );
+                            let ref_delay_ms = last_solution
+                                .as_ref()
+                                .and_then(|s| s.edges.get(&EdgeKey::new(cfg.probe.node_id, adj.peer_id)))
+                                .map(|e| e.delay_ms)
+                                .unwrap_or(20.0);
+                            shadow_planner.step_transport(
+                                adj.peer_id,
+                                mono_s,
+                                adj.transport_mode,
+                                ref_delay_ms,
+                                tx_tracker.mismatch_peers.contains(&adj.peer_id),
+                                plr_frozen,
+                                &cands,
+                            );
+                        }
+                    }
+
                     let blocked_now = write_blocked_total.load(Ordering::Relaxed);
                     let plan_snap = if effective_mode == ExecutionMode::Simulate {
                         let kv4 = kernel_snapshot.unwrap_or_default();
