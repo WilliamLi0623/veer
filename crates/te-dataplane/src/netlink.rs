@@ -225,6 +225,16 @@ fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
+/// Ensures rollback operations never target reserved kernel/static protocol IDs (e.g. `RTPROT_STATIC = 4`).
+pub fn validate_rollback_protos(protos: &[u8]) -> Result<(), String> {
+    for &p in protos {
+        if p <= 15 {
+            return Err(format!("refusing rollback for reserved rt_proto {p} (must be > 15)"));
+        }
+    }
+    Ok(())
+}
+
 /// Encodes nested `SEG6_LOCAL_*` attributes for Linux `LWTUNNEL_ENCAP_SEG6_LOCAL`.
 pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
@@ -1204,11 +1214,7 @@ mod imp {
         /// Rolls back all routes (v4/v6/MPLS), policy rules (v4/v6), and nexthop objects matching any
         /// protocol ID in `protos`. Refuses reserved protocol IDs (`<= 15`, protecting `RTPROT_STATIC = 4`).
         pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
-            for &p in protos {
-                if p <= 15 {
-                    return Err(format!("refusing rollback for reserved rt_proto {p} (must be > 15)"));
-                }
-            }
+            validate_rollback_protos(protos)?;
             let saved_proto = self.proto;
             let mut removed = 0usize;
             for &proto in protos {
@@ -1743,11 +1749,7 @@ mod imp {
             self.rollback_protos(&[self.proto])
         }
         pub fn rollback_protos(&mut self, protos: &[u8]) -> Result<usize, String> {
-            for &p in protos {
-                if p <= 15 {
-                    return Err(format!("refusing rollback for reserved rt_proto {p} (must be > 15)"));
-                }
-            }
+            validate_rollback_protos(protos)?;
             Ok(0)
         }
         pub fn ensure_v6_table_rule(
@@ -1923,7 +1925,8 @@ mod tests {
         assert!(check_observed_v6_route(&desired_local, Some(10), &map).is_err());
 
         // Guard against rolling back reserved protocols such as RTPROT_STATIC (4).
-        let mut prog = NetnsRouteProgrammer::open("srv6-lab", 199, "sr0", &[]).unwrap();
-        assert!(prog.rollback_protos(&[4]).is_err());
+        assert!(validate_rollback_protos(&[4]).is_err());
+        assert!(validate_rollback_protos(&[15]).is_err());
+        assert!(validate_rollback_protos(&[199, 201]).is_ok());
     }
 }
