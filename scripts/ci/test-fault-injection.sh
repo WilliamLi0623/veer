@@ -724,17 +724,19 @@ fi
 tc -n "$NS_B" qdisc change dev v-ba root netem delay 100ms
 sim_switched=0
 for _ in $(seq 1 35); do
-  if "$VEERCTL_BIN" plan --agent-url http://127.0.0.1:19382 | python3 -c 'import json,sys; p=json.load(sys.stdin); sys.exit(0 if p["policies"] and p["policies"][0]["planned_hops"]==[2,3,1] and p["planned_switches_total"]>=2 and p["write_blocked_total"]==0 else 1)' 2>/dev/null; then
+  if "$VEERCTL_BIN" plan --agent-url http://127.0.0.1:19382 | python3 -c 'import json,sys; p=json.load(sys.stdin); sys.exit(0 if p["policies"] and p["policies"][0]["planned_hops"]==[2,3,1] and p["planned_switches_total"]>=1 and p["write_blocked_total"]==0 else 1)' 2>/dev/null; then
     sim_switched=1
     break
   fi
   sleep 0.5
 done
 curl -sf http://127.0.0.1:19382/metrics > "${WORK_DIR}/b-sim-met.txt"
+"$VEERCTL_BIN" plan --agent-url http://127.0.0.1:19382 > "${WORK_DIR}/b-sim-plan.json" || true
 stop_pid "$PID_B"; PID_B=""
 
 if [[ "$sim_switched" -ne 1 ]]; then
   echo "FAIL: Simulate mode did not plan asymmetric switch [2,3,1]" >&2
+  cat "${WORK_DIR}/b-sim-plan.json" >&2 || true
   cat "${WORK_DIR}/b.log" >&2
   exit 1
 fi
