@@ -34,7 +34,7 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 | **Stage 2 / 2.1** | `te-cspf` (Suurballe, 2-phase widest), `te-dataplane`, `te-agent`, 2PC, `--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
 | **Stage 3 / 3.1** | TCX eBPF, `te-ebpf`, `End.BPF`, Multi-VRF, SC, tenant isolation, S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
 | **Stage 4 / 4.1** | `/v1/geomap`, VictoriaLogs shipper, Grafana Geomap, 3 alerts, runbook, 8 chaos drills, `t0` soak freeze | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | R430 two-tier kernel/XDP/VPP `26.06` benchmark, de-leaked 12-case RCA (`heuristic 12/12`, `local-claude 11/12`), hardened bounded-write guardrails (`12/12` + live replay/rate-limit) | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) |
+| **Stage 5 / 5.1** | R430 two-tier kernel/XDP/VPP `26.06` benchmark, de-leaked 12-case RCA (`heuristic 12/12`, `local-claude 11/12`), hardened bounded-write guardrails (`12/12` + live replay/rate-limit) | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](docs/reviews/stage5.1-mythos-review.md) |
 
 ## Quickstart & Operations
 
