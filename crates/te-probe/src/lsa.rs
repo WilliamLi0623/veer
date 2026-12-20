@@ -88,6 +88,17 @@ impl LsaDb {
             .flat_map(|s| s.packet.entries.iter().map(move |e| (s.packet.origin, e)))
     }
 
+    /// Returns the previous clock-free excursion (`raw_offset_ns - baseline_offset_ns`)
+    /// advertised by `origin` for `peer_id`, if present across active fragments.
+    pub fn prev_entry_excursion_ns(&self, origin: NodeId, peer_id: NodeId) -> Option<i128> {
+        for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
+            if let Some(e) = stored.packet.entries.iter().find(|e| e.peer_id == peer_id) {
+                return Some(e.raw_offset_ns as i128 - e.baseline_offset_ns as i128);
+            }
+        }
+        None
+    }
+
     pub fn current_epoch(&self, node: NodeId) -> Option<u64> {
         self.highest_seen_epoch.get(&node).map(|&(ep, _, _, _)| ep)
     }
@@ -293,5 +304,49 @@ mod tests {
         assert!(db.accept(l2, 0));
         assert_eq!(db.origin_caps(n2), 0);
         assert!(!db.all_origins_support(LSA_CAP_FLEX_ALGO));
+    }
+
+    #[test]
+    fn prev_entry_excursion_ns_handles_single_multi_frag_and_missing() {
+        let mut db = LsaDb::new(10);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        assert_eq!(db.prev_entry_excursion_ns(n1, n2), None);
+
+        let mut e2 = mk_entry(2);
+        e2.raw_offset_ns = 35_000_000;
+        e2.baseline_offset_ns = 10_000_000;
+        let mut e3 = mk_entry(3);
+        e3.raw_offset_ns = 8_000_000;
+        e3.baseline_offset_ns = 10_000_000;
+
+        let f0 = EdgeLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 10,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 2,
+            caps: 0,
+            entries: vec![e2],
+        };
+        let f1 = EdgeLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 10,
+            lsa_seq: 1,
+            frag_idx: 1,
+            frag_cnt: 2,
+            caps: 0,
+            entries: vec![e3],
+        };
+        assert!(db.accept(f0, 0));
+        assert!(db.accept(f1, 100));
+        assert_eq!(db.prev_entry_excursion_ns(n1, n2), Some(25_000_000));
+        assert_eq!(db.prev_entry_excursion_ns(n1, n3), Some(-2_000_000));
+        assert_eq!(db.prev_entry_excursion_ns(n1, n4), None);
+        assert_eq!(db.prev_entry_excursion_ns(n2, n3), None);
     }
 }

@@ -476,7 +476,7 @@ pub use imp::NetnsLinkStats;
 /// so Tokio's `current_thread` reactor never blocks on `SO_RCVTIMEO`.
 pub struct AsyncNetnsLinkStats {
     trigger_tx: std::sync::mpsc::SyncSender<()>,
-    latest: std::sync::Arc<std::sync::Mutex<LinkBytesMap>>,
+    latest: std::sync::Arc<std::sync::Mutex<(LinkBytesMap, i64)>>,
 }
 
 impl AsyncNetnsLinkStats {
@@ -489,15 +489,16 @@ impl AsyncNetnsLinkStats {
         F: FnMut() -> Result<LinkBytesMap, String> + Send + 'static,
     {
         let (trigger_tx, trigger_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let latest = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let latest = std::sync::Arc::new(std::sync::Mutex::new((BTreeMap::new(), 0i64)));
         let latest_bg = std::sync::Arc::clone(&latest);
         std::thread::Builder::new()
             .name("veer-nl-stats".to_string())
             .spawn(move || {
                 while trigger_rx.recv().is_ok() {
                     if let Ok(map) = dump_fn() {
+                        let ts_ns = crate::clock::mono_raw_ns();
                         if let Ok(mut guard) = latest_bg.lock() {
-                            *guard = map;
+                            *guard = (map, ts_ns);
                         }
                     }
                 }
@@ -513,6 +514,14 @@ impl AsyncNetnsLinkStats {
 
     /// Returns the most recent completed link byte counter snapshot.
     pub fn latest(&self) -> LinkBytesMap {
+        self.latest
+            .lock()
+            .map(|g| g.0.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the most recent completed link byte counter snapshot and its monotonic timestamp.
+    pub fn latest_with_ts(&self) -> (LinkBytesMap, i64) {
         self.latest
             .lock()
             .map(|g| g.clone())
@@ -537,9 +546,11 @@ mod tests {
         async_stats.trigger();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let snap = async_stats.latest();
+            let (snap, ts_ns) = async_stats.latest_with_ts();
             if let Some(&(rx, tx)) = snap.get("wg-sjc") {
                 assert_eq!((rx, tx), (100, 200));
+                assert!(ts_ns > 0);
+                assert_eq!(async_stats.latest().get("wg-sjc"), Some(&(100, 200)));
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));

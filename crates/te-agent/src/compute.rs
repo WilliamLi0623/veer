@@ -9,8 +9,7 @@ use te_cspf::{
     SingleSourceCache, TopologyGraph,
 };
 use te_dataplane::{DesiredRoute, RouteKey};
-use te_probe::gauge::{solve_gauge_warm, DirectedObservation, GaugeSolution, GaugeWarmState};
-use tokio::net::UdpSocket;
+use te_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeSolution, GaugeWarmState};
 
 pub(crate) struct PolicyRuntime {
     pub(crate) rule: te_common::PolicyRule,
@@ -49,25 +48,35 @@ impl PolicyRuntime {
     }
 }
 
-pub(crate) struct SbfdRuntime {
-    pub(crate) policy_indices: Vec<usize>, // P2-4: Deduplicated across policies sharing (endpoint, dst_ip, probe tables).
-    pub(crate) dst_id: NodeId,
-    pub(crate) dst_ip: std::net::Ipv4Addr,
-    pub(crate) tx_pri: Arc<UdpSocket>,
-    pub(crate) tx_bk: Arc<UdpSocket>,
-    pub(crate) tx_pri_std: Arc<std::net::UdpSocket>,
-    pub(crate) tx_bk_std: Arc<std::net::UdpSocket>,
-    pub(crate) shared_tx_std: Option<Arc<std::net::UdpSocket>>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) pri_mark: u32,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) bk_mark: u32,
+pub(crate) struct SbfdPolicyBackupPlan {
+    pub(crate) pidx: usize,
+    pub(crate) active_hops: Vec<NodeId>,
+    pub(crate) active_cost_ms: f64,
+    pub(crate) backup_path: AbstractPath,
+    pub(crate) backup_route: DesiredRoute,
+    pub(crate) backup_summary: String,
+}
+
+#[derive(Default)]
+pub(crate) struct SbfdSessionPlan {
+    pub(crate) ready: bool,
+    pub(crate) pri_path_gen: u64,
+    pub(crate) bk_path_gen: u64,
+    pub(crate) nf_frozen: bool,
+    pub(crate) failover_targets: Vec<SbfdPolicyBackupPlan>,
+}
+
+pub(crate) struct SbfdSessionHandle {
+    pub(crate) policy_indices: Vec<usize>,
     pub(crate) state: Arc<std::sync::Mutex<SbfdSessionState>>,
-    pub(crate) seq: u64,
-    pub(crate) last_pri_gen: u64,
-    pub(crate) last_bk_gen: u64,
-    pub(crate) last_eval_deadline_ns: u64,
-    pub(crate) backoff_until_ns: u64,
+    pub(crate) plan: Arc<std::sync::Mutex<SbfdSessionPlan>>,
+}
+
+pub(crate) struct SbfdFailoverNotice {
+    pub(crate) mono_s: u64,
+    pub(crate) committed: Vec<(usize, Vec<NodeId>, f64, AbstractPath, DesiredRoute, String)>,
+    pub(crate) apply_errors: u64,
+    pub(crate) verify_errors: u64,
 }
 
 pub(crate) type ComputePolicySpec = (usize, NodeId, ObjectiveKind, usize, f64, Option<f64>, bool, bool);
@@ -75,7 +84,10 @@ pub(crate) type ComputeCandidate = (Option<AbstractPath>, Option<AbstractPath>, 
 
 pub(crate) struct ComputeReq {
     pub(crate) topology_gen: u64,
+    pub(crate) stats_tick_gen: u64,
+    pub(crate) now_ns: i64,
     pub(crate) my_id: NodeId,
+    pub(crate) reset_nodes: Vec<NodeId>,
     pub(crate) admin_down: BTreeSet<NodeId>,
     pub(crate) silent_down: BTreeSet<NodeId>,
     pub(crate) observations: BTreeMap<EdgeKey, DirectedObservation>,
@@ -86,6 +98,7 @@ pub(crate) struct ComputeReq {
 
 pub(crate) struct ComputeResp {
     pub(crate) topology_gen: u64,
+    pub(crate) stats_tick_gen: u64,
     pub(crate) solution: Option<GaugeSolution>,
     pub(crate) graph: TopologyGraph,
     pub(crate) candidates: Vec<ComputeCandidate>,
@@ -95,7 +108,10 @@ pub(crate) struct ComputeResp {
 
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
     let t_g = Instant::now();
-    let solution = solve_gauge_warm(&req.observations, &req.indep_rtts, warm);
+    for nid in &req.reset_nodes {
+        warm.reset_node_history(*nid);
+    }
+    let solution = solve_gauge_warm_at(&req.observations, &req.indep_rtts, warm, req.now_ns);
     let mut graph = TopologyGraph::new();
     if let Some(ref sol) = solution {
         graph.negative_cycle = sol.negative_cycle_detected;
@@ -168,6 +184,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     let cspf_us = t_c.elapsed().as_micros() as u64;
     ComputeResp {
         topology_gen: req.topology_gen,
+        stats_tick_gen: req.stats_tick_gen,
         solution,
         graph,
         candidates,
@@ -232,6 +249,21 @@ pub(crate) fn eval_path_in_graph(path: &AbstractPath, g: &TopologyGraph, down_pe
         }
     }
     Some((cost, min_cap))
+}
+
+/// Sums clock-free upward latency excursion `(delay_ms - baseline_delay_ms).max(0.0)`
+/// across all directed hops of `path`.
+pub(crate) fn eval_path_excursion_ms(path: &AbstractPath, sol: Option<&GaugeSolution>) -> Option<f64> {
+    let sol = sol?;
+    if path.hops.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for w in path.hops.windows(2) {
+        let e = sol.edges.get(&EdgeKey::new(w[0], w[1]))?;
+        total += (e.delay_ms - e.baseline_delay_ms).max(0.0);
+    }
+    Some(total)
 }
 
 #[cfg(test)]
@@ -353,5 +385,50 @@ mod tests {
         // Baseline stays frozen at 20 ms while raw offset jumps +80 ms.
         stepped.raw_offset_ns = 100_000_000;
         assert!(lsa_entries_changed(&[base_entry], &[stepped]));
+    }
+
+    #[test]
+    fn eval_path_excursion_ms_sums_upward_excursions_only() {
+        use te_probe::gauge::SolvedEdge;
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let path = mk_path(&[1, 2, 3]);
+        assert_eq!(eval_path_excursion_ms(&path, None), None);
+        assert_eq!(eval_path_excursion_ms(&mk_path(&[1]), None), None);
+
+        let mk_edge = |delay_ms: f64, baseline_delay_ms: f64| SolvedEdge {
+            delay_ms,
+            baseline_delay_ms,
+            p95_delay_ms: delay_ms,
+            raw_offset_ms: delay_ms,
+            rtt_ms: Some(20.0),
+            indep_rtt_ms: Some(20.0),
+            jitter_ms: 0.1,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 90.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+            attribution_valid: true,
+            attribution_age_s: 0,
+        };
+        let mut edges = BTreeMap::new();
+        edges.insert(EdgeKey::new(n1, n2), mk_edge(45.0, 10.0)); // +35 ms
+        edges.insert(EdgeKey::new(n2, n3), mk_edge(8.0, 10.0)); // clamped to 0 ms
+        let sol = GaugeSolution {
+            anchor_node: n1,
+            node_potentials_ms: BTreeMap::new(),
+            edges,
+            cycles: Vec::new(),
+            negative_cycle_detected: false,
+            negative_cycle_raw_detected: false,
+            gauge_inconsistency_ms: 0.0,
+            gauge_inconsistent: false,
+        };
+        assert_eq!(eval_path_excursion_ms(&path, Some(&sol)), Some(35.0));
+        assert_eq!(eval_path_excursion_ms(&mk_path(&[1, 2, 4]), Some(&sol)), None);
     }
 }

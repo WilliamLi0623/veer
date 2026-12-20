@@ -30,6 +30,7 @@ pub struct SbfdMetricsSnapshot {
     pub backup_up: bool,
     pub primary_failed: bool,
     pub failover_total: u64,
+    pub both_slots_dead_total: u64,
     pub primary_rtt_ms: f64,
     pub backup_rtt_ms: f64,
     pub replay_drops: u64,
@@ -526,6 +527,7 @@ pub fn build_rendered_api(
             let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.backup_up));
             let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.primary_failed));
             let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.failover_total);
+            let _ = writeln!(out, "te_sbfd_both_slots_dead_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.both_slots_dead_total);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"primary\"}} {:.3}", prom_escape(&s.policy), s.primary_rtt_ms);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"backup\"}} {:.3}", prom_escape(&s.policy), s.backup_rtt_ms);
             let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.replay_drops);
@@ -707,7 +709,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "# HELP te_reactor_max_stall_us Sliding 60s max timer scheduling stall in microseconds.\n# TYPE te_reactor_max_stall_us gauge\nte_reactor_max_stall_us {}", extra.reactor_max_stall_us);
     let _ = writeln!(out, "# HELP te_lsa_encode_errors_total Failed EdgeLSA encode attempts.\n# TYPE te_lsa_encode_errors_total counter\nte_lsa_encode_errors_total {}", extra.lsa_encode_errors);
     let _ = writeln!(out, "# HELP te_sbfd_stall_skips_total S-BFD death checks skipped due to reactor stall.\n# TYPE te_sbfd_stall_skips_total counter\nte_sbfd_stall_skips_total {}", extra.sbfd_stall_skips);
-    let _ = writeln!(out, "# HELP te_compute_offload_drops_total Offloaded compute requests dropped/fallen back to inline.\n# TYPE te_compute_offload_drops_total counter\nte_compute_offload_drops_total {}", extra.compute_offload_drops);
+    let _ = writeln!(out, "# HELP te_compute_offload_drops_total Offloaded compute requests skipped because worker queue was full.\n# TYPE te_compute_offload_drops_total counter\nte_compute_offload_drops_total {}", extra.compute_offload_drops);
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
@@ -730,6 +732,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
             let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{ep}\"}} {}", u8::from(s.backup_up));
             let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{ep}\"}} {}", u8::from(s.primary_failed));
             let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{ep}\"}} {}", s.failover_total);
+            let _ = writeln!(out, "te_sbfd_both_slots_dead_total{{policy=\"{ep}\"}} {}", s.both_slots_dead_total);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"primary\"}} {:.3}", s.primary_rtt_ms);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"backup\"}} {:.3}", s.backup_rtt_ms);
             let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{ep}\"}} {}", s.replay_drops);

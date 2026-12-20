@@ -52,6 +52,9 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) verify_errors: &'a mut u64,
     pub(crate) apply_errors: &'a mut u64,
     pub(crate) events_gen: &'a mut u64,
+    pub(crate) pending_reset_nodes: &'a mut Vec<NodeId>,
+    pub(crate) fast_attack_triggered: &'a mut bool,
+    pub(crate) urgent_delay_lsa_rx: &'a mut bool,
 }
 
 /// N1: Single shared handler for all incoming probe, MTU-probe, EdgeLSA, and FlexAlgo frames
@@ -92,11 +95,19 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 } else {
                     ctx.counters.replay_drops += 1;
                 }
-            } else if was_down && !st.link_down {
-                ctx.silent_down_peers.remove(&p.src);
+            } else {
+                if was_down && !st.link_down {
+                    ctx.silent_down_peers.remove(&p.src);
+                }
+                if st.check_fast_attack() {
+                    *ctx.fast_attack_triggered = true;
+                }
             }
             if st.epoch_resets > pr {
                 *ctx.counters.peer_epoch_resets.entry(p.src).or_insert(0) += 1;
+                if !ctx.pending_reset_nodes.contains(&p.src) {
+                    ctx.pending_reset_nodes.push(p.src);
+                }
             }
         }
         Packet::MtuProbe(mp) => {
@@ -136,7 +147,21 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
             if lsa.origin == ctx.cfg.probe.node_id {
                 return;
             }
+            let has_delay_jump = lsa.entries.iter().any(|e| {
+                let new_exc = e.raw_offset_ns as i128 - e.baseline_offset_ns as i128;
+                if new_exc < 20_000_000 {
+                    return false;
+                }
+                let prev_exc = ctx
+                    .lsa_db
+                    .prev_entry_excursion_ns(lsa.origin, e.peer_id)
+                    .unwrap_or(0);
+                prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
+            });
             if ctx.lsa_db.accept(lsa.clone(), rx_ns) {
+                if has_delay_jump {
+                    *ctx.urgent_delay_lsa_rx = true;
+                }
                 let mut fwd = data;
                 if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
                     for adj in &ctx.cfg.probe.adjacencies {
