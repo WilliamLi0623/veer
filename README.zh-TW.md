@@ -20,8 +20,6 @@
 
 無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。單一 `~1.66 MiB` 靜態執行檔，執行期記憶體僅 `~1.5 MB`。
 
-> **狀態：早期版本（`v0.1`）。** 已於 3 個雲端區域的 4 節點實驗網完成 7 天浸泡與 8 場景混沌演練，尚未用於正式環境。`1.0` 前組態與 CLI 可能調整。目前執行檔暫名為 `te-agent` / `te-ebpf-ctl`，預計於 `v0.2` 統一切換為 `veerd` / `veerctl`（見 [ADR-004](DECISIONS.md)）。
-
 ## 為什麼做它
 
 `ping` 只測往返延遲（RTT）。當 RTT 從 `40 ms` 升至 `120 ms` 時，你無法分辨是 `A → B` 還是 `B → A` 變慢——OSPF、IS-IS 與 RTT 路由協定也無法分辨，因為它們將每條鏈路壓縮為單一數值。
@@ -100,7 +98,7 @@ flowchart LR
 - [互動式官網與模擬器](https://williamli0623.github.io/veer/) · [簽名套件庫](https://williamli0623.github.io/veer/packages/)
 - [量測模型（英文）](docs/measurement.md)
 - [Flex-Algo (RFC 9350) 與非對稱 TI-LFA（`v0.1` 函式庫/CLI 範圍，英文）](docs/flex-algo-tilfa.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
-- [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md) · [`DECISIONS.md`](DECISIONS.md)
+- [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md)
 - 可選元件（預設關閉）：[唯讀 RCA 輔助工具 `te-rca`（英文）](docs/optional/te-rca.md)
 - [參與貢獻](CONTRIBUTING.md) · [安全政策](SECURITY.md)
 

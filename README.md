@@ -20,8 +20,6 @@
 
 No PTP or GPS clocks. No SDN controller. No DPDK. One `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) static binary using `~1.5 MB` of RAM.
 
-> **Status: early (`v0.1`).** Validated on a 4-node lab across 3 cloud regions (7-day soak + 8 chaos scenarios). Nobody runs it in production yet, including us. Config and CLI may change before `1.0`. Binaries are currently named `te-agent` / `te-ebpf-ctl` and are planned to rename to `veerd` / `veerctl` in a coordinated `v0.2` cutover ([ADR-004](DECISIONS.md)).
-
 ## Why
 
 `ping` measures a round trip. When it jumps from `40 ms` to `120 ms`, you can't tell whether `A → B` or `B → A` degraded — and OSPF, IS-IS, and RTT-based routing metrics can't either, because they collapse each link into a single number.
@@ -149,7 +147,6 @@ Our lab server has **no physical 10GbE NICs**. All published figures are either 
 - [Flex-Algo (RFC 9350) & asymmetric TI-LFA (`v0.1` library/CLI scope)](docs/flex-algo-tilfa.md)
 - [Benchmarks & failover breakdown](docs/benchmarks.md)
 - [Architecture](docs/i18n/en/architecture.md) · [Quickstart & config](docs/i18n/en/quickstart.md) · [Runbook](docs/runbook.md)
-- [Architecture decisions (`DECISIONS.md`)](DECISIONS.md)
 - [Packaging (`packaging/nfpm.yaml`)](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [Prometheus alerts](deploy/observability/te-alerts.yml)
 - Optional, off by default: [read-only RCA helper (`te-rca`)](docs/optional/te-rca.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)

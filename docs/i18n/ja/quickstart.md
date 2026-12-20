@@ -1,6 +1,6 @@
 [English](../en/quickstart.md) | [简体中文](../zh-CN/quickstart.md) | [繁體中文](../zh-TW/quickstart.md) | **日本語** | [한국어](../ko/quickstart.md)
 
-[README](../../../README.ja.md) に戻る | [アーキテクチャ](architecture.md) | [運用ランブック](runbook.md) | [設計判断](decisions.md)
+[README](../../../README.ja.md) に戻る | [アーキテクチャ](architecture.md) | [運用ランブック](runbook.md)
 
 # クイックスタートと設定リファレンス
 
@@ -238,4 +238,3 @@ cargo run --release -p te-rca -- test-guardrails \
 ## 次のステップ
 
 - ローリングアップグレード・アラート対応・アトミック `--rollback` については[運用ランブック](runbook.md)を参照してください。
-- ADR-001〜ADR-005 の背景については[設計判断サマリー](decisions.md)を参照してください。

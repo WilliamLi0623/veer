@@ -1,6 +1,6 @@
 [English](../en/architecture.md) | [简体中文](../zh-CN/architecture.md) | **繁體中文** | [日本語](../ja/architecture.md) | [한국어](../ko/architecture.md)
 
-返回 [README](../../../README.zh-TW.md) | [快速上手](quickstart.md) | [維運手冊](runbook.md) | [架構決策](decisions.md)
+返回 [README](../../../README.zh-TW.md) | [快速上手](quickstart.md) | [維運手冊](runbook.md)
 
 # 系統架構詳解
 
@@ -105,4 +105,3 @@ flowchart LR
 
 - [快速上手與組態參考](quickstart.md)
 - [維運手冊與原子回滾](runbook.md)
-- [架構決策摘要（ADR-001 至 ADR-005）](decisions.md)

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-/// Pluggable Linux kernel data-plane backend selector (ADR-001 Decision 1).
+/// Pluggable Linux kernel data-plane backend selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum DataplaneKind {

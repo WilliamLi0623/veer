@@ -20,8 +20,6 @@
 
 无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。单个 `~1.66 MiB`（`x86_64`）/ `~1.39 MiB`（`aarch64`）静态二进制，运行内存仅 `~1.5 MB`。
 
-> **状态：早期版本（`v0.1`）。** 已在 3 个云区域的 4 节点实验网上完成 7 天浸泡与 8 场景混沌演练，尚未用于生产环境。`1.0` 前配置与 CLI 可能调整。当前二进制暂名 `te-agent` / `te-ebpf-ctl`，计划在 `v0.2` 统一切换为 `veerd` / `veerctl`（见 [ADR-004](DECISIONS.md)）。
-
 ## 为什么做它
 
 `ping` 只测往返时延（RTT）。当 RTT 从 `40 ms` 涨到 `120 ms` 时，你看不出是 `A → B` 还是 `B → A` 出了问题——OSPF、IS-IS 以及基于 RTT 的路由协议也看不出来，因为它们把每条链路压成了一个数。
@@ -151,7 +149,6 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 - [Flex-Algo（RFC 9350）与非对称 TI-LFA（`v0.1` 库/CLI 范围，英文）](docs/flex-algo-tilfa.md)
 - [基准测试与切换耗时拆解（英文）](docs/benchmarks.md)
 - [架构详解](docs/i18n/zh-CN/architecture.md) · [快速上手与配置](docs/i18n/zh-CN/quickstart.md) · [运维手册](docs/i18n/zh-CN/runbook.md)
-- [架构决策全文（`DECISIONS.md`）](DECISIONS.md)
 - [打包配置](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [告警规则](deploy/observability/te-alerts.yml)
 - 可选组件（默认关闭）：[只读 RCA 辅助工具 `te-rca`（英文）](docs/optional/te-rca.md)
 - [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)

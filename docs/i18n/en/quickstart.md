@@ -1,6 +1,6 @@
 **English** | [简体中文](../zh-CN/quickstart.md) | [繁體中文](../zh-TW/quickstart.md) | [日本語](../ja/quickstart.md) | [한국어](../ko/quickstart.md)
 
-Back to [README](../../../README.md) | [Architecture](architecture.md) | [Runbook](runbook.md) | [Decisions](decisions.md)
+Back to [README](../../../README.md) | [Architecture](architecture.md) | [Runbook](runbook.md)
 
 # Quickstart and configuration
 
@@ -238,4 +238,3 @@ cargo run --release -p te-rca -- test-guardrails \
 ## Next steps
 
 - Follow the [operations runbook](runbook.md) for rolling upgrades, alert playbooks, and atomic `--rollback`.
-- Read [architecture decisions](decisions.md) for ADR-001 through ADR-005.

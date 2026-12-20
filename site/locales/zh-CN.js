@@ -298,7 +298,6 @@ window.VEER_LOCALES['zh-CN'] = {
   "doc.quickstart": "快速上手指南",
   "doc.architecture": "架构",
   "doc.runbook": "运维手册",
-  "doc.decisions": "设计决策",
 
   "footer.license": "采用 <code>MIT OR Apache-2.0</code> 双许可证。净室 Rust 实现；未复制任何 AGPL 代码。",
   "footer.credit": "无需时钟同步的单向时延思路归功于 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>（MIT）。",

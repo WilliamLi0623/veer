@@ -1,6 +1,6 @@
 **English** | [简体中文](../zh-CN/architecture.md) | [繁體中文](../zh-TW/architecture.md) | [日本語](../ja/architecture.md) | [한국어](../ko/architecture.md)
 
-Back to [README](../../../README.md) | [Quickstart](quickstart.md) | [Runbook](runbook.md) | [Decisions](decisions.md)
+Back to [README](../../../README.md) | [Quickstart](quickstart.md) | [Runbook](runbook.md)
 
 # Architecture
 
@@ -105,4 +105,3 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 
 - [Quickstart and configuration](quickstart.md)
 - [Operations runbook and atomic rollback](runbook.md)
-- [Architecture decisions (ADR-001 through ADR-005)](decisions.md)

@@ -20,8 +20,6 @@
 
 PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. `~1.66 MiB` 정적 바이너리, RSS `~1.5 MB`.
 
-> **상태: 초기 버전(`v0.1`).** 3개 클라우드 리전 4노드 실험 환경에서 7일 소크 테스트와 8종 카오스 시나리오를 검증했으며, 아직 프로덕션 배포 사례는 없습니다. 현재 바이너리 이름은 `te-agent` / `te-ebpf-ctl`이며, `v0.2`에서 `veerd` / `veerctl`로 전환 예정입니다([ADR-004](DECISIONS.md)).
-
 ## 왜 필요한가
 
 `ping`은 왕복 지연(RTT)만 측정합니다. `40 ms`에서 `120 ms`로 증가해도 `A → B`인지 `B → A`인지 구분할 수 없으며, OSPF·IS-IS·RTT 기반 라우팅도 마찬가지입니다.
@@ -88,7 +86,7 @@ flowchart LR
 - **eBPF/TCX 분류기**: `~12 ms`·손실 `0%` 핫 업데이트, `BPF_OBJ_GET_INFO_BY_FD` ABI 검증, 테넌트 SRv6 주입 차단, 실험적 `End.BPF`.
 - **초경량 리소스**: 정적 `musl` `~1.66 MiB`(`x86_64`) / `~1.39 MiB`(`aarch64`), RSS `~1.5 MB`, `te-agent --rollback` 원자적 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 참조.
-- **문서**: [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · [`DECISIONS.md`](DECISIONS.md) · 선택 모듈(기본 비활성): [`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **문서**: [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## 라이선스
 

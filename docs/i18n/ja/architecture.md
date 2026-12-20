@@ -1,6 +1,6 @@
 [English](../en/architecture.md) | [简体中文](../zh-CN/architecture.md) | [繁體中文](../zh-TW/architecture.md) | **日本語** | [한국어](../ko/architecture.md)
 
-[README](../../../README.ja.md) に戻る | [クイックスタート](quickstart.md) | [運用ランブック](runbook.md) | [設計判断](decisions.md)
+[README](../../../README.ja.md) に戻る | [クイックスタート](quickstart.md) | [運用ランブック](runbook.md)
 
 # アーキテクチャ詳細
 
@@ -105,4 +105,3 @@ flowchart LR
 
 - [クイックスタートと設定リファレンス](quickstart.md)
 - [運用ランブックとアトミックロールバック](runbook.md)
-- [設計判断サマリー（ADR-001〜ADR-005）](decisions.md)

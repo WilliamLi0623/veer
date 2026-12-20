@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Reserved uSID /16 node range per ADR-001 & Mythos Stage 0 review (M8).
+/// Reserved uSID /16 node range.
 /// 0x0001..=0xCFFF are valid NodeIDs; 0xD000..=0xFFFF are reserved for local functions.
 pub const MIN_NODE_ID: u16 = 0x0001;
 pub const MAX_NODE_ID: u16 = 0xCFFF;

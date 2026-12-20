@@ -1,6 +1,6 @@
 [English](../en/quickstart.md) | [简体中文](../zh-CN/quickstart.md) | [繁體中文](../zh-TW/quickstart.md) | [日本語](../ja/quickstart.md) | **한국어**
 
-[README](../../../README.ko.md)로 돌아가기 | [아키텍처](architecture.md) | [운영 런북](runbook.md) | [설계 결정](decisions.md)
+[README](../../../README.ko.md)로 돌아가기 | [아키텍처](architecture.md) | [운영 런북](runbook.md)
 
 # 빠른 시작 및 설정 참조
 
@@ -238,4 +238,3 @@ cargo run --release -p te-rca -- test-guardrails \
 ## 다음 단계
 
 - 롤링 업그레이드, 알림 대응, 원자적 `--rollback`은 [운영 런북](runbook.md)을 참조하세요.
-- ADR-001~ADR-005 배경은 [아키텍처 결정 요약](decisions.md)을 참조하세요.

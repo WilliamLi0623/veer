@@ -298,7 +298,6 @@ window.VEER_LOCALES.en = {
   "doc.quickstart": "Quickstart guide",
   "doc.architecture": "Architecture",
   "doc.runbook": "Runbook",
-  "doc.decisions": "Design decisions",
 
   "footer.license": "Dual-licensed <code>MIT OR Apache-2.0</code>. A clean-room Rust implementation; zero AGPL code copied.",
   "footer.credit": "The clock-sync-free one-way delay idea is credited to <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a> (MIT).",

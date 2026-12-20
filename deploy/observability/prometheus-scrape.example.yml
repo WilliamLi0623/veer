@@ -1,4 +1,4 @@
-# Placeholder Prometheus / VictoriaMetrics scrape config for veer (job_name retained per ADR-004).
+# Placeholder Prometheus / VictoriaMetrics scrape config for veer (job_name retained for v0.1 compatibility).
 # Scrape exclusively over read-only management network (e.g. Tailscale).
 scrape_configs:
   - job_name: sr-asymmetric-te

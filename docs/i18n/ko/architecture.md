@@ -1,6 +1,6 @@
 [English](../en/architecture.md) | [简体中文](../zh-CN/architecture.md) | [繁體中文](../zh-TW/architecture.md) | [日本語](../ja/architecture.md) | **한국어**
 
-[README](../../../README.ko.md)로 돌아가기 | [빠른 시작](quickstart.md) | [운영 런북](runbook.md) | [설계 결정](decisions.md)
+[README](../../../README.ko.md)로 돌아가기 | [빠른 시작](quickstart.md) | [운영 런북](runbook.md)
 
 # 아키텍처 상세
 
@@ -105,4 +105,3 @@ flowchart LR
 
 - [빠른 시작 및 설정 참조](quickstart.md)
 - [운영 런북 및 원자적 롤백](runbook.md)
-- [아키텍처 결정 요약(ADR-001~ADR-005)](decisions.md)

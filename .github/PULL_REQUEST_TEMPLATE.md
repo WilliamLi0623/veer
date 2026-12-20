@@ -9,5 +9,5 @@ Describe the problem solved and the minimal changes made.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes.
 - [ ] Cross-builds (`x86_64` / `aarch64` musl) or `make -C ebpf` checked if relevant files changed.
 - [ ] No real public/Tailscale IPs, keys, PSKs, tokens, or internal hostnames are included.
-- [ ] Architecture, wire-format, or security-boundary changes are recorded in `DECISIONS.md`.
+- [ ] Architecture, wire-format, or security-boundary changes are documented under `docs/`.
 - [ ] Shell scripts remain LF and executable (`+x`).
