@@ -327,9 +327,14 @@ impl ShadowPlanner {
             .collect();
 
         let mut flex_algos = Vec::with_capacity(flex_plans.len());
-        for (idx, plan) in flex_plans.iter().enumerate() {
-            let algo = cfg.flex_algos.get(idx).map(|f| f.algo).unwrap_or(0);
+        for plan in flex_plans {
             let (_, _, _, tid, proto) = plan.rule;
+            let algo = cfg
+                .flex_algos
+                .iter()
+                .find(|f| f.table_id == tid && f.route_proto == proto)
+                .map(|f| f.algo)
+                .unwrap_or(0);
             let existing = kernel_v6_by_algo.get(&algo).cloned().unwrap_or_default();
             let mut missing = 0usize;
             let mut mismatch = 0usize;
@@ -388,14 +393,19 @@ pub(crate) fn build_non_simulate_plan_snapshot(
     write_blocked_total: u64,
     policies: &[PolicyRuntime],
     desired_keys: &BTreeSet<RouteKey>,
-    kernel_v4: &BTreeMap<RouteKey, ObservedRoute>,
+    kernel_v4: Option<&BTreeMap<RouteKey, ObservedRoute>>,
 ) -> PlanSnapshot {
     let mut out = Vec::with_capacity(policies.len());
     let mut total_sw = 0u64;
     for p in policies {
         total_sw += p.runtime_switches;
         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
-        let kernel_present = kernel_v4.contains_key(&p.route_key);
+        let kernel_present = match (mode, kernel_v4) {
+            (ExecutionMode::Apply, Some(kv4)) => kv4.contains_key(&p.route_key) || (p.in_sync && p.last_desired.is_some()),
+            (ExecutionMode::Apply, None) => p.in_sync && p.last_desired.is_some(),
+            (_, Some(kv4)) => kv4.contains_key(&p.route_key),
+            (_, None) => false,
+        };
         let diff_status = match mode {
             ExecutionMode::Observe => "observe_only".to_string(),
             ExecutionMode::Apply => {
@@ -434,10 +444,13 @@ pub(crate) fn build_non_simulate_plan_snapshot(
         });
     }
     let extra_v4_routes: Vec<String> = kernel_v4
-        .keys()
-        .filter(|k| !desired_keys.contains(*k))
-        .map(|k| format!("table={} {}/{}", k.table_id, k.dst, k.prefix_len))
-        .collect();
+        .map(|kv4| {
+            kv4.keys()
+                .filter(|k| !desired_keys.contains(*k))
+                .map(|k| format!("table={} {}/{}", k.table_id, k.dst, k.prefix_len))
+                .collect()
+        })
+        .unwrap_or_default();
     PlanSnapshot {
         execution_mode: mode.as_str().to_string(),
         converged,
@@ -599,5 +612,90 @@ mod tests {
         assert_eq!(snap.policies[0].diff_status, "missing");
         assert_eq!(snap.policies[0].planned_hops, vec![2, 3, 1]);
         assert_eq!(snap.extra_v4_routes, vec!["table=1099 10.99.9.0/24".to_string()]);
+    }
+
+    #[test]
+    fn apply_mode_plan_reports_in_sync_on_non_dump_ticks() {
+        let cfg = mk_cfg();
+        let rule = cfg.policies[0].clone();
+        let (dst, prefix_len) = parse_ipv4_cidr(&rule.dst_prefix).unwrap();
+        let route_key = RouteKey {
+            table_id: rule.table_id,
+            dst,
+            prefix_len,
+        };
+        let mut p = PolicyRuntime {
+            rule: rule.clone(),
+            route_key: route_key.clone(),
+            sm: AntiFlapState::new(AntiFlapConfig::default()),
+            primary_slot_path: None,
+            backup: None,
+            pri_path_gen: 0,
+            bk_path_gen: 0,
+            using_backup: false,
+            last_desired: None,
+            last_summary: String::new(),
+            last_route_mtu: 0,
+            last_inner_mtu: 0,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: false,
+        };
+        let path = mk_path(&[2, 1], 20.0);
+        let bctx = BackendContext {
+            route_proto: 199,
+            sr_dev: "sr0".to_string(),
+            usid_prefix: "fd7e:7e00".to_string(),
+            full_prefix: "fd7e:7e0f".to_string(),
+            service_func: 0xd010,
+            mpls_neighbors: BTreeMap::new(),
+            mpls_adj_labels: BTreeMap::new(),
+            mpls_node_labels: BTreeMap::new(),
+        };
+        let backend = create_backend(cfg.default_backend);
+        let desired = compile_policy_route(
+            backend.as_ref(),
+            &bctx,
+            &p.rule,
+            p.rule.table_id,
+            p.route_key.dst,
+            p.route_key.prefix_len,
+            &path,
+        )
+        .unwrap();
+        p.sm.commit_install(10, path, false);
+        p.last_desired = Some(desired);
+        p.in_sync = true;
+
+        let mut desired_keys = BTreeSet::new();
+        desired_keys.insert(route_key);
+
+        // On non-audit ticks (kernel_v4 = None), a 2PC-verified in-sync Apply policy must report "in_sync".
+        let snap_ok = build_non_simulate_plan_snapshot(
+            ExecutionMode::Apply,
+            &cfg,
+            true,
+            0,
+            std::slice::from_ref(&p),
+            &desired_keys,
+            None,
+        );
+        assert_eq!(snap_ok.policies[0].diff_status, "in_sync");
+        assert!(snap_ok.policies[0].kernel_present);
+
+        // If 2PC / audit sets in_sync = false without a matching dump, report "missing".
+        p.in_sync = false;
+        let snap_missing = build_non_simulate_plan_snapshot(
+            ExecutionMode::Apply,
+            &cfg,
+            true,
+            0,
+            std::slice::from_ref(&p),
+            &desired_keys,
+            None,
+        );
+        assert_eq!(snap_missing.policies[0].diff_status, "missing");
+        assert!(!snap_missing.policies[0].kernel_present);
     }
 }

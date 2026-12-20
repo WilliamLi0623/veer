@@ -552,8 +552,8 @@ PY
   fi
   sleep 0.35
 done
-if [[ "$healed" -ne 1 ]]; then
-  echo "FAIL: VEER_FI_NETLINK ENOBUFS self-heal did not complete (saw_desync=$saw_err_and_no_commit)" >&2
+if [[ "$healed" -ne 1 || "$saw_err_and_no_commit" -ne 1 ]]; then
+  echo "FAIL: VEER_FI_NETLINK ENOBUFS 2PC non-commit or self-heal failed (saw_desync=$saw_err_and_no_commit healed=$healed)" >&2
   cat "${WORK_DIR}/a.log" >&2
   exit 1
 fi

@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。單一 `~2.00 MiB` 靜態執行檔，執行期記憶體僅 `~1.5 MB`。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.08 MiB` `x86_64` / `~1.67 MiB` `aarch64`）與 `veerctl`（`~1.29 MiB` `x86_64` / `~1.08 MiB` `aarch64`），執行期記憶體約 `~1.5 MB`。
 
 ## 為什麼做它
 
@@ -92,7 +92,7 @@ flowchart LR
 - **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
 - **安全執行模式、預檢與快速初始化（`v0.3.0`）**：`veerctl init`（`0600` 權限、預設 `observe` 模式、CSPRNG PSK）、`veerctl doctor`（12 項唯讀與匿名 netns 診斷）、`veerd --check-config`、`--mode observe|simulate|apply` 與 `veerctl plan`（netlink/WG 寫入防火牆保護）。
 - **雙軌真實核心 CI 與 A/B 套件（`v0.3.0`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、6 項故障注入與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
-- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.08 MiB`（`< 2.5 MiB` 門禁）、`veerctl ~1.27 MiB`（`< 1.8 MiB` 門禁），RSS `~1.5 MB`；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.08 MiB`（`x86_64` `< 2.5 MiB` 門禁 / `~1.67 MiB` `aarch64`）、`veerctl ~1.29 MiB`（`x86_64` `< 1.8 MiB` 門禁 / `~1.08 MiB` `aarch64`），RSS `~1.5 MB`；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
 - **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 

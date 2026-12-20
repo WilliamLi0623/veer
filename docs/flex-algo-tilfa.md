@@ -2,7 +2,7 @@
 
 This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric TI-LFA (Option A1)** repair computation, the independent **`k=1` exhaustive simulation verifier** (`veerctl verify-k1`), and the Linux `6.12` / `7.0` kernel probe matrix backing the design.
 
-> **Naming & `v0.2.x` Runtime Scope:** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). Starting in `v0.2.0` (with stale-destination IPv6 route withdrawal added in `v0.2.3`), `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation and withdrawal, and PLR hold timers behind explicit config (`flex_algos`) and the isolated test harness `scripts/test-flex-tilfa-netns.sh`. Remaining gap: running netns kernel-integration tests in CI.
+> **Naming & Runtime Scope (`v0.3.0`):** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation and stale-destination withdrawal, and PLR hold timers behind explicit config (`flex_algos`). End-to-end 6-node netns kernel integration (`scripts/test-flex-tilfa-netns.sh`) runs automatically in dual-kernel T2 CI on both Linux `6.12 LTS` (`virtme-ng` KVM) and hosted `ubuntu-latest` (`Linux 7.0.x`).
 
 ## 1. Architecture Summary
 

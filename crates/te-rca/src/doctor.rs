@@ -990,15 +990,17 @@ fn check_conflicts_readonly(
     let mut notes = Vec::new();
     let mut warns = Vec::new();
 
-    // 1. Check /etc/iproute2/rt_protos and .d/* for protocol ID collisions.
+    // 1. Check /usr/share/iproute2/rt_protos* (modern iproute2 6.x) and /etc/iproute2/rt_protos*.
     let mut proto_names: BTreeMap<u8, String> = BTreeMap::new();
-    if let Ok(raw) = std::fs::read_to_string("/etc/iproute2/rt_protos") {
-        proto_names.extend(parse_rt_protos(&raw));
-    }
-    if let Ok(rd) = std::fs::read_dir("/etc/iproute2/rt_protos.d") {
-        for ent in rd.flatten() {
-            if let Ok(raw) = std::fs::read_to_string(ent.path()) {
-                proto_names.extend(parse_rt_protos(&raw));
+    for base in ["/usr/share/iproute2", "/etc/iproute2"] {
+        if let Ok(raw) = std::fs::read_to_string(format!("{base}/rt_protos")) {
+            proto_names.extend(parse_rt_protos(&raw));
+        }
+        if let Ok(rd) = std::fs::read_dir(format!("{base}/rt_protos.d")) {
+            for ent in rd.flatten() {
+                if let Ok(raw) = std::fs::read_to_string(ent.path()) {
+                    proto_names.extend(parse_rt_protos(&raw));
+                }
             }
         }
     }
