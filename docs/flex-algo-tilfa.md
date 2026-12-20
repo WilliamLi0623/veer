@@ -1,8 +1,8 @@
 # Flex-Algo, Asymmetric TI-LFA & Exhaustive Simulation Verifier
 
-This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric TI-LFA (Option A1)** repair computation, the independent **`k=1` exhaustive simulation verifier** (`te-rca verify-k1`), and the Linux `6.12` / `7.0` kernel probe matrix backing the design.
+This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric TI-LFA (Option A1)** repair computation, the independent **`k=1` exhaustive simulation verifier** (`veerctl verify-k1`), and the Linux `6.12` / `7.0` kernel probe matrix backing the design.
 
-> **Naming & `v0.1` Runtime Scope:** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `te-rca verify-k1` performs **exhaustive simulation** (not formal verification). In `v0.1`, `te-agent` validates `flex_algos`, exports optional `te_edge_shadow_risk_score`, and deduplicates/relays `MsgType::FlexAlgo` (`algo 128..=255`) adverts; local FAD origination, advert storage, and automatic Flex-Algo / `unreachable` / PLR-hold route installation are planned for a subsequent release (the 6-node netns testbed installed routes via scripted `ip route`).
+> **Naming & `v0.2.x` Runtime Scope:** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). Starting in `v0.2.0`, `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation, and PLR hold timers behind explicit config (`flex_algos`) and the isolated test harness `scripts/test-flex-tilfa-netns.sh`. Remaining gaps: automatic withdrawal of stale-destination Flex-Algo routes and running netns kernel-integration tests in CI.
 
 ## 1. Architecture Summary
 
@@ -22,15 +22,15 @@ This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric
   - Excludes both directions of failed links.
   - Computes post-convergence paths in `G \ F` using exact Dijkstra on Johnson-reduced non-negative weights `w'`.
   - Uses greedy `NodeSid` (1 slot) / `AdjSid` (2 slots) encoding validated against pre-failure `avoids_failure_all_ecmp` strict-inequality ECMP checks (`is_extended_p_node` and `is_q_node` are also exported as library helpers). Flags `UnprotectedSlotBudgetExceeded` instead of truncating.
-- **Independent Oracle & Out-of-Process Verifier (`crates/te-cspf/src/verifier.rs`, `te-rca verify-k1`):**
+- **Independent Oracle & Out-of-Process Verifier (`crates/te-cspf/src/verifier.rs`, `veerctl verify-k1`):**
   - Shares **zero** SPF/Dijkstra/Johnson code with `flex_algo.rs` or `tilfa.rs`: standalone Floyd-Warshall + recursive brute-force `(node, remaining_segments)` SID packet simulator under adversarial ECMP.
   - Reports `steady_state_ok`, `sim_failures`, `microloop_pairs` (union of pre/post next-hop graphs), and `partial_participation_leaks`.
   - Run out-of-process:
     ```bash
-    cargo run --release -p te-rca -- verify-k1 --self-test
-    cargo run --release -p te-rca -- verify-k1 --input <topo.json>
+    cargo run --release -p veerctl -- verify-k1 --self-test
+    cargo run --release -p veerctl -- verify-k1 --input <topo.json>
     ```
-- **Shadow Risk Score (`te-agent`):**
+- **Shadow Risk Score (`veerd`):**
   - Exported strictly as `te_edge_shadow_risk_score{src,dst}` when `shadow_risk_logging = true`; never enters any SPF weight.
 
 ## 2. Linux Kernel Probe Matrix (`6.12` & `7.0`)
@@ -49,15 +49,15 @@ Executed inside isolated temporary network namespaces (`proto 201`, ULA `fd7e:7e
 
 ## 3. Verified Results
 
-- **Self-test verifier (`te-rca verify-k1 --self-test`):** `132` repairs checked, `sim_failures = []`, `partial_participation_leaks = 0`.
-- **Random asymmetric graph property tests (50 graphs, `N = 8..=20`, negative edges, positive cycles `>= 0.1 ms`):** `9,954 / 9,954` repairs verified, `0` simulation failures, bit-identical next-hop sets and TI-LFA repair lists under random node potentials (`1.66 s`).
+- **Self-test verifier (`veerctl verify-k1 --self-test`):** `132` repairs checked, `sim_failures = []`, `partial_participation_leaks = 0`.
+- **Random asymmetric graph property tests (50 deterministic graphs, `N = 8..=20`, negative edges, positive cycles `>= 0.1 ms`):** `9,954` failure cases checked (`9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures), bit-identical next-hop sets and TI-LFA repair lists under random node potentials (`~1.66 s`).
 - **6-node isolated netns testbed (`proto 201`, `fd7e:7e80::/48`) on `7.0.14` & `6.12.117`:**
-  - `te-rca verify-k1`: `participants = 5` (node 6 excluded on FAD mismatch), `steady_state_ok = true`, `repairs_checked = 21` (`17` direct LFA, `4` protected, `0` budget exceeded), `sim_failures = []`, `microloop_pairs = 4`, `partial_participation_leaks = 0`.
+  - `veerctl verify-k1`: `participants = 5` (node 6 excluded on FAD mismatch), `steady_state_ok = true`, `repairs_checked = 21` (`17` direct LFA, `4` protected, `0` budget exceeded), `sim_failures = []`, `microloop_pairs = 4`, `partial_participation_leaks = 0`.
   - Non-participating node `6`: `unreachable` route dropped packet immediately (`100%` loss, `0 ms`).
   - TI-LFA PLR swap (`p`'s `/48` swapped to `via l13` before encap route, `End.DT6 table 255`, compensated `mtu 1524`):
     - `1412 B` DF payload (`+48 B = 1460 B` inner, `+40 B = 1500 B` wire): `3/3` received, `0%` loss on both kernels.
     - `1413 B` DF payload (`> 1460 B` inner): `0/1` received, `+1` errors on both kernels.
     - `Icmp6InTimeExcds` delta during `3 s` hold timer: `0` on both kernels.
-- **Dual-arch static `musl` binaries (`< 2 MB` budget):**
-  - `te-agent`: **`1.66 MiB`** (`x86_64`) / **`1.39 MiB`** (`aarch64`).
-  - `te-rca`: **`0.75 MiB`** (`x86_64`) / **`0.65 MiB`** (`aarch64`).
+- **Dual-arch static `musl` binaries (`v0.2.1`, `< 2.0 MiB` `veerd` / `< 1.2 MiB` `veerctl` CI gates):**
+  - `veerd`: **`~1.94 MiB`** (`x86_64`) / **`~1.57 MiB`** (`aarch64`).
+  - `veerctl`: **`~0.85 MiB`** (`x86_64`) / **`~0.74 MiB`** (`aarch64`).

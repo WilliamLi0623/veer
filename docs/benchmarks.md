@@ -1,6 +1,10 @@
 # Benchmarks and Failover Breakdown
 
 > **Important scope note:** Our test server has **4× Broadcom BCM5720 1GbE NICs and no physical 10GbE NIC**. Every throughput figure below is either a **single-host `veth` harness** or a **single-core CPU microbenchmark**. None of these numbers are physical 10GbE line-rate or RFC 2544 NDR/PDR results.
+>
+> **Reproducibility & raw data note:**
+> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (96 unit tests, including 100-node CSPF & gauge micro-timings), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
+> - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), Prometheus cardinality (`789` series), and live RSS. Treat them as author-reported point-in-time lab notes, not independently verified benchmarks.
 
 ## 1. Environment
 
@@ -11,7 +15,7 @@
 
 ## 2. Single-Core CPU Microbenchmarks / Ceilings (NUMA-0 core 10)
 
-These two engines **do not execute identical work** — read the scope column before comparing numbers:
+These two engines **do not execute identical work**; read the scope column before comparing numbers:
 
 - **Native XDP (`BPF_PROG_TEST_RUN`):** pure eBPF microbenchmark (hardcoded constants, 1-entry config map, no FIB/SID-table lookup, no NIC driver). Timed with `std::time::Instant` over `10,000,000` repeats (`1,000,000` warmup), asserting `stats_delta == 10,000,000` and `retval == XDP_DROP`.
 - **VPP `26.06-release` (`pg0`):** full vector graph (`pg-input` → `ethernet-input` → L3/SR lookups → drop) on exact `64 B` `.pcap` frames with `worker 0` pinned to `lcore 10`, asserting `expected_node_vectors == pg_pkts` and zero unexpected errors.
@@ -73,11 +77,11 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
   - 100-node `SingleSourceCache` CSPF: `99/99` reachable in **`32.3 µs` (`0.3 µs/policy`)**.
   - 100-node warm-start Gauge + exact Bellman-Ford negative-cycle check: **`140.1 µs` (`1` iter)** vs `224.4 µs` cold.
   - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`**.
-  - Flex-Algo + asymmetric TI-LFA verifier (`te-rca verify-k1`): 50/50 random asymmetric graphs (`9,954 / 9,954` repairs verified in `1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
-- **Daemon & eBPF footprint (static `musl`):**
-  - `te-agent`: **`~1.66 MiB`** (`x86_64`) / **`~1.39 MiB`** (`aarch64`) with `opt-level = 3` on `te-cspf`/`te-probe`/`blake3` (vs `~1.25 MB` pure `opt-level = "s"`); live RSS `~1.4–1.6 MB` (`MemoryMax=30M`).
-  - `te-ebpf-ctl`: **`~0.44 MiB`** (`x86_64`) / **`~0.39 MiB`** (`aarch64`).
-  - `te-rca`: **`~0.75 MiB`** (`x86_64`) / **`~0.65 MiB`** (`aarch64`).
+  - Flex-Algo + asymmetric TI-LFA verifier (`veerctl verify-k1`): 50/50 deterministic random asymmetric graphs (`9,954` failure cases checked: `9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures, `~1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
+- **Daemon & eBPF footprint (`v0.2.1`, static `musl`):**
+  - `veerd`: **`~1.94 MiB`** (`x86_64`, `2,036,272 B` on `v0.2.0` / CI gate `<= 2,097,152 B`) / **`~1.57 MiB`** (`aarch64`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA and kernel WireGuard NAT traversal were consolidated.
+  - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,600 B` on `v0.2.0` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`).
+  - Live RSS (author-reported `v0.1` lab measurement): `~1.4-1.6 MB` (`MemoryMax=30M`).
   - TCX BPF maps `bytes_memlock` (40 vCPU): **`152.3 KiB`** (`155,960 B`, down `-34.1%` from `231.1 KiB`); `oif_stats` `PERCPU_ARRAY`: `-43.9%`.
   - TCX all-empty feature-bitmap fast path (`config_map[3]`): `te_tc_classify_eth` **`82 ns` vs `104 ns` (`-21.2%`)**, `te_tc_classify_ip` **`82 ns` vs `121 ns` (`-32.2%`)**.
   - Hot TCX eBPF rule update: `~12 ms`, `0%` packet loss.

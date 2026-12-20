@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <b>Find out which direction is slow — and route around it, per direction.</b>
+  <b>Find out which direction degraded, and route around it per direction.</b>
 </p>
 
 <p align="center">
@@ -18,31 +18,32 @@
 
 **veer** is a small Linux daemon written in pure Rust. It measures how latency, loss, and available bandwidth change **in each direction** between your nodes, computes paths locally at each headend, and installs them into the Linux kernel's native Segment Routing data plane (SRv6 or SR-MPLS).
 
-No PTP or GPS clocks. No SDN controller. No DPDK. One `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) static binary using `~1.5 MB` of RAM.
+No PTP or GPS clocks. No SDN controller. No DPDK. Ships as two static `musl` binaries: `veerd` (`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`, `< 2.0 MiB` CI gate) and `veerctl` (`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`, `< 1.2 MiB` CI gate), with compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`).
 
 ## Why
 
-`ping` measures a round trip. When it jumps from `40 ms` to `120 ms`, you can't tell whether `A → B` or `B → A` degraded — and OSPF, IS-IS, and RTT-based routing metrics can't either, because they collapse each link into a single number.
+`ping` measures a round trip. When it jumps from `40 ms` to `120 ms`, you can't tell whether `A -> B` or `B -> A` degraded. Symmetric RTT metrics (such as Babel-RTT / RFC 9616, or default two-way SR-PM dividing RTT by 2 without PTP) also collapse both directions into a single value. RFC 8570 can carry unidirectional delay in IS-IS/OSPF, though measuring it on vendor routers generally requires PTP or hardware timestamps.
 
-On long-haul and multi-cloud links, the two directions often take different paths and degrade independently. **veer** splits the number:
+On long-haul and multi-cloud links, the two directions often take different paths and degrade independently. **veer** separates path comparison per direction:
 
 ```text
-            before        after (+80 ms on B → A only)
-A → B       20 ms         20 ms     ✓ keep direct path
-B → A       20 ms        100 ms     ✗ steer B → A via relay C (~30 ms)
-ping RTT    40 ms        120 ms     ← all you'd normally see
+            before        after (+80 ms on B -> A only)
+A -> B      20 ms         20 ms     keep direct path
+B -> A      20 ms        100 ms     steer B -> A via relay C (~30 ms)
+underlay    40 ms        120 ms     what ping sees
+VRF SRv6    40 ms         50 ms     after reroute (20 + 30)
 ```
 
 ## Try it in 60 seconds (one machine, no cloud)
 
 ```bash
 git clone https://github.com/WilliamLi0623/veer && cd veer
-cargo build --release -p te-agent
-sudo ./demo/run.sh        # 3 ephemeral netns, adds +80 ms to B → A only
+cargo build --release -p veerd
+sudo ./demo/run.sh        # 3 ephemeral netns, adds +80 ms to B -> A only
 ```
 
 <p align="center">
-  <img src="docs/assets/demo-preview.svg" width="760" alt="Real terminal output from sudo ./demo/run.sh">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="Terminal preview from an earlier demo run">
 </p>
 
 Requires **Linux `>= 6.12`** with SRv6 `next-csid` enabled (**Debian 13**, **Fedora 41+**, and **Arch Linux** work out of the box; **Ubuntu 24.04** ships kernel `6.8` by default and needs `linux-generic-hwe-24.04`). On macOS or Windows, use [`demo/lima.yaml`](demo/lima.yaml). See [`demo/README.md`](demo/README.md) for details.
@@ -51,38 +52,49 @@ Requires **Linux `>= 6.12`** with SRv6 `next-csid` enabled (**Debian 13**, **Fed
 
 ```mermaid
 flowchart LR
-  subgraph A["node A — veer"]
-    P["in-band probes<br/>(BLAKE3-authenticated)"] --> E["per-direction<br/>delay · jitter · loss · bw"]
-    E --> F["signed link-state<br/>flooding"]
+  subgraph A["node A - veer"]
+    P["in-band probes<br/>(BLAKE3 PSK MAC)"] --> E["per-direction<br/>delay, jitter, loss, bw"]
+    E --> F["shared-PSK MAC<br/>link-state flooding"]
     F --> C["headend CSPF<br/>Color 10 / 20 / 30"]
     C --> D["DataplaneBackend"]
   end
-  D -->|"srv6-usid · srv6-full · sr-mpls"| K[("Linux kernel<br/>seg6 / mpls routes<br/>+ TCX eBPF classifier")]
-  A <-. probes .-> B["node B — veer"]
-  A <-. probes .-> R["relay C — veer"]
+  D -->|"srv6-usid, srv6-full, sr-mpls"| K[("Linux kernel<br/>seg6 / mpls routes<br/>+ TCX eBPF classifier")]
+  A <-. probes .-> B["node B - veer"]
+  A <-. probes .-> R["relay C - veer"]
 ```
 
-1. **Measure.** Nodes exchange authenticated UDP probes in-band and track per-direction delay, jitter, loss, path MTU, and interface RX rate.
-2. **Share.** Directed link metrics are flooded as signed link-state updates (LSAs) over point-to-point adjacencies.
+1. **Measure.** Nodes exchange BLAKE3-MAC-authenticated UDP probes in-band and track per-direction delay, jitter, loss, path MTU, and interface RX rate.
+2. **Share.** Directed link metrics are flooded as shared-PSK MAC-authenticated link-state updates (LSAs) over point-to-point adjacencies. Any node holding the cluster PSK can originate LSAs; per-node BLAKE3-derived keys and `boot_epoch` prevent replay.
 3. **Compute.** Each headend runs local CSPF for three policies ("Colors"):
-   - **10 · `min-latency`** — directed Bellman-Ford on one-way delay with soft loss/negative-cycle fallback
-   - **20 · `widest-path`** — two-phase widest path (maximize bottleneck bandwidth, tie-break by delay)
-   - **30 · `disjoint-pair`** — Bhandari/Suurballe node-disjoint primary + backup, backed by `20 ms` BLAKE3-MAC S-BFD
-4. **Program.** Paths are installed via `AF_NETLINK` using two-phase commit (`propose → install → verify → commit`). A TCX eBPF classifier assigns Colors (`5-tuple → DSCP → prefix → default`) with zero-loss hot updates.
+   - **10 `min-latency`:** directed Bellman-Ford on one-way delay with soft loss/negative-cycle fallback
+   - **20 `widest-path`:** two-phase widest path (maximize bottleneck bandwidth, tie-break by delay)
+   - **30 `disjoint-pair`:** Bhandari/Suurballe node-disjoint primary + backup, backed by `20 ms` BLAKE3-MAC S-BFD
+4. **Program.** Paths are installed via `AF_NETLINK` using `propose -> netlink install -> netlink readback verify -> in-memory commit` (with periodic 10 s kernel audit reconciliation). `scripts/ebpf/attach-ebpf.sh` loads and attaches the TCX eBPF classifier via `bpftool`; `veerd` and `veerctl` use pure-Rust `SYS_bpf` for `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot map rule updates (`5-tuple -> DSCP -> prefix -> default`), and per-CPU counter reads.
 
-## What veer measures — and what it doesn't
+## What veer measures (and what it doesn't)
 
-Without synchronized clocks, **absolute** one-way delay is mathematically unidentifiable: a clock offset and a static path asymmetry produce identical timestamps. **veer** anchors to a rolling lower-envelope baseline assumed symmetric per bidirectional pair:
+Without synchronized clocks, **absolute** one-way delay is mathematically unidentifiable: a clock offset and a static path asymmetry produce identical timestamps. **veer** separates what is strictly clock-independent from what relies on its rolling lower-envelope baseline:
 
 | Quantity | How it's obtained | Trust it for |
 | :--- | :--- | :--- |
-| **Change in `A→B` vs `B→A` delay** | Directly measured vs rolling baseline | ✅ Detecting *which* direction degraded, and by how much |
-| **Absolute one-way delay** | Baseline-anchored gauge estimate | ⚠️ Only as accurate as the symmetric-baseline assumption |
-| **RTT** | Independent 4-timestamp echo | ✅ Non-tautological cross-check of the gauge solution |
-| **Loss & jitter** | Per direction, directly | ✅ |
-| **Residual bandwidth** | Configured capacity minus netlink `IFLA_STATS64` RX | ⚠️ Estimate (disabled by default in Color 20) |
+| **Same-src / same-dst path differences** | Gauge potentials telescope and cancel out | Path selection (strictly clock-independent, even under permanent static asymmetry) |
+| **Directed cycle sums** | Gauge potentials cancel around any closed cycle | Consistency checks and negative-cycle detection |
+| **Displayed `A->B` vs `B->A` change** | Measured against the 2-hour rolling lower-envelope baseline | Reliable shortly after a shift; a sustained step lasting 10-40+ minutes is gradually absorbed into the rolling baseline (affecting displayed per-direction numbers, not path comparison) |
+| **Absolute one-way delay** | Baseline-anchored gauge estimate | Only as accurate as the symmetric-baseline assumption |
+| **RTT** | Independent 4-timestamp echo | Non-tautological cross-check of the gauge solution |
+| **Loss & jitter** | Per direction, directly | Directly observed |
+| **Residual bandwidth** | Configured capacity minus netlink `IFLA_STATS64` RX | Estimate (disabled by default in Color 20) |
 
 Full derivation, failure modes, and *"Why not STAMP / TWAMP?"*: **[docs/measurement.md](docs/measurement.md)**.
+
+## Prior art & contribution
+
+The clock-offset cancellation insight itself is not new: it appears in [`KusakabeShi/EtherGuard-VPN`](https://github.com/KusakabeShi/EtherGuard-VPN) (MIT) and Tango (HotNets 2022 / NSDI 2024), and lower-envelope skew removal builds on Moon, Skelly, and Towsley (1998). **veer** wires that known property into controller-less shared-PSK link-state flooding, headend per-direction CSPF, and Linux-native SRv6/SR-MPLS dataplanes.
+
+## Operational prerequisites
+
+- **Netns allowlist safety guard:** Config validation currently requires `probe.netns` to match `srv6-lab*` or `te<digits>` (never `prod-net`).
+- **Pre-provisioned underlay:** `veerd` programs headend TE routes/rules (and optional WireGuard peer endpoints). Underlay tunnels (`wg-*` / `gre`), `sr0`, VRF devices, and local SID endpoints must be provisioned beforehand. `scripts/lab/setup-node.sh` is an illustrative 4-node reference script, not a generic cluster installer.
 
 ## How veer relates to tools you already use
 
@@ -100,16 +112,17 @@ Full derivation, failure modes, and *"Why not STAMP / TWAMP?"*: **[docs/measurem
 ## Features
 
 - **3 pluggable kernel backends** behind `trait DataplaneBackend`:
-  - `srv6-usid` *(default)* — NEXT-C-SID + `encap.red` (fixed `40 B` overhead, no SRH; best cloud/DRG compatibility)
-  - `srv6-full` — 128-bit SIDs + SRH (RFC 8754 / 8986), service chaining, automatic MTU recomputation
-  - `sr-mpls` — SR-MPLS over GRE with explicit neighbor & label validation
+  - `srv6-usid` *(default)*: NEXT-C-SID + `encap.red` (fixed `40 B` overhead, no SRH; best cloud/DRG compatibility)
+  - `srv6-full`: 128-bit SIDs + SRH (RFC 8754 / 8986), service chaining, automatic MTU recomputation
+  - `sr-mpls`: SR-MPLS over GRE with explicit neighbor & label validation
 - **No public or tenant IPv6 required:** `srv6-usid` encapsulates private ULA SIDs inside pure-IPv4 WireGuard/GRE tunnels; hosts booted with `ipv6.disable=1` can select `sr-mpls` (see [IPv4-only environments](docs/i18n/en/quickstart.md#ipv4-only-environments))
-- **3 TE Colors & 2PC anti-flapping** — local link down **`5 ms`**, mid-link urgent LSA **`20 ms`**, isolated 4-netns E2E S-BFD **`174 ms`** (`176 ms` shared socket), and trans-Pacific WAN lab `p95 ≈ 280.5 ms` ([breakdown](docs/benchmarks.md#4-color-30-failover-breakdown))
-- **eBPF/TCX classifier** — hot rule updates in `~12 ms` with `0%` packet loss; pure-Rust `SYS_bpf` with `BPF_OBJ_GET_INFO_BY_FD` ABI checks; tenant SRv6 SRH/control-port drops; experimental `End.BPF`
-- **Tiny static footprint** — `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) static `musl` binary (`opt-level = 3` hot crates; `~1.25 MB` pure `opt-level = "s"`), `~1.5 MB` live RSS, `~152.3 KiB` TC BPF maps on `40 vCPU` (`-34.1%`), single-threaded `tokio`, zero C dependencies in userspace (eBPF programs in `ebpf/*.bpf.c` are uAPI C)
-- **Atomic safety** — `te-agent --rollback` removes every route and rule owned by veer
-- **Observability** — Prometheus metrics (`789` series across 4 nodes, `~30 kbps` at 15 s scrape), 3 alerting rules, Grafana Geomap dashboard, VictoriaLogs event shipper
-- **Packaging** — `deb` / `rpm` / `apk` / `archlinux` (`amd64` & `arm64`) with SELinux guidance
+- **Flex-Algo (RFC 9350 semantics), Asymmetric TI-LFA (Option A1), and kernel `wireguard.ko` NAT traversal (`v0.2.x`):** integrated into `veerd` behind explicit config and capability gates (stale-destination Flex-Algo route withdrawal and CI kernel integration remain pending; see [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md))
+- **3 TE Colors & damping:** event-driven `RTMGRP_LINK`, urgent LSAs, and `20 ms` S-BFD keepalives (author-reported lab failover figures in [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown); raw logs are not archived in-repo)
+- **eBPF/TCX classifier:** loaded/attached via `scripts/ebpf/attach-ebpf.sh` (`bpftool`); `veerd` / `veerctl` perform pure-Rust `SYS_bpf` `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot rule map updates, and per-CPU counter reads
+- **Tiny static footprint (`v0.2.1`):** `veerd` `~1.94 MiB` (`x86_64`) / `~1.57 MiB` (`aarch64`, `< 2.0 MiB` CI gate), `veerctl` `~0.85 MiB` (`x86_64`) / `~0.74 MiB` (`aarch64`, `< 1.2 MiB` CI gate), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
+- **Scoped rollback:** `veerd --rollback` removes policy routes and rules tagged with `veer`'s configured `route_proto` (and Flex-Algo protos), intentionally preserving `RTPROT_STATIC` neighbor locator routes and underlay interfaces
+- **Observability:** Prometheus metrics, 3 alerting rules, Grafana Geomap dashboard, and VictoriaLogs event shipper
+- **Packaging:** signed `deb` / `rpm` / `apk` / `archlinux` (`amd64` & `arm64`) with SELinux guidance
 
 ## Install
 
@@ -130,8 +143,8 @@ sudo apk add --allow-untrusted ./veer_*.apk
 sudo pacman -U ./veer-*.pkg.tar.zst
 
 # Or build static musl binaries from source
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf   # on Linux with clang + libbpf-dev
 ```
 
@@ -139,23 +152,23 @@ Multi-node setup: **[docs/i18n/en/quickstart.md](docs/i18n/en/quickstart.md)** �
 
 ## Benchmarks
 
-Our lab server has **no physical 10GbE NICs**. All published figures are either a closed-loop single-host `veth` harness or single-core CPU microbenchmarks — **not** physical line-rate or RFC 2544 results. Full methodology, per-CPU data, and raw caveats: **[docs/benchmarks.md](docs/benchmarks.md)**.
+Our lab server has **no physical 10GbE NICs**. All published throughput numbers are from either a closed-loop single-host `veth` harness or single-core CPU microbenchmarks, **not** physical line-rate or RFC 2544 results. Directly repo-reproducible checks are `cargo test --workspace --locked` (96 unit tests, including 100-node solver/gauge micro-timings), `veerctl verify-k1 --self-test`, and `scripts/bench/bench-64b.sh` (Linux + optional VPP). Other lab figures (`5/20/174/280.5 ms` failover, `1.79 Gbps` cloud throughput, XDP/VPP Mpps, `12 ms` eBPF update, `789` Prometheus series, live RSS) are author-reported measurements whose raw logs are not archived in this repository. Details: **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ## Documentation
 
 - [Interactive website & simulator](https://williamli0623.github.io/veer/) · [Signed package repository](https://williamli0623.github.io/veer/packages/)
 - [Measurement model & gauge fixing](docs/measurement.md)
-- [Flex-Algo (RFC 9350) & asymmetric TI-LFA (`v0.1` library/CLI scope)](docs/flex-algo-tilfa.md)
+- [Flex-Algo (RFC 9350 semantics) & asymmetric TI-LFA (`v0.2.x` live integration)](docs/flex-algo-tilfa.md)
 - [Benchmarks & failover breakdown](docs/benchmarks.md)
 - [Architecture](docs/i18n/en/architecture.md) · [Quickstart & config](docs/i18n/en/quickstart.md) · [Runbook](docs/runbook.md)
 - [Packaging (`packaging/nfpm.yaml`)](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [Prometheus alerts](deploy/observability/te-alerts.yml)
-- Optional, off by default: [read-only RCA helper (`te-rca`)](docs/optional/te-rca.md)
+- Optional, off by default: [read-only RCA helper (`veerctl` / `te-rca`)](docs/optional/te-rca.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 ## How this project is built
 
-Architecture review, test design, and code audits in this repository used LLM assistance during development. All reported performance, failover, and correctness numbers come from reproducible scripts and unit tests committed in this repository, and every crate compiles cleanly under `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+Implementation, architecture review, test design, and code audits in this repository heavily used LLM and coding-agent assistance. Repo-reproducible checks (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `veerctl verify-k1 --self-test`, and static `musl` CI builds) are separated from author-reported lab measurements without archived raw logs in [`docs/benchmarks.md`](docs/benchmarks.md).
 
 ## License
 
-Dual-licensed under **`MIT OR Apache-2.0`**, at your option. Clean-room implementation inspired by concepts from `zebra-rs`, `cradle-rs`, and `swgp-go` (zero AGPL code copied).
+Dual-licensed under **`MIT OR Apache-2.0`**, at your option. Clean-room implementation inspired by concepts from [`KusakabeShi/EtherGuard-VPN`](https://github.com/KusakabeShi/EtherGuard-VPN) (MIT), Tango (NSDI 2024), `zebra-rs`, `cradle-rs`, and `swgp-go` (zero AGPL code copied).

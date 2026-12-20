@@ -69,6 +69,9 @@ pub fn oracle_floyd_warshall(
             if !dik.is_finite() {
                 continue;
             }
+            // Keep indexed loop so i == k aliasing matches standard Floyd-Warshall semantics
+            // even on graphs containing negative cycles.
+            #[allow(clippy::needless_range_loop)]
             for j in 0..n {
                 let dkj = d[k][j];
                 if dkj.is_finite() && dik + dkj < d[i][j] {
