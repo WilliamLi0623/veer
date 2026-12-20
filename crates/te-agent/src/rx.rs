@@ -184,12 +184,26 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                     }
                 }
                 if !down_edges.is_empty() {
-                    *ctx.topology_gen = ctx.topology_gen.wrapping_add(1);
+                    let mut newly_down_edge = false;
                     for de in &down_edges {
                         if let Some(ge) = ctx.last_graph.edges.get_mut(de) {
-                            ge.link_down = true;
+                            if !ge.link_down {
+                                ge.link_down = true;
+                                newly_down_edge = true;
+                            }
                         }
                     }
+                    let any_policy_hit = ctx.policies.iter().any(|p| {
+                        p.sm.active.as_ref().is_some_and(|cur| {
+                            cur.hops
+                                .windows(2)
+                                .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])))
+                        })
+                    });
+                    if !newly_down_edge && !any_policy_hit {
+                        return;
+                    }
+                    *ctx.topology_gen = ctx.topology_gen.wrapping_add(1);
                     let mut all_down = ctx.prev_down_peers.clone();
                     for pid in ctx.silent_down_peers.iter() {
                         all_down.insert(*pid);

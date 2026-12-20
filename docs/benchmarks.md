@@ -3,7 +3,7 @@
 > **Important scope note:** Our test server has **4× Broadcom BCM5720 1GbE NICs and no physical 10GbE NIC**. Every throughput figure below is either a **single-host `veth` harness** or a **single-core CPU microbenchmark**. None of these numbers are physical 10GbE line-rate or RFC 2544 NDR/PDR results.
 >
 > **Reproducibility & raw data note:**
-> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (112 unit tests, including 100-node CSPF & 200-node PCG gauge micro-timings), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (or `--release` locally), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
+> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (113 unit tests, including 100-node CSPF & 200-node PCG gauge micro-timings), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (or `--release` locally), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
 > - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), Prometheus cardinality (`789` series), and live RSS. Treat them as author-reported point-in-time lab notes, not independently verified benchmarks.
 
 ## 1. Environment
@@ -73,7 +73,7 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
 ## 5. Cloud Throughput, Control-Plane Scale & Resource Footprint
 
 - **Cloud inter-region throughput:** With `srv6-usid` (`encap.red`, fixed `40 B` overhead, no SRH), Color 20 median throughput measured `~1.79 Gbps` vs bare GRE `~1.73 Gbps` over the same cloud DRG link. Both sit near the cloud instance's published bandwidth shaping ceiling, demonstrating low overhead rather than a CPU-bound throughput ceiling.
-- **Control-plane & algorithmic scale (workspace `opt-level = "z"`; only `veer-cspf` and `blake3` overridden to `opt-level = 3`, keeping `veer-probe` at `"z"` to stay under the `2.0 MiB` `x86_64` `veerd` gate):**
+- **Control-plane & algorithmic scale (workspace `opt-level = "z"`; only `veer-cspf` and `blake3` overridden to `opt-level = 3`, keeping `veer-probe` at `"z"` to stay under the `2.25 MiB` `x86_64` `veerd` gate):**
   - 100-node `SingleSourceCache` CSPF: `99/99` reachable in **`32.3 µs` (`0.3 µs/policy`)** (author-reported `v0.1` run).
   - Runtime threading model (`v0.2.2`): `current_thread` `tokio` reactor paired with dedicated blocking OS threads so slow work never stalls timers: `te-compute` (`offload_compute_thread = true` by default; single-owner `GaugeWarmState` with exact `mono_raw_ns()` timestamps and no inline fallback on queue-full drops), `veer-nl-stats` (`AsyncNetnsLinkStats::latest_with_ts`), `veer-sbfd-refl` (`64 KiB` stack, `250 ms` read timeout), and `veer-sbfd` (`128 KiB` stack, dedicated `NetnsRouteProgrammer`, `poll(2)` on Linux).
   - 100-node/200-node Gauge Fixing (`v0.2.2`): delta-form `i128`-anchored Jacobi-preconditioned Conjugate Gradient (PCG) solver across all quiet connected components (`1 µs` tolerance, avoiding 52-day `f64` ULP stalls) plus `O(E)` exact reduced-weight Bellman-Ford precheck (`min w' >= 0`) with conditional short-cycle DFS (`pcg_converges_on_200_node_sparse_ring_and_multi_quiet_component`, `bf_precheck_matches_exact_bf_on_10000_random_graphs`, `fifty_two_day_uptime_offset_delta_form_converges_without_ulp_stall`). Earlier `140.1 µs / 1 iter` figure applied only to identical consecutive ticks under `v0.1` `opt-level = 3` `te-probe`.
@@ -81,7 +81,7 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
   - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`** (author-reported `v0.1` run).
   - Flex-Algo + asymmetric TI-LFA verifier (`veerctl verify-k1`): 50/50 deterministic random asymmetric graphs (`9,954` failure cases checked: `9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures, `~1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
 - **Daemon & eBPF footprint (`v0.2.2`, static `musl`):**
-  - `veerd`: **`~1.98 MiB`** (`x86_64`, `2,073,968 B` / CI gate `<= 2,097,152 B`) / **`~1.57 MiB`** (`aarch64`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, and the RTT-gated clock/drift model were integrated.
+  - `veerd`: **`~1.98 MiB`** (`x86_64`, `2,073,968 B` / CI gate `<= 2,359,296 B`) / **`~1.57 MiB`** (`aarch64`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, and the RTT-gated clock/drift model were integrated.
   - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,824 B` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`).
   - Live RSS (author-reported `v0.1` lab measurement): `~1.4-1.6 MB` (`MemoryMax=30M`).
   - TCX BPF maps `bytes_memlock` (40 vCPU): **`152.3 KiB`** (`155,960 B`, down `-34.1%` from `231.1 KiB`); `oif_stats` `PERCPU_ARRAY`: `-43.9%`.

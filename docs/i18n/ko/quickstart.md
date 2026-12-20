@@ -75,12 +75,12 @@ full_prefix = "fd7e:7e0f"
 service_func = 0xd010
 
 # 안티플랩 및 고속 킵얼라이브
-hysteresis_abs_ms = 3.5
-hysteresis_rtt_pct = 0.08
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
-max_hold_s = 300
-decay_s = 120
+max_hold_s = 600
+decay_s = 300
 fast_probe_port = 52030
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
@@ -153,11 +153,13 @@ use_residual_bw = false
 | `usid_prefix` | string | *(설정값)* | `srv6-usid`용 `/32` locator 프리픽스. |
 | `full_prefix` | string | *(설정값)* | `srv6-full` 및 `service_chain_sids`용 locator 프리픽스. |
 | `service_func` | u16 | `0xd010` | 기본 SRv6 기능 슬롯(`>= 0xD000`). |
-| `hysteresis_abs_ms` | f64 | `3.5` | 전환에 필요한 최소 절대 지연 이득(ms). |
-| `hysteresis_rtt_pct` | f64 | `0.08` | 전환에 필요한 최소 상대 RTT 이득. |
+| `hysteresis_abs_ms` | f64 | `3.0` | 전환에 필요한 최소 절대 지연 이득(ms). |
+| `hysteresis_rtt_pct` | f64 | `0.10` | 전환에 필요한 최소 상대 RTT 이득. |
 | `confirm_ticks` | u32 | `3` | 전환 전 연속으로 개선 조건을 충족해야 하는 tick 수. |
-| `min_hold_s` / `max_hold_s` | u64 | `30` / `300` | 지수 백오프 홀드다운 하한/상한(초). |
-| `decay_s` | u64 | `120` | 홀드다운 단계적 반감 간격(초). |
+| `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 지수 백오프 홀드다운 하한/상한(초). |
+| `decay_s` | u64 | `300` | 홀드다운 단계적 반감 간격(초). |
+| `offload_compute_thread` | bool | `true` | 무거운 게이지 고정 및 CSPF 계산을 전용 `te-compute` 스레드로 오프로드합니다. |
+| `severe_hold_override` | bool | `false` | 선택 옵션(기본 꺼짐): 활성 경로의 심각한 지연 급증 시 `max_hold_s`마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단합니다. |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD 프로브용 UDP 포트. |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 전송 주기(ms). |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 페일오버 타임아웃(ms). |

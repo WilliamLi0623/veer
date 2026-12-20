@@ -75,12 +75,12 @@ full_prefix = "fd7e:7e0f"
 service_func = 0xd010
 
 # アンチフラップと高速キープアライブ
-hysteresis_abs_ms = 3.5
-hysteresis_rtt_pct = 0.08
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
-max_hold_s = 300
-decay_s = 120
+max_hold_s = 600
+decay_s = 300
 fast_probe_port = 52030
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
@@ -153,11 +153,13 @@ use_residual_bw = false
 | `usid_prefix` | string | *（設定値）* | `srv6-usid` 用の `/32` locator プレフィックス。 |
 | `full_prefix` | string | *（設定値）* | `srv6-full` と `service_chain_sids` 用の locator プレフィックス。 |
 | `service_func` | u16 | `0xd010` | デフォルトの SRv6 機能スロット（`>= 0xD000`）。 |
-| `hysteresis_abs_ms` | f64 | `3.5` | 切り替えに必要な最小絶対遅延改善幅（ms）。 |
-| `hysteresis_rtt_pct` | f64 | `0.08` | 切り替えに必要な最小相対 RTT 改善率。 |
+| `hysteresis_abs_ms` | f64 | `3.0` | 切り替えに必要な最小絶対遅延改善幅（ms）。 |
+| `hysteresis_rtt_pct` | f64 | `0.10` | 切り替えに必要な最小相対 RTT 改善率。 |
 | `confirm_ticks` | u32 | `3` | 切り替え前に連続して改善を満たすべき tick 数。 |
-| `min_hold_s` / `max_hold_s` | u64 | `30` / `300` | 指数バックオフホールドダウンの下限・上限（秒）。 |
-| `decay_s` | u64 | `120` | ホールドダウンを段階的に半減させる間隔（秒）。 |
+| `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 指数バックオフホールドダウンの下限・上限（秒）。 |
+| `decay_s` | u64 | `300` | ホールドダウンを段階的に半減させる間隔（秒）。 |
+| `offload_compute_thread` | bool | `true` | 重いゲージ固定および CSPF 計算を専用 `te-compute` スレッドへオフロードします。 |
+| `severe_hold_override` | bool | `false` | 任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に `max_hold_s` ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止します。 |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD プローブ用 UDP ポート。 |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 送信間隔（ms）。 |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD フェイルオーバータイムアウト（ms）。 |

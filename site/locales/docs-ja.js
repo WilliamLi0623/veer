@@ -98,6 +98,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.hyst": "ゲージ不変のヒステリシス閾値：最小絶対改善幅（ms）と相対 RTT 改善率。",
   "cfg.a.confirm": "最適化切り替えをコミットする前に必要な連続改善ティック数。",
   "cfg.a.hold": "指数ホールドダウン窓の上下限と段階的半減間隔。",
+  "cfg.a.severe": "任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に <code>max_hold_s</code> ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD キープアライブの UDP ポート。",
   "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。",
   "cfg.a.frefl": "S-BFD リフレクタソケットが VRF 内でバインドする明示アドレス。",

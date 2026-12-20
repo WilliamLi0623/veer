@@ -9,8 +9,7 @@ use crate::compute::{
     SbfdSessionPlan, UrgentLsaDamp,
 };
 use crate::dataplane_sync::{
-    apply_failover_2pc, apply_failovers_batch_2pc, compile_policy_route, ensure_neighbor_locators,
-    sync_probe_tables,
+    apply_failovers_batch_2pc, compile_policy_route, ensure_neighbor_locators, sync_probe_tables,
 };
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::netns_io::{
@@ -70,6 +69,7 @@ struct SbfdWorkerSession {
     seq: u64,
     last_pri_gen: u64,
     last_bk_gen: u64,
+    was_ready: bool,
     last_eval_deadline_ns: u64,
     backoff_until_ns: u64,
 }
@@ -78,7 +78,7 @@ fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync:
     for _ in 0..64 {
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else { break };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
-            state.lock().unwrap().on_reply(&pkt, rx_i64.max(0) as u64);
+            state.lock().unwrap_or_else(|e| e.into_inner()).on_reply(&pkt, rx_i64.max(0) as u64);
         }
     }
 }
@@ -118,12 +118,192 @@ fn sync_sbfd_session_plans(
                 }
             }
         }
-        let mut pl = h.plan.lock().unwrap();
+        let mut pl = h.plan.lock().unwrap_or_else(|e| e.into_inner());
         pl.ready = ready;
         pl.pri_path_gen = rep.pri_path_gen;
         pl.bk_path_gen = rep.bk_path_gen;
         pl.nf_frozen = nf_frozen;
         pl.failover_targets = targets;
+    }
+}
+
+fn collect_link_down_plans(
+    cfg: &AgentConfig,
+    policies: &[PolicyRuntime],
+    pruned_graph: &TopologyGraph,
+    all_down: &BTreeSet<NodeId>,
+) -> Vec<(usize, AbstractPath, AbstractPath)> {
+    let mut plans = Vec::new();
+    for (pidx, p) in policies.iter().enumerate() {
+        if let Some(cur) = p.sm.active.clone() {
+            if cur.hops.len() >= 2 && all_down.contains(&cur.hops[1]) {
+                let max_h = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                let fallback = if p.backup.as_ref().is_some_and(|bk| bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1])) {
+                    p.backup.clone()
+                } else if p.rule.objective == ObjectiveKind::MinLatency {
+                    solve_color10_with_fallback(pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.max_loss_ratio, true).map(|(pa, _)| pa)
+                } else if p.rule.objective == ObjectiveKind::WidestPath {
+                    solve_color20_widest_path(pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw).map(|w| w.path)
+                } else {
+                    None
+                };
+                if let Some(bk) = fallback {
+                    if bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1]) {
+                        plans.push((pidx, cur, bk));
+                    }
+                }
+            }
+        }
+    }
+    plans
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_wg_nudges(
+    peers: impl IntoIterator<Item = NodeId>,
+    adj_map: &BTreeMap<NodeId, te_common::AdjConfig>,
+    adj_sockets: &BTreeMap<NodeId, Arc<UdpSocket>>,
+    tx_seq: &mut BTreeMap<NodeId, u64>,
+    my_id: NodeId,
+    boot_epoch: u64,
+    my_auth_key: &[u8; 32],
+) {
+    for peer_id in peers {
+        if let Some(adj) = adj_map.get(&peer_id) {
+            let seq = tx_seq.entry(peer_id).or_insert(0);
+            *seq += 1;
+            let pkt = ProbePacket {
+                flags: 0,
+                src: my_id,
+                dst: adj.peer_id,
+                boot_epoch,
+                seq: *seq,
+                tx_mono_raw_ns: mono_raw_ns(),
+                echo_peer_epoch: 0,
+                echo_seq: 0,
+                echo_dwell_ns: 0,
+            };
+            if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
+                let _ = adj_sockets[&peer_id]
+                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                    .await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_fast_delay_triggers(
+    fast_attack_triggered: bool,
+    urgent_delay_lsa_rx: bool,
+    cfg: &AgentConfig,
+    incoming: &BTreeMap<NodeId, IncomingEdgeStats>,
+    mtu_states: &BTreeMap<NodeId, MtuState>,
+    prev_down_peers: &BTreeSet<NodeId>,
+    silent_down_peers: &BTreeSet<NodeId>,
+    last_iface_rx_mbps: &BTreeMap<String, f64>,
+    lsa_db: &LsaDb,
+    attr_gen16: u16,
+    lsa_ttl_cfg: u8,
+    boot_epoch: u64,
+    lsa_caps: u8,
+    my_auth_key: &[u8; 32],
+    adj_sockets: &BTreeMap<NodeId, Arc<UdpSocket>>,
+    policies: &[PolicyRuntime],
+    sbfd_handles: &[SbfdSessionHandle],
+    topology_gen: u64,
+    stats_tick_gen: u64,
+    pending_reset_nodes: &mut Vec<NodeId>,
+    compute_tx_opt: &mut Option<std::sync::mpsc::SyncSender<ComputeReq>>,
+    compute_rx_opt: &mut Option<tokio::sync::mpsc::Receiver<ComputeResp>>,
+    compute_offload_drops: &mut u64,
+    last_delay_lsa_ns: &mut u64,
+    last_fast_compute_ns: &mut u64,
+    last_local_entries: &mut Vec<EdgeLsaEntry>,
+    last_sent_entries: &mut Vec<EdgeLsaEntry>,
+    lsa_seq: &mut u64,
+    lsa_encode_errors: &mut u64,
+) {
+    if !fast_attack_triggered && !urgent_delay_lsa_rx {
+        return;
+    }
+    let now_fi = mono_raw_ns();
+    let now_fu = now_fi.max(0) as u64;
+    let ttl_ns_f = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
+    let send_lsa = fast_attack_triggered && now_fu.saturating_sub(*last_delay_lsa_ns) >= 250_000_000;
+    let send_cmp = compute_tx_opt.is_some() && now_fu.saturating_sub(*last_fast_compute_ns) >= 250_000_000;
+    if !send_lsa && !send_cmp {
+        return;
+    }
+    let (fe, fobs, frtts) = build_snapshot_maps(
+        cfg, incoming, mtu_states, prev_down_peers, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
+    );
+    if send_lsa && !fe.is_empty() {
+        *last_delay_lsa_ns = now_fu;
+        *last_local_entries = fe.clone();
+        *last_sent_entries = fe.clone();
+        *lsa_seq += 1;
+        let mut all_d = prev_down_peers.clone();
+        for pid in silent_down_peers { all_d.insert(*pid); }
+        match encode_edge_lsa_fragments_with_caps(
+            cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, *lsa_seq, lsa_caps, &fe, my_auth_key,
+        ) {
+            Ok(frags) => {
+                for wire in frags {
+                    for adj in &cfg.probe.adjacencies {
+                        if !all_d.contains(&adj.peer_id) {
+                            let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
+                        }
+                    }
+                }
+            }
+            Err(_) => *lsa_encode_errors += 1,
+        }
+    }
+    if send_cmp {
+        let mut disconnect = false;
+        if let Some(ref ctx_tx) = *compute_tx_opt {
+            let mut pf_v = vec![false; policies.len()];
+            for sess in sbfd_handles {
+                let pf = sess.state.lock().unwrap_or_else(|e| e.into_inner()).primary_failed;
+                for &pidx in &sess.policy_indices {
+                    if pidx < pf_v.len() { pf_v[pidx] = pf; }
+                }
+            }
+            let policy_specs: Vec<_> = policies.iter().enumerate().map(|(pidx, p)| {
+                let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                (pidx, p.rule.endpoint, p.rule.objective, mh, p.rule.max_loss_ratio, p.rule.min_capacity_mbps, p.rule.use_residual_bw, p.sm.active.is_none())
+            }).collect();
+            let req = ComputeReq {
+                topology_gen,
+                stats_tick_gen,
+                now_ns: now_fi,
+                my_id: cfg.probe.node_id,
+                reset_nodes: std::mem::take(pending_reset_nodes),
+                admin_down: prev_down_peers.clone(),
+                silent_down: silent_down_peers.clone(),
+                observations: fobs,
+                indep_rtts: frtts,
+                policy_specs,
+                sbfd_pri_failed: pf_v,
+            };
+            match ctx_tx.try_send(req) {
+                Ok(()) => *last_fast_compute_ns = now_fu,
+                Err(std::sync::mpsc::TrySendError::Full(r)) => {
+                    *pending_reset_nodes = r.reset_nodes;
+                    *compute_offload_drops += 1;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(r)) => {
+                    *pending_reset_nodes = r.reset_nodes;
+                    disconnect = true;
+                }
+            }
+        }
+        if disconnect {
+            eprintln!("WARN te-compute worker disconnected; falling back to inline compute");
+            *compute_tx_opt = None;
+            *compute_rx_opt = None;
+        }
     }
 }
 
@@ -245,7 +425,10 @@ fn run_sbfd_worker(
         let now_u = mono_raw_ns().max(0) as u64;
         let mut wake_ns = next_tx_ns;
         for s in &sessions {
-            if let Some(d) = s.state.lock().unwrap().next_failover_deadline_ns(pri_timeout_ns) {
+            if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
+                continue;
+            }
+            if let Some(d) = s.state.lock().unwrap_or_else(|e| e.into_inner()).next_failover_deadline_ns(pri_timeout_ns) {
                 if d > s.last_eval_deadline_ns {
                     wake_ns = wake_ns.min(d.max(stall_grace_until_ns).max(s.backoff_until_ns));
                 }
@@ -290,19 +473,22 @@ fn run_sbfd_worker(
             let send_backup = tick_count.is_multiple_of(5);
             for s in &mut sessions {
                 let (ready, pri_gen, bk_gen) = {
-                    let pl = s.plan.lock().unwrap();
+                    let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
                     (pl.ready, pl.pri_path_gen, pl.bk_path_gen)
                 };
                 if !ready {
+                    s.was_ready = false;
                     continue;
                 }
+                let became_ready = !s.was_ready;
+                s.was_ready = true;
                 {
-                    let mut st = s.state.lock().unwrap();
-                    if pri_gen != s.last_pri_gen {
+                    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if became_ready || pri_gen != s.last_pri_gen {
                         st.on_primary_path_changed(now_u);
                         s.last_pri_gen = pri_gen;
                     }
-                    if bk_gen != s.last_bk_gen {
+                    if became_ready || bk_gen != s.last_bk_gen {
                         st.on_backup_path_changed();
                         s.last_bk_gen = bk_gen;
                     }
@@ -348,11 +534,15 @@ fn run_sbfd_worker(
             continue;
         }
         for s in &mut sessions {
+            if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
+                s.was_ready = false;
+                continue;
+            }
             if now_u < s.backoff_until_ns {
                 continue;
             }
             let (eval_dl, do_failover) = {
-                let mut st = s.state.lock().unwrap();
+                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = st.check_recovery(now_u, pri_timeout_ns, SBFD_RECOVERY_HOLD_NS);
                 let _ = st.check_both_slots_dead(now_u, pri_timeout_ns, bk_timeout_ns);
                 let dl = st.next_failover_deadline_ns(pri_timeout_ns).unwrap_or(0);
@@ -363,7 +553,7 @@ fn run_sbfd_worker(
             }
             if do_failover {
                 let (nf_frozen, targets) = {
-                    let pl = s.plan.lock().unwrap();
+                    let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         pl.nf_frozen,
                         pl.failover_targets
@@ -373,10 +563,11 @@ fn run_sbfd_worker(
                     )
                 };
                 if nf_frozen {
+                    s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns);
                     continue;
                 }
                 if targets.is_empty() {
-                    s.state.lock().unwrap().mark_failed_over();
+                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over();
                     s.last_eval_deadline_ns = eval_dl;
                     continue;
                 }
@@ -408,7 +599,7 @@ fn run_sbfd_worker(
                     }
                 }
                 if !committed.is_empty() {
-                    s.state.lock().unwrap().mark_failed_over();
+                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over();
                     s.last_eval_deadline_ns = eval_dl;
                 } else {
                     s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns.saturating_mul(2));
@@ -939,6 +1130,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                 seq: 0,
                 last_pri_gen: 0,
                 last_bk_gen: 0,
+                was_ready: false,
                 last_eval_deadline_ns: 0,
                 backoff_until_ns: 0,
             });
@@ -1016,11 +1208,16 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                 Some(notice) = sbfd_ev_rx.recv() => {
                     apply_errors += notice.apply_errors;
                     verify_errors += notice.verify_errors;
-                    if !notice.committed.is_empty() {
-                        topology_gen = topology_gen.wrapping_add(1);
-                    }
+                    let mut any_committed = false;
                     for (pidx, old_hops, old_cost_ms, bk_path, desired, new_summary) in notice.committed {
                         let p = &mut policies[pidx];
+                        if p.sm.active.as_ref().is_none_or(|a| a.hops != old_hops) {
+                            // Main thread already switched this policy while veer-sbfd installed backup.
+                            // Mark out-of-sync so the next sec_tick self-heals the kernel route.
+                            p.in_sync = false;
+                            continue;
+                        }
+                        any_committed = true;
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let old_summary = p.last_summary.clone();
                         p.sm.commit_install(notice.mono_s, bk_path.clone(), true);
@@ -1051,6 +1248,9 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         while events.len() > 64 { events.pop_front(); }
                         events_gen = events_gen.wrapping_add(1);
                     }
+                    if any_committed {
+                        topology_gen = topology_gen.wrapping_add(1);
+                    }
                     sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                 }
                 _ = async {
@@ -1062,6 +1262,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     // P0-3 + P1-3 + N1 + T2-1: Drain queued frames through shared handler & guard against reactor stalls.
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
+                    let prev_ev_gen = events_gen;
                     for _ in 0..256 {
                         let Ok((from_peer, data, rx_ns)) = rx_ch.try_recv() else { break };
                         let mut rctx = RxFrameCtx {
@@ -1097,100 +1298,23 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         };
                         handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
                     }
-                    sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
-                    if fast_attack_triggered || urgent_delay_lsa_rx {
-                        let now_fi = mono_raw_ns();
-                        let now_fu = now_fi.max(0) as u64;
-                        let ttl_ns_f = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
-                        let send_lsa = fast_attack_triggered && now_fu.saturating_sub(last_delay_lsa_ns) >= 250_000_000;
-                        let send_cmp = compute_tx_opt.is_some() && now_fu.saturating_sub(last_fast_compute_ns) >= 250_000_000;
-                        if send_lsa || send_cmp {
-                            let (fe, fobs, frtts) = build_snapshot_maps(
-                                &cfg, &incoming, &mtu_states, &prev_down_peers, &last_iface_rx_mbps,
-                                &lsa_db, flex_rt.local_attr_gen16(&cfg), now_fi, ttl_ns_f,
-                            );
-                            if send_lsa && !fe.is_empty() {
-                                last_delay_lsa_ns = now_fu;
-                                last_local_entries = fe.clone();
-                                last_sent_entries = fe.clone();
-                                lsa_seq += 1;
-                                let mut all_d = prev_down_peers.clone();
-                                for pid in &silent_down_peers { all_d.insert(*pid); }
-                                match encode_edge_lsa_fragments_with_caps(
-                                    cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &fe, &my_auth_key,
-                                ) {
-                                    Ok(frags) => {
-                                        for wire in frags {
-                                            for adj in &cfg.probe.adjacencies {
-                                                if !all_d.contains(&adj.peer_id) {
-                                                    let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => lsa_encode_errors += 1,
-                                }
-                            }
-                            if send_cmp {
-                                if let Some(ref ctx_tx) = compute_tx_opt {
-                                    let mut pf_v = vec![false; policies.len()];
-                                    for sess in &sbfd_handles {
-                                        let pf = sess.state.lock().unwrap().primary_failed;
-                                        for &pidx in &sess.policy_indices {
-                                            if pidx < pf_v.len() { pf_v[pidx] = pf; }
-                                        }
-                                    }
-                                    let policy_specs: Vec<_> = policies.iter().enumerate().map(|(pidx, p)| {
-                                        let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                        (pidx, p.rule.endpoint, p.rule.objective, mh, p.rule.max_loss_ratio, p.rule.min_capacity_mbps, p.rule.use_residual_bw, p.sm.active.is_none())
-                                    }).collect();
-                                    let req = ComputeReq {
-                                        topology_gen,
-                                        stats_tick_gen,
-                                        now_ns: now_fi,
-                                        my_id: cfg.probe.node_id,
-                                        reset_nodes: std::mem::take(&mut pending_reset_nodes),
-                                        admin_down: prev_down_peers.clone(),
-                                        silent_down: silent_down_peers.clone(),
-                                        observations: fobs,
-                                        indep_rtts: frtts,
-                                        policy_specs,
-                                        sbfd_pri_failed: pf_v,
-                                    };
-                                    match ctx_tx.try_send(req) {
-                                        Ok(()) => last_fast_compute_ns = now_fu,
-                                        Err(std::sync::mpsc::TrySendError::Full(r)) => {
-                                            pending_reset_nodes = r.reset_nodes;
-                                            compute_offload_drops += 1;
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                            }
-                        }
+                    if events_gen != prev_ev_gen {
+                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
-                    for peer_id in wg_nudge_peers.drain(..) {
-                        if let Some(adj) = adj_map.get(&peer_id) {
-                            let seq = tx_seq.entry(peer_id).or_insert(0);
-                            *seq += 1;
-                            let pkt = ProbePacket {
-                                flags: 0,
-                                src: cfg.probe.node_id,
-                                dst: adj.peer_id,
-                                boot_epoch,
-                                seq: *seq,
-                                tx_mono_raw_ns: mono_raw_ns(),
-                                echo_peer_epoch: 0,
-                                echo_seq: 0,
-                                echo_dwell_ns: 0,
-                            };
-                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                                let _ = adj_sockets[&peer_id]
-                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                    .await;
-                            }
-                        }
-                    }
+                    handle_fast_delay_triggers(
+                        fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
+                        &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
+                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
+                        &my_auth_key, &adj_sockets, &policies, &sbfd_handles, topology_gen,
+                        stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
+                        &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
+                        &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
+                        &mut lsa_seq, &mut lsa_encode_errors,
+                    ).await;
+                    send_wg_nudges(
+                        wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &mut tx_seq,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key,
+                    ).await;
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
                     let probe_exp_ns = (cfg.probe.probe_interval_ms as i64).saturating_mul(1_000_000);
@@ -1221,26 +1345,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             }
                         }
                         let pruned_graph = last_graph.clone();
-                        let mut plans = Vec::new();
-                        for (pidx, p) in policies.iter().enumerate() {
-                            if let Some(cur) = p.sm.active.clone() {
-                                if cur.hops.len() >= 2 && all_down.contains(&cur.hops[1]) {
-                                    let max_h = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                    let fallback = if p.backup.as_ref().is_some_and(|bk| bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1])) {
-                                        p.backup.clone()
-                                    } else if p.rule.objective == ObjectiveKind::MinLatency {
-                                        solve_color10_with_fallback(&pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.max_loss_ratio, true).map(|(pa, _)| pa)
-                                    } else if p.rule.objective == ObjectiveKind::WidestPath {
-                                        solve_color20_widest_path(&pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw).map(|w| w.path)
-                                    } else { None };
-                                    if let Some(bk) = fallback {
-                                        if bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1]) {
-                                            plans.push((pidx, cur, bk));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_silent {
@@ -1314,15 +1419,6 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                     let all_mtus_verified = cfg.probe.adjacencies.iter().all(|a| mtu_states[&a.peer_id].verified);
                     let converged = all_mtus_verified || startup_ticks >= 8;
-                    let mut sbfd_pri_failed_now = vec![false; policies.len()];
-                    for sess in &sbfd_handles {
-                        let pf = sess.state.lock().unwrap().primary_failed;
-                        for &pidx in &sess.policy_indices {
-                            if pidx < sbfd_pri_failed_now.len() {
-                                sbfd_pri_failed_now[pidx] = pf;
-                            }
-                        }
-                    }
                     struct StagedComputeInstall {
                         pidx: usize,
                         old_hops: Vec<u16>,
@@ -1342,6 +1438,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             continue;
                         }
                         if !converged && p.sm.active.is_none() && boot_routes.contains_key(&p.route_key) {
+                            p.frozen = true;
                             continue;
                         }
                         // P1-6: Compare ONLY `.hops` so cost/RTT jitter never churns S-BFD path_gen!
@@ -1383,7 +1480,6 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                         Ok(desired) => {
                                             let old_hops = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
                                             let summary = backend.human_summary(&desired);
-                                            let _ = &sbfd_pri_failed_now;
                                             routes.push(desired.clone());
                                             staged.push(StagedComputeInstall {
                                                 pidx, old_hops, chosen, desired, summary, reason, is_failover, live_old_cost_ms,
@@ -1510,6 +1606,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                 Some((from_peer, data, rx_ns)) = rx_ch.recv() => {
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
+                    let prev_ev_gen = events_gen;
                     let mut rctx = RxFrameCtx {
                         cfg: &cfg,
                         psk: &psk,
@@ -1542,100 +1639,23 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                     };
                     handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
-                    sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
-                    if fast_attack_triggered || urgent_delay_lsa_rx {
-                        let now_fi = mono_raw_ns();
-                        let now_fu = now_fi.max(0) as u64;
-                        let ttl_ns_f = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
-                        let send_lsa = fast_attack_triggered && now_fu.saturating_sub(last_delay_lsa_ns) >= 250_000_000;
-                        let send_cmp = compute_tx_opt.is_some() && now_fu.saturating_sub(last_fast_compute_ns) >= 250_000_000;
-                        if send_lsa || send_cmp {
-                            let (fe, fobs, frtts) = build_snapshot_maps(
-                                &cfg, &incoming, &mtu_states, &prev_down_peers, &last_iface_rx_mbps,
-                                &lsa_db, flex_rt.local_attr_gen16(&cfg), now_fi, ttl_ns_f,
-                            );
-                            if send_lsa && !fe.is_empty() {
-                                last_delay_lsa_ns = now_fu;
-                                last_local_entries = fe.clone();
-                                last_sent_entries = fe.clone();
-                                lsa_seq += 1;
-                                let mut all_d = prev_down_peers.clone();
-                                for pid in &silent_down_peers { all_d.insert(*pid); }
-                                match encode_edge_lsa_fragments_with_caps(
-                                    cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &fe, &my_auth_key,
-                                ) {
-                                    Ok(frags) => {
-                                        for wire in frags {
-                                            for adj in &cfg.probe.adjacencies {
-                                                if !all_d.contains(&adj.peer_id) {
-                                                    let _ = adj_sockets[&adj.peer_id].send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port)).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => lsa_encode_errors += 1,
-                                }
-                            }
-                            if send_cmp {
-                                if let Some(ref ctx_tx) = compute_tx_opt {
-                                    let mut pf_v = vec![false; policies.len()];
-                                    for sess in &sbfd_handles {
-                                        let pf = sess.state.lock().unwrap().primary_failed;
-                                        for &pidx in &sess.policy_indices {
-                                            if pidx < pf_v.len() { pf_v[pidx] = pf; }
-                                        }
-                                    }
-                                    let policy_specs: Vec<_> = policies.iter().enumerate().map(|(pidx, p)| {
-                                        let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                        (pidx, p.rule.endpoint, p.rule.objective, mh, p.rule.max_loss_ratio, p.rule.min_capacity_mbps, p.rule.use_residual_bw, p.sm.active.is_none())
-                                    }).collect();
-                                    let req = ComputeReq {
-                                        topology_gen,
-                                        stats_tick_gen,
-                                        now_ns: now_fi,
-                                        my_id: cfg.probe.node_id,
-                                        reset_nodes: std::mem::take(&mut pending_reset_nodes),
-                                        admin_down: prev_down_peers.clone(),
-                                        silent_down: silent_down_peers.clone(),
-                                        observations: fobs,
-                                        indep_rtts: frtts,
-                                        policy_specs,
-                                        sbfd_pri_failed: pf_v,
-                                    };
-                                    match ctx_tx.try_send(req) {
-                                        Ok(()) => last_fast_compute_ns = now_fu,
-                                        Err(std::sync::mpsc::TrySendError::Full(r)) => {
-                                            pending_reset_nodes = r.reset_nodes;
-                                            compute_offload_drops += 1;
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                            }
-                        }
+                    if events_gen != prev_ev_gen {
+                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
-                    for peer_id in wg_nudge_peers.drain(..) {
-                        if let Some(adj) = adj_map.get(&peer_id) {
-                            let seq = tx_seq.entry(peer_id).or_insert(0);
-                            *seq += 1;
-                            let pkt = ProbePacket {
-                                flags: 0,
-                                src: cfg.probe.node_id,
-                                dst: adj.peer_id,
-                                boot_epoch,
-                                seq: *seq,
-                                tx_mono_raw_ns: mono_raw_ns(),
-                                echo_peer_epoch: 0,
-                                echo_seq: 0,
-                                echo_dwell_ns: 0,
-                            };
-                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                                let _ = adj_sockets[&peer_id]
-                                    .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                    .await;
-                            }
-                        }
-                    }
+                    handle_fast_delay_triggers(
+                        fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
+                        &prev_down_peers, &silent_down_peers, &last_iface_rx_mbps, &lsa_db,
+                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
+                        &my_auth_key, &adj_sockets, &policies, &sbfd_handles, topology_gen,
+                        stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
+                        &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
+                        &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
+                        &mut lsa_seq, &mut lsa_encode_errors,
+                    ).await;
+                    send_wg_nudges(
+                        wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &mut tx_seq,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key,
+                    ).await;
                 }
                 _ = async {
                     #[cfg(target_os = "linux")]
@@ -1677,26 +1697,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         for &pid in &all_down {
                             if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) { ge.link_down = true; }
                         }
-                        let mut plans = Vec::new();
-                        for (pidx, p) in policies.iter().enumerate() {
-                            if let Some(cur) = p.sm.active.clone() {
-                                if cur.hops.len() >= 2 && all_down.contains(&cur.hops[1]) {
-                                    let max_h = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                    let fallback = if p.backup.as_ref().is_some_and(|bk| bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1])) {
-                                        p.backup.clone()
-                                    } else if p.rule.objective == ObjectiveKind::MinLatency {
-                                        solve_color10_with_fallback(&pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.max_loss_ratio, true).map(|(pa, _)| pa)
-                                    } else if p.rule.objective == ObjectiveKind::WidestPath {
-                                        solve_color20_widest_path(&pruned_graph, cfg.probe.node_id, p.rule.endpoint, max_h, p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw).map(|w| w.path)
-                                    } else { None };
-                                    if let Some(bk) = fallback {
-                                        if bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1]) {
-                                            plans.push((pidx, cur, bk));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
@@ -1764,12 +1765,11 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         if !newly_up.is_empty() {
                             locator_repair_errors += ensure_neighbor_locators(&mut programmer, &cfg);
                         }
-                        // Clone graph and mark all newly down outgoing edges before Color 10/20 recompute (Mythos M5!).
+                        let mut all_down = down_now.clone();
+                        for pid in &silent_down_peers { all_down.insert(*pid); }
                         let mut pruned_graph = last_graph.clone();
-                        for &pid in &down_now {
-                            if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) {
-                                ge.link_down = true;
-                            }
+                        for &pid in &all_down {
+                            if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) { ge.link_down = true; }
                         }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
@@ -1777,38 +1777,13 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                 flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
-                        for p in &mut policies {
-                            if let Some(cur) = p.sm.active.clone() {
-                                if cur.hops.len() >= 2 && down_now.contains(&cur.hops[1]) {
-                                    let max_h = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
-                                    let fallback = if p.backup.as_ref().is_some_and(|bk| bk.hops.len() >= 2 && !down_now.contains(&bk.hops[1])) {
-                                        p.backup.clone()
-                                    } else if p.rule.objective == ObjectiveKind::MinLatency {
-                                        solve_color10_with_fallback(
-                                            &pruned_graph, cfg.probe.node_id, p.rule.endpoint,
-                                            max_h, p.rule.max_loss_ratio, true,
-                                        ).map(|(path, _)| path)
-                                    } else if p.rule.objective == ObjectiveKind::WidestPath {
-                                        solve_color20_widest_path(
-                                            &pruned_graph, cfg.probe.node_id, p.rule.endpoint,
-                                            max_h, p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw,
-                                        ).map(|w| w.path)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(bk) = fallback {
-                                        if bk.hops.len() >= 2 && !down_now.contains(&bk.hops[1])
-                                            && apply_failover_2pc(
-                                                &mut programmer, &backend_ctx, &cfg, p, &cur, &bk,
-                                                "fast_link_down_failover", mono_s, &mut events, &shipper, &mut verify_errors, &mut apply_errors,
-                                            )
-                                        {
-                                            events_gen = events_gen.wrapping_add(1);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
+                        let _ = apply_failovers_batch_2pc(
+                            &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
+                            "fast_link_down_failover", mono_s, &mut events, &shipper,
+                            &mut verify_errors, &mut apply_errors, &mut events_gen,
+                        );
+                        sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         // Urgent LSA ONLY on UP->DOWN transitions, with per-peer exponential damping,
                         // and NEVER clearing LINK_DOWN flags of other peers (Mythos M6!).
                         if !newly_down.is_empty() && !last_local_entries.is_empty() {
@@ -2060,7 +2035,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
                     let mut sbfd_pri_failed_vec = vec![false; policies.len()];
                     for sess in &sbfd_handles {
-                        let pf = sess.state.lock().unwrap().primary_failed;
+                        let pf = sess.state.lock().unwrap_or_else(|e| e.into_inner()).primary_failed;
                         for &pidx in &sess.policy_indices {
                             if pidx < sbfd_pri_failed_vec.len() {
                                 sbfd_pri_failed_vec[pidx] = pf;
@@ -2106,9 +2081,18 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             policy_specs,
                             sbfd_pri_failed: sbfd_pri_failed_vec.clone(),
                         };
-                        if let Err(std::sync::mpsc::TrySendError::Full(r)) = ctx_tx.try_send(req) {
-                            pending_reset_nodes = r.reset_nodes;
-                            compute_offload_drops += 1;
+                        match ctx_tx.try_send(req) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(r)) => {
+                                pending_reset_nodes = r.reset_nodes;
+                                compute_offload_drops += 1;
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(r)) => {
+                                pending_reset_nodes = r.reset_nodes;
+                                eprintln!("WARN te-compute worker disconnected; falling back to inline compute");
+                                compute_tx_opt = None;
+                                compute_rx_opt = None;
+                            }
                         }
                     } else {
                         for nid in pending_reset_nodes.drain(..) {
@@ -2562,28 +2546,10 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                                     .await;
                             }
                         }
-                        for peer_id in nudge_peers {
-                            if let Some(adj) = adj_map.get(&peer_id) {
-                                let seq = tx_seq.entry(peer_id).or_insert(0);
-                                *seq += 1;
-                                let pkt = ProbePacket {
-                                    flags: 0,
-                                    src: cfg.probe.node_id,
-                                    dst: adj.peer_id,
-                                    boot_epoch,
-                                    seq: *seq,
-                                    tx_mono_raw_ns: mono_raw_ns(),
-                                    echo_peer_epoch: 0,
-                                    echo_seq: 0,
-                                    echo_dwell_ns: 0,
-                                };
-                                if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                                    let _ = adj_sockets[&peer_id]
-                                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                                        .await;
-                                }
-                            }
-                        }
+                        send_wg_nudges(
+                            nudge_peers, &adj_map, &adj_sockets, &mut tx_seq,
+                            cfg.probe.node_id, boot_epoch, &my_auth_key,
+                        ).await;
                     }
 
                     timings_us.netlink = t_nl_start.elapsed().as_micros() as u64;
@@ -2620,7 +2586,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     let now_u_m = mono_raw_ns().max(0) as u64;
                     let mut sbfd_snaps: Vec<SbfdMetricsSnapshot> = Vec::new();
                     for s in &sbfd_handles {
-                        let st = s.state.lock().unwrap();
+                        let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                         for &pidx in &s.policy_indices {
                             sbfd_snaps.push(SbfdMetricsSnapshot {
                                 enabled: true,
@@ -2714,7 +2680,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         wg_netlink_errors: wg_nat.netlink_errors,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
-                    api_cache.write().unwrap().publish(ApiSnapshot {
+                    api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {
                         generation: 0,
                         events_gen,
                         telemetry: tel,
