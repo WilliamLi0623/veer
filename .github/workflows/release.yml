@@ -410,6 +410,8 @@ jobs:
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
           RELEASE_APK_PRIVATE_KEY: ${{ secrets.RELEASE_APK_PRIVATE_KEY }}
           RELEASE_APK_PASSPHRASE: ${{ secrets.RELEASE_APK_PASSPHRASE }}
+          PAGES_SITE_URL: ${{ vars.PAGES_SITE_URL }}
+          PAGES_CNAME: ${{ vars.PAGES_CNAME }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -419,21 +421,52 @@ jobs:
           else
             ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           fi
+          cname="${PAGES_CNAME:-}"
+          cname="${cname#https://}"
+          cname="${cname#http://}"
+          cname="${cname%%/*}"
+          cname="$(printf '%s' "$cname" | tr -d '[:space:]')"
+          if [[ -n "${PAGES_SITE_URL:-}" ]]; then
+            site_url="${PAGES_SITE_URL%/}"
+          elif [[ -n "$cname" ]]; then
+            site_url="https://${cname}"
+          else
+            owner_lower="$(printf '%s' "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+            repo_name="${GITHUB_REPOSITORY#*/}"
+            if [[ "${repo_name,,}" == "${owner_lower}.github.io" ]]; then
+              site_url="https://${owner_lower}.github.io"
+            else
+              site_url="https://${owner_lower}.github.io/${repo_name}"
+            fi
+          fi
+          echo "Resolved Pages site URL: ${site_url} (CNAME: ${cname:-<none>})"
+          printf 'RESOLVED_SITE_URL=%s\n' "$site_url" >> "$GITHUB_ENV"
+          printf 'RESOLVED_CNAME=%s\n' "$cname" >> "$GITHUB_ENV"
           chmod +x packaging/scripts/build-pages-repo.sh
-          ./packaging/scripts/build-pages-repo.sh \
+          PAGES_CNAME="$cname" ./packaging/scripts/build-pages-repo.sh \
             release-dist \
             packaging/keys \
             _site \
-            "https://williamli0623.github.io/veer" \
+            "$site_url" \
             "$ver"
 
       - name: Verify arm64 metadata & GPG signatures on host
         run: |
           set -euo pipefail
+          test -s _site/index.html
+          grep -Fq "${RESOLVED_SITE_URL}/veer-release.asc" _site/index.html
+          if [[ -n "${RESOLVED_CNAME:-}" ]]; then
+            grep -Fxq "${RESOLVED_CNAME}" _site/CNAME
+          else
+            test ! -e _site/CNAME
+          fi
           test -s _site/apt/dists/stable/main/binary-arm64/Packages.gz
           test -s _site/rpm/aarch64/repodata/repomd.xml.asc
           test -s _site/apk/aarch64/APKINDEX.tar.gz
           test -s _site/arch/aarch64/veer.db.sig
+          for arch in x86_64 aarch64; do
+            tar -tzf "_site/apk/${arch}/APKINDEX.tar.gz" | grep -qx '\.SIGN\.RSA\.veer-release\.rsa\.pub'
+          done
           export GNUPGHOME="$(mktemp -d)"
           trap 'rm -rf "$GNUPGHOME"' EXIT
           gpg --batch --import _site/veer-release.asc
@@ -505,13 +538,15 @@ jobs:
             pacman-key --init
             pacman-key --add /tmp/veer-release.asc
             pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
-            cat >> /etc/pacman.conf <<EOF
+            cat > /tmp/veer-pacman.conf <<EOF
+          [options]
+          Architecture = auto
 
           [veer]
           SigLevel = Required DatabaseRequired
           Server = http://127.0.0.1:18080/arch/\$arch
           EOF
-            pacman -Sy --noconfirm veer/veer
+            pacman --config /tmp/veer-pacman.conf -Sy --noconfirm veer/veer
             te-agent --help >/dev/null
             echo "PACMAN_REPO_OK"
           '

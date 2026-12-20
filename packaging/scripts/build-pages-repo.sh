@@ -12,6 +12,8 @@
 # Required env:
 #   RELEASE_GPG_PRIVATE_KEY, RELEASE_GPG_PASSPHRASE,
 #   RELEASE_APK_PRIVATE_KEY, RELEASE_APK_PASSPHRASE
+# Optional env:
+#   PAGES_CNAME (custom domain written to <site>/CNAME when non-empty)
 set -euo pipefail
 
 if [[ $# -ne 5 ]]; then
@@ -77,6 +79,15 @@ umask 022
 rm -rf "$SITE_DIR"
 mkdir -p "$SITE_DIR"
 touch "${SITE_DIR}/.nojekyll"
+if [[ -n "${PAGES_CNAME:-}" ]]; then
+  cname_clean="${PAGES_CNAME#https://}"
+  cname_clean="${cname_clean#http://}"
+  cname_clean="${cname_clean%%/*}"
+  cname_clean="$(printf '%s' "$cname_clean" | tr -d '[:space:]')"
+  if [[ -n "$cname_clean" ]]; then
+    printf '%s\n' "$cname_clean" > "${SITE_DIR}/CNAME"
+  fi
+fi
 cp "${KEYS_DIR}/veer-release.asc" "${SITE_DIR}/veer-release.asc"
 cp "${KEYS_DIR}/veer-release.rsa.pub" "${SITE_DIR}/veer-release.rsa.pub"
 if [[ -f "${DIST_DIR}/SHA256SUMS" ]]; then
@@ -137,6 +148,7 @@ done
 # 3) Alpine APK repository (abuild-signed APKINDEX.tar.gz)
 # ---------------------------------------------------------------------------
 echo "=== Building Alpine APK repository ==="
+HOST_UID_GID="$(id -u):$(id -g)"
 for arch in x86_64 aarch64; do
   mkdir -p "${SITE_DIR}/apk/${arch}"
   cp "${DIST_DIR}"/*"${arch}"*.apk "${SITE_DIR}/apk/${arch}/"
@@ -146,9 +158,11 @@ for arch in x86_64 aarch64; do
     -v "${TMP_ROOT}/apkkeys:/signkeys:ro" \
     alpine:3.21 sh -eu -c "
       apk add --no-cache abuild >/dev/null
+      cp /signkeys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
       cd /repo
       apk index --rewrite-arch '${arch}' -o APKINDEX.tar.gz *.apk
-      abuild-sign -k /signkeys/veer-release.rsa APKINDEX.tar.gz
+      abuild-sign -k /signkeys/veer-release.rsa -p /signkeys/veer-release.rsa.pub APKINDEX.tar.gz
+      chown '${HOST_UID_GID}' APKINDEX.tar.gz
       chmod 644 APKINDEX.tar.gz
     "
 done
@@ -169,6 +183,7 @@ for arch in x86_64 aarch64; do
       rm -f veer.db veer.files
       cp veer.db.tar.gz veer.db
       cp veer.files.tar.gz veer.files
+      chown '${HOST_UID_GID}' veer.db.tar.gz veer.files.tar.gz veer.db veer.files
       chmod 644 veer.db.tar.gz veer.files.tar.gz veer.db veer.files
     "
   for db in veer.db.tar.gz veer.files.tar.gz; do
@@ -216,7 +231,8 @@ cat > "${SITE_DIR}/index.html" <<HTML
   </ul>
 
   <h2>Debian / Ubuntu (APT)</h2>
-  <pre><code>curl -fsSL ${SITE_URL}/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc &gt;/dev/null
+  <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL ${SITE_URL}/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc &gt;/dev/null
 sudo tee /etc/apt/sources.list.d/veer.sources &gt;/dev/null &lt;&lt;'EOF'
 Types: deb
 URIs: ${SITE_URL}/apt
