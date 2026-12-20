@@ -406,6 +406,8 @@ show_snapshot() {
   local label="$1"
   local underlay_rtt vrf_rtt
   underlay_rtt="$(ip netns exec "$NS_A" ping -q -c 3 -i 0.1 -W 1 10.98.12.2 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || echo "n/a")"
+  # Warm ARP/NDP cache on the current SRv6 path so avg RTT reflects forwarding, not first-packet resolution.
+  ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1 -c 1 -W 1 10.99.2.1 >/dev/null 2>&1 || true
   vrf_rtt="$(ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1 -q -c 3 -i 0.1 -W 1 10.99.2.1 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || true)"
   if [[ -z "$vrf_rtt" ]]; then
     vrf_rtt="$(ip netns exec "$NS_A" ping -I vrf-c10 -q -c 3 -i 0.1 -W 1 10.99.2.1 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || echo "n/a")"

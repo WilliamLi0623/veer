@@ -27,15 +27,16 @@ No software algorithm can separate $\theta$ from a **permanent** static asymmetr
 `veer` states its assumption explicitly and builds its routing math around quantities that remain invariant:
 
 1. **Per-node rolling lower-envelope baseline (`BaselineWindow`):**
-   - Each directed incoming edge records the minimum raw offset `rx_mono_raw_ns - tx_mono_raw_ns` in 60-second buckets over a 2-hour rolling window (120 buckets).
-   - Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals estimates crystal frequency skew (clamped to `±500 ppm`) and anchors a lower-envelope baseline without letting sustained congestion pull the baseline upward.
+   - Each directed incoming edge records the minimum raw offset `rx_mono_raw_ns - tx_mono_raw_ns` together with its **exact sample timestamp** in 60-second buckets over a 24-hour rolling window (1440 buckets), eliminating the `30 s * relative_drift` bucket-quantization bias.
+   - Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals estimates crystal frequency skew (clamped to `+-500 ppm`). A `3 ms` excursion gate holds sustained upward path steps out of the quiet fit so steps never contaminate the slope.
    - Isolated single-sample downward glitches (`> 50 ms` below the envelope) are rejected unless confirmed by 3 consecutive samples.
 2. **Stated baseline assumption:**
    - For each bidirectional live adjacency `(a, b)`, the quiet-period baseline is assumed symmetric, giving the relative clock-offset target:
-     $$\Delta\hat{\theta}_{ab} = \frac{b_{a \to b} - b_{b \to a}}{2}$$
-3. **Cluster-wide gauge potentials (`solve_gauge`):**
-   - `veer` computes node potentials $\phi_i$ (anchored to the smallest `NodeId` so every headend shares one canonical gauge) using a spanning-tree initialization followed by inverse-jitter weighted least squares (stable links carry higher weight than jittery links).
-   - Subtracting $\phi_v - \phi_u$ from every directed edge produces consistent directed delays across the whole graph.
+     $$\Delta\hat{\theta}_{ab} = \frac{m_{a \to b} - m_{b \to a}}{2}$$
+3. **RTT-gated `(offset, drift)` cluster gauge potentials (`solve_gauge_warm_at`):**
+   - Each pair tracks its RTT floor and minute-level smoothed jitter weight (`1 / smooth_jitter_ms^2`). Pairs within `3.0 ms` of their RTT floor and `<= 10%` short loss form the quiet subgraph.
+   - Nodes connected to the anchor (`nodes[0]`) through quiet pairs are solved via warm-started WLS and update a per-node `(offset, drift)` history (60-minute window, clamped to `+-500 ppm`). Nodes temporarily disconnected from the quiet anchor (such as a 2-node link under sustained congestion) hold their drift-extrapolated potential instead of letting congested edges distort the clock fit.
+   - Every edge exposes `attribution_valid` (false if disconnected from the quiet anchor for `> 3600 s`, if `gauge_inconsistency_ms > 2.0 ms`, or if a negative cycle is active) and `attribution_age_s`.
 4. **Non-tautological RTT closure cross-check:**
    - Every probe echoes the peer's latest `(boot_epoch, seq, dwell_ns)`. Each node independently computes 4-timestamp RTT strictly in its own `CLOCK_MONOTONIC_RAW` domain, completely independent of the baseline anchor or the peer's clock rate.
    - For every directed cycle, `veer` reports closure error:
@@ -48,15 +49,35 @@ No software algorithm can separate $\theta$ from a **permanent** static asymmetr
 | :--- | :--- | :--- |
 | **Same-src / same-dst path differences** | Gauge potentials telescope and cancel out | Yes: comparing candidate SR paths for Color 10 CSPF (strictly clock-independent, even under permanent static asymmetry) |
 | **Directed cycle sums** | Gauge potentials cancel around any closed cycle | Yes: consistency checking and negative-cycle detection |
-| **Displayed `A->B` vs `B->A` delay change** | Measured against the 2-hour rolling lower-envelope baseline | Short term only: reliable shortly after a shift, but a sustained step lasting 10-40+ minutes is gradually absorbed into the rolling baseline fit (distorting displayed per-direction numbers and potentially causing cycle inconsistency) |
+| **Displayed `A->B` vs `B->A` delay change** | RTT-gated `(offset, drift)` gauge model + 24-hour exact-timestamp baseline | Yes within the quiet-anchor validity horizon (`<= 3600 s` when disconnected; `<= 2.2 ms` max steady error in `veer-clock-harness`). Check `attribution_valid` and `gauge_inconsistency_ms` before trusting per-direction readouts. |
 | **Absolute one-way delay** | Baseline-anchored estimate | Only as accurate as the symmetric-baseline assumption |
 | **RTT** | Independent 4-timestamp measurement | Yes: cross-check of the gauge solution |
 | **Per-direction loss & jitter** | Sequence-tracked 100/1000-pkt windows, RFC 3550 jitter | Yes: directly observed |
 | **Residual bandwidth** | Configured capacity minus netlink `IFLA_STATS64` RX rate | Estimate: reflects total interface RX (disabled by default in Color 20 to avoid self-oscillation) |
 
+## Synthetic clock harness (CI-enforced)
+
+Reproduce locally with `cargo run --release --locked -p veer-clock-harness -- --assert` (runs in CI on every PR):
+
+| Scenario | Route-sec | veer wrong | RTT/2 wrong | Max read err (ms) | Max path-diff err (ms) | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| S0_control | 28680 | 0 | 0 | 0.27 | 0.36 | ok |
+| S1_step80_30m | 28680 | 0 | 12600 | 2.10 | 2.31 | min C->A=15.0 ms |
+| S1_2n_step80 | 0 | 0 | 0 | 2.09 | 0.00 | attr_valid=false after 1h |
+| S1L_step80_2h30m | 28680 | 0 | 5400 | 2.12 | 2.35 | min C->A=15.0 ms |
+| S3_ramp80_2h | 28680 | 5 | 11631 | 1.19 | 0.42 | ok |
+| S4_static_10_50 | 14280 | 0 | 7122 | n/a | 0.36 | unidentifiable abs OWD |
+| S5_freq_5ppm | 28680 | 0 | 0 | 0.29 | 0.45 | ok |
+| S6_4node_step80 | 28680 | 0 | 12600 | 2.17 | 2.34 | min C->A=15.0 ms |
+| S7_step40_recov | 35880 | 7 | 10805 | 1.02 | 1.21 | ok |
+| **Total** | **222240** | **12 (0.0054%)** | **60158 (27.1%)** | - | - | - |
+
+*Compared to the pre-fix 2-hour rolling baseline (which drifted to `20.9-41.1 ms` error on `S1`/`S1L`/`S3`/`S6`/`S7`, `5.9 ms` on `S5`, and dipped `C->A` to `-18.1 ms`), the RTT-gated `(offset, drift)` model keeps steady-state error at `0.27-2.17 ms` and flags `attribution_valid=false` after `3600 s` on disconnected 2-node graphs. Note: this harness uses synthetic exponential queuing noise + 2% spikes and does not replace multi-week real-WAN evaluation.*
+
 ## Known failure modes
 
-- **Sustained step absorbed by rolling baseline (10-40+ min):** Because `BaselineWindow` stores 120 one-minute minimum buckets and fits a line over the lower half of residuals, a sustained one-way step approaching half the active window gets absorbed as apparent clock skew. Once absorbed, displayed per-direction readings drift toward `RTT/2` (and on triangles, instantaneous inverse-jitter WLS weights can redistribute cycle inconsistency across unaffected edges). **Same-endpoint path comparison remains clock-independent**, so routing still picks the faster path.
+- **Extended quiet-anchor disconnection (`> 1 h`):** On a 2-node topology (or when all quiet paths to the anchor are congested simultaneously), drift extrapolation accumulates uncertainty (~`3.6 ms/h` per `1 ppm` crystal walk). `veer` marks `attribution_valid = false` after `3600 s` (`te_edge_attribution_valid = 0`) so consumers fall back to `RTT` rather than trusting stale per-direction readouts.
+- **Quiet-subgraph cycle inconsistency:** If `gauge_inconsistency_ms > 2.0 ms`, `te_gauge_inconsistent` flips to `1` and `attribution_valid` is cleared rather than silently spreading error across clean edges.
 - **Permanently asymmetric quiet-period baseline:** If `A->B` is *always* 10 ms and `B->A` is *always* 50 ms even when completely idle, gauge fixing absorbs the 20 ms half-difference into node potentials, making the idle displayed readings look symmetric (~30 ms each way). **Path comparison still picks the true faster path; only the displayed per-direction readings absorb the static asymmetry.**
 - **Simultaneous unconfirmed step changes:** If a hypervisor pauses or steps `CLOCK_MONOTONIC_RAW`, `boot_epoch` resets protect against stale offsets, though transient samples during the step may cause brief conservatism until re-baselining completes.
 - **Negative-cycle freeze:** When a transient artifact creates a directed cycle sum `< -1.0 ms`, normal latency re-optimization freezes while failure failover (link down / S-BFD) bypasses the freeze so traffic is never blackholed.

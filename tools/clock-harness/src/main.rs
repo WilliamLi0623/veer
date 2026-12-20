@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Deterministic synthetic clock evaluation harness for `veer`'s measurement core.
+//! Exercises `IncomingEdgeStats`, `solve_gauge_warm_at`, and `solve_color10_with_fallback`
+//! across 9 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
+//! recovery, 2-node attribution expiry, 4-node full mesh) and compares against RTT/2.
+
+use std::collections::BTreeMap;
+use te_common::{EdgeKey, NodeId};
+use te_cspf::{solve_color10_with_fallback, GraphEdge, TopologyGraph};
+use te_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
+use te_probe::stats::IncomingEdgeStats;
+
+#[derive(Clone, Copy)]
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn uniform(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn exp_ms(&mut self, mean_ms: f64) -> f64 {
+        let u = self.uniform().max(1e-12);
+        -mean_ms * u.ln()
+    }
+}
+
+struct ScenarioDef {
+    name: &'static str,
+    nodes: usize,
+    duration_s: u64,
+    step_at_s: u64,
+    kind: ScenarioKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScenarioKind {
+    Control,
+    StepBA80,
+    SlowRampBA80,
+    StaticAsym10_50,
+    FreqShiftB5ppm,
+    StepBA40Recover,
+}
+
+struct ScenarioResult {
+    name: &'static str,
+    route_secs: u64,
+    veer_wrong: u64,
+    rtt2_wrong: u64,
+    max_read_err_ms: f64,
+    min_clean_edge_ms: f64,
+    max_path_diff_err_ms: f64,
+    attr_expired_after_1h: Option<bool>,
+}
+
+fn true_delay_ms(kind: ScenarioKind, u: u16, v: u16, t_s: u64, step_at_s: u64) -> f64 {
+    let base = match (u, v) {
+        (1, 2) | (2, 1) => 20.0,
+        (1, 3) | (3, 1) => 15.0,
+        (2, 3) | (3, 2) => 15.0,
+        (1, 4) | (4, 1) => 25.0,
+        (2, 4) | (4, 2) => 25.0,
+        (3, 4) | (4, 3) => 22.0,
+        _ => 20.0,
+    };
+    match kind {
+        ScenarioKind::Control | ScenarioKind::FreqShiftB5ppm => base,
+        ScenarioKind::StepBA80 => {
+            if u == 2 && v == 1 && t_s >= step_at_s {
+                base + 80.0
+            } else {
+                base
+            }
+        }
+        ScenarioKind::SlowRampBA80 => {
+            if u == 2 && v == 1 && t_s >= step_at_s {
+                let prog = ((t_s - step_at_s) as f64 / 7200.0).min(1.0);
+                base + 80.0 * prog
+            } else {
+                base
+            }
+        }
+        ScenarioKind::StaticAsym10_50 => match (u, v) {
+            (1, 2) => 10.0,
+            (2, 1) => 50.0,
+            _ => base,
+        },
+        ScenarioKind::StepBA40Recover => {
+            if u == 2 && v == 1 && t_s >= step_at_s && t_s < step_at_s + 10_800 {
+                base + 40.0
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn node_clock_ns(kind: ScenarioKind, node: u16, true_t_s: f64, step_at_s: u64) -> i64 {
+    let base_offset_s = match node {
+        1 => 10.0,
+        2 => 10.75,
+        3 => 9.10,
+        4 => 11.40,
+        _ => 10.0,
+    };
+    let drift_ppm = match node {
+        1 => 12.0,
+        2 => -8.0,
+        3 => 30.0,
+        4 => -21.0,
+        _ => 0.0,
+    };
+    let extra_s = if kind == ScenarioKind::FreqShiftB5ppm && node == 2 && true_t_s >= step_at_s as f64 {
+        (true_t_s - step_at_s as f64) * 5e-6
+    } else {
+        0.0
+    };
+    ((true_t_s + base_offset_s + true_t_s * drift_ppm * 1e-6 + extra_s) * 1e9).round() as i64
+}
+
+fn true_best_delay(delays: &BTreeMap<(u16, u16), f64>, src: u16, dst: u16, n: usize) -> f64 {
+    let mut best = *delays.get(&(src, dst)).unwrap_or(&f64::INFINITY);
+    for mid in 1..=n as u16 {
+        if mid != src && mid != dst {
+            if let (Some(&d1), Some(&d2)) = (delays.get(&(src, mid)), delays.get(&(mid, dst))) {
+                if d1 + d2 < best {
+                    best = d1 + d2;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn path_true_delay(delays: &BTreeMap<(u16, u16), f64>, hops: &[NodeId]) -> f64 {
+    let mut s = 0.0;
+    for w in hops.windows(2) {
+        s += delays[&(w[0].get(), w[1].get())];
+    }
+    s
+}
+
+fn run_scenario(def: &ScenarioDef, seed: u64) -> ScenarioResult {
+    let mut rng = Rng(seed);
+    let mut stats: BTreeMap<EdgeKey, IncomingEdgeStats> = BTreeMap::new();
+    let mut edges_list = Vec::new();
+    for u in 1..=def.nodes as u16 {
+        for v in 1..=def.nodes as u16 {
+            if u != v {
+                let k = EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap());
+                stats.insert(k, IncomingEdgeStats::new(0.2, 200));
+                edges_list.push((u, v, k));
+            }
+        }
+    }
+    let mut warm = GaugeWarmState::default();
+    let mut seqs: BTreeMap<EdgeKey, u64> = BTreeMap::new();
+    let mut route_secs = 0u64;
+    let mut veer_wrong = 0u64;
+    let mut rtt2_wrong = 0u64;
+    let mut max_read_err_ms = 0.0f64;
+    let mut min_clean_edge_ms = f64::INFINITY;
+    let mut max_path_diff_err_ms = 0.0f64;
+    let mut saw_attr_expired = false;
+
+    let probes_per_sec = 5u64;
+    for t_s in 0..def.duration_s {
+        let mut true_map = BTreeMap::new();
+        for &(u, v, k) in &edges_list {
+            let td = true_delay_ms(def.kind, u, v, t_s, def.step_at_s);
+            true_map.insert((u, v), td);
+            let st = stats.get_mut(&k).unwrap();
+            for p in 0..probes_per_sec {
+                let t_tx_s = t_s as f64 + (p as f64) * 0.2;
+                let spike = if rng.uniform() < 0.02 {
+                    10.0 + rng.uniform() * 10.0
+                } else {
+                    0.0
+                };
+                let noise_ms = rng.exp_ms(0.5) + spike;
+                let t_rx_s = t_tx_s + (td + noise_ms) / 1000.0;
+                let tx_ns = node_clock_ns(def.kind, u, t_tx_s, def.step_at_s);
+                let rx_ns = node_clock_ns(def.kind, v, t_rx_s, def.step_at_s);
+                let s = seqs.entry(k).or_insert(0);
+                *s += 1;
+                st.record_probe(1, *s, tx_ns, rx_ns, 1, 0, 0, 0);
+            }
+            let tick_ns = node_clock_ns(def.kind, v, (t_s + 1) as f64, def.step_at_s);
+            st.tick_1s(tick_ns);
+        }
+
+        // Warm-up first 15 s before scoring.
+        let anchor_now_ns = node_clock_ns(def.kind, 1, (t_s + 1) as f64, def.step_at_s);
+        let mut obs = BTreeMap::new();
+        for &(_u, v, k) in &edges_list {
+            let v_now_ns = node_clock_ns(def.kind, v, (t_s + 1) as f64, def.step_at_s);
+            if let Some(sn) = stats[&k].snapshot(v_now_ns) {
+                obs.insert(
+                    k,
+                    DirectedObservation {
+                        raw_offset_ns: sn.raw_offset_ns,
+                        baseline_offset_ns: sn.baseline_offset_ns,
+                        p95_offset_ns: sn.p95_offset_ns,
+                        jitter_ms: sn.jitter_ms,
+                        loss_short: sn.loss_short,
+                        loss_long: sn.loss_long,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: sn.link_down,
+                    },
+                );
+            }
+        }
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns) else {
+            continue;
+        };
+
+        if t_s < 60 {
+            continue;
+        }
+        let in_step_transient = match def.kind {
+            ScenarioKind::StepBA80 => t_s >= def.step_at_s && t_s < def.step_at_s + 15,
+            ScenarioKind::StepBA40Recover => {
+                (t_s >= def.step_at_s && t_s < def.step_at_s + 15)
+                    || (t_s >= def.step_at_s + 10_800 && t_s < def.step_at_s + 10_815)
+            }
+            _ => false,
+        };
+
+        let mut g_veer = TopologyGraph::new();
+        let mut g_rtt2 = TopologyGraph::new();
+        for (&k, e) in &sol.edges {
+            let td = true_map[&(k.src.get(), k.dst.get())];
+            if def.kind != ScenarioKind::StaticAsym10_50 && !in_step_transient {
+                let err = (e.delay_ms - td).abs();
+                if err > max_read_err_ms {
+                    max_read_err_ms = err;
+                }
+            }
+            if def.kind == ScenarioKind::StepBA80
+                && def.nodes >= 3
+                && k.src.get() == 3
+                && k.dst.get() == 1
+                && e.delay_ms < min_clean_edge_ms
+            {
+                min_clean_edge_ms = e.delay_ms;
+            }
+            if def.nodes == 2
+                && def.kind == ScenarioKind::StepBA80
+                && t_s > def.step_at_s + 3700
+                && !e.attribution_valid
+            {
+                saw_attr_expired = true;
+            }
+            g_veer.insert_edge(
+                k.src,
+                k.dst,
+                GraphEdge {
+                    delay_ms: e.delay_ms,
+                    jitter_ms: e.jitter_ms,
+                    loss_ratio: e.loss_long,
+                    rtt_ms: e.rtt_ms.unwrap_or(0.0),
+                    capacity_mbps: e.capacity_mbps,
+                    residual_mbps: e.residual_mbps,
+                    effective_mtu: e.effective_mtu,
+                    mtu_verified: e.mtu_verified,
+                    link_down: e.link_down,
+                },
+            );
+            g_rtt2.insert_edge(
+                k.src,
+                k.dst,
+                GraphEdge {
+                    delay_ms: e.rtt_ms.unwrap_or(0.0) / 2.0,
+                    jitter_ms: e.jitter_ms,
+                    loss_ratio: e.loss_long,
+                    rtt_ms: e.rtt_ms.unwrap_or(0.0),
+                    capacity_mbps: e.capacity_mbps,
+                    residual_mbps: e.residual_mbps,
+                    effective_mtu: e.effective_mtu,
+                    mtu_verified: e.mtu_verified,
+                    link_down: e.link_down,
+                },
+            );
+        }
+
+        if def.nodes >= 3 && !in_step_transient {
+            // Check path-difference gauge invariance between B->A direct vs B->C->A.
+            let k_ba = EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(1).unwrap());
+            let k_bc = EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap());
+            let k_ca = EdgeKey::new(NodeId::new(3).unwrap(), NodeId::new(1).unwrap());
+            if let (Some(e_ba), Some(e_bc), Some(e_ca)) =
+                (sol.edges.get(&k_ba), sol.edges.get(&k_bc), sol.edges.get(&k_ca))
+            {
+                let est_diff = e_ba.delay_ms - (e_bc.delay_ms + e_ca.delay_ms);
+                let tru_diff = true_map[&(2, 1)] - (true_map[&(2, 3)] + true_map[&(3, 1)]);
+                let err = (est_diff - tru_diff).abs();
+                if err > max_path_diff_err_ms {
+                    max_path_diff_err_ms = err;
+                }
+            }
+        }
+
+        if def.nodes >= 3 {
+            let n1 = NodeId::new(1).unwrap();
+            let n2 = NodeId::new(2).unwrap();
+            for (src, dst) in [(n1, n2), (n2, n1)] {
+                let opt = true_best_delay(&true_map, src.get(), dst.get(), def.nodes);
+                route_secs += 1;
+                if let Some((p, _)) = solve_color10_with_fallback(&g_veer, src, dst, 5, 0.5, false) {
+                    if path_true_delay(&true_map, &p.hops) > opt + 0.5 {
+                        veer_wrong += 1;
+                    }
+                } else {
+                    veer_wrong += 1;
+                }
+                if let Some((p, _)) = solve_color10_with_fallback(&g_rtt2, src, dst, 5, 0.5, false) {
+                    if path_true_delay(&true_map, &p.hops) > opt + 0.5 {
+                        rtt2_wrong += 1;
+                    }
+                } else {
+                    rtt2_wrong += 1;
+                }
+            }
+        }
+    }
+
+    let attr_expired_after_1h = if def.nodes == 2 && def.kind == ScenarioKind::StepBA80 {
+        Some(saw_attr_expired)
+    } else {
+        None
+    };
+
+    ScenarioResult {
+        name: def.name,
+        route_secs,
+        veer_wrong,
+        rtt2_wrong,
+        max_read_err_ms,
+        min_clean_edge_ms,
+        max_path_diff_err_ms,
+        attr_expired_after_1h,
+    }
+}
+
+fn main() {
+    let enforce = std::env::args().any(|a| a == "--assert");
+    let scenarios = [
+        ScenarioDef { name: "S0_control",       nodes: 3, duration_s: 14_400, step_at_s: 14_400, kind: ScenarioKind::Control },
+        ScenarioDef { name: "S1_step80_30m",    nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
+        ScenarioDef { name: "S1_2n_step80",     nodes: 2, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
+        ScenarioDef { name: "S1L_step80_2h30m", nodes: 3, duration_s: 14_400, step_at_s:  9_000, kind: ScenarioKind::StepBA80 },
+        ScenarioDef { name: "S3_ramp80_2h",     nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::SlowRampBA80 },
+        ScenarioDef { name: "S4_static_10_50",  nodes: 3, duration_s:  7_200, step_at_s:      0, kind: ScenarioKind::StaticAsym10_50 },
+        ScenarioDef { name: "S5_freq_5ppm",     nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::FreqShiftB5ppm },
+        ScenarioDef { name: "S6_4node_step80",  nodes: 4, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
+        ScenarioDef { name: "S7_step40_recov",  nodes: 3, duration_s: 18_000, step_at_s:  1_800, kind: ScenarioKind::StepBA40Recover },
+    ];
+
+    println!("| Scenario | Route-sec | veer wrong | RTT/2 wrong | Max read err (ms) | Max path-diff err (ms) | Notes |");
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |");
+    let mut tot_rs = 0u64;
+    let mut tot_vw = 0u64;
+    let mut tot_rw = 0u64;
+    let mut failures = Vec::new();
+
+    for (idx, sc) in scenarios.iter().enumerate() {
+        let r = run_scenario(sc, 0x5eed_c10c_0000_0001u64 + idx as u64);
+        tot_rs += r.route_secs;
+        tot_vw += r.veer_wrong;
+        tot_rw += r.rtt2_wrong;
+        let note = match r.attr_expired_after_1h {
+            Some(true) => "attr_valid=false after 1h".to_string(),
+            Some(false) => "MISSING attr expiry!".to_string(),
+            None if sc.kind == ScenarioKind::StaticAsym10_50 => "unidentifiable abs OWD".to_string(),
+            None if r.min_clean_edge_ms.is_finite() => format!("min C->A={:.1} ms", r.min_clean_edge_ms),
+            None => "ok".to_string(),
+        };
+        let err_str = if sc.kind == ScenarioKind::StaticAsym10_50 {
+            "n/a".to_string()
+        } else {
+            format!("{:.2}", r.max_read_err_ms)
+        };
+        println!(
+            "| {} | {} | {} | {} | {} | {:.2} | {} |",
+            r.name, r.route_secs, r.veer_wrong, r.rtt2_wrong, err_str, r.max_path_diff_err_ms, note
+        );
+
+        if enforce {
+            match sc.name {
+                "S0_control" if r.max_read_err_ms > 1.0 => {
+                    failures.push(format!("{} max_read_err_ms={:.2} > 1.0", r.name, r.max_read_err_ms));
+                }
+                "S1_step80_30m" | "S1L_step80_2h30m" | "S6_4node_step80" | "S7_step40_recov"
+                    if r.max_read_err_ms > 3.0 =>
+                {
+                    failures.push(format!("{} max_read_err_ms={:.2} > 3.0", r.name, r.max_read_err_ms));
+                }
+                "S1_2n_step80" => {
+                    if r.max_read_err_ms > 3.0 {
+                        failures.push(format!("{} max_read_err_ms={:.2} > 3.0", r.name, r.max_read_err_ms));
+                    }
+                    if r.attr_expired_after_1h != Some(true) {
+                        failures.push(format!("{} did not expire attribution_valid after 1h", r.name));
+                    }
+                }
+                "S3_ramp80_2h" if r.max_read_err_ms > 4.0 => {
+                    failures.push(format!("{} max_read_err_ms={:.2} > 4.0", r.name, r.max_read_err_ms));
+                }
+                "S5_freq_5ppm" if r.max_read_err_ms > 2.5 => {
+                    failures.push(format!("{} max_read_err_ms={:.2} > 2.5", r.name, r.max_read_err_ms));
+                }
+                _ => {}
+            }
+            if r.min_clean_edge_ms.is_finite() && r.min_clean_edge_ms < 10.0 {
+                failures.push(format!("{} C->A dipped to {:.2} ms (< 10.0)", r.name, r.min_clean_edge_ms));
+            }
+        }
+    }
+
+    let veer_pct = (tot_vw as f64 / tot_rs.max(1) as f64) * 100.0;
+    let rtt2_pct = (tot_rw as f64 / tot_rs.max(1) as f64) * 100.0;
+    println!(
+        "| **Total** | **{}** | **{} ({:.4}%)** | **{} ({:.1}%)** | - | - | - |",
+        tot_rs, tot_vw, veer_pct, tot_rw, rtt2_pct
+    );
+
+    if enforce {
+        if veer_pct >= 0.05 {
+            failures.push(format!("veer routing error rate {veer_pct:.4}% >= 0.05%"));
+        }
+        if rtt2_pct <= 20.0 {
+            failures.push(format!("sanity check: RTT/2 error rate {rtt2_pct:.1}% <= 20%"));
+        }
+        if !failures.is_empty() {
+            for f in &failures {
+                eprintln!("FAIL: {f}");
+            }
+            std::process::exit(1);
+        }
+        println!("CLOCK_HARNESS_ASSERT_OK");
+    }
+}

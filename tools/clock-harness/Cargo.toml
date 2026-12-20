@@ -1,0 +1,13 @@
+[package]
+name = "veer-clock-harness"
+description = "Deterministic synthetic clock and gauge evaluation harness for Veer."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+te-common.workspace = true
+te-cspf.workspace = true
+te-probe.workspace = true

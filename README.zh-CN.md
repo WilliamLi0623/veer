@@ -43,7 +43,7 @@ sudo ./demo/run.sh        # 自动创建 3 个隔离 netns，仅给 B -> A 加 +
 ```
 
 <p align="center">
-  <img src="docs/assets/demo-preview.svg" width="760" alt="早期 demo 运行的终端预览">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="sudo ./demo/run.sh 在 Linux 7.0.14 上的真实终端输出">
 </p>
 
 需要 **Linux `>= 6.12`** 并启用 SRv6 `next-csid`（**Debian 13**、**Fedora 41+**、**Arch Linux** 开箱即用；**Ubuntu 24.04** 默认 `6.8` 内核，需先装 `linux-generic-hwe-24.04`）。macOS / Windows 用户可使用 [`demo/lima.yaml`](demo/lima.yaml)。详见 [`demo/README.md`](demo/README.md)。
@@ -79,7 +79,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **同起止点路径时延差** | 节点势能在路径两端抵消 | 选路（严格与时钟无关，永久静态不对称下同样准确） |
 | **有向环路时延和** | 势能在闭环内抵消 | 一致性校验与负环检测 |
-| **显示的 `A->B` / `B->A` 变化量** | 相对 2 小时滚动下包络基线测量 | 台阶刚发生时可靠；若单向台阶持续 10-40 分钟以上，滚动基线会逐步吸收该台阶，导致显示的分解读数失真（不影响选路比较） |
+| **显示的 `A->B` / `B->A` 变化量** | RTT 门控 `(offset, drift)` 规范模型 + 24 小时精确时间戳基线 | 合成时钟回归测试中持续台阶下稳态最大误差 `<= 2.2 ms`；带显式 `attribution_valid` 有效期（脱离安静锚点超过 `1 h` 标记过期）与 `gauge_inconsistency_ms` 告警（`cargo run --release -p veer-clock-harness -- --assert`） |
 | **绝对单向时延** | 基于基线锚定的规范估计 | 精度取决于空闲基线是否对称 |
 | **RTT** | 独立 4 时间戳回显 | 对上述估计的非循环交叉校验 |
 | **丢包与抖动** | 分方向序列号与 RFC 3550 抖动 | 直接观测 |
@@ -121,7 +121,7 @@ flowchart LR
 - **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护（过期目标 Flex-Algo 路由撤回与 CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积（`v0.2.1`）**：`veerd` `~1.94 MiB`（`x86_64`，CI 门禁 `< 2.0 MiB`）/ `~1.57 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **极小静态体积（`v0.2.1`）**：`veerd` `~1.96 MiB`（`x86_64`，CI 门禁 `< 2.0 MiB`）/ `~1.57 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
 - **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则，有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口
 - **可观测性**：Prometheus 指标、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
 - **跨发行版打包**：签名 `deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明

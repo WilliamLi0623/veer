@@ -8,6 +8,7 @@ members = [
     "crates/te-ebpf",
     "crates/te-agent",
     "crates/te-rca",
+    "tools/clock-harness",
 ]
 
 [workspace.package]

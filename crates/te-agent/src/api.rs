@@ -1022,6 +1022,8 @@ mod tests {
                 effective_mtu: 1420,
                 mtu_verified: true,
                 link_down: false,
+                attribution_valid: true,
+                attribution_age_s: 0,
             },
         );
         let tel = TelemetrySnapshot {
@@ -1036,6 +1038,8 @@ mod tests {
                 cycles: vec![],
                 negative_cycle_detected: false,
                 negative_cycle_raw_detected: false,
+                gauge_inconsistency_ms: 0.0,
+                gauge_inconsistent: false,
             }),
             counters: Counters::default(),
         };

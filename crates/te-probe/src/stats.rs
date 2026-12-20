@@ -3,8 +3,10 @@ use std::collections::VecDeque;
 const SHORT_LOSS_WINDOW: usize = 100;
 const LONG_LOSS_WINDOW: usize = 1000;
 const BASELINE_BUCKET_NS: i64 = 60 * 1_000_000_000; // 60s buckets
-const BASELINE_BUCKETS: usize = 120; // 2-hour rolling lower envelope (mitigates C1!)
+const BASELINE_BUCKETS: usize = 1440; // 24-hour quiet lower-envelope horizon
 const MAX_OUTLIER_DROP_NS: i64 = 50_000_000; // reject sudden -50ms single-sample downward glitch
+const BASELINE_EXCURSION_NS: i64 = 3_000_000; // hold buckets >3ms above quiet fit out of slope fitting
+const MAX_CLOCK_DRIFT_NS_PER_S: f64 = 500_000.0; // +-500 ppm clamp
 
 /// 64-bit sliding anti-replay window for strictly monotonic u64 sequence numbers.
 #[derive(Debug, Default, Clone)]
@@ -53,19 +55,28 @@ impl ReplayWindow {
     }
 }
 
-/// 2-hour rolling minimum lower-envelope window with simple linear skew compensation
-/// (Paxson / Moon-Skelly-Towsley style) and single-sample negative outlier protection.
+#[derive(Debug, Clone, Copy)]
+struct MinBucket {
+    bucket_id: i64,
+    sample_ns: i64,
+    min_val_ns: i64,
+}
+
+/// 24-hour rolling minimum lower-envelope window with exact sample-timestamp linear skew
+/// regression (eliminating the 30 s * drift bucket-quantization bias) and excursion gating
+/// so sustained path delay steps do not contaminate the quiet clock-drift fit.
 ///
 /// NOTE: Without an external clock reference, static one-way asymmetry is fundamentally
 /// unidentifiable; this baseline assumes baseline symmetry across each bidirectional pair.
 /// Same-source/same-dest path differences and directed cycle sums remain strictly invariant.
 #[derive(Debug, Clone)]
 struct BaselineWindow {
-    buckets: VecDeque<(i64, i64)>, // (bucket_id, min_raw_offset_ns)
-    anchor_bucket: Option<i64>,
+    buckets: VecDeque<MinBucket>,
+    anchor_t_ns: Option<i64>,
     anchor_val: i64,
     pending_outlier: Option<(i64, u8)>,
-    // P0-6: Cached robust lower-envelope fit `(b0, v0, lslope, min_intercept)`.
+    in_excursion: bool,
+    // P0-6: Cached robust lower-envelope fit `(t0_ns, v0_ns, slope_ns_per_s, min_intercept_ns)`.
     cached_fit: Option<(i64, i64, f64, f64)>,
     dirty: bool,
 }
@@ -73,10 +84,11 @@ struct BaselineWindow {
 impl BaselineWindow {
     fn new() -> Self {
         Self {
-            buckets: VecDeque::with_capacity(BASELINE_BUCKETS + 1),
-            anchor_bucket: None,
+            buckets: VecDeque::with_capacity(64),
+            anchor_t_ns: None,
             anchor_val: 0,
             pending_outlier: None,
+            in_excursion: false,
             cached_fit: None,
             dirty: false,
         }
@@ -84,16 +96,18 @@ impl BaselineWindow {
 
     fn reset(&mut self) {
         self.buckets.clear();
-        self.anchor_bucket = None;
+        self.anchor_t_ns = None;
         self.anchor_val = 0;
         self.pending_outlier = None;
+        self.in_excursion = false;
         self.cached_fit = None;
         self.dirty = false;
     }
 
     fn record(&mut self, now_ns: i64, raw_offset_ns: i64) {
         let bucket = now_ns / BASELINE_BUCKET_NS;
-        if let Some(est) = self.estimate_at_cached(now_ns) {
+        let est_opt = self.estimate_at_cached(now_ns);
+        if let Some(est) = est_opt {
             // Reject isolated downward glitch > 50 ms unless confirmed by 3 consecutive samples.
             if raw_offset_ns < est.saturating_sub(MAX_OUTLIER_DROP_NS) {
                 match self.pending_outlier {
@@ -114,25 +128,46 @@ impl BaselineWindow {
             }
         }
 
-        if self.anchor_bucket.is_none() {
-            self.anchor_bucket = Some(bucket);
+        if self.anchor_t_ns.is_none() {
+            self.anchor_t_ns = Some(now_ns);
             self.anchor_val = raw_offset_ns;
         }
-        if let Some((last_b, min_v)) = self.buckets.back_mut() {
-            if *last_b == bucket {
-                if raw_offset_ns < *min_v {
-                    *min_v = raw_offset_ns;
+        if let Some(last) = self.buckets.back_mut() {
+            if last.bucket_id == bucket {
+                if raw_offset_ns < last.min_val_ns {
+                    last.min_val_ns = raw_offset_ns;
+                    last.sample_ns = now_ns;
+                    self.in_excursion = false;
                     self.dirty = true;
                 }
                 return;
             }
         }
-        self.buckets.push_back((bucket, raw_offset_ns));
+        // Change-point excursion gate: keep sustained upward steps out of the quiet fit.
+        if self.buckets.len() >= 4 {
+            if let Some(est) = self.estimate_at_cached(now_ns) {
+                let above_fit = raw_offset_ns.saturating_sub(est) > BASELINE_EXCURSION_NS;
+                let jumped_from_prev = self
+                    .buckets
+                    .back()
+                    .is_some_and(|prev| raw_offset_ns.saturating_sub(prev.min_val_ns) > BASELINE_EXCURSION_NS);
+                if above_fit && (self.in_excursion || jumped_from_prev) {
+                    self.in_excursion = true;
+                    return;
+                }
+                self.in_excursion = false;
+            }
+        }
+        self.buckets.push_back(MinBucket {
+            bucket_id: bucket,
+            sample_ns: now_ns,
+            min_val_ns: raw_offset_ns,
+        });
         while self.buckets.len() > BASELINE_BUCKETS {
             self.buckets.pop_front();
         }
-        while let Some((b, _)) = self.buckets.front() {
-            if bucket - *b >= BASELINE_BUCKETS as i64 {
+        while let Some(front) = self.buckets.front() {
+            if bucket - front.bucket_id >= BASELINE_BUCKETS as i64 {
                 self.buckets.pop_front();
             } else {
                 break;
@@ -145,17 +180,17 @@ impl BaselineWindow {
         if self.buckets.len() < 4 {
             return None;
         }
-        let b0 = self.anchor_bucket?;
+        let t0 = self.anchor_t_ns?;
         let v0 = self.anchor_val;
         let pts: Vec<(f64, f64)> = self
             .buckets
             .iter()
-            .map(|&(b, v)| ((b - b0) as f64, (v - v0) as f64))
+            .map(|b| ((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64))
             .collect();
         let mean_x = pts.iter().map(|(x, _)| *x).sum::<f64>() / pts.len() as f64;
         let mean_y = pts.iter().map(|(_, y)| *y).sum::<f64>() / pts.len() as f64;
         let var_x = pts.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>();
-        let slope = if var_x > 1e-9 {
+        let slope = if var_x > 1e-6 {
             let cov = pts
                 .iter()
                 .map(|(x, y)| (x - mean_x) * (y - mean_y))
@@ -174,12 +209,12 @@ impl BaselineWindow {
         let lx = lower.iter().map(|(x, _, _)| *x).sum::<f64>() / lower.len() as f64;
         let ly = lower.iter().map(|(_, y, _)| *y).sum::<f64>() / lower.len() as f64;
         let lvar = lower.iter().map(|(x, _, _)| (x - lx).powi(2)).sum::<f64>();
-        let lslope = if lvar > 1e-9 {
+        let lslope = if lvar > 1e-6 {
             let lcov = lower
                 .iter()
                 .map(|(x, y, _)| (x - lx) * (y - ly))
                 .sum::<f64>();
-            (lcov / lvar).clamp(-30_000_000.0, 30_000_000.0)
+            (lcov / lvar).clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
         } else {
             0.0
         };
@@ -187,13 +222,13 @@ impl BaselineWindow {
             .iter()
             .map(|(x, y, _)| y - lslope * x)
             .fold(f64::INFINITY, f64::min);
-        Some((b0, v0, lslope, min_intercept))
+        Some((t0, v0, lslope, min_intercept))
     }
 
     fn eval_fit(fit: (i64, i64, f64, f64), now_ns: i64) -> i64 {
-        let (b0, v0, lslope, min_intercept) = fit;
-        let x_now = (now_ns as f64 / BASELINE_BUCKET_NS as f64) - b0 as f64;
-        v0.saturating_add((min_intercept + lslope * x_now).round() as i64)
+        let (t0, v0, lslope, min_intercept) = fit;
+        let dt_s = (now_ns - t0) as f64 / 1e9;
+        v0.saturating_add((min_intercept + lslope * dt_s).round() as i64)
     }
 
     fn estimate_at_cached(&mut self, now_ns: i64) -> Option<i64> {
@@ -201,7 +236,7 @@ impl BaselineWindow {
             return None;
         }
         if self.buckets.len() < 4 {
-            return self.buckets.iter().map(|(_, v)| *v).min();
+            return self.buckets.iter().map(|b| b.min_val_ns).min();
         }
         if self.dirty || self.cached_fit.is_none() {
             self.cached_fit = self.recompute_fit();
@@ -216,7 +251,7 @@ impl BaselineWindow {
             return None;
         }
         if self.buckets.len() < 4 {
-            return self.buckets.iter().map(|(_, v)| *v).min();
+            return self.buckets.iter().map(|b| b.min_val_ns).min();
         }
         if !self.dirty {
             if let Some(fit) = self.cached_fit {

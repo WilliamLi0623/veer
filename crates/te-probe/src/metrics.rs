@@ -41,6 +41,8 @@ struct GraphJson {
     rss_bytes: u64,
     anchor_node: Option<u16>,
     negative_cycle: bool,
+    gauge_inconsistency_ms: f64,
+    gauge_inconsistent: bool,
     nodes: Vec<GraphNodeJson>,
     edges: Vec<GraphEdgeJson>,
     cycles: Vec<GraphCycleJson>,
@@ -71,6 +73,8 @@ struct GraphEdgeJson {
     effective_mtu: u16,
     mtu_verified: bool,
     link_down: bool,
+    attribution_valid: bool,
+    attribution_age_s: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -237,6 +241,26 @@ pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool
                 let _ = writeln!(out, "te_cycle_rtt_closure_error_ms{{cycle=\"{}\"}} {err:.4}", c.label);
             }
         }
+        let _ = writeln!(
+            out,
+            "# HELP te_gauge_inconsistency_ms Max residual across quiet WLS gauge constraints in ms.\n# TYPE te_gauge_inconsistency_ms gauge\nte_gauge_inconsistency_ms {:.4}",
+            sol.gauge_inconsistency_ms
+        );
+        let _ = writeln!(
+            out,
+            "# HELP te_gauge_inconsistent 1 if quiet WLS gauge residual exceeds 2.0 ms.\n# TYPE te_gauge_inconsistent gauge\nte_gauge_inconsistent {}",
+            if sol.gauge_inconsistent { 1 } else { 0 }
+        );
+        let _ = writeln!(out, "# HELP te_edge_attribution_valid 1 if per-direction delay attribution is within validity horizon and consistent.\n# TYPE te_edge_attribution_valid gauge");
+        for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
+            let _ = writeln!(
+                out,
+                "te_edge_attribution_valid{{src=\"{}\",dst=\"{}\"}} {}",
+                k.src,
+                k.dst,
+                if e.attribution_valid { 1 } else { 0 }
+            );
+        }
     }
 
     out
@@ -248,10 +272,14 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
     let mut cycles = Vec::new();
     let mut anchor_node = None;
     let mut negative_cycle = false;
+    let mut gauge_inconsistency_ms = 0.0;
+    let mut gauge_inconsistent = false;
 
     if let Some(sol) = &snap.solution {
         anchor_node = Some(sol.anchor_node.get());
         negative_cycle = sol.negative_cycle_detected;
+        gauge_inconsistency_ms = sol.gauge_inconsistency_ms;
+        gauge_inconsistent = sol.gauge_inconsistent;
         for (&id, &pot) in &sol.node_potentials_ms {
             let name = snap
                 .node_names
@@ -282,6 +310,8 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
                 effective_mtu: e.effective_mtu,
                 mtu_verified: e.mtu_verified,
                 link_down: e.link_down,
+                attribution_valid: e.attribution_valid,
+                attribution_age_s: e.attribution_age_s,
             });
         }
         for c in &sol.cycles {
@@ -302,6 +332,8 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
         rss_bytes: process_rss_bytes(),
         anchor_node,
         negative_cycle,
+        gauge_inconsistency_ms,
+        gauge_inconsistent,
         nodes,
         edges,
         cycles,
