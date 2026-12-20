@@ -320,6 +320,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
             node_names: node_names.clone(),
             solution: None,
             counters: counters.clone(),
+            transports: Vec::new(),
         }));
         let http_state = Arc::clone(&shared_state);
         tokio::spawn(async move {
@@ -497,6 +498,8 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                             flags: 0,
                             src: cfg.node_id,
                             dst: adj.peer_id,
+                            active_tx_id: 0,
+                            probe_tx_id: 0,
                             boot_epoch,
                             seq: next_seq,
                             tx_mono_raw_ns: now_tx,

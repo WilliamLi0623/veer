@@ -833,6 +833,7 @@ mod tests {
                 gauge_inconsistent: false,
             }),
             counters: Counters::default(),
+            transports: Vec::new(),
         };
         let mut coords = BTreeMap::new();
         coords.insert("01".to_string(), [43.46, -80.52]);
