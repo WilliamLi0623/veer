@@ -367,16 +367,9 @@ pub fn open_sbfd_shared_tx_in_netns(
     vrf_name: &str,
     src_ip: Ipv4Addr,
 ) -> Result<std::net::UdpSocket, String> {
-    let netns = netns.to_string();
     let vrf = vrf_name.to_string();
-    let h = std::thread::spawn(move || -> Result<std::net::UdpSocket, String> {
+    te_common::run_in_netns(netns, move || -> Result<std::net::UdpSocket, String> {
         use std::os::unix::io::AsRawFd;
-        let ns_path = format!("/run/netns/{netns}");
-        let ns_file = std::fs::File::open(&ns_path)
-            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(format!("setns failed: {}", std::io::Error::last_os_error()));
-        }
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| format!("sbfd shared tx socket failed: {e}"))?;
         s.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -391,8 +384,7 @@ pub fn open_sbfd_shared_tx_in_netns(
         s.bind(&SocketAddr::V4(SocketAddrV4::new(src_ip, 0)).into())
             .map_err(|e| format!("sbfd shared tx bind({src_ip}:0) failed: {e}"))?;
         Ok(s.into())
-    });
-    h.join().map_err(|_| "sbfd shared tx thread panicked".to_string())?
+    })
 }
 
 /// P2-4: Sends a batch of S-BFD probes with per-packet `SO_MARK` cmsg via `sendmmsg(2)`.
@@ -456,16 +448,9 @@ pub fn open_sbfd_reflector_in_netns(
     bind_ip: Ipv4Addr,
     port: u16,
 ) -> Result<std::net::UdpSocket, String> {
-    let netns = netns.to_string();
     let vrf = vrf_name.to_string();
-    let h = std::thread::spawn(move || -> Result<std::net::UdpSocket, String> {
+    te_common::run_in_netns(netns, move || -> Result<std::net::UdpSocket, String> {
         use std::os::unix::io::AsRawFd;
-        let ns_path = format!("/run/netns/{netns}");
-        let ns_file = std::fs::File::open(&ns_path)
-            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(format!("setns failed: {}", std::io::Error::last_os_error()));
-        }
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| format!("sbfd reflector socket failed: {e}"))?;
         s.set_reuse_address(true).map_err(|e| e.to_string())?;
@@ -489,8 +474,7 @@ pub fn open_sbfd_reflector_in_netns(
         s.bind(&SocketAddr::V4(SocketAddrV4::new(bind_ip, port)).into())
             .map_err(|e| format!("sbfd bind({bind_ip}:{port}) failed: {e}"))?;
         Ok(s.into())
-    });
-    h.join().map_err(|_| "sbfd reflector thread panicked".to_string())?
+    })
 }
 
 /// Opens a pair of `SO_MARK`-tagged S-BFD TX sockets explicitly bound to `src_ip` (Mythos C2!).
@@ -502,16 +486,9 @@ pub fn open_sbfd_tx_pair_in_netns(
     primary_mark: u32,
     backup_mark: u32,
 ) -> Result<(std::net::UdpSocket, std::net::UdpSocket), String> {
-    let netns = netns.to_string();
     let vrf = vrf_name.to_string();
-    let h = std::thread::spawn(move || -> Result<_, String> {
+    te_common::run_in_netns(netns, move || -> Result<_, String> {
         use std::os::unix::io::AsRawFd;
-        let ns_path = format!("/run/netns/{netns}");
-        let ns_file = std::fs::File::open(&ns_path)
-            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(format!("setns failed: {}", std::io::Error::last_os_error()));
-        }
         let make = |mark: u32| -> Result<std::net::UdpSocket, String> {
             let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
                 .map_err(|e| format!("sbfd tx socket failed: {e}"))?;
@@ -555,8 +532,7 @@ pub fn open_sbfd_tx_pair_in_netns(
             Ok(s.into())
         };
         Ok((make(primary_mark)?, make(backup_mark)?))
-    });
-    h.join().map_err(|_| "sbfd tx thread panicked".to_string())?
+    })
 }
 
 #[allow(dead_code)]

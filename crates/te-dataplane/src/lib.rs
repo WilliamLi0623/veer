@@ -2,10 +2,104 @@ pub mod backends;
 pub mod netlink;
 
 pub use backends::{create_backend, BackendContext, SrMplsBackend, Srv6FullBackend, Srv6UsidBackend};
-pub use netlink::{NetnsRouteProgrammer, RouteKey};
+pub use netlink::{
+    check_observed_v6_route, encode_seg6_local_nlas, parse_seg6_local_nlas, NetnsRouteProgrammer,
+    RouteKey,
+};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use te_common::{AbstractPath, DataplaneKind};
+
+/// Normalizes a 32-bit ULA prefix string (e.g., `"fd7e:7e80"`) into `(Ipv6Addr, 32)`.
+pub fn format_v6_block_32(ula_prefix: &str) -> Result<(Ipv6Addr, u8), String> {
+    let norm = ula_prefix.trim().trim_end_matches(':');
+    let addr: Ipv6Addr = format!("{norm}::")
+        .parse()
+        .map_err(|e| format!("invalid IPv6 ULA prefix '{ula_prefix}': {e}"))?;
+    Ok((addr, 32))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RouteKeyV6 {
+    pub table_id: u32,
+    pub dst: Ipv6Addr,
+    pub prefix_len: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteActionV6 {
+    Unicast,
+    Unreachable,
+    Blackhole,
+}
+
+/// Linux `SEG6_LOCAL_*` behaviors used by Flex-Algo and asymmetric TI-LFA (Linux 6.12+/7.0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seg6LocalSpec {
+    EndNextCsid,
+    EndXNextCsid { nh6: Ipv6Addr },
+    EndDt6Table { table: u32 },
+    EndDt6VrfTable { vrftable: u32 },
+    EndDt4VrfTable { vrftable: u32 },
+    EndDt46VrfTable { vrftable: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncapSpecV6 {
+    None,
+    Seg6 {
+        reduced: bool,
+        segs: Vec<Ipv6Addr>,
+    },
+    Seg6Local(Seg6LocalSpec),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredV6Route {
+    pub table_id: u32,
+    pub dst: Ipv6Addr,
+    pub prefix_len: u8,
+    pub proto: u8,
+    pub action: RouteActionV6,
+    pub oif_name: Option<String>,
+    pub gateway: Option<Ipv6Addr>,
+    pub mtu: Option<u32>,
+    pub metric: Option<u32>,
+    pub nexthop_id: Option<u32>,
+    pub encap: EncapSpecV6,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedV6Route {
+    pub key: RouteKeyV6,
+    pub proto: u8,
+    pub rtm_type: u8,
+    pub scope: u8,
+    pub oif_index: u32,
+    pub gateway: Option<Ipv6Addr>,
+    pub mtu: Option<u32>,
+    pub nexthop_id: Option<u32>,
+    pub encap_type: Option<u16>,
+    pub seg6_mode: Option<u32>,
+    pub seg6_segs: Vec<Ipv6Addr>,
+    pub seg6_local: Option<Seg6LocalSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NexthopV6Spec {
+    pub id: u32,
+    pub proto: u8,
+    pub oif_name: String,
+    pub gateway: Option<Ipv6Addr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResilientNhGroupSpec {
+    pub id: u32,
+    pub proto: u8,
+    pub members: Vec<(u32, u8)>,
+    pub buckets: u16,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncapSpec {

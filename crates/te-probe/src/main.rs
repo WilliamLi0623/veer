@@ -45,21 +45,9 @@ fn open_netns_resources(
     probe_port: u16,
     so_timestamping: bool,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
-    let netns = netns.to_string();
     let adjs_owned = adjs.to_vec();
-    let handle = std::thread::spawn(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    te_common::run_in_netns(netns, move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
         use std::os::unix::io::AsRawFd;
-        let ns_path = format!("/run/netns/{netns}");
-        let ns_file = std::fs::File::open(&ns_path)
-            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
-        let rc = unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) };
-        if rc != 0 {
-            return Err(format!(
-                "setns({ns_path}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-
         let nl = NetnsLinkStats::open_in_current_netns()?;
         let mut sockets = BTreeMap::new();
         for adj in &adjs_owned {
@@ -133,10 +121,7 @@ fn open_netns_resources(
             sockets.insert(adj.peer_id, sock.into());
         }
         Ok((sockets, nl))
-    });
-    handle
-        .join()
-        .map_err(|_| "netns helper thread panicked".to_string())?
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -657,6 +642,7 @@ fn main() -> Result<(), String> {
                             capacity_mbps_x10: (adj.capacity_mbps * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             residual_mbps_x10: (residual * 10.0).round().clamp(0.0, u16::MAX as f64) as u16,
                             effective_mtu: mtu_st.effective_mtu,
+                            attr_gen16: 0,
                             indep_rtt_us: sn
                                 .indep_rtt_ns
                                 .map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32)

@@ -146,7 +146,7 @@ pub(crate) fn apply_failover_2pc(
     let old_summary = p.last_summary.clone();
     let new_summary = backend.human_summary(&desired);
     p.sm.commit_install(mono_s, bk.clone(), true);
-    p.using_backup = p.rule.objective == ObjectiveKind::DisjointPair;
+    p.refresh_using_backup();
     p.in_sync = true;
     p.last_summary = new_summary.clone();
     p.last_route_mtu = desired.route_mtu;
@@ -264,7 +264,7 @@ pub(crate) fn apply_failovers_batch_2pc(
             let new_hops = bk.hops.iter().map(|h| h.get()).collect();
             let old_summary = p.last_summary.clone();
             p.sm.commit_install(mono_s, bk.clone(), true);
-            p.using_backup = p.rule.objective == ObjectiveKind::DisjointPair;
+            p.refresh_using_backup();
             p.in_sync = true;
             p.last_summary = new_summary.clone();
             p.last_route_mtu = desired.route_mtu;
