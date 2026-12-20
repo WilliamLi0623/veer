@@ -1,0 +1,21 @@
+{
+  "case_id": "chaos12_reverse_one_way_loss",
+  "description": "Reverse-direction one-way packet loss spike on 3->1",
+  "edges": [
+    {"src": 1, "dst": 3, "delay_ms": 78.0, "baseline_delay_ms": 78.0, "jitter_ms": 0.2, "loss_long": 0.0, "link_down": false},
+    {"src": 3, "dst": 1, "delay_ms": 78.5, "baseline_delay_ms": 78.0, "jitter_ms": 0.3, "loss_long": 0.032, "link_down": false},
+    {"src": 2, "dst": 1, "delay_ms": 22.0, "baseline_delay_ms": 22.0, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false}
+  ],
+  "events": [
+    {"node": "n3", "policy": "p-c10", "color": 10, "reason": "hysteresis_confirmed", "old_hops": [3, 1], "new_hops": [3, 2, 1]}
+  ],
+  "nodes": [
+    {"node_id": 3, "node_name": "n3", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 1, "in_sync": true, "degraded": false}
+  ],
+  "ground_truth": {
+    "expected_root_cause": "one_way_loss",
+    "expected_edges": ["3->1"],
+    "expected_direction": "reverse",
+    "expected_node": null
+  }
+}

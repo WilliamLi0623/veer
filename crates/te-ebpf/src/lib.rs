@@ -136,10 +136,65 @@ pub struct XdpTestRunResult {
     pub prog_pin: String,
     pub repeat: u32,
     pub retval: u32,
-    pub duration_ns_per_pkt: u32,
+    pub kernel_duration_ns_per_pkt: u32,
     pub data_size_out: u32,
+    pub elapsed_ns_total: u64,
     pub ns_per_pkt: f64,
     pub mpps: f64,
+    pub data_out_verified: bool,
+    #[serde(skip)]
+    pub data_out_head: Vec<u8>,
+}
+
+/// Verifies `BPF_PROG_TEST_RUN` output packet state matches the expected post-repeat invariant.
+pub fn verify_xdp_test_run_output(mode: &str, repeat: u32, retval: u32, data_out: &[u8]) -> Result<(), String> {
+    if retval != 1 {
+        return Err(format!("unexpected XDP retval={retval} (expected 1=XDP_DROP)"));
+    }
+    if data_out.len() < 64 {
+        return Err(format!("data_out len {} < 64", data_out.len()));
+    }
+    match mode {
+        "ipv6" => {
+            if data_out[12..14] != [0x86, 0xdd] {
+                return Err(format!("ipv6 ethertype corrupted: {:02x?}", &data_out[12..14]));
+            }
+            if !(3..=64).contains(&data_out[21]) {
+                return Err(format!("ipv6 hop_limit out of wrap range [3,64]: {}", data_out[21]));
+            }
+        }
+        "encap" => {
+            if data_out.len() != 64 || data_out[12..14] != [0x08, 0x00] {
+                return Err(format!(
+                    "encap reset failed: len={} ethertype={:02x?}",
+                    data_out.len(),
+                    &data_out[12..14]
+                ));
+            }
+        }
+        "end" => {
+            if data_out[38..42] != [0xfd, 0x7e, 0x7e, 0x00] {
+                return Err(format!("end locator corrupted: {:02x?}", &data_out[38..42]));
+            }
+            let base: [u16; 6] = [0x0001, 0x0002, 0x0004, 0xd010, 0x0000, 0x0000];
+            let rot = (repeat as usize) % 6;
+            let mut expected = [0u8; 12];
+            for i in 0..6 {
+                let w = base[(i + rot) % 6].to_be_bytes();
+                expected[i * 2] = w[0];
+                expected[i * 2 + 1] = w[1];
+            }
+            if data_out[42..54] != expected {
+                return Err(format!(
+                    "end cyclic uSID rotation mismatch (rot={rot}): got {:02x?}, expected {:02x?}",
+                    &data_out[42..54],
+                    expected
+                ));
+            }
+        }
+        other => return Err(format!("unknown mode '{other}'")),
+    }
+    Ok(())
 }
 
 /// Builds a valid 64-byte Ethernet + L3 test frame for `BPF_PROG_TEST_RUN` XDP benchmarks.
@@ -672,19 +727,33 @@ mod imp {
             cpu: 0,
             batch_size: 0,
         };
+        let t0 = std::time::Instant::now();
         sys_bpf(BPF_PROG_TEST_RUN, &mut tattr, std::mem::size_of::<BpfAttrTestRun>())
             .map_err(|e| format!("BPF_PROG_TEST_RUN({prog_pin}) failed: {e}"))?;
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let out = unsafe { tattr.test };
-        let ns_per_pkt = out.duration as f64;
-        let mpps = if ns_per_pkt > 0.0 { 1000.0 / ns_per_pkt } else { 0.0 };
+        let ns_per_pkt = if repeat > 0 {
+            elapsed_ns as f64 / repeat as f64
+        } else {
+            0.0
+        };
+        let mpps = if elapsed_ns > 0 && repeat > 0 {
+            (repeat as f64 * 1000.0) / elapsed_ns as f64
+        } else {
+            0.0
+        };
+        let out_len = (out.data_size_out as usize).min(pkt_out.len());
         Ok(XdpTestRunResult {
             prog_pin: prog_pin.to_string(),
             repeat,
             retval: out.retval,
-            duration_ns_per_pkt: out.duration,
+            kernel_duration_ns_per_pkt: out.duration,
             data_size_out: out.data_size_out,
+            elapsed_ns_total: elapsed_ns,
             ns_per_pkt,
             mpps,
+            data_out_verified: false,
+            data_out_head: pkt_out[..out_len].to_vec(),
         })
     }
 }
@@ -815,5 +884,17 @@ mod tests {
         assert_eq!(pu.len(), 64);
         assert_eq!(&pu[38..44], &[0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x01]);
         assert!(build_xdp_bench_packet("invalid").is_err());
+    }
+
+    #[test]
+    fn verify_xdp_test_run_checks_cyclic_rotation_and_retval() {
+        let mut p = build_xdp_bench_packet("end").unwrap();
+        // 10_000_000 % 6 == 4 -> [0x0000, 0x0000, 0x0001, 0x0002, 0x0004, 0xd010]
+        p[42..54].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10]);
+        assert!(verify_xdp_test_run_output("end", 10_000_000, 1, &p).is_ok());
+        assert!(verify_xdp_test_run_output("end", 10_000_000, 2, &p).is_err());
+        assert!(verify_xdp_test_run_output("end", 1, 1, &p).is_err());
+        let pe = build_xdp_bench_packet("encap").unwrap();
+        assert!(verify_xdp_test_run_output("encap", 10_000_000, 1, &pe).is_ok());
     }
 }

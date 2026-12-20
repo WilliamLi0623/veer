@@ -58,7 +58,6 @@ pub struct RcaCase {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AnomalySummary {
-    pub case_id: String,
     pub latency_spikes: Vec<String>,
     pub loss_spikes: Vec<String>,
     pub down_edges: Vec<String>,
@@ -77,17 +76,19 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
     let mut loss_spikes = Vec::new();
     let mut down_edges = Vec::new();
     let mut jitter_edges = Vec::new();
-    let mut node_total: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
-    let mut node_down: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    let mut node_peers: std::collections::BTreeMap<u16, std::collections::BTreeSet<u16>> =
+        std::collections::BTreeMap::new();
+    let mut node_down_peers: std::collections::BTreeMap<u16, std::collections::BTreeSet<u16>> =
+        std::collections::BTreeMap::new();
 
     for e in &c.edges {
         let label = format!("{}->{}", e.src, e.dst);
-        *node_total.entry(e.src).or_insert(0) += 1;
-        *node_total.entry(e.dst).or_insert(0) += 1;
+        node_peers.entry(e.src).or_default().insert(e.dst);
+        node_peers.entry(e.dst).or_default().insert(e.src);
         if e.link_down {
             down_edges.push(label.clone());
-            *node_down.entry(e.src).or_insert(0) += 1;
-            *node_down.entry(e.dst).or_insert(0) += 1;
+            node_down_peers.entry(e.src).or_default().insert(e.dst);
+            node_down_peers.entry(e.dst).or_default().insert(e.src);
         }
         let delta = e.delay_ms - e.baseline_delay_ms;
         if delta >= 10.0 {
@@ -101,9 +102,11 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
     }
 
     let mut all_edges_down_nodes = Vec::new();
-    for (&nid, &tot) in &node_total {
-        let d = node_down.get(&nid).copied().unwrap_or(0);
-        if tot >= 2 && d == tot {
+    for (&nid, peers) in &node_peers {
+        let down_count = node_down_peers.get(&nid).map(|s| s.len()).unwrap_or(0);
+        // Require at least 2 distinct neighbors so a single bidirectional link failure
+        // is not misclassified as a whole-node outage or partition.
+        if peers.len() >= 2 && down_count == peers.len() {
             all_edges_down_nodes.push(nid);
         }
     }
@@ -137,7 +140,6 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
         .collect();
 
     AnomalySummary {
-        case_id: c.case_id.clone(),
         latency_spikes,
         loss_spikes,
         down_edges,
@@ -149,5 +151,31 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
         total_runtime_switches,
         event_reasons,
         degraded_nodes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_skips_case_id_and_single_bidir_link_is_not_node_outage() {
+        let c = RcaCase {
+            case_id: "secret_label_leak_check".to_string(),
+            description: "single bidir link down".to_string(),
+            edges: vec![
+                EdgeSample { src: 1, dst: 2, delay_ms: 0.0, baseline_delay_ms: 10.0, jitter_ms: 0.0, loss_long: 1.0, link_down: true },
+                EdgeSample { src: 2, dst: 1, delay_ms: 0.0, baseline_delay_ms: 10.0, jitter_ms: 0.0, loss_long: 1.0, link_down: true },
+            ],
+            events: vec![],
+            nodes: vec![],
+            ground_truth: None,
+        };
+        let s = correlate_case(&c);
+        let serialized = serde_json::to_string(&s).unwrap();
+        assert!(!serialized.contains("secret_label_leak_check"));
+        assert!(!serialized.contains("case_id"));
+        assert!(s.all_edges_down_nodes.is_empty());
+        assert_eq!(s.down_edges.len(), 2);
     }
 }

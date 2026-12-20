@@ -61,13 +61,31 @@ impl AntiFlapState {
         confirm_ticks: Option<u32>,
         min_hold_s: Option<u64>,
         max_hold_s: Option<u64>,
-    ) {
-        if let Some(v) = abs_hysteresis_ms { self.cfg.abs_hysteresis_ms = v; }
-        if let Some(v) = rtt_pct_hysteresis { self.cfg.rtt_pct_hysteresis = v; }
-        if let Some(v) = confirm_ticks { self.cfg.confirm_ticks = v; }
-        if let Some(v) = min_hold_s { self.cfg.min_hold_s = v; }
-        if let Some(v) = max_hold_s { self.cfg.max_hold_s = v; }
-        self.current_hold_s = self.current_hold_s.clamp(self.cfg.min_hold_s, self.cfg.max_hold_s);
+    ) -> Result<(), String> {
+        let new_abs = abs_hysteresis_ms.unwrap_or(self.cfg.abs_hysteresis_ms);
+        let new_pct = rtt_pct_hysteresis.unwrap_or(self.cfg.rtt_pct_hysteresis);
+        let new_confirm = confirm_ticks.unwrap_or(self.cfg.confirm_ticks);
+        let new_min = min_hold_s.unwrap_or(self.cfg.min_hold_s);
+        let new_max = max_hold_s.unwrap_or(self.cfg.max_hold_s);
+        if !(new_abs.is_finite() && new_abs > 0.0) {
+            return Err(format!("invalid abs_hysteresis_ms: {new_abs}"));
+        }
+        if !(new_pct.is_finite() && new_pct >= 0.0) {
+            return Err(format!("invalid rtt_pct_hysteresis: {new_pct}"));
+        }
+        if new_confirm < 1 {
+            return Err("confirm_ticks must be >= 1".to_string());
+        }
+        if new_min > new_max {
+            return Err(format!("min_hold_s ({new_min}) > max_hold_s ({new_max})"));
+        }
+        self.cfg.abs_hysteresis_ms = new_abs;
+        self.cfg.rtt_pct_hysteresis = new_pct;
+        self.cfg.confirm_ticks = new_confirm;
+        self.cfg.min_hold_s = new_min;
+        self.cfg.max_hold_s = new_max;
+        self.current_hold_s = self.current_hold_s.clamp(new_min, new_max);
+        Ok(())
     }
 
     pub fn new(cfg: AntiFlapConfig) -> Self {
@@ -298,5 +316,24 @@ mod tests {
         assert_eq!(sm.current_hold_s, 300);
         sm.tick_decay(t + 600);
         assert_eq!(sm.current_hold_s, 150);
+    }
+
+    #[test]
+    fn update_config_validates_before_mutating() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.1,
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 120,
+            decay_s: 60,
+        });
+        assert!(sm.update_config(Some(5.0), None, None, Some(45), Some(100)).is_ok());
+        assert_eq!(sm.current_hold_s, 45);
+        assert!(sm.update_config(None, None, None, Some(150), Some(80)).is_err());
+        assert!(sm.update_config(Some(f64::NAN), None, None, None, None).is_err());
+        assert!(sm.update_config(None, None, Some(0), None, None).is_err());
+        // Previous valid state preserved after rejected updates.
+        assert_eq!(sm.current_hold_s, 45);
     }
 }

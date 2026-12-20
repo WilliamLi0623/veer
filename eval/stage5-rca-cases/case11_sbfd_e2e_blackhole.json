@@ -1,0 +1,22 @@
+{
+  "case_id": "chaos11_sbfd_e2e_blackhole",
+  "description": "Silent end-to-end blackhole caught by S-BFD while all underlay edges remain up",
+  "edges": [
+    {"src": 1, "dst": 2, "delay_ms": 22.0, "baseline_delay_ms": 22.0, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
+    {"src": 2, "dst": 4, "delay_ms": 52.0, "baseline_delay_ms": 52.0, "jitter_ms": 0.2, "loss_long": 0.0, "link_down": false},
+    {"src": 1, "dst": 3, "delay_ms": 78.0, "baseline_delay_ms": 78.0, "jitter_ms": 0.2, "loss_long": 0.0, "link_down": false},
+    {"src": 3, "dst": 4, "delay_ms": 11.0, "baseline_delay_ms": 11.0, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false}
+  ],
+  "events": [
+    {"node": "n1", "policy": "p-c30", "color": 30, "reason": "fast_e2e_sbfd_failover", "old_hops": [1, 2, 4], "new_hops": [1, 3, 4]}
+  ],
+  "nodes": [
+    {"node_id": 1, "node_name": "n1", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": true, "runtime_switches": 1, "in_sync": true, "degraded": false}
+  ],
+  "ground_truth": {
+    "expected_root_cause": "sbfd_e2e_blackhole",
+    "expected_edges": [],
+    "expected_direction": "forward",
+    "expected_node": 1
+  }
+}
