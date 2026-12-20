@@ -513,6 +513,57 @@ jobs:
           sudo rm -rf /sys/fs/bpf/veer_ci_t1_* /sys/fs/bpf/end_bpf_stats
           echo "ALL_EBPF_VERIFIER_CHECKS_OK"
 
+          echo "--- 5) Live Observe & Simulate zero-write firewall proof in srv6-lab-t1 ---"
+          cat > "$TMP/t1-sim.toml" <<EOF
+          execution_mode = "apply"
+          [[policies]]
+          name = "sim-c10"
+          endpoint = 2
+          color = 10
+          objective = "min-latency"
+          dst_prefix = "10.99.2.0/24"
+          table_id = 1010
+
+          [probe]
+          node_id = 1
+          node_name = "t1"
+          netns = "srv6-lab-t1"
+          metrics_bind = "127.0.0.1:19487"
+          psk_hex = "${PSK}"
+          adjacencies = []
+          EOF
+          chmod 600 "$TMP/t1-sim.toml"
+          before_rt="$(sudo ip -n srv6-lab-t1 route show table all; sudo ip -n srv6-lab-t1 -6 route show table all; sudo ip -n srv6-lab-t1 rule show; sudo ip -n srv6-lab-t1 -6 rule show)"
+          for m_pair in "observe:0" "simulate:1"; do
+            m="${m_pair%:*}"
+            mval="${m_pair#*:}"
+            sudo "$VEERD" --config "$TMP/t1-sim.toml" --mode "$m" >"$TMP/${m}.log" 2>&1 &
+            VPID=$!
+            for _ in $(seq 1 20); do
+              curl -sf http://127.0.0.1:19487/healthz >/dev/null 2>&1 && break
+              sleep 0.2
+            done
+            sleep 2
+            "$VEERCTL" plan --agent-url http://127.0.0.1:19487 > "$TMP/plan-${m}.json"
+            curl -sf http://127.0.0.1:19487/metrics > "$TMP/metrics-${m}.txt"
+            sudo kill "$VPID" 2>/dev/null || true
+            wait "$VPID" 2>/dev/null || true
+            python3 - "$TMP/plan-${m}.json" "$TMP/metrics-${m}.txt" "$m" "$mval" <<'PY'
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          met = open(sys.argv[2]).read()
+          mode, mval = sys.argv[3], sys.argv[4]
+          assert p["execution_mode"] == mode, p
+          assert p["write_blocked_total"] == 0, p
+          assert f"te_execution_mode {mval}\n" in met, met
+          assert "te_write_blocked_total 0\n" in met, met
+          print(f"LIVE_{mode.upper()}_ZERO_WRITE_OK")
+          PY
+          done
+          after_rt="$(sudo ip -n srv6-lab-t1 route show table all; sudo ip -n srv6-lab-t1 -6 route show table all; sudo ip -n srv6-lab-t1 rule show; sudo ip -n srv6-lab-t1 -6 rule show)"
+          test "$before_rt" = "$after_rt"
+          echo "T1_OBSERVE_SIMULATE_BYTE_IDENTICAL_OK"
+
   signature-guard:
     name: Commit Signature Guard
     runs-on: ubuntu-latest

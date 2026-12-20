@@ -14,8 +14,8 @@ pub use netns::{
     validate_netns_name, NetnsHandle, NetnsIdentity, NSFS_MAGIC,
 };
 pub use policy::{
-    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, MplsNeighborCfg, ObjectiveKind,
-    PolicyRule, TeEvent,
+    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
+    ObjectiveKind, PolicyRule, TeEvent,
 };
 pub use types::{Color, EdgeKey, NodeId, MAX_NODE_ID, MIN_NODE_ID};
 pub use wire::{

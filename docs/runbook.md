@@ -34,6 +34,11 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 sudo veerctl doctor --config /etc/veer/veerd.toml
 veerd --config /etc/veer/veerd.toml --check-config --json
 
+# Safe staged rollout: Observe (metrics/LSA/S-BFD reflector only) -> Simulate (shadow diff via /v1/plan) -> Apply
+veerd --config /etc/veer/veerd.toml --mode observe
+veerd --config /etc/veer/veerd.toml --mode simulate
+veerctl plan --agent-url http://127.0.0.1:9186
+
 systemctl is-active veerd
 curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .

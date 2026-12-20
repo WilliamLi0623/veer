@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::flex_runtime::FlexAlgoStatusSnapshot;
+use crate::planner::PlanSnapshot;
 use crate::policy_guard::{PolicyGuard, TuneCommand};
 use crate::wg_nat::WgPeerStatusSnapshot;
 use serde::Serialize;
@@ -68,6 +69,10 @@ pub struct AgentExtraCounters {
     pub wg_punch_success: u64,
     pub wg_endpoint_updates: u64,
     pub wg_netlink_errors: u64,
+    /// Effective immutable execution mode (`0=observe`, `1=simulate`, `2=apply`).
+    pub execution_mode_val: u8,
+    /// Defense-in-depth firewall counter (must remain 0 in Observe/Simulate modes).
+    pub write_blocked_total: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -107,6 +112,7 @@ pub struct ApiSnapshot {
     pub coords: std::collections::BTreeMap<String, [f64; 2]>,
     pub flex_algos: Vec<FlexAlgoStatusSnapshot>,
     pub wg_peers: Vec<WgPeerStatusSnapshot>,
+    pub plan: PlanSnapshot,
 }
 
 /// P1-6: Generation-keyed lazy response cache (eliminates 14/15 wasted per-second renders!).
@@ -120,6 +126,7 @@ pub struct LazyApiCache {
     events: Option<(u64, Arc<str>)>,
     flex: Option<(u64, Arc<str>)>,
     wg: Option<(u64, Arc<str>)>,
+    plan: Option<(u64, Arc<str>)>,
     pub render_count: u64,
 }
 
@@ -233,6 +240,21 @@ impl LazyApiCache {
             serde_json::to_string(&self.snapshot.wg_peers).unwrap_or_else(|_| "[]".to_string()),
         );
         self.wg = Some((g, Arc::clone(&s)));
+        self.render_count += 1;
+        s
+    }
+
+    pub fn get_plan(&mut self) -> Arc<str> {
+        let g = self.snapshot.generation;
+        if let Some((cg, ref s)) = self.plan {
+            if cg == g {
+                return Arc::clone(s);
+            }
+        }
+        let s: Arc<str> = Arc::from(
+            serde_json::to_string_pretty(&self.snapshot.plan).unwrap_or_else(|_| "{}".to_string()),
+        );
+        self.plan = Some((g, Arc::clone(&s)));
         self.render_count += 1;
         s
     }
@@ -411,6 +433,8 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let extra = &snap.extra;
     let paths = &snap.paths;
     let telemetry = &snap.telemetry;
+    let _ = writeln!(out, "# HELP te_execution_mode Effective immutable execution mode (0=observe, 1=simulate, 2=apply).\n# TYPE te_execution_mode gauge\nte_execution_mode {}", extra.execution_mode_val);
+    let _ = writeln!(out, "# HELP te_write_blocked_total Dataplane mutations intercepted by the write firewall (invariant: 0 in Observe/Simulate).\n# TYPE te_write_blocked_total counter\nte_write_blocked_total {}", extra.write_blocked_total);
     let _ = writeln!(out, "# HELP te_dataplane_verify_errors_total Failed netlink read-back verifications.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {}", extra.verify_errors);
     let _ = writeln!(out, "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {}", extra.apply_errors);
     let _ = writeln!(out, "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {}", extra.rx_drops);
@@ -710,6 +734,10 @@ pub async fn serve_agent_http(
                         lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_wg();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
+                    ("GET" | "HEAD", "/v1/plan") => {
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_plan();
+                        ("200 OK", "application/json", lazy_arc.as_ref())
+                    }
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
                             Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
@@ -886,6 +914,10 @@ mod tests {
         assert!(prom.contains("te_flex_plr_hold_active{algo=\"128\"} 1"));
         assert!(prom.contains("te_flex_tilfa_repairs{algo=\"128\",status=\"protected\"} 1"));
         assert!(prom.contains("te_flex_dataplane_errors_total 3"));
+        assert!(prom.contains("te_execution_mode 0"));
+        assert!(prom.contains("te_write_blocked_total 0"));
+        let plan_json = cache.get_plan();
+        assert!(serde_json::from_str::<serde_json::Value>(&plan_json).is_ok());
     }
 
     #[test]

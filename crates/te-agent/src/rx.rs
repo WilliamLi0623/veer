@@ -55,6 +55,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) pending_reset_nodes: &'a mut Vec<NodeId>,
     pub(crate) fast_attack_triggered: &'a mut bool,
     pub(crate) urgent_delay_lsa_rx: &'a mut bool,
+    pub(crate) allow_writes: bool,
 }
 
 /// N1: Single shared handler for all incoming probe, MTU-probe, EdgeLSA, and FlexAlgo frames
@@ -279,25 +280,27 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                             }
                         }
                     }
-                    eprintln!(
-                        "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",
-                        lsa.origin,
-                        plans.len()
-                    );
-                    let _ = apply_failovers_batch_2pc(
-                        ctx.programmer,
-                        ctx.backend_ctx,
-                        ctx.cfg,
-                        ctx.policies,
-                        plans,
-                        "urgent_lsa_failover",
-                        mono_s,
-                        ctx.events,
-                        ctx.shipper,
-                        ctx.verify_errors,
-                        ctx.apply_errors,
-                        ctx.events_gen,
-                    );
+                    if ctx.allow_writes {
+                        eprintln!(
+                            "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",
+                            lsa.origin,
+                            plans.len()
+                        );
+                        let _ = apply_failovers_batch_2pc(
+                            ctx.programmer,
+                            ctx.backend_ctx,
+                            ctx.cfg,
+                            ctx.policies,
+                            plans,
+                            "urgent_lsa_failover",
+                            mono_s,
+                            ctx.events,
+                            ctx.shipper,
+                            ctx.verify_errors,
+                            ctx.apply_errors,
+                            ctx.events_gen,
+                        );
+                    }
                 }
             }
         }
@@ -365,6 +368,9 @@ pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64
                 return;
             }
             if pc.dst_node == ctx.cfg.probe.node_id {
+                if !ctx.allow_writes {
+                    return;
+                }
                 let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
                 if let Some(ref mut client) = ctx.wg_client {
                     let (local_pk, kernel_ep, kernel_hs_age, pk_str) = ctx

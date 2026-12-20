@@ -4,6 +4,7 @@ mod compute;
 mod dataplane_sync;
 mod flex_runtime;
 mod netns_io;
+mod planner;
 mod policy_guard;
 mod runtime;
 mod rx;
@@ -41,6 +42,7 @@ struct ParsedArgs {
     so_timestamping: bool,
     check_config: bool,
     json: bool,
+    cli_mode: Option<te_common::ExecutionMode>,
     used_default_veerd_cfg: bool,
 }
 
@@ -55,10 +57,10 @@ fn print_usage(mode: InvocationMode) {
             println!("te-probe --config <path/to/probe.toml> [--so-timestamping] [--check-config [--json]]");
         }
         InvocationMode::LegacyAgent => {
-            println!("te-agent --config <path/to/agent.toml> [--rollback] [--check-config [--json]]");
+            println!("te-agent --config <path/to/agent.toml> [--mode observe|simulate|apply] [--rollback] [--check-config [--json]]");
         }
         InvocationMode::Veerd => {
-            println!("veerd --config <path/to/veerd.toml> [--rollback] [--check-config [--json]] [--probe-only] [--so-timestamping]");
+            println!("veerd --config <path/to/veerd.toml> [--mode observe|simulate|apply] [--rollback] [--check-config [--json]] [--probe-only] [--so-timestamping]");
             println!("  (multi-call compat: symlink as te-agent or te-probe)");
         }
     }
@@ -71,6 +73,7 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
     let mut so_timestamping = false;
     let mut check_config = false;
     let mut json = false;
+    let mut cli_mode: Option<te_common::ExecutionMode> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -79,6 +82,13 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
                     .get(i + 1)
                     .ok_or_else(|| "missing --config path".to_string())?;
                 cfg = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--mode" => {
+                let m = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value for --mode (observe|simulate|apply)".to_string())?;
+                cli_mode = Some(te_common::ExecutionMode::parse_cli(m)?);
                 i += 2;
             }
             "--rollback" => {
@@ -120,6 +130,12 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
     if probe_only && rollback {
         return Err("--rollback is not supported with --probe-only".to_string());
     }
+    if probe_only && cli_mode.is_some() {
+        return Err("--mode cannot be combined with deprecated --probe-only".to_string());
+    }
+    if rollback && cli_mode.is_some() {
+        return Err("--mode cannot be combined with --rollback".to_string());
+    }
     if check_config && rollback {
         return Err("--check-config cannot be combined with --rollback".to_string());
     }
@@ -144,6 +160,7 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
         so_timestamping,
         check_config,
         json,
+        cli_mode,
         used_default_veerd_cfg,
     }))
 }
@@ -342,9 +359,12 @@ fn main() -> Result<(), String> {
         eprintln!("  Existing /etc/srv6-lab/agent.toml was left untouched.");
     }
     if parsed.probe_only {
+        eprintln!(
+            "DEPRECATION WARNING: --probe-only / te-probe is deprecated in v0.3; prefer `veerd --mode observe --config <veerd.toml>`."
+        );
         te_probe::runner::run_probe_daemon(parsed.config, parsed.so_timestamping)
     } else {
-        runtime::run_agent(parsed.config, parsed.rollback)
+        runtime::run_agent(parsed.config, parsed.rollback, parsed.cli_mode)
     }
 }
 
@@ -469,6 +489,24 @@ mod tests {
             &["--check-config".to_string(), "--rollback".to_string()]
         )
         .is_err());
+        assert!(parse_args_from(
+            InvocationMode::Veerd,
+            &["--mode".to_string(), "simulate".to_string(), "--rollback".to_string()]
+        )
+        .is_err());
+        assert!(parse_args_from(
+            InvocationMode::Veerd,
+            &["--mode".to_string(), "observe".to_string(), "--probe-only".to_string()]
+        )
+        .is_err());
+        let ParseOutcome::Run(sim) = parse_args_from(
+            InvocationMode::Veerd,
+            &["--mode".to_string(), "simulate".to_string()],
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(sim.cli_mode, Some(te_common::ExecutionMode::Simulate));
         assert!(parse_args_from(InvocationMode::Veerd, &["--json".to_string()]).is_err());
 
         let ParseOutcome::Run(cc) = parse_args_from(

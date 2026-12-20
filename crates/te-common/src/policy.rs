@@ -5,6 +5,62 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+/// Process execution mode controlling dataplane write authority (immutable for process lifetime).
+/// Ordered by privilege: `Observe < Simulate < Apply` so CLI `--mode` can only downgrade privilege.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    /// Measure, flood LSAs, solve gauge, run S-BFD reflector, expose read-only API/metrics; zero CSPF writes.
+    Observe,
+    /// Run full CSPF & shadow planner diff against live kernel routes via `/v1/plan`; zero kernel writes.
+    Simulate,
+    /// Active kernel dataplane programming (default for backward compatibility).
+    #[default]
+    Apply,
+}
+
+impl ExecutionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Simulate => "simulate",
+            Self::Apply => "apply",
+        }
+    }
+
+    pub fn as_metric_value(self) -> u8 {
+        match self {
+            Self::Observe => 0,
+            Self::Simulate => 1,
+            Self::Apply => 2,
+        }
+    }
+
+    pub fn allows_dataplane_writes(self) -> bool {
+        self == Self::Apply
+    }
+
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "observe" => Ok(Self::Observe),
+            "simulate" => Ok(Self::Simulate),
+            "apply" => Ok(Self::Apply),
+            other => Err(format!(
+                "invalid --mode '{other}' (expected observe|simulate|apply)"
+            )),
+        }
+    }
+
+    /// Computes effective execution mode as the lower-privilege minimum of CLI and config.
+    /// CLI `--mode` can downgrade privilege (e.g. apply -> simulate/observe), never upgrade it.
+    pub fn effective(cli: Option<Self>, config: Self) -> Self {
+        match cli {
+            Some(c) => c.min(config),
+            None => config,
+        }
+    }
+}
+
 /// Pluggable Linux kernel data-plane backend selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -113,6 +169,9 @@ pub struct AbstractPath {
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     pub probe: ProbeConfig,
+    /// Execution mode (`observe`, `simulate`, or `apply`; default `apply`).
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     #[serde(default)]
     pub default_backend: DataplaneKind,
     /// Unassigned rt_protos ID (default 199; rejects <=15, 42=babel, 186..=192).
@@ -880,5 +939,33 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
         let cfg: AgentConfig = toml::from_str(orphan_main).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn execution_mode_only_downgrades_privilege() {
+        assert_eq!(
+            ExecutionMode::effective(None, ExecutionMode::Apply),
+            ExecutionMode::Apply
+        );
+        assert_eq!(
+            ExecutionMode::effective(Some(ExecutionMode::Simulate), ExecutionMode::Apply),
+            ExecutionMode::Simulate
+        );
+        assert_eq!(
+            ExecutionMode::effective(Some(ExecutionMode::Observe), ExecutionMode::Simulate),
+            ExecutionMode::Observe
+        );
+        // CLI cannot upgrade observe/simulate to apply.
+        assert_eq!(
+            ExecutionMode::effective(Some(ExecutionMode::Apply), ExecutionMode::Observe),
+            ExecutionMode::Observe
+        );
+        assert_eq!(
+            ExecutionMode::effective(Some(ExecutionMode::Apply), ExecutionMode::Simulate),
+            ExecutionMode::Simulate
+        );
+        assert!(!ExecutionMode::Observe.allows_dataplane_writes());
+        assert!(!ExecutionMode::Simulate.allows_dataplane_writes());
+        assert!(ExecutionMode::Apply.allows_dataplane_writes());
     }
 }
