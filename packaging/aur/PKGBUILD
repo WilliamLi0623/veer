@@ -1,0 +1,54 @@
+# Maintainer: Xuanming Li <61577379+WilliamLi0623@users.noreply.github.com>
+# SPDX-License-Identifier: MIT OR Apache-2.0
+pkgname=veer-bin
+pkgver=0.2.3
+pkgrel=1
+pkgdesc="Directional network latency measurement and SRv6/SR-MPLS traffic engineering daemon"
+arch=('x86_64' 'aarch64')
+url="https://github.com/WilliamLi0623/veer"
+license=('MIT OR Apache-2.0')
+provides=('veer')
+conflicts=('veer')
+depends=()
+optdepends=(
+  'iproute2: SRv6/SR-MPLS and network namespace setup'
+  'bpf: bpftool for loading the TCX eBPF classifier'
+)
+options=('!strip' '!debug')
+install=veer-bin.install
+source_x86_64=("veer-${pkgver}-linux-amd64.tar.gz::${url}/releases/download/v${pkgver}/veer-${pkgver}-linux-amd64.tar.gz")
+source_aarch64=("veer-${pkgver}-linux-arm64.tar.gz::${url}/releases/download/v${pkgver}/veer-${pkgver}-linux-arm64.tar.gz")
+sha256sums_x86_64=('dfb1da88378678a4da454c0851a9249ed57ef0ad3af9fcc2a64ec0a66529b0fd')
+sha256sums_aarch64=('7936bcdfc1a8fa025727643dd6f1e1372f8eb8cd9724913a1c5bb66f2303b922')
+
+package() {
+  local _arch="amd64"
+  if [[ "$CARCH" == "aarch64" ]]; then
+    _arch="arm64"
+  fi
+  cd "${srcdir}/veer-${pkgver}-linux-${_arch}"
+
+  install -Dm755 bin/veerd "${pkgdir}/usr/bin/veerd"
+  install -Dm755 bin/veerctl "${pkgdir}/usr/bin/veerctl"
+  ln -s veerd "${pkgdir}/usr/bin/te-agent"
+  ln -s veerd "${pkgdir}/usr/bin/te-probe"
+  ln -s veerctl "${pkgdir}/usr/bin/te-ebpf-ctl"
+  ln -s veerctl "${pkgdir}/usr/bin/te-rca"
+
+  install -Dm644 ebpf/te_tc_classifier.bpf.o "${pkgdir}/usr/lib/veer/te_tc_classifier.bpf.o"
+  install -Dm644 ebpf/te_end_bpf.bpf.o "${pkgdir}/usr/lib/veer/te_end_bpf.bpf.o"
+  install -Dm644 ebpf/te_wg_obfs_proto.bpf.o "${pkgdir}/usr/lib/veer/te_wg_obfs_proto.bpf.o"
+  install -Dm644 ebpf/te_xdp_bench.bpf.o "${pkgdir}/usr/lib/veer/te_xdp_bench.bpf.o"
+
+  install -Dm644 systemd/veerd.service "${pkgdir}/usr/lib/systemd/system/veerd.service"
+  install -Dm644 systemd/te-agent.service "${pkgdir}/usr/lib/systemd/system/te-agent.service"
+  install -Dm644 systemd/te-probe.service "${pkgdir}/usr/lib/systemd/system/te-probe.service"
+
+  install -Dm644 config/veerd.example.toml "${pkgdir}/etc/veer/veerd.toml.example"
+  install -Dm644 config/te-agent.example.toml "${pkgdir}/etc/srv6-lab/agent.toml.example"
+  install -Dm644 config/te-probe.example.toml "${pkgdir}/etc/srv6-lab/probe.toml.example"
+
+  install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
