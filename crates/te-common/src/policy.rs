@@ -199,9 +199,12 @@ pub struct AgentConfig {
     /// Stage 6 (P2-3): Interval for unconditional full-refresh LSA broadcast (seconds, default 4; clamped <= lsa_ttl_s / 2).
     #[serde(default = "default_lsa_full_refresh_s")]
     pub lsa_full_refresh_s: u64,
-    /// Stage 6 (P2-5): Offload heavy gauge + CSPF computation to a dedicated worker thread (default false).
-    #[serde(default)]
+    /// Stage 6 (P2-5) / T1-3: Offload heavy gauge + CSPF computation to a dedicated worker thread.
+    #[serde(default = "default_true")]
     pub offload_compute_thread: bool,
+    /// T2-5: Allow one hold-down override per `max_hold_s` under severe active-path excursion (default false).
+    #[serde(default)]
+    pub severe_hold_override: bool,
     /// Stage 6 (P2-4, experimental): Use a single shared `SO_MARK`-cmsg `sendmmsg` socket for S-BFD TX.
     #[serde(default)]
     pub sbfd_shared_socket: bool,
@@ -339,8 +342,8 @@ impl AgentConfig {
         if self.min_hold_s > self.max_hold_s {
             return Err("min_hold_s must be <= max_hold_s".to_string());
         }
-        if !(self.hysteresis_abs_ms.is_finite() && self.hysteresis_abs_ms >= 0.0) {
-            return Err("hysteresis_abs_ms must be finite and >= 0".to_string());
+        if !(self.hysteresis_abs_ms.is_finite() && self.hysteresis_abs_ms >= 1.0) {
+            return Err("hysteresis_abs_ms must be finite and >= 1.0".to_string());
         }
         if !(self.hysteresis_rtt_pct.is_finite()
             && (0.0..=1.0).contains(&self.hysteresis_rtt_pct))

@@ -8,6 +8,7 @@ pub struct AntiFlapConfig {
     pub min_hold_s: u64,
     pub max_hold_s: u64,
     pub decay_s: u64,
+    pub severe_hold_override: bool,
 }
 
 impl Default for AntiFlapConfig {
@@ -19,6 +20,7 @@ impl Default for AntiFlapConfig {
             min_hold_s: 30,
             max_hold_s: 600,
             decay_s: 300,
+            severe_hold_override: false,
         }
     }
 }
@@ -44,9 +46,13 @@ pub enum Proposal {
 #[derive(Debug, Clone)]
 pub struct AntiFlapState {
     pub active: Option<AbstractPath>,
+    prev_active_hops: Option<Vec<NodeId>>,
     candidate_hops: Option<Vec<NodeId>>,
     confirm_count: u32,
+    last_confirm_gen: Option<u64>,
     last_switch_s: u64,
+    last_severe_override_s: Option<u64>,
+    pending_severe_override: bool,
     last_decay_s: u64,
     pub current_hold_s: u64,
     pub switch_count: u64,
@@ -92,9 +98,13 @@ impl AntiFlapState {
         let hold = cfg.min_hold_s;
         Self {
             active: None,
+            prev_active_hops: None,
             candidate_hops: None,
             confirm_count: 0,
+            last_confirm_gen: None,
             last_switch_s: 0,
+            last_severe_override_s: None,
+            pending_severe_override: false,
             last_decay_s: 0,
             current_hold_s: hold,
             switch_count: 0,
@@ -123,7 +133,34 @@ impl AntiFlapState {
         current_path_updated_bw: Option<f64>,
         topology_frozen: bool,
     ) -> Proposal {
+        self.propose_with_excursion(
+            now_s,
+            objective,
+            candidate,
+            current_path_still_valid,
+            current_path_updated_cost,
+            current_path_updated_bw,
+            topology_frozen,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_with_excursion(
+        &mut self,
+        now_s: u64,
+        objective: ObjectiveKind,
+        candidate: Option<AbstractPath>,
+        current_path_still_valid: bool,
+        current_path_updated_cost: Option<f64>,
+        current_path_updated_bw: Option<f64>,
+        topology_frozen: bool,
+        current_path_excursion_ms: Option<f64>,
+        confirm_gen: Option<u64>,
+    ) -> Proposal {
         self.tick_decay(now_s);
+        self.pending_severe_override = false;
 
         // 1) Initial installation (requires candidate).
         if self.active.is_none() {
@@ -175,16 +212,29 @@ impl AntiFlapState {
             return Proposal::NoChange;
         }
 
-        // Hold-down window check.
-        if now_s.saturating_sub(self.last_switch_s) < self.current_hold_s {
-            self.confirm_count = 0;
-            self.candidate_hops = None;
-            return Proposal::NoChange;
+        // Hold-down window check (with optional T2-5 severe excursion override, default off).
+        let in_hold = now_s.saturating_sub(self.last_switch_s) < self.current_hold_s;
+        if in_hold {
+            let sev_thr = 50.0_f64.max(0.5 * cur.path_rtt_ms.max(0.0));
+            let severe = self.cfg.severe_hold_override
+                && current_path_excursion_ms.is_some_and(|e| e >= sev_thr)
+                && self.prev_active_hops.as_ref() != Some(&cand.hops)
+                && self
+                    .last_severe_override_s
+                    .is_none_or(|t| now_s.saturating_sub(t) >= self.cfg.max_hold_s);
+            if !severe {
+                self.confirm_count = 0;
+                self.candidate_hops = None;
+                self.last_confirm_gen = None;
+                return Proposal::NoChange;
+            }
+            self.pending_severe_override = true;
         }
 
-        // Objective-aware improvement test (fixes Mythos M2).
+        // Objective-aware improvement test (fixes Mythos M2) with T1-7 margin-scaled confirm ticks.
         let cur_cost = current_path_updated_cost.unwrap_or(cur.cost_ms);
         let cur_bw = current_path_updated_bw.unwrap_or(cur.min_capacity_mbps);
+        let mut req_confirms = self.cfg.confirm_ticks;
         let better = match objective {
             ObjectiveKind::WidestPath => {
                 if cand.min_capacity_mbps > cur_bw + 1.0 {
@@ -194,7 +244,16 @@ impl AntiFlapState {
                         .cfg
                         .abs_hysteresis_ms
                         .max(self.cfg.rtt_pct_hysteresis * cur.path_rtt_ms.max(0.0));
-                    (cur_cost - cand.cost_ms) >= threshold
+                    let margin = cur_cost - cand.cost_ms;
+                    if margin >= threshold {
+                        let eff_thr = threshold.max(1.0);
+                        req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr / margin.max(eff_thr))
+                            .ceil() as u32)
+                            .clamp(1, self.cfg.confirm_ticks);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -204,27 +263,49 @@ impl AntiFlapState {
                     .cfg
                     .abs_hysteresis_ms
                     .max(self.cfg.rtt_pct_hysteresis * cur.path_rtt_ms.max(0.0));
-                (cur_cost - cand.cost_ms) >= threshold
+                let margin = cur_cost - cand.cost_ms;
+                if margin >= threshold {
+                    let eff_thr = threshold.max(1.0);
+                    req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr / margin.max(eff_thr))
+                        .ceil() as u32)
+                        .clamp(1, self.cfg.confirm_ticks);
+                    true
+                } else {
+                    false
+                }
             }
         };
 
         if !better {
             self.confirm_count = 0;
             self.candidate_hops = None;
+            self.last_confirm_gen = None;
             return Proposal::NoChange;
         }
 
         if self.candidate_hops.as_ref() == Some(&cand.hops) {
-            self.confirm_count += 1;
+            let is_new_gen = match (confirm_gen, self.last_confirm_gen) {
+                (Some(g), Some(prev)) => g != prev,
+                _ => true,
+            };
+            if is_new_gen {
+                self.confirm_count = self.confirm_count.saturating_add(1);
+                self.last_confirm_gen = confirm_gen;
+            }
         } else {
             self.candidate_hops = Some(cand.hops.clone());
             self.confirm_count = 1;
+            self.last_confirm_gen = confirm_gen;
         }
 
-        if self.confirm_count >= self.cfg.confirm_ticks {
+        if self.confirm_count >= req_confirms {
             Proposal::Install {
                 path: cand,
-                reason: "hysteresis_confirmed".to_string(),
+                reason: if self.pending_severe_override {
+                    "severe_excursion_override".to_string()
+                } else {
+                    "hysteresis_confirmed".to_string()
+                },
                 is_failover: false,
                 live_old_cost_ms: Some(cur_cost),
             }
@@ -235,9 +316,15 @@ impl AntiFlapState {
 
     /// Commits a previously proposed installation AFTER netlink apply + verify succeeded (2PC!).
     pub fn commit_install(&mut self, now_s: u64, path: AbstractPath, is_failover: bool) {
+        self.prev_active_hops = self.active.as_ref().map(|a| a.hops.clone());
+        if self.pending_severe_override {
+            self.last_severe_override_s = Some(now_s);
+            self.pending_severe_override = false;
+        }
         self.active = Some(path);
         self.candidate_hops = None;
         self.confirm_count = 0;
+        self.last_confirm_gen = None;
         self.last_switch_s = now_s;
         self.last_decay_s = now_s;
         if !is_failover && self.switch_count > 0 {
@@ -327,6 +414,7 @@ mod tests {
             min_hold_s: 30,
             max_hold_s: 120,
             decay_s: 60,
+            severe_hold_override: false,
         });
         assert!(sm.update_config(Some(5.0), None, None, Some(45), Some(100)).is_ok());
         assert_eq!(sm.current_hold_s, 45);
@@ -335,5 +423,60 @@ mod tests {
         assert!(sm.update_config(None, None, Some(0), None, None).is_err());
         // Previous valid state preserved after rejected updates.
         assert_eq!(sm.current_hold_s, 45);
+    }
+
+    #[test]
+    fn margin_scaled_confirm_ticks_scales_with_improvement() {
+        let cfg = AntiFlapConfig { abs_hysteresis_ms: 3.0, rtt_pct_hysteresis: 0.10, confirm_ticks: 3, min_hold_s: 0, ..Default::default() };
+
+        // margin = 9.0 = 3 * thr -> confirms in 1 tick.
+        let mut s1 = AntiFlapState::new(cfg.clone());
+        s1.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
+        assert!(matches!(s1.propose(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 21.0, 42.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::Install { .. }));
+
+        // margin = 4.5 = 1.5 * thr -> confirms in 2 ticks.
+        let mut s2 = AntiFlapState::new(cfg.clone());
+        s2.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
+        assert!(matches!(s2.propose(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::NoChange));
+        assert!(matches!(s2.propose(2, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::Install { .. }));
+
+        // margin = 3.0 = 1.0 * thr -> requires all 3 ticks (same confirm_gen never double counts).
+        let mut s3 = AntiFlapState::new(cfg);
+        s3.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
+        assert!(matches!(s3.propose_with_excursion(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(10)), Proposal::NoChange));
+        assert!(matches!(s3.propose_with_excursion(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(10)), Proposal::NoChange));
+        assert!(matches!(s3.propose_with_excursion(2, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(11)), Proposal::NoChange));
+        assert!(matches!(s3.propose_with_excursion(3, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(12)), Proposal::Install { .. }));
+    }
+
+    #[test]
+    fn severe_hold_override_is_opt_in_rate_limited_and_blocks_ping_pong() {
+        let off_cfg = AntiFlapConfig { min_hold_s: 30, max_hold_s: 600, severe_hold_override: false, ..Default::default() };
+        let mut off = AntiFlapState::new(off_cfg);
+        off.commit_install(0, mk_path(&[1, 2], 20.0, 40.0, 100.0), false);
+        off.commit_install(40, mk_path(&[1, 3, 2], 30.0, 60.0, 100.0), false);
+        assert!(matches!(
+            off.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(1)),
+            Proposal::NoChange
+        ));
+
+        let on_cfg = AntiFlapConfig { min_hold_s: 30, max_hold_s: 600, severe_hold_override: true, ..Default::default() };
+        let mut on = AntiFlapState::new(on_cfg);
+        on.commit_install(0, mk_path(&[1, 2], 20.0, 40.0, 100.0), false);
+        on.commit_install(40, mk_path(&[1, 3, 2], 30.0, 60.0, 100.0), false);
+        // Ping-pong back to prev_active_hops [1, 2] is blocked even under severe excursion.
+        assert!(matches!(
+            on.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(1)),
+            Proposal::NoChange
+        ));
+        // Distinct path [1, 4, 2] overrides hold-down once.
+        let p = on.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(2));
+        assert!(matches!(p, Proposal::Install { .. }));
+        on.commit_install(45, mk_path(&[1, 4, 2], 35.0, 70.0, 100.0), false);
+        // Second severe override inside max_hold_s (600 s) is blocked.
+        assert!(matches!(
+            on.propose_with_excursion(50, ObjectiveKind::MinLatency, Some(mk_path(&[1, 5, 2], 40.0, 80.0, 100.0)), true, Some(150.0), Some(100.0), false, Some(100.0), Some(3)),
+            Proposal::NoChange
+        ));
     }
 }

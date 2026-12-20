@@ -539,6 +539,10 @@ pub struct IncomingEdgeStats {
     got_sample_this_tick: bool,
     silent_ticks: u32,
     consecutive_rx_after_down: u32,
+    // T1-7: Compact 8-slot ring of (raw_offset_ns, sample_4ts_rtt_ns) for RTT-gated fast attack.
+    recent_attack: [(i64, Option<i64>); 8],
+    recent_attack_head: usize,
+    recent_attack_len: usize,
 }
 
 impl IncomingEdgeStats {
@@ -573,6 +577,9 @@ impl IncomingEdgeStats {
             got_sample_this_tick: false,
             silent_ticks: 0,
             consecutive_rx_after_down: 0,
+            recent_attack: [(0, None); 8],
+            recent_attack_head: 0,
+            recent_attack_len: 0,
         }
     }
 
@@ -596,6 +603,9 @@ impl IncomingEdgeStats {
         self.link_down = false;
         self.silent_ticks = 0;
         self.consecutive_rx_after_down = 0;
+        self.recent_attack = [(0, None); 8];
+        self.recent_attack_head = 0;
+        self.recent_attack_len = 0;
     }
 
     /// P0-3: Returns the monotonic deadline at which this adjacency is considered silently dead.
@@ -655,11 +665,13 @@ impl IncomingEdgeStats {
         }
 
         // Independent 4-timestamp RTT in local CLOCK_MONOTONIC_RAW domain (Mythos C2)!
+        let mut sample_rtt_ns: Option<i64> = None;
         if echo_peer_epoch == my_boot_epoch {
             if let Some(local_tx) = self.tx_history.lookup(echo_seq) {
                 let raw_span = rx_raw_ns.saturating_sub(local_tx);
                 let rtt = raw_span.saturating_sub(echo_dwell_ns as i64);
                 if rtt > 0 && rtt < 10_000_000_000 {
+                    sample_rtt_ns = Some(rtt);
                     let rf = rtt as f64;
                     self.indep_rtt_ewma_ns = Some(match self.indep_rtt_ewma_ns {
                         None => rf,
@@ -670,6 +682,11 @@ impl IncomingEdgeStats {
         }
 
         let raw_offset_ns = rx_raw_ns.saturating_sub(tx_raw_ns);
+        self.recent_attack[self.recent_attack_head] = (raw_offset_ns, sample_rtt_ns);
+        self.recent_attack_head = (self.recent_attack_head + 1) & 7;
+        if self.recent_attack_len < 8 {
+            self.recent_attack_len += 1;
+        }
         let anchor = *self.anchor_ns.get_or_insert(raw_offset_ns);
         let rel_ns = raw_offset_ns.saturating_sub(anchor);
 
@@ -700,6 +717,44 @@ impl IncomingEdgeStats {
             }
         }
         true
+    }
+
+    /// T1-7: Upward-only RTT-gated fast attack over the last 8 probes.
+    /// Snaps EWMA upward only when ALL 8 recent samples show a sustained upward OWD shift >= theta
+    /// confirmed by an equivalent 4-TS RTT increase >= 0.8 * theta (blocks clock steps & spikes).
+    pub fn check_fast_attack(&mut self) -> bool {
+        if self.recent_attack_len < 8 {
+            return false;
+        }
+        let (Some(anchor), Some(ewma_rel), Some(rtt_ewma)) =
+            (self.anchor_ns, self.ewma_delta_ns, self.indep_rtt_ewma_ns)
+        else {
+            return false;
+        };
+        let mut min_owd = i64::MAX;
+        let mut min_rtt = i64::MAX;
+        for &(owd, rtt_opt) in &self.recent_attack {
+            let Some(rtt) = rtt_opt else {
+                return false;
+            };
+            if owd < min_owd {
+                min_owd = owd;
+            }
+            if rtt < min_rtt {
+                min_rtt = rtt;
+            }
+        }
+        let cur_owd = anchor.saturating_add(ewma_rel.round() as i64);
+        let spread = self.p95_offset_ns.saturating_sub(cur_owd).max(0);
+        let theta = 20_000_000i64.max(spread.saturating_mul(4));
+        if min_owd.saturating_sub(cur_owd) >= theta
+            && min_rtt.saturating_sub(rtt_ewma.round() as i64) >= (theta * 4) / 5
+        {
+            self.ewma_delta_ns = Some(min_owd.saturating_sub(anchor) as f64);
+            self.indep_rtt_ewma_ns = Some(min_rtt as f64);
+            return true;
+        }
+        false
     }
 
     pub fn tick_1s(&mut self, now_ns: i64) {
@@ -735,6 +790,7 @@ impl IncomingEdgeStats {
         }
         self.prev_tick_ewma_ns = Some(new_ewma);
         self.ewma_delta_ns = Some(new_ewma);
+        let _ = self.check_fast_attack();
         self.sec_samples.clear();
         let _ = now_ns;
     }

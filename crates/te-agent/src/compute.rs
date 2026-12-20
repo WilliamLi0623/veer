@@ -193,6 +193,12 @@ pub(crate) fn lsa_entries_changed(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -
         if (a.baseline_offset_ns as i128 - b.baseline_offset_ns as i128).abs() >= 1_000_000 {
             return true;
         }
+        // T1-1: Detect clock-free excursion shifts (`raw - baseline`) even when baseline is frozen.
+        let prev_exc = a.raw_offset_ns as i128 - a.baseline_offset_ns as i128;
+        let cur_exc = b.raw_offset_ns as i128 - b.baseline_offset_ns as i128;
+        if (prev_exc - cur_exc).abs() >= 1_000_000 {
+            return true;
+        }
         if a.jitter_us.abs_diff(b.jitter_us) >= 500
             || a.residual_mbps_x10.abs_diff(b.residual_mbps_x10) >= 50
             || a.loss_long_ppm.abs_diff(b.loss_long_ppm) >= 5_000
@@ -322,5 +328,30 @@ mod tests {
         p.backup = None;
         p.refresh_using_backup();
         assert!(!p.using_backup);
+    }
+
+    #[test]
+    fn lsa_entries_changed_detects_excursion_with_frozen_baseline() {
+        let base_entry = EdgeLsaEntry {
+            peer_id: NodeId::new(2).unwrap(),
+            flags: 0,
+            peer_epoch: 1,
+            raw_offset_ns: 20_000_000,
+            baseline_offset_ns: 20_000_000,
+            p95_offset_ns: 20_500_000,
+            jitter_us: 200,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 10_000,
+            residual_mbps_x10: 9_000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 40_000,
+        };
+        assert!(!lsa_entries_changed(std::slice::from_ref(&base_entry), std::slice::from_ref(&base_entry)));
+        let mut stepped = base_entry;
+        // Baseline stays frozen at 20 ms while raw offset jumps +80 ms.
+        stepped.raw_offset_ns = 100_000_000;
+        assert!(lsa_entries_changed(&[base_entry], &[stepped]));
     }
 }
