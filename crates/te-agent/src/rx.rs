@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::compute::PolicyRuntime;
+use crate::dataplane_sync::apply_failovers_batch_2pc;
+use crate::shipper::EventShipperHandle;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddrV4;
+use std::sync::Arc;
+use te_common::{
+    decode_packet_with_cache, decrement_lsa_ttl_in_place, encode_mtu_probe, AdjConfig,
+    AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent,
+    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+};
+use te_cspf::{
+    solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
+    SingleSourceCache, TopologyGraph,
+};
+use te_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
+use te_probe::lsa::LsaDb;
+use te_probe::metrics::Counters;
+use te_probe::mtu::MtuState;
+use te_probe::stats::IncomingEdgeStats;
+use tokio::net::UdpSocket;
+
+pub(crate) struct RxFrameCtx<'a> {
+    pub(crate) cfg: &'a AgentConfig,
+    pub(crate) psk: &'a [u8; 32],
+    pub(crate) boot_epoch: u64,
+    pub(crate) key_cache: &'a mut NodeKeyCache,
+    pub(crate) counters: &'a mut Counters,
+    pub(crate) incoming: &'a mut BTreeMap<NodeId, IncomingEdgeStats>,
+    pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
+    pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
+    pub(crate) mtu_states: &'a mut BTreeMap<NodeId, MtuState>,
+    pub(crate) adj_map: &'a BTreeMap<NodeId, AdjConfig>,
+    pub(crate) adj_sockets: &'a BTreeMap<NodeId, Arc<UdpSocket>>,
+    pub(crate) lsa_db: &'a mut LsaDb,
+    pub(crate) flex_algo_seen: &'a mut BTreeMap<(NodeId, u8), (u64, u64)>,
+    pub(crate) topology_gen: &'a mut u64,
+    pub(crate) last_graph: &'a mut TopologyGraph,
+    pub(crate) policies: &'a mut [PolicyRuntime],
+    pub(crate) programmer: &'a mut NetnsRouteProgrammer,
+    pub(crate) backend_ctx: &'a BackendContext,
+    pub(crate) events: &'a mut VecDeque<TeEvent>,
+    pub(crate) shipper: &'a EventShipperHandle,
+    pub(crate) verify_errors: &'a mut u64,
+    pub(crate) apply_errors: &'a mut u64,
+    pub(crate) events_gen: &'a mut u64,
+}
+
+/// N1: Single shared handler for all incoming probe, MTU-probe, EdgeLSA, and FlexAlgo frames
+/// (called from both the `rx_ch.recv()` arm and the `silent_wait_dur` drain loop).
+pub(crate) async fn handle_rx_frame(from_peer: NodeId, data: Vec<u8>, rx_ns: i64, ctx: &mut RxFrameCtx<'_>) {
+    let pkt = match decode_packet_with_cache(&data, ctx.psk, ctx.key_cache) {
+        Ok(p) => p,
+        Err(_) => {
+            ctx.counters.auth_failures += 1;
+            return;
+        }
+    };
+    match pkt {
+        Packet::Probe(p) => {
+            if p.src != from_peer || p.dst != ctx.cfg.probe.node_id {
+                ctx.counters.auth_failures += 1;
+                return;
+            }
+            let st = ctx
+                .incoming
+                .entry(p.src)
+                .or_insert_with(|| IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms));
+            let pr = st.epoch_resets;
+            let ps = st.stale_epoch_drops;
+            let was_down = st.link_down;
+            if !st.record_probe(
+                p.boot_epoch,
+                p.seq,
+                p.tx_mono_raw_ns,
+                rx_ns,
+                ctx.boot_epoch,
+                p.echo_peer_epoch,
+                p.echo_seq,
+                p.echo_dwell_ns,
+            ) {
+                if st.stale_epoch_drops > ps {
+                    ctx.counters.stale_epoch_drops += 1;
+                } else {
+                    ctx.counters.replay_drops += 1;
+                }
+            } else if was_down && !st.link_down {
+                ctx.silent_down_peers.remove(&p.src);
+            }
+            if st.epoch_resets > pr {
+                *ctx.counters.peer_epoch_resets.entry(p.src).or_insert(0) += 1;
+            }
+        }
+        Packet::MtuProbe(mp) => {
+            if mp.src != from_peer || mp.dst != ctx.cfg.probe.node_id {
+                return;
+            }
+            if mp.is_ack {
+                if let Some(st) = ctx.mtu_states.get_mut(&mp.src) {
+                    if st.on_ack(ctx.boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
+                        let adj = &ctx.adj_map[&mp.src];
+                        ctx.counters
+                            .adj_effective_mtu
+                            .insert((adj.peer_id, adj.iface.clone()), st.effective_mtu);
+                        ctx.counters
+                            .adj_mtu_verified
+                            .insert((adj.peer_id, adj.iface.clone()), st.verified);
+                    }
+                }
+            } else if let Some(adj) = ctx.adj_map.get(&mp.src) {
+                let ack = MtuProbePacket {
+                    is_ack: true,
+                    src: ctx.cfg.probe.node_id,
+                    dst: mp.src,
+                    boot_epoch: ctx.boot_epoch,
+                    seq: mp.seq,
+                    probe_size: mp.probe_size,
+                    echo_epoch: mp.boot_epoch,
+                };
+                if let Ok(wire) = encode_mtu_probe(&ack, ctx.psk) {
+                    let _ = ctx.adj_sockets[&mp.src]
+                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                        .await;
+                }
+            }
+        }
+        Packet::EdgeLsa(lsa) => {
+            if lsa.origin == ctx.cfg.probe.node_id {
+                return;
+            }
+            if ctx.lsa_db.accept(lsa.clone(), rx_ns) {
+                let mut fwd = data;
+                if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
+                    for adj in &ctx.cfg.probe.adjacencies {
+                        if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
+                            let _ = ctx.adj_sockets[&adj.peer_id]
+                                .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                                .await;
+                        }
+                    }
+                }
+                // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
+                // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
+                let mut down_edges = BTreeSet::new();
+                for e in &lsa.entries {
+                    if (e.flags & LSA_FLAG_LINK_DOWN) != 0 {
+                        down_edges.insert(EdgeKey::new(e.peer_id, lsa.origin));
+                    }
+                    if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
+                        down_edges.insert(EdgeKey::new(lsa.origin, e.peer_id));
+                    }
+                }
+                if !down_edges.is_empty() {
+                    *ctx.topology_gen = ctx.topology_gen.wrapping_add(1);
+                    for de in &down_edges {
+                        if let Some(ge) = ctx.last_graph.edges.get_mut(de) {
+                            ge.link_down = true;
+                        }
+                    }
+                    let mut all_down = ctx.prev_down_peers.clone();
+                    for pid in ctx.silent_down_peers.iter() {
+                        all_down.insert(*pid);
+                    }
+                    let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
+                    let mut plans = Vec::new();
+                    for (pidx, p) in ctx.policies.iter().enumerate() {
+                        if let Some(cur) = p.sm.active.clone() {
+                            let hit = cur
+                                .hops
+                                .windows(2)
+                                .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])));
+                            if !hit {
+                                continue;
+                            }
+                            let bk_ok = p
+                                .backup
+                                .as_ref()
+                                .filter(|bk| {
+                                    bk.hops.len() >= 2
+                                        && !all_down.contains(&bk.hops[1])
+                                        && !bk
+                                            .hops
+                                            .windows(2)
+                                            .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])))
+                                })
+                                .cloned();
+                            let cand = bk_ok.or_else(|| {
+                                let max_h = create_backend(p.rule.backend.unwrap_or(ctx.cfg.default_backend))
+                                    .max_hops();
+                                match p.rule.objective {
+                                    ObjectiveKind::MinLatency => solve_color10_with_fallback(
+                                        ctx.last_graph,
+                                        ctx.cfg.probe.node_id,
+                                        p.rule.endpoint,
+                                        max_h,
+                                        p.rule.max_loss_ratio,
+                                        true,
+                                    )
+                                    .map(|(pa, _)| pa),
+                                    ObjectiveKind::WidestPath => solve_color20_widest_path(
+                                        ctx.last_graph,
+                                        ctx.cfg.probe.node_id,
+                                        p.rule.endpoint,
+                                        max_h,
+                                        p.rule.min_capacity_mbps,
+                                        p.rule.max_loss_ratio,
+                                        p.rule.use_residual_bw,
+                                    )
+                                    .map(|w| w.path),
+                                    ObjectiveKind::DisjointPair => {
+                                        let dg = ctx.last_graph.to_dense();
+                                        let mut cc = SingleSourceCache::new();
+                                        solve_color30_cached(
+                                            ctx.last_graph,
+                                            &dg,
+                                            &mut cc,
+                                            ctx.cfg.probe.node_id,
+                                            p.rule.endpoint,
+                                            max_h,
+                                            p.rule.max_loss_ratio,
+                                        )
+                                        .map(|pair| pair.primary)
+                                    }
+                                }
+                            });
+                            if let Some(chosen) = cand {
+                                if chosen.hops != cur.hops {
+                                    plans.push((pidx, cur, chosen));
+                                }
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",
+                        lsa.origin,
+                        plans.len()
+                    );
+                    let _ = apply_failovers_batch_2pc(
+                        ctx.programmer,
+                        ctx.backend_ctx,
+                        ctx.cfg,
+                        ctx.policies,
+                        plans,
+                        "urgent_lsa_failover",
+                        mono_s,
+                        ctx.events,
+                        ctx.shipper,
+                        ctx.verify_errors,
+                        ctx.apply_errors,
+                        ctx.events_gen,
+                    );
+                }
+            }
+        }
+        Packet::FlexAlgo(fa) => {
+            // Stage 6A: Deduplicate and flood authenticated MsgType 5 FAD-digest adverts (algo 128..=255) when TTL > 1.
+            if fa.origin == ctx.cfg.probe.node_id || fa.algo < 128 {
+                return;
+            }
+            let ver = (fa.boot_epoch, fa.seq);
+            let key = (fa.origin, fa.algo);
+            if ctx.flex_algo_seen.get(&key).is_some_and(|&seen| ver <= seen) {
+                return;
+            }
+            ctx.flex_algo_seen.insert(key, ver);
+            let mut fwd = data;
+            if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
+                for adj in &ctx.cfg.probe.adjacencies {
+                    if adj.peer_id != from_peer && adj.peer_id != fa.origin {
+                        let _ = ctx.adj_sockets[&adj.peer_id]
+                            .send_to(&fwd, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+}

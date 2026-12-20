@@ -126,7 +126,7 @@ pub async fn run_mtu_probe_for_adj(
                 st.pending_ack = true;
                 return;
             }
-            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
+            Err(e) if e.raw_os_error() == Some(err_msgsize()) => {
                 st.high_mtu = candidate.saturating_sub(1).max(1280);
                 if candidate <= 1280 {
                     return;
@@ -139,6 +139,16 @@ pub async fn run_mtu_probe_for_adj(
 }
 
 pub fn _unused_map(_: &BTreeMap<NodeId, MtuState>) {}
+
+#[cfg(unix)]
+const fn err_msgsize() -> i32 {
+    libc::EMSGSIZE
+}
+
+#[cfg(not(unix))]
+const fn err_msgsize() -> i32 {
+    10040 // WSAEMSGSIZE
+}
 
 #[cfg(test)]
 mod tests {

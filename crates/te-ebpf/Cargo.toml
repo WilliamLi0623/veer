@@ -9,6 +9,8 @@ name = "te-ebpf-ctl"
 path = "src/main.rs"
 
 [dependencies]
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

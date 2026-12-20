@@ -11,8 +11,10 @@ te-cspf = { path = "../te-cspf" }
 blake3.workspace = true
 te-dataplane = { path = "../te-dataplane" }
 te-ebpf = { path = "../te-ebpf" }
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
