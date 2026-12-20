@@ -2211,10 +2211,12 @@ mod imp {
         }
 
         /// Deletes a single protocol-owned nexthop object (`RTM_DELNEXTHOP`).
+        /// Note: Linux `nh_valid_get_del_req` requires all fields in `struct nhmsg` to be 0
+        /// (non-zero `nh_protocol` returns `-EINVAL`); protocol ownership is verified by
+        /// `validate_rollback_protos` and `dump_nexthops_for_proto` before calling this.
         pub fn delete_nexthop(&mut self, id: u32, proto: u8) -> Result<(), String> {
             validate_rollback_protos(&[proto])?;
             let mut dbody = vec![0u8; 8];
-            dbody[2] = proto;
             push_nla(&mut dbody, NHA_ID, &id.to_ne_bytes());
             match self.send_and_ack(RTM_DELNEXTHOP, 0, &dbody) {
                 Ok(()) | Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => Ok(()),
