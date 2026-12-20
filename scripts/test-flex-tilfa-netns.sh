@@ -52,13 +52,15 @@ for i in 1 2 3 4 5 6; do
   ip netns exec "$ns" sysctl -qw net.ipv6.conf.default.seg6_enabled=1
   ip netns exec "$ns" sysctl -qw net.ipv6.conf.sr0.seg6_enabled=1
   ip -n "$ns" -6 addr add "fd7e:7e80:${i}::1/128" dev lo
+  ip -n "$ns" sr tunsrc set "fd7e:7e80:${i}::1"
 done
 
-# Topology links (a-b): ring 1-2-4-5-3-1 plus cross link 2-3 and spur 5-6.
-LINKS=("1:2" "1:3" "2:3" "2:4" "3:5" "4:5" "5:6")
-for pair in "${LINKS[@]}"; do
-  a="${pair%:*}"
-  b="${pair#*:}"
+# Topology links (a:b:delay_ms): ring 1-2-4-5-3-1 plus high-cost cross link 2-3 and spur 5-6.
+# Weights ensure node 3's SPF to node 4 traverses 3->1->2->4 (6 ms < 30 ms), forcing a genuine
+# 40 B SRv6 encap.red TI-LFA Protected repair (via PQ node 5) when fa1-2 fails.
+LINKS=("1:2:2" "1:3:2" "2:3:40" "2:4:2" "3:5:15" "4:5:15" "5:6:5")
+for spec in "${LINKS[@]}"; do
+  IFS=: read -r a b dms <<< "$spec"
   if_a="fa${a}-${b}"
   if_b="fa${b}-${a}"
   ip link add "$if_a" mtu 1500 type veth peer name "$if_b" mtu 1500
@@ -66,10 +68,12 @@ for pair in "${LINKS[@]}"; do
   ip link set "$if_b" netns "srv6-lab-fa${b}"
   ip -n "srv6-lab-fa${a}" addr add "10.98.${a}${b}.1/30" dev "$if_a"
   ip -n "srv6-lab-fa${b}" addr add "10.98.${a}${b}.2/30" dev "$if_b"
-  ip -n "srv6-lab-fa${a}" -6 addr add "fd7e:7e8f:${a}${b}::1/64" dev "$if_a"
-  ip -n "srv6-lab-fa${b}" -6 addr add "fd7e:7e8f:${a}${b}::2/64" dev "$if_b"
+  ip -n "srv6-lab-fa${a}" -6 addr add "fd7e:7e8f:${a}${b}::1/64" nodad dev "$if_a"
+  ip -n "srv6-lab-fa${b}" -6 addr add "fd7e:7e8f:${a}${b}::2/64" nodad dev "$if_b"
   ip -n "srv6-lab-fa${a}" link set "$if_a" up
   ip -n "srv6-lab-fa${b}" link set "$if_b" up
+  tc -n "srv6-lab-fa${a}" qdisc add dev "$if_a" root netem delay "${dms}ms"
+  tc -n "srv6-lab-fa${b}" qdisc add dev "$if_b" root netem delay "${dms}ms"
   ip netns exec "srv6-lab-fa${a}" sysctl -qw "net.ipv6.conf.${if_a}.seg6_enabled=1"
   ip netns exec "srv6-lab-fa${b}" sysctl -qw "net.ipv6.conf.${if_b}.seg6_enabled=1"
 done
@@ -111,9 +115,9 @@ probe_interval_ms = 100
 lsa_interval_s = 1
 lsa_ttl_s = 10
 EOF
-  for pair in "${LINKS[@]}"; do
-    local a="${pair%:*}"
-    local b="${pair#*:}"
+  for spec in "${LINKS[@]}"; do
+    local a b _dms
+    IFS=: read -r a b _dms <<< "$spec"
     if [[ "$a" == "$id" ]]; then
       cat >>"$cfg" <<EOF
 
@@ -177,12 +181,17 @@ echo "PASS: converged to 5 participants with precomputed TI-LFA repairs"
 
 echo "[2/5] Verifying ip -6 rule and RTN_UNREACHABLE drop for non-participating node 6..."
 ip -n srv6-lab-fa1 -6 rule show | grep -q "1601"
-if ip netns exec srv6-lab-fa1 ping -6 -c 2 -W 1 fd7e:7e80:6::1 >/dev/null 2>&1; then
+if ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd7e:7e80:6::1 >/dev/null 2>&1; then
   echo "FAIL: traffic to non-participating node 6 leaked!" >&2
   exit 1
 fi
 # Confirm baseline Flex-Algo forwarding to node 4 is live before triggering link-down.
-ip netns exec srv6-lab-fa1 ping -6 -c 2 -W 1 fd7e:7e80:4::1 >/dev/null
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd7e:7e80:4::1 >/dev/null; then
+  echo "FAIL: baseline ping fd7e:7e80:1::1 -> fd7e:7e80:4::1 failed" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa4 -6 route show table 1601 >&2 || true
+  exit 1
+fi
 echo "PASS: non-participating node 6 dropped immediately and baseline path to node 4 is live"
 
 echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
@@ -202,9 +211,16 @@ if [[ "$hold_active" != "True" ]]; then
   curl -s http://127.0.0.1:19281/v1/flex >&2 || true
   exit 1
 fi
-ip netns exec srv6-lab-fa1 ping -6 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1
-if ip netns exec srv6-lab-fa1 ping -6 -M do -s 1413 -c 1 -W 1 fd7e:7e80:4::1 >/dev/null 2>&1; then
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1; then
+  echo "FAIL: 1412 B DF TI-LFA probe failed" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa5 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa4 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+if ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1413 -c 1 -W 1 fd7e:7e80:4::1 >/dev/null 2>&1; then
   echo "FAIL: 1413 B DF probe unexpectedly succeeded" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
   exit 1
 fi
 after_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
