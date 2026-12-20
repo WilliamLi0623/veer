@@ -289,7 +289,7 @@ mod imp {
         pub fn refresh_if_indices(&mut self) -> Result<(), String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
-            let mut req = vec![0u8; 32];
+            let mut req = [0u8; 32];
             req[0..4].copy_from_slice(&32u32.to_ne_bytes());
             req[4..6].copy_from_slice(&18u16.to_ne_bytes()); // RTM_GETLINK
             req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
@@ -661,8 +661,8 @@ mod imp {
                                                     rev.reverse();
                                                     seg6_segs = rev;
                                                 } else if et == MPLS_IPTUNNEL_DST && ev.len() >= 4 {
-                                                    for chunk in ev.chunks_exact(4) {
-                                                        let lse = u32::from_be_bytes(chunk.try_into().unwrap());
+                                                    for chunk in ev.as_chunks::<4>().0 {
+                                                        let lse = u32::from_be_bytes(*chunk);
                                                         mpls_labels.push(lse >> 12);
                                                     }
                                                 }

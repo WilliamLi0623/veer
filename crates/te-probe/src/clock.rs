@@ -1,6 +1,7 @@
 /// Nanosecond timestamps strictly derived from CLOCK_MONOTONIC_RAW on Linux
 /// (immune to NTP/chrony slew and wall-clock steps).
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 pub fn mono_raw_ns() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -14,6 +15,7 @@ pub fn mono_raw_ns() -> i64 {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 pub fn realtime_ns() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,

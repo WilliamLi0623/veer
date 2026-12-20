@@ -33,19 +33,19 @@ overrides:
       - bpftool
 
 contents:
-  - src: "./target/${RUST_TARGET}/release/te-agent"
+  - src: "./dist-bin/te-agent"
     dst: "/usr/bin/te-agent"
     file_info:
       mode: 0755
-  - src: "./target/${RUST_TARGET}/release/te-probe"
+  - src: "./dist-bin/te-probe"
     dst: "/usr/bin/te-probe"
     file_info:
       mode: 0755
-  - src: "./target/${RUST_TARGET}/release/te-ebpf-ctl"
+  - src: "./dist-bin/te-ebpf-ctl"
     dst: "/usr/bin/te-ebpf-ctl"
     file_info:
       mode: 0755
-  - src: "./target/${RUST_TARGET}/release/te-rca"
+  - src: "./dist-bin/te-rca"
     dst: "/usr/bin/te-rca"
     file_info:
       mode: 0755
