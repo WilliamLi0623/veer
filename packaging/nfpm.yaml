@@ -9,8 +9,9 @@ priority: "optional"
 maintainer: "veer maintainers <maintainers@example.invalid>"
 description: |
   Asymmetric Segment Routing Traffic Engineering daemon.
-  Includes pure Rust static musl binaries (te-agent, te-probe, te-ebpf-ctl, te-rca),
-  compiled eBPF bytecode objects, systemd units, example configs, and observability assets.
+  Includes pure Rust static musl binaries (veerd, veerctl) plus transitional
+  compatibility symlinks (te-agent, te-probe, te-ebpf-ctl, te-rca), compiled
+  eBPF bytecode objects, systemd units, example configs, and observability assets.
   TCX eBPF requires Linux 6.6+; SRv6 NEXT-C-SID requires Linux 5.15+.
 vendor: "veer"
 homepage: "https://github.com/WilliamLi0623/veer"
@@ -45,22 +46,28 @@ overrides:
       - bpftool
 
 contents:
-  - src: "./dist-bin/te-agent"
+  - src: "./dist-bin/veerd"
+    dst: "/usr/bin/veerd"
+    file_info:
+      mode: 0755
+  - src: "./dist-bin/veerctl"
+    dst: "/usr/bin/veerctl"
+    file_info:
+      mode: 0755
+
+  # Transitional v0.1 compatibility symlinks (multi-call argv[0] dispatch).
+  - src: "veerd"
     dst: "/usr/bin/te-agent"
-    file_info:
-      mode: 0755
-  - src: "./dist-bin/te-probe"
+    type: symlink
+  - src: "veerd"
     dst: "/usr/bin/te-probe"
-    file_info:
-      mode: 0755
-  - src: "./dist-bin/te-ebpf-ctl"
+    type: symlink
+  - src: "veerctl"
     dst: "/usr/bin/te-ebpf-ctl"
-    file_info:
-      mode: 0755
-  - src: "./dist-bin/te-rca"
+    type: symlink
+  - src: "veerctl"
     dst: "/usr/bin/te-rca"
-    file_info:
-      mode: 0755
+    type: symlink
 
   # Compiled eBPF bytecode objects.
   - src: "./ebpf/te_tc_classifier.bpf.o"
@@ -80,6 +87,10 @@ contents:
     file_info:
       mode: 0644
 
+  - src: "./packaging/systemd/veerd.service"
+    dst: "/usr/lib/systemd/system/veerd.service"
+    file_info:
+      mode: 0644
   - src: "./packaging/systemd/te-agent.service"
     dst: "/usr/lib/systemd/system/te-agent.service"
     file_info:
@@ -88,6 +99,16 @@ contents:
     dst: "/usr/lib/systemd/system/te-probe.service"
     file_info:
       mode: 0644
+
+  - dst: "/etc/veer"
+    type: dir
+    file_info:
+      mode: 0750
+  - src: "./config/veerd.example.toml"
+    dst: "/etc/veer/veerd.toml.example"
+    type: "config|noreplace"
+    file_info:
+      mode: 0640
 
   - dst: "/etc/srv6-lab"
     type: dir

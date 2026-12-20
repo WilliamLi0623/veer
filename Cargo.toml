@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -26,17 +26,14 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 toml = "0.8"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
 
-# P0-9: Optimize hot-path solver, telemetry, and MAC crates for speed while keeping overall size small.
+# P0-9: Optimize hot-path solver and MAC crates for speed while keeping overall size small.
 [profile.release.package.te-cspf]
-opt-level = 3
-
-[profile.release.package.te-probe]
 opt-level = 3
 
 [profile.release.package.blake3]

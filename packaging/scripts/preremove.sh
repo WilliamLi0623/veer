@@ -10,7 +10,7 @@ case "${1:-}" in
 esac
 
 if [ "$is_remove" -eq 1 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    for unit in te-agent.service te-probe.service; do
+    for unit in veerd.service te-agent.service te-probe.service; do
         systemctl stop "$unit" >/dev/null 2>&1 || true
         systemctl disable "$unit" >/dev/null 2>&1 || true
     done

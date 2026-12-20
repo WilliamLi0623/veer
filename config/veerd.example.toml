@@ -1,0 +1,89 @@
+# veerd v0.2.0 configuration template (telemetry + CSPF + pluggable DataplaneBackend).
+# Copy to /etc/veer/veerd.toml (chmod 600) on each node.
+
+default_backend = "srv6-usid"   # srv6-usid | srv6-full | sr-mpls
+route_proto = 199               # unassigned rt_protos ID (avoids 186=bgp, 4=static)
+vrf_name = "vrf-c10"
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+full_prefix = "fd7e:7e0f"
+service_func = 53264            # 0xD010
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
+confirm_ticks = 3
+min_hold_s = 30
+max_hold_s = 600
+
+# For trans-Pacific / high-RTT WAN links (RTT > 150 ms), consider raising:
+# fast_probe_interval_ms = 30
+# fast_probe_timeout_ms = 180
+
+# Optional kernel wireguard.ko NAT traversal & roaming (disabled by default):
+# nat_role = "disabled"         # disabled | static-public | nat-dynamic
+# wg_write_enabled = false      # explicit opt-in before calling WG_CMD_SET_DEVICE
+# wg_state_path = "/var/lib/veer/wg-state.json"
+
+# Optional HTTP parameter-tuning API write guard (does NOT disable kernel routing):
+# agent_write_enabled = false
+
+[probe]
+node_id = 1
+node_name = "node-a"
+netns = "srv6-lab"
+probe_port = 52010
+probe_bind = "0.0.0.0"
+metrics_bind = "<NODE_MGMT_IP>:9186"
+psk_hex = "<64_HEX_CHAR_PSK>"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "node-b"
+iface = "wg-b"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_port = 52010
+configured_mtu = 1420
+capacity_mbps = 300.0
+# Optional for Flex-Algo IPv6 End.X / via <gw>:
+# local_addr6 = "fe80::12:1"
+# remote_addr6 = "fe80::12:2"
+# Optional for WireGuard NAT traversal:
+# wg_public_key = "<BASE64_OR_HEX_PUBKEY>"
+# peer_nat_role = "disabled"
+
+# Optional Flex-Algo (RFC 9350 semantics) & Asymmetric TI-LFA (requires unique per-peer iface):
+# [[flex_algos]]
+# algo = 128
+# priority = 128
+# metric = "quantized-baseline-delay"
+# cycle_epsilon_ms = 0.1
+# usid_slot_budget = 5
+# plr_hold_s = 3
+# ula_prefix = "fd7e:7e80"
+# route_proto = 201
+# table_id = 1601
+
+[[policies]]
+name = "to-node-d-c10"
+endpoint = 4
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.4.0/24"
+table_id = 1010
+
+[[policies]]
+name = "to-node-d-c20"
+endpoint = 4
+color = 20
+objective = "widest-path"
+dst_prefix = "10.99.4.20/32"
+table_id = 1020
+min_capacity_mbps = 250.0
+
+[[policies]]
+name = "to-node-d-c30"
+endpoint = 4
+color = 30
+objective = "disjoint-pair"
+dst_prefix = "10.99.4.30/32"
+table_id = 1030

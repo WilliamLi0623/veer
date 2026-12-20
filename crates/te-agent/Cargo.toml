@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "veerd"
+path = "src/main.rs"
+
 [dependencies]
 te-common = { path = "../te-common" }
 te-probe = { path = "../te-probe" }

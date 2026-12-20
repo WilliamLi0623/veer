@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use serde::Serialize;
 use std::net::Ipv4Addr;
-use te_ebpf::{
+use crate::{
     build_xdp_bench_packet, del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats,
     read_oif_stats, run_xdp_test_run_opts, set_default_color, set_dscp_color, set_flow_rule,
     set_lpm_v4_rule, set_probe_port, set_sbfd_port, sync_feature_flags, verify_xdp_test_run_output,
@@ -116,7 +116,7 @@ fn print_prom(r: &StatsReport) {
 }
 
 fn usage() {
-    println!("Usage: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts]");
+    println!("Usage: veerctl ebpf [--pin-dir <dir>] <cmd> [opts] (compat: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts])");
     println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030]");
     println!("  dscp-set --dscp <0..63> --color <0|10|20|30> [--allow-custom-color]");
     println!("  lpm-set --prefix <a.b.c.d/len> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
@@ -128,8 +128,7 @@ fn usage() {
     println!("  xdp-test-run --prog <pinned_prog> --mode <ipv6|encap|end> [--repeat 1000000] [--live]");
 }
 
-fn main() -> Result<(), String> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
     if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
         usage();
         return Ok(());
