@@ -4,8 +4,8 @@ pub mod wg_netlink;
 
 pub use backends::{
     compile_flex_policy_route, create_backend, encode_tilfa_repair_carrier, flex_adj_func,
-    flex_node_locator_48, flex_sid_64, BackendContext, RepairHop, SrMplsBackend, Srv6FullBackend,
-    Srv6UsidBackend,
+    flex_func_48, flex_node_locator_48, flex_sid_64, BackendContext, RepairHop, SrMplsBackend,
+    Srv6FullBackend, Srv6UsidBackend,
 };
 pub use netlink::{
     check_observed_v6_route, encode_seg6_local_nlas, parse_seg6_local_nlas, NetnsRouteProgrammer,

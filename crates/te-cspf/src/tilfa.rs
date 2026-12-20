@@ -364,12 +364,19 @@ pub fn compute_tilfa_repair(
     let segments = encode_repair_greedy(table, &path_idxs, failure);
     let slots_used: usize = segments.iter().map(RepairSegment::slot_cost).sum();
     let extra_overhead_bytes = if segments.is_empty() { 0 } else { 40 };
+    // Include final dst locator (if not already last NodeSid) + tail function inside the 6-slot NEXT-C-SID carrier (Opus P1-1).
+    let ends_at_dst = matches!(segments.last(), Some(RepairSegment::NodeSid(n)) if *n == dst);
+    let total_carrier_slots = if segments.is_empty() {
+        0
+    } else {
+        slots_used + usize::from(!ends_at_dst) + 1
+    };
     let status = if segments.is_empty() {
         RepairStatus::DirectLfa
-    } else if slots_used > table.usid_slot_budget {
+    } else if slots_used > table.usid_slot_budget || total_carrier_slots > 6 {
         RepairStatus::UnprotectedSlotBudgetExceeded {
-            required: slots_used,
-            budget: table.usid_slot_budget,
+            required: total_carrier_slots.max(slots_used),
+            budget: table.usid_slot_budget.min(6),
         }
     } else {
         RepairStatus::Protected

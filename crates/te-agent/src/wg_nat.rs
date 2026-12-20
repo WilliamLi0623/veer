@@ -82,7 +82,8 @@ fn reflector_ip_hash12(node_id: NodeId, ip: IpAddr) -> [u8; 12] {
 
 pub(crate) struct WgNatRuntime {
     pub(crate) observations: FloodDb<NodeId, EndpointObservePacket>,
-    pub(crate) punch_seen: FloodDb<u64, PunchCoordPacket>,
+    /// Keyed by `(origin, dst_node)` to prevent unbounded cardinality exhaustion (Opus P1-11).
+    pub(crate) punch_seen: FloodDb<NodeId, PunchCoordPacket>,
     obs_seq: u64,
     punch_seq: u64,
     punch_id_seq: u64,
@@ -136,7 +137,7 @@ impl WgNatRuntime {
     pub(crate) fn accept_punch_coord(&mut self, pkt: &PunchCoordPacket, now_ns: i64) -> bool {
         self.punch_seen.accept(
             pkt.origin,
-            pkt.punch_id,
+            pkt.dst_node,
             pkt.boot_epoch,
             pkt.seq,
             *pkt,
@@ -219,31 +220,50 @@ impl WgNatRuntime {
         true
     }
 
-    fn persist_original_if_needed(
+    pub(crate) fn persist_original_if_needed(
         &mut self,
         state_path: Option<&str>,
         ifname: &str,
         pk_str: &str,
         original: Option<SocketAddr>,
-    ) {
-        let Some(orig_ep) = original else { return };
+    ) -> Result<(), String> {
+        let Some(orig_ep) = original else { return Ok(()) };
         let key = format!("{ifname}:{pk_str}");
         if self.saved_originals.contains_key(&key) {
-            return;
+            return Ok(());
         }
-        self.saved_originals.insert(key, orig_ep);
-        if let Some(path) = state_path {
-            let st = SavedEndpointState {
-                entries: self
-                    .saved_originals
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.to_string()))
-                    .collect(),
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&st) {
-                let _ = std::fs::write(path, json);
+        let Some(path) = state_path else {
+            return Err("wg_state_path is required before mutating peer endpoint".to_string());
+        };
+        let mut next = self.saved_originals.clone();
+        next.insert(key, orig_ep);
+        let st = SavedEndpointState {
+            entries: next.iter().map(|(k, v)| (k.clone(), v.to_string())).collect(),
+        };
+        let json = serde_json::to_string(&st).map_err(|e| format!("serialize wg state: {e}"))?;
+        let tmp_path = format!("{path}.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("open wg state tmp '{tmp_path}': {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("write wg state tmp '{tmp_path}': {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("fsync wg state tmp '{tmp_path}': {e}"))?;
         }
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename wg state '{tmp_path}' -> '{path}': {e}"))?;
+        self.saved_originals = next;
+        Ok(())
     }
 
     /// Restores any pre-mutation WireGuard peer endpoints recorded before `--rollback`.
@@ -427,12 +447,16 @@ impl WgNatRuntime {
                         {
                             if let Some(target_ep) = consensus_ep {
                                 if kernel_ep != Some(target_ep) {
-                                    self.persist_original_if_needed(
+                                    if let Err(e) = self.persist_original_if_needed(
                                         cfg.wg_state_path.as_deref(),
                                         &adj.iface,
                                         pk_str,
                                         kernel_ep,
-                                    );
+                                    ) {
+                                        eprintln!("WARN wg persist failed (refusing mutation): {e}");
+                                        self.netlink_errors += 1;
+                                        continue;
+                                    }
                                     if let Some(ref mut client) = client_opt {
                                         match client.set_peer_endpoint(&adj.iface, &pk, target_ep) {
                                             Ok(()) => {
@@ -444,29 +468,38 @@ impl WgNatRuntime {
                                         }
                                     }
                                 }
-                                // Deterministic initiator coordinates simultaneous open.
-                                if cfg.probe.node_id < adj.peer_id
-                                    && self.check_and_record_punch_rate(adj.peer_id, mono_s)
-                                {
-                                    self.punch_attempts += 1;
-                                    self.punch_seq += 1;
-                                    self.punch_id_seq += 1;
-                                    let my_ep = self.last_consensus_ep.get(&cfg.probe.node_id).copied().unwrap_or(target_ep);
-                                    let pc = PunchCoordPacket {
-                                        origin: cfg.probe.node_id,
-                                        ttl: cfg.lsa_flood_ttl.clamp(1, 16),
-                                        dst_node: adj.peer_id,
-                                        boot_epoch,
-                                        seq: self.punch_seq,
-                                        punch_id: self.punch_id_seq,
-                                        initiator_ip: my_ep.ip(),
-                                        initiator_port: my_ep.port(),
-                                        window_ms: PUNCH_WINDOW_MS,
-                                        initiator_pubkey_hash: pk_hash,
-                                        target_pubkey_hash: pk_hash,
-                                    };
-                                    if let Ok(wire) = encode_punch_coord_with_key(&pc, my_auth_key) {
-                                        outbound.push(wire);
+                                // Deterministic initiator coordinates simultaneous open using distinct local/peer keys (Opus P0-2).
+                                let local_pk_opt = dev_cache.get(&adj.iface).and_then(|d| d.public_key);
+                                if cfg.probe.node_id < adj.peer_id {
+                                    if let Some(my_pk) = local_pk_opt {
+                                        let my_pk_hash = wg_pubkey_hash16(&my_pk);
+                                        let (my_cls, my_ep_opt, _) =
+                                            self.classify_and_consensus(cfg.probe.node_id, my_pk_hash);
+                                        if my_cls == NatClassification::ConeEim {
+                                            if let Some(my_ep) = my_ep_opt {
+                                                if self.check_and_record_punch_rate(adj.peer_id, mono_s) {
+                                                    self.punch_attempts += 1;
+                                                    self.punch_seq += 1;
+                                                    self.punch_id_seq += 1;
+                                                    let pc = PunchCoordPacket {
+                                                        origin: cfg.probe.node_id,
+                                                        ttl: cfg.lsa_flood_ttl.clamp(1, 16),
+                                                        dst_node: adj.peer_id,
+                                                        boot_epoch,
+                                                        seq: self.punch_seq,
+                                                        punch_id: self.punch_id_seq,
+                                                        initiator_ip: my_ep.ip(),
+                                                        initiator_port: my_ep.port(),
+                                                        window_ms: PUNCH_WINDOW_MS,
+                                                        initiator_pubkey_hash: my_pk_hash,
+                                                        target_pubkey_hash: pk_hash,
+                                                    };
+                                                    if let Ok(wire) = encode_punch_coord_with_key(&pc, my_auth_key) {
+                                                        outbound.push(wire);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -492,31 +525,37 @@ impl WgNatRuntime {
         (outbound, nudge)
     }
 
-    /// Validates an inbound `PunchCoord` addressed to `my_id` against ALL Opus P0-5 invariants.
-    /// Returns `Some(peer_id)` if the caller should update kernel endpoint and nudge via probe.
+    /// Validates an inbound `PunchCoord` addressed to `my_id` against ALL Opus P0-2 & P0-5 invariants.
+    /// Verifies BOTH `initiator_pubkey_hash == hash(peer_pubkey)` AND `target_pubkey_hash == hash(local_pubkey)`.
     pub(crate) fn validate_inbound_punch(
         &mut self,
         cfg: &AgentConfig,
         pkt: &PunchCoordPacket,
+        local_pubkey: Option<[u8; 32]>,
         kernel_handshake_age_s: Option<u32>,
         mono_s: u64,
     ) -> Option<(String, [u8; 32], SocketAddr)> {
         if !cfg.wg_write_enabled || pkt.dst_node != cfg.probe.node_id {
             return None;
         }
+        let my_pk = local_pubkey?;
+        let my_pk_hash = wg_pubkey_hash16(&my_pk);
+        if pkt.target_pubkey_hash != my_pk_hash {
+            return None;
+        }
         let adj = cfg.probe.adjacencies.iter().find(|a| a.peer_id == pkt.origin)?;
         if adj.peer_nat_role != NatRole::NatDynamic {
             return None;
         }
-        let pk = parse_wg_key_32(adj.wg_public_key.as_deref()?).ok()?;
-        let pk_hash = wg_pubkey_hash16(&pk);
-        if pkt.target_pubkey_hash != pk_hash {
+        let peer_pk = parse_wg_key_32(adj.wg_public_key.as_deref()?).ok()?;
+        let peer_pk_hash = wg_pubkey_hash16(&peer_pk);
+        if pkt.initiator_pubkey_hash != peer_pk_hash {
             return None;
         }
         if kernel_handshake_age_s.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S) {
             return None;
         }
-        let (cls, consensus_ep, _) = self.classify_and_consensus(pkt.origin, pk_hash);
+        let (cls, consensus_ep, _) = self.classify_and_consensus(pkt.origin, peer_pk_hash);
         if cls != NatClassification::ConeEim {
             return None;
         }
@@ -528,7 +567,7 @@ impl WgNatRuntime {
             return None;
         }
         self.punch_attempts += 1;
-        Some((adj.iface.clone(), pk, claimed))
+        Some((adj.iface.clone(), peer_pk, claimed))
     }
 }
 
@@ -613,11 +652,13 @@ mod tests {
 
     #[test]
     fn security_invariants_block_write_disabled_static_peer_fresh_handshake_and_forged_punch() {
-        let (cfg_ro, pk) = mk_cfg(false, NatRole::NatDynamic);
-        let pkh = wg_pubkey_hash16(&pk);
+        let (cfg_ro, init_pk) = mk_cfg(false, NatRole::NatDynamic);
+        let init_pkh = wg_pubkey_hash16(&init_pk);
+        let target_pk = [0x99u8; 32]; // distinct receiver local key (Opus P0-2!)
+        let target_pkh = wg_pubkey_hash16(&target_pk);
         let mut rt = WgNatRuntime::new(&cfg_ro);
-        rt.accept_observe(&mk_obs(3, 1, "198.51.100.1", 51900, pkh, 0xaa), 0);
-        rt.accept_observe(&mk_obs(4, 1, "198.51.100.1", 51900, pkh, 0xbb), 0);
+        rt.accept_observe(&mk_obs(3, 1, "198.51.100.1", 51900, init_pkh, 0xaa), 0);
+        rt.accept_observe(&mk_obs(4, 1, "198.51.100.1", 51900, init_pkh, 0xbb), 0);
 
         let pc = PunchCoordPacket {
             origin: NodeId::new(1).unwrap(),
@@ -629,31 +670,34 @@ mod tests {
             initiator_ip: "198.51.100.1".parse().unwrap(),
             initiator_port: 51900,
             window_ms: 3000,
-            initiator_pubkey_hash: pkh,
-            target_pubkey_hash: pkh,
+            initiator_pubkey_hash: init_pkh,
+            target_pubkey_hash: target_pkh,
         };
 
         // 1) wg_write_enabled = false -> blocked.
-        assert!(rt.validate_inbound_punch(&cfg_ro, &pc, None, 100).is_none());
+        assert!(rt.validate_inbound_punch(&cfg_ro, &pc, Some(target_pk), None, 100).is_none());
 
         // 2) StaticPublic peer -> NEVER mutated.
         let (cfg_static, _) = mk_cfg(true, NatRole::StaticPublic);
-        assert!(rt.validate_inbound_punch(&cfg_static, &pc, None, 100).is_none());
+        assert!(rt.validate_inbound_punch(&cfg_static, &pc, Some(target_pk), None, 100).is_none());
 
         // 3) Fresh kernel handshake -> preserve native roaming.
         let (cfg_rw, _) = mk_cfg(true, NatRole::NatDynamic);
-        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(10), 100).is_none());
+        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(10), 100).is_none());
 
         // 4) Forged IP not matching k>=2 consensus -> blocked.
         let forged_ip = PunchCoordPacket { initiator_ip: "203.0.113.99".parse().unwrap(), ..pc };
-        assert!(rt.validate_inbound_punch(&cfg_rw, &forged_ip, Some(60), 100).is_none());
+        assert!(rt.validate_inbound_punch(&cfg_rw, &forged_ip, Some(target_pk), Some(60), 100).is_none());
 
-        // 5) Wrong pubkey hash -> blocked.
-        let bad_pk = PunchCoordPacket { target_pubkey_hash: [0xff; 16], ..pc };
-        assert!(rt.validate_inbound_punch(&cfg_rw, &bad_pk, Some(60), 100).is_none());
+        // 5) Wrong target OR initiator pubkey hash -> blocked.
+        let bad_target = PunchCoordPacket { target_pubkey_hash: init_pkh, ..pc };
+        assert!(rt.validate_inbound_punch(&cfg_rw, &bad_target, Some(target_pk), Some(60), 100).is_none());
+        let bad_init = PunchCoordPacket { initiator_pubkey_hash: target_pkh, ..pc };
+        assert!(rt.validate_inbound_punch(&cfg_rw, &bad_init, Some(target_pk), Some(60), 100).is_none());
+        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, None, Some(60), 100).is_none());
 
-        // 6) Valid punch passes!
-        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(60), 100).is_some());
+        // 6) Valid dual-key punch passes!
+        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(60), 100).is_some());
     }
 
     #[test]

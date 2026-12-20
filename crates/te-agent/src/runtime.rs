@@ -361,8 +361,9 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
             .metrics_bind
             .parse::<std::net::SocketAddr>()
             .is_ok_and(|sa| sa.ip().is_loopback());
-        let lsa_caps: u8 = (if cfg.flex_algos.is_empty() { 0 } else { LSA_CAP_FLEX_ALGO })
-            | (if cfg.nat_role == NatRole::Disabled { 0 } else { LSA_CAP_WG_NAT });
+        // Opus P1-7: v0.2.0 nodes unconditionally advertise MsgType 5..=8 relay capability
+        // so non-participating v0.2.0 core relays never block cluster-wide gating.
+        let lsa_caps: u8 = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT;
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -785,12 +786,14 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     }
                     for peer_id in wg_nudge_peers.drain(..) {
                         if let Some(adj) = adj_map.get(&peer_id) {
+                            let seq = tx_seq.entry(peer_id).or_insert(0);
+                            *seq += 1;
                             let pkt = ProbePacket {
                                 flags: 0,
                                 src: cfg.probe.node_id,
                                 dst: adj.peer_id,
                                 boot_epoch,
-                                seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                seq: *seq,
                                 tx_mono_raw_ns: mono_raw_ns(),
                                 echo_peer_epoch: 0,
                                 echo_seq: 0,
@@ -1143,12 +1146,14 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                     handle_rx_frame(from_peer, data, rx_ns, &mut rctx).await;
                     for peer_id in wg_nudge_peers.drain(..) {
                         if let Some(adj) = adj_map.get(&peer_id) {
+                            let seq = tx_seq.entry(peer_id).or_insert(0);
+                            *seq += 1;
                             let pkt = ProbePacket {
                                 flags: 0,
                                 src: cfg.probe.node_id,
                                 dst: adj.peer_id,
                                 boot_epoch,
-                                seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                seq: *seq,
                                 tx_mono_raw_ns: mono_raw_ns(),
                                 echo_peer_epoch: 0,
                                 echo_seq: 0,
@@ -1902,15 +1907,35 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                             ObjectiveKind::FlexAlgo => {
                                 if !nf_frozen {
                                     if let Some(aid) = p.rule.flex_algo {
-                                        if let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == aid) {
+                                        let ready = last_flex_snaps.iter().any(|s| {
+                                            s.algo == aid
+                                                && s.capability_ready
+                                                && s.participants.contains(&p.rule.endpoint.get())
+                                        });
+                                        if !ready {
+                                            // Do not leak IPv4 Flex policy into Algo 0 while gate/participant is not ready (Opus P0-4).
+                                            p.in_sync = false;
+                                        } else if let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == aid) {
                                             let sf = p.rule.service_func.unwrap_or(cfg.service_func);
-                                            let min_mtu = cfg.probe.adjacencies.iter().map(|a| a.configured_mtu).min().unwrap_or(1420);
+                                            let min_mtu = cfg
+                                                .probe
+                                                .adjacencies
+                                                .iter()
+                                                .map(|a| {
+                                                    mtu_states
+                                                        .get(&a.peer_id)
+                                                        .filter(|m| m.verified)
+                                                        .map(|m| m.effective_mtu)
+                                                        .unwrap_or(a.configured_mtu)
+                                                })
+                                                .min()
+                                                .unwrap_or(1420);
                                             if let Ok(desired) = te_dataplane::compile_flex_policy_route(
                                                 &backend_ctx, &fa.ula_prefix, p.rule.table_id,
                                                 p.route_key.dst, p.route_key.prefix_len, p.rule.endpoint, sf, min_mtu,
                                             ) {
                                                 let changed = p.last_desired.as_ref() != Some(&desired);
-                                                if changed {
+                                                if changed || !p.in_sync {
                                                     match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
                                                         Ok(()) => {
                                                             p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
@@ -2144,12 +2169,14 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         }
                         for peer_id in nudge_peers {
                             if let Some(adj) = adj_map.get(&peer_id) {
+                                let seq = tx_seq.entry(peer_id).or_insert(0);
+                                *seq += 1;
                                 let pkt = ProbePacket {
                                     flags: 0,
                                     src: cfg.probe.node_id,
                                     dst: adj.peer_id,
                                     boot_epoch,
-                                    seq: tx_seq.get(&peer_id).copied().unwrap_or(1).max(1),
+                                    seq: *seq,
                                     tx_mono_raw_ns: mono_raw_ns(),
                                     echo_peer_epoch: 0,
                                     echo_seq: 0,

@@ -12,10 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use te_common::{
-    decode_packet, decrement_lsa_ttl_in_place, derive_node_key, encode_edge_lsa_fragments,
-    encode_mtu_probe, encode_probe,
-    AdjConfig, EdgeKey, EdgeLsaEntry, MtuProbePacket, NodeId, Packet, ProbeConfig,
-    ProbePacket, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    decode_packet_with_cache, decrement_lsa_ttl_in_place, derive_node_key,
+    encode_edge_lsa_fragments, encode_mtu_probe, encode_probe, AdjConfig, EdgeKey, EdgeLsaEntry,
+    MtuProbePacket, NodeId, NodeKeyCache, Packet, ProbeConfig, ProbePacket, LSA_FLAG_LINK_DOWN,
+    LSA_FLAG_MTU_VERIFIED,
 };
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -339,6 +339,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                 let mut buf = vec![0u8; 9024];
                 loop {
                     let Ok((n, src_addr, rx_ns)) = recv_with_timestamp(&sock, &mut buf, use_so_ts).await else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     };
                     // Strict source IP check matching configured adjacency (Mythos M5).
@@ -361,6 +362,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.lsa_ttl_s);
+        let mut key_cache = NodeKeyCache::new();
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -383,7 +385,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                     break;
                 }
                 Some((from_peer, data, rx_ns)) = rx_ch.recv() => {
-                    let pkt = match decode_packet(&data, &psk) {
+                    let pkt = match decode_packet_with_cache(&data, &psk, &mut key_cache) {
                         Ok(p) => p,
                         Err(_) => {
                             counters.auth_failures += 1;

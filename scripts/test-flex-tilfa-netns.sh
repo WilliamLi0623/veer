@@ -66,8 +66,8 @@ for pair in "${LINKS[@]}"; do
   ip link set "$if_b" netns "srv6-lab-fa${b}"
   ip -n "srv6-lab-fa${a}" addr add "10.98.${a}${b}.1/30" dev "$if_a"
   ip -n "srv6-lab-fa${b}" addr add "10.98.${a}${b}.2/30" dev "$if_b"
-  ip -n "srv6-lab-fa${a}" -6 addr add "fe80::${a}${b}:1/64" dev "$if_a"
-  ip -n "srv6-lab-fa${b}" -6 addr add "fe80::${a}${b}:2/64" dev "$if_b"
+  ip -n "srv6-lab-fa${a}" -6 addr add "fd7e:7e8f:${a}${b}::1/64" dev "$if_a"
+  ip -n "srv6-lab-fa${b}" -6 addr add "fd7e:7e8f:${a}${b}::2/64" dev "$if_b"
   ip -n "srv6-lab-fa${a}" link set "$if_a" up
   ip -n "srv6-lab-fa${b}" link set "$if_b" up
   ip netns exec "srv6-lab-fa${a}" sysctl -qw "net.ipv6.conf.${if_a}.seg6_enabled=1"
@@ -125,8 +125,8 @@ remote_addr = "10.98.${a}${b}.2"
 remote_port = 52010
 configured_mtu = 1500
 capacity_mbps = 1000.0
-local_addr6 = "fe80::${a}${b}:1"
-remote_addr6 = "fe80::${a}${b}:2"
+local_addr6 = "fd7e:7e8f:${a}${b}::1"
+remote_addr6 = "fd7e:7e8f:${a}${b}::2"
 EOF
     elif [[ "$b" == "$id" ]]; then
       cat >>"$cfg" <<EOF
@@ -140,8 +140,8 @@ remote_addr = "10.98.${a}${b}.1"
 remote_port = 52010
 configured_mtu = 1500
 capacity_mbps = 1000.0
-local_addr6 = "fe80::${a}${b}:2"
-remote_addr6 = "fe80::${a}${b}:1"
+local_addr6 = "fd7e:7e8f:${a}${b}::2"
+remote_addr6 = "fd7e:7e8f:${a}${b}::1"
 EOF
     fi
   done
@@ -182,17 +182,21 @@ fi
 echo "PASS: non-participating node 6 dropped immediately"
 
 echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
-before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk 'NR==1{print $2}')"
+before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
 before_ttl="${before_ttl:-0}"
 ip -n srv6-lab-fa1 link set fa1-2 down
 sleep 1
 hold_active="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+if [[ "$hold_active" != "True" ]]; then
+  echo "FAIL: expected plr_hold_active=True after fa1-2 down (got ${hold_active})" >&2
+  exit 1
+fi
 ip netns exec srv6-lab-fa1 ping -6 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1
 if ip netns exec srv6-lab-fa1 ping -6 -M do -s 1413 -c 1 -W 1 fd7e:7e80:4::1 >/dev/null 2>&1; then
   echo "FAIL: 1413 B DF probe unexpectedly succeeded" >&2
   exit 1
 fi
-after_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk 'NR==1{print $2}')"
+after_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
 after_ttl="${after_ttl:-0}"
 if [[ "$after_ttl" != "$before_ttl" ]]; then
   echo "FAIL: Icmp6InTimeExcds increased (${before_ttl} -> ${after_ttl})" >&2

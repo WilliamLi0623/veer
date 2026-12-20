@@ -115,7 +115,54 @@ jobs:
             echo "ERROR: literal 64-hex psk_hex detected outside unit tests" >&2
             fail=1
           fi
+          if git grep -nE -- 'PrivateKey[[:space:]]*=[[:space:]]*[A-Za-z0-9+/]{43}='; then
+            echo "ERROR: literal WireGuard PrivateKey detected" >&2
+            fail=1
+          fi
           exit "$fail"
+
+  uapi-verify:
+    name: Linux Kernel uAPI Constant Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross-check Rust netlink uAPI constants against real /usr/include/linux headers
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, subprocess
+
+          code = r"""
+          #include <stdio.h>
+          #include <linux/lwtunnel.h>
+          #include <linux/seg6_local.h>
+          #include <linux/wireguard.h>
+          #include <linux/nexthop.h>
+          int main(void) {
+              printf("LWTUNNEL_ENCAP_SEG6_LOCAL=%d\n", LWTUNNEL_ENCAP_SEG6_LOCAL);
+              printf("SEG6_LOCAL_TABLE=%d\n", SEG6_LOCAL_TABLE);
+              printf("SEG6_LOCAL_NH6=%d\n", SEG6_LOCAL_NH6);
+              printf("SEG6_LOCAL_ACTION_END_DT6=%d\n", SEG6_LOCAL_ACTION_END_DT6);
+              printf("SEG6_LOCAL_ACTION_END_DT4=%d\n", SEG6_LOCAL_ACTION_END_DT4);
+              printf("SEG6_LOCAL_FLV_OP_NEXT_CSID=%d\n", SEG6_LOCAL_FLV_OP_NEXT_CSID);
+              printf("NHA_RES_GROUP=%d\n", NHA_RES_GROUP);
+              printf("WGDEVICE_A_PUBLIC_KEY=%d\n", WGDEVICE_A_PUBLIC_KEY);
+              printf("WGDEVICE_A_FLAGS=%d\n", WGDEVICE_A_FLAGS);
+              printf("WGDEVICE_A_LISTEN_PORT=%d\n", WGDEVICE_A_LISTEN_PORT);
+              printf("WGDEVICE_A_FWMARK=%d\n", WGDEVICE_A_FWMARK);
+              return 0;
+          }
+          """
+          pathlib.Path("/tmp/uapi_check.c").write_text(code)
+          subprocess.run(["cc", "/tmp/uapi_check.c", "-o", "/tmp/uapi_check"], check=True)
+          out = subprocess.check_output(["/tmp/uapi_check"], text=True)
+          expected = dict(line.split("=") for line in out.strip().splitlines())
+          src = pathlib.Path("crates/te-dataplane/src/netlink.rs").read_text() + "\n" + pathlib.Path("crates/te-dataplane/src/wg_netlink.rs").read_text()
+          for name, val in expected.items():
+              m = re.search(rf"const {name}:\s*u\d+\s*=\s*(\d+);", src)
+              assert m, f"missing constant {name}"
+              assert m.group(1) == val, f"{name}: rust={m.group(1)} != kernel={val}"
+              print(f"OK {name}={val}")
+          PY
 
   signature-guard:
     name: Commit Signature Guard

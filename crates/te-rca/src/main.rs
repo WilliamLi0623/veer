@@ -136,6 +136,14 @@ fn fetch_and_print_endpoint(args: &[String], endpoint: &str) -> Result<(), Strin
 
 fn run_wg_diag(args: &[String]) -> Result<(), String> {
     if let (Some(netns), Some(iface)) = (take_opt(args, "--netns")?, take_opt(args, "--iface")?) {
+        if netns.is_empty()
+            || netns == "prod-net"
+            || netns.contains('/')
+            || netns.contains("..")
+            || !netns.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("refusing unsafe netns '{netns}'"));
+        }
         let mut client = te_dataplane::WgNetlinkClient::open(netns)?;
         let dev = client.get_device(iface)?;
         let peers: Vec<serde_json::Value> = dev

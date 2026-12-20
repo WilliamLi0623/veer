@@ -90,7 +90,12 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
                 i += 1;
             }
             "-V" | "--version" => {
-                println!("veerd {}", env!("CARGO_PKG_VERSION"));
+                let name = match mode {
+                    InvocationMode::Veerd => "veerd",
+                    InvocationMode::LegacyAgent => "te-agent",
+                    InvocationMode::LegacyProbe => "te-probe",
+                };
+                println!("{name} {}", env!("CARGO_PKG_VERSION"));
                 return Ok(ParseOutcome::ExitZero);
             }
             "-h" | "--help" => {

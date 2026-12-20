@@ -430,6 +430,26 @@ impl AgentConfig {
                         adj.iface
                     ));
                 }
+                if adj.peer_id.get() > 0x0FFF {
+                    return Err(format!(
+                        "flex_algos requires peer_id <= 4095 (got {}) to avoid uA slot aliasing",
+                        adj.peer_id
+                    ));
+                }
+                if let Some(nh6) = adj.remote_addr6 {
+                    if nh6.is_unicast_link_local() {
+                        return Err(format!(
+                            "flex_algos rejects link-local remote_addr6 '{nh6}' for peer {} (use ULA/GUA for End.X nh6)",
+                            adj.peer_id
+                        ));
+                    }
+                }
+            }
+            if !(0xD000..=0xDFFE).contains(&self.service_func) {
+                return Err(format!(
+                    "flex_algos requires service_func in 0xD000..=0xDFFE (got 0x{:04x}) to avoid uA/DT4 collisions",
+                    self.service_func
+                ));
             }
         }
         let mut table_dsts = BTreeSet::new();
@@ -581,6 +601,9 @@ impl AgentConfig {
         }
         if self.wg_write_enabled && self.nat_role == crate::config::NatRole::Disabled {
             return Err("wg_write_enabled=true requires nat_role != disabled".to_string());
+        }
+        if self.wg_write_enabled && self.wg_state_path.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return Err("wg_write_enabled=true requires wg_state_path for rollback safety".to_string());
         }
         for ifname in &self.wg_reflector_ifaces {
             if ifname.is_empty()

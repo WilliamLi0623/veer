@@ -23,7 +23,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -49,14 +49,24 @@ jobs:
 
       - name: Resolve version and release
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
+            if [[ "$ver" != "$cargo_ver" ]]; then
+              echo "ERROR: tag version (${ver}) != Cargo.toml version (${cargo_ver})" >&2
+              exit 1
+            fi
             rel="1"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            ver="${{ inputs.version }}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            if ! [[ "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: invalid semver input version '${INPUT_VERSION}'" >&2
+              exit 1
+            fi
+            ver="${INPUT_VERSION}"
             rel="1"
           else
             ver="${cargo_ver}"
@@ -328,6 +338,8 @@ jobs:
   publish:
     name: Checksums & GitHub Release
     needs: [build, smoke-test]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -425,6 +437,7 @@ jobs:
 
       - name: Build signed APT, RPM, APK, and Arch repositories
         env:
+          INPUT_VERSION: ${{ inputs.version }}
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
           RELEASE_APK_PRIVATE_KEY: ${{ secrets.RELEASE_APK_PRIVATE_KEY }}
@@ -435,8 +448,8 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            ver="${{ inputs.version }}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            ver="${INPUT_VERSION}"
           else
             ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           fi

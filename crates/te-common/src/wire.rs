@@ -1030,8 +1030,13 @@ pub fn decode_packet_with_cache(
             }))
         }
         MsgType::EdgeAttr => {
+            let max_edge_attr_len =
+                EDGE_ATTR_HEADER_LEN + MAX_EDGE_ATTR_ENTRIES * (16 + MAX_SRLG_PER_EDGE * 4) + AUTH_TAG_LEN;
             if buf.len() < EDGE_ATTR_HEADER_LEN + AUTH_TAG_LEN {
                 return Err(WireError::TooShort);
+            }
+            if buf.len() > max_edge_attr_len {
+                return Err(WireError::BadLength);
             }
             let ttl = buf[1];
             if ttl == 0 || ttl > 16 {
