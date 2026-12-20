@@ -1,0 +1,21 @@
+pkgbase = veer-bin
+	pkgdesc = Directional network latency measurement and SRv6/SR-MPLS traffic engineering daemon
+	pkgver = 0.2.3
+	pkgrel = 1
+	url = https://github.com/WilliamLi0623/veer
+	install = veer-bin.install
+	arch = x86_64
+	arch = aarch64
+	license = MIT OR Apache-2.0
+	optdepends = iproute2: SRv6/SR-MPLS and network namespace setup
+	optdepends = bpf: bpftool for loading the TCX eBPF classifier
+	provides = veer
+	conflicts = veer
+	options = !strip
+	options = !debug
+	source_x86_64 = veer-0.2.3-linux-amd64.tar.gz::https://github.com/WilliamLi0623/veer/releases/download/v0.2.3/veer-0.2.3-linux-amd64.tar.gz
+	sha256sums_x86_64 = dfb1da88378678a4da454c0851a9249ed57ef0ad3af9fcc2a64ec0a66529b0fd
+	source_aarch64 = veer-0.2.3-linux-arm64.tar.gz::https://github.com/WilliamLi0623/veer/releases/download/v0.2.3/veer-0.2.3-linux-arm64.tar.gz
+	sha256sums_aarch64 = 7936bcdfc1a8fa025727643dd6f1e1372f8eb8cd9724913a1c5bb66f2303b922
+
+pkgname = veer-bin

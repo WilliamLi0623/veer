@@ -3,3 +3,6 @@
 *.md text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf
+PKGBUILD text eol=lf
+.SRCINFO text eol=lf
+*.install text eol=lf
