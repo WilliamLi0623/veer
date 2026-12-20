@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Loads & attaches Stage 3 TCX eBPF classifier, per-OIF tunnel counters, and optional End.BPF
-# strictly inside netns: srv6-lab (hardened per Mythos Stage 3 M9/M11).
+# Loads & attaches TCX eBPF classifier, per-OIF tunnel counters, and optional End.BPF
+# strictly inside netns: srv6-lab.
 #
 # Usage: ./attach-ebpf.sh <wat|sjc|tyo|kix> [bpf_dir]
 set -euo pipefail
@@ -73,7 +73,7 @@ if [[ -x "$CTL_BIN" ]]; then
 fi
 
 # Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!).
-# Pin the EXACT map ID owned by te_end_bpf_prog (never global max(id) — Mythos M9!).
+# Pin the EXACT map ID owned by te_end_bpf_prog (never global max(id)).
 if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
   mkdir -p /sys/fs/bpf/tc/globals
   ip -n "$NETNS" -6 route replace "${FULL_PREFIX}:${NODE_ID}::b0f0" \
@@ -99,4 +99,4 @@ PY
   fi
 fi
 
-echo "Stage 3 eBPF attached on $ROLE (pin_root=${PIN_ROOT})"
+echo "eBPF attached on $ROLE (pin_root=${PIN_ROOT})"

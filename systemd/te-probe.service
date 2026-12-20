@@ -1,5 +1,5 @@
 [Unit]
-Description=sr-asymmetric-te Stage 1 one-way telemetry probe (te-probe v2)
+Description=veer one-way telemetry probe (te-probe v2)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60

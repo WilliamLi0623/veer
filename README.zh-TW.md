@@ -2,8 +2,6 @@
 
 # veer
 
-*（原名 `sr-asymmetric-te`）*
-
 可插拔、輕量的純 Rust Linux 核心**非對稱 Segment Routing 流量工程**常駐程式（`MIT OR Apache-2.0`，潔淨室自研）。
 
 透過帶內認證探針與規範固定（gauge fixing）LSA 泛洪，實測**真實單向非對稱延遲、抖動、封包遺失與剩餘頻寬**，於頭端本機執行 3 種 Color 的 CSPF 算路，並透過統一抽象 `trait DataplaneBackend` 下發 Linux 核心資料面。
@@ -11,7 +9,7 @@
 ## 核心能力與實測開銷
 
 - **3 種可插拔核心資料面後端**（`trait DataplaneBackend`，與 CSPF 完全解耦）：
-  - `srv6-usid` *（預設）*：SRv6 NEXT-C-SID + `encap.red` 單一載體（固定 `40 B` 開銷、無 SRH；`SJC↔TYO` Color 20 吞吐量中位數 `1789.38 Mbps` 對比裸 DRG GRE `1733.78 Mbps`，符合 `≥ 90%`）。
+  - `srv6-usid` *（預設）*：SRv6 NEXT-C-SID + `encap.red` 單一載體（固定 `40 B` 開銷、無 SRH；跨區域雲端 DRG Color 20 吞吐量中位數 `1789.38 Mbps` 對比裸 GRE `1733.78 Mbps`，符合 `≥ 90%`）。
   - `srv6-full`：完整 128-bit SID + SRH（RFC 8754 / 8986），支援 `service_chain_sids` 服務鏈與自動 MTU 重算。
   - `sr-mpls`：SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`），支援明確的 `mpls_neighbors` 與標籤驗證。
 - **3 種 TE Color**：
@@ -36,6 +34,8 @@
 - [快速上手與組態參考](docs/i18n/zh-TW/quickstart.md)
 - [維運手冊與原子回滾](docs/i18n/zh-TW/runbook.md)
 - [架構決策摘要（ADR-001 至 ADR-005）](docs/i18n/zh-TW/decisions.md)
+- [參與貢獻](CONTRIBUTING.md)
+- [安全政策](SECURITY.md)
 
 ## 快速建置
 
@@ -54,28 +54,16 @@ make -C ebpf
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 ```
 
-## 階段報告與獨立審查（原文封存）
-
-| 階段 | 範圍 | 報告 | 獨立審查 |
-| :--- | :--- | :--- | :--- |
-| **Stage 0** | 零程式碼核心 PoC、DRG 能力矩陣、3 種後端、`seg6` MTU 補償公式 | [`docs/stage0-matrix.md`](docs/stage0-matrix.md) | [`stage0-mythos-review.md`](docs/reviews/stage0-mythos-review.md) |
-| **Stage 1** | `te-probe v2` 單向遙測、規範固定、netlink `IFLA_STATS64`、GTSM | [`docs/stage1-telemetry.md`](docs/stage1-telemetry.md) | [`stage1-mythos-review.md`](docs/reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | `te-cspf`（Suurballe、兩階段最寬）、`te-dataplane`、`te-agent`、2PC、`--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | TCX eBPF、`te-ebpf`、`End.BPF`、Multi-VRF、服務鏈、租戶隔離、S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | `/v1/geomap`、VictoriaLogs 上報、Grafana 地圖、3 條告警、8 情境混沌演練 | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | R430 雙層核心／XDP／VPP `26.06` 基準（VPP `pg0`: `15.04 / 8.86 / 8.30 Mpps`，XDP 微基準: `30.93 / 17.24* / 29.57 Mpps`）、去洩漏 12 例 RCA（`heuristic 12/12`、`local-claude 11/12`）、加固護欄（`12/12` + 即時重放／限流） | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](docs/reviews/stage5.1-mythos-review.md) |
-
 ## 相關資源
 
 - **架構決策全文**：[`DECISIONS.md`](DECISIONS.md)
-- **完整路線圖**：[`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md)
 - **Grafana Geomap 儀表板**：[`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
 - **告警規則（3 條防疲勞告警）**：[`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
 - **跨發行版安裝套件（`deb` / `rpm` / `apk` / `archlinux`，`amd64` 與 `arm64`）**：[`packaging/nfpm.yaml`](packaging/nfpm.yaml) 與 [`packaging/selinux/README.md`](packaging/selinux/README.md)
 
 ## 隔離與安全
 
-所有轉發、探針、eBPF 掛鉤與路由嚴格隔離於 `netns: srv6-lab` 內，並使用自訂未指派協定 `proto 199`，不修改宿主路由、`dn42`、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（維持為 `0`）。儲存庫不包含任何真實公網 IP、Tailscale IP、私鑰或 PSK。
+所有轉發、探針、eBPF 掛鉤與路由嚴格隔離於 `netns: srv6-lab` 內，並使用自訂未指派協定 `proto 199`，不修改宿主路由、現有網路命名空間、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（維持為 `0`）。儲存庫不包含任何真實公網 IP、Tailscale IP、私鑰或 PSK。
 
 ## 開源授權
 

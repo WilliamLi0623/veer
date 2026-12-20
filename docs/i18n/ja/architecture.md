@@ -4,13 +4,13 @@
 
 # アーキテクチャ詳細
 
-`veer`（旧称 `sr-asymmetric-te`）は、隔離された Linux ホスト間で有向の片道ネットワーク品質を実測し、ヘッドエンドローカルでループフリーな非対称 Segment Routing 経路を計算したうえで、単一の `trait DataplaneBackend` インターフェースを通じて Linux カーネルデータプレーンへ反映するクリーンルーム純 Rust デーモンです。
+`veer` は、隔離された Linux ホスト間で有向の片道ネットワーク品質を実測し、ヘッドエンドローカルでループフリーな非対称 Segment Routing 経路を計算したうえで、単一の `trait DataplaneBackend` インターフェースを通じて Linux カーネルデータプレーンへ反映するクリーンルーム純 Rust デーモンです。
 
 ## 設計原則
 
 - **時刻同期不要の片道遅延計測**：有向隣接プローブで 4 つのタイムスタンプを交換し、フラッディングされたグラフに対してゲージ固定（gauge fixing）を実行するため、サブミリ秒の PTP／NTP 同期なしで往路・復路の遅延差を保持できます。
 - **転送クリティカルパスに中央 PCE を置かない**：各ノードがポイントツーポイント隣接上で認証付きインバンド LSA をフラッディングし、ヘッドエンドローカルで CSPF を実行します。厳密なソースルーティングにより、過渡的な収束中でも転送ループを防止します。
-- **厳格に隔離されたサービス収容**：転送・プローブ・eBPF 分類器・ルートはすべて `netns: srv6-lab` 内に閉じ込め、未割り当ての `proto 199` を使用します。ホストルート、`netns: dn42`、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` 固定）は変更しません。
+- **厳格に隔離されたサービス収容**：転送・プローブ・eBPF 分類器・ルートはすべて `netns: srv6-lab` 内に閉じ込め、未割り当ての `proto 199` を使用します。ホストルート、既存のルーティング名前空間、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` 固定）は変更しません。
 - **極小の静的フットプリント**：シングルスレッド `tokio`（`current_thread`）、直接の `AF_NETLINK`／`SYS_bpf` 呼び出し、静的 `musl` ビルドにより、`te-agent` は `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`）、実運用 RSS は `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）に収まります。
 
 ## エンドツーエンド構成
@@ -66,7 +66,7 @@ flowchart LR
 | Color | 目的 | アルゴリズム | 主な用途 |
 | :--- | :--- | :--- | :--- |
 | **10** | `min-latency` | 片道遅延に対するホップ制限付き有向 Bellman-Ford（高ロス・負閉路ソフトフォールバック付き） | 対話通信・音声・遅延重視トラフィック |
-| **20** | `widest-path` | 2 段階の厳密な最広経路（ボトルネック帯域最大化、同率時は最小遅延） | 大容量転送（`SJC↔TYO` 中央値 `1789.38 Mbps` vs 素の DRG GRE `1733.78 Mbps`） |
+| **20** | `widest-path` | 2 段階の厳密な最広経路（ボトルネック帯域最大化、同率時は最小遅延） | 大容量転送（リージョン間クラウド DRG 中央値 `1789.38 Mbps` vs 素の DRG GRE `1733.78 Mbps`） |
 | **30** | `disjoint-pair` | Bhandari/Suurballe ノードディスジョイント主・予備ペア（無解時は無向辺ディスジョイントへフォールバック） | ロス敏感な重要経路（`20 ms / 80 ms` S-BFD 併用） |
 
 ### 切り替え時間契約と 2PC アンチフラップ
@@ -98,7 +98,7 @@ flowchart LR
 ## 可観測性・読み取り専用 RCA・境界付き書き込み
 
 - **可観測性コスト**：4 ノード合計の Prometheus 時系列数は `789`（予算 `< 2000`）、帯域外スクレイプ帯域は `30.06 kbps`（予算 `< 100 kbps`）です。`EventShipperHandle` は境界付き `mpsc::channel(128)`・非ブロッキング `try_send`・`2 s` タイムアウトでローカルローテーション JSONL と VictoriaLogs に送信します。
-- **読み取り専用 LLM RCA（`crates/te-rca`）**：Stage 5.1 のリーク除去済み 12 件評価セット（`case_id`・`node_name`・ポリシー名を除去した生テレメトリ）で、決定論的 `heuristic` が **`12/12`（`100.0%`）**、隔離強化した `local-claude` が **`11/12`（`91.7%`）** を記録しました。LLM 出力はルート変更に直接接続されません。
+- **読み取り専用 LLM RCA（`crates/te-rca`）**：リーク除去済み 12 件評価セット（`case_id`・`node_name`・ポリシー名を除去した生テレメトリ）で、決定論的 `heuristic` が **`12/12`（`100.0%`）**、隔離強化した `local-claude` が **`11/12`（`91.7%`）** を記録しました。LLM 出力はルート変更に直接接続されません。
 - **境界付き書き込みガードレール（`policy_guard.rs`）**：デフォルトは `agent_write_enabled = false`（完全読み取り専用）です。有効化時は `AgentConfig::validate` がループバック `metrics_bind` と `32 B` 以上の `api_write_token` を強制します。変更は Bearer 認証、`#[serde(deny_unknown_fields)]`、数値境界、制御文字なしの `reason`、2 段階 dry-run／commit（使い捨て BLAKE3 `dry_run_token`）、コミット前のチャネル permit 予約、単調クロックによるレート制限、監査ログを必須とします。
 
 ## 関連ドキュメント
@@ -106,5 +106,3 @@ flowchart LR
 - [クイックスタートと設定リファレンス](quickstart.md)
 - [運用ランブックとアトミックロールバック](runbook.md)
 - [設計判断サマリー（ADR-001〜ADR-005）](decisions.md)
-- ステージ報告書原文：[Stage 0](../../stage0-matrix.md)、[Stage 1](../../stage1-telemetry.md)、[Stage 2](../../stage2-control-plane.md)、[Stage 3](../../stage3-ebpf.md)、[Stage 4](../../stage4-hardening-and-chaos.md)、[Stage 5](../../stage5-benchmark-and-ai-agent.md)
-- 独立レビュー原文：[Stage 0](../../reviews/stage0-mythos-review.md)、[Stage 1](../../reviews/stage1-mythos-review.md)、[Stage 2](../../reviews/stage2-mythos-review.md)、[Stage 3](../../reviews/stage3-mythos-review.md)、[Stage 4](../../reviews/stage4-mythos-review.md)、[Stage 5](../../reviews/stage5-mythos-review.md)

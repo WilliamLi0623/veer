@@ -4,22 +4,22 @@
 
 # 維運手冊與原子回滾
 
-本手冊涵蓋 `veer` 的部署升級、健康檢查、告警排查、原子回滾與 7 天浸泡巡檢。
+本手冊涵蓋 `veer` 的部署升級、健康檢查、告警排查、原子回滾與 日常健康巡檢。
 
 > [!NOTE]
-> 依據 **ADR-004**（浸泡期相容邊界），Stage 1–4 現有 crate／執行檔名（`te-agent`、`te-ebpf-ctl`）、路徑（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）與 VictoriaLogs 標籤（`app="sr-asymmetric-te"`）於 7 天浸泡期間保持不變，待浸泡結束後在 v0.2 統一遷移。
+> 依據 **ADR-004**（v0.1 相容邊界），現有 crate／執行檔名（`te-agent`、`te-ebpf-ctl`）、路徑（`/usr/local/lib/sr-asymmetric-te/`）、KDF 域分隔符、Prometheus job（`job="sr-asymmetric-te"`）與 VictoriaLogs 標籤（`app="sr-asymmetric-te"`）於 日常稳定运行期間保持不變，待v0.1 結束後在 v0.2 統一遷移。
 
 ## 1. 隔離邊界
 
 所有轉發、探針、eBPF 分類器與 SRv6／SR-MPLS 路由皆嚴格隔離於 `netns: srv6-lab` 內（依需求搭配測試用戶端 `srv6-client` 與服務鏈 `srv6-sc`），並使用未指派協定 `proto 199`。
 
-- **嚴禁修改**：`netns: dn42`、Tailscale、實體網卡以及 `net.netfilter.nf_hooks_lwtunnel`（必須維持為 `0`）。
+- **嚴禁修改**：existing host routing namespaces、Tailscale、實體網卡以及 `net.netfilter.nf_hooks_lwtunnel`（必須維持為 `0`）。
 - **嚴禁掛載 `te_wg_obfs_proto.bpf.o`**：混淆原型不得掛載到實體網卡或正式 WireGuard 連接埠。
-- **維持 `agent_write_enabled = false`**：正式浸泡節點保持完全唯讀；僅於暫時隔離的迴環測試實例中開啟有界寫入 API。
+- **維持 `agent_write_enabled = false`**：正式v0.1節點保持完全唯讀；僅於暫時隔離的迴環測試實例中開啟有界寫入 API。
 
 ## 2. 部署與滾動升級
 
-滾動升級順序：**`KIX → TYO → SJC → WAT`**（原子替換前保留 `/usr/local/bin/te-agent.prev`）。
+滾動升級順序：**`egress / transit → headend`**（原子替換前保留 `/usr/local/bin/te-agent.prev`）。
 
 1. 交叉編譯靜態 `musl` 執行檔：
    ```bash
@@ -36,11 +36,11 @@
    cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
    mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
    # 將 *.bpf.o 複製至 /usr/local/lib/sr-asymmetric-te/
-   /usr/local/share/sr-asymmetric-te/stage3/setup-client-veth.sh <role>
-   /usr/local/share/sr-asymmetric-te/stage3/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
+   ./scripts/ebpf/setup-client-veth.sh <role>
+   ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/sr-asymmetric-te
    systemctl daemon-reload && systemctl restart te-agent
    ```
-   選用 WAN 優先權佇列：`/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> apply`。
+   選用 WAN 優先權佇列：`./scripts/chaos/apply-qos-prio.sh <role> apply`。
 
 ## 3. 健康檢查
 
@@ -67,7 +67,7 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 原子回滾
 
-回滾過程不影響宿主路由、`netns: dn42` 或 Tailscale。
+回滾過程不影響宿主路由、existing host routing namespaces 或 Tailscale。
 
 ```bash
 # 1) 停止常駐程式
@@ -75,11 +75,11 @@ systemctl stop te-agent
 # 2) 清除所有 proto 199 路由（IPv4、IPv6、MPLS）與原則規則
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 # 3) 卸載並驗證 TCX / End.BPF 掛鉤歸零
-/usr/local/share/sr-asymmetric-te/stage3/teardown-ebpf.sh <role>
-# 4) 選用：移除 Stage 4 QoS qdisc
-/usr/local/share/sr-asymmetric-te/stage4/apply-qos-prio.sh <role> clear
+./scripts/ebpf/teardown-ebpf.sh <role>
+# 4) 選用：移除 QoS qdisc
+./scripts/chaos/apply-qos-prio.sh <role> clear
 # 5) 選用：移除用戶端 veth、vrf-c20 與 vrf-sc
-/usr/local/share/sr-asymmetric-te/stage3/teardown-client-veth.sh <role>
+./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
 驗證 `proto 199` 殘留狀態歸零：
@@ -91,9 +91,9 @@ ip -n srv6-lab -f mpls route show proto 199 | wc -l      # 預期 0
 ip -n srv6-lab rule show protocol 199 | wc -l            # 預期 0
 ```
 
-## 6. 7 天浸泡每日巡檢
+## 6. 日常稳定运行每日巡檢
 
-浸泡期間禁止執行混沌腳本或重新啟動 `te-agent`，每日僅執行唯讀檢查：
+v0.1 期間禁止執行混沌腳本或重新啟動 `te-agent`，每日僅執行唯讀檢查：
 
 ```bash
 systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent

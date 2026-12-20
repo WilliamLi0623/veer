@@ -8,7 +8,7 @@
 
 ## 前置條件
 
-- **作業系統與核心**：Linux `6.12+`（已於 Debian 13 `6.12.x` ARM64/x86_64 與 Proxmox `7.0.14-34-pve` 驗證）及 `iproute2` `6.15+`。
+- **作業系統與核心**：Linux `6.12+`（已於 Debian 13 `6.12.x` ARM64/x86_64 與 Linux `7.0.x` 驗證）及 `iproute2` `6.15+`。
 - **核心參數**：維持 `net.netfilter.nf_hooks_lwtunnel = 0`。
 - **建置工具鏈**：Rust stable 及 `x86_64-unknown-linux-musl`／`aarch64-unknown-linux-musl` target；編譯 `ebpf/*.bpf.c` 需 `clang` 與 `libbpf-dev`。
 - **預留位置說明**：請以儲存庫外私有清單中的實際值替換 `<NODE_MGMT_IP>`、`<MONITORING_MGMT_IP>` 與 `<64-hex-char-psk>`。
@@ -72,7 +72,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
-# 選用 Stage 3 / 4 整合
+# 選用 eBPF 與可觀測性整合
 ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
@@ -80,7 +80,7 @@ event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
 manage_locator_routes = true
 
-# 預設嚴格唯讀（正式浸泡節點必須維持 false）
+# 預設嚴格唯讀（正式正式節點必須維持 false）
 agent_write_enabled = false
 write_min_interval_s = 30
 
@@ -223,8 +223,8 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 執行 12 例混沌 RCA 評估集（目標 >= 75%）
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 對隔離的迴環測試實例執行有界寫入護欄與生命週期驗證
 export TE_WRITE_TOKEN="<random-48-char-token>"

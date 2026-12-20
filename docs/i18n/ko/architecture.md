@@ -4,13 +4,13 @@
 
 # 아키텍처 상세
 
-`veer`(이전 이름: `sr-asymmetric-te`)는 격리된 Linux 호스트 간 방향성 단방향 네트워크 품질을 실측하고, 헤드엔드 로컬에서 루프 없는 비대칭 Segment Routing 경로를 계산하여 단일 `trait DataplaneBackend` 인터페이스로 Linux 커널 데이터플레인에 적용하는 클린룸 순수 Rust 데몬입니다.
+`veer`는 격리된 Linux 호스트 간 방향성 단방향 네트워크 품질을 실측하고, 헤드엔드 로컬에서 루프 없는 비대칭 Segment Routing 경로를 계산하여 단일 `trait DataplaneBackend` 인터페이스로 Linux 커널 데이터플레인에 적용하는 클린룸 순수 Rust 데몬입니다.
 
 ## 설계 원칙
 
 - **시각 동기화 불필요 단방향 지연 측정**: 방향성 인접 프로브가 4개의 타임스탬프를 교환하고 플러딩된 그래프에 게이지 고정(gauge fixing)을 수행하여, 서브밀리초 PTP/NTP 동기화 없이 순방향과 역방향 지연을 구분합니다.
 - **포워딩 임계 경로에 중앙 PCE 없음**: 각 노드는 점대점 인접성에서 인증된 인밴드 LSA를 플러딩하고 헤드엔드 로컬에서 CSPF를 실행합니다. 엄격한 소스 라우팅으로 일시적 수렴 중에도 포워딩 루프를 방지합니다.
-- **엄격하게 격리된 서비스 유입**: 모든 포워딩, 프로브, eBPF 분류기, 라우트는 `netns: srv6-lab` 내부와 미할당 `proto 199`로 제한됩니다. 호스트 라우팅, `netns: dn42`, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 고정)은 변경하지 않습니다.
+- **엄격하게 격리된 서비스 유입**: 모든 포워딩, 프로브, eBPF 분류기, 라우트는 `netns: srv6-lab` 내부와 미할당 `proto 199`로 제한됩니다. 호스트 라우팅, 기존 라우팅 네임스페이스, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 고정)은 변경하지 않습니다.
 - **초경량 정적 리소스 점유**: 단일 스레드 `tokio`(`current_thread`), 직접 `AF_NETLINK`/`SYS_bpf` 호출, 정적 `musl` 빌드로 `te-agent` 바이너리는 `1.245 MB`(`x86_64`) / `1.057 MB`(`aarch64`), 운영 RSS는 `1.39–1.62 MB`(`MemoryHigh=24M`, `MemoryMax=30M`)입니다.
 
 ## 종단 간 아키텍처
@@ -66,7 +66,7 @@ flowchart LR
 | Color | 목적 | 알고리즘 | 주요 용도 |
 | :--- | :--- | :--- | :--- |
 | **10** | `min-latency` | 단방향 지연 기반 홉 제한 방향성 Bellman-Ford(고손실·음수 사이클 소프트 폴백) | 대화형, 음성, 지연 민감 트래픽 |
-| **20** | `widest-path` | 2단계 정확 최광 경로(병목 대역폭 최대화, 동률 시 최소 지연) | 대용량 전송(`SJC↔TYO` 중앙값 `1789.38 Mbps` vs 순수 DRG GRE `1733.78 Mbps`) |
+| **20** | `widest-path` | 2단계 정확 최광 경로(병목 대역폭 최대화, 동률 시 최소 지연) | 대용량 전송(리전 간 클라우드 DRG 중앙값 `1789.38 Mbps` vs 순수 DRG GRE `1733.78 Mbps`) |
 | **30** | `disjoint-pair` | Bhandari/Suurballe 노드 분리 주/백업 경로 쌍(불가 시 무방향 엣지 분리 폴백) | 손실 민감 핵심 경로(`20 ms / 80 ms` S-BFD 병행) |
 
 ### 전환 시간 계약 및 2PC 안티플랩
@@ -98,7 +98,7 @@ flowchart LR
 ## 관측성, 읽기 전용 RCA 및 제한적 쓰기
 
 - **관측성 비용**: 4개 노드 실시간 Prometheus 시계열 총합은 `789`(예산 `< 2000`), 대역 외 스크레이프 대역폭은 `30.06 kbps`(예산 `< 100 kbps`)입니다. `EventShipperHandle`은 제한된 `mpsc::channel(128)`, 논블로킹 `try_send`, `2 s` HTTP 타임아웃으로 로컬 로테이션 JSONL과 VictoriaLogs에 전송합니다.
-- **읽기 전용 LLM RCA(`crates/te-rca`)**: Stage 5.1의 누출 제거된 12개 평가 세트(`case_id`, `node_name`, 정책명을 제거한 원본 익명 텔레메트리)에서 결정론적 `heuristic`이 **`12/12`(`100.0%`)**, 격리 강화된 `local-claude`가 **`11/12`(`91.7%`)**를 기록했습니다. LLM 출력은 라우트 변경에 직접 연결되지 않습니다.
+- **읽기 전용 LLM RCA(`crates/te-rca`)**: 누출 제거된 12개 평가 세트(`case_id`, `node_name`, 정책명을 제거한 원본 익명 텔레메트리)에서 결정론적 `heuristic`이 **`12/12`(`100.0%`)**, 격리 강화된 `local-claude`가 **`11/12`(`91.7%`)**를 기록했습니다. LLM 출력은 라우트 변경에 직접 연결되지 않습니다.
 - **제한적 쓰기 가드레일(`policy_guard.rs`)**: 기본값은 `agent_write_enabled = false`(완전 읽기 전용)입니다. 활성화 시 `AgentConfig::validate`가 루프백 `metrics_bind`와 `32 B` 이상의 `api_write_token`을 강제합니다. 모든 변경은 Bearer 인증, `#[serde(deny_unknown_fields)]`, 수치 범위, 제어 문자 없는 `reason`, 2단계 dry-run/commit(일회용 BLAKE3 `dry_run_token`), 커밋 전 채널 permit 예약, 단조 시계 기반 속도 제한, 감사 로그가 필수입니다.
 
 ## 추가 문서
@@ -106,5 +106,3 @@ flowchart LR
 - [빠른 시작 및 설정 참조](quickstart.md)
 - [운영 런북 및 원자적 롤백](runbook.md)
 - [아키텍처 결정 요약(ADR-001~ADR-005)](decisions.md)
-- 단계별 보고서 원문: [Stage 0](../../stage0-matrix.md), [Stage 1](../../stage1-telemetry.md), [Stage 2](../../stage2-control-plane.md), [Stage 3](../../stage3-ebpf.md), [Stage 4](../../stage4-hardening-and-chaos.md), [Stage 5](../../stage5-benchmark-and-ai-agent.md)
-- 독립 리뷰 원문: [Stage 0](../../reviews/stage0-mythos-review.md), [Stage 1](../../reviews/stage1-mythos-review.md), [Stage 2](../../reviews/stage2-mythos-review.md), [Stage 3](../../reviews/stage3-mythos-review.md), [Stage 4](../../reviews/stage4-mythos-review.md), [Stage 5](../../reviews/stage5-mythos-review.md)

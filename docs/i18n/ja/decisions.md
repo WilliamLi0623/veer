@@ -13,8 +13,8 @@
 | **ADR-001** | 2026-12-19 | 承認済み | プラガブルバックエンド（`srv6-usid`、`srv6-full`、`sr-mpls`）、インバンド LSA フラッディング + ヘッドエンドローカル CSPF、私網 DRG は平文 GRE 優先、`veth` 分離（`nf_hooks_lwtunnel = 0`）、クリーンルーム `MIT OR Apache-2.0`。 |
 | **ADR-002** | 2026-12-20 | 承認済み | 純 Rust 直接 `AF_NETLINK` と自前 CSPF（`rtnetlink`／`petgraph` 置き換え）、未割り当て `proto 199`（`186` から移行）、切り替え時間契約（最適化 `≤ 25 s`、障害 `< 1 s`／`< 300 ms`）、2PC と `--rollback` の必須化。 |
 | **ADR-003** | 2026-12-20 | 承認済み | 標準 uAPI C eBPF（`clang 19`）+ 純 Rust `SYS_bpf`（`BPF_OBJ_GET_INFO_BY_FD` ABI 検証付き）、実験的 `End.BPF`（`END_T table=254`、`BPF_REDIRECT`）、Color 30 S-BFD（`20 ms / 80 ms`）、Multi-VRF、サービスチェイン、テナント分離。 |
-| **ADR-004** | 2026-12-20 | 承認済み | プロジェクト・リポジトリ名を `sr-asymmetric-te` から **`veer`** に改名。7 日間ソーク中の互換性とメトリクス継続性のため Stage 1〜4 の既存 crate／バイナリ／KDF／可観測性識別子は維持します。 |
-| **ADR-005** | 2026-12-20 | 承認済み | 2 層 R430 64 B ベンチマーク手法（閉ループ `pktgen + veth` と純シングルコア CPU 上限を分離し、物理 RFC 2544 を標榜しない）、読み取り専用 LLM RCA（`crates/te-rca`）、デフォルト無効の境界付き書き込みガードレール（`policy_guard.rs`）。 |
+| **ADR-004** | 2026-12-20 | 承認済み | プロジェクト・リポジトリ名を `sr-asymmetric-te` から **`veer`** に改名。v0.1 の互換性とメトリクス継続性のため既存 crate／バイナリ／KDF／可観測性識別子は維持します。 |
+| **ADR-005** | 2026-12-20 | 承認済み | 2 層シングルコア 64 B ベンチマーク手法（閉ループ `pktgen + veth` と純シングルコア CPU 上限を分離し、物理 RFC 2544 を標榜しない）、読み取り専用 LLM RCA（`crates/te-rca`）、デフォルト無効の境界付き書き込みガードレール（`policy_guard.rs`）。 |
 
 ## 主なトレードオフ
 
@@ -42,16 +42,5 @@
 
 ### ADR-005：誠実なベンチマークと AI 運用ガードレール
 
-- **ベンチマーク分離**：検証サーバーに物理 10GbE NIC がないため、閉ループ `pktgen + veth` と純 CPU 上限（`BPF_PROG_TEST_RUN`／VPP `26.06-release` `pg0`）を分離して報告し、物理 RFC 2544 NDR／PDR とは主張しません。VPP は `vpp.service` と `dpdk_plugin.so` を無効化した隔離検証機のみでオンデマンド実行します。Stage 5.1 の実測では VPP `pg0` が `15.04 / 8.86 / 8.30 Mpps`（フルベクトルグラフ）、XDP マイクロベンチが `30.93 / 17.24* / 29.57 Mpps`（`Instant` 計測、`data_out_verified=true`、Mythos 再レビュー：`PASS WITH MINOR NOTES`）でした。
+- **ベンチマーク分離**：検証サーバーに物理 10GbE NIC がないため、閉ループ `pktgen + veth` と純 CPU 上限（`BPF_PROG_TEST_RUN`／VPP `26.06-release` `pg0`）を分離して報告し、物理 RFC 2544 NDR／PDR とは主張しません。VPP は `vpp.service` と `dpdk_plugin.so` を無効化した隔離検証機のみでオンデマンド実行します。参照環境の計測では VPP `pg0` が `15.04 / 8.86 / 8.30 Mpps`（フルベクトルグラフ）、XDP マイクロベンチが `30.93 / 17.24* / 29.57 Mpps`（`Instant` 計測、`data_out_verified=true`）でした。
 - **読み取り専用 RCA と境界付き書き込み**：`te-rca` の分析経路は書き込み権限ゼロです。`PolicyGuard` はデフォルト `agent_write_enabled = false` で、有効化時はループバック待受・`≥ 32 B` Bearer 認証・数値境界・使い捨て BLAKE3 `dry_run_token` による 2 段階コミットを強制します。
-
-## ステージ報告書・独立レビュー一覧
-
-| ステージ | 報告書原文 | 独立レビュー原文 |
-| :--- | :--- | :--- |
-| **Stage 0** | [`docs/stage0-matrix.md`](../../stage0-matrix.md) | [`stage0-mythos-review.md`](../../reviews/stage0-mythos-review.md) |
-| **Stage 1** | [`docs/stage1-telemetry.md`](../../stage1-telemetry.md) | [`stage1-mythos-review.md`](../../reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | [`docs/stage2-control-plane.md`](../../stage2-control-plane.md) | [`stage2-mythos-review.md`](../../reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | [`docs/stage3-ebpf.md`](../../stage3-ebpf.md) | [`stage3-mythos-review.md`](../../reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | [`docs/stage4-hardening-and-chaos.md`](../../stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](../../reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | [`docs/stage5-benchmark-and-ai-agent.md`](../../stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](../../reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](../../reviews/stage5.1-mythos-review.md) |

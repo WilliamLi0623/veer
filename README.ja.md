@@ -2,8 +2,6 @@
 
 # veer
 
-*（旧称 `sr-asymmetric-te`）*
-
 プラガブルかつ軽量な純 Rust 製 Linux カーネル **非対称 Segment Routing トラフィックエンジニアリング** デーモンです（`MIT OR Apache-2.0`、クリーンルーム実装）。
 
 認証付きインバンドプローブとゲージ固定（gauge fixing）LSA フラッディングにより、**実測の片道非対称遅延・ジッター・パケットロス・残余帯域**を計測し、ヘッドエンドローカルの 3 Color CSPF で算路したうえで、統一抽象 `trait DataplaneBackend` を通じて Linux カーネルデータプレーンへ反映します。
@@ -11,7 +9,7 @@
 ## 主な機能と実測フットプリント
 
 - **3 種類のプラガブルデータプレーンバックエンド**（`trait DataplaneBackend`、CSPF と完全分離）：
-  - `srv6-usid` *（デフォルト）*：SRv6 NEXT-C-SID + `encap.red` 単一キャリア（固定 `40 B` オーバーヘッド、SRH なし。`SJC↔TYO` Color 20 スループット中央値は `1789.38 Mbps` vs 素の DRG GRE `1733.78 Mbps`、`≥ 90%` を達成）。
+  - `srv6-usid` *（デフォルト）*：SRv6 NEXT-C-SID + `encap.red` 単一キャリア（固定 `40 B` オーバーヘッド、SRH なし。リージョン間クラウド DRG Color 20 スループット中央値は `1789.38 Mbps` vs 素の GRE `1733.78 Mbps`、`≥ 90%` を達成）。
   - `srv6-full`：フル 128-bit SID + SRH（RFC 8754 / 8986）。`service_chain_sids` サービスチェインと MTU 自動再計算に対応します。
   - `sr-mpls`：SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`）。明示的な `mpls_neighbors` とラベル検証に対応します。
 - **3 つの TE Color**：
@@ -36,6 +34,8 @@
 - [クイックスタートと設定リファレンス](docs/i18n/ja/quickstart.md)
 - [運用ランブックとアトミックロールバック](docs/i18n/ja/runbook.md)
 - [設計判断サマリー（ADR-001〜ADR-005）](docs/i18n/ja/decisions.md)
+- [コントリビューションガイド](CONTRIBUTING.md)
+- [セキュリティポリシー](SECURITY.md)
 
 ## クイックビルド
 
@@ -54,28 +54,16 @@ make -C ebpf
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
 ```
 
-## ステージ報告書・独立レビュー（原文アーカイブ）
-
-| ステージ | 対象範囲 | 報告書 | 独立レビュー |
-| :--- | :--- | :--- | :--- |
-| **Stage 0** | ゼロコードカーネル PoC、DRG マトリクス、3 バックエンド、`seg6` MTU 補正式 | [`docs/stage0-matrix.md`](docs/stage0-matrix.md) | [`stage0-mythos-review.md`](docs/reviews/stage0-mythos-review.md) |
-| **Stage 1** | `te-probe v2` 片道テレメトリ、ゲージ固定、netlink `IFLA_STATS64`、GTSM | [`docs/stage1-telemetry.md`](docs/stage1-telemetry.md) | [`stage1-mythos-review.md`](docs/reviews/stage1-mythos-review.md) |
-| **Stage 2 / 2.1** | `te-cspf`（Suurballe、2 段階最広）、`te-dataplane`、`te-agent`、2PC、`--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
-| **Stage 3 / 3.1** | TCX eBPF、`te-ebpf`、`End.BPF`、Multi-VRF、サービスチェイン、テナント分離、S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
-| **Stage 4 / 4.1** | `/v1/geomap`、VictoriaLogs 送信、Grafana マップ、3 アラート、8 シナリオカオス試験 | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
-| **Stage 5 / 5.1** | R430 2 層カーネル／XDP／VPP `26.06` ベンチマーク（VPP `pg0`: `15.04 / 8.86 / 8.30 Mpps`、XDP マイクロベンチ: `30.93 / 17.24* / 29.57 Mpps`）、リーク除去 12 件 RCA（`heuristic 12/12`、`local-claude 11/12`）、強化ガードレール（`12/12` + 実機リプレイ／レート制限） | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) / [`stage5.1-mythos-review.md`](docs/reviews/stage5.1-mythos-review.md) |
-
 ## 関連リソース
 
 - **設計判断全文**：[`DECISIONS.md`](DECISIONS.md)
-- **ロードマップ全文**：[`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md)
 - **Grafana Geomap ダッシュボード**：[`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
 - **アラートルール（疲労防止の 3 ルール）**：[`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
 - **クロスディストロパッケージ（`deb` / `rpm` / `apk` / `archlinux`、`amd64`・`arm64`）**：[`packaging/nfpm.yaml`](packaging/nfpm.yaml)・[`packaging/selinux/README.md`](packaging/selinux/README.md)
 
 ## 分離とセキュリティ
 
-すべての転送・プローブ・eBPF フック・ルートは `netns: srv6-lab` 内に厳格に隔離され、未割り当てプロトコル `proto 199` を使用します。ホストルート、`dn42`、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）には一切触れません。本リポジトリには実パブリック IP・Tailscale IP・秘密鍵・PSK は一切含まれません。
+すべての転送・プローブ・eBPF フック・ルートは `netns: srv6-lab` 内に厳格に隔離され、未割り当てプロトコル `proto 199` を使用します。ホストルート、既存のルーティング名前空間、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` を維持）には一切触れません。本リポジトリには実パブリック IP・Tailscale IP・秘密鍵・PSK は一切含まれません。
 
 ## ライセンス
 

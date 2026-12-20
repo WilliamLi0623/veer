@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a bug or unexpected behavior in veer
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and the behavior you expected.
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Data-plane backend
+      options:
+        - srv6-usid
+        - srv6-full
+        - sr-mpls
+        - N/A (build / docs / te-rca)
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: Linux kernel version, distro, architecture (x86_64 / aarch64), and veer version/commit.
+      placeholder: "Linux 6.12.x, Debian 13, aarch64, v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or sanitized config snippet. Do NOT include real IPs, PSKs, or tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / metrics
+      description: Relevant output from `te-agent`, `/v1/paths`, `/metrics`, or `ip -n srv6-lab route show proto 199`.
+      render: text

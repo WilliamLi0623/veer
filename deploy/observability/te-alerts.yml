@@ -1,4 +1,4 @@
-# Strictly 3 anti-fatigue alert rules per sr-asymmetric-te Stage 4 roadmap (hardened per Mythos C3/M9).
+# 3 anti-fatigue alert rules for veer (job="sr-asymmetric-te" retained per ADR-004).
 groups:
   - name: sr-asymmetric-te
     interval: 30s
