@@ -219,3 +219,29 @@ degraded_direction = "ba"
 oracle_ab_ms = 20.0
 oracle_ba_ms = 30.0
 expect_veer_advantage = "veer"
+
+# ---------------------------------------------------------------------------
+# v0.4.0 Multi-Transport Dual-Stack Cells (F11..F12, executed via scripts/test-multi-transport-netns.sh)
+# ---------------------------------------------------------------------------
+
+[[cells]]
+id = "F11"
+name = "dual_transport_asym_split_v4_v6"
+category = "multi_transport"
+description = "Parallel IPv4 (wg-t1, MTU 1420) and IPv6 (wg-t2, MTU 1400) WireGuard underlays with opposing directional delays (A->B: v6=10ms vs v4=40ms; B->A: v4=10ms vs v6=40ms). Verifies per-direction asymmetric split (A->B on v6, B->A on v4) and monotonic min inner_mtu=1360."
+fault_kind = "dual_transport_opposing_delay"
+degraded_direction = "opposing"
+oracle_ab_ms = 10.0
+oracle_ba_ms = 10.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F12"
+name = "dual_transport_single_carrier_failover"
+category = "multi_transport_failover"
+description = "Active IPv6 underlay (wg-t2) carrier drops while IPv4 (wg-t1) stays healthy. Verifies < 1 s local per-peer nexthop failover back to wg-t1 with zero logical LSA link_down and uninterrupted forwarding."
+fault_kind = "single_transport_carrier_down"
+degraded_direction = "ab"
+oracle_ab_ms = 40.0
+oracle_ba_ms = 10.0
+expect_veer_advantage = "veer"

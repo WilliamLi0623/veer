@@ -901,7 +901,7 @@ fn build_withdraw_only_flex_plan(fa: &FlexAlgoDef) -> Result<FlexDataplanePlan, 
 pub(crate) fn compute_stale_v6_keys(
     plan: &FlexDataplanePlan,
     existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
-) -> Vec<(RouteKeyV6, u8)> {
+) -> Vec<(RouteKeyV6, u8, Option<u32>)> {
     let mut desired_keys = BTreeSet::new();
     for route in std::iter::once(&plan.unreachable_guard)
         .chain(plan.local_sids.iter())
@@ -917,7 +917,7 @@ pub(crate) fn compute_stale_v6_keys(
     existing
         .iter()
         .filter(|(k, _)| !desired_keys.contains(*k))
-        .map(|(k, obs)| (k.clone(), obs.scope))
+        .map(|(k, obs)| (k.clone(), obs.scope, obs.metric))
         .collect()
 }
 
@@ -996,8 +996,8 @@ pub(crate) fn apply_flex_plans(
             }
         }
         if existing_ok {
-            for (stale_key, scope) in compute_stale_v6_keys(plan, &existing) {
-                if let Err(e) = programmer.delete_v6_route(&stale_key, proto, scope) {
+            for (stale_key, scope, metric) in compute_stale_v6_keys(plan, &existing) {
+                if let Err(e) = programmer.delete_v6_route_with_metric(&stale_key, proto, scope, metric) {
                     errs += 1;
                     eprintln!(
                         "WARN flex withdraw {:?}/{}: {e}",
@@ -1323,6 +1323,7 @@ mod tests {
                     oif_index: 0,
                     gateway: None,
                     mtu: None,
+                    metric: None,
                     nexthop_id: None,
                     encap_type: None,
                     seg6_mode: None,
@@ -1379,7 +1380,7 @@ mod tests {
         assert_eq!(plans_mismatch.len(), 1);
         let stale_all = compute_stale_v6_keys(&plans_mismatch[0], &existing);
         assert!(!stale_all.is_empty());
-        assert!(!stale_all.iter().any(|(k, _)| k.prefix_len == 32));
+        assert!(!stale_all.iter().any(|(k, _, _)| k.prefix_len == 32));
     }
 
     #[test]
@@ -1401,6 +1402,7 @@ mod tests {
                 oif_index: 2,
                 gateway: None,
                 mtu: None,
+                metric: Some(256),
                 nexthop_id: None,
                 encap_type: None,
                 seg6_mode: None,

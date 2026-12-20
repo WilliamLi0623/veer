@@ -470,7 +470,7 @@ pub(crate) struct StartupDesiredSpec {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct OrphanPlan {
     pub(crate) v4_routes: Vec<(RouteKey, u8)>,
-    pub(crate) v6_routes: Vec<(u8, RouteKeyV6, u8)>,
+    pub(crate) v6_routes: Vec<(u8, RouteKeyV6, u8, Option<u32>)>,
     pub(crate) rules: Vec<ObservedRule>,
     pub(crate) nexthops: Vec<(u8, u32)>,
 }
@@ -551,14 +551,14 @@ pub(crate) fn compute_orphan_plan(
     for (key, obs) in &snap.v6_main_routes {
         if !desired.v6_main_routes.contains(key) {
             plan.v6_routes
-                .push((desired.route_proto, key.clone(), obs.scope));
+                .push((desired.route_proto, key.clone(), obs.scope, obs.metric));
         }
     }
     // Cross-table Flex-Algo orphans (in-table Flex-Algo routes are reconciled by apply_flex_plans).
     for (proto, expected_tid, routes) in &snap.v6_flex_routes {
         for (key, obs) in routes {
             if key.table_id != *expected_tid {
-                plan.v6_routes.push((*proto, key.clone(), obs.scope));
+                plan.v6_routes.push((*proto, key.clone(), obs.scope, obs.metric));
             }
         }
     }
@@ -623,9 +623,9 @@ pub(crate) fn reconcile_startup_orphans(
             eprintln!("WARN reconcile v4 route {:?} failed: {e}", key);
         }
     }
-    for (proto, key, scope) in &plan.v6_routes {
+    for (proto, key, scope, metric) in &plan.v6_routes {
         eprintln!("RECONCILE: deleting orphan proto {proto} v6 route {:?}", key);
-        if let Err(e) = programmer.delete_v6_route(key, *proto, *scope) {
+        if let Err(e) = programmer.delete_v6_route_with_metric(key, *proto, *scope, *metric) {
             eprintln!("WARN reconcile v6 route {:?} failed: {e}", key);
         }
     }
@@ -689,6 +689,7 @@ mod tests {
             oif_index: 2,
             gateway: None,
             mtu: None,
+            metric: None,
             nexthop_id: None,
             encap_type: None,
             seg6_mode: None,
@@ -796,7 +797,7 @@ mod tests {
         assert_eq!(plan.v4_routes, vec![(orphan_v4, 0)]);
         assert_eq!(
             plan.v6_routes,
-            vec![(199, orphan_v6_k, 0), (201, flex_wrong_tbl, 0)]
+            vec![(199, orphan_v6_k, 0, None), (201, flex_wrong_tbl, 0, None)]
         );
         assert_eq!(plan.rules.len(), 3);
         assert_eq!(plan.nexthops, vec![(201, 7001)]);

@@ -450,6 +450,7 @@ fn main() {
             std::process::exit(1);
         }
         verify_fast_attack_and_oscillation();
+        verify_dual_transport_drift_and_splice();
         println!("CLOCK_HARNESS_ASSERT_OK");
     }
 }
@@ -569,4 +570,199 @@ fn verify_fast_attack_and_oscillation() {
     // With decay_s=300 and max_hold_s=600, each headend's hold halves from 600->300 at +300 s,
     // yielding a theoretical bound of ~14-15 switches/hour (vs ~1,200 without hold-down).
     assert!(max_per_headend <= 15, "hold-down failed to bound oscillation: max/headend={max_per_headend}");
+}
+
+/// v0.4.0 PR 5: Synthetic dual-transport (v4 reference + asymmetric v6) drift & reference-splice
+/// harness. Verifies:
+///   1. Clock-free delta `r_ab^v6 - r_ab^v4` and single-end asymmetry divergence stay accurate
+///      under 30 ppm crystal drift and +750 ms initial offset.
+///   2. Reference-only gauge stays strictly unpolluted by v6 asymmetry (20/20 ms).
+///   3. On primary v4 failure at t=1800 s, constant-delta splicing onto v6 preserves continuous
+///      gauge accuracy without clock jumps across the remaining 30 minutes.
+fn verify_dual_transport_drift_and_splice() {
+    let n1 = NodeId::new(1).unwrap();
+    let n2 = NodeId::new(2).unwrap();
+    let mut rng = Rng(0xd0a1_72a5_0000_0004);
+    let mut s12_v4 = IncomingEdgeStats::new(0.2, 100);
+    let mut s21_v4 = IncomingEdgeStats::new(0.2, 100);
+    let mut s12_v6 = IncomingEdgeStats::new(0.2, 100);
+    let mut s21_v6 = IncomingEdgeStats::new(0.2, 100);
+    let mut warm = GaugeWarmState::default();
+
+    let mut delta_ab_ewma = 0.0f64;
+    let mut delta_ba_ewma = 0.0f64;
+    let mut delta_init = false;
+    let mut splice_shift_ab_ns = 0i64;
+    let mut splice_shift_ba_ns = 0i64;
+
+    let mut max_delta_err_ms = 0.0f64;
+    let mut max_div_err_ms = 0.0f64;
+    let mut max_pre_splice_gauge_err_ms = 0.0f64;
+    let mut max_post_splice_gauge_err_ms = 0.0f64;
+
+    let mut last_seq_21_v4 = 0u64;
+    let mut last_seq_21_v6 = 0u64;
+    let mut last_rx_21_v4 = 0i64;
+    let mut last_rx_21_v6 = 0i64;
+
+    let clk = |node: u16, t_s: f64| -> i64 {
+        let (off_s, ppm) = if node == 1 { (10.0, 10.0) } else { (10.75, -20.0) }; // 30 ppm relative drift
+        ((off_s + t_s * (1.0 + ppm * 1e-6)) * 1e9).round() as i64
+    };
+
+    for t_s in 0u64..3600 {
+        let v4_alive = t_s < 1800;
+        for sub in 0u64..10 {
+            let seq = t_s * 10 + sub + 1;
+            let tf = t_s as f64 + (sub as f64) * 0.1;
+            let j1 = rng.exp_ms(0.15);
+            let j2 = rng.exp_ms(0.15);
+            let j3 = rng.exp_ms(0.15);
+            let j4 = rng.exp_ms(0.15);
+
+            // True delays: v4 = 20/20 ms symmetric; v6 = 12 ms (1->2), 28 ms (2->1) asymmetric.
+            if v4_alive {
+                let tx1 = clk(1, tf);
+                let rx2 = clk(2, tf + (20.0 + j1) * 1e-3);
+                s21_v4.record_tx(seq, tx1);
+                let dwell1 = if last_seq_21_v4 > 0 { tx1.saturating_sub(last_rx_21_v4).max(0) as u64 } else { 0 };
+                s12_v4.record_probe(1, seq, tx1, rx2, 1, u64::from(last_seq_21_v4 > 0), last_seq_21_v4, dwell1);
+
+                let tx2 = clk(2, tf + 0.05);
+                let rx1 = clk(1, tf + 0.05 + (20.0 + j2) * 1e-3);
+                s12_v4.record_tx(seq, tx2);
+                let dwell2 = tx2.saturating_sub(rx2).max(0) as u64;
+                s21_v4.record_probe(1, seq, tx2, rx1, 1, 1, seq, dwell2);
+                last_seq_21_v4 = seq;
+                last_rx_21_v4 = rx1;
+            }
+
+            // Secondary v6 transport runs continuously (staggered by 25 ms).
+            let tx1_v6 = clk(1, tf + 0.025);
+            let rx2_v6 = clk(2, tf + 0.025 + (12.0 + j3) * 1e-3);
+            s21_v6.record_tx(seq, tx1_v6);
+            let dwell1_v6 = if last_seq_21_v6 > 0 { tx1_v6.saturating_sub(last_rx_21_v6).max(0) as u64 } else { 0 };
+            s12_v6.record_probe(1, seq, tx1_v6, rx2_v6, 1, u64::from(last_seq_21_v6 > 0), last_seq_21_v6, dwell1_v6);
+
+            let tx2_v6 = clk(2, tf + 0.075);
+            let rx1_v6 = clk(1, tf + 0.075 + (28.0 + j4) * 1e-3);
+            s12_v6.record_tx(seq, tx2_v6);
+            let dwell2_v6 = tx2_v6.saturating_sub(rx2_v6).max(0) as u64;
+            s21_v6.record_probe(1, seq, tx2_v6, rx1_v6, 1, 1, seq, dwell2_v6);
+            last_seq_21_v6 = seq;
+            last_rx_21_v6 = rx1_v6;
+        }
+
+        let now_ns = ((t_s as f64 + 1.0) * 1e9) as i64;
+        s12_v4.tick_1s(now_ns);
+        s21_v4.tick_1s(now_ns);
+        s12_v6.tick_1s(now_ns);
+        s21_v6.tick_1s(now_ns);
+
+        if t_s == 1800 {
+            splice_shift_ab_ns = -(delta_ab_ewma * 1e6).round() as i64;
+            splice_shift_ba_ns = -(delta_ba_ewma * 1e6).round() as i64;
+        }
+
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        if v4_alive {
+            if let (Some(r12), Some(r21), Some(x12), Some(x21)) = (
+                s12_v4.snapshot(now_ns),
+                s21_v4.snapshot(now_ns),
+                s12_v6.snapshot(now_ns),
+                s21_v6.snapshot(now_ns),
+            ) {
+                let d_ab = (x12.raw_offset_ns - r12.raw_offset_ns) as f64 / 1e6;
+                let d_ba = (x21.raw_offset_ns - r21.raw_offset_ns) as f64 / 1e6;
+                if !delta_init {
+                    delta_ab_ewma = d_ab;
+                    delta_ba_ewma = d_ba;
+                    delta_init = true;
+                } else {
+                    delta_ab_ewma = 0.2 * d_ab + 0.8 * delta_ab_ewma;
+                    delta_ba_ewma = 0.2 * d_ba + 0.8 * delta_ba_ewma;
+                }
+                if t_s >= 30 {
+                    max_delta_err_ms = max_delta_err_ms.max((delta_ab_ewma - (-8.0)).abs());
+                    if let (Some(rr), Some(xr)) = (r12.indep_rtt_ns, x12.indep_rtt_ns) {
+                        let div_ms = (((xr as i128) - (rr as i128))
+                            - 2 * ((x12.raw_offset_ns as i128) - (r12.raw_offset_ns as i128)))
+                            as f64
+                            / 2_000_000.0;
+                        max_div_err_ms = max_div_err_ms.max((div_ms - 8.0).abs());
+                    }
+                }
+                for (k, sn) in [(EdgeKey::new(n1, n2), r12), (EdgeKey::new(n2, n1), r21)] {
+                    if let Some(ir) = sn.indep_rtt_ns {
+                        rtts.insert(k, ir);
+                    }
+                    obs.insert(
+                        k,
+                        DirectedObservation {
+                            raw_offset_ns: sn.raw_offset_ns,
+                            baseline_offset_ns: sn.baseline_offset_ns,
+                            p95_offset_ns: sn.p95_offset_ns,
+                            jitter_ms: sn.jitter_ms,
+                            loss_short: sn.loss_short,
+                            loss_long: sn.loss_long,
+                            capacity_mbps: 1000.0,
+                            residual_mbps: 1000.0,
+                            effective_mtu: 1400,
+                            mtu_verified: true,
+                            link_down: false,
+                        },
+                    );
+                }
+            }
+        } else if let (Some(x12), Some(x21)) = (s12_v6.snapshot(now_ns), s21_v6.snapshot(now_ns)) {
+            for (k, sn, sh) in [
+                (EdgeKey::new(n1, n2), x12, splice_shift_ab_ns),
+                (EdgeKey::new(n2, n1), x21, splice_shift_ba_ns),
+            ] {
+                if let Some(ir) = sn.indep_rtt_ns {
+                    rtts.insert(k, ir);
+                }
+                obs.insert(
+                    k,
+                    DirectedObservation {
+                        raw_offset_ns: sn.raw_offset_ns.saturating_add(sh),
+                        baseline_offset_ns: sn.baseline_offset_ns.saturating_add(sh),
+                        p95_offset_ns: sn.p95_offset_ns.saturating_add(sh),
+                        jitter_ms: sn.jitter_ms,
+                        loss_short: sn.loss_short,
+                        loss_long: sn.loss_long,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 1000.0,
+                        effective_mtu: 1400,
+                        mtu_verified: true,
+                        link_down: false,
+                    },
+                );
+            }
+        }
+
+        if let Some(sol) = solve_gauge_warm_at(&obs, &rtts, &mut warm, now_ns) {
+            if t_s >= 30 {
+                for k in [EdgeKey::new(n1, n2), EdgeKey::new(n2, n1)] {
+                    if let Some(e) = sol.edges.get(&k) {
+                        let err = (e.delay_ms - 20.0).abs();
+                        if v4_alive {
+                            max_pre_splice_gauge_err_ms = max_pre_splice_gauge_err_ms.max(err);
+                        } else {
+                            max_post_splice_gauge_err_ms = max_post_splice_gauge_err_ms.max(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "| Dual-transport drift & splice | 30ppm 1h | delta_err={max_delta_err_ms:.2}ms | div_err={max_div_err_ms:.2}ms | pre_err={max_pre_splice_gauge_err_ms:.2}ms | post_err={max_post_splice_gauge_err_ms:.2}ms | ok |"
+    );
+    assert!(max_delta_err_ms < 0.75, "dual-transport delta error too high: {max_delta_err_ms:.3} ms");
+    assert!(max_div_err_ms < 1.0, "asymmetry divergence error too high: {max_div_err_ms:.3} ms");
+    assert!(max_pre_splice_gauge_err_ms < 1.5, "pre-splice gauge polluted: {max_pre_splice_gauge_err_ms:.3} ms");
+    assert!(max_post_splice_gauge_err_ms < 2.0, "post-splice gauge jump: {max_post_splice_gauge_err_ms:.3} ms");
 }
