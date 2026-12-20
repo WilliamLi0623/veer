@@ -151,6 +151,7 @@ jobs:
           KVER="$(basename "$VMLINUZ" | sed 's/^vmlinuz-//')"
           echo "KVER=${KVER}" >> "$GITHUB_ENV"
           sudo cp "$VMLINUZ" "/boot/vmlinuz-${KVER}"
+          sudo chmod 644 "/boot/vmlinuz-${KVER}"
           if [[ -d "$EXDIR/usr/lib/modules/${KVER}" ]]; then
             sudo rm -rf "/lib/modules/${KVER}"
             sudo cp -a "$EXDIR/usr/lib/modules/${KVER}" "/lib/modules/${KVER}"
@@ -172,9 +173,11 @@ jobs:
           set -euo pipefail
           if [[ -e /dev/kvm ]]; then
             echo "KVM=available (/dev/kvm present)"
+            sudo chmod 666 /dev/kvm
           else
             echo "KVM=unavailable (falling back to QEMU TCG)"
           fi
+          vng --version || true
           cat > "$PWD/.t2-guest.sh" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -220,10 +223,13 @@ jobs:
           EOF
           chmod +x "$PWD/.t2-guest.sh"
           trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
-          sudo vng --run "/boot/vmlinuz-${KVER}" \
+          timeout 360 vng --verbose \
+            --run "/boot/vmlinuz-${KVER}" \
             --user root \
             --memory 2G \
             --cpus 2 \
             --force-initramfs \
+            --force-9p \
+            --append "panic=-1" \
             --rwdir "$PWD" \
-            -- bash "$PWD/.t2-guest.sh"
+            -- bash "$PWD/.t2-guest.sh" </dev/null

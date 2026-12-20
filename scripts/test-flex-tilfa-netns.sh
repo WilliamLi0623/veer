@@ -158,10 +158,10 @@ for i in 1 2 3 4 5 6; do
   PIDS+=("$!")
 done
 
-echo "[1/5] Waiting for Flex-Algo 128 convergence (expect exact participants [1,2,3,4,5])..."
+echo "[1/5] Waiting for Flex-Algo 128 convergence (expect exact participants [1,2,3,4,5] + >=4 TI-LFA repairs)..."
 converged=0
 for _ in $(seq 1 30); do
-  ok="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); print("OK" if d and sorted(d[0]["participants"]) == [1,2,3,4,5] else "WAIT")' 2>/dev/null || echo WAIT)"
+  ok="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); ok=bool(d and sorted(d[0]["participants"]) == [1,2,3,4,5] and (d[0]["repairs_direct_lfa"] + d[0]["repairs_protected"]) >= 4); print("OK" if ok else "WAIT")' 2>/dev/null || echo WAIT)"
   if [[ "$ok" == "OK" ]]; then
     converged=1
     break
@@ -169,11 +169,11 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if [[ "$converged" -ne 1 ]]; then
-  echo "FAIL: node 1 did not converge to 5 participants" >&2
+  echo "FAIL: node 1 did not converge to 5 participants with >=4 TI-LFA repairs" >&2
   curl -s http://127.0.0.1:19281/v1/flex >&2 || true
   exit 1
 fi
-echo "PASS: converged to 5 participants"
+echo "PASS: converged to 5 participants with precomputed TI-LFA repairs"
 
 echo "[2/5] Verifying ip -6 rule and RTN_UNREACHABLE drop for non-participating node 6..."
 ip -n srv6-lab-fa1 -6 rule show | grep -q "1601"
@@ -181,16 +181,25 @@ if ip netns exec srv6-lab-fa1 ping -6 -c 2 -W 1 fd7e:7e80:6::1 >/dev/null 2>&1; 
   echo "FAIL: traffic to non-participating node 6 leaked!" >&2
   exit 1
 fi
-echo "PASS: non-participating node 6 dropped immediately"
+# Confirm baseline Flex-Algo forwarding to node 4 is live before triggering link-down.
+ip netns exec srv6-lab-fa1 ping -6 -c 2 -W 1 fd7e:7e80:4::1 >/dev/null
+echo "PASS: non-participating node 6 dropped immediately and baseline path to node 4 is live"
 
 echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
 before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
 before_ttl="${before_ttl:-0}"
 ip -n srv6-lab-fa1 link set fa1-2 down
-sleep 1
-hold_active="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+hold_active="False"
+for _ in $(seq 1 15); do
+  hold_active="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+  if [[ "$hold_active" == "True" ]]; then
+    break
+  fi
+  sleep 0.2
+done
 if [[ "$hold_active" != "True" ]]; then
   echo "FAIL: expected plr_hold_active=True after fa1-2 down (got ${hold_active})" >&2
+  curl -s http://127.0.0.1:19281/v1/flex >&2 || true
   exit 1
 fi
 ip netns exec srv6-lab-fa1 ping -6 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1
