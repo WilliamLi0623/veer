@@ -144,12 +144,15 @@ main() {
 
   OS_ID=""
   OS_ID_LIKE=""
+  OS_VERSION_ID=""
   if [ -r /etc/os-release ]; then
     # shellcheck disable=SC1091
     . /etc/os-release
     OS_ID="${ID:-}"
     OS_ID_LIKE="${ID_LIKE:-}"
+    OS_VERSION_ID="${VERSION_ID:-}"
   fi
+  OS_MAJOR="$(printf '%s' "$OS_VERSION_ID" | sed 's/[^0-9].*//')"
 
   PKG_FAMILY=""
   case " ${OS_ID} ${OS_ID_LIKE} " in
@@ -198,24 +201,50 @@ main() {
 
   case "$PKG_FAMILY" in
     apt)
+      # Choose DEB822 (.sources) on Debian 12+/testing/sid, Ubuntu 24.04+, or derivatives
+      # already using DEB822; fall back to classic one-line (.list) on older releases.
+      APT_FORMAT="list"
+      if [ "$OS_ID" = "debian" ]; then
+        if [ -z "$OS_MAJOR" ] || [ "$OS_MAJOR" -ge 12 ]; then
+          APT_FORMAT="deb822"
+        fi
+      elif [ "$OS_ID" = "ubuntu" ]; then
+        if [ -n "$OS_MAJOR" ] && [ "$OS_MAJOR" -ge 24 ]; then
+          APT_FORMAT="deb822"
+        fi
+      elif [ -f /etc/apt/sources.list.d/debian.sources ] || [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+        APT_FORMAT="deb822"
+      fi
+
+      if [ "$APT_FORMAT" = "deb822" ]; then
+        APT_REMOTE="apt/veer.sources"
+        APT_TARGET="/etc/apt/sources.list.d/veer.sources"
+        APT_LEGACY="/etc/apt/sources.list.d/veer.list"
+      else
+        APT_REMOTE="apt/veer.list"
+        APT_TARGET="/etc/apt/sources.list.d/veer.list"
+        APT_LEGACY="/etc/apt/sources.list.d/veer.sources"
+      fi
+      say "Selected APT format='${APT_FORMAT}' (OS_VERSION_ID='${OS_VERSION_ID:-rolling}') -> ${APT_TARGET}"
+
       if [ "$DRY_RUN" -eq 1 ]; then
         say "Would install keyring -> /usr/share/keyrings/veer-archive-keyring.gpg"
-        say "Would install APT list -> /etc/apt/sources.list.d/veer.list"
+        say "Would install APT config (${APT_REMOTE}) -> ${APT_TARGET}"
         if [ "$REPO_ONLY" -eq 0 ]; then
           say "Would run: apt-get update && apt-get install -y veer"
         fi
         exit 0
       fi
       fetch "${REPO_URL}/veer-archive-keyring.gpg" "${TMP_DIR}/veer-archive-keyring.gpg"
-      fetch "${REPO_URL}/apt/veer.list" "${TMP_DIR}/veer.list"
-      rewrite_repo_url "${TMP_DIR}/veer.list"
+      fetch "${REPO_URL}/${APT_REMOTE}" "${TMP_DIR}/veer.apt"
+      rewrite_repo_url "${TMP_DIR}/veer.apt"
       run_root install -d -m 0755 /usr/share/keyrings /etc/apt/sources.list.d
       run_root install -m 0644 "${TMP_DIR}/veer-archive-keyring.gpg" /usr/share/keyrings/veer-archive-keyring.gpg
-      # Remove legacy DEB822 file if present to avoid duplicate APT target warnings.
-      if [ -f /etc/apt/sources.list.d/veer.sources ]; then
-        run_root rm -f /etc/apt/sources.list.d/veer.sources
+      # Remove alternate format file if present to avoid duplicate APT target warnings.
+      if [ -f "$APT_LEGACY" ]; then
+        run_root rm -f "$APT_LEGACY"
       fi
-      run_root install -m 0644 "${TMP_DIR}/veer.list" /etc/apt/sources.list.d/veer.list
+      run_root install -m 0644 "${TMP_DIR}/veer.apt" "$APT_TARGET"
       if [ "$REPO_ONLY" -eq 0 ]; then
         run_root apt-get update
         run_root apt-get install -y veer
