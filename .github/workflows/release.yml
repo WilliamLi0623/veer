@@ -457,7 +457,8 @@ jobs:
         run: |
           set -euo pipefail
           test -s _site/index.html
-          grep -Fq "${RESOLVED_SITE_URL}/veer-release.asc" _site/index.html
+          test -s _site/packages/index.html
+          grep -Fq "${RESOLVED_SITE_URL}/veer-release.asc" _site/packages/index.html
           if [[ -n "${RESOLVED_CNAME:-}" ]]; then
             grep -Fxq "${RESOLVED_CNAME}" _site/CNAME
           else
