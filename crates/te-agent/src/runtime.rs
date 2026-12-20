@@ -318,6 +318,7 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
                         min_hold_s: cfg.min_hold_s,
                         max_hold_s: cfg.max_hold_s,
                         decay_s: cfg.decay_s,
+                        severe_hold_override: cfg.severe_hold_override,
                     }),
                     backup: None,
                     primary_slot_path: None,

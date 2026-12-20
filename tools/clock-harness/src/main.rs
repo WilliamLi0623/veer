@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use te_common::{EdgeKey, NodeId};
-use te_cspf::{solve_color10_with_fallback, GraphEdge, TopologyGraph};
+use te_cspf::{solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph};
 use te_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
 use te_probe::stats::IncomingEdgeStats;
 
@@ -449,6 +449,124 @@ fn main() {
             }
             std::process::exit(1);
         }
+        verify_fast_attack_and_oscillation();
         println!("CLOCK_HARNESS_ASSERT_OK");
     }
+}
+
+fn verify_fast_attack_and_oscillation() {
+    // 1) 24 h zero-false-trigger fast attack under exponential queuing (mean 3 ms) + 2% 10-20 ms spikes.
+    let mut rng = Rng(0xfa57_a77a_c000_0001);
+    let mut st = IncomingEdgeStats::new(0.2, 100);
+    let mut triggers = 0u64;
+    let base_rtt_ns = 40_000_000i64;
+    let base_owd_ns = 20_000_000i64;
+    for i in 1..=864_000u64 {
+        let tx_ns = (i as i64) * 100_000_000;
+        let spike = if rng.uniform() < 0.02 { 10.0 + rng.uniform() * 10.0 } else { 0.0 };
+        let q_ms = rng.exp_ms(3.0) + spike;
+        let q_ns = (q_ms * 1e6).round() as i64;
+        let rx_ns = tx_ns + base_owd_ns + q_ns;
+        st.record_tx(i, tx_ns);
+        st.record_probe(1, i, tx_ns, rx_ns, 1, 1, i, (rx_ns - tx_ns - base_rtt_ns).max(0) as u64);
+        if i >= 20 && st.check_fast_attack() {
+            triggers += 1;
+        }
+        if i % 10 == 0 {
+            st.tick_1s(rx_ns);
+        }
+    }
+    assert_eq!(triggers, 0, "expected 0 fast-attack false triggers in 24h noisy run, got {triggers}");
+
+    // 2) +40 ms clock-step immunity (OWD jumps +40 ms, 4-TS RTT remains flat at 40 ms -> 0 triggers).
+    let mut st_clk = IncomingEdgeStats::new(0.2, 100);
+    let mut clk_triggers = 0u64;
+    for i in 1..=40u64 {
+        let tx_ns = (i as i64) * 100_000_000;
+        let step_ns = if i > 20 { 40_000_000 } else { 0 };
+        let rx_ns = tx_ns + base_owd_ns + step_ns;
+        let dwell_ns = (rx_ns - tx_ns - base_rtt_ns).max(0) as u64;
+        st_clk.record_tx(i, tx_ns);
+        st_clk.record_probe(1, i, tx_ns, rx_ns, 1, 1, i, dwell_ns);
+        if i == 20 {
+            st_clk.tick_1s(rx_ns);
+        }
+        if i > 20 && st_clk.check_fast_attack() {
+            clk_triggers += 1;
+        }
+    }
+    assert_eq!(clk_triggers, 0, "clock step triggered fast attack {clk_triggers} times");
+
+    // 3) 300 ms transient 3-sample spike immunity (must not trigger 8-sample window fast attack).
+    let mut st_spk = IncomingEdgeStats::new(0.2, 100);
+    let mut spk_triggers = 0u64;
+    for i in 1..=40u64 {
+        let tx_ns = (i as i64) * 100_000_000;
+        let spike_ns = if (21..=23).contains(&i) { 300_000_000 } else { 0 };
+        let rx_ns = tx_ns + base_owd_ns + spike_ns;
+        let dwell_ns = 0; // true RTT spike
+        st_spk.record_tx(i, tx_ns);
+        // Echo previous sequence so rx_ns - local_tx reflects true RTT = 40 + spike_ns.
+        let echo_tx = tx_ns - base_rtt_ns - spike_ns;
+        st_spk.record_tx(10_000 + i, echo_tx);
+        st_spk.record_probe(1, i, tx_ns, rx_ns, 1, 1, 10_000 + i, dwell_ns);
+        if i == 20 {
+            st_spk.tick_1s(rx_ns);
+        }
+        if i > 20 && st_spk.check_fast_attack() {
+            spk_triggers += 1;
+        }
+    }
+    assert_eq!(spk_triggers, 0, "3-sample 300 ms spike triggered fast attack {spk_triggers} times");
+
+    // 4) 20-headend load-coupled oscillation test: exponential hold-down bounds switches/headend.
+    let cfg = AntiFlapConfig::default();
+    let mut sms: Vec<AntiFlapState> = (0..20).map(|_| AntiFlapState::new(cfg.clone())).collect();
+    let mk_p = |hop: u16, cost: f64| te_common::AbstractPath {
+        hops: vec![NodeId::new(1).unwrap(), NodeId::new(hop).unwrap(), NodeId::new(9).unwrap()],
+        cost_ms: cost,
+        path_rtt_ms: cost * 2.0,
+        min_capacity_mbps: 1000.0,
+        min_residual_mbps: 1000.0,
+        min_verified_mtu: 1420,
+        all_mtu_verified: true,
+    };
+    for sm in &mut sms {
+        sm.commit_install(0, mk_p(2, 20.0), false);
+    }
+    let mut total_switches = 0u64;
+    for t in 1..=3600u64 {
+        let on_p2 = sms.iter().filter(|s| s.active.as_ref().unwrap().hops[1].get() == 2).count() as f64;
+        let on_p3 = 20.0 - on_p2;
+        let cost_p2 = 20.0 + on_p2 * 3.0;
+        let cost_p3 = 20.0 + on_p3 * 3.0;
+        let (best_hop, best_cost) = if cost_p2 <= cost_p3 { (2, cost_p2) } else { (3, cost_p3) };
+        let mut next_installs = Vec::new();
+        for (idx, sm) in sms.iter_mut().enumerate() {
+            let cur_hop = sm.active.as_ref().unwrap().hops[1].get();
+            let cur_cost = if cur_hop == 2 { cost_p2 } else { cost_p3 };
+            if let Proposal::Install { path, is_failover, .. } = sm.propose_with_excursion(
+                t,
+                te_common::ObjectiveKind::MinLatency,
+                Some(mk_p(best_hop, best_cost)),
+                true,
+                Some(cur_cost),
+                Some(1000.0),
+                false,
+                None,
+                Some(t),
+            ) {
+                next_installs.push((idx, path, is_failover));
+            }
+        }
+        for (idx, path, is_fo) in next_installs {
+            sms[idx].commit_install(t, path, is_fo);
+            total_switches += 1;
+        }
+    }
+    let max_per_headend = sms.iter().map(|s| s.switch_count - 1).max().unwrap_or(0);
+    println!("| Fast-attack & oscillation | 24h false={triggers} | clk={clk_triggers} | spk={spk_triggers} | 20-headend total_sw={total_switches} max/he={max_per_headend} | ok |");
+    // With decay_s=300 and max_hold_s=600, each headend's hold halves from 600->300 at +300 s,
+    // yielding a theoretical bound of ~14-15 switches/hour (vs ~1,200 without hold-down).
+    assert!(max_per_headend <= 15, "hold-down failed to bound oscillation: max/headend={max_per_headend}");
 }
