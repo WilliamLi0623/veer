@@ -98,6 +98,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.hyst": "規範不變的切換遲滯門檻：最小絕對增益（ms）與相對 RTT 增益。",
   "cfg.a.confirm": "提交非故障最佳化切換前需連續改善的週期數。",
   "cfg.a.hold": "指數抑制保持視窗的上下限與階梯式減半間隔。",
+  "cfg.a.severe": "選用開關（預設關閉）：主路徑發生嚴重正向延遲偏移時，每 <code>max_hold_s</code> 允許突破一次保持期，並防止立即回切振盪。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 保活探測使用的 UDP 連接埠。",
   "cfg.a.ftime": "S-BFD 傳送間隔與容錯移轉逾時（ms）。",
   "cfg.a.frefl": "S-BFD 反射器 socket 在 VRF 內繫結的明確位址。",

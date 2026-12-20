@@ -126,6 +126,8 @@ pub struct SbfdSessionState {
     pub primary_failed: bool,
     pub pri_healthy_since_ns: Option<u64>,
     pub failover_count: u64,
+    pub both_slots_dead_count: u64,
+    both_dead_active: bool,
 }
 
 impl SbfdSessionState {
@@ -139,6 +141,8 @@ impl SbfdSessionState {
             primary_failed: false,
             pri_healthy_since_ns: None,
             failover_count: 0,
+            both_slots_dead_count: 0,
+            both_dead_active: false,
         }
     }
 
@@ -147,11 +151,13 @@ impl SbfdSessionState {
         self.pri.reset();
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
+        self.both_dead_active = false;
     }
 
     /// Clears stale timestamps when the backup slot path changes.
     pub fn on_backup_path_changed(&mut self) {
         self.bk.reset();
+        self.both_dead_active = false;
     }
 
     /// Validates source node, strict sequence monotonicity, and echo freshness (Mythos M3).
@@ -191,6 +197,29 @@ impl SbfdSessionState {
         !self.primary_failed
             && self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns)
             && self.bk.is_alive(now_ns, bk_timeout_ns)
+    }
+
+    /// Edge-triggered counter for simultaneous primary+backup slot timeouts (e.g. broken return path).
+    pub fn check_both_slots_dead(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+    ) -> bool {
+        let pri_dead = self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns);
+        let bk_dead = self.bk.is_dead(now_ns, self.armed_ns, bk_timeout_ns);
+        if pri_dead && bk_dead && !self.bk.is_alive(now_ns, bk_timeout_ns) {
+            if !self.both_dead_active {
+                self.both_dead_active = true;
+                self.both_slots_dead_count += 1;
+                return true;
+            }
+        } else if self.pri.is_alive(now_ns, pri_timeout_ns)
+            || self.bk.is_alive(now_ns, bk_timeout_ns)
+        {
+            self.both_dead_active = false;
+        }
+        false
     }
 
     /// P0-5: Returns the exact monotonic nanosecond deadline when the primary slot expires,
@@ -705,5 +734,27 @@ mod tests {
         assert!(!sm.should_failover(2000 * ms, 60 * ms, 300 * ms));
         // Deadline is in the past; caller suppresses re-arming with last_eval_deadline_ns.
         assert_eq!(sm.next_failover_deadline_ns(60 * ms), Some(1170 * ms + 1));
+    }
+
+    #[test]
+    fn sbfd_both_slots_dead_counter_edge_triggers_without_false_failover() {
+        let ms = 1_000_000u64;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms));
+            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms));
+        }
+        // Dual timeout must not trigger failover and increments counter exactly once.
+        assert!(!sm.should_failover(2000 * ms, 60 * ms, 300 * ms));
+        assert!(sm.check_both_slots_dead(2000 * ms, 60 * ms, 300 * ms));
+        assert_eq!(sm.both_slots_dead_count, 1);
+        assert!(!sm.check_both_slots_dead(2100 * ms, 60 * ms, 300 * ms));
+        assert_eq!(sm.both_slots_dead_count, 1);
+
+        // Recovery on either slot clears the latched state so a later dual timeout increments again.
+        assert!(sm.on_reply(&mk_reply(4, 1, 1, 4, 2200 * ms as i64), 2220 * ms));
+        assert!(!sm.check_both_slots_dead(2230 * ms, 60 * ms, 300 * ms));
+        assert!(sm.check_both_slots_dead(3000 * ms, 60 * ms, 300 * ms));
+        assert_eq!(sm.both_slots_dead_count, 2);
     }
 }

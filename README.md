@@ -18,7 +18,7 @@
 
 **veer** is a small Linux daemon written in pure Rust. It measures how latency, loss, and available bandwidth change **in each direction** between your nodes, computes paths locally at each headend, and installs them into the Linux kernel's native Segment Routing data plane (SRv6 or SR-MPLS).
 
-No PTP or GPS clocks. No SDN controller. No DPDK. Ships as two static `musl` binaries: `veerd` (`~1.98 MiB` `x86_64` / `~1.57 MiB` `aarch64`, `< 2.0 MiB` `x86_64` CI gate) and `veerctl` (`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`, `< 1.2 MiB` `x86_64` CI gate), with compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`).
+No PTP or GPS clocks. No SDN controller. No DPDK. Ships as two static `musl` binaries: `veerd` (`~2.00 MiB` `x86_64` / `~1.61 MiB` `aarch64`, `< 2.25 MiB` `x86_64` CI gate) and `veerctl` (`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`, `< 1.2 MiB` `x86_64` CI gate), with compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`).
 
 ## Why
 
@@ -119,7 +119,7 @@ The clock-offset cancellation insight itself is not new: it appears in [`Kusakab
 - **Flex-Algo (RFC 9350 semantics), Asymmetric TI-LFA (Option A1), and kernel `wireguard.ko` NAT traversal (`v0.2.x`):** integrated into `veerd` behind explicit config and capability gates (stale-destination Flex-Algo route withdrawal and CI kernel integration remain pending; see [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md))
 - **3 TE Colors & damping:** event-driven `RTMGRP_LINK`, urgent LSAs, and `20 ms` S-BFD keepalives (author-reported lab failover figures in [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown); raw logs are not archived in-repo)
 - **eBPF/TCX classifier:** loaded/attached via `scripts/ebpf/attach-ebpf.sh` (`bpftool`); `veerd` / `veerctl` perform pure-Rust `SYS_bpf` `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot rule map updates, and per-CPU counter reads
-- **Tiny static footprint (`v0.2.2`):** `veerd` `~1.98 MiB` (`x86_64`, `< 2.0 MiB` CI gate) / `~1.57 MiB` (`aarch64`), `veerctl` `~0.85 MiB` (`x86_64`, `< 1.2 MiB` CI gate) / `~0.74 MiB` (`aarch64`), single-threaded `tokio`, zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
+- **Tiny static footprint (`v0.2.2`):** `veerd` `~2.00 MiB` (`x86_64`, `< 2.25 MiB` CI gate) / `~1.61 MiB` (`aarch64`), `veerctl` `~0.85 MiB` (`x86_64`, `< 1.2 MiB` CI gate) / `~0.74 MiB` (`aarch64`), `current_thread` `tokio` reactor + dedicated blocking OS threads (`veer-sbfd`, `veer-sbfd-refl`, `veer-nl-stats`, `te-compute`), zero C dependencies in userspace (`ebpf/*.bpf.c` are uAPI C)
 - **Scoped rollback:** `veerd --rollback` removes policy routes and rules tagged with `veer`'s configured `route_proto` (and Flex-Algo protos), intentionally preserving `RTPROT_STATIC` neighbor locator routes and underlay interfaces
 - **Observability:** Prometheus metrics, 3 alerting rules, Grafana Geomap dashboard, and VictoriaLogs event shipper
 - **Packaging:** signed `deb` / `rpm` / `apk` / `archlinux` (`amd64` & `arm64`) with SELinux guidance
@@ -153,7 +153,7 @@ Multi-node setup: **[docs/i18n/en/quickstart.md](docs/i18n/en/quickstart.md)** Â
 
 ## Benchmarks
 
-Our lab server has **no physical 10GbE NICs**. All published throughput numbers are from either a closed-loop single-host `veth` harness or single-core CPU microbenchmarks, **not** physical line-rate or RFC 2544 results. Directly repo-reproducible checks are `cargo test --workspace --locked` (103 unit tests), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (9 synthetic clock scenarios: `12 / 222,240` wrong route-sec vs RTT/2 `60,158`), `veerctl verify-k1 --self-test`, and `scripts/bench/bench-64b.sh` (Linux + optional VPP). Other lab figures (`5/20/174/280.5 ms` failover, `1.79 Gbps` cloud throughput, XDP/VPP Mpps, `12 ms` eBPF update, `789` Prometheus series, live RSS) are author-reported measurements whose raw logs are not archived in this repository. Details: **[docs/benchmarks.md](docs/benchmarks.md)**.
+Our lab server has **no physical 10GbE NICs**. All published throughput numbers are from either a closed-loop single-host `veth` harness or single-core CPU microbenchmarks, **not** physical line-rate or RFC 2544 results. Directly repo-reproducible checks are `cargo test --workspace --locked` (113 unit tests), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (9 synthetic clock scenarios: `12 / 222,240` wrong route-sec vs RTT/2 `60,158`, plus fast-attack and 20-headend anti-oscillation gates), `veerctl verify-k1 --self-test`, and `scripts/bench/bench-64b.sh` (Linux + optional VPP). Other lab figures (`5/20/174/280.5 ms` failover, `1.79 Gbps` cloud throughput, XDP/VPP Mpps, `12 ms` eBPF update, `789` Prometheus series, live RSS) are author-reported measurements whose raw logs are not archived in this repository. Details: **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ## Documentation
 

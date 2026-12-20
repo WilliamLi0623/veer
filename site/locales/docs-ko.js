@@ -98,6 +98,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.hyst": "게이지 불변 전환 임계치: 최소 절대 이득(ms) 및 상대 RTT 이득.",
   "cfg.a.confirm": "최적화 전환을 커밋하기 위해 필요한 연속 개선 틱 수.",
   "cfg.a.hold": "지수 hold-down 윈도우 경계와 단계적 반감 간격.",
+  "cfg.a.severe": "선택 옵션(기본 꺼짐): 활성 경로에 심각한 지연 급증이 발생할 때 <code>max_hold_s</code>마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단.",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 킵얼라이브 UDP 포트.",
   "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms).",
   "cfg.a.frefl": "VRF 내 S-BFD 리플렉터 소켓의 명시적 바인드 주소.",

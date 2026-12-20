@@ -75,12 +75,12 @@ full_prefix = "fd7e:7e0f"
 service_func = 0xd010
 
 # 防震盪與快速保活
-hysteresis_abs_ms = 3.5
-hysteresis_rtt_pct = 0.08
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
-max_hold_s = 300
-decay_s = 120
+max_hold_s = 600
+decay_s = 300
 fast_probe_port = 52030
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
@@ -153,11 +153,13 @@ use_residual_bw = false
 | `usid_prefix` | string | *（組態項）* | `srv6-usid` 使用的 `/32` locator 前置詞。 |
 | `full_prefix` | string | *（組態項）* | `srv6-full` 與 `service_chain_sids` 使用的 locator 前置詞。 |
 | `service_func` | u16 | `0xd010` | 預設 SRv6 功能號（必須 `>= 0xD000`）。 |
-| `hysteresis_abs_ms` | f64 | `3.5` | 轉切所需的最小絕對延遲收益（ms）。 |
-| `hysteresis_rtt_pct` | f64 | `0.08` | 轉切所需的最小相對 RTT 收益。 |
+| `hysteresis_abs_ms` | f64 | `3.0` | 轉切所需的最小絕對延遲收益（ms）。 |
+| `hysteresis_rtt_pct` | f64 | `0.10` | 轉切所需的最小相對 RTT 收益。 |
 | `confirm_ticks` | u32 | `3` | 觸發轉切前須連續滿足改善條件的 tick 數。 |
-| `min_hold_s` / `max_hold_s` | u64 | `30` / `300` | 指數退避保持期（hold-down）的上下界（秒）。 |
-| `decay_s` | u64 | `120` | 保持期逐級減半的衰減間隔（秒）。 |
+| `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 指數退避保持期（hold-down）的上下界（秒）。 |
+| `decay_s` | u64 | `300` | 保持期逐級減半的衰減間隔（秒）。 |
+| `offload_compute_thread` | bool | `true` | 是否將較重的規範固定與 CSPF 計算卸載至專用 `te-compute` 執行緒。 |
+| `severe_hold_override` | bool | `false` | 選用開關（預設關閉）：主路徑嚴重正向延遲偏移時，每 `max_hold_s` 允許突破一次保持期並防止立即回切。 |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD 保活探測 UDP 連接埠。 |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 傳送間隔（ms）。 |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 倒換逾時（ms）。 |

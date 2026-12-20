@@ -280,6 +280,7 @@ impl AntiFlapState {
             self.confirm_count = 0;
             self.candidate_hops = None;
             self.last_confirm_gen = None;
+            self.pending_severe_override = false;
             return Proposal::NoChange;
         }
 
@@ -310,6 +311,7 @@ impl AntiFlapState {
                 live_old_cost_ms: Some(cur_cost),
             }
         } else {
+            self.pending_severe_override = false;
             Proposal::NoChange
         }
     }
@@ -478,5 +480,37 @@ mod tests {
             on.propose_with_excursion(50, ObjectiveKind::MinLatency, Some(mk_path(&[1, 5, 2], 40.0, 80.0, 100.0)), true, Some(150.0), Some(100.0), false, Some(100.0), Some(3)),
             Proposal::NoChange
         ));
+    }
+
+    #[test]
+    fn pending_severe_override_does_not_leak_into_failover_commit() {
+        let cfg = AntiFlapConfig {
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            severe_hold_override: true,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        sm.commit_install(0, mk_path(&[1, 2], 20.0, 40.0, 100.0), false);
+        sm.commit_install(40, mk_path(&[1, 3, 2], 30.0, 60.0, 100.0), false);
+        // Severe excursion with modest margin (requires 2/3 confirms) returns NoChange on tick 1.
+        assert!(matches!(
+            sm.propose_with_excursion(
+                45,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 4, 2], 54.0, 108.0, 100.0)),
+                true,
+                Some(60.0),
+                Some(100.0),
+                false,
+                Some(80.0),
+                Some(1),
+            ),
+            Proposal::NoChange
+        ));
+        // An unrelated failover commit must NOT stamp last_severe_override_s.
+        sm.commit_install(46, mk_path(&[1, 5, 2], 35.0, 70.0, 100.0), true);
+        assert_eq!(sm.last_severe_override_s, None);
     }
 }

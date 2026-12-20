@@ -75,12 +75,12 @@ full_prefix = "fd7e:7e0f"
 service_func = 0xd010
 
 # Anti-flapping and fast keepalive
-hysteresis_abs_ms = 3.5
-hysteresis_rtt_pct = 0.08
+hysteresis_abs_ms = 3.0
+hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
-max_hold_s = 300
-decay_s = 120
+max_hold_s = 600
+decay_s = 300
 fast_probe_port = 52030
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
@@ -153,11 +153,13 @@ use_residual_bw = false
 | `usid_prefix` | string | *(config)* | `/32` locator prefix for `srv6-usid`. |
 | `full_prefix` | string | *(config)* | Locator prefix for `srv6-full` and `service_chain_sids`. |
 | `service_func` | u16 | `0xd010` | Default SRv6 function slot (`>= 0xD000`). |
-| `hysteresis_abs_ms` | f64 | `3.5` | Minimum absolute delay gain (ms) before switching. |
-| `hysteresis_rtt_pct` | f64 | `0.08` | Minimum relative RTT gain before switching. |
+| `hysteresis_abs_ms` | f64 | `3.0` | Minimum absolute delay gain (ms) before switching. |
+| `hysteresis_rtt_pct` | f64 | `0.10` | Minimum relative RTT gain before switching. |
 | `confirm_ticks` | u32 | `3` | Consecutive improving ticks required to switch. |
-| `min_hold_s` / `max_hold_s` | u64 | `30` / `300` | Hold-down window bounds for exponential damping. |
-| `decay_s` | u64 | `120` | Step-wise halving interval for hold-down decay. |
+| `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | Hold-down window bounds for exponential damping. |
+| `decay_s` | u64 | `300` | Step-wise halving interval for hold-down decay. |
+| `offload_compute_thread` | bool | `true` | Offload heavy gauge and CSPF work to the dedicated `te-compute` thread. |
+| `severe_hold_override` | bool | `false` | Opt-in single hold-down override per `max_hold_s` on severe active-path excursion; blocks immediate ping-pong. |
 | `fast_probe_port` | u16 | `52030` | UDP port for Color 30 S-BFD keepalive probes. |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD transmit interval (ms). |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD failover timeout (ms). |

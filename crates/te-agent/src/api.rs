@@ -30,6 +30,7 @@ pub struct SbfdMetricsSnapshot {
     pub backup_up: bool,
     pub primary_failed: bool,
     pub failover_total: u64,
+    pub both_slots_dead_total: u64,
     pub primary_rtt_ms: f64,
     pub backup_rtt_ms: f64,
     pub replay_drops: u64,
@@ -237,17 +238,6 @@ impl LazyApiCache {
     }
 }
 
-/// Pre-rendered response cache (kept for compatibility and unit tests).
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
-pub struct RenderedApi {
-    pub metrics_text: String,
-    pub graph_json: String,
-    pub geomap_json: String,
-    pub paths_json: String,
-    pub events_jsonl: String,
-}
-
 #[derive(Serialize)]
 struct GeomapNode {
     id: u16,
@@ -398,7 +388,10 @@ pub fn build_geomap_json(
 }
 
 fn prom_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -406,237 +399,6 @@ pub struct EbpfMetricsSnapshot {
     pub color_stats: ColorStatsSnapshot,
     pub oif_named: Vec<(String, u32, u64, u64)>,
     pub end_bpf: Option<EndBpfStats>,
-}
-
-#[allow(dead_code)]
-pub fn build_rendered_api(
-    telemetry: &TelemetrySnapshot,
-    paths: &[PolicyPathSnapshot],
-    events: &[TeEvent],
-    extra: &AgentExtraCounters,
-    ebpf: Option<&EbpfMetricsSnapshot>,
-    coords: &std::collections::BTreeMap<String, [f64; 2]>,
-) -> RenderedApi {
-    let mut out = render_prometheus_scoped(telemetry, extra.prometheus_local_edges_only);
-    let _ = writeln!(
-        out,
-        "# HELP te_dataplane_verify_errors_total Read-back verification mismatches after route install.\n# TYPE te_dataplane_verify_errors_total counter\nte_dataplane_verify_errors_total {}",
-        extra.verify_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {}",
-        extra.apply_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {}",
-        extra.rx_drops
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_ebpf_read_errors_total Failed pinned BPF map reads.\n# TYPE te_ebpf_read_errors_total counter\nte_ebpf_read_errors_total {}",
-        extra.ebpf_read_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_locator_repair_errors_total Failed static IPv6 locator route repairs.\n# TYPE te_locator_repair_errors_total counter\nte_locator_repair_errors_total {}",
-        extra.locator_repair_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_event_ship_ok_total Events delivered to VictoriaLogs sink.\n# TYPE te_event_ship_ok_total counter\nte_event_ship_ok_total {}",
-        extra.event_ship_ok
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_event_ship_errors_total Failed VictoriaLogs event deliveries.\n# TYPE te_event_ship_errors_total counter\nte_event_ship_errors_total {}",
-        extra.event_ship_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_event_ship_drops_total Events dropped due to full shipper channel.\n# TYPE te_event_ship_drops_total counter\nte_event_ship_drops_total {}",
-        extra.event_ship_drops
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_event_log_errors_total Local JSONL event log write errors.\n# TYPE te_event_log_errors_total counter\nte_event_log_errors_total {}",
-        extra.event_log_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_start_time_seconds Process start time in unix seconds (for restart detection).\n# TYPE te_start_time_seconds gauge\nte_start_time_seconds {}",
-        extra.start_time_unix_s
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_heartbeat_unix_ms Main loop sec_tick heartbeat timestamp in unix ms.\n# TYPE te_heartbeat_unix_ms gauge\nte_heartbeat_unix_ms {}",
-        extra.heartbeat_unix_ms
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_sec_tick_duration_us Per-phase duration of sec_tick in microseconds.\n# TYPE te_sec_tick_duration_us gauge\nte_sec_tick_duration_us{{phase=\"gauge\"}} {}\nte_sec_tick_duration_us{{phase=\"cspf\"}} {}\nte_sec_tick_duration_us{{phase=\"netlink\"}} {}\nte_sec_tick_duration_us{{phase=\"ebpf\"}} {}\nte_sec_tick_duration_us{{phase=\"render\"}} {}\nte_sec_tick_duration_us{{phase=\"total\"}} {}",
-        extra.timings_us.gauge,
-        extra.timings_us.cspf,
-        extra.timings_us.netlink,
-        extra.timings_us.ebpf,
-        extra.timings_us.render,
-        extra.timings_us.total,
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_sec_tick_max_60s_us Sliding 60s max sec_tick duration in microseconds.\n# TYPE te_sec_tick_max_60s_us gauge\nte_sec_tick_max_60s_us {}",
-        extra.timings_us.max_total_60s
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_reactor_max_stall_us Sliding 60s max timer scheduling stall in microseconds.\n# TYPE te_reactor_max_stall_us gauge\nte_reactor_max_stall_us {}",
-        extra.reactor_max_stall_us
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_lsa_encode_errors_total Failed EdgeLSA encode attempts.\n# TYPE te_lsa_encode_errors_total counter\nte_lsa_encode_errors_total {}",
-        extra.lsa_encode_errors
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_sbfd_stall_skips_total S-BFD death checks skipped due to reactor stall.\n# TYPE te_sbfd_stall_skips_total counter\nte_sbfd_stall_skips_total {}",
-        extra.sbfd_stall_skips
-    );
-    let _ = writeln!(
-        out,
-        "# HELP te_write_commits_total Total bounded-write AI agent parameter commits.\n# TYPE te_write_commits_total counter\nte_write_commits_total {}",
-        extra.write_commits
-    );
-    if !extra.write_rejects.is_empty() {
-        let _ = writeln!(out, "# HELP te_write_guardrail_rejects_total Rejected bounded-write requests by reason.\n# TYPE te_write_guardrail_rejects_total counter");
-        for (reason, cnt) in &extra.write_rejects {
-            let _ = writeln!(
-                out,
-                "te_write_guardrail_rejects_total{{reason=\"{}\"}} {cnt}",
-                prom_escape(reason)
-            );
-        }
-    }
-    if !extra.sbfd.is_empty() {
-        let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
-        for s in &extra.sbfd {
-            let _ = writeln!(out, "te_sbfd_enabled{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.enabled));
-            let _ = writeln!(out, "te_sbfd_primary_up{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.primary_up));
-            let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.backup_up));
-            let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{}\"}} {}", prom_escape(&s.policy), u8::from(s.primary_failed));
-            let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.failover_total);
-            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"primary\"}} {:.3}", prom_escape(&s.policy), s.primary_rtt_ms);
-            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{}\",slot=\"backup\"}} {:.3}", prom_escape(&s.policy), s.backup_rtt_ms);
-            let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.replay_drops);
-            let _ = writeln!(out, "te_sbfd_stale_drops_total{{policy=\"{}\"}} {}", prom_escape(&s.policy), s.stale_drops);
-        }
-    }
-    if !paths.is_empty() {
-        let _ = writeln!(out, "# HELP te_policy_path_cost_ms Active path cost in ms per policy.\n# TYPE te_policy_path_cost_ms gauge");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_path_cost_ms{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {:.4}",
-                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.active_cost_ms
-            );
-        }
-        let _ = writeln!(out, "# HELP te_policy_switch_total Total committed path switches per policy (incl. initial).\n# TYPE te_policy_switch_total counter");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_switch_total{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
-                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.switches
-            );
-        }
-        let _ = writeln!(out, "# HELP te_policy_runtime_switch_total Runtime path switches excluding initial install.\n# TYPE te_policy_runtime_switch_total counter");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_runtime_switch_total{{headend=\"{}\",color=\"{}\",endpoint=\"{}\",policy=\"{}\"}} {}",
-                telemetry.node_id, p.color, p.endpoint, prom_escape(&p.name), p.runtime_switches
-            );
-        }
-        let _ = writeln!(out, "# HELP te_policy_dataplane_in_sync 1 if kernel route matches policy intent.\n# TYPE te_policy_dataplane_in_sync gauge");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_dataplane_in_sync{{policy=\"{}\"}} {}",
-                prom_escape(&p.name), u8::from(p.in_sync)
-            );
-        }
-        let _ = writeln!(out, "# HELP te_policy_degraded 1 if policy is running on relaxed constraint fallback.\n# TYPE te_policy_degraded gauge");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_degraded{{policy=\"{}\"}} {}",
-                prom_escape(&p.name), u8::from(p.degraded)
-            );
-        }
-        let _ = writeln!(out, "# HELP te_policy_using_backup 1 if Color 30 policy is currently on backup path.\n# TYPE te_policy_using_backup gauge");
-        for p in paths {
-            let _ = writeln!(
-                out,
-                "te_policy_using_backup{{policy=\"{}\"}} {}",
-                prom_escape(&p.name), u8::from(p.using_backup)
-            );
-        }
-    }
-    if let Some(eb) = ebpf {
-        let _ = writeln!(out, "# HELP te_ebpf_color_packets_total Packets classified by TC eBPF per Color.\n# TYPE te_ebpf_color_packets_total counter");
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"0\"}} {}", eb.color_stats.unclassified.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"10\"}} {}", eb.color_stats.color10.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"20\"}} {}", eb.color_stats.color20.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"30\"}} {}", eb.color_stats.color30.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"other\"}} {}", eb.color_stats.other.packets);
-        let _ = writeln!(out, "# HELP te_ebpf_security_drops_total Tenant packets dropped by TC eBPF guardrails.\n# TYPE te_ebpf_security_drops_total counter");
-        let _ = writeln!(out, "te_ebpf_security_drops_total {}", eb.color_stats.security_drops.packets);
-        let _ = writeln!(out, "# HELP te_ebpf_color_bytes_total Bytes classified by TC eBPF per Color.\n# TYPE te_ebpf_color_bytes_total counter");
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"0\"}} {}", eb.color_stats.unclassified.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"10\"}} {}", eb.color_stats.color10.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"20\"}} {}", eb.color_stats.color20.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"30\"}} {}", eb.color_stats.color30.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"other\"}} {}", eb.color_stats.other.bytes);
-        if !eb.oif_named.is_empty() {
-            let _ = writeln!(out, "# HELP te_ebpf_oif_packets_total Egress packets per interface and bucket (0=probe/LSA/SBFD).\n# TYPE te_ebpf_oif_packets_total counter");
-            for (iface, bucket, pkts, _) in &eb.oif_named {
-                let _ = writeln!(
-                    out,
-                    "te_ebpf_oif_packets_total{{iface=\"{}\",bucket=\"{bucket}\"}} {pkts}",
-                    prom_escape(iface)
-                );
-            }
-            let _ = writeln!(out, "# HELP te_ebpf_oif_bytes_total Egress bytes per interface and bucket (0=probe/LSA/SBFD).\n# TYPE te_ebpf_oif_bytes_total counter");
-            for (iface, bucket, _, bytes) in &eb.oif_named {
-                let _ = writeln!(
-                    out,
-                    "te_ebpf_oif_bytes_total{{iface=\"{}\",bucket=\"{bucket}\"}} {bytes}",
-                    prom_escape(iface)
-                );
-            }
-        }
-        if let Some(ref end_st) = eb.end_bpf {
-            let _ = writeln!(out, "# HELP te_end_bpf_packets_total Experimental End.BPF SID packet counter.\n# TYPE te_end_bpf_packets_total counter");
-            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"ok\"}} {}", end_st.ok.packets);
-            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"err\"}} {}", end_st.err.packets);
-        }
-    }
-
-    let mut events_jsonl = String::new();
-    for ev in events {
-        if let Ok(line) = serde_json::to_string(ev) {
-            events_jsonl.push_str(&line);
-            events_jsonl.push('\n');
-        }
-    }
-
-    RenderedApi {
-        metrics_text: out,
-        graph_json: render_graph_json(telemetry),
-        geomap_json: build_geomap_json(telemetry, paths, coords),
-        paths_json: serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string()),
-        events_jsonl,
-    }
 }
 
 fn mono_secs_since_boot() -> u64 {
@@ -706,8 +468,8 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "# HELP te_sec_tick_max_60s_us Sliding 60s max sec_tick duration in microseconds.\n# TYPE te_sec_tick_max_60s_us gauge\nte_sec_tick_max_60s_us {}", extra.timings_us.max_total_60s);
     let _ = writeln!(out, "# HELP te_reactor_max_stall_us Sliding 60s max timer scheduling stall in microseconds.\n# TYPE te_reactor_max_stall_us gauge\nte_reactor_max_stall_us {}", extra.reactor_max_stall_us);
     let _ = writeln!(out, "# HELP te_lsa_encode_errors_total Failed EdgeLSA encode attempts.\n# TYPE te_lsa_encode_errors_total counter\nte_lsa_encode_errors_total {}", extra.lsa_encode_errors);
-    let _ = writeln!(out, "# HELP te_sbfd_stall_skips_total S-BFD death checks skipped due to reactor stall.\n# TYPE te_sbfd_stall_skips_total counter\nte_sbfd_stall_skips_total {}", extra.sbfd_stall_skips);
-    let _ = writeln!(out, "# HELP te_compute_offload_drops_total Offloaded compute requests dropped/fallen back to inline.\n# TYPE te_compute_offload_drops_total counter\nte_compute_offload_drops_total {}", extra.compute_offload_drops);
+    let _ = writeln!(out, "# HELP te_sbfd_stall_skips_total S-BFD death checks skipped due to veer-sbfd worker stall.\n# TYPE te_sbfd_stall_skips_total counter\nte_sbfd_stall_skips_total {}", extra.sbfd_stall_skips);
+    let _ = writeln!(out, "# HELP te_compute_offload_drops_total Offloaded compute requests skipped because worker queue was full.\n# TYPE te_compute_offload_drops_total counter\nte_compute_offload_drops_total {}", extra.compute_offload_drops);
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
@@ -730,6 +492,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
             let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{ep}\"}} {}", u8::from(s.backup_up));
             let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{ep}\"}} {}", u8::from(s.primary_failed));
             let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{ep}\"}} {}", s.failover_total);
+            let _ = writeln!(out, "te_sbfd_both_slots_dead_total{{policy=\"{ep}\"}} {}", s.both_slots_dead_total);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"primary\"}} {:.3}", s.primary_rtt_ms);
             let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"backup\"}} {:.3}", s.backup_rtt_ms);
             let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{ep}\"}} {}", s.replay_drops);
@@ -920,31 +683,31 @@ pub async fn serve_agent_http(
             } else {
                 match (method.as_str(), path.as_str()) {
                     ("GET" | "HEAD", "/metrics") => {
-                        lazy_arc = c.write().unwrap().get_metrics();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_metrics();
                         ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => {
-                        lazy_arc = c.write().unwrap().get_graph();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_graph();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => {
-                        lazy_arc = c.write().unwrap().get_geomap();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_geomap();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => {
-                        lazy_arc = c.write().unwrap().get_paths();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_paths();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/events") => {
-                        lazy_arc = c.write().unwrap().get_events();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_events();
                         ("200 OK", "application/x-ndjson", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/flex") => {
-                        lazy_arc = c.write().unwrap().get_flex();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_flex();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/wg") => {
-                        lazy_arc = c.write().unwrap().get_wg();
+                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_wg();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {

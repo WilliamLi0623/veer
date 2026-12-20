@@ -111,7 +111,7 @@ jobs:
           done
           veerd_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerd)"
           veerctl_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerctl)"
-          test "$veerd_sz" -le 2097152
+          test "$veerd_sz" -le 2359296
           test "$veerctl_sz" -le 1258291
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version

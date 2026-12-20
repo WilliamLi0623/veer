@@ -342,6 +342,9 @@ impl AgentConfig {
         if self.min_hold_s > self.max_hold_s {
             return Err("min_hold_s must be <= max_hold_s".to_string());
         }
+        if self.decay_s == 0 {
+            return Err("decay_s must be >= 1".to_string());
+        }
         if !(self.hysteresis_abs_ms.is_finite() && self.hysteresis_abs_ms >= 1.0) {
             return Err("hysteresis_abs_ms must be finite and >= 1.0".to_string());
         }
@@ -469,6 +472,12 @@ impl AgentConfig {
                 return Err(format!(
                     "policy '{}' table_id {} must be > 255",
                     p.name, p.table_id
+                ));
+            }
+            if !(p.max_loss_ratio.is_finite() && (0.0..=1.0).contains(&p.max_loss_ratio)) {
+                return Err(format!(
+                    "policy '{}' max_loss_ratio {} must be finite and in [0.0, 1.0]",
+                    p.name, p.max_loss_ratio
                 ));
             }
             if flex_tables_seen.contains(&p.table_id) {
@@ -784,5 +793,15 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let ok_pol = bad_pol.replace("table_id = 1040", "table_id = 1040\nflex_algo = 128");
         let cfg3: AgentConfig = toml::from_str(&ok_pol).unwrap();
         assert!(cfg3.validate().is_ok());
+
+        let mut bad_decay = cfg3.clone();
+        bad_decay.decay_s = 0;
+        assert!(bad_decay.validate().is_err());
+
+        let mut bad_loss = cfg3;
+        bad_loss.policies[0].max_loss_ratio = 1.5;
+        assert!(bad_loss.validate().is_err());
+        bad_loss.policies[0].max_loss_ratio = f64::NAN;
+        assert!(bad_loss.validate().is_err());
     }
 }

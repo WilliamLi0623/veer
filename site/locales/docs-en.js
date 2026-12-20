@@ -98,6 +98,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.hyst": "Gauge-invariant switching thresholds: minimum absolute gain (ms) and relative RTT gain.",
   "cfg.a.confirm": "Consecutive improving ticks required before committing an optimization switch.",
   "cfg.a.hold": "Exponential hold-down window bounds and step-wise halving interval.",
+  "cfg.a.severe": "Opt-in single hold-down override per <code>max_hold_s</code> on severe active-path excursion; blocks immediate ping-pong.",
   "cfg.a.fport": "UDP port for Color 30 BLAKE3-MAC S-BFD keepalives.",
   "cfg.a.ftime": "S-BFD transmit interval and failover timeout (ms).",
   "cfg.a.frefl": "Explicit VRF bind address for the S-BFD reflector socket.",
