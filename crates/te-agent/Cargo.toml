@@ -15,6 +15,10 @@ categories = ["network-programming", "command-line-utilities"]
 name = "veerd"
 path = "src/main.rs"
 
+[features]
+default = []
+fault-inject = ["te-dataplane/fault-inject"]
+
 [dependencies]
 te-common.workspace = true
 te-probe.workspace = true

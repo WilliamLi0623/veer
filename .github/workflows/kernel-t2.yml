@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: T2 Real Kernel Integration & Fault Injection
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "demo/**"
+      - "scripts/ci/**"
+      - "scripts/test-*.sh"
+      - ".github/workflows/kernel-t2.yml"
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-t2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  t2-hosted-latest:
+    name: T2 Real Kernel (Hosted Latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-t2-latest
+          cache-all-crates: true
+
+      - name: Install networking test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables wireguard-tools
+
+      - name: Build veerd, veerctl, and fault-inject veerd
+        run: |
+          set -euo pipefail
+          cargo build --profile ci-fast --locked -p veerd -p veerctl
+          CARGO_TARGET_DIR=target-fi cargo build --profile ci-fast --locked -p veerd --features fault-inject
+          test -x target/ci-fast/veerd
+          test -x target/ci-fast/veerctl
+          test -x target-fi/ci-fast/veerd
+
+      - name: Run full real-kernel integration & 6 fault-injection tests (Hosted Latest)
+        run: |
+          set -euo pipefail
+          echo "=== Kernel: $(uname -r) ==="
+          sudo ./target/ci-fast/veerctl doctor --json | head -n 60 || true
+
+          echo "=== [T2-1] 3-node asymmetric SRv6 uSID demo ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./demo/run.sh
+
+          echo "=== [T2-2] 6-node Flex-Algo & asymmetric TI-LFA ==="
+          sudo AGENT_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-flex-tilfa-netns.sh
+
+          echo "=== [T2-3] WireGuard NAT traversal (cone + symmetric) ==="
+          sudo AGENT_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-wg-nat-netns.sh cone
+          sudo AGENT_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-wg-nat-netns.sh symmetric
+
+          echo "=== [T2-4] 6-scenario fault injection & zero-contamination suite ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
+               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+               bash ./scripts/ci/test-fault-injection.sh
+
+  t2-virtme-612-lts:
+    name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-t2-612
+          cache-all-crates: true
+
+      - name: Install virtme-ng, QEMU, and networking test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            virtme-ng virtiofsd qemu-system-x86 kmod zstd cpio \
+            iproute2 iputils-ping nftables wireguard-tools
+
+      - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
+        id: cache-k612
+        uses: actions/cache@v4
+        with:
+          path: /tmp/debian-k612
+          key: debian-trixie-k612-v1
+
+      - name: Fetch and unpack Linux 6.12 LTS kernel & modules
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/debian-k612
+          if ! ls /tmp/debian-k612/linux-image-6.12*.deb >/dev/null 2>&1; then
+            python3 - <<'PY'
+          import gzip, hashlib, re, urllib.request, pathlib
+
+          base = "https://deb.debian.org/debian/"
+          idx_url = base + "dists/trixie/main/binary-amd64/Packages.gz"
+          print("Fetching Debian trixie package index:", idx_url)
+          raw = gzip.decompress(urllib.request.urlopen(idx_url, timeout=30).read()).decode("utf-8", "replace")
+          best = None
+          for stanza in raw.split("\n\n"):
+              pkg_m = re.search(r"^Package:\s*(\S+)", stanza, re.M)
+              if not pkg_m:
+                  continue
+              pkg = pkg_m.group(1)
+              if not re.match(r"^linux-image-6\.12\.[0-9]+[^ ]*-amd64$", pkg):
+                  continue
+              if any(x in pkg for x in ("-cloud-", "-rt-", "-dbg", "-unsigned")):
+                  continue
+              fn_m = re.search(r"^Filename:\s*(\S+)", stanza, re.M)
+              sha_m = re.search(r"^SHA256:\s*([0-9a-f]{64})", stanza, re.M)
+              ver_m = re.search(r"^Version:\s*(\S+)", stanza, re.M)
+              if fn_m and sha_m and ver_m:
+                  best = (ver_m.group(1), pkg, fn_m.group(1), sha_m.group(1))
+          assert best is not None, "could not locate Debian trixie linux-image-6.12.*-amd64 package"
+          ver, pkg, fn, exp_sha = best
+          url = base + fn
+          out = pathlib.Path("/tmp/debian-k612") / pathlib.Path(fn).name
+          print(f"Downloading {pkg} ({ver}) from {url}")
+          data = urllib.request.urlopen(url, timeout=120).read()
+          got_sha = hashlib.sha256(data).hexdigest()
+          assert got_sha == exp_sha, f"SHA256 mismatch: {got_sha} != {exp_sha}"
+          out.write_bytes(data)
+          print(f"Verified {out} ({len(data)} bytes, sha256={got_sha[:16]}...)")
+          PY
+          fi
+          DEB="$(ls /tmp/debian-k612/linux-image-6.12*.deb | head -n 1)"
+          EXDIR="/tmp/k612-extract"
+          rm -rf "$EXDIR"
+          mkdir -p "$EXDIR"
+          dpkg-deb -x "$DEB" "$EXDIR"
+          VMLINUZ="$(ls "$EXDIR"/boot/vmlinuz-6.12* | head -n 1)"
+          KVER="$(basename "$VMLINUZ" | sed 's/^vmlinuz-//')"
+          echo "KVER=${KVER}" >> "$GITHUB_ENV"
+          sudo cp "$VMLINUZ" "/boot/vmlinuz-${KVER}"
+          if [[ -d "$EXDIR/usr/lib/modules/${KVER}" ]]; then
+            sudo rm -rf "/lib/modules/${KVER}"
+            sudo cp -a "$EXDIR/usr/lib/modules/${KVER}" "/lib/modules/${KVER}"
+          else
+            sudo rm -rf "/lib/modules/${KVER}"
+            sudo cp -a "$EXDIR/lib/modules/${KVER}" "/lib/modules/${KVER}"
+          fi
+          sudo depmod -a "$KVER"
+          ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
+
+      - name: Build veerd, veerctl, and fault-inject veerd
+        run: |
+          set -euo pipefail
+          cargo build --profile ci-fast --locked -p veerd -p veerctl
+          CARGO_TARGET_DIR=target-fi cargo build --profile ci-fast --locked -p veerd --features fault-inject
+
+      - name: Boot Linux 6.12 LTS in virtme-ng and run T2 suite
+        run: |
+          set -euo pipefail
+          if [[ -e /dev/kvm ]]; then
+            echo "KVM=available (/dev/kvm present)"
+          else
+            echo "KVM=unavailable (falling back to QEMU TCG)"
+          fi
+          cat > "$PWD/.t2-guest.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          echo "=== Guest Kernel: $(uname -r) ==="
+          case "$(uname -r)" in
+            6.12.*) ;;
+            *) echo "ERROR: expected Linux 6.12.y guest kernel, got $(uname -r)" >&2; exit 1 ;;
+          esac
+          for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq; do
+            modprobe "$m" 2>/dev/null || true
+          done
+          mkdir -p /run/netns
+          set +e
+          ./target/ci-fast/veerctl doctor --json > /tmp/doctor-612.json
+          doc_rc=$?
+          set -e
+          echo "doctor exit_code=${doc_rc}"
+          python3 - /tmp/doctor-612.json <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          by_id = {c["id"]: c for c in d["checks"]}
+          for c in d["checks"]:
+              print(f"  [{c['status'].upper():4}] {c['id']}: {c['detail']}")
+          assert by_id["kernel_version"]["status"] == "pass", by_id["kernel_version"]
+          assert by_id["functional_dataplane"]["status"] == "pass", by_id["functional_dataplane"]
+          PY
+
+          echo "=== [6.12 T2-1] 3-node asymmetric SRv6 uSID demo ==="
+          VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./demo/run.sh
+
+          echo "=== [6.12 T2-2] 6-node Flex-Algo & asymmetric TI-LFA ==="
+          AGENT_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-flex-tilfa-netns.sh
+
+          echo "=== [6.12 T2-3] WireGuard NAT traversal (cone) ==="
+          AGENT_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-wg-nat-netns.sh cone
+
+          echo "=== [6.12 T2-4] 6-scenario fault injection & zero-contamination suite ==="
+          VEERD_BIN="$PWD/target/ci-fast/veerd" \
+            VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
+            VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+            bash ./scripts/ci/test-fault-injection.sh
+          echo "ALL_T2_612_LTS_CHECKS_PASSED"
+          EOF
+          chmod +x "$PWD/.t2-guest.sh"
+          trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
+          sudo vng --run "/boot/vmlinuz-${KVER}" \
+            --user root \
+            --memory 2G \
+            --cpus 2 \
+            --force-initramfs \
+            --rwdir "$PWD" \
+            -- bash "$PWD/.t2-guest.sh"

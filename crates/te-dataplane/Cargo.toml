@@ -11,6 +11,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+fault-inject = []
+
 [dependencies]
 te-common.workspace = true
 

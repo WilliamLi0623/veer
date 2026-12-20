@@ -75,21 +75,21 @@ const NLA_F_NESTED: u16 = 0x8000;
 const RTM_NEWLINK: u16 = 16;
 #[cfg(target_os = "linux")]
 const RTM_NEWADDR: u16 = 20;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_NEWROUTE: u16 = 24;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_DELROUTE: u16 = 25;
 #[cfg(target_os = "linux")]
 const RTM_GETROUTE: u16 = 26;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_NEWRULE: u16 = 32;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_DELRULE: u16 = 33;
 #[cfg(target_os = "linux")]
 const RTM_GETRULE: u16 = 34;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_NEWNEXTHOP: u16 = 104;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_DELNEXTHOP: u16 = 105;
 #[cfg(target_os = "linux")]
 const RTM_GETNEXTHOP: u16 = 106;
@@ -608,6 +608,127 @@ pub fn check_observed_v6_route(
     Ok(())
 }
 
+#[cfg(feature = "fault-inject")]
+mod fault_inject {
+    use super::{
+        AF_INET6_NL, AF_INET_NL, RTM_DELNEXTHOP, RTM_DELROUTE, RTM_DELRULE, RTM_NEWNEXTHOP,
+        RTM_NEWROUTE, RTM_NEWRULE,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NetlinkFaultSpec {
+        pub msg_type: Option<u16>,
+        pub family: Option<u8>,
+        pub nth: u64,
+        pub count: u64,
+        pub errno: i32,
+    }
+
+    impl NetlinkFaultSpec {
+        /// Parses `fail:<MSG>:nth=<N>[:count=<K>]:errno=<ERRNO>`.
+        /// Example: `fail:RTM_NEWROUTE_V4:nth=1:count=2:errno=ENOBUFS`.
+        pub fn parse(raw: &str) -> Option<Self> {
+            let mut parts = raw.trim().split(':');
+            if parts.next()? != "fail" {
+                return None;
+            }
+            let target = parts.next()?;
+            let (msg_type, family) = match target {
+                "ANY" => (None, None),
+                "RTM_NEWROUTE" => (Some(RTM_NEWROUTE), None),
+                "RTM_NEWROUTE_V4" => (Some(RTM_NEWROUTE), Some(AF_INET_NL)),
+                "RTM_NEWROUTE_V6" => (Some(RTM_NEWROUTE), Some(AF_INET6_NL)),
+                "RTM_DELROUTE" => (Some(RTM_DELROUTE), None),
+                "RTM_DELROUTE_V4" => (Some(RTM_DELROUTE), Some(AF_INET_NL)),
+                "RTM_DELROUTE_V6" => (Some(RTM_DELROUTE), Some(AF_INET6_NL)),
+                "RTM_NEWRULE" => (Some(RTM_NEWRULE), None),
+                "RTM_DELRULE" => (Some(RTM_DELRULE), None),
+                "RTM_NEWNEXTHOP" => (Some(RTM_NEWNEXTHOP), None),
+                "RTM_DELNEXTHOP" => (Some(RTM_DELNEXTHOP), None),
+                _ => return None,
+            };
+            let mut nth: Option<u64> = None;
+            let mut count: u64 = 1;
+            let mut errno: Option<i32> = None;
+            for kv in parts {
+                let (k, v) = kv.split_once('=')?;
+                match k {
+                    "nth" => nth = v.parse::<u64>().ok().filter(|&n| n >= 1),
+                    "count" => count = v.parse::<u64>().ok().filter(|&c| c >= 1)?,
+                    "errno" => {
+                        errno = match v {
+                            "ENOBUFS" => Some(-105),
+                            "ENODEV" => Some(-19),
+                            "EPERM" => Some(-1),
+                            "EINVAL" => Some(-22),
+                            "EAGAIN" => Some(-11),
+                            "EEXIST" => Some(-17),
+                            "ESRCH" => Some(-3),
+                            num => num.parse::<i32>().ok().map(|e| if e > 0 { -e } else { e }),
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+            Some(Self {
+                msg_type,
+                family,
+                nth: nth?,
+                count,
+                errno: errno?,
+            })
+        }
+    }
+
+    pub struct NetlinkFaultInjector {
+        spec: NetlinkFaultSpec,
+        hits: AtomicU64,
+    }
+
+    impl NetlinkFaultInjector {
+        pub fn new(spec: NetlinkFaultSpec) -> Self {
+            Self {
+                spec,
+                hits: AtomicU64::new(0),
+            }
+        }
+
+        pub fn check(&self, msg_type: u16, family: Option<u8>) -> Option<i32> {
+            if let Some(t) = self.spec.msg_type {
+                if t != msg_type {
+                    return None;
+                }
+            }
+            if let Some(f) = self.spec.family {
+                if family != Some(f) {
+                    return None;
+                }
+            }
+            let n = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
+            let end = self.spec.nth.saturating_add(self.spec.count);
+            if n >= self.spec.nth && n < end {
+                Some(self.spec.errno)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn check_env(msg_type: u16, body: &[u8]) -> Option<i32> {
+        static INJECTOR: OnceLock<Option<NetlinkFaultInjector>> = OnceLock::new();
+        let inj = INJECTOR
+            .get_or_init(|| {
+                let raw = std::env::var("VEER_FI_NETLINK").ok()?;
+                NetlinkFaultSpec::parse(&raw).map(NetlinkFaultInjector::new)
+            })
+            .as_ref()?;
+        inj.check(msg_type, body.first().copied())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -1026,6 +1147,10 @@ mod imp {
                 self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                 return Err(NlErr::WriteBlocked(msg_type));
             }
+            #[cfg(feature = "fault-inject")]
+            if let Some(errno) = fault_inject::check_env(msg_type, body) {
+                return Err(NlErr::Kernel(errno));
+            }
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let total = (16 + body.len()) as u32;
@@ -1235,6 +1360,11 @@ mod imp {
                         continue;
                     }
                 };
+                #[cfg(feature = "fault-inject")]
+                if let Some(errno) = fault_inject::check_env(RTM_NEWROUTE, &body) {
+                    results[i] = Err(format!("Kernel({errno})"));
+                    continue;
+                }
                 self.seq = self.seq.wrapping_add(1).max(1);
                 let seq = self.seq;
                 let total = (16 + body.len()) as u32;
@@ -2924,5 +3054,30 @@ mod tests {
         for r in [18u16, 26, 34, 106] {
             assert!(!is_mutating_rtnetlink_msg(r), "expected read-only for {r}");
         }
+    }
+
+    #[cfg(feature = "fault-inject")]
+    #[test]
+    fn fault_inject_spec_parses_and_triggers_deterministically() {
+        let spec = fault_inject::NetlinkFaultSpec::parse("fail:RTM_NEWROUTE_V4:nth=2:count=2:errno=ENOBUFS").unwrap();
+        assert_eq!(spec.msg_type, Some(RTM_NEWROUTE));
+        assert_eq!(spec.family, Some(AF_INET_NL));
+        assert_eq!(spec.nth, 2);
+        assert_eq!(spec.count, 2);
+        assert_eq!(spec.errno, -105);
+
+        let inj = fault_inject::NetlinkFaultInjector::new(spec);
+        // Non-matching family (v6) must not advance counter or fail
+        assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET6_NL)), None);
+        // Non-matching msg_type must not advance counter or fail
+        assert_eq!(inj.check(RTM_DELROUTE, Some(AF_INET_NL)), None);
+        // Matching v4 RTM_NEWROUTE: 1st passes, 2nd & 3rd fail with ENOBUFS, 4th passes (self-heal)
+        assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET_NL)), None);
+        assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET_NL)), Some(-105));
+        assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET_NL)), Some(-105));
+        assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET_NL)), None);
+
+        assert!(fault_inject::NetlinkFaultSpec::parse("bogus").is_none());
+        assert!(fault_inject::NetlinkFaultSpec::parse("fail:RTM_NEWROUTE:nth=0:errno=ENOBUFS").is_none());
     }
 }
