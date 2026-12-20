@@ -360,32 +360,35 @@ async fn send_wg_nudges(
 ) {
     for peer_id in peers {
         if let Some(adj) = adj_map.get(&peer_id) {
-            let key = (peer_id, TransportId::PRIMARY);
-            let seq = tx_seq.entry(key).or_insert(0);
-            *seq += 1;
-            let (active_tx_id, probe_tx_id) = if adj.has_extra_transports() {
-                (TransportId::PRIMARY.get(), TransportId::PRIMARY.get())
-            } else {
-                (0, 0)
-            };
-            let pkt = ProbePacket {
-                flags: 0,
-                src: my_id,
-                dst: adj.peer_id,
-                active_tx_id,
-                probe_tx_id,
-                boot_epoch,
-                seq: *seq,
-                tx_mono_raw_ns: mono_raw_ns(),
-                echo_peer_epoch: 0,
-                echo_seq: 0,
-                echo_dwell_ns: 0,
-            };
-            if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
-                if let Some(sock) = adj_sockets.get(&key) {
-                    let _ = sock
-                        .send_to(&wire, SocketAddrV4::new(adj.remote_addr, adj.remote_port))
-                        .await;
+            let has_extra = adj.has_extra_transports();
+            for tx in adj.resolved_transports() {
+                let key = (peer_id, tx.id);
+                let seq = tx_seq.entry(key).or_insert(0);
+                *seq += 1;
+                let (active_tx_id, probe_tx_id) = if has_extra {
+                    (TransportId::PRIMARY.get(), tx.id.get())
+                } else {
+                    (0, 0)
+                };
+                let pkt = ProbePacket {
+                    flags: 0,
+                    src: my_id,
+                    dst: adj.peer_id,
+                    active_tx_id,
+                    probe_tx_id,
+                    boot_epoch,
+                    seq: *seq,
+                    tx_mono_raw_ns: mono_raw_ns(),
+                    echo_peer_epoch: 0,
+                    echo_seq: 0,
+                    echo_dwell_ns: 0,
+                };
+                if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
+                    if let Some(sock) = adj_sockets.get(&key) {
+                        let _ = sock
+                            .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
+                            .await;
+                    }
                 }
             }
         }
