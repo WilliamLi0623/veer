@@ -2,7 +2,7 @@
 window.VEER_LOCALES = window.VEER_LOCALES || {};
 window.VEER_LOCALES['zh-TW'] = {
   "meta.title": "veer：適用於 Linux 的非對稱單向 SRv6 流量工程",
-  "meta.description": "veer 是採寬鬆授權、原生於 Linux 核心的 SRv6 流量工程常駐程式，不需時鐘同步即可依真實單向延遲進行路由。",
+  "meta.description": "veer 是採寬鬆授權、原生於 Linux 核心的 SRv6 流量工程常駐程式，不需時鐘同步即可依分方向延遲變化進行路由。",
 
   "a11y.skip": "跳至主要內容",
   "nav.label": "章節",
@@ -17,7 +17,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "lang.label": "語言",
 
   "hero.title": "依單向延遲路由，無需時鐘同步。",
-  "hero.lede": "<span translate=\"no\">veer</span> 是原生於 Linux 核心的 SRv6 流量工程常駐程式。它分別量測每條鏈路的每個方向，以數學方式消去時鐘偏移，並由頭端依 Color 導引流量。代理程式為不到 <span class=\"num\">2&nbsp;MB</span> 的靜態執行檔。",
+  "hero.lede": "<span translate=\"no\">veer</span> 是原生於 Linux 核心的 SRv6 流量工程常駐程式。它分別量測每條鏈路的每個方向，在路徑比較中以數學方式消去時鐘偏移，並由頭端依 Color 導引流量。常駐程式為不到 <span class=\"num\">2&nbsp;MiB</span> 的靜態執行檔。",
   "hero.cta.sim": "試用路徑模擬器",
   "hero.cta.qs": "快速開始",
   "hero.cta.gh": "在 GitHub 檢視原始碼",
@@ -142,7 +142,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "ref.arpanet": "修訂版 ARPANET 路由度量：以平滑化與遲滯緩解延遲震盪",
 
   "arch.title": "架構",
-  "arch.lede": "每個頭端以純 Rust（<code>te-cspf</code>）自行計算路徑並設定核心。轉送路徑中沒有中央 PCE。",
+  "arch.lede": "每個頭端以純 Rust（<code>veer-cspf</code>）自行計算路徑並設定核心。轉送路徑中沒有中央 PCE。",
   "arch.backends.title": "三種可插拔的資料平面後端",
   "arch.backends.lede": "三者皆實作 <code>trait DataplaneBackend</code>。",
   "arch.backends.col.name": "後端",
@@ -222,8 +222,8 @@ window.VEER_LOCALES['zh-TW'] = {
   "perf.scale.g.cp": "控制平面求解器與反應器（熱點 crate 啟用 <code>opt-level = 3</code>）",
   "perf.scale.cspf": "100 PoP、100 條策略 CSR CSPF",
   "perf.scale.cspf.c": "求解 99/99 條策略，<span class=\"num\">0.3&nbsp;µs</span>/策略，單源快取",
-  "perf.scale.gauge.w": "100 節點規範固定（暖啟動）",
-  "perf.scale.gauge.w.c": "1 次迭代；以 <code>i128</code> Bellman-Ford 檢出高 ID 負迴路",
+  "perf.scale.gauge.w": "100 節點規範固定（放開錨點 WLS）",
+  "perf.scale.gauge.w.c": "稀疏 8 度網格約 68 次迭代（斷言 &le;100 與 &le;0.5 ms）/ 全互聯 K<sub>100</sub> 約 12 次；先前 140.1 µs / 1 次迭代僅適用於 <code>v0.1</code> 相同輸入且啟用 <code>opt-level = 3</code>",
   "perf.scale.gauge.c": "100 節點規範固定（冷啟動）",
   "perf.scale.gauge.c.c": "稠密加權最小平方法 + 虛擬源 Bellman-Ford",
   "perf.scale.tick": "運作中 1&nbsp;s 控制平面週期耗時",
@@ -253,7 +253,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "perf.scale.xdp.c": "IPv6 轉送 / SRv6 封裝 / End.uN（純 BPF <span class=\"num\">37.9 / 72.8 / 40.8&nbsp;ns</span>）；<code>--live</code>：<span class=\"num\">7.68 / 6.62&nbsp;Mpps</span>",
   "perf.scale.caveat.1": "擴充性與收斂數據測自同一台雙路 Xeon E5-2630 v4 @ 2.20&nbsp;GHz 主機（核心 <code>7.0.14</code>，<code>schedutil</code>），採用隔離 4-netns 菱形測試床（<span class=\"num\">40&nbsp;ms / 45&nbsp;ms</span> <code>tc netem</code>），不同於真實跨區域 WAN RTT，也<b>不是</b>實體 10GbE RFC 2544 NDR/PDR。",
   "perf.scale.caveat.2": "<code>bpftool prog run</code> 在相同全啟用 TC 路徑上存在多次執行波動（<span class=\"num\">104&nbsp;ns</span> 對 <span class=\"num\">121&nbsp;ns</span>，短路路徑為 <span class=\"num\">82&nbsp;ns</span>）；短路效益主要惠及無規則節點。雙路徑同時故障時，<code>te-agent</code> 僅佔約 1.3% 單核心 CPU（2 jiffies / <span class=\"num\">1.5&nbsp;s</span>），無忙等待。",
-  "perf.scale.caveat.3": "為 <code>te-cspf</code>、<code>te-probe</code> 與 <code>blake3</code> 啟用 <code>opt-level = 3</code> 後，<code>x86_64</code> 靜態 <code>musl</code> <code>te-agent</code> 約 <span class=\"num\">1.66&nbsp;MiB</span>（第一個分頁為純 <code>opt-level = \"s\"</code> 建置版本 <span class=\"num\">1.245&nbsp;MB</span>）。全部 <span class=\"num\">81/81</span> 工作區測試（68 項去重測試）與 <code>musl</code> <code>clippy -D warnings</code> 皆已通過。",
+  "perf.scale.caveat.3": "整合 Flex-Algo/TI-LFA、核心 WireGuard NAT 穿透與 RTT 閘控時鐘/漂移模型後（<code>v0.2.2</code>），全域 <code>opt-level = \"z\"</code> 且僅對 <code>veer-cspf</code> 與 <code>blake3</code> 啟用 <code>opt-level = 3</code> 時，靜態 <code>musl</code> <code>veerd</code> 約 <span class=\"num\">1.98&nbsp;MiB</span>（<code>x86_64</code>）/ <span class=\"num\">1.57&nbsp;MiB</span>（<code>aarch64</code>），<code>veerctl</code> 約 <span class=\"num\">0.85&nbsp;MiB</span> / <span class=\"num\">0.74&nbsp;MiB</span>。全部 <span class=\"num\">103/103</span> 工作區測試、<code>veer-clock-harness --assert</code> 與三目標 <code>clippy -D warnings</code> 皆已通過。作者實驗報告值的原始日誌未隨倉庫歸檔，詳見 <code>docs/benchmarks.md</code>。",
   "perf.t2.h": "Tier 2：純單核心 CPU 上限與微基準測試",
   "perf.t2.g.vpp": "VPP <code>26.06-release</code>，<code>pg0</code> 封包產生器，完整向量圖",
   "perf.t2.g.xdp": "原生 XDP 微基準測試，<code>BPF_PROG_TEST_RUN</code>，重複 10M 次",
@@ -290,7 +290,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "qs.rpm.note": "RHEL、Fedora、AlmaLinux 與 Rocky。請將預留位置替換為適用於您架構的 <code>.rpm</code> 檔案。",
   "qs.apk.note": "Alpine。請將預留位置替換為適用於您架構的 <code>.apk</code> 檔案。",
   "qs.arch.note": "Arch Linux。請將預留位置替換為適用於您架構的 <code>pkg.tar.zst</code> 檔案。",
-  "qs.cargo.note": "使用 Rust 工具鏈從原始碼建置。產出為 <code>te-agent</code> 與 <code>te-ebpf-ctl</code> 執行檔。",
+  "qs.cargo.note": "使用 Rust 工具鏈從原始碼建置。產出為 <code>veerd</code> 與 <code>veerctl</code> 執行檔。",
   "qs.copy": "複製",
   "qs.next": "接著依照快速入門指南設定您的節點。儲存庫文件提供您目前閱讀的語言版本：",
   "doc.guide": "完整使用與維運文件",

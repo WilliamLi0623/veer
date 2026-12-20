@@ -58,6 +58,6 @@ Executed inside isolated temporary network namespaces (`proto 201`, ULA `fd7e:7e
     - `1412 B` DF payload (`+48 B = 1460 B` inner, `+40 B = 1500 B` wire): `3/3` received, `0%` loss on both kernels.
     - `1413 B` DF payload (`> 1460 B` inner): `0/1` received, `+1` errors on both kernels.
     - `Icmp6InTimeExcds` delta during `3 s` hold timer: `0` on both kernels.
-- **Dual-arch static `musl` binaries (`v0.2.1`, `< 2.0 MiB` `veerd` / `< 1.2 MiB` `veerctl` CI gates):**
-  - `veerd`: **`~1.94 MiB`** (`x86_64`) / **`~1.57 MiB`** (`aarch64`).
+- **Dual-arch static `musl` binaries (`v0.2.2`, `< 2.0 MiB` `veerd` / `< 1.2 MiB` `veerctl` `x86_64` CI gates):**
+  - `veerd`: **`~1.98 MiB`** (`x86_64`) / **`~1.57 MiB`** (`aarch64`).
   - `veerctl`: **`~0.85 MiB`** (`x86_64`) / **`~0.74 MiB`** (`aarch64`).

@@ -76,6 +76,7 @@ struct BaselineWindow {
     anchor_val: i64,
     pending_outlier: Option<(i64, u8)>,
     in_excursion: bool,
+    excursion_since_ns: Option<i64>,
     // P0-6: Cached robust lower-envelope fit `(t0_ns, v0_ns, slope_ns_per_s, min_intercept_ns)`.
     cached_fit: Option<(i64, i64, f64, f64)>,
     dirty: bool,
@@ -89,6 +90,7 @@ impl BaselineWindow {
             anchor_val: 0,
             pending_outlier: None,
             in_excursion: false,
+            excursion_since_ns: None,
             cached_fit: None,
             dirty: false,
         }
@@ -100,6 +102,7 @@ impl BaselineWindow {
         self.anchor_val = 0;
         self.pending_outlier = None;
         self.in_excursion = false;
+        self.excursion_since_ns = None;
         self.cached_fit = None;
         self.dirty = false;
     }
@@ -128,6 +131,26 @@ impl BaselineWindow {
             }
         }
 
+        // Always evict buckets older than the 24-hour rolling horizon before checking excursions.
+        let mut evicted = false;
+        while let Some(front) = self.buckets.front() {
+            if bucket - front.bucket_id >= BASELINE_BUCKETS as i64 {
+                self.buckets.pop_front();
+                evicted = true;
+            } else {
+                break;
+            }
+        }
+        if evicted {
+            self.dirty = true;
+            if self.buckets.is_empty() {
+                self.anchor_t_ns = None;
+                self.in_excursion = false;
+                self.excursion_since_ns = None;
+                self.cached_fit = None;
+            }
+        }
+
         if self.anchor_t_ns.is_none() {
             self.anchor_t_ns = Some(now_ns);
             self.anchor_val = raw_offset_ns;
@@ -138,12 +161,14 @@ impl BaselineWindow {
                     last.min_val_ns = raw_offset_ns;
                     last.sample_ns = now_ns;
                     self.in_excursion = false;
+                    self.excursion_since_ns = None;
                     self.dirty = true;
                 }
                 return;
             }
         }
-        // Change-point excursion gate: keep sustained upward steps out of the quiet fit.
+        // Change-point excursion gate: keep sustained upward steps out of the quiet fit,
+        // but re-anchor after the full 24h rolling horizon so permanent shifts converge cleanly.
         if self.buckets.len() >= 4 {
             if let Some(est) = self.estimate_at_cached(now_ns) {
                 let above_fit = raw_offset_ns.saturating_sub(est) > BASELINE_EXCURSION_NS;
@@ -152,10 +177,20 @@ impl BaselineWindow {
                     .back()
                     .is_some_and(|prev| raw_offset_ns.saturating_sub(prev.min_val_ns) > BASELINE_EXCURSION_NS);
                 if above_fit && (self.in_excursion || jumped_from_prev) {
-                    self.in_excursion = true;
-                    return;
+                    let since = *self.excursion_since_ns.get_or_insert(now_ns);
+                    let horizon_ns = BASELINE_BUCKETS as i64 * BASELINE_BUCKET_NS;
+                    if now_ns.saturating_sub(since) >= horizon_ns {
+                        self.reset();
+                        self.anchor_t_ns = Some(now_ns);
+                        self.anchor_val = raw_offset_ns;
+                    } else {
+                        self.in_excursion = true;
+                        return;
+                    }
+                } else {
+                    self.in_excursion = false;
+                    self.excursion_since_ns = None;
                 }
-                self.in_excursion = false;
             }
         }
         self.buckets.push_back(MinBucket {
@@ -165,13 +200,6 @@ impl BaselineWindow {
         });
         while self.buckets.len() > BASELINE_BUCKETS {
             self.buckets.pop_front();
-        }
-        while let Some(front) = self.buckets.front() {
-            if bucket - front.bucket_id >= BASELINE_BUCKETS as i64 {
-                self.buckets.pop_front();
-            } else {
-                break;
-            }
         }
         self.dirty = true;
     }
@@ -870,5 +898,30 @@ mod tests {
         assert!(st.link_down);
         assert!(st.record_probe(1, 4, 0, 1_700_000_000, 1, 0, 0, 0));
         assert!(!st.link_down);
+    }
+
+    #[test]
+    fn permanent_step_reconverges_baseline_after_24h_horizon() {
+        let mut bw = BaselineWindow::new();
+        let base_ms = 5_000_000i64;
+        let step_ms = 15_000_000i64;
+        // 30 minutes quiet baseline at +5 ms.
+        for min in 0..30i64 {
+            bw.record(min * 60_000_000_000, base_ms);
+        }
+        // Permanent +10 ms step (to +15 ms) for 25 hours (1500 minutes).
+        for min in 30..(30 + 1500) {
+            let t_ns = min * 60_000_000_000;
+            bw.record(t_ns, step_ms);
+            if min == 30 + 720 {
+                // At +12 h, excursion gate keeps baseline near original +5 ms.
+                let est = bw.estimate_at(t_ns).unwrap();
+                assert!((est - base_ms).abs() < 1_000_000, "expected ~5 ms at +12h, got {est}");
+            }
+        }
+        // Past 24 h horizon (+25 h), baseline must have re-anchored to +15 ms.
+        let t_end = (30 + 1500) * 60_000_000_000;
+        let est_end = bw.estimate_at(t_end).unwrap();
+        assert!((est_end - step_ms).abs() < 1_000_000, "expected ~15 ms at +25h, got {est_end}");
     }
 }

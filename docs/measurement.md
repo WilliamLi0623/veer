@@ -28,14 +28,14 @@ No software algorithm can separate $\theta$ from a **permanent** static asymmetr
 
 1. **Per-node rolling lower-envelope baseline (`BaselineWindow`):**
    - Each directed incoming edge records the minimum raw offset `rx_mono_raw_ns - tx_mono_raw_ns` together with its **exact sample timestamp** in 60-second buckets over a 24-hour rolling window (1440 buckets), eliminating the `30 s * relative_drift` bucket-quantization bias.
-   - Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals estimates crystal frequency skew (clamped to `+-500 ppm`). A `3 ms` excursion gate holds sustained upward path steps out of the quiet fit so steps never contaminate the slope.
+   - Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals estimates crystal frequency skew (clamped to `+-500 ppm`). A `3 ms` excursion gate holds sustained upward path steps out of the quiet fit; buckets older than 24 h are always evicted on every update, and an excursion persisting for the full 24 h horizon re-anchors cleanly so permanent shifts eventually converge.
    - Isolated single-sample downward glitches (`> 50 ms` below the envelope) are rejected unless confirmed by 3 consecutive samples.
 2. **Stated baseline assumption:**
    - For each bidirectional live adjacency `(a, b)`, the quiet-period baseline is assumed symmetric, giving the relative clock-offset target:
      $$\Delta\hat{\theta}_{ab} = \frac{m_{a \to b} - m_{b \to a}}{2}$$
 3. **RTT-gated `(offset, drift)` cluster gauge potentials (`solve_gauge_warm_at`):**
-   - Each pair tracks its RTT floor and minute-level smoothed jitter weight (`1 / smooth_jitter_ms^2`). Pairs within `3.0 ms` of their RTT floor and `<= 10%` short loss form the quiet subgraph.
-   - Nodes connected to the anchor (`nodes[0]`) through quiet pairs are solved via warm-started WLS and update a per-node `(offset, drift)` history (60-minute window, clamped to `+-500 ppm`). Nodes temporarily disconnected from the quiet anchor (such as a 2-node link under sustained congestion) hold their drift-extrapolated potential instead of letting congested edges distort the clock fit.
+   - Each pair tracks a 24-hour rolling RTT floor (hourly minimum buckets seeded with the quiet baseline lower envelope) and minute-level smoothed jitter weight (`1 / smooth_jitter_ms^2`). Pairs within `3.0 ms` of their RTT floor and `<= 10%` short loss form the quiet subgraph.
+   - Nodes connected to the anchor (`nodes[0]`) through quiet pairs are solved via warm-started WLS and update a per-node `(offset, drift)` history (60-minute window, clamped to `+-500 ppm`). Nodes temporarily disconnected from the quiet anchor (such as a 2-node link under sustained congestion) hold their drift-extrapolated potential instead of letting congested edges distort the clock fit. Existing node models and pair RTT floors are preserved across topology churn (and reset on detected clock steps).
    - Every edge exposes `attribution_valid` (false if disconnected from the quiet anchor for `> 3600 s`, if `gauge_inconsistency_ms > 2.0 ms`, or if a negative cycle is active) and `attribution_age_s`.
 4. **Non-tautological RTT closure cross-check:**
    - Every probe echoes the peer's latest `(boot_epoch, seq, dwell_ns)`. Each node independently computes 4-timestamp RTT strictly in its own `CLOCK_MONOTONIC_RAW` domain, completely independent of the baseline anchor or the peer's clock rate.
@@ -76,7 +76,7 @@ Reproduce locally with `cargo run --release --locked -p veer-clock-harness -- --
 
 ## Known failure modes
 
-- **Extended quiet-anchor disconnection (`> 1 h`):** On a 2-node topology (or when all quiet paths to the anchor are congested simultaneously), drift extrapolation accumulates uncertainty (~`3.6 ms/h` per `1 ppm` crystal walk). `veer` marks `attribution_valid = false` after `3600 s` (`te_edge_attribution_valid = 0`) so consumers fall back to `RTT` rather than trusting stale per-direction readouts.
+- **Extended quiet-anchor disconnection (`> 1 h`):** On a 2-node topology (or when all quiet paths to the anchor are congested simultaneously), drift extrapolation accumulates uncertainty (~`3.6 ms/h` per `1 ppm` crystal walk). `veer` marks `attribution_valid = false` after `3600 s` (`te_edge_attribution_valid = 0`) so external monitoring and RCA consumers fall back to `RTT` rather than trusting stale per-direction readouts (`veer`'s own Color 10 CSPF remains clock-independent and unaffected).
 - **Quiet-subgraph cycle inconsistency:** If `gauge_inconsistency_ms > 2.0 ms`, `te_gauge_inconsistent` flips to `1` and `attribution_valid` is cleared rather than silently spreading error across clean edges.
 - **Permanently asymmetric quiet-period baseline:** If `A->B` is *always* 10 ms and `B->A` is *always* 50 ms even when completely idle, gauge fixing absorbs the 20 ms half-difference into node potentials, making the idle displayed readings look symmetric (~30 ms each way). **Path comparison still picks the true faster path; only the displayed per-direction readings absorb the static asymmetry.**
 - **Simultaneous unconfirmed step changes:** If a hypervisor pauses or steps `CLOCK_MONOTONIC_RAW`, `boot_epoch` resets protect against stale offsets, though transient samples during the step may cause brief conservatism until re-baselining completes.

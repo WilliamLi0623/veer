@@ -3,7 +3,7 @@
 > **Important scope note:** Our test server has **4× Broadcom BCM5720 1GbE NICs and no physical 10GbE NIC**. Every throughput figure below is either a **single-host `veth` harness** or a **single-core CPU microbenchmark**. None of these numbers are physical 10GbE line-rate or RFC 2544 NDR/PDR results.
 >
 > **Reproducibility & raw data note:**
-> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (96 unit tests, including 100-node CSPF & gauge micro-timings), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
+> - **Directly reproducible from this repository:** `cargo test --workspace --locked` (103 unit tests, including 100-node CSPF & gauge micro-timings), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (or `--release` locally), `veerctl verify-k1 --self-test`, and the `scripts/bench/bench-64b.sh` harness (requires Linux + optional VPP).
 > - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), Prometheus cardinality (`789` series), and live RSS. Treat them as author-reported point-in-time lab notes, not independently verified benchmarks.
 
 ## 1. Environment
@@ -73,14 +73,15 @@ On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physica
 ## 5. Cloud Throughput, Control-Plane Scale & Resource Footprint
 
 - **Cloud inter-region throughput:** With `srv6-usid` (`encap.red`, fixed `40 B` overhead, no SRH), Color 20 median throughput measured `~1.79 Gbps` vs bare GRE `~1.73 Gbps` over the same cloud DRG link. Both sit near the cloud instance's published bandwidth shaping ceiling, demonstrating low overhead rather than a CPU-bound throughput ceiling.
-- **Control-plane & algorithmic scale (`opt-level = 3` hot crates):**
-  - 100-node `SingleSourceCache` CSPF: `99/99` reachable in **`32.3 µs` (`0.3 µs/policy`)**.
-  - 100-node warm-start Gauge + exact Bellman-Ford negative-cycle check: **`140.1 µs` (`1` iter)** vs `224.4 µs` cold.
-  - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`**.
+- **Control-plane & algorithmic scale (workspace `opt-level = "z"`; only `veer-cspf` and `blake3` overridden to `opt-level = 3`, keeping `veer-probe` at `"z"` to stay under the `2.0 MiB` `x86_64` `veerd` gate):**
+  - 100-node `SingleSourceCache` CSPF: `99/99` reachable in **`32.3 µs` (`0.3 µs/policy`)** (author-reported `v0.1` run).
+  - 100-node Gauge Fixing (`v0.2.2`): unpinning anchor node `0` inside the WLS relaxation loop and shifting connected nodes post-convergence reduces noisy 100-node mesh convergence from hitting the `400`-iteration cap to `~68` iterations on the sparse degree-8 mesh (`<= 100` iters and `<= 0.5 ms` potential accuracy asserted in unit test `unpinned_anchor_converges_fast_on_noisy_100_node_mesh`; `~12` iterations on a complete `K_100` mesh). Earlier `140.1 µs / 1 iter` figure applied only to identical consecutive ticks under `v0.1` `opt-level = 3` `te-probe`.
+  - Synthetic 9-scenario clock harness (`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` in CI; `--release` locally): **`12 / 222,240 (0.0054%)`** wrong route-seconds vs RTT/2 **`60,158 (27.1%)`**; max steady-state reading error **`0.27-2.17 ms`** (see [`docs/measurement.md`](measurement.md)).
+  - Isolated 4-netns `te_sec_tick_duration_us{phase="total"}`: **`197 µs`** (author-reported `v0.1` run).
   - Flex-Algo + asymmetric TI-LFA verifier (`veerctl verify-k1`): 50/50 deterministic random asymmetric graphs (`9,954` failure cases checked: `9,952` direct/protected + `2` slot-budget-flagged unprotected, `0` simulation failures, `~1.66 s`). See [`docs/flex-algo-tilfa.md`](flex-algo-tilfa.md).
-- **Daemon & eBPF footprint (`v0.2.1`, static `musl`):**
-  - `veerd`: **`~1.94 MiB`** (`x86_64`, `2,036,272 B` on `v0.2.0` / CI gate `<= 2,097,152 B`) / **`~1.57 MiB`** (`aarch64`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA and kernel WireGuard NAT traversal were consolidated.
-  - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,600 B` on `v0.2.0` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`).
+- **Daemon & eBPF footprint (`v0.2.2`, static `musl`):**
+  - `veerd`: **`~1.98 MiB`** (`x86_64`, `2,073,968 B` / CI gate `<= 2,097,152 B`) / **`~1.57 MiB`** (`aarch64`). Earlier `v0.1` `te-agent` was `~1.66 MiB` (`x86_64`) / `~1.39 MiB` (`aarch64`) before Flex-Algo/TI-LFA, kernel WireGuard NAT traversal, and the RTT-gated clock/drift model were integrated.
+  - `veerctl`: **`~0.85 MiB`** (`x86_64`, `895,824 B` / CI gate `<= 1,258,291 B`) / **`~0.74 MiB`** (`aarch64`).
   - Live RSS (author-reported `v0.1` lab measurement): `~1.4-1.6 MB` (`MemoryMax=30M`).
   - TCX BPF maps `bytes_memlock` (40 vCPU): **`152.3 KiB`** (`155,960 B`, down `-34.1%` from `231.1 KiB`); `oif_stats` `PERCPU_ARRAY`: `-43.9%`.
   - TCX all-empty feature-bitmap fast path (`config_map[3]`): `te_tc_classify_eth` **`82 ns` vs `104 ns` (`-21.2%`)**, `te_tc_classify_ip` **`82 ns` vs `121 ns` (`-32.2%`)**.
