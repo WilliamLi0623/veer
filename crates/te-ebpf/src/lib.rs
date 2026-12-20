@@ -131,6 +131,61 @@ pub struct EndBpfStats {
     pub err: EndStat,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct XdpTestRunResult {
+    pub prog_pin: String,
+    pub repeat: u32,
+    pub retval: u32,
+    pub duration_ns_per_pkt: u32,
+    pub data_size_out: u32,
+    pub ns_per_pkt: f64,
+    pub mpps: f64,
+}
+
+/// Builds a valid 64-byte Ethernet + L3 test frame for `BPF_PROG_TEST_RUN` XDP benchmarks.
+pub fn build_xdp_bench_packet(mode: &str) -> Result<Vec<u8>, String> {
+    let mut pkt = vec![0u8; 64];
+    // dst MAC 02:00:00:00:00:02, src MAC 02:00:00:00:00:01
+    pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    pkt[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    match mode {
+        "ipv6" | "end" => {
+            pkt[12..14].copy_from_slice(&0x86dd_u16.to_be_bytes());
+            pkt[14] = 0x60; // IPv6 version 6
+            pkt[18..20].copy_from_slice(&10u16.to_be_bytes()); // payload len (10B => 14+40+10=64B)
+            pkt[20] = 17; // UDP
+            pkt[21] = 64; // hop_limit
+            // src = fd7e:7e00:9::1
+            let src: [u8; 16] = [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            // dst = fd7e:7e00:1:2:4:d010:: (for end shift test) or fd7e:7e00:4::1
+            let dst: [u8; 16] = if mode == "end" {
+                [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10, 0, 0, 0, 0]
+            } else {
+                [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            };
+            pkt[22..38].copy_from_slice(&src);
+            pkt[38..54].copy_from_slice(&dst);
+            pkt[54..56].copy_from_slice(&50000u16.to_be_bytes());
+            pkt[56..58].copy_from_slice(&50001u16.to_be_bytes());
+            pkt[58..60].copy_from_slice(&10u16.to_be_bytes());
+        }
+        "encap" => {
+            pkt[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+            pkt[14] = 0x45; // IPv4 IHL=5
+            pkt[16..18].copy_from_slice(&50u16.to_be_bytes()); // total len 50 (14+50=64B)
+            pkt[22] = 64; // TTL
+            pkt[23] = 17; // UDP
+            pkt[26..30].copy_from_slice(&[10, 99, 1, 1]);
+            pkt[30..34].copy_from_slice(&[10, 99, 4, 1]);
+            pkt[34..36].copy_from_slice(&50000u16.to_be_bytes());
+            pkt[36..38].copy_from_slice(&50001u16.to_be_bytes());
+            pkt[38..40].copy_from_slice(&30u16.to_be_bytes());
+        }
+        other => return Err(format!("unknown xdp bench mode '{other}' (use ipv6|encap|end)")),
+    }
+    Ok(pkt)
+}
+
 pub fn color_to_slot(color: u32) -> u32 {
     match color {
         0 => 0,
@@ -196,6 +251,7 @@ mod imp {
     const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
     const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
     const BPF_OBJ_GET: libc::c_long = 7;
+    const BPF_PROG_TEST_RUN: libc::c_long = 10;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 
     const BPF_MAP_TYPE_HASH: u32 = 1;
@@ -234,10 +290,31 @@ mod imp {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrTestRun {
+        prog_fd: u32,
+        retval: u32,
+        data_size_in: u32,
+        data_size_out: u32,
+        data_in: u64,
+        data_out: u64,
+        repeat: u32,
+        duration: u32,
+        ctx_size_in: u32,
+        ctx_size_out: u32,
+        ctx_in: u64,
+        ctx_out: u64,
+        flags: u32,
+        cpu: u32,
+        batch_size: u32,
+    }
+
+    #[repr(C)]
     union BpfAttr {
         obj: BpfAttrObjGet,
         info: BpfAttrObjInfo,
         map: BpfAttrMapElem,
+        test: BpfAttrTestRun,
         pad: [u8; 128],
     }
 
@@ -558,6 +635,58 @@ mod imp {
             err: read_slot(1)?,
         })
     }
+
+    /// Runs a pinned XDP program via `BPF_PROG_TEST_RUN` (pure single-core CPU ceiling benchmark).
+    pub fn run_xdp_test_run(
+        prog_pin: &str,
+        pkt_in: &[u8],
+        repeat: u32,
+    ) -> Result<XdpTestRunResult, String> {
+        let cpath = CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
+        let mut attr = BpfAttr { pad: [0u8; 128] };
+        attr.obj = BpfAttrObjGet {
+            pathname: cpath.as_ptr() as usize as u64,
+            bpf_fd: 0,
+            file_flags: 0,
+        };
+        let fd = sys_bpf(BPF_OBJ_GET, &mut attr, std::mem::size_of::<BpfAttrObjGet>())
+            .map_err(|e| format!("BPF_OBJ_GET({prog_pin}) failed: {e}"))?;
+        let pfd = BpfFd(fd as RawFd);
+
+        let mut pkt_out = vec![0u8; 256];
+        let mut tattr = BpfAttr { pad: [0u8; 128] };
+        tattr.test = BpfAttrTestRun {
+            prog_fd: pfd.0 as u32,
+            retval: 0,
+            data_size_in: pkt_in.len() as u32,
+            data_size_out: pkt_out.len() as u32,
+            data_in: pkt_in.as_ptr() as usize as u64,
+            data_out: pkt_out.as_mut_ptr() as usize as u64,
+            repeat,
+            duration: 0,
+            ctx_size_in: 0,
+            ctx_size_out: 0,
+            ctx_in: 0,
+            ctx_out: 0,
+            flags: 0,
+            cpu: 0,
+            batch_size: 0,
+        };
+        sys_bpf(BPF_PROG_TEST_RUN, &mut tattr, std::mem::size_of::<BpfAttrTestRun>())
+            .map_err(|e| format!("BPF_PROG_TEST_RUN({prog_pin}) failed: {e}"))?;
+        let out = unsafe { tattr.test };
+        let ns_per_pkt = out.duration as f64;
+        let mpps = if ns_per_pkt > 0.0 { 1000.0 / ns_per_pkt } else { 0.0 };
+        Ok(XdpTestRunResult {
+            prog_pin: prog_pin.to_string(),
+            repeat,
+            retval: out.retval,
+            duration_ns_per_pkt: out.duration,
+            data_size_out: out.data_size_out,
+            ns_per_pkt,
+            mpps,
+        })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -605,6 +734,13 @@ mod imp {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn read_end_bpf_stats(_pin_path: &str) -> Result<EndBpfStats, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn run_xdp_test_run(
+        _prog_pin: &str,
+        _pkt_in: &[u8],
+        _repeat: u32,
+    ) -> Result<XdpTestRunResult, String> {
         Err("BPF syscall requires Linux".to_string())
     }
 }
@@ -665,5 +801,19 @@ mod tests {
         assert_eq!(color_to_slot(20), 2);
         assert_eq!(color_to_slot(30), 3);
         assert_eq!(color_to_slot(42), 4);
+    }
+
+    #[test]
+    fn xdp_bench_packets_are_64_bytes() {
+        let p6 = build_xdp_bench_packet("ipv6").unwrap();
+        assert_eq!(p6.len(), 64);
+        assert_eq!(&p6[12..14], &[0x86, 0xdd]);
+        let pe = build_xdp_bench_packet("encap").unwrap();
+        assert_eq!(pe.len(), 64);
+        assert_eq!(&pe[12..14], &[0x08, 0x00]);
+        let pu = build_xdp_bench_packet("end").unwrap();
+        assert_eq!(pu.len(), 64);
+        assert_eq!(&pu[38..44], &[0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x01]);
+        assert!(build_xdp_bench_packet("invalid").is_err());
     }
 }

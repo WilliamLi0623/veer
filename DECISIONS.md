@@ -110,3 +110,22 @@ The telemetry engine, directed graph, gauge fixing, CSPF solvers, and anti-flapp
 1. **Project & Repository Name:** Renamed from placeholder `sr-asymmetric-te` to **`veer`** (`WilliamLi0623/veer`).
 2. **Future Crates & Binaries:** `veerd`, `veerctl`, `veer-net`, `veer-te`, and `veer-sr` are reserved/target names for future releases (`veer` is taken on crates.io).
 3. **Soak-Safe Compatibility Boundary:** Existing Stage 1–4 Rust crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`), BLAKE3 KDF domain-separation strings (`"sr-asymmetric-te sbfd v1"`, `"sr-asymmetric-te/v2/node-auth-key"`), VictoriaLogs stream label (`app="sr-asymmetric-te"`), Prometheus scrape job (`job="sr-asymmetric-te"`), and `/usr/local/lib/sr-asymmetric-te/` paths are intentionally kept unchanged during the active Stage 4 7-day soak to preserve live wire compatibility and observability continuity; they can be migrated in a coordinated v0.2 cutover after soak completion.
+
+
+---
+
+# ADR-005: Stage 5 Benchmark Methodology & AI TE Agent Guardrails (2026-12-20)
+
+- **Status:** Accepted
+
+## Decisions
+
+1. **R430 64 B Single-Core PPS Benchmark Methodology (No 10GbE NIC):**
+   - `lab-node-a` (Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz`, Kernel `7.0.14-34-pve`) has 4× Broadcom BCM5720 1GbE NICs (`eno1/3/4` unplugged; `eno2` hosts `vmbr0`), with no physical X520/X710 10GbE NIC.
+   - To compare Linux Kernel `7.0.14`, native XDP, and VPP `26.06-release` fairly on NUMA-0 core `10` (3 trials per cell, target spread `(max - min) / mean < 5%`), Stage 5 reports TWO strictly separated measurement tiers:
+     1. **Shared `pktgen.ko` + `veth` virtual-wire harness** (`TX=8`, `DUT=10`, `RX=12`): identical end-to-end packet injection across Linux Kernel `7.0.14`, native XDP (`XDP_REDIRECT`), and VPP `26.06` (`af_packet`).
+     2. **Pure single-core CPU dataplane ceilings**: XDP via `BPF_PROG_TEST_RUN` (`1,000,000` repeats on core `10`) vs VPP `26.06` native vector `packet-generator` (`pg0`, worker core `10`). These isolate CPU forwarding cost from virtual NIC/veth I/O and are explicitly NOT physical 10GbE RFC 2544 NDR/PDR.
+   - **Isolation:** VPP `26.06-release` is installed ONLY on `lab-node-a` (`vpp.service` disabled, `dpdk_plugin.so` disabled, zero physical NICs touched, never installed on cloud nodes). Temporary hugepages (`512 × 2 MiB = 1 GiB`) and `bench-s5-*` netns are cleaned up immediately after benchmarking.
+2. **Read-Only LLM RCA & Mandatory 2-Step Bounded-Write Guardrails:**
+   - `crates/te-rca` separates read-only anomaly correlation (`correlator.rs`) from pluggable reasoning (`heuristic`, `local-claude`, `openai-compat`), outputting strict JSON `{ root_cause_type, faulty_edges, direction, affected_node, confidence, reasoning, suggested_bounded_tune }`.
+   - `crates/te-agent/src/policy_guard.rs` keeps `agent_write_enabled = false` by default so the 4-node 7-day soak remains 100% read-only. When enabled in an isolated test instance, every write requires Bearer auth, strict `#[serde(deny_unknown_fields)]` (rejecting scope/topology/security keys), hard numeric bounds (`hysteresis_abs_ms` ∈ `[1, 20]`, `hysteresis_rtt_pct` ∈ `[0.02, 0.30]`, `confirm_ticks` ∈ `[1, 10]`, `min_hold_s` ∈ `[10, 120]`, `max_hold_s` ∈ `[60, 1800]`, `min_hold_s <= max_hold_s`, `max_loss_ratio` ∈ `[0.005, 0.10]`), rate limiting (`write_min_interval_s = 30`), and a single-use BLAKE3-bound `dry_run_token` (`TTL = 60 s`) issued by `POST /v1/policies?dry_run=1` before `POST /v1/policies/tune`.

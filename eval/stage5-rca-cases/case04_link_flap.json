@@ -1,0 +1,22 @@
+{
+  "case_id": "chaos04_link_flap",
+  "description": "Stage 4 Chaos #4: rapid down/up link flap storm on WAT wg-sjc (1<->2).",
+  "edges": [
+    {"src": 1, "dst": 2, "delay_ms": 27.5, "baseline_delay_ms": 27.2, "jitter_ms": 2.4, "loss_long": 0.08, "link_down": true},
+    {"src": 2, "dst": 1, "delay_ms": 27.5, "baseline_delay_ms": 27.2, "jitter_ms": 2.4, "loss_long": 0.08, "link_down": true},
+    {"src": 1, "dst": 3, "delay_ms": 74.1, "baseline_delay_ms": 74.0, "jitter_ms": 0.3, "loss_long": 0.0, "link_down": false},
+    {"src": 3, "dst": 4, "delay_ms": 6.4, "baseline_delay_ms": 6.3, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false}
+  ],
+  "events": [
+    {"node": "wat", "policy": "to-kix-c30", "color": 30, "reason": "fast_link_down_failover", "old_hops": [1, 2, 4], "new_hops": [1, 3, 4]}
+  ],
+  "nodes": [
+    {"node_id": 1, "node_name": "wat", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 1, "in_sync": true, "degraded": false}
+  ],
+  "ground_truth": {
+    "expected_root_cause": "link_flap_or_down",
+    "expected_edges": ["1->2", "2->1"],
+    "expected_direction": "bidirectional",
+    "expected_node": null
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "case_id": "chaos03_sub_hysteresis_jitter",
+  "description": "Stage 4 Chaos #3: alternating +/-2 ms jitter on 2->4 every 5 s for 60 s after hold-down expired; 0 switches.",
+  "edges": [
+    {"src": 1, "dst": 2, "delay_ms": 27.3, "baseline_delay_ms": 27.2, "jitter_ms": 0.2, "loss_long": 0.0, "link_down": false},
+    {"src": 2, "dst": 4, "delay_ms": 54.4, "baseline_delay_ms": 52.4, "jitter_ms": 1.1, "loss_long": 0.0, "link_down": false},
+    {"src": 4, "dst": 2, "delay_ms": 52.5, "baseline_delay_ms": 52.4, "jitter_ms": 0.2, "loss_long": 0.0, "link_down": false},
+    {"src": 2, "dst": 3, "delay_ms": 50.1, "baseline_delay_ms": 50.0, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false},
+    {"src": 3, "dst": 4, "delay_ms": 6.4, "baseline_delay_ms": 6.3, "jitter_ms": 0.1, "loss_long": 0.0, "link_down": false}
+  ],
+  "events": [],
+  "nodes": [
+    {"node_id": 1, "node_name": "wat", "heartbeat_stalled": false, "event_ship_errors_delta": 0, "sbfd_primary_failed": false, "runtime_switches": 0, "in_sync": true, "degraded": false}
+  ],
+  "ground_truth": {
+    "expected_root_cause": "sub_hysteresis_jitter",
+    "expected_edges": [],
+    "expected_direction": "none",
+    "expected_node": null
+  }
+}

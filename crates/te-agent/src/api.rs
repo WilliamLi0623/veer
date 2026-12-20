@@ -1,3 +1,4 @@
+use crate::policy_guard::{PolicyGuard, TuneCommand};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
@@ -33,6 +34,8 @@ pub struct AgentExtraCounters {
     pub event_log_errors: u64,
     pub start_time_unix_s: u64,
     pub heartbeat_unix_ms: u64,
+    pub write_commits: u64,
+    pub write_rejects: std::collections::BTreeMap<String, u64>,
     pub sbfd: Vec<SbfdMetricsSnapshot>,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -295,6 +298,21 @@ pub fn build_rendered_api(
         "# HELP te_heartbeat_unix_ms Main loop sec_tick heartbeat timestamp in unix ms.\n# TYPE te_heartbeat_unix_ms gauge\nte_heartbeat_unix_ms {}",
         extra.heartbeat_unix_ms
     );
+    let _ = writeln!(
+        out,
+        "# HELP te_write_commits_total Total bounded-write AI agent parameter commits.\n# TYPE te_write_commits_total counter\nte_write_commits_total {}",
+        extra.write_commits
+    );
+    if !extra.write_rejects.is_empty() {
+        let _ = writeln!(out, "# HELP te_write_guardrail_rejects_total Rejected bounded-write requests by reason.\n# TYPE te_write_guardrail_rejects_total counter");
+        for (reason, cnt) in &extra.write_rejects {
+            let _ = writeln!(
+                out,
+                "te_write_guardrail_rejects_total{{reason=\"{}\"}} {cnt}",
+                prom_escape(reason)
+            );
+        }
+    }
     if !extra.sbfd.is_empty() {
         let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
         for s in &extra.sbfd {
@@ -419,9 +437,12 @@ pub fn build_rendered_api(
 pub async fn serve_agent_http(
     listener: TcpListener,
     cache: Arc<RwLock<Arc<RenderedApi>>>,
+    guard: Arc<PolicyGuard>,
+    tune_tx: tokio::sync::mpsc::Sender<TuneCommand>,
 ) -> Result<(), String> {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     const MAX_CONNS: usize = 8;
+    const MAX_REQ_BYTES: usize = 8192;
     loop {
         let (mut stream, _) = match listener.accept().await {
             Ok(v) => v,
@@ -437,6 +458,8 @@ pub async fn serve_agent_http(
         active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let active_c = Arc::clone(&active);
         let c = Arc::clone(&cache);
+        let g = Arc::clone(&guard);
+        let tx = tune_tx.clone();
         tokio::spawn(async move {
             struct Guard(Arc<std::sync::atomic::AtomicUsize>);
             impl Drop for Guard {
@@ -446,34 +469,89 @@ pub async fn serve_agent_http(
             }
             let _guard = Guard(active_c);
 
-            let mut req = [0u8; 1024];
-            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut req)).await else {
-                return;
+            let mut buf = Vec::with_capacity(2048);
+            let mut tmp = [0u8; 2048];
+            let header_end = loop {
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp)).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() >= MAX_REQ_BYTES {
+                    return;
+                }
             };
-            if n == 0 {
-                return;
-            }
-            let first = std::str::from_utf8(&req[..n])
-                .ok()
-                .and_then(|s| s.lines().next())
-                .unwrap_or("");
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("");
-            let raw_path = parts.next().unwrap_or("/");
-            let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
-            let snap = Arc::clone(&c.read().unwrap());
+            let (method, path, query, auth_header, content_len) = {
+                let hdr_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+                let first = hdr_str.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let raw_path = parts.next().unwrap_or("/");
+                let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
-            let (status, ctype, body) = match (method, path) {
+                let mut auth_header: Option<String> = None;
+                let mut content_len: usize = 0;
+                for line in hdr_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        if kl == "authorization" {
+                            auth_header = Some(v.trim().to_string());
+                        } else if kl == "content-length" {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0).min(MAX_REQ_BYTES);
+                        }
+                    }
+                }
+                (method, path.to_string(), query.to_string(), auth_header, content_len)
+            };
+            while method == "POST" && buf.len() < header_end + content_len {
+                let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut tmp)).await else {
+                    return;
+                };
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > header_end + MAX_REQ_BYTES {
+                    return;
+                }
+            }
+            let req_body = if method == "POST" && buf.len() >= header_end {
+                std::str::from_utf8(&buf[header_end..buf.len().min(header_end + content_len)]).unwrap_or("")
+            } else {
+                ""
+            };
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let snap = Arc::clone(&c.read().unwrap());
+            let owned_body: String;
+            let (status, ctype, body) = match (method.as_str(), path.as_str()) {
                 ("GET" | "HEAD", "/metrics") => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", snap.metrics_text.as_str()),
                 ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => ("200 OK", "application/json", snap.graph_json.as_str()),
                 ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => ("200 OK", "application/json", snap.geomap_json.as_str()),
                 ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => ("200 OK", "application/json", snap.paths_json.as_str()),
                 ("GET" | "HEAD", "/v1/events") => ("200 OK", "application/x-ndjson", snap.events_jsonl.as_str()),
-                ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => (
-                    "501 Not Implemented",
-                    "application/json",
-                    "{\"error\":\"dry_run policy diff API reserved for Stage 5\"}",
-                ),
+                ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
+                    match g.dry_run(auth_header.as_deref(), req_body, now_s) {
+                        Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
+                        Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
+                    }
+                }
+                ("POST", "/v1/policies/tune") => {
+                    match g.commit(auth_header.as_deref(), req_body, now_s) {
+                        Ok((cmd, j)) => {
+                            let _ = tx.try_send(cmd);
+                            owned_body = j;
+                            ("200 OK", "application/json", owned_body.as_str())
+                        }
+                        Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
+                    }
+                }
                 ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n"),
                 _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n"),
             };

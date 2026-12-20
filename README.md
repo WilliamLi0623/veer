@@ -34,10 +34,11 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 | **Stage 2 / 2.1** | `te-cspf` (Suurballe, 2-phase widest), `te-dataplane`, `te-agent`, 2PC, `--rollback` | [`docs/stage2-control-plane.md`](docs/stage2-control-plane.md) | [`stage2-mythos-review.md`](docs/reviews/stage2-mythos-review.md) |
 | **Stage 3 / 3.1** | TCX eBPF, `te-ebpf`, `End.BPF`, Multi-VRF, SC, tenant isolation, S-BFD | [`docs/stage3-ebpf.md`](docs/stage3-ebpf.md) | [`stage3-mythos-review.md`](docs/reviews/stage3-mythos-review.md) |
 | **Stage 4 / 4.1** | `/v1/geomap`, VictoriaLogs shipper, Grafana Geomap, 3 alerts, runbook, 8 chaos drills, `t0` soak freeze | [`docs/stage4-hardening-and-chaos.md`](docs/stage4-hardening-and-chaos.md) | [`stage4-mythos-review.md`](docs/reviews/stage4-mythos-review.md) |
+| **Stage 5** | R430 64 B kernel/XDP/VPP `26.06` two-tier benchmark, read-only LLM RCA (`8/8`), bounded-write guardrails (`12/12`) | [`docs/stage5-benchmark-and-ai-agent.md`](docs/stage5-benchmark-and-ai-agent.md) | [`stage5-mythos-review.md`](docs/reviews/stage5-mythos-review.md) |
 
 ## Quickstart & Operations
 
-- **Decisions:** [`DECISIONS.md`](DECISIONS.md) (ADR-001, ADR-002, ADR-003)
+- **Decisions:** [`DECISIONS.md`](DECISIONS.md) (ADR-001 through ADR-005)
 - **Full Roadmap:** [`docs/architecture-and-roadmap.md`](docs/architecture-and-roadmap.md)
 - **Operations & Atomic Rollback Runbook:** [`docs/runbook.md`](docs/runbook.md)
 - **Grafana Geomap Dashboard:** [`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
@@ -46,9 +47,13 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 ```bash
 # Build & test
 cargo test --workspace
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
 cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
 make -C ebpf
+
+# Read-only LLM RCA evaluation (8 Stage 4 chaos cases)
+cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend heuristic
+cargo run --release -p te-rca -- eval-suite --dir eval/stage5-rca-cases --backend local-claude
 
 # Atomic rollback of all proto 199 state
 /usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback

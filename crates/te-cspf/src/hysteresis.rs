@@ -54,6 +54,22 @@ pub struct AntiFlapState {
 }
 
 impl AntiFlapState {
+    pub fn update_config(
+        &mut self,
+        abs_hysteresis_ms: Option<f64>,
+        rtt_pct_hysteresis: Option<f64>,
+        confirm_ticks: Option<u32>,
+        min_hold_s: Option<u64>,
+        max_hold_s: Option<u64>,
+    ) {
+        if let Some(v) = abs_hysteresis_ms { self.cfg.abs_hysteresis_ms = v; }
+        if let Some(v) = rtt_pct_hysteresis { self.cfg.rtt_pct_hysteresis = v; }
+        if let Some(v) = confirm_ticks { self.cfg.confirm_ticks = v; }
+        if let Some(v) = min_hold_s { self.cfg.min_hold_s = v; }
+        if let Some(v) = max_hold_s { self.cfg.max_hold_s = v; }
+        self.current_hold_s = self.current_hold_s.clamp(self.cfg.min_hold_s, self.cfg.max_hold_s);
+    }
+
     pub fn new(cfg: AntiFlapConfig) -> Self {
         let hold = cfg.min_hold_s;
         Self {

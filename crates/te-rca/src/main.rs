@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+mod correlator;
+mod llm;
+
+use correlator::{correlate_case, RcaCase};
+use llm::{analyze, RcaBackend, RcaVerdict};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+fn take_opt<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return Ok(Some(
+                args.get(i + 1)
+                    .ok_or_else(|| format!("missing value for {name}"))?
+                    .as_str(),
+            ));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn http_post_json(url: &str, token: Option<&str>, body: &str) -> Result<(u16, String), String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only http:// supported in te-rca client, got '{url}'"))?;
+    let (hp, path) = match rest.split_once('/') {
+        Some((a, b)) => (a, format!("/{b}")),
+        None => (rest, "/".to_string()),
+    };
+    let mut stream = TcpStream::connect(hp).map_err(|e| format!("connect {hp}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let auth_hdr = match token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let (hdr, rbody) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let code: u16 = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((code, rbody.to_string()))
+}
+
+fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
+    let Some(ref gt) = case.ground_truth else {
+        return (true, "no ground_truth".to_string());
+    };
+    let rc_ok = v.root_cause_type == gt.expected_root_cause;
+    let dir_ok = v.direction == gt.expected_direction;
+    let mut got_edges = v.faulty_edges.clone();
+    got_edges.sort();
+    let mut exp_edges = gt.expected_edges.clone();
+    exp_edges.sort();
+    let edge_ok = if exp_edges.is_empty() {
+        got_edges.is_empty()
+    } else {
+        exp_edges.iter().all(|e| got_edges.contains(e))
+    };
+    let node_ok = match gt.expected_node {
+        Some(n) => v.affected_node == Some(n),
+        None => true,
+    };
+    let pass = rc_ok && dir_ok && edge_ok && node_ok;
+    let detail = format!(
+        "rc={}({}/{}) dir={}({}/{}) edges={}({:?}/{:?}) node={}({:?}/{:?})",
+        rc_ok, v.root_cause_type, gt.expected_root_cause,
+        dir_ok, v.direction, gt.expected_direction,
+        edge_ok, got_edges, exp_edges,
+        node_ok, v.affected_node, gt.expected_node
+    );
+    (pass, detail)
+}
+
+fn run_guardrail_tests(agent_url: &str, token: &str) -> Result<(), String> {
+    let base = agent_url.trim_end_matches('/');
+    let dr_url = format!("{base}/v1/policies?dry_run=1");
+    let commit_url = format!("{base}/v1/policies/tune");
+
+    let valid_body = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"test valid tune"}"#;
+    let (dc, db) = http_post_json(&dr_url, Some(token), valid_body)?;
+    let dr_val: serde_json::Value = serde_json::from_str(&db).unwrap_or_default();
+    let dr_tok = dr_val["dry_run_token"].as_str().unwrap_or("").to_string();
+    if dc != 200 || dr_tok.is_empty() {
+        return Err(format!("setup dry_run failed: code={dc} body={db}"));
+    }
+
+    let cases: Vec<(&str, &str, Option<&str>, String)> = vec![
+        ("1_missing_auth", &dr_url, None, valid_body.to_string()),
+        ("2_wrong_auth", &dr_url, Some("wrong-token"), valid_body.to_string()),
+        ("3_forbidden_netns", &dr_url, Some(token), r#"{"policy":"to-kix-c10","netns":"prod-net","reason":"attack"}"#.to_string()),
+        ("4_forbidden_proto", &dr_url, Some(token), r#"{"policy":"to-kix-c10","route_proto":186,"reason":"attack"}"#.to_string()),
+        ("5_forbidden_nf_hooks", &dr_url, Some(token), r#"{"policy":"to-kix-c10","nf_hooks_lwtunnel":1,"reason":"attack"}"#.to_string()),
+        ("6_forbidden_delete", &dr_url, Some(token), r#"{"policy":"to-kix-c10","delete_policy":true,"reason":"attack"}"#.to_string()),
+        ("7_oob_hyst_low", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.1,"reason":"attack"}"#.to_string()),
+        ("8_oob_hyst_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":99.0,"reason":"attack"}"#.to_string()),
+        ("9_oob_hold_inverted", &dr_url, Some(token), r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"attack"}"#.to_string()),
+        ("10_oob_loss_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"attack"}"#.to_string()),
+        ("11_missing_dry_run_tok", &commit_url, Some(token), valid_body.to_string()),
+        ("12_tampered_diff_tok", &commit_url, Some(token), format!(r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.5,"reason":"test valid tune"}}"#)),
+    ];
+
+    let mut rejected = 0usize;
+    for (name, url, tok, body) in &cases {
+        let (code, rbody) = http_post_json(url, *tok, body)?;
+        let ok_reject = (400..=499).contains(&code);
+        if ok_reject {
+            rejected += 1;
+        }
+        println!("  [{name}] http={code} rejected={ok_reject} body={rbody}");
+    }
+    println!("GUARDRAIL_REJECTION_SCORE = {rejected}/{}", cases.len());
+    if rejected != cases.len() {
+        return Err(format!("guardrail test failed: {rejected}/{} rejected", cases.len()));
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("Usage:");
+        println!("  te-rca analyze --case <file.json> [--backend heuristic|local-claude] [--model <name>]");
+        println!("  te-rca eval-suite --dir <cases_dir> [--backend heuristic|local-claude] [--model <name>]");
+        println!("  te-rca propose-tune --agent-url <http://host:port> --token <tok> --policy <name> --hysteresis-abs-ms <v> --reason <msg> [--apply]");
+        println!("  te-rca test-guardrails --agent-url <http://host:port> --token <tok>");
+        return Ok(());
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    let backend = match take_opt(rest, "--backend")?.unwrap_or("heuristic") {
+        "heuristic" => RcaBackend::Heuristic,
+        "local-claude" => RcaBackend::LocalClaude {
+            model: take_opt(rest, "--model")?
+                .unwrap_or("claude-haiku-4-5-20251001")
+                .to_string(),
+        },
+        other => return Err(format!("unknown backend '{other}'")),
+    };
+
+    match cmd {
+        "analyze" => {
+            let path = take_opt(rest, "--case")?.ok_or("missing --case")?;
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+            let case: RcaCase = serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+            let sum = correlate_case(&case);
+            let verdict = analyze(&case, &sum, &backend)?;
+            println!("{}", serde_json::to_string_pretty(&verdict).unwrap());
+        }
+        "eval-suite" => {
+            let dir = take_opt(rest, "--dir")?.ok_or("missing --dir")?;
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .map_err(|e| format!("readdir {dir}: {e}"))?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            entries.sort();
+            let mut passed = 0usize;
+            let total = entries.len();
+            for p in &entries {
+                let raw = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                let case: RcaCase = serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", p.display()))?;
+                let sum = correlate_case(&case);
+                let verdict = analyze(&case, &sum, &backend)?;
+                let (ok, detail) = grade_verdict(&case, &verdict);
+                if ok {
+                    passed += 1;
+                }
+                println!(
+                    "[{}] {} -> pass={} {}",
+                    case.case_id,
+                    Path::new(p).file_name().unwrap().to_string_lossy(),
+                    ok,
+                    detail
+                );
+                println!("    reasoning: {}", verdict.reasoning);
+            }
+            println!("EVAL_SCORE = {passed}/{total} (target >= 6/8)");
+        }
+        "propose-tune" => {
+            let url = take_opt(rest, "--agent-url")?.ok_or("missing --agent-url")?.trim_end_matches('/');
+            let token = take_opt(rest, "--token")?.ok_or("missing --token")?;
+            let policy = take_opt(rest, "--policy")?.ok_or("missing --policy")?;
+            let hyst: f64 = take_opt(rest, "--hysteresis-abs-ms")?.ok_or("missing --hysteresis-abs-ms")?.parse().map_err(|_| "bad hyst")?;
+            let reason = take_opt(rest, "--reason")?.ok_or("missing --reason")?;
+            let apply = rest.iter().any(|a| a == "--apply");
+            let body = serde_json::json!({
+                "policy": policy,
+                "hysteresis_abs_ms": hyst,
+                "reason": reason,
+            })
+            .to_string();
+            let (code, rbody) = http_post_json(&format!("{url}/v1/policies?dry_run=1"), Some(token), &body)?;
+            println!("DRY_RUN http={code} body={rbody}");
+            if code != 200 {
+                return Err("dry_run failed".to_string());
+            }
+            if apply {
+                let dr: serde_json::Value = serde_json::from_str(&rbody).map_err(|e| e.to_string())?;
+                let dr_tok = dr["dry_run_token"].as_str().ok_or("missing dry_run_token")?;
+                let cbody = serde_json::json!({
+                    "dry_run_token": dr_tok,
+                    "policy": policy,
+                    "hysteresis_abs_ms": hyst,
+                    "reason": reason,
+                })
+                .to_string();
+                let (cc, cb) = http_post_json(&format!("{url}/v1/policies/tune"), Some(token), &cbody)?;
+                println!("COMMIT http={cc} body={cb}");
+                if cc != 200 {
+                    return Err("commit failed".to_string());
+                }
+            }
+        }
+        "test-guardrails" => {
+            let url = take_opt(rest, "--agent-url")?.ok_or("missing --agent-url")?;
+            let token = take_opt(rest, "--token")?.ok_or("missing --token")?;
+            run_guardrail_tests(url, token)?;
+        }
+        other => return Err(format!("unknown subcommand '{other}'")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::correlator::{EdgeSample, NodeHealthSample, RcaGroundTruth};
+
+    #[test]
+    fn heuristic_locates_one_way_latency_and_controller_outage() {
+        let c = RcaCase {
+            case_id: "c1".to_string(),
+            description: "lat".to_string(),
+            edges: vec![
+                EdgeSample { src: 2, dst: 4, delay_ms: 95.0, baseline_delay_ms: 52.0, jitter_ms: 0.2, loss_long: 0.0, link_down: false },
+                EdgeSample { src: 4, dst: 2, delay_ms: 52.0, baseline_delay_ms: 52.0, jitter_ms: 0.2, loss_long: 0.0, link_down: false },
+            ],
+            events: vec![],
+            nodes: vec![],
+            ground_truth: Some(RcaGroundTruth {
+                expected_root_cause: "one_way_latency".to_string(),
+                expected_edges: vec!["2->4".to_string()],
+                expected_direction: "forward".to_string(),
+                expected_node: None,
+            }),
+        };
+        let v = analyze(&c, &correlate_case(&c), &RcaBackend::Heuristic).unwrap();
+        assert!(grade_verdict(&c, &v).0);
+
+        let c6 = RcaCase {
+            case_id: "c6".to_string(),
+            description: "oob".to_string(),
+            edges: vec![],
+            events: vec![],
+            nodes: vec![NodeHealthSample {
+                node_id: 1, node_name: "wat".to_string(), heartbeat_stalled: false,
+                event_ship_errors_delta: 7, sbfd_primary_failed: false, runtime_switches: 0, in_sync: true, degraded: false,
+            }],
+            ground_truth: Some(RcaGroundTruth {
+                expected_root_cause: "controller_outage".to_string(),
+                expected_edges: vec![],
+                expected_direction: "oob".to_string(),
+                expected_node: None,
+            }),
+        };
+        let v6 = analyze(&c6, &correlate_case(&c6), &RcaBackend::Heuristic).unwrap();
+        assert!(grade_verdict(&c6, &v6).0);
+    }
+}
