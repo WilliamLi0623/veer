@@ -53,11 +53,12 @@ Measures true **one-way asymmetric latency, jitter, packet loss, and residual ba
 - **Grafana Geomap Dashboard:** [`deploy/grafana/sr-asymmetric-te-geomap.json`](deploy/grafana/sr-asymmetric-te-geomap.json)
 - **Alert Rules (3 focused alerts):** [`deploy/observability/te-alerts.yml`](deploy/observability/te-alerts.yml)
 - **Cross-Distro Packages (`deb` / `rpm` / `apk` / `archlinux`, `amd64` & `arm64`):** [`packaging/nfpm.yaml`](packaging/nfpm.yaml) and [`packaging/selinux/README.md`](packaging/selinux/README.md)
-- **Signed Package Repository (GitHub Pages):** <https://williamli0623.github.io/veer/> (`APT`, `RPM/DNF`, `Alpine APK`, `Arch Pacman`; keys under [`packaging/keys/`](packaging/keys/))
+- **Signed Package Repository (GitHub Pages):** <https://williamli0623.github.io/veer/> (`APT`, `RPM/DNF`, `Alpine APK`, `Arch Pacman`; keys under [`packaging/keys/`](packaging/keys/)). To switch to a custom or org domain without code edits, set repository variables `PAGES_CNAME` and/or `PAGES_SITE_URL` and re-run `Release & Linux Packages` with `deploy_pages=true`.
 
 ```bash
 # Install from the signed package repository (see https://williamli0623.github.io/veer/ for all distros)
 # Debian / Ubuntu:
+sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL https://williamli0623.github.io/veer/veer-release.asc | sudo tee /etc/apt/keyrings/veer.asc >/dev/null
 printf 'Types: deb\nURIs: https://williamli0623.github.io/veer/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/veer.asc\n' | sudo tee /etc/apt/sources.list.d/veer.sources >/dev/null
 sudo apt-get update && sudo apt-get install -y veer
