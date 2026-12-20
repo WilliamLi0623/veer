@@ -190,7 +190,8 @@ ip -n "$NS_B" -6 route add fd7e:7e00:1::/48 dev wg-t1 proto 4 metric 1024
 ip -n "$NS_B" -4 route replace 10.99.1.0/24 table 1010 encap seg6 mode encap.red segs fd7e:7e00:1:d010:: dev sr0 proto 199
 
 # Install per-peer IPv6 nexthop id 40002 (proto 199) + metric 512 /48 locator overrides on A
-ip -n "$NS_A" nexthop replace id 40002 dev wg-t1 proto 199
+ip -n "$NS_A" -6 nexthop replace id 40002 dev wg-t1 proto 199
+ip -n "$NS_A" -6 nexthop show
 ip -n "$NS_A" -6 route replace fd7e:7e00:2::/48 nhid 40002 proto 199 metric 512
 ip -n "$NS_A" -6 route replace fd7e:7e0f:2::/48 nhid 40002 proto 199 metric 512
 ip -n "$NS_A" -4 route replace 10.99.2.0/24 table 1010 encap seg6 mode encap.red segs fd7e:7e00:2:d010:: dev sr0 proto 199
@@ -220,7 +221,8 @@ echo "Initial SRv6 ping tx delta: wg-t1(v4)=+${d1}, wg-t2(v6)=+${d2}"
 [[ "$d1" -ge 5 && "$d2" -eq 0 ]] || { echo "FAIL: initial traffic did not stay on wg-t1 (d1=$d1 d2=$d2)"; exit 1; }
 
 echo "=== [NH-2] Atomic RTM_NEWNEXTHOP replace wg-t1(v4) -> wg-t2(v6) and verify asymmetric dual-stack ==="
-ip -n "$NS_A" nexthop replace id 40002 dev wg-t2 proto 199
+ip -n "$NS_A" -6 nexthop replace id 40002 dev wg-t2 proto 199
+ip -n "$NS_A" -6 nexthop show
 [[ "$(count_proto199_v6)" -eq 2 ]] || { echo "FAIL: nexthop replace dropped referencing routes!"; exit 1; }
 [[ "$(route_get_dev fd7e:7e00:2::1)" == "wg-t2" ]] || { echo "FAIL: route get did not switch to wg-t2"; exit 1; }
 [[ "$(route_get_dev fd7e:7e0f:2::1)" == "wg-t2" ]] || { echo "FAIL: full prefix did not switch to wg-t2"; exit 1; }
@@ -249,7 +251,7 @@ for i in $(seq 1 50); do
   else
     want="wg-t2"
   fi
-  ip -n "$NS_A" nexthop replace id 40002 dev "$want" proto 199
+  ip -n "$NS_A" -6 nexthop replace id 40002 dev "$want" proto 199
   if [[ "$(count_proto199_v6)" -ne 2 ]]; then
     echo "FAIL: iteration $i route count != 2" >&2
     exit 1
