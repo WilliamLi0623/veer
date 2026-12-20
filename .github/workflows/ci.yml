@@ -403,7 +403,8 @@ jobs:
           d = json.load(open(sys.argv[1]))
           rc = int(sys.argv[2])
           assert d["summary"]["exit_code"] == rc, (d["summary"], rc)
-          assert len(d["checks"]) == 12, len(d["checks"])
+          assert len(d["checks"]) >= 13, len(d["checks"])
+          assert "multi_transport_config" in {c["id"] for c in d["checks"]}
           print("UNPRIV_DOCTOR_OK:", d["summary"])
           PY
 

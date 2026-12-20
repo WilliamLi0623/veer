@@ -148,37 +148,52 @@ ip -n "$NS_A" addr add 10.98.12.1/30 dev wg-t1
 ip -n "$NS_B" addr add 10.98.12.2/30 dev wg-t1
 ip -n "$NS_A" addr add 10.98.212.1/30 dev wg-t2
 ip -n "$NS_B" addr add 10.98.212.2/30 dev wg-t2
+for ns in "$NS_A" "$NS_B"; do
+  ip netns exec "$ns" sysctl -qw \
+    net.ipv6.conf.wg-t1.seg6_enabled=1 \
+    net.ipv6.conf.wg-t2.seg6_enabled=1
+done
 
 # Warm up both WireGuard sessions over their respective IPv4 and IPv6 underlays
 ip netns exec "$NS_A" ping -c 2 -W 2 10.98.12.2 >/dev/null
 ip netns exec "$NS_A" ping -c 2 -W 2 10.98.212.2 >/dev/null
 
-# SRv6 uSID setup on A and B
-ip -n "$NS_A" link add sr0 type dummy
-ip -n "$NS_A" link set sr0 up
+# SRv6 uSID + VRF setup on A and B (matches demo/run.sh production layout)
+for ns in "$NS_A" "$NS_B"; do
+  ip -n "$ns" link add sr0 type dummy
+  ip -n "$ns" link set sr0 up
+  ip -n "$ns" link add vrf-c10 type vrf table 1010
+  ip -n "$ns" link set vrf-c10 up
+  ip netns exec "$ns" sysctl -qw net.vrf.strict_mode=1
+  ip -n "$ns" route replace unreachable default metric 4278198272 table 1010
+  ip -n "$ns" -6 rule add pref 100 to fd7e:7e00::/32 lookup main
+  ip -n "$ns" link add svc10 type dummy
+  ip -n "$ns" link set svc10 master vrf-c10 up
+done
+
 ip -n "$NS_A" addr add fd7e:7e00:1::1/128 dev sr0 nodad
-ip -n "$NS_A" addr add 10.99.1.1/32 dev sr0
-ip netns exec "$NS_A" ip sr tunsrc set fd7e:7e00:1::1
-ip -n "$NS_A" -6 route add fd7e:7e00:1:d010::/64 encap seg6local action End.DT4 vrftable 254 dev sr0 proto 4
+ip -n "$NS_A" addr add 10.99.1.1/24 dev svc10
+ip -n "$NS_A" sr tunsrc set fd7e:7e00:1::1
+ip -n "$NS_A" -6 route replace fd7e:7e00:1::/48 encap seg6local action End flavors next-csid lblen 32 nflen 16 dev sr0
+ip -n "$NS_A" -6 route replace fd7e:7e00:1:d010::/64 encap seg6local action End.DT4 vrftable 1010 dev vrf-c10 proto 4
 # Untouched proto 4 fallback locators (metric 1024) pointing to primary transport wg-t1
 ip -n "$NS_A" -6 route add fd7e:7e00:2::/48 dev wg-t1 proto 4 metric 1024
 ip -n "$NS_A" -6 route add fd7e:7e0f:2::/48 dev wg-t1 proto 4 metric 1024
 
-ip -n "$NS_B" link add sr0 type dummy
-ip -n "$NS_B" link set sr0 up
 ip -n "$NS_B" addr add fd7e:7e00:2::1/128 dev sr0 nodad
-ip -n "$NS_B" addr add 10.99.2.1/32 dev sr0
-ip netns exec "$NS_B" ip sr tunsrc set fd7e:7e00:2::1
-ip -n "$NS_B" -6 route add fd7e:7e00:2:d010::/64 encap seg6local action End.DT4 vrftable 254 dev sr0 proto 4
+ip -n "$NS_B" addr add 10.99.2.1/24 dev svc10
+ip -n "$NS_B" sr tunsrc set fd7e:7e00:2::1
+ip -n "$NS_B" -6 route replace fd7e:7e00:2::/48 encap seg6local action End flavors next-csid lblen 32 nflen 16 dev sr0
+ip -n "$NS_B" -6 route replace fd7e:7e00:2:d010::/64 encap seg6local action End.DT4 vrftable 1010 dev vrf-c10 proto 4
 # B keeps return path B -> A fixed on wg-t1 (IPv4 underlay) to test asymmetric dual-stack!
 ip -n "$NS_B" -6 route add fd7e:7e00:1::/48 dev wg-t1 proto 4 metric 1024
-ip -n "$NS_B" -4 route add 10.99.1.1/32 encap seg6 mode encap.red segs fd7e:7e00:1:d010:: dev sr0 proto 199
+ip -n "$NS_B" -4 route replace 10.99.1.0/24 table 1010 encap seg6 mode encap.red segs fd7e:7e00:1:d010:: dev sr0 proto 199
 
 # Install per-peer IPv6 nexthop id 40002 (proto 199) + metric 512 /48 locator overrides on A
 ip -n "$NS_A" nexthop replace id 40002 dev wg-t1 proto 199
 ip -n "$NS_A" -6 route replace fd7e:7e00:2::/48 nhid 40002 proto 199 metric 512
 ip -n "$NS_A" -6 route replace fd7e:7e0f:2::/48 nhid 40002 proto 199 metric 512
-ip -n "$NS_A" -4 route replace 10.99.2.1/32 encap seg6 mode encap.red segs fd7e:7e00:2:d010:: dev sr0 proto 199
+ip -n "$NS_A" -4 route replace 10.99.2.0/24 table 1010 encap seg6 mode encap.red segs fd7e:7e00:2:d010:: dev sr0 proto 199
 
 count_proto199_v6() {
   ip -n "$NS_A" -6 route show proto 199 | grep -cE '^fd7e:7e0[0f]:2::/48 ' || true
@@ -196,7 +211,7 @@ echo "=== [NH-1] Verify initial resolution and symmetric IPv4-underlay SRv6 traf
 
 t1_tx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/tx_packets)
 t2_tx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t2/statistics/tx_packets)
-ip netns exec "$NS_A" ping -c 5 -i 0.05 -I 10.99.1.1 10.99.2.1 >/dev/null
+ip netns exec "$NS_A" ping -c 5 -i 0.05 -I vrf-c10 10.99.2.1 >/dev/null
 t1_tx1=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/tx_packets)
 t2_tx1=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t2/statistics/tx_packets)
 d1=$((t1_tx1 - t1_tx0))
@@ -214,7 +229,7 @@ t1_tx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/tx_packets)
 t2_tx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t2/statistics/tx_packets)
 t1_rx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/rx_packets)
 t2_rx0=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t2/statistics/rx_packets)
-ip netns exec "$NS_A" ping -c 5 -i 0.05 -I 10.99.1.1 10.99.2.1 >/dev/null
+ip netns exec "$NS_A" ping -c 5 -i 0.05 -I vrf-c10 10.99.2.1 >/dev/null
 t1_tx1=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/tx_packets)
 t2_tx1=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t2/statistics/tx_packets)
 t1_rx1=$(ip netns exec "$NS_A" cat /sys/class/net/wg-t1/statistics/rx_packets)
@@ -252,7 +267,7 @@ ip -n "$NS_A" -6 route del fd7e:7e00:2::/48 proto 199 metric 512
 ip -n "$NS_A" -6 route del fd7e:7e0f:2::/48 proto 199 metric 512
 ip -n "$NS_A" nexthop del id 40002
 [[ "$(route_get_dev fd7e:7e00:2::1)" == "wg-t1" ]] || { echo "FAIL: rollback did not restore proto 4 fallback"; exit 1; }
-ip netns exec "$NS_A" ping -c 3 -i 0.05 -I 10.99.1.1 10.99.2.1 >/dev/null
+ip netns exec "$NS_A" ping -c 3 -i 0.05 -I vrf-c10 10.99.2.1 >/dev/null
 echo "Ordered rollback to proto 4 fallback verified"
 
 cleanup_netns
