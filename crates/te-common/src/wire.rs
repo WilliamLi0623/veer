@@ -14,10 +14,14 @@ pub const FLEX_ALGO_PACKET_LEN: usize = 60;
 pub const ENDPOINT_OBSERVE_PACKET_LEN: usize = 88;
 /// Fixed 100-byte WireGuard PunchCoord packet (MsgType 7: 84 B body + 16 B MAC).
 pub const PUNCH_COORD_PACKET_LEN: usize = 100;
-/// Stage 6B owner-quantized EdgeAttr advertisement limits (MsgType 8).
+/// Stage 6B owner-originated EdgeAttr advertisement limits (MsgType 8).
 pub const MAX_EDGE_ATTR_ENTRIES: usize = 16;
 pub const MAX_SRLG_PER_EDGE: usize = 8;
 pub const EDGE_ATTR_HEADER_LEN: usize = 24;
+/// v0.4.0 receiver-originated Multi-Transport summary limits (MsgType 9).
+pub const MAX_EDGE_TRANSPORT_ENTRIES: usize = 16;
+pub const EDGE_TRANSPORT_HEADER_LEN: usize = 24;
+pub const EDGE_TRANSPORT_METRIC_LEN: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -29,6 +33,7 @@ pub enum MsgType {
     EndpointObserve = 6,
     PunchCoord = 7,
     EdgeAttr = 8,
+    EdgeTransport = 9,
 }
 
 impl MsgType {
@@ -41,6 +46,7 @@ impl MsgType {
             6 => Some(Self::EndpointObserve),
             7 => Some(Self::PunchCoord),
             8 => Some(Self::EdgeAttr),
+            9 => Some(Self::EdgeTransport),
             _ => None,
         }
     }
@@ -223,6 +229,12 @@ pub const LSA_FLAG_IFACE_DOWN: u16 = 1 << 2;
 /// Capability bitmask carried in `EdgeLsa` header reserved byte `buf[7]` (0 in v0.1.0).
 pub const LSA_CAP_FLEX_ALGO: u8 = 1 << 0;
 pub const LSA_CAP_WG_NAT: u8 = 1 << 1;
+pub const LSA_CAP_MULTI_TRANSPORT: u8 = 1 << 2;
+
+/// Per-transport status flags carried in `EdgeTransportMetric.flags` (MsgType 9).
+pub const EDGE_TX_FLAG_DOWN: u16 = 1 << 0;
+pub const EDGE_TX_FLAG_MTU_VERIFIED: u16 = 1 << 1;
+pub const EDGE_TX_FLAG_IS_REF: u16 = 1 << 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeLsaPacket {
@@ -308,6 +320,38 @@ pub struct PunchCoordPacket {
     pub target_pubkey_hash: [u8; 16],
 }
 
+/// Per-transport measurement summary for one incoming edge `peer_id -> origin` (MsgType 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeTransportMetric {
+    pub tx_id: u8,
+    pub flags: u16,
+    /// Exact clock-free smoothed delta `(r_ab^tx - r_ab^ref)` in nanoseconds.
+    pub delta_ns_vs_ref: i64,
+    pub jitter_us: u32,
+    pub loss_short_ppm: u32,
+    pub loss_long_ppm: u32,
+    pub effective_mtu: u16,
+}
+
+/// Incoming-edge multi-transport summary entry originated by receiver `origin` (MsgType 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeTransportEntry {
+    pub peer_id: NodeId,
+    /// Sender's latest echoed active outbound transport ID (`0..=4`).
+    pub active_tx_echo: u8,
+    pub transports: Vec<EdgeTransportMetric>,
+}
+
+/// Receiver-originated Multi-Transport summary packet (MsgType 9, capability-gated by `LSA_CAP_MULTI_TRANSPORT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeTransportPacket {
+    pub origin: NodeId,
+    pub ttl: u8,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub entries: Vec<EdgeTransportEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
     Probe(ProbePacket),
@@ -317,6 +361,7 @@ pub enum Packet {
     EndpointObserve(EndpointObservePacket),
     PunchCoord(PunchCoordPacket),
     EdgeAttr(EdgeAttrPacket),
+    EdgeTransport(EdgeTransportPacket),
 }
 
 pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
@@ -720,6 +765,99 @@ pub fn encode_edge_attr_with_key(pkt: &EdgeAttrPacket, key: &[u8; 32]) -> Result
         buf.extend_from_slice(&[0u8; 3]);
         for &s in &e.srlg_ids {
             buf.extend_from_slice(&s.to_be_bytes());
+        }
+    }
+    debug_assert_eq!(buf.len(), body_len);
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
+    buf.extend_from_slice(&tag);
+    Ok(buf)
+}
+
+/// Decrements TTL on an already-encoded EdgeTransport (MsgType 9) packet without touching the origin MAC.
+pub fn decrement_edge_transport_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() < EDGE_TRANSPORT_HEADER_LEN + AUTH_TAG_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::EdgeTransport as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+pub fn encode_edge_transport(
+    pkt: &EdgeTransportPacket,
+    root_psk: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, pkt.origin);
+    encode_edge_transport_with_key(pkt, &key)
+}
+
+pub fn encode_edge_transport_with_key(
+    pkt: &EdgeTransportPacket,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
+    if pkt.boot_epoch == 0 {
+        return Err(WireError::ZeroEpoch);
+    }
+    if pkt.seq == 0 {
+        return Err(WireError::ZeroSeq);
+    }
+    if pkt.ttl == 0 || pkt.ttl > 16 {
+        return Err(WireError::BadLength);
+    }
+    if pkt.entries.len() > MAX_EDGE_TRANSPORT_ENTRIES {
+        return Err(WireError::TooManyEntries(pkt.entries.len()));
+    }
+    for e in &pkt.entries {
+        if e.peer_id == pkt.origin {
+            return Err(WireError::BadNodeId("self-loop entry in EdgeTransport".to_string()));
+        }
+        if e.active_tx_echo > crate::types::MAX_TRANSPORT_ID {
+            return Err(WireError::BadLength);
+        }
+        if e.transports.is_empty() || e.transports.len() > crate::types::MAX_TRANSPORTS_PER_ADJ {
+            return Err(WireError::TooManyEntries(e.transports.len()));
+        }
+        for m in &e.transports {
+            if !(crate::types::PRIMARY_TRANSPORT_ID..=crate::types::MAX_TRANSPORT_ID).contains(&m.tx_id) {
+                return Err(WireError::BadLength);
+            }
+        }
+    }
+    let body_len = EDGE_TRANSPORT_HEADER_LEN
+        + pkt.entries
+            .iter()
+            .map(|e| 4 + e.transports.len() * EDGE_TRANSPORT_METRIC_LEN)
+            .sum::<usize>();
+    let mut buf = Vec::with_capacity(body_len + AUTH_TAG_LEN);
+    buf.push((PROTOCOL_VERSION << 4) | (MsgType::EdgeTransport as u8));
+    buf.push(pkt.ttl);
+    buf.extend_from_slice(&pkt.origin.get().to_be_bytes());
+    buf.push(pkt.entries.len() as u8);
+    buf.extend_from_slice(&[0u8; 3]);
+    buf.extend_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf.extend_from_slice(&pkt.seq.to_be_bytes());
+    for e in &pkt.entries {
+        buf.extend_from_slice(&e.peer_id.get().to_be_bytes());
+        buf.push(e.active_tx_echo);
+        buf.push(e.transports.len() as u8);
+        for m in &e.transports {
+            buf.push(m.tx_id);
+            buf.push(0);
+            buf.extend_from_slice(&m.flags.to_be_bytes());
+            buf.extend_from_slice(&m.delta_ns_vs_ref.to_be_bytes());
+            buf.extend_from_slice(&m.jitter_us.to_be_bytes());
+            buf.extend_from_slice(&m.loss_short_ppm.to_be_bytes());
+            buf.extend_from_slice(&m.loss_long_ppm.to_be_bytes());
+            buf.extend_from_slice(&m.effective_mtu.to_be_bytes());
+            buf.extend_from_slice(&[0u8; 2]);
         }
     }
     debug_assert_eq!(buf.len(), body_len);
@@ -1151,6 +1289,110 @@ pub fn decode_packet_with_cache(
                 entries,
             }))
         }
+        MsgType::EdgeTransport => {
+            let max_len = EDGE_TRANSPORT_HEADER_LEN
+                + MAX_EDGE_TRANSPORT_ENTRIES
+                    * (4 + crate::types::MAX_TRANSPORTS_PER_ADJ * EDGE_TRANSPORT_METRIC_LEN)
+                + AUTH_TAG_LEN;
+            if buf.len() < EDGE_TRANSPORT_HEADER_LEN + AUTH_TAG_LEN {
+                return Err(WireError::TooShort);
+            }
+            if buf.len() > max_len {
+                return Err(WireError::BadLength);
+            }
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 16 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let count = buf[4] as usize;
+            if count > MAX_EDGE_TRANSPORT_ENTRIES {
+                return Err(WireError::TooManyEntries(count));
+            }
+            let body_len = buf.len() - AUTH_TAG_LEN;
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            if seq == 0 {
+                return Err(WireError::ZeroSeq);
+            }
+            let mut off = EDGE_TRANSPORT_HEADER_LEN;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                if off + 4 > body_len {
+                    return Err(WireError::BadLength);
+                }
+                let peer_id = NodeId::new(u16::from_be_bytes([buf[off], buf[off + 1]]))
+                    .map_err(WireError::BadNodeId)?;
+                if peer_id == origin {
+                    return Err(WireError::BadNodeId("self-loop entry in EdgeTransport".to_string()));
+                }
+                let active_tx_echo = buf[off + 2];
+                if active_tx_echo > crate::types::MAX_TRANSPORT_ID {
+                    return Err(WireError::BadLength);
+                }
+                let tx_cnt = buf[off + 3] as usize;
+                if tx_cnt == 0 || tx_cnt > crate::types::MAX_TRANSPORTS_PER_ADJ {
+                    return Err(WireError::TooManyEntries(tx_cnt));
+                }
+                off += 4;
+                if off + tx_cnt * EDGE_TRANSPORT_METRIC_LEN > body_len {
+                    return Err(WireError::BadLength);
+                }
+                let mut transports = Vec::with_capacity(tx_cnt);
+                for _ in 0..tx_cnt {
+                    let tx_id = buf[off];
+                    if !(crate::types::PRIMARY_TRANSPORT_ID..=crate::types::MAX_TRANSPORT_ID)
+                        .contains(&tx_id)
+                    {
+                        return Err(WireError::BadLength);
+                    }
+                    let flags = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+                    let delta_ns_vs_ref =
+                        i64::from_be_bytes(buf[off + 4..off + 12].try_into().unwrap());
+                    let jitter_us =
+                        u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap());
+                    let loss_short_ppm =
+                        u32::from_be_bytes(buf[off + 16..off + 20].try_into().unwrap());
+                    let loss_long_ppm =
+                        u32::from_be_bytes(buf[off + 20..off + 24].try_into().unwrap());
+                    let effective_mtu = u16::from_be_bytes([buf[off + 24], buf[off + 25]]);
+                    off += EDGE_TRANSPORT_METRIC_LEN;
+                    transports.push(EdgeTransportMetric {
+                        tx_id,
+                        flags,
+                        delta_ns_vs_ref,
+                        jitter_us,
+                        loss_short_ppm,
+                        loss_long_ppm,
+                        effective_mtu,
+                    });
+                }
+                entries.push(EdgeTransportEntry {
+                    peer_id,
+                    active_tx_echo,
+                    transports,
+                });
+            }
+            if off != body_len {
+                return Err(WireError::BadLength);
+            }
+            Ok(Packet::EdgeTransport(EdgeTransportPacket {
+                origin,
+                ttl,
+                boot_epoch,
+                seq,
+                entries,
+            }))
+        }
     }
 }
 
@@ -1464,5 +1706,57 @@ mod tests {
         assert!(decode_packet_with_cache(&wire, &psk, &mut cache).is_ok());
         assert_eq!(cache.keys.len(), 1);
         assert!(cache.keys.contains_key(&good_src));
+    }
+
+    #[test]
+    fn edge_transport_roundtrip_ttl_decrement_and_limits() {
+        let psk = [0x33u8; 32];
+        let pkt = EdgeTransportPacket {
+            origin: NodeId::new(2).unwrap(),
+            ttl: 4,
+            boot_epoch: 12345,
+            seq: 7,
+            entries: vec![EdgeTransportEntry {
+                peer_id: NodeId::new(1).unwrap(),
+                active_tx_echo: 2,
+                transports: vec![
+                    EdgeTransportMetric {
+                        tx_id: 1,
+                        flags: EDGE_TX_FLAG_IS_REF | EDGE_TX_FLAG_MTU_VERIFIED,
+                        delta_ns_vs_ref: 0,
+                        jitter_us: 350,
+                        loss_short_ppm: 0,
+                        loss_long_ppm: 100,
+                        effective_mtu: 1420,
+                    },
+                    EdgeTransportMetric {
+                        tx_id: 2,
+                        flags: EDGE_TX_FLAG_MTU_VERIFIED,
+                        delta_ns_vs_ref: -4_500_000,
+                        jitter_us: 200,
+                        loss_short_ppm: 0,
+                        loss_long_ppm: 0,
+                        effective_mtu: 1400,
+                    },
+                ],
+            }],
+        };
+        let mut wire = encode_edge_transport(&pkt, &psk).unwrap();
+        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::EdgeTransport(pkt.clone()));
+
+        assert_eq!(decrement_edge_transport_ttl_in_place(&mut wire), Some(3));
+        let mut exp = pkt.clone();
+        exp.ttl = 3;
+        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::EdgeTransport(exp));
+
+        // Tampering payload fails MAC
+        let mut bad = wire.clone();
+        bad[EDGE_TRANSPORT_HEADER_LEN + 8] ^= 0x01;
+        assert_eq!(decode_packet(&bad, &psk), Err(WireError::BadAuth));
+
+        // Invalid tx_id rejected on encode
+        let mut invalid = pkt;
+        invalid.entries[0].transports[0].tx_id = 5;
+        assert_eq!(encode_edge_transport(&invalid, &psk), Err(WireError::BadLength));
     }
 }

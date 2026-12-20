@@ -476,9 +476,10 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                         }
                         Packet::FlexAlgo(_)
                         | Packet::EdgeAttr(_)
+                        | Packet::EdgeTransport(_)
                         | Packet::EndpointObserve(_)
                         | Packet::PunchCoord(_) => {
-                            // Standalone te-probe ignores Flex-Algo/EdgeAttr/WG-NAT adverts (handled by te-agent).
+                            // Standalone te-probe ignores Flex-Algo/EdgeAttr/EdgeTransport/WG-NAT adverts (handled by te-agent).
                         }
                     }
                 }

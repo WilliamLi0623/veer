@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Multi-transport adjacency measurement tracking, clock-free deltas, asymmetry divergence,
-//! monotonic min-MTU accounting, and cross-transport residual bandwidth aggregation (v0.4.0).
+//! Multi-transport adjacency measurement tracking, reference splicing, capability-gated
+//! `MsgType 9 (EdgeTransport)` flood DB, damped 2PC `TransportSelector`, clock-free deltas,
+//! asymmetry divergence, monotonic min-MTU accounting, and cross-transport residual bandwidth
+//! aggregation (v0.4.0 PR 1 + PR 2).
 
-use std::collections::{BTreeMap, BTreeSet};
-use te_common::{AdjConfig, NodeId, TransportId};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use te_common::{
+    encode_edge_transport_with_key, AdjConfig, AgentConfig, EdgeKey, EdgeTransportEntry,
+    EdgeTransportMetric, EdgeTransportPacket, FloodDb, NodeId, TransportId, TransportMode,
+    EDGE_TX_FLAG_DOWN, EDGE_TX_FLAG_IS_REF, EDGE_TX_FLAG_MTU_VERIFIED, LSA_CAP_MULTI_TRANSPORT,
+    MAX_EDGE_TRANSPORT_ENTRIES,
+};
+use te_probe::lsa::LsaDb;
 use te_probe::metrics::TransportMetricSnapshot;
 use te_probe::mtu::MtuState;
-use te_probe::stats::IncomingEdgeStats;
+use te_probe::stats::{EdgeSnapshot, IncomingEdgeStats};
+
+pub(crate) const DEFAULT_MAX_TRANSPORT_SWITCHES_PER_HOUR: usize = 12;
 
 /// Computes exact clock-free asymmetry divergence `target^ref - target^k` in milliseconds:
 ///
@@ -51,7 +61,28 @@ pub(crate) fn residual_capacity_mbps(
     shared_res.min(active_res).max(0.0)
 }
 
-/// Tracks per-transport smoothed clock-free deltas, verified MTU history, and wire mismatch guards.
+/// Active-transport overlay applied to `TopologyGraph` (CSPF input) on top of the
+/// reference-isolated `GaugeSolution` (never mutates `GaugeSolution` itself).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EdgeTransportAdjustment {
+    pub(crate) delta_ms: f64,
+    pub(crate) jitter_ms: f64,
+    pub(crate) loss_long: f64,
+}
+
+/// Result of resolving the gauge reference snapshot for an adjacency, including optional
+/// constant-delta reference splicing when transport 1 (primary) fails while a backup lives.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedRefSnapshot {
+    pub(crate) snapshot: EdgeSnapshot,
+    pub(crate) last_tick_delta_ns: Option<i64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) ref_tx: TransportId,
+    pub(crate) splice_event: Option<(TransportId, TransportId, f64)>,
+}
+
+/// Tracks per-transport smoothed clock-free deltas, reference splicing, verified MTU history,
+/// and wire mismatch guards.
 #[derive(Debug, Default)]
 pub(crate) struct TransportMeasurementTracker {
     pub(crate) delta_ewma_ms: BTreeMap<(NodeId, TransportId), f64>,
@@ -60,6 +91,10 @@ pub(crate) struct TransportMeasurementTracker {
     /// Last DF-verified effective MTU per `(peer, transport)`. Persisted across single-transport
     /// flaps so logical edge MTU does not oscillate upward when a narrower transport drops.
     pub(crate) ever_verified_mtu: BTreeMap<(NodeId, TransportId), u16>,
+    /// Active reference transport & constant offset shift `(ref_tx, shift_ns)` per peer.
+    /// `shift_ns = 0` when using primary; `-last_delta_ns` when spliced onto a backup transport.
+    pub(crate) ref_splice: BTreeMap<NodeId, (TransportId, i64)>,
+    pub(crate) reference_splice_total: u64,
 }
 
 impl TransportMeasurementTracker {
@@ -91,11 +126,114 @@ impl TransportMeasurementTracker {
         *entry
     }
 
-    /// Computes logical edge `(effective_mtu, mtu_verified)` for an adjacency.
+    /// Resolves the gauge-isolated reference observation for `adj`.
     ///
-    /// - Single-transport adjacencies behave identically to v0.3.
-    /// - Multi-transport adjacencies take the minimum verified MTU across all transports that
-    ///   have been DF-verified at least once, preventing `RTAX_MTU` cascades during switches.
+    /// - Normally returns primary transport 1 (`shift = 0`).
+    /// - If primary is down/stale and a secondary transport `k` is alive, splices reference
+    ///   onto `k` shifted by `-last_delta_ns(k vs primary)` so global gauge input remains
+    ///   continuous without clock-offset jumps.
+    pub(crate) fn resolve_reference_snapshot(
+        &mut self,
+        adj: &AdjConfig,
+        incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+        down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+        now_ns: i64,
+        ttl_ns: i64,
+    ) -> Option<ResolvedRefSnapshot> {
+        let pri_key = (adj.peer_id, TransportId::PRIMARY);
+        let pri_st = incoming.get(&pri_key);
+        let pri_sn = pri_st
+            .and_then(|s| s.snapshot(now_ns))
+            .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
+        let pri_alive = !down_tx_ifaces.contains(&pri_key)
+            && pri_sn.as_ref().is_some_and(|sn| !sn.link_down);
+
+        if let Some(sn) = pri_sn.clone() {
+            if pri_alive || !adj.has_extra_transports() {
+                let prev = self.ref_splice.insert(adj.peer_id, (TransportId::PRIMARY, 0));
+                let splice_event = prev.and_then(|(old_tx, _)| {
+                    if old_tx != TransportId::PRIMARY {
+                        self.reference_splice_total += 1;
+                        Some((old_tx, TransportId::PRIMARY, 0.0))
+                    } else {
+                        None
+                    }
+                });
+                return Some(ResolvedRefSnapshot {
+                    snapshot: sn,
+                    last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
+                    ref_tx: TransportId::PRIMARY,
+                    splice_event,
+                });
+            }
+        }
+
+        if !adj.has_extra_transports() {
+            return None;
+        }
+
+        // Primary is down or stale: find lowest-ID live secondary transport for reference splicing.
+        for tx in adj.resolved_transports() {
+            if tx.id.is_primary() {
+                continue;
+            }
+            let key = (adj.peer_id, tx.id);
+            if down_tx_ifaces.contains(&key) {
+                continue;
+            }
+            let Some(st) = incoming.get(&key) else {
+                continue;
+            };
+            let Some(mut sn) = st
+                .snapshot(now_ns)
+                .filter(|s| now_ns.saturating_sub(s.last_rx_ns) <= ttl_ns)
+            else {
+                continue;
+            };
+            if sn.link_down {
+                continue;
+            }
+            let prev_ref = self.ref_splice.get(&adj.peer_id).copied();
+            let shift_ns = match prev_ref {
+                Some((cur_tx, cur_shift)) if cur_tx == tx.id => cur_shift,
+                _ => {
+                    let delta_ms = self.delta_ewma_ms.get(&key).copied().unwrap_or(0.0);
+                    -((delta_ms * 1_000_000.0).round() as i64)
+                }
+            };
+            let splice_event = match prev_ref {
+                Some((old_tx, _)) if old_tx == tx.id => None,
+                Some((old_tx, _)) => {
+                    self.reference_splice_total += 1;
+                    Some((old_tx, tx.id, shift_ns as f64 / 1_000_000.0))
+                }
+                None => {
+                    self.reference_splice_total += 1;
+                    Some((TransportId::PRIMARY, tx.id, shift_ns as f64 / 1_000_000.0))
+                }
+            };
+            self.ref_splice.insert(adj.peer_id, (tx.id, shift_ns));
+            sn.raw_offset_ns = sn.raw_offset_ns.saturating_add(shift_ns);
+            sn.baseline_offset_ns = sn.baseline_offset_ns.saturating_add(shift_ns);
+            sn.p95_offset_ns = sn.p95_offset_ns.saturating_add(shift_ns);
+            return Some(ResolvedRefSnapshot {
+                snapshot: sn,
+                last_tick_delta_ns: st.last_tick_delta_ns,
+                ref_tx: tx.id,
+                splice_event,
+            });
+        }
+
+        // All secondary transports also unavailable: return stale/down primary snapshot if any.
+        pri_sn.map(|sn| ResolvedRefSnapshot {
+            snapshot: sn,
+            last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
+            ref_tx: TransportId::PRIMARY,
+            splice_event: None,
+        })
+    }
+
+    /// Computes logical edge `(effective_mtu, mtu_verified)` for an adjacency.
     pub(crate) fn effective_logical_mtu(
         &mut self,
         adj: &AdjConfig,
@@ -151,6 +289,11 @@ impl TransportMeasurementTracker {
                 .get(&(adj.peer_id, TransportId::PRIMARY))
                 .and_then(|s| s.snapshot(now_ns))
                 .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
+            let cur_ref_id = self
+                .ref_splice
+                .get(&adj.peer_id)
+                .map(|&(id, _)| id)
+                .unwrap_or(TransportId::PRIMARY);
             let active_id = active_outbound
                 .get(&adj.peer_id)
                 .copied()
@@ -168,8 +311,8 @@ impl TransportMeasurementTracker {
                     .get(&key)
                     .and_then(|s| s.snapshot(now_ns))
                     .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
-                let is_ref = tx.id.is_primary();
-                let (delta_ms, div_ms) = match (is_ref, &ref_sn, &sn) {
+                let is_ref = tx.id == cur_ref_id;
+                let (delta_ms, div_ms) = match (tx.id.is_primary(), &ref_sn, &sn) {
                     (true, _, Some(_)) => (Some(0.0), Some(0.0)),
                     (false, Some(r), Some(s)) => {
                         let d = self.update_delta_ms(
@@ -222,12 +365,567 @@ impl TransportMeasurementTracker {
         }
         out
     }
+
+    /// Builds `MsgType 9 (EdgeTransportEntry)` records for all local multi-transport adjacencies.
+    pub(crate) fn build_local_edge_transport_entries(
+        &self,
+        adjs: &[AdjConfig],
+        incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+        mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+        down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+        now_ns: i64,
+        ttl_ns: i64,
+    ) -> Vec<EdgeTransportEntry> {
+        let mut entries = Vec::new();
+        for adj in adjs {
+            if !adj.has_extra_transports() {
+                continue;
+            }
+            let cur_ref_id = self
+                .ref_splice
+                .get(&adj.peer_id)
+                .map(|&(id, _)| id)
+                .unwrap_or(TransportId::PRIMARY);
+            let active_tx_echo = self
+                .peer_reported_active_tx
+                .get(&adj.peer_id)
+                .copied()
+                .unwrap_or(0)
+                .min(te_common::MAX_TRANSPORT_ID);
+            let mut metrics = Vec::new();
+            for tx in adj.resolved_transports() {
+                let key = (adj.peer_id, tx.id);
+                let sn = incoming
+                    .get(&key)
+                    .and_then(|s| s.snapshot(now_ns))
+                    .filter(|s| now_ns.saturating_sub(s.last_rx_ns) <= ttl_ns);
+                let iface_down = down_tx_ifaces.contains(&key);
+                let is_down = iface_down || sn.as_ref().is_none_or(|s| s.link_down);
+                let mtu_st = mtu_states.get(&key);
+                let mut flags = 0u16;
+                if is_down {
+                    flags |= EDGE_TX_FLAG_DOWN;
+                }
+                if mtu_st.is_some_and(|m| m.verified) {
+                    flags |= EDGE_TX_FLAG_MTU_VERIFIED;
+                }
+                if tx.id == cur_ref_id {
+                    flags |= EDGE_TX_FLAG_IS_REF;
+                }
+                let delta_ms = if tx.id.is_primary() {
+                    0.0
+                } else {
+                    self.delta_ewma_ms.get(&key).copied().unwrap_or(0.0)
+                };
+                let delta_ns = (delta_ms * 1_000_000.0).round() as i64;
+                metrics.push(EdgeTransportMetric {
+                    tx_id: tx.id.get(),
+                    flags,
+                    delta_ns_vs_ref: delta_ns,
+                    jitter_us: sn
+                        .as_ref()
+                        .map(|s| (s.jitter_ms * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32)
+                        .unwrap_or(0),
+                    loss_short_ppm: sn
+                        .as_ref()
+                        .map(|s| {
+                            (s.loss_short * 1_000_000.0)
+                                .round()
+                                .clamp(0.0, 1_000_000.0) as u32
+                        })
+                        .unwrap_or(1_000_000),
+                    loss_long_ppm: sn
+                        .as_ref()
+                        .map(|s| {
+                            (s.loss_long * 1_000_000.0)
+                                .round()
+                                .clamp(0.0, 1_000_000.0) as u32
+                        })
+                        .unwrap_or(1_000_000),
+                    effective_mtu: mtu_st.map(|m| m.effective_mtu).unwrap_or(1280),
+                });
+            }
+            if !metrics.is_empty() {
+                entries.push(EdgeTransportEntry {
+                    peer_id: adj.peer_id,
+                    active_tx_echo,
+                    transports: metrics,
+                });
+            }
+        }
+        entries
+    }
+}
+
+/// Capability-gated flood database for `MsgType 9 (EdgeTransport)` summaries.
+#[derive(Debug)]
+pub(crate) struct EdgeTransportDb {
+    db: FloodDb<NodeId, EdgeTransportEntry>,
+    out_seq: u64,
+}
+
+impl EdgeTransportDb {
+    pub(crate) fn new(ttl_s: u64) -> Self {
+        Self {
+            db: FloodDb::new(ttl_s, 1024),
+            out_seq: 0,
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now_raw_ns: i64) {
+        self.db.expire(now_raw_ns);
+    }
+
+    /// Accepts a verified `EdgeTransportPacket`. Returns `true` if at least one entry advanced state.
+    pub(crate) fn accept(&mut self, pkt: &EdgeTransportPacket, now_raw_ns: i64) -> bool {
+        let mut any_new = false;
+        for entry in &pkt.entries {
+            if self.db.accept(
+                pkt.origin,
+                entry.peer_id,
+                pkt.boot_epoch,
+                pkt.seq,
+                entry.clone(),
+                now_raw_ns,
+            ) {
+                any_new = true;
+            }
+        }
+        any_new
+    }
+
+    /// Returns receiver `peer_id`'s latest feedback for our outgoing edge `my_id -> peer_id`.
+    pub(crate) fn feedback_for_outgoing(
+        &self,
+        my_id: NodeId,
+        peer_id: NodeId,
+    ) -> Option<&EdgeTransportEntry> {
+        self.db.get(peer_id, &my_id)
+    }
+
+    /// Encodes local `EdgeTransportEntry` list into `<= 16`-entry authenticated packets.
+    pub(crate) fn build_outbound_packets(
+        &mut self,
+        origin: NodeId,
+        ttl: u8,
+        boot_epoch: u64,
+        my_auth_key: &[u8; 32],
+        entries: &[EdgeTransportEntry],
+    ) -> Vec<Vec<u8>> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for chunk in entries.chunks(MAX_EDGE_TRANSPORT_ENTRIES) {
+            self.out_seq += 1;
+            let pkt = EdgeTransportPacket {
+                origin,
+                ttl,
+                boot_epoch,
+                seq: self.out_seq,
+                entries: chunk.to_vec(),
+            };
+            if let Ok(wire) = encode_edge_transport_with_key(&pkt, my_auth_key) {
+                out.push(wire);
+            }
+        }
+        out
+    }
+
+    /// Builds CSPF active-transport adjustments for all edges where a multi-transport receiver
+    /// reports an active non-reference transport (never mutates `GaugeSolution`).
+    pub(crate) fn build_cspf_adjustments(
+        &self,
+        my_id: NodeId,
+        local_entries: &[EdgeTransportEntry],
+        local_active_outbound: &BTreeMap<NodeId, TransportId>,
+    ) -> BTreeMap<EdgeKey, EdgeTransportAdjustment> {
+        let mut out = BTreeMap::new();
+        // Remote edges (`peer_id -> origin`) from flooded EdgeTransport entries.
+        for (&(origin, sender), entry) in self.db.iter() {
+            let active_id = if sender == my_id {
+                local_active_outbound
+                    .get(&origin)
+                    .map(|t| t.get())
+                    .unwrap_or(entry.active_tx_echo)
+            } else {
+                entry.active_tx_echo
+            };
+            if active_id <= 1 {
+                continue;
+            }
+            if let Some(m) = entry.transports.iter().find(|t| t.tx_id == active_id) {
+                if (m.flags & EDGE_TX_FLAG_DOWN) == 0 {
+                    out.insert(
+                        EdgeKey::new(sender, origin),
+                        EdgeTransportAdjustment {
+                            delta_ms: m.delta_ns_vs_ref as f64 / 1_000_000.0,
+                            jitter_ms: m.jitter_us as f64 / 1000.0,
+                            loss_long: m.loss_long_ppm as f64 / 1_000_000.0,
+                        },
+                    );
+                }
+            }
+        }
+        // Local incoming edges (`peer_id -> my_id`).
+        for entry in local_entries {
+            if entry.active_tx_echo <= 1 {
+                continue;
+            }
+            if let Some(m) = entry.transports.iter().find(|t| t.tx_id == entry.active_tx_echo) {
+                if (m.flags & EDGE_TX_FLAG_DOWN) == 0 {
+                    out.insert(
+                        EdgeKey::new(entry.peer_id, my_id),
+                        EdgeTransportAdjustment {
+                            delta_ms: m.delta_ns_vs_ref as f64 / 1_000_000.0,
+                            jitter_ms: m.jitter_us as f64 / 1000.0,
+                            loss_long: m.loss_long_ppm as f64 / 1_000_000.0,
+                        },
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns active delta (ms) for our outgoing edge `my_id -> peer_id` for Flex `EdgeAttr` folding.
+    pub(crate) fn active_outgoing_delta_ms(
+        &self,
+        my_id: NodeId,
+        peer_id: NodeId,
+        active_tx: TransportId,
+    ) -> f64 {
+        if active_tx.is_primary() {
+            return 0.0;
+        }
+        self.feedback_for_outgoing(my_id, peer_id)
+            .and_then(|e| e.transports.iter().find(|t| t.tx_id == active_tx.get()))
+            .filter(|m| (m.flags & EDGE_TX_FLAG_DOWN) == 0)
+            .map(|m| m.delta_ns_vs_ref as f64 / 1_000_000.0)
+            .unwrap_or(0.0)
+    }
+}
+
+/// Returns whether peer `peer_id` advertises `LSA_CAP_MULTI_TRANSPORT` in its active `EdgeLsa`.
+/// Used to gate all `MsgType 9 (EdgeTransport)` TX/forwarding so `v0.3.x` peers never log false
+/// `auth_failures`.
+pub(crate) fn peer_supports_multi_transport(lsa_db: &LsaDb, peer_id: NodeId) -> bool {
+    (lsa_db.origin_caps(peer_id) & LSA_CAP_MULTI_TRANSPORT) != 0
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransportSelectorConfig {
+    pub(crate) abs_hysteresis_ms: f64,
+    pub(crate) rtt_pct_hysteresis: f64,
+    pub(crate) confirm_ticks: u32,
+    pub(crate) min_hold_s: u64,
+    pub(crate) max_hold_s: u64,
+    pub(crate) decay_s: u64,
+    pub(crate) max_switches_per_hour: usize,
+}
+
+impl TransportSelectorConfig {
+    pub(crate) fn from_agent_config(cfg: &AgentConfig) -> Self {
+        Self {
+            abs_hysteresis_ms: cfg.hysteresis_abs_ms,
+            rtt_pct_hysteresis: cfg.hysteresis_rtt_pct,
+            confirm_ticks: cfg.confirm_ticks,
+            min_hold_s: cfg.min_hold_s,
+            max_hold_s: cfg.max_hold_s,
+            decay_s: cfg.decay_s,
+            max_switches_per_hour: DEFAULT_MAX_TRANSPORT_SWITCHES_PER_HOUR,
+        }
+    }
+}
+
+/// Candidate input for one outbound transport evaluated by `TransportSelector`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransportCandidateInput {
+    pub(crate) id: TransportId,
+    pub(crate) delta_ms_vs_ref: f64,
+    pub(crate) jitter_ms: f64,
+    pub(crate) loss_short: f64,
+    pub(crate) bias_ms: f64,
+    pub(crate) local_down: bool,
+    pub(crate) remote_down: bool,
+    pub(crate) mtu_verified: bool,
+}
+
+impl TransportCandidateInput {
+    /// Clock-free Color-10-shaped relative cost:
+    /// `delta_ms + 0.25 * jitter_ms + (loss_short * 100) * 10 ms + bias_ms`.
+    pub(crate) fn score_ms(&self) -> f64 {
+        self.delta_ms_vs_ref + 0.25 * self.jitter_ms + (self.loss_short * 100.0) * 10.0 + self.bias_ms
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        !self.local_down && !self.remote_down
+    }
+
+    pub(crate) fn is_eligible(&self) -> bool {
+        self.is_healthy() && (self.mtu_verified || self.id.is_primary())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TransportProposal {
+    NoChange,
+    Switch {
+        from: TransportId,
+        to: TransportId,
+        reason: &'static str,
+        is_failover: bool,
+        improvement_ms: f64,
+    },
+}
+
+/// Per-peer 2PC damped outbound transport selector.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerTransportSelector {
+    cfg: TransportSelectorConfig,
+    pub(crate) committed: TransportId,
+    pending: Option<(TransportId, u32)>,
+    last_switch_s: Option<u64>,
+    current_hold_s: u64,
+    last_decay_s: u64,
+    switch_timestamps_s: VecDeque<u64>,
+    pub(crate) total_switches: u64,
+    pub(crate) last_reason: &'static str,
+}
+
+impl PeerTransportSelector {
+    pub(crate) fn new(cfg: TransportSelectorConfig) -> Self {
+        let min_h = cfg.min_hold_s;
+        Self {
+            cfg,
+            committed: TransportId::PRIMARY,
+            pending: None,
+            last_switch_s: None,
+            current_hold_s: min_h,
+            last_decay_s: 0,
+            switch_timestamps_s: VecDeque::new(),
+            total_switches: 0,
+            last_reason: "initial",
+        }
+    }
+
+    /// Evaluates candidates and proposes a switch without mutating `committed` (2PC contract).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose(
+        &mut self,
+        now_s: u64,
+        mode: TransportMode,
+        ref_delay_ms: f64,
+        mismatch_fallback: bool,
+        plr_frozen: bool,
+        candidates: &[TransportCandidateInput],
+    ) -> TransportProposal {
+        if mode == TransportMode::PrimaryOnly || mismatch_fallback {
+            self.pending = None;
+            if self.committed != TransportId::PRIMARY {
+                return TransportProposal::Switch {
+                    from: self.committed,
+                    to: TransportId::PRIMARY,
+                    reason: if mismatch_fallback {
+                        "transport_mismatch_fallback"
+                    } else {
+                        "primary_only_mode"
+                    },
+                    is_failover: true,
+                    improvement_ms: 0.0,
+                };
+            }
+            return TransportProposal::NoChange;
+        }
+        if plr_frozen || candidates.is_empty() {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        }
+
+        // Decay hold-down stepwise while quiet.
+        if self.last_decay_s == 0 {
+            self.last_decay_s = now_s;
+        } else if now_s.saturating_sub(self.last_decay_s) >= self.cfg.decay_s {
+            self.current_hold_s = (self.current_hold_s / 2).max(self.cfg.min_hold_s);
+            self.last_decay_s = now_s;
+        }
+
+        // Prune rolling 1-hour switch budget window.
+        let cutoff = now_s.saturating_sub(3600);
+        while self
+            .switch_timestamps_s
+            .front()
+            .is_some_and(|&ts| ts < cutoff)
+        {
+            self.switch_timestamps_s.pop_front();
+        }
+
+        let active = candidates.iter().find(|c| c.id == self.committed);
+        let best_eligible = candidates
+            .iter()
+            .filter(|c| c.is_eligible())
+            .min_by(|a, b| {
+                a.score_ms()
+                    .total_cmp(&b.score_ms())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+        let Some(best) = best_eligible else {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        };
+
+        let active_dead = active.is_none_or(|a| !a.is_healthy());
+        let active_severely_degraded = active.is_some_and(|a| {
+            a.loss_short >= 0.05 && best.loss_short <= a.loss_short * 0.5 && best.id != a.id
+        });
+
+        // Fast failover path: bypasses hold-down and confirm ticks.
+        if (active_dead || active_severely_degraded) && best.id != self.committed {
+            self.pending = None;
+            let imp = active.map(|a| a.score_ms() - best.score_ms()).unwrap_or(0.0);
+            return TransportProposal::Switch {
+                from: self.committed,
+                to: best.id,
+                reason: if active_dead {
+                    "transport_failover"
+                } else {
+                    "transport_degraded_failover"
+                },
+                is_failover: true,
+                improvement_ms: imp,
+            };
+        }
+
+        if mode == TransportMode::Failover {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        }
+
+        // Performance optimization path (PerDirection only): hold-down + hourly budget + confirm ticks.
+        if best.id == self.committed {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        }
+        let Some(act) = active else {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        };
+        if let Some(last_s) = self.last_switch_s {
+            if now_s.saturating_sub(last_s) < self.current_hold_s {
+                self.pending = None;
+                return TransportProposal::NoChange;
+            }
+        }
+        if self.switch_timestamps_s.len() >= self.cfg.max_switches_per_hour {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        }
+
+        let improvement = act.score_ms() - best.score_ms();
+        let threshold = self
+            .cfg
+            .abs_hysteresis_ms
+            .max(self.cfg.rtt_pct_hysteresis * ref_delay_ms.max(1.0));
+        if improvement < threshold {
+            self.pending = None;
+            return TransportProposal::NoChange;
+        }
+
+        let streak = match self.pending {
+            Some((pid, cnt)) if pid == best.id => cnt.saturating_add(1),
+            _ => 1,
+        };
+        if streak >= self.cfg.confirm_ticks {
+            self.pending = None;
+            TransportProposal::Switch {
+                from: self.committed,
+                to: best.id,
+                reason: "transport_optimize",
+                is_failover: false,
+                improvement_ms: improvement,
+            }
+        } else {
+            self.pending = Some((best.id, streak));
+            TransportProposal::NoChange
+        }
+    }
+
+    /// Commits a switch strictly after 2PC dataplane verification succeeds (or in shadow planner).
+    pub(crate) fn commit_switch(
+        &mut self,
+        now_s: u64,
+        to: TransportId,
+        is_failover: bool,
+        reason: &'static str,
+    ) {
+        if let Some(prev_s) = self.last_switch_s {
+            if !is_failover && now_s.saturating_sub(prev_s) < self.current_hold_s.saturating_mul(2)
+            {
+                self.current_hold_s = self
+                    .current_hold_s
+                    .saturating_mul(2)
+                    .min(self.cfg.max_hold_s);
+            }
+        } else {
+            self.current_hold_s = self.cfg.min_hold_s;
+        }
+        self.committed = to;
+        self.pending = None;
+        self.last_switch_s = Some(now_s);
+        self.last_decay_s = now_s;
+        self.switch_timestamps_s.push_back(now_s);
+        self.total_switches += 1;
+        self.last_reason = reason;
+    }
+}
+
+/// Builds `TransportCandidateInput`s for outbound peer `adj` using receiver `EdgeTransportDb`
+/// feedback combined with local interface/silent/MTU state.
+pub(crate) fn build_outbound_candidates(
+    my_id: NodeId,
+    adj: &AdjConfig,
+    edge_tx_db: &EdgeTransportDb,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+) -> Vec<TransportCandidateInput> {
+    let feedback = edge_tx_db.feedback_for_outgoing(my_id, adj.peer_id);
+    let mut out = Vec::new();
+    for tx in adj.resolved_transports() {
+        let key = (adj.peer_id, tx.id);
+        let local_iface_down = down_tx_ifaces.contains(&key);
+        let local_silent = incoming.get(&key).is_some_and(|s| s.link_down);
+        let local_mtu_ok = mtu_states.get(&key).is_some_and(|m| m.verified);
+        let fb = feedback.and_then(|e| e.transports.iter().find(|m| m.tx_id == tx.id.get()));
+        let (delta_ms, jitter_ms, loss_short, remote_down, remote_mtu_ok) = match fb {
+            Some(m) => (
+                m.delta_ns_vs_ref as f64 / 1_000_000.0,
+                m.jitter_us as f64 / 1000.0,
+                m.loss_short_ppm as f64 / 1_000_000.0,
+                (m.flags & EDGE_TX_FLAG_DOWN) != 0,
+                (m.flags & EDGE_TX_FLAG_MTU_VERIFIED) != 0,
+            ),
+            None => (0.0, 0.0, 0.0, !tx.id.is_primary(), tx.id.is_primary()),
+        };
+        out.push(TransportCandidateInput {
+            id: tx.id,
+            delta_ms_vs_ref: delta_ms,
+            jitter_ms,
+            loss_short,
+            bias_ms: tx.bias_ms,
+            local_down: local_iface_down || local_silent,
+            remote_down,
+            mtu_verified: local_mtu_ok && (remote_mtu_ok || feedback.is_none()),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use te_common::{NatRole, TransportConfig, TransportMode, UnderlayFamily};
+    use te_common::{EdgeLsaPacket, NatRole, TransportConfig, UnderlayFamily};
 
     fn mk_dual_adj() -> AdjConfig {
         AdjConfig {
@@ -267,12 +965,20 @@ mod tests {
         }
     }
 
+    fn mk_sel_cfg() -> TransportSelectorConfig {
+        TransportSelectorConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.10,
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            decay_s: 300,
+            max_switches_per_hour: 4,
+        }
+    }
+
     #[test]
     fn clock_offset_cancels_in_delta_and_asymmetry_divergence() {
-        // True delays: ref (v4) = 20 ms A->B, 20 ms B->A (RTT 40 ms);
-        //              tx2 (v6) = 15 ms A->B, 25 ms B->A (RTT 40 ms).
-        // Exact delta(v6 - v4) A->B = -5.0 ms.
-        // Exact asymmetry divergence = [(20 - 20) - (15 - 25)] / 2 = +5.0 ms.
         for &clock_offset_ms in &[-50_000i64, -123, 0, 777, 9_876_543] {
             let theta_ns = clock_offset_ms * 1_000_000;
             let r_ab_ref = 20_000_000 + theta_ns;
@@ -298,6 +1004,238 @@ mod tests {
     }
 
     #[test]
+    fn property_selector_ranking_is_invariant_to_clock_offset_and_500ppm_drift() {
+        // 50 pseudo-random (theta, drift_ppm <= 500) scenarios:
+        // True delays: v4 = 25 ms, v6 = 18 ms (delta = -7 ms), stagger dt = 50 ms.
+        // Max drift residual at 500 ppm * 50 ms = 0.025 ms << 3.0 ms hysteresis.
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let mut seed = 0x5EED_1234_u64;
+        for _ in 0..50 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let theta_ns = ((seed >> 16) as i64) - (1i64 << 47);
+            let drift_ppm = ((seed & 0x3FF) as i64 % 1001) - 500; // [-500, +500] ppm
+            let stagger_s = 0.050;
+            let drift_ns = ((drift_ppm as f64) * 1e-6 * stagger_s * 1e9).round() as i64;
+
+            let r_v4 = 25_000_000 + theta_ns;
+            let r_v6 = 18_000_000 + theta_ns + drift_ns;
+            let mut trk = TransportMeasurementTracker::default();
+            let delta = trk.update_delta_ms(NodeId::new(2).unwrap(), t2, r_v4, r_v6, 1.0);
+
+            let cands = [
+                TransportCandidateInput {
+                    id: t1,
+                    delta_ms_vs_ref: 0.0,
+                    jitter_ms: 0.2,
+                    loss_short: 0.0,
+                    bias_ms: 0.0,
+                    local_down: false,
+                    remote_down: false,
+                    mtu_verified: true,
+                },
+                TransportCandidateInput {
+                    id: t2,
+                    delta_ms_vs_ref: delta,
+                    jitter_ms: 0.2,
+                    loss_short: 0.0,
+                    bias_ms: 0.0,
+                    local_down: false,
+                    remote_down: false,
+                    mtu_verified: true,
+                },
+            ];
+            let mut sel = PeerTransportSelector::new(mk_sel_cfg());
+            assert_eq!(
+                sel.propose(10, TransportMode::PerDirection, 25.0, false, false, &cands),
+                TransportProposal::NoChange
+            );
+            assert_eq!(
+                sel.propose(11, TransportMode::PerDirection, 25.0, false, false, &cands),
+                TransportProposal::NoChange
+            );
+            match sel.propose(12, TransportMode::PerDirection, 25.0, false, false, &cands) {
+                TransportProposal::Switch { to, is_failover, .. } => {
+                    assert_eq!(to, t2);
+                    assert!(!is_failover);
+                }
+                other => panic!("expected switch to t2, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reference_splicing_preserves_continuous_gauge_offset_on_primary_failure() {
+        let adj = mk_dual_adj();
+        let pid = adj.peer_id;
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let theta_ns = 123_456_000_000i64; // +123.456 s clock offset
+        let mut incoming = BTreeMap::new();
+        let mut s1 = IncomingEdgeStats::new(0.5, 100);
+        let mut s2 = IncomingEdgeStats::new(0.5, 100);
+        let base_t = 10_000_000_000i64;
+        // Feed primary (20 ms + theta) and secondary (15 ms + theta) -> delta = -5 ms.
+        for i in 1u64..=5 {
+            let tx = base_t + (i as i64) * 100_000_000;
+            s1.record_probe(1, i, tx, tx + 20_000_000 + theta_ns, 1, 0, 0, 0);
+            s2.record_probe(1, i, tx, tx + 15_000_000 + theta_ns, 1, 0, 0, 0);
+        }
+        let now_ns = base_t + 600_000_000;
+        s1.tick_1s(now_ns);
+        s2.tick_1s(now_ns);
+        incoming.insert((pid, t1), s1);
+        incoming.insert((pid, t2), s2);
+
+        let mut trk = TransportMeasurementTracker::default();
+        let sn1 = incoming[&(pid, t1)].snapshot(now_ns).unwrap();
+        let sn2 = incoming[&(pid, t2)].snapshot(now_ns).unwrap();
+        let delta = trk.update_delta_ms(pid, t2, sn1.raw_offset_ns, sn2.raw_offset_ns, 1.0);
+        assert!((delta - (-5.0)).abs() < 1e-6);
+
+        let down_empty = BTreeSet::new();
+        let r0 = trk
+            .resolve_reference_snapshot(&adj, &incoming, &down_empty, now_ns, 10_000_000_000)
+            .unwrap();
+        assert_eq!(r0.ref_tx, t1);
+        assert_eq!(r0.snapshot.raw_offset_ns, 20_000_000 + theta_ns);
+
+        // Now primary carrier fails -> splice onto t2 with +5 ms shift so gauge offset stays 20 ms + theta!
+        let down_pri = BTreeSet::from([(pid, t1)]);
+        let r1 = trk
+            .resolve_reference_snapshot(&adj, &incoming, &down_pri, now_ns, 10_000_000_000)
+            .unwrap();
+        assert_eq!(r1.ref_tx, t2);
+        assert!(r1.splice_event.is_some());
+        assert_eq!(trk.reference_splice_total, 1);
+        assert_eq!(r1.snapshot.raw_offset_ns, 20_000_000 + theta_ns);
+
+        // Primary recovers -> cleanly unsplices back to t1.
+        let r2 = trk
+            .resolve_reference_snapshot(&adj, &incoming, &down_empty, now_ns, 10_000_000_000)
+            .unwrap();
+        assert_eq!(r2.ref_tx, t1);
+        assert!(r2.splice_event.is_some());
+        assert_eq!(trk.reference_splice_total, 2);
+    }
+
+    #[test]
+    fn selector_damping_hourly_budget_fast_failover_and_mismatch_fallback() {
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let mut cfg = mk_sel_cfg();
+        cfg.confirm_ticks = 1;
+        cfg.min_hold_s = 10;
+        cfg.max_switches_per_hour = 2;
+        let mut sel = PeerTransportSelector::new(cfg);
+
+        let v6_faster = [
+            TransportCandidateInput {
+                id: t1,
+                delta_ms_vs_ref: 0.0,
+                jitter_ms: 0.0,
+                loss_short: 0.0,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+            TransportCandidateInput {
+                id: t2,
+                delta_ms_vs_ref: -6.0,
+                jitter_ms: 0.0,
+                loss_short: 0.0,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+        ];
+        // Switch 1 at t=100 (t1 -> t2)
+        let p1 = sel.propose(100, TransportMode::PerDirection, 20.0, false, false, &v6_faster);
+        assert!(matches!(p1, TransportProposal::Switch { to, .. } if to == t2));
+        sel.commit_switch(100, t2, false, "transport_optimize");
+
+        // During hold (t=105), performance switch back to t1 is blocked
+        let v4_faster = [
+            v6_faster[0],
+            TransportCandidateInput {
+                delta_ms_vs_ref: 6.0,
+                ..v6_faster[1]
+            },
+        ];
+        assert_eq!(
+            sel.propose(105, TransportMode::PerDirection, 20.0, false, false, &v4_faster),
+            TransportProposal::NoChange
+        );
+
+        // After hold expires (t=111), switch 2 commits and hold doubles to 20s
+        let p2 = sel.propose(111, TransportMode::PerDirection, 20.0, false, false, &v4_faster);
+        assert!(matches!(p2, TransportProposal::Switch { to, .. } if to == t1));
+        sel.commit_switch(111, t1, false, "transport_optimize");
+
+        // Hourly budget (2/2 exhausted) blocks 3rd performance switch even after hold expires
+        assert_eq!(
+            sel.propose(200, TransportMode::PerDirection, 20.0, false, false, &v6_faster),
+            TransportProposal::NoChange
+        );
+
+        // Fast failover STILL bypasses both hold and hourly budget when active dies!
+        let pri_dead = [
+            TransportCandidateInput {
+                local_down: true,
+                ..v6_faster[0]
+            },
+            v6_faster[1],
+        ];
+        let pf = sel.propose(201, TransportMode::PerDirection, 20.0, false, false, &pri_dead);
+        assert!(matches!(pf, TransportProposal::Switch { to, is_failover: true, .. } if to == t2));
+        sel.commit_switch(201, t2, true, "transport_failover");
+
+        // Wire mismatch forces fail-closed fallback to PRIMARY!
+        let pm = sel.propose(202, TransportMode::PerDirection, 20.0, true, false, &v6_faster);
+        assert!(matches!(pm, TransportProposal::Switch { to, is_failover: true, .. } if to == t1));
+    }
+
+    #[test]
+    fn mixed_version_capability_gate_blocks_v03_peers() {
+        let mut lsa_db = LsaDb::new(10);
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        // Peer 2 is v0.3 (no LSA_CAP_MULTI_TRANSPORT), Peer 3 is v0.4.
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: te_common::LSA_CAP_FLEX_ALGO | te_common::LSA_CAP_WG_NAT,
+                entries: vec![],
+            },
+            0,
+        );
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n3,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: te_common::LSA_CAP_FLEX_ALGO
+                    | te_common::LSA_CAP_WG_NAT
+                    | LSA_CAP_MULTI_TRANSPORT,
+                entries: vec![],
+            },
+            0,
+        );
+        assert!(!peer_supports_multi_transport(&lsa_db, n2));
+        assert!(peer_supports_multi_transport(&lsa_db, n3));
+    }
+
+    #[test]
     fn monotonic_min_mtu_excludes_unverified_and_prevents_flap_oscillation() {
         let adj = mk_dual_adj();
         let pid = adj.peer_id;
@@ -308,20 +1246,16 @@ mod tests {
         mtus.insert((pid, t2), MtuState::new(1400));
 
         let mut trk = TransportMeasurementTracker::default();
-        // Neither verified -> conservative 1280
         assert_eq!(trk.effective_logical_mtu(&adj, &mtus), (1280, false));
 
-        // Primary verifies at 1420, t2 still unverified -> logical MTU is 1420 (not dragged to 1280)
         mtus.get_mut(&(pid, t1)).unwrap().verified = true;
         mtus.get_mut(&(pid, t1)).unwrap().effective_mtu = 1420;
         assert_eq!(trk.effective_logical_mtu(&adj, &mtus), (1420, true));
 
-        // t2 verifies at 1400 -> logical MTU drops cleanly to min(1420, 1400) = 1400
         mtus.get_mut(&(pid, t2)).unwrap().verified = true;
         mtus.get_mut(&(pid, t2)).unwrap().effective_mtu = 1400;
         assert_eq!(trk.effective_logical_mtu(&adj, &mtus), (1400, true));
 
-        // t2 later flaps unverified -> logical MTU stays pinned at 1400 (no RTAX_MTU cascade!)
         mtus.get_mut(&(pid, t2)).unwrap().verified = false;
         mtus.get_mut(&(pid, t2)).unwrap().effective_mtu = 1280;
         assert_eq!(trk.effective_logical_mtu(&adj, &mtus), (1400, true));
@@ -329,20 +1263,21 @@ mod tests {
 
     #[test]
     fn residual_capacity_sums_across_transports_and_respects_active_cap() {
-        let adj = mk_dual_adj(); // shared=300, tx2=200
+        let adj = mk_dual_adj();
         let mut rx = BTreeMap::new();
         rx.insert("wg-sjc-4".to_string(), 100.0);
         rx.insert("wg-sjc-6".to_string(), 80.0);
-        // Shared residual = 300 - 180 = 120; active=tx2 residual = 200 - 80 = 120
-        assert!((residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 120.0).abs() < 1e-6);
-
+        assert!(
+            (residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 120.0).abs() < 1e-6
+        );
         rx.insert("wg-sjc-6".to_string(), 150.0);
-        // Shared residual = 300 - 250 = 50; active=tx2 residual = 200 - 150 = 50
-        assert!((residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 50.0).abs() < 1e-6);
-
+        assert!(
+            (residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 50.0).abs() < 1e-6
+        );
         rx.insert("wg-sjc-4".to_string(), 10.0);
         rx.insert("wg-sjc-6".to_string(), 170.0);
-        // Shared residual = 300 - 180 = 120; active=tx2 residual = 200 - 170 = 30 -> min = 30
-        assert!((residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 30.0).abs() < 1e-6);
+        assert!(
+            (residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 30.0).abs() < 1e-6
+        );
     }
 }
