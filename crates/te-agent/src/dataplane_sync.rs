@@ -4,11 +4,130 @@ use crate::netns_io::now_unix_ms;
 use crate::shipper::EventShipperHandle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
-use te_common::{AbstractPath, AgentConfig, ObjectiveKind, TeEvent};
-use te_dataplane::{
-    create_backend, format_v6_block_32, BackendContext, DesiredRoute, NetnsRouteProgrammer,
-    ObservedRoute, ObservedRule, ObservedV6Route, RouteKey, RouteKeyV6, AF_INET6_NL, AF_INET_NL,
+use te_common::{
+    AbstractPath, AdjConfig, AgentConfig, NodeId, ObjectiveKind, ResolvedTransport, TeEvent,
+    TransportMode,
 };
+use te_dataplane::{
+    create_backend, format_v6_block_32, BackendContext, DesiredRoute, DesiredV6Route, EncapSpecV6,
+    NetnsRouteProgrammer, NexthopV6Spec, ObservedRoute, ObservedRule, ObservedV6Route,
+    RouteActionV6, RouteKey, RouteKeyV6, AF_INET6_NL, AF_INET_NL,
+};
+
+/// Deterministic, non-colliding per-peer IPv6 nexthop ID scoped to `proto` (`16..=255`).
+pub(crate) const fn peer_nexthop_id(proto: u8, peer_id: NodeId) -> u32 {
+    ((proto as u32) << 16) | (peer_id.get() as u32)
+}
+
+/// Resolves the optional IPv6 gateway for a per-peer nexthop: attaches `remote_addr6` only when
+/// `local_addr6` is also configured (indicating an on-link `/64` subnet such as Ethernet veth or
+/// dual-addressed WireGuard); otherwise uses a device-only IPv6 nexthop (`gateway = None`).
+pub(crate) fn transport_nexthop_gateway(tx: &ResolvedTransport) -> Option<Ipv6Addr> {
+    if tx.local_addr6.is_some() {
+        tx.remote_addr6.filter(|ip| !ip.is_unicast_link_local())
+    } else {
+        None
+    }
+}
+
+/// Builds the main-table (`table 254`, `proto = cfg.route_proto`, `metric 512`) `/48` locator
+/// override routes referencing per-peer nexthop `nh_id`, layered above untouched `proto 4`
+/// (`metric 1024`) primary fallbacks.
+pub(crate) fn build_main_transport_override_routes(
+    cfg: &AgentConfig,
+    peer_id: NodeId,
+    nh_id: u32,
+) -> Result<Vec<DesiredV6Route>, String> {
+    let mut routes = Vec::with_capacity(2);
+    for pfx in [&cfg.usid_prefix, &cfg.full_prefix] {
+        let pfx_norm = pfx.trim_end_matches(':');
+        let dst: Ipv6Addr = format!("{pfx_norm}:{:x}::", peer_id.get())
+            .parse()
+            .map_err(|e| format!("invalid peer locator {pfx_norm}:{:x}::: {e}", peer_id.get()))?;
+        routes.push(DesiredV6Route {
+            table_id: 254,
+            dst,
+            prefix_len: 48,
+            proto: cfg.route_proto,
+            action: RouteActionV6::Unicast,
+            oif_name: None,
+            gateway: None,
+            mtu: None,
+            metric: Some(512),
+            nexthop_id: Some(nh_id),
+            encap: EncapSpecV6::None,
+        });
+    }
+    Ok(routes)
+}
+
+/// Atomically programs and 2PC-verifies per-peer IPv6 nexthops (`NLM_F_CREATE | NLM_F_REPLACE`,
+/// never delete+add) and main-table `metric 512` `/48` locator overrides for `adj -> target_tx`.
+/// Preserves untouched `proto 4 metric 1024` baseline locators at all times.
+pub(crate) fn apply_peer_transport_2pc(
+    programmer: &mut NetnsRouteProgrammer,
+    cfg: &AgentConfig,
+    adj: &AdjConfig,
+    target_tx: &ResolvedTransport,
+) -> Result<(), String> {
+    let gw = transport_nexthop_gateway(target_tx);
+    let main_nh = NexthopV6Spec {
+        id: peer_nexthop_id(cfg.route_proto, adj.peer_id),
+        proto: cfg.route_proto,
+        oif_name: target_tx.iface.clone(),
+        gateway: gw,
+    };
+    programmer.install_nexthop_v6(&main_nh)?;
+    programmer.verify_nexthop_v6(&main_nh)?;
+
+    let overrides = build_main_transport_override_routes(cfg, adj.peer_id, main_nh.id)?;
+    for r in &overrides {
+        programmer.install_v6_route(r)?;
+        programmer.verify_v6_route(r)?;
+    }
+
+    for fa in &cfg.flex_algos {
+        let fa_nh = NexthopV6Spec {
+            id: peer_nexthop_id(fa.route_proto, adj.peer_id),
+            proto: fa.route_proto,
+            oif_name: target_tx.iface.clone(),
+            gateway: gw,
+        };
+        programmer.install_nexthop_v6(&fa_nh)?;
+        programmer.verify_nexthop_v6(&fa_nh)?;
+    }
+    Ok(())
+}
+
+/// Populates desired main-table `/48` locator overrides and per-peer nexthop IDs for all
+/// active multi-transport adjacencies so startup orphan reconciliation preserves them while
+/// still pruning stale peers' routes and nexthops.
+pub(crate) fn populate_multi_transport_desired_spec(
+    cfg: &AgentConfig,
+    desired: &mut StartupDesiredSpec,
+) {
+    for adj in &cfg.probe.adjacencies {
+        if !adj.has_extra_transports() || adj.transport_mode == TransportMode::PrimaryOnly {
+            continue;
+        }
+        let main_nh = peer_nexthop_id(cfg.route_proto, adj.peer_id);
+        desired.nexthops.insert((cfg.route_proto, main_nh));
+        if let Ok(routes) = build_main_transport_override_routes(cfg, adj.peer_id, main_nh) {
+            for r in routes {
+                desired.v6_main_routes.insert(RouteKeyV6 {
+                    table_id: r.table_id,
+                    dst: r.dst,
+                    prefix_len: r.prefix_len,
+                });
+            }
+        }
+        for fa in &cfg.flex_algos {
+            desired
+                .nexthops
+                .insert((fa.route_proto, peer_nexthop_id(fa.route_proto, adj.peer_id)));
+        }
+    }
+}
 
 pub(crate) fn ensure_neighbor_locators(programmer: &mut NetnsRouteProgrammer, cfg: &AgentConfig) -> u64 {
     if !cfg.manage_locator_routes {
@@ -344,6 +463,8 @@ pub(crate) struct StartupDesiredSpec {
     pub(crate) v6_main_rules: BTreeSet<(u32, u32, Ipv6Addr, u8)>,
     /// Per Flex-Algo `proto -> (priority, table_id, dst_v6, dst_len)`.
     pub(crate) v6_flex_rules: BTreeMap<u8, (u32, u32, Ipv6Addr, u8)>,
+    /// Desired protocol-owned nexthops `(proto, nh_id)` preserved across startup reconciliation.
+    pub(crate) nexthops: BTreeSet<(u8, u32)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -479,7 +600,9 @@ pub(crate) fn compute_orphan_plan(
     }
     for (proto, ids) in &snap.nexthops {
         for &id in ids {
-            plan.nexthops.push((*proto, id));
+            if !desired.nexthops.contains(&(*proto, id)) {
+                plan.nexthops.push((*proto, id));
+            }
         }
     }
     plan
@@ -682,5 +805,14 @@ mod tests {
         desired.manage_fwmark_rules = false;
         let plan_no_fw = compute_orphan_plan(&snap, &desired);
         assert_eq!(plan_no_fw.rules.len(), 2);
+
+        // Multi-transport desired nexthops are preserved while stale nexthops are pruned.
+        let keep_nh = peer_nexthop_id(199, NodeId::new(2).unwrap());
+        let stale_nh = peer_nexthop_id(199, NodeId::new(9).unwrap());
+        snap.nexthops.push((199, vec![keep_nh, stale_nh]));
+        desired.nexthops.insert((199, keep_nh));
+        let plan_nh = compute_orphan_plan(&snap, &desired);
+        assert!(plan_nh.nexthops.contains(&(199, stale_nh)));
+        assert!(!plan_nh.nexthops.contains(&(199, keep_nh)));
     }
 }

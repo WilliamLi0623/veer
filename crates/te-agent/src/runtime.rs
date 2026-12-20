@@ -9,9 +9,9 @@ use crate::compute::{
     SbfdSessionPlan, UrgentLsaDamp,
 };
 use crate::dataplane_sync::{
-    apply_failovers_batch_2pc, build_flex_desired_rules, compile_policy_route,
-    ensure_neighbor_locators, reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot,
-    StartupDesiredSpec,
+    apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
+    compile_policy_route, ensure_neighbor_locators, populate_multi_transport_desired_spec,
+    reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::netns_io::{
@@ -26,10 +26,11 @@ use crate::sbfd::{
     open_sbfd_tx_pair_in_netns, recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts, SbfdKey,
     SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
 };
-use crate::shipper::spawn_event_shipper;
+use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
     build_outbound_candidates, peer_supports_multi_transport, residual_capacity_mbps,
-    EdgeTransportDb, TransportMeasurementTracker,
+    EdgeTransportDb, PeerTransportSelector, TransportMeasurementTracker, TransportProposal,
+    TransportSelectorConfig,
 };
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -41,8 +42,9 @@ use std::time::{Duration, Instant};
 use te_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
     AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    ObjectiveKind, ProbePacket, TeEvent, TransportId, LSA_CAP_FLEX_ALGO, LSA_CAP_MULTI_TRANSPORT,
-    LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
+    ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
+    LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    LSA_FLAG_MTU_VERIFIED,
 };
 use te_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
@@ -166,6 +168,136 @@ fn collect_link_down_plans(
         }
     }
     plans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_and_apply_live_transports(
+    programmer: &mut NetnsRouteProgrammer,
+    cfg: &AgentConfig,
+    live_tx_selectors: &mut BTreeMap<NodeId, PeerTransportSelector>,
+    live_tx_in_sync: &mut BTreeMap<NodeId, bool>,
+    active_outbound: &mut BTreeMap<NodeId, TransportId>,
+    edge_tx_db: &EdgeTransportDb,
+    tx_tracker: &TransportMeasurementTracker,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+    last_solution: Option<&GaugeSolution>,
+    plr_frozen: bool,
+    audit_now: bool,
+    mono_s: u64,
+    events: &mut VecDeque<TeEvent>,
+    shipper: &EventShipperHandle,
+    apply_errors: &mut u64,
+    events_gen: &mut u64,
+) {
+    for adj in &cfg.probe.adjacencies {
+        if !adj.has_extra_transports() || adj.transport_mode == TransportMode::PrimaryOnly {
+            continue;
+        }
+        let Some(sel) = live_tx_selectors.get_mut(&adj.peer_id) else {
+            continue;
+        };
+        let cands = build_outbound_candidates(
+            cfg.probe.node_id,
+            adj,
+            edge_tx_db,
+            incoming,
+            mtu_states,
+            down_tx_ifaces,
+        );
+        let ref_delay_ms = last_solution
+            .and_then(|s| s.edges.get(&EdgeKey::new(cfg.probe.node_id, adj.peer_id)))
+            .map(|e| e.delay_ms)
+            .unwrap_or(20.0);
+        let mismatch = tx_tracker.mismatch_peers.contains(&adj.peer_id);
+        match sel.propose(
+            mono_s,
+            adj.transport_mode,
+            ref_delay_ms,
+            mismatch,
+            plr_frozen,
+            &cands,
+        ) {
+            TransportProposal::Switch {
+                from,
+                to,
+                reason,
+                is_failover,
+                improvement_ms,
+            } => {
+                if let Some(target_tx) = adj.transport_by_id(to) {
+                    match apply_peer_transport_2pc(programmer, cfg, adj, &target_tx) {
+                        Ok(()) => {
+                            sel.commit_switch(mono_s, to, is_failover, reason);
+                            active_outbound.insert(adj.peer_id, to);
+                            live_tx_in_sync.insert(adj.peer_id, true);
+                            let from_iface = adj
+                                .transport_by_id(from)
+                                .map(|t| t.iface)
+                                .unwrap_or_else(|| adj.iface.clone());
+                            let ev = TeEvent {
+                                ts_unix_ms: now_unix_ms(),
+                                node: cfg.probe.node_name.clone(),
+                                policy: format!("peer:{}", adj.peer_name),
+                                color: 0,
+                                backend: cfg.default_backend.as_str().to_string(),
+                                reason: reason.to_string(),
+                                old_hops: vec![cfg.probe.node_id.get(), adj.peer_id.get()],
+                                new_hops: vec![cfg.probe.node_id.get(), adj.peer_id.get()],
+                                old_summary: format!("tx={from} ({from_iface})"),
+                                new_summary: format!(
+                                    "tx={to} ({}) gain={improvement_ms:.2}ms",
+                                    target_tx.iface
+                                ),
+                                old_cost_ms: Some(ref_delay_ms),
+                                new_cost_ms: (ref_delay_ms - improvement_ms).max(0.0),
+                            };
+                            eprintln!(
+                                "TRANSPORT_SWITCH peer={}({}) [{reason}]: tx {from} ({from_iface}) -> tx {to} ({}) gain={improvement_ms:.2}ms",
+                                adj.peer_name, adj.peer_id, target_tx.iface
+                            );
+                            shipper.try_ship(ev.clone());
+                            events.push_back(ev);
+                            while events.len() > 64 {
+                                events.pop_front();
+                            }
+                            *events_gen = events_gen.wrapping_add(1);
+                        }
+                        Err(e) => {
+                            *apply_errors += 1;
+                            live_tx_in_sync.insert(adj.peer_id, false);
+                            eprintln!(
+                                "WARN transport 2PC switch peer={}({}) tx {from}->{to} failed (not committed): {e}",
+                                adj.peer_name, adj.peer_id
+                            );
+                        }
+                    }
+                }
+            }
+            TransportProposal::NoChange => {
+                let in_sync = live_tx_in_sync.get(&adj.peer_id).copied().unwrap_or(false);
+                if audit_now || !in_sync {
+                    let cur_id = sel.committed;
+                    if let Some(cur_tx) = adj.transport_by_id(cur_id) {
+                        match apply_peer_transport_2pc(programmer, cfg, adj, &cur_tx) {
+                            Ok(()) => {
+                                live_tx_in_sync.insert(adj.peer_id, true);
+                            }
+                            Err(e) => {
+                                *apply_errors += 1;
+                                live_tx_in_sync.insert(adj.peer_id, false);
+                                eprintln!(
+                                    "WARN transport audit self-heal peer={}({}) tx={cur_id} failed: {e}",
+                                    adj.peer_name, adj.peer_id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn compute_silent_down_peers(
@@ -919,7 +1051,7 @@ pub(crate) fn run_agent(
     let mut desired_v6_main_rules = BTreeSet::new();
     desired_v6_main_rules.insert((100, 254, usid_block, 32));
     desired_v6_main_rules.insert((101, 254, full_block, 32));
-    let startup_desired = StartupDesiredSpec {
+    let mut startup_desired = StartupDesiredSpec {
         route_proto: cfg.route_proto,
         manage_fwmark_rules: cfg.manage_fwmark_rules,
         v4_routes: desired_keys,
@@ -927,7 +1059,9 @@ pub(crate) fn run_agent(
         v4_rules: desired_v4_rules,
         v6_main_rules: desired_v6_main_rules,
         v6_flex_rules: build_flex_desired_rules(&cfg),
+        nexthops: BTreeSet::new(),
     };
+    populate_multi_transport_desired_spec(&cfg, &mut startup_desired);
     eprintln!(
         "te-agent startup reconciliation: {} existing proto {} v4 routes, {} configured route keys",
         boot_snap.v4_routes.len(), cfg.route_proto, startup_desired.v4_routes.len()
@@ -1103,12 +1237,29 @@ pub(crate) fn run_agent(
         let mut tx_seq: BTreeMap<(NodeId, TransportId), u64> = BTreeMap::new();
         let mut down_tx_ifaces: BTreeSet<(NodeId, TransportId)> = BTreeSet::new();
         let mut tx_tracker = TransportMeasurementTracker::default();
-        let active_outbound: BTreeMap<NodeId, TransportId> = cfg
+        let mut active_outbound: BTreeMap<NodeId, TransportId> = cfg
             .probe
             .adjacencies
             .iter()
             .map(|a| (a.peer_id, TransportId::PRIMARY))
             .collect();
+        let sel_cfg = TransportSelectorConfig::from_agent_config(&cfg);
+        let mut live_tx_selectors: BTreeMap<NodeId, PeerTransportSelector> = BTreeMap::new();
+        let mut live_tx_in_sync: BTreeMap<NodeId, bool> = BTreeMap::new();
+        for adj in &cfg.probe.adjacencies {
+            if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
+                live_tx_selectors.insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
+                if allow_writes {
+                    let ok = adj
+                        .transport_by_id(TransportId::PRIMARY)
+                        .and_then(|tx| apply_peer_transport_2pc(&mut programmer, &cfg, adj, &tx).ok())
+                        .is_some();
+                    live_tx_in_sync.insert(adj.peer_id, ok);
+                } else {
+                    live_tx_in_sync.insert(adj.peer_id, false);
+                }
+            }
+        }
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
@@ -1547,12 +1698,24 @@ pub(crate) fn run_agent(
                         continue;
                     }
                     let prev_silent = silent_down_peers.clone();
+                    let mut any_tx_newly_silent = false;
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
                             if let Some(st) = incoming.get_mut(&(adj.peer_id, tx_cfg.id)) {
-                                st.check_silent_timeout(now_i, probe_silent_thr_ns);
+                                if st.check_silent_timeout(now_i, probe_silent_thr_ns) {
+                                    any_tx_newly_silent = true;
+                                }
                             }
                         }
+                    }
+                    if any_tx_newly_silent && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let mono_s = (now_i / 1_000_000_000).max(0) as u64;
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_ref(), false, false, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
                     }
                     silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
                     let newly_silent: Vec<NodeId> = silent_down_peers
@@ -1930,7 +2093,17 @@ pub(crate) fn run_agent(
                 } => {
                     // P0-2: Immediate RTMGRP_LINK event -> re-check watched interfaces right away!
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    let tx_link_changed = down_tx_now != down_tx_ifaces;
                     down_tx_ifaces = down_tx_now;
+                    if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_ref(), false, false, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
+                    }
                     if down_now != prev_down_peers {
                         let newly_down: Vec<NodeId> = down_now.iter().copied().filter(|pid| !prev_down_peers.contains(pid)).collect();
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
@@ -2000,7 +2173,17 @@ pub(crate) fn run_agent(
                 }
                 _ = link_watch_tick.tick() => {
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    let tx_link_changed = down_tx_now != down_tx_ifaces;
                     down_tx_ifaces = down_tx_now;
+                    if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_ref(), false, false, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
+                    }
                     if down_now != prev_down_peers {
                         let newly_down: Vec<NodeId> = down_now.iter().copied().filter(|pid| !prev_down_peers.contains(pid)).collect();
                         let newly_up: Vec<NodeId> = prev_down_peers.iter().copied().filter(|pid| !down_now.contains(pid)).collect();
@@ -2952,6 +3135,18 @@ pub(crate) fn run_agent(
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
 
+                    // v0.4.0 PR 3: Evaluate & atomically apply live per-peer IPv6 nexthop transport switches (2PC).
+                    if allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let plr_frozen = last_flex_snaps.iter().any(|s| s.plr_hold_active);
+                        let audit_now = startup_ticks.is_multiple_of(10);
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_ref(), plr_frozen, audit_now, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
+                    }
+
                     let mut latest_flex_plans = Vec::new();
                     if !cfg.flex_algos.is_empty() {
                         let mut outgoing_delay_us: BTreeMap<NodeId, i32> = BTreeMap::new();
@@ -2994,6 +3189,7 @@ pub(crate) fn run_agent(
                             &observations,
                             &indep_rtts,
                             &all_down_now,
+                            &active_outbound,
                             mono_s,
                         );
                         if allow_writes && !nf_frozen && !flex_plans.is_empty() {

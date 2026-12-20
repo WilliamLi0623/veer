@@ -2287,6 +2287,17 @@ mod imp {
 
         /// Dumps nexthop object IDs tagged with `nh_protocol == proto`.
         pub fn dump_nexthops_for_proto(&mut self, proto: u8) -> Result<Vec<u32>, String> {
+            Ok(self
+                .dump_nexthops_detailed_for_proto(proto)?
+                .into_keys()
+                .collect())
+        }
+
+        /// Dumps `(oif_index, gateway)` for all nexthop objects tagged with `nh_protocol == proto`.
+        pub fn dump_nexthops_detailed_for_proto(
+            &mut self,
+            proto: u8,
+        ) -> Result<BTreeMap<u32, (u32, Option<Ipv6Addr>)>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let body = [0u8; 8]; // struct nhmsg
@@ -2299,14 +2310,21 @@ mod imp {
             pkt.extend_from_slice(&0u32.to_ne_bytes());
             pkt.extend_from_slice(&body);
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-                return Ok(Vec::new());
+                return Err(format!(
+                    "RTM_GETNEXTHOP dump send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
-            let mut ids = Vec::new();
+            let mut out = BTreeMap::new();
             let mut buf = vec![0u8; 32768];
             for _ in 0..32 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
-                    break;
+                    let _ = self.reconnect();
+                    return Err(format!(
+                        "RTM_GETNEXTHOP dump recv failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let mut off = 0usize;
                 let tot = n as usize;
@@ -2326,10 +2344,26 @@ mod imp {
                         if mtype == RTM_NEWNEXTHOP && mlen >= 24 {
                             let nhm = &buf[off + 16..off + 24];
                             if nhm[2] == proto {
+                                let mut id = None;
+                                let mut oif = 0u32;
+                                let mut gw = None;
                                 for (t, v) in parse_nlas(&buf[off + 24..off + mlen]) {
-                                    if t == NHA_ID && v.len() == 4 {
-                                        ids.push(u32::from_ne_bytes(v.try_into().unwrap()));
+                                    match t {
+                                        NHA_ID if v.len() == 4 => {
+                                            id = Some(u32::from_ne_bytes(v.try_into().unwrap()));
+                                        }
+                                        NHA_OIF if v.len() == 4 => {
+                                            oif = u32::from_ne_bytes(v.try_into().unwrap());
+                                        }
+                                        NHA_GATEWAY if v.len() == 16 => {
+                                            let b: [u8; 16] = v.try_into().unwrap();
+                                            gw = Some(Ipv6Addr::from(b));
+                                        }
+                                        _ => {}
                                     }
+                                }
+                                if let Some(nh_id) = id {
+                                    out.insert(nh_id, (oif, gw));
                                 }
                             }
                         }
@@ -2340,7 +2374,39 @@ mod imp {
                     break;
                 }
             }
-            Ok(ids)
+            Ok(out)
+        }
+
+        /// Verifies via kernel read-back (2PC) that IPv6 nexthop `nh` exists with exact `proto`,
+        /// `oif`, and `gateway`.
+        pub fn verify_nexthop_v6(&mut self, nh: &NexthopV6Spec) -> Result<(), String> {
+            let expected_oif = match self.ifindex(&nh.oif_name) {
+                Ok(i) => i,
+                Err(_) => {
+                    self.refresh_if_indices()?;
+                    self.ifindex(&nh.oif_name)?
+                }
+            };
+            let obs = self.dump_nexthops_detailed_for_proto(nh.proto)?;
+            let Some(&(got_oif, got_gw)) = obs.get(&nh.id) else {
+                return Err(format!(
+                    "read-back missing nexthop id={} proto={}",
+                    nh.id, nh.proto
+                ));
+            };
+            if got_oif != expected_oif {
+                return Err(format!(
+                    "nexthop id={} oif mismatch: expected {} ({}), got {}",
+                    nh.id, expected_oif, nh.oif_name, got_oif
+                ));
+            }
+            if got_gw != nh.gateway {
+                return Err(format!(
+                    "nexthop id={} gateway mismatch: expected {:?}, got {:?}",
+                    nh.id, nh.gateway, got_gw
+                ));
+            }
+            Ok(())
         }
 
         /// Deletes a single protocol-owned nexthop object (`RTM_DELNEXTHOP`).
@@ -2869,6 +2935,15 @@ mod imp {
         }
         pub fn dump_nexthops_for_proto(&mut self, _proto: u8) -> Result<Vec<u32>, String> {
             Ok(Vec::new())
+        }
+        pub fn dump_nexthops_detailed_for_proto(
+            &mut self,
+            _proto: u8,
+        ) -> Result<BTreeMap<u32, (u32, Option<Ipv6Addr>)>, String> {
+            Ok(BTreeMap::new())
+        }
+        pub fn verify_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
+            Ok(())
         }
         pub fn delete_nexthop(&mut self, _id: u32, proto: u8) -> Result<(), String> {
             validate_rollback_protos(&[proto])?;

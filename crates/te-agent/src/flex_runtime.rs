@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::dataplane_sync::peer_nexthop_id;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use te_common::{
     encode_edge_attr_with_key, encode_flex_algo_with_key, AgentConfig, EdgeAttrEntry,
     EdgeAttrPacket, EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, FlexAlgoPacket,
-    FlexMetricKind, FloodDb, NodeId, LSA_CAP_FLEX_ALGO,
+    FlexMetricKind, FloodDb, NodeId, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
 };
 use te_cspf::{
     compute_flex_algo_table, compute_tilfa_repair, FlexAlgoTable, FlexGraphInput, RepairSegment,
@@ -400,6 +401,7 @@ impl FlexAlgoRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recompute_and_plan(
         &mut self,
         cfg: &AgentConfig,
@@ -407,6 +409,7 @@ impl FlexAlgoRuntime {
         observations: &BTreeMap<EdgeKey, DirectedObservation>,
         indep_rtts: &BTreeMap<EdgeKey, i64>,
         down_peers: &BTreeSet<NodeId>,
+        active_outbound: &BTreeMap<NodeId, TransportId>,
         mono_s: u64,
     ) -> (Vec<FlexDataplanePlan>, Vec<FlexAlgoStatusSnapshot>) {
         if cfg.flex_algos.is_empty() {
@@ -512,9 +515,15 @@ impl FlexAlgoRuntime {
 
             if cap_ready {
                 let _ = idx;
-                if let Ok(plan) =
-                    build_flex_plan(cfg, fa, &table, &self.repairs, &active_holds, &adj_map)
-                {
+                if let Ok(plan) = build_flex_plan(
+                    cfg,
+                    fa,
+                    &table,
+                    &self.repairs,
+                    &active_holds,
+                    &adj_map,
+                    active_outbound,
+                ) {
                     plans.push(plan);
                 }
             }
@@ -525,6 +534,22 @@ impl FlexAlgoRuntime {
     }
 }
 
+fn active_tx_route_endpoint(
+    adj: &te_common::AdjConfig,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+) -> (String, Option<std::net::Ipv6Addr>, u16) {
+    if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
+        let tid = active_outbound
+            .get(&adj.peer_id)
+            .copied()
+            .unwrap_or(TransportId::PRIMARY);
+        if let Some(tx) = adj.transport_by_id(tid) {
+            return (tx.iface, tx.remote_addr6.or(adj.remote_addr6), tx.configured_mtu);
+        }
+    }
+    (adj.iface.clone(), adj.remote_addr6, adj.configured_mtu)
+}
+
 fn build_flex_plan(
     cfg: &AgentConfig,
     fa: &FlexAlgoDef,
@@ -532,6 +557,7 @@ fn build_flex_plan(
     repairs: &BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
     active_holds: &[&PlrHoldState],
     adj_map: &BTreeMap<NodeId, &te_common::AdjConfig>,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
 ) -> Result<FlexDataplanePlan, String> {
     let me = cfg.probe.node_id;
     let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
@@ -577,7 +603,8 @@ fn build_flex_plan(
         });
 
         for adj in &cfg.probe.adjacencies {
-            if let Some(nh6) = adj.remote_addr6 {
+            let (_, active_nh6, _) = active_tx_route_endpoint(adj, active_outbound);
+            if let Some(nh6) = active_nh6 {
                 if nh6.is_unicast_link_local() {
                     continue; // Opus P1-6: End.X requires ULA/GUA nh6 on strict-lookup kernels.
                 }
@@ -632,6 +659,7 @@ fn build_flex_plan(
             let Some(rep) = rep else { continue };
             let Some(r_nh) = rep.first_hop else { continue };
             let Some(adj) = adj_map.get(&r_nh) else { continue };
+            let (act_iface, act_gw, _) = active_tx_route_endpoint(adj, active_outbound);
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, failed_nh)?;
             plr_first_hop_routes.push(DesiredV6Route {
                 table_id: fa.table_id,
@@ -639,8 +667,8 @@ fn build_flex_plan(
                 prefix_len: plen,
                 proto: fa.route_proto,
                 action: RouteActionV6::Unicast,
-                oif_name: Some(adj.iface.clone()),
-                gateway: adj.remote_addr6,
+                oif_name: Some(act_iface),
+                gateway: act_gw,
                 mtu: None,
                 metric: Some(256),
                 nexthop_id: None,
@@ -802,19 +830,35 @@ fn build_flex_plan(
                 continue;
             }
             if let Some(adj) = adj_map.get(&primary_nh) {
-                dest_routes.push(DesiredV6Route {
-                    table_id: fa.table_id,
-                    dst: dst48,
-                    prefix_len: plen,
-                    proto: fa.route_proto,
-                    action: RouteActionV6::Unicast,
-                    oif_name: Some(adj.iface.clone()),
-                    gateway: adj.remote_addr6,
-                    mtu: None,
-                    metric: Some(256),
-                    nexthop_id: None,
-                    encap: EncapSpecV6::None,
-                });
+                if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
+                    dest_routes.push(DesiredV6Route {
+                        table_id: fa.table_id,
+                        dst: dst48,
+                        prefix_len: plen,
+                        proto: fa.route_proto,
+                        action: RouteActionV6::Unicast,
+                        oif_name: None,
+                        gateway: None,
+                        mtu: None,
+                        metric: Some(256),
+                        nexthop_id: Some(peer_nexthop_id(fa.route_proto, primary_nh)),
+                        encap: EncapSpecV6::None,
+                    });
+                } else {
+                    dest_routes.push(DesiredV6Route {
+                        table_id: fa.table_id,
+                        dst: dst48,
+                        prefix_len: plen,
+                        proto: fa.route_proto,
+                        action: RouteActionV6::Unicast,
+                        oif_name: Some(adj.iface.clone()),
+                        gateway: adj.remote_addr6,
+                        mtu: None,
+                        metric: Some(256),
+                        nexthop_id: None,
+                        encap: EncapSpecV6::None,
+                    });
+                }
             }
         }
     }
@@ -1129,7 +1173,7 @@ mod tests {
             0,
         ));
         let (plans, snaps) =
-            rt.recompute_and_plan(&cfg, &lsa_db, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), 1);
+            rt.recompute_and_plan(&cfg, &lsa_db, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), 1);
         assert!(plans.is_empty());
         assert_eq!(snaps.len(), 1);
         assert!(!snaps[0].capability_ready);
@@ -1192,9 +1236,9 @@ mod tests {
             rtts.insert(EdgeKey::new(a, b), r);
         }
         let lsa_db = LsaDb::new(10); // No remote LSAs -> cap_ready = true
-        let _ = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 1);
+        let _ = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1);
         rt.on_neighbor_down(&cfg, n2, 2);
-        let (plans, snaps) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 2);
+        let (plans, snaps) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2);
         assert!(snaps[0].plr_hold_active);
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].unreachable_guard.table_id, 1601);
@@ -1256,7 +1300,7 @@ mod tests {
             );
         }
         let lsa_db = LsaDb::new(10);
-        let (plans_full, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 1);
+        let (plans_full, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1);
         assert_eq!(plans_full.len(), 1);
         // Simulate kernel table holding full plan's routes.
         let mut existing = BTreeMap::new();
@@ -1304,7 +1348,7 @@ mod tests {
             },
             1,
         );
-        let (plans_after, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 2);
+        let (plans_after, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2);
         let stale = compute_stale_v6_keys(&plans_after[0], &existing);
         assert_eq!(stale.len(), 1);
         assert_eq!(
@@ -1331,7 +1375,7 @@ mod tests {
             },
             2,
         );
-        let (plans_mismatch, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), 3);
+        let (plans_mismatch, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 3);
         assert_eq!(plans_mismatch.len(), 1);
         let stale_all = compute_stale_v6_keys(&plans_mismatch[0], &existing);
         assert!(!stale_all.is_empty());
@@ -1536,5 +1580,85 @@ mod tests {
         }
         assert_eq!(attr_pkt_cnt, 2, "expected 2 EdgeAttr packets for 17 peers");
         assert_eq!(attr_entries_decoded, 17, "expected all 17 EdgeAttr entries decoded");
+    }
+
+    #[test]
+    fn flex_plan_tracks_active_transport_end_x_and_peer_nexthop() {
+        let fa = mk_fad();
+        let mut cfg = mk_cfg(vec![fa.clone()]);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let t2_nh6: std::net::Ipv6Addr = "fd7e:7e8f:2::2".parse().unwrap();
+        cfg.probe.adjacencies[0].transport_mode = TransportMode::PerDirection;
+        cfg.probe.adjacencies[0].transports.push(te_common::TransportConfig {
+            id: TransportId::new(2).unwrap(),
+            name: "v6".to_string(),
+            iface: "veth-n2-6".to_string(),
+            local_addr: "10.98.212.1".parse().unwrap(),
+            remote_addr: "10.98.212.2".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1400,
+            local_addr6: Some("fd7e:7e8f:2::1".parse().unwrap()),
+            remote_addr6: Some(t2_nh6),
+            underlay: te_common::UnderlayFamily::Ipv6,
+            bias_ms: 0.0,
+            capacity_mbps: None,
+            wg_public_key: None,
+            peer_nat_role: None,
+        });
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        rt.adverts.accept(
+            n2,
+            128,
+            1,
+            1,
+            FlexAlgoAdvert {
+                origin: n2,
+                algo: 128,
+                participating: true,
+                priority: 128,
+                fad_digest: fa.digest(),
+            },
+            0,
+        );
+        rt.edge_attrs.accept(
+            n2,
+            n1,
+            1,
+            1,
+            EdgeAttrEntry {
+                peer_id: n1,
+                attr_gen16: 1,
+                affinity_bits: 0,
+                quantized_delay_us: 5000,
+                srlg_ids: Vec::new(),
+            },
+            0,
+        );
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for (a, b) in [(n1, n2), (n2, n1)] {
+            obs.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts.insert(EdgeKey::new(a, b), 10_000_000);
+        }
+        let mut active = BTreeMap::new();
+        active.insert(n2, TransportId::new(2).unwrap());
+        let lsa_db = LsaDb::new(10);
+        let (plans, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &active, 1);
+        assert_eq!(plans.len(), 1);
+        let p = &plans[0];
+        // End.X for n2 must carry transport 2's nh6.
+        let end_x_n2 = p.local_sids.iter().find(|r| {
+            matches!(r.encap, EncapSpecV6::Seg6Local(Seg6LocalSpec::EndXNextCsid { nh6 }) if nh6 == t2_nh6)
+        });
+        assert!(end_x_n2.is_some(), "expected End.X with transport 2 nh6");
+        // Destination /48 for n2 must reference fa.route_proto per-peer nexthop.
+        let dest_n2 = p
+            .dest_routes
+            .iter()
+            .find(|r| r.dst == "fd7e:7e80:2::".parse::<std::net::Ipv6Addr>().unwrap())
+            .expect("expected dest route for n2");
+        assert_eq!(dest_n2.nexthop_id, Some(peer_nexthop_id(fa.route_proto, n2)));
+        assert_eq!(dest_n2.oif_name, None);
     }
 }
