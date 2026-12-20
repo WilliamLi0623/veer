@@ -544,7 +544,7 @@ fn active_tx_route_endpoint(
             .copied()
             .unwrap_or(TransportId::PRIMARY);
         if let Some(tx) = adj.transport_by_id(tid) {
-            return (tx.iface, tx.remote_addr6.or(adj.remote_addr6), tx.configured_mtu);
+            return (tx.iface, tx.remote_addr6, tx.configured_mtu);
         }
     }
     (adj.iface.clone(), adj.remote_addr6, adj.configured_mtu)

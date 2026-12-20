@@ -121,6 +121,9 @@ pub(crate) async fn handle_rx_frame(
                 ctx.tx_tracker.record_clean_probe(from_peer);
                 if was_down && !st.link_down {
                     st.reset_ewma_for_recovery();
+                    if let Some(mst) = ctx.mtu_states.get_mut(&(p.src, from_tx)) {
+                        mst.reset_search_on_recovery();
+                    }
                     ctx.silent_down_peers.remove(&p.src);
                 }
                 let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);

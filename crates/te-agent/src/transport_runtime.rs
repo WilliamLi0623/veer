@@ -689,8 +689,9 @@ impl EdgeTransportDb {
         if entries.is_empty() {
             return Vec::new();
         }
-        const HEADER_PLUS_TAG: usize = 24 + 32; // EDGE_TRANSPORT_HEADER_LEN + AUTH_TAG_LEN
-        const METRIC_BYTES: usize = 26; // EDGE_TRANSPORT_METRIC_LEN
+        const HEADER_PLUS_TAG: usize =
+            te_common::EDGE_TRANSPORT_HEADER_LEN + te_common::AUTH_TAG_LEN;
+        const METRIC_BYTES: usize = te_common::EDGE_TRANSPORT_METRIC_LEN;
         let mut out = Vec::new();
         let mut batch: Vec<EdgeTransportEntry> = Vec::new();
         let mut cur_bytes = HEADER_PLUS_TAG;
@@ -1012,7 +1013,7 @@ impl PeerTransportSelector {
             let primary_ready = candidates
                 .iter()
                 .find(|c| c.id == TransportId::PRIMARY)
-                .is_some_and(|c| c.is_healthy() && c.mtu_verified);
+                .is_some_and(|c| c.is_healthy() && c.mtu_verified && c.loss_short < 0.025);
             if !primary_ready {
                 self.pending = None;
                 return TransportProposal::NoChange;
@@ -1577,16 +1578,30 @@ mod tests {
             sel.propose(50, TransportMode::Failover, 20.0, false, true, &healthy),
             TransportProposal::NoChange
         );
-        // Without plr_frozen, requires confirm_ticks=3 then returns to PRIMARY.
+        // Without plr_frozen, lossy primary (>= 2.5% loss) must NOT trigger bounce-back.
+        let lossy_primary = [
+            TransportCandidateInput {
+                loss_short: 0.06,
+                ..healthy[0]
+            },
+            healthy[1],
+        ];
+        for t in 51..55 {
+            assert_eq!(
+                sel.propose(t, TransportMode::Failover, 20.0, false, false, &lossy_primary),
+                TransportProposal::NoChange
+            );
+        }
+        // Clean primary (< 2.5% loss) requires confirm_ticks=3 then returns to PRIMARY.
         assert_eq!(
-            sel.propose(51, TransportMode::Failover, 20.0, false, false, &healthy),
+            sel.propose(56, TransportMode::Failover, 20.0, false, false, &healthy),
             TransportProposal::NoChange
         );
         assert_eq!(
-            sel.propose(52, TransportMode::Failover, 20.0, false, false, &healthy),
+            sel.propose(57, TransportMode::Failover, 20.0, false, false, &healthy),
             TransportProposal::NoChange
         );
-        let ret = sel.propose(53, TransportMode::Failover, 20.0, false, false, &healthy);
+        let ret = sel.propose(58, TransportMode::Failover, 20.0, false, false, &healthy);
         assert!(matches!(
             ret,
             TransportProposal::Switch { to, is_failover: false, reason: "transport_return_primary", .. }
