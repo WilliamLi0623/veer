@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#[cfg(target_os = "linux")]
+use crate::sbfd::enable_so_timestampns;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::time::{SystemTime, UNIX_EPOCH};
+use te_common::{AdjConfig, NodeId};
+use te_probe::netlink_stats::NetnsLinkStats;
+use tokio::net::UdpSocket;
+
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/net/netfilter/nf_hooks_lwtunnel") {
+            let t = raw.trim();
+            if t != "0" && !allow_nonzero {
+                return Err(format!("guardrail tripped: nf_hooks_lwtunnel={t}"));
+            }
+        }
+    }
+    let _ = allow_nonzero;
+    Ok(())
+}
+
+/// Checks local interface UP/RUNNING via SIOCGIFFLAGS inside netns.
+/// Returns `None` on transient ioctl error (never falsely triggers failover — Mythos M3!).
+#[cfg(target_os = "linux")]
+pub(crate) fn check_iface_up(sock: &UdpSocket, ifname: &str) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct IfReq {
+        ifr_name: [u8; 16],
+        ifr_flags: libc::c_short,
+        _pad: [u8; 22],
+    }
+    let mut req = IfReq {
+        ifr_name: [0u8; 16],
+        ifr_flags: 0,
+        _pad: [0u8; 22],
+    };
+    let bytes = ifname.as_bytes();
+    let n = bytes.len().min(15);
+    req.ifr_name[..n].copy_from_slice(&bytes[..n]);
+    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut req) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENODEV) {
+            return Some(false);
+        }
+        eprintln!("WARN check_iface_up({ifname}) ioctl failed: {e}");
+        return None;
+    }
+    Some((req.ifr_flags as i32 & libc::IFF_UP) != 0 && (req.ifr_flags as i32 & libc::IFF_RUNNING) != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn check_iface_up(_sock: &UdpSocket, _ifname: &str) -> Option<bool> {
+    Some(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_agent_netns_sockets(
+    netns: &str,
+    adjs: &[AdjConfig],
+    probe_port: u16,
+) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    let netns = netns.to_string();
+    let adjs_owned = adjs.to_vec();
+    let handle = std::thread::spawn(move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+        use std::os::unix::io::AsRawFd;
+        let ns_path = format!("/run/netns/{netns}");
+        let ns_file = std::fs::File::open(&ns_path)
+            .map_err(|e| format!("failed to open {ns_path}: {e}"))?;
+        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(format!("setns failed: {}", std::io::Error::last_os_error()));
+        }
+        let nl = NetnsLinkStats::open_in_current_netns()?;
+        let mut socks = BTreeMap::new();
+        for adj in &adjs_owned {
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|e| format!("socket({}) failed: {e}", adj.iface))?;
+            s.set_reuse_address(true).map_err(|e| e.to_string())?;
+            s.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let ifb = adj.iface.as_bytes();
+            if unsafe {
+                libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
+            } != 0
+            {
+                return Err(format!("SO_BINDTODEVICE({}) failed: {}", adj.iface, std::io::Error::last_os_error()));
+            }
+            let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
+            let _ = unsafe {
+                libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &pmtu_do as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
+            };
+            let ttl_val: libc::c_int = 255;
+            let _ = unsafe {
+                libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &ttl_val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
+            };
+            // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
+            let _ = enable_so_timestampns(s.as_raw_fd());
+            s.bind(&SocketAddr::V4(SocketAddrV4::new(adj.local_addr, probe_port)).into())
+                .map_err(|e| format!("bind({}) failed: {e}", adj.iface))?;
+            socks.insert(adj.peer_id, s.into());
+        }
+        Ok((socks, nl))
+    });
+    handle.join().map_err(|_| "netns thread panicked".to_string())?
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_agent_netns_sockets(
+    _netns: &str,
+    adjs: &[AdjConfig],
+    probe_port: u16,
+) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+    let mut socks = BTreeMap::new();
+    for adj in adjs {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+        s.set_nonblocking(true).map_err(|e| e.to_string())?;
+        s.bind(&SocketAddr::V4(SocketAddrV4::new(adj.local_addr, probe_port)).into()).map_err(|e| e.to_string())?;
+        socks.insert(adj.peer_id, s.into());
+    }
+    Ok((socks, NetnsLinkStats::open_in_current_netns()?))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn wait_shutdown_signal() {
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn wait_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}

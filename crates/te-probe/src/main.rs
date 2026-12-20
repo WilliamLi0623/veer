@@ -1,19 +1,11 @@
-mod clock;
-mod gauge;
-mod lsa;
-mod metrics;
-mod mtu;
-mod netlink_stats;
-mod stats;
-
-use clock::{generate_boot_epoch, mono_raw_ns};
-use gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
-use lsa::LsaDb;
-use metrics::{serve_http, Counters, TelemetrySnapshot};
-use mtu::{run_mtu_probe_for_adj, MtuState};
-use netlink_stats::NetnsLinkStats;
 use socket2::{Domain, Protocol, Socket, Type};
-use stats::{IfaceRateTracker, IncomingEdgeStats};
+use te_probe::clock::{generate_boot_epoch, mono_raw_ns};
+use te_probe::gauge::{detect_clock_step_on_node, solve_gauge, DirectedObservation};
+use te_probe::lsa::LsaDb;
+use te_probe::metrics::{serve_http, Counters, TelemetrySnapshot};
+use te_probe::mtu::{run_mtu_probe_for_adj, MtuState};
+use te_probe::netlink_stats::NetnsLinkStats;
+use te_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
@@ -236,7 +228,7 @@ async fn recv_with_timestamp(
                                 let sw_rt = (sw.tv_sec as i64)
                                     .saturating_mul(1_000_000_000)
                                     .saturating_add(sw.tv_nsec as i64);
-                                rx_ns = clock::realtime_to_mono_raw_ns(sw_rt);
+                                rx_ns = te_probe::clock::realtime_to_mono_raw_ns(sw_rt);
                             }
                         }
                     }
