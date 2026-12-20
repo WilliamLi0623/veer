@@ -147,10 +147,12 @@ for arch in x86_64 aarch64; do
 done
 
 # ---------------------------------------------------------------------------
-# 3) Alpine APK repository (abuild-signed APKINDEX.tar.gz)
+# 3) Alpine APK repository (abuild-signed APKINDEX.tar.gz, x86_64 & aarch64 in parallel)
 # ---------------------------------------------------------------------------
 echo "=== Building Alpine APK repository ==="
 HOST_UID_GID="$(id -u):$(id -g)"
+docker pull -q alpine:3.25 >/dev/null
+apk_pids=()
 for arch in x86_64 aarch64; do
   mkdir -p "${SITE_DIR}/apk/${arch}"
   cp "${DIST_DIR}"/*"${arch}"*.apk "${SITE_DIR}/apk/${arch}/"
@@ -160,7 +162,7 @@ for arch in x86_64 aarch64; do
     -v "${TMP_ROOT}/apkkeys:/signkeys:ro" \
     -e "ARCH=${arch}" \
     -e "HOST_UID_GID=${HOST_UID_GID}" \
-    alpine:3.25 sh -eu <<'EOF'
+    alpine:3.25 sh -eu <<'EOF' &
 apk add --no-cache abuild >/dev/null
 cp /signkeys/veer-release.rsa.pub /etc/apk/keys/veer-release.rsa.pub
 cd /repo
@@ -185,12 +187,23 @@ abuild-sign -k /signkeys/veer-release.rsa -p /signkeys/veer-release.rsa.pub APKI
 chown "$HOST_UID_GID" APKINDEX.tar.gz
 chmod 644 *.apk APKINDEX.tar.gz
 EOF
+  apk_pids+=($!)
 done
+apk_rc=0
+for pid in "${apk_pids[@]}"; do
+  wait "$pid" || apk_rc=1
+done
+if [[ "$apk_rc" -ne 0 ]]; then
+  echo "ERROR: Alpine APK repository indexing failed" >&2
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # 4) Arch Linux Pacman repository (signed veer.db & veer.files; no symlinks)
 # ---------------------------------------------------------------------------
 echo "=== Building Arch Linux Pacman repository ==="
+docker pull -q archlinux:base >/dev/null
+arch_pids=()
 for arch in x86_64 aarch64; do
   mkdir -p "${SITE_DIR}/arch/${arch}"
   cp "${DIST_DIR}"/*"${arch}".pkg.tar.zst "${SITE_DIR}/arch/${arch}/"
@@ -205,7 +218,18 @@ for arch in x86_64 aarch64; do
       cp veer.files.tar.gz veer.files
       chown '${HOST_UID_GID}' veer.db.tar.gz veer.files.tar.gz veer.db veer.files
       chmod 644 veer.db.tar.gz veer.files.tar.gz veer.db veer.files
-    "
+    " &
+  arch_pids+=($!)
+done
+arch_rc=0
+for pid in "${arch_pids[@]}"; do
+  wait "$pid" || arch_rc=1
+done
+if [[ "$arch_rc" -ne 0 ]]; then
+  echo "ERROR: Arch Linux Pacman repository indexing failed" >&2
+  exit 1
+fi
+for arch in x86_64 aarch64; do
   for db in veer.db.tar.gz veer.files.tar.gz; do
     gpg --batch --yes --pinentry-mode loopback --passphrase-file "${TMP_ROOT}/gpg.pass" \
       --detach-sign \

@@ -31,6 +31,30 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: smoke_filter
+        name: Detect installer/workflow changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${PUSH_BEFORE}...${PUSH_AFTER}")"
+            echo "Changed files:"
+            echo "$changed"
+            if echo "$changed" | grep -qE '^(packaging/scripts/|\.github/workflows/pages\.yml$)'; then
+              echo "run_smoke=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_smoke=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "run_smoke=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Assemble unified _site directory
         env:
@@ -91,80 +115,65 @@ jobs:
 
           ls -la _site
 
-      - name: Smoke test install.sh across APT, DNF, APK, and Pacman
+      - name: Smoke test install.sh across APT, DNF, APK, Pacman, and Zypper (parallel)
+        if: steps.smoke_filter.outputs.run_smoke == 'true'
         run: |
           set -euo pipefail
           if [[ ! -f _site/apt/dists/stable/InRelease ]]; then
             echo "Skipping install.sh smoke test (no package repo restored)"
             exit 0
           fi
-          python3 -m http.server 18080 --bind 127.0.0.1 --directory _site >/tmp/pages-http.log 2>&1 &
+          python3 -c "import functools, http.server; http.server.ThreadingHTTPServer(('127.0.0.1', 18080), functools.partial(http.server.SimpleHTTPRequestHandler, directory='_site')).serve_forever()" >/tmp/pages-http.log 2>&1 &
           HTTP_PID=$!
-          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+          LOG_DIR="$(mktemp -d)"
+          trap 'kill "$HTTP_PID" 2>/dev/null || true; rm -rf "$LOG_DIR"' EXIT
           for _ in $(seq 1 20); do
             curl -fsS http://127.0.0.1:18080/install.sh >/dev/null && break
             sleep 0.25
           done
 
-          echo "--- Debian 13 (APT -> DEB822 .sources) ---"
-          docker run --rm --network host debian:13-slim sh -eu -c '
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            test -f /etc/apt/sources.list.d/veer.sources
-            test ! -e /etc/apt/sources.list.d/veer.list
-            veerd --version && veerctl --version
-          '
+          run_box() {
+            local name="$1" image="$2" cmd="$3"
+            docker run --rm --network host "$image" sh -eu -c "$cmd" >"${LOG_DIR}/${name}.log" 2>&1
+          }
 
-          echo "--- Ubuntu 26.04 LTS (APT -> DEB822 .sources) ---"
-          docker run --rm --network host ubuntu:26.04 sh -eu -c '
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            test -f /etc/apt/sources.list.d/veer.sources
-            test ! -e /etc/apt/sources.list.d/veer.list
-            veerd --version && veerctl --version
-          '
+          run_batch() {
+            local fail=0 pids=() names=()
+            while [[ $# -ge 3 ]]; do
+              names+=("$1")
+              run_box "$1" "$2" "$3" &
+              pids+=($!)
+              shift 3
+            done
+            for i in "${!pids[@]}"; do
+              if ! wait "${pids[$i]}"; then
+                echo "=== FAIL: ${names[$i]} ==="
+                cat "${LOG_DIR}/${names[$i]}.log"
+                fail=1
+              else
+                echo "=== PASS: ${names[$i]} ==="
+                tail -n 4 "${LOG_DIR}/${names[$i]}.log"
+              fi
+            done
+            return "$fail"
+          }
 
-          echo "--- Ubuntu 22.04 LTS (APT -> classic .list fallback) ---"
-          docker run --rm --network host ubuntu:22.04 sh -eu -c '
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            test -f /etc/apt/sources.list.d/veer.list
-            test ! -e /etc/apt/sources.list.d/veer.sources
-            veerd --version && veerctl --version
-          '
+          APT_DEB822='apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null && curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && test -f /etc/apt/sources.list.d/veer.sources && test ! -e /etc/apt/sources.list.d/veer.list && veerd --version && veerctl --version'
+          APT_LIST='apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null && curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && test -f /etc/apt/sources.list.d/veer.list && test ! -e /etc/apt/sources.list.d/veer.sources && veerd --version && veerctl --version'
+          CURL_INST='curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version'
+          WGET_INST='wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh && veerd --version && veerctl --version'
 
-          echo "--- Rocky Linux 10 (DNF) ---"
-          docker run --rm --network host rockylinux/rockylinux:10 sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version && veerctl --version
-          '
+          run_batch \
+            "debian-13"   "debian:13-slim" "$APT_DEB822" \
+            "ubuntu-2604" "ubuntu:26.04"   "$APT_DEB822" \
+            "ubuntu-2204" "ubuntu:22.04"   "$APT_LIST" \
+            "alpine-325"  "alpine:3.25"    "$WGET_INST"
 
-          echo "--- Fedora 45 (DNF5) ---"
-          docker run --rm --network host fedora:45 sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version && veerctl --version
-          '
-
-          echo "--- Alpine 3.25 (APK) ---"
-          docker run --rm --network host alpine:3.25 sh -eu -c '
-            wget -qO- http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version && veerctl --version
-          '
-
-          echo "--- Arch Linux (Pacman) ---"
-          docker run --rm --network host archlinux:base sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version && veerctl --version
-          '
-
-          echo "--- openSUSE Leap 16.0 (Zypper) ---"
-          docker run --rm --network host opensuse/leap:16.0 sh -eu -c '
-            curl -fsSL http://127.0.0.1:18080/install.sh | VEER_REPO_URL=http://127.0.0.1:18080 sh
-            veerd --version && veerctl --version
-          '
+          run_batch \
+            "rocky-10"    "rockylinux/rockylinux:10" "$CURL_INST" \
+            "fedora-45"   "fedora:45"                "$CURL_INST" \
+            "archlinux"   "archlinux:base"           "$CURL_INST" \
+            "opensuse-16" "opensuse/leap:16.0"       "$CURL_INST"
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

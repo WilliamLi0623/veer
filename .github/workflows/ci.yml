@@ -32,10 +32,21 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
+          changed=""
+          have_diff=0
           if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
             changed="$(git diff --name-only "${PR_BASE}...${PR_HEAD}")"
+            have_diff=1
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${PUSH_BEFORE}...${PUSH_AFTER}")"
+            have_diff=1
+          fi
+          if [[ "$have_diff" -eq 1 ]]; then
             echo "Changed files:"
             echo "$changed"
             if echo "$changed" | grep -qE '^(crates/|tools/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$)'; then
@@ -54,7 +65,7 @@ jobs:
           fi
 
   rust-test:
-    name: Rust Test, Clippy & Clock Harness
+    name: Rust Test & Clippy
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -73,11 +84,26 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --locked
 
-      - name: Run synthetic clock & gauge harness
-        run: cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert
-
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  rust-clock-harness:
+    name: Synthetic Clock & Gauge Harness
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-clock-harness
+          cache-all-crates: true
+
+      - name: Run synthetic clock & gauge harness
+        run: cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert
 
   rust-musl-x86_64:
     name: Static Musl (x86_64)
@@ -131,15 +157,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: musl-aarch64
+          key: musl-aarch64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}
           cache-all-crates: true
 
       - name: Build static musl binaries (aarch64)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          cargo build --release --locked --target aarch64-unknown-linux-musl \
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            profile_args=(--profile ci-fast)
+            out_dir="target/aarch64-unknown-linux-musl/ci-fast"
+          else
+            profile_args=(--release)
+            out_dir="target/aarch64-unknown-linux-musl/release"
+          fi
+          cargo build "${profile_args[@]}" --locked --target aarch64-unknown-linux-musl \
             -p veerd -p veerctl
           for b in veerd veerctl; do
-            f="target/aarch64-unknown-linux-musl/release/${b}"
+            f="${out_dir}/${b}"
             test -x "$f"
             info="$(file "$f")"
             echo "$info"
@@ -150,7 +186,7 @@ jobs:
 
   rust-check:
     name: Rust Test, Clippy & Static Musl
-    needs: [changes, rust-test, rust-musl-x86_64, rust-musl-aarch64]
+    needs: [changes, rust-test, rust-clock-harness, rust-musl-x86_64, rust-musl-aarch64]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -159,11 +195,12 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUST_CHANGED: ${{ needs.changes.outputs.rust }}
           TEST_RESULT: ${{ needs.rust-test.result }}
+          HARNESS_RESULT: ${{ needs.rust-clock-harness.result }}
           X86_RESULT: ${{ needs.rust-musl-x86_64.result }}
           ARM_RESULT: ${{ needs.rust-musl-aarch64.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES_RESULT rust=$RUST_CHANGED test=$TEST_RESULT x86_64=$X86_RESULT aarch64=$ARM_RESULT"
+          echo "changes=$CHANGES_RESULT rust=$RUST_CHANGED test=$TEST_RESULT harness=$HARNESS_RESULT x86_64=$X86_RESULT aarch64=$ARM_RESULT"
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "ERROR: changes job did not succeed ($CHANGES_RESULT)" >&2
             exit 1
@@ -172,7 +209,7 @@ jobs:
             echo "Docs/site-only PR: skipping heavy Rust compilation."
             exit 0
           fi
-          if [[ "$TEST_RESULT" != "success" || "$X86_RESULT" != "success" || "$ARM_RESULT" != "success" ]]; then
+          if [[ "$TEST_RESULT" != "success" || "$HARNESS_RESULT" != "success" || "$X86_RESULT" != "success" || "$ARM_RESULT" != "success" ]]; then
             echo "ERROR: one or more Rust CI jobs failed" >&2
             exit 1
           fi
