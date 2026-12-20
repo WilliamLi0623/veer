@@ -99,7 +99,7 @@ metric = "quantized-baseline-delay"
 exclude_any_affinity = ${excl_aff}
 cycle_epsilon_ms = 0.1
 usid_slot_budget = 5
-plr_hold_s = 3
+plr_hold_s = 6
 ula_prefix = "fd7e:7e80"
 route_proto = 201
 table_id = 1601
@@ -211,7 +211,7 @@ if [[ "$hold_active" != "True" ]]; then
   curl -s http://127.0.0.1:19281/v1/flex >&2 || true
   exit 1
 fi
-if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1412 -c 3 -W 1 fd7e:7e80:4::1; then
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1412 -c 3 -i 0.2 -W 1 fd7e:7e80:4::1; then
   echo "FAIL: 1412 B DF TI-LFA probe failed" >&2
   ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
   ip -n srv6-lab-fa5 -6 route show table 1601 >&2 || true
@@ -237,9 +237,10 @@ wait 2>/dev/null || true
 PIDS=()
 "$AGENT_BIN" --config "${WORK_DIR}/n1.toml" --rollback
 r201="$(ip -n srv6-lab-fa1 -6 route show table all proto 201 | wc -l)"
-rule201="$(ip -n srv6-lab-fa1 -6 rule show protocol 201 | wc -l)"
+rule201="$(ip -j -d -n srv6-lab-fa1 -6 rule show | python3 -c 'import json,sys; rs=json.load(sys.stdin); print(sum(1 for r in rs if str(r.get("protocol","")).lower() in ("201","0xc9")))')"
 if [[ "$r201" -ne 0 || "$rule201" -ne 0 ]]; then
   echo "FAIL: residual proto 201 state (routes=${r201}, rules=${rule201})" >&2
+  ip -d -n srv6-lab-fa1 -6 rule show >&2 || true
   exit 1
 fi
 echo "PASS: proto 201 routes=${r201}, rules=${rule201}"

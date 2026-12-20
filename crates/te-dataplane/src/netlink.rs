@@ -1707,21 +1707,12 @@ mod imp {
                         removed += 1;
                     }
                     removed += self.rollback_family_routes(AF_MPLS)?;
-                    // 3) Policy rules owned by proto (v4 & v6)
+                    // 3) Policy rules owned by proto (v4 & v6) via exact dump_rules + delete_rule
                     for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
-                        for _ in 0..4096 {
-                            let mut body = vec![0u8; 12];
-                            body[0] = fam;
-                            push_nla(&mut body, FRA_PROTOCOL, &[proto]);
-                            match self.send_and_ack(RTM_DELRULE, 0, &body) {
-                                Ok(()) => removed += 1,
-                                Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => break, // ENOENT/ESRCH
-                                Err(e) => {
-                                    return Err(format!(
-                                        "rollback RTM_DELRULE failed (family={fam}, proto={proto}): {e:?}"
-                                    ));
-                                }
-                            }
+                        let rules = self.dump_rules(fam, Some(proto))?;
+                        for r in &rules {
+                            self.delete_rule(r)?;
+                            removed += 1;
                         }
                     }
                     // 4) Nexthop objects owned by proto (RTM_GETNEXTHOP / RTM_DELNEXTHOP)

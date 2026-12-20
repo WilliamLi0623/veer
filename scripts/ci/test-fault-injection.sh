@@ -144,6 +144,19 @@ vrf_ping_a_to_b() {
   ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1 -c 2 -i 0.1 -W 1 10.99.2.1 >/dev/null 2>&1
 }
 
+count_rules_for_proto() {
+  local ns="$1"
+  local fam_flag="$2"
+  local proto="$3"
+  ip -j -d -n "$ns" "$fam_flag" rule show | python3 - "$proto" <<'PY'
+import json, sys
+p = int(sys.argv[1])
+targets = {str(p), f"0x{p:x}"}
+rs = json.load(sys.stdin)
+print(sum(1 for r in rs if str(r.get("protocol", "")).lower() in targets))
+PY
+}
+
 # ---------------------------------------------------------------------------
 # Pre-suite host root netns snapshot (Test 5 invariant)
 # ---------------------------------------------------------------------------
@@ -475,7 +488,7 @@ ip -n "$NS_A" nexthop add id 9999 dev sr0 proto 199
 
 ip -n "$NS_A" route show table 1010 proto 199 | grep -q "10.250.99.0/24"
 ip -n "$NS_A" -6 route show table main proto 199 | grep -q "fd7e:7e00:99::/48"
-ip -n "$NS_A" rule show protocol 199 | grep -q "888:"
+ip -d -n "$NS_A" rule show | grep -q "888:"
 ip -n "$NS_A" nexthop show proto 199 | grep -q "id 9999"
 
 # Restart A and wait for startup orphan reconciliation after convergence.
@@ -485,7 +498,7 @@ cleaned=0
 for _ in $(seq 1 30); do
   o_v4="$(ip -n "$NS_A" route show table 1010 proto 199 | grep -c "10.250.99.0/24" || true)"
   o_v6="$(ip -n "$NS_A" -6 route show table main proto 199 | grep -c "fd7e:7e00:99::/48" || true)"
-  o_ru="$(ip -n "$NS_A" rule show protocol 199 | grep -c "888:" || true)"
+  o_ru="$(ip -d -n "$NS_A" rule show | grep -c "^888:" || true)"
   o_nh="$(ip -n "$NS_A" nexthop show proto 199 | grep -c "id 9999" || true)"
   if [[ "$o_v4" -eq 0 && "$o_v6" -eq 0 && "$o_ru" -eq 0 && "$o_nh" -eq 0 ]]; then
     cleaned=1
@@ -653,8 +666,8 @@ stop_pid "$PID_A"; PID_A=""
 
 r4="$(ip -n "$NS_A" route show table all proto 199 | wc -l)"
 r6="$(ip -n "$NS_A" -6 route show table all proto 199 | wc -l)"
-ru4="$(ip -n "$NS_A" rule show protocol 199 | wc -l)"
-ru6="$(ip -n "$NS_A" -6 rule show protocol 199 | wc -l)"
+ru4="$(count_rules_for_proto "$NS_A" -4 199)"
+ru6="$(count_rules_for_proto "$NS_A" -6 199)"
 nh="$(ip -n "$NS_A" nexthop show proto 199 | wc -l)"
 if [[ "$r4" -ne 0 || "$r6" -ne 0 || "$ru4" -ne 0 || "$ru6" -ne 0 || "$nh" -ne 0 ]]; then
   echo "FAIL: --rollback left proto 199 residuals (v4=$r4 v6=$r6 ru4=$ru4 ru6=$ru6 nh=$nh)" >&2
