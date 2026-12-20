@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # veer 60-second single-machine demo:
 #   Creates 3 isolated network namespaces (A, B, relay C), connects them with veth + tc netem,
-#   starts 3 veer (te-agent) instances, injects +80 ms delay ONLY on B -> A, and shows:
-#     - ping only sees RTT jump (~40 ms -> ~120 ms)
+#   starts 3 veerd instances, injects +80 ms delay ONLY on B -> A, and shows:
+#     - underlay ping only sees RTT jump (~40 ms -> ~120 ms)
 #     - veer isolates the slow direction (B -> A) and steers ONLY B -> A via relay C (~30 ms)
-#       while keeping A -> B on the direct path (~20 ms).
+#       while keeping A -> B on the direct path (~20 ms), recovering VRF SRv6 RTT to ~50 ms.
 #
 # Usage: sudo ./demo/run.sh
 set -euo pipefail
@@ -18,7 +18,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-for tool in ip tc curl python3 openssl; do
+for tool in ip tc curl python3 openssl ping sysctl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: missing required command '$tool'" >&2
     exit 1
@@ -36,7 +36,7 @@ PY
 then
   echo "ERROR: Linux kernel >= 6.12 required (found $(uname -r))." >&2
   echo "  Debian 13, Fedora 41+, and Arch work out of the box." >&2
-  echo "  Ubuntu 24.04 ships 6.8 by default — install linux-generic-hwe-24.04." >&2
+  echo "  Ubuntu 24.04 ships 6.8 by default; install linux-generic-hwe-24.04." >&2
   echo "  On macOS/Windows, use demo/lima.yaml." >&2
   exit 1
 fi
@@ -51,7 +51,14 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 find_agent() {
   for cand in \
+    "${VEERD_BIN:-}" \
     "${TE_AGENT_BIN:-}" \
+    "${REPO_ROOT}/target/release/veerd" \
+    "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/veerd" \
+    "${REPO_ROOT}/target/aarch64-unknown-linux-musl/release/veerd" \
+    "$(command -v veerd 2>/dev/null || true)" \
+    "/usr/local/bin/veerd" \
+    "/usr/bin/veerd" \
     "${REPO_ROOT}/target/release/te-agent" \
     "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/te-agent" \
     "${REPO_ROOT}/target/aarch64-unknown-linux-musl/release/te-agent" \
@@ -67,9 +74,9 @@ find_agent() {
 }
 
 if ! AGENT_BIN="$(find_agent)"; then
-  echo "ERROR: te-agent binary not found." >&2
-  echo "  Build it:  cargo build --release -p te-agent" >&2
-  echo "  Or set:    TE_AGENT_BIN=/path/to/te-agent sudo -E ./demo/run.sh" >&2
+  echo "ERROR: veerd binary not found." >&2
+  echo "  Build it:  cargo build --release -p veerd" >&2
+  echo "  Or set:    VEERD_BIN=/path/to/veerd sudo -E ./demo/run.sh" >&2
   exit 1
 fi
 
@@ -109,6 +116,9 @@ echo "Topology:     A <-> B direct (20 ms each way)"
 echo "              A <-> C <-> B relay (15 ms + 15 ms = 30 ms each way)"
 echo ""
 
+# Ensure vrf kernel module is loaded before setting net.vrf.strict_mode
+modprobe vrf 2>/dev/null || true
+
 # ---------------------------------------------------------------------------
 # Create 3 isolated network namespaces + veth links + tc netem delays
 # ---------------------------------------------------------------------------
@@ -122,12 +132,13 @@ for ns in "$NS_A" "$NS_B" "$NS_C"; do
     net.ipv6.conf.default.seg6_enabled=1 \
     net.ipv4.ip_forward=1 \
     net.ipv4.conf.all.rp_filter=0 \
-    net.ipv4.conf.default.rp_filter=0 \
-    net.vrf.strict_mode=1
+    net.ipv4.conf.default.rp_filter=0
   ip -n "$ns" link add sr0 type dummy
   ip -n "$ns" link set sr0 up
   ip -n "$ns" link add vrf-c10 type vrf table 1010
   ip -n "$ns" link set vrf-c10 up
+  ip netns exec "$ns" sysctl -q -w net.vrf.strict_mode=1
+  ip -n "$ns" route replace unreachable default metric 4278198272 table 1010
 done
 
 # Verify seg6local next-csid works on this kernel
@@ -149,36 +160,66 @@ ip -n "$NS_A" -6 route replace fd7e:7e00:1:d010::/64 encap seg6local action End.
 ip -n "$NS_B" -6 route replace fd7e:7e00:2:d010::/64 encap seg6local action End.DT4 vrftable 1010 dev vrf-c10
 ip -n "$NS_C" -6 route replace fd7e:7e00:3:d010::/64 encap seg6local action End.DT4 vrftable 1010 dev vrf-c10
 
+# Protect SRv6 SID block lookups in main table and attach overlay endpoints to vrf-c10
+for ns in "$NS_A" "$NS_B" "$NS_C"; do
+  ip -n "$ns" -6 rule add pref 100 to fd7e:7e00::/32 lookup main
+done
+ip -n "$NS_A" link add svc10 type dummy
+ip -n "$NS_A" link set svc10 master vrf-c10 up
+ip -n "$NS_A" addr add 10.99.1.1/24 dev svc10
+ip -n "$NS_B" link add svc10 type dummy
+ip -n "$NS_B" link set svc10 master vrf-c10 up
+ip -n "$NS_B" addr add 10.99.2.1/24 dev svc10
+
 # Point-to-point veth pairs (underlay IPv4 for probes/LSAs + IPv6 for SRv6 locators)
-# A <-> B: 10.98.12.{1,2}/30, delay 20 ms each way
+# A <-> B: 10.98.12.{1,2}/30, fd7e:98:12::{1,2}/64, delay 20 ms each way
 ip -n "$NS_A" link add v-ab type veth peer name v-ba netns "$NS_B"
 ip -n "$NS_A" addr add 10.98.12.1/30 dev v-ab
 ip -n "$NS_B" addr add 10.98.12.2/30 dev v-ba
+ip -n "$NS_A" -6 addr add fd7e:98:12::1/64 nodad dev v-ab
+ip -n "$NS_B" -6 addr add fd7e:98:12::2/64 nodad dev v-ba
 ip -n "$NS_A" link set v-ab up
 ip -n "$NS_B" link set v-ba up
 tc -n "$NS_A" qdisc add dev v-ab root netem delay 20ms
 tc -n "$NS_B" qdisc add dev v-ba root netem delay 20ms
 
-# A <-> C: 10.98.13.{1,2}/30, delay 15 ms each way
+# A <-> C: 10.98.13.{1,2}/30, fd7e:98:13::{1,2}/64, delay 15 ms each way
 ip -n "$NS_A" link add v-ac type veth peer name v-ca netns "$NS_C"
 ip -n "$NS_A" addr add 10.98.13.1/30 dev v-ac
 ip -n "$NS_C" addr add 10.98.13.2/30 dev v-ca
+ip -n "$NS_A" -6 addr add fd7e:98:13::1/64 nodad dev v-ac
+ip -n "$NS_C" -6 addr add fd7e:98:13::2/64 nodad dev v-ca
 ip -n "$NS_A" link set v-ac up
 ip -n "$NS_C" link set v-ca up
 tc -n "$NS_A" qdisc add dev v-ac root netem delay 15ms
 tc -n "$NS_C" qdisc add dev v-ca root netem delay 15ms
 
-# C <-> B: 10.98.23.{1,2}/30, delay 15 ms each way
+# C <-> B: 10.98.23.{1,2}/30, fd7e:98:23::{1,2}/64, delay 15 ms each way
 ip -n "$NS_C" link add v-cb type veth peer name v-bc netns "$NS_B"
 ip -n "$NS_C" addr add 10.98.23.1/30 dev v-cb
 ip -n "$NS_B" addr add 10.98.23.2/30 dev v-bc
+ip -n "$NS_C" -6 addr add fd7e:98:23::1/64 nodad dev v-cb
+ip -n "$NS_B" -6 addr add fd7e:98:23::2/64 nodad dev v-bc
 ip -n "$NS_C" link set v-cb up
 ip -n "$NS_B" link set v-bc up
 tc -n "$NS_C" qdisc add dev v-cb root netem delay 15ms
 tc -n "$NS_B" qdisc add dev v-bc root netem delay 15ms
 
+# Enable seg6 on veth links explicitly and install via-gateway /48 locator routes
+# (Ethernet veths require explicit IPv6 nexthop gateways for NDP resolution).
+ip netns exec "$NS_A" sysctl -q -w net.ipv6.conf.v-ab.seg6_enabled=1 net.ipv6.conf.v-ac.seg6_enabled=1
+ip netns exec "$NS_B" sysctl -q -w net.ipv6.conf.v-ba.seg6_enabled=1 net.ipv6.conf.v-bc.seg6_enabled=1
+ip netns exec "$NS_C" sysctl -q -w net.ipv6.conf.v-ca.seg6_enabled=1 net.ipv6.conf.v-cb.seg6_enabled=1
+
+ip -n "$NS_A" -6 route replace fd7e:7e00:2::/48 via fd7e:98:12::2 dev v-ab
+ip -n "$NS_A" -6 route replace fd7e:7e00:3::/48 via fd7e:98:13::2 dev v-ac
+ip -n "$NS_B" -6 route replace fd7e:7e00:1::/48 via fd7e:98:12::1 dev v-ba
+ip -n "$NS_B" -6 route replace fd7e:7e00:3::/48 via fd7e:98:23::1 dev v-bc
+ip -n "$NS_C" -6 route replace fd7e:7e00:1::/48 via fd7e:98:13::1 dev v-ca
+ip -n "$NS_C" -6 route replace fd7e:7e00:2::/48 via fd7e:98:23::2 dev v-cb
+
 # ---------------------------------------------------------------------------
-# Generate configs & launch 3 veer (te-agent) instances
+# Generate configs & launch 3 veerd instances
 # ---------------------------------------------------------------------------
 PSK="$(openssl rand -hex 32)"
 
@@ -197,7 +238,7 @@ min_hold_s = 5
 max_hold_s = 30
 decay_s = 30
 manage_fwmark_rules = false
-manage_locator_routes = true
+manage_locator_routes = false
 
 [probe]
 node_id = 1
@@ -255,7 +296,7 @@ min_hold_s = 5
 max_hold_s = 30
 decay_s = 30
 manage_fwmark_rules = false
-manage_locator_routes = true
+manage_locator_routes = false
 
 [probe]
 node_id = 2
@@ -307,7 +348,7 @@ usid_prefix = "fd7e:7e00"
 full_prefix = "fd7e:7e0f"
 service_func = 0xd010
 manage_fwmark_rules = false
-manage_locator_routes = true
+manage_locator_routes = false
 
 [probe]
 node_id = 3
@@ -363,25 +404,52 @@ wait_api 19281 && wait_api 19282 && wait_api 19283 || {
 
 show_snapshot() {
   local label="$1"
-  local rtt
-  rtt="$(ip netns exec "$NS_A" ping -q -c 3 -i 0.1 -W 1 10.98.12.2 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || echo "n/a")"
-  python3 - "$label" "$rtt" <<'PY'
+  local underlay_rtt vrf_rtt
+  underlay_rtt="$(ip netns exec "$NS_A" ping -q -c 3 -i 0.1 -W 1 10.98.12.2 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || echo "n/a")"
+  vrf_rtt="$(ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1 -q -c 3 -i 0.1 -W 1 10.99.2.1 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || true)"
+  if [[ -z "$vrf_rtt" ]]; then
+    vrf_rtt="$(ip netns exec "$NS_A" ping -I vrf-c10 -q -c 3 -i 0.1 -W 1 10.99.2.1 2>/dev/null | awk -F'/' '/rtt/{print $5 " ms"}' || echo "n/a")"
+  fi
+  python3 - "$label" "$underlay_rtt" "$vrf_rtt" <<'PY'
 import json, sys, urllib.request
-label, rtt = sys.argv[1], sys.argv[2]
+label, underlay_rtt, vrf_rtt = sys.argv[1], sys.argv[2], sys.argv[3]
 def get(port, path):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2) as r:
         return json.loads(r.read().decode())
-pa = get(19281, "/v1/paths")[0]
-pb = get(19282, "/v1/paths")[0]
-ga = get(19281, "/v1/graph")
+try:
+    pa = get(19281, "/v1/paths")[0]
+    pb = get(19282, "/v1/paths")[0]
+    ga = get(19281, "/v1/graph")
+    a_hops = pa.get("active_hops", [])
+    b_hops = pb.get("active_hops", [])
+    edges = {(e["src"], e["dst"]): e["delay_ms"] for e in ga.get("edges", [])}
+except Exception as exc:
+    print(f"--- {label} ---")
+    print(f"  underlay ping A<->B RTT : {underlay_rtt}")
+    print(f"  VRF SRv6 ping A<->B RTT : {vrf_rtt}")
+    print(f"  veer status             : (converging: {exc})")
+    raise SystemExit(0)
 names = {1: "A", 2: "B", 3: "C"}
-edges = {(e["src"], e["dst"]): e["delay_ms"] for e in ga.get("edges", [])}
 def fmt_hops(h):
     return " -> ".join(names.get(x, str(x)) for x in h) if h else "(converging)"
+def path_est(h):
+    if not h or len(h) < 2:
+        return None
+    total = 0.0
+    for u, v in zip(h, h[1:]):
+        if (u, v) not in edges:
+            return None
+        total += edges[(u, v)]
+    return total
+def fmt_ms(v):
+    return f"{v:5.1f} ms" if v is not None else "  n/a   "
+a_direct, a_sel = edges.get((1, 2)), path_est(a_hops)
+b_direct, b_sel = edges.get((2, 1)), path_est(b_hops)
 print(f"--- {label} ---")
-print(f"  ping A<->B RTT : {rtt}")
-print(f"  veer A -> B    : {edges.get((1,2), 0.0):5.1f} ms   path=[{fmt_hops(pa['active_hops'])}]  ({pa['summary'] or 'pending'})")
-print(f"  veer B -> A    : {edges.get((2,1), 0.0):5.1f} ms   path=[{fmt_hops(pb['active_hops'])}]  ({pb['summary'] or 'pending'})")
+print(f"  underlay ping A<->B RTT : {underlay_rtt}")
+print(f"  VRF SRv6 ping A<->B RTT : {vrf_rtt}")
+print(f"  veer A -> B             : direct_edge={fmt_ms(a_direct)}  selected_path={fmt_ms(a_sel)}  path=[{fmt_hops(a_hops)}]")
+print(f"  veer B -> A             : direct_edge={fmt_ms(b_direct)}  selected_path={fmt_ms(b_sel)}  path=[{fmt_hops(b_hops)}]")
 PY
 }
 
@@ -408,6 +476,7 @@ show_snapshot "BASELINE (symmetric 20 ms each way)"
 echo ""
 echo ">>> Injecting +80 ms delay ONLY on B -> A (tc netem delay 100ms on v-ba)..."
 tc -n "$NS_B" qdisc change dev v-ba root netem delay 100ms
+show_snapshot "IMMEDIATELY AFTER +80 ms ON B -> A (before reroute)"
 echo "Waiting for veer to detect shift and reroute B -> A..."
 
 rerouted=0
@@ -430,12 +499,12 @@ PY
 done
 
 echo ""
-show_snapshot "AFTER +80 ms ON B -> A ONLY"
+show_snapshot "AFTER VEER REROUTED B -> A VIA C"
 echo ""
 if [[ "$rerouted" == "1" ]]; then
-  echo "RESULT: PASS — A -> B stayed direct [A -> B]; B -> A veered via relay [B -> C -> A]."
+  echo "RESULT: PASS: A -> B stayed direct [A -> B]; B -> A veered via relay [B -> C -> A]."
 else
-  echo "RESULT: TIMEOUT — B -> A did not switch within 30 s." >&2
+  echo "RESULT: TIMEOUT: B -> A did not switch within 30 s." >&2
   exit 1
 fi
 echo "Cleaning up srv6-lab-demo-* namespaces..."

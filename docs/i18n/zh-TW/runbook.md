@@ -23,8 +23,8 @@
 
 1. 交叉編譯靜態 `musl` 執行檔：
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. 於安裝 `clang` 與 `libbpf-dev` 的主機編譯 eBPF 目的檔：
    ```bash

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 set -eu
 
-is_remove=0
+is_remove=1
 case "${1:-}" in
-    ""|0|remove|purge)
-        is_remove=1
+    upgrade|1)
+        is_remove=0
         ;;
 esac
 

@@ -3,6 +3,7 @@ name = "veer-common"
 description = "Shared wire protocol, configuration, and Linux netns primitives for Veer."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

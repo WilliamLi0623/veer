@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <b>看清是去程还是回程变慢了——并且只给慢的那个方向改道。</b>
+  <b>看清是哪个方向变慢了，并且只给慢的那个方向改道。</b>
 </p>
 
 <p align="center">
@@ -18,31 +18,32 @@
 
 **veer** 是一个用纯 Rust 编写的小巧 Linux 守护进程：感知节点之间**每个方向**的时延、丢包与带宽变化，在头端本地算路，并直接写入 Linux 原生 Segment Routing 数据面（SRv6 或 SR-MPLS）。
 
-无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。单个 `~1.66 MiB`（`x86_64`）/ `~1.39 MiB`（`aarch64`）静态二进制，运行内存仅 `~1.5 MB`。
+无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~1.94 MiB` `x86_64` / `~1.57 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.0 MiB`）与 `veerctl`（`~0.85 MiB` `x86_64` / `~0.74 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.2 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
 
 ## 为什么做它
 
-`ping` 只测往返时延（RTT）。当 RTT 从 `40 ms` 涨到 `120 ms` 时，你看不出是 `A → B` 还是 `B → A` 出了问题——OSPF、IS-IS 以及基于 RTT 的路由协议也看不出来，因为它们把每条链路压成了一个数。
+`ping` 只测往返时延（RTT）。当 RTT 从 `40 ms` 涨到 `120 ms` 时，看不出是 `A -> B` 还是 `B -> A` 出了问题；对称 RTT 度量（如 Babel-RTT / RFC 9616，或在无 PTP 时将往返除以 2 的默认双向 SR-PM）同样会把两个方向压成一个数。RFC 8570 虽支持在 IS-IS/OSPF 中通告单向时延，但在厂商路由器上测量单向时延通常仍依赖 PTP 或硬件时间戳。
 
-在跨区域和多云链路上，去程和回程常常走不同路径、各自独立劣化。**veer** 把这个数字拆开：
+在跨区域和多云链路上，去程和回程常常走不同路径、各自独立劣化。**veer** 按方向拆开路径比较：
 
 ```text
-            正常时        仅 B → A 增加 +80 ms 后
-A → B       20 ms         20 ms     ✓ 保留直连路径
-B → A       20 ms        100 ms     ✗ 仅将 B → A 改走中继 C（~30 ms）
-ping RTT    40 ms        120 ms     ← 平时只能看到的往返总和
+            正常时        仅 B -> A 增加 +80 ms 后
+A -> B      20 ms         20 ms     保留直连路径
+B -> A      20 ms        100 ms     仅将 B -> A 改走中继 C（~30 ms）
+underlay    40 ms        120 ms     底层 ping 看到的往返总和
+VRF SRv6    40 ms         50 ms     改道后的实测 VRF 往返（20 + 30）
 ```
 
 ## 60 秒单机体验（不需要多台云主机）
 
 ```bash
 git clone https://github.com/WilliamLi0623/veer && cd veer
-cargo build --release -p te-agent
-sudo ./demo/run.sh        # 自动创建 3 个隔离 netns，仅给 B → A 加 +80 ms
+cargo build --release -p veerd
+sudo ./demo/run.sh        # 自动创建 3 个隔离 netns，仅给 B -> A 加 +80 ms
 ```
 
 <p align="center">
-  <img src="docs/assets/demo-preview.svg" width="760" alt="sudo ./demo/run.sh 在 Linux 7.0.14 上的真实终端输出">
+  <img src="docs/assets/demo-preview.svg" width="760" alt="早期 demo 运行的终端预览">
 </p>
 
 需要 **Linux `>= 6.12`** 并启用 SRv6 `next-csid`（**Debian 13**、**Fedora 41+**、**Arch Linux** 开箱即用；**Ubuntu 24.04** 默认 `6.8` 内核，需先装 `linux-generic-hwe-24.04`）。macOS / Windows 用户可使用 [`demo/lima.yaml`](demo/lima.yaml)。详见 [`demo/README.md`](demo/README.md)。
@@ -51,38 +52,49 @@ sudo ./demo/run.sh        # 自动创建 3 个隔离 netns，仅给 B → A 加 
 
 ```mermaid
 flowchart LR
-  subgraph A["节点 A — veer"]
-    P["带内探针<br/>(BLAKE3 认证)"] --> E["分方向指标<br/>时延 · 抖动 · 丢包 · 带宽"]
-    E --> F["签名链路状态泛洪"]
+  subgraph A["节点 A - veer"]
+    P["带内探针<br/>(BLAKE3 PSK MAC)"] --> E["分方向指标<br/>时延, 抖动, 丢包, 带宽"]
+    E --> F["共享 PSK MAC 认证<br/>链路状态泛洪"]
     F --> C["头端本地 CSPF<br/>Color 10 / 20 / 30"]
     C --> D["DataplaneBackend"]
   end
-  D -->|"srv6-usid · srv6-full · sr-mpls"| K[("Linux 内核<br/>seg6 / mpls 路由<br/>+ TCX eBPF 分类器")]
-  A <-. 探针 .-> B["节点 B — veer"]
-  A <-. 探针 .-> R["中继 C — veer"]
+  D -->|"srv6-usid, srv6-full, sr-mpls"| K[("Linux 内核<br/>seg6 / mpls 路由<br/>+ TCX eBPF 分类器")]
+  A <-. 探针 .-> B["节点 B - veer"]
+  A <-. 探针 .-> R["中继 C - veer"]
 ```
 
-1. **测量**：节点间通过带内认证 UDP 探针实时追踪各方向的时延变化、抖动、丢包、路径 MTU 与接口 RX 速率。
-2. **泛洪**：以签名的链路状态通告（LSA）在点对点邻接间分发各方向指标。
+1. **测量**：节点间通过 BLAKE3-MAC 认证 UDP 探针实时追踪各方向的时延变化、抖动、丢包、路径 MTU 与接口 RX 速率。
+2. **泛洪**：以共享 PSK 派生的 MAC 认证链路状态通告（LSA），在点对点邻接间分发各方向指标（任何持有集群 PSK 的节点均可发起 LSA；每节点派生密钥与 `boot_epoch` 用于防重放）。
 3. **算路**：每个头端在本地按 3 种策略（Color）计算路径：
-   - **10 · `min-latency`**：基于单向时延的有向 Bellman-Ford（含丢包与负环软回退）
-   - **20 · `widest-path`**：两阶段最宽路径（最大化瓶颈带宽，相同时取最小时延）
-   - **30 · `disjoint-pair`**：Bhandari/Suurballe 节点分离主备对，配合 `20 ms` BLAKE3-MAC S-BFD 保活
-4. **下发**：通过 `AF_NETLINK` 两阶段提交（`propose → install → verify → commit`）写入内核路由；TCX eBPF 分类器按 `五元组 → DSCP → 前缀 → 默认` 分配 Color，支持无丢包热更新。
+   - **10 `min-latency`**：基于单向时延的有向 Bellman-Ford（含丢包与负环软回退）
+   - **20 `widest-path`**：两阶段最宽路径（最大化瓶颈带宽，相同时取最小时延）
+   - **30 `disjoint-pair`**：Bhandari/Suurballe 节点分离主备对，配合 `20 ms` BLAKE3-MAC S-BFD 保活
+4. **下发**：通过 `AF_NETLINK` 执行 `propose -> netlink install -> netlink readback verify -> in-memory commit`（配合每 10 s 内核对账巡检）；TCX eBPF 分类器由 `scripts/ebpf/attach-ebpf.sh` 调用 `bpftool` 加载挂载，`veerd` / `veerctl` 使用纯 Rust `SYS_bpf` 做 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新 map 规则（`五元组 -> DSCP -> 前缀 -> 默认`）和读取 per-CPU 计数。
 
 ## veer 测量什么，以及不能测什么
 
-在没有同步时钟（PTP/GPS）的前提下，**绝对单向时延在数学上不可观测**：时钟偏置与静态路径不对称会产生完全相同的时间戳。**veer** 显式锚定到一个滚动下包络基线，并假设空闲基线在同一对双向链路上是对称的：
+在没有同步时钟（PTP/GPS）的前提下，**绝对单向时延在数学上不可观测**：时钟偏置与静态路径不对称会产生完全相同的时间戳。**veer** 严格区分「与时钟无关的量」和「依赖滚动下包络基线的读数」：
 
 | 指标 | 获取方式 | 可信用途 |
 | :--- | :--- | :--- |
-| **`A→B` 与 `B→A` 时延变化** | 相对滚动基线直接测量 | ✅ 判断*哪个方向*变慢了、慢了多少 |
-| **绝对单向时延** | 基于基线锚定的规范估计 | ⚠️ 精度取决于空闲基线是否对称 |
-| **RTT** | 独立 4 时间戳回显 | ✅ 对上述估计的非循环交叉校验 |
-| **丢包与抖动** | 分方向序列号与 RFC 3550 抖动 | ✅ 直接观测 |
-| **剩余带宽** | 配置带宽减去 netlink `IFLA_STATS64` RX | ⚠️ 近似估算（Color 20 默认关闭防自激） |
+| **同起止点路径时延差** | 节点势能在路径两端抵消 | 选路（严格与时钟无关，永久静态不对称下同样准确） |
+| **有向环路时延和** | 势能在闭环内抵消 | 一致性校验与负环检测 |
+| **显示的 `A->B` / `B->A` 变化量** | 相对 2 小时滚动下包络基线测量 | 台阶刚发生时可靠；若单向台阶持续 10-40 分钟以上，滚动基线会逐步吸收该台阶，导致显示的分解读数失真（不影响选路比较） |
+| **绝对单向时延** | 基于基线锚定的规范估计 | 精度取决于空闲基线是否对称 |
+| **RTT** | 独立 4 时间戳回显 | 对上述估计的非循环交叉校验 |
+| **丢包与抖动** | 分方向序列号与 RFC 3550 抖动 | 直接观测 |
+| **剩余带宽** | 配置带宽减去 netlink `IFLA_STATS64` RX | 近似估算（Color 20 默认关闭防自激） |
 
 完整推导、失效边界与 *“为什么不直接用 STAMP / TWAMP？”* 见 **[docs/measurement.md](docs/measurement.md)**（英文）。
+
+## 先例与贡献定位
+
+「同起止点路径间时钟偏置抵消」这一核心性质本身已有先例：见 [`KusakabeShi/EtherGuard-VPN`](https://github.com/KusakabeShi/EtherGuard-VPN)（MIT）与 Tango（HotNets 2022 / NSDI 2024），下包络线去漂移源自 Moon、Skelly、Towsley（1998）。**veer** 的工作是把这一已知性质接到无控制器共享 PSK 链路状态泛洪、头端分方向 CSPF 和 Linux 原生 SRv6/SR-MPLS 数据面上。
+
+## 运行前提说明
+
+- **netns 安全白名单**：当前配置校验要求 `probe.netns` 必须匹配 `srv6-lab*` 或 `te<数字>`（拒绝 `prod-net`）。
+- **底层拓扑需预置**：`veerd` 只负责下发头端 TE 路由/策略规则（及可选 WireGuard 对端 endpoint）；底层隧道（`wg-*` / `gre`）、`sr0`、VRF 与本地 SID 端点需预先创建。`scripts/lab/setup-node.sh` 是面向 4 节点实验拓扑的参考脚本，不是通用集群安装器。
 
 ## 与常用网络工具的关系
 
@@ -106,12 +118,13 @@ flowchart LR
   - `srv6-full`：128-bit SID + SRH（RFC 8754 / 8986），支持服务链与自动 MTU 重算
   - `sr-mpls`：SR-MPLS over GRE（显式邻居与标签校验）
 - **无需公网或业务 IPv6**：`srv6-usid` 在纯 IPv4 WireGuard/GRE 隧道内封装私有 ULA SID，业务流量也可为纯 IPv4；内核禁用 IPv6（`ipv6.disable=1`）时可切换至 `sr-mpls`（详见[无 IPv6 / 纯 IPv4 部署说明](docs/i18n/zh-CN/quickstart.md)）
-- **3 种 TE Color 与 2PC 防抖**：本地链路断开 **`5 ms`**、中间链路紧急 LSA **`20 ms`**、隔离 4-netns E2E S-BFD **`174 ms`**（共享 socket `176 ms`），跨洋实验网（RTT ~170 ms）实测 `p95 ≈ 280.5 ms`（[耗时拆解](docs/benchmarks.md#4-color-30-failover-breakdown)）
-- **eBPF/TCX 分类器**：规则热更新 `~12 ms`（`0%` 丢包）；纯 Rust `SYS_bpf` + `BPF_OBJ_GET_INFO_BY_FD` ABI 校验；租户 SRv6 SRH/控制端口丢弃；实验性 `End.BPF`
-- **极小静态体积**：静态 `musl` 二进制 `~1.66 MiB`（`x86_64`）/ `~1.39 MiB`（`aarch64`；热路径 crate 开启 `opt-level = 3`，纯 `"s"` 约 `1.25 MB`），线上 RSS `~1.5 MB`，`40 vCPU` TC BPF map `152.3 KiB`（`-34.1%`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
-- **安全回滚**：`te-agent --rollback` 原子清理全部由 veer 安装的路由与规则
-- **可观测性**：Prometheus 指标（4 节点 `789` 条序列，15 s 抓取约 `~30 kbps`）、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
-- **跨发行版打包**：`deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明
+- **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透（`v0.2.x`）**：已接入 `veerd` 主循环并受配置与能力门禁保护（过期目标 Flex-Algo 路由撤回与 CI 内核集成测试仍待补齐，见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
+- **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
+- **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
+- **极小静态体积（`v0.2.1`）**：`veerd` `~1.94 MiB`（`x86_64`，CI 门禁 `< 2.0 MiB`）/ `~1.57 MiB`（`aarch64`），`veerctl` `~0.85 MiB`（`x86_64`，CI 门禁 `< 1.2 MiB`）/ `~0.74 MiB`（`aarch64`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **按协议号回滚**：`veerd --rollback` 清理 `veer` 自身 `route_proto`（及 Flex-Algo 协议号）拥有的策略路由与规则，有意保留 `RTPROT_STATIC` 邻居 locator 路由与底层隧道接口
+- **可观测性**：Prometheus 指标、3 条防疲劳告警、Grafana Geomap 仪表盘、VictoriaLogs 事件上报
+- **跨发行版打包**：签名 `deb` / `rpm` / `apk` / `archlinux`（`amd64` 与 `arm64`），含 SELinux 说明
 
 ## 安装与构建
 
@@ -126,14 +139,15 @@ sudo apt-get update && sudo apt-get install -y veer
 sudo apt install ./veer_*.deb
 # Fedora / RHEL / AlmaLinux / Rocky
 sudo dnf install ./veer-*.rpm
-# Alpine
-sudo apk add --allow-untrusted ./veer_*.apk
+# Alpine（先导入发布公钥验签）
+curl -fsSL https://williamli0623.github.io/veer/veer-release.rsa.pub | sudo tee /etc/apk/keys/veer-release.rsa.pub >/dev/null
+sudo apk add ./veer_*.apk
 # Arch Linux
 sudo pacman -U ./veer-*.pkg.tar.zst
 
 # 或从源码编译静态 musl 二进制
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 ```
 
@@ -141,23 +155,23 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 
 ## 基准测试说明
 
-实验服务器**没有物理 10GbE 网卡**。仓库中的所有吞吐与转发数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。完整方法、分核占用与局限说明见 **[docs/benchmarks.md](docs/benchmarks.md)**（英文）。
+实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（96 个单测，含 100 节点求解器/规范固定耗时）、`veerctl verify-k1 --self-test` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)**（英文）。
 
 ## 文档导航
 
 - [交互式官网与模拟器](https://williamli0623.github.io/veer/) · [多发行版签名包源](https://williamli0623.github.io/veer/packages/)
 - [测量模型与规范固定（英文）](docs/measurement.md)
-- [Flex-Algo（RFC 9350）与非对称 TI-LFA（`v0.1` 库/CLI 范围，英文）](docs/flex-algo-tilfa.md)
+- [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（`v0.2.x` 主循环集成，英文）](docs/flex-algo-tilfa.md)
 - [基准测试与切换耗时拆解（英文）](docs/benchmarks.md)
 - [架构详解](docs/i18n/zh-CN/architecture.md) · [快速上手与配置](docs/i18n/zh-CN/quickstart.md) · [运维手册](docs/i18n/zh-CN/runbook.md)
 - [打包配置](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [告警规则](deploy/observability/te-alerts.yml)
-- 可选组件（默认关闭）：[只读 RCA 辅助工具 `te-rca`（英文）](docs/optional/te-rca.md)
+- 可选组件（默认关闭）：[只读 RCA 辅助工具 `veerctl` / `te-rca`（英文）](docs/optional/te-rca.md)
 - [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
 ## 开发方式说明
 
-本项目的架构评审、测试设计与代码审计过程使用了 LLM 辅助。所有公开的性能、切换与正确性数据均来自仓库内可复现脚本与单元测试，`cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings` 全部通过。
+本项目的代码实现、架构评审、测试设计与代码审计过程大量使用了 LLM 与 coding agent 辅助。仓库内可直接复现的校验（`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`veerctl verify-k1 --self-test`、双架构静态 `musl` CI 构建）与未归档原始日志的作者实验报告值在 [docs/benchmarks.md](docs/benchmarks.md) 中已明确区分。
 
 ## 开源许可
 
-双许可 **`MIT OR Apache-2.0`**。洁净室自研，仅借鉴 `zebra-rs`、`cradle-rs`、`swgp-go` 的架构思路（未拷贝任何 AGPL 代码）。
+双许可 **`MIT OR Apache-2.0`**。洁净室自研，借鉴了 [`KusakabeShi/EtherGuard-VPN`](https://github.com/KusakabeShi/EtherGuard-VPN)（MIT）、Tango（NSDI 2024）、`zebra-rs`、`cradle-rs`、`swgp-go` 的思路（未拷贝任何 AGPL 代码）。

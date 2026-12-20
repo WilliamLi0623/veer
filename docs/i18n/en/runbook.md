@@ -23,8 +23,8 @@ Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/t
 
 1. Cross-compile static `musl` binaries:
    ```bash
-   cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf
-   cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+   cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+   cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    ```
 2. Compile eBPF objects on a host with `clang` and `libbpf-dev`:
    ```bash

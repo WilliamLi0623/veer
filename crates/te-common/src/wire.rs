@@ -77,7 +77,10 @@ pub fn derive_node_key(root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+const MAX_NODE_KEY_CACHE: usize = 4096;
+
 /// Per-node derived BLAKE3 key cache (P0-6): avoids re-deriving keys on every probe/LSA packet.
+/// Only inserts entries after MAC verification succeeds and enforces a hard upper bound.
 #[derive(Debug, Default)]
 pub struct NodeKeyCache {
     keys: std::collections::BTreeMap<NodeId, [u8; 32]>,
@@ -88,12 +91,24 @@ impl NodeKeyCache {
         Self::default()
     }
 
-    pub fn get_or_derive(&mut self, root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
+    pub fn peek_or_derive(&self, root_psk: &[u8; 32], node_id: NodeId) -> ([u8; 32], bool) {
         if let Some(&k) = self.keys.get(&node_id) {
-            return k;
+            return (k, true);
         }
-        let k = derive_node_key(root_psk, node_id);
-        self.keys.insert(node_id, k);
+        (derive_node_key(root_psk, node_id), false)
+    }
+
+    pub fn insert_verified(&mut self, node_id: NodeId, key: [u8; 32]) {
+        if self.keys.len() < MAX_NODE_KEY_CACHE {
+            self.keys.insert(node_id, key);
+        }
+    }
+
+    pub fn get_or_derive(&mut self, root_psk: &[u8; 32], node_id: NodeId) -> [u8; 32] {
+        let (k, cached) = self.peek_or_derive(root_psk, node_id);
+        if !cached {
+            self.insert_verified(node_id, k);
+        }
         k
     }
 }
@@ -774,8 +789,11 @@ pub fn decode_packet_with_cache(
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = cache.get_or_derive(root_psk, src);
+            let (key, cached) = cache.peek_or_derive(root_psk, src);
             verify_tag(&key, &buf[..56], &buf[56..72])?;
+            if !cached {
+                cache.insert_verified(src, key);
+            }
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
                 .map_err(WireError::BadNodeId)?;
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
@@ -805,9 +823,12 @@ pub fn decode_packet_with_cache(
             }
             let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = cache.get_or_derive(root_psk, src);
+            let (key, cached) = cache.peek_or_derive(root_psk, src);
             let body_len = buf.len() - AUTH_TAG_LEN;
             verify_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(src, key);
+            }
             let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
                 .map_err(WireError::BadNodeId)?;
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
@@ -847,9 +868,12 @@ pub fn decode_packet_with_cache(
             }
             let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = cache.get_or_derive(root_psk, origin);
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
             // Zero-alloc segmented verification skipping ttl byte (buf[1]).
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
 
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
@@ -905,9 +929,12 @@ pub fn decode_packet_with_cache(
             }
             let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
                 .map_err(WireError::BadNodeId)?;
-            let key = cache.get_or_derive(root_psk, origin);
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
             let body_len = FLEX_ALGO_PACKET_LEN - AUTH_TAG_LEN;
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -945,8 +972,11 @@ pub fn decode_packet_with_cache(
                 return Err(WireError::BadLength);
             }
             let body_len = ENDPOINT_OBSERVE_PACKET_LEN - AUTH_TAG_LEN;
-            let key = cache.get_or_derive(root_psk, origin);
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -994,8 +1024,11 @@ pub fn decode_packet_with_cache(
                 return Err(WireError::BadLength);
             }
             let body_len = PUNCH_COORD_PACKET_LEN - AUTH_TAG_LEN;
-            let key = cache.get_or_derive(root_psk, origin);
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -1049,8 +1082,11 @@ pub fn decode_packet_with_cache(
                 return Err(WireError::TooManyEntries(count));
             }
             let body_len = buf.len() - AUTH_TAG_LEN;
-            let key = cache.get_or_derive(root_psk, origin);
+            let (key, cached) = cache.peek_or_derive(root_psk, origin);
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            if !cached {
+                cache.insert_verified(origin, key);
+            }
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -1358,5 +1394,45 @@ mod tests {
 
         w2[40] ^= 0x01;
         assert_eq!(decode_packet(&w2, &psk), Err(WireError::BadAuth));
+    }
+
+    #[test]
+    fn key_cache_ignores_unauthenticated_node_ids() {
+        let psk = [0x55u8; 32];
+        let mut cache = NodeKeyCache::new();
+        for id in 10u16..20u16 {
+            let p = ProbePacket {
+                flags: 0,
+                src: NodeId::new(id).unwrap(),
+                dst: NodeId::new(1).unwrap(),
+                boot_epoch: 1,
+                seq: 1,
+                tx_mono_raw_ns: 0,
+                echo_peer_epoch: 0,
+                echo_seq: 0,
+                echo_dwell_ns: 0,
+            };
+            let mut bad = encode_probe(&p, &psk).unwrap();
+            bad[PROBE_PACKET_LEN - 1] ^= 0xff;
+            assert_eq!(decode_packet_with_cache(&bad, &psk, &mut cache), Err(WireError::BadAuth));
+        }
+        assert!(cache.keys.is_empty());
+
+        let good_src = NodeId::new(42).unwrap();
+        let good = ProbePacket {
+            flags: 0,
+            src: good_src,
+            dst: NodeId::new(1).unwrap(),
+            boot_epoch: 1,
+            seq: 1,
+            tx_mono_raw_ns: 0,
+            echo_peer_epoch: 0,
+            echo_seq: 0,
+            echo_dwell_ns: 0,
+        };
+        let wire = encode_probe(&good, &psk).unwrap();
+        assert!(decode_packet_with_cache(&wire, &psk, &mut cache).is_ok());
+        assert_eq!(cache.keys.len(), 1);
+        assert!(cache.keys.contains_key(&good_src));
     }
 }

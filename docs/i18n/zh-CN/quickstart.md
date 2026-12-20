@@ -54,8 +54,8 @@ sudo pacman -U ./veer-*.pkg.tar.zst
 cargo test --workspace
 
 # 交叉编译静态 musl 二进制
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 
 # 编译 eBPF 目标文件（需在安装 clang + libbpf-dev 的 Linux 上运行）
 make -C ebpf clean all
@@ -237,12 +237,12 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # 运行 12 例混沌 RCA 评估集（目标 >= 75%）
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # 对隔离的回环测试实例执行有界写护栏与生命周期验证
 export TE_WRITE_TOKEN="<random-48-char-token>"
-cargo run --release -p te-rca -- test-guardrails \
+cargo run --release -p veerctl -- test-guardrails \
   --agent-url http://127.0.0.1:19186 \
   --token-env TE_WRITE_TOKEN \
   --lifecycle \

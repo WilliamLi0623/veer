@@ -621,8 +621,8 @@ pub(crate) fn run_agent(cfg_path: PathBuf, rollback_mode: bool) -> Result<(), St
         mtu_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         eprintln!(
-            "te-agent 2.1 started: node={}({}) backend={} proto={} policies={} epoch={}",
-            cfg.probe.node_name, cfg.probe.node_id, cfg.default_backend.as_str(), cfg.route_proto, policies.len(), boot_epoch
+            "veerd {} started: node={}({}) backend={} proto={} policies={} epoch={}",
+            env!("CARGO_PKG_VERSION"), cfg.probe.node_name, cfg.probe.node_id, cfg.default_backend.as_str(), cfg.route_proto, policies.len(), boot_epoch
         );
 
         let shutdown = wait_shutdown_signal();

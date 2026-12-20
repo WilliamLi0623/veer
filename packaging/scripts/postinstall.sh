@@ -7,7 +7,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 fi
 
 if [ -f /etc/srv6-lab/agent.toml ] && [ ! -f /etc/veer/veerd.toml ]; then
-    echo "veer v0.2.0 migration notice: detected legacy /etc/srv6-lab/agent.toml."
+    echo "veer migration notice: detected legacy /etc/srv6-lab/agent.toml."
     echo "  Legacy file was left untouched and transitional te-agent.service remains available."
     echo "  To migrate: cp /etc/srv6-lab/agent.toml /etc/veer/veerd.toml && chmod 600 /etc/veer/veerd.toml"
     echo "  Then switch units: systemctl disable --now te-agent.service && systemctl enable --now veerd.service"

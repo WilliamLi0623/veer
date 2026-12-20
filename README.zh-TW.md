@@ -35,7 +35,7 @@ ping RTT    40 ms        120 ms     ← 平常唯一看得到的往返總和
 
 ```bash
 git clone https://github.com/WilliamLi0623/veer && cd veer
-cargo build --release -p te-agent
+cargo build --release -p veerd
 sudo ./demo/run.sh        # 自動建立 3 個隔離 netns，僅對 B → A 增加 +80 ms
 ```
 

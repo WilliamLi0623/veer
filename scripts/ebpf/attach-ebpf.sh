@@ -17,7 +17,7 @@ fi
 NETNS="${NETNS:-srv6-lab}"
 PIN_ROOT="/sys/fs/bpf/te_stage3"
 FULL_PREFIX="${FULL_PREFIX:-fd7e:7e0f}"
-CTL_BIN="${CTL_BIN:-/usr/local/bin/te-ebpf-ctl}"
+CTL_BIN="${CTL_BIN:-$(command -v veerctl 2>/dev/null || command -v te-ebpf-ctl 2>/dev/null || echo /usr/bin/veerctl)}"
 
 if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
   echo "ERROR: refusing unsafe NETNS='$NETNS'" >&2
@@ -66,16 +66,22 @@ for dev in "${TUN_DEVS[@]}"; do
 done
 
 # Initialize production default rules (no hardcoded test port 5211!).
-if [[ -x "$CTL_BIN" ]]; then
-  "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" init-defaults \
-    --default-color 20 --ef-color 10 --af11-color 30 \
-    --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
-  if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
-    # Optional test-only rule, e.g. "0.0.0.0 tcp 5211 20"
-    read -r f_dst f_proto f_dport f_color <<< "$EXTRA_FLOW_RULE"
-    "$CTL_BIN" --pin-dir "${PIN_ROOT}/maps" flow-set \
-      --dst "$f_dst" --proto "$f_proto" --dport "$f_dport" --color "$f_color" --rule-id 10
-  fi
+if [[ ! -x "$CTL_BIN" ]]; then
+  echo "ERROR: control binary '$CTL_BIN' not executable (install veerctl / te-ebpf-ctl or set CTL_BIN)." >&2
+  exit 1
+fi
+ctl_args=(--pin-dir "${PIN_ROOT}/maps")
+if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
+  ctl_args=(ebpf --pin-dir "${PIN_ROOT}/maps")
+fi
+"$CTL_BIN" "${ctl_args[@]}" init-defaults \
+  --default-color 20 --ef-color 10 --af11-color 30 \
+  --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
+if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
+  # Optional test-only rule, e.g. "0.0.0.0 tcp 5211 20"
+  read -r f_dst f_proto f_dport f_color <<< "$EXTRA_FLOW_RULE"
+  "$CTL_BIN" "${ctl_args[@]}" flow-set \
+    --dst "$f_dst" --proto "$f_proto" --dport "$f_dport" --color "$f_color" --rule-id 10
 fi
 
 # Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!).

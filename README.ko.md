@@ -35,7 +35,7 @@ ping RTT    40 ms        120 ms     ← 평소에는 왕복 합계만 보임
 
 ```bash
 git clone https://github.com/WilliamLi0623/veer && cd veer
-cargo build --release -p te-agent
+cargo build --release -p veerd
 sudo ./demo/run.sh        # 임시 netns 3개 생성, B → A에만 +80 ms 주입
 ```
 

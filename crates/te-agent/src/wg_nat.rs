@@ -93,6 +93,7 @@ pub(crate) struct WgNatRuntime {
     last_consensus_ep: BTreeMap<NodeId, SocketAddr>,
     punch_window_counts: BTreeMap<NodeId, (u64, u32)>,
     saved_originals: BTreeMap<String, SocketAddr>,
+    state_load_error: Option<String>,
     pub(crate) punch_attempts: u64,
     pub(crate) punch_success: u64,
     pub(crate) endpoint_updates: u64,
@@ -100,9 +101,43 @@ pub(crate) struct WgNatRuntime {
     pub(crate) last_snapshots: Vec<WgPeerStatusSnapshot>,
 }
 
+fn load_saved_originals(state_path: Option<&str>) -> (BTreeMap<String, SocketAddr>, Option<String>) {
+    let Some(path) = state_path else {
+        return (BTreeMap::new(), None);
+    };
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), None),
+        Err(e) => return (BTreeMap::new(), Some(format!("read wg state '{path}': {e}"))),
+    };
+    let st: SavedEndpointState = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return (BTreeMap::new(), Some(format!("parse wg state '{path}': {e}"))),
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in st.entries {
+        match v.parse::<SocketAddr>() {
+            Ok(ep) => {
+                map.insert(k, ep);
+            }
+            Err(e) => {
+                return (
+                    BTreeMap::new(),
+                    Some(format!("invalid endpoint '{v}' for '{k}' in wg state '{path}': {e}")),
+                );
+            }
+        }
+    }
+    (map, None)
+}
+
 impl WgNatRuntime {
     pub(crate) fn new(cfg: &AgentConfig) -> Self {
         let ttl_s = cfg.probe.lsa_ttl_s.max(60);
+        let (saved_originals, state_load_error) = load_saved_originals(cfg.wg_state_path.as_deref());
+        if let Some(ref err) = state_load_error {
+            eprintln!("WARN wg state load failed (endpoint mutations blocked until resolved): {err}");
+        }
         Self {
             observations: FloodDb::new(ttl_s, 4096),
             punch_seen: FloodDb::new(ttl_s, 2048),
@@ -114,7 +149,8 @@ impl WgNatRuntime {
             punch_backoff_idx: BTreeMap::new(),
             last_consensus_ep: BTreeMap::new(),
             punch_window_counts: BTreeMap::new(),
-            saved_originals: BTreeMap::new(),
+            saved_originals,
+            state_load_error,
             punch_attempts: 0,
             punch_success: 0,
             endpoint_updates: 0,
@@ -227,6 +263,11 @@ impl WgNatRuntime {
         pk_str: &str,
         original: Option<SocketAddr>,
     ) -> Result<(), String> {
+        if let Some(ref err) = self.state_load_error {
+            return Err(format!(
+                "refusing wg endpoint mutation due to corrupt/unreadable state file: {err}"
+            ));
+        }
         let Some(orig_ep) = original else { return Ok(()) };
         let key = format!("{ifname}:{pk_str}");
         if self.saved_originals.contains_key(&key) {
@@ -455,9 +496,7 @@ impl WgNatRuntime {
                                     ) {
                                         eprintln!("WARN wg persist failed (refusing mutation): {e}");
                                         self.netlink_errors += 1;
-                                        continue;
-                                    }
-                                    if let Some(ref mut client) = client_opt {
+                                    } else if let Some(ref mut client) = client_opt {
                                         match client.set_peer_endpoint(&adj.iface, &pk, target_ep) {
                                             Ok(()) => {
                                                 self.endpoint_updates += 1;
@@ -720,5 +759,58 @@ mod tests {
         assert_eq!(redact_endpoint(ep, true).as_deref(), Some("198.51.100.10:51900"));
         assert_eq!(redact_endpoint(ep, false).as_deref(), Some("<redacted>"));
         assert_eq!(redact_endpoint(None, true), None);
+    }
+
+    #[test]
+    fn persist_survives_restart_without_clobbering_originals() {
+        let path = std::env::temp_dir().join(format!(
+            "veer-wg-restart-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+        let (mut cfg, _) = mk_cfg(true, NatRole::NatDynamic);
+        cfg.wg_state_path = Some(path_str.clone());
+
+        let orig_a: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+        let mut_a: SocketAddr = "203.0.113.9:51820".parse().unwrap();
+        let orig_b: SocketAddr = "198.51.100.2:51821".parse().unwrap();
+
+        let mut rt1 = WgNatRuntime::new(&cfg);
+        rt1.persist_original_if_needed(Some(&path_str), "wg-a", "pkA", Some(orig_a))
+            .unwrap();
+
+        // Simulate daemon restart: fresh runtime must reload orig_a from disk.
+        let mut rt2 = WgNatRuntime::new(&cfg);
+        rt2.persist_original_if_needed(Some(&path_str), "wg-a", "pkA", Some(mut_a))
+            .unwrap();
+        rt2.persist_original_if_needed(Some(&path_str), "wg-b", "pkB", Some(orig_b))
+            .unwrap();
+
+        let saved: SavedEndpointState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.entries.get("wg-a:pkA").map(String::as_str), Some("198.51.100.1:51820"));
+        assert_eq!(saved.entries.get("wg-b:pkB").map(String::as_str), Some("198.51.100.2:51821"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_state_file_refuses_mutation() {
+        let path = std::env::temp_dir().join(format!(
+            "veer-wg-corrupt-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{not valid json").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        let (mut cfg, _) = mk_cfg(true, NatRole::NatDynamic);
+        cfg.wg_state_path = Some(path_str.clone());
+
+        let mut rt = WgNatRuntime::new(&cfg);
+        let ep: SocketAddr = "198.51.100.5:51820".parse().unwrap();
+        assert!(rt
+            .persist_original_if_needed(Some(&path_str), "wg-a", "pkA", Some(ep))
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+        let _ = std::fs::remove_file(&path);
     }
 }

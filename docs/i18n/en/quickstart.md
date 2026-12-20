@@ -54,8 +54,8 @@ Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf
 cargo test --workspace
 
 # Cross-compile static musl binaries
-cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca
-cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf
+cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
+cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 
 # Compile eBPF objects (on Linux with clang + libbpf-dev)
 make -C ebpf clean all
@@ -237,12 +237,12 @@ te-ebpf-ctl stats --prom
 
 ```bash
 # Evaluate the 12-case chaos RCA suite (target >= 75%)
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic
-cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
+cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude
 
 # Verify bounded-write guardrails against an isolated loopback test agent
 export TE_WRITE_TOKEN="<random-48-char-token>"
-cargo run --release -p te-rca -- test-guardrails \
+cargo run --release -p veerctl -- test-guardrails \
   --agent-url http://127.0.0.1:19186 \
   --token-env TE_WRITE_TOKEN \
   --lifecycle \

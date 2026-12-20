@@ -5,15 +5,15 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 ## Commands
 
 - Full tests (Linux & non-Linux via stubs): `cargo test --workspace`
-- Targeted quiet test: `cargo test -p te-cspf -q`
+- Targeted quiet test: `cargo test -p veer-cspf -q`
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Static musl release builds:
-  - `cargo build --release --target x86_64-unknown-linux-musl -p te-agent -p te-ebpf -p te-rca`
-  - `cargo build --release --target aarch64-unknown-linux-musl -p te-agent -p te-ebpf`
+  - `cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl`
+  - `cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl`
 - eBPF compile (Linux host with `clang` + `/usr/include/<arch>-linux-gnu`): `make -C ebpf` (clean: `make -C ebpf clean`)
 - RCA eval suite:
-  - `cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend heuristic`
-  - `cargo run --release -p te-rca -- eval-suite --dir eval/rca-cases --backend local-claude`
+  - `cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic`
+  - `cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude`
 
 ## Setup
 
