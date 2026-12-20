@@ -9,6 +9,7 @@ members = [
     "crates/te-agent",
     "crates/te-rca",
     "tools/clock-harness",
+    "tools/ab-probe",
 ]
 
 [workspace.package]

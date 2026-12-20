@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Prometheus recording rules for Veer daemon health, soak-test SLOs, cgroup memory,
+# kernel ip6_dst_cache slab tracking, and blackbox overlay probes.
+groups:
+  - name: veer_daemon_slo
+    interval: 30s
+    rules:
+      - record: veer:process_rss_mib:current
+        expr: te_process_rss_bytes / 1048576
+
+      - record: veer:process_rss_bytes:delta_24h
+        expr: te_process_rss_bytes - (te_process_rss_bytes offset 24h)
+
+      - record: veer:policy_in_sync:ratio_1h
+        expr: avg_over_time(te_policy_dataplane_in_sync[1h])
+
+      - record: veer:policy_in_sync:ratio_24h
+        expr: avg_over_time(te_policy_dataplane_in_sync[24h])
+
+      - record: veer:sec_tick_total_us:max_1h
+        expr: max_over_time(te_sec_tick_max_60s_us[1h])
+
+      - record: veer:reactor_stall_us:max_1h
+        expr: max_over_time(te_reactor_max_stall_us[1h])
+
+      - record: veer:heartbeat_age_s:current
+        expr: time() - (te_heartbeat_unix_ms / 1000)
+
+      - record: veer:write_blocked:increase_24h
+        expr: increase(te_write_blocked_total[24h])
+
+      - record: veer:dataplane_errors:increase_1h
+        expr: increase(te_dataplane_apply_errors_total[1h]) + increase(te_dataplane_verify_errors_total[1h])
+
+      - record: veer:runtime_switches:rate_1h
+        expr: sum by (instance, policy) (increase(te_policy_runtime_switch_total[1h]))
+
+      - record: veer:cycle_inconsistency:increase_24h
+        expr: increase(te_cycle_inconsistency_total[24h])
+
+      - record: veer:compute_offload_drops:increase_1h
+        expr: increase(te_compute_offload_drops_total[1h])
+
+  - name: veer_host_kernel_soak
+    interval: 60s
+    rules:
+      # Requires systemd cgroup exporter / cAdvisor or node_exporter systemd/slabinfo collectors.
+      - record: veer:systemd_memory_bytes:current
+        expr: container_memory_working_set_bytes{id=~".*veerd\\.service.*"}
+
+      - record: veer:kernel_ip6_dst_cache_objs:current
+        expr: node_slabinfo_active_objs{slab="ip6_dst_cache"}
+
+      - record: veer:kernel_ip6_dst_cache_objs:delta_24h
+        expr: node_slabinfo_active_objs{slab="ip6_dst_cache"} - (node_slabinfo_active_objs{slab="ip6_dst_cache"} offset 24h)
+
+      - record: veer:blackbox_probe_success:ratio_24h
+        expr: avg_over_time(probe_success{job="veer-overlay-blackbox"}[24h])
+
+      - record: veer:blackbox_probe_duration_ms:p95_1h
+        expr: quantile_over_time(0.95, probe_duration_seconds{job="veer-overlay-blackbox"}[1h]) * 1000

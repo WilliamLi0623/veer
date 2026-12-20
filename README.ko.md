@@ -85,9 +85,11 @@ flowchart LR
 - **3종 커널 백엔드**: `srv6-usid`(기본, 고정 `40 B`), `srv6-full`(128-bit SID + SRH), `sr-mpls`(over GRE).
 - **공인/서비스 IPv6 불필요**: `srv6-usid`는 IPv4 WireGuard/GRE 터널 내부에 사설 ULA SID를 캡슐화합니다. 커널에서 IPv6를 비활성화(`ipv6.disable=1`)한 환경에서는 `sr-mpls`를 사용할 수 있습니다([빠른 시작](docs/i18n/ko/quickstart.md) 참조).
 - **eBPF/TCX 분류기**: `~12 ms`·손실 `0%` 핫 업데이트, `BPF_OBJ_GET_INFO_BY_FD` ABI 검증, 테넌트 SRv6 주입 차단, 실험적 `End.BPF`.
-- **초경량 리소스**: 정적 `musl` `~2.00 MiB`(`x86_64`) / `~1.61 MiB`(`aarch64`), RSS `~1.5 MB`, `te-agent --rollback` 원자적 롤백.
-- **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 참조.
-- **문서**: [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **단계적 안전 실행 모드·사전 진단·초기 설정 생성(`v0.3.0`)**: `veerctl init`(`0600`, 기본 `observe`, CSPRNG PSK), `veerctl doctor`(12개 읽기 전용 및 익명 netns 진단), `veerd --check-config`, `--mode observe|simulate|apply` 및 `veerctl plan`(netlink/WG 쓰기 방화벽).
+- **실제 커널 T1/T2 CI 및 A/B 비교 스위트(`v0.3.0`)**: Linux `6.12 LTS`(`virtme-ng` KVM) 및 `7.0`에서 eBPF verifier, Flex-Algo TI-LFA, WireGuard NAT, 6종 장애 주입 및 `veer` vs `babeld` vs 정적 라우팅 A/B 스모크 테스트를 자동 검증.
+- **초경량 리소스**: 정적 `musl` `veerd ~2.08 MiB`(`< 2.5 MiB` 게이트), `veerctl ~1.27 MiB`(`< 1.8 MiB` 게이트), RSS `~1.5 MB`, `veerd --rollback` 범위 롤백.
+- **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 및 **[docs/evidence.md](docs/evidence.md)** 참조.
+- **문서**: [검증 및 A/B 근거(`v0.3.0`)](docs/evidence.md) · [장기 Soak 테스트 방법론](docs/soak-methodology.md) · [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## 라이선스
 

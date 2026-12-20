@@ -12,6 +12,9 @@ on:
       - "demo/**"
       - "scripts/ci/**"
       - "scripts/test-*.sh"
+      - "bench/**"
+      - "eval/ab/**"
+      - "tools/ab-probe/**"
       - ".github/workflows/kernel-t2.yml"
   schedule:
     - cron: "0 4 * * 0"
@@ -42,15 +45,16 @@ jobs:
       - name: Install networking test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables wireguard-tools
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables wireguard-tools ethtool babeld
 
-      - name: Build veerd, veerctl, and fault-inject veerd
+      - name: Build veerd, veerctl, veer-ab-probe, and fault-inject veerd
         run: |
           set -euo pipefail
-          cargo build --profile ci-fast --locked -p veerd -p veerctl
+          cargo build --profile ci-fast --locked -p veerd -p veerctl -p veer-ab-probe
           CARGO_TARGET_DIR=target-fi cargo build --profile ci-fast --locked -p veerd --features fault-inject
           test -x target/ci-fast/veerd
           test -x target/ci-fast/veerctl
+          test -x target/ci-fast/veer-ab-probe
           test -x target-fi/ci-fast/veerd
 
       - name: Run full real-kernel integration & 6 fault-injection tests (Hosted Latest)
@@ -74,6 +78,28 @@ jobs:
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                bash ./scripts/ci/test-fault-injection.sh
+
+          echo "=== [T2-5] A/B benchmark smoke test (static + veer + babel-rtt-default) ==="
+          python3 ./bench/ab/analyze.py --self-test
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
+               bash ./bench/ab/run.sh --smoke --out /tmp/veer-ab-smoke
+          python3 - /tmp/veer-ab-smoke/summary.json <<'PY'
+          import json, sys
+          rep = json.load(open(sys.argv[1]))
+          by_cs = {(r["cell_id"], r["system"]): r for r in rep["summary"]}
+          assert ("F1", "veer") in by_cs and ("F1", "static") in by_cs, by_cs.keys()
+          v_f1 = by_cs[("F1", "veer")]
+          s_f1 = by_cs[("F1", "static")]
+          print("F1 veer:", v_f1["ab_p50_ms"], v_f1["ba_p50_ms"], "F1 static:", s_f1["ab_p50_ms"], s_f1["ba_p50_ms"])
+          # On F1 (+80ms B->A only): veer keeps A->B near 20ms and steers B->A near 30ms, beating static (~100ms).
+          assert v_f1["ab_p50_ms"] < 30.0, v_f1
+          assert v_f1["ba_p50_ms"] < 55.0, v_f1
+          assert s_f1["ba_p50_ms"] > 80.0, s_f1
+          print("AB_SMOKE_ASSERTIONS_OK")
+          PY
+          sudo rm -rf /tmp/veer-ab-smoke
 
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)

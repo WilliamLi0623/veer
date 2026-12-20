@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Pre-registered A/B benchmark fault matrix for Veer vs. Babel-RTT (babeld) vs. Static routing.
+#
+# Topology (6 isolated network namespaces on a single Linux >= 6.12 host):
+#   HA (10.99.1.2/24) <-> A (node 1) --- 20 ms each way --- B (node 2) <-> HB (10.99.2.2/24)
+#                         |  \                            /  |
+#                         |   15 ms --- C (node 3) --- 15 ms |   (primary relay: 30 ms each way)
+#                         +--- 18 ms --- D (node 4) --- 18 ms+   (secondary relay: 36 ms each way)
+#
+# Statistical discipline:
+#   - Every cell F0..F10 MUST be reported unconditionally (including ties/losses such as F3 and F4).
+#   - Systems NEVER run simultaneously; routing daemons and tables are fully torn down between trials.
+#   - Trial execution order is randomized from the fixed seed recorded in manifest.json.
+#   - Limitation disclosed: single-host netns share CLOCK_MONOTONIC_RAW and therefore do not test
+#     independent hardware oscillator drift (which is evaluated separately by `veer-clock-harness`).
+
+[protocol]
+schema_version = 1
+seed = 20261220
+repeats_per_cell = 5
+randomize_order = true
+probe_pps = 50
+probe_payload_bytes = 64
+warmup_s = 12
+fault_duration_s = 30
+recovery_s = 15
+bootstrap_samples = 1000
+confidence_level = 0.95
+
+[topology]
+direct_ab_ms = 20.0
+direct_ba_ms = 20.0
+relay_c_ac_ms = 15.0
+relay_c_cb_ms = 15.0
+relay_d_ad_ms = 18.0
+relay_d_db_ms = 18.0
+veth_mtu = 1500
+disable_offloads = ["tso", "gso", "gro"]
+
+# Frozen comparison system profiles (never tuned post-hoc per cell).
+[systems.static]
+description = "Static direct A<->B shortest-hop IPv4 routing baseline (zero dynamic steering)."
+
+[systems.veer]
+description = "Veer v0.3.0 SRv6 uSID Color 10 (min-latency), probe_interval_ms=50, lsa_interval_s=1, confirm_ticks=2, min_hold_s=5."
+probe_interval_ms = 50
+lsa_interval_s = 1
+lsa_ttl_s = 10
+hysteresis_abs_ms = 3.5
+hysteresis_rtt_pct = 0.08
+confirm_ticks = 2
+min_hold_s = 5
+max_hold_s = 30
+max_loss_ratio = 0.05
+
+[systems.babel-rtt-default]
+description = "Upstream babeld with RFC 9616 RTT extension using default hello interval (4 s)."
+hello_interval_s = 4.0
+rtt_min_ms = 10
+rtt_max_ms = 120
+max_rtt_penalty = 96
+rtt_decay = 42
+
+[systems.babel-rtt-matched]
+description = "Upstream babeld with RFC 9616 RTT extension tuned to higher probe cadence (0.5 s hello) and stronger RTT penalty to match control-plane responsiveness."
+hello_interval_s = 0.5
+rtt_min_ms = 10
+rtt_max_ms = 120
+max_rtt_penalty = 200
+rtt_decay = 64
+
+# ---------------------------------------------------------------------------
+# Pre-registered 11 fault cells (F0..F10)
+# ---------------------------------------------------------------------------
+
+[[cells]]
+id = "F0"
+name = "baseline_healthy"
+category = "baseline"
+description = "Symmetric healthy topology (20 ms direct each way, 30 ms via C, 36 ms via D, 0% loss)."
+fault_kind = "none"
+degraded_direction = "none"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 20.0
+expect_veer_advantage = "tie"
+
+[[cells]]
+id = "F1"
+name = "asym_delay_ba_80ms"
+category = "asymmetric_delay"
+description = "Unidirectional +80 ms delay injected ONLY on B->A direct link (v-ba netem 100 ms); A->B remains 20 ms."
+fault_kind = "netem_delay"
+target_ns = "b"
+target_dev = "v-ba"
+delay_ms = 100
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F2"
+name = "asym_delay_ab_80ms_mirror"
+category = "asymmetric_delay"
+description = "Mirror unidirectional +80 ms delay injected ONLY on A->B direct link (v-ab netem 100 ms); B->A remains 20 ms."
+fault_kind = "netem_delay"
+target_ns = "a"
+target_dev = "v-ab"
+delay_ms = 100
+degraded_direction = "ab"
+oracle_ab_ms = 30.0
+oracle_ba_ms = 20.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F3"
+name = "sym_delay_both_40ms_tie"
+category = "symmetric_delay"
+description = "Symmetric +40 ms delay on BOTH A->B and B->A (60 ms direct each way vs 30 ms relay C). Parity/tie cell where RTT-based Babel-RTT should also reroute both directions."
+fault_kind = "netem_delay_both"
+delay_ms = 60
+degraded_direction = "both"
+oracle_ab_ms = 30.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "tie"
+
+[[cells]]
+id = "F4"
+name = "asym_loss_ba_3pct_and_10pct"
+category = "asymmetric_loss"
+description = "Unidirectional packet loss on B->A: phase 1 injects 3% (below 5% loss prune threshold, disclosing hold trade-off) and phase 2 injects 10% (triggers loss pruning onto relay C)."
+fault_kind = "netem_loss_stepped"
+target_ns = "b"
+target_dev = "v-ba"
+loss_pct_phase1 = 3.0
+loss_pct_phase2 = 10.0
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "mixed"
+
+[[cells]]
+id = "F5"
+name = "asym_jitter_ba"
+category = "asymmetric_jitter"
+description = "Unidirectional delay + heavy jitter on B->A (v-ba netem delay 55 ms +- 25 ms normal distribution)."
+fault_kind = "netem_jitter"
+target_ns = "b"
+target_dev = "v-ba"
+delay_ms = 55
+jitter_ms = 25
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F6"
+name = "bidir_tbf_congestion"
+category = "congestion"
+description = "Bidirectional bottleneck shaping (tbf rate 2mbit burst 32kbit latency 80ms) on A<->B under background UDP load."
+fault_kind = "tbf_congestion"
+rate_kbit = 2000
+burst_kbit = 32
+latency_ms = 80
+degraded_direction = "both"
+oracle_ab_ms = 30.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "tie"
+
+[[cells]]
+id = "F7"
+name = "hard_link_down_recovery"
+category = "link_failure"
+description = "Hard administrative link down on A<->B direct veth (v-ab down) for fault window, then restored to verify clean recovery."
+fault_kind = "link_down"
+target_ns = "a"
+target_dev = "v-ab"
+degraded_direction = "both"
+oracle_ab_ms = 30.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "tie"
+
+[[cells]]
+id = "F8"
+name = "square_wave_hysteresis"
+category = "flapping"
+description = "Square-wave +80 ms fault on B->A alternating on/off (periods 20 s / 60 s / 120 s in full soak; 20 s in standard matrix) to test anti-flap damping and unnecessary switch suppression."
+fault_kind = "square_wave"
+target_ns = "b"
+target_dev = "v-ba"
+delay_ms = 100
+period_s = 20
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F9"
+name = "relay_c_degradation_secondary_d"
+category = "relay_failure"
+description = "B->A degraded (+80 ms) AND primary relay C->A degraded (+70 ms, total 100 ms via C), forcing secondary relay D (36 ms) while A->B stays direct (20 ms)."
+fault_kind = "relay_degrade"
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 36.0
+expect_veer_advantage = "veer"
+
+[[cells]]
+id = "F10"
+name = "unidir_grey_blackhole_ba"
+category = "grey_failure"
+description = "100% unidirectional silent packet drop on B->A via nftables (link stays UP/RUNNING, A->B remains 20 ms healthy)."
+fault_kind = "nft_drop_unidir"
+target_ns = "b"
+target_dev = "v-ba"
+degraded_direction = "ba"
+oracle_ab_ms = 20.0
+oracle_ba_ms = 30.0
+expect_veer_advantage = "veer"

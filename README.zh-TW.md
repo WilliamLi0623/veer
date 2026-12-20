@@ -90,17 +90,20 @@ flowchart LR
 - **3 種可插拔核心後端**：`srv6-usid`（預設，固定 `40 B`、無 SRH）、`srv6-full`（128-bit SID + SRH、服務鏈與自動 MTU 重算）、`sr-mpls`（over GRE）。
 - **無需公網或業務 IPv6**：`srv6-usid` 於純 IPv4 WireGuard/GRE 通道內封裝私有 ULA SID；核心停用 IPv6（`ipv6.disable=1`）時可改用 `sr-mpls`（詳見[快速上手](docs/i18n/zh-TW/quickstart.md)）。
 - **eBPF/TCX 分類器**：熱更新 `~12 ms`（`0%` 遺失）、`BPF_OBJ_GET_INFO_BY_FD` ABI 校驗、租戶 SRv6 注入防護與實驗性 `End.BPF`。
-- **極小體積**：靜態 `musl` 執行檔 `~2.00 MiB`（`x86_64`）／`~1.61 MiB`（`aarch64`），RSS `~1.5 MB`，`2 vCPU` BPF map `~72 KiB`；支援 `te-agent --rollback` 原子回滾。
-- **可觀測性與打包**：Prometheus 指標（4 節點 `789` 序列）、3 條告警、Grafana Geomap、VictoriaLogs；提供 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
-- **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)**。
+- **安全執行模式、預檢與快速初始化（`v0.3.0`）**：`veerctl init`（`0600` 權限、預設 `observe` 模式、CSPRNG PSK）、`veerctl doctor`（12 項唯讀與匿名 netns 診斷）、`veerd --check-config`、`--mode observe|simulate|apply` 與 `veerctl plan`（netlink/WG 寫入防火牆保護）。
+- **雙軌真實核心 CI 與 A/B 套件（`v0.3.0`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、6 項故障注入與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.08 MiB`（`< 2.5 MiB` 門禁）、`veerctl ~1.27 MiB`（`< 1.8 MiB` 門禁），RSS `~1.5 MB`；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
+- **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 
 ## 文件與可選工具
 
 - [互動式官網與模擬器](https://williamli0623.github.io/veer/) · [簽名套件庫](https://williamli0623.github.io/veer/packages/)
+- [驗證與 A/B 證據清單（`v0.3.0`，英文）](docs/evidence.md) · [長穩 Soak 測試方法（英文）](docs/soak-methodology.md)
 - [量測模型（英文）](docs/measurement.md)
-- [Flex-Algo (RFC 9350) 與非對稱 TI-LFA（`v0.1` 函式庫/CLI 範圍，英文）](docs/flex-algo-tilfa.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
+- [Flex-Algo (RFC 9350) 與非對稱 TI-LFA（英文）](docs/flex-algo-tilfa.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
 - [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md)
-- 可選元件（預設關閉）：[唯讀 RCA 輔助工具 `te-rca`（英文）](docs/optional/te-rca.md)
+- 可選元件（預設關閉）：[唯讀 RCA 輔助工具 `veerctl` / `te-rca`（英文）](docs/optional/te-rca.md)
 - [參與貢獻](CONTRIBUTING.md) · [安全政策](SECURITY.md)
 
 ## 授權
