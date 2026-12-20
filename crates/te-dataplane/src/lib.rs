@@ -1,5 +1,6 @@
 pub mod backends;
 pub mod netlink;
+pub mod wg_netlink;
 
 pub use backends::{
     compile_flex_policy_route, create_backend, encode_tilfa_repair_carrier, flex_adj_func,
@@ -9,6 +10,10 @@ pub use backends::{
 pub use netlink::{
     check_observed_v6_route, encode_seg6_local_nlas, parse_seg6_local_nlas, NetnsRouteProgrammer,
     RouteKey,
+};
+pub use wg_netlink::{
+    encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,
+    zeroize_bytes, WgDeviceInfo, WgNetlinkClient, WgPeerInfo,
 };
 
 use std::net::{Ipv4Addr, Ipv6Addr};

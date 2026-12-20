@@ -493,8 +493,11 @@ fn main() -> Result<(), String> {
                                 }
                             }
                         }
-                        Packet::FlexAlgo(_) | Packet::EdgeAttr(_) => {
-                            // Standalone te-probe ignores Flex-Algo/EdgeAttr adverts (handled by te-agent).
+                        Packet::FlexAlgo(_)
+                        | Packet::EdgeAttr(_)
+                        | Packet::EndpointObserve(_)
+                        | Packet::PunchCoord(_) => {
+                            // Standalone te-probe ignores Flex-Algo/EdgeAttr/WG-NAT adverts (handled by te-agent).
                         }
                     }
                 }

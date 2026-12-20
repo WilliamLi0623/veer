@@ -10,6 +10,10 @@ pub const LSA_HEADER_LEN: usize = 24;
 pub const LSA_ENTRY_LEN: usize = 60;
 /// Fixed 60-byte Flex-Algo FAD-digest advertisement packet (MsgType 5: 44 B body + 16 B MAC).
 pub const FLEX_ALGO_PACKET_LEN: usize = 60;
+/// Fixed 88-byte WireGuard EndpointObserve packet (MsgType 6: 72 B body + 16 B MAC).
+pub const ENDPOINT_OBSERVE_PACKET_LEN: usize = 88;
+/// Fixed 100-byte WireGuard PunchCoord packet (MsgType 7: 84 B body + 16 B MAC).
+pub const PUNCH_COORD_PACKET_LEN: usize = 100;
 /// Stage 6B owner-quantized EdgeAttr advertisement limits (MsgType 8).
 pub const MAX_EDGE_ATTR_ENTRIES: usize = 16;
 pub const MAX_SRLG_PER_EDGE: usize = 8;
@@ -22,6 +26,8 @@ pub enum MsgType {
     MtuProbe = 3,
     EdgeLsa = 4,
     FlexAlgo = 5,
+    EndpointObserve = 6,
+    PunchCoord = 7,
     EdgeAttr = 8,
 }
 
@@ -32,6 +38,8 @@ impl MsgType {
             3 => Some(Self::MtuProbe),
             4 => Some(Self::EdgeLsa),
             5 => Some(Self::FlexAlgo),
+            6 => Some(Self::EndpointObserve),
+            7 => Some(Self::PunchCoord),
             8 => Some(Self::EdgeAttr),
             _ => None,
         }
@@ -248,12 +256,47 @@ pub struct EdgeAttrPacket {
     pub entries: Vec<EdgeAttrEntry>,
 }
 
+/// WireGuard Endpoint observation emitted by a `static-public` reflector (MsgType 6).
+/// Uses reflector-local `handshake_age_s` (never cross-node wall-clock timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointObservePacket {
+    pub origin: NodeId,
+    pub ttl: u8,
+    pub target_node: NodeId,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub observed_ip: std::net::IpAddr,
+    pub observed_port: u16,
+    pub handshake_age_s: u16,
+    pub pubkey_hash: [u8; 16],
+    pub reflector_ip_hash: [u8; 12],
+}
+
+/// WireGuard Simultaneous-Open punch coordination packet (MsgType 7).
+/// Uses local `window_ms` duration (never cross-node absolute timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PunchCoordPacket {
+    pub origin: NodeId,
+    pub ttl: u8,
+    pub dst_node: NodeId,
+    pub boot_epoch: u64,
+    pub seq: u64,
+    pub punch_id: u64,
+    pub initiator_ip: std::net::IpAddr,
+    pub initiator_port: u16,
+    pub window_ms: u16,
+    pub initiator_pubkey_hash: [u8; 16],
+    pub target_pubkey_hash: [u8; 16],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
     Probe(ProbePacket),
     MtuProbe(MtuProbePacket),
     EdgeLsa(EdgeLsaPacket),
     FlexAlgo(FlexAlgoPacket),
+    EndpointObserve(EndpointObservePacket),
+    PunchCoord(PunchCoordPacket),
     EdgeAttr(EdgeAttrPacket),
 }
 
@@ -447,6 +490,151 @@ pub fn decrement_flex_algo_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
     }
     buf[1] -= 1;
     Some(buf[1])
+}
+
+/// Decrements TTL on an already-encoded EndpointObserve (MsgType 6) packet without touching MAC.
+pub fn decrement_endpoint_observe_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() != ENDPOINT_OBSERVE_PACKET_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::EndpointObserve as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+/// Decrements TTL on an already-encoded PunchCoord (MsgType 7) packet without touching MAC.
+pub fn decrement_punch_coord_ttl_in_place(buf: &mut [u8]) -> Option<u8> {
+    if buf.len() != PUNCH_COORD_PACKET_LEN {
+        return None;
+    }
+    if (buf[0] >> 4) != PROTOCOL_VERSION || (buf[0] & 0x0f) != (MsgType::PunchCoord as u8) {
+        return None;
+    }
+    if buf[1] <= 1 {
+        return None;
+    }
+    buf[1] -= 1;
+    Some(buf[1])
+}
+
+fn encode_ip16(ip: std::net::IpAddr) -> (u8, [u8; 16]) {
+    let mut out = [0u8; 16];
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            out[0..4].copy_from_slice(&v4.octets());
+            (4, out)
+        }
+        std::net::IpAddr::V6(v6) => {
+            out.copy_from_slice(&v6.octets());
+            (6, out)
+        }
+    }
+}
+
+fn decode_ip16(fam: u8, bytes: &[u8]) -> Result<std::net::IpAddr, WireError> {
+    match fam {
+        4 => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ))),
+        6 => {
+            let arr: [u8; 16] = bytes[0..16].try_into().map_err(|_| WireError::BadLength)?;
+            Ok(std::net::IpAddr::V6(std::net::Ipv6Addr::from(arr)))
+        }
+        _ => Err(WireError::BadLength),
+    }
+}
+
+pub fn encode_endpoint_observe(
+    pkt: &EndpointObservePacket,
+    root_psk: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, pkt.origin);
+    encode_endpoint_observe_with_key(pkt, &key)
+}
+
+pub fn encode_endpoint_observe_with_key(
+    pkt: &EndpointObservePacket,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
+    if pkt.boot_epoch == 0 {
+        return Err(WireError::ZeroEpoch);
+    }
+    if pkt.seq == 0 {
+        return Err(WireError::ZeroSeq);
+    }
+    if pkt.ttl == 0 || pkt.ttl > 16 || pkt.observed_port == 0 || pkt.target_node == pkt.origin {
+        return Err(WireError::BadLength);
+    }
+    let body_len = ENDPOINT_OBSERVE_PACKET_LEN - AUTH_TAG_LEN; // 72
+    let (fam, ip_b) = encode_ip16(pkt.observed_ip);
+    let mut buf = vec![0u8; ENDPOINT_OBSERVE_PACKET_LEN];
+    buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::EndpointObserve as u8);
+    buf[1] = pkt.ttl;
+    buf[2..4].copy_from_slice(&pkt.origin.get().to_be_bytes());
+    buf[4..6].copy_from_slice(&pkt.target_node.get().to_be_bytes());
+    buf[6] = fam;
+    buf[7] = 0;
+    buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf[16..24].copy_from_slice(&pkt.seq.to_be_bytes());
+    buf[24..40].copy_from_slice(&ip_b);
+    buf[40..42].copy_from_slice(&pkt.observed_port.to_be_bytes());
+    buf[42..44].copy_from_slice(&pkt.handshake_age_s.to_be_bytes());
+    buf[44..60].copy_from_slice(&pkt.pubkey_hash);
+    buf[60..72].copy_from_slice(&pkt.reflector_ip_hash);
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
+    buf[body_len..].copy_from_slice(&tag);
+    Ok(buf)
+}
+
+pub fn encode_punch_coord(pkt: &PunchCoordPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+    let key = derive_node_key(root_psk, pkt.origin);
+    encode_punch_coord_with_key(pkt, &key)
+}
+
+pub fn encode_punch_coord_with_key(
+    pkt: &PunchCoordPacket,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
+    if pkt.boot_epoch == 0 {
+        return Err(WireError::ZeroEpoch);
+    }
+    if pkt.seq == 0 {
+        return Err(WireError::ZeroSeq);
+    }
+    if pkt.ttl == 0 || pkt.ttl > 16 || pkt.initiator_port == 0 || pkt.dst_node == pkt.origin {
+        return Err(WireError::BadLength);
+    }
+    let body_len = PUNCH_COORD_PACKET_LEN - AUTH_TAG_LEN; // 84
+    let (fam, ip_b) = encode_ip16(pkt.initiator_ip);
+    let mut buf = vec![0u8; PUNCH_COORD_PACKET_LEN];
+    buf[0] = (PROTOCOL_VERSION << 4) | (MsgType::PunchCoord as u8);
+    buf[1] = pkt.ttl;
+    buf[2..4].copy_from_slice(&pkt.origin.get().to_be_bytes());
+    buf[4..6].copy_from_slice(&pkt.dst_node.get().to_be_bytes());
+    buf[6] = fam;
+    buf[7] = 0;
+    buf[8..16].copy_from_slice(&pkt.boot_epoch.to_be_bytes());
+    buf[16..24].copy_from_slice(&pkt.seq.to_be_bytes());
+    buf[24..32].copy_from_slice(&pkt.punch_id.to_be_bytes());
+    buf[32..48].copy_from_slice(&ip_b);
+    buf[48..50].copy_from_slice(&pkt.initiator_port.to_be_bytes());
+    buf[50..52].copy_from_slice(&pkt.window_ms.to_be_bytes());
+    buf[52..68].copy_from_slice(&pkt.initiator_pubkey_hash);
+    buf[68..84].copy_from_slice(&pkt.target_pubkey_hash);
+    let saved_ttl = buf[1];
+    buf[1] = 0;
+    let tag = compute_tag(key, &buf[..body_len]);
+    buf[1] = saved_ttl;
+    buf[body_len..].copy_from_slice(&tag);
+    Ok(buf)
 }
 
 /// Decrements TTL on an already-encoded EdgeAttr (MsgType 8) packet without touching the origin MAC.
@@ -741,6 +929,106 @@ pub fn decode_packet_with_cache(
                 fad_digest,
             }))
         }
+        MsgType::EndpointObserve => {
+            if buf.len() != ENDPOINT_OBSERVE_PACKET_LEN {
+                return Err(WireError::BadLength);
+            }
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 16 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let target_node = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
+                .map_err(WireError::BadNodeId)?;
+            if target_node == origin {
+                return Err(WireError::BadLength);
+            }
+            let body_len = ENDPOINT_OBSERVE_PACKET_LEN - AUTH_TAG_LEN;
+            let key = cache.get_or_derive(root_psk, origin);
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            if seq == 0 {
+                return Err(WireError::ZeroSeq);
+            }
+            let observed_ip = decode_ip16(buf[6], &buf[24..40])?;
+            let observed_port = u16::from_be_bytes([buf[40], buf[41]]);
+            if observed_port == 0 {
+                return Err(WireError::BadLength);
+            }
+            let handshake_age_s = u16::from_be_bytes([buf[42], buf[43]]);
+            let mut pubkey_hash = [0u8; 16];
+            pubkey_hash.copy_from_slice(&buf[44..60]);
+            let mut reflector_ip_hash = [0u8; 12];
+            reflector_ip_hash.copy_from_slice(&buf[60..72]);
+            Ok(Packet::EndpointObserve(EndpointObservePacket {
+                origin,
+                ttl,
+                target_node,
+                boot_epoch,
+                seq,
+                observed_ip,
+                observed_port,
+                handshake_age_s,
+                pubkey_hash,
+                reflector_ip_hash,
+            }))
+        }
+        MsgType::PunchCoord => {
+            if buf.len() != PUNCH_COORD_PACKET_LEN {
+                return Err(WireError::BadLength);
+            }
+            let ttl = buf[1];
+            if ttl == 0 || ttl > 16 {
+                return Err(WireError::BadLength);
+            }
+            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
+                .map_err(WireError::BadNodeId)?;
+            let dst_node = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
+                .map_err(WireError::BadNodeId)?;
+            if dst_node == origin {
+                return Err(WireError::BadLength);
+            }
+            let body_len = PUNCH_COORD_PACKET_LEN - AUTH_TAG_LEN;
+            let key = cache.get_or_derive(root_psk, origin);
+            verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
+            let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            if boot_epoch == 0 {
+                return Err(WireError::ZeroEpoch);
+            }
+            let seq = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            if seq == 0 {
+                return Err(WireError::ZeroSeq);
+            }
+            let punch_id = u64::from_be_bytes(buf[24..32].try_into().unwrap());
+            let initiator_ip = decode_ip16(buf[6], &buf[32..48])?;
+            let initiator_port = u16::from_be_bytes([buf[48], buf[49]]);
+            if initiator_port == 0 {
+                return Err(WireError::BadLength);
+            }
+            let window_ms = u16::from_be_bytes([buf[50], buf[51]]);
+            let mut initiator_pubkey_hash = [0u8; 16];
+            initiator_pubkey_hash.copy_from_slice(&buf[52..68]);
+            let mut target_pubkey_hash = [0u8; 16];
+            target_pubkey_hash.copy_from_slice(&buf[68..84]);
+            Ok(Packet::PunchCoord(PunchCoordPacket {
+                origin,
+                ttl,
+                dst_node,
+                boot_epoch,
+                seq,
+                punch_id,
+                initiator_ip,
+                initiator_port,
+                window_ms,
+                initiator_pubkey_hash,
+                target_pubkey_hash,
+            }))
+        }
         MsgType::EdgeAttr => {
             if buf.len() < EDGE_ATTR_HEADER_LEN + AUTH_TAG_LEN {
                 return Err(WireError::TooShort);
@@ -1010,5 +1298,60 @@ mod tests {
             ..pkt
         };
         assert!(matches!(encode_edge_attr(&bad, &psk), Err(WireError::TooManyEntries(_))));
+    }
+
+    #[test]
+    fn endpoint_observe_and_punch_coord_roundtrip_v4_v6() {
+        let psk = [0x33u8; 32];
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let eo_v4 = EndpointObservePacket {
+            origin: n2,
+            ttl: 6,
+            target_node: n1,
+            boot_epoch: 10,
+            seq: 1,
+            observed_ip: "198.51.100.10".parse().unwrap(),
+            observed_port: 51901,
+            handshake_age_s: 12,
+            pubkey_hash: [0xaa; 16],
+            reflector_ip_hash: [0xbb; 12],
+        };
+        let mut w1 = encode_endpoint_observe(&eo_v4, &psk).unwrap();
+        assert_eq!(w1.len(), ENDPOINT_OBSERVE_PACKET_LEN);
+        assert_eq!(decrement_endpoint_observe_ttl_in_place(&mut w1), Some(5));
+        let Packet::EndpointObserve(d1) = decode_packet(&w1, &psk).unwrap() else {
+            panic!("expected EndpointObserve");
+        };
+        assert_eq!(d1.ttl, 5);
+        assert_eq!(d1.observed_ip, "198.51.100.10".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(d1.observed_port, 51901);
+
+        let pc_v6 = PunchCoordPacket {
+            origin: n1,
+            ttl: 8,
+            dst_node: n2,
+            boot_epoch: 11,
+            seq: 2,
+            punch_id: 99,
+            initiator_ip: "2001:db8::1".parse().unwrap(),
+            initiator_port: 51902,
+            window_ms: 3000,
+            initiator_pubkey_hash: [0x11; 16],
+            target_pubkey_hash: [0x22; 16],
+        };
+        let mut w2 = encode_punch_coord(&pc_v6, &psk).unwrap();
+        assert_eq!(w2.len(), PUNCH_COORD_PACKET_LEN);
+        assert_eq!(decrement_punch_coord_ttl_in_place(&mut w2), Some(7));
+        let Packet::PunchCoord(d2) = decode_packet(&w2, &psk).unwrap() else {
+            panic!("expected PunchCoord");
+        };
+        assert_eq!(d2.ttl, 7);
+        assert_eq!(d2.initiator_ip, "2001:db8::1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(d2.initiator_pubkey_hash, [0x11; 16]);
+        assert_eq!(d2.target_pubkey_hash, [0x22; 16]);
+
+        w2[40] ^= 0x01;
+        assert_eq!(decode_packet(&w2, &psk), Err(WireError::BadAuth));
     }
 }

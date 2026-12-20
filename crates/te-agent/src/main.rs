@@ -9,6 +9,7 @@ mod runtime;
 mod rx;
 mod sbfd;
 mod shipper;
+mod wg_nat;
 
 use std::path::PathBuf;
 

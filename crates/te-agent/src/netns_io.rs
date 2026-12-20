@@ -212,6 +212,8 @@ mod tests {
             srlg_ids: Vec::new(),
             local_addr6: None,
             remote_addr6: None,
+            wg_public_key: None,
+            peer_nat_role: te_common::NatRole::Disabled,
         }
     }
 

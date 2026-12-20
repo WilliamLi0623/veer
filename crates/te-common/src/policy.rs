@@ -211,6 +211,18 @@ pub struct AgentConfig {
     /// Stage 6A: Log shadow-mode edge risk scores (`te_edge_shadow_risk_score`); never enters SPF.
     #[serde(default)]
     pub shadow_risk_logging: bool,
+    /// Node-level WireGuard NAT traversal role (default `disabled` for v0.1.0 compatibility).
+    #[serde(default)]
+    pub nat_role: crate::config::NatRole,
+    /// Explicit authorization gate required before calling `WG_CMD_SET_DEVICE` (default `false`).
+    #[serde(default)]
+    pub wg_write_enabled: bool,
+    /// Optional explicit WireGuard interface list polled by `static-public` reflector nodes.
+    #[serde(default)]
+    pub wg_reflector_ifaces: Vec<String>,
+    /// Optional JSON state path inside `StateDirectory` persisting original peer endpoints for `--rollback`.
+    #[serde(default)]
+    pub wg_state_path: Option<String>,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -565,6 +577,19 @@ impl AgentConfig {
             let _ = NodeId::new(k.parse::<u16>().map_err(|_| format!("bad node_coords key '{k}'"))?)?;
             if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
                 return Err(format!("invalid node_coords for '{k}': [{lat}, {lon}]"));
+            }
+        }
+        if self.wg_write_enabled && self.nat_role == crate::config::NatRole::Disabled {
+            return Err("wg_write_enabled=true requires nat_role != disabled".to_string());
+        }
+        for ifname in &self.wg_reflector_ifaces {
+            if ifname.is_empty()
+                || ifname.len() > 15
+                || !ifname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(format!("invalid wg_reflector_ifaces entry '{ifname}'"));
             }
         }
         if self.agent_write_enabled {

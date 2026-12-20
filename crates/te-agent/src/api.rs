@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::flex_runtime::FlexAlgoStatusSnapshot;
 use crate::policy_guard::{PolicyGuard, TuneCommand};
+use crate::wg_nat::WgPeerStatusSnapshot;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
@@ -61,6 +62,11 @@ pub struct AgentExtraCounters {
     pub shadow_risk_scores: Vec<((u16, u16), f64)>,
     /// Stage 6B failed Flex-Algo netlink operations.
     pub flex_dataplane_errors: u64,
+    /// WireGuard NAT traversal counters.
+    pub wg_punch_attempts: u64,
+    pub wg_punch_success: u64,
+    pub wg_endpoint_updates: u64,
+    pub wg_netlink_errors: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -99,6 +105,7 @@ pub struct ApiSnapshot {
     pub ebpf: Option<EbpfMetricsSnapshot>,
     pub coords: std::collections::BTreeMap<String, [f64; 2]>,
     pub flex_algos: Vec<FlexAlgoStatusSnapshot>,
+    pub wg_peers: Vec<WgPeerStatusSnapshot>,
 }
 
 /// P1-6: Generation-keyed lazy response cache (eliminates 14/15 wasted per-second renders!).
@@ -111,6 +118,7 @@ pub struct LazyApiCache {
     paths: Option<(u64, Arc<str>)>,
     events: Option<(u64, Arc<str>)>,
     flex: Option<(u64, Arc<str>)>,
+    wg: Option<(u64, Arc<str>)>,
     pub render_count: u64,
 }
 
@@ -209,6 +217,21 @@ impl LazyApiCache {
             serde_json::to_string(&self.snapshot.flex_algos).unwrap_or_else(|_| "[]".to_string()),
         );
         self.flex = Some((g, Arc::clone(&s)));
+        self.render_count += 1;
+        s
+    }
+
+    pub fn get_wg(&mut self) -> Arc<str> {
+        let g = self.snapshot.generation;
+        if let Some((cg, ref s)) = self.wg {
+            if cg == g {
+                return Arc::clone(s);
+            }
+        }
+        let s: Arc<str> = Arc::from(
+            serde_json::to_string(&self.snapshot.wg_peers).unwrap_or_else(|_| "[]".to_string()),
+        );
+        self.wg = Some((g, Arc::clone(&s)));
         self.render_count += 1;
         s
     }
@@ -634,6 +657,24 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "# HELP te_event_ship_ok_total Events delivered to VictoriaLogs sink.\n# TYPE te_event_ship_ok_total counter\nte_event_ship_ok_total {}", extra.event_ship_ok);
     let _ = writeln!(out, "# HELP te_event_ship_errors_total Failed VictoriaLogs event deliveries.\n# TYPE te_event_ship_errors_total counter\nte_event_ship_errors_total {}", extra.event_ship_errors);
     let _ = writeln!(out, "# HELP te_event_ship_drops_total Events dropped due to full shipper channel.\n# TYPE te_event_ship_drops_total counter\nte_event_ship_drops_total {}", extra.event_ship_drops);
+    if !snap.wg_peers.is_empty() || extra.wg_punch_attempts > 0 || extra.wg_netlink_errors > 0 {
+        let _ = writeln!(out, "# HELP te_wg_punch_attempts_total Coordinated WireGuard hole-punch attempts.\n# TYPE te_wg_punch_attempts_total counter\nte_wg_punch_attempts_total {}", extra.wg_punch_attempts);
+        let _ = writeln!(out, "# HELP te_wg_punch_success_total Successful WireGuard hole-punches.\n# TYPE te_wg_punch_success_total counter\nte_wg_punch_success_total {}", extra.wg_punch_success);
+        let _ = writeln!(out, "# HELP te_wg_endpoint_updates_total Kernel WireGuard peer endpoint updates.\n# TYPE te_wg_endpoint_updates_total counter\nte_wg_endpoint_updates_total {}", extra.wg_endpoint_updates);
+        let _ = writeln!(out, "# HELP te_wg_netlink_errors_total WireGuard generic netlink errors.\n# TYPE te_wg_netlink_errors_total counter\nte_wg_netlink_errors_total {}", extra.wg_netlink_errors);
+        if !snap.wg_peers.is_empty() {
+            let _ = writeln!(out, "# HELP te_wg_nat_type Classified NAT type (0=unknown, 1=static, 2=cone-eim, 3=symmetric).\n# TYPE te_wg_nat_type gauge");
+            for wp in &snap.wg_peers {
+                let _ = writeln!(
+                    out,
+                    "te_wg_nat_type{{peer=\"{}\",iface=\"{}\"}} {}",
+                    prom_escape(&wp.peer_name),
+                    prom_escape(&wp.iface),
+                    wp.nat_type.as_metric_value()
+                );
+            }
+        }
+    }
     let _ = writeln!(out, "# HELP te_event_log_errors_total Local JSONL event log write errors.\n# TYPE te_event_log_errors_total counter\nte_event_log_errors_total {}", extra.event_log_errors);
     if !snap.flex_algos.is_empty() || extra.flex_dataplane_errors > 0 {
         let _ = writeln!(out, "# HELP te_flex_dataplane_errors_total Failed Flex-Algo netlink operations.\n# TYPE te_flex_dataplane_errors_total counter\nte_flex_dataplane_errors_total {}", extra.flex_dataplane_errors);
@@ -902,6 +943,10 @@ pub async fn serve_agent_http(
                         lazy_arc = c.write().unwrap().get_flex();
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
+                    ("GET" | "HEAD", "/v1/wg") => {
+                        lazy_arc = c.write().unwrap().get_wg();
+                        ("200 OK", "application/json", lazy_arc.as_ref())
+                    }
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
                             Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
@@ -1074,5 +1119,34 @@ mod tests {
         assert!(prom.contains("te_flex_plr_hold_active{algo=\"128\"} 1"));
         assert!(prom.contains("te_flex_tilfa_repairs{algo=\"128\",status=\"protected\"} 1"));
         assert!(prom.contains("te_flex_dataplane_errors_total 3"));
+    }
+
+    #[test]
+    fn wg_endpoint_and_prometheus_omit_ip_and_pubkey_labels() {
+        let mut cache = LazyApiCache::default();
+        let mut snap = ApiSnapshot::default();
+        snap.wg_peers.push(WgPeerStatusSnapshot {
+            peer_id: 2,
+            peer_name: "sjc".to_string(),
+            iface: "wg-sjc".to_string(),
+            nat_type: crate::wg_nat::NatClassification::ConeEim,
+            reflector_count: 2,
+            endpoint: Some("<redacted>".to_string()),
+            last_handshake_age_s: Some(12),
+            rx_bytes: 1000,
+            tx_bytes: 2000,
+        });
+        snap.extra.wg_punch_attempts = 1;
+        snap.extra.wg_endpoint_updates = 1;
+        cache.publish(snap);
+
+        let j = cache.get_wg();
+        let parsed: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(parsed[0]["nat_type"], "cone-eim");
+        let prom = cache.get_metrics();
+        assert!(prom.contains("te_wg_nat_type{peer=\"sjc\",iface=\"wg-sjc\"} 2"));
+        assert!(prom.contains("te_wg_punch_attempts_total 1"));
+        assert!(!prom.contains("pubkey"));
+        assert!(!prom.contains("endpoint="));
     }
 }
