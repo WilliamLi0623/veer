@@ -1,8 +1,14 @@
 [package]
-name = "te-rca"
+name = "veerctl"
+description = "CLI control, diagnostics, and root-cause analysis tool for Veer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "command-line-utilities"]
 
 [[bin]]
 name = "veerctl"
@@ -11,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-te-common = { path = "../te-common" }
-te-cspf = { path = "../te-cspf" }
-te-dataplane = { path = "../te-dataplane" }
-te-ebpf = { path = "../te-ebpf" }
+te-common.workspace = true
+te-cspf.workspace = true
+te-dataplane.workspace = true
+te-ebpf.workspace = true

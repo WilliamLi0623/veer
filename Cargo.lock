@@ -269,83 +269,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "te-agent"
-version = "0.2.0"
-dependencies = [
- "blake3",
- "libc",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "te-common",
- "te-cspf",
- "te-dataplane",
- "te-ebpf",
- "te-probe",
- "tokio",
-]
-
-[[package]]
-name = "te-common"
-version = "0.2.0"
-dependencies = [
- "blake3",
- "libc",
- "serde",
- "toml",
-]
-
-[[package]]
-name = "te-cspf"
-version = "0.2.0"
-dependencies = [
- "serde",
- "te-common",
-]
-
-[[package]]
-name = "te-dataplane"
-version = "0.2.0"
-dependencies = [
- "libc",
- "te-common",
-]
-
-[[package]]
-name = "te-ebpf"
-version = "0.2.0"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "te-probe"
-version = "0.2.0"
-dependencies = [
- "getrandom",
- "libc",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "te-common",
- "tokio",
-]
-
-[[package]]
-name = "te-rca"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
- "te-common",
- "te-cspf",
- "te-dataplane",
- "te-ebpf",
-]
-
-[[package]]
 name = "tokio"
 version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -403,21 +326,91 @@ dependencies = [
  "serde",
  "serde_spanned",
  "toml_datetime",
- "toml_write",
  "winnow",
 ]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "veer-common"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "veer-cspf"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "veer-common",
+]
+
+[[package]]
+name = "veer-dataplane"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "veer-common",
+]
+
+[[package]]
+name = "veer-ebpf"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "veer-probe"
+version = "0.2.0"
+dependencies = [
+ "getrandom",
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "tokio",
+ "veer-common",
+]
+
+[[package]]
+name = "veerctl"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "veer-common",
+ "veer-cspf",
+ "veer-dataplane",
+ "veer-ebpf",
+]
+
+[[package]]
+name = "veerd"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "tokio",
+ "veer-common",
+ "veer-cspf",
+ "veer-dataplane",
+ "veer-ebpf",
+ "veer-probe",
+]
 
 [[package]]
 name = "wasi"

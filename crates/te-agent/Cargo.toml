@@ -1,20 +1,26 @@
 [package]
-name = "te-agent"
+name = "veerd"
+description = "Veer directional traffic-engineering daemon (SRv6/SR-MPLS, Flex-Algo TI-LFA, and kernel WireGuard NAT traversal)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "command-line-utilities"]
 
 [[bin]]
 name = "veerd"
 path = "src/main.rs"
 
 [dependencies]
-te-common = { path = "../te-common" }
-te-probe = { path = "../te-probe" }
-te-cspf = { path = "../te-cspf" }
+te-common.workspace = true
+te-probe.workspace = true
+te-cspf.workspace = true
 blake3.workspace = true
-te-dataplane = { path = "../te-dataplane" }
-te-ebpf = { path = "../te-ebpf" }
+te-dataplane.workspace = true
+te-ebpf.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

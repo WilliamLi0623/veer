@@ -1,9 +1,15 @@
 [package]
-name = "te-cspf"
+name = "veer-cspf"
+description = "Directional CSPF, Flex-Algo, clock gauge, and asymmetric TI-LFA solver for Veer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 serde.workspace = true
-te-common = { path = "../te-common" }
+te-common.workspace = true

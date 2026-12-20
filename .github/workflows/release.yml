@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --target "${{ matrix.rust_target }}" \
-            -p te-agent -p te-rca
+            -p veerd -p veerctl
           for b in veerd veerctl; do
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
@@ -398,11 +398,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-            ver="${{ inputs.version }}"
+            ver="${INPUT_VERSION}"
             if [[ -z "$ver" ]]; then
               ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
             fi
@@ -596,15 +597,17 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           mkdir -p dist-pages-repo
           tar -C _site -czf dist-pages-repo/veer-pkg-repo.tar.gz \
             packages apt rpm apk arch veer-release.asc veer-release.rsa.pub SHA256SUMS SHA256SUMS.asc
-          if [[ "${GITHUB_REF}" == refs/tags/v* || "${{ inputs.publish_release }}" == "true" ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/v* || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
             tag="${GITHUB_REF_NAME}"
             if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-              ver="${{ inputs.version }}"
+              ver="${INPUT_VERSION}"
               if [[ -z "$ver" ]]; then
                 ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
               fi

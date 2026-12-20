@@ -39,7 +39,7 @@ jobs:
       - name: Build static musl binaries (x86_64)
         run: |
           cargo build --release --target x86_64-unknown-linux-musl \
-            -p te-agent -p te-rca
+            -p veerd -p veerctl
           for b in veerd veerctl; do
             f="target/x86_64-unknown-linux-musl/release/${b}"
             test -x "$f"
@@ -60,7 +60,7 @@ jobs:
       - name: Build static musl binaries (aarch64)
         run: |
           cargo build --release --target aarch64-unknown-linux-musl \
-            -p te-agent -p te-rca
+            -p veerd -p veerctl
           for b in veerd veerctl; do
             f="target/aarch64-unknown-linux-musl/release/${b}"
             test -x "$f"

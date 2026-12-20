@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/te-agent}"
+AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/veerd}"
 WORK_DIR="$(mktemp -d /tmp/veer-flex-tilfa.XXXXXX)"
 PSK_HEX="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 PIDS=()
@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ ! -x "$AGENT_BIN" ]]; then
-  echo "ERROR: AGENT_BIN '$AGENT_BIN' not executable (build static musl te-agent first)." >&2
+  echo "ERROR: AGENT_BIN '$AGENT_BIN' not executable (build static musl veerd first)." >&2
   exit 1
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
