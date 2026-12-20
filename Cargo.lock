@@ -332,6 +332,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "te-rca"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
