@@ -16,6 +16,7 @@ name = "veerctl"
 path = "src/main.rs"
 
 [dependencies]
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 te-common.workspace = true

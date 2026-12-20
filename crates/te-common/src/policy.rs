@@ -352,6 +352,13 @@ fn default_lsa_full_refresh_s() -> u64 {
 }
 
 impl AgentConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, String> {
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|e| format!("failed to parse agent TOML: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read agent config {}: {e}", path.display()))?;
