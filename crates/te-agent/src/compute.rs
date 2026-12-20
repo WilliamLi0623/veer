@@ -130,12 +130,12 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             let local_down = k.src == req.my_id
                 && (req.admin_down.contains(&k.dst) || req.silent_down.contains(&k.dst));
             let (delay_ms, jitter_ms, loss_ratio) = match req.transport_adjustments.get(&k) {
-                Some(adj) => (
-                    (e.delay_ms + adj.delta_ms).max(0.05),
-                    adj.jitter_ms,
-                    adj.loss_long,
+                Some(adj) if adj.delta_ms.is_finite() => (
+                    (e.delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
+                    if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
+                    if adj.loss_long.is_finite() { adj.loss_long.clamp(0.0, 1.0) } else { e.loss_long },
                 ),
-                None => (e.delay_ms, e.jitter_ms, e.loss_long),
+                _ => (e.delay_ms, e.jitter_ms, e.loss_long),
             };
             graph.insert_edge(
                 k.src,

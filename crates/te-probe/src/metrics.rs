@@ -15,6 +15,8 @@ pub struct Counters {
     pub replay_drops: u64,
     pub stale_epoch_drops: u64,
     pub transport_id_mismatch: u64,
+    pub reference_splice_total: u64,
+    pub transport_switches_total: u64,
     pub cycle_inconsistencies: u64,
     pub cycle_inconsistencies_raw: u64,
     pub peer_epoch_resets: BTreeMap<NodeId, u64>,
@@ -148,6 +150,16 @@ pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool
         out,
         "# HELP te_transport_id_mismatch_total Dropped probes whose wire transport ID mismatched the receiving socket.\n# TYPE te_transport_id_mismatch_total counter\nte_transport_id_mismatch_total {}",
         snap.counters.transport_id_mismatch
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_transport_reference_splice_total Gauge reference transport splices and unsplices during primary outages.\n# TYPE te_transport_reference_splice_total counter\nte_transport_reference_splice_total {}",
+        snap.counters.reference_splice_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP te_transport_switches_total Committed per-peer outbound transport switches.\n# TYPE te_transport_switches_total counter\nte_transport_switches_total {}",
+        snap.counters.transport_switches_total
     );
     let _ = writeln!(
         out,

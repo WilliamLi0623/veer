@@ -1380,13 +1380,27 @@ fn check_pinned_bpf_abi(cfg: Option<&AgentConfig>) -> DoctorCheck {
     }
 }
 
-/// Detects nftables / firewalld IPv6 reverse-path filter expressions (`fib saddr ... oif`)
-/// that drop asymmetric dual-stack SRv6 return packets arriving on a different WG device.
+/// Detects nftables / firewalld IPv6 reverse-path filter expressions (`fib saddr ... oif`
+/// drop/reject or `xt match "rpfilter"`) inside `ip6` or `inet` tables (ignoring `table ip`
+/// IPv4-only tables) that drop asymmetric dual-stack SRv6 return packets.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn detect_nft_ipv6_rpfilter(ruleset: &str) -> bool {
+    let mut in_v6_table = true;
     for line in ruleset.lines() {
-        let low = line.to_ascii_lowercase();
-        if low.contains("fib") && low.contains("saddr") && low.contains("oif") && low.contains("drop") {
+        let trimmed = line.trim().to_ascii_lowercase();
+        if let Some(rest) = trimmed.strip_prefix("table ") {
+            in_v6_table = rest.starts_with("ip6 ") || rest.starts_with("inet ");
+        }
+        if !in_v6_table {
+            continue;
+        }
+        let is_fib_rpf = trimmed.contains("fib")
+            && trimmed.contains("saddr")
+            && trimmed.contains("oif")
+            && (trimmed.contains("drop") || trimmed.contains("reject"));
+        let is_xt_rpf = trimmed.contains("rpfilter")
+            && (trimmed.contains("drop") || trimmed.contains("reject"));
+        if is_fib_rpf || is_xt_rpf {
             return true;
         }
     }
@@ -1419,16 +1433,21 @@ pub fn allowed_ips_covers_v6_block(
     false
 }
 
-/// Checks whether an observed WireGuard endpoint address family matches the configured `underlay` tag.
+/// Checks whether an observed WireGuard endpoint address family matches the configured `underlay` tag,
+/// treating IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) as IPv4.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn endpoint_matches_underlay(
     ep: std::net::SocketAddr,
     underlay: te_common::UnderlayFamily,
 ) -> bool {
+    let is_v4 = match ep.ip() {
+        std::net::IpAddr::V4(_) => true,
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
+    };
     match underlay {
         te_common::UnderlayFamily::Unknown => true,
-        te_common::UnderlayFamily::Ipv4 => ep.is_ipv4(),
-        te_common::UnderlayFamily::Ipv6 => ep.is_ipv6(),
+        te_common::UnderlayFamily::Ipv4 => is_v4,
+        te_common::UnderlayFamily::Ipv6 => !is_v4,
     }
 }
 
@@ -1508,13 +1527,33 @@ fn check_multi_transport(
                 }
             }
         }
-        // 2) Cross-check WireGuard AllowedIPs (SRv6 tunsrc coverage) & endpoint family vs underlay tag.
+        // 2) Cross-check WireGuard AllowedIPs (uSID, full, Flex ULA blocks) & endpoint family vs underlay tag.
         if let Ok(mut wg) = te_dataplane::WgNetlinkClient::open_with_handle(ns) {
-            let usid_block = te_dataplane::format_v6_block_32(&c.usid_prefix).ok();
+            let mut required_blocks: Vec<(&str, std::net::Ipv6Addr, u8)> = Vec::new();
+            if let Ok((b, l)) = te_dataplane::format_v6_block_32(&c.usid_prefix) {
+                required_blocks.push(("usid", b, l));
+            }
+            if let Ok((b, l)) = te_dataplane::format_v6_block_32(&c.full_prefix) {
+                required_blocks.push(("full", b, l));
+            }
+            for fa in &c.flex_algos {
+                if let Ok((b, l)) = te_dataplane::format_v6_block_32(&fa.ula_prefix) {
+                    required_blocks.push(("flex", b, l));
+                }
+            }
             for adj in &multi_adjs {
                 for tx in adj.resolved_transports() {
+                    let want_pk = tx
+                        .wg_public_key
+                        .as_deref()
+                        .and_then(|s| te_common::parse_wg_key_32(s).ok());
                     if let Ok(dev) = wg.get_device(&tx.iface) {
-                        for peer in dev.peers.values() {
+                        for (pk, peer) in &dev.peers {
+                            if let Some(ref wpk) = want_pk {
+                                if pk != wpk {
+                                    continue;
+                                }
+                            }
                             if let Some(ep) = peer.endpoint {
                                 if !endpoint_matches_underlay(ep, tx.underlay) {
                                     warnings.push(format!(
@@ -1526,10 +1565,10 @@ fn check_multi_transport(
                                     ));
                                 }
                             }
-                            if let Some((blk, blen)) = usid_block {
+                            for &(label, blk, blen) in &required_blocks {
                                 if !allowed_ips_covers_v6_block(&peer.allowed_ips, blk, blen) {
                                     warnings.push(format!(
-                                        "peer {} transport {} ('{}') WG AllowedIPs does not cover SRv6 block {blk}/{blen} (recommend ::/0)",
+                                        "peer {} transport {} ('{}') WG AllowedIPs does not cover {label} SRv6 block {blk}/{blen} (recommend ::/0)",
                                         adj.peer_id, tx.id, tx.iface
                                     ));
                                 }
@@ -1690,7 +1729,13 @@ underlay = "ipv6"
 
         // Helper tests for nft IPv6 rpfilter, AllowedIPs coverage, and endpoint family match.
         assert!(detect_nft_ipv6_rpfilter(
-            "table inet filter { chain prerouting { fib saddr . iif oif missing drop } }"
+            "table inet filter {\n  chain prerouting {\n    fib saddr . iif oif missing drop\n  }\n}"
+        ));
+        assert!(detect_nft_ipv6_rpfilter(
+            "table ip6 raw {\n  chain prerouting {\n    fib saddr . iif oif missing reject\n  }\n}"
+        ));
+        assert!(!detect_nft_ipv6_rpfilter(
+            "table ip filter {\n  chain prerouting {\n    fib saddr . iif oif missing drop\n  }\n}"
         ));
         assert!(!detect_nft_ipv6_rpfilter("table inet filter { chain input { accept } }"));
 
@@ -1714,6 +1759,14 @@ underlay = "ipv6"
         assert!(endpoint_matches_underlay(
             "198.51.100.1:51900".parse().unwrap(),
             te_common::UnderlayFamily::Ipv4
+        ));
+        assert!(endpoint_matches_underlay(
+            "[::ffff:198.51.100.1]:51900".parse().unwrap(),
+            te_common::UnderlayFamily::Ipv4
+        ));
+        assert!(!endpoint_matches_underlay(
+            "[::ffff:198.51.100.1]:51900".parse().unwrap(),
+            te_common::UnderlayFamily::Ipv6
         ));
         assert!(!endpoint_matches_underlay(
             "198.51.100.1:51900".parse().unwrap(),

@@ -372,6 +372,8 @@ impl WgNatRuntime {
         let mut client = WgNetlinkClient::open_with_handle(ns)?;
         let mut restored = 0usize;
         let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut last_err = String::new();
         for (key, ep_str) in &st.entries {
             let Some((ifname, pk_str)) = key.split_once(':') else {
                 skipped += 1;
@@ -385,15 +387,24 @@ impl WgNatRuntime {
                 skipped += 1;
                 continue;
             };
-            client.set_peer_endpoint(ifname, &pk, ep)?;
-            restored += 1;
+            match client.set_peer_endpoint(ifname, &pk, ep) {
+                Ok(()) => restored += 1,
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("WARN wg rollback failed for {ifname}: {e}");
+                    last_err = e;
+                }
+            }
         }
-        if skipped == 0 {
+        if skipped == 0 && failed == 0 {
             let _ = std::fs::remove_file(state_path);
         } else {
             eprintln!(
-                "WARN wg rollback skipped {skipped} malformed entry/entries in '{state_path}'; preserving state file"
+                "WARN wg rollback skipped={skipped} failed={failed} in '{state_path}'; preserving state file"
             );
+        }
+        if failed > 0 && restored == 0 {
+            return Err(format!("wg rollback failed for all {failed} entry/entries (last: {last_err})"));
         }
         Ok(restored)
     }
@@ -490,6 +501,7 @@ impl WgNatRuntime {
         boot_epoch: u64,
         my_auth_key: &[u8; 32],
         allow_full_ip: bool,
+        allow_writes: bool,
         mono_s: u64,
     ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
         self.evaluate_and_act_with_ops(
@@ -499,6 +511,7 @@ impl WgNatRuntime {
             boot_epoch,
             my_auth_key,
             allow_full_ip,
+            allow_writes,
             mono_s,
         )
     }
@@ -512,6 +525,7 @@ impl WgNatRuntime {
         boot_epoch: u64,
         my_auth_key: &[u8; 32],
         allow_full_ip: bool,
+        allow_writes: bool,
         mono_s: u64,
     ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
         if cfg.nat_role == NatRole::Disabled {
@@ -582,7 +596,8 @@ impl WgNatRuntime {
                                 }
                             }
                             let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
-                            if cap_ready
+                            if allow_writes
+                                && cap_ready
                                 && cfg.wg_write_enabled
                                 && peer_observed.is_some()
                                 && !is_fresh
@@ -1009,6 +1024,7 @@ mod tests {
             Some(&mut mock),
             1,
             &key,
+            true,
             true,
             10,
         );

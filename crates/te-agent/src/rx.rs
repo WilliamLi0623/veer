@@ -39,6 +39,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
     pub(crate) down_tx_ifaces: &'a BTreeSet<(NodeId, TransportId)>,
+    pub(crate) active_outbound: &'a BTreeMap<NodeId, TransportId>,
     pub(crate) mtu_states: &'a mut BTreeMap<(NodeId, TransportId), MtuState>,
     pub(crate) tx_tracker: &'a mut TransportMeasurementTracker,
     pub(crate) edge_tx_db: &'a mut EdgeTransportDb,
@@ -92,7 +93,6 @@ pub(crate) async fn handle_rx_frame(
                 ctx.tx_tracker.record_mismatch(from_peer);
                 return;
             }
-            ctx.tx_tracker.record_probe_active_tx(from_peer, p.active_tx_id);
             let st = ctx
                 .incoming
                 .entry((p.src, from_tx))
@@ -116,14 +116,20 @@ pub(crate) async fn handle_rx_frame(
                     ctx.counters.replay_drops += 1;
                 }
             } else {
+                // Record active_tx_id and clean mismatch recovery only AFTER replay/epoch check succeeds.
+                ctx.tx_tracker.record_probe_active_tx(from_peer, p.active_tx_id);
+                ctx.tx_tracker.record_clean_probe(from_peer);
                 if was_down && !st.link_down {
+                    st.reset_ewma_for_recovery();
                     ctx.silent_down_peers.remove(&p.src);
                 }
-                if from_tx.is_primary() && st.check_fast_attack() {
+                let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
+                if from_tx == ref_tx && st.check_fast_attack() {
                     *ctx.fast_attack_triggered = true;
                 }
             }
-            if from_tx.is_primary() && st.epoch_resets > pr {
+            let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
+            if from_tx == ref_tx && st.epoch_resets > pr {
                 *ctx.counters.peer_epoch_resets.entry(p.src).or_insert(0) += 1;
                 if !ctx.pending_reset_nodes.contains(&p.src) {
                     ctx.pending_reset_nodes.push(p.src);
@@ -189,7 +195,7 @@ pub(crate) async fn handle_rx_frame(
                 if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
                     for adj in &ctx.cfg.probe.adjacencies {
                         if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
-                            send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                            send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                         }
                     }
                 }
@@ -336,7 +342,7 @@ pub(crate) async fn handle_rx_frame(
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != fa.origin {
-                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                     }
                 }
             }
@@ -353,7 +359,7 @@ pub(crate) async fn handle_rx_frame(
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != ea.origin {
-                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                     }
                 }
             }
@@ -369,7 +375,7 @@ pub(crate) async fn handle_rx_frame(
             if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != eo.origin {
-                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                     }
                 }
             }
@@ -444,7 +450,7 @@ pub(crate) async fn handle_rx_frame(
             if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != pc.origin {
-                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                     }
                 }
             }
@@ -464,7 +470,7 @@ pub(crate) async fn handle_rx_frame(
                         && adj.peer_id != et.origin
                         && peer_supports_multi_transport(ctx.lsa_db, adj.peer_id)
                     {
-                        send_control_to_peer(adj, ctx.adj_sockets, ctx.down_tx_ifaces, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
                     }
                 }
             }

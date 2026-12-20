@@ -1348,6 +1348,7 @@ pub fn decode_packet_with_cache(
                     return Err(WireError::BadLength);
                 }
                 let mut transports = Vec::with_capacity(tx_cnt);
+                let mut seen_tx_mask = 0u8;
                 for _ in 0..tx_cnt {
                     let tx_id = buf[off];
                     if !(crate::types::PRIMARY_TRANSPORT_ID..=crate::types::MAX_TRANSPORT_ID)
@@ -1355,6 +1356,11 @@ pub fn decode_packet_with_cache(
                     {
                         return Err(WireError::BadLength);
                     }
+                    let bit = 1u8 << tx_id;
+                    if (seen_tx_mask & bit) != 0 {
+                        return Err(WireError::BadLength);
+                    }
+                    seen_tx_mask |= bit;
                     let flags = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
                     let delta_ns_vs_ref =
                         i64::from_be_bytes(buf[off + 4..off + 12].try_into().unwrap());
@@ -1364,6 +1370,9 @@ pub fn decode_packet_with_cache(
                         u32::from_be_bytes(buf[off + 16..off + 20].try_into().unwrap());
                     let loss_long_ppm =
                         u32::from_be_bytes(buf[off + 20..off + 24].try_into().unwrap());
+                    if loss_short_ppm > 1_000_000 || loss_long_ppm > 1_000_000 {
+                        return Err(WireError::BadLength);
+                    }
                     let effective_mtu = u16::from_be_bytes([buf[off + 24], buf[off + 25]]);
                     off += EDGE_TRANSPORT_METRIC_LEN;
                     transports.push(EdgeTransportMetric {
