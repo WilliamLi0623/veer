@@ -666,7 +666,7 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         .unwrap_or(2);
     let lsa_min_interval_ms = opts
         .lsa_min_interval_ms
-        .or_else(|| cfg_ref.map(|c| c.lsa_min_interval_ms))
+        .or_else(|| cfg_ref.map(|c| c.effective_lsa_min_interval_ms()))
         .unwrap_or(2000);
     let lsa_refresh_s = opts
         .lsa_refresh_s

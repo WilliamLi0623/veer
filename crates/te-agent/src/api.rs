@@ -523,19 +523,30 @@ fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint) -> Arc<str> {
 
 /// Renders an API/Prometheus endpoint off the `current_thread` reactor and outside the `RwLock`
 /// write lock so heavy scrapes on CPU-throttled VMs never stall `sec_tick` or `probe_tick`.
-async fn get_rendered_offthread(cache: &Arc<RwLock<LazyApiCache>>, ep: ApiEndpoint) -> Arc<str> {
+/// Returns `Err` (503) on timeout or blocking-pool join failure instead of an empty 200 OK.
+async fn get_rendered_offthread(
+    cache: &Arc<RwLock<LazyApiCache>>,
+    ep: ApiEndpoint,
+) -> Result<Arc<str>, &'static str> {
     let (gen_id, snap) = match cache.read().unwrap_or_else(|e| e.into_inner()).try_get_or_snapshot(ep) {
-        Ok(hit) => return hit,
+        Ok(hit) => return Ok(hit),
         Err(miss) => miss,
     };
-    let rendered = tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep))
-        .await
-        .unwrap_or_else(|_| Arc::from(""));
+    let rendered = match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => return Err("render_join_error"),
+        Err(_) => return Err("render_timeout"),
+    };
     cache
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .store_rendered(ep, gen_id, Arc::clone(&rendered));
-    rendered
+    Ok(rendered)
 }
 
 #[derive(Serialize)]
@@ -1095,38 +1106,38 @@ pub async fn serve_agent_http(
                 (st, "application/json", owned_body.as_str())
             } else {
                 match (method.as_str(), path.as_str()) {
-                    ("GET" | "HEAD", "/metrics") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Metrics).await;
-                        ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Graph).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Geomap).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Paths).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/events") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Events).await;
-                        ("200 OK", "application/x-ndjson", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/flex") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Flex).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/wg") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Wg).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
-                    ("GET" | "HEAD", "/v1/plan") => {
-                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Plan).await;
-                        ("200 OK", "application/json", lazy_arc.as_ref())
-                    }
+                    ("GET" | "HEAD", "/metrics") => match get_rendered_offthread(&c, ApiEndpoint::Metrics).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_rendered_offthread(&c, ApiEndpoint::Graph).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rendered_offthread(&c, ApiEndpoint::Geomap).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/events") => match get_rendered_offthread(&c, ApiEndpoint::Events).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/flex") => match get_rendered_offthread(&c, ApiEndpoint::Flex).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/wg") => match get_rendered_offthread(&c, ApiEndpoint::Wg).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
+                    ("GET" | "HEAD", "/v1/plan") => match get_rendered_offthread(&c, ApiEndpoint::Plan).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    },
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
                             Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }

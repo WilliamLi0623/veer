@@ -49,7 +49,7 @@ jobs:
           if [[ "$have_diff" -eq 1 ]]; then
             echo "Changed files:"
             echo "$changed"
-            if echo "$changed" | grep -qE '^(crates/|tools/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$)'; then
+            if echo "$changed" | grep -qE '^(crates/|tools/|config/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$)'; then
               echo "rust=true" >> "$GITHUB_OUTPUT"
             else
               echo "rust=false" >> "$GITHUB_OUTPUT"

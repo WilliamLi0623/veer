@@ -124,7 +124,10 @@ impl FlexAlgoRuntime {
             last_flex_tx_s: None,
             last_attr_tx_s: None,
             pending_quant_change: false,
-            attr_limiter: te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, max_attr_ms),
+            attr_limiter: te_common::OriginationLimiter::new(
+                cfg.effective_lsa_min_interval_ms(),
+                max_attr_ms,
+            ),
             attr_orig_refresh: 0,
             attr_orig_quant: 0,
             tables: BTreeMap::new(),
