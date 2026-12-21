@@ -119,6 +119,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.p.metrics": "帯域外 HTTP API・Prometheus バインドアドレス（書き込み有効時はループバック必須）。",
   "cfg.p.psk": "ノード別 BLAKE3 鍵を派生する 64 文字の 16 進共通鍵。",
   "cfg.p.int": "片道プローブ間隔（ms）と二分探索 MTU プローブ間隔（秒）。",
+  "cfg.p.dscp": "制御プレーン UDP の DSCP（<code>0–63</code>、既定 <code>48</code> = CS6 と Linux <code>SO_PRIORITY=6</code>、<code>0</code> で無効）。上り回線飽和時にプローブと LSA を優先キューイングします。",
   "cfg.p.lsa": "隣接 LSA フラッディング間隔と有効期限 TTL（秒）。",
   "cfg.p.scale": "Flood DB 上限算出用の任意規模ヒント（<code>2–256</code>）と、無効リプレイ履歴を退避する単調時刻無音ウィンドウ（秒、<code>0</code> で無効）。",
   "cfg.p.ewma": "片道遅延 EWMA ベースラインの平滑化係数。",

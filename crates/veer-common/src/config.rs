@@ -29,6 +29,11 @@ pub struct ProbeConfig {
     pub lsa_ttl_s: u64,
     #[serde(default = "default_ewma_alpha")]
     pub ewma_alpha: f64,
+    /// Optional DSCP codepoint (0..=63) applied to control-plane UDP probe, LSA, and S-BFD
+    /// sockets (`IP_TOS = dscp << 2` plus Linux `SO_PRIORITY = 6` when non-zero; default 48 = CS6;
+    /// 0 disables QoS marking).
+    #[serde(default = "default_probe_dscp")]
+    pub probe_dscp: u8,
     #[serde(default)]
     pub so_timestamping: bool,
     #[serde(default)]
@@ -281,6 +286,9 @@ fn default_lsa_ttl_s() -> u64 {
 fn default_ewma_alpha() -> f64 {
     0.2
 }
+fn default_probe_dscp() -> u8 {
+    48 // CS6 network control
+}
 fn default_flood_evict_after_s() -> u64 {
     3600
 }
@@ -331,6 +339,9 @@ impl ProbeConfig {
         }
         if !(self.ewma_alpha.is_finite() && 0.0 < self.ewma_alpha && self.ewma_alpha <= 1.0) {
             return Err(format!("ewma_alpha {} must be in (0, 1]", self.ewma_alpha));
+        }
+        if self.probe_dscp > 63 {
+            return Err(format!("probe_dscp {} out of range 0..=63", self.probe_dscp));
         }
         if !self.allow_wildcard_metrics_bind {
             let is_wild = self
@@ -794,5 +805,28 @@ transport_mode = "per-direction"
             "underlay = \"ipv4\"\nwg_public_key = \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"",
         );
         assert!(basic_toml::from_str::<ProbeConfig>(&dup_pk).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn probe_dscp_validation_and_default_cs6() {
+        let base = r#"
+node_id = 1
+node_name = "wat"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let def: ProbeConfig = basic_toml::from_str(base).unwrap();
+        assert_eq!(def.probe_dscp, 48);
+        def.validate().unwrap();
+
+        let off: ProbeConfig = basic_toml::from_str(&format!("{base}probe_dscp = 0\n")).unwrap();
+        assert_eq!(off.probe_dscp, 0);
+        off.validate().unwrap();
+
+        let max_ok: ProbeConfig = basic_toml::from_str(&format!("{base}probe_dscp = 63\n")).unwrap();
+        max_ok.validate().unwrap();
+
+        let bad: ProbeConfig = basic_toml::from_str(&format!("{base}probe_dscp = 64\n")).unwrap();
+        assert!(bad.validate().is_err());
     }
 }

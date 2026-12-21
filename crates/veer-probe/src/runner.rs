@@ -44,6 +44,7 @@ fn open_netns_resources(
     adjs: &[AdjConfig],
     probe_port: u16,
     so_timestamping: bool,
+    probe_dscp: u8,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
     veer_common::run_in_netns(netns, move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
@@ -100,6 +101,7 @@ fn open_netns_resources(
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                 )
             };
+            veer_common::apply_control_qos(sock.as_raw_fd(), probe_dscp);
 
             if so_timestamping {
                 let flags: libc::c_uint =
@@ -130,6 +132,7 @@ fn open_netns_resources(
     adjs: &[AdjConfig],
     probe_port: u16,
     _so_timestamping: bool,
+    _probe_dscp: u8,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
     let mut sockets = BTreeMap::new();
     for adj in adjs {
@@ -273,8 +276,13 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
 
     let psk = cfg.psk_bytes()?;
     let mut boot_epoch = generate_boot_epoch()?;
-    let (std_sockets, mut nl_stats) =
-        open_netns_resources(&cfg.netns, &cfg.adjacencies, cfg.probe_port, cfg.so_timestamping)?;
+    let (std_sockets, mut nl_stats) = open_netns_resources(
+        &cfg.netns,
+        &cfg.adjacencies,
+        cfg.probe_port,
+        cfg.so_timestamping,
+        cfg.probe_dscp,
+    )?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()

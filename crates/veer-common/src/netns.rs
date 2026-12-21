@@ -340,6 +340,36 @@ mod imp {
 pub use imp::{stat_ns_fd, stat_proc_netns};
 pub use imp::{run_in_netns, NetnsHandle};
 
+/// Applies best-effort control-plane QoS (`IP_TOS` DSCP + Linux `SO_PRIORITY = 6`) so probe,
+/// LSA, and S-BFD packets queue ahead of bulk data on saturated uplinks.
+/// `dscp == 0` disables QoS marking; values above 63 are clamped to 63.
+#[cfg(target_os = "linux")]
+pub fn apply_control_qos(fd: std::os::unix::io::RawFd, dscp: u8) {
+    if dscp == 0 {
+        return;
+    }
+    let tos: libc::c_int = ((dscp.min(63)) as libc::c_int) << 2;
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    let prio: libc::c_int = 6;
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            &prio as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

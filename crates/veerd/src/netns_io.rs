@@ -75,6 +75,7 @@ pub(crate) fn open_agent_netns_sockets(
     ns: &veer_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
+    probe_dscp: u8,
 ) -> Result<(TransportSocketMap, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
     ns.run(move || -> Result<(TransportSocketMap, NetnsLinkStats), String> {
@@ -102,6 +103,7 @@ pub(crate) fn open_agent_netns_sockets(
                 let _ = unsafe {
                     libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &ttl_val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
                 };
+                veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
                 // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
                 let _ = enable_so_timestampns(s.as_raw_fd());
                 s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into())
@@ -118,6 +120,7 @@ pub(crate) fn open_agent_netns_sockets(
     _ns: &veer_common::NetnsHandle,
     adjs: &[AdjConfig],
     probe_port: u16,
+    _probe_dscp: u8,
 ) -> Result<(TransportSocketMap, NetnsLinkStats), String> {
     let mut socks = BTreeMap::new();
     for adj in adjs {

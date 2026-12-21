@@ -1018,8 +1018,12 @@ pub(crate) fn run_agent(
     let start_time_unix_s = now_unix_ms() / 1000;
     let psk = cfg.probe.psk_bytes()?;
     let mut boot_epoch = generate_boot_epoch()?;
-    let (std_sockets, nl_stats) =
-        open_agent_netns_sockets(&ns_handle, &cfg.probe.adjacencies, cfg.probe.probe_port)?;
+    let (std_sockets, nl_stats) = open_agent_netns_sockets(
+        &ns_handle,
+        &cfg.probe.adjacencies,
+        cfg.probe.probe_port,
+        cfg.probe.probe_dscp,
+    )?;
     let async_nl_stats = AsyncNetnsLinkStats::spawn(nl_stats);
     async_nl_stats.trigger();
 
@@ -1087,7 +1091,13 @@ pub(crate) fn run_agent(
     // Graceful degradation (Mythos M4): keep S-BFD reflector running even in Observe/Simulate so
     // remote Color 30 headends never false-failover. S-BFD TX sessions are Apply-mode only.
     let refl_ip = cfg.fast_probe_reflector_ip.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-    let sbfd_refl_std = match open_sbfd_reflector_in_netns(&ns_handle, &cfg.vrf_name, refl_ip, cfg.fast_probe_port) {
+    let sbfd_refl_std = match open_sbfd_reflector_in_netns(
+        &ns_handle,
+        &cfg.vrf_name,
+        refl_ip,
+        cfg.fast_probe_port,
+        cfg.probe.probe_dscp,
+    ) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("WARN S-BFD reflector disabled: {e}");
@@ -1097,7 +1107,14 @@ pub(crate) fn run_agent(
     let mut sbfd_tx_pairs = Vec::new();
     if allow_writes {
         for spec in &sbfd_init_specs {
-            match open_sbfd_tx_pair_in_netns(&ns_handle, &cfg.vrf_name, spec.3, spec.4, spec.5) {
+            match open_sbfd_tx_pair_in_netns(
+                &ns_handle,
+                &cfg.vrf_name,
+                spec.3,
+                spec.4,
+                spec.5,
+                cfg.probe.probe_dscp,
+            ) {
                 Ok((sp, sb)) => sbfd_tx_pairs.push((*spec, sp, sb)),
                 Err(e) => eprintln!("WARN S-BFD session for policy idx={} disabled: {e}", spec.0),
             }
@@ -1592,7 +1609,12 @@ pub(crate) fn run_agent(
             )));
             let plan = Arc::new(std::sync::Mutex::new(SbfdSessionPlan::default()));
             let shared_tx_std = if cfg.sbfd_shared_socket {
-                match open_sbfd_shared_tx_in_netns(&ns_handle, &cfg.vrf_name, src_ip) {
+                match open_sbfd_shared_tx_in_netns(
+                    &ns_handle,
+                    &cfg.vrf_name,
+                    src_ip,
+                    cfg.probe.probe_dscp,
+                ) {
                     Ok(s_std) => Some(s_std),
                     Err(e) => {
                         eprintln!("WARN sbfd_shared_socket disabled: {e}");
@@ -1869,6 +1891,21 @@ pub(crate) fn run_agent(
                         .filter(|pid| !prev_silent.contains(pid))
                         .collect();
                     if !newly_silent.is_empty() {
+                        let uplink_congested = crate::compute::detect_local_uplink_congestion_live(
+                            cfg.probe.node_id,
+                            &cfg.probe.adjacencies,
+                            &lsa_db,
+                            &incoming,
+                            &prev_down_peers,
+                            &silent_down_peers,
+                            None,
+                        );
+                        if uplink_congested {
+                            eprintln!(
+                                "INFO suppressing fast_silent_probe_failover for {:?}: shared-fate local uplink congestion",
+                                newly_silent
+                            );
+                        } else {
                         topology_gen = topology_gen.wrapping_add(1);
                         let mut all_down = prev_down_peers.clone();
                         for pid in &silent_down_peers { all_down.insert(*pid); }
@@ -1930,6 +1967,7 @@ pub(crate) fn run_agent(
                                 }
                             }
                         }
+                        }
                     }
                 }
                 Some(resp) = async {
@@ -1951,8 +1989,13 @@ pub(crate) fn run_agent(
                     }
                     last_graph = resp.graph;
                     last_solution = resp.solution;
-                    let mut all_down = prev_down_peers.clone();
-                    for pid in &silent_down_peers { all_down.insert(*pid); }
+                    let effective_down = if resp.local_uplink_congested {
+                        prev_down_peers.clone()
+                    } else {
+                        let mut d = prev_down_peers.clone();
+                        for pid in &silent_down_peers { d.insert(*pid); }
+                        d
+                    };
                     let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                     let all_mtus_verified = cfg
                         .probe
@@ -1971,7 +2014,8 @@ pub(crate) fn run_agent(
                             }
                             shadow_planner.step_policy(
                                 pidx, &cfg, &backend_ctx, mono_s, resp.stats_tick_gen,
-                                &last_graph, last_solution.as_ref(), &all_down, cand, degraded, nf_frozen,
+                                &last_graph, last_solution.as_ref(), &effective_down, cand, degraded,
+                                nf_frozen || resp.local_uplink_congested,
                             );
                         }
                         continue;
@@ -2010,17 +2054,17 @@ pub(crate) fn run_agent(
                         p.degraded = degraded;
                         p.refresh_using_backup();
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &all_down, p.rule.use_residual_bw) {
+                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &effective_down, p.rule.use_residual_bw) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },
                             None => (true, None, None),
                         };
                         let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_ref()));
-                        let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !all_down.contains(&c.hops[1]));
+                        let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !effective_down.contains(&c.hops[1]));
                         match p.sm.propose_with_excursion(
                             mono_s, p.rule.objective, safe_cand, cur_valid, cur_cost, cur_bw,
-                            last_graph.negative_cycle || nf_frozen,
+                            last_graph.negative_cycle || nf_frozen || resp.local_uplink_congested,
                             cur_exc_ms,
                             Some(resp.stats_tick_gen),
                         ) {
@@ -2879,6 +2923,7 @@ pub(crate) fn run_agent(
                     let t_gauge_start = Instant::now();
                     let mut all_down_now = prev_down_peers.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
+                    let mut local_uplink_congested_now = false;
                     let mut sbfd_pri_failed_vec = vec![false; policies.len()];
                     for sess in &sbfd_handles {
                         let pf = sess.state.lock().unwrap_or_else(|e| e.into_inner()).primary_failed;
@@ -2954,7 +2999,23 @@ pub(crate) fn run_agent(
                         for nid in pending_reset_nodes.drain(..) {
                             inline_warm.reset_node_history(nid);
                         }
-                        solution = solve_gauge_warm_at(&observations, &indep_rtts, &mut inline_warm, now_ns);
+                        local_uplink_congested_now =
+                            crate::compute::detect_local_uplink_congestion_obs(
+                                &observations,
+                                cfg.probe.node_id,
+                                &prev_down_peers,
+                                &silent_down_peers,
+                            );
+                        solution = if local_uplink_congested_now {
+                            let masked_obs = crate::compute::mask_local_congestion_down_obs(
+                                &observations,
+                                cfg.probe.node_id,
+                                &prev_down_peers,
+                            );
+                            solve_gauge_warm_at(&masked_obs, &indep_rtts, &mut inline_warm, now_ns)
+                        } else {
+                            solve_gauge_warm_at(&observations, &indep_rtts, &mut inline_warm, now_ns)
+                        };
                         graph = if let Some(ref sol) = solution {
                             if sol.negative_cycle_detected { counters.cycle_inconsistencies += 1; }
                             if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
@@ -2962,7 +3023,9 @@ pub(crate) fn run_agent(
                                 sol,
                                 &transport_adjustments,
                                 cfg.probe.node_id,
-                                &all_down_now,
+                                &prev_down_peers,
+                                &silent_down_peers,
+                                local_uplink_congested_now,
                             )
                         } else {
                             TopologyGraph::new()
@@ -3073,9 +3136,15 @@ pub(crate) fn run_agent(
                                     },
                                     ObjectiveKind::FlexAlgo => (None, false),
                                 };
+                                let effective_down_now = if local_uplink_congested_now {
+                                    &prev_down_peers
+                                } else {
+                                    &all_down_now
+                                };
                                 shadow_planner.step_policy(
                                     pidx, &cfg, &backend_ctx, mono_s, stats_tick_gen,
-                                    &graph, solution.as_ref(), &all_down_now, cand, degraded, nf_frozen,
+                                    &graph, solution.as_ref(), effective_down_now, cand, degraded,
+                                    nf_frozen || local_uplink_congested_now,
                                 );
                             }
                             path_snaps.push(PolicyPathSnapshot {
@@ -3237,8 +3306,13 @@ pub(crate) fn run_agent(
                         }
 
                         // Compute candidate using fixed solvers (C1, M1, M2).
+                        let effective_down_now = if local_uplink_congested_now {
+                            &prev_down_peers
+                        } else {
+                            &all_down_now
+                        };
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &graph, &all_down_now, p.rule.use_residual_bw) {
+                            Some(cur) => match eval_path_in_graph(cur, &graph, effective_down_now, p.rule.use_residual_bw) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },
@@ -3293,7 +3367,7 @@ pub(crate) fn run_agent(
                         let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, solution.as_ref()));
                         let proposal = p.sm.propose_with_excursion(
                             mono_s, p.rule.objective, cand, cur_valid, cur_cost, cur_bw,
-                            graph.negative_cycle || nf_frozen,
+                            graph.negative_cycle || nf_frozen || local_uplink_congested_now,
                             cur_exc_ms,
                             Some(stats_tick_gen),
                         );

@@ -119,6 +119,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.p.metrics": "Out-of-band HTTP API and Prometheus bind address (use loopback if write API is enabled).",
   "cfg.p.psk": "64-hex-char shared secret used to derive per-node BLAKE3 probe/LSA keys.",
   "cfg.p.int": "Directed probe interval (ms) and binary-search MTU probe interval (s).",
+  "cfg.p.dscp": "Control-plane UDP DSCP (<code>0–63</code>, default <code>48</code> = CS6 + Linux <code>SO_PRIORITY=6</code>; <code>0</code> disables) so probes queue ahead of bulk flows on saturated uplinks.",
   "cfg.p.lsa": "Neighbor LSA flood interval and expiration TTL (s).",
   "cfg.p.scale": "Optional mesh sizing hint (<code>2–256</code>) for derived flood DB caps, and monotonic silence window (s, <code>0</code> disables) before dead replay entries evict.",
   "cfg.p.ewma": "Smoothing factor for one-way delay EWMA baselines.",

@@ -119,6 +119,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.p.metrics": "带外 HTTP API 与 Prometheus 监听地址（启用写 API 时必须为回环地址）。",
   "cfg.p.psk": "64 位十六进制共享密钥，用于派生每节点 BLAKE3 探测与 LSA 密钥。",
   "cfg.p.int": "有向探测间隔（ms）与二分 MTU 探测间隔（s）。",
+  "cfg.p.dscp": "控制面 UDP DSCP 标记（<code>0–63</code>，默认 <code>48</code> = CS6 且设置 Linux <code>SO_PRIORITY=6</code>；<code>0</code> 关闭），在上行打满时优先队列化探测与 LSA 报文。",
   "cfg.p.lsa": "邻接 LSA 泛洪间隔与过期 TTL（s）。",
   "cfg.p.scale": "可选节点规模提示（<code>2–256</code>，用于推导洪泛库容量上限）与静默回收单调时间窗口（s，<code>0</code> 关闭）。",
   "cfg.p.ewma": "单向时延 EWMA 基线平滑系数。",

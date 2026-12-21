@@ -112,24 +112,169 @@ pub(crate) struct ComputeResp {
     pub(crate) stats_tick_gen: u64,
     pub(crate) solution: Option<GaugeSolution>,
     pub(crate) graph: TopologyGraph,
+    pub(crate) local_uplink_congested: bool,
     pub(crate) candidates: Vec<ComputeCandidate>,
     pub(crate) gauge_us: u64,
     pub(crate) cspf_us: u64,
 }
 
+/// Minimum short-window loss ratio on a local outgoing edge that counts toward shared-fate
+/// local uplink saturation detection.
+const UPLINK_CONGESTION_LOSS_THR: f64 = 0.05;
+
+/// Computes effective CSPF edge loss from short (100-pkt / ~10 s) and long (1000-pkt / ~100 s)
+/// loss windows: `min(loss_long, 2 * loss_short)`.
+///
+/// Steady loss (`loss_short ≈ loss_long`) passes through unchanged (`loss_long`), single-packet
+/// glitches stay damped by `loss_long`, and brief uplink saturation bursts clear within ~10 s
+/// once `loss_short` drops instead of poisoning the 100 s long window.
+#[inline]
+pub(crate) fn effective_cspf_loss(loss_short: f64, loss_long: f64) -> f64 {
+    let ls = if loss_short.is_finite() {
+        loss_short.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ll = if loss_long.is_finite() {
+        loss_long.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ll.min(ls * 2.0)
+}
+
+/// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
+/// (BEFORE `solve_gauge_warm_at` filters out `link_down` pairs):
+/// returns `true` when at least 3 admin-up local peers exist and at least 2 of them
+/// (covering `>= 50%` of admin-up local peers) simultaneously show `silent_down`, `link_down`,
+/// or `loss_short >= 5%` on their local outgoing or incoming adjacency observation.
+///
+/// Single-link failures (`congested == 1`), small 2-peer topologies (`total_admin_up < 3`), and
+/// explicit interface/carrier `admin_down` events never trigger this guard.
+pub(crate) fn detect_local_uplink_congestion_obs(
+    observations: &BTreeMap<EdgeKey, DirectedObservation>,
+    my_id: NodeId,
+    admin_down: &BTreeSet<NodeId>,
+    silent_down: &BTreeSet<NodeId>,
+) -> bool {
+    let mut local_peers: BTreeSet<NodeId> = BTreeSet::new();
+    for &k in observations.keys() {
+        if k.src == my_id && k.dst != my_id && !admin_down.contains(&k.dst) {
+            local_peers.insert(k.dst);
+        } else if k.dst == my_id && k.src != my_id && !admin_down.contains(&k.src) {
+            local_peers.insert(k.src);
+        }
+    }
+    for &pid in silent_down {
+        if pid != my_id && !admin_down.contains(&pid) {
+            local_peers.insert(pid);
+        }
+    }
+    let total_admin_up = local_peers.len();
+    if total_admin_up < 3 {
+        return false;
+    }
+    let mut congested = 0usize;
+    for pid in local_peers {
+        let out_cong = observations
+            .get(&EdgeKey::new(my_id, pid))
+            .is_some_and(|o| o.link_down || o.loss_short >= UPLINK_CONGESTION_LOSS_THR);
+        let in_cong = observations
+            .get(&EdgeKey::new(pid, my_id))
+            .is_some_and(|o| o.link_down || o.loss_short >= UPLINK_CONGESTION_LOSS_THR);
+        if silent_down.contains(&pid) || out_cong || in_cong {
+            congested += 1;
+        }
+    }
+    congested >= 2 && congested.saturating_mul(2) >= total_admin_up
+}
+
+/// Clears transient probe-timeout `link_down` flags on non-`admin_down` local edges when
+/// shared-fate local uplink congestion is active so `solve_gauge_warm_at` does not drop
+/// otherwise live local pairs before CSPF graph construction.
+pub(crate) fn mask_local_congestion_down_obs(
+    observations: &BTreeMap<EdgeKey, DirectedObservation>,
+    my_id: NodeId,
+    admin_down: &BTreeSet<NodeId>,
+) -> BTreeMap<EdgeKey, DirectedObservation> {
+    let mut masked = observations.clone();
+    for (&k, obs) in &mut masked {
+        if (k.src == my_id && !admin_down.contains(&k.dst))
+            || (k.dst == my_id && !admin_down.contains(&k.src))
+        {
+            obs.link_down = false;
+        }
+    }
+    masked
+}
+
+/// Live zero-lag shared-fate local uplink congestion detector used on `probe_tick` and urgent
+/// `EdgeLsa` RX (`rx.rs`), inspecting live `LsaDb` short-window loss / `LINK_DOWN` reports for
+/// `(my_id -> peer)` and live `IncomingEdgeStats` for `(peer -> my_id)`.
+pub(crate) fn detect_local_uplink_congestion_live(
+    my_id: NodeId,
+    adjs: &[veer_common::AdjConfig],
+    lsa_db: &veer_probe::lsa::LsaDb,
+    incoming: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::stats::IncomingEdgeStats>,
+    admin_down: &BTreeSet<NodeId>,
+    silent_down: &BTreeSet<NodeId>,
+    extra_congested_peer: Option<NodeId>,
+) -> bool {
+    const LOSS_SHORT_PPM_THR: u32 = 50_000; // 5%
+    let mut total_admin_up = 0usize;
+    let mut congested = 0usize;
+    for adj in adjs {
+        let pid = adj.peer_id;
+        if admin_down.contains(&pid) {
+            continue;
+        }
+        total_admin_up += 1;
+        let remote_out_cong = lsa_db.latest_entry(pid, my_id).is_some_and(|e| {
+            (e.flags & veer_common::LSA_FLAG_LINK_DOWN) != 0
+                || e.loss_short_ppm >= LOSS_SHORT_PPM_THR
+        });
+        let local_in_cong = adj.resolved_transports().iter().any(|t| {
+            incoming
+                .get(&(pid, t.id))
+                .is_some_and(|st| st.link_down || st.loss_short() >= UPLINK_CONGESTION_LOSS_THR)
+        });
+        if silent_down.contains(&pid)
+            || extra_congested_peer == Some(pid)
+            || remote_out_cong
+            || local_in_cong
+        {
+            congested += 1;
+        }
+    }
+    total_admin_up >= 3 && congested >= 2 && congested.saturating_mul(2) >= total_admin_up
+}
+
 /// Shared CSPF graph builder used by both offloaded (`veer-compute`) and inline paths (H5).
 /// Applies the symmetric sub-ms negative-RTT guard, multi-transport adjustments with `is_finite`
-/// / clamp guards, and local-down peer pruning identically across both paths.
+/// / clamp guards, fast post-burst loss recovery (`effective_cspf_loss`), and local-down peer
+/// pruning (keeping non-`admin_down` local outgoing links alive under shared-fate local uplink
+/// congestion so saturated uplinks do not trigger instant failover onto low-capacity backups).
 pub(crate) fn build_cspf_graph(
     sol: &GaugeSolution,
     transport_adjustments: &BTreeMap<EdgeKey, EdgeTransportAdjustment>,
     my_id: NodeId,
-    local_down_peers: &BTreeSet<NodeId>,
+    admin_down: &BTreeSet<NodeId>,
+    silent_down: &BTreeSet<NodeId>,
+    local_uplink_congested: bool,
 ) -> TopologyGraph {
     let mut graph = TopologyGraph::new();
     graph.negative_cycle = sol.negative_cycle_detected;
     for (&k, e) in &sol.edges {
-        let local_down = k.src == my_id && local_down_peers.contains(&k.dst);
+        let is_local_out = k.src == my_id;
+        let is_admin_down = is_local_out && admin_down.contains(&k.dst);
+        let is_silent_down = is_local_out && silent_down.contains(&k.dst);
+        let link_down = if is_admin_down {
+            true
+        } else if is_local_out && local_uplink_congested {
+            false
+        } else {
+            e.link_down || is_silent_down
+        };
         let mut base_delay_ms = e.delay_ms;
         if !sol.negative_cycle_detected {
             if let Some(rev) = sol.edges.get(&EdgeKey::new(k.dst, k.src)) {
@@ -147,9 +292,12 @@ pub(crate) fn build_cspf_graph(
             Some(adj) if adj.delta_ms.is_finite() => (
                 (base_delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
                 if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
-                if adj.loss_long.is_finite() { adj.loss_long.clamp(0.0, 1.0) } else { e.loss_long },
+                effective_cspf_loss(
+                    if adj.loss_short.is_finite() { adj.loss_short } else { e.loss_short },
+                    if adj.loss_long.is_finite() { adj.loss_long } else { e.loss_long },
+                ),
             ),
-            _ => (base_delay_ms, e.jitter_ms, e.loss_long),
+            _ => (base_delay_ms, e.jitter_ms, effective_cspf_loss(e.loss_short, e.loss_long)),
         };
         graph.insert_edge(
             k.src,
@@ -163,7 +311,7 @@ pub(crate) fn build_cspf_graph(
                 residual_mbps: e.residual_mbps,
                 effective_mtu: e.effective_mtu,
                 mtu_verified: e.mtu_verified,
-                link_down: e.link_down || local_down,
+                link_down,
             },
         );
     }
@@ -175,11 +323,28 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     for nid in &req.reset_nodes {
         warm.reset_node_history(*nid);
     }
-    let solution = solve_gauge_warm_at(&req.observations, &req.indep_rtts, warm, req.now_ns);
-    let mut local_down_peers = req.admin_down.clone();
-    local_down_peers.extend(req.silent_down.iter().copied());
+    let local_uplink_congested = detect_local_uplink_congestion_obs(
+        &req.observations,
+        req.my_id,
+        &req.admin_down,
+        &req.silent_down,
+    );
+    let solution = if local_uplink_congested {
+        let masked_obs =
+            mask_local_congestion_down_obs(&req.observations, req.my_id, &req.admin_down);
+        solve_gauge_warm_at(&masked_obs, &req.indep_rtts, warm, req.now_ns)
+    } else {
+        solve_gauge_warm_at(&req.observations, &req.indep_rtts, warm, req.now_ns)
+    };
     let graph = match solution.as_ref() {
-        Some(sol) => build_cspf_graph(sol, &req.transport_adjustments, req.my_id, &local_down_peers),
+        Some(sol) => build_cspf_graph(
+            sol,
+            &req.transport_adjustments,
+            req.my_id,
+            &req.admin_down,
+            &req.silent_down,
+            local_uplink_congested,
+        ),
         None => TopologyGraph::new(),
     };
     let gauge_us = t_g.elapsed().as_micros() as u64;
@@ -238,6 +403,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         stats_tick_gen: req.stats_tick_gen,
         solution,
         graph,
+        local_uplink_congested,
         candidates,
         gauge_us,
         cspf_us,
@@ -662,6 +828,7 @@ mod tests {
             EdgeTransportAdjustment {
                 delta_ms: -18.0,
                 jitter_ms: 0.2,
+                loss_short: 0.0,
                 loss_long: 0.0,
             },
         );
@@ -837,6 +1004,8 @@ mod tests {
             &BTreeMap::new(),
             n1,
             &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
         );
         assert_eq!(inline_g.negative_cycle, resp.graph.negative_cycle);
         assert_eq!(inline_g.edges.len(), resp.graph.edges.len());
@@ -883,5 +1052,194 @@ mod tests {
         assert!(lim.poll(1_000, veer_common::OriginationTrigger::Delta).should_send());
         assert!(!lim.poll(1_200, veer_common::OriginationTrigger::Delta).should_send());
         assert!(lim.poll(1_200, veer_common::OriginationTrigger::Exempt).should_send());
+    }
+
+    #[test]
+    fn burst_loss_recovers_fast_while_steady_loss_stays_pruned() {
+        // Steady 3% loss (loss_short == loss_long == 0.03) stays > 2% threshold.
+        assert!((effective_cspf_loss(0.03, 0.03) - 0.03).abs() < 1e-9);
+        // Single-packet glitch (1% short, 0.1% long) remains damped by long window.
+        assert!((effective_cspf_loss(0.01, 0.001) - 0.001).abs() < 1e-9);
+        // Post-burst recovery: long window still poisoned at 3.4% (100 s), but short window cleared
+        // to 0.5% (~10 s) -> effective loss drops to 1.0% (<= 2.0%), restoring optimal path immediately.
+        assert!((effective_cspf_loss(0.005, 0.034) - 0.010).abs() < 1e-9);
+        assert!((effective_cspf_loss(0.0, 0.040) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shared_fate_local_uplink_congestion_suppresses_spurious_failover_but_single_link_still_fails_over() {
+        let n1 = NodeId::new(1).unwrap(); // home node (wat)
+        let n2 = NodeId::new(2).unwrap(); // sjc (1000 Mbps)
+        let n3 = NodeId::new(3).unwrap(); // tyo (1000 Mbps)
+        let n5 = NodeId::new(5).unwrap(); // kix-x1 (50 Mbps Micro)
+        let n10 = NodeId::new(10).unwrap(); // sin-a (1000 Mbps)
+        let n11 = NodeId::new(11).unwrap(); // csc (1000 Mbps)
+
+        let mk_o = |ms: i64, cap: f64, loss_short: f64, loss_long: f64, down: bool| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.5,
+            loss_short,
+            loss_long,
+            capacity_mbps: cap,
+            residual_mbps: cap,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: down,
+        };
+
+        // 1) Shared-fate local uplink congestion: 4 of 5 local outgoing edges degraded/silent
+        // while 50 Mbps Micro (1->5) escaped loss. Guard MUST detect congestion and keep 1->2 alive.
+        let mut obs = BTreeMap::new();
+        obs.insert(EdgeKey::new(n1, n2), mk_o(30, 1000.0, 0.34, 0.05, true));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(30, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n3), mk_o(80, 1000.0, 0.25, 0.04, false));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(80, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n10), mk_o(120, 1000.0, 0.28, 0.04, false));
+        obs.insert(EdgeKey::new(n10, n1), mk_o(120, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n11), mk_o(15, 1000.0, 0.20, 0.03, false));
+        obs.insert(EdgeKey::new(n11, n1), mk_o(15, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n5), mk_o(90, 50.0, 0.01, 0.01, false));
+        obs.insert(EdgeKey::new(n5, n1), mk_o(90, 50.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n5, n2), mk_o(60, 50.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n2, n5), mk_o(60, 50.0, 0.0, 0.0, false));
+
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::from([n2]),
+                observations: obs.clone(),
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                sbfd_pri_failed: vec![false],
+            },
+            &mut warm,
+        );
+        assert!(resp.local_uplink_congested);
+        assert!(resp.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "non-admin-down 1->2 must stay alive under shared-fate uplink congestion");
+        let cur_path = mk_path(&[1, 2]);
+        assert!(
+            eval_path_in_graph(&cur_path, &resp.graph, &BTreeSet::new(), false).is_some(),
+            "active [1, 2] stays valid so 0-tick failover onto 50 Mbps Micro does not fire"
+        );
+        // Verify zero-lag live detector (used on rx.rs & probe_tick) agrees with LSA short loss.
+        let mk_adj = |pid: u16| veer_common::AdjConfig {
+            peer_id: NodeId::new(pid).unwrap(),
+            peer_name: format!("n{pid}"),
+            iface: format!("wg{pid}"),
+            local_addr: Ipv4Addr::new(10, 98, pid as u8, 1),
+            remote_addr: Ipv4Addr::new(10, 98, pid as u8, 2),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            capacity_mbps: 1000.0,
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+            local_addr6: None,
+            remote_addr6: None,
+            wg_public_key: None,
+            peer_nat_role: veer_common::NatRole::Disabled,
+            transport_mode: veer_common::TransportMode::PrimaryOnly,
+            underlay: veer_common::UnderlayFamily::Ipv4,
+            bias_ms: 0.0,
+            transports: Vec::new(),
+        };
+        let adjs = vec![mk_adj(2), mk_adj(3), mk_adj(5), mk_adj(10), mk_adj(11)];
+        let mut lsa_db = veer_probe::lsa::LsaDb::new(10);
+        for (origin_u16, short_ppm) in [(3, 250_000), (10, 280_000), (11, 200_000)] {
+            let mut e = mk_lsa_entry(1);
+            e.loss_short_ppm = short_ppm;
+            lsa_db.accept(
+                veer_common::EdgeLsaPacket {
+                    origin: NodeId::new(origin_u16).unwrap(),
+                    ttl: 4,
+                    boot_epoch: 1,
+                    lsa_seq: 1,
+                    caps: 0,
+                    frag_idx: 0,
+                    frag_cnt: 1,
+                    entries: vec![e],
+                },
+                1_000_000_000,
+            );
+        }
+        assert!(
+            detect_local_uplink_congestion_live(
+                n1,
+                &adjs,
+                &lsa_db,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                Some(n2),
+            ),
+            "live urgent-LSA guard detects shared-fate congestion from real-time loss_short_ppm"
+        );
+        // Clean LsaDb + single silent/timeout peer n2 must NOT suppress failover.
+        let clean_db = veer_probe::lsa::LsaDb::new(10);
+        assert!(
+            !detect_local_uplink_congestion_live(
+                n1,
+                &adjs,
+                &clean_db,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeSet::from([n2]),
+                Some(n2),
+            ),
+            "live guard must not suppress single-link failure"
+        );
+
+        // 2) Admin/carrier down on 1->2 MUST still prune 1->2 even if other links are congested.
+        let resp_admin = run_compute_job(
+            ComputeReq {
+                topology_gen: 2,
+                stats_tick_gen: 2,
+                now_ns: 2_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::from([n2]),
+                silent_down: BTreeSet::new(),
+                observations: obs.clone(),
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                sbfd_pri_failed: vec![false],
+            },
+            &mut warm,
+        );
+        assert!(!resp_admin.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "admin_down MUST always prune 1->2");
+
+        // 3) Single-link silent failure (only 1->2 down, 1->3/5/10/11 clean) MUST fail over immediately.
+        obs.insert(EdgeKey::new(n1, n3), mk_o(80, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n10), mk_o(120, 1000.0, 0.0, 0.0, false));
+        obs.insert(EdgeKey::new(n1, n11), mk_o(15, 1000.0, 0.0, 0.0, false));
+        let resp_single = run_compute_job(
+            ComputeReq {
+                topology_gen: 3,
+                stats_tick_gen: 3,
+                now_ns: 3_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::from([n2]),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                sbfd_pri_failed: vec![false],
+            },
+            &mut warm,
+        );
+        assert!(!resp_single.local_uplink_congested);
+        assert!(!resp_single.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "single-link silent failure MUST still prune 1->2");
+        assert_eq!(resp_single.candidates[0].0.as_ref().unwrap().hops, vec![n1, n5, n2]);
     }
 }
