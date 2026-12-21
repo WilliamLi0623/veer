@@ -211,7 +211,15 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
         .min((cfg.probe.lsa_ttl_s / 2).max(1))
         .max(1) as f64;
     let r_lsa = 1.0 / refresh_s;
-    let c_copies = (n_est.saturating_mul(d).saturating_sub(n_est.saturating_sub(1))) as f64;
+    let c_copies = match cfg.relay_mode {
+        crate::policy::RelayMode::Blind => {
+            (n_est.saturating_mul(d).saturating_sub(n_est.saturating_sub(1))) as f64
+        }
+        crate::policy::RelayMode::Demand => {
+            let rho = (cfg.relay_rho as usize).min(d.saturating_sub(1));
+            (d.saturating_add(d.saturating_mul(rho))) as f64
+        }
+    };
     let b_lsa = c_copies * (lsa_origination_wire_bytes(d, avg_u) as f64) * r_lsa * 8.0;
 
     let b_tx = if let Some(avg_raw) = sum_multi_t.checked_div(multi_adj) {
@@ -465,6 +473,21 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
                 ),
             });
         }
+    }
+
+    // L10: Blind relay on dense adjacency (>= 16)
+    if cfg.relay_mode == crate::policy::RelayMode::Blind && d >= 16 {
+        findings.push(ScaleFinding {
+            id: "L10",
+            severity: ScaleSeverity::Warn,
+            detail: format!(
+                "relay_mode = \"blind\" with {d} adjacencies produces O(d^2) relay amplification"
+            ),
+            remediation: Some(
+                "Use default relay_mode = \"demand\" with relay_rho = 2 to bound relay amplification to O((1+rho)*d)"
+                    .to_string(),
+            ),
+        });
     }
 
     // L11: Legacy origination damping disabled (lsa_min_interval_ms == 0)

@@ -17,6 +17,8 @@ confirm_ticks = 3
 min_hold_s = 30
 max_hold_s = 600
 # lsa_min_interval_ms = 2000      # delta origination damping floor (ms); 0 = legacy unthrottled
+# relay_mode = "demand"           # demand (default, O((1+rho)*d) copies) | blind (legacy v0.4.1 O(d^2))
+# relay_rho = 2                   # deterministic designated relays per (origin, target) in 0..=8
 
 # For trans-Pacific / high-RTT WAN links (RTT > 150 ms), consider raising:
 # fast_probe_interval_ms = 30

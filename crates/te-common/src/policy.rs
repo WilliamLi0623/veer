@@ -81,6 +81,27 @@ impl DataplaneKind {
     }
 }
 
+/// Flood relay mode for control-plane packets (v0.5.0 PR 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelayMode {
+    /// Legacy v0.4.1 blind flooding to every neighbor except sender and origin (`d^2` copies).
+    Blind,
+    /// Demand-driven relay with `relay_rho` deterministic relays per `(origin, target)` plus
+    /// unconditional fallback on unknown/unhealthy direct edges and blind urgent failure frames.
+    #[default]
+    Demand,
+}
+
+impl RelayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blind => "blind",
+            Self::Demand => "demand",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ObjectiveKind {
@@ -262,6 +283,12 @@ pub struct AgentConfig {
     /// Default 2000 ms (backs off to effective full refresh under churn); 0 disables damping (legacy).
     #[serde(default = "default_lsa_min_interval_ms")]
     pub lsa_min_interval_ms: u64,
+    /// v0.5.0: Control-plane flood relay mode (`demand` default, `blind` for legacy v0.4.1 behavior).
+    #[serde(default)]
+    pub relay_mode: RelayMode,
+    /// v0.5.0: Deterministic designated relay redundancy per `(origin, target)` under `demand` mode (`0..=8`, default `2`).
+    #[serde(default = "default_relay_rho")]
+    pub relay_rho: u8,
     /// Stage 6 (P2-5) / T1-3: Offload heavy gauge + CSPF computation to a dedicated worker thread.
     #[serde(default = "default_true")]
     pub offload_compute_thread: bool,
@@ -378,6 +405,9 @@ fn default_lsa_full_refresh_s() -> u64 {
 fn default_lsa_min_interval_ms() -> u64 {
     2000
 }
+fn default_relay_rho() -> u8 {
+    2
+}
 
 impl AgentConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, String> {
@@ -440,6 +470,9 @@ impl AgentConfig {
                 "lsa_min_interval_ms {} must be 0 (disabled) or in 250..={max_min_interval_ms}",
                 self.lsa_min_interval_ms
             ));
+        }
+        if self.relay_rho > 8 {
+            return Err(format!("relay_rho {} must be in 0..=8", self.relay_rho));
         }
         if self.min_hold_s > self.max_hold_s {
             return Err("min_hold_s must be <= max_hold_s".to_string());

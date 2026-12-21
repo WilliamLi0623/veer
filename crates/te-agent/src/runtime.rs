@@ -2,7 +2,7 @@
 use crate::api::{
     serve_agent_http, AgentExtraCounters, ApiSnapshot, ControlFrameKind, ControlPlaneCounters,
     ControlTxPath, EbpfMetricsSnapshot, FloodDbKind, FloodDbStat, LazyApiCache,
-    OriginationCounters, PolicyPathSnapshot, SbfdMetricsSnapshot, SecTickTimingsUs,
+    OriginationCounters, PolicyPathSnapshot, RelayCounters, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
     classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph, run_compute_job, ComputeReq,
@@ -21,6 +21,7 @@ use crate::netns_io::{
 };
 use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
+use crate::relay::{RelayPolicy, RelayView};
 use crate::rx::{handle_rx_frame, RxFrameCtx};
 use crate::sbfd::{
     decode_sbfd, encode_sbfd, open_sbfd_reflector_in_netns, open_sbfd_shared_tx_in_netns,
@@ -1221,6 +1222,12 @@ pub(crate) fn run_agent(
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
         let mut orig_counters = OriginationCounters::default();
+        let mut relay_counters = RelayCounters::default();
+        let relay_policy = RelayPolicy {
+            mode: cfg.relay_mode,
+            rho: cfg.relay_rho,
+        };
+        let mut relay_view = RelayView::default();
         let effective_lsa_refresh_ms = cfg
             .lsa_full_refresh_s
             .min((cfg.probe.lsa_ttl_s / 2).max(1))
@@ -1695,6 +1702,10 @@ pub(crate) fn run_agent(
                             key_cache: &mut key_cache,
                             counters: &mut counters,
                             ctrl_counters: &mut ctrl_counters,
+                            relay_policy,
+                            relay_view: &mut relay_view,
+                            relay_counters: &mut relay_counters,
+                            last_sent_entries: &last_sent_entries,
                             incoming: &mut incoming,
                             silent_down_peers: &mut silent_down_peers,
                             prev_down_peers: &prev_down_peers,
@@ -2087,6 +2098,10 @@ pub(crate) fn run_agent(
                         key_cache: &mut key_cache,
                         counters: &mut counters,
                         ctrl_counters: &mut ctrl_counters,
+                        relay_policy,
+                        relay_view: &mut relay_view,
+                        relay_counters: &mut relay_counters,
+                        last_sent_entries: &last_sent_entries,
                         incoming: &mut incoming,
                         silent_down_peers: &mut silent_down_peers,
                         prev_down_peers: &prev_down_peers,
@@ -2685,6 +2700,9 @@ pub(crate) fn run_agent(
                             }
                         }
                     }
+
+                    // Refresh RelayView every sec_tick from latest expired LsaDb + last_sent_entries.
+                    relay_view.rebuild(cfg.probe.node_id, &last_sent_entries, &lsa_db);
 
                     // v0.4.0 PR 2 + v0.5.0 PR 2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising
                     // peers with dequantized loss thresholds, origination damping, and urgent exemptions.
@@ -3688,6 +3706,7 @@ pub(crate) fn run_agent(
                         control: ctrl_counters,
                         flood_dbs,
                         origination: orig_counters,
+                        relay: relay_counters,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {

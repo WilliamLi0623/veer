@@ -275,6 +275,23 @@ pub struct OriginationCounters {
     pub interval_ms_attr: u64,
 }
 
+/// Fixed-cardinality relay decision counters (`te_flood_relay_frames_total{kind,decision}`).
+/// 6 flooded kinds x 5 decisions = 30 Prometheus series independent of N.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayCounters {
+    pub frames: [[u64; 5]; ControlFrameKind::COUNT],
+}
+
+impl RelayCounters {
+    #[inline]
+    pub fn record(&mut self, kind: ControlFrameKind, decision_idx: usize) {
+        let k = kind as usize;
+        if decision_idx < 5 {
+            self.frames[k][decision_idx] = self.frames[k][decision_idx].saturating_add(1);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentExtraCounters {
     pub verify_errors: u64,
@@ -316,6 +333,8 @@ pub struct AgentExtraCounters {
     pub flood_dbs: [FloodDbStat; FloodDbKind::COUNT],
     /// Origination counts, suppression counts, and active limiter intervals (v0.5.0 PR 2).
     pub origination: OriginationCounters,
+    /// Unified flood relay decision telemetry (v0.5.0 PR 3).
+    pub relay: RelayCounters,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -835,6 +854,19 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_lsa\"}} {}", o.interval_ms_lsa);
     let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_transport\"}} {}", o.interval_ms_tx);
     let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_attr\"}} {}", o.interval_ms_attr);
+    let _ = writeln!(out, "# HELP te_flood_relay_frames_total Flood relay decisions per control frame kind and decision.\n# TYPE te_flood_relay_frames_total counter");
+    const DEC_LABELS: [&str; 5] = ["blind", "urgent", "fallback", "designated", "pruned"];
+    for kind in ControlFrameKind::FLOODED {
+        let kl = kind.as_label();
+        let ki = kind as usize;
+        for (di, dl) in DEC_LABELS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "te_flood_relay_frames_total{{kind=\"{kl}\",decision=\"{dl}\"}} {}",
+                extra.relay.frames[ki][di]
+            );
+        }
+    }
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
@@ -1323,5 +1355,12 @@ mod tests {
         assert_eq!(tx_bytes_series, 14);
         assert_eq!(tx_pkts_series, 14);
         assert_eq!(rx_series, 18);
+        let db_series = prom.lines().filter(|l| l.starts_with("te_flood_db_")).count();
+        let orig_series = prom.lines().filter(|l| l.starts_with("te_lsa_originat")).count();
+        let relay_series = prom.lines().filter(|l| l.starts_with("te_flood_relay_frames_total{")).count();
+        assert_eq!(db_series, 42);
+        assert_eq!(orig_series, 20);
+        assert_eq!(relay_series, 30);
+        assert_eq!(tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series, 138);
     }
 }

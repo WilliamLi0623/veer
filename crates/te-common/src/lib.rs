@@ -23,7 +23,7 @@ pub use netns::{
 };
 pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
-    ObjectiveKind, PolicyRule, TeEvent,
+    ObjectiveKind, PolicyRule, RelayMode, TeEvent,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,
