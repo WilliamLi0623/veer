@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::api::{
     serve_agent_http, AgentExtraCounters, ApiSnapshot, ControlFrameKind, ControlPlaneCounters,
-    ControlTxPath, EbpfMetricsSnapshot, LazyApiCache, PolicyPathSnapshot, SbfdMetricsSnapshot,
-    SecTickTimingsUs,
+    ControlTxPath, EbpfMetricsSnapshot, FloodDbKind, FloodDbStat, LazyApiCache,
+    PolicyPathSnapshot, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
     eval_path_excursion_ms, eval_path_in_graph, lsa_entries_changed, run_compute_job, ComputeReq,
@@ -1292,8 +1292,19 @@ pub(crate) fn run_agent(
         }
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
-        let mut lsa_db = LsaDb::new(cfg.probe.lsa_ttl_s);
-        let mut edge_tx_db = EdgeTransportDb::new(cfg.probe.lsa_ttl_s);
+        let flood_caps = te_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
+        let mut lsa_db = LsaDb::with_limits(
+            cfg.probe.lsa_ttl_s,
+            flood_caps.lsa_origins,
+            cfg.probe.flood_evict_after_s,
+        );
+        let mut edge_tx_db = EdgeTransportDb::with_caps(
+            cfg.probe.lsa_ttl_s,
+            &flood_caps,
+            cfg.probe.flood_evict_after_s,
+        );
+        let mut last_cap_reject_logged_s = [0u64; FloodDbKind::COUNT];
+        let mut last_cap_reject_counts = [0u64; FloodDbKind::COUNT];
         let mut flex_rt = FlexAlgoRuntime::new(&cfg);
         let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
         let mut wg_nat = WgNatRuntime::new(&cfg);
@@ -2400,6 +2411,12 @@ pub(crate) fn run_agent(
                     edge_tx_db.expire(now_ns);
                     flex_rt.expire(now_ns);
                     wg_nat.expire(now_ns);
+                    if startup_ticks.is_multiple_of(10) {
+                        let _ = lsa_db.evict_silent(now_ns);
+                        let _ = edge_tx_db.evict_silent(now_ns);
+                        let _ = flex_rt.evict_silent(now_ns);
+                        let _ = wg_nat.evict_silent(now_ns);
+                    }
 
                     if startup_ticks.is_multiple_of(30) {
                         let new_nf = check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks).is_err();
@@ -3520,6 +3537,39 @@ pub(crate) fn run_agent(
                             kernel_snapshot.as_ref(),
                         )
                     };
+                    let flood_dbs = [
+                        FloodDbStat {
+                            entries: lsa_db.live_fragments_len(),
+                            versions: lsa_db.versions_len(),
+                            evictions_silence: lsa_db.evictions_silence,
+                            evictions_capacity: lsa_db.evictions_capacity,
+                            rejects_duplicate: lsa_db.rejects_duplicate,
+                            rejects_older: lsa_db.rejects_older,
+                            rejects_capacity: lsa_db.rejects_capacity,
+                        },
+                        FloodDbStat::from_flood_db(edge_tx_db.db_ref()),
+                        FloodDbStat::from_flood_db(&flex_rt.edge_attrs),
+                        FloodDbStat::from_flood_db(&flex_rt.adverts),
+                        FloodDbStat::from_flood_db(&wg_nat.observations),
+                        FloodDbStat::from_flood_db(&wg_nat.punch_seen),
+                    ];
+                    for db_kind in FloodDbKind::ALL {
+                        let idx = db_kind as usize;
+                        let cur_rej = flood_dbs[idx].rejects_capacity;
+                        if cur_rej > last_cap_reject_counts[idx]
+                            && mono_s.saturating_sub(last_cap_reject_logged_s[idx]) >= 60
+                        {
+                            eprintln!(
+                                "WARN flood DB '{}' rejected {} frame(s) at capacity (entries={}, versions={}); consider raising probe.max_nodes",
+                                db_kind.as_label(),
+                                cur_rej - last_cap_reject_counts[idx],
+                                flood_dbs[idx].entries,
+                                flood_dbs[idx].versions
+                            );
+                            last_cap_reject_logged_s[idx] = mono_s;
+                            last_cap_reject_counts[idx] = cur_rej;
+                        }
+                    }
                     let extra = AgentExtraCounters {
                         verify_errors,
                         apply_errors,
@@ -3550,6 +3600,7 @@ pub(crate) fn run_agent(
                         execution_mode_val: effective_mode.as_metric_value(),
                         write_blocked_total: blocked_now,
                         control: ctrl_counters,
+                        flood_dbs,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {

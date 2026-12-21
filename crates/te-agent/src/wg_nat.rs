@@ -170,13 +170,15 @@ fn load_saved_originals(state_path: Option<&str>) -> (BTreeMap<String, SocketAdd
 impl WgNatRuntime {
     pub(crate) fn new(cfg: &AgentConfig) -> Self {
         let ttl_s = cfg.probe.lsa_ttl_s.max(60);
+        let caps = te_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
+        let evict_s = cfg.probe.flood_evict_after_s;
         let (saved_originals, state_load_error) = load_saved_originals(cfg.wg_state_path.as_deref());
         if let Some(ref err) = state_load_error {
             eprintln!("WARN wg state load failed (endpoint mutations blocked until resolved): {err}");
         }
         Self {
-            observations: FloodDb::new(ttl_s, 4096),
-            punch_seen: FloodDb::new(ttl_s, 2048),
+            observations: FloodDb::with_eviction(ttl_s, caps.wg_observe, evict_s),
+            punch_seen: FloodDb::with_eviction(ttl_s, caps.wg_punch, evict_s),
             obs_seq: 0,
             punch_seq: 0,
             punch_id_seq: 0,
@@ -195,8 +197,17 @@ impl WgNatRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn accept_observe(&mut self, pkt: &EndpointObservePacket, now_ns: i64) -> bool {
-        self.observations.accept(
+        self.accept_observe_detailed(pkt, now_ns).is_accepted()
+    }
+
+    pub(crate) fn accept_observe_detailed(
+        &mut self,
+        pkt: &EndpointObservePacket,
+        now_ns: i64,
+    ) -> te_common::FloodAcceptOutcome {
+        self.observations.accept_detailed(
             pkt.origin,
             (pkt.target_node, pkt.pubkey_hash),
             pkt.boot_epoch,
@@ -206,8 +217,17 @@ impl WgNatRuntime {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn accept_punch_coord(&mut self, pkt: &PunchCoordPacket, now_ns: i64) -> bool {
-        self.punch_seen.accept(
+        self.accept_punch_coord_detailed(pkt, now_ns).is_accepted()
+    }
+
+    pub(crate) fn accept_punch_coord_detailed(
+        &mut self,
+        pkt: &PunchCoordPacket,
+        now_ns: i64,
+    ) -> te_common::FloodAcceptOutcome {
+        self.punch_seen.accept_detailed(
             pkt.origin,
             (pkt.dst_node, pkt.initiator_pubkey_hash),
             pkt.boot_epoch,
@@ -220,6 +240,10 @@ impl WgNatRuntime {
     pub(crate) fn expire(&mut self, now_ns: i64) {
         self.observations.expire(now_ns);
         self.punch_seen.expire(now_ns);
+    }
+
+    pub(crate) fn evict_silent(&mut self, now_ns: i64) -> usize {
+        self.observations.evict_silent(now_ns) + self.punch_seen.evict_silent(now_ns)
     }
 
     /// Requires at least 2 distinct reflectors (by `reflector_ip_hash`) matching `expected_pk_hash`

@@ -205,20 +205,21 @@ pub(crate) async fn handle_rx_frame(
                     .unwrap_or(0);
                 prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
             });
-            if ctx.lsa_db.accept(lsa.clone(), rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
-                if has_delay_jump {
-                    *ctx.urgent_delay_lsa_rx = true;
-                }
-                let mut fwd = data;
-                if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
-                    for adj in &ctx.cfg.probe.adjacencies {
-                        if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
-                            send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
+            match ctx.lsa_db.accept_detailed(lsa.clone(), rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+                    if has_delay_jump {
+                        *ctx.urgent_delay_lsa_rx = true;
+                    }
+                    let mut fwd = data;
+                    if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
+                        for adj in &ctx.cfg.probe.adjacencies {
+                            if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
+                                send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
+                            }
                         }
                     }
-                }
                 // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
                 // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
                 let mut down_edges = BTreeSet::new();
@@ -348,9 +349,15 @@ pub(crate) async fn handle_rx_frame(
                         );
                     }
                 }
-            } else {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Rejected);
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
+                }
             }
         }
         Packet::FlexAlgo(fa) => {
@@ -360,13 +367,22 @@ pub(crate) async fn handle_rx_frame(
                     .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Rejected);
                 return;
             }
-            if !ctx.flex_rt.accept_advert(&fa, rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Duplicate);
-                return;
+            match ctx.flex_rt.accept_advert_detailed(&fa, rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Accepted);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Rejected);
+                    return;
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Duplicate);
+                    return;
+                }
             }
-            ctx.ctrl_counters
-                .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Accepted);
             let mut fwd = data;
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
@@ -383,13 +399,22 @@ pub(crate) async fn handle_rx_frame(
                     .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Rejected);
                 return;
             }
-            if !ctx.flex_rt.accept_edge_attr(&ea, rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Duplicate);
-                return;
+            match ctx.flex_rt.accept_edge_attr_detailed(&ea, rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Accepted);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Rejected);
+                    return;
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Duplicate);
+                    return;
+                }
             }
-            ctx.ctrl_counters
-                .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
@@ -405,13 +430,22 @@ pub(crate) async fn handle_rx_frame(
                     .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Rejected);
                 return;
             }
-            if !ctx.wg_nat.accept_observe(&eo, rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Duplicate);
-                return;
+            match ctx.wg_nat.accept_observe_detailed(&eo, rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Accepted);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Rejected);
+                    return;
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Duplicate);
+                    return;
+                }
             }
-            ctx.ctrl_counters
-                .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
@@ -427,13 +461,22 @@ pub(crate) async fn handle_rx_frame(
                     .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Rejected);
                 return;
             }
-            if !ctx.wg_nat.accept_punch_coord(&pc, rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Duplicate);
-                return;
+            match ctx.wg_nat.accept_punch_coord_detailed(&pc, rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Accepted);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Rejected);
+                    return;
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Duplicate);
+                    return;
+                }
             }
-            ctx.ctrl_counters
-                .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Accepted);
             if pc.dst_node == ctx.cfg.probe.node_id {
                 if !ctx.allow_writes {
                     return;
@@ -509,13 +552,22 @@ pub(crate) async fn handle_rx_frame(
                     .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
                 return;
             }
-            if !ctx.edge_tx_db.accept(&et, rx_ns) {
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Duplicate);
-                return;
+            match ctx.edge_tx_db.accept_detailed(&et, rx_ns) {
+                te_common::FloodAcceptOutcome::Accepted => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Accepted);
+                }
+                te_common::FloodAcceptOutcome::CapacityRejected => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
+                    return;
+                }
+                te_common::FloodAcceptOutcome::Duplicate | te_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters
+                        .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Duplicate);
+                    return;
+                }
             }
-            ctx.ctrl_counters
-                .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_edge_transport_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {

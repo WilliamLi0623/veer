@@ -106,9 +106,11 @@ pub(crate) struct FlexAlgoRuntime {
 impl FlexAlgoRuntime {
     pub(crate) fn new(cfg: &AgentConfig) -> Self {
         let ttl_s = cfg.probe.lsa_ttl_s.max(30);
+        let caps = te_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
+        let evict_s = cfg.probe.flood_evict_after_s;
         Self {
-            adverts: FloodDb::new(ttl_s, 2048),
-            edge_attrs: FloodDb::new(ttl_s, 4096),
+            adverts: FloodDb::with_eviction(ttl_s, caps.flex_adverts, evict_s),
+            edge_attrs: FloodDb::with_eviction(ttl_s, caps.edge_keys, evict_s),
             quantizer: DelayQuantizer::default(),
             flex_seq: 0,
             edge_attr_seq: 0,
@@ -130,7 +132,16 @@ impl FlexAlgoRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn accept_advert(&mut self, pkt: &FlexAlgoPacket, now_ns: i64) -> bool {
+        self.accept_advert_detailed(pkt, now_ns).is_accepted()
+    }
+
+    pub(crate) fn accept_advert_detailed(
+        &mut self,
+        pkt: &FlexAlgoPacket,
+        now_ns: i64,
+    ) -> te_common::FloodAcceptOutcome {
         let adv = FlexAlgoAdvert {
             origin: pkt.origin,
             algo: pkt.algo,
@@ -139,13 +150,24 @@ impl FlexAlgoRuntime {
             fad_digest: pkt.fad_digest,
         };
         self.adverts
-            .accept(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns)
+            .accept_detailed(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn accept_edge_attr(&mut self, pkt: &EdgeAttrPacket, now_ns: i64) -> bool {
+        self.accept_edge_attr_detailed(pkt, now_ns).is_accepted()
+    }
+
+    pub(crate) fn accept_edge_attr_detailed(
+        &mut self,
+        pkt: &EdgeAttrPacket,
+        now_ns: i64,
+    ) -> te_common::FloodAcceptOutcome {
         let mut any_new = false;
+        let mut any_cap = false;
+        let mut any_older = false;
         for entry in &pkt.entries {
-            if self.edge_attrs.accept(
+            match self.edge_attrs.accept_detailed(
                 pkt.origin,
                 entry.peer_id,
                 pkt.boot_epoch,
@@ -153,15 +175,30 @@ impl FlexAlgoRuntime {
                 entry.clone(),
                 now_ns,
             ) {
-                any_new = true;
+                te_common::FloodAcceptOutcome::Accepted => any_new = true,
+                te_common::FloodAcceptOutcome::CapacityRejected => any_cap = true,
+                te_common::FloodAcceptOutcome::Older => any_older = true,
+                te_common::FloodAcceptOutcome::Duplicate => {}
             }
         }
-        any_new
+        if any_new {
+            te_common::FloodAcceptOutcome::Accepted
+        } else if any_cap {
+            te_common::FloodAcceptOutcome::CapacityRejected
+        } else if any_older {
+            te_common::FloodAcceptOutcome::Older
+        } else {
+            te_common::FloodAcceptOutcome::Duplicate
+        }
     }
 
     pub(crate) fn expire(&mut self, now_ns: i64) {
         self.adverts.expire(now_ns);
         self.edge_attrs.expire(now_ns);
+    }
+
+    pub(crate) fn evict_silent(&mut self, now_ns: i64) -> usize {
+        self.adverts.evict_silent(now_ns) + self.edge_attrs.evict_silent(now_ns)
     }
 
     /// Generates outbound `MsgType::FlexAlgo` and `MsgType::EdgeAttr` wire frames when due.

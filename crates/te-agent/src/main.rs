@@ -189,6 +189,8 @@ struct CheckConfigOutput {
     policies: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flex_algos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<te_common::scale::ScaleSummary>,
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -205,6 +207,8 @@ struct ValidatedCfgSummary {
     policies: Option<usize>,
     flex_algos: Option<usize>,
     allow_nonzero_nf_hooks: bool,
+    scale: Option<te_common::scale::ScaleSummary>,
+    scale_warnings: Vec<String>,
 }
 
 fn check_config_report(
@@ -241,31 +245,45 @@ fn check_config_report(
             policies: None,
             flex_algos: None,
             allow_nonzero_nf_hooks: c.allow_nonzero_nf_hooks,
+            scale: None,
+            scale_warnings: Vec::new(),
         })
     } else {
-        te_common::AgentConfig::from_file(config).map(|c| ValidatedCfgSummary {
-            node_id: c.probe.node_id.get(),
-            node_name: c.probe.node_name,
-            netns: c.probe.netns,
-            backend: Some(c.default_backend.as_str()),
-            execution_mode: Some(
-                te_common::ExecutionMode::effective(cli_mode, c.execution_mode).as_str(),
-            ),
-            adjacencies: c.probe.adjacencies.len(),
-            multi_transport_adjacencies: c
-                .probe
-                .adjacencies
+        te_common::AgentConfig::from_file(config).map(|c| {
+            let scale_rep = te_common::scale::assess(&c);
+            let scale_warnings: Vec<String> = scale_rep
+                .findings
                 .iter()
-                .filter(|a| a.has_extra_transports())
-                .count(),
-            policies: Some(c.policies.len()),
-            flex_algos: Some(c.flex_algos.len()),
-            allow_nonzero_nf_hooks: c.probe.allow_nonzero_nf_hooks,
+                .filter(|f| f.severity != te_common::scale::ScaleSeverity::Info)
+                .map(|f| format!("[{}] {}", f.id, f.detail))
+                .collect();
+            ValidatedCfgSummary {
+                node_id: c.probe.node_id.get(),
+                node_name: c.probe.node_name,
+                netns: c.probe.netns,
+                backend: Some(c.default_backend.as_str()),
+                execution_mode: Some(
+                    te_common::ExecutionMode::effective(cli_mode, c.execution_mode).as_str(),
+                ),
+                adjacencies: c.probe.adjacencies.len(),
+                multi_transport_adjacencies: c
+                    .probe
+                    .adjacencies
+                    .iter()
+                    .filter(|a| a.has_extra_transports())
+                    .count(),
+                policies: Some(c.policies.len()),
+                flex_algos: Some(c.flex_algos.len()),
+                allow_nonzero_nf_hooks: c.probe.allow_nonzero_nf_hooks,
+                scale: Some(scale_rep.summary),
+                scale_warnings,
+            }
         })
     };
 
     match res {
         Ok(s) => {
+            warnings.extend(s.scale_warnings);
             #[cfg(target_os = "linux")]
             match std::fs::read_to_string("/proc/sys/net/netfilter/nf_hooks_lwtunnel") {
                 Ok(raw) if raw.trim() != "0" && !s.allow_nonzero_nf_hooks => {
@@ -282,6 +300,7 @@ fn check_config_report(
                         multi_transport_adjacencies: Some(s.multi_transport_adjacencies),
                         policies: s.policies,
                         flex_algos: s.flex_algos,
+                        scale: s.scale,
                         warnings,
                         error: Some(format!(
                             "guardrail tripped: net.netfilter.nf_hooks_lwtunnel={}",
@@ -311,6 +330,7 @@ fn check_config_report(
                 multi_transport_adjacencies: Some(s.multi_transport_adjacencies),
                 policies: s.policies,
                 flex_algos: s.flex_algos,
+                scale: s.scale,
                 warnings,
                 error: None,
             }
@@ -328,6 +348,7 @@ fn check_config_report(
             multi_transport_adjacencies: None,
             policies: None,
             flex_algos: None,
+            scale: None,
             warnings,
             error: Some(err),
         },

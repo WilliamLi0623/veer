@@ -35,6 +35,14 @@ pub struct ProbeConfig {
     pub allow_nonzero_nf_hooks: bool,
     #[serde(default)]
     pub allow_wildcard_metrics_bind: bool,
+    /// Optional expected cluster size upper bound (2..=256) used to derive flood DB caps.
+    /// Unset defaults to 256 origins (with v0.5 default caps >= v0.4.1).
+    #[serde(default)]
+    pub max_nodes: Option<u16>,
+    /// Monotonic silence window (seconds) after which dead `highest_seen` replay entries
+    /// are evicted (0 = never evict legacy mode; default 3600; otherwise max(90, 3*lsa_ttl_s)..=86400).
+    #[serde(default = "default_flood_evict_after_s")]
+    pub flood_evict_after_s: u64,
     #[serde(default)]
     pub adjacencies: Vec<AdjConfig>,
 }
@@ -273,6 +281,9 @@ fn default_lsa_ttl_s() -> u64 {
 fn default_ewma_alpha() -> f64 {
     0.2
 }
+fn default_flood_evict_after_s() -> u64 {
+    3600
+}
 
 fn valid_ident_name(s: &str, max_len: usize) -> bool {
     !s.is_empty()
@@ -338,6 +349,26 @@ impl ProbeConfig {
             }
         }
         let _ = self.psk_bytes()?;
+        if let Some(mn) = self.max_nodes {
+            if !(2..=256).contains(&mn) {
+                return Err(format!("max_nodes {mn} out of range 2..=256"));
+            }
+            if self.adjacencies.len() + 1 > mn as usize {
+                return Err(format!(
+                    "max_nodes ({mn}) must be >= adjacencies.len() + 1 ({})",
+                    self.adjacencies.len() + 1
+                ));
+            }
+        }
+        if self.flood_evict_after_s != 0 {
+            let min_evict = 90u64.max(self.lsa_ttl_s.saturating_mul(3));
+            if self.flood_evict_after_s < min_evict || self.flood_evict_after_s > 86_400 {
+                return Err(format!(
+                    "flood_evict_after_s {} must be 0 (disabled) or in {min_evict}..=86400",
+                    self.flood_evict_after_s
+                ));
+            }
+        }
         if self.adjacencies.len() > 256 {
             return Err(format!(
                 "too many adjacencies ({} > 256 max for fragmented LSA)",

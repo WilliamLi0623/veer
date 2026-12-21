@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Config-driven flood database capacities and static pre-flight scale assessment.
+//!
+//! Shared by `veerd` (startup & `--check-config`), `te-probe`, and `veerctl` (`doctor` & `estimate`)
+//! so capacity limits and warnings stay identical across every binary.
+
+use crate::policy::{AgentConfig, ObjectiveKind};
+use crate::wire_size::{
+    edge_attr_origination_wire_bytes, edge_transport_origination_wire_bytes,
+    flex_algo_wire_bytes, lsa_origination_wire_bytes, mtu_ack_wire_bytes, mtu_probe_wire_bytes,
+    probe_wire_bytes, sbfd_wire_bytes, SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
+};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+/// Upper bound on `FloodDb` edge-key capacity (`EdgeTransport`, `EdgeAttr`, `WgObserve`).
+pub const MAX_FLOOD_EDGE_KEYS: usize = 8192;
+/// Default `LsaDb` origin limit when `probe.max_nodes` is unset (matches v0.4.1 `MAX_LSA_ORIGINS`).
+pub const DEFAULT_MAX_LSA_ORIGINS: usize = 256;
+/// Maximum S-BFD fwmark rule slots (`500..=798`, `runtime.rs:998,1014,1021`).
+pub const MAX_SBFD_RULE_SLOTS: usize = 299;
+/// Conservative fixed file-descriptor baseline for a `veerd` process (stdio, epoll, netlink, HTTP, timers).
+pub const DEFAULT_FIXED_FDS: usize = 32;
+/// Default packaged systemd `LimitNOFILE=256` (`packaging/systemd/veerd.service`).
+pub const DEFAULT_SYSTEMD_NOFILE: usize = 256;
+
+/// Derived bounded capacities for all six control-plane flood databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FloodCapacities {
+    pub lsa_origins: usize,
+    pub edge_keys: usize,
+    pub flex_adverts: usize,
+    pub wg_observe: usize,
+    pub wg_punch: usize,
+}
+
+impl FloodCapacities {
+    /// Derives flood DB limits from optional `probe.max_nodes`.
+    /// When `max_nodes` is `None`, `n_eff = 256` and every cap is `>= v0.4.1` defaults.
+    pub fn derive(max_nodes: Option<u16>) -> Self {
+        let n_eff = max_nodes.map(usize::from).unwrap_or(DEFAULT_MAX_LSA_ORIGINS);
+        let directed = n_eff.saturating_mul(n_eff.saturating_sub(1));
+        Self {
+            lsa_origins: n_eff.clamp(2, DEFAULT_MAX_LSA_ORIGINS),
+            edge_keys: directed.clamp(64, MAX_FLOOD_EDGE_KEYS),
+            flex_adverts: n_eff.saturating_mul(16).clamp(64, 4096),
+            wg_observe: directed.clamp(64, 8192),
+            wg_punch: (directed / 2).clamp(64, 2048),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleSeverity {
+    Info,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScaleFinding {
+    pub id: &'static str,
+    pub severity: ScaleSeverity,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaleSummary {
+    pub estimated_nodes: usize,
+    pub assumed_full_mesh: bool,
+    pub capacities: FloodCapacities,
+    pub estimated_prometheus_series: usize,
+    pub estimated_state_bytes: usize,
+    pub estimated_fds: usize,
+    pub fd_limit: usize,
+    pub sbfd_rule_tables: usize,
+    pub estimated_monthly_tx_gb: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaleReport {
+    pub summary: ScaleSummary,
+    pub findings: Vec<ScaleFinding>,
+}
+
+/// Counts distinct S-BFD probe routing tables referenced by `DisjointPair` policies
+/// that have `fast_probe_dst` configured (each requires one fwmark rule in `500..=798`).
+pub fn count_sbfd_rule_tables(cfg: &AgentConfig) -> usize {
+    let mut tables = BTreeSet::new();
+    for p in &cfg.policies {
+        if p.objective == ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some() {
+            if let Some(pt) = p.primary_probe_table {
+                tables.insert(pt);
+            }
+            if let Some(bt) = p.backup_probe_table {
+                tables.insert(bt);
+            }
+        }
+    }
+    tables.len()
+}
+
+/// Estimates steady-state Prometheus time-series count for a node in an `n_est`-node mesh.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_prometheus_series(
+    n_est: usize,
+    degree: usize,
+    total_transports: usize,
+    multi_adj_transports: usize,
+    policies: usize,
+    sbfd_policies: usize,
+    flex_algos: usize,
+    local_edges_only: bool,
+) -> usize {
+    const S_FIXED: usize = 36;
+    const S_NEW_V05: usize = 138;
+    const K_POL: usize = 5;
+    const K_SBFD: usize = 10;
+    let e_exp = if local_edges_only {
+        degree.saturating_mul(2)
+    } else {
+        n_est.saturating_mul(n_est.saturating_sub(1))
+    };
+    S_FIXED
+        + n_est
+        + 11usize.saturating_mul(e_exp)
+        + 3usize.saturating_mul(total_transports)
+        + 6usize.saturating_mul(multi_adj_transports)
+        + 32 // cycles cap (16 * 2)
+        + K_POL.saturating_mul(policies)
+        + K_SBFD.saturating_mul(sbfd_policies)
+        + 7usize.saturating_mul(flex_algos)
+        + S_NEW_V05
+}
+
+/// Estimates steady-state control-plane heap footprint (bytes) including transient `/metrics` render.
+pub fn estimate_state_bytes(
+    n_est: usize,
+    degree: usize,
+    multi_adj_count: usize,
+    has_flex: bool,
+    local_edges_only: bool,
+) -> usize {
+    let n_o = n_est.saturating_sub(1);
+    let e_total = n_est.saturating_mul(n_est.saturating_sub(1));
+    let k_tx = if multi_adj_count > 0 {
+        n_o.saturating_mul(multi_adj_count)
+    } else {
+        0
+    };
+    let k_attr = if has_flex { n_o.saturating_mul(degree) } else { 0 };
+    let e_prom = if local_edges_only {
+        degree.saturating_mul(2)
+    } else {
+        e_total
+    };
+    let state = n_o
+        .saturating_mul(degree)
+        .saturating_mul(112)
+        .saturating_add(k_tx.saturating_mul(270))
+        .saturating_add(k_attr.saturating_mul(140))
+        .saturating_add(e_total.saturating_mul(400));
+    let prom_render = e_prom.saturating_mul(660);
+    state.saturating_add(prom_render)
+}
+
+/// Quick baseline per-node monthly TX estimate (decimal GB, 30-day month) using current config parameters.
+pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
+    let d = cfg.probe.adjacencies.len();
+    if d == 0 {
+        return 0.0;
+    }
+    let mut total_tx_count = 0usize;
+    let mut multi_adj = 0usize;
+    let mut sum_multi_t = 0usize;
+    let mut ipv6_tx = 0usize;
+    let mut mtu_sum = 0usize;
+    for adj in &cfg.probe.adjacencies {
+        let r = adj.resolved_transports();
+        total_tx_count += r.len();
+        if adj.has_extra_transports() {
+            multi_adj += 1;
+            sum_multi_t += r.len();
+        }
+        for tx in &r {
+            if tx.underlay == crate::config::UnderlayFamily::Ipv6 {
+                ipv6_tx += 1;
+            }
+            mtu_sum += tx.configured_mtu as usize;
+        }
+    }
+    let avg_u = if total_tx_count > 0 && ipv6_tx * 2 > total_tx_count {
+        WG_OVERHEAD_IPV6
+    } else {
+        WG_OVERHEAD_IPV4
+    };
+    let avg_mtu = mtu_sum.checked_div(total_tx_count).unwrap_or(1420);
+    let pps = 1000.0 / (cfg.probe.probe_interval_ms.max(1) as f64);
+    let b_probe = (total_tx_count as f64) * pps * (probe_wire_bytes(avg_u) as f64) * 8.0;
+    let mtu_interval = cfg.probe.mtu_interval_s.max(10) as f64;
+    let b_mtu = (total_tx_count as f64)
+        * ((mtu_probe_wire_bytes(avg_mtu, avg_u) + mtu_ack_wire_bytes(avg_u)) as f64)
+        * 8.0
+        / mtu_interval;
+
+    let refresh_s = cfg
+        .lsa_full_refresh_s
+        .min((cfg.probe.lsa_ttl_s / 2).max(1))
+        .max(1) as f64;
+    let r_lsa = 1.0 / refresh_s;
+    let c_copies = (n_est.saturating_mul(d).saturating_sub(n_est.saturating_sub(1))) as f64;
+    let b_lsa = c_copies * (lsa_origination_wire_bytes(d, avg_u) as f64) * r_lsa * 8.0;
+
+    let b_tx = if let Some(avg_raw) = sum_multi_t.checked_div(multi_adj) {
+        let avg_t = avg_raw.clamp(2, 4);
+        c_copies
+            * (edge_transport_origination_wire_bytes(multi_adj, avg_t, avg_u) as f64)
+            * r_lsa
+            * 8.0
+    } else {
+        0.0
+    };
+    let b_flex = if !cfg.flex_algos.is_empty() {
+        let k = cfg.flex_algos.len() as f64;
+        let avg_srlg = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .map(|a| a.srlg_ids.len())
+            .sum::<usize>()
+            / d;
+        c_copies * (edge_attr_origination_wire_bytes(d, avg_srlg, avg_u) as f64) * 8.0 / 30.0
+            + k * c_copies * (flex_algo_wire_bytes(avg_u) as f64) * 8.0 / 15.0
+    } else {
+        0.0
+    };
+    let sbfd_p = cfg
+        .policies
+        .iter()
+        .filter(|p| p.objective == ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some())
+        .count() as f64;
+    let b_sbfd = if sbfd_p > 0.0 && n_est > 0 {
+        let f_pps = 1000.0 / (cfg.fast_probe_interval_ms.max(1) as f64);
+        let w = sbfd_wire_bytes(SRV6_USID_OVERHEAD, avg_u) as f64;
+        sbfd_p * f_pps * 1.2 * w * 2.0 * 8.0 / (n_est as f64)
+    } else {
+        0.0
+    };
+
+    let total_bps = b_probe + b_mtu + b_lsa + b_tx + b_flex + b_sbfd;
+    total_bps / 8.0 * 86_400.0 * 30.0 / 1e9
+}
+
+/// Runs pure static scale-headroom assessment using the default packaged `LimitNOFILE=256`.
+pub fn assess(cfg: &AgentConfig) -> ScaleReport {
+    assess_with_fd_limit(cfg, DEFAULT_SYSTEMD_NOFILE)
+}
+
+/// Runs pure static scale-headroom assessment against an explicit file-descriptor limit.
+pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
+    let caps = FloodCapacities::derive(cfg.probe.max_nodes);
+    let d = cfg.probe.adjacencies.len();
+    let (n_est, assumed_full_mesh) = match cfg.probe.max_nodes {
+        Some(mn) => (mn as usize, false),
+        None => (d.saturating_add(1).max(2), true),
+    };
+    let n_remote = n_est.saturating_sub(1);
+    let total_transports: usize = cfg
+        .probe
+        .adjacencies
+        .iter()
+        .map(|a| a.resolved_transports().len())
+        .sum();
+    let multi_adj_count = cfg
+        .probe
+        .adjacencies
+        .iter()
+        .filter(|a| a.has_extra_transports())
+        .count();
+    let multi_adj_transports: usize = cfg
+        .probe
+        .adjacencies
+        .iter()
+        .filter(|a| a.has_extra_transports())
+        .map(|a| a.resolved_transports().len())
+        .sum();
+    let sbfd_policies = cfg
+        .policies
+        .iter()
+        .filter(|p| p.objective == ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some())
+        .count();
+    let sbfd_rule_tables = count_sbfd_rule_tables(cfg);
+    let estimated_fds = total_transports.saturating_add(DEFAULT_FIXED_FDS);
+    let estimated_prometheus_series = estimate_prometheus_series(
+        n_est,
+        d,
+        total_transports,
+        multi_adj_transports,
+        cfg.policies.len(),
+        sbfd_policies,
+        cfg.flex_algos.len(),
+        cfg.prometheus_local_edges_only,
+    );
+    let estimated_state_bytes = estimate_state_bytes(
+        n_est,
+        d,
+        multi_adj_count,
+        !cfg.flex_algos.is_empty(),
+        cfg.prometheus_local_edges_only,
+    );
+    let estimated_monthly_tx_gb = estimate_monthly_tx_gb_baseline(cfg, n_est);
+
+    let mut findings = Vec::new();
+
+    // L3: LsaDb origin headroom (FAIL if exceeding derived cap; WARN at >= 80% of 256 hard ceiling)
+    let lsa_hard_pct = (n_remote * 100) / DEFAULT_MAX_LSA_ORIGINS;
+    if n_remote > caps.lsa_origins {
+        findings.push(ScaleFinding {
+            id: "L3",
+            severity: ScaleSeverity::Fail,
+            detail: format!(
+                "LsaDb origin headroom exceeded: {n_remote} remote origins > cap {}",
+                caps.lsa_origins
+            ),
+            remediation: Some("Raise probe.max_nodes (up to 256) or reduce cluster size".to_string()),
+        });
+    } else if lsa_hard_pct >= 80 {
+        findings.push(ScaleFinding {
+            id: "L3",
+            severity: ScaleSeverity::Warn,
+            detail: format!(
+                "LsaDb origin utilization at {lsa_hard_pct}% of hard ceiling ({n_remote}/{DEFAULT_MAX_LSA_ORIGINS})"
+            ),
+            remediation: Some("Keep cluster size below 256 origins".to_string()),
+        });
+    }
+
+    // L4: EdgeTransport key headroom (FAIL if exceeding derived cap; WARN at >= 80% of 8192 hard ceiling)
+    if multi_adj_count > 0 {
+        let est_keys = n_remote.saturating_mul(multi_adj_count);
+        let hard_pct = (est_keys * 100) / MAX_FLOOD_EDGE_KEYS;
+        if est_keys > caps.edge_keys {
+            findings.push(ScaleFinding {
+                id: "L4",
+                severity: ScaleSeverity::Fail,
+                detail: format!(
+                    "EdgeTransportDb capacity exceeded: estimated {est_keys} keys > cap {}",
+                    caps.edge_keys
+                ),
+                remediation: Some(
+                    "Reduce multi-transport mesh degree or raise probe.max_nodes (max 8192 keys)"
+                        .to_string(),
+                ),
+            });
+        } else if hard_pct >= 80 {
+            findings.push(ScaleFinding {
+                id: "L4",
+                severity: ScaleSeverity::Warn,
+                detail: format!(
+                    "EdgeTransportDb utilization at {hard_pct}% of hard ceiling ({est_keys}/{MAX_FLOOD_EDGE_KEYS})"
+                ),
+                remediation: Some(
+                    "Reduce multi-transport full-mesh degree to stay below 8192 keys".to_string(),
+                ),
+            });
+        }
+    }
+
+    // L5: EdgeAttr key headroom when flex_algos configured
+    if !cfg.flex_algos.is_empty() && d > 0 {
+        let est_attr_keys = n_remote.saturating_mul(d);
+        let hard_pct = (est_attr_keys * 100) / MAX_FLOOD_EDGE_KEYS;
+        if est_attr_keys > caps.edge_keys {
+            findings.push(ScaleFinding {
+                id: "L5",
+                severity: ScaleSeverity::Fail,
+                detail: format!(
+                    "EdgeAttr capacity exceeded: estimated {est_attr_keys} keys > cap {}",
+                    caps.edge_keys
+                ),
+                remediation: Some(
+                    "Reduce Flex-Algo mesh density or raise probe.max_nodes (max 8192 keys)"
+                        .to_string(),
+                ),
+            });
+        } else if hard_pct >= 80 {
+            findings.push(ScaleFinding {
+                id: "L5",
+                severity: ScaleSeverity::Warn,
+                detail: format!(
+                    "EdgeAttr utilization at {hard_pct}% of hard ceiling ({est_attr_keys}/{MAX_FLOOD_EDGE_KEYS})"
+                ),
+                remediation: Some(
+                    "Bound Flex-Algo mesh degree to stay below 8192 keys".to_string(),
+                ),
+            });
+        }
+    }
+
+    // L6: Prometheus cardinality warning when local-edges-only is off
+    if !cfg.prometheus_local_edges_only && estimated_prometheus_series > 10_000 {
+        findings.push(ScaleFinding {
+            id: "L6",
+            severity: ScaleSeverity::Warn,
+            detail: format!(
+                "estimated {estimated_prometheus_series} Prometheus series (> 10,000) with prometheus_local_edges_only = false"
+            ),
+            remediation: Some(
+                "Set prometheus_local_edges_only = true to bound /metrics cardinality to O(degree)"
+                    .to_string(),
+            ),
+        });
+    }
+
+    // L7: S-BFD rule priority budget (500..=798 -> 299 slots)
+    if sbfd_rule_tables > MAX_SBFD_RULE_SLOTS {
+        findings.push(ScaleFinding {
+            id: "L7",
+            severity: ScaleSeverity::Fail,
+            detail: format!(
+                "S-BFD fwmark table count {sbfd_rule_tables} exceeds rule priority budget {MAX_SBFD_RULE_SLOTS} (500..=798)"
+            ),
+            remediation: Some(
+                "Reduce distinct DisjointPair fast-probe tables below 299 so rules are not silently skipped"
+                    .to_string(),
+            ),
+        });
+    } else if sbfd_rule_tables >= 240 {
+        findings.push(ScaleFinding {
+            id: "L7",
+            severity: ScaleSeverity::Warn,
+            detail: format!(
+                "S-BFD fwmark table count {sbfd_rule_tables}/{MAX_SBFD_RULE_SLOTS} (>= 80%)"
+            ),
+            remediation: Some("Keep distinct fast-probe tables below 299".to_string()),
+        });
+    }
+
+    // L8: File descriptor budget vs LimitNOFILE
+    if let Some(fd_pct) = estimated_fds.saturating_mul(100).checked_div(fd_limit) {
+        if estimated_fds > fd_limit {
+            findings.push(ScaleFinding {
+                id: "L8",
+                severity: ScaleSeverity::Fail,
+                detail: format!(
+                    "estimated {estimated_fds} open FDs ({total_transports} transport sockets + {DEFAULT_FIXED_FDS} base) exceeds LimitNOFILE={fd_limit}"
+                ),
+                remediation: Some(
+                    "Raise LimitNOFILE in a systemd drop-in for veerd.service".to_string(),
+                ),
+            });
+        } else if fd_pct >= 80 {
+            findings.push(ScaleFinding {
+                id: "L8",
+                severity: ScaleSeverity::Warn,
+                detail: format!(
+                    "estimated FD usage at {fd_pct}% ({estimated_fds}/{fd_limit})"
+                ),
+                remediation: Some(
+                    "Consider raising LimitNOFILE in a systemd drop-in for veerd.service"
+                        .to_string(),
+                ),
+            });
+        }
+    }
+
+    // L12: State memory estimate > 12 MiB (40% of MemoryMax=30M)
+    const STATE_WARN_BYTES: usize = 12 * 1024 * 1024;
+    if estimated_state_bytes > STATE_WARN_BYTES {
+        findings.push(ScaleFinding {
+            id: "L12",
+            severity: ScaleSeverity::Warn,
+            detail: format!(
+                "estimated control-plane state + /metrics render footprint {:.2} MiB > 12.00 MiB (40% of MemoryMax=30M)",
+                estimated_state_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            remediation: Some(
+                "Enable prometheus_local_edges_only = true and set probe.max_nodes to actual mesh size"
+                    .to_string(),
+            ),
+        });
+    }
+
+    // L13: Informational monthly TX baseline
+    findings.push(ScaleFinding {
+        id: "L13",
+        severity: ScaleSeverity::Info,
+        detail: format!(
+            "estimated control-plane TX ~{estimated_monthly_tx_gb:.1} GB/month (N_est={n_est}{}, degree={d}, transports={total_transports})",
+            if assumed_full_mesh { ", assumed full mesh" } else { "" }
+        ),
+        remediation: None,
+    });
+
+    ScaleReport {
+        summary: ScaleSummary {
+            estimated_nodes: n_est,
+            assumed_full_mesh,
+            capacities: caps,
+            estimated_prometheus_series,
+            estimated_state_bytes,
+            estimated_fds,
+            fd_limit,
+            sbfd_rule_tables,
+            estimated_monthly_tx_gb,
+        },
+        findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{EdgeAttrEntry, EdgeLsaEntry, EdgeTransportEntry, EndpointObservePacket, PunchCoordPacket};
+    use std::mem::size_of;
+
+    #[test]
+    fn flood_capacities_default_never_below_v041() {
+        let def = FloodCapacities::derive(None);
+        assert!(def.lsa_origins >= 256);
+        assert!(def.edge_keys >= 4096);
+        assert!(def.edge_keys >= 1024);
+        assert!(def.flex_adverts >= 2048);
+        assert!(def.wg_observe >= 4096);
+        assert!(def.wg_punch >= 2048);
+
+        let n34 = FloodCapacities::derive(Some(34));
+        assert_eq!(n34.lsa_origins, 34);
+        assert_eq!(n34.edge_keys, 34 * 33); // 1122 > 33*33 = 1089
+        assert!(n34.edge_keys >= 1089);
+    }
+
+    #[test]
+    fn flood_capacity_worst_case_fits_budget() {
+        let caps = FloodCapacities::derive(None);
+        // Pin worst-case BTreeMap state using actual Rust `size_of` plus 2x BTree node/heap overhead.
+        let btree_factor = 2usize;
+        let lsa_worst = caps.lsa_origins * 16 * (size_of::<EdgeLsaEntry>() * btree_factor);
+        let tx_worst = caps.edge_keys
+            * (size_of::<EdgeTransportEntry>() + 4 * size_of::<crate::EdgeTransportMetric>())
+            * btree_factor;
+        let attr_worst = caps.edge_keys * (size_of::<EdgeAttrEntry>() + 32) * btree_factor;
+        let flex_worst = caps.flex_adverts * (size_of::<crate::FlexAlgoAdvert>() + 32) * btree_factor;
+        let obs_worst = caps.wg_observe * (size_of::<EndpointObservePacket>() + 32) * btree_factor;
+        let punch_worst = caps.wg_punch * (size_of::<PunchCoordPacket>() + 32) * btree_factor;
+        let total = lsa_worst + tx_worst + attr_worst + flex_worst + obs_worst + punch_worst;
+        assert!(
+            total <= 16 * 1024 * 1024,
+            "default worst-case flood DB memory {total} B exceeds 16 MiB budget"
+        );
+    }
+
+    #[test]
+    fn v041_configs_still_validate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for rel in ["config/veerd.example.toml", "config/te-agent.example.toml"] {
+            let raw = std::fs::read_to_string(root.join(rel)).expect(rel);
+            let sanitized = raw
+                .replace("<NODE_MGMT_IP>", "127.0.0.1")
+                .replace(
+                    "<64_HEX_CHAR_PSK>",
+                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                );
+            let cfg = AgentConfig::from_toml_str(&sanitized)
+                .unwrap_or_else(|e| panic!("{rel} failed validation: {e}"));
+            let rep = assess(&cfg);
+            assert!(
+                !rep.findings.iter().any(|f| f.severity == ScaleSeverity::Fail),
+                "{rel} produced unexpected Fail findings: {:?}",
+                rep.findings
+            );
+        }
+        let raw_probe = std::fs::read_to_string(root.join("config/te-probe.example.toml")).unwrap();
+        let sanitized_probe = raw_probe
+            .replace("<NODE_MGMT_IP>", "127.0.0.1")
+            .replace(
+                "<64_HEX_CHAR_PSK>",
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            );
+        let pcfg: crate::ProbeConfig = toml::from_str(&sanitized_probe).unwrap();
+        pcfg.validate().unwrap();
+    }
+}
