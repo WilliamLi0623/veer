@@ -143,8 +143,8 @@ pub fn estimate_prometheus_series_with_cycles(
     cycles: usize,
     local_edges_only: bool,
 ) -> usize {
-    const S_FIXED: usize = 36;
-    const S_NEW_V05: usize = 138;
+    const S_FIXED: usize = 38;
+    const S_NEW_V05: usize = 139;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;

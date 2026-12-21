@@ -26,8 +26,8 @@ use veer_common::{
     TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
-    solve_color10_with_fallback, solve_color20_widest_path, solve_color30_cached,
-    SingleSourceCache, TopologyGraph,
+    solve_color10_cached, solve_color20_dense, solve_color30_cached, SingleSourceCache,
+    TopologyGraph,
 };
 use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
 use veer_probe::lsa::LsaDb;
@@ -359,28 +359,42 @@ pub(crate) async fn handle_rx_frame(
                                 let max_h = create_backend(p.rule.backend.unwrap_or(ctx.cfg.default_backend))
                                     .max_hops();
                                 match p.rule.objective {
-                                    ObjectiveKind::MinLatency => solve_color10_with_fallback(
-                                        ctx.last_graph,
-                                        ctx.cfg.probe.node_id,
-                                        p.rule.endpoint,
-                                        max_h,
-                                        p.rule.max_loss_ratio,
-                                        true,
-                                    )
-                                    .map(|(pa, _)| pa),
-                                    ObjectiveKind::WidestPath => solve_color20_widest_path(
-                                        ctx.last_graph,
-                                        ctx.cfg.probe.node_id,
-                                        p.rule.endpoint,
-                                        max_h,
-                                        p.rule.min_capacity_mbps,
-                                        p.rule.max_loss_ratio,
-                                        p.rule.use_residual_bw,
-                                    )
-                                    .map(|w| w.path),
+                                    ObjectiveKind::MinLatency => {
+                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
+                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
+                                        });
+                                        solve_color10_cached(
+                                            ctx.last_graph,
+                                            dg,
+                                            cc,
+                                            ctx.cfg.probe.node_id,
+                                            p.rule.endpoint,
+                                            max_h,
+                                            p.rule.max_loss_ratio,
+                                            true,
+                                        )
+                                        .map(|(pa, _)| pa)
+                                    }
+                                    ObjectiveKind::WidestPath => {
+                                        let (dg, _) = cached_dense.get_or_insert_with(|| {
+                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
+                                        });
+                                        solve_color20_dense(
+                                            ctx.last_graph,
+                                            dg,
+                                            ctx.cfg.probe.node_id,
+                                            p.rule.endpoint,
+                                            max_h,
+                                            p.rule.min_capacity_mbps,
+                                            p.rule.max_loss_ratio,
+                                            p.rule.use_residual_bw,
+                                        )
+                                        .map(|w| w.path)
+                                    }
                                     ObjectiveKind::DisjointPair => {
-                                        let (dg, cc) = cached_dense
-                                            .get_or_insert_with(|| (ctx.last_graph.to_dense(), SingleSourceCache::new()));
+                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
+                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
+                                        });
                                         solve_color30_cached(
                                             ctx.last_graph,
                                             dg,

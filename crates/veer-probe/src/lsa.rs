@@ -233,9 +233,9 @@ impl LsaDb {
     /// Returns the capability bitmask (`buf[7]`) advertised by active LSA fragments of `node`.
     pub fn origin_caps(&self, node: NodeId) -> u8 {
         self.by_origin_frag
-            .values()
-            .find(|s| s.packet.origin == node)
-            .map(|s| s.packet.caps)
+            .range((node, 0)..=(node, u8::MAX))
+            .next()
+            .map(|(_, s)| s.packet.caps)
             .unwrap_or(0)
     }
 
@@ -606,5 +606,37 @@ mod tests {
             db.accept_detailed(regressed_n3, 103_646 * sec),
             FloodAcceptOutcome::Accepted
         );
+    }
+
+    #[test]
+    fn origin_caps_range_equals_scan() {
+        let mut db = LsaDb::new(10);
+        for origin_id in [2u16, 5, 11, 42] {
+            let origin = NodeId::new(origin_id).unwrap();
+            let caps = (origin_id as u8) & 0x0F;
+            for frag in 0u8..3u8 {
+                let pkt = EdgeLsaPacket {
+                    origin,
+                    ttl: 4,
+                    boot_epoch: 100,
+                    lsa_seq: 1,
+                    frag_idx: frag,
+                    frag_cnt: 3,
+                    caps,
+                    entries: vec![mk_entry(origin_id + 1 + frag as u16)],
+                };
+                assert!(db.accept(pkt, 1_000_000_000));
+            }
+        }
+        for id in 1u16..=50u16 {
+            let nid = NodeId::new(id).unwrap();
+            let linear = db
+                .by_origin_frag
+                .values()
+                .find(|s| s.packet.origin == nid)
+                .map(|s| s.packet.caps)
+                .unwrap_or(0);
+            assert_eq!(db.origin_caps(nid), linear);
+        }
     }
 }

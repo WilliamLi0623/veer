@@ -9,9 +9,10 @@ pub use flex_algo::{compute_flex_algo_table, dijkstra_johnson_from, FlexAlgoTabl
 pub use graph::{DenseEdge, DenseGraph, GraphEdge, TopologyGraph};
 pub use hysteresis::{AntiFlapConfig, AntiFlapState, Proposal};
 pub use solver::{
-    solve_color10_bellman_ford, solve_color10_cached, solve_color10_with_fallback,
-    solve_color20_dense, solve_color20_widest_path, solve_color30_cached,
-    solve_color30_disjoint_pair, DisjointPaths, SingleSourceCache, WidestResult,
+    cspf_pair_rejected_counts, solve_color10_bellman_ford, solve_color10_cached,
+    solve_color10_with_fallback, solve_color20_dense, solve_color20_widest_path,
+    solve_color30_cached, solve_color30_disjoint_pair, DisjointPaths, SingleSourceCache,
+    WidestResult,
 };
 pub use tilfa::{compute_tilfa_repair, FailureTarget, RepairSegment, RepairStatus, TiLfaRepair};
 pub use verifier::{
