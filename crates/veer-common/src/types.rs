@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Reserved uSID /16 node range.
+/// Reserved uSID /16 node range (sourced from `crate::sid_space`).
 /// 0x0001..=0xCFFF are valid NodeIDs; 0xD000..=0xFFFF are reserved for local functions.
-pub const MIN_NODE_ID: u16 = 0x0001;
-pub const MAX_NODE_ID: u16 = 0xCFFF;
+pub const MIN_NODE_ID: u16 = crate::sid_space::NODE_ID_MIN;
+pub const MAX_NODE_ID: u16 = crate::sid_space::NODE_ID_MAX;
 
 /// Valid per-adjacency transport ID range (`1` = legacy primary/reference, `2..=4` = extra transports).
 pub const PRIMARY_TRANSPORT_ID: u8 = 1;

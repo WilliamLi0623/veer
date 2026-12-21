@@ -1294,6 +1294,7 @@ pub(crate) fn apply_flex_plans(
         let existing_ok = existing_res.is_ok();
         let existing = existing_res.unwrap_or_default();
         let mut step_a_ok = true;
+        let mut step_a_installed: Vec<DesiredV6Route> = Vec::new();
         for route in std::iter::once(&plan.unreachable_guard)
             .chain(plan.local_sids.iter())
             .chain(plan.plr_first_hop_routes.iter())
@@ -1307,15 +1308,24 @@ pub(crate) fn apply_flex_plans(
                 eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
                 continue;
             }
-            if let Err(ve) = programmer.verify_v6_route(route) {
-                errs += 1;
-                step_a_ok = false;
-                eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+            step_a_installed.push(route.clone());
+        }
+        if !step_a_installed.is_empty() {
+            for (route, res) in step_a_installed
+                .iter()
+                .zip(programmer.verify_v6_routes_batch(&step_a_installed))
+            {
+                if let Err(ve) = res {
+                    errs += 1;
+                    step_a_ok = false;
+                    eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+                }
             }
         }
         if !step_a_ok {
             continue;
         }
+        let mut step_b_installed: Vec<DesiredV6Route> = Vec::new();
         for route in &plan.dest_routes {
             if matches_existing_v6_with_oif(route, &existing, |n| programmer.ifindex(n)) {
                 continue;
@@ -1325,9 +1335,17 @@ pub(crate) fn apply_flex_plans(
                 eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
                 continue;
             }
-            if let Err(ve) = programmer.verify_v6_route(route) {
-                errs += 1;
-                eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+            step_b_installed.push(route.clone());
+        }
+        if !step_b_installed.is_empty() {
+            for (route, res) in step_b_installed
+                .iter()
+                .zip(programmer.verify_v6_routes_batch(&step_b_installed))
+            {
+                if let Err(ve) = res {
+                    errs += 1;
+                    eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+                }
             }
         }
         if existing_ok {

@@ -264,6 +264,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     // 14. Scale headroom, flood DB capacities, FD budget, and live hop diameter (v0.5.0)
     checks.push(check_scale_headroom(loaded_cfg.as_ref()));
 
+    // 15. 16-bit NEXT-C-SID partition compliance (F1, v0.6.0)
+    checks.push(check_sid_partition(loaded_cfg.as_ref()));
+
     let summary = summarize_checks(&checks);
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -1747,6 +1750,42 @@ fn check_live_graph_diameter_bfs(
     Some((warns, max_ecc))
 }
 
+fn check_sid_partition(cfg: Option<&AgentConfig>) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            id: "sid_partition",
+            name: "16-bit SID function partition",
+            status: CheckStatus::Skip,
+            detail: "no --config provided; pass --config to verify service_func stays within 0xD000..=0xD0FF".to_string(),
+            remediation: None,
+        };
+    };
+    let findings = veer_common::sid_space::audit_config_sid_partition(cfg);
+    if !findings.is_empty() {
+        DoctorCheck {
+            id: "sid_partition",
+            name: "16-bit SID function partition",
+            status: CheckStatus::Fail,
+            detail: findings.join("; "),
+            remediation: Some(
+                "Assign global and per-policy service_func values inside 0xD000..=0xD0FF (l3-vrf-decap) to avoid collisions with Flex DT, uA (0xE000..=0xEFFF), and L2 End.DX2 (0xF800..=0xFEFF)".to_string(),
+            ),
+        }
+    } else {
+        let overrides = cfg.policies.iter().filter(|p| p.service_func.is_some()).count();
+        DoctorCheck {
+            id: "sid_partition",
+            name: "16-bit SID function partition",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "global service_func=0x{:04x} and {overrides} policy override(s) within 0xD000..=0xD0FF (l3-vrf-decap)",
+                cfg.service_func
+            ),
+            remediation: None,
+        }
+    }
+}
+
 fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
     let Some(cfg) = cfg else {
         return DoctorCheck {
@@ -2065,5 +2104,29 @@ objective = "min-latency"
         assert_eq!(ecc, 6);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("[L9]"));
+    }
+
+    #[test]
+    fn sid_partition_doctor_check_pass_fail_skip() {
+        assert_eq!(check_sid_partition(None).status, CheckStatus::Skip);
+
+        let clean_toml = r#"
+service_func = 0xD010
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let clean = AgentConfig::from_toml_str(clean_toml).unwrap();
+        assert_eq!(check_sid_partition(Some(&clean)).status, CheckStatus::Pass);
+
+        // Collision with v0.7 End.DX2 (0xF800) fails doctor check #15 while still validating config.
+        let bad_toml = clean_toml.replace("0xD010", "0xF800");
+        let bad = AgentConfig::from_toml_str(&bad_toml).unwrap();
+        let chk = check_sid_partition(Some(&bad));
+        assert_eq!(chk.status, CheckStatus::Fail);
+        assert!(chk.detail.contains("l2-end-dx2"));
     }
 }

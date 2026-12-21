@@ -331,10 +331,16 @@ pub fn flex_func_48(ula_prefix: &str, func: u16) -> Result<(Ipv6Addr, u8), Strin
     Ok((addr, 48))
 }
 
-/// Returns `<ula_prefix>:<node:x>:<func:x>::/64` (enforcing reserved function range `>= 0xD000`).
+/// Returns `<ula_prefix>:<node:x>:<func:x>::/64` (enforcing reserved function range `>= 0xD000`
+/// and forbidding `uA` range `0xE000..=0xEFFF`, which must only be installed at `/48` under Flex prefixes).
 pub fn flex_sid_64(ula_prefix: &str, node: NodeId, func: u16) -> Result<(Ipv6Addr, u8), String> {
-    if func < 0xD000 {
+    if func < veer_common::sid_space::L3_DECAP_MIN {
         return Err(format!("flex SID function 0x{func:04x} must be >= 0xD000"));
+    }
+    if veer_common::sid_space::is_ua_range(func) {
+        return Err(format!(
+            "flex SID function 0x{func:04x} falls in uA range 0xE000..=0xEFFF (forbidden at /64)"
+        ));
     }
     let norm = ula_prefix.trim().trim_end_matches(':');
     let addr: Ipv6Addr = format!("{norm}:{:x}:{func:x}::", node.get())
@@ -507,8 +513,13 @@ mod tests {
         assert_eq!(plen, 48);
         assert!(flex_adj_func(n4) >= 0xD000);
         assert!(flex_sid_64("fd7e:7e80", n2, 0x1000).is_err());
-        let (sid, slen) = flex_sid_64("fd7e:7e80", n2, flex_adj_func(n4)).unwrap();
-        assert_eq!(sid, "fd7e:7e80:2:e004::".parse::<Ipv6Addr>().unwrap());
+        // F1 defense-in-depth: uA range 0xE000..=0xEFFF is forbidden at /64; uA installs at /48.
+        assert!(flex_sid_64("fd7e:7e80", n2, flex_adj_func(n4)).is_err());
+        let (ua_sid, ua_len) = flex_func_48("fd7e:7e80", flex_adj_func(n4)).unwrap();
+        assert_eq!(ua_sid, "fd7e:7e80:e004::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(ua_len, 48);
+        let (sid, slen) = flex_sid_64("fd7e:7e80", n2, 0xd010).unwrap();
+        assert_eq!(sid, "fd7e:7e80:2:d010::".parse::<Ipv6Addr>().unwrap());
         assert_eq!(slen, 64);
 
         let ctx = test_ctx();

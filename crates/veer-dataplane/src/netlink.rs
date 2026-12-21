@@ -280,19 +280,29 @@ const MPLS_IPTUNNEL_DST: u16 = 1;
 const SEG6_IPTUNNEL_SRH: u16 = 1;
 // Per <linux/seg6_iptunnel.h>: 0=INLINE, 1=ENCAP, 2=L2ENCAP, 3=ENCAP_RED, 4=L2ENCAP_RED.
 const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
+#[allow(dead_code)]
+const SEG6_IPTUN_MODE_L2ENCAP: u32 = 2;
 const SEG6_IPTUN_MODE_ENCAP_RED: u32 = 3;
+#[allow(dead_code)]
+const SEG6_IPTUN_MODE_L2ENCAP_RED: u32 = 4;
 
 // Per <linux/seg6_local.h> (verified against Linux v6.12 uAPI).
 const SEG6_LOCAL_ACTION: u16 = 1;
+const SEG6_LOCAL_SRH: u16 = 2;
 const SEG6_LOCAL_TABLE: u16 = 3;
 const SEG6_LOCAL_NH6: u16 = 5;
+const SEG6_LOCAL_OIF: u16 = 7;
 const SEG6_LOCAL_VRFTABLE: u16 = 9;
+#[allow(dead_code)]
+const SEG6_LOCAL_COUNTERS: u16 = 10;
 const SEG6_LOCAL_FLAVORS: u16 = 11;
 
 const SEG6_LOCAL_ACTION_END: u32 = 1;
 const SEG6_LOCAL_ACTION_END_X: u32 = 2;
+const SEG6_LOCAL_ACTION_END_DX2: u32 = 4;
 const SEG6_LOCAL_ACTION_END_DT6: u32 = 7;
 const SEG6_LOCAL_ACTION_END_DT4: u32 = 8;
+const SEG6_LOCAL_ACTION_END_B6_ENCAP: u32 = 10;
 const SEG6_LOCAL_ACTION_END_DT46: u32 = 16;
 
 const SEG6_LOCAL_FLV_OPERATION: u16 = 1;
@@ -347,29 +357,62 @@ fn push_nested_nla<F: FnOnce(&mut Vec<u8>)>(buf: &mut Vec<u8>, nla_type: u16, bu
     buf[start + 2..start + 4].copy_from_slice(&(nla_type | NLA_F_NESTED).to_ne_bytes());
 }
 
-/// Encodes `struct ipv6_sr_hdr` + mode inside `SEG6_IPTUNNEL_SRH` (reversed per RFC 8754).
-pub fn encode_seg6_iptunnel_srh(reduced: bool, segs_forward: &[Ipv6Addr]) -> Result<Vec<u8>, String> {
+/// Encodes raw RFC 8754 `struct ipv6_sr_hdr` (without `seg6_iptunnel_encap.mode` prefix),
+/// shared by `SEG6_IPTUNNEL_SRH` and `SEG6_LOCAL_SRH` (`End.B6.Encaps`).
+fn encode_raw_srh(segs_forward: &[Ipv6Addr]) -> Result<Vec<u8>, String> {
     let n = segs_forward.len();
     if n == 0 || n > 127 {
         return Err(format!("invalid segment count {n} (must be 1..=127)"));
     }
+    let mut out = Vec::with_capacity(8 + 16 * n);
+    out.push(0); // nexthdr
+    out.push((2 * n) as u8); // hdrlen in 8-byte units excluding first 8 B
+    out.push(4); // IPV6_SRCRT_TYPE_4
+    out.push((n - 1) as u8); // segments_left
+    out.push((n - 1) as u8); // first_segment
+    out.push(0); // flags
+    out.extend_from_slice(&0u16.to_be_bytes()); // tag
+    for sid in segs_forward.iter().rev() {
+        out.extend_from_slice(&sid.octets());
+    }
+    Ok(out)
+}
+
+/// Parses raw RFC 8754 `struct ipv6_sr_hdr` back into forward-ordered `Vec<Ipv6Addr>`.
+fn parse_raw_srh(srh: &[u8]) -> Option<Vec<Ipv6Addr>> {
+    if srh.len() < 8 || srh[2] != 4 {
+        return None;
+    }
+    let hdrlen = srh[1] as usize;
+    if hdrlen == 0 || !hdrlen.is_multiple_of(2) {
+        return None;
+    }
+    let count = hdrlen / 2;
+    let needed = 8usize.checked_add(count.checked_mul(16)?)?;
+    if srh.len() < needed {
+        return None;
+    }
+    let mut segs = Vec::with_capacity(count);
+    for i in 0..count {
+        let so = 8 + i * 16;
+        let b: [u8; 16] = srh[so..so + 16].try_into().ok()?;
+        segs.push(Ipv6Addr::from(b));
+    }
+    segs.reverse();
+    Some(segs)
+}
+
+/// Encodes `struct ipv6_sr_hdr` + mode inside `SEG6_IPTUNNEL_SRH` (reversed per RFC 8754).
+pub fn encode_seg6_iptunnel_srh(reduced: bool, segs_forward: &[Ipv6Addr]) -> Result<Vec<u8>, String> {
+    let raw = encode_raw_srh(segs_forward)?;
     let mode = if reduced {
         SEG6_IPTUN_MODE_ENCAP_RED
     } else {
         SEG6_IPTUN_MODE_ENCAP
     };
-    let mut out = Vec::with_capacity(4 + 8 + 16 * n);
+    let mut out = Vec::with_capacity(4 + raw.len());
     out.extend_from_slice(&mode.to_ne_bytes());
-    out.push(0); // nexthdr
-    out.push((2 * n) as u8);
-    out.push(4); // IPV6_SRCRT_TYPE_4
-    out.push((n - 1) as u8);
-    out.push((n - 1) as u8);
-    out.push(0);
-    out.extend_from_slice(&0u16.to_be_bytes());
-    for sid in segs_forward.iter().rev() {
-        out.extend_from_slice(&sid.octets());
-    }
+    out.extend_from_slice(&raw);
     Ok(out)
 }
 
@@ -508,6 +551,16 @@ pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
                 push_nla(f, SEG6_LOCAL_FLV_LCNODE_FCT_BITS, &[NEXT_CSID_LCNODE_FCT_BITS]);
             });
         }
+        Seg6LocalSpec::EndDx2 { oif } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DX2.to_ne_bytes());
+            push_nla(&mut buf, SEG6_LOCAL_OIF, &oif.to_ne_bytes());
+        }
+        Seg6LocalSpec::EndB6Encaps { ref srh } => {
+            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_B6_ENCAP.to_ne_bytes());
+            if let Ok(raw) = encode_raw_srh(srh) {
+                push_nla(&mut buf, SEG6_LOCAL_SRH, &raw);
+            }
+        }
         Seg6LocalSpec::EndDt6Table { table } => {
             push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
             push_nla(&mut buf, SEG6_LOCAL_TABLE, &table.to_ne_bytes());
@@ -532,6 +585,8 @@ pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
 pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
     let mut action = None;
     let mut nh6 = None;
+    let mut oif = None;
+    let mut srh = None;
     let mut table = None;
     let mut vrftable = None;
     let mut has_next_csid = false;
@@ -543,9 +598,15 @@ pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
             SEG6_LOCAL_ACTION if v.len() == 4 => {
                 action = Some(u32::from_ne_bytes(v.try_into().ok()?));
             }
+            SEG6_LOCAL_SRH if v.len() >= 8 => {
+                srh = parse_raw_srh(v);
+            }
             SEG6_LOCAL_NH6 if v.len() == 16 => {
                 let b: [u8; 16] = v.try_into().ok()?;
                 nh6 = Some(Ipv6Addr::from(b));
+            }
+            SEG6_LOCAL_OIF if v.len() == 4 => {
+                oif = Some(u32::from_ne_bytes(v.try_into().ok()?));
             }
             SEG6_LOCAL_TABLE if v.len() == 4 => {
                 table = Some(u32::from_ne_bytes(v.try_into().ok()?));
@@ -585,6 +646,8 @@ pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
         {
             Some(Seg6LocalSpec::EndXNextCsid { nh6: nh6? })
         }
+        SEG6_LOCAL_ACTION_END_DX2 => Some(Seg6LocalSpec::EndDx2 { oif: oif? }),
+        SEG6_LOCAL_ACTION_END_B6_ENCAP => Some(Seg6LocalSpec::EndB6Encaps { srh: srh? }),
         SEG6_LOCAL_ACTION_END_DT6 => {
             if let Some(vt) = vrftable {
                 Some(Seg6LocalSpec::EndDt6VrfTable { vrftable: vt })
@@ -755,6 +818,35 @@ pub fn check_observed_v6_route(
         }
     }
     Ok(())
+}
+
+/// Per-`(proto, table_id)` IPv6 route dump map used by `verify_v6_routes_batch` (`F2`).
+pub type V6RouteDumpMap = BTreeMap<(u8, u32), Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>>;
+
+/// Cross-platform pure batch verifier mirroring `NetnsRouteProgrammer::verify_v6_routes_batch` (`F2`).
+/// Evaluates each desired IPv6 route against the `(proto, table_id)` dump map in order.
+pub fn check_observed_v6_routes_batch(
+    routes: &[DesiredV6Route],
+    expected_oifs: &[Result<Option<u32>, String>],
+    dumps: &V6RouteDumpMap,
+) -> Vec<Result<(), String>> {
+    routes
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let expected_oif = match expected_oifs.get(idx) {
+                Some(Ok(o)) => *o,
+                Some(Err(e)) => return Err(e.clone()),
+                None => None,
+            };
+            let dump = dumps
+                .get(&(r.proto, r.table_id))
+                .ok_or_else(|| format!("missing v6 dump for (proto={}, table={})", r.proto, r.table_id))?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            check_observed_v6_route(r, expected_oif, dump)
+        })
+        .collect()
 }
 
 #[cfg(feature = "fault-inject")]
@@ -2271,6 +2363,29 @@ mod imp {
             check_observed_v6_route(desired, expected_oif, &routes)
         }
 
+        /// F2: Verifies multiple desired IPv6 routes using at most ONE kernel dump per distinct
+        /// `(proto, table_id)`, preserving per-route verification diagnostics.
+        pub fn verify_v6_routes_batch(&mut self, routes: &[DesiredV6Route]) -> Vec<Result<(), String>> {
+            if routes.is_empty() {
+                return Vec::new();
+            }
+            let mut dumps: BTreeMap<(u8, u32), Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>> =
+                BTreeMap::new();
+            let mut oifs: Vec<Result<Option<u32>, String>> = Vec::with_capacity(routes.len());
+            for r in routes {
+                let oif_res = match r.oif_name {
+                    Some(ref name) => self.ifindex(name).map(Some),
+                    None => Ok(None),
+                };
+                oifs.push(oif_res);
+                let key = (r.proto, r.table_id);
+                if let std::collections::btree_map::Entry::Vacant(e) = dumps.entry(key) {
+                    e.insert(self.dump_v6_routes(r.proto, Some(r.table_id)));
+                }
+            }
+            check_observed_v6_routes_batch(routes, &oifs, &dumps)
+        }
+
         /// Installs or atomically replaces an IPv6 nexthop object (`RTM_NEWNEXTHOP`, `struct nhmsg` = 8 B).
         pub fn install_nexthop_v6(&mut self, nh: &NexthopV6Spec) -> Result<(), String> {
             let oif = match self.ifindex(&nh.oif_name) {
@@ -3031,6 +3146,9 @@ mod imp {
         pub fn verify_v6_route(&mut self, _desired: &DesiredV6Route) -> Result<(), String> {
             Ok(())
         }
+        pub fn verify_v6_routes_batch(&mut self, routes: &[DesiredV6Route]) -> Vec<Result<(), String>> {
+            vec![Ok(()); routes.len()]
+        }
         pub fn install_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
             self.check_write(104)
         }
@@ -3089,6 +3207,118 @@ mod tests {
         assert_eq!((l0 >> 8) & 1, 0);
         assert_eq!(l1 >> 12, 1104);
         assert_eq!((l1 >> 8) & 1, 1);
+    }
+
+    #[test]
+    fn seg6local_roundtrip_dx2_b6() {
+        let dx2 = Seg6LocalSpec::EndDx2 { oif: 42 };
+        let enc_dx2 = encode_seg6_local_nlas(&dx2);
+        assert_eq!(parse_seg6_local_nlas(&enc_dx2), Some(dx2));
+
+        let s1: Ipv6Addr = "fd7e:7e0f:2::1".parse().unwrap();
+        let s2: Ipv6Addr = "fd7e:7e0f:4::d010".parse().unwrap();
+        let b6 = Seg6LocalSpec::EndB6Encaps { srh: vec![s1, s2] };
+        let enc_b6 = encode_seg6_local_nlas(&b6);
+        assert_eq!(parse_seg6_local_nlas(&enc_b6), Some(b6));
+
+        // Empty SRH in End.B6.Encaps must fail cleanly on parse (never panic or fabricate).
+        let enc_empty = encode_seg6_local_nlas(&Seg6LocalSpec::EndB6Encaps { srh: Vec::new() });
+        assert_eq!(parse_seg6_local_nlas(&enc_empty), None);
+
+        // uAPI constant values verified against <linux/seg6_local.h> & <linux/seg6_iptunnel.h>.
+        assert_eq!(SEG6_LOCAL_ACTION_END_DX2, 4);
+        assert_eq!(SEG6_LOCAL_ACTION_END_B6_ENCAP, 10);
+        assert_eq!(SEG6_LOCAL_SRH, 2);
+        assert_eq!(SEG6_LOCAL_OIF, 7);
+        assert_eq!(SEG6_LOCAL_COUNTERS, 10);
+        assert_eq!(SEG6_IPTUN_MODE_L2ENCAP, 2);
+        assert_eq!(SEG6_IPTUN_MODE_L2ENCAP_RED, 4);
+    }
+
+    #[test]
+    fn batch_verify_equals_per_route() {
+        let d1: Ipv6Addr = "fd7e:7e80:2::".parse().unwrap();
+        let d2: Ipv6Addr = "fd7e:7e80:3::".parse().unwrap();
+        let d3: Ipv6Addr = "fd7e:7e00:4::".parse().unwrap();
+        let r1 = DesiredV6Route {
+            table_id: 1601,
+            dst: d1,
+            prefix_len: 48,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("wg2".to_string()),
+            gateway: None,
+            mtu: None,
+            metric: Some(256),
+            nexthop_id: None,
+            encap: EncapSpecV6::None,
+        };
+        let r2 = DesiredV6Route {
+            table_id: 1601,
+            dst: d2,
+            prefix_len: 48,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("wg3".to_string()),
+            gateway: None,
+            mtu: None,
+            metric: Some(256),
+            nexthop_id: None,
+            encap: EncapSpecV6::Seg6Local(Seg6LocalSpec::EndDx2 { oif: 7 }),
+        };
+        let r3 = DesiredV6Route {
+            table_id: 254,
+            dst: d3,
+            prefix_len: 48,
+            proto: 199,
+            action: RouteActionV6::Unicast,
+            oif_name: None,
+            gateway: None,
+            mtu: None,
+            metric: Some(512),
+            nexthop_id: Some(7004),
+            encap: EncapSpecV6::None,
+        };
+        let routes = vec![r1.clone(), r2.clone(), r3.clone()];
+        let oifs = vec![Ok(Some(12)), Ok(Some(13)), Ok(None)];
+
+        let mut dump_flex = BTreeMap::new();
+        let k1 = RouteKeyV6 { table_id: 1601, dst: d1, prefix_len: 48 };
+        dump_flex.insert(k1.clone(), ObservedV6Route {
+            key: k1, proto: 201, rtm_type: 1, scope: 0, oif_index: 12,
+            gateway: None, mtu: None, metric: Some(256), nexthop_id: None,
+            encap_type: None, seg6_mode: None, seg6_segs: Vec::new(), seg6_local: None,
+        });
+        // Intentionally mismatch r2 seg6_local oif (9 != 7) to test mixed pass/fail parity!
+        let k2 = RouteKeyV6 { table_id: 1601, dst: d2, prefix_len: 48 };
+        dump_flex.insert(k2.clone(), ObservedV6Route {
+            key: k2, proto: 201, rtm_type: 1, scope: 0, oif_index: 13,
+            gateway: None, mtu: None, metric: Some(256), nexthop_id: None,
+            encap_type: Some(LWTUNNEL_ENCAP_SEG6_LOCAL), seg6_mode: None, seg6_segs: Vec::new(),
+            seg6_local: Some(Seg6LocalSpec::EndDx2 { oif: 9 }),
+        });
+        let mut dump_main = BTreeMap::new();
+        let k3 = RouteKeyV6 { table_id: 254, dst: d3, prefix_len: 48 };
+        dump_main.insert(k3.clone(), ObservedV6Route {
+            key: k3, proto: 199, rtm_type: 1, scope: 0, oif_index: 0,
+            gateway: None, mtu: None, metric: Some(512), nexthop_id: Some(7004),
+            encap_type: None, seg6_mode: None, seg6_segs: Vec::new(), seg6_local: None,
+        });
+
+        let mut dumps = BTreeMap::new();
+        dumps.insert((201, 1601), Ok(dump_flex.clone()));
+        dumps.insert((199, 254), Ok(dump_main.clone()));
+
+        let batch = check_observed_v6_routes_batch(&routes, &oifs, &dumps);
+        let per_route = vec![
+            check_observed_v6_route(&r1, Some(12), &dump_flex),
+            check_observed_v6_route(&r2, Some(13), &dump_flex),
+            check_observed_v6_route(&r3, None, &dump_main),
+        ];
+        assert_eq!(batch, per_route);
+        assert!(batch[0].is_ok());
+        assert!(batch[1].is_err());
+        assert!(batch[2].is_ok());
     }
 
     #[test]
