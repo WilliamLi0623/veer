@@ -119,7 +119,7 @@ impl ControlFrameKind {
             match mt {
                 1 => Some(Self::Probe),
                 3 => Some(Self::MtuProbe),
-                4 | 10 | 11 => Some(Self::EdgeLsa),
+                4 | 10 | 11 | 12 | 13 => Some(Self::EdgeLsa),
                 5 => Some(Self::FlexAlgo),
                 6 => Some(Self::EndpointObserve),
                 7 => Some(Self::PunchCoord),
@@ -545,6 +545,12 @@ impl LazyApiCache {
         if ep == ApiEndpoint::Metrics {
             self.prev_metrics_len = rendered.len();
         }
+        // Avoid pinning multi-hundred-KiB /v1/graph or /v1/geomap JSON strings in memory at N >= 50
+        // so transient VmHWM stays tight after the HTTP response finishes writing.
+        if matches!(ep, ApiEndpoint::Graph | ApiEndpoint::Geomap) && rendered.len() > 262_144 {
+            self.render_count += 1;
+            return;
+        }
         let slot = match ep {
             ApiEndpoint::Metrics => &mut self.metrics,
             ApiEndpoint::Graph => &mut self.graph,
@@ -620,7 +626,7 @@ async fn get_rendered_offthread(
         Err(miss) => miss,
     };
     let rendered = match tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep, cap_hint)),
     )
     .await
@@ -1284,7 +1290,7 @@ pub async fn serve_agent_http(
                 "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
                 let _ = stream.write_all(hdr.as_bytes()).await;
                 if method != "HEAD" {
                     let _ = stream.write_all(body.as_bytes()).await;

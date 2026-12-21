@@ -67,8 +67,14 @@ pub(crate) struct IdentityRuntime {
     last_baseline_sample: BTreeMap<NodeId, (i64, u64, i32)>,
     last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
     /// Per-origin `v3` epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
-    /// whose `boot_epoch <= v3_seen[origin]` in `Enforce` mode (unless role `legacy-v2`).
+    /// whose `boot_epoch <= v3_seen[origin]` in `Enforce` mode while local epoch is `V3`.
     v3_seen: BTreeMap<NodeId, u64>,
+    /// Monotonic `rx_ns` timestamp when local TX epoch last entered `V3` (5 s upgrade grace).
+    v3_entered_at_ns: Option<i64>,
+    /// Peers currently speaking `veer/v2` probes while local TX epoch is `V3`; receive `v2` p2p
+    /// probes until they send a verified `v3` frame so rejoining `v0.5` nodes never deadlock on
+    /// `v3` probes before originating their `v2` `EdgeLsa`.
+    v2_probe_peers: std::collections::BTreeSet<NodeId>,
     /// Per-peer CSNP replay high-water mark `(boot_epoch, seq)` (`P2-2`).
     csnp_hw: BTreeMap<NodeId, (u64, u32)>,
     /// 64-bit sliding seen-window `(boot_epoch, highest_seq, seen_bitmap, last_seen_raw_ns)` per
@@ -167,6 +173,8 @@ impl IdentityRuntime {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            v3_entered_at_ns: None,
+            v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
@@ -208,6 +216,8 @@ impl IdentityRuntime {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            v3_entered_at_ns: None,
+            v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         })
@@ -399,6 +409,8 @@ impl IdentityRuntime {
         lsa_seq: &mut u64,
         base_caps: u8,
         mono_s: u64,
+        now_ms: u64,
+        lsa_limiter: &mut veer_common::OriginationLimiter,
         force_delta: bool,
     ) -> Vec<Vec<u8>> {
         if self.active_epoch() != ActiveWireEpoch::V3 || local_entries.is_empty() {
@@ -410,7 +422,8 @@ impl IdentityRuntime {
         let caps16 = self.local_caps16(base_caps);
         let due_refresh = self.last_metric_tx_s == 0
             || mono_s.saturating_sub(self.last_metric_tx_s) >= cfg.metric_refresh_s;
-        let mut significant = due_refresh || force_delta;
+        let mut flag_changed = false;
+        let mut delta_changed = force_delta;
         let mut entries = Vec::with_capacity(local_entries.len());
         for e in local_entries {
             // P1-4: Advance anchor sample ONLY when dt >= 5 s so slope is non-zero over 1 s ticks.
@@ -448,23 +461,37 @@ impl IdentityRuntime {
                 residual_mbps_x10: u32::from(e.residual_mbps_x10),
                 indep_rtt_us: e.indep_rtt_us,
             };
-            if !significant {
+            if !due_refresh {
                 match self.last_sent_metric.get(&e.peer_id) {
-                    None => significant = true,
+                    None => flag_changed = true,
                     Some(&(prev, sent_s)) => {
                         let dt = mono_s.saturating_sub(sent_s) as i64;
-                        if prev.flags != m.flags
-                            || prev.exceeds_metric_significance(m.baseline_offset_ns, dt)
-                            || (m.loss_short_ppm as i64 - prev.loss_short_ppm as i64).abs() >= 10_000
+                        if prev.flags != m.flags {
+                            flag_changed = true;
+                        } else if !delta_changed
+                            && (prev.exceeds_metric_significance(m.baseline_offset_ns, dt)
+                                || (m.loss_short_ppm as i64 - prev.loss_short_ppm as i64).abs()
+                                    >= veer_common::limits::LOSS_SHORT_DELTA_PPM as i64
+                                || (m.loss_long_ppm as i64 - prev.loss_long_ppm as i64).abs()
+                                    >= veer_common::limits::LOSS_LONG_DELTA_PPM as i64)
                         {
-                            significant = true;
+                            delta_changed = true;
                         }
                     }
                 }
             }
             entries.push(m);
         }
-        if !significant {
+        let trig = if flag_changed {
+            veer_common::OriginationTrigger::Exempt
+        } else if due_refresh {
+            veer_common::OriginationTrigger::Refresh
+        } else if delta_changed {
+            veer_common::OriginationTrigger::Delta
+        } else {
+            return Vec::new();
+        };
+        if !lsa_limiter.poll(now_ms, trig).should_send() {
             return Vec::new();
         }
         *lsa_seq = lsa_seq.saturating_add(1).max(1);
@@ -572,20 +599,35 @@ impl IdentityRuntime {
         let has_valid = self.node_identity.is_some() && self.registry.is_some();
         let has_remote = lsa_db.has_remote_origins(self.my_id);
         let all_v3_ready = if let Some(ref reg) = self.registry {
+            let enforce = self.mode == IdentityMode::Enforce;
             lsa_db.all_origins_satisfy(LSA_CAP_V3_READY, |orig| {
-                orig == self.my_id || reg.is_active(orig)
+                if orig == self.my_id {
+                    return true;
+                }
+                if enforce {
+                    reg.is_active(orig)
+                } else {
+                    !matches!(reg.lookup(orig), veer_common::RegistryLookup::Revoked)
+                }
             })
         } else {
             false
         };
-        self.epoch_ctl.evaluate(
+        let transition = self.epoch_ctl.evaluate(
             self.mode,
             self.wire_epoch_cfg,
             has_valid,
             has_remote,
             all_v3_ready,
             mono_s,
-        )
+        );
+        if transition == Some(ActiveWireEpoch::V3) {
+            self.v2_probe_peers.clear();
+            self.v3_entered_at_ns = None;
+        } else if transition == Some(ActiveWireEpoch::V2) {
+            self.v3_entered_at_ns = None;
+        }
+        transition
     }
 
     /// Wraps an already-encoded v2 flooded frame (`MsgType 4..=9`) into a signed `veer/v3`
@@ -658,7 +700,13 @@ impl IdentityRuntime {
         if self.active_epoch() != ActiveWireEpoch::V3 {
             return v2_wire;
         }
-        let Some(pair_key) = self.registry.as_ref().and_then(|r| r.pair_mac_key(peer_id)) else {
+        let Some(reg) = self.registry.as_ref() else {
+            return v2_wire;
+        };
+        if reg.has_role(peer_id, "legacy-v2") || self.v2_probe_peers.contains(&peer_id) {
+            return v2_wire;
+        }
+        let Some(pair_key) = reg.pair_mac_key(peer_id) else {
             return v2_wire;
         };
         if v2_wire.len() < 24 {
@@ -702,6 +750,9 @@ impl IdentityRuntime {
         _edge_tx_db: &EdgeTransportDb,
         _wg_nat: &WgNatRuntime,
     ) -> RxDecodeOutcome {
+        if self.active_epoch() == ActiveWireEpoch::V3 && self.v3_entered_at_ns.is_none() {
+            self.v3_entered_at_ns = Some(rx_ns);
+        }
         if data.first() == Some(&PROTOCOL_VERSION_V3) {
             let Some(ref reg) = self.registry else {
                 return RxDecodeOutcome::Rejected;
@@ -763,6 +814,7 @@ impl IdentityRuntime {
                 );
                 match res {
                     V3FloodVerifyResult::Accepted { hdr, payload } => {
+                        self.v2_probe_peers.remove(&hdr.node_id);
                         let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
                         if hdr.boot_epoch > *e_slot {
                             *e_slot = hdr.boot_epoch;
@@ -814,6 +866,7 @@ impl IdentityRuntime {
             } else {
                 match verify_v3_p2p_frame(data, reg, &mut self.counters) {
                     Ok((hdr, payload)) => {
+                        self.v2_probe_peers.remove(&hdr.node_id);
                         let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
                         if hdr.boot_epoch > *e_slot {
                             *e_slot = hdr.boot_epoch;
@@ -876,15 +929,32 @@ impl IdentityRuntime {
                                 veer_common::RegistryLookup::Active(_) => {
                                     let allow_legacy = reg.has_role(origin, "legacy-v2");
                                     if !allow_legacy
+                                        && self.active_epoch() == ActiveWireEpoch::V3
                                         && self
                                             .v3_seen
                                             .get(&origin)
                                             .is_some_and(|&v3_ep| pkt_epoch <= v3_ep)
                                     {
-                                        self.counters.bad_sig = self.counters.bad_sig.saturating_add(1);
+                                        // Allow 10 s silent drop during V2->V3 cluster upgrade so
+                                        // in-flight relayed v2 frames across staggered multi-hop
+                                        // fleets do not pollute bad_sig.
+                                        let in_upgrade_grace = self
+                                            .v3_entered_at_ns
+                                            .is_some_and(|t0| rx_ns.saturating_sub(t0) <= 10_000_000_000);
+                                        if !in_upgrade_grace {
+                                            self.counters.bad_sig =
+                                                self.counters.bad_sig.saturating_add(1);
+                                        }
                                         return RxDecodeOutcome::Rejected;
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if self.active_epoch() == ActiveWireEpoch::V3 {
+                        if let Packet::Probe(ref p) = pkt {
+                            if self.v2_probe_peers.len() < 1024 {
+                                self.v2_probe_peers.insert(p.src);
                             }
                         }
                     }
@@ -974,6 +1044,8 @@ mod tests {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            v3_entered_at_ns: None,
+            v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
@@ -1190,7 +1262,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let flex_rt2 = FlexAlgoRuntime::new(&cfg2);
         let edge_tx_db2 = EdgeTransportDb::new(10);
         let wg_nat2 = WgNatRuntime::new(&cfg2);
-        let lsa_db2 = LsaDb::new(10);
+        let mut lsa_db2 = LsaDb::new(10);
         let mut kc2 = NodeKeyCache::new();
 
         // 1) Unknown node_id=99 v2 LSA MUST be rejected in Enforce mode!
@@ -1270,16 +1342,35 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             &k1,
         )
         .unwrap();
+        // Drive rt2 to V3 as well so steady-state v3_seen downgrade latch is active.
+        lsa_db2.accept(
+            veer_common::EdgeLsaPacket {
+                origin: NodeId::new(1).unwrap(),
+                ttl: 4,
+                boot_epoch: 100,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 1,
+                caps: rt1.effective_lsa_caps(base_caps),
+                entries: vec![],
+            },
+            1_000_000_000,
+        );
+        rt2.tick_e3_negotiation(&lsa_db2, 1);
+        rt2.tick_e3_negotiation(&lsa_db2, 6);
+        assert_eq!(rt2.active_epoch(), ActiveWireEpoch::V3);
+
         let v3_from_1 = rt1.wrap_origin_flood_v2(v2_from_1[0].clone(), base_caps);
         assert!(matches!(
             rt2.decode_rx_frame(&v3_from_1, 2_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
             RxDecodeOutcome::Ok { is_v3: true, .. }
         ));
-        // Forged v2 claiming node 1 at same epoch=100 MUST be rejected!
+        // Forged v2 claiming node 1 at same epoch=100 MUST be rejected (past 10 s upgrade grace -> bad_sig++).
         assert!(matches!(
-            rt2.decode_rx_frame(&v2_from_1[0], 3_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            rt2.decode_rx_frame(&v2_from_1[0], 15_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
             RxDecodeOutcome::Rejected
         ));
+        assert_eq!(rt2.counters.bad_sig, 1);
 
         // 3) P1-8: 64-bit seen-window accepts reordered seq 10 then seq 9, rejects duplicate seq 9.
         let mut win = BTreeMap::new();
@@ -1331,6 +1422,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert_eq!(rt1.active_epoch(), ActiveWireEpoch::V3);
 
         let mut lsa_seq = 1u64;
+        let mut limiter = veer_common::OriginationLimiter::new(0, 30_000);
         // Feed 1 s ticks with +20,000 ns/s (20 ppm) steady drift from t=10s to t=15s.
         let mut last_wire = Vec::new();
         for t in 10u64..=15 {
@@ -1359,6 +1451,8 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
                 &mut lsa_seq,
                 base_caps,
                 t,
+                t * 1000,
+                &mut limiter,
                 t == 15,
             );
             if let Some(w) = ws.into_iter().next() {
@@ -1409,5 +1503,85 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             .next()
             .unwrap();
         assert_eq!(ext_base, 10_300_000);
+    }
+
+    /// Verifies that in `V3`, p2p probes toward peers marked `legacy-v2` (and peers currently
+    /// speaking `v2` probes) stay on `veer/v2` so rejoining `v0.5` nodes receive probes and
+    /// immediately originate their `v2` `EdgeLsa` to trigger cluster-wide `V3 -> V2` revert.
+    #[test]
+    fn v3_sends_v2_probes_to_legacy_and_rejoining_v2_peers() {
+        let admin_seed = [0xA1; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let n1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
+        let n2 = NodeIdentity::from_seed([0x22; 32]).unwrap();
+        let n3 = NodeIdentity::from_seed([0x33; 32]).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: vec![
+                RegistryNodeRecord {
+                    node_id: 1,
+                    ed25519_pk: encode_hex(&n1.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 2,
+                    ed25519_pk: encode_hex(&n2.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 3,
+                    ed25519_pk: encode_hex(&n3.ed25519_pk()),
+                    roles: vec!["legacy-v2".into()],
+                    revoked: false,
+                },
+            ],
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let vr = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &n1)
+            .expect("verify registry");
+        let mut rt = IdentityRuntime::disabled(NodeId::new(1).unwrap());
+        rt.mode = IdentityMode::Enforce;
+        rt.wire_epoch_cfg = WireEpochMode::Auto;
+        rt.node_identity = Some(n1);
+        rt.registry = Some(vr);
+        rt.epoch_ctl = WireEpochController::new(1);
+        // Drive epoch_ctl to V3.
+        assert_eq!(
+            rt.epoch_ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, 1),
+            None
+        );
+        assert_eq!(
+            rt.epoch_ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, 2),
+            Some(ActiveWireEpoch::V3)
+        );
+        let psk = [0x5Au8; 32];
+        let key1 = veer_common::derive_node_key(&psk, NodeId::new(1).unwrap());
+        let v2_probe = veer_common::encode_probe_with_key(
+            &veer_common::ProbePacket {
+                src: NodeId::new(1).unwrap(),
+                dst: NodeId::new(2).unwrap(),
+                flags: 0,
+                boot_epoch: 10,
+                seq: 1,
+                tx_mono_raw_ns: 1000,
+                active_tx_id: 0,
+                probe_tx_id: 0,
+                echo_peer_epoch: 0,
+                echo_seq: 0,
+                echo_dwell_ns: 0,
+            },
+            &key1,
+        )
+        .unwrap();
+        // Normal v3 node (n2) gets wrapped as v3.
+        let w2 = rt.wrap_origin_probe_v2(NodeId::new(2).unwrap(), &v2_probe, 0, 0);
+        assert_eq!(w2[0], PROTOCOL_VERSION_V3);
+        // Legacy-v2 node (n3) stays unwrapped as v2 so n3 can hear probes and emit v2 EdgeLsa.
+        let w3 = rt.wrap_origin_probe_v2(NodeId::new(3).unwrap(), &v2_probe, 0, 0);
+        assert_ne!(w3[0], PROTOCOL_VERSION_V3);
+        assert_eq!(w3.as_ref(), &v2_probe[..]);
     }
 }

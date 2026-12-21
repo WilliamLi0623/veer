@@ -724,6 +724,28 @@ impl IncomingEdgeStats {
         (raw as i128 - base as i128).unsigned_abs().min(i64::MAX as u128) as i64
     }
 
+    /// Returns `true` when H17 adaptive cadence should pin to `k = 0` due to delay excursion:
+    /// either sustained smoothed excursion (`|ewma - baseline| > 3 ms`) or an immediate severe
+    /// single-sample jump (`|raw - baseline| > 10 ms`), preventing isolated 3-9 ms host scheduler
+    /// blips on quiet meshes from wiping multi-minute quiet hold timers.
+    #[inline]
+    pub fn is_h17_excursion_pinned(&mut self, now_ns: i64) -> bool {
+        let Some(raw) = self.last_raw_offset_ns else {
+            return false;
+        };
+        let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
+        let raw_exc = (raw as i128 - base as i128).unsigned_abs();
+        if raw_exc > 10_000_000 {
+            return true;
+        }
+        if let (Some(anchor), Some(ewma_d)) = (self.anchor_ns, self.ewma_delta_ns) {
+            let ewma_abs = anchor as i128 + ewma_d.round() as i128;
+            (ewma_abs - base as i128).unsigned_abs() > 3_000_000
+        } else {
+            raw_exc > 3_000_000
+        }
+    }
+
     pub fn new(alpha: f64, probe_interval_ms: u64) -> Self {
         let pps = (1000 / probe_interval_ms.max(10)).max(1) as usize;
         Self {

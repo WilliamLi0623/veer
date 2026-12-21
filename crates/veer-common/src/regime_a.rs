@@ -625,7 +625,7 @@ struct PendingAck {
     seq: u32,
     next_retry_raw_ns: i64,
     retries: u8,
-    wire: Vec<u8>,
+    wire: std::sync::Arc<[u8]>,
 }
 
 /// Reliable `StructureLsa` database with per-hop `StructureAck` retransmission (`2*RTT + 50 ms`)
@@ -731,7 +731,7 @@ impl StructureDb {
         origin: NodeId,
         boot_epoch: u64,
         seq: u32,
-        wire: Vec<u8>,
+        wire: std::sync::Arc<[u8]>,
         rtt_ms: f64,
         now_raw_ns: i64,
     ) {
@@ -772,7 +772,11 @@ impl StructureDb {
     }
 
     /// Collects due retransmissions (`now_raw_ns >= next_retry_raw_ns`), capping retries at 5.
-    pub fn poll_retransmits(&mut self, now_raw_ns: i64, rtt_ms_for: impl Fn(NodeId) -> f64) -> Vec<(NodeId, Vec<u8>)> {
+    pub fn poll_retransmits(
+        &mut self,
+        now_raw_ns: i64,
+        rtt_ms_for: impl Fn(NodeId) -> f64,
+    ) -> Vec<(NodeId, std::sync::Arc<[u8]>)> {
         let mut out = Vec::new();
         let mut drop_keys = Vec::new();
         for (&(peer_id, origin), pa) in &mut self.pending_acks {
@@ -785,7 +789,7 @@ impl StructureDb {
                 let rto_ms = (2.0 * rtt_ms_for(peer_id).clamp(1.0, 2000.0) + 50.0) as i64;
                 let backoff_ms = rto_ms.saturating_mul(1i64 << (pa.retries.min(4) - 1));
                 pa.next_retry_raw_ns = now_raw_ns.saturating_add(backoff_ms.saturating_mul(1_000_000));
-                out.push((peer_id, pa.wire.clone()));
+                out.push((peer_id, std::sync::Arc::clone(&pa.wire)));
             }
         }
         for k in drop_keys {

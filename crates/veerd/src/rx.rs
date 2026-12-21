@@ -198,6 +198,7 @@ pub(crate) async fn handle_rx_frame(
                         false,
                     )
                     .await;
+                    let fwd_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(fwd.as_slice());
                     for adj in &ctx.cfg.probe.adjacencies {
                         if adj.peer_id != from_peer && adj.peer_id != sp.origin {
                             let rtt_ms = ctx
@@ -210,7 +211,7 @@ pub(crate) async fn handle_rx_frame(
                                 sp.origin,
                                 sp.boot_epoch,
                                 sp.seq,
-                                fwd.clone(),
+                                std::sync::Arc::clone(&fwd_arc),
                                 rtt_ms,
                                 rx_ns,
                             );

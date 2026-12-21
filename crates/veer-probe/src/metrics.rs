@@ -405,9 +405,14 @@ pub fn render_prometheus_scoped_with_capacity(
 }
 
 pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
-    let mut nodes = Vec::new();
-    let mut edges = Vec::new();
-    let mut cycles = Vec::new();
+    let (node_cap, edge_cap, cyc_cap) = snap
+        .solution
+        .as_ref()
+        .map(|s| (s.node_potentials_ms.len(), s.edges.len(), s.cycles.len()))
+        .unwrap_or((0, 0, 0));
+    let mut nodes = Vec::with_capacity(node_cap);
+    let mut edges = Vec::with_capacity(edge_cap);
+    let mut cycles = Vec::with_capacity(cyc_cap);
     let mut anchor_node = None;
     let mut negative_cycle = false;
     let mut gauge_inconsistency_ms = 0.0;
@@ -477,7 +482,13 @@ pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
         cycles,
         transports: snap.transports.clone(),
     };
-    serde_json::to_string(&g).unwrap_or_else(|_| "{}".to_string())
+    let est_bytes = edge_cap.saturating_mul(400).saturating_add(4096);
+    let mut buf = Vec::with_capacity(est_bytes);
+    if serde_json::to_writer(&mut buf, &g).is_ok() {
+        String::from_utf8(buf).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        "{}".to_string()
+    }
 }
 
 pub async fn serve_http(

@@ -2676,14 +2676,19 @@ pub(crate) fn run_agent(
                             .unwrap_or(TransportId::PRIMARY);
                         for tx_cfg in adj.resolved_transports() {
                             let key = (adj.peer_id, tx_cfg.id);
-                            let mtu_probing = mtu_states
-                                .get(&key)
-                                .is_some_and(|m| m.pending_ack || !m.verified);
+                            // Pin H17 during active MTU discovery/recovery search or after a missed
+                            // MTU probe, without resetting quiet hold timers on routine steady-state
+                            // periodic MTU keepalives once configured_mtu is already verified.
+                            let mtu_probing = mtu_states.get(&key).is_some_and(|m| {
+                                !m.verified
+                                    || m.effective_mtu < m.configured_mtu
+                                    || m.consecutive_misses > 0
+                            });
                             let (tx_loss_or_down, tx_excursion, peer_pin_req) =
                                 if let Some(st) = incoming.get_mut(&key) {
                                     (
                                         st.link_down || st.has_short_loss(),
-                                        st.current_excursion_abs_ns(p_now as i64) > 3_000_000,
+                                        st.is_h17_excursion_pinned(p_now as i64),
                                         st.peer_pin_requested,
                                     )
                                 } else {
@@ -3081,6 +3086,8 @@ pub(crate) fn run_agent(
                             mono_s,
                             now_ns,
                         ) {
+                            let s_wire_arc: std::sync::Arc<[u8]> =
+                                std::sync::Arc::from(s_wire.as_slice());
                             for adj in &cfg.probe.adjacencies {
                                 send_control_to_peer(
                                     cfg.probe.node_id,
@@ -3104,7 +3111,7 @@ pub(crate) fn run_agent(
                                     sp.origin,
                                     sp.boot_epoch,
                                     sp.seq,
-                                    s_wire.clone(),
+                                    std::sync::Arc::clone(&s_wire_arc),
                                     rtt_ms,
                                     now_ns,
                                 );
@@ -3118,7 +3125,9 @@ pub(crate) fn run_agent(
                             &mut lsa_seq,
                             base_lsa_caps,
                             mono_s,
-                            effective_lsa_class != LsaChangeClass::None,
+                            now_ms,
+                            &mut lsa_limiter,
+                            false,
                         );
                         if !m_wires.is_empty() {
                             // P2-6: Keep last_sent_entries fresh in V3 so RelayView local health stays current.

@@ -11,6 +11,7 @@ MODE="ci-smoke"
 CELLS_CSV=""
 OUT_DIR=""
 VEERD_BIN="${VEERD_BIN:-${REPO_ROOT}/target/release/veerd}"
+VEERD_V05_BIN="${VEERD_V05_BIN:-}"
 VEERCTL_BIN="${VEERCTL_BIN:-${REPO_ROOT}/target/release/veerctl}"
 MATRIX_PATH="${REPO_ROOT}/bench/scale/matrix.toml"
 HOST_TAG="linux-generic"
@@ -25,6 +26,7 @@ Usage: sudo $0 [OPTIONS]
   --cells <id1,id2,...>                   Explicit comma-separated cell IDs
   --out <dir>                             Output directory (required)
   --veerd <path>                          Path to veerd binary (default: \$VEERD_BIN)
+  --veerd-v05 <path>                      Optional real v0.5.0 veerd binary for MX-* mixed-epoch cells
   --veerctl <path>                        Path to veerctl binary (default: \$VEERCTL_BIN)
   --host-tag <tag>                        Generic host label stored in manifest.json
   --warm-s <sec>                          Override warm-up duration
@@ -39,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --cells) CELLS_CSV="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --veerd) VEERD_BIN="$2"; shift 2 ;;
+    --veerd-v05) VEERD_V05_BIN="$2"; shift 2 ;;
     --veerctl) VEERCTL_BIN="$2"; shift 2 ;;
     --host-tag) HOST_TAG="$2"; shift 2 ;;
     --warm-s) WARM_OVERRIDE="$2"; shift 2 ;;
@@ -63,6 +66,10 @@ for b in "$VEERD_BIN" "$VEERCTL_BIN"; do
     exit 1
   fi
 done
+if [[ -n "$VEERD_V05_BIN" && ! -x "$VEERD_V05_BIN" ]]; then
+  echo "ERROR: --veerd-v05 binary not executable: $VEERD_V05_BIN" >&2
+  exit 1
+fi
 for cmd in ip tc python3 curl prlimit; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: missing required command '$cmd'" >&2; exit 1; }
 done
@@ -216,27 +223,29 @@ print(tb, tp, rb, rp, sep=",")
 
 run_cell() {
   local cell_json="$1"
-  local cid topo n transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms
+  local cid topo n degree transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms id_mode wire_ep v05_n
   eval "$(python3 - "$cell_json" <<'PY'
 import json, shlex, sys
 c = json.loads(sys.argv[1])
 keys = [
-    ("cid", "id"), ("topo", "topology"), ("n", "nodes"), ("transports", "transports"),
-    ("relay_mode", "relay_mode"), ("loss_pct", "loss_pct"), ("warm_s", "warm_s"),
-    ("measure_s", "measure_s"), ("cut_s", "cut_duration_s"), ("local_only", "local_edges_only"),
-    ("rho", "relay_rho"), ("lsa_min", "lsa_min_interval_ms"), ("refresh_s", "lsa_full_refresh_s"),
-    ("lsa_ttl", "lsa_ttl_s"), ("probe_ms", "probe_interval_ms"), ("mtu_s", "mtu_interval_s"),
-    ("delay_ms", "netem_delay_ms"),
+    ("cid", "id", ""), ("topo", "topology", ""), ("n", "nodes", 0), ("degree", "degree", 0),
+    ("transports", "transports", 1),
+    ("relay_mode", "relay_mode", "demand"), ("loss_pct", "loss_pct", 0.0), ("warm_s", "warm_s", 25),
+    ("measure_s", "measure_s", 45), ("cut_s", "cut_duration_s", 0), ("local_only", "local_edges_only", False),
+    ("rho", "relay_rho", 2), ("lsa_min", "lsa_min_interval_ms", 2000), ("refresh_s", "lsa_full_refresh_s", 4),
+    ("lsa_ttl", "lsa_ttl_s", 10), ("probe_ms", "probe_interval_ms", 100), ("mtu_s", "mtu_interval_s", 60),
+    ("delay_ms", "netem_delay_ms", 5), ("id_mode", "identity_mode", "off"), ("wire_ep", "wire_epoch", "v2"),
+    ("v05_n", "v05_nodes", 0),
 ]
-for var, k in keys:
-    v = c.get(k, 0)
+for var, k, default in keys:
+    v = c.get(k, default)
     if isinstance(v, bool):
         v = "true" if v else "false"
     print(f"{var}={shlex.quote(str(v))}")
 PY
 )"
 
-  echo "=== Running cell ${cid} (topo=${topo} N=${n} T=${transports} mode=${relay_mode} loss=${loss_pct}% warm=${warm_s}s meas=${measure_s}s) ==="
+  echo "=== Running cell ${cid} (topo=${topo} N=${n} d=${degree:-full} T=${transports} mode=${relay_mode} id=${id_mode}/${wire_ep} loss=${loss_pct}% warm=${warm_s}s meas=${measure_s}s) ==="
   cleanup_cell
 
   local cdir="${OUT_DIR}/cells/${cid}"
@@ -248,10 +257,45 @@ PY
   local cfg_dir="${WORK_TMP}/cfg_${cid}"
   mkdir -p "$cfg_dir"
 
+  local v06_count=$((n - v05_n))
+  local admin_pk=""
+  if [[ "$id_mode" != "off" ]]; then
+    local admin_out
+    admin_out="$("$VEERCTL_BIN" mesh keygen --out "${cfg_dir}/admin.key")"
+    admin_pk="$(printf '%s\n' "$admin_out" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
+    {
+      echo "generation = 1"
+      echo 'admin_sig = ""'
+      echo ""
+    } > "${cfg_dir}/registry.unsigned.toml"
+    for i in $(seq 1 "$n"); do
+      local n_out n_pk role_str
+      n_out="$("$VEERCTL_BIN" mesh keygen --out "${cfg_dir}/n${i}.key")"
+      n_pk="$(printf '%s\n' "$n_out" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
+      if (( i <= v06_count )); then
+        role_str='["node"]'
+      else
+        role_str='["legacy-v2"]'
+      fi
+      cat >> "${cfg_dir}/registry.unsigned.toml" <<EOF
+[[nodes]]
+node_id = ${i}
+ed25519_pk = "${n_pk}"
+roles = ${role_str}
+revoked = false
+
+EOF
+    done
+    "$VEERCTL_BIN" mesh sign-registry \
+      --admin-key "${cfg_dir}/admin.key" \
+      --in "${cfg_dir}/registry.unsigned.toml" \
+      --out "${cfg_dir}/registry.toml"
+  fi
+
   # -------------------------------------------------------------------------
   # Build ephemeral isolated netns topology (ZERO root-netns mutation!)
   # -------------------------------------------------------------------------
-  if [[ "$topo" == "hub" || "$topo" == "cut" ]]; then
+  if [[ "$topo" == "hub" || "$topo" == "cut" || "$topo" == "mx-epoch" ]]; then
     ip netns add srv6-lab-sc-hub
     ip -n srv6-lab-sc-hub link set lo up
     ip -n srv6-lab-sc-hub link add br0 type bridge stp_state 0 mcast_snooping 0
@@ -268,17 +312,29 @@ PY
       ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.lab0.disable_ipv6=1
       ip -n "$ns" link set lab0 address "$mac" mtu 1420 up
 
-      {
-        for j in $(seq 1 "$n"); do
-          [[ "$i" -eq "$j" ]] && continue
-          echo "addr add 10.${i}.${j}.1/32 dev lab0"
-        done
-        echo "route replace 10.0.0.0/8 dev lab0"
-        for j in $(seq 1 "$n"); do
-          [[ "$i" -eq "$j" ]] && continue
-          printf 'neigh replace 10.%d.%d.1 lladdr 02:56:00:00:00:%02x dev lab0 nud permanent\n' "$j" "$i" "$j"
-        done
-      } | ip -n "$ns" -batch -
+      python3 - "$i" "$n" "$degree" <<'PY' | ip -n "$ns" -batch -
+import sys
+i, n, deg = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+if deg <= 0 or deg >= n - 1:
+    peers = [j for j in range(1, n + 1) if j != i]
+else:
+    # Deterministic symmetric circulant regular graph (diameter <= 3 for N=100, d=10).
+    base_offsets = [1, 2, 5, 17, 37, 11, 23, 31, 41, 47]
+    half = deg // 2
+    pset = set()
+    for off in base_offsets[:half]:
+        pset.add(((i - 1 + off) % n) + 1)
+        pset.add(((i - 1 - off) % n) + 1)
+    if deg % 2 == 1 and n % 2 == 0:
+        pset.add(((i - 1 + n // 2) % n) + 1)
+    pset.discard(i)
+    peers = sorted(pset)
+for j in peers:
+    print(f"addr add 10.{i}.{j}.1/32 dev lab0")
+print("route replace 10.0.0.0/8 dev lab0")
+for j in peers:
+    print(f"neigh replace 10.{j}.{i}.1 lladdr 02:56:00:00:00:{j:02x} dev lab0 nud permanent")
+PY
 
       if [[ "$loss_pct" != "0" && "$loss_pct" != "0.0" ]]; then
         tc -n srv6-lab-sc-hub qdisc replace dev "vh${i}" root netem delay "${delay_ms}ms" loss "${loss_pct}%"
@@ -287,10 +343,25 @@ PY
       fi
     done
 
-    python3 - "$cfg_dir" "$n" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" "$local_only" <<'PY'
+    python3 - "$cfg_dir" "$n" "$degree" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" "$local_only" "$id_mode" "$wire_ep" "$admin_pk" "$v06_count" <<'PY'
 import os, sys
-cfg_dir, n, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s, local_only = sys.argv[1:12]
+cfg_dir, n, deg, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s, local_only, id_mode, wire_ep, admin_pk, v06_count = sys.argv[1:17]
 n = int(n)
+deg = int(deg)
+v06_count = int(v06_count)
+def peers_for(i):
+    if deg <= 0 or deg >= n - 1:
+        return [j for j in range(1, n + 1) if j != i]
+    base_offsets = [1, 2, 5, 17, 37, 11, 23, 31, 41, 47]
+    half = deg // 2
+    pset = set()
+    for off in base_offsets[:half]:
+        pset.add(((i - 1 + off) % n) + 1)
+        pset.add(((i - 1 - off) % n) + 1)
+    if deg % 2 == 1 and n % 2 == 0:
+        pset.add(((i - 1 + n // 2) % n) + 1)
+    pset.discard(i)
+    return sorted(pset)
 for i in range(1, n + 1):
     lines = [
         'execution_mode = "observe"',
@@ -303,6 +374,18 @@ for i in range(1, n + 1):
         f'relay_mode = "{relay_mode}"',
         f'relay_rho = {rho}',
         '',
+    ]
+    if id_mode != "off" and i <= v06_count:
+        lines += [
+            '[identity]',
+            f'mode = "{id_mode}"',
+            f'node_key_path = "{cfg_dir}/n{i}.key"',
+            f'registry_path = "{cfg_dir}/registry.toml"',
+            f'mesh_admin_pk = "{admin_pk}"',
+            f'wire_epoch = "{wire_ep}"',
+            '',
+        ]
+    lines += [
         '[probe]',
         f'node_id = {i}',
         f'node_name = "n{i}"',
@@ -317,9 +400,7 @@ for i in range(1, n + 1):
         'flood_evict_after_s = 3600',
         '',
     ]
-    for j in range(1, n + 1):
-        if i == j:
-            continue
+    for j in peers_for(i):
         lines += [
             '[[probe.adjacencies]]',
             f'peer_id = {j}',
@@ -552,15 +633,23 @@ PY
   fi
 
   # -------------------------------------------------------------------------
-  # Launch N veerd daemons under prlimit --nofile=256
+  # Launch N veerd daemons under prlimit --nofile=256 (stagger N >= 50 to avoid
+  # artificial synchronized t=0 thundering herd on single-host bridge).
   # -------------------------------------------------------------------------
   for i in $(seq 1 "$n"); do
-    prlimit --nofile=256 "$VEERD_BIN" --config "${cfg_dir}/n${i}.toml" >"${cfg_dir}/n${i}.log" 2>&1 &
+    local bin_i="$VEERD_BIN"
+    if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" && -n "$VEERD_V05_BIN" ]]; then
+      bin_i="$VEERD_V05_BIN"
+    fi
+    prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >"${cfg_dir}/n${i}.log" 2>&1 &
     PIDS+=("$!")
+    if (( n >= 50 )); then
+      sleep 0.05
+    fi
   done
 
   local ready=0
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 60); do
     ready=1
     for i in $(seq 1 "$n"); do
       if ! curl -sf --max-time 1 "http://127.0.0.1:$((19300 + i))/metrics" >/dev/null 2>&1; then
@@ -600,7 +689,7 @@ def read_netdev(i: int):
     ns = f"srv6-lab-sc-n{i}"
     raw = subprocess.check_output(["ip", "-n", ns, "-s", "-j", "link", "show"], text=True)
     devs = json.loads(raw)
-    if topo in ("hub", "cut"):
+    if topo in ("hub", "cut", "mx-epoch"):
         d = next(x for x in devs if x["ifname"] == "lab0")
         s = d["stats64"]
         return (s["tx"]["bytes"], s["tx"]["packets"], s["rx"]["bytes"], s["rx"]["packets"], 0, 0)
@@ -627,18 +716,18 @@ def read_netdev(i: int):
 def snap_node(i: int):
     url_m = f"http://127.0.0.1:{19300 + i}/metrics"
     url_g = f"http://127.0.0.1:{19300 + i}/v1/graph"
-    prom = urllib.request.urlopen(url_m, timeout=2).read().decode("utf-8")
+    prom = urllib.request.urlopen(url_m, timeout=10).read().decode("utf-8")
     hb0 = read_hb(prom)
-    deadline = time.monotonic() + 1.3
+    deadline = time.monotonic() + 1.5
     while time.monotonic() < deadline:
         time.sleep(0.005)
-        cand = urllib.request.urlopen(url_m, timeout=2).read().decode("utf-8")
+        cand = urllib.request.urlopen(url_m, timeout=10).read().decode("utf-8")
         hb1 = read_hb(cand)
         if hb1 > hb0:
             prom = cand
             break
     stats = read_netdev(i)
-    graph = urllib.request.urlopen(url_g, timeout=2).read()
+    graph = urllib.request.urlopen(url_g, timeout=10).read()
     with open(f"{cdir}/raw/{phase}_n{i}.prom", "w", encoding="utf-8") as f:
         f.write(prom)
     with open(f"{cdir}/raw/{phase}_n{i}.graph.json", "wb") as f:
@@ -714,6 +803,154 @@ open(out_path, "w").write(json.dumps({
 PY
     ip netns exec srv6-lab-sc-n2 nft delete table ip veercut 2>/dev/null || true
     sleep 5
+  elif [[ "$topo" == "mx-epoch" ]]; then
+    # Phase 1 already waited warm_s > 3 * lsa_ttl_s and snapped t0; verify mixed v2 stability,
+    # then stop v0.5 nodes for Phase 2 (upgrade to veer/v3), then restart v0.5 nodes for Phase 3 (revert to v2).
+    local p1_json
+    p1_json="$(python3 - "$n" "$v06_count" <<'PY'
+import json, re, sys, urllib.request
+n, v06 = int(sys.argv[1]), int(sys.argv[2])
+all_v2 = True
+min_edges = 10**9
+for i in range(1, n + 1):
+    g = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/v1/graph", timeout=2).read())
+    min_edges = min(min_edges, len(g.get("edges", [])))
+    if i <= v06:
+        m = urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/metrics", timeout=2).read().decode()
+        v2 = re.search(r'^te_wire_epoch\{epoch="v2"\}\s+(\S+)', m, re.M)
+        v3 = re.search(r'^te_wire_epoch\{epoch="v3"\}\s+(\S+)', m, re.M)
+        if not (v2 and v2.group(1) == "1" and v3 and v3.group(1) == "0"):
+            all_v2 = False
+print(json.dumps({"phase1_all_v2": all_v2, "phase1_min_edges": min_edges, "phase1_graph_complete": min_edges >= n * (n - 1)}))
+PY
+)"
+    echo "  [MX] Phase 1: ${p1_json}"
+
+    for i in $(seq $((v06_count + 1)) "$n"); do
+      local pid="${PIDS[$((i - 1))]}"
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      PIDS[$((i - 1))]=""
+    done
+
+    local p2_json
+    p2_json="$(python3 - "$v06_count" "$lsa_ttl" <<'PY'
+import json, re, sys, time, urllib.request
+v06, lsa_ttl = int(sys.argv[1]), int(sys.argv[2])
+t0 = time.monotonic()
+deadline = t0 + lsa_ttl * 4 + 18
+all_v3 = False
+upgrade_s = None
+while time.monotonic() < deadline:
+    ok_all = True
+    for i in range(1, v06 + 1):
+        m = urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/metrics", timeout=2).read().decode()
+        v3 = re.search(r'^te_wire_epoch\{epoch="v3"\}\s+(\S+)', m, re.M)
+        if not (v3 and v3.group(1) == "1"):
+            ok_all = False
+            break
+    if ok_all:
+        all_v3 = True
+        upgrade_s = round(time.monotonic() - t0, 2)
+        break
+    time.sleep(0.5)
+time.sleep(5.0)
+verify_ok = 0
+bad_sig = 0
+min_edges = 10**9
+for i in range(1, v06 + 1):
+    m = urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/metrics", timeout=2).read().decode()
+    okm = re.search(r'^te_identity_verify_total\{result="ok"\}\s+(\d+)', m, re.M)
+    bsm = re.search(r'^te_identity_verify_total\{result="bad_sig"\}\s+(\d+)', m, re.M)
+    if okm: verify_ok += int(okm.group(1))
+    if bsm: bad_sig += int(bsm.group(1))
+    g = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/v1/graph", timeout=2).read())
+    min_edges = min(min_edges, len(g.get("edges", [])))
+print(json.dumps({
+    "phase2_all_v3": all_v3,
+    "phase2_upgrade_s": upgrade_s,
+    "phase2_verify_ok": verify_ok,
+    "phase2_bad_sig": bad_sig,
+    "phase2_min_edges": min_edges,
+    "phase2_graph_complete": min_edges >= v06 * (v06 - 1),
+}))
+PY
+)"
+    echo "  [MX] Phase 2: ${p2_json}"
+
+    local rejoin_start_ms
+    rejoin_start_ms="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
+    for i in $(seq $((v06_count + 1)) "$n"); do
+      local bin_i="$VEERD_BIN"
+      if [[ -n "$VEERD_V05_BIN" ]]; then
+        bin_i="$VEERD_V05_BIN"
+      fi
+      prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >>"${cfg_dir}/n${i}.log" 2>&1 &
+      PIDS[$((i - 1))]="$!"
+    done
+
+    local used_real_v05="false"
+    local v05_ver="compat-identity-off"
+    if [[ -n "$VEERD_V05_BIN" ]]; then
+      used_real_v05="true"
+      v05_ver="$("$VEERD_V05_BIN" --version 2>/dev/null || echo unknown)"
+    fi
+
+    python3 - "$n" "$v06_count" "$rejoin_start_ms" "$p1_json" "$p2_json" "$used_real_v05" "$v05_ver" "${cdir}/mx_trace.json" <<'PY'
+import json, re, sys, time, urllib.request
+n, v06, start_ms = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+p1 = json.loads(sys.argv[4])
+p2 = json.loads(sys.argv[5])
+used_real = sys.argv[6] == "true"
+v05_ver = sys.argv[7]
+out_path = sys.argv[8]
+deadline = time.monotonic() + 18.0
+reverted = False
+revert_ms = None
+while time.monotonic() < deadline:
+    ok_all = True
+    for i in range(1, v06 + 1):
+        m = urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/metrics", timeout=1).read().decode()
+        v2 = re.search(r'^te_wire_epoch\{epoch="v2"\}\s+(\S+)', m, re.M)
+        v3 = re.search(r'^te_wire_epoch\{epoch="v3"\}\s+(\S+)', m, re.M)
+        if not (v2 and v2.group(1) == "1" and v3 and v3.group(1) == "0"):
+            ok_all = False
+            break
+    if ok_all:
+        reverted = True
+        revert_ms = int(time.monotonic() * 1000) - start_ms
+        break
+    time.sleep(0.1)
+conv_deadline = time.monotonic() + 12.0
+min_edges = 0
+while time.monotonic() < conv_deadline:
+    min_edges = 10**9
+    ok_g = True
+    for i in range(1, n + 1):
+        try:
+            g = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{19300 + i}/v1/graph", timeout=1).read())
+            min_edges = min(min_edges, len(g.get("edges", [])))
+        except Exception:
+            ok_g = False
+            min_edges = 0
+            break
+    if ok_g and min_edges >= n * (n - 1):
+        break
+    time.sleep(0.25)
+trace = {}
+trace.update(p1)
+trace.update(p2)
+trace.update({
+    "phase3_reverted_v2": reverted,
+    "phase3_revert_ms": revert_ms,
+    "phase3_min_edges": min_edges,
+    "phase3_graph_complete": min_edges >= n * (n - 1),
+    "used_real_v05_binary": used_real,
+    "v05_version": v05_ver,
+})
+open(out_path, "w").write(json.dumps(trace, indent=2) + "\n")
+print("  [MX] Phase 3:", json.dumps(trace))
+PY
   else
     local elapsed=0
     while (( elapsed < measure_s )); do
