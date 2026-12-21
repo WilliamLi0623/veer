@@ -119,6 +119,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.p.metrics": "대역 외 HTTP API 및 Prometheus 바인드 주소 (쓰기 API 활성 시 루프백 필수).",
   "cfg.p.psk": "노드별 BLAKE3 키를 파생하는 64자 16진수 공유 비밀키.",
   "cfg.p.int": "단방향 프로브 간격(ms) 및 이진 탐색 MTU 프로브 간격(초).",
+  "cfg.p.dscp": "제어 평면 UDP DSCP 표시(<code>0–63</code>, 기본 <code>48</code> = CS6 및 Linux <code>SO_PRIORITY=6</code>, <code>0</code>은 비활성). 업링크 포화 시 프로브와 LSA를 우선 큐잉합니다.",
   "cfg.p.lsa": "이웃 LSA 플러딩 간격 및 만료 TTL(초).",
   "cfg.p.scale": "Flood DB 상한 계산용 선택 규모 힌트(<code>2–256</code>)와 만료된 재생 기록을 정리하는 단조 시계 무음 창(초, <code>0</code>은 비활성).",
   "cfg.p.ewma": "단방향 지연 EWMA 기준선 평활 계수.",

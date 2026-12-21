@@ -71,6 +71,7 @@ pub(crate) fn residual_capacity_mbps(
 pub(crate) struct EdgeTransportAdjustment {
     pub(crate) delta_ms: f64,
     pub(crate) jitter_ms: f64,
+    pub(crate) loss_short: f64,
     pub(crate) loss_long: f64,
 }
 
@@ -863,6 +864,7 @@ impl EdgeTransportDb {
                         EdgeTransportAdjustment {
                             delta_ms: m.delta_ns_vs_ref as f64 / 1_000_000.0,
                             jitter_ms: m.jitter_us as f64 / 1000.0,
+                            loss_short: m.loss_short_ppm as f64 / 1_000_000.0,
                             loss_long: m.loss_long_ppm as f64 / 1_000_000.0,
                         },
                     );
@@ -881,6 +883,7 @@ impl EdgeTransportDb {
                         EdgeTransportAdjustment {
                             delta_ms: m.delta_ns_vs_ref as f64 / 1_000_000.0,
                             jitter_ms: m.jitter_us as f64 / 1000.0,
+                            loss_short: m.loss_short_ppm as f64 / 1_000_000.0,
                             loss_long: m.loss_long_ppm as f64 / 1_000_000.0,
                         },
                     );

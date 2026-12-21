@@ -853,6 +853,11 @@ impl IncomingEdgeStats {
         self.last_raw_offset_ns
     }
 
+    #[inline]
+    pub fn loss_short(&self) -> f64 {
+        self.loss.short_ratio()
+    }
+
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
     /// epoch/replay/baseline state intact.

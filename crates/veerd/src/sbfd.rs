@@ -395,6 +395,7 @@ pub fn open_sbfd_shared_tx_in_netns(
     ns: &veer_common::NetnsHandle,
     vrf_name: &str,
     src_ip: Ipv4Addr,
+    probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
     let vrf = vrf_name.to_string();
     ns.run(move || -> Result<std::net::UdpSocket, String> {
@@ -410,6 +411,7 @@ pub fn open_sbfd_shared_tx_in_netns(
             return Err(format!("SO_BINDTODEVICE({vrf}) failed: {}", std::io::Error::last_os_error()));
         }
         let _ = enable_so_timestampns(s.as_raw_fd());
+        veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
         s.bind(&SocketAddr::V4(SocketAddrV4::new(src_ip, 0)).into())
             .map_err(|e| format!("sbfd shared tx bind({src_ip}:0) failed: {e}"))?;
         Ok(s.into())
@@ -476,6 +478,7 @@ pub fn open_sbfd_reflector_in_netns(
     vrf_name: &str,
     bind_ip: Ipv4Addr,
     port: u16,
+    probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
     let vrf = vrf_name.to_string();
     ns.run(move || -> Result<std::net::UdpSocket, String> {
@@ -500,6 +503,7 @@ pub fn open_sbfd_reflector_in_netns(
                 std::io::Error::last_os_error()
             ));
         }
+        veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
         s.bind(&SocketAddr::V4(SocketAddrV4::new(bind_ip, port)).into())
             .map_err(|e| format!("sbfd bind({bind_ip}:{port}) failed: {e}"))?;
         Ok(s.into())
@@ -514,6 +518,7 @@ pub fn open_sbfd_tx_pair_in_netns(
     src_ip: Ipv4Addr,
     primary_mark: u32,
     backup_mark: u32,
+    probe_dscp: u8,
 ) -> Result<(std::net::UdpSocket, std::net::UdpSocket), String> {
     let vrf = vrf_name.to_string();
     ns.run(move || -> Result<_, String> {
@@ -555,6 +560,7 @@ pub fn open_sbfd_tx_pair_in_netns(
                 ));
             }
             let _ = enable_so_timestampns(s.as_raw_fd());
+            veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
             // CRITICAL (Mythos C2): bind explicitly to overlay source IP inside VRF!
             s.bind(&SocketAddr::V4(SocketAddrV4::new(src_ip, 0)).into())
                 .map_err(|e| format!("sbfd tx bind({src_ip}:0) failed: {e}"))?;
@@ -593,6 +599,7 @@ pub fn open_sbfd_shared_tx_in_netns(
     _ns: &veer_common::NetnsHandle,
     _vrf_name: &str,
     _src_ip: Ipv4Addr,
+    _probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -607,6 +614,7 @@ pub fn open_sbfd_reflector_in_netns(
     _vrf_name: &str,
     _bind_ip: Ipv4Addr,
     _port: u16,
+    _probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -622,6 +630,7 @@ pub fn open_sbfd_tx_pair_in_netns(
     _src_ip: Ipv4Addr,
     _primary_mark: u32,
     _backup_mark: u32,
+    _probe_dscp: u8,
 ) -> Result<(std::net::UdpSocket, std::net::UdpSocket), String> {
     let s1 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s1.set_nonblocking(true).map_err(|e| e.to_string())?;

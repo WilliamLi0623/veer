@@ -297,10 +297,28 @@ pub(crate) async fn handle_rx_frame(
                     }
                 // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
                 // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
+                // Under shared-fate local uplink congestion, suppress immediate urgent failover on
+                // remote probe-timeout `LSA_FLAG_LINK_DOWN` for `(my_id -> origin)` (carrier
+                // `LSA_FLAG_IFACE_DOWN` still fails over immediately).
+                let my_id = ctx.cfg.probe.node_id;
                 let mut down_edges = BTreeSet::new();
                 for e in &lsa.entries {
                     if (e.flags & LSA_FLAG_LINK_DOWN) != 0 {
-                        down_edges.insert(EdgeKey::new(e.peer_id, lsa.origin));
+                        let is_local_probe_timeout =
+                            e.peer_id == my_id && (e.flags & LSA_FLAG_IFACE_DOWN) == 0;
+                        let suppress = is_local_probe_timeout
+                            && crate::compute::detect_local_uplink_congestion_live(
+                                my_id,
+                                &ctx.cfg.probe.adjacencies,
+                                ctx.lsa_db,
+                                ctx.incoming,
+                                ctx.prev_down_peers,
+                                ctx.silent_down_peers,
+                                Some(lsa.origin),
+                            );
+                        if !suppress {
+                            down_edges.insert(EdgeKey::new(e.peer_id, lsa.origin));
+                        }
                     }
                     if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
                         down_edges.insert(EdgeKey::new(lsa.origin, e.peer_id));

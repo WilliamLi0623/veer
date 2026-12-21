@@ -216,14 +216,19 @@ impl LsaDb {
         None
     }
 
-    /// Returns the previously stored `EdgeLsaEntry::flags` for `(origin, peer_id)`, if live.
-    pub fn prev_entry_flags(&self, origin: NodeId, peer_id: NodeId) -> Option<u16> {
+    /// Returns the previously stored `EdgeLsaEntry` for `(origin, peer_id)`, if live.
+    pub fn latest_entry(&self, origin: NodeId, peer_id: NodeId) -> Option<&veer_common::EdgeLsaEntry> {
         for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
             if let Some(e) = stored.packet.entries.iter().find(|e| e.peer_id == peer_id) {
-                return Some(e.flags);
+                return Some(e);
             }
         }
         None
+    }
+
+    /// Returns the previously stored `EdgeLsaEntry::flags` for `(origin, peer_id)`, if live.
+    pub fn prev_entry_flags(&self, origin: NodeId, peer_id: NodeId) -> Option<u16> {
+        self.latest_entry(origin, peer_id).map(|e| e.flags)
     }
 
     pub fn current_epoch(&self, node: NodeId) -> Option<u64> {
