@@ -284,3 +284,78 @@ loss_pct = 0.0
 warm_s = 25
 measure_s = 45
 local_edges_only = false
+
+# ---------------------------------------------------------------------------
+# v0.6.0 Regime A, Identity Enforce, Adaptive Probing (H17), N=100, and MX-N10
+# ---------------------------------------------------------------------------
+[[cells]]
+id = "S-N50-demand-L0.5-v3-enforce"
+suite = ["standalone", "v06-scale"]
+topology = "hub"
+nodes = 50
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 50
+measure_s = 60
+local_edges_only = true
+identity_mode = "enforce"
+wire_epoch = "auto"
+
+[[cells]]
+id = "S-N32-demand-L0-adaptive"
+suite = ["standalone", "v06-scale"]
+topology = "hub"
+nodes = 32
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 230
+measure_s = 60
+local_edges_only = true
+identity_mode = "enforce"
+wire_epoch = "auto"
+
+[[cells]]
+id = "S-N100-d10-demand-L0.5"
+suite = ["standalone", "v06-scale"]
+topology = "hub"
+nodes = 100
+degree = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 35
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "S-N100-d10-demand-L0.5-v3-enforce"
+suite = ["standalone", "v06-scale"]
+topology = "hub"
+nodes = 100
+degree = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 50
+measure_s = 60
+local_edges_only = true
+identity_mode = "enforce"
+wire_epoch = "auto"
+
+[[cells]]
+id = "MX-N10"
+suite = ["standalone", "v06-scale"]
+topology = "mx-epoch"
+nodes = 10
+v05_nodes = 5
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+lsa_ttl_s = 6
+warm_s = 24
+measure_s = 30
+local_edges_only = false
+identity_mode = "enforce"
+wire_epoch = "auto"

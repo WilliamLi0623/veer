@@ -428,11 +428,16 @@ pub fn decode_v3_legacy_payload(hdr: &V3Header, payload: &[u8]) -> Result<Packet
             }
         }
         Packet::EdgeLsa(p) => {
-            if p.origin != hdr.node_id || p.boot_epoch != hdr.boot_epoch {
+            if p.origin != hdr.node_id
+                || p.boot_epoch != hdr.boot_epoch
+                || (p.lsa_seq as u32) != hdr.seq
+                || (p.frag_idx & 0x0f) != hdr.frag_idx()
+                || (p.frag_cnt & 0x0f) != hdr.frag_cnt()
+            {
                 return Err(WireError::BadAuth);
             }
             p.ttl = hdr.ttl;
-            p.caps = (hdr.caps16 & 0x00ff) as u8;
+            p.caps = (hdr.caps16 & 0x000f) as u8;
         }
         Packet::FlexAlgo(p) => {
             if p.origin != hdr.node_id || p.boot_epoch != hdr.boot_epoch {

@@ -1,4 +1,4 @@
-# veerd v0.5.0 configuration template (telemetry + CSPF + multi-transport + demand relay + pluggable DataplaneBackend).
+# veerd v0.6.0 configuration template (telemetry + CSPF + multi-transport + demand relay + veer/v3 Regime A + pluggable DataplaneBackend).
 # Preferred: generate a starter config with `sudo veerctl init --out /etc/veer/veerd.toml`.
 # Or copy this template to /etc/veer/veerd.toml (chmod 600) on each node.
 # Recommended staged rollout: execution_mode = "observe" -> "simulate" (`veerctl plan`) -> "apply".

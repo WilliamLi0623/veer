@@ -58,7 +58,7 @@ pub fn generate_node_key(out_path: &Path) -> Result<(String, String), String> {
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).map_err(|e| format!("OS CSPRNG failed: {e}"))?;
     let id = NodeIdentity::from_seed(seed)?;
-    let seed_hex = format!("{}\n", encode_hex(&seed));
+    let mut seed_hex = format!("{}\n", encode_hex(&seed));
     seed.fill(0);
 
     if let Some(parent) = out_path.parent() {
@@ -78,8 +78,14 @@ pub fn generate_node_key(out_path: &Path) -> Result<(String, String), String> {
     let mut f = opts
         .open(out_path)
         .map_err(|e| format!("create key file {}: {e}", out_path.display()))?;
-    f.write_all(seed_hex.as_bytes())
-        .map_err(|e| format!("write key file {}: {e}", out_path.display()))?;
+    let wres = f.write_all(seed_hex.as_bytes());
+    // Best-effort zeroize heap copy of seed hex (P2-15).
+    unsafe {
+        for b in seed_hex.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    wres.map_err(|e| format!("write key file {}: {e}", out_path.display()))?;
     f.sync_all()
         .map_err(|e| format!("sync key file {}: {e}", out_path.display()))?;
 
@@ -200,6 +206,21 @@ pub struct MeshValidateReport {
     pub findings: Vec<MeshCheckFinding>,
 }
 
+/// Strict identifier guard preventing TOML injection or filename collisions (`P2-12`).
+fn is_safe_ident(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_toml_value(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']'))
+}
+
 fn render_node_toml_fragment(mesh: &MeshSpec, node: &MeshNodeSpec, psk_placeholder: &str) -> String {
     let mut s = format!(
         "execution_mode = \"observe\"\ndefault_backend = \"srv6-usid\"\nroute_proto = {}\nvrf_name = \"vrf-c10\"\nsr_dev = \"sr0\"\nusid_prefix = \"{}\"\nfull_prefix = \"{}\"\nservice_func = {}\n\n[probe]\nnode_id = {}\nnode_name = \"{}\"\nnetns = \"{}\"\nprobe_port = {}\nprobe_bind = \"0.0.0.0\"\nmetrics_bind = \"{}\"\npsk_hex = \"{}\"\nmax_nodes = {}\n\n[identity]\nmode = \"{}\"\nnode_key_path = \"/etc/veer/node.key\"\nregistry_path = \"/etc/veer/registry.toml\"\nmesh_admin_pk = \"{}\"\nwire_epoch = \"{}\"\n",
@@ -296,12 +317,31 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         );
     }
 
+    if !is_safe_ident(&mesh.netns, 32)
+        || !is_safe_toml_value(&mesh.usid_prefix, 32)
+        || !is_safe_toml_value(&mesh.full_prefix, 32)
+    {
+        push(
+            "mesh_idents",
+            "fail",
+            "netns/usid_prefix/full_prefix contain unsafe or disallowed characters".into(),
+        );
+    }
+
     // 3. NodeId uniqueness, zones (F1/A1), and key uniqueness
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
     let mut seen_pks = BTreeSet::new();
     let mut node_ok = true;
     for n in &mesh.nodes {
+        if !is_safe_ident(&n.node_name, 32) || !is_safe_toml_value(&n.metrics_bind, 64) {
+            push(
+                "node_ident",
+                "fail",
+                format!("node {} has invalid node_name or metrics_bind characters", n.node_id),
+            );
+            node_ok = false;
+        }
         if NodeId::new(n.node_id).is_err() {
             push("node_id", "fail", format!("invalid node_id {}", n.node_id));
             node_ok = false;
@@ -358,6 +398,10 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
     let mut seen_pairs = BTreeSet::new();
     let mut links_ok = true;
     for l in &mesh.links {
+        if !is_safe_ident(&l.iface_a, 15) || !is_safe_ident(&l.iface_b, 15) {
+            push("link_iface", "fail", format!("link {}<->{} has invalid iface name", l.a, l.b));
+            links_ok = false;
+        }
         if l.a == l.b || !seen_ids.contains(&l.a) || !seen_ids.contains(&l.b) {
             push("link_endpoints", "fail", format!("invalid link endpoints {} <-> {}", l.a, l.b));
             links_ok = false;
@@ -622,17 +666,17 @@ pub fn render_mesh(mesh: &MeshSpec, admin_key_path: &Path, out_dir: &Path) -> Re
         .map_err(|e| format!("write registry.toml: {e}"))?;
 
     let mut written = 1usize;
+    let mut written_names = BTreeSet::new();
     for n in &mesh.nodes {
         if n.revoked {
             continue;
         }
-        let safe_name: String = n
-            .node_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if safe_name.is_empty() {
-            return Err(format!("node {} has empty sanitized node_name", n.node_id));
+        if !is_safe_ident(&n.node_name, 32) {
+            return Err(format!("node {} has unsafe node_name '{}'", n.node_id, n.node_name));
+        }
+        let safe_name = n.node_name.clone();
+        if !written_names.insert(safe_name.clone()) {
+            return Err(format!("duplicate rendered filename for node_name '{safe_name}'"));
         }
         let body = render_node_toml_fragment(mesh, n, "<64_HEX_CHAR_PSK>");
         if !raw_admin_secret.is_empty() && body.to_ascii_lowercase().contains(&raw_admin_secret) {

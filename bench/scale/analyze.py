@@ -49,6 +49,9 @@ def run_veerctl_estimate(veerctl: str, cell: dict) -> dict:
         "--underlay", "ipv4",
         "--json",
     ]
+    deg = int(cell.get("degree", 0))
+    if deg > 0:
+        cmd.extend(["--degree", str(deg)])
     if cell.get("local_edges_only"):
         cmd.append("--local-edges-only")
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -64,7 +67,8 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     timing = json.loads((cdir / "timing.json").read_text())
     dur = max(float(timing["duration_s"]), 0.001)
     n = int(cell["nodes"])
-    d = n - 1
+    deg_cfg = int(cell.get("degree", 0))
+    d = deg_cfg if (deg_cfg > 0 and deg_cfg < n - 1) else (n - 1)
     topo = cell["topology"]
 
     # Netdev deltas per node
@@ -108,6 +112,14 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     graph_complete = True
     wg_outer_measured_bytes = 0
     wg_outer_predicted_bytes = 0
+    id_mode = cell.get("identity_mode", "off")
+    wire_ep = cell.get("wire_epoch", "v2")
+    is_v3_cell = id_mode != "off" and wire_ep == "auto" and topo != "mx-epoch"
+    v3_epoch_active = True
+    verify_ok_delta = 0
+    verify_bad_sig_total = 0
+    verify_cpu_pct_max = 0.0
+    false_link_down_total = 0
 
     for i in range(1, n + 1):
         p0_txt = (cdir / "raw" / f"t0_n{i}.prom").read_text()
@@ -122,18 +134,37 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
 
         g0 = json.loads((cdir / "raw" / f"t0_n{i}.graph.json").read_text())
         g1 = json.loads((cdir / "raw" / f"t1_n{i}.graph.json").read_text())
-        if topo != "cut":
-            min_edges = n * (n - 1)
+        if topo not in ("cut", "mx-epoch"):
+            min_edges = n * d
             if len(g0.get("edges", [])) < min_edges or len(g1.get("edges", [])) < min_edges:
                 graph_complete = False
+        if cell.get("loss_pct", 0.0) == 0.0 and topo == "hub":
+            for g in (g0, g1):
+                for e in g.get("edges", []):
+                    if e.get("link_down", False):
+                        false_link_down_total += 1
+        if is_v3_cell:
+            v3_0 = sum_metric(m0, "te_wire_epoch", 'epoch="v3"')
+            v3_1 = sum_metric(m1, "te_wire_epoch", 'epoch="v3"')
+            if v3_0 != 1.0 or v3_1 != 1.0:
+                v3_epoch_active = False
+            verify_ok_delta += int(
+                sum_metric(m1, "te_identity_verify_total", 'result="ok"')
+                - sum_metric(m0, "te_identity_verify_total", 'result="ok"')
+            )
+            verify_bad_sig_total += int(
+                sum_metric(m1, "te_identity_verify_total", 'result="bad_sig"')
+            )
+            vus = sum_metric(m1, "te_identity_verify_us_total") - sum_metric(m0, "te_identity_verify_us_total")
+            verify_cpu_pct_max = max(verify_cpu_pct_max, (vus / (node_dur * 1e6)) * 100.0)
 
-        tx_b = sum_metric(m1, "te_control_tx_bytes_total") - sum_metric(m0, "te_control_tx_bytes_total")
-        tx_p = sum_metric(m1, "te_control_tx_packets_total") - sum_metric(m0, "te_control_tx_packets_total")
+        tx_b = max(0.0, sum_metric(m1, "te_control_tx_bytes_total") - sum_metric(m0, "te_control_tx_bytes_total"))
+        tx_p = max(0.0, sum_metric(m1, "te_control_tx_packets_total") - sum_metric(m0, "te_control_tx_packets_total"))
         app_inner_b = tx_b + 28.0 * tx_p
         app_inner_bps_per_node.append(app_inner_b * 8.0 / node_dur)
 
-        nd_tx_b = t1_net[i]["tx_bytes"] - t0_net[i]["tx_bytes"]
-        nd_tx_p = t1_net[i]["tx_packets"] - t0_net[i]["tx_packets"]
+        nd_tx_b = max(0, t1_net[i]["tx_bytes"] - t0_net[i]["tx_bytes"])
+        nd_tx_p = max(0, t1_net[i]["tx_packets"] - t0_net[i]["tx_packets"])
         # Ethernet header is 14 B on veth (hub/per-pair); WireGuard devices are pure L3 (0 B L2 hdr).
         l2_hdr = 0 if topo == "wireguard" else 14
         netdev_inner_bps_per_node.append(max(0.0, nd_tx_b - l2_hdr * nd_tx_p) * 8.0 / node_dur)
@@ -151,22 +182,22 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
                     padded = math.ceil((avg_l + 28.0) / 16.0) * 16.0
                     wg_outer_predicted_bytes += int(round(kp * (padded + 60.0)))
 
-        pb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="probe"')
-        pp = sum_metric(m1, "te_control_tx_packets_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="probe"')
+        pb = max(0.0, sum_metric(m1, "te_control_tx_bytes_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="probe"'))
+        pp = max(0.0, sum_metric(m1, "te_control_tx_packets_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="probe"'))
         probe_inner_bps_nodes.append((pb + 28.0 * pp) * 8.0 / node_dur)
 
-        lb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa"')
-        lp = sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa"')
+        lb = max(0.0, sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa"'))
+        lp = max(0.0, sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa"'))
         lsa_inner_bps_nodes.append((lb + 28.0 * lp) * 8.0 / node_dur)
 
-        lrb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"')
-        lrp = sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"')
+        lrb = max(0.0, sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"'))
+        lrp = max(0.0, sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"'))
         lsa_relay_bps_nodes.append((lrb + 28.0 * lrp) * 8.0 / node_dur)
 
-        lo = sum_metric(m1, "te_lsa_originations_total", 'kind="edge_lsa"') - sum_metric(m0, "te_lsa_originations_total", 'kind="edge_lsa"')
+        lo = max(0.0, sum_metric(m1, "te_lsa_originations_total", 'kind="edge_lsa"') - sum_metric(m0, "te_lsa_originations_total", 'kind="edge_lsa"'))
         lsa_orig_hz_nodes.append(lo / node_dur)
 
-        rx_drops_total += int(sum_metric(m1, "te_rx_channel_drops_total") - sum_metric(m0, "te_rx_channel_drops_total"))
+        rx_drops_total += max(0, int(sum_metric(m1, "te_rx_channel_drops_total") - sum_metric(m0, "te_rx_channel_drops_total")))
         cap_rejects_total += int(sum_metric(m1, "te_flood_db_rejects_total", 'reason="capacity"'))
         evictions_silence_total += int(sum_metric(m1, "te_flood_db_evictions_total", 'reason="silence"'))
         sec_tick_max60_max = max(sec_tick_max60_max, sum_metric(m1, "te_sec_tick_max_60s_us"))
@@ -218,6 +249,9 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     cut_trace = None
     if (cdir / "cut_trace.json").exists():
         cut_trace = json.loads((cdir / "cut_trace.json").read_text())
+    mx_trace = None
+    if (cdir / "mx_trace.json").exists():
+        mx_trace = json.loads((cdir / "mx_trace.json").read_text())
 
     tick_totals.sort()
     tick_p50 = tick_totals[len(tick_totals) // 2] if tick_totals else 0
@@ -258,6 +292,16 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "evictions_silence_total": evictions_silence_total,
         "proto199_writes": int(timing["proto199_writes"]),
         "cut_trace": cut_trace,
+        "mx_trace": mx_trace,
+        "identity_mode": id_mode,
+        "wire_epoch": wire_ep,
+        "is_v3_cell": is_v3_cell,
+        "v3_epoch_active": v3_epoch_active if is_v3_cell else None,
+        "verify_ok_delta": verify_ok_delta if is_v3_cell else None,
+        "verify_bad_sig_total": verify_bad_sig_total if is_v3_cell else None,
+        "verify_cpu_pct_max": round(verify_cpu_pct_max, 3) if is_v3_cell else None,
+        "false_link_down_total": false_link_down_total,
+        "lsa_full_refresh_s": int(cell.get("lsa_full_refresh_s", 4)),
         "wg_outer_measured_bytes": wg_outer_measured_bytes if topo == "wireguard" else None,
         "wg_outer_predicted_bytes": wg_outer_predicted_bytes if topo == "wireguard" else None,
         "wg_outer_err_pct": (
@@ -283,6 +327,8 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         if topo == "wireguard":
             if r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 2.0:
                 failures.append(f"{cid}: G2/W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 2.0%")
+        elif topo == "mx-epoch":
+            pass
         else:
             g2_lim = (
                 max(2.0, 200.0 / max(r["duration_s"], 1.0))
@@ -293,7 +339,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 failures.append(f"{cid}: G2 instrumentation error {r['g2_instr_err_pct']}% > {g2_lim:.1f}%")
 
         # G3: graph completeness + zero capacity rejects + T=2 EdgeTransport completeness
-        if topo != "cut" and not r["graph_complete"]:
+        if topo not in ("cut", "mx-epoch") and not r["graph_complete"]:
             failures.append(f"{cid}: G3 incomplete /v1/graph (expected {n*(n-1)} edges on all nodes)")
         if r["cap_rejects_total"] != 0:
             failures.append(f"{cid}: G3 capacity rejects = {r['cap_rejects_total']} != 0")
@@ -305,17 +351,56 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             failures.append(f"{cid}: G4 host_saturated (rx_drops_total={r['rx_drops_total']})")
 
         # G6: origination rate bound <= 1/I_min + 1/R (= 0.5 + 0.25 = 0.75 Hz)
-        if topo != "cut" and r["lsa_orig_hz"] > 0.75:
+        if topo not in ("cut", "mx-epoch") and not r.get("is_v3_cell") and r["lsa_orig_hz"] > 0.75:
             failures.append(f"{cid}: G6 origination rate {r['lsa_orig_hz']} Hz > 0.75 Hz")
 
-        # G1: calibration error (skip cut cells and per-pair dual-send transient cells where active tx varies)
-        if topo == "hub" and r["g1_total_err_pct"] is not None:
+        # G1: calibration error (v2 steady-state full-mesh hub cells; sparse d < n-1 and v3 cells use non-full-mesh relay / Structure+Metric)
+        if topo == "hub" and d == n - 1 and not r.get("is_v3_cell") and r["g1_total_err_pct"] is not None:
             if r["g1_total_err_pct"] > 10.0:
                 failures.append(f"{cid}: G1 total inner calibration err {r['g1_total_err_pct']}% > 10%")
             if r["g1_probe_err_pct"] is not None and r["g1_probe_err_pct"] > 3.5:
                 failures.append(f"{cid}: G1 probe calibration err {r['g1_probe_err_pct']}% > 3.5%")
             if r["g1_lsa_err_pct"] is not None and r["g1_lsa_err_pct"] > 10.0:
                 failures.append(f"{cid}: G1 LSA calibration err {r['g1_lsa_err_pct']}% > 10%")
+
+        # v0.6.0 v3 identity & Regime A & H17 gates
+        if r.get("is_v3_cell"):
+            if not r.get("v3_epoch_active"):
+                failures.append(f"{cid}: v3 epoch not active on all nodes across t0..t1")
+            if (r.get("verify_ok_delta") or 0) <= 0:
+                failures.append(f"{cid}: v3 verify_ok_delta <= 0")
+            if (r.get("verify_bad_sig_total") or 0) != 0:
+                failures.append(f"{cid}: v3 verify_bad_sig_total = {r['verify_bad_sig_total']} != 0")
+            if (r.get("verify_cpu_pct_max") or 0.0) > 2.0:
+                failures.append(f"{cid}: v3 verify CPU {r['verify_cpu_pct_max']}% > 2.0% core budget")
+            if cid == "S-N50-demand-L0.5-v3-enforce" and r["max_vmhwm_mib"] > 13.5:
+                failures.append(f"{cid}: v0.6.0 VmHWM {r['max_vmhwm_mib']} MiB > 13.5 MiB v3-enforce budget")
+            if cid == "S-N32-demand-L0-adaptive":
+                if r["meas_inner_kbps"] > 378.0:
+                    failures.append(f"{cid}: H17 adaptive total TX {r['meas_inner_kbps']} kbps > 378.0 kbps budget")
+                if r.get("false_link_down_total", 0) != 0:
+                    failures.append(f"{cid}: H17 adaptive false_link_down_total = {r['false_link_down_total']} != 0")
+
+        # MX-N10 mixed-epoch upgrade and revert gate
+        if topo == "mx-epoch":
+            mx = r.get("mx_trace") or {}
+            if not mx.get("phase1_all_v2"):
+                failures.append(f"{cid}: MX Phase 1 failed to stay on v2 with v0.5 peers present")
+            if not mx.get("phase1_graph_complete"):
+                failures.append(f"{cid}: MX Phase 1 incomplete 10-node graph (min={mx.get('phase1_min_edges')})")
+            if not mx.get("phase2_all_v3"):
+                failures.append(f"{cid}: MX Phase 2 failed to upgrade to veer/v3 after v0.5 stop")
+            if (mx.get("phase2_verify_ok") or 0) <= 0 or (mx.get("phase2_bad_sig") or 0) != 0:
+                failures.append(f"{cid}: MX Phase 2 verify bad (ok={mx.get('phase2_verify_ok')}, bad_sig={mx.get('phase2_bad_sig')})")
+            if not mx.get("phase2_graph_complete"):
+                failures.append(f"{cid}: MX Phase 2 incomplete 5-node v3 graph (min={mx.get('phase2_min_edges')})")
+            if not mx.get("phase3_reverted_v2"):
+                failures.append(f"{cid}: MX Phase 3 failed to revert TX to v2 on v0.5 rejoin")
+            max_rev_ms = (int(r.get("lsa_full_refresh_s", 4)) + 2) * 1000
+            if mx.get("phase3_revert_ms") is not None and mx["phase3_revert_ms"] > max_rev_ms:
+                failures.append(f"{cid}: MX Phase 3 revert {mx['phase3_revert_ms']} ms > {max_rev_ms} ms")
+            if not mx.get("phase3_graph_complete"):
+                failures.append(f"{cid}: MX Phase 3 incomplete 10-node graph after rejoin (min={mx.get('phase3_min_edges')})")
 
         # G7: asymmetric cut safety
         if topo == "cut" and r["cut_trace"]:
@@ -325,7 +410,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             if ct.get("observer_detect_ms") is None:
                 failures.append(f"{cid}: G7 observer never saw O->Y link_down during cut")
 
-        # G8: VmHWM memory budget (Section 5.1)
+        # G8: VmHWM memory budget (v0.5 Section 5.1 & v0.6 Section 4.3)
         rss_lim = 24.0
         if r["transports"] == 1:
             if n <= 10:
@@ -336,6 +421,8 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 rss_lim = 12.0
             elif n <= 50:
                 rss_lim = 20.0
+            elif n <= 100:
+                rss_lim = 24.0
         if r["max_vmhwm_mib"] > rss_lim:
             failures.append(f"{cid}: G8 VmHWM {r['max_vmhwm_mib']} MiB > budget {rss_lim} MiB")
 
@@ -351,9 +438,9 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         if topo == "wireguard" and r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 5.0:
             failures.append(f"{cid}: W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 5%")
 
-    # G5: Pairwise blind vs demand relay reduction check
+    # G5: Pairwise blind vs demand relay reduction check (full-mesh cells)
     for r in results:
-        if r["relay_mode"] != "demand" or r["topology"] not in ("hub", "per-pair"):
+        if r["relay_mode"] != "demand" or r["topology"] not in ("hub", "per-pair") or r["degree"] != r["nodes"] - 1:
             continue
         blind_id = r["id"].replace("-demand-", "-blind-")
         if blind_id not in by_id:
@@ -399,16 +486,17 @@ def evaluate_gates(results: list[dict]) -> list[str]:
 
 def render_markdown(results: list[dict], failures: list[str]) -> str:
     lines = [
-        "# Veer v0.5.0 Control-Plane Scale Benchmark Summary",
+        "# Veer v0.6.0 Control-Plane Scale Benchmark Summary",
         "",
         "| Cell | N | Mode | Loss | Meas inner kbps | Est inner kbps | Err % | LSA relay kbps | Orig Hz | VmHWM MiB | Tick p50 / max us | Series |",
         "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in results:
-        est_s = f"{r['est_inner_kbps']:.1f}" if r["est_inner_kbps"] is not None else "n/a"
-        err_s = f"{r['g1_total_err_pct']:.2f}%" if r["g1_total_err_pct"] is not None else "n/a"
+        est_s = f"{r['est_inner_kbps']:.1f}" if (r["est_inner_kbps"] is not None and not r.get("is_v3_cell")) else "n/a"
+        err_s = f"{r['g1_total_err_pct']:.2f}%" if (r["g1_total_err_pct"] is not None and not r.get("is_v3_cell")) else "n/a"
+        mode_s = f"{r['relay_mode']}+v3" if r.get("is_v3_cell") else ("mx-v2/v3" if r["topology"] == "mx-epoch" else r["relay_mode"])
         lines.append(
-            f"| `{r['id']}` | {r['nodes']} | {r['relay_mode']} | {r['loss_pct']:.1f}% | "
+            f"| `{r['id']}` | {r['nodes']} | {mode_s} | {r['loss_pct']:.1f}% | "
             f"{r['meas_inner_kbps']:.1f} | {est_s} | {err_s} | {r['meas_lsa_relay_kbps']:.1f} | "
             f"{r['lsa_orig_hz']:.3f} | {r['max_vmhwm_mib']:.2f} | "
             f"{r['sec_tick_p50_us']} / {r['sec_tick_max60_us']} | {r['prom_series_n1']} |"
@@ -419,7 +507,7 @@ def render_markdown(results: list[dict], failures: list[str]) -> str:
         for f in failures:
             lines.append(f"- {f}")
     else:
-        lines.append("All gates (G1-G11) PASSED.")
+        lines.append("All gates (G1-G11 + v0.6.0 v3/H17/MX) PASSED.")
     return "\n".join(lines) + "\n"
 
 

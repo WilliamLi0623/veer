@@ -880,20 +880,22 @@ fn verify_dual_transport_drift_and_splice() {
     assert!(max_post_splice_gauge_err_ms < 2.0, "post-splice gauge jump: {max_post_splice_gauge_err_ms:.3} ms");
 }
 
-/// Scenario 11 (`S9_adaptive_cadence`, v0.6.0 H17):
-/// Simulates a 3-node mesh over 2,400 s: quiet period promotes `k = 0 -> 1 -> 2 -> 3`
-/// (`100 -> 200 -> 400 -> 800 ms`), saving >= 80% probe bytes on steady quiet links with zero
-/// false `link_down`s, demotes immediately to `k = 0` on a 40 ms asymmetric step at `t = 1,800 s`,
-/// and keeps p99 reading error within `+0.1 ms` of fixed-100ms baseline.
+/// Scenario 11 (`S9_adaptive_cadence`, v0.6.0 H17 + P1-7 reverse pin-request + P2-18 250ms base):
+/// Simulates a 2-node link over 2,400 s where each sender pins ONLY from its own local incoming
+/// stats plus the peer's `PROBE_FLAG_PIN_REQ` flag (zero oracle!):
+/// - `S9` (100 ms base -> 800 ms at k=3): >= 80% quiet probe savings, 0 false link_down, p99 within +0.1 ms.
+/// - `S9b` (250 ms base -> 1000 ms at k=2): verifies P2-18 phase-empty 1 s tick causes 0 false link_down.
 fn verify_s9_adaptive_cadence() {
     use veer_probe::stats::AdaptiveProbeLadder;
 
-    fn sim_adaptive(adaptive: bool) -> (f64, u64, u64, u64, u8) {
+    fn sim_adaptive(base_ms: u64, adaptive: bool) -> (f64, u64, u64, u64, u8) {
         let mut rng = Rng(0x5eed_c10c_0000_000b);
-        let mut st_ab = IncomingEdgeStats::new(0.2, 100);
-        let mut st_ba = IncomingEdgeStats::new(0.2, 100);
-        let mut lad_ab = AdaptiveProbeLadder::new(100);
-        let mut lad_ba = AdaptiveProbeLadder::new(100);
+        // st_ab lives at Node B (measures A -> B); st_ba lives at Node A (measures B -> A).
+        let mut st_ab = IncomingEdgeStats::new(0.2, base_ms);
+        let mut st_ba = IncomingEdgeStats::new(0.2, base_ms);
+        // lad_ab lives at Node A (sends A -> B); lad_ba lives at Node B (sends B -> A).
+        let mut lad_ab = AdaptiveProbeLadder::new(base_ms);
+        let mut lad_ba = AdaptiveProbeLadder::new(base_ms);
         let mut warm = GaugeWarmState::default();
         let n1 = NodeId::new(1).unwrap();
         let n2 = NodeId::new(2).unwrap();
@@ -911,20 +913,30 @@ fn verify_s9_adaptive_cadence() {
         let mut last_seq_ab = 0u64;
         let mut last_rx_ba = 0i64;
         let mut last_seq_ba = 0u64;
+        let ticks_per_sec = (1000 / base_ms).max(1);
 
         for t_s in 0u64..2400 {
             let step_ba_ms = if t_s >= 1800 { 40.0 } else { 0.0 };
-            for step in 0u64..10 {
-                let tf = t_s as f64 + step as f64 * 0.1;
-                let now_ms = t_s * 1000 + step * 100;
-                let now_ns = (now_ms as i64) * 1_000_000;
+            for step in 0u64..ticks_per_sec {
+                let dt_f = step as f64 * (base_ms as f64 / 1000.0);
+                let tf = t_s as f64 + dt_f;
+                let now_ms = t_s * 1000 + step * base_ms;
+                let now_ns_a = clk_a(tf);
+                let now_ns_b = clk_b(tf);
                 let j1 = rng.exp_ms(0.15);
                 let j2 = rng.exp_ms(0.15);
 
-                let exc_ab = st_ab.current_excursion_abs_ns(now_ns) > 3_000_000;
-                let exc_ba = st_ba.current_excursion_abs_ns(now_ns) > 3_000_000;
-                lad_ab.update(now_ms, adaptive, exc_ab || st_ab.has_short_loss());
-                lad_ba.update(now_ms, adaptive, exc_ba || st_ba.has_short_loss());
+                // P1-7 (zero oracle!):
+                // Node A only sees `st_ba` (incoming B->A) + `st_ba.peer_pin_requested` (from Node B).
+                // Node B only sees `st_ab` (incoming A->B) + `st_ab.peer_pin_requested` (from Node A).
+                let a_in_pin = st_ba.current_excursion_abs_ns(now_ns_a) > 3_000_000
+                    || st_ba.has_short_loss()
+                    || st_ba.link_down;
+                let b_in_pin = st_ab.current_excursion_abs_ns(now_ns_b) > 3_000_000
+                    || st_ab.has_short_loss()
+                    || st_ab.link_down;
+                lad_ab.update(now_ms, adaptive, a_in_pin || st_ba.peer_pin_requested);
+                lad_ba.update(now_ms, adaptive, b_in_pin || st_ab.peer_pin_requested);
                 max_k_seen = max_k_seen.max(lad_ab.k()).max(lad_ba.k());
 
                 if !adaptive || lad_ab.should_send(now_ms) {
@@ -938,17 +950,20 @@ fn verify_s9_adaptive_cadence() {
                     st_ba.record_tx(seq_ab, tx);
                     let dwell = tx.saturating_sub(last_rx_ba).max(0) as u64;
                     st_ab.set_peer_probe_interval_log2(if adaptive { lad_ab.k() } else { 0 });
+                    st_ab.peer_pin_requested = a_in_pin; // carried via PROBE_FLAG_PIN_REQ in A->B probe
                     st_ab.record_probe(1, seq_ab, tx, rx, 1, 1, last_seq_ba, dwell);
                     last_rx_ab = rx;
                     last_seq_ab = seq_ab;
                 }
                 if !adaptive || lad_ba.should_send(now_ms) {
                     seq_ba += 1;
-                    let tx = clk_b(tf + 0.05);
-                    let rx = clk_a(tf + 0.05 + (20.0 + step_ba_ms + j2) * 1e-3);
+                    let half = (base_ms as f64) * 0.0005;
+                    let tx = clk_b(tf + half);
+                    let rx = clk_a(tf + half + (20.0 + step_ba_ms + j2) * 1e-3);
                     st_ab.record_tx(seq_ba, tx);
                     let dwell = tx.saturating_sub(last_rx_ab).max(0) as u64;
                     st_ba.set_peer_probe_interval_log2(if adaptive { lad_ba.k() } else { 0 });
+                    st_ba.peer_pin_requested = b_in_pin; // carried via PROBE_FLAG_PIN_REQ in B->A probe
                     st_ba.record_probe(1, seq_ba, tx, rx, 1, 1, last_seq_ab, dwell);
                     last_rx_ba = rx;
                     last_seq_ba = seq_ba;
@@ -956,10 +971,11 @@ fn verify_s9_adaptive_cadence() {
                 // Check scaled silent timeout: must NEVER fire false link_down!
                 let thr_ab = (st_ab.effective_probe_interval_ms() * 3 + st_ab.effective_probe_interval_ms() / 2).max(300) as i64 * 1_000_000;
                 let thr_ba = (st_ba.effective_probe_interval_ms() * 3 + st_ba.effective_probe_interval_ms() / 2).max(300) as i64 * 1_000_000;
-                if st_ab.check_silent_timeout(clk_b(tf + 0.09), thr_ab) {
+                let check_off = (base_ms as f64) * 0.0009;
+                if st_ab.check_silent_timeout(clk_b(tf + check_off), thr_ab) {
                     false_downs += 1;
                 }
-                if st_ba.check_silent_timeout(clk_a(tf + 0.09), thr_ba) {
+                if st_ba.check_silent_timeout(clk_a(tf + check_off), thr_ba) {
                     false_downs += 1;
                 }
             }
@@ -1014,8 +1030,8 @@ fn verify_s9_adaptive_cadence() {
         (p99, quiet_tx, total_tx, false_downs, max_k_seen)
     }
 
-    let (base_p99, base_quiet_tx, _, base_downs, _) = sim_adaptive(false);
-    let (adap_p99, adap_quiet_tx, _, adap_downs, max_k) = sim_adaptive(true);
+    let (base_p99, base_quiet_tx, _, base_downs, _) = sim_adaptive(100, false);
+    let (adap_p99, adap_quiet_tx, _, adap_downs, max_k) = sim_adaptive(100, true);
     let quiet_savings_pct = (1.0 - (adap_quiet_tx as f64 / base_quiet_tx.max(1) as f64)) * 100.0;
     println!(
         "| S9_adaptive_cadence | 2400s | p99_base={base_p99:.3}ms | p99_adap={adap_p99:.3}ms | quiet_savings={quiet_savings_pct:.1}% | max_k={max_k} false_down={adap_downs} |"
@@ -1031,4 +1047,10 @@ fn verify_s9_adaptive_cadence() {
         adap_p99 <= base_p99 + 0.1,
         "S9 adaptive p99 {adap_p99:.3} ms exceeded baseline {base_p99:.3} ms + 0.1 ms"
     );
+
+    // S9b (P2-18): 250 ms base promotes to k=2 (1000 ms) with 0 false link_downs.
+    let (_p99_250, q250_adap, _, d250, k250) = sim_adaptive(250, true);
+    assert_eq!(d250, 0, "S9b 250ms base caused false link_down at k={k250}");
+    assert_eq!(k250, 2, "S9b 250ms base did not reach k=2 (1000ms)");
+    assert!(q250_adap > 0);
 }

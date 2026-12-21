@@ -216,6 +216,10 @@ pub struct ProbePacket {
     pub echo_dwell_ns: u64,
 }
 
+/// H17 (`v0.6.0`): `ProbePacket.flags` bit 0 requesting the peer to pin its adaptive probe
+/// ladder back to `k = 0` immediately because our local incoming direction saw excursion/loss/down.
+pub const PROBE_FLAG_PIN_REQ: u8 = 1 << 0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtuProbePacket {
     pub is_ack: bool,

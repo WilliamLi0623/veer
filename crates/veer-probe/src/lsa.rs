@@ -8,6 +8,12 @@ pub const MAX_LSA_ORIGINS: usize = 256;
 pub struct StoredLsa {
     pub packet: EdgeLsaPacket,
     pub received_raw_ns: i64,
+    /// Per-fragment expiry TTL in nanoseconds (`P1-3`): `EdgeLsa` uses `lsa_ttl_s`, while
+    /// `veer/v3` `MetricLsa` uses `3 * metric_refresh_s` so E3 `V3 -> V2` transitions never
+    /// prematurely expire live V3 origins.
+    pub ttl_ns: i64,
+    /// Optional per-entry linear baseline drift slopes (ns/s, `A2`/`P1-4`, empty for `v2`).
+    pub baseline_slopes: Vec<i32>,
 }
 
 /// Strictly ordered `(boot_epoch, lsa_seq)` fragmented LSA database (Mythos Stage 1 C3/M5 + Stage 6 P2-3).
@@ -151,6 +157,18 @@ impl LsaDb {
 
     /// Detailed acceptance returning `FloodAcceptOutcome` and updating reject/eviction counters.
     pub fn accept_detailed(&mut self, lsa: EdgeLsaPacket, now_raw_ns: i64) -> FloodAcceptOutcome {
+        self.accept_detailed_with_meta(lsa, now_raw_ns, self.ttl_ns, Vec::new())
+    }
+
+    /// Detailed acceptance with explicit per-fragment TTL (`P1-3`) and optional A2 linear drift
+    /// slopes (`P1-4`, `baseline_slopes` aligned 1:1 with `lsa.entries`).
+    pub fn accept_detailed_with_meta(
+        &mut self,
+        lsa: EdgeLsaPacket,
+        now_raw_ns: i64,
+        frag_ttl_ns: i64,
+        baseline_slopes: Vec<i32>,
+    ) -> FloodAcceptOutcome {
         let fcnt = lsa.frag_cnt.max(1);
         let fidx = if fcnt == 1 { 0 } else { lsa.frag_idx };
         if fidx >= fcnt {
@@ -225,6 +243,8 @@ impl LsaDb {
             StoredLsa {
                 packet: lsa,
                 received_raw_ns: now_raw_ns,
+                ttl_ns: frag_ttl_ns.max(1_000_000_000),
+                baseline_slopes,
             },
         );
         self.gen = self.gen.wrapping_add(1);
@@ -237,7 +257,7 @@ impl LsaDb {
     pub fn expire(&mut self, now_raw_ns: i64) {
         let before = self.by_origin_frag.len();
         self.by_origin_frag
-            .retain(|_, s| now_raw_ns.saturating_sub(s.received_raw_ns) <= self.ttl_ns);
+            .retain(|_, s| now_raw_ns.saturating_sub(s.received_raw_ns) <= s.ttl_ns);
         if self.by_origin_frag.len() != before {
             self.gen = self.gen.wrapping_add(1);
             self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
@@ -280,6 +300,31 @@ impl LsaDb {
         self.by_origin_frag
             .values()
             .flat_map(|s| s.packet.entries.iter().map(move |e| (s.packet.origin, e)))
+    }
+
+    /// Iterates live `(origin, entry, extrapolated_baseline_ns)` applying A2 linear drift
+    /// extrapolation `baseline + slope * dt_s` (clamped `0..=600 s`) for `MetricLsa` fragments (`P1-4`).
+    pub fn all_entries_extrapolated(
+        &self,
+        now_raw_ns: i64,
+    ) -> impl Iterator<Item = (NodeId, &veer_common::EdgeLsaEntry, i64)> {
+        self.by_origin_frag.values().flat_map(move |s| {
+            let dt_s = now_raw_ns
+                .saturating_sub(s.received_raw_ns)
+                .max(0)
+                / 1_000_000_000;
+            let clamped_dt = dt_s.clamp(0, 600) as i128;
+            s.packet.entries.iter().enumerate().map(move |(idx, e)| {
+                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0) as i128;
+                let base = if slope == 0 || clamped_dt == 0 {
+                    e.baseline_offset_ns
+                } else {
+                    ((e.baseline_offset_ns as i128) + slope * clamped_dt)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+                };
+                (s.packet.origin, e, base)
+            })
+        })
     }
 
     /// Iterates live `EdgeLsaEntry` items belonging strictly to `origin` (O(frags), H9).

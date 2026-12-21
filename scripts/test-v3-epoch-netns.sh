@@ -78,6 +78,10 @@ N1_OUT="$("$VEERCTL_BIN" mesh keygen --out "${TMP_DIR}/n1.key")"
 N1_PK="$(printf '%s\n' "$N1_OUT" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
 N2_OUT="$("$VEERCTL_BIN" mesh keygen --out "${TMP_DIR}/n2.key")"
 N2_PK="$(printf '%s\n' "$N2_OUT" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
+N3_OUT="$("$VEERCTL_BIN" mesh keygen --out "${TMP_DIR}/n3.key")"
+N3_PK="$(printf '%s\n' "$N3_OUT" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
+N4_OUT="$("$VEERCTL_BIN" mesh keygen --out "${TMP_DIR}/n4.key")"
+N4_PK="$(printf '%s\n' "$N4_OUT" | sed -n 's/^ed25519_pk = "\([0-9a-f]*\)"$/\1/p')"
 
 cat > "${TMP_DIR}/registry.unsigned.toml" <<EOF
 generation = 1
@@ -93,6 +97,18 @@ revoked = false
 node_id = 2
 ed25519_pk = "${N2_PK}"
 roles = ["node"]
+revoked = false
+
+[[nodes]]
+node_id = 3
+ed25519_pk = "${N3_PK}"
+roles = ["legacy-v2"]
+revoked = false
+
+[[nodes]]
+node_id = 4
+ed25519_pk = "${N4_PK}"
+roles = ["legacy-v2"]
 revoked = false
 EOF
 
@@ -254,7 +270,7 @@ for port in 19301 19302; do
   [[ "${ok:-0}" -gt 0 && "${bad:-0}" == "0" ]] || { echo "FAIL Phase 2 verify counters on port ${port}" >&2; exit 1; }
 done
 
-echo "=== [Phase 3] Rejoining v0.5 node n3: expecting immediate revert to v2 ==="
+echo "=== [Phase 3] Rejoining legacy-v2 node n3: expecting immediate revert to v2 without losing live topology ==="
 PID3="$(start_node 3)"
 PIDS=("$PID1" "$PID2" "$PID3")
 
@@ -262,6 +278,9 @@ reverted=0
 for _ in $(seq 1 10); do
   v2_1="$(metric_val 19301 'te_wire_epoch{epoch="v2"}' || echo 0)"
   v2_2="$(metric_val 19302 'te_wire_epoch{epoch="v2"}' || echo 0)"
+  # P1-3: Assert live LSA entries stay > 0 across V3->V2 revert (no topology expiry!).
+  ent_1="$(metric_val 19301 'te_flood_db_entries{db="edge_lsa"}' || echo 0)"
+  [[ "${ent_1:-0}" -gt 0 ]] || { echo "FAIL Phase 3: n1 live edge_lsa entries dropped to 0 on revert" >&2; exit 1; }
   if [[ "$v2_1" == "1" && "$v2_2" == "1" ]]; then
     reverted=1
     break
@@ -269,7 +288,7 @@ for _ in $(seq 1 10); do
   sleep 1
 done
 [[ "$reverted" == "1" ]] || { echo "FAIL Phase 3: did not revert to v2 on v0.5 rejoin" >&2; exit 1; }
-echo "  Phase 3: both v0.6 nodes reverted to v2 cleanly!"
+echo "  Phase 3: both v0.6 nodes reverted to v2 cleanly with continuous live topology!"
 
 cleanup_netns
 snapshot_root "${TMP_DIR}/root-after.txt"

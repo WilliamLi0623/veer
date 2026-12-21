@@ -467,10 +467,11 @@ impl AgentConfig {
         self.probe.validate()?;
         self.identity.validate()?;
         if self.probe.max_nodes.is_some_and(|n| n > 256)
-            && self.identity.mode == crate::identity::IdentityMode::Off
+            && (self.identity.mode == crate::identity::IdentityMode::Off
+                || self.identity.wire_epoch == crate::identity::WireEpochMode::V2)
         {
             return Err(
-                "probe.max_nodes > 256 (Regime A scale) requires [identity] mode = \"observe\" or \"enforce\""
+                "probe.max_nodes > 256 (Regime A scale) requires [identity] mode != \"off\" and wire_epoch = \"auto\" (veer/v3)"
                     .to_string(),
             );
         }

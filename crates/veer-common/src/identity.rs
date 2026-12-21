@@ -453,6 +453,13 @@ impl VerifiedRegistry {
         matches!(self.lookup(node_id), RegistryLookup::Active(_))
     }
 
+    pub fn has_role(&self, node_id: NodeId, role: &str) -> bool {
+        match self.lookup(node_id) {
+            RegistryLookup::Active(e) => e.roles.iter().any(|r| r == role),
+            _ => false,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
