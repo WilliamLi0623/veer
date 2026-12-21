@@ -539,6 +539,7 @@ fn main() -> Result<(), String> {
                     include_any_affinity: 0,
                     exclude_any_affinity: 0,
                     exclude_srlg: Vec::new(),
+                    min_link_mtu: None,
                     cycle_epsilon_ms: 0.1,
                     usid_slot_budget: 5,
                     plr_hold_s: 3,
@@ -620,6 +621,7 @@ fn main() -> Result<(), String> {
                             quantized_delay_ms: e["delay_ms"].as_f64().ok_or("edge delay_ms")?,
                             loss_ratio: e["loss_ratio"].as_f64().unwrap_or(0.0),
                             rtt_ms: e["rtt_ms"].as_f64().unwrap_or(20.0),
+                            effective_mtu: e["effective_mtu"].as_u64().and_then(|m| u16::try_from(m).ok()).unwrap_or(9000),
                         };
                         edges.insert(veer_common::EdgeKey::new(src, dst), meta);
                     }

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use veer_common::{AbstractPath, EdgeKey, EdgeLsaEntry, NodeId, ObjectiveKind};
 use veer_cspf::{
-    solve_color10_cached, solve_color20_dense, solve_color30_cached, AntiFlapState, GraphEdge,
-    SingleSourceCache, TopologyGraph,
+    solve_color10_cached_mtu, solve_color20_dense_mtu, solve_color30_cached_mtu, AntiFlapState,
+    GraphEdge, SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{DesiredRoute, RouteKey};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeSolution, GaugeWarmState};
@@ -29,6 +29,7 @@ pub(crate) struct PolicyRuntime {
     pub(crate) frozen: bool,
     pub(crate) degraded: bool,
     pub(crate) in_sync: bool,
+    pub(crate) mtu_infeasible: bool,
 }
 
 impl PolicyRuntime {
@@ -88,9 +89,24 @@ pub(crate) type ComputePolicySpec = (
     f64,
     Option<f64>,
     bool,
+    u16,
     Option<Vec<NodeId>>,
 );
 pub(crate) type ComputeCandidate = (Option<AbstractPath>, Option<AbstractPath>, Option<AbstractPath>, bool);
+
+/// Computes the hard required underlay MTU threshold `min_path_mtu + backend.real_overhead(max_hops)`
+/// for a policy (`0` when unconstrained, `F3`).
+#[inline]
+pub(crate) fn required_underlay_mtu_for_policy(
+    rule: &veer_common::PolicyRule,
+    default_backend: veer_common::DataplaneKind,
+) -> u16 {
+    let Some(min_inner) = rule.min_path_mtu else {
+        return 0;
+    };
+    let backend = veer_dataplane::create_backend(rule.backend.unwrap_or(default_backend));
+    min_inner.saturating_add(backend.real_overhead(backend.max_hops()))
+}
 
 pub(crate) struct ComputeReq {
     pub(crate) topology_gen: u64,
@@ -395,7 +411,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     let dg = graph.to_dense();
     let mut cache = SingleSourceCache::new();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
-    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, active_hops)) in
+    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, req_mtu, active_hops)) in
         req.policy_specs.iter().enumerate()
     {
         let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
@@ -404,20 +420,20 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             None => true,
         };
         let res = match obj {
-            ObjectiveKind::MinLatency => match solve_color10_cached(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, emergency,
+            ObjectiveKind::MinLatency => match solve_color10_cached_mtu(
+                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu,
             ) {
                 Some((path, deg)) => (Some(path), None, None, deg),
                 None => (None, None, None, true),
             },
-            ObjectiveKind::WidestPath => match solve_color20_dense(
-                &graph, &dg, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res,
+            ObjectiveKind::WidestPath => match solve_color20_dense_mtu(
+                &graph, &dg, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
             ) {
                 Some(w) => (Some(w.path), None, None, w.degraded),
                 None => (None, None, None, true),
             },
-            ObjectiveKind::DisjointPair => match solve_color30_cached(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss,
+            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
+                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, *req_mtu,
             ) {
                 Some(pair) => {
                     let deg = pair.backup.is_none();
@@ -643,6 +659,7 @@ mod tests {
                 use_residual_bw: false,
                 service_func: None,
                 service_chain_sids: Vec::new(),
+                min_path_mtu: None,
                 flex_algo: None,
             },
             route_key: RouteKey {
@@ -664,6 +681,7 @@ mod tests {
             frozen: false,
             degraded: false,
             in_sync: true,
+            mtu_infeasible: false,
         }
     }
 
@@ -824,6 +842,7 @@ mod tests {
                 0.02,
                 None,
                 false,
+                0,
                 Some(vec![n1, n2, n4]),
             )],
             sbfd_pri_failed: vec![false],
@@ -886,7 +905,7 @@ mod tests {
             observations: obs,
             indep_rtts: BTreeMap::new(),
             transport_adjustments: adjs,
-            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, None)],
+            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None)],
             sbfd_pri_failed: vec![false],
         };
         let mut warm = GaugeWarmState::default();
@@ -1023,8 +1042,8 @@ mod tests {
             indep_rtts: indep,
             transport_adjustments: BTreeMap::new(),
             policy_specs: vec![
-                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, None),
-                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, None),
+                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None),
+                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None),
             ],
             sbfd_pri_failed: vec![false, false],
         };
@@ -1164,7 +1183,7 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
                 sbfd_pri_failed: vec![false],
             },
             &mut warm,
@@ -1333,7 +1352,7 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
                 sbfd_pri_failed: vec![false],
             },
             &mut warm,
@@ -1356,7 +1375,7 @@ mod tests {
                 observations: obs,
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
                 sbfd_pri_failed: vec![false],
             },
             &mut warm,

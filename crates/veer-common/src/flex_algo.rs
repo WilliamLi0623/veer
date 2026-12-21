@@ -35,6 +35,10 @@ pub struct FlexAlgoDef {
     /// Optional excluded SRLG IDs.
     #[serde(default)]
     pub exclude_srlg: Vec<u32>,
+    /// Optional hard minimum verified underlay link MTU (`1280..=9000`, `F3`).
+    /// Enters `digest()` ONLY when `Some`; `None` preserves bit-identical v0.5.0 FAD digests.
+    #[serde(default)]
+    pub min_link_mtu: Option<u16>,
     /// Minimum strictly positive directed cycle weight (ms or log-loss units) required for loop freedom.
     #[serde(default = "default_cycle_epsilon_ms")]
     pub cycle_epsilon_ms: f64,
@@ -100,6 +104,11 @@ impl FlexAlgoDef {
             h.update(&s.to_be_bytes());
         }
         h.update(&self.cycle_epsilon_ms.to_bits().to_be_bytes());
+        // F3: Include min_link_mtu in FAD digest ONLY when Some so v0.5.0 None digests stay bit-identical.
+        if let Some(min_mtu) = self.min_link_mtu {
+            h.update(b"min_link_mtu");
+            h.update(&min_mtu.to_be_bytes());
+        }
         let mut out = [0u8; 16];
         out.copy_from_slice(&h.finalize().as_bytes()[..16]);
         out
@@ -135,6 +144,14 @@ impl FlexAlgoDef {
                 ));
             }
         }
+        if let Some(min_mtu) = self.min_link_mtu {
+            if !(1280..=9000).contains(&min_mtu) {
+                return Err(format!(
+                    "flex_algo {} min_link_mtu {} out of range 1280..=9000",
+                    self.algo, min_mtu
+                ));
+            }
+        }
         if self.route_proto <= 15
             || self.route_proto == 42
             || (186..=192).contains(&self.route_proto)
@@ -161,6 +178,13 @@ pub struct EdgeFlexMeta {
     pub loss_ratio: f64,
     /// Independent symmetric RTT (ms), used for deterministic LSDB-derived cycle-sum fallback.
     pub rtt_ms: f64,
+    /// Flooded verified underlay MTU (1280 when unverified; used by `FlexAlgoDef::min_link_mtu`, `F3`).
+    #[serde(default = "default_flex_edge_mtu")]
+    pub effective_mtu: u16,
+}
+
+fn default_flex_edge_mtu() -> u16 {
+    9000
 }
 
 impl EdgeFlexMeta {
@@ -186,6 +210,11 @@ impl EdgeFlexMeta {
             && self.srlg_ids.iter().any(|s| fad.exclude_srlg.contains(s))
         {
             return false;
+        }
+        if let Some(min_mtu) = fad.min_link_mtu {
+            if self.effective_mtu < min_mtu {
+                return false;
+            }
         }
         true
     }
@@ -226,6 +255,7 @@ mod tests {
             include_any_affinity: 0x1,
             exclude_any_affinity: 0x2,
             exclude_srlg: vec![20, 10, 20],
+            min_link_mtu: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -242,5 +272,59 @@ mod tests {
         assert_eq!(f1.digest(), f2.digest());
         assert!(compute_shadow_risk_score(0.0, 0.0, 0.0, 20.0) < 1e-6);
         assert!(compute_shadow_risk_score(0.5, 0.5, 50.0, 20.0) > 0.9);
+    }
+
+    #[test]
+    fn fad_digest_v1_unchanged_and_min_link_mtu_changes_digest() {
+        let base = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        // Exact v0.5.0 canonical BLAKE3 digest for default algo 128 without min_link_mtu.
+        let mut h = blake3::Hasher::new_derive_key("veer/stage6a/flex-algo-fad/v1");
+        h.update(&[128u8, 0u8]);
+        h.update(&0u32.to_be_bytes());
+        h.update(&0u32.to_be_bytes());
+        h.update(&0u32.to_be_bytes());
+        h.update(&0.1f64.to_bits().to_be_bytes());
+        let expected_v05: [u8; 16] = h.finalize().as_bytes()[..16].try_into().unwrap();
+        assert_eq!(base.digest(), expected_v05, "None min_link_mtu MUST stay bit-identical to v0.5.0");
+
+        let with_mtu = FlexAlgoDef {
+            min_link_mtu: Some(1500),
+            ..base.clone()
+        };
+        assert_ne!(base.digest(), with_mtu.digest());
+        assert!(with_mtu.validate().is_ok());
+
+        let bad_mtu = FlexAlgoDef {
+            min_link_mtu: Some(1200),
+            ..base.clone()
+        };
+        assert!(bad_mtu.validate().is_err());
+
+        let edge_1420 = EdgeFlexMeta {
+            owner: NodeId::new(1).unwrap(),
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+            quantized_delay_ms: 10.0,
+            loss_ratio: 0.0,
+            rtt_ms: 20.0,
+            effective_mtu: 1420,
+        };
+        assert!(edge_1420.passes_constraints(&base));
+        assert!(!edge_1420.passes_constraints(&with_mtu));
     }
 }

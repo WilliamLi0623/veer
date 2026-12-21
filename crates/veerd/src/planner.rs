@@ -728,6 +728,7 @@ mod tests {
             runtime_switches: 0,
             frozen: false,
             degraded: false,
+            mtu_infeasible: false,
             in_sync: false,
         };
         let path = mk_path(&[2, 1], 20.0);

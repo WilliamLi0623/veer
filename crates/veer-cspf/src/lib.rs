@@ -9,12 +9,13 @@ pub use flex_algo::{
     compute_flex_algo_table, compute_flex_algo_table_for_node, compute_flex_algo_table_full,
     dijkstra_johnson_from, FlexAlgoTable, FlexGraphInput,
 };
-pub use graph::{DenseEdge, DenseGraph, GraphEdge, TopologyGraph};
+pub use graph::{DenseEdge, DenseGraph, GraphEdge, MtuTiers, TopologyGraph};
 pub use hysteresis::{AntiFlapConfig, AntiFlapState, Proposal};
 pub use solver::{
     cspf_pair_rejected_counts, solve_color10_bellman_ford, solve_color10_cached,
-    solve_color10_with_fallback, solve_color20_dense, solve_color20_widest_path,
-    solve_color30_cached, solve_color30_disjoint_pair, DisjointPaths, SingleSourceCache,
+    solve_color10_cached_mtu, solve_color10_with_fallback, solve_color20_dense,
+    solve_color20_dense_mtu, solve_color20_widest_path, solve_color30_cached,
+    solve_color30_cached_mtu, solve_color30_disjoint_pair, DisjointPaths, SingleSourceCache,
     WidestResult,
 };
 pub use tilfa::{

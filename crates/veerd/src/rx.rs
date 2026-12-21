@@ -26,7 +26,7 @@ use veer_common::{
     TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
-    solve_color10_cached, solve_color20_dense, solve_color30_cached, SingleSourceCache,
+    solve_color10_cached_mtu, solve_color20_dense_mtu, solve_color30_cached_mtu, SingleSourceCache,
     TopologyGraph,
 };
 use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
@@ -378,11 +378,16 @@ pub(crate) async fn handle_rx_frame(
                             if !hit {
                                 continue;
                             }
+                            let req_mtu = crate::compute::required_underlay_mtu_for_policy(
+                                &p.rule,
+                                ctx.cfg.default_backend,
+                            );
                             let bk_ok = p
                                 .backup
                                 .as_ref()
                                 .filter(|bk| {
                                     bk.hops.len() >= 2
+                                        && (req_mtu == 0 || bk.min_verified_mtu >= req_mtu)
                                         && !all_down.contains(&bk.hops[1])
                                         && !bk
                                             .hops
@@ -398,7 +403,7 @@ pub(crate) async fn handle_rx_frame(
                                         let (dg, cc) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color10_cached(
+                                        solve_color10_cached_mtu(
                                             ctx.last_graph,
                                             dg,
                                             cc,
@@ -407,6 +412,7 @@ pub(crate) async fn handle_rx_frame(
                                             max_h,
                                             p.rule.max_loss_ratio,
                                             true,
+                                            req_mtu,
                                         )
                                         .map(|(pa, _)| pa)
                                     }
@@ -414,7 +420,7 @@ pub(crate) async fn handle_rx_frame(
                                         let (dg, _) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color20_dense(
+                                        solve_color20_dense_mtu(
                                             ctx.last_graph,
                                             dg,
                                             ctx.cfg.probe.node_id,
@@ -423,6 +429,7 @@ pub(crate) async fn handle_rx_frame(
                                             p.rule.min_capacity_mbps,
                                             p.rule.max_loss_ratio,
                                             p.rule.use_residual_bw,
+                                            req_mtu,
                                         )
                                         .map(|w| w.path)
                                     }
@@ -430,7 +437,7 @@ pub(crate) async fn handle_rx_frame(
                                         let (dg, cc) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color30_cached(
+                                        solve_color30_cached_mtu(
                                             ctx.last_graph,
                                             dg,
                                             cc,
@@ -438,6 +445,7 @@ pub(crate) async fn handle_rx_frame(
                                             p.rule.endpoint,
                                             max_h,
                                             p.rule.max_loss_ratio,
+                                            req_mtu,
                                         )
                                         .map(|pair| pair.primary)
                                     }

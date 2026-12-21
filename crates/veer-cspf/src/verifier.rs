@@ -482,6 +482,7 @@ pub fn build_random_asymmetric_flex_input(seed: u64, n: usize, fad: &FlexAlgoDef
                 quantized_delay_ms: w_uv,
                 loss_ratio: 0.0,
                 rtt_ms: rtt,
+                effective_mtu: 9000,
             },
         );
         edges.insert(
@@ -493,6 +494,7 @@ pub fn build_random_asymmetric_flex_input(seed: u64, n: usize, fad: &FlexAlgoDef
                 quantized_delay_ms: w_vu,
                 loss_ratio: 0.0,
                 rtt_ms: rtt,
+                effective_mtu: 9000,
             },
         );
     };
@@ -532,6 +534,7 @@ mod tests {
             include_any_affinity: 0,
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
+            min_link_mtu: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -626,6 +629,7 @@ mod tests {
                     quantized_delay_ms: -10.0,
                     loss_ratio: 0.0,
                     rtt_ms: 20.0,
+                    effective_mtu: 9000,
                 },
             );
             input.edges.entry(EdgeKey::new(b, a)).or_insert(EdgeFlexMeta {
@@ -635,6 +639,7 @@ mod tests {
                 quantized_delay_ms: 30.0,
                 loss_ratio: 0.0,
                 rtt_ms: 20.0,
+                effective_mtu: 9000,
             });
         }
         let table = compute_flex_algo_table_full(&fad, &input).unwrap();

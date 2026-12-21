@@ -164,6 +164,10 @@ pub struct PolicyRule {
     /// Optional extra IPv6 SIDs prepended for srv6-full service chaining.
     #[serde(default)]
     pub service_chain_sids: Vec<String>,
+    /// Optional hard minimum inner path MTU (bytes, `1280..=9000`) enforced across Color 10/20/30
+    /// using conservative bucketed underlay MTU tiers (never relaxed on fallback; `F3`).
+    #[serde(default)]
+    pub min_path_mtu: Option<u16>,
     /// Required Flex-Algo ID (`128..=255`) when `objective = "flex-algo"`; must be omitted otherwise.
     #[serde(default)]
     pub flex_algo: Option<u8>,
@@ -646,6 +650,14 @@ impl AgentConfig {
                     "policy '{}' max_loss_ratio {} must be finite and in [0.0, 1.0]",
                     p.name, p.max_loss_ratio
                 ));
+            }
+            if let Some(m) = p.min_path_mtu {
+                if !(1280..=9000).contains(&m) {
+                    return Err(format!(
+                        "policy '{}' min_path_mtu {} out of range 1280..=9000",
+                        p.name, m
+                    ));
+                }
             }
             if flex_tables_seen.contains(&p.table_id) {
                 return Err(format!(

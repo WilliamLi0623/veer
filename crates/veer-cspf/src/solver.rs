@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::graph::{DenseGraph, TopologyGraph};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::graph::{DenseGraph, MtuTiers, TopologyGraph};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use veer_common::{AbstractPath, EdgeKey, NodeId};
 
 static CSPF_PAIR_REJECTED_NON_SIMPLE: AtomicU64 = AtomicU64::new(0);
@@ -10,8 +11,8 @@ static CSPF_PAIR_REJECTED_NOT_DISJOINT: AtomicU64 = AtomicU64::new(0);
 /// Returns cumulative Color 30 pair-validation rejections `(non_simple, not_disjoint)`.
 pub fn cspf_pair_rejected_counts() -> (u64, u64) {
     (
-        CSPF_PAIR_REJECTED_NON_SIMPLE.load(Ordering::Relaxed),
-        CSPF_PAIR_REJECTED_NOT_DISJOINT.load(Ordering::Relaxed),
+        CSPF_PAIR_REJECTED_NON_SIMPLE.load(AtomicOrdering::Relaxed),
+        CSPF_PAIR_REJECTED_NOT_DISJOINT.load(AtomicOrdering::Relaxed),
     )
 }
 
@@ -172,14 +173,714 @@ impl SsTable {
     }
 }
 
+/// Non-negative Johnson-reduced priority-queue entry for H10 Suurballe-Tarjan Dijkstras.
+#[derive(Debug, Clone, Copy)]
+struct StHeapItem {
+    cost: f64,
+    vert: u32,
+}
+impl Eq for StHeapItem {}
+impl PartialEq for StHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.vert == other.vert && self.cost.to_bits() == other.cost.to_bits()
+    }
+}
+impl Ord for StHeapItem {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .to_bits()
+            .cmp(&self.cost.to_bits())
+            .then_with(|| other.vert.cmp(&self.vert))
+    }
+}
+impl PartialOrd for StHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+enum SuurballeOutcome {
+    Pair(AbstractPath, AbstractPath),
+    NoPairExists,
+    NeedsHopBoundedFallback,
+}
+
+/// H10: Cached one-to-all Johnson-reduced P1 SPT + branch-partitioned flat CSR residual solver
+/// for Color 30, shared across policies matching `(src, max_loss_bits, node_disjoint, mtu_tier, unit_cost)`.
+#[derive(Debug, Clone)]
+struct SuurballeSpt {
+    s_v: usize,
+    node_to_in: Vec<usize>,
+    node_to_out: Vec<usize>,
+    vert_to_node: Vec<NodeId>,
+    /// Flat CSR of split graph `G_split` with precomputed non-negative reduced weights `w_red >= 0`.
+    offsets: Vec<usize>,
+    dsts: Vec<u32>,
+    w_raw: Vec<f64>,
+    w_red: Vec<f64>,
+    /// P1 shortest-path tree from `s_v`: `(parent_vert, csr_edge_idx)` per vertex.
+    p1_parent: Vec<Option<(usize, usize)>>,
+    p1_dist: Vec<f64>,
+    /// Top-level SPT branch ID per vertex (`u32::MAX` for `s_v` and unreachable vertices).
+    top_branch: Vec<u32>,
+    /// Per-branch precomputed minimum-`w_red` entry edges from `V \ T_b` into `T_b`:
+    /// `(target_w_in_Tb, src_u_outside_Tb, w_red, w_raw)`.
+    branch_entries: Vec<Vec<(u32, u32, f64, f64)>>,
+    // Reusable scratch buffers for zero-allocation per-destination residual Dijkstra.
+    stamp: u32,
+    rev_edge_mark: Vec<u32>,
+    rev_at_stamp: Vec<u32>,
+    rev_at_target: Vec<(usize, f64)>, // (u_prev, -w_raw) for reversed tree edge (v -> u_prev)
+    d2: Vec<f64>,
+    d2_stamp: Vec<u32>,
+    p2_parent: Vec<(usize, f64)>,
+    heap: BinaryHeap<StHeapItem>,
+}
+
+impl SuurballeSpt {
+    fn build(
+        dg: &DenseGraph,
+        src: NodeId,
+        max_loss_ratio: f64,
+        node_disjoint: bool,
+        min_mtu: u16,
+        unit_cost: bool,
+    ) -> Option<Self> {
+        let n = dg.len();
+        let s_idx = dg.idx(src)?;
+        let mut node_to_in = vec![0usize; n];
+        let mut node_to_out = vec![0usize; n];
+        let mut vert_to_node = Vec::with_capacity(if node_disjoint { n * 2 } else { n });
+        let mut raw_arcs: Vec<(usize, usize, f64)> = Vec::with_capacity(dg.edges.len() + n);
+
+        // Build shared split graph (split every node != s_idx; destination t uses node_to_in[t]).
+        for (i, &nid) in dg.nodes.iter().enumerate() {
+            let vin = vert_to_node.len();
+            vert_to_node.push(nid);
+            node_to_in[i] = vin;
+            if node_disjoint && i != s_idx {
+                let vout = vert_to_node.len();
+                vert_to_node.push(nid);
+                node_to_out[i] = vout;
+                raw_arcs.push((vin, vout, 0.0));
+            } else {
+                node_to_out[i] = vin;
+            }
+        }
+        let s_v = node_to_out[s_idx];
+        let n_verts = vert_to_node.len();
+
+        let mut has_neg = false;
+        for e in &dg.edges {
+            if e.loss_ratio > max_loss_ratio || e.mtu < min_mtu {
+                continue;
+            }
+            let u_out = node_to_out[e.src as usize];
+            let v_in = node_to_in[e.dst as usize];
+            let w = if unit_cost { 1.0 } else { e.cost };
+            if w < 0.0 {
+                has_neg = true;
+            }
+            raw_arcs.push((u_out, v_in, w));
+        }
+
+        // Pack into flat CSR.
+        let mut counts = vec![0usize; n_verts];
+        for &(u, _, _) in &raw_arcs {
+            counts[u] += 1;
+        }
+        let mut offsets = vec![0usize; n_verts + 1];
+        for i in 0..n_verts {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let m = offsets[n_verts];
+        let mut cursor = offsets[..n_verts].to_vec();
+        let mut dsts = vec![0u32; m];
+        let mut w_raw = vec![0.0f64; m];
+        for (u, v, w) in raw_arcs {
+            let pos = cursor[u];
+            cursor[u] += 1;
+            dsts[pos] = v as u32;
+            w_raw[pos] = w;
+        }
+
+        // Step 1: Compute exact P1 SPT from `s_v` (1 BF if any negative edge, else 1 Dijkstra).
+        let mut p1_dist = vec![f64::INFINITY; n_verts];
+        let mut p1_parent: Vec<Option<(usize, usize)>> = vec![None; n_verts];
+        p1_dist[s_v] = 0.0;
+
+        if has_neg {
+            // Single-source Bellman-Ford on CSR (detects negative cycles cleanly).
+            for iter in 0..n_verts {
+                let mut changed = false;
+                for u in 0..n_verts {
+                    let du = p1_dist[u];
+                    if !du.is_finite() {
+                        continue;
+                    }
+                    for eidx in offsets[u]..offsets[u + 1] {
+                        let v = dsts[eidx] as usize;
+                        let cand = du + w_raw[eidx];
+                        if cand < p1_dist[v] - 1e-12 {
+                            if iter + 1 == n_verts {
+                                return None; // negative cycle -> fall back to bhandari_disjoint
+                            }
+                            p1_dist[v] = cand;
+                            p1_parent[v] = Some((u, eidx));
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        } else {
+            let mut heap = BinaryHeap::with_capacity(n_verts);
+            heap.push(StHeapItem { cost: 0.0, vert: s_v as u32 });
+            while let Some(StHeapItem { cost, vert }) = heap.pop() {
+                let u = vert as usize;
+                if cost > p1_dist[u] + 1e-12 {
+                    continue;
+                }
+                for eidx in offsets[u]..offsets[u + 1] {
+                    let v = dsts[eidx] as usize;
+                    let cand = cost + w_raw[eidx];
+                    if cand < p1_dist[v] - 1e-12 {
+                        p1_dist[v] = cand;
+                        p1_parent[v] = Some((u, eidx));
+                        heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                    }
+                }
+            }
+        }
+
+        // Precompute non-negative Johnson-reduced weights `w_red(u, v) = (w + d[u] - d[v]).max(0.0)` ONCE.
+        let mut w_red = vec![f64::INFINITY; m];
+        for u in 0..n_verts {
+            let du = p1_dist[u];
+            if !du.is_finite() {
+                continue;
+            }
+            for eidx in offsets[u]..offsets[u + 1] {
+                let v = dsts[eidx] as usize;
+                let dv = p1_dist[v];
+                if dv.is_finite() {
+                    w_red[eidx] = (w_raw[eidx] + du - dv).max(0.0);
+                }
+            }
+        }
+
+        // Partition reachable SPT vertices into top-level branches rooted at children of `s_v`,
+        // and compute tree depth (hop count) for tie-breaking equal-cost entry edges.
+        let mut top_branch = vec![u32::MAX; n_verts];
+        let mut p1_depth = vec![u32::MAX; n_verts];
+        let mut num_branches = 0u32;
+        p1_depth[s_v] = 0;
+        for v in 0..n_verts {
+            if let Some((p, _)) = p1_parent[v] {
+                if p == s_v {
+                    top_branch[v] = num_branches;
+                    p1_depth[v] = 1;
+                    num_branches += 1;
+                }
+            }
+        }
+        // Resolve remaining reachable vertices via memoized parent walk.
+        let mut chain = Vec::with_capacity(16);
+        for v in 0..n_verts {
+            if v == s_v || !p1_dist[v].is_finite() || top_branch[v] != u32::MAX {
+                continue;
+            }
+            chain.clear();
+            let mut cur = v;
+            while top_branch[cur] == u32::MAX {
+                chain.push(cur);
+                match p1_parent[cur] {
+                    Some((p, _)) if p != s_v => cur = p,
+                    _ => break,
+                }
+            }
+            let b = top_branch[cur];
+            let mut d = p1_depth[cur];
+            for &node in chain.iter().rev() {
+                d = d.saturating_add(1);
+                top_branch[node] = b;
+                p1_depth[node] = d;
+            }
+        }
+
+        // Precompute once per tick the best (min w_red, tie-break min p1_depth[u]) incoming
+        // boundary edge from `V \ T_b` into each vertex `w in T_b`.
+        let mut best_entry: Vec<(f64, u32, u32, f64)> = vec![(f64::INFINITY, u32::MAX, u32::MAX, 0.0); n_verts];
+        for u in 0..n_verts {
+            if !p1_dist[u].is_finite() {
+                continue;
+            }
+            let bu = top_branch[u];
+            let du_hops = p1_depth[u];
+            for eidx in offsets[u]..offsets[u + 1] {
+                let wr = w_red[eidx];
+                if !wr.is_finite() {
+                    continue;
+                }
+                let w = dsts[eidx] as usize;
+                let bw = top_branch[w];
+                if bw == u32::MAX || bu == bw {
+                    continue;
+                }
+                // Exclude the tree edge `(s_v, root_of_Tb)` because it is always reversed for any `t in T_b`.
+                if u == s_v && p1_parent[w].is_some_and(|(p, pe)| p == s_v && pe == eidx) {
+                    continue;
+                }
+                let (cur_wr, cur_hops, _, _) = best_entry[w];
+                if wr < cur_wr - 1e-12 || ((wr - cur_wr).abs() <= 1e-12 && du_hops < cur_hops) {
+                    best_entry[w] = (wr, du_hops, u as u32, w_raw[eidx]);
+                }
+            }
+        }
+        let mut branch_entries = vec![Vec::new(); num_branches as usize];
+        for w in 0..n_verts {
+            let bw = top_branch[w];
+            if bw != u32::MAX && best_entry[w].0.is_finite() {
+                let (wr, _, u32_u, raw) = best_entry[w];
+                branch_entries[bw as usize].push((w as u32, u32_u, wr, raw));
+            }
+        }
+
+        Some(Self {
+            s_v,
+            node_to_in,
+            node_to_out,
+            vert_to_node,
+            offsets,
+            dsts,
+            w_raw,
+            w_red,
+            p1_parent,
+            p1_dist,
+            top_branch,
+            branch_entries,
+            stamp: 0,
+            rev_edge_mark: vec![0u32; m],
+            rev_at_stamp: vec![0u32; n_verts],
+            rev_at_target: vec![(0, 0.0); n_verts],
+            d2: vec![f64::INFINITY; n_verts],
+            d2_stamp: vec![0u32; n_verts],
+            p2_parent: vec![(usize::MAX, 0.0); n_verts],
+            heap: BinaryHeap::with_capacity(n_verts.min(256)),
+        })
+    }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.rev_edge_mark.fill(0);
+            self.rev_at_stamp.fill(0);
+            self.d2_stamp.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+
+    /// Runs a zero-clone early-exit residual Dijkstra from `s_v` to `t_v = node_to_in[d_idx]`
+    /// on the precomputed non-negative reduced CSR.
+    fn solve_for_dst(
+        &mut self,
+        graph: &TopologyGraph,
+        d_idx: usize,
+        max_hops: usize,
+        node_disjoint: bool,
+    ) -> SuurballeOutcome {
+        let Some(&t_v) = self.node_to_in.get(d_idx) else {
+            return SuurballeOutcome::NoPairExists;
+        };
+        if !self.p1_dist[t_v].is_finite() {
+            return SuurballeOutcome::NoPairExists;
+        }
+        let n_verts = self.vert_to_node.len();
+        let st = self.next_stamp();
+
+        // Extract P1(t) arcs and mark them reversed in O(|P1|).
+        let mut p1_arcs: Vec<(usize, usize, f64)> = Vec::with_capacity(max_hops * 2 + 2);
+        let mut cur = t_v;
+        for _ in 0..=n_verts {
+            if cur == self.s_v {
+                break;
+            }
+            let Some((u, eidx)) = self.p1_parent[cur] else {
+                return SuurballeOutcome::NoPairExists;
+            };
+            let w = self.w_raw[eidx];
+            p1_arcs.push((u, cur, w));
+            self.rev_edge_mark[eidx] = st;
+            self.rev_at_stamp[cur] = st;
+            self.rev_at_target[cur] = (u, -w);
+            cur = u;
+        }
+        if cur != self.s_v {
+            return SuurballeOutcome::NoPairExists;
+        }
+        p1_arcs.reverse();
+
+        // Branch-partitioned exact early-exit Dijkstra strictly inside `T_b` (`b = top_branch[t_v]`):
+        // Every `u not in T_b` has exact residual distance 0.0 via `P1(u)`, so seeding from
+        // `branch_entries[b]` and staying inside `T_b` is mathematically identical to full-graph
+        // residual Dijkstra while exploring ~1/out_deg of the vertices.
+        let b = self.top_branch[t_v];
+        if b == u32::MAX {
+            return SuurballeOutcome::NoPairExists;
+        }
+        self.heap.clear();
+        for &(w32, u32_u, wr, raw) in &self.branch_entries[b as usize] {
+            let w = w32 as usize;
+            self.d2_stamp[w] = st;
+            self.d2[w] = wr;
+            self.p2_parent[w] = (u32_u as usize, raw);
+            self.heap.push(StHeapItem { cost: wr, vert: w32 });
+        }
+
+        let mut reached_t = false;
+        while let Some(StHeapItem { cost, vert }) = self.heap.pop() {
+            let u = vert as usize;
+            if self.d2_stamp[u] == st && cost > self.d2[u] + 1e-12 {
+                continue;
+            }
+            if u == t_v {
+                reached_t = true;
+                break;
+            }
+            // Relax reversed P1 tree arc (u -> prev_u, reduced weight 0.0) inside `T_b`.
+            if self.rev_at_stamp[u] == st {
+                let (v, neg_w) = self.rev_at_target[u];
+                if self.top_branch[v] == b {
+                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    if cost < old_dv - 1e-12 {
+                        self.d2_stamp[v] = st;
+                        self.d2[v] = cost;
+                        self.p2_parent[v] = (u, neg_w);
+                        self.heap.push(StHeapItem { cost, vert: v as u32 });
+                    }
+                }
+            }
+            for eidx in self.offsets[u]..self.offsets[u + 1] {
+                if self.rev_edge_mark[eidx] == st {
+                    continue;
+                }
+                let v = self.dsts[eidx] as usize;
+                if self.top_branch[v] != b {
+                    continue;
+                }
+                let wr = self.w_red[eidx];
+                if !wr.is_finite() {
+                    continue;
+                }
+                let cand = cost + wr;
+                let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                if cand < old_dv - 1e-12 {
+                    self.d2_stamp[v] = st;
+                    self.d2[v] = cand;
+                    self.p2_parent[v] = (u, self.w_raw[eidx]);
+                    self.heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                }
+            }
+        }
+        if !reached_t {
+            // By Menger's theorem, no augmenting path in G_res(t) implies max flow < 2 (no disjoint pair).
+            return SuurballeOutcome::NoPairExists;
+        }
+
+        // Reconstruct P2 arcs: walk `p2_parent` inside `T_b` until crossing out of `T_b`,
+        // then prepend the untouched tree path `P1(u_entry)` back to `s_v`.
+        let mut p2_arcs: Vec<(usize, usize, f64)> = Vec::with_capacity(max_hops * 2 + 2);
+        let mut c = t_v;
+        for _ in 0..=n_verts {
+            if c == self.s_v || self.top_branch[c] != b {
+                break;
+            }
+            let (u, w) = self.p2_parent[c];
+            if u == usize::MAX {
+                return SuurballeOutcome::NeedsHopBoundedFallback;
+            }
+            p2_arcs.push((u, c, w));
+            c = u;
+        }
+        for _ in 0..=n_verts {
+            if c == self.s_v {
+                break;
+            }
+            let Some((u, eidx)) = self.p1_parent[c] else {
+                return SuurballeOutcome::NeedsHopBoundedFallback;
+            };
+            p2_arcs.push((u, c, self.w_raw[eidx]));
+            c = u;
+        }
+        if c != self.s_v {
+            return SuurballeOutcome::NeedsHopBoundedFallback;
+        }
+        p2_arcs.reverse();
+
+        match trace_pair_from_arcs(
+            graph,
+            &self.vert_to_node,
+            self.s_v,
+            t_v,
+            &p1_arcs,
+            &p2_arcs,
+            max_hops,
+            node_disjoint,
+        ) {
+            Some((a, b)) => SuurballeOutcome::Pair(a, b),
+            None => SuurballeOutcome::NeedsHopBoundedFallback,
+        }
+    }
+
+    /// Fast hop-bounded fallback operating directly on the cached split CSR and `DenseGraph`
+    /// when the unconstrained Suurballe pair exceeded `max_hops` or hit an undirected collision.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_hop_bounded_for_dst(
+        &mut self,
+        graph: &TopologyGraph,
+        dg: &DenseGraph,
+        p1_hops: &[NodeId],
+        d_idx: usize,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        node_disjoint: bool,
+        min_mtu: u16,
+    ) -> Option<(AbstractPath, AbstractPath)> {
+        let t_v = *self.node_to_in.get(d_idx)?;
+        let n_verts = self.vert_to_node.len();
+        let st = self.next_stamp();
+
+        // Convert hop-bounded P1 hops into split-graph arcs and mark reversed on cached CSR.
+        let mut p1_arcs: Vec<(usize, usize, f64)> = Vec::with_capacity(p1_hops.len() * 2);
+        let mut prev_node_idx = dg.idx(p1_hops[0])?;
+        for &next_nid in &p1_hops[1..] {
+            let next_idx = dg.idx(next_nid)?;
+            let u = self.node_to_out[prev_node_idx];
+            let v = self.node_to_in[next_idx];
+            let mut found = None;
+            for eidx in self.offsets[u]..self.offsets[u + 1] {
+                if self.dsts[eidx] as usize == v {
+                    found = Some((eidx, self.w_raw[eidx]));
+                    break;
+                }
+            }
+            let (eidx, w) = found?;
+            p1_arcs.push((u, v, w));
+            self.rev_edge_mark[eidx] = st;
+            self.rev_at_stamp[v] = st;
+            self.rev_at_target[v] = (u, -w);
+
+            if node_disjoint && next_idx != d_idx {
+                let v_out = self.node_to_out[next_idx];
+                if v_out != v {
+                    for eidx2 in self.offsets[v]..self.offsets[v + 1] {
+                        if self.dsts[eidx2] as usize == v_out {
+                            p1_arcs.push((v, v_out, 0.0));
+                            self.rev_edge_mark[eidx2] = st;
+                            self.rev_at_stamp[v_out] = st;
+                            self.rev_at_target[v_out] = (v, 0.0);
+                            break;
+                        }
+                    }
+                }
+            }
+            prev_node_idx = next_idx;
+        }
+
+        // Step 1: Frontier-tracked step-bounded residual DP on cached CSR (at most 2*max_hops - 1 passes).
+        let max_split_steps = if node_disjoint {
+            max_hops.saturating_mul(2).saturating_sub(1)
+        } else {
+            max_hops
+        };
+        let mut dist = vec![f64::INFINITY; (max_split_steps + 1) * n_verts];
+        let mut parent = vec![(usize::MAX, 0.0f64); (max_split_steps + 1) * n_verts];
+        let mut frontier = Vec::with_capacity(64);
+        let mut next_frontier = Vec::with_capacity(64);
+        let mut in_next = vec![0u32; n_verts];
+        dist[self.s_v] = 0.0;
+        frontier.push(self.s_v);
+
+        for k in 1..=max_split_steps {
+            let prev_row = (k - 1) * n_verts;
+            let cur_row = k * n_verts;
+            next_frontier.clear();
+            let k_mark = k as u32;
+            for &u in &frontier {
+                let du = dist[prev_row + u];
+                if self.rev_at_stamp[u] == st {
+                    let (v, neg_w) = self.rev_at_target[u];
+                    let cand = du + neg_w;
+                    if cand < dist[cur_row + v] - 1e-9 {
+                        dist[cur_row + v] = cand;
+                        parent[cur_row + v] = (u, neg_w);
+                        if in_next[v] != k_mark {
+                            in_next[v] = k_mark;
+                            next_frontier.push(v);
+                        }
+                    }
+                }
+                for eidx in self.offsets[u]..self.offsets[u + 1] {
+                    if self.rev_edge_mark[eidx] == st {
+                        continue;
+                    }
+                    let v = self.dsts[eidx] as usize;
+                    let w = self.w_raw[eidx];
+                    let cand = du + w;
+                    if cand < dist[cur_row + v] - 1e-9 {
+                        dist[cur_row + v] = cand;
+                        parent[cur_row + v] = (u, w);
+                        if in_next[v] != k_mark {
+                            in_next[v] = k_mark;
+                            next_frontier.push(v);
+                        }
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next_frontier);
+        }
+
+        let mut best_k = None;
+        let mut best_cost = f64::INFINITY;
+        for k in 1..=max_split_steps {
+            let c = dist[k * n_verts + t_v];
+            if c < best_cost {
+                best_cost = c;
+                best_k = Some(k);
+            }
+        }
+        if let Some(mut cur_k) = best_k {
+            let mut cur = t_v;
+            let mut p2_arcs = Vec::with_capacity(cur_k);
+            let mut ok = true;
+            while cur_k > 0 {
+                let (u, w) = parent[cur_k * n_verts + cur];
+                if u == usize::MAX {
+                    ok = false;
+                    break;
+                }
+                p2_arcs.push((u, cur, w));
+                cur = u;
+                cur_k -= 1;
+            }
+            if ok && cur == self.s_v {
+                p2_arcs.reverse();
+                if let Some(pair) = trace_pair_from_arcs(
+                    graph,
+                    &self.vert_to_node,
+                    self.s_v,
+                    t_v,
+                    &p1_arcs,
+                    &p2_arcs,
+                    max_hops,
+                    node_disjoint,
+                ) {
+                    return Some(pair);
+                }
+            }
+        }
+
+        // Step 2: Fast dense hop-bounded secondary search excluding P1's intermediate nodes/edges.
+        let p1 = graph.summarize_path(p1_hops)?;
+        let n = dg.len();
+        let s_idx = dg.idx(p1_hops[0])?;
+        let mut ex_node = vec![false; n];
+        let mut ex_edges: Vec<(usize, usize)> = Vec::new();
+        if node_disjoint {
+            for &mid in p1_hops.iter().skip(1).take(p1_hops.len().saturating_sub(2)) {
+                if let Some(i) = dg.idx(mid) {
+                    ex_node[i] = true;
+                }
+            }
+            if p1_hops.len() == 2 {
+                ex_edges.push((s_idx, d_idx));
+                ex_edges.push((d_idx, s_idx));
+            }
+        } else {
+            for w in p1_hops.windows(2) {
+                if let (Some(a), Some(b)) = (dg.idx(w[0]), dg.idx(w[1])) {
+                    ex_edges.push((a, b));
+                    ex_edges.push((b, a));
+                }
+            }
+        }
+
+        let mut labels = vec![[DpLabel::EMPTY; 2]; (max_hops + 1) * n];
+        labels[s_idx][0] = DpLabel {
+            dist: 0.0,
+            prev_node: u32::MAX,
+            prev_label: 0,
+        };
+        let unit_cost = dg.negative_cycle;
+        for k in 1..=max_hops {
+            let prev_row = (k - 1) * n;
+            let cur_row = k * n;
+            for u in 0..n {
+                if ex_node[u] {
+                    continue;
+                }
+                let prev_slot = labels[prev_row + u];
+                if !prev_slot[0].dist.is_finite() {
+                    continue;
+                }
+                let u32_u = u as u32;
+                for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
+                    let v = e.dst as usize;
+                    if ex_node[v] || e.loss_ratio > max_loss_ratio || e.mtu < min_mtu {
+                        continue;
+                    }
+                    if !ex_edges.is_empty() && ex_edges.contains(&(u, v)) {
+                        continue;
+                    }
+                    let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst) else {
+                        continue;
+                    };
+                    let w = if unit_cost { 1.0 } else { e.cost };
+                    insert_dp_label(&mut labels[cur_row + v], pd + w, u32_u, src_lbl);
+                }
+            }
+        }
+        let p2_hops = extract_best_simple_hops(&dg.nodes, n, max_hops, d_idx, &labels)?;
+        let p2 = graph.summarize_path(&p2_hops)?;
+        if p1.cost_ms <= p2.cost_ms {
+            Some((p1, p2))
+        } else {
+            Some((p2, p1))
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SingleSourceCache {
-    tables: BTreeMap<(NodeId, usize, u64, bool), Option<SsTable>>,
+    mtu_tiers: Option<MtuTiers>,
+    /// Key: `(src, max_hops, max_loss_bits, unit_cost, mtu_tier)` (`F3`).
+    tables: BTreeMap<(NodeId, usize, u64, bool, u8), Option<SsTable>>,
+    /// Key: `(src, max_loss_bits, node_disjoint, mtu_tier, unit_cost)` (`H10`).
+    suurballe: BTreeMap<(NodeId, u64, bool, u8, bool), Option<SuurballeSpt>>,
 }
 
 impl SingleSourceCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resolves `(mtu_tier_id, effective_min_mtu)` for a required underlay MTU using at most
+    /// 8 conservative buckets derived once per tick from `dg` (`F3`).
+    pub fn resolve_mtu_tier(&mut self, dg: &DenseGraph, required_underlay_mtu: u16) -> Option<(u8, u16)> {
+        if required_underlay_mtu == 0 {
+            return Some((0, 0));
+        }
+        let tiers = self.mtu_tiers.get_or_insert_with(|| MtuTiers::from_dense(dg));
+        tiers.tier_for_threshold(required_underlay_mtu)
     }
 
     pub fn get_color10_hops(
@@ -191,12 +892,119 @@ impl SingleSourceCache {
         max_loss_ratio: f64,
         unit_cost: bool,
     ) -> Option<Vec<NodeId>> {
-        let key = (src, max_hops, max_loss_ratio.to_bits(), unit_cost);
+        self.get_color10_hops_mtu(dg, src, dst, max_hops, max_loss_ratio, unit_cost, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_color10_hops_mtu(
+        &mut self,
+        dg: &DenseGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        unit_cost: bool,
+        required_underlay_mtu: u16,
+    ) -> Option<Vec<NodeId>> {
+        let (mtu_tier, eff_min_mtu) = self.resolve_mtu_tier(dg, required_underlay_mtu)?;
+        let key = (src, max_hops, max_loss_ratio.to_bits(), unit_cost, mtu_tier);
         let entry = self
             .tables
             .entry(key)
-            .or_insert_with(|| compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost));
+            .or_insert_with(|| compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost, eff_min_mtu));
         entry.as_ref()?.extract_hops(dg, dst)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_suurballe_cached(
+        &mut self,
+        graph: &TopologyGraph,
+        dg: &DenseGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        node_disjoint: bool,
+        mtu_tier: u8,
+        eff_min_mtu: u16,
+    ) -> Option<(AbstractPath, AbstractPath)> {
+        let d_idx = dg.idx(dst)?;
+        let unit_cost = dg.negative_cycle;
+        let key = (src, max_loss_ratio.to_bits(), node_disjoint, mtu_tier, unit_cost);
+        let entry = self.suurballe.entry(key).or_insert_with(|| {
+            SuurballeSpt::build(dg, src, max_loss_ratio, node_disjoint, eff_min_mtu, unit_cost)
+        });
+        match entry.as_mut()?.solve_for_dst(graph, d_idx, max_hops, node_disjoint) {
+            SuurballeOutcome::Pair(a, b) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_color30_pair_fast(
+        &mut self,
+        graph: &TopologyGraph,
+        dg: &DenseGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        node_disjoint: bool,
+        mtu_tier: u8,
+        eff_min_mtu: u16,
+    ) -> Option<(AbstractPath, AbstractPath)> {
+        let d_idx = dg.idx(dst)?;
+        let unit_cost = dg.negative_cycle;
+        let key = (src, max_loss_ratio.to_bits(), node_disjoint, mtu_tier, unit_cost);
+        let has_spt = self
+            .suurballe
+            .entry(key)
+            .or_insert_with(|| {
+                SuurballeSpt::build(dg, src, max_loss_ratio, node_disjoint, eff_min_mtu, unit_cost)
+            })
+            .is_some();
+        if !has_spt {
+            return bhandari_disjoint(
+                graph, dg, src, dst, max_hops, max_loss_ratio, node_disjoint, eff_min_mtu,
+            );
+        }
+        let outcome = self
+            .suurballe
+            .get_mut(&key)
+            .and_then(|o| o.as_mut())
+            .expect("spt checked present")
+            .solve_for_dst(graph, d_idx, max_hops, node_disjoint);
+        match outcome {
+            SuurballeOutcome::Pair(a, b) => Some((a, b)),
+            SuurballeOutcome::NoPairExists => None,
+            SuurballeOutcome::NeedsHopBoundedFallback => {
+                let p1_hops = self.get_color10_hops_mtu(
+                    dg,
+                    src,
+                    dst,
+                    max_hops,
+                    max_loss_ratio,
+                    unit_cost,
+                    eff_min_mtu,
+                )?;
+                let spt = self
+                    .suurballe
+                    .get_mut(&key)
+                    .and_then(|o| o.as_mut())
+                    .expect("spt checked present");
+                spt.solve_hop_bounded_for_dst(
+                    graph,
+                    dg,
+                    &p1_hops,
+                    d_idx,
+                    max_hops,
+                    max_loss_ratio,
+                    node_disjoint,
+                    eff_min_mtu,
+                )
+            }
+        }
     }
 }
 
@@ -206,6 +1014,7 @@ fn compute_ss_table(
     max_hops: usize,
     max_loss_ratio: f64,
     unit_cost: bool,
+    min_mtu: u16,
 ) -> Option<SsTable> {
     let n = dg.len();
     if n == 0 || max_hops == 0 {
@@ -230,14 +1039,14 @@ fn compute_ss_table(
             }
             let u32_u = u as u32;
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
-                if e.loss_ratio > max_loss_ratio {
+                if e.loss_ratio > max_loss_ratio || e.mtu < min_mtu {
                     continue;
                 }
-                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst as u32) else {
+                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst) else {
                     continue;
                 };
                 let w = if unit_cost { 1.0 } else { e.cost };
-                insert_dp_label(&mut labels[cur_row + e.dst], pd + w, u32_u, src_lbl);
+                insert_dp_label(&mut labels[cur_row + e.dst as usize], pd + w, u32_u, src_lbl);
             }
         }
     }
@@ -263,7 +1072,7 @@ pub fn solve_color10_bellman_ford(
     if graph.negative_cycle || src == dst || max_hops == 0 {
         return None;
     }
-    bellman_ford_cost(
+    bellman_ford_cost_mtu(
         graph,
         src,
         dst,
@@ -272,6 +1081,7 @@ pub fn solve_color10_bellman_ford(
         excluded_nodes,
         excluded_edges,
         false,
+        0,
     )
 }
 
@@ -300,23 +1110,47 @@ pub fn solve_color10_cached(
     max_loss_ratio: f64,
     emergency: bool,
 ) -> Option<(AbstractPath, bool)> {
+    solve_color10_cached_mtu(graph, dg, cache, src, dst, max_hops, max_loss_ratio, emergency, 0)
+}
+
+/// Color 10 with hard bucketed underlay MTU pruning (`F3`: never relaxes `required_underlay_mtu`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color10_cached_mtu(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    emergency: bool,
+    required_underlay_mtu: u16,
+) -> Option<(AbstractPath, bool)> {
     if src == dst || max_hops == 0 {
         return None;
     }
+    // Fail fast if no edge tier satisfies required_underlay_mtu (hard constraint, no fallback!).
+    let _ = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
     if !graph.negative_cycle {
-        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, max_loss_ratio, false) {
+        if let Some(hops) = cache.get_color10_hops_mtu(
+            dg, src, dst, max_hops, max_loss_ratio, false, required_underlay_mtu,
+        ) {
             if let Some(p) = graph.summarize_path(&hops) {
                 return Some((p, false));
             }
         }
-        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, 1.0, false) {
+        if let Some(hops) = cache.get_color10_hops_mtu(
+            dg, src, dst, max_hops, 1.0, false, required_underlay_mtu,
+        ) {
             if let Some(p) = graph.summarize_path(&hops) {
                 return Some((p, true));
             }
         }
     }
     if emergency {
-        if let Some(hops) = cache.get_color10_hops(dg, src, dst, max_hops, 1.0, true) {
+        if let Some(hops) = cache.get_color10_hops_mtu(
+            dg, src, dst, max_hops, 1.0, true, required_underlay_mtu,
+        ) {
             if let Some(p) = graph.summarize_path(&hops) {
                 return Some((p, true));
             }
@@ -326,7 +1160,7 @@ pub fn solve_color10_cached(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bellman_ford_cost(
+fn bellman_ford_cost_mtu(
     graph: &TopologyGraph,
     src: NodeId,
     dst: NodeId,
@@ -335,6 +1169,7 @@ fn bellman_ford_cost(
     excluded_nodes: &BTreeSet<NodeId>,
     excluded_edges: &BTreeSet<EdgeKey>,
     unit_cost: bool,
+    min_mtu: u16,
 ) -> Option<AbstractPath> {
     let nodes = graph.nodes();
     let n = nodes.len();
@@ -350,8 +1185,10 @@ fn bellman_ford_cost(
 
     let mut active = Vec::with_capacity(graph.edges.len());
     for (&k, e) in &graph.edges {
+        let edge_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
         if e.link_down
             || e.loss_ratio > max_loss_ratio
+            || edge_mtu < min_mtu
             || excluded_edges.contains(&k)
             || excluded_nodes.contains(&k.src)
             || excluded_nodes.contains(&k.dst)
@@ -413,21 +1250,50 @@ pub fn solve_color20_dense(
     max_loss_ratio: f64,
     use_residual_bw: bool,
 ) -> Option<WidestResult> {
+    solve_color20_dense_mtu(
+        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, 0,
+    )
+}
+
+/// Color 20 with hard underlay MTU pruning in both phases (`F3`: never relaxes `required_underlay_mtu`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color20_dense_mtu(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    min_capacity_mbps: Option<f64>,
+    max_loss_ratio: f64,
+    use_residual_bw: bool,
+    required_underlay_mtu: u16,
+) -> Option<WidestResult> {
     if src == dst || max_hops == 0 {
         return None;
     }
+    let eff_min_mtu = if required_underlay_mtu == 0 {
+        0
+    } else {
+        MtuTiers::from_dense(dg)
+            .tier_for_threshold(required_underlay_mtu)?
+            .1
+    };
     if let Some(min_cap) = min_capacity_mbps {
-        if let Some(p) = two_phase_widest(graph, dg, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw) {
+        if let Some(p) = two_phase_widest(
+            graph, dg, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw, eff_min_mtu,
+        ) {
             return Some(WidestResult { path: p, degraded: false });
         }
     }
-    if let Some(p) = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, max_loss_ratio, use_residual_bw) {
+    if let Some(p) = two_phase_widest(
+        graph, dg, src, dst, max_hops, 0.0, max_loss_ratio, use_residual_bw, eff_min_mtu,
+    ) {
         return Some(WidestResult {
             path: p,
             degraded: min_capacity_mbps.is_some(),
         });
     }
-    let p = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, 1.0, use_residual_bw)?;
+    let p = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, 1.0, use_residual_bw, eff_min_mtu)?;
     Some(WidestResult { path: p, degraded: true })
 }
 
@@ -441,6 +1307,7 @@ fn two_phase_widest(
     min_cap: f64,
     max_loss: f64,
     use_residual: bool,
+    min_mtu: u16,
 ) -> Option<AbstractPath> {
     let n = dg.len();
     let s_i = dg.idx(src)?;
@@ -458,12 +1325,12 @@ fn two_phase_widest(
                 continue;
             }
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
-                if e.capacity_mbps < min_cap || e.loss_ratio > max_loss {
+                if e.capacity_mbps < min_cap || e.loss_ratio > max_loss || e.mtu < min_mtu {
                     continue;
                 }
                 let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
                 let w = pw.min(bw);
-                let slot = cur_row + e.dst;
+                let slot = cur_row + e.dst as usize;
                 if w > best_w[slot] {
                     best_w[slot] = w;
                 }
@@ -495,14 +1362,18 @@ fn two_phase_widest(
             let u32_u = u as u32;
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
                 let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
-                if e.capacity_mbps < min_cap || bw < max_width - 1e-6 || e.loss_ratio > max_loss {
+                if e.capacity_mbps < min_cap
+                    || bw < max_width - 1e-6
+                    || e.loss_ratio > max_loss
+                    || e.mtu < min_mtu
+                {
                     continue;
                 }
-                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst as u32) else {
+                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst) else {
                     continue;
                 };
                 let w = if dg.negative_cycle { 1.0 } else { e.cost };
-                insert_dp_label(&mut labels[cur_row + e.dst], pd + w, u32_u, src_lbl);
+                insert_dp_label(&mut labels[cur_row + e.dst as usize], pd + w, u32_u, src_lbl);
             }
         }
     }
@@ -510,8 +1381,8 @@ fn two_phase_widest(
     graph.summarize_path(&hops)
 }
 
-/// Color 30: True minimum-total-cost disjoint pair via Bhandari/Suurballe with node splitting
-/// and hop-bounded residual search (P2-1).
+/// Color 30: True minimum-total-cost disjoint pair via Suurballe-Tarjan (H10) with Bhandari
+/// fallback and hard underlay MTU pruning (F3).
 pub fn solve_color30_disjoint_pair(
     graph: &TopologyGraph,
     src: NodeId,
@@ -533,11 +1404,33 @@ pub fn solve_color30_cached(
     max_hops: usize,
     max_loss_ratio: f64,
 ) -> Option<DisjointPaths> {
+    solve_color30_cached_mtu(graph, dg, cache, src, dst, max_hops, max_loss_ratio, 0)
+}
+
+/// Color 30 with hard bucketed underlay MTU pruning (`F3`) and cached one-to-all Suurballe-Tarjan (`H10`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color30_cached_mtu(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    required_underlay_mtu: u16,
+) -> Option<DisjointPaths> {
     if src == dst || max_hops == 0 {
         return None;
     }
+    let (mtu_tier, eff_min_mtu) = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
 
-    if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, max_loss_ratio, true) {
+    let mut try_disjoint = |loss_lim: f64, node_disjoint: bool| -> Option<(AbstractPath, AbstractPath)> {
+        cache.solve_color30_pair_fast(
+            graph, dg, src, dst, max_hops, loss_lim, node_disjoint, mtu_tier, eff_min_mtu,
+        )
+    };
+
+    if let Some((p1, p2)) = try_disjoint(max_loss_ratio, true) {
         return Some(DisjointPaths {
             primary: p1,
             backup: Some(p2),
@@ -545,7 +1438,7 @@ pub fn solve_color30_cached(
             edge_disjoint: true,
         });
     }
-    if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, max_loss_ratio, false) {
+    if let Some((p1, p2)) = try_disjoint(max_loss_ratio, false) {
         return Some(DisjointPaths {
             primary: p1,
             backup: Some(p2),
@@ -554,7 +1447,7 @@ pub fn solve_color30_cached(
         });
     }
     if max_loss_ratio < 1.0 {
-        if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, 1.0, true) {
+        if let Some((p1, p2)) = try_disjoint(1.0, true) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -562,7 +1455,7 @@ pub fn solve_color30_cached(
                 edge_disjoint: true,
             });
         }
-        if let Some((p1, p2)) = bhandari_disjoint(graph, dg, src, dst, max_hops, 1.0, false) {
+        if let Some((p1, p2)) = try_disjoint(1.0, false) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -571,7 +1464,9 @@ pub fn solve_color30_cached(
             });
         }
     }
-    let (primary, _) = solve_color10_cached(graph, dg, cache, src, dst, max_hops, max_loss_ratio, true)?;
+    let (primary, _) = solve_color10_cached_mtu(
+        graph, dg, cache, src, dst, max_hops, max_loss_ratio, true, required_underlay_mtu,
+    )?;
     Some(DisjointPaths {
         primary,
         backup: None,
@@ -580,6 +1475,7 @@ pub fn solve_color30_cached(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bhandari_disjoint(
     graph: &TopologyGraph,
     dg: &DenseGraph,
@@ -588,6 +1484,7 @@ fn bhandari_disjoint(
     max_hops: usize,
     max_loss_ratio: f64,
     node_disjoint: bool,
+    min_mtu: u16,
 ) -> Option<(AbstractPath, AbstractPath)> {
     let n = dg.len();
     let s_idx = dg.idx(src)?;
@@ -616,11 +1513,11 @@ fn bhandari_disjoint(
     let n_verts = vert_to_node.len();
 
     for e in &dg.edges {
-        if e.loss_ratio > max_loss_ratio {
+        if e.loss_ratio > max_loss_ratio || e.mtu < min_mtu {
             continue;
         }
-        let u_out = node_to_out[e.src];
-        let v_in = node_to_in[e.dst];
+        let u_out = node_to_out[e.src as usize];
+        let v_in = node_to_in[e.dst as usize];
         let cost = if dg.negative_cycle { 1.0 } else { e.cost };
         arcs.push((u_out, v_in, cost, 1));
     }
@@ -683,7 +1580,7 @@ fn bhandari_disjoint(
     // caused residual augmentation to be rejected).
     let empty_nodes = BTreeSet::new();
     let empty_edges = BTreeSet::new();
-    let p1 = bellman_ford_cost(
+    let p1 = bellman_ford_cost_mtu(
         graph,
         src,
         dst,
@@ -692,6 +1589,7 @@ fn bhandari_disjoint(
         &empty_nodes,
         &empty_edges,
         dg.negative_cycle,
+        min_mtu,
     )?;
     let mut ex_nodes = BTreeSet::new();
     let mut ex_edges = BTreeSet::new();
@@ -710,7 +1608,7 @@ fn bhandari_disjoint(
             ex_edges.insert(EdgeKey::new(w[1], w[0]));
         }
     }
-    let p2 = bellman_ford_cost(
+    let p2 = bellman_ford_cost_mtu(
         graph,
         src,
         dst,
@@ -719,6 +1617,7 @@ fn bhandari_disjoint(
         &ex_nodes,
         &ex_edges,
         dg.negative_cycle,
+        min_mtu,
     )?;
     if p1.cost_ms <= p2.cost_ms {
         Some((p1, p2))
@@ -738,69 +1637,85 @@ fn trace_pair_from_arcs(
     max_hops: usize,
     node_disjoint: bool,
 ) -> Option<(AbstractPath, AbstractPath)> {
-    let mut combined: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    // Symmetric-difference arc cancellation on a compact flat Vec (zero BTreeMap/BTreeSet allocs).
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(p1_arcs.len() + p2_arcs.len());
     for &(u, v, _) in p1_arcs.iter().chain(p2_arcs.iter()) {
-        if let Some(cnt) = combined.get_mut(&(v, u)) {
-            if *cnt > 1 {
-                *cnt -= 1;
-            } else {
-                combined.remove(&(v, u));
-            }
+        if let Some(pos) = edges.iter().position(|&(a, b)| a == v && b == u) {
+            edges.swap_remove(pos);
         } else {
-            *combined.entry((u, v)).or_insert(0) += 1;
+            edges.push((u, v));
         }
     }
-    let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (&(u, v), &cnt) in &combined {
-        for _ in 0..cnt {
-            adj.entry(u).or_default().push(v);
-        }
-    }
-    let path_a_v = trace_path(s_v, t_v, &mut adj)?;
-    let path_b_v = trace_path(s_v, t_v, &mut adj)?;
-
-    let to_nodes = |vs: &[usize]| -> Vec<NodeId> {
-        let mut out = Vec::new();
-        for &v in vs {
-            let nid = vert_to_node[v];
-            if out.last() != Some(&nid) {
-                out.push(nid);
+    let trace_one = |pool: &mut Vec<(usize, usize)>| -> Option<Vec<NodeId>> {
+        let mut nodes = Vec::with_capacity(max_hops + 2);
+        let mut cur = s_v;
+        nodes.push(vert_to_node[cur]);
+        for _ in 0..64 {
+            if cur == t_v {
+                return Some(nodes);
+            }
+            let mut best_pos = None;
+            let mut best_nxt = usize::MAX;
+            for (idx, &(u, v)) in pool.iter().enumerate() {
+                if u == cur && v < best_nxt {
+                    best_nxt = v;
+                    best_pos = Some(idx);
+                }
+            }
+            let pos = best_pos?;
+            pool.swap_remove(pos);
+            cur = best_nxt;
+            let nid = vert_to_node[cur];
+            if nodes.last() != Some(&nid) {
+                nodes.push(nid);
             }
         }
-        out
+        None
     };
-    let na = to_nodes(&path_a_v);
-    let nb = to_nodes(&path_b_v);
+    let na = trace_one(&mut edges)?;
+    let nb = trace_one(&mut edges)?;
     let src_id = vert_to_node[s_v];
     let dst_id = vert_to_node[t_v];
     let is_simple_sd = |p: &[NodeId]| -> bool {
         if p.len() < 2 || p.first() != Some(&src_id) || p.last() != Some(&dst_id) {
             return false;
         }
-        let mut seen = BTreeSet::new();
-        p.iter().all(|&nid| seen.insert(nid))
+        for i in 0..p.len() {
+            for j in (i + 1)..p.len() {
+                if p[i] == p[j] {
+                    return false;
+                }
+            }
+        }
+        true
     };
     if !is_simple_sd(&na) || !is_simple_sd(&nb) {
-        CSPF_PAIR_REJECTED_NON_SIMPLE.fetch_add(1, Ordering::Relaxed);
+        CSPF_PAIR_REJECTED_NON_SIMPLE.fetch_add(1, AtomicOrdering::Relaxed);
         return None;
     }
     if na.len() - 1 > max_hops || nb.len() - 1 > max_hops {
         return None;
     }
     if node_disjoint {
-        let mid_a: BTreeSet<NodeId> = na[1..na.len() - 1].iter().copied().collect();
+        let mid_a = &na[1..na.len() - 1];
         if nb[1..nb.len() - 1].iter().any(|nid| mid_a.contains(nid)) {
-            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, Ordering::Relaxed);
+            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, AtomicOrdering::Relaxed);
             return None;
         }
     } else {
-        let undir = |p: &[NodeId]| -> BTreeSet<(NodeId, NodeId)> {
-            p.windows(2)
-                .map(|w| if w[0] < w[1] { (w[0], w[1]) } else { (w[1], w[0]) })
-                .collect()
-        };
-        if !undir(&na).is_disjoint(&undir(&nb)) {
-            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, Ordering::Relaxed);
+        let mut conflict = false;
+        'outer: for wa in na.windows(2) {
+            let ea = if wa[0] < wa[1] { (wa[0], wa[1]) } else { (wa[1], wa[0]) };
+            for wb in nb.windows(2) {
+                let eb = if wb[0] < wb[1] { (wb[0], wb[1]) } else { (wb[1], wb[0]) };
+                if ea == eb {
+                    conflict = true;
+                    break 'outer;
+                }
+            }
+        }
+        if conflict {
+            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, AtomicOrdering::Relaxed);
             return None;
         }
     }
@@ -898,24 +1813,6 @@ fn sp_bellman_ford_verts(
     }
     out.reverse();
     Some(out)
-}
-
-fn trace_path(src: usize, dst: usize, adj: &mut BTreeMap<usize, Vec<usize>>) -> Option<Vec<usize>> {
-    let mut path = vec![src];
-    let mut cur = src;
-    for _ in 0..64 {
-        if cur == dst {
-            return Some(path);
-        }
-        let list = adj.get_mut(&cur)?;
-        if list.is_empty() {
-            return None;
-        }
-        let nxt = list.remove(0);
-        path.push(nxt);
-        cur = nxt;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1371,5 +2268,139 @@ mod tests {
                 .expect("Color 20 must never return None when simple path exists");
             assert!(is_simple(&w_c20.path.hops), "seed {seed}: non-simple Color 20 {:?}", w_c20.path.hops);
         }
+    }
+
+    #[test]
+    fn no_soft_fallback_on_mtu() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mk_mtu = |delay_ms: f64, cap: f64, mtu: u16| GraphEdge {
+            delay_ms,
+            jitter_ms: 0.1,
+            loss_ratio: 0.0,
+            rtt_ms: delay_ms * 2.0,
+            capacity_mbps: cap,
+            residual_mbps: cap,
+            effective_mtu: mtu,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut g = TopologyGraph::new();
+        // Fast low-MTU direct link (1420 B, 1000 Mbps, 5 ms) vs higher-MTU relay (1540 B, 500 Mbps, 20 ms).
+        g.insert_edge(n(1), n(3), mk_mtu(5.0, 1000.0, 1420));
+        g.insert_edge(n(1), n(2), mk_mtu(10.0, 500.0, 1540));
+        g.insert_edge(n(2), n(3), mk_mtu(10.0, 500.0, 1540));
+        let dg = g.to_dense();
+        let mut cache = SingleSourceCache::new();
+
+        // Threshold 1540 B MUST pick relay [1, 2, 3] across Color 10, 20, and 30.
+        let (p10, d10) = solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1540).unwrap();
+        assert!(!d10);
+        assert_eq!(p10.hops, vec![n(1), n(2), n(3)]);
+        let w20 = solve_color20_dense_mtu(&g, &dg, n(1), n(3), 5, Some(800.0), 0.02, false, 1540).unwrap();
+        assert!(w20.degraded, "min_capacity may relax from 800 to 500 while MTU stays hard");
+        assert_eq!(w20.path.hops, vec![n(1), n(2), n(3)]);
+        let p30 = solve_color30_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, 1540).unwrap();
+        assert_eq!(p30.primary.hops, vec![n(1), n(2), n(3)]);
+        assert!(p30.backup.is_none(), "low-MTU direct link must never be used as backup");
+
+        // Threshold 1600 B is infeasible across ALL objectives (including emergency=true -> NO soft fallback!).
+        assert!(solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1600).is_none());
+        assert!(solve_color20_dense_mtu(&g, &dg, n(1), n(3), 5, None, 1.0, false, 1600).is_none());
+        assert!(solve_color30_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 1.0, 1600).is_none());
+    }
+
+    #[test]
+    fn suurballe_tarjan_matches_bhandari_10k_seeds() {
+        let fad = veer_common::FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let mut accepted = 0usize;
+        for seed in 1u64..=10_000u64 {
+            let n_nodes = 5 + (seed % 5) as usize; // 5..=9 nodes
+            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let mut g = TopologyGraph::new();
+            for (&ek, meta) in &input.edges {
+                g.insert_edge(
+                    ek.src,
+                    ek.dst,
+                    GraphEdge {
+                        delay_ms: meta.quantized_delay_ms,
+                        jitter_ms: 0.0,
+                        loss_ratio: 0.0,
+                        rtt_ms: meta.rtt_ms,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 1000.0,
+                        effective_mtu: 1500,
+                        mtu_verified: true,
+                        link_down: false,
+                    },
+                );
+            }
+            let dg = g.to_dense();
+            let mut cache = SingleSourceCache::new();
+            let src = NodeId::new(1).unwrap();
+            let dst = NodeId::new(n_nodes as u16).unwrap();
+            for node_disjoint in [true, false] {
+                let st_res = cache.solve_suurballe_cached(
+                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
+                );
+                let bh_res = bhandari_disjoint(&g, &dg, src, dst, 5, 0.02, node_disjoint, 0);
+                if let Some((sa, sb)) = st_res {
+                    accepted += 1;
+                    let (ba, bb) = bh_res.expect("if Suurballe finds pair, Bhandari must also find pair");
+                    let st_cost = sa.cost_ms + sb.cost_ms;
+                    let bh_cost = ba.cost_ms + bb.cost_ms;
+                    assert!(
+                        (st_cost - bh_cost).abs() <= 1e-9,
+                        "seed {seed} nd={node_disjoint}: Suurballe cost {st_cost} != Bhandari cost {bh_cost}"
+                    );
+                }
+            }
+        }
+        assert!(accepted > 10_000, "expected >10000 accepted differential pairs, got {accepted}");
+    }
+
+    #[test]
+    fn suurballe_tarjan_n200_p100_bench() {
+        let n_nodes: u16 = 200;
+        let offsets: [i32; 10] = [1, -1, 2, -2, 5, -5, 17, -17, 41, -41];
+        let mut g = TopologyGraph::new();
+        for u in 1u16..=n_nodes {
+            let uid = NodeId::new(u).unwrap();
+            for &off in &offsets {
+                let v = ((((u as i32 - 1) + off).rem_euclid(n_nodes as i32)) + 1) as u16;
+                let vid = NodeId::new(v).unwrap();
+                let d = 5.0 + ((u.wrapping_mul(31) ^ v.wrapping_mul(17)) % 20) as f64;
+                g.insert_edge(uid, vid, mk(d, 1000.0, 0.0));
+            }
+        }
+        let dg = g.to_dense();
+        let mut cache = SingleSourceCache::new();
+        let src = NodeId::new(1).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut pairs_found = 0usize;
+        for p in 2u16..=101u16 {
+            let dst = NodeId::new(p).unwrap();
+            let res = solve_color30_cached_mtu(&g, &dg, &mut cache, src, dst, 5, 0.02, 0);
+            if res.as_ref().is_some_and(|r| r.backup.is_some()) {
+                pairs_found += 1;
+            }
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        eprintln!("BENCH color30_suurballe_n200_p100: {elapsed_us}us pairs={pairs_found}/100");
+        assert!(pairs_found >= 95);
     }
 }

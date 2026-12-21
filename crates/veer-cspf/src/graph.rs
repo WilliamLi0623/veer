@@ -119,12 +119,13 @@ impl TopologyGraph {
         let mut dsts = vec![0usize; total];
         let mut edges = vec![
             DenseEdge {
-                src: 0,
-                dst: 0,
                 cost: 0.0,
                 loss_ratio: 0.0,
                 capacity_mbps: 0.0,
                 residual_mbps: 0.0,
+                src: 0,
+                dst: 0,
+                mtu: 1280,
             };
             total
         ];
@@ -138,12 +139,13 @@ impl TopologyGraph {
             cursor[u] += 1;
             dsts[pos] = v;
             edges[pos] = DenseEdge {
-                src: u,
-                dst: v,
                 cost: e.color10_cost(),
                 loss_ratio: e.loss_ratio,
                 capacity_mbps: e.capacity_mbps,
                 residual_mbps: e.residual_mbps,
+                src: u as u32,
+                dst: v as u32,
+                mtu: if e.mtu_verified { e.effective_mtu } else { 1280 },
             };
         }
         DenseGraph {
@@ -157,14 +159,72 @@ impl TopologyGraph {
     }
 }
 
+/// Compact 48-byte CSR edge holding cost, loss, capacity, residual bandwidth, u32 endpoints,
+/// and verified underlay MTU (`1280` if unverified) (`F3`, v0.6.0).
 #[derive(Debug, Clone, Copy)]
 pub struct DenseEdge {
-    pub src: usize,
-    pub dst: usize,
     pub cost: f64,
     pub loss_ratio: f64,
     pub capacity_mbps: f64,
     pub residual_mbps: f64,
+    pub src: u32,
+    pub dst: u32,
+    pub mtu: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<DenseEdge>() == 48);
+
+/// Up to 8 conservative edge-MTU tiers derived once per tick from a [`DenseGraph`] (`F3`).
+/// Tier `0` means unconstrained (`min_mtu = 0`); tiers `1..=len` map any requested underlay
+/// threshold `T` to the smallest tier `>= T` (exact when the graph has `<= 8` distinct link MTUs,
+/// strictly conservative when `> 8` so a sub-`T` edge is never admitted).
+#[derive(Debug, Clone, Default)]
+pub struct MtuTiers {
+    thresholds: Vec<u16>,
+}
+
+impl MtuTiers {
+    pub const MAX_TIERS: usize = 8;
+
+    pub fn from_dense(dg: &DenseGraph) -> Self {
+        let mut uniq: Vec<u16> = dg.edges.iter().map(|e| e.mtu).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let thresholds = if uniq.len() <= Self::MAX_TIERS {
+            uniq
+        } else {
+            let last = uniq.len() - 1;
+            let mut picked = Vec::with_capacity(Self::MAX_TIERS);
+            for i in 0..Self::MAX_TIERS {
+                let idx = (i * last) / (Self::MAX_TIERS - 1);
+                picked.push(uniq[idx]);
+            }
+            picked.dedup();
+            picked
+        };
+        Self { thresholds }
+    }
+
+    pub fn thresholds(&self) -> &[u16] {
+        &self.thresholds
+    }
+
+    /// Maps a required underlay MTU `T` to `(tier_id, effective_min_mtu)`.
+    /// - `T == 0` -> `Some((0, 0))` (unconstrained).
+    /// - `T > max_edge_mtu` -> `None` (infeasible across entire graph).
+    /// - Otherwise -> smallest tier `t >= T` with `tier_id in 1..=8`.
+    #[inline]
+    pub fn tier_for_threshold(&self, required_underlay_mtu: u16) -> Option<(u8, u16)> {
+        if required_underlay_mtu == 0 {
+            return Some((0, 0));
+        }
+        let pos = self
+            .thresholds
+            .partition_point(|&t| t < required_underlay_mtu);
+        self.thresholds
+            .get(pos)
+            .map(|&t| ((pos + 1) as u8, t))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,5 +251,111 @@ impl DenseGraph {
     #[inline]
     pub fn idx(&self, nid: NodeId) -> Option<usize> {
         self.node_to_idx.get(&nid).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_edge_is_48_bytes() {
+        assert_eq!(std::mem::size_of::<DenseEdge>(), 48);
+    }
+
+    #[test]
+    fn mtu_tier_prune_equals_raw_threshold() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut g = TopologyGraph::new();
+        let mtus = [1280u16, 1380, 1420, 1500, 8976];
+        for (idx, &m) in mtus.iter().enumerate() {
+            let u = n((idx + 1) as u16);
+            let v = n((idx + 2) as u16);
+            g.insert_edge(
+                u,
+                v,
+                GraphEdge {
+                    delay_ms: 10.0,
+                    jitter_ms: 0.1,
+                    loss_ratio: 0.0,
+                    rtt_ms: 20.0,
+                    capacity_mbps: 1000.0,
+                    residual_mbps: 900.0,
+                    effective_mtu: m,
+                    mtu_verified: true,
+                    link_down: false,
+                },
+            );
+        }
+        // Unverified 8976 edge must be treated as 1280 in DenseEdge.
+        g.insert_edge(
+            n(1),
+            n(6),
+            GraphEdge {
+                delay_ms: 5.0,
+                jitter_ms: 0.1,
+                loss_ratio: 0.0,
+                rtt_ms: 10.0,
+                capacity_mbps: 1000.0,
+                residual_mbps: 900.0,
+                effective_mtu: 8976,
+                mtu_verified: false,
+                link_down: false,
+            },
+        );
+        let dg = g.to_dense();
+        let tiers = MtuTiers::from_dense(&dg);
+        assert_eq!(tiers.thresholds(), &[1280, 1380, 1420, 1500, 8976]);
+
+        // For every threshold T (<= 8 distinct MTUs), pruning by tier threshold matches raw T identically.
+        for t in [0u16, 1280, 1300, 1380, 1400, 1420, 1460, 1500, 1501, 8976, 9000] {
+            let raw_allowed: Vec<usize> = dg
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.mtu >= t)
+                .map(|(i, _)| i)
+                .collect();
+            let tier_allowed: Vec<usize> = match tiers.tier_for_threshold(t) {
+                None => Vec::new(),
+                Some((_, eff_t)) => dg
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.mtu >= eff_t)
+                    .map(|(i, _)| i)
+                    .collect(),
+            };
+            assert_eq!(tier_allowed, raw_allowed, "mismatch at raw threshold T={t}");
+        }
+
+        // > 8 distinct MTUs caps conservatively at 8 tiers and never admits an edge < T.
+        let mut g_many = TopologyGraph::new();
+        for i in 0u16..15 {
+            g_many.insert_edge(
+                n(i + 1),
+                n(i + 2),
+                GraphEdge {
+                    delay_ms: 10.0,
+                    jitter_ms: 0.0,
+                    loss_ratio: 0.0,
+                    rtt_ms: 20.0,
+                    capacity_mbps: 1000.0,
+                    residual_mbps: 900.0,
+                    effective_mtu: 1280 + i * 100,
+                    mtu_verified: true,
+                    link_down: false,
+                },
+            );
+        }
+        let dg_many = g_many.to_dense();
+        let tiers_many = MtuTiers::from_dense(&dg_many);
+        assert_eq!(tiers_many.thresholds().len(), MtuTiers::MAX_TIERS);
+        for t in (1280u16..=2680).step_by(37) {
+            let (tid, eff) = tiers_many.tier_for_threshold(t).expect("<= max must resolve");
+            assert!(tid >= 1 && tid <= MtuTiers::MAX_TIERS as u8);
+            assert!(eff >= t, "tier {eff} must be conservative (>= {t})");
+        }
+        assert!(tiers_many.tier_for_threshold(2681).is_none());
     }
 }
