@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::collections::BTreeMap;
-use te_common::{EdgeLsaPacket, NodeId};
+use te_common::{EdgeLsaPacket, FloodAcceptOutcome, NodeId};
 
 pub const MAX_LSA_ORIGINS: usize = 256;
 
@@ -13,48 +13,128 @@ pub struct StoredLsa {
 /// Strictly ordered `(boot_epoch, lsa_seq)` fragmented LSA database (Mythos Stage 1 C3/M5 + Stage 6 P2-3).
 /// Supports multi-fragment LSAs (> 16 adjacencies per node) while remaining backward-compatible with
 /// single-packet `frag_cnt == 0 | 1` v2 LSAs. Never accepts a lower `boot_epoch`.
-#[derive(Debug, Default)]
+/// Eviction of dead `highest_seen_epoch` origins uses local `CLOCK_MONOTONIC_RAW` last-accept
+/// timestamps and never `boot_epoch` wall-clock age.
+#[derive(Debug)]
 pub struct LsaDb {
     by_origin_frag: BTreeMap<(NodeId, u8), StoredLsa>,
-    /// Tracks `(boot_epoch, lsa_seq, frag_cnt, seen_frag_bitmap)` independently of TTL expiry (P1-2).
-    highest_seen_epoch: BTreeMap<NodeId, (u64, u64, u8, [u64; 4])>,
+    /// Tracks `(boot_epoch, lsa_seq, frag_cnt, seen_frag_bitmap, last_accept_raw_ns)` independently
+    /// of TTL expiry (P1-2 + v0.5.0 silence eviction).
+    highest_seen_epoch: BTreeMap<NodeId, (u64, u64, u8, [u64; 4], i64)>,
     ttl_ns: i64,
+    evict_after_ns: Option<i64>,
+    max_origins: usize,
+    last_cap_sweep_raw_ns: i64,
+    pub evictions_silence: u64,
+    pub evictions_capacity: u64,
+    pub rejects_duplicate: u64,
+    pub rejects_older: u64,
+    pub rejects_capacity: u64,
+}
+
+impl Default for LsaDb {
+    fn default() -> Self {
+        Self::new(10)
+    }
 }
 
 impl LsaDb {
+    /// Legacy constructor preserving v0.4.1 behavior (256 origins, no silence eviction).
     pub fn new(ttl_s: u64) -> Self {
+        Self::with_limits(ttl_s, MAX_LSA_ORIGINS, 0)
+    }
+
+    /// Creates an `LsaDb` with bounded origin capacity and monotonic silence-window eviction.
+    pub fn with_limits(ttl_s: u64, max_origins: usize, evict_after_s: u64) -> Self {
+        let ttl_ns = (ttl_s as i64).saturating_mul(1_000_000_000);
+        let evict_after_ns = if evict_after_s == 0 {
+            None
+        } else {
+            let eff_s = evict_after_s.max(ttl_s.saturating_mul(3));
+            Some((eff_s as i64).saturating_mul(1_000_000_000))
+        };
         Self {
             by_origin_frag: BTreeMap::new(),
             highest_seen_epoch: BTreeMap::new(),
-            ttl_ns: (ttl_s as i64).saturating_mul(1_000_000_000),
+            ttl_ns,
+            evict_after_ns,
+            max_origins: max_origins.max(1),
+            last_cap_sweep_raw_ns: i64::MIN,
+            evictions_silence: 0,
+            evictions_capacity: 0,
+            rejects_duplicate: 0,
+            rejects_older: 0,
+            rejects_capacity: 0,
+        }
+    }
+
+    fn has_live_origin(&self, origin: NodeId) -> bool {
+        self.by_origin_frag
+            .range((origin, 0)..=(origin, u8::MAX))
+            .next()
+            .is_some()
+    }
+
+    fn try_evict_one_dead_origin(&mut self, now_raw_ns: i64) -> bool {
+        if self.evict_after_ns.is_none() {
+            return false;
+        }
+        if self.last_cap_sweep_raw_ns != i64::MIN
+            && now_raw_ns.saturating_sub(self.last_cap_sweep_raw_ns) < 1_000_000_000
+        {
+            return false;
+        }
+        let min_dead_ns = self.ttl_ns.saturating_mul(3);
+        let candidate = self
+            .highest_seen_epoch
+            .iter()
+            .filter(|(&origin, &(_, _, _, _, last_accept))| {
+                !self.has_live_origin(origin)
+                    && now_raw_ns.saturating_sub(last_accept) >= min_dead_ns
+            })
+            .min_by_key(|(_, &(_, _, _, _, last_accept))| last_accept)
+            .map(|(&origin, _)| origin);
+        if let Some(victim) = candidate {
+            self.highest_seen_epoch.remove(&victim);
+            self.evictions_capacity = self.evictions_capacity.saturating_add(1);
+            true
+        } else {
+            self.last_cap_sweep_raw_ns = now_raw_ns;
+            false
         }
     }
 
     /// Inserts `lsa` if `(boot_epoch, lsa_seq)` is strictly newer, OR if it is an unseen
     /// fragment of the current `(boot_epoch, lsa_seq)`.
     pub fn accept(&mut self, lsa: EdgeLsaPacket, now_raw_ns: i64) -> bool {
-        if !self.highest_seen_epoch.contains_key(&lsa.origin)
-            && self.highest_seen_epoch.len() >= MAX_LSA_ORIGINS
-        {
-            return false;
-        }
+        self.accept_detailed(lsa, now_raw_ns).is_accepted()
+    }
+
+    /// Detailed acceptance returning `FloodAcceptOutcome` and updating reject/eviction counters.
+    pub fn accept_detailed(&mut self, lsa: EdgeLsaPacket, now_raw_ns: i64) -> FloodAcceptOutcome {
         let fcnt = lsa.frag_cnt.max(1);
         let fidx = if fcnt == 1 { 0 } else { lsa.frag_idx };
         if fidx >= fcnt {
-            return false;
+            self.rejects_older = self.rejects_older.saturating_add(1);
+            return FloodAcceptOutcome::Older;
         }
         let incoming_ver = (lsa.boot_epoch, lsa.lsa_seq);
         let word = (fidx / 64) as usize;
         let bit = 1u64 << (fidx % 64);
         let mut bitmap = [0u64; 4];
-        if let Some(&(seen_ep, seen_seq, seen_fcnt, seen_bm)) = self.highest_seen_epoch.get(&lsa.origin) {
+
+        if let Some(&(seen_ep, seen_seq, seen_fcnt, seen_bm, _)) =
+            self.highest_seen_epoch.get(&lsa.origin)
+        {
             let seen_ver = (seen_ep, seen_seq);
             if incoming_ver < seen_ver {
-                return false;
+                self.rejects_older = self.rejects_older.saturating_add(1);
+                return FloodAcceptOutcome::Older;
             }
             if incoming_ver == seen_ver {
                 if fcnt != seen_fcnt || (seen_bm[word] & bit) != 0 {
-                    return false;
+                    self.rejects_duplicate = self.rejects_duplicate.saturating_add(1);
+                    return FloodAcceptOutcome::Duplicate;
                 }
                 bitmap = seen_bm;
             } else {
@@ -63,10 +143,18 @@ impl LsaDb {
                 self.by_origin_frag
                     .retain(|&(o, idx), _| o != origin || idx < fcnt);
             }
+        } else if self.highest_seen_epoch.len() >= self.max_origins
+            && !self.try_evict_one_dead_origin(now_raw_ns)
+        {
+            self.rejects_capacity = self.rejects_capacity.saturating_add(1);
+            return FloodAcceptOutcome::CapacityRejected;
         }
+
         bitmap[word] |= bit;
-        self.highest_seen_epoch
-            .insert(lsa.origin, (lsa.boot_epoch, lsa.lsa_seq, fcnt, bitmap));
+        self.highest_seen_epoch.insert(
+            lsa.origin,
+            (lsa.boot_epoch, lsa.lsa_seq, fcnt, bitmap, now_raw_ns),
+        );
         self.by_origin_frag.insert(
             (lsa.origin, fidx),
             StoredLsa {
@@ -74,12 +162,41 @@ impl LsaDb {
                 received_raw_ns: now_raw_ns,
             },
         );
-        true
+        FloodAcceptOutcome::Accepted
     }
 
     pub fn expire(&mut self, now_raw_ns: i64) {
         self.by_origin_frag
             .retain(|_, s| now_raw_ns.saturating_sub(s.received_raw_ns) <= self.ttl_ns);
+    }
+
+    /// Evicts dead `highest_seen_epoch` origins that have no live fragments and have not had an
+    /// accepted update within `evict_after_ns`. Never evicts origins with live fragments.
+    pub fn evict_silent(&mut self, now_raw_ns: i64) -> usize {
+        let Some(evict_after_ns) = self.evict_after_ns else {
+            return 0;
+        };
+        let before = self.highest_seen_epoch.len();
+        let by_origin_frag = &self.by_origin_frag;
+        self.highest_seen_epoch
+            .retain(|&origin, &mut (_, _, _, _, last_accept)| {
+                let live = by_origin_frag
+                    .range((origin, 0)..=(origin, u8::MAX))
+                    .next()
+                    .is_some();
+                live || now_raw_ns.saturating_sub(last_accept) < evict_after_ns
+            });
+        let removed = before.saturating_sub(self.highest_seen_epoch.len());
+        self.evictions_silence = self.evictions_silence.saturating_add(removed as u64);
+        removed
+    }
+
+    pub fn live_fragments_len(&self) -> usize {
+        self.by_origin_frag.len()
+    }
+
+    pub fn versions_len(&self) -> usize {
+        self.highest_seen_epoch.len()
     }
 
     pub fn all_entries(&self) -> impl Iterator<Item = (NodeId, &te_common::EdgeLsaEntry)> {
@@ -99,8 +216,18 @@ impl LsaDb {
         None
     }
 
+    /// Returns the previously stored `EdgeLsaEntry::flags` for `(origin, peer_id)`, if live.
+    pub fn prev_entry_flags(&self, origin: NodeId, peer_id: NodeId) -> Option<u16> {
+        for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
+            if let Some(e) = stored.packet.entries.iter().find(|e| e.peer_id == peer_id) {
+                return Some(e.flags);
+            }
+        }
+        None
+    }
+
     pub fn current_epoch(&self, node: NodeId) -> Option<u64> {
-        self.highest_seen_epoch.get(&node).map(|&(ep, _, _, _)| ep)
+        self.highest_seen_epoch.get(&node).map(|&(ep, _, _, _, _)| ep)
     }
 
     /// Returns the capability bitmask (`buf[7]`) advertised by active LSA fragments of `node`.
@@ -314,8 +441,10 @@ mod tests {
         let n3 = NodeId::new(3).unwrap();
         let n4 = NodeId::new(4).unwrap();
         assert_eq!(db.prev_entry_excursion_ns(n1, n2), None);
+        assert_eq!(db.prev_entry_flags(n1, n2), None);
 
         let mut e2 = mk_entry(2);
+        e2.flags = te_common::LSA_FLAG_LINK_DOWN;
         e2.raw_offset_ns = 35_000_000;
         e2.baseline_offset_ns = 10_000_000;
         let mut e3 = mk_entry(3);
@@ -345,8 +474,137 @@ mod tests {
         assert!(db.accept(f0, 0));
         assert!(db.accept(f1, 100));
         assert_eq!(db.prev_entry_excursion_ns(n1, n2), Some(25_000_000));
+        assert_eq!(db.prev_entry_flags(n1, n2), Some(te_common::LSA_FLAG_LINK_DOWN));
         assert_eq!(db.prev_entry_excursion_ns(n1, n3), Some(-2_000_000));
+        assert_eq!(db.prev_entry_flags(n1, n3), Some(0));
         assert_eq!(db.prev_entry_excursion_ns(n1, n4), None);
         assert_eq!(db.prev_entry_excursion_ns(n2, n3), None);
+    }
+
+    #[test]
+    fn lsa_db_never_evicts_long_uptime_origin_and_bounds_lockout_and_churn() {
+        let sec = 1_000_000_000i64;
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let mut db = LsaDb::with_limits(10, 2, 3600);
+
+        // I3: Origin booted 40 days ago (old boot_epoch) refreshing every 4 s for 100,000 s
+        // must NEVER be evicted, and old-seq replays must stay rejected.
+        let boot_unix_40d_ago = 1_700_000_000u64;
+        let old_boot_epoch = (boot_unix_40d_ago << 20) | 0x42;
+        let mut captured_seq1 = None;
+        for step in 0..25_000u64 {
+            let now_ns = (step as i64) * 4 * sec;
+            let pkt = EdgeLsaPacket {
+                origin: n1,
+                ttl: 4,
+                boot_epoch: old_boot_epoch,
+                lsa_seq: step + 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: 0,
+                entries: vec![mk_entry(2)],
+            };
+            if step == 0 {
+                captured_seq1 = Some(pkt.clone());
+            }
+            assert!(db.accept(pkt, now_ns));
+            db.expire(now_ns);
+            if step % 3 == 0 {
+                assert_eq!(db.evict_silent(now_ns), 0);
+            }
+        }
+        assert_eq!(db.evictions_silence, 0);
+        // Replaying seq=1 after 100,000 s is still rejected because live origin was never evicted.
+        assert_eq!(
+            db.accept_detailed(captured_seq1.clone().unwrap(), 100_000 * sec),
+            FloodAcceptOutcome::Older
+        );
+        // Contrast: a broken boot_epoch-age rule (now_unix - (epoch >> 20) > 3600) would evict n1
+        // and wrongly accept captured_seq1!
+        let fake_now_unix = boot_unix_40d_ago + 40 * 86_400;
+        assert!(fake_now_unix - (old_boot_epoch >> 20) > 3600);
+
+        // I4: Higher epoch restart > 1 s later is always admitted.
+        let restarted = EdgeLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: ((boot_unix_40d_ago + 40 * 86_400) << 20) | 1,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![mk_entry(2)],
+        };
+        assert!(db.accept(restarted, 100_004 * sec));
+
+        // I6: Capacity fallback evicts only dead origins (live n1 & n2 cannot be evicted).
+        let live_n2 = EdgeLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: 500,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![mk_entry(1)],
+        };
+        assert!(db.accept(live_n2, 100_004 * sec));
+        let n3_pkt = EdgeLsaPacket {
+            origin: n3,
+            ttl: 4,
+            boot_epoch: 500,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![mk_entry(1)],
+        };
+        assert_eq!(
+            db.accept_detailed(n3_pkt.clone(), 100_005 * sec),
+            FloodAcceptOutcome::CapacityRejected
+        );
+
+        // Let n2 expire (> 3*10s dead) while keeping n1 fresh -> dead-only LRU evicts n2 and admits n3.
+        let n1_keep = EdgeLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: ((boot_unix_40d_ago + 40 * 86_400) << 20) | 1,
+            lsa_seq: 2,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![mk_entry(2)],
+        };
+        assert!(db.accept(n1_keep, 100_040 * sec));
+        db.expire(100_040 * sec);
+        assert_eq!(
+            db.accept_detailed(n3_pkt, 100_040 * sec),
+            FloodAcceptOutcome::Accepted
+        );
+        assert_eq!(db.evictions_capacity, 1);
+
+        // I5: Epoch regression lockout is bounded by evict_after_s (rejected frames do not refresh last_accept).
+        let regressed_n3 = EdgeLsaPacket {
+            origin: n3,
+            ttl: 4,
+            boot_epoch: 100, // lower than 500
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0,
+            entries: vec![mk_entry(1)],
+        };
+        assert_eq!(
+            db.accept_detailed(regressed_n3.clone(), 102_000 * sec),
+            FloodAcceptOutcome::Older
+        );
+        db.expire(103_645 * sec);
+        assert_eq!(db.evict_silent(103_645 * sec), 2); // both silent > 3600 s evicted
+        assert_eq!(
+            db.accept_detailed(regressed_n3, 103_646 * sec),
+            FloodAcceptOutcome::Accepted
+        );
     }
 }

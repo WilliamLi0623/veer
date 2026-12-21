@@ -37,6 +37,8 @@ probe_port = 52010
 probe_bind = "0.0.0.0"
 metrics_bind = "<NODE_MGMT_IP>:9186"
 psk_hex = "<64_HEX_CHAR_PSK>"
+# max_nodes = 64                  # optional 2..=256 (derives flood DB caps; unset => 256 origins, 8192 edge keys)
+# flood_evict_after_s = 3600      # dead highest_seen silence eviction window (0 = legacy never evict)
 
 [[probe.adjacencies]]
 peer_id = 2

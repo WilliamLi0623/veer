@@ -182,6 +182,68 @@ impl ControlPlaneCounters {
     }
 }
 
+/// Fixed labels for the 6 control-plane flood databases (`te_flood_db_*` metrics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum FloodDbKind {
+    EdgeLsa = 0,
+    EdgeTransport = 1,
+    EdgeAttr = 2,
+    FlexAdvert = 3,
+    WgObserve = 4,
+    WgPunch = 5,
+}
+
+impl FloodDbKind {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::EdgeLsa,
+        Self::EdgeTransport,
+        Self::EdgeAttr,
+        Self::FlexAdvert,
+        Self::WgObserve,
+        Self::WgPunch,
+    ];
+
+    #[inline]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::EdgeLsa => "edge_lsa",
+            Self::EdgeTransport => "edge_transport",
+            Self::EdgeAttr => "edge_attr",
+            Self::FlexAdvert => "flex_advert",
+            Self::WgObserve => "wg_observe",
+            Self::WgPunch => "wg_punch",
+        }
+    }
+}
+
+/// Snapshot of live entries, replay-version map size, evictions, and rejects for one flood DB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FloodDbStat {
+    pub entries: usize,
+    pub versions: usize,
+    pub evictions_silence: u64,
+    pub evictions_capacity: u64,
+    pub rejects_duplicate: u64,
+    pub rejects_older: u64,
+    pub rejects_capacity: u64,
+}
+
+impl FloodDbStat {
+    pub fn from_flood_db<K: Ord + Clone, V>(db: &te_common::FloodDb<K, V>) -> Self {
+        Self {
+            entries: db.len(),
+            versions: db.versions_len(),
+            evictions_silence: db.evictions_silence,
+            evictions_capacity: db.evictions_capacity,
+            rejects_duplicate: db.rejects_duplicate,
+            rejects_older: db.rejects_older,
+            rejects_capacity: db.rejects_capacity,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentExtraCounters {
     pub verify_errors: u64,
@@ -219,6 +281,8 @@ pub struct AgentExtraCounters {
     pub write_blocked_total: u64,
     /// Control-plane TX bytes/packets and flooded RX frame instrumentation (v0.5.0).
     pub control: ControlPlaneCounters,
+    /// Flood database entry, version-map, eviction, and reject telemetry (v0.5.0).
+    pub flood_dbs: [FloodDbStat; FloodDbKind::COUNT],
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -690,6 +754,29 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
                 extra.control.rx_frames[ki][res as usize]
             );
         }
+    }
+    let _ = writeln!(out, "# HELP te_flood_db_entries Live entries stored per control-plane flood database.\n# TYPE te_flood_db_entries gauge");
+    for db in FloodDbKind::ALL {
+        let _ = writeln!(out, "te_flood_db_entries{{db=\"{}\"}} {}", db.as_label(), extra.flood_dbs[db as usize].entries);
+    }
+    let _ = writeln!(out, "# HELP te_flood_db_versions Retained highest_seen replay-tracking keys per flood database.\n# TYPE te_flood_db_versions gauge");
+    for db in FloodDbKind::ALL {
+        let _ = writeln!(out, "te_flood_db_versions{{db=\"{}\"}} {}", db.as_label(), extra.flood_dbs[db as usize].versions);
+    }
+    let _ = writeln!(out, "# HELP te_flood_db_evictions_total Evicted dead replay-tracking keys per flood database and reason.\n# TYPE te_flood_db_evictions_total counter");
+    for db in FloodDbKind::ALL {
+        let l = db.as_label();
+        let s = extra.flood_dbs[db as usize];
+        let _ = writeln!(out, "te_flood_db_evictions_total{{db=\"{l}\",reason=\"silence\"}} {}", s.evictions_silence);
+        let _ = writeln!(out, "te_flood_db_evictions_total{{db=\"{l}\",reason=\"capacity\"}} {}", s.evictions_capacity);
+    }
+    let _ = writeln!(out, "# HELP te_flood_db_rejects_total Rejected flood database insertions per database and reason.\n# TYPE te_flood_db_rejects_total counter");
+    for db in FloodDbKind::ALL {
+        let l = db.as_label();
+        let s = extra.flood_dbs[db as usize];
+        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"duplicate\"}} {}", s.rejects_duplicate);
+        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"older\"}} {}", s.rejects_older);
+        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"capacity\"}} {}", s.rejects_capacity);
     }
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");

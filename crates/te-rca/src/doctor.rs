@@ -261,6 +261,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     // 13. Multi-transport adjacency config & live netns checks (v0.4.0)
     checks.push(check_multi_transport(ns_handle.as_ref(), loaded_cfg.as_ref()));
 
+    // 14. Scale headroom, flood DB capacities, FD budget, and live hop diameter (v0.5.0)
+    checks.push(check_scale_headroom(loaded_cfg.as_ref()));
+
     let summary = summarize_checks(&checks);
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -1607,6 +1610,229 @@ fn check_multi_transport(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn detect_running_veerd_nofile_limit() -> Option<usize> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else { continue };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm_path = entry.path().join("comm");
+        let Ok(comm) = std::fs::read_to_string(&comm_path) else { continue };
+        let comm = comm.trim();
+        if comm != "veerd" && comm != "te-agent" {
+            continue;
+        }
+        let limits_path = entry.path().join("limits");
+        if let Ok(raw) = std::fs::read_to_string(&limits_path) {
+            if let Some(limit) = parse_proc_nofile_soft_limit(&raw) {
+                return Some(limit);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_running_veerd_nofile_limit() -> Option<usize> {
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_nofile_soft_limit(raw: &str) -> Option<usize> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files") {
+            let tok = rest.split_whitespace().next()?;
+            if tok == "unlimited" {
+                return Some(1_048_576);
+            }
+            return tok.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn http_get_loopback_fast(bind: &str, path: &str) -> Option<String> {
+    let sa: std::net::SocketAddr = bind.parse().ok()?;
+    if !sa.ip().is_loopback() {
+        return None;
+    }
+    let timeout = std::time::Duration::from_millis(500);
+    let mut stream = std::net::TcpStream::connect_timeout(&sa, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {bind}\r\nConnection: close\r\n\r\n");
+    std::io::Write::write_all(&mut stream, req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut resp).ok()?;
+    let (hdr, body) = resp.split_once("\r\n\r\n")?;
+    let code: u16 = hdr
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    if code == 200 {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+/// Pure BFS over directed non-down graph edges returning `(policy_warnings, max_eccentricity)`.
+fn check_live_graph_diameter_bfs(
+    cfg: &AgentConfig,
+    graph_json: &str,
+) -> Option<(Vec<String>, usize)> {
+    let val: serde_json::Value = serde_json::from_str(graph_json).ok()?;
+    let edges = val.get("edges")?.as_array()?;
+    let mut adj: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+    for e in edges {
+        if e.get("link_down").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(src) = e.get("src").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()) else {
+            continue;
+        };
+        let Some(dst) = e.get("dst").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()) else {
+            continue;
+        };
+        adj.entry(src).or_default().push(dst);
+    }
+    let start = cfg.probe.node_id.get();
+    let mut dist: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut q = std::collections::VecDeque::new();
+    dist.insert(start, 0);
+    q.push_back(start);
+    while let Some(u) = q.pop_front() {
+        let du = dist[&u];
+        if let Some(nbrs) = adj.get(&u) {
+            for &v in nbrs {
+                if let std::collections::btree_map::Entry::Vacant(slot) = dist.entry(v) {
+                    slot.insert(du + 1);
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+    let max_ecc = dist.values().copied().max().unwrap_or(0);
+    let mut warns = Vec::new();
+    let mut has_disjoint = false;
+    for p in &cfg.policies {
+        if p.objective == te_common::ObjectiveKind::DisjointPair {
+            has_disjoint = true;
+        }
+        let backend = p.backend.unwrap_or(cfg.default_backend);
+        let max_hops = te_dataplane::create_backend(backend).max_hops();
+        if let Some(&hops) = dist.get(&p.endpoint.get()) {
+            if hops > max_hops {
+                warns.push(format!(
+                    "[L9] policy '{}' endpoint {} is {hops} hops away (> {} max hops for {})",
+                    p.name,
+                    p.endpoint,
+                    max_hops,
+                    backend.as_str()
+                ));
+            }
+        }
+    }
+    if has_disjoint && max_ecc >= 4 {
+        warns.push(format!(
+            "[L9] live graph eccentricity is {max_ecc} hops with DisjointPair policy (backup paths may hit 5-hop uSID cap)"
+        ));
+    }
+    Some((warns, max_ecc))
+}
+
+fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            id: "scale_headroom",
+            name: "Control-plane scale headroom & limits",
+            status: CheckStatus::Skip,
+            detail: "no --config provided; pass --config to evaluate flood DB capacities, FD budget, and Prometheus cardinality".to_string(),
+            remediation: None,
+        };
+    };
+
+    let fd_limit = detect_running_veerd_nofile_limit()
+        .unwrap_or(te_common::scale::DEFAULT_SYSTEMD_NOFILE);
+    let rep = te_common::scale::assess_with_fd_limit(cfg, fd_limit);
+
+    let mut fails = Vec::new();
+    let mut warns = Vec::new();
+    let mut infos = Vec::new();
+    let mut remediations = Vec::new();
+
+    for f in &rep.findings {
+        let msg = format!("[{}] {}", f.id, f.detail);
+        match f.severity {
+            te_common::scale::ScaleSeverity::Fail => fails.push(msg),
+            te_common::scale::ScaleSeverity::Warn => warns.push(msg),
+            te_common::scale::ScaleSeverity::Info => infos.push(msg),
+        }
+        if let Some(ref r) = f.remediation {
+            if !remediations.contains(r) {
+                remediations.push(r.clone());
+            }
+        }
+    }
+
+    // L9: Live hop-diameter check via loopback /v1/graph when daemon is reachable.
+    if let Some(body) = http_get_loopback_fast(&cfg.probe.metrics_bind, "/v1/graph") {
+        if let Some((l9_warns, max_ecc)) = check_live_graph_diameter_bfs(cfg, &body) {
+            if l9_warns.is_empty() {
+                infos.push(format!("[L9] live graph eccentricity={max_ecc} hops within backend limits"));
+            } else {
+                warns.extend(l9_warns);
+                remediations.push(
+                    "Keep mesh diameter <= 5 hops for srv6-usid/srv6-full (<= 4 for DisjointPair backups)".to_string(),
+                );
+            }
+        }
+    }
+
+    if !fails.is_empty() {
+        let mut all = fails;
+        all.extend(warns);
+        DoctorCheck {
+            id: "scale_headroom",
+            name: "Control-plane scale headroom & limits",
+            status: CheckStatus::Fail,
+            detail: all.join("; "),
+            remediation: (!remediations.is_empty()).then(|| remediations.join("; ")),
+        }
+    } else if !warns.is_empty() {
+        DoctorCheck {
+            id: "scale_headroom",
+            name: "Control-plane scale headroom & limits",
+            status: CheckStatus::Warn,
+            detail: warns.join("; "),
+            remediation: (!remediations.is_empty()).then(|| remediations.join("; ")),
+        }
+    } else {
+        DoctorCheck {
+            id: "scale_headroom",
+            name: "Control-plane scale headroom & limits",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "N_est={} (caps: lsa={}, edge_keys={}), fds={}/{}, prom~{} series; {}",
+                rep.summary.estimated_nodes,
+                rep.summary.capacities.lsa_origins,
+                rep.summary.capacities.edge_keys,
+                rep.summary.estimated_fds,
+                rep.summary.fd_limit,
+                rep.summary.estimated_prometheus_series,
+                infos.join("; ")
+            ),
+            remediation: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,5 +2002,68 @@ underlay = "ipv6"
             "[2001:db8::1]:51900".parse().unwrap(),
             te_common::UnderlayFamily::Ipv6
         ));
+    }
+
+    #[test]
+    fn scale_headroom_check_covers_skip_pass_warn_and_l9_bfs() {
+        assert_eq!(check_scale_headroom(None).status, CheckStatus::Skip);
+
+        assert_eq!(
+            parse_proc_nofile_soft_limit("Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 524288               files\n"),
+            Some(1024)
+        );
+
+        let small_toml = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19999"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+max_nodes = 16
+flood_evict_after_s = 3600
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[policies]]
+name = "c10"
+dst_prefix = "10.10.0.0/24"
+color = 10
+endpoint = 7
+table_id = 1010
+objective = "min-latency"
+"#;
+        let cfg = AgentConfig::from_toml_str(small_toml).unwrap();
+        let chk = check_scale_headroom(Some(&cfg));
+        assert_eq!(chk.status, CheckStatus::Pass);
+
+        // High max_nodes with prometheus_local_edges_only = false triggers L6 Warn.
+        let big_toml = small_toml.replace("max_nodes = 16", "max_nodes = 50");
+        let big_cfg = AgentConfig::from_toml_str(&big_toml).unwrap();
+        let big_chk = check_scale_headroom(Some(&big_cfg));
+        assert_eq!(big_chk.status, CheckStatus::Warn);
+        assert!(big_chk.detail.contains("[L6]"));
+
+        // L9 BFS: 6-hop chain 1->2->3->4->5->6->7 triggers >5 hop warning for endpoint 7.
+        let chain_json = r#"{"edges":[
+            {"src":1,"dst":2,"link_down":false},
+            {"src":2,"dst":3,"link_down":false},
+            {"src":3,"dst":4,"link_down":false},
+            {"src":4,"dst":5,"link_down":false},
+            {"src":5,"dst":6,"link_down":false},
+            {"src":6,"dst":7,"link_down":false}
+        ]}"#;
+        let (warns, ecc) = check_live_graph_diameter_bfs(&cfg, chain_json).unwrap();
+        assert_eq!(ecc, 6);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("[L9]"));
     }
 }

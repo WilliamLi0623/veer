@@ -595,9 +595,19 @@ pub(crate) struct EdgeTransportDb {
 }
 
 impl EdgeTransportDb {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(ttl_s: u64) -> Self {
+        let caps = te_common::scale::FloodCapacities::derive(None);
+        Self::with_caps(ttl_s, &caps, 0)
+    }
+
+    pub(crate) fn with_caps(
+        ttl_s: u64,
+        caps: &te_common::scale::FloodCapacities,
+        evict_after_s: u64,
+    ) -> Self {
         Self {
-            db: FloodDb::new(ttl_s, 1024),
+            db: FloodDb::with_eviction(ttl_s, caps.edge_keys, evict_after_s),
             out_seq: 0,
         }
     }
@@ -606,11 +616,31 @@ impl EdgeTransportDb {
         self.db.expire(now_raw_ns);
     }
 
+    pub(crate) fn evict_silent(&mut self, now_raw_ns: i64) -> usize {
+        self.db.evict_silent(now_raw_ns)
+    }
+
+    pub(crate) fn db_ref(&self) -> &FloodDb<NodeId, EdgeTransportEntry> {
+        &self.db
+    }
+
     /// Accepts a verified `EdgeTransportPacket`. Returns `true` if at least one entry advanced state.
+    #[allow(dead_code)]
     pub(crate) fn accept(&mut self, pkt: &EdgeTransportPacket, now_raw_ns: i64) -> bool {
+        self.accept_detailed(pkt, now_raw_ns).is_accepted()
+    }
+
+    /// Detailed acceptance returning whether any entry advanced state or why it was rejected.
+    pub(crate) fn accept_detailed(
+        &mut self,
+        pkt: &EdgeTransportPacket,
+        now_raw_ns: i64,
+    ) -> te_common::FloodAcceptOutcome {
         let mut any_new = false;
+        let mut any_cap = false;
+        let mut any_older = false;
         for entry in &pkt.entries {
-            if self.db.accept(
+            match self.db.accept_detailed(
                 pkt.origin,
                 entry.peer_id,
                 pkt.boot_epoch,
@@ -618,10 +648,32 @@ impl EdgeTransportDb {
                 entry.clone(),
                 now_raw_ns,
             ) {
-                any_new = true;
+                te_common::FloodAcceptOutcome::Accepted => any_new = true,
+                te_common::FloodAcceptOutcome::CapacityRejected => any_cap = true,
+                te_common::FloodAcceptOutcome::Older => any_older = true,
+                te_common::FloodAcceptOutcome::Duplicate => {}
             }
         }
-        any_new
+        if any_new {
+            te_common::FloodAcceptOutcome::Accepted
+        } else if any_cap {
+            te_common::FloodAcceptOutcome::CapacityRejected
+        } else if any_older {
+            te_common::FloodAcceptOutcome::Older
+        } else {
+            te_common::FloodAcceptOutcome::Duplicate
+        }
+    }
+
+    /// Returns the previously stored transport flags for `(origin, peer, tx_id)`, if live.
+    #[allow(dead_code)]
+    pub(crate) fn prev_tx_flags(&self, origin: NodeId, peer: NodeId, tx_id: u8) -> Option<u16> {
+        self.db
+            .get(origin, &peer)?
+            .transports
+            .iter()
+            .find(|t| t.tx_id == tx_id)
+            .map(|t| t.flags)
     }
 
     /// Returns receiver `peer_id`'s latest feedback for our outgoing edge `my_id -> peer_id`.
@@ -1662,5 +1714,57 @@ mod tests {
         assert!(
             (residual_capacity_mbps(&adj, TransportId::new(2).unwrap(), &rx) - 30.0).abs() < 1e-6
         );
+    }
+
+    #[test]
+    fn edge_transport_db_accepts_34_node_full_mesh() {
+        let caps = te_common::scale::FloodCapacities::derive(None);
+        let mut db = EdgeTransportDb::with_caps(10, &caps, 3600);
+        for o in 2u16..=34u16 {
+            let origin = NodeId::new(o).unwrap();
+            let mut entries = Vec::new();
+            for p in 1u16..=34u16 {
+                if p == o {
+                    continue;
+                }
+                entries.push(EdgeTransportEntry {
+                    peer_id: NodeId::new(p).unwrap(),
+                    active_tx_echo: 1,
+                    transports: vec![
+                        EdgeTransportMetric {
+                            tx_id: 1,
+                            flags: EDGE_TX_FLAG_IS_REF | EDGE_TX_FLAG_MTU_VERIFIED,
+                            effective_mtu: 1420,
+                            loss_short_ppm: 0,
+                            loss_long_ppm: 0,
+                            delta_ns_vs_ref: 0,
+                            jitter_us: 100,
+                        },
+                        EdgeTransportMetric {
+                            tx_id: 2,
+                            flags: EDGE_TX_FLAG_MTU_VERIFIED,
+                            effective_mtu: 1400,
+                            loss_short_ppm: 0,
+                            loss_long_ppm: 0,
+                            delta_ns_vs_ref: -1_000_000,
+                            jitter_us: 100,
+                        },
+                    ],
+                });
+            }
+            let pkt = EdgeTransportPacket {
+                origin,
+                ttl: 4,
+                boot_epoch: 100,
+                seq: 1,
+                entries,
+            };
+            assert_eq!(
+                db.accept_detailed(&pkt, 1_000_000_000),
+                te_common::FloodAcceptOutcome::Accepted
+            );
+        }
+        assert_eq!(db.db_ref().len(), 33 * 33);
+        assert_eq!(db.db_ref().rejects_capacity, 0);
     }
 }

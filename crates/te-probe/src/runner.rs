@@ -362,7 +362,8 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
         let mut tx_seq: BTreeMap<NodeId, u64> = BTreeMap::new();
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
-        let mut lsa_db = LsaDb::new(cfg.lsa_ttl_s);
+        let caps = te_common::scale::FloodCapacities::derive(cfg.max_nodes);
+        let mut lsa_db = LsaDb::with_limits(cfg.lsa_ttl_s, caps.lsa_origins, cfg.flood_evict_after_s);
         let mut key_cache = NodeKeyCache::new();
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
@@ -536,6 +537,9 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                     startup_ticks += 1;
                     let now_ns = mono_raw_ns();
                     lsa_db.expire(now_ns);
+                    if startup_ticks.is_multiple_of(10) {
+                        let _ = lsa_db.evict_silent(now_ns);
+                    }
 
                     // Periodically re-verify nf_hooks_lwtunnel guardrail
                     if startup_ticks.is_multiple_of(60) {

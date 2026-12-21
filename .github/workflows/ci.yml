@@ -403,8 +403,9 @@ jobs:
           d = json.load(open(sys.argv[1]))
           rc = int(sys.argv[2])
           assert d["summary"]["exit_code"] == rc, (d["summary"], rc)
-          assert len(d["checks"]) >= 13, len(d["checks"])
+          assert len(d["checks"]) >= 14, len(d["checks"])
           assert "multi_transport_config" in {c["id"] for c in d["checks"]}
+          assert "scale_headroom" in {c["id"] for c in d["checks"]}
           print("UNPRIV_DOCTOR_OK:", d["summary"])
           PY
 
@@ -450,6 +451,7 @@ jobs:
           assert sys.argv[2] not in raw, "PSK leaked into --check-config output!"
           d = json.load(open(sys.argv[1]))
           assert d["ok"] is True and d["node_id"] == 1
+          assert "scale" in d and d["scale"]["capacities"]["edge_keys"] >= 4096, d
           print("CHECK_CONFIG_OK:", d)
           PY
 
@@ -464,6 +466,7 @@ jobs:
           by_id = {c["id"]: c for c in d["checks"]}
           assert by_id["config_validation"]["status"] == "pass", by_id["config_validation"]
           assert by_id["netns_identity"]["status"] == "pass", by_id["netns_identity"]
+          assert by_id["scale_headroom"]["status"] == "pass", by_id["scale_headroom"]
           print("NETNS_DOCTOR_OK")
           PY
 
@@ -622,6 +625,7 @@ jobs:
           by_id = {c["id"]: c for c in doc["checks"]}
           assert by_id["config_validation"]["status"] == "pass", by_id["config_validation"]
           assert by_id["netns_identity"]["status"] == "pass", by_id["netns_identity"]
+          assert by_id["scale_headroom"]["status"] == "pass", by_id["scale_headroom"]
           assert by_id["multi_transport_config"]["status"] == "pass", by_id["multi_transport_config"]
           print("VEERCTL_INIT_PRIV_OK:", chk)
           PY
