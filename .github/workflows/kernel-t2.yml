@@ -12,6 +12,7 @@ on:
       - "demo/**"
       - "scripts/ci/**"
       - "scripts/test-*.sh"
+      - "scripts/bench-*.sh"
       - "bench/**"
       - "eval/ab/**"
       - "tools/ab-probe/**"
@@ -130,6 +131,46 @@ jobs:
 
           echo "=== [T2-8] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
+
+  t2-scale-smoke:
+    name: T2 Scale Smoke (Hosted Latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-t2-latest
+          cache-all-crates: true
+
+      - name: Install networking test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 nftables
+
+      - name: Build veerd and veerctl
+        run: |
+          set -euo pipefail
+          cargo build --profile ci-fast --locked -p veerd -p veerctl
+          test -x target/ci-fast/veerd
+          test -x target/ci-fast/veerctl
+
+      - name: Run control-plane scale smoke (S-N4, S-N10, C-N10 blind vs demand, G1-G11)
+        run: |
+          set -euo pipefail
+          python3 ./bench/scale/analyze.py --self-test
+          sudo bash ./scripts/bench-control-plane-scale.sh \
+            --mode ci-smoke \
+            --warm-s 15 \
+            --measure-s 30 \
+            --out /tmp/veer-scale-ci \
+            --veerd "$PWD/target/ci-fast/veerd" \
+            --veerctl "$PWD/target/ci-fast/veerctl" \
+            --host-tag github-hosted-latest
+          sudo rm -rf /tmp/veer-scale-ci
 
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng)
@@ -281,11 +322,22 @@ jobs:
 
           echo "=== [6.12 T2-6] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
           VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
+
+          echo "=== [6.12 T2-7] Control-plane scale smoke (S-N4 blind vs demand, G1-G11) ==="
+          bash ./scripts/bench-control-plane-scale.sh \
+            --mode 612-smoke \
+            --warm-s 15 \
+            --measure-s 25 \
+            --out /tmp/veer-scale-612 \
+            --veerd "$PWD/target/ci-fast/veerd" \
+            --veerctl "$PWD/target/ci-fast/veerctl" \
+            --host-tag linux-6.12-lts-kvm
+          rm -rf /tmp/veer-scale-612
           echo "ALL_T2_612_LTS_CHECKS_PASSED"
           EOF
           chmod +x "$PWD/.t2-guest.sh"
           trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
-          timeout 360 vng --verbose \
+          timeout 480 vng --verbose \
             --run "/boot/vmlinuz-${KVER}" \
             --user root \
             --memory 2G \

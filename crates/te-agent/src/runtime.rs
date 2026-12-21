@@ -303,6 +303,18 @@ fn evaluate_and_apply_live_transports(
     }
 }
 
+/// Silent-probe timeout threshold in nanoseconds: 3 full missed intervals plus a half-interval
+/// arrival-jitter margin (minimum 300 ms), so 2 consecutive random packet drops at 100 ms probe
+/// cadence never trigger spurious LINK_DOWN urgent LSA storms.
+#[inline]
+pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
+    let ms = probe_interval_ms
+        .saturating_mul(3)
+        .saturating_add(probe_interval_ms / 2)
+        .max(300);
+    ms.saturating_mul(1_000_000) as i64
+}
+
 fn compute_silent_down_peers(
     adjs: &[AdjConfig],
     incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
@@ -1142,6 +1154,7 @@ pub(crate) fn run_agent(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
+        .max_blocking_threads(1)
         .build()
         .map_err(|e| format!("tokio init failed: {e}"))?;
 
@@ -1186,11 +1199,24 @@ pub(crate) fn run_agent(
         let shipper = spawn_event_shipper(cfg.victorialogs_url.clone(), cfg.event_log_path.clone());
 
         let rx_drops = Arc::new(AtomicU64::new(0));
-        let (rx_tx, mut rx_ch) = tokio::sync::mpsc::channel::<(NodeId, TransportId, Vec<u8>, i64)>(256);
+        let total_transports = adj_sockets.len();
+        let probe_rx_cap = total_transports.saturating_mul(16).clamp(512, 4096);
+        let flood_rx_cap = cfg
+            .probe
+            .adjacencies
+            .len()
+            .saturating_add(1)
+            .saturating_mul(128)
+            .clamp(1024, 8192);
+        let (probe_rx_tx, mut probe_rx_ch) =
+            tokio::sync::mpsc::channel::<(NodeId, TransportId, Vec<u8>, i64)>(probe_rx_cap);
+        let (flood_rx_tx, mut flood_rx_ch) =
+            tokio::sync::mpsc::channel::<(NodeId, TransportId, Vec<u8>, i64)>(flood_rx_cap);
         for adj in &cfg.probe.adjacencies {
             for tx_cfg in adj.resolved_transports() {
                 let sock = Arc::clone(&adj_sockets[&(adj.peer_id, tx_cfg.id)]);
-                let tx = rx_tx.clone();
+                let p_tx = probe_rx_tx.clone();
+                let f_tx = flood_rx_tx.clone();
                 let drops = Arc::clone(&rx_drops);
                 let peer_id = adj.peer_id;
                 let tx_id = tx_cfg.id;
@@ -1201,7 +1227,14 @@ pub(crate) fn run_agent(
                         match recv_udp_with_kernel_ts(&sock, &mut buf).await {
                             Ok((n, src, rx_ns)) => {
                                 if src.ip() != expected_ip { continue; }
-                                if tx.try_send((peer_id, tx_id, buf[..n].to_vec(), rx_ns)).is_err() {
+                                // Keepalive probes & MTU probes use a dedicated priority channel so
+                                // dense-mesh LSA/flood bursts can never starve probes or trigger
+                                // false silent-down cascades.
+                                let is_probe = buf[..n]
+                                    .first()
+                                    .is_some_and(|&b| matches!(b & 0x0F, 1 | 3));
+                                let dst = if is_probe { &p_tx } else { &f_tx };
+                                if dst.try_send((peer_id, tx_id, buf[..n].to_vec(), rx_ns)).is_err() {
                                     drops.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -1213,7 +1246,8 @@ pub(crate) fn run_agent(
                 });
             }
         }
-        drop(rx_tx);
+        drop(probe_rx_tx);
+        drop(flood_rx_tx);
 
         let mut node_names = BTreeMap::new();
         node_names.insert(cfg.probe.node_id, cfg.probe.node_name.clone());
@@ -1401,7 +1435,7 @@ pub(crate) fn run_agent(
         let bk_timeout_ns = (cfg.fast_probe_interval_ms.saturating_mul(5).saturating_mul(3))
             .max(cfg.fast_probe_timeout_ms.saturating_mul(3))
             .saturating_mul(1_000_000);
-        let probe_silent_thr_ns = (cfg.probe.probe_interval_ms.saturating_mul(3)).max(300) as i64 * 1_000_000;
+        let probe_silent_thr_ns = compute_probe_silent_thr_ns(cfg.probe.probe_interval_ms);
         let lsa_ttl_cfg = cfg.lsa_flood_ttl.clamp(1, 16);
 
         // P2-5: Optional off-thread compute worker (`te-compute`) keeping gauge/CSPF off the reactor.
@@ -1693,8 +1727,12 @@ pub(crate) fn run_agent(
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
                     let prev_ev_gen = events_gen;
-                    for _ in 0..256 {
-                        let Ok((from_peer, from_tx, data, rx_ns)) = rx_ch.try_recv() else { break };
+                    for _ in 0..512 {
+                        let Ok((from_peer, from_tx, data, rx_ns)) =
+                            probe_rx_ch.try_recv().or_else(|_| flood_rx_ch.try_recv())
+                        else {
+                            break;
+                        };
                         let mut rctx = RxFrameCtx {
                             cfg: &cfg,
                             psk: &psk,
@@ -2087,7 +2125,16 @@ pub(crate) fn run_agent(
                         events_gen = events_gen.wrapping_add(1);
                     }
                 }
-                Some((from_peer, from_tx, data, rx_ns)) = rx_ch.recv() => {
+                Some(first_rx) = async {
+                    if let Ok(item) = probe_rx_ch.try_recv() {
+                        return Some(item);
+                    }
+                    tokio::select! {
+                        biased;
+                        p = probe_rx_ch.recv() => p,
+                        f = flood_rx_ch.recv() => f,
+                    }
+                } => {
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
                     let prev_ev_gen = events_gen;
@@ -2132,7 +2179,16 @@ pub(crate) fn run_agent(
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                         allow_writes,
                     };
+                    let (from_peer, from_tx, data, rx_ns) = first_rx;
                     handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
+                    for _ in 0..31 {
+                        let Ok((fp, ft, d, rn)) =
+                            probe_rx_ch.try_recv().or_else(|_| flood_rx_ch.try_recv())
+                        else {
+                            break;
+                        };
+                        handle_rx_frame(fp, ft, d, rn, &mut rctx).await;
+                    }
                     if events_gen != prev_ev_gen {
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
@@ -3728,4 +3784,16 @@ pub(crate) fn run_agent(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_probe_silent_thr_ns;
+
+    #[test]
+    fn silent_probe_threshold_includes_half_interval_jitter_margin() {
+        assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
+        assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
+        assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
 }

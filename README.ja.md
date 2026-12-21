@@ -18,7 +18,7 @@
 
 **veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.27 MiB` `x86_64` / `~1.82 MiB` `aarch64`）・`veerctl`（`~1.37 MiB` `x86_64` / `~1.14 MiB` `aarch64`）、RSS `~1.5 MB`。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.35 MiB` `x86_64` / `~1.88 MiB` `aarch64`）・`veerctl`（`~1.44 MiB` `x86_64` / `~1.19 MiB` `aarch64`）。
 
 ## なぜ必要か
 
@@ -49,15 +49,15 @@ sudo ./demo/run.sh        # 一時的な 3 つの netns を作成し、B → A �
 
 ```mermaid
 flowchart LR
-  subgraph A["ノード A — veer"]
+  subgraph A["ノード A - veer"]
     P["インバンドプローブ<br/>(BLAKE3 認証)"] --> E["方向別メトリクス<br/>遅延 · ジッター · ロス · 帯域"]
     E --> F["署名付き LSA フラッディング"]
     F --> C["ヘッドエンド CSPF<br/>Color 10 / 20 / 30"]
     C --> D["DataplaneBackend"]
   end
   D -->|"srv6-usid · srv6-full · sr-mpls"| K[("Linux カーネル<br/>seg6 / mpls ルート<br/>+ TCX eBPF 分類器")]
-  A <-. プローブ .-> B["ノード B — veer"]
-  A <-. プローブ .-> R["中継 C — veer"]
+  A <-. プローブ .-> B["ノード B - veer"]
+  A <-. プローブ .-> R["中継 C - veer"]
 ```
 
 ## 計測できるものとできないもの
@@ -86,11 +86,12 @@ flowchart LR
 - **パブリック/業務 IPv6 不要**：`srv6-usid` は IPv4 の WireGuard/GRE トンネル内にプライベート ULA SID をカプセル化します。カーネルで IPv6 を無効化（`ipv6.disable=1`）した環境では `sr-mpls` を利用できます（[クイックスタート](docs/i18n/ja/quickstart.md)参照）。
 - **eBPF/TCX 分類器**：`~12 ms`・ロス `0%` のホット更新、`BPF_OBJ_GET_INFO_BY_FD` ABI 検証、テナント SRv6 注入防止、実験的 `End.BPF`。
 - **マルチトランスポート隣接：IPv4/IPv6 デュアルスタック・Multi-WAN 自動選択（`v0.4.0`）**：各ピアに最大 4 本の WireGuard インターフェースを束ね（`[[probe.adjacencies.transports]]`、`primary-only` / `failover`（復旧後の減衰復帰付き）/ `per-direction`）、参照分離 Gauge + クロック非依存の方向別差分・参照スプライシング、ブラックホール耐性制御プレーン選択、能力ゲート付き `MsgType 9`（`PROTOCOL_VERSION = 2` 互換）、単調最小 MTU、`RTM_NEWNEXTHOP` 原子置換と `te_transport_*` / `/v1/graph.transports` 計測を Linux `6.12 LTS` / `7.0` でエンドツーエンド検証済み。
-- **段階的安全モード・事前診断・初期設定生成（`v0.3.0+`）**：`veerctl init`（`0600`・デフォルト `observe`・CSPRNG PSK、`wg-<peer>-<tx>` マルチトランスポート自動グループ化）、`veerctl doctor`（13 項目の読み取り専用／匿名 netns 診断）、`veerd --check-config`、`--mode observe|simulate|apply` と `veerctl plan`（netlink/WG 書き込みファイアウォール）。
-- **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0+`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、マルチトランスポート切替・ブラックホール試験、6 種の障害注入、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
-- **極小フットプリント**：静的 `musl` `veerd ~2.27 MiB`（`x86_64` `< 2.5 MiB` ゲート / `~1.82 MiB` `aarch64`）、`veerctl ~1.37 MiB`（`x86_64` `< 1.8 MiB` ゲート / `~1.14 MiB` `aarch64`）、RSS `~1.5 MB`、`veerd --rollback` によるスコープ付きロールバック。
+- **コントロールプレーン拡張性・オンデマンド中継・帯域見積もり（`v0.5.0`）**：デフォルト `relay_mode = "demand"`（`relay_rho = 2`）により `PROTOCOL_VERSION = 2` 互換のままフルメッシュ LSA 中継を `d^2` から `d*(1+rho)` へ削減（`relay_mode = "blind"` で即時ロールバック可能）。非量子化ロス閾値＋指数バックオフ（`lsa_min_interval_ms = 2000`）、単調時刻ベースの Flood DB 退避（`probe.max_nodes`・`probe.flood_evict_after_s`）、`veerctl estimate` による事前帯域・系列・上限試算、およびアーカイブ済みの Linux `7.0.14` 最大 `N = 50` 規模ベンチマーク（[`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v050-archived)）。
+- **段階的安全モード・事前診断・初期設定生成（`v0.3.0+`）**：`veerctl init`（`0600`・デフォルト `observe`・CSPRNG PSK、`wg-<peer>-<tx>` マルチトランスポート自動グループ化）、`veerctl doctor`（14 項目の読み取り専用／匿名 netns 診断、`scale_headroom` 含む）、`veerctl estimate`、`veerd --check-config`、`--mode observe|simulate|apply` と `veerctl plan`（netlink/WG 書き込みファイアウォール）。
+- **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0+`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、マルチトランスポート切替・ブラックホール試験、6 種の障害注入、規模スモーク（`t2-scale-smoke`）、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
+- **極小フットプリント**：静的 `musl` `veerd ~2.35 MiB`（`x86_64` `< 2.5 MiB` ゲート / `~1.88 MiB` `aarch64`）、`veerctl ~1.44 MiB`（`x86_64` `< 1.8 MiB` ゲート / `~1.19 MiB` `aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
-- **ドキュメント**：[検証・A/B 根拠（`v0.4.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **ドキュメント**：[検証・A/B 根拠（`v0.5.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## ライセンス
 

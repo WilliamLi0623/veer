@@ -129,13 +129,26 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         for (&k, e) in &sol.edges {
             let local_down = k.src == req.my_id
                 && (req.admin_down.contains(&k.dst) || req.silent_down.contains(&k.dst));
+            // Sub-millisecond intra-region negative-RTT guard: when a cloud VM's CPU steal
+            // creates a tiny (-1.0 ms .. 0.05 ms) asynchronous reciprocal sum despite a positive
+            // independent 4-timestamp RTT, lift both directions symmetrically to >= 0.05 ms RTT.
+            // This preserves directional asymmetry (d_uv - d_vu) and leaves real < -1 ms cycles intact.
+            let mut base_delay_ms = e.delay_ms;
+            if !sol.negative_cycle_detected && e.indep_rtt_ms.is_some_and(|r| r > 0.0) {
+                if let Some(rev) = sol.edges.get(&EdgeKey::new(k.dst, k.src)) {
+                    let pair_sum = e.delay_ms + rev.delay_ms;
+                    if (-1.0..0.05).contains(&pair_sum) {
+                        base_delay_ms += (0.05 - pair_sum) * 0.5;
+                    }
+                }
+            }
             let (delay_ms, jitter_ms, loss_ratio) = match req.transport_adjustments.get(&k) {
                 Some(adj) if adj.delta_ms.is_finite() => (
-                    (e.delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
+                    (base_delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
                     if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
                     if adj.loss_long.is_finite() { adj.loss_long.clamp(0.0, 1.0) } else { e.loss_long },
                 ),
-                _ => (e.delay_ms, e.jitter_ms, e.loss_long),
+                _ => (base_delay_ms, e.jitter_ms, e.loss_long),
             };
             graph.insert_edge(
                 k.src,
@@ -724,5 +737,74 @@ mod tests {
         assert_eq!(classify_lsa_change(&base, &mtu_drop), LsaChangeClass::MtuDecrease);
         assert!(classify_lsa_change(&base, &mtu_drop).is_exempt());
         assert_eq!(classify_lsa_change(&mtu_drop, &base), LsaChangeClass::Delta);
+    }
+
+    #[test]
+    fn intra_region_sub_ms_negative_rtt_lifted_symmetrically_preserving_asymmetry() {
+        let (n1, n2, n6) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(6).unwrap(),
+        );
+        let mk_o = |raw_ns: i64, base_ns: i64| DirectedObservation {
+            raw_offset_ns: raw_ns,
+            baseline_offset_ns: base_ns,
+            p95_offset_ns: raw_ns,
+            jitter_ms: 0.05,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 999.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        let mut indep = BTreeMap::new();
+        // 1 <-> 2 = 20 ms symmetric; 1 <-> 6 = 21 ms symmetric.
+        obs.insert(EdgeKey::new(n1, n2), mk_o(20_000_000, 20_000_000));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(20_000_000, 20_000_000));
+        obs.insert(EdgeKey::new(n1, n6), mk_o(21_000_000, 21_000_000));
+        obs.insert(EdgeKey::new(n6, n1), mk_o(21_000_000, 21_000_000));
+        // Intra-VCN 2 <-> 6 has symmetric idle baseline (-0.20 ms) with +0.20 ms dynamic asymmetry
+        // (-0.10 ms vs -0.30 ms, sum = -0.40 ms) under VM CPU steal while 4-TS RTT is +0.35 ms.
+        obs.insert(EdgeKey::new(n2, n6), mk_o(-100_000, -200_000));
+        obs.insert(EdgeKey::new(n6, n2), mk_o(-300_000, -200_000));
+        indep.insert(EdgeKey::new(n1, n2), 40_000_000);
+        indep.insert(EdgeKey::new(n2, n1), 40_000_000);
+        indep.insert(EdgeKey::new(n1, n6), 42_000_000);
+        indep.insert(EdgeKey::new(n6, n1), 42_000_000);
+        indep.insert(EdgeKey::new(n2, n6), 350_000);
+        indep.insert(EdgeKey::new(n6, n2), 350_000);
+
+        let req = ComputeReq {
+            topology_gen: 1,
+            stats_tick_gen: 1,
+            now_ns: 1_000_000_000,
+            my_id: n1,
+            reset_nodes: Vec::new(),
+            admin_down: BTreeSet::new(),
+            silent_down: BTreeSet::new(),
+            observations: obs,
+            indep_rtts: indep,
+            transport_adjustments: BTreeMap::new(),
+            policy_specs: vec![
+                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, None),
+                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, None),
+            ],
+            sbfd_pri_failed: vec![false, false],
+        };
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(req, &mut warm);
+        assert!(!resp.graph.negative_cycle);
+        let e26 = &resp.graph.edges[&EdgeKey::new(n2, n6)];
+        let e62 = &resp.graph.edges[&EdgeKey::new(n6, n2)];
+        assert!((e26.delay_ms + e62.delay_ms - 0.05).abs() < 1e-6);
+        // Directional asymmetry (e26 - e62 == +0.20 ms) preserved!
+        assert!(((e26.delay_ms - e62.delay_ms) - 0.20).abs() < 1e-3);
+        // Neither policy falsely degrades!
+        assert!(!resp.candidates[0].3, "to-n2 must not degrade");
+        assert!(!resp.candidates[1].3, "to-n6 must not degrade");
+        assert_eq!(resp.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
     }
 }

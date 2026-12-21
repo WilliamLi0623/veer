@@ -31,6 +31,7 @@ Collect four independent signal layers throughout the soak window:
    - `te_sec_tick_max_60s_us`, `te_reactor_max_stall_us`, `te_compute_offload_drops_total`
    - `te_policy_dataplane_in_sync`, `te_policy_runtime_switch_total`, `te_dataplane_apply_errors_total`, `te_dataplane_verify_errors_total`
    - `te_cycle_inconsistency_total`, `te_write_blocked_total`, `te_sbfd_both_slots_dead_total`
+   - `te_lsa_originations_total`, `te_lsa_origination_suppressed_total`, `te_flood_db_entries`, `te_flood_db_evictions_total`, `te_flood_db_rejects_total`, `te_flood_relay_frames_total`, `te_control_tx_bytes_total`
 2. **Systemd cgroup accounting**:
    - `MemoryCurrent`, `MemoryPeak`, `NRestarts`, and `/sys/fs/cgroup/system.slice/veerd.service/memory.events` (`oom`, `oom_kill`, `high`)
    - `container_memory_working_set_bytes` (via cAdvisor or systemd exporter)
@@ -57,7 +58,7 @@ A 7-to-30-day soak run passes only if **every** criterion below holds over the f
 | Criterion | Metric / Query | Pass Threshold |
 | :--- | :--- | :--- |
 | **Zero OOM / crashes** | `changes(te_start_time_seconds[30d])` (excl. planned chaos) & cgroup `oom_kill` | `0` unexpected restarts, `0` OOM kills |
-| **Bounded daemon RSS** | `veer:process_rss_mib:current` & `veer:process_rss_bytes:delta_24h` | Steady RSS `< 8 MiB` (hard cap `< 30 MiB`), 7-day linear drift `<= 10 KiB/day` |
+| **Bounded daemon RSS & flood DB hygiene** | `veer:process_rss_mib:current`, `veer:process_rss_bytes:delta_24h`, `te_flood_db_evictions_total{reason="silence"}`, `te_flood_db_rejects_total{reason="capacity"}`, `te_lsa_originations_total{kind="edge_lsa"}`, `te_flood_relay_frames_total` | Steady RSS `< 8 MiB` at `N <= 20` (`< 20 MiB` at `N = 50`, hard cap `< 30 MiB`), 7-day linear drift `<= 10 KiB/day`, `0` silence evictions on live origins, `0` capacity rejects, steady `edge_lsa` origination rate `<= 1/I_min + 1/R` |
 | **Bounded kernel `ip6_dst_cache`** | `veer:kernel_ip6_dst_cache_objs:delta_24h` | Returns to baseline after path switches; no monotonic growth over 7 days |
 | **Dataplane sync availability** | `veer:policy_in_sync:ratio_24h` | `>= 99.9%` (`in_sync == 1` outside injected failure ticks) |
 | **Main loop responsiveness** | `veer:heartbeat_age_s:current` & `veer:reactor_stall_us:max_1h` | Heartbeat lag `< 3 s`, reactor stall `< 250 ms` |
