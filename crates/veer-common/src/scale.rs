@@ -210,24 +210,24 @@ pub fn estimate_state_bytes_aged(
         .saturating_add(k_tx.saturating_mul(270))
         .saturating_add(k_attr.saturating_mul(140))
         .saturating_add(e_total.saturating_mul(400));
-    // Pre-O4 per-transport 24h BaselineWindow (VecDeque cap 2048 * 24 B = 48 KiB + ring/stats ~4 KiB).
-    let incoming_per_tx = if aged { 52 * 1024 } else { 4 * 1024 };
+    // Post-O4 per-transport 24h BaselineWindow (16 B MinBucket * exact 1,440 cap = 22.5 KiB + stats ~1.5 KiB).
+    let incoming_per_tx = if aged { 24 * 1024 } else { 4 * 1024 };
     let incoming_bytes = total_transports.saturating_mul(incoming_per_tx);
-    // Pre-O4 PairClockState (VecDeque cap 24 * 32 B + BTree node overhead ~890 B/pair) + NodeClockModel.
+    // Post-O4 inline PairClockState ([i64; 24] ring + metadata, zero heap allocs ~256 B/pair) + NodeClockModel.
     let gauge_bytes = if aged {
-        pairs.saturating_mul(890).saturating_add(n_est.saturating_mul(1024))
+        pairs.saturating_mul(256).saturating_add(n_est.saturating_mul(1024))
     } else {
         pairs.saturating_mul(256).saturating_add(n_est.saturating_mul(256))
     };
-    // Pre-O4 per-transport 9,024 B RX buffer.
-    let rx_buf_bytes = total_transports.saturating_mul(9_024);
+    // Post-O4 MTU-sized per-transport RX buffer (~1,500 B default for WG 1420).
+    let rx_buf_bytes = total_transports.saturating_mul(1_500);
     let steady = flood_and_graph
         .saturating_add(incoming_bytes)
         .saturating_add(gauge_bytes)
         .saturating_add(rx_buf_bytes);
-    // Pre-O3 `/metrics` render allocates a growing String + Arc::from(String) copy while old cache lives (~2x).
+    // Post-O3 pre-sized `Arc<String>` `/metrics` render (drops stale slot before render, ~1.15x single copy).
     let prom_render = e_prom.saturating_mul(660);
-    let render_peak = steady.saturating_add(prom_render.saturating_mul(2));
+    let render_peak = steady.saturating_add(prom_render.saturating_add(prom_render / 4));
     let tick_peak = steady.saturating_add(e_total.saturating_mul(400));
     StateBytes {
         steady,

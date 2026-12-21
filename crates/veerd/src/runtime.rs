@@ -1249,8 +1249,9 @@ pub(crate) fn run_agent(
                 let peer_id = adj.peer_id;
                 let tx_id = tx_cfg.id;
                 let expected_ip = tx_cfg.remote_addr;
+                let rx_buf_len = (tx_cfg.configured_mtu as usize).saturating_add(64).max(1500);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 9024];
+                    let mut buf = vec![0u8; rx_buf_len];
                     loop {
                         match recv_udp_with_kernel_ts(&sock, &mut buf).await {
                             Ok((n, src, rx_ns)) => {
@@ -1427,6 +1428,8 @@ pub(crate) fn run_agent(
         let mut reconciled_orphans = false;
         let mut events: VecDeque<TeEvent> = VecDeque::with_capacity(64);
         let mut events_gen: u64 = 0;
+        let mut cached_events_arc: (u64, Arc<[TeEvent]>) = (0, Arc::from([]));
+        let coords_arc = Arc::new(cfg.node_coords.clone());
         let mut verify_errors: u64 = 0;
         let mut apply_errors: u64 = 0;
         let mut lsa_encode_errors: u64 = 0;
@@ -3786,18 +3789,21 @@ pub(crate) fn run_agent(
                         origination: orig_counters,
                         relay: relay_counters,
                     };
-                    let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
+                    if cached_events_arc.0 != events_gen {
+                        let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
+                        cached_events_arc = (events_gen, Arc::from(ev_vec));
+                    }
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {
                         generation: 0,
                         events_gen,
                         telemetry: tel,
                         paths: path_snaps,
-                        events: ev_vec,
+                        events: Arc::clone(&cached_events_arc.1),
                         extra,
                         ebpf: ebpf_snap,
-                        coords: cfg.node_coords.clone(),
-                        flex_algos: last_flex_snaps.clone(),
-                        wg_peers: wg_nat.last_snapshots.clone(),
+                        coords: Arc::clone(&coords_arc),
+                        flex_algos: Arc::new(last_flex_snaps.clone()),
+                        wg_peers: Arc::new(wg_nat.last_snapshots.clone()),
                         plan: plan_snap,
                     });
                     timings_us.render = t_pub_start.elapsed().as_micros() as u64;

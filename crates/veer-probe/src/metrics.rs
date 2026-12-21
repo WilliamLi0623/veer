@@ -125,7 +125,17 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
 /// P2-6: When `local_edges_only = true`, exports only directed edges incident to `snap.node_id`
 /// (reducing cluster-wide Prometheus series from O(N·E) to O(E)).
 pub fn render_prometheus_scoped(snap: &TelemetrySnapshot, local_edges_only: bool) -> String {
-    let mut out = String::with_capacity(4096);
+    render_prometheus_scoped_with_capacity(snap, local_edges_only, 4096)
+}
+
+/// O3: Same as `render_prometheus_scoped`, pre-reserving `cap_hint` bytes to avoid repeated
+/// `String` doubling reallocations during large `/metrics` renders.
+pub fn render_prometheus_scoped_with_capacity(
+    snap: &TelemetrySnapshot,
+    local_edges_only: bool,
+    cap_hint: usize,
+) -> String {
+    let mut out = String::with_capacity(cap_hint.max(4096));
     let rss = process_rss_bytes();
     let _ = writeln!(
         out,

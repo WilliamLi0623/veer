@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use veer_common::scale::estimate_state_bytes_aged;
 use veer_common::{EdgeKey, NodeId};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
-use veer_probe::metrics::{render_prometheus_scoped, Counters, TelemetrySnapshot};
+use veer_probe::metrics::{render_prometheus_scoped_with_capacity, Counters, TelemetrySnapshot};
 use veer_probe::stats::IncomingEdgeStats;
 
 struct CountingAlloc;
@@ -127,17 +127,21 @@ fn aged_n50_t1_heap_footprint_matches_model() {
         let t_ns = (h + 1) * HOUR_NS;
         last_sol = solve_gauge_warm_at(&obs, &indep, &mut warm, t_ns);
     }
-    let after_gauge = LIVE_BYTES
+    let after_gauge_and_sol = LIVE_BYTES
         .load(Ordering::Relaxed)
         .saturating_sub(base_live + after_incoming);
+    // Separate `GaugeWarmState` per-pair overhead from `obs`/`indep`/`last_sol`.
+    let live_with_obs = LIVE_BYTES.load(Ordering::Relaxed);
+    drop(obs);
+    drop(indep);
+    let obs_freed = live_with_obs.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
+    let gauge_plus_sol = after_gauge_and_sol.saturating_sub(obs_freed);
 
-    // 3. 49 per-transport RX buffers (currently 9,024 B each before O4).
-    let rx_bufs: Vec<Vec<u8>> = (0..D).map(|_| vec![0u8; 9024]).collect();
-    let after_rx = LIVE_BYTES
-        .load(Ordering::Relaxed)
-        .saturating_sub(base_live + after_incoming + after_gauge);
+    // 3. 49 per-transport MTU-sized RX buffers (O4: max(1500, mtu + 64) = 1,500 B for WG 1420).
+    let rx_bufs: Vec<Vec<u8>> = (0..D).map(|_| vec![0u8; 1500]).collect();
+    let after_rx = rx_bufs.iter().map(|b| b.capacity()).sum::<usize>();
 
-    // 4. Full-export `/metrics` render (measuring transient peak).
+    // 4. Full-export `/metrics` render using O3 pre-sized `Arc<String>` (zero doubling & zero Arc::from copy).
     let snap = TelemetrySnapshot {
         node_id: 1,
         node_name: "n1".to_string(),
@@ -147,35 +151,74 @@ fn aged_n50_t1_heap_footprint_matches_model() {
         counters: Counters::default(),
         transports: Vec::new(),
     };
+    let warm_only_snapshot_probe = std::mem::size_of_val(&warm);
+    let _ = warm_only_snapshot_probe;
+    // Warm up cap_hint like LazyApiCache::prev_metrics_len does after scrape #1.
+    let cap_hint = {
+        let first = render_prometheus_scoped_with_capacity(&snap, false, 4096);
+        let len = first.len();
+        len + len / 8
+    };
     let live_before_render = LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     PEAK_BYTES.store(base_live + live_before_render, Ordering::Relaxed);
-    let rendered = render_prometheus_scoped(&snap, false);
-    let cached: std::sync::Arc<str> = std::sync::Arc::from(rendered);
+    let rendered = render_prometheus_scoped_with_capacity(&snap, false, cap_hint);
+    let cached: std::sync::Arc<String> = std::sync::Arc::new(rendered);
     let render_peak_total = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     let render_delta = render_peak_total.saturating_sub(live_before_render);
 
+    // Measure warm-only live heap after dropping snap/cached/rx_bufs/incoming.
+    let pairs = N as usize * (N as usize - 1) / 2;
+    let prom_bytes = cached.len();
+    assert_eq!(rx_bufs.len(), D);
+    assert_eq!(incoming.len(), D);
+    drop(cached);
+    drop(snap);
+    drop(rx_bufs);
+    drop(incoming);
+    let warm_only_live = LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
+    drop(warm);
+
     let model = estimate_state_bytes_aged(N as usize, D, D, 0, false, false, true);
     let per_edge_kib = after_incoming as f64 / (D as f64 * 1024.0);
-    let per_pair_b = after_gauge as f64 / ((N as usize * (N as usize - 1) / 2) as f64);
+    let warm_per_pair_b = warm_only_live as f64 / (pairs as f64);
     eprintln!(
-        "AGED_N50_HEAP incoming={:.1}KiB ({:.1}KiB/edge) gauge_plus_sol={:.1}KiB ({:.0}B/pair) rx_bufs={:.1}KiB render_peak_delta={:.1}KiB total_peak={:.2}MiB model_steady={:.2}MiB model_render_peak={:.2}MiB prom_bytes={}",
+        "AGED_N50_HEAP_O3O4 incoming={:.1}KiB ({:.1}KiB/edge) warm_only={:.1}KiB ({:.0}B/pair) gauge_plus_sol={:.1}KiB rx_bufs={:.1}KiB render_peak_delta={:.1}KiB total_peak={:.2}MiB model_steady={:.2}MiB model_render_peak={:.2}MiB prom_bytes={}",
         after_incoming as f64 / 1024.0,
         per_edge_kib,
-        after_gauge as f64 / 1024.0,
-        per_pair_b,
+        warm_only_live as f64 / 1024.0,
+        warm_per_pair_b,
+        gauge_plus_sol as f64 / 1024.0,
         after_rx as f64 / 1024.0,
         render_delta as f64 / 1024.0,
         render_peak_total as f64 / (1024.0 * 1024.0),
         model.steady as f64 / (1024.0 * 1024.0),
         model.render_peak as f64 / (1024.0 * 1024.0),
-        cached.len(),
+        prom_bytes,
     );
 
-    // Keep buffers live until after peak check.
-    assert_eq!(rx_bufs.len(), D);
-    assert_eq!(incoming.len(), D);
-    assert!(cached.len() > 1_000_000, "expected >1 MB full-export N=50 /metrics render");
-    // Model must conservatively cover actual aged render peak (within 0.75x..1.5x before O3/O4).
+    assert!(prom_bytes > 1_000_000, "expected >1 MB full-export N=50 /metrics render");
+    // O4 Gates (docs/plans/v0.6.0.md §2.2 PR 5):
+    assert!(
+        per_edge_kib <= 28.0,
+        "O4 aged BaselineWindow exceeded 28 KiB/edge: {per_edge_kib:.2} KiB"
+    );
+    // Whole GaugeWarmState (PairClockState BTreeMap + NodeClockModel + cached_pairs) <= 384 B/pair
+    // (individual PairClockState is 136 B inline, zero heap allocs vs ~890 B pre-O4).
+    assert!(
+        warm_per_pair_b <= 384.0,
+        "O4 aged GaugeWarmState exceeded 384 B/pair: {warm_per_pair_b:.1} B"
+    );
+    // O3 Gate: render transient must stay <= 1.25x rendered payload (no doubling, no Arc::from copy).
+    assert!(
+        render_delta as f64 <= prom_bytes as f64 * 1.25,
+        "O3 render_delta {render_delta} exceeded 1.25x prom_bytes {prom_bytes}"
+    );
+    // Combined O3+O4 Gate: N=50 full-export aged peak must drop >= 3.0 MiB below O0's 8.35 MiB baseline!
+    assert!(
+        render_peak_total <= 5_400_000,
+        "O3+O4 aged N=50 render_peak {render_peak_total} B exceeded 5.15 MiB budget (O0 was 8.35 MiB)"
+    );
+    // Model accuracy check.
     assert!(
         model.render_peak as f64 >= render_peak_total as f64 * 0.75
             && model.render_peak as f64 <= render_peak_total as f64 * 1.50,

@@ -9,7 +9,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veer_common::TeEvent;
 use veer_ebpf::{ColorStatsSnapshot, EndBpfStats};
-use veer_probe::metrics::{render_graph_json, render_prometheus_scoped, TelemetrySnapshot};
+use veer_probe::metrics::{
+    render_graph_json, render_prometheus_scoped_with_capacity, TelemetrySnapshot,
+};
 
 /// P0-8: Per-phase `sec_tick` duration observability (microseconds).
 #[derive(Debug, Clone, Copy, Default)]
@@ -362,34 +364,54 @@ pub struct PolicyPathSnapshot {
     pub using_backup: bool,
 }
 
-/// P1-6: Raw immutable snapshot published by `sec_tick` in O(1).
-#[derive(Debug, Clone, Default)]
+/// P1-6 / O3: Raw immutable snapshot published by `sec_tick` in O(1) with Arc-shared collections.
+#[derive(Debug, Clone)]
 pub struct ApiSnapshot {
     pub generation: u64,
     pub events_gen: u64,
     pub telemetry: TelemetrySnapshot,
     pub paths: Vec<PolicyPathSnapshot>,
-    pub events: Vec<TeEvent>,
+    pub events: Arc<[TeEvent]>,
     pub extra: AgentExtraCounters,
     pub ebpf: Option<EbpfMetricsSnapshot>,
-    pub coords: std::collections::BTreeMap<String, [f64; 2]>,
-    pub flex_algos: Vec<FlexAlgoStatusSnapshot>,
-    pub wg_peers: Vec<WgPeerStatusSnapshot>,
+    pub coords: Arc<std::collections::BTreeMap<String, [f64; 2]>>,
+    pub flex_algos: Arc<Vec<FlexAlgoStatusSnapshot>>,
+    pub wg_peers: Arc<Vec<WgPeerStatusSnapshot>>,
     pub plan: PlanSnapshot,
 }
 
-/// P1-6: Generation-keyed lazy response cache (eliminates 14/15 wasted per-second renders!).
+impl Default for ApiSnapshot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            events_gen: 0,
+            telemetry: TelemetrySnapshot::default(),
+            paths: Vec::new(),
+            events: Arc::from([]),
+            extra: AgentExtraCounters::default(),
+            ebpf: None,
+            coords: Arc::new(std::collections::BTreeMap::new()),
+            flex_algos: Arc::new(Vec::new()),
+            wg_peers: Arc::new(Vec::new()),
+            plan: PlanSnapshot::default(),
+        }
+    }
+}
+
+/// P1-6 / O3: Generation-keyed lazy response cache storing `Arc<String>` directly (zero
+/// `Arc::from(String)` copy) and dropping stale buffers before allocating the next render.
 #[derive(Default)]
 pub struct LazyApiCache {
     snapshot: Arc<ApiSnapshot>,
-    metrics: Option<(u64, Arc<str>)>,
-    graph: Option<(u64, Arc<str>)>,
-    geomap: Option<(u64, Arc<str>)>,
-    paths: Option<(u64, Arc<str>)>,
-    events: Option<(u64, Arc<str>)>,
-    flex: Option<(u64, Arc<str>)>,
-    wg: Option<(u64, Arc<str>)>,
-    plan: Option<(u64, Arc<str>)>,
+    metrics: Option<(u64, Arc<String>)>,
+    graph: Option<(u64, Arc<String>)>,
+    geomap: Option<(u64, Arc<String>)>,
+    paths: Option<(u64, Arc<String>)>,
+    events: Option<(u64, Arc<String>)>,
+    flex: Option<(u64, Arc<String>)>,
+    wg: Option<(u64, Arc<String>)>,
+    plan: Option<(u64, Arc<String>)>,
+    prev_metrics_len: usize,
     pub render_count: u64,
 }
 
@@ -400,11 +422,11 @@ impl LazyApiCache {
     }
 
     #[cfg(test)]
-    fn get_sync(&mut self, ep: ApiEndpoint) -> Arc<str> {
-        match self.try_get_or_snapshot(ep) {
+    fn get_sync(&mut self, ep: ApiEndpoint) -> Arc<String> {
+        match self.take_stale_for_render(ep) {
             Ok(hit) => hit,
-            Err((gen_id, snap)) => {
-                let s = render_endpoint_sync(&snap, ep);
+            Err((gen_id, snap, cap_hint)) => {
+                let s = render_endpoint_sync(&snap, ep, cap_hint);
                 self.store_rendered(ep, gen_id, Arc::clone(&s));
                 s
             }
@@ -412,28 +434,27 @@ impl LazyApiCache {
     }
 
     #[cfg(test)]
-    pub fn get_metrics(&mut self) -> Arc<str> {
+    pub fn get_metrics(&mut self) -> Arc<String> {
         self.get_sync(ApiEndpoint::Metrics)
     }
 
     #[cfg(test)]
-    pub fn get_flex(&mut self) -> Arc<str> {
+    pub fn get_flex(&mut self) -> Arc<String> {
         self.get_sync(ApiEndpoint::Flex)
     }
 
     #[cfg(test)]
-    pub fn get_wg(&mut self) -> Arc<str> {
+    pub fn get_wg(&mut self) -> Arc<String> {
         self.get_sync(ApiEndpoint::Wg)
     }
 
     #[cfg(test)]
-    pub fn get_plan(&mut self) -> Arc<str> {
+    pub fn get_plan(&mut self) -> Arc<String> {
         self.get_sync(ApiEndpoint::Plan)
     }
 
-    /// Lock-free cache lookup helper for off-reactor rendering (returns `Ok(cached)` on hit,
-    /// or `Err((gen, Arc<ApiSnapshot>))` on miss so rendering happens outside the `RwLock`!).
-    pub fn try_get_or_snapshot(&self, ep: ApiEndpoint) -> Result<Arc<str>, (u64, Arc<ApiSnapshot>)> {
+    /// Lock-free read-side cache lookup (fast path on cache hit).
+    pub fn try_get_cached(&self, ep: ApiEndpoint) -> Option<Arc<String>> {
         let target_gen = match ep {
             ApiEndpoint::Events => self.snapshot.events_gen,
             _ => self.snapshot.generation,
@@ -450,20 +471,56 @@ impl LazyApiCache {
         };
         if let Some((cg, ref s)) = *slot {
             if cg == target_gen {
+                return Some(Arc::clone(s));
+            }
+        }
+        None
+    }
+
+    /// O3: On cache miss, drops any stale cached `Arc<String>` BEFORE returning the snapshot
+    /// and pre-sizing hint so render peak holds at most one rendered buffer instead of three.
+    pub fn take_stale_for_render(
+        &mut self,
+        ep: ApiEndpoint,
+    ) -> Result<Arc<String>, (u64, Arc<ApiSnapshot>, usize)> {
+        let target_gen = match ep {
+            ApiEndpoint::Events => self.snapshot.events_gen,
+            _ => self.snapshot.generation,
+        };
+        let slot = match ep {
+            ApiEndpoint::Metrics => &mut self.metrics,
+            ApiEndpoint::Graph => &mut self.graph,
+            ApiEndpoint::Geomap => &mut self.geomap,
+            ApiEndpoint::Paths => &mut self.paths,
+            ApiEndpoint::Events => &mut self.events,
+            ApiEndpoint::Flex => &mut self.flex,
+            ApiEndpoint::Wg => &mut self.wg,
+            ApiEndpoint::Plan => &mut self.plan,
+        };
+        if let Some((cg, ref s)) = *slot {
+            if cg == target_gen {
                 return Ok(Arc::clone(s));
             }
         }
-        Err((target_gen, Arc::clone(&self.snapshot)))
+        let prev_len = slot
+            .take()
+            .map(|(_, old)| old.len())
+            .unwrap_or(if ep == ApiEndpoint::Metrics { self.prev_metrics_len } else { 0 });
+        let cap_hint = prev_len.saturating_add(prev_len / 8).max(4096);
+        Err((target_gen, Arc::clone(&self.snapshot), cap_hint))
     }
 
     /// Stores an off-reactor rendered payload if the generation still matches.
-    pub fn store_rendered(&mut self, ep: ApiEndpoint, gen_id: u64, rendered: Arc<str>) {
+    pub fn store_rendered(&mut self, ep: ApiEndpoint, gen_id: u64, rendered: Arc<String>) {
         let cur_gen = match ep {
             ApiEndpoint::Events => self.snapshot.events_gen,
             _ => self.snapshot.generation,
         };
         if cur_gen != gen_id {
             return;
+        }
+        if ep == ApiEndpoint::Metrics {
+            self.prev_metrics_len = rendered.len();
         }
         let slot = match ep {
             ApiEndpoint::Metrics => &mut self.metrics,
@@ -492,34 +549,33 @@ pub enum ApiEndpoint {
     Plan,
 }
 
-fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint) -> Arc<str> {
-    match ep {
-        ApiEndpoint::Metrics => Arc::from(render_metrics_only(snap)),
-        ApiEndpoint::Graph => Arc::from(render_graph_json(&snap.telemetry)),
-        ApiEndpoint::Geomap => Arc::from(build_geomap_json(&snap.telemetry, &snap.paths, &snap.coords)),
-        ApiEndpoint::Paths => Arc::from(
-            serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
-        ),
+fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) -> Arc<String> {
+    let s = match ep {
+        ApiEndpoint::Metrics => render_metrics_with_capacity(snap, cap_hint),
+        ApiEndpoint::Graph => render_graph_json(&snap.telemetry),
+        ApiEndpoint::Geomap => build_geomap_json(&snap.telemetry, &snap.paths, &snap.coords),
+        ApiEndpoint::Paths => serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
         ApiEndpoint::Events => {
-            let mut buf = String::new();
-            for ev in &snap.events {
+            let mut buf = String::with_capacity(cap_hint.min(65_536));
+            for ev in snap.events.iter() {
                 if let Ok(line) = serde_json::to_string(ev) {
                     buf.push_str(&line);
                     buf.push('\n');
                 }
             }
-            Arc::from(buf)
+            buf
         }
-        ApiEndpoint::Flex => Arc::from(
-            serde_json::to_string(&snap.flex_algos).unwrap_or_else(|_| "[]".to_string()),
-        ),
-        ApiEndpoint::Wg => Arc::from(
-            serde_json::to_string(&snap.wg_peers).unwrap_or_else(|_| "[]".to_string()),
-        ),
-        ApiEndpoint::Plan => Arc::from(
-            serde_json::to_string_pretty(&snap.plan).unwrap_or_else(|_| "{}".to_string()),
-        ),
-    }
+        ApiEndpoint::Flex => {
+            serde_json::to_string(&*snap.flex_algos).unwrap_or_else(|_| "[]".to_string())
+        }
+        ApiEndpoint::Wg => {
+            serde_json::to_string(&*snap.wg_peers).unwrap_or_else(|_| "[]".to_string())
+        }
+        ApiEndpoint::Plan => {
+            serde_json::to_string_pretty(&snap.plan).unwrap_or_else(|_| "{}".to_string())
+        }
+    };
+    Arc::new(s)
 }
 
 /// Renders an API/Prometheus endpoint off the `current_thread` reactor and outside the `RwLock`
@@ -528,14 +584,21 @@ fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint) -> Arc<str> {
 async fn get_rendered_offthread(
     cache: &Arc<RwLock<LazyApiCache>>,
     ep: ApiEndpoint,
-) -> Result<Arc<str>, &'static str> {
-    let (gen_id, snap) = match cache.read().unwrap_or_else(|e| e.into_inner()).try_get_or_snapshot(ep) {
+) -> Result<Arc<String>, &'static str> {
+    if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).try_get_cached(ep) {
+        return Ok(hit);
+    }
+    let (gen_id, snap, cap_hint) = match cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_stale_for_render(ep)
+    {
         Ok(hit) => return Ok(hit),
         Err(miss) => miss,
     };
     let rendered = match tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep)),
+        tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep, cap_hint)),
     )
     .await
     {
@@ -718,8 +781,17 @@ fn mono_secs_since_boot() -> u64 {
     BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs()
 }
 
+#[cfg(test)]
 fn render_metrics_only(snap: &ApiSnapshot) -> String {
-    let mut out = render_prometheus_scoped(&snap.telemetry, snap.extra.prometheus_local_edges_only);
+    render_metrics_with_capacity(snap, 4096)
+}
+
+fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
+    let mut out = render_prometheus_scoped_with_capacity(
+        &snap.telemetry,
+        snap.extra.prometheus_local_edges_only,
+        cap_hint,
+    );
     let extra = &snap.extra;
     let paths = &snap.paths;
     let telemetry = &snap.telemetry;
@@ -740,7 +812,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
         let _ = writeln!(out, "# HELP te_wg_netlink_errors_total WireGuard generic netlink errors.\n# TYPE te_wg_netlink_errors_total counter\nte_wg_netlink_errors_total {}", extra.wg_netlink_errors);
         if !snap.wg_peers.is_empty() {
             let _ = writeln!(out, "# HELP te_wg_nat_type Classified NAT type (0=unknown, 1=static, 2=cone-eim, 3=symmetric).\n# TYPE te_wg_nat_type gauge");
-            for wp in &snap.wg_peers {
+            for wp in snap.wg_peers.iter() {
                 let _ = writeln!(
                     out,
                     "te_wg_nat_type{{peer=\"{}\",iface=\"{}\"}} {}",
@@ -760,7 +832,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
         let _ = writeln!(out, "# HELP te_flex_used_rtt_fallback 1 if Flex-Algo fell back to RTT/2 metric.\n# TYPE te_flex_used_rtt_fallback gauge");
         let _ = writeln!(out, "# HELP te_flex_tilfa_repairs Precomputed TI-LFA repair counts by status.\n# TYPE te_flex_tilfa_repairs gauge");
         let _ = writeln!(out, "# HELP te_flex_plr_hold_active 1 if PLR hold timer is active for Flex-Algo.\n# TYPE te_flex_plr_hold_active gauge");
-        for fa in &snap.flex_algos {
+        for fa in snap.flex_algos.iter() {
             let a = fa.algo;
             let _ = writeln!(out, "te_flex_participants{{algo=\"{a}\"}} {}", fa.participants.len());
             let _ = writeln!(out, "te_flex_used_rtt_fallback{{algo=\"{a}\"}} {}", u8::from(fa.used_rtt_fallback));
@@ -1106,42 +1178,42 @@ pub async fn serve_agent_http(
             let now_mono_s = mono_secs_since_boot();
 
             let owned_body: String;
-            let lazy_arc: Arc<str>;
+            let lazy_arc: Arc<String>;
             let (status, ctype, body) = if let Some((st, code)) = framing_err {
                 owned_body = format!("{{\"error\":\"{code}\"}}");
                 (st, "application/json", owned_body.as_str())
             } else {
                 match (method.as_str(), path.as_str()) {
                     ("GET" | "HEAD", "/metrics") => match get_rendered_offthread(&c, ApiEndpoint::Metrics).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_rendered_offthread(&c, ApiEndpoint::Graph).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rendered_offthread(&c, ApiEndpoint::Geomap).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/events") => match get_rendered_offthread(&c, ApiEndpoint::Events).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/flex") => match get_rendered_offthread(&c, ApiEndpoint::Flex).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/wg") => match get_rendered_offthread(&c, ApiEndpoint::Wg).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("GET" | "HEAD", "/v1/plan") => match get_rendered_offthread(&c, ApiEndpoint::Plan).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_ref()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
                     },
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
@@ -1292,7 +1364,7 @@ mod tests {
     fn flex_endpoint_and_prometheus_metrics_render() {
         let mut cache = LazyApiCache::default();
         let mut snap = ApiSnapshot::default();
-        snap.flex_algos.push(FlexAlgoStatusSnapshot {
+        Arc::make_mut(&mut snap.flex_algos).push(FlexAlgoStatusSnapshot {
             algo: 128,
             table_id: 1601,
             route_proto: 201,
@@ -1331,7 +1403,7 @@ mod tests {
     fn wg_endpoint_and_prometheus_omit_ip_and_pubkey_labels() {
         let mut cache = LazyApiCache::default();
         let mut snap = ApiSnapshot::default();
-        snap.wg_peers.push(WgPeerStatusSnapshot {
+        Arc::make_mut(&mut snap.wg_peers).push(WgPeerStatusSnapshot {
             peer_id: 2,
             peer_name: "sjc".to_string(),
             iface: "wg-sjc".to_string(),
@@ -1528,7 +1600,7 @@ mod tests {
             policy: "c30".to_string(),
             ..Default::default()
         });
-        snap.flex_algos.push(FlexAlgoStatusSnapshot {
+        Arc::make_mut(&mut snap.flex_algos).push(FlexAlgoStatusSnapshot {
             algo: 128,
             table_id: 1128,
             route_proto: 200,
@@ -1566,27 +1638,27 @@ mod tests {
         cache.publish(s1);
 
         // First lookup misses and returns generation 1 + cloned Arc<ApiSnapshot>.
-        let (gen1, _snap1) = cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap_err();
+        let (gen1, _snap1, _) = cache.take_stale_for_render(ApiEndpoint::Metrics).unwrap_err();
         assert_eq!(gen1, 1);
 
         // Storing matching generation populates cache and increments render_count.
-        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::from("m_v1"));
+        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::new("m_v1".to_string()));
         assert_eq!(cache.render_count, 1);
-        assert_eq!(&*cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap(), "m_v1");
+        assert_eq!(cache.try_get_cached(ApiEndpoint::Metrics).unwrap().as_str(), "m_v1");
 
         // Publish generation 2; old gen1 payload must be rejected by store_rendered.
         let s2 = ApiSnapshot { events_gen: 7, ..Default::default() };
         cache.publish(s2);
-        let (gen2, _snap2) = cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap_err();
+        let (gen2, _snap2, _) = cache.take_stale_for_render(ApiEndpoint::Metrics).unwrap_err();
         assert_eq!(gen2, 2);
-        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::from("stale_v1"));
+        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::new("stale_v1".to_string()));
         assert_eq!(cache.render_count, 1);
-        assert!(cache.try_get_or_snapshot(ApiEndpoint::Metrics).is_err());
+        assert!(cache.try_get_cached(ApiEndpoint::Metrics).is_none());
 
         // Events endpoint tracks events_gen independently from generation.
-        let (eg, _) = cache.try_get_or_snapshot(ApiEndpoint::Events).unwrap_err();
+        let (eg, _, _) = cache.take_stale_for_render(ApiEndpoint::Events).unwrap_err();
         assert_eq!(eg, 7);
-        cache.store_rendered(ApiEndpoint::Events, eg, Arc::from("ev_7"));
-        assert_eq!(&*cache.try_get_or_snapshot(ApiEndpoint::Events).unwrap(), "ev_7");
+        cache.store_rendered(ApiEndpoint::Events, eg, Arc::new("ev_7".to_string()));
+        assert_eq!(cache.try_get_cached(ApiEndpoint::Events).unwrap().as_str(), "ev_7");
     }
 }

@@ -336,8 +336,9 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
             let peer_id = adj.peer_id;
             let expected_ip = adj.remote_addr;
             let use_so_ts = cfg.so_timestamping;
+            let rx_buf_len = (adj.configured_mtu as usize).saturating_add(64).max(1500);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 9024];
+                let mut buf = vec![0u8; rx_buf_len];
                 loop {
                     let Ok((n, src_addr, rx_ns)) = recv_with_timestamp(&sock, &mut buf, use_so_ts).await else {
                         tokio::time::sleep(Duration::from_millis(10)).await;
