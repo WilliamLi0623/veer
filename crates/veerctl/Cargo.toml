@@ -1,0 +1,28 @@
+[package]
+name = "veerctl"
+description = "CLI control, diagnostics, and root-cause analysis tool for Veer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "command-line-utilities"]
+
+[[bin]]
+name = "veerctl"
+path = "src/main.rs"
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+veer-common.workspace = true
+veer-cspf.workspace = true
+veer-dataplane.workspace = true
+veer-ebpf.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -25,7 +25,7 @@
 
 - **纯 IPv4 Underlay（`srv6-usid`）**：WireGuard 与 GRE 隧道外层保持纯 IPv4，`srv6-usid` 仅在隧道内部使用私有 ULA SID（`fd7e:7e00::/32`），对运营商和云路由器完全透明，并通过 `End.DT46` 承载纯 IPv4 业务流量。
 - **内核禁用 IPv6（`sr-mpls`）**：设置 `default_backend = "sr-mpls"`（MPLS over GRE over IPv4，每跳 `4 B` 标签，转发面零 IPv6 依赖）。需加载 `mpls_router` 与 `mpls_iptunnel` 模块，在 WireGuard 链路上叠加一层 GRE-over-WireGuard（`mgre-*`，因为 WireGuard 仅转发 IPv4/IPv6 而不直接发原始 MPLS 帧），并设置 `manage_locator_routes = false`。
-- **`v0.1.0` 启动提示**：`v0.1.0` 的 `te-agent` 在纯 `sr-mpls` 模式下启动时仍会尝试下发两条 `fd7e:7e00::/32` IPv6 保护规则；针对 `ipv6.disable=1` 节点自动跳过 IPv6 保护规则初始化将在 `v0.2.0` 中支持。
+- **`v0.1.0` 启动提示**：`v0.1.0` 的 `veerd` 在纯 `sr-mpls` 模式下启动时仍会尝试下发两条 `fd7e:7e00::/32` IPv6 保护规则；针对 `ipv6.disable=1` 节点自动跳过 IPv6 保护规则初始化将在 `v0.2.0` 中支持。
 
 ## 从发行版安装包安装
 
@@ -57,7 +57,7 @@ grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include 
 sudo pacman -Sy --noconfirm veer/veer
 ```
 
-安装路径：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/veer/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service` 与 `/etc/srv6-lab/agent.toml.example`。SELinux enforcing 主机请参阅 [`packaging/selinux/README.md`](../../../packaging/selinux/README.md)。
+安装路径：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/veer/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service` 与 `/etc/veer/veerd.toml.example`。SELinux enforcing 主机请参阅 [`packaging/selinux/README.md`](../../../packaging/selinux/README.md)。
 
 ## 构建与测试
 
@@ -73,7 +73,7 @@ cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf clean all
 ```
 
-## 最小 `agent.toml` 示例
+## 最小 `veerd.toml` 示例
 
 `AgentConfig` 启用了 `#[serde(deny_unknown_fields)]`，出现任何未知字段会在启动时立即拒绝。
 
@@ -170,7 +170,7 @@ use_residual_bw = false
 | `confirm_ticks` | u32 | `3` | 触发切换前需连续满足改善条件的 tick 数。 |
 | `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 指数退避保持期（hold-down）的上下界（秒）。 |
 | `decay_s` | u64 | `300` | 保持期逐级减半的衰减间隔（秒）。 |
-| `offload_compute_thread` | bool | `true` | 是否将较重的规范固定与 CSPF 计算卸载至专用 `te-compute` 线程。 |
+| `offload_compute_thread` | bool | `true` | 是否将较重的规范固定与 CSPF 计算卸载至专用 `veer-compute` 线程。 |
 | `severe_hold_override` | bool | `false` | 可选开关（默认关闭）：主路径严重正向时延偏移时，每 `max_hold_s` 允许突破一次保持期并阻止立即回切。 |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD 保活探测 UDP 端口。 |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 发包间隔（ms）。 |
@@ -212,7 +212,7 @@ use_residual_bw = false
 
 ```bash
 # 启动 te-agent
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+/usr/local/bin/veerd --config /etc/veer/veerd.toml
 
 # 检查健康状态、路径、地图与指标
 curl -s http://<NODE_MGMT_IP>:9186/healthz
@@ -234,20 +234,20 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 | `POST` | `/v1/policies?dry_run=1` | *（需 `agent_write_enabled = true`）* 校验边界，返回 diff 与单次有效 `dry_run_token`（`TTL 60 s`）。 |
 | `POST` | `/v1/policies/tune` | *（需 `agent_write_enabled = true`）* 经 Bearer 认证、令牌匹配与限流后提交精确 dry-run diff。 |
 
-## 热更新 eBPF 规则（`te-ebpf-ctl`）
+## 热更新 eBPF 规则（`veerctl ebpf`）
 
 ```bash
 # 初始化默认 DSCP 与探针端口映射
-te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
 # 无需重启 te-agent 即可管理 LPM、DSCP 与五元组规则
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
-## 只读 RCA 与护栏测试（`te-rca`）
+## 只读 RCA 与护栏测试（`veerctl`）
 
 ```bash
 # 运行 12 例混沌 RCA 评估集（目标 >= 75%）

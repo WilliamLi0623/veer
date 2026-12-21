@@ -420,7 +420,7 @@ footer {
 
   <h2>4. Turning invariance into a practical estimator</h2>
 
-  <p>In <a href="https://github.com/WilliamLi0623/veer">veer</a>, we make the baseline assumption explicit and build a four-stage pipeline around these invariants (full Rust source in <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/stats.rs"><code>stats.rs</code></a> and <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/gauge.rs"><code>gauge.rs</code></a>):</p>
+  <p>In <a href="https://github.com/WilliamLi0623/veer">veer</a>, we make the baseline assumption explicit and build a four-stage pipeline around these invariants (full Rust source in <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/veer-probe/src/stats.rs"><code>stats.rs</code></a> and <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/veer-probe/src/gauge.rs"><code>gauge.rs</code></a>):</p>
 
   <h3>4.1 Skew-compensated rolling lower envelope (<code>BaselineWindow</code>)</h3>
   <p>Real quartz oscillators drift by tens of parts per million, so a static baseline goes stale within hours. Each incoming directed edge maintains a <strong>2-hour rolling window</strong> of <code>120 &times; 60 s</code> buckets recording the minimum raw offset <code>rx_mono_raw_ns &minus; tx_mono_raw_ns</code> in each bucket. Once at least 4 buckets exist, a two-stage robust linear regression on the lower half of residuals (Paxson / Moon-Skelly-Towsley style) fits the crystal frequency skew, clamped to <code>&plusmn;500 ppm</code>. Taking the lower envelope prevents sustained congestion from pulling the baseline upward.</p>
@@ -517,8 +517,8 @@ let next = 0.6 * (acc[i] / wsum[i]) + 0.4 * pot_f[i];</code></pre>
 
   <p>All code quoted here is dual-licensed <code>MIT OR Apache-2.0</code>:</p>
   <ul>
-    <li>Gauge-fixing WLS solver &amp; Bellman-Ford cycle check: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/gauge.rs"><code>crates/te-probe/src/gauge.rs</code></a></li>
-    <li>Skew-compensated <code>BaselineWindow</code> &amp; glitch filter: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/te-probe/src/stats.rs"><code>crates/te-probe/src/stats.rs</code></a></li>
+    <li>Gauge-fixing WLS solver &amp; Bellman-Ford cycle check: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/veer-probe/src/gauge.rs"><code>crates/veer-probe/src/gauge.rs</code></a></li>
+    <li>Skew-compensated <code>BaselineWindow</code> &amp; glitch filter: <a href="https://github.com/WilliamLi0623/veer/blob/main/crates/veer-probe/src/stats.rs"><code>crates/veer-probe/src/stats.rs</code></a></li>
     <li>Interactive 4-node asymmetric path simulator: <a href="../#simulator"><code>williamli0623.github.io/veer/#simulator</code></a></li>
     <li>Full repository (single-machine 3-netns demo in <code>sudo ./demo/run.sh</code>, Linux &ge; 6.12): <a href="https://github.com/WilliamLi0623/veer"><code>github.com/WilliamLi0623/veer</code></a></li>
   </ul>

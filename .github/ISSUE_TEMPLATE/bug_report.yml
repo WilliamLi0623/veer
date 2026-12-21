@@ -17,7 +17,7 @@ body:
         - srv6-usid
         - srv6-full
         - sr-mpls
-        - N/A (build / docs / te-rca)
+        - N/A (build / docs / veerctl)
     validations:
       required: true
   - type: input
@@ -47,5 +47,5 @@ body:
     id: logs
     attributes:
       label: Sanitized logs / metrics
-      description: Relevant output from `te-agent`, `/v1/paths`, `/metrics`, or `ip -n srv6-lab route show proto 199`.
+      description: Relevant output from `veerd`, `/v1/paths`, `/metrics`, or `ip -n srv6-lab route show proto 199`.
       render: text

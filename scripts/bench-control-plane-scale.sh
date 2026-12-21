@@ -631,7 +631,7 @@ def snap_node(i: int):
     hb0 = read_hb(prom)
     deadline = time.monotonic() + 1.3
     while time.monotonic() < deadline:
-        time.sleep(0.015)
+        time.sleep(0.005)
         cand = urllib.request.urlopen(url_m, timeout=2).read().decode("utf-8")
         hb1 = read_hb(cand)
         if hb1 > hb0:

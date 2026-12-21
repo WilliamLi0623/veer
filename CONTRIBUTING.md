@@ -22,13 +22,13 @@ Thank you for contributing to **veer**.
 
 | Path | Purpose |
 | :--- | :--- |
-| `crates/te-common` | Core types, BLAKE3 wire authentication, TOML config and policy validation |
-| `crates/te-probe` | One-way telemetry, gauge fixing, LSA flooding DB, PMTUD, `IFLA_STATS64` |
-| `crates/te-cspf` | Backend-agnostic CSPF solvers (Color 10/20/30) and 2PC hysteresis |
-| `crates/te-dataplane` | `trait DataplaneBackend` and direct `AF_NETLINK` implementations (`srv6-usid`, `srv6-full`, `sr-mpls`) |
-| `crates/te-ebpf` | Pure-Rust `SYS_bpf` map/program control and `te-ebpf-ctl` CLI |
-| `crates/te-agent` | Single-threaded `tokio` daemon, S-BFD, HTTP/metrics/geomap, shipper, `policy_guard` |
-| `crates/te-rca` | Read-only telemetry correlator, heuristic/`local-claude` RCA, guardrail verifier |
+| `crates/veer-common` | Core types, BLAKE3 wire authentication, TOML config and policy validation |
+| `crates/veer-probe` | One-way telemetry, gauge fixing, LSA flooding DB, PMTUD, `IFLA_STATS64` |
+| `crates/veer-cspf` | Backend-agnostic CSPF solvers (Color 10/20/30), Flex-Algo, TI-LFA, and 2PC hysteresis |
+| `crates/veer-dataplane` | `trait DataplaneBackend` and direct `AF_NETLINK` implementations (`srv6-usid`, `srv6-full`, `sr-mpls`) |
+| `crates/veer-ebpf` | Pure-Rust `SYS_bpf` map/program control and `veerctl ebpf` (`te-ebpf-ctl`) CLI |
+| `crates/veerd` | Single-threaded `tokio` daemon, S-BFD, HTTP/metrics/geomap, shipper, `policy_guard` |
+| `crates/veerctl` | Read-only telemetry correlator, `doctor`, `init`, `estimate`, `plan`, heuristic/`local-claude` RCA, guardrail verifier |
 | `ebpf/` | uAPI C eBPF programs (`te_tc_classifier`, `te_end_bpf`, `te_xdp_bench`, plus archived `experimental/te_wg_obfs_proto`) |
 | `config/` | Sanitized example TOML configs |
 | `deploy/` | Observability configs (Prometheus alerts, Grafana Geomap dashboard) |
@@ -41,9 +41,9 @@ Thank you for contributing to **veer**.
 
 Core repository constraints:
 
-- **Pluggable data plane:** Keep `te-probe` and `te-cspf` backend-agnostic (`AbstractPath`). Implement kernel encoding details behind `trait DataplaneBackend` in `crates/te-dataplane`.
+- **Pluggable data plane:** Keep `veer-probe` and `veer-cspf` backend-agnostic (`AbstractPath`). Implement kernel encoding details behind `trait DataplaneBackend` in `crates/veer-dataplane`.
 - **Strict isolation:** Live lab/test traffic stays inside `netns: srv6-lab` (or ephemeral namespaces) using unassigned route protocol `199` (never `<= 15`, `42`, or `186..=192`), with `net.netfilter.nf_hooks_lwtunnel = 0`. Never alter existing host routing namespaces, Tailscale, or host default routes. See [docs/runbook.md](docs/runbook.md) for atomic rollback.
-- **v0.1 compatibility:** Do not rename existing crate/binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`) until a coordinated v0.2 cutover. KDF domain strings, eBPF paths, Prometheus `job="veer"`, and VictoriaLogs `app="veer"` now use `veer`.
+- **Naming & compatibility:** Workspace crates and primary binaries are `veer-*` / `veerd` / `veerctl`; release packages install multi-call compatibility symlinks (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`). Keep Prometheus `te_*` metric names, `/sys/fs/bpf/te_tc`, KDF domain strings, eBPF paths, Prometheus `job="veer"`, and VictoriaLogs `app="veer"` stable.
 - **Footprint & safety defaults:** Keep `tokio` single-threaded (`current_thread`), avoid heavy dependencies, stay under the `< 30 MB` cgroup `MemoryMax` budget for 1 GB cloud instances, and keep `agent_write_enabled = false` by default.
 
 ## Verification Checklist Before Opening a PR
@@ -62,7 +62,7 @@ Core repository constraints:
    cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    make -C ebpf   # on Linux host with clang
    ```
-4. **RCA evaluation** (when `crates/te-rca` or `eval/` changes):
+4. **RCA evaluation** (when `crates/veerctl` or `eval/` changes):
    ```sh
    cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
    ```
@@ -98,7 +98,7 @@ Include in bug reports:
 
 - Linux kernel version and target architecture (`x86_64` / `aarch64`)
 - Data-plane backend (`srv6-usid`, `srv6-full`, or `sr-mpls`)
-- Sanitized `/v1/paths`, `/metrics`, or `te-agent` stderr output (with all real IPs, keys, and tokens redacted)
+- Sanitized `/v1/paths`, `/metrics`, or `veerd` stderr output (with all real IPs, keys, and tokens redacted)
 - Minimal steps to reproduce
 
 Do not post real PSKs, API write tokens, or private infrastructure addresses in public issues.

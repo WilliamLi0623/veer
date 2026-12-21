@@ -1,0 +1,35 @@
+[package]
+name = "veerd"
+description = "Veer directional traffic-engineering daemon (SRv6/SR-MPLS, Flex-Algo TI-LFA, and kernel WireGuard NAT traversal)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "command-line-utilities"]
+
+[[bin]]
+name = "veerd"
+path = "src/main.rs"
+
+[features]
+default = []
+fault-inject = ["veer-dataplane/fault-inject"]
+
+[dependencies]
+veer-common.workspace = true
+veer-probe.workspace = true
+veer-cspf.workspace = true
+blake3.workspace = true
+veer-dataplane.workspace = true
+veer-ebpf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

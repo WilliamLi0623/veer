@@ -6,23 +6,23 @@ This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric
 
 ## 1. Architecture Summary
 
-- **Wire & Configuration (`crates/te-common/src/flex_algo.rs`, `crates/te-common/src/wire.rs`):**
+- **Wire & Configuration (`crates/veer-common/src/flex_algo.rs`, `crates/veer-common/src/wire.rs`):**
   - `FlexMetricKind` (`QuantizedBaselineDelay` | `LogLoss`), `FlexAlgoDef` (algo `128..=255`, canonical 16-byte BLAKE3 `digest()` hashing `algo` and excluding `priority`, isolated `route_proto` default `201`, `ula_prefix` default `fd7e:7e80`, `table_id` default `1601`).
   - `EdgeFlexMeta`, `FlexAlgoAdvert`, and shadow-only `compute_shadow_risk_score()`.
   - `MsgType::FlexAlgo = 5` (fixed 60 B packet authenticated with `verify_lsa_tag` skipping TTL byte `buf[1]`, `decrement_flex_algo_ttl_in_place`). `derive_node_key` domain string remains unchanged for `v0.1` wire compatibility.
   - `AdjConfig` adds optional `affinity_bits: u32` and `srlg_ids: Vec<u32>`. `AgentConfig` adds optional `flex_algos: Vec<FlexAlgoDef>` (default empty) and `shadow_risk_logging: bool` (default `false`), rejecting overlap with base `route_proto` or SRv6 prefixes.
-- **Johnson APSP & Flex-Algo (`crates/te-cspf/src/flex_algo.rs`):**
+- **Johnson APSP & Flex-Algo (`crates/veer-cspf/src/flex_algo.rs`):**
   - Elects the winning `(priority, origin)` FAD digest; returns `None` if the local node's FAD digest mismatches the elected digest.
   - Filters to participating nodes matching the winning digest and two-way usable edges passing affinity/SRLG constraints.
   - Enforces strict positive directed cycle weight `>= cycle_epsilon_ms > 0` via Johnson potentials (`h(u)`). On violation or negative cycle, falls back deterministically on all nodes to LSDB-derived `rtt_ms / 2.0` (`used_rtt_fallback = true`). `LogLoss` is floored at `cycle_epsilon_ms * 0.5` so healthy 0%-loss links do not trigger fallback.
   - Runs `N` Dijkstras on non-negative reduced weights `w'(u, v) = w(u, v) + h(u) - h(v)` for exact APSP distances and ECMP next-hop sets.
   - Exposes an explicit `unreachable_block` (`fd7e:7e80::/32`) so unmatched traffic drops instead of falling back to algo 0.
-- **Asymmetric TI-LFA Option A1 (`crates/te-cspf/src/tilfa.rs`):**
+- **Asymmetric TI-LFA Option A1 (`crates/veer-cspf/src/tilfa.rs`):**
   - Defaults to **node protection** of `primary_nh`, falling back to **link protection** when `dst == primary_nh` or the node-protected graph disconnects `dst`.
   - Excludes both directions of failed links.
   - Computes post-convergence paths in `G \ F` using exact Dijkstra on Johnson-reduced non-negative weights `w'`.
   - Uses greedy `NodeSid` (1 slot) / `AdjSid` (2 slots) encoding validated against pre-failure `avoids_failure_all_ecmp` strict-inequality ECMP checks (`is_extended_p_node` and `is_q_node` are also exported as library helpers). Flags `UnprotectedSlotBudgetExceeded` instead of truncating.
-- **Independent Oracle & Out-of-Process Verifier (`crates/te-cspf/src/verifier.rs`, `veerctl verify-k1`):**
+- **Independent Oracle & Out-of-Process Verifier (`crates/veer-cspf/src/verifier.rs`, `veerctl verify-k1`):**
   - Shares **zero** SPF/Dijkstra/Johnson code with `flex_algo.rs` or `tilfa.rs`: standalone Floyd-Warshall + recursive brute-force `(node, remaining_segments)` SID packet simulator under adversarial ECMP.
   - Reports `steady_state_ok`, `sim_failures`, `microloop_pairs` (union of pre/post next-hop graphs), and `partial_participation_leaks`.
   - Run out-of-process:

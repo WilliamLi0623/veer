@@ -68,10 +68,10 @@
   <div class="wrap">
     <p class="docs-kicker" data-i18n="docs.kicker">Usage &amp; operations manual</p>
     <h1 data-i18n="docs.title">Install, configure, operate, and roll back veer.</h1>
-    <p class="docs-lede" data-i18n="docs.lede">This guide covers running <code>te-agent</code>, <code>te-ebpf-ctl</code>, and <code>te-rca</code> inside an isolated <code>netns: srv6-lab</code> namespace, with copyable node templates, full configuration references, hot eBPF commands, and atomic rollback steps.</p>
+    <p class="docs-lede" data-i18n="docs.lede">This guide covers running <code>veerd</code>, <code>veerctl ebpf</code>, and <code>veerctl</code> inside an isolated <code>netns: srv6-lab</code> namespace, with copyable node templates, full configuration references, hot eBPF commands, and atomic rollback steps.</p>
     <div class="docs-jumps">
       <a class="jump-pill" href="#install" data-i18n="jump.install">Install &amp; build</a>
-      <a class="jump-pill" href="#config" data-i18n="jump.config">agent.toml templates</a>
+      <a class="jump-pill" href="#config" data-i18n="jump.config">veerd.toml templates</a>
       <a class="jump-pill" href="#ebpf" data-i18n="jump.ebpf">Hot eBPF rules</a>
       <a class="jump-pill" href="#rollback" data-i18n="jump.rollback">Atomic rollback</a>
     </div>
@@ -84,7 +84,7 @@
     <ul class="toc-list">
       <li><a href="#prereqs" data-i18n="toc.prereqs">Prerequisites &amp; isolation</a></li>
       <li><a href="#install" data-i18n="toc.install">Install &amp; build</a></li>
-      <li><a href="#config" data-i18n="toc.config">Configuration (agent.toml)</a></li>
+      <li><a href="#config" data-i18n="toc.config">Configuration (veerd.toml)</a></li>
       <li><a href="#backends" data-i18n="toc.backends">Backends &amp; TE Colors</a></li>
       <li><a href="#ebpf" data-i18n="toc.ebpf">eBPF classifier &amp; hot rules</a></li>
       <li><a href="#api" data-i18n="toc.api">HTTP API, metrics &amp; RCA</a></li>
@@ -98,7 +98,7 @@
     <ul class="toc-list">
       <li><a href="#prereqs" data-i18n="toc.prereqs">Prerequisites &amp; isolation</a></li>
       <li><a href="#install" data-i18n="toc.install">Install &amp; build</a></li>
-      <li><a href="#config" data-i18n="toc.config">Configuration (agent.toml)</a></li>
+      <li><a href="#config" data-i18n="toc.config">Configuration (veerd.toml)</a></li>
       <li><a href="#backends" data-i18n="toc.backends">Backends &amp; TE Colors</a></li>
       <li><a href="#ebpf" data-i18n="toc.ebpf">eBPF classifier &amp; hot rules</a></li>
       <li><a href="#api" data-i18n="toc.api">HTTP API, metrics &amp; RCA</a></li>
@@ -201,7 +201,7 @@ make -C ebpf clean all</code></pre><button type="button" class="copy js-only" da
             <tr><th scope="row" translate="no"><code>/usr/bin/te-{agent,probe,ebpf-ctl,rca}</code></th><td data-i18n="install.path.bin">Static <code>musl</code> binaries (daemon, probe, eBPF controller, read-only RCA CLI).</td></tr>
             <tr><th scope="row" translate="no"><code>/usr/lib/veer/*.bpf.o</code></th><td data-i18n="install.path.bpf">Compiled eBPF bytecode objects (<code>te_tc_classifier</code>, <code>te_end_bpf</code>, <code>te_xdp_bench</code>).</td></tr>
             <tr><th scope="row" translate="no"><code>/usr/lib/systemd/system/te-{agent,probe}.service</code></th><td data-i18n="install.path.svc">Hardened systemd units (<code>Nice=-5</code>, memory bounds).</td></tr>
-            <tr><th scope="row" translate="no"><code>/etc/srv6-lab/agent.toml.example</code></th><td data-i18n="install.path.cfg">Starter agent and probe TOML configuration templates.</td></tr>
+            <tr><th scope="row" translate="no"><code>/etc/veer/veerd.toml.example</code></th><td data-i18n="install.path.cfg">Starter agent and probe TOML configuration templates.</td></tr>
             <tr><th scope="row" translate="no"><code>/usr/share/veer/observability/</code></th><td data-i18n="install.path.obs">Prometheus scrape example, alert rules (<code>te-alerts.yml</code>), and Grafana Geomap JSON.</td></tr>
             <tr><th scope="row" translate="no"><code>/usr/share/doc/veer/SELINUX.md</code></th><td data-i18n="install.path.selinux">Policy guidance for enforcing SELinux hosts, plus <code>runbook.md</code> and license texts.</td></tr>
           </tbody>
@@ -216,8 +216,8 @@ make -C ebpf clean all</code></pre><button type="button" class="copy js-only" da
 
     <!-- 3. Configuration -->
     <section id="config" class="doc-sec" aria-labelledby="h-config">
-      <h2 id="h-config" data-i18n="config.title">Configuration (<code>agent.toml</code>)</h2>
-      <p data-i18n="config.lede">Copy the matching role template below to <code>/etc/srv6-lab/agent.toml</code> with <code>chmod 600</code> and replace placeholder addresses and PSKs.</p>
+      <h2 id="h-config" data-i18n="config.title">Configuration (<code>veerd.toml</code>)</h2>
+      <p data-i18n="config.lede">Copy the matching role template below to <code>/etc/veer/veerd.toml</code> with <code>chmod 600</code> and replace placeholder addresses and PSKs.</p>
 
       <div class="callout callout-warn">
         <p class="callout-title" data-i18n="config.strict.title">Strict schema validation</p>
@@ -564,8 +564,8 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
 
     <!-- 5. eBPF classifier & hot rules -->
     <section id="ebpf" class="doc-sec" aria-labelledby="h-ebpf">
-      <h2 id="h-ebpf" data-i18n="ebpf.title">eBPF classifier &amp; hot rules (<code>te-ebpf-ctl</code>)</h2>
-      <p data-i18n="ebpf.lede">The TCX ingress classifier runs on <code>veth-te</code> inside <code>srv6-lab</code> and steers packets without restarting <code>te-agent</code>. Precedence is strictly deterministic:</p>
+      <h2 id="h-ebpf" data-i18n="ebpf.title">eBPF classifier &amp; hot rules (<code>veerctl ebpf</code>)</h2>
+      <p data-i18n="ebpf.lede">The TCX ingress classifier runs on <code>veth-te</code> inside <code>srv6-lab</code> and steers packets without restarting <code>veerd</code>. Precedence is strictly deterministic:</p>
 
       <div class="flow-strip" role="list" aria-label="TCX classifier precedence" data-i18n-attr="aria-label:ebpf.flow.aria">
         <span class="flow-step" role="listitem"><span class="flow-num">1</span><code>flow_rules</code></span>
@@ -581,18 +581,18 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
 
       <p class="codebox-label" data-i18n="ebpf.cmd.label">Common hot-rule and inspection commands</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-ebpf"># Initialize default DSCP and control-plane probe-port mappings
-te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
-# Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting te-agent
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+# Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting veerd
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 
 # Delete rules and inspect per-Color / per-OIF counters
-te-ebpf-ctl lpm-del --prefix 10.97.4.2/32
-te-ebpf-ctl flow-del --dst 10.97.4.2 --proto tcp --dport 443
-te-ebpf-ctl sync-flags
-te-ebpf-ctl stats --prom</code></pre><button type="button" class="copy js-only" data-copy="dcmd-ebpf" data-i18n="docs.copy">Copy</button></div>
+veerctl ebpf lpm-del --prefix 10.97.4.2/32
+veerctl ebpf flow-del --dst 10.97.4.2 --proto tcp --dport 443
+veerctl ebpf sync-flags
+veerctl ebpf stats --prom</code></pre><button type="button" class="copy js-only" data-copy="dcmd-ebpf" data-i18n="docs.copy">Copy</button></div>
     </section>
 
     <!-- 6. HTTP API, observability & read-only RCA -->
@@ -621,8 +621,8 @@ te-ebpf-ctl stats --prom</code></pre><button type="button" class="copy js-only" 
       </div>
 
       <p class="codebox-label" data-i18n="api.curl.label">Start the agent and verify endpoints</p>
-      <div class="codebox"><pre translate="no"><code id="dcmd-api"># Start te-agent inside isolated netns
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+      <div class="codebox"><pre translate="no"><code id="dcmd-api"># Start veerd inside isolated netns
+/usr/local/bin/veerd --config /etc/veer/veerd.toml
 
 # Verify health, policy state, geomap, and Prometheus metrics
 curl -s http://&lt;NODE_MGMT_IP&gt;:9186/healthz
@@ -630,8 +630,8 @@ curl -s http://&lt;NODE_MGMT_IP&gt;:9186/v1/paths | jq .
 curl -s http://&lt;NODE_MGMT_IP&gt;:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://&lt;NODE_MGMT_IP&gt;:9186/metrics | grep -E '^(te_policy_dataplane_in_sync|te_sec_tick_duration_us|te_sbfd_|te_process_rss_bytes|te_ebpf_security_drops_total)'</code></pre><button type="button" class="copy js-only" data-copy="dcmd-api" data-i18n="docs.copy">Copy</button></div>
 
-      <h3 data-i18n="api.rca.title">Read-only RCA and guardrail test CLI (<code>te-rca</code>)</h3>
-      <p data-i18n="api.rca.body"><code>te-rca</code> runs root-cause analysis on anonymized telemetry with zero write authority, and includes a loopback harness for verifying bounded-write guardrails.</p>
+      <h3 data-i18n="api.rca.title">Read-only RCA and guardrail test CLI (<code>veerctl</code>)</h3>
+      <p data-i18n="api.rca.body"><code>veerctl</code> runs root-cause analysis on anonymized telemetry with zero write authority, and includes a loopback harness for verifying bounded-write guardrails.</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-rca"># Evaluate the 12-case anonymized RCA suite
 cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
 cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude
@@ -648,21 +648,21 @@ cargo run --release -p veerctl -- test-guardrails \
     <!-- 7. Operations & alert playbooks -->
     <section id="ops" class="doc-sec" aria-labelledby="h-ops">
       <h2 id="h-ops" data-i18n="ops.title">Operations, rolling upgrades &amp; alert playbooks</h2>
-      <p data-i18n="ops.upgrade.intro">Always upgrade in <b>egress / transit &rarr; headend</b> order and preserve <code>te-agent.prev</code> for instant binary fallback.</p>
+      <p data-i18n="ops.upgrade.intro">Always upgrade in <b>egress / transit &rarr; headend</b> order and preserve <code>veerd.prev</code> for instant binary fallback.</p>
 
       <p class="codebox-label" data-i18n="ops.upgrade.label">Atomic binary replacement and health check</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-ops"># 1) Stage binary atomically and keep previous build
-install -m 755 te-agent.new /usr/local/bin/te-agent.new
-cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
-mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
+install -m 755 veerd.new /usr/local/bin/veerd.new
+cp -a /usr/local/bin/veerd /usr/local/bin/veerd.prev
+mv -f /usr/local/bin/veerd.new /usr/local/bin/veerd
 
 # 2) Refresh matching eBPF objects and restart agent
 ./scripts/ebpf/setup-client-veth.sh &lt;role&gt;
 ./scripts/ebpf/attach-ebpf.sh &lt;role&gt; /usr/lib/veer
-systemctl daemon-reload &amp;&amp; systemctl restart te-agent
+systemctl daemon-reload &amp;&amp; systemctl restart veerd
 
 # 3) Verify service, routes, hooks, and sysctl guardrail
-systemctl is-active te-agent
+systemctl is-active veerd
 ip -n srv6-lab route show proto 199
 nsenter --net=/run/netns/srv6-lab bpftool net show
 sysctl net.netfilter.nf_hooks_lwtunnel</code></pre><button type="button" class="copy js-only" data-copy="dcmd-ops" data-i18n="docs.copy">Copy</button></div>
@@ -677,8 +677,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel</code></pre><button type="button" class="
           </tr></thead>
           <tbody>
             <tr><th scope="row"><code translate="no">SrTeCycleInconsistency</code></th><td class="mono"><code>increase(te_cycle_inconsistency_total[5m]) &gt; 0</code> (2&nbsp;m)</td><td data-i18n="ops.alert.cycle">Check <code>chronyc tracking</code> across PoPs and inspect <code>te_node_clock_potential_ms</code> plus <code>/v1/graph.json</code> closure errors. Agents stay fail-static unless the active path fails.</td></tr>
-            <tr><th scope="row"><code translate="no">SrTePolicyNoPathOrDesync</code></th><td class="mono"><code>in_sync == 0</code> / <code>degraded == 1</code> (1&nbsp;m)</td><td data-i18n="ops.alert.desync">Check <code>journalctl -u te-agent -n 50</code>, <code>te_dataplane_verify_errors_total</code>, and <code>ip -n srv6-lab -br link</code>. Restore <code>te-agent.prev</code> or run <code>--rollback</code> if verify errors climb.</td></tr>
-            <tr><th scope="row"><code translate="no">SrTeAgentHighRss</code></th><td class="mono"><code>te_process_rss_bytes &gt; 24 MiB</code> (5&nbsp;m)</td><td data-i18n="ops.alert.rss">Inspect <code>te_event_ship_drops_total</code>, policy count, and <code>bpftool map show</code>. Restarting <code>te-agent</code> is safe; existing <code>proto 199</code> routes persist.</td></tr>
+            <tr><th scope="row"><code translate="no">SrTePolicyNoPathOrDesync</code></th><td class="mono"><code>in_sync == 0</code> / <code>degraded == 1</code> (1&nbsp;m)</td><td data-i18n="ops.alert.desync">Check <code>journalctl -u veerd -n 50</code>, <code>te_dataplane_verify_errors_total</code>, and <code>ip -n srv6-lab -br link</code>. Restore <code>veerd.prev</code> or run <code>--rollback</code> if verify errors climb.</td></tr>
+            <tr><th scope="row"><code translate="no">SrTeAgentHighRss</code></th><td class="mono"><code>te_process_rss_bytes &gt; 24 MiB</code> (5&nbsp;m)</td><td data-i18n="ops.alert.rss">Inspect <code>te_event_ship_drops_total</code>, policy count, and <code>bpftool map show</code>. Restarting <code>veerd</code> is safe; existing <code>proto 199</code> routes persist.</td></tr>
           </tbody>
         </table>
       </div>
@@ -690,8 +690,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel</code></pre><button type="button" class="
       <p data-i18n="rb.lede">Rollback removes only <code>proto 199</code> routes, rules, and lab eBPF hooks, leaving host routing, existing routing namespaces, and Tailscale completely untouched.</p>
 
       <div class="codebox"><pre translate="no"><code id="dcmd-rb"># 1) Stop agent and remove all proto 199 routes (v4, v6, MPLS) and policy rules
-systemctl stop te-agent
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+systemctl stop veerd
+/usr/local/bin/veerd --config /etc/veer/veerd.toml --rollback
 
 # 2) Detach TCX / End.BPF hooks (optional: clear QoS and client veth)
 ./scripts/ebpf/teardown-ebpf.sh &lt;role&gt;

@@ -7,7 +7,7 @@ Back to [README](../../../README.md) | [Architecture](architecture.md) | [Quicks
 This runbook covers deployment, health verification, alert response, atomic rollback, and daily v0.1 checks for `veer`.
 
 > [!NOTE]
-> **v0.1 compatibility:** crate and binary names (`te-agent`, `te-probe`, `te-ebpf-ctl`, `te-rca`) keep their names until a coordinated v0.2 cutover; KDF domain strings, eBPF paths (`/usr/local/lib/veer/`, `/usr/lib/veer/`), Prometheus job (`job="veer"`), and VictoriaLogs label (`app="veer"`) now use `veer`.
+> **v0.1 compatibility:** crate and binary names (`veerd`, `veer-probe`, `veerctl ebpf`, `veerctl`) keep their names until a coordinated v0.2 cutover; KDF domain strings, eBPF paths (`/usr/local/lib/veer/`, `/usr/lib/veer/`), Prometheus job (`job="veer"`), and VictoriaLogs label (`app="veer"`) now use `veer`.
 
 ## 1. Isolation boundaries
 
@@ -19,7 +19,7 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
 
 ## 2. Deployment and rolling upgrades
 
-Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/te-agent.prev` before atomic replacement).
+Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/veerd.prev` before atomic replacement).
 
 1. Cross-compile static `musl` binaries:
    ```bash
@@ -30,22 +30,22 @@ Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/t
    ```bash
    make -C ebpf clean all
    ```
-3. Stage binaries atomically and restart `te-agent`:
+3. Stage binaries atomically and restart `veerd`:
    ```bash
-   install -m 755 te-agent.new /usr/local/bin/te-agent.new
-   cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
-   mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
+   install -m 755 veerd.new /usr/local/bin/veerd.new
+   cp -a /usr/local/bin/veerd /usr/local/bin/veerd.prev
+   mv -f /usr/local/bin/veerd.new /usr/local/bin/veerd
    # Copy *.bpf.o to /usr/local/lib/veer/
    ./scripts/ebpf/setup-client-veth.sh <role>
    ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
-   systemctl daemon-reload && systemctl restart te-agent
+   systemctl daemon-reload && systemctl restart veerd
    ```
    Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
 
 ## 3. Health checks
 
 ```bash
-systemctl is-active te-agent
+systemctl is-active veerd
 curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
@@ -62,8 +62,8 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 | Alert | Trigger | Action |
 | :--- | :--- | :--- |
 | **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `2m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` and `/v1/graph.json` closure errors. Agents fail-static unless the active path fails. |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` or `degraded == 1` for `1m` | Inspect `journalctl -u te-agent -n 50`, `te_dataplane_verify_errors_total`, and `ip -n srv6-lab -br link`. If `verify_errors` climbs, restore `te-agent.prev` or run `--rollback`. |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` for `5m` | Check `te_event_ship_drops_total`, policy count, and `oif_stats` entries (`bpftool map show`). Restart `te-agent` safely; installed `proto 199` routes persist across restarts. |
+| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` or `degraded == 1` for `1m` | Inspect `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, and `ip -n srv6-lab -br link`. If `verify_errors` climbs, restore `veerd.prev` or run `--rollback`. |
+| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` for `5m` | Check `te_event_ship_drops_total`, policy count, and `oif_stats` entries (`bpftool map show`). Restart `veerd` safely; installed `proto 199` routes persist across restarts. |
 
 ## 5. Atomic rollback
 
@@ -71,9 +71,9 @@ Rollback leaves host routing, existing host routing namespaces, and Tailscale un
 
 ```bash
 # 1) Stop agent
-systemctl stop te-agent
+systemctl stop veerd
 # 2) Remove all proto 199 routes (v4, v6, MPLS) and policy rules
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+/usr/local/bin/veerd --config /etc/veer/veerd.toml --rollback
 # 3) Detach and verify zero TCX / End.BPF hooks
 ./scripts/ebpf/teardown-ebpf.sh <role>
 # 4) Optional: remove QoS qdisc
@@ -93,27 +93,27 @@ ip -n srv6-lab rule show protocol 199 | wc -l            # expect 0
 
 ## 6. Daily steady-state operation audit
 
-Do not run chaos scripts or restart `te-agent` during an steady-state operation window. Run read-only checks daily:
+Do not run chaos scripts or restart `veerd` during an steady-state operation window. Run read-only checks daily:
 
 ```bash
-systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent
-cat /sys/fs/cgroup/system.slice/te-agent.service/memory.events
+systemctl show -p NRestarts,MemoryCurrent,MemoryPeak veerd
+cat /sys/fs/cgroup/system.slice/veerd.service/memory.events
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_start_time_seconds|te_heartbeat_unix_ms|te_policy_runtime_switch_total|te_event_ship_|te_event_log_errors_total)'
 ```
 
 ## 7. Hot eBPF rule operations
 
 ```bash
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl lpm-del --prefix 10.97.4.2/32
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf lpm-del --prefix 10.97.4.2/32
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
 ## 8. Common failure modes
 
 - **S-BFD `primary_up=0` after config change:** Confirm both `fast_probe_src` (TX overlay IP) and `fast_probe_reflector_ip` (peer's `fast_probe_dst`) are set inside `vrf-c10`, and that return policy rules match `from <reflector_ip> to <src_ip>`.
-- **BPF ABI mismatch in `te-ebpf-ctl` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`.
+- **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`.
 - **`DF=1` TCP stalls from client netns:** Confirm the client default route MTU is capped to the inner SRv6-uSID-over-WG MTU (`1380`).
 - **Bounded-write agent refuses startup:** When `agent_write_enabled = true`, verify `metrics_bind` is a loopback address and `api_write_token` is at least 32 bytes.

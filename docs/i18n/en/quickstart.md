@@ -25,7 +25,7 @@ Public IPv6, cloud VPC IPv6, and tenant IPv6 are **not** required to run `veer`.
 
 - **IPv4-only underlay (`srv6-usid`):** WireGuard and GRE underlays stay pure IPv4. `srv6-usid` carries private ULA SIDs (`fd7e:7e00::/32`) inside those tunnels (completely opaque to ISPs and cloud routers) and decapsulates IPv4 tenant traffic with `End.DT46`.
 - **Kernel IPv6 disabled (`sr-mpls`):** Set `default_backend = "sr-mpls"` (MPLS over GRE over IPv4, `4 B` per label hop, zero IPv6 in the forwarding plane). Load `mpls_router` and `mpls_iptunnel`, add a GRE-over-WireGuard interface (`mgre-*`) on WireGuard hops (WireGuard forwards IPv4/IPv6 rather than raw MPLS frames), and set `manage_locator_routes = false`.
-- **`v0.1.0` startup note:** Even in `sr-mpls` mode, `te-agent` in `v0.1.0` still installs two `fd7e:7e00::/32` IPv6 guard rules at startup. Skipping IPv6 guard initialization automatically for pure `sr-mpls` nodes with `ipv6.disable=1` is planned for `v0.2.0`.
+- **`v0.1.0` startup note:** Even in `sr-mpls` mode, `veerd` in `v0.1.0` still installs two `fd7e:7e00::/32` IPv6 guard rules at startup. Skipping IPv6 guard initialization automatically for pure `sr-mpls` nodes with `ipv6.disable=1` is planned for `v0.2.0`.
 
 ## Install from release packages
 
@@ -57,7 +57,7 @@ grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include 
 sudo pacman -Sy --noconfirm veer/veer
 ```
 
-Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, and `/etc/srv6-lab/agent.toml.example`. For enforcing SELinux hosts, see [`packaging/selinux/README.md`](../../../packaging/selinux/README.md).
+Installed layout: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, and `/etc/veer/veerd.toml.example`. For enforcing SELinux hosts, see [`packaging/selinux/README.md`](../../../packaging/selinux/README.md).
 
 ## Build and test
 
@@ -73,7 +73,7 @@ cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf clean all
 ```
 
-## Minimal `agent.toml`
+## Minimal `veerd.toml`
 
 `AgentConfig` uses `#[serde(deny_unknown_fields)]`, so unknown keys fail startup immediately.
 
@@ -170,7 +170,7 @@ use_residual_bw = false
 | `confirm_ticks` | u32 | `3` | Consecutive improving ticks required to switch. |
 | `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | Hold-down window bounds for exponential damping. |
 | `decay_s` | u64 | `300` | Step-wise halving interval for hold-down decay. |
-| `offload_compute_thread` | bool | `true` | Offload heavy gauge and CSPF work to the dedicated `te-compute` thread. |
+| `offload_compute_thread` | bool | `true` | Offload heavy gauge and CSPF work to the dedicated `veer-compute` thread. |
 | `severe_hold_override` | bool | `false` | Opt-in single hold-down override per `max_hold_s` on severe active-path excursion; blocks immediate ping-pong. |
 | `fast_probe_port` | u16 | `52030` | UDP port for Color 30 S-BFD keepalive probes. |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD transmit interval (ms). |
@@ -211,8 +211,8 @@ use_residual_bw = false
 ## Run and verify
 
 ```bash
-# Start te-agent inside isolated netns
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+# Start veerd inside isolated netns
+/usr/local/bin/veerd --config /etc/veer/veerd.toml
 
 # Verify health, paths, geomap, and metrics
 curl -s http://<NODE_MGMT_IP>:9186/healthz
@@ -234,20 +234,20 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 | `POST` | `/v1/policies?dry_run=1` | *(requires `agent_write_enabled = true`)* Validates bounds, returns diff and single-use `dry_run_token` (`TTL 60 s`). |
 | `POST` | `/v1/policies/tune` | *(requires `agent_write_enabled = true`)* Commits exact dry-run diff after Bearer auth, token match, and rate limit. |
 
-## Hot eBPF rules (`te-ebpf-ctl`)
+## Hot eBPF rules (`veerctl ebpf`)
 
 ```bash
 # Initialize default DSCP and probe-port mappings
-te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
-# Manage LPM, DSCP, and 5-tuple flow rules without restarting te-agent
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+# Manage LPM, DSCP, and 5-tuple flow rules without restarting veerd
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
-## Read-only RCA and guardrail CLI (`te-rca`)
+## Read-only RCA and guardrail CLI (`veerctl`)
 
 ```bash
 # Evaluate the 12-case chaos RCA suite (target >= 75%)

@@ -5,10 +5,10 @@
 //! recovery, 2-node attribution expiry, 4-node full mesh) and compares against RTT/2.
 
 use std::collections::BTreeMap;
-use te_common::{EdgeKey, NodeId};
-use te_cspf::{solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph};
-use te_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
-use te_probe::stats::IncomingEdgeStats;
+use veer_common::{EdgeKey, NodeId};
+use veer_cspf::{solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph};
+use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
+use veer_probe::stats::IncomingEdgeStats;
 
 #[derive(Clone, Copy)]
 struct Rng(u64);
@@ -523,7 +523,7 @@ fn verify_fast_attack_and_oscillation() {
     // 4) 20-headend load-coupled oscillation test: exponential hold-down bounds switches/headend.
     let cfg = AntiFlapConfig::default();
     let mut sms: Vec<AntiFlapState> = (0..20).map(|_| AntiFlapState::new(cfg.clone())).collect();
-    let mk_p = |hop: u16, cost: f64| te_common::AbstractPath {
+    let mk_p = |hop: u16, cost: f64| veer_common::AbstractPath {
         hops: vec![NodeId::new(1).unwrap(), NodeId::new(hop).unwrap(), NodeId::new(9).unwrap()],
         cost_ms: cost,
         path_rtt_ms: cost * 2.0,
@@ -548,7 +548,7 @@ fn verify_fast_attack_and_oscillation() {
             let cur_cost = if cur_hop == 2 { cost_p2 } else { cost_p3 };
             if let Proposal::Install { path, is_failover, .. } = sm.propose_with_excursion(
                 t,
-                te_common::ObjectiveKind::MinLatency,
+                veer_common::ObjectiveKind::MinLatency,
                 Some(mk_p(best_hop, best_cost)),
                 true,
                 Some(cur_cost),
