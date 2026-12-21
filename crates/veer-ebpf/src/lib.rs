@@ -4,6 +4,7 @@
 //! dependencies, preserving static `musl` cross-compilation (`x86_64` + `aarch64`).
 
 pub mod cli;
+pub mod l2_abi;
 pub use cli::run_ebpf_cli;
 
 use serde::Serialize;

@@ -30,6 +30,7 @@ pub(crate) struct PolicyRuntime {
     pub(crate) degraded: bool,
     pub(crate) in_sync: bool,
     pub(crate) mtu_infeasible: bool,
+    pub(crate) route_mtu_below_v6_min: bool,
 }
 
 impl PolicyRuntime {
@@ -682,6 +683,7 @@ mod tests {
             degraded: false,
             in_sync: true,
             mtu_infeasible: false,
+            route_mtu_below_v6_min: false,
         }
     }
 

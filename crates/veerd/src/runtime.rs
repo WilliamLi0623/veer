@@ -1401,6 +1401,7 @@ pub(crate) fn run_agent(
                     degraded: false,
                     in_sync: false,
                     mtu_infeasible: false,
+                    route_mtu_below_v6_min: false,
                 }
             })
             .collect();
@@ -3388,6 +3389,14 @@ pub(crate) fn run_agent(
                                     }
                                 }
                             }
+                            sync_route_mtu_below_v6_min(
+                                p,
+                                &cfg.probe.node_name,
+                                kind,
+                                &shipper,
+                                &mut events,
+                                &mut events_gen,
+                            );
                             path_snaps.push(PolicyPathSnapshot {
                                 name: p.rule.name.clone(),
                                 endpoint: p.rule.endpoint.get(),
@@ -3440,6 +3449,14 @@ pub(crate) fn run_agent(
                                     }
                                 }
                             }
+                            sync_route_mtu_below_v6_min(
+                                p,
+                                &cfg.probe.node_name,
+                                kind,
+                                &shipper,
+                                &mut events,
+                                &mut events_gen,
+                            );
                             path_snaps.push(PolicyPathSnapshot {
                                 name: p.rule.name.clone(),
                                 endpoint: p.rule.endpoint.get(),
@@ -3723,6 +3740,14 @@ pub(crate) fn run_agent(
                             }
                         }
 
+                        sync_route_mtu_below_v6_min(
+                            p,
+                            &cfg.probe.node_name,
+                            kind,
+                            &shipper,
+                            &mut events,
+                            &mut events_gen,
+                        );
                         path_snaps.push(PolicyPathSnapshot {
                             name: p.rule.name.clone(),
                             endpoint: p.rule.endpoint.get(),
@@ -4142,14 +4167,146 @@ pub(crate) fn run_agent(
     })
 }
 
+/// F4: Surfaces `inner_mtu < 1280` (IPv6 minimum) via `degraded = true` and an edge-triggered
+/// `RouteMtuBelowIpv6Min` event while preserving the C1 `max(1280)` route floor.
+fn sync_route_mtu_below_v6_min(
+    p: &mut PolicyRuntime,
+    node_name: &str,
+    kind: veer_common::DataplaneKind,
+    shipper: &EventShipperHandle,
+    events: &mut VecDeque<TeEvent>,
+    events_gen: &mut u64,
+) {
+    let below = p.last_inner_mtu > 0 && p.last_inner_mtu < 1280;
+    if below {
+        p.degraded = true;
+        if !p.route_mtu_below_v6_min {
+            p.route_mtu_below_v6_min = true;
+            let active_hops: Vec<u16> = p
+                .sm
+                .active
+                .as_ref()
+                .map(|a| a.hops.iter().map(|h| h.get()).collect())
+                .unwrap_or_default();
+            let active_cost = p.sm.active.as_ref().map(|a| a.cost_ms).unwrap_or(0.0);
+            let ev = TeEvent {
+                ts_unix_ms: now_unix_ms(),
+                node: node_name.to_string(),
+                policy: p.rule.name.clone(),
+                color: p.rule.color.0,
+                backend: kind.as_str().to_string(),
+                reason: "RouteMtuBelowIpv6Min".to_string(),
+                old_hops: active_hops.clone(),
+                new_hops: active_hops,
+                old_summary: p.last_summary.clone(),
+                new_summary: format!(
+                    "inner_mtu={} B < 1280 B (route_mtu={})",
+                    p.last_inner_mtu, p.last_route_mtu
+                ),
+                old_cost_ms: Some(active_cost),
+                new_cost_ms: active_cost,
+            };
+            eprintln!(
+                "WARN RouteMtuBelowIpv6Min '{}': inner_mtu={} B < 1280 B (route_mtu={})",
+                p.rule.name, p.last_inner_mtu, p.last_route_mtu
+            );
+            shipper.try_ship(ev.clone());
+            events.push_back(ev);
+            while events.len() > 64 {
+                events.pop_front();
+            }
+            *events_gen = events_gen.wrapping_add(1);
+        }
+    } else {
+        p.route_mtu_below_v6_min = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compute_probe_silent_thr_ns;
+    use super::{compute_probe_silent_thr_ns, sync_route_mtu_below_v6_min};
+    use crate::compute::PolicyRuntime;
+    use crate::shipper::spawn_event_shipper;
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+    use veer_common::{Color, DataplaneKind, NodeId, ObjectiveKind, PolicyRule, TeEvent};
+    use veer_cspf::{AntiFlapConfig, AntiFlapState};
+    use veer_dataplane::RouteKey;
 
     #[test]
     fn silent_probe_threshold_includes_half_interval_jitter_margin() {
         assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
         assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
         assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
+
+    #[test]
+    fn route_mtu_below_ipv6_min_raises_degraded_and_edge_triggered_event() {
+        let mut p = PolicyRuntime {
+            rule: PolicyRule {
+                name: "low-mtu-c10".to_string(),
+                endpoint: NodeId::new(2).unwrap(),
+                color: Color(10),
+                objective: ObjectiveKind::MinLatency,
+                dst_prefix: "10.99.2.0/24".to_string(),
+                table_id: 1010,
+                backend: None,
+                min_capacity_mbps: None,
+                max_loss_ratio: 0.02,
+                fast_probe_src: None,
+                fast_probe_dst: None,
+                primary_probe_table: None,
+                backup_probe_table: None,
+                use_residual_bw: false,
+                service_func: None,
+                service_chain_sids: Vec::new(),
+                flex_algo: None,
+                min_path_mtu: None,
+            },
+            route_key: RouteKey {
+                table_id: 1010,
+                dst: Ipv4Addr::new(10, 99, 2, 0),
+                prefix_len: 24,
+            },
+            sm: AntiFlapState::new(AntiFlapConfig::default()),
+            primary_slot_path: None,
+            backup: None,
+            pri_path_gen: 0,
+            bk_path_gen: 0,
+            using_backup: false,
+            last_desired: None,
+            last_summary: "srv6-usid".to_string(),
+            last_route_mtu: 1304,
+            last_inner_mtu: 1240,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: true,
+            mtu_infeasible: false,
+            route_mtu_below_v6_min: false,
+        };
+        let shipper = spawn_event_shipper(None, None);
+        let mut events: VecDeque<TeEvent> = VecDeque::new();
+        let mut ev_gen = 0u64;
+
+        // First tick below 1280 raises degraded and emits one event.
+        sync_route_mtu_below_v6_min(&mut p, "n1", DataplaneKind::Srv6Usid, &shipper, &mut events, &mut ev_gen);
+        assert!(p.degraded);
+        assert!(p.route_mtu_below_v6_min);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].reason, "RouteMtuBelowIpv6Min");
+        assert_eq!(ev_gen, 1);
+
+        // Second consecutive tick stays edge-triggered (no duplicate spam).
+        sync_route_mtu_below_v6_min(&mut p, "n1", DataplaneKind::Srv6Usid, &shipper, &mut events, &mut ev_gen);
+        assert_eq!(events.len(), 1);
+
+        // Recovering above 1280 clears latch; dropping again emits a fresh event.
+        p.last_inner_mtu = 1380;
+        sync_route_mtu_below_v6_min(&mut p, "n1", DataplaneKind::Srv6Usid, &shipper, &mut events, &mut ev_gen);
+        assert!(!p.route_mtu_below_v6_min);
+        p.last_inner_mtu = 1240;
+        sync_route_mtu_below_v6_min(&mut p, "n1", DataplaneKind::Srv6Usid, &shipper, &mut events, &mut ev_gen);
+        assert_eq!(events.len(), 2);
     }
 }

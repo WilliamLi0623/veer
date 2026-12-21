@@ -45,10 +45,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# P0-9: Optimize hot-path solver and MAC crates for speed while keeping overall size small.
-[profile.release.package.veer-cspf]
-opt-level = 3
-
+# P0-9: Optimize hot-path MAC crate for speed while keeping overall veerd binary size compact.
 [profile.release.package.blake3]
 opt-level = 3
 

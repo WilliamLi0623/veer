@@ -6,9 +6,12 @@ CFLAGS := -O2 -g -Wall -Werror -target bpf -D__TARGET_ARCH_$(shell uname -m | se
 OBJS := te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o
 EXP_OBJS := experimental/te_wg_obfs_proto.bpf.o
 
-.PHONY: all experimental clean
+.PHONY: all experimental check-headers clean
 
-all: $(OBJS)
+all: check-headers $(OBJS)
+
+check-headers:
+	echo '#include "include/te_l2_abi_v1.h"' | $(CLANG) $(CFLAGS) -x c -fsyntax-only -
 
 experimental: $(EXP_OBJS)
 
