@@ -104,6 +104,8 @@ pub fn count_sbfd_rule_tables(cfg: &AgentConfig) -> usize {
 }
 
 /// Estimates steady-state Prometheus time-series count for a node in an `n_est`-node mesh.
+/// Pinned against actual `render_prometheus_scoped` + `render_metrics_only` output by
+/// `prometheus_series_count_matches_estimate`.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate_prometheus_series(
     n_est: usize,
@@ -115,24 +117,56 @@ pub fn estimate_prometheus_series(
     flex_algos: usize,
     local_edges_only: bool,
 ) -> usize {
+    estimate_prometheus_series_with_cycles(
+        n_est,
+        degree,
+        total_transports,
+        multi_adj_transports,
+        policies,
+        sbfd_policies,
+        flex_algos,
+        16,
+        local_edges_only,
+    )
+}
+
+/// Exact Prometheus series formula parameterized by active cycle count (`<= 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_prometheus_series_with_cycles(
+    n_est: usize,
+    degree: usize,
+    total_transports: usize,
+    multi_adj_transports: usize,
+    policies: usize,
+    sbfd_policies: usize,
+    flex_algos: usize,
+    cycles: usize,
+    local_edges_only: bool,
+) -> usize {
     const S_FIXED: usize = 36;
     const S_NEW_V05: usize = 138;
-    const K_POL: usize = 5;
+    const K_EDGE: usize = 12;
+    const K_POL: usize = 6;
     const K_SBFD: usize = 10;
     let e_exp = if local_edges_only {
         degree.saturating_mul(2)
     } else {
         n_est.saturating_mul(n_est.saturating_sub(1))
     };
+    let flex_series = if flex_algos > 0 {
+        1 + 7usize.saturating_mul(flex_algos)
+    } else {
+        0
+    };
     S_FIXED
         + n_est
-        + 11usize.saturating_mul(e_exp)
+        + K_EDGE.saturating_mul(e_exp)
         + 3usize.saturating_mul(total_transports)
         + 6usize.saturating_mul(multi_adj_transports)
-        + 32 // cycles cap (16 * 2)
+        + 2usize.saturating_mul(cycles)
         + K_POL.saturating_mul(policies)
         + K_SBFD.saturating_mul(sbfd_policies)
-        + 7usize.saturating_mul(flex_algos)
+        + flex_series
         + S_NEW_V05
 }
 

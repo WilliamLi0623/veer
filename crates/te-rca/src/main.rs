@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 mod correlator;
 mod doctor;
+mod estimate;
 mod init;
 mod llm;
 
@@ -115,6 +116,7 @@ fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
     println!("  init   --out <path> [--netns <ns>] [--node-id <1..65535>] [--node-name <name>] [--metrics-bind <127.0.0.1:9186>] [--backend srv6-usid|srv6-full|sr-mpls] [--route-proto <199>]");
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
+    println!("  estimate [--config <path>] [--nodes N] [--degree D] [--transports T] [--underlay ipv4|ipv6] [--relay-mode demand|blind] [--rho R] [--loss-rate p] [--monthly-quota-gb Q] [--json]");
     println!("  plan   [--agent-url <http://127.0.0.1:9186>]");
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");
@@ -400,6 +402,14 @@ fn main() -> Result<(), String> {
             "doctor" => {
                 let opts = parse_doctor_args(&args[1..])?;
                 let code = doctor::run_doctor(&opts)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
+            "estimate" => {
+                let opts = estimate::parse_estimate_args(&args[1..])?;
+                let code = estimate::run_estimate(&opts)?;
                 if code != 0 {
                     std::process::exit(code);
                 }
