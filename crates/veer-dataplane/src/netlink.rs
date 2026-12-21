@@ -156,6 +156,15 @@ pub struct RouteKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedLinkInfo {
+    pub name: String,
+    pub ifindex: u32,
+    pub mtu: u32,
+    pub is_virtual: bool,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedRoute {
     pub key: RouteKey,
     pub proto: u8,
@@ -1221,6 +1230,16 @@ mod imp {
         /// Physical NICs lack `IFLA_LINKINFO` (and are not `lo`), whereas virtual devices (`veth`, `dummy`,
         /// `wireguard`, `vrf`, `gre`, `bridge`, etc.) carry `IFLA_LINKINFO`.
         pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
+            Ok(self
+                .list_all_links_detailed()?
+                .into_iter()
+                .map(|l| (l.name, l.ifindex, l.mtu, l.is_virtual))
+                .collect())
+        }
+
+        /// Lists all links with `IFLA_INFO_KIND` metadata (`gretap`, `ip6gretap`, `vxlan`, `l2tp`, etc.)
+        /// via a read-only `RTM_GETLINK` dump inside the configured namespace.
+        pub fn list_all_links_detailed(&mut self) -> Result<Vec<DetailedLinkInfo>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let mut req = [0u8; 32];
@@ -1264,6 +1283,7 @@ mod imp {
                             let mut name = None;
                             let mut mtu = 0u32;
                             let mut has_linkinfo = false;
+                            let mut kind = None;
                             for (t, v) in parse_nlas(&buf[off + 32..off + mlen]) {
                                 if t == IFLA_IFNAME && !v.is_empty() {
                                     if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
@@ -1275,6 +1295,15 @@ mod imp {
                                     mtu = u32::from_ne_bytes(v.try_into().unwrap());
                                 } else if t == IFLA_LINKINFO {
                                     has_linkinfo = true;
+                                    for (lt, lv) in parse_nlas(v) {
+                                        if lt == IFLA_INFO_KIND && !lv.is_empty() {
+                                            if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(lv) {
+                                                if let Ok(s) = cs.to_str() {
+                                                    kind = Some(s.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if let Some(nm) = name {
@@ -1287,7 +1316,13 @@ mod imp {
                                     || ifi_type == 769
                                     || ifi_type == 776
                                     || ifi_type == 778;
-                                links.push((nm, ifi_index, mtu, is_virtual));
+                                links.push(DetailedLinkInfo {
+                                    name: nm,
+                                    ifindex: ifi_index,
+                                    mtu,
+                                    is_virtual,
+                                    kind,
+                                });
                             }
                         }
                     }
@@ -3017,6 +3052,9 @@ mod imp {
             &self.write_mode
         }
         pub fn list_all_links(&mut self) -> Result<Vec<(String, u32, u32, bool)>, String> {
+            Ok(Vec::new())
+        }
+        pub fn list_all_links_detailed(&mut self) -> Result<Vec<DetailedLinkInfo>, String> {
             Ok(Vec::new())
         }
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {

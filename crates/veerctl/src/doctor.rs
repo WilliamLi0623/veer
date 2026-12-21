@@ -192,7 +192,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<i32, String> {
 }
 
 pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
-    let mut checks = Vec::with_capacity(12);
+    let mut checks = Vec::with_capacity(16);
 
     // 1. Kernel version
     checks.push(check_kernel_version());
@@ -266,6 +266,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
 
     // 15. 16-bit NEXT-C-SID partition compliance (F1, v0.6.0)
     checks.push(check_sid_partition(loaded_cfg.as_ref()));
+
+    // 16. Route B L2 overlay MTU accounting (F6, v0.6.0)
+    checks.push(check_l2_mtu(ns_handle.as_ref(), loaded_cfg.as_ref()));
 
     let summary = summarize_checks(&checks);
     DoctorReport {
@@ -1853,6 +1856,197 @@ fn check_sid_partition(cfg: Option<&AgentConfig>) -> DoctorCheck {
     }
 }
 
+/// Returns the L2 overlay encapsulation overhead `L` (bytes) for supported Route B link kinds.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn l2_overlay_overhead_bytes(kind: &str) -> Option<u16> {
+    match kind {
+        "gretap" => Some(38),    // IPv4 20 + GRE 4 + Eth 14
+        "ip6gretap" => Some(58), // IPv6 40 + GRE 4 + Eth 14
+        "vxlan" => Some(50),     // IPv4 20 + UDP 8 + VXLAN 8 + Eth 14
+        "l2tp" => Some(38),      // L2TPv3-IP l2spec none: IPv4 20 + Session 4 + Eth 14 (+4 if default l2spec)
+        _ => None,
+    }
+}
+
+/// Evaluates `U - S - L` for a single Route B L2 link against the 1280 B IPv6 minimum and
+/// device MTU silent-blackhole check.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn evaluate_l2_mtu_entry(
+    underlay_u: u16,
+    srv6_s: u16,
+    overlay_l: u16,
+    dev_mtu: u32,
+) -> Result<u16, String> {
+    let budget = underlay_u.saturating_sub(srv6_s).saturating_sub(overlay_l);
+    if budget < 1280 {
+        return Err(format!(
+            "customer MTU budget U-S-L = {underlay_u}-{srv6_s}-{overlay_l} = {budget} B < 1280 B IPv6 minimum"
+        ));
+    }
+    if dev_mtu > budget as u32 {
+        return Err(format!(
+            "device MTU {dev_mtu} B exceeds customer MTU budget {budget} B (U={underlay_u}, S={srv6_s}, L={overlay_l}; silent blackhole)"
+        ));
+    }
+    Ok(budget)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn evaluate_l2_mtu_links(
+    cfg: &AgentConfig,
+    links: &[veer_dataplane::DetailedLinkInfo],
+) -> DoctorCheck {
+    let mut iface_mtus: BTreeMap<&str, u32> = BTreeMap::new();
+    for l in links {
+        iface_mtus.insert(l.name.as_str(), l.mtu);
+    }
+    let mut min_u = u16::MAX;
+    for adj in &cfg.probe.adjacencies {
+        for tx in adj.resolved_transports() {
+            let eff = if let Some(&real) = iface_mtus.get(tx.iface.as_str()) {
+                (real as u16).min(tx.configured_mtu)
+            } else {
+                tx.configured_mtu
+            };
+            min_u = min_u.min(eff);
+        }
+    }
+    if min_u == u16::MAX {
+        return DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Skip,
+            detail: "config has no adjacencies to derive underlay MTU U".to_string(),
+            remediation: None,
+        };
+    }
+
+    let mut worst_s = create_backend(cfg.default_backend)
+        .real_overhead(create_backend(cfg.default_backend).max_hops());
+    for p in &cfg.policies {
+        if let Some(bk) = p.backend {
+            let b = create_backend(bk);
+            worst_s = worst_s.max(b.real_overhead(b.max_hops()));
+        }
+    }
+
+    let mut fails = Vec::new();
+    let mut ok_details = Vec::new();
+    for l in links {
+        let detected_kind = match l.kind.as_deref() {
+            Some(k) if l2_overlay_overhead_bytes(k).is_some() => Some(k),
+            None if l.name.starts_with("l2tp") => Some("l2tp"),
+            _ => None,
+        };
+        let Some(kind) = detected_kind else {
+            continue;
+        };
+        let Some(ov_l) = l2_overlay_overhead_bytes(kind) else {
+            continue;
+        };
+        match evaluate_l2_mtu_entry(min_u, worst_s, ov_l, l.mtu) {
+            Ok(budget) => ok_details.push(format!(
+                "{}({kind}): mtu={} <= budget={} (U={min_u},S={worst_s},L={ov_l})",
+                l.name, l.mtu, budget
+            )),
+            Err(reason) => fails.push(format!("{}({kind}): {reason}", l.name)),
+        }
+    }
+
+    if !fails.is_empty() {
+        DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Fail,
+            detail: fails.join("; "),
+            remediation: Some(
+                "Lower L2 link MTU to <= U - S - L (or raise underlay MTU / enforce policy min_path_mtu); see docs/l2-route-b.md".to_string(),
+            ),
+        }
+    } else if ok_details.is_empty() {
+        DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "no Route B L2 overlay links (gretap/ip6gretap/vxlan/l2tp) found in netns (U={min_u} B, S={worst_s} B)"
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Pass,
+            detail: ok_details.join("; "),
+            remediation: None,
+        }
+    }
+}
+
+fn check_l2_mtu(
+    ns_handle: Option<&veer_common::NetnsHandle>,
+    cfg: Option<&AgentConfig>,
+) -> DoctorCheck {
+    let Some(c) = cfg else {
+        return DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Skip,
+            detail: "no --config provided; pass --config to inspect Route B L2 overlay MTUs in target netns".to_string(),
+            remediation: None,
+        };
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ns_handle, c);
+        DoctorCheck {
+            id: "l2_mtu",
+            name: "Route B L2 overlay MTU budget",
+            status: CheckStatus::Skip,
+            detail: "netlink L2 link inspection requires Linux".to_string(),
+            remediation: None,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(ns) = ns_handle else {
+            return DoctorCheck {
+                id: "l2_mtu",
+                name: "Route B L2 overlay MTU budget",
+                status: CheckStatus::Skip,
+                detail: "target netns unavailable; cannot inspect Route B L2 links".to_string(),
+                remediation: None,
+            };
+        };
+        let mut prog = match veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(
+            ns.clone(),
+            c.route_proto,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return DoctorCheck {
+                    id: "l2_mtu",
+                    name: "Route B L2 overlay MTU budget",
+                    status: CheckStatus::Warn,
+                    detail: format!("failed to open netlink in netns: {e}"),
+                    remediation: None,
+                };
+            }
+        };
+        match prog.list_all_links_detailed() {
+            Ok(links) => evaluate_l2_mtu_links(c, &links),
+            Err(e) => DoctorCheck {
+                id: "l2_mtu",
+                name: "Route B L2 overlay MTU budget",
+                status: CheckStatus::Warn,
+                detail: format!("RTM_GETLINK dump failed: {e}"),
+                remediation: None,
+            },
+        }
+    }
+}
+
 fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
     let Some(cfg) = cfg else {
         return DoctorCheck {
@@ -2238,5 +2432,82 @@ min_path_mtu = 1500
         assert_eq!(chk.status, CheckStatus::Warn);
         assert!(chk.detail.contains("min_link_mtu=1400"));
         assert!(chk.detail.contains("min_path_mtu=1500"));
+    }
+
+    #[test]
+    fn l2_mtu_matrix_fail_pass_across_s_and_l() {
+        assert_eq!(check_l2_mtu(None, None).status, CheckStatus::Skip);
+
+        // Full S in {40, 64, 80} x L in {0, 14, 18, 38, 50} matrix at U=1420 (WG) and U=1380 (constrained).
+        for &u in &[1380u16, 1420u16, 1500u16] {
+            for &s in &[40u16, 64u16, 80u16] {
+                for &l in &[0u16, 14u16, 18u16, 38u16, 50u16] {
+                    let expected = u - s - l;
+                    if expected < 1280 {
+                        assert!(
+                            evaluate_l2_mtu_entry(u, s, l, expected as u32).is_err(),
+                            "U={u} S={s} L={l} -> {expected} < 1280 must FAIL"
+                        );
+                    } else {
+                        assert_eq!(
+                            evaluate_l2_mtu_entry(u, s, l, expected as u32).unwrap(),
+                            expected,
+                            "U={u} S={s} L={l} exact budget must PASS"
+                        );
+                        assert!(
+                            evaluate_l2_mtu_entry(u, s, l, (expected + 1) as u32).is_err(),
+                            "U={u} S={s} L={l} dev_mtu > budget must FAIL (silent blackhole)"
+                        );
+                    }
+                }
+            }
+        }
+
+        // End-to-end link evaluator check across gretap, ip6gretap, vxlan, l2tp.
+        let toml = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19997"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+"#;
+        let cfg = AgentConfig::from_toml_str(toml).unwrap();
+        let mk_link = |name: &str, kind: Option<&str>, mtu: u32| veer_dataplane::DetailedLinkInfo {
+            name: name.to_string(),
+            ifindex: 10,
+            mtu,
+            is_virtual: true,
+            kind: kind.map(str::to_string),
+        };
+        let ok_links = vec![
+            mk_link("wg-n2", Some("wireguard"), 1420),
+            mk_link("gt0", Some("gretap"), 1342),
+            mk_link("gt6", Some("ip6gretap"), 1322),
+            mk_link("vx0", Some("vxlan"), 1330),
+            mk_link("l2tp0", Some("l2tp"), 1342),
+        ];
+        let pass_chk = evaluate_l2_mtu_links(&cfg, &ok_links);
+        assert_eq!(pass_chk.status, CheckStatus::Pass, "{pass_chk:?}");
+        assert!(pass_chk.detail.contains("gt0(gretap): mtu=1342 <= budget=1342"));
+        assert!(pass_chk.detail.contains("vx0(vxlan): mtu=1330 <= budget=1330"));
+
+        let blackhole_links = vec![
+            mk_link("wg-n2", Some("wireguard"), 1420),
+            mk_link("vx0", Some("vxlan"), 1350), // > 1330 -> silent blackhole FAIL
+        ];
+        let fail_chk = evaluate_l2_mtu_links(&cfg, &blackhole_links);
+        assert_eq!(fail_chk.status, CheckStatus::Fail);
+        assert!(fail_chk.detail.contains("silent blackhole"));
     }
 }
