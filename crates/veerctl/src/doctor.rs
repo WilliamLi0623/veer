@@ -1267,6 +1267,7 @@ fn check_mtu_overhead(
 
     let mut warns = Vec::new();
     let mut min_inner = u16::MAX;
+    let mut max_base_mtu = 0u16;
     let mut total_checked = 0usize;
     for adj in &c.probe.adjacencies {
         for tx in adj.resolved_transports() {
@@ -1282,6 +1283,7 @@ fn check_mtu_overhead(
             } else {
                 tx.configured_mtu
             };
+            max_base_mtu = max_base_mtu.max(eff_base);
             let inner = eff_base.saturating_sub(worst_oh);
             if inner < min_inner {
                 min_inner = inner;
@@ -1294,6 +1296,71 @@ fn check_mtu_overhead(
                     eff_base,
                     c.default_backend.as_str(),
                     worst_oh
+                ));
+            }
+        }
+    }
+    // F3: Check per-policy hard min_path_mtu against local adjacency MTU ceiling.
+    for pol in &c.policies {
+        if let Some(min_path_mtu) = pol.min_path_mtu {
+            let pol_bk = create_backend(pol.backend.unwrap_or(c.default_backend));
+            let min_oh = pol_bk.real_overhead(1);
+            let req_underlay = min_path_mtu.saturating_add(min_oh);
+            if max_base_mtu < req_underlay {
+                warns.push(format!(
+                    "policy '{}' min_path_mtu={} B requires underlay MTU >= {} B (1-hop {} overhead={} B), exceeding max local adjacency MTU {} B",
+                    pol.name,
+                    min_path_mtu,
+                    req_underlay,
+                    pol.backend.unwrap_or(c.default_backend).as_str(),
+                    min_oh,
+                    max_base_mtu
+                ));
+            }
+        }
+    }
+    // F3: Warn when Flex-Algo sets min_link_mtu (v0.5.0 origins fail closed on FAD digest mismatch).
+    let flex_mtu_algos: Vec<(u8, u16)> = c
+        .flex_algos
+        .iter()
+        .filter_map(|fa| fa.min_link_mtu.map(|m| (fa.algo, m)))
+        .collect();
+    if !flex_mtu_algos.is_empty() {
+        let live_flex = http_get_loopback_fast(&c.probe.metrics_bind, "/v1/flex")
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+        let live_graph_nodes = http_get_loopback_fast(&c.probe.metrics_bind, "/v1/graph")
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .and_then(|v| {
+                let arr = v.get("edges")?.as_array()?;
+                let mut ns = std::collections::BTreeSet::new();
+                for e in arr {
+                    if let Some(s) = e.get("src").and_then(|x| x.as_u64()) {
+                        ns.insert(s);
+                    }
+                    if let Some(d) = e.get("dst").and_then(|x| x.as_u64()) {
+                        ns.insert(d);
+                    }
+                }
+                Some(ns.len())
+            });
+        for (algo, min_link_mtu) in flex_mtu_algos {
+            let live_all_agree = live_flex.as_ref().and_then(|v| {
+                let entry = v
+                    .as_array()?
+                    .iter()
+                    .find(|x| x.get("algo").and_then(|a| a.as_u64()) == Some(algo as u64))?;
+                let participating = entry.get("participating").and_then(|b| b.as_bool()).unwrap_or(false);
+                let n_part = entry
+                    .get("participants")
+                    .and_then(|p| p.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let graph_n = live_graph_nodes.unwrap_or(n_part);
+                Some(participating && n_part >= graph_n && n_part >= 2)
+            });
+            if live_all_agree != Some(true) {
+                warns.push(format!(
+                    "flex_algo {algo} sets min_link_mtu={min_link_mtu} B (non-v0.6 origins see a FAD digest mismatch and fail closed; ensure every participant runs v0.6+)"
                 ));
             }
         }
@@ -2128,5 +2195,48 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let chk = check_sid_partition(Some(&bad));
         assert_eq!(chk.status, CheckStatus::Fail);
         assert!(chk.detail.contains("l2-end-dx2"));
+    }
+
+    #[test]
+    fn mtu_overhead_warns_on_flex_min_link_mtu_and_infeasible_policy_mtu() {
+        let toml = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19998"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1128
+route_proto = 200
+min_link_mtu = 1400
+
+[[policies]]
+name = "jumbo-c10"
+dst_prefix = "10.10.0.0/24"
+color = 10
+endpoint = 2
+table_id = 1010
+objective = "min-latency"
+min_path_mtu = 1500
+"#;
+        let cfg = AgentConfig::from_toml_str(toml).unwrap();
+        let chk = check_mtu_overhead(None, Some(&cfg));
+        assert_eq!(chk.status, CheckStatus::Warn);
+        assert!(chk.detail.contains("min_link_mtu=1400"));
+        assert!(chk.detail.contains("min_path_mtu=1500"));
     }
 }

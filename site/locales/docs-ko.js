@@ -136,6 +136,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.pol.tbl": "정책 라우팅 테이블 ID (<code>&gt; 255</code>).",
   "cfg.pol.bk": "정책 단위 백엔드 재정의(선택 사항).",
   "cfg.pol.thr": "Color 20 소프트 용량 하한 및 간선 제거 전 최대 단방향 손실률.",
+  "cfg.pol.mtu": "엄격한 내부 페이로드 MTU 하한(<code>1280–9000</code>). Color 10/20/30에서 버킷화된 언더레이 MTU 계층으로 소프트 완화 없이 강제합니다(<code>[[flex_algos]]</code>도 <code>min_link_mtu</code> 지원).",
   "cfg.pol.sbfd": "Color 30 S-BFD 프로브용 오버레이 출발지·목적지 IP.",
   "cfg.pol.ptbl": "S-BFD 주·백업 프로브를 격리하는 별도 테이블 ID (<code>&gt; 255</code>).",
   "cfg.pol.res": "Color 20에서 실시간 잔여 대역폭 사용 여부 (진동 방지를 위해 기본 비활성).",

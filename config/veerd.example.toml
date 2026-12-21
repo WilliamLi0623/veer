@@ -85,6 +85,7 @@ capacity_mbps = 300.0
 # ula_prefix = "fd7e:7e80"
 # route_proto = 201
 # table_id = 1601
+# min_link_mtu = 1400             # optional hard per-link underlay MTU floor (1280..=9000; enters FAD digest when set)
 
 [[policies]]
 name = "to-node-d-c10"
@@ -93,6 +94,7 @@ color = 10
 objective = "min-latency"
 dst_prefix = "10.99.4.0/24"
 table_id = 1010
+# min_path_mtu = 1380             # optional hard inner payload MTU floor (1280..=9000; never soft-relaxed)
 
 [[policies]]
 name = "to-node-d-c20"

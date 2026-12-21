@@ -472,6 +472,7 @@ mod tests {
             use_residual_bw: false,
             service_func: None,
             service_chain_sids: vec!["fd7e:7e0f:2::d050".to_string()],
+            min_path_mtu: None,
             flex_algo: None,
         };
         let path = AbstractPath {

@@ -421,6 +421,7 @@ impl FlexAlgoRuntime {
                 .map(|&ns| ns as f64 / 1_000_000.0)
                 .unwrap_or(0.0);
 
+            let edge_mtu = if obs.mtu_verified { obs.effective_mtu } else { 1280 };
             let attr_meta = if ek.src == cfg.probe.node_id {
                 local_adjs.get(&ek.dst).map(|adj| EdgeFlexMeta {
                     owner: ek.src,
@@ -435,6 +436,7 @@ impl FlexAlgoRuntime {
                         / 1000.0,
                     loss_ratio: obs.loss_long,
                     rtt_ms,
+                    effective_mtu: edge_mtu,
                 })
             } else {
                 let expected_gen = match last_src_gen {
@@ -457,6 +459,7 @@ impl FlexAlgoRuntime {
                         quantized_delay_ms: ea.quantized_delay_us as f64 / 1000.0,
                         loss_ratio: obs.loss_long,
                         rtt_ms,
+                        effective_mtu: edge_mtu,
                     })
                 })
             };
@@ -471,6 +474,7 @@ impl FlexAlgoRuntime {
                     quantized_delay_ms: 0.0,
                     loss_ratio: obs.loss_long,
                     rtt_ms,
+                    effective_mtu: edge_mtu,
                 },
             };
             edges.insert(ek, meta);
@@ -540,6 +544,7 @@ impl FlexAlgoRuntime {
         push(&mut h, &mut buf, &mut pos, cfg.sr_dev.as_bytes());
         push(&mut h, &mut buf, &mut pos, &cfg.service_func.to_le_bytes());
         push(&mut h, &mut buf, &mut pos, &fa.flex_vrf_table.unwrap_or(u32::MAX).to_le_bytes());
+        push(&mut h, &mut buf, &mut pos, &fa.min_link_mtu.unwrap_or(0).to_le_bytes());
 
         // O(1) generation stamps for `adverts`, `edge_attrs`, and `LsaDb` origin `attr_gen16`/caps.
         push(&mut h, &mut buf, &mut pos, &self.adverts.gen().to_le_bytes());
@@ -578,6 +583,7 @@ impl FlexAlgoRuntime {
         // Opus W3 P2-7: LogLoss never reads `rtt_ms` unless `include_rtt_fallback == true`.
         let hash_unquant_rtt = include_rtt_fallback;
         let hash_loss = fa.metric == FlexMetricKind::LogLoss;
+        let hash_mtu = fa.min_link_mtu.is_some();
         let has_down = !down_peers.is_empty();
         for (&ek, obs) in observations {
             if obs.link_down || (has_down && ek.src == me && down_peers.contains(&ek.dst)) {
@@ -585,6 +591,10 @@ impl FlexAlgoRuntime {
             }
             let packed = ((ek.src.get() as u32) | ((ek.dst.get() as u32) << 16)).to_le_bytes();
             push(&mut h, &mut buf, &mut pos, &packed);
+            if hash_mtu {
+                let emtu = if obs.mtu_verified { obs.effective_mtu } else { 1280 };
+                push(&mut h, &mut buf, &mut pos, &emtu.to_le_bytes());
+            }
             if hash_loss {
                 push(&mut h, &mut buf, &mut pos, &obs.loss_long.to_bits().to_le_bytes());
             }
@@ -1450,6 +1460,7 @@ mod tests {
             include_any_affinity: 0,
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
+            min_link_mtu: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -1799,6 +1810,7 @@ mod tests {
             include_any_affinity: 0,
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
+            min_link_mtu: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,

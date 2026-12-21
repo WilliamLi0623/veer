@@ -136,6 +136,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.pol.tbl": "Policy routing table ID (must be <code>&gt; 255</code>).",
   "cfg.pol.bk": "Optional per-policy backend override.",
   "cfg.pol.thr": "Soft capacity floor for Color 20 and maximum one-way loss ratio before pruning.",
+  "cfg.pol.mtu": "Hard inner payload MTU floor (<code>1280–9000</code>) enforced via bucketed underlay MTU tiers across Color 10/20/30 without soft fallback (<code>[[flex_algos]]</code> also accepts <code>min_link_mtu</code>).",
   "cfg.pol.sbfd": "Overlay source and destination IPs for Color 30 S-BFD probes.",
   "cfg.pol.ptbl": "Distinct routing tables (<code>&gt; 255</code>) isolating S-BFD primary and backup probes.",
   "cfg.pol.res": "Use live residual bandwidth in Color 20 (disabled by default to prevent oscillation).",

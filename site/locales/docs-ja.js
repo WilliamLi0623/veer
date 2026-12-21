@@ -136,6 +136,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.pol.tbl": "ポリシールーティングテーブル ID（<code>&gt; 255</code>）。",
   "cfg.pol.bk": "ポリシー単位のバックエンド上書き（任意）。",
   "cfg.pol.thr": "Color 20 のソフト容量下限と枝刈り前の最大片道損失率。",
+  "cfg.pol.mtu": "厳格な内側ペイロード MTU 下限（<code>1280–9000</code>）。Color 10/20/30 でバケット化されたアンダーレイ MTU 層によりソフト緩和なしで枝刈りします（<code>[[flex_algos]]</code> でも <code>min_link_mtu</code> を指定可能）。",
   "cfg.pol.sbfd": "Color 30 S-BFD プローブのオーバーレイ送信元・宛先 IP。",
   "cfg.pol.ptbl": "S-BFD プライマリ・バックアップを分離する別々のテーブル ID（<code>&gt; 255</code>）。",
   "cfg.pol.res": "Color 20 で実測残余帯域を使う設定（振動防止のため既定は無効）。",

@@ -136,6 +136,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.pol.tbl": "策略路由表编号（必须 <code>&gt; 255</code>）。",
   "cfg.pol.bk": "可选的策略级数据面后端覆写。",
   "cfg.pol.thr": "Color 20 软容量下限与剪枝前允许的最大单向丢包率。",
+  "cfg.pol.mtu": "硬内层载荷 MTU 下限（<code>1280–9000</code>），在 Color 10/20/30 中按分桶 underlay MTU 档位硬剪枝且绝不软降级（<code>[[flex_algos]]</code> 亦支持 <code>min_link_mtu</code>）。",
   "cfg.pol.sbfd": "Color 30 S-BFD 探测使用的 overlay 源与目的 IP。",
   "cfg.pol.ptbl": "用于隔离 S-BFD 主/备探测的两个不同路由表（<code>&gt; 255</code>）。",
   "cfg.pol.res": "是否在 Color 20 中启用实时剩余带宽（默认关闭以防振荡）。",
