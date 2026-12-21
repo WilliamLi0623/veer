@@ -419,7 +419,7 @@ impl AgentConfig {
         self.lsa_min_interval_ms.unwrap_or_else(|| 2000u64.min(cap))
     }
     pub fn from_toml_str(raw: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(raw)
+        let cfg: Self = basic_toml::from_str(raw)
             .map_err(|e| format!("failed to parse agent TOML: {e}"))?;
         cfg.validate()?;
         Ok(cfg)
@@ -428,7 +428,7 @@ impl AgentConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read agent config {}: {e}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
+        let cfg: Self = basic_toml::from_str(&raw)
             .map_err(|e| format!("failed to parse agent TOML {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
@@ -911,11 +911,11 @@ adjacencies = []
 "#
             )
         };
-        let non_loop: AgentConfig = toml::from_str(&base_toml("192.0.2.1:9186", "a".repeat(32).as_str())).unwrap();
+        let non_loop: AgentConfig = basic_toml::from_str(&base_toml("192.0.2.1:9186", "a".repeat(32).as_str())).unwrap();
         assert!(non_loop.validate().is_err());
-        let short_tok: AgentConfig = toml::from_str(&base_toml("127.0.0.1:19186", "too-short")).unwrap();
+        let short_tok: AgentConfig = basic_toml::from_str(&base_toml("127.0.0.1:19186", "too-short")).unwrap();
         assert!(short_tok.validate().is_err());
-        let ok_cfg: AgentConfig = toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
+        let ok_cfg: AgentConfig = basic_toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
         assert!(ok_cfg.validate().is_ok());
     }
 
@@ -950,7 +950,7 @@ remote_addr = "10.98.0.3"
 configured_mtu = 1420
 capacity_mbps = 100.0
 "#;
-        let cfg: AgentConfig = toml::from_str(dup_iface).unwrap();
+        let cfg: AgentConfig = basic_toml::from_str(dup_iface).unwrap();
         assert!(cfg.validate().is_err());
 
         let bad_pol = r#"
@@ -972,11 +972,11 @@ netns = "srv6-lab-fa"
 metrics_bind = "127.0.0.1:19186"
 psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
-        let cfg2: AgentConfig = toml::from_str(bad_pol).unwrap();
+        let cfg2: AgentConfig = basic_toml::from_str(bad_pol).unwrap();
         assert!(cfg2.validate().is_err());
 
         let ok_pol = bad_pol.replace("table_id = 1040", "table_id = 1040\nflex_algo = 128");
-        let cfg3: AgentConfig = toml::from_str(&ok_pol).unwrap();
+        let cfg3: AgentConfig = basic_toml::from_str(&ok_pol).unwrap();
         assert!(cfg3.validate().is_ok());
 
         let mut bad_decay = cfg3.clone();
@@ -1006,19 +1006,19 @@ adjacencies = []
 "#
             )
         };
-        assert!(toml::from_str::<AgentConfig>(&mk("corp-te1", ""))
+        assert!(basic_toml::from_str::<AgentConfig>(&mk("corp-te1", ""))
             .unwrap()
             .validate()
             .is_err());
-        assert!(toml::from_str::<AgentConfig>(&mk("corp-te1", "\"corp-te1\""))
+        assert!(basic_toml::from_str::<AgentConfig>(&mk("corp-te1", "\"corp-te1\""))
             .unwrap()
             .validate()
             .is_ok());
-        assert!(toml::from_str::<AgentConfig>(&mk("root", "\"root\""))
+        assert!(basic_toml::from_str::<AgentConfig>(&mk("root", "\"root\""))
             .unwrap()
             .validate()
             .is_err());
-        assert!(toml::from_str::<AgentConfig>(&mk("srv6-lab", "\"prod-net\""))
+        assert!(basic_toml::from_str::<AgentConfig>(&mk("srv6-lab", "\"prod-net\""))
             .unwrap()
             .validate()
             .is_err());
@@ -1044,7 +1044,7 @@ netns = "srv6-lab"
 metrics_bind = "127.0.0.1:19186"
 psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
-        let cfg: AgentConfig = toml::from_str(orphan_main).unwrap();
+        let cfg: AgentConfig = basic_toml::from_str(orphan_main).unwrap();
         assert!(cfg.validate().is_err());
     }
 

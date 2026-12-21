@@ -705,7 +705,7 @@ mod tests {
                 "<64_HEX_CHAR_PSK>",
                 "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
             );
-        let pcfg: crate::ProbeConfig = toml::from_str(&sanitized_probe).unwrap();
+        let pcfg: crate::ProbeConfig = basic_toml::from_str(&sanitized_probe).unwrap();
         pcfg.validate().unwrap();
 
         // Explicit v0.4.1 compatibility fixtures: lsa_full_refresh_s = 1 and lsa_ttl_s = 3
@@ -755,5 +755,89 @@ capacity_mbps = 100.0
         // Explicit out-of-range user value must still be rejected.
         let bad_explicit = format!("lsa_min_interval_ms = 2000\n{v041_refresh1}");
         assert!(AgentConfig::from_toml_str(&bad_explicit).is_err());
+    }
+
+    #[test]
+    fn toml_differential_corpus_basic_toml_matches_toml08() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // 1. All shipped example configs must parse identically under basic-toml and toml 0.8.
+        for rel in ["config/veerd.example.toml", "config/te-agent.example.toml"] {
+            let raw = std::fs::read_to_string(root.join(rel)).expect(rel);
+            let sanitized = raw
+                .replace("<NODE_MGMT_IP>", "127.0.0.1")
+                .replace(
+                    "<64_HEX_CHAR_PSK>",
+                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                );
+            let a: AgentConfig = basic_toml::from_str(&sanitized).expect(rel);
+            let b: AgentConfig = toml08::from_str(&sanitized).expect(rel);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "AST mismatch on {rel}");
+        }
+        let raw_probe = std::fs::read_to_string(root.join("config/te-probe.example.toml")).unwrap();
+        let sp = raw_probe
+            .replace("<NODE_MGMT_IP>", "127.0.0.1")
+            .replace(
+                "<64_HEX_CHAR_PSK>",
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            );
+        let pa: crate::ProbeConfig = basic_toml::from_str(&sp).unwrap();
+        let pb: crate::ProbeConfig = toml08::from_str(&sp).unwrap();
+        assert_eq!(format!("{pa:?}"), format!("{pb:?}"));
+
+        // 2. Complex positive corpus: multi-transport, inline node_coords, unit enums, flex_algos.
+        let complex = r#"
+default_backend = "srv6-usid"
+execution_mode = "simulate"
+relay_mode = "demand"
+relay_rho = 3
+lsa_min_interval_ms = 1500
+node_coords = { "1" = [43.46, -80.52], "2" = [37.33, -121.89] }
+
+[probe]
+node_id = 1
+node_name = "wat"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+max_nodes = 32
+flood_evict_after_s = 1800
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "sjc"
+iface = "wg-sjc-4"
+local_addr = "10.0.1.1"
+remote_addr = "10.0.1.2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+transport_mode = "per-direction"
+
+[[probe.adjacencies.transports]]
+id = 2
+name = "v6"
+iface = "wg-sjc-6"
+local_addr = "10.0.2.1"
+remote_addr = "10.0.2.2"
+configured_mtu = 1400
+underlay = "ipv6"
+bias_ms = 1.5
+"#;
+        let ca: AgentConfig = basic_toml::from_str(complex).expect("basic_toml complex");
+        let cb: AgentConfig = toml08::from_str(complex).expect("toml08 complex");
+        assert_eq!(format!("{ca:?}"), format!("{cb:?}"));
+        ca.validate().unwrap();
+
+        // 3. Negative corpus: deny_unknown_fields, u16 overflow, invalid enum, malformed syntax.
+        let negatives = [
+            format!("{complex}\nunknown_top_key = 123\n"),
+            complex.replace("node_id = 1", "node_id = 70000"),
+            complex.replace("relay_mode = \"demand\"", "relay_mode = \"turbo\""),
+            "default_backend = [unclosed".to_string(),
+        ];
+        for (idx, bad) in negatives.iter().enumerate() {
+            let ra = basic_toml::from_str::<AgentConfig>(bad);
+            let rb = toml08::from_str::<AgentConfig>(bad);
+            assert!(ra.is_err() && rb.is_err(), "negative case {idx} parity failed: a={ra:?} b={rb:?}");
+        }
     }
 }
