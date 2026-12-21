@@ -173,7 +173,7 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 ## 文档导航
 
 - [交互式官网与模拟器](https://williamli0623.github.io/veer/) · [多发行版签名包源](https://williamli0623.github.io/veer/packages/)
-- [验证与 A/B 证据清单（`v0.3.0`，英文）](docs/evidence.md) · [多节点长稳 Soak 测试方法（英文）](docs/soak-methodology.md)
+- [验证与 A/B 证据清单（`v0.4.0`，英文）](docs/evidence.md) · [多节点长稳 Soak 测试方法（英文）](docs/soak-methodology.md)
 - [测量模型与规范固定（英文）](docs/measurement.md)
 - [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（英文）](docs/flex-algo-tilfa.md)
 - [基准测试与切换耗时拆解（英文）](docs/benchmarks.md) · [预注册 A/B 故障矩阵（`eval/ab/matrix.toml`）](eval/ab/matrix.toml)

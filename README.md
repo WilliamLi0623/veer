@@ -171,7 +171,7 @@ Our lab server has **no physical 10GbE NICs**. All published throughput numbers 
 ## Documentation
 
 - [Interactive website & simulator](https://williamli0623.github.io/veer/) · [Signed package repository](https://williamli0623.github.io/veer/packages/)
-- [Verification & A/B evidence ledger (`v0.3.0`)](docs/evidence.md) · [Multi-node soak methodology](docs/soak-methodology.md)
+- [Verification & A/B evidence ledger (`v0.4.0`)](docs/evidence.md) · [Multi-node soak methodology](docs/soak-methodology.md)
 - [Measurement model & gauge fixing](docs/measurement.md)
 - [Flex-Algo (RFC 9350 semantics) & asymmetric TI-LFA](docs/flex-algo-tilfa.md)
 - [Benchmarks & failover breakdown](docs/benchmarks.md) · [A/B fault matrix (`eval/ab/matrix.toml`)](eval/ab/matrix.toml)
