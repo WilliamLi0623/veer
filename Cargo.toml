@@ -29,14 +29,14 @@ veer-cspf = { version = "0.5.0", path = "crates/veer-cspf" }
 veer-dataplane = { version = "0.5.0", path = "crates/veer-dataplane" }
 veer-ebpf = { version = "0.5.0", path = "crates/veer-ebpf" }
 veer-probe = { version = "0.5.0", path = "crates/veer-probe" }
+basic-toml = "0.1"
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 getrandom = "0.2"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-socket2 = "0.5"
+socket2 = "0.6"
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "io-util", "signal", "sync"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [profile.release]
 opt-level = "z"

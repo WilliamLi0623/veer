@@ -296,7 +296,7 @@ impl ProbeConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
+        let cfg: Self = basic_toml::from_str(&raw)
             .map_err(|e| format!("failed to parse TOML {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
@@ -656,7 +656,7 @@ remote_addr = "10.98.12.2"
 configured_mtu = 1420
 capacity_mbps = 300.0
 "#;
-        let cfg: ProbeConfig = toml::from_str(raw).unwrap();
+        let cfg: ProbeConfig = basic_toml::from_str(raw).unwrap();
         cfg.validate().unwrap();
         assert!(!format!("{cfg:?}").contains("01020304"));
     }
@@ -669,20 +669,20 @@ node_name = "wat"
 metrics_bind = "127.0.0.1:9186"
 psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
-        assert!(toml::from_str::<ProbeConfig>(&format!("{base}netns = \"prod-net\"\n"))
+        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"prod-net\"\n"))
             .unwrap()
             .validate()
             .is_err());
-        assert!(toml::from_str::<ProbeConfig>(&format!("{base}netns = \"../etc\"\n"))
+        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"../etc\"\n"))
             .unwrap()
             .validate()
             .is_err());
-        assert!(toml::from_str::<ProbeConfig>(&format!("{base}unknown_key = 123\n")).is_err());
-        assert!(toml::from_str::<ProbeConfig>(&format!("{base}lsa_ttl_s = 0\n"))
+        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}unknown_key = 123\n")).is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}lsa_ttl_s = 0\n"))
             .unwrap()
             .validate()
             .is_err());
-        assert!(toml::from_str::<ProbeConfig>(
+        assert!(basic_toml::from_str::<ProbeConfig>(
             &base.replace("127.0.0.1:9186", "0.0.0.0:9186")
         )
         .unwrap()
@@ -734,7 +734,7 @@ underlay = "ipv6"
 bias_ms = 0.5
 capacity_mbps = 200.0
 "#;
-        let cfg: ProbeConfig = toml::from_str(valid).unwrap();
+        let cfg: ProbeConfig = basic_toml::from_str(valid).unwrap();
         cfg.validate().unwrap();
         let resolved = cfg.adjacencies[0].resolved_transports();
         assert_eq!(resolved.len(), 2);
@@ -763,27 +763,27 @@ configured_mtu = 1420
 capacity_mbps = 300.0
 transport_mode = "per-direction"
 "#;
-        assert!(toml::from_str::<ProbeConfig>(missing_tx).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(missing_tx).unwrap().validate().is_err());
 
         // Reject id = 1 in extra transports
         let bad_id = valid.replace("id = 2", "id = 1");
-        assert!(toml::from_str::<ProbeConfig>(&bad_id).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&bad_id).unwrap().validate().is_err());
 
         // Reject id = 5 (out of range at parse time)
         let bad_id5 = valid.replace("id = 2", "id = 5");
-        assert!(toml::from_str::<ProbeConfig>(&bad_id5).is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&bad_id5).is_err());
 
         // Reject duplicate iface across transports
         let dup_iface = valid.replace("wg-sjc-6", "wg-sjc-4");
-        assert!(toml::from_str::<ProbeConfig>(&dup_iface).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_iface).unwrap().validate().is_err());
 
         // Reject duplicate inner remote_addr across transports
         let dup_ip = valid.replace("10.98.212.2", "10.98.12.2");
-        assert!(toml::from_str::<ProbeConfig>(&dup_ip).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_ip).unwrap().validate().is_err());
 
         // Reject negative bias_ms
         let neg_bias = valid.replace("bias_ms = 0.5", "bias_ms = -1.0");
-        assert!(toml::from_str::<ProbeConfig>(&neg_bias).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&neg_bias).unwrap().validate().is_err());
 
         // Reject duplicate wg_public_key across transports of the same peer
         let dup_pk = format!(
@@ -793,6 +793,6 @@ transport_mode = "per-direction"
             "underlay = \"ipv4\"",
             "underlay = \"ipv4\"\nwg_public_key = \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"",
         );
-        assert!(toml::from_str::<ProbeConfig>(&dup_pk).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_pk).unwrap().validate().is_err());
     }
 }
