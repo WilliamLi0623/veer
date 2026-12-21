@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::api::{
-    serve_agent_http, AgentExtraCounters, ApiSnapshot, EbpfMetricsSnapshot, LazyApiCache,
-    PolicyPathSnapshot, SbfdMetricsSnapshot, SecTickTimingsUs,
+    serve_agent_http, AgentExtraCounters, ApiSnapshot, ControlFrameKind, ControlPlaneCounters,
+    ControlTxPath, EbpfMetricsSnapshot, LazyApiCache, PolicyPathSnapshot, SbfdMetricsSnapshot,
+    SecTickTimingsUs,
 };
 use crate::compute::{
     eval_path_excursion_ms, eval_path_in_graph, lsa_entries_changed, run_compute_job, ComputeReq,
@@ -61,7 +62,7 @@ use te_probe::gauge::{
 };
 use te_probe::lsa::LsaDb;
 use te_probe::metrics::{Counters, TelemetrySnapshot};
-use te_probe::mtu::{run_mtu_probe_for_transport, MtuState};
+use te_probe::mtu::{run_mtu_probe_for_transport_counted, MtuState};
 use te_probe::netlink_stats::AsyncNetnsLinkStats;
 use te_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
 use tokio::net::{TcpListener, UdpSocket};
@@ -359,6 +360,7 @@ async fn send_wg_nudges(
     my_id: NodeId,
     boot_epoch: u64,
     my_auth_key: &[u8; 32],
+    ctrl_counters: &mut ControlPlaneCounters,
 ) {
     for peer_id in peers {
         if let Some(adj) = adj_map.get(&peer_id) {
@@ -392,9 +394,12 @@ async fn send_wg_nudges(
                 };
                 if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
                     if let Some(sock) = adj_sockets.get(&key) {
-                        let _ = sock
+                        if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
-                            .await;
+                            .await
+                        {
+                            ctrl_counters.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, sent);
+                        }
                     }
                 }
             }
@@ -440,6 +445,7 @@ async fn handle_fast_delay_triggers(
     last_local_tx_entries: &[te_common::EdgeTransportEntry],
     lsa_seq: &mut u64,
     lsa_encode_errors: &mut u64,
+    ctrl_counters: &mut ControlPlaneCounters,
 ) {
     if !fast_attack_triggered && !urgent_delay_lsa_rx {
         return;
@@ -478,6 +484,8 @@ async fn handle_fast_delay_triggers(
                                 edge_tx_db,
                                 active_outbound,
                                 &wire,
+                                ControlTxPath::Origin,
+                                ctrl_counters,
                             )
                             .await;
                         }
@@ -1207,6 +1215,7 @@ pub(crate) fn run_agent(
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut counters = Counters::default();
+        let mut ctrl_counters = ControlPlaneCounters::default();
         for adj in &cfg.probe.adjacencies {
             node_names.insert(adj.peer_id, adj.peer_name.clone());
             adj_map.insert(adj.peer_id, adj.clone());
@@ -1661,6 +1670,7 @@ pub(crate) fn run_agent(
                             boot_epoch,
                             key_cache: &mut key_cache,
                             counters: &mut counters,
+                            ctrl_counters: &mut ctrl_counters,
                             incoming: &mut incoming,
                             silent_down_peers: &mut silent_down_peers,
                             prev_down_peers: &prev_down_peers,
@@ -1705,11 +1715,11 @@ pub(crate) fn run_agent(
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
-                        &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors,
+                        &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
                     ).await;
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
@@ -1800,7 +1810,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !all_down.contains(&adj.peer_id) {
-                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire).await;
+                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                                 }
                                             }
                                         }
@@ -2049,6 +2059,7 @@ pub(crate) fn run_agent(
                         boot_epoch,
                         key_cache: &mut key_cache,
                         counters: &mut counters,
+                        ctrl_counters: &mut ctrl_counters,
                         incoming: &mut incoming,
                         silent_down_peers: &mut silent_down_peers,
                         prev_down_peers: &prev_down_peers,
@@ -2092,11 +2103,11 @@ pub(crate) fn run_agent(
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
-                        &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors,
+                        &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
                     ).await;
                 }
                 _ = async {
@@ -2193,7 +2204,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
-                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire).await;
+                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                                 }
                                             }
                                         }
@@ -2283,7 +2294,7 @@ pub(crate) fn run_agent(
                                         for wire in frags {
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
-                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire).await;
+                                                    send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                                 }
                                             }
                                         }
@@ -2336,7 +2347,8 @@ pub(crate) fn run_agent(
                                 echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
                             };
                             if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                                if adj_sockets[&key].send_to(&wire, SocketAddrV4::new(tx_cfg.remote_addr, tx_cfg.remote_port)).await.is_ok() {
+                                if let Ok(sent) = adj_sockets[&key].send_to(&wire, SocketAddrV4::new(tx_cfg.remote_addr, tx_cfg.remote_port)).await {
+                                    ctrl_counters.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, sent);
                                     tx_seq.insert(key, next_seq);
                                     incoming.entry(key)
                                         .or_insert_with(|| IncomingEdgeStats::new(cfg.probe.ewma_alpha, cfg.probe.probe_interval_ms))
@@ -2358,7 +2370,7 @@ pub(crate) fn run_agent(
                                 continue;
                             }
                             let st = mtu_states.get_mut(&key).unwrap();
-                            run_mtu_probe_for_transport(
+                            if let Some(sent) = run_mtu_probe_for_transport_counted(
                                 &adj_sockets[&key],
                                 cfg.probe.node_id,
                                 adj.peer_id,
@@ -2369,7 +2381,10 @@ pub(crate) fn run_agent(
                                 st,
                                 &mut mtu_seq,
                             )
-                            .await;
+                            .await
+                            {
+                                ctrl_counters.record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
+                            }
                             counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
                             counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
                         }
@@ -2404,7 +2419,7 @@ pub(crate) fn run_agent(
                                 }
                                 let st = mtu_states.get_mut(&key).unwrap();
                                 if !st.verified {
-                                    run_mtu_probe_for_transport(
+                                    if let Some(sent) = run_mtu_probe_for_transport_counted(
                                         &adj_sockets[&key],
                                         cfg.probe.node_id,
                                         adj.peer_id,
@@ -2415,7 +2430,10 @@ pub(crate) fn run_agent(
                                         st,
                                         &mut mtu_seq,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        ctrl_counters.record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
+                                    }
                                     counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
                                     counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
                                 }
@@ -2592,7 +2610,7 @@ pub(crate) fn run_agent(
                             Ok(frags) => {
                                 for wire in frags {
                                     for adj in &cfg.probe.adjacencies {
-                                        send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire).await;
+                                        send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                     }
                                 }
                             }
@@ -2639,6 +2657,8 @@ pub(crate) fn run_agent(
                                         &edge_tx_db,
                                         &active_outbound,
                                         &wire,
+                                        ControlTxPath::Origin,
+                                        &mut ctrl_counters,
                                     )
                                     .await;
                                 }
@@ -3262,7 +3282,7 @@ pub(crate) fn run_agent(
                         );
                         for wire in outbound {
                             for adj in &cfg.probe.adjacencies {
-                                send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire).await;
+                                send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                             }
                         }
                         let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan(
@@ -3316,13 +3336,15 @@ pub(crate) fn run_agent(
                                     &edge_tx_db,
                                     &active_outbound,
                                     &wire,
+                                    ControlTxPath::Origin,
+                                    &mut ctrl_counters,
                                 )
                                 .await;
                             }
                         }
                         send_wg_nudges(
                             nudge_peers, &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                            cfg.probe.node_id, boot_epoch, &my_auth_key,
+                            cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
                         ).await;
                     }
 
@@ -3527,6 +3549,7 @@ pub(crate) fn run_agent(
                         wg_netlink_errors: wg_nat.netlink_errors,
                         execution_mode_val: effective_mode.as_metric_value(),
                         write_blocked_total: blocked_now,
+                        control: ctrl_counters,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {

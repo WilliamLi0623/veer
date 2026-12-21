@@ -1,10 +1,12 @@
 pub mod config;
 pub mod flex_algo;
 pub mod flood;
+pub mod limits;
 pub mod netns;
 pub mod policy;
 pub mod types;
 pub mod wire;
+pub mod wire_size;
 
 pub use config::{
     parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig, ResolvedTransport,

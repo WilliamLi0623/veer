@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::api::{ControlFrameKind, ControlPlaneCounters, ControlRxResult, ControlTxPath};
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
@@ -35,6 +36,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) boot_epoch: u64,
     pub(crate) key_cache: &'a mut NodeKeyCache,
     pub(crate) counters: &'a mut Counters,
+    pub(crate) ctrl_counters: &'a mut ControlPlaneCounters,
     pub(crate) incoming: &'a mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
@@ -79,6 +81,13 @@ pub(crate) async fn handle_rx_frame(
         Ok(p) => p,
         Err(_) => {
             ctx.counters.auth_failures += 1;
+            if let Some(first) = data.first().copied() {
+                if let Some(kind) = ControlFrameKind::from_wire_header_byte(first) {
+                    if kind.is_flooded() {
+                        ctx.ctrl_counters.record_rx(kind, ControlRxResult::Rejected);
+                    }
+                }
+            }
             return;
         }
     };
@@ -168,15 +177,21 @@ pub(crate) async fn handle_rx_frame(
                 };
                 if let Ok(wire) = encode_mtu_probe(&ack, ctx.psk) {
                     if let Some(sock) = ctx.adj_sockets.get(&(mp.src, from_tx)) {
-                        let _ = sock
+                        if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
-                            .await;
+                            .await
+                        {
+                            ctx.ctrl_counters
+                                .record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
+                        }
                     }
                 }
             }
         }
         Packet::EdgeLsa(lsa) => {
             if lsa.origin == ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Rejected);
                 return;
             }
             let has_delay_jump = lsa.entries.iter().any(|e| {
@@ -191,6 +206,8 @@ pub(crate) async fn handle_rx_frame(
                 prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
             });
             if ctx.lsa_db.accept(lsa.clone(), rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
                 if has_delay_jump {
                     *ctx.urgent_delay_lsa_rx = true;
                 }
@@ -198,7 +215,7 @@ pub(crate) async fn handle_rx_frame(
                 if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
                     for adj in &ctx.cfg.probe.adjacencies {
                         if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
-                            send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                            send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                         }
                     }
                 }
@@ -331,21 +348,30 @@ pub(crate) async fn handle_rx_frame(
                         );
                     }
                 }
+            } else {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
             }
         }
         Packet::FlexAlgo(fa) => {
             // Stage 6A/6B: Deduplicate, store, and flood authenticated MsgType 5 FAD-digest adverts (algo 128..=255).
             if fa.origin == ctx.cfg.probe.node_id || fa.algo < 128 {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Rejected);
                 return;
             }
             if !ctx.flex_rt.accept_advert(&fa, rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Duplicate);
                 return;
             }
+            ctx.ctrl_counters
+                .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Accepted);
             let mut fwd = data;
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != fa.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                     }
                 }
             }
@@ -353,43 +379,61 @@ pub(crate) async fn handle_rx_frame(
         Packet::EdgeAttr(ea) => {
             // Stage 6B: Deduplicate, store, and flood owner-originated MsgType 8 EdgeAttr packets.
             if ea.origin == ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Rejected);
                 return;
             }
             if !ctx.flex_rt.accept_edge_attr(&ea, rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Duplicate);
                 return;
             }
+            ctx.ctrl_counters
+                .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != ea.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                     }
                 }
             }
         }
         Packet::EndpointObserve(eo) => {
             if eo.origin == ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Rejected);
                 return;
             }
             if !ctx.wg_nat.accept_observe(&eo, rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Duplicate);
                 return;
             }
+            ctx.ctrl_counters
+                .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != eo.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                     }
                 }
             }
         }
         Packet::PunchCoord(pc) => {
             if pc.origin == ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Rejected);
                 return;
             }
             if !ctx.wg_nat.accept_punch_coord(&pc, rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Duplicate);
                 return;
             }
+            ctx.ctrl_counters
+                .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Accepted);
             if pc.dst_node == ctx.cfg.probe.node_id {
                 if !ctx.allow_writes {
                     return;
@@ -453,7 +497,7 @@ pub(crate) async fn handle_rx_frame(
             if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
                     if adj.peer_id != from_peer && adj.peer_id != pc.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                     }
                 }
             }
@@ -461,11 +505,17 @@ pub(crate) async fn handle_rx_frame(
         Packet::EdgeTransport(et) => {
             // v0.4.0: Deduplicate, store, and capability-gated flood MsgType 9 summaries.
             if et.origin == ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
                 return;
             }
             if !ctx.edge_tx_db.accept(&et, rx_ns) {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Duplicate);
                 return;
             }
+            ctx.ctrl_counters
+                .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Accepted);
             let mut fwd = data;
             if decrement_edge_transport_ttl_in_place(&mut fwd).is_some() {
                 for adj in &ctx.cfg.probe.adjacencies {
@@ -473,7 +523,7 @@ pub(crate) async fn handle_rx_frame(
                         && adj.peer_id != et.origin
                         && peer_supports_multi_transport(ctx.lsa_db, adj.peer_id)
                     {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd).await;
+                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
                     }
                 }
             }
