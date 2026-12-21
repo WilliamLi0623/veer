@@ -29,41 +29,69 @@ struct SsTable {
     parent: Vec<usize>,
 }
 
+/// Traces back the minimum-cost **simple** (loop-free) path across `k in 1..=max_hops`.
+/// Skipping non-simple walks prevents sub-millisecond asynchronous sampling noise (e.g. a
+/// `-0.3 ms` intra-region 2-cycle under cloud VM CPU steal, below the `-1.0 ms` negative-cycle
+/// freeze threshold) from poisoning `best_k` and falsely marking policies `degraded = true`.
+fn extract_best_simple_hops(
+    nodes: &[NodeId],
+    n: usize,
+    max_hops: usize,
+    dst_idx: usize,
+    best_dist: &[f64],
+    parent: &[usize],
+) -> Option<Vec<NodeId>> {
+    let mut cands: Vec<(f64, usize)> = Vec::with_capacity(max_hops);
+    for k in 1..=max_hops {
+        let c = best_dist[k * n + dst_idx];
+        if c.is_finite() {
+            cands.push((c, k));
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, k) in cands {
+        let mut cur_k = k;
+        let mut cur = dst_idx;
+        let mut hops = Vec::with_capacity(cur_k + 1);
+        hops.push(nodes[cur]);
+        let mut simple = true;
+        while cur_k > 0 {
+            let prev = parent[cur_k * n + cur];
+            if prev == usize::MAX {
+                simple = false;
+                break;
+            }
+            let pnode = nodes[prev];
+            if hops.contains(&pnode) {
+                simple = false;
+                break;
+            }
+            hops.push(pnode);
+            cur = prev;
+            cur_k -= 1;
+        }
+        if simple {
+            hops.reverse();
+            return Some(hops);
+        }
+    }
+    None
+}
+
 impl SsTable {
     fn extract_hops(&self, dg: &DenseGraph, dst: NodeId) -> Option<Vec<NodeId>> {
         let dst_idx = dg.idx(dst)?;
         if dst_idx == self.src_idx {
             return None;
         }
-        let n = self.n;
-        let mut best_k = None;
-        let mut best_cost = f64::INFINITY;
-        for k in 1..=self.max_hops {
-            let c = self.best_dist[k * n + dst_idx];
-            if c < best_cost {
-                best_cost = c;
-                best_k = Some(k);
-            }
-        }
-        let mut cur_k = best_k?;
-        let mut cur = dst_idx;
-        let mut hops = Vec::with_capacity(cur_k + 1);
-        hops.push(dg.nodes[cur]);
-        while cur_k > 0 {
-            let prev = self.parent[cur_k * n + cur];
-            if prev == usize::MAX {
-                return None;
-            }
-            let pnode = dg.nodes[prev];
-            if hops.contains(&pnode) {
-                return None;
-            }
-            hops.push(pnode);
-            cur = prev;
-            cur_k -= 1;
-        }
-        hops.reverse();
-        Some(hops)
+        extract_best_simple_hops(
+            &dg.nodes,
+            self.n,
+            self.max_hops,
+            dst_idx,
+            &self.best_dist,
+            &self.parent,
+        )
     }
 }
 
@@ -280,33 +308,7 @@ fn bellman_ford_cost(
         }
     }
 
-    let mut best_k = None;
-    let mut best_cost = f64::INFINITY;
-    for k in 1..=max_hops {
-        let c = best_dist[k * n + d_i];
-        if c < best_cost {
-            best_cost = c;
-            best_k = Some(k);
-        }
-    }
-    let mut cur_k = best_k?;
-    let mut cur = d_i;
-    let mut hops = Vec::with_capacity(cur_k + 1);
-    hops.push(nodes[cur]);
-    while cur_k > 0 {
-        let prev = parent[cur_k * n + cur];
-        if prev == usize::MAX {
-            return None;
-        }
-        let pnode = nodes[prev];
-        if hops.contains(&pnode) {
-            return None;
-        }
-        hops.push(pnode);
-        cur = prev;
-        cur_k -= 1;
-    }
-    hops.reverse();
+    let hops = extract_best_simple_hops(&nodes, n, max_hops, d_i, &best_dist, &parent)?;
     graph.summarize_path(&hops)
 }
 
@@ -426,33 +428,7 @@ fn two_phase_widest(
             }
         }
     }
-    let mut best_k = None;
-    let mut best_cost = f64::INFINITY;
-    for k in 1..=max_hops {
-        let c = best_d[k * n + d_i];
-        if c < best_cost {
-            best_cost = c;
-            best_k = Some(k);
-        }
-    }
-    let mut cur_k = best_k?;
-    let mut cur = d_i;
-    let mut hops = Vec::with_capacity(cur_k + 1);
-    hops.push(dg.nodes[cur]);
-    while cur_k > 0 {
-        let prev = parent[cur_k * n + cur];
-        if prev == usize::MAX {
-            return None;
-        }
-        let pnode = dg.nodes[prev];
-        if hops.contains(&pnode) {
-            return None;
-        }
-        hops.push(pnode);
-        cur = prev;
-        cur_k -= 1;
-    }
-    hops.reverse();
+    let hops = extract_best_simple_hops(&dg.nodes, n, max_hops, d_i, &best_d, &parent)?;
     graph.summarize_path(&hops)
 }
 
@@ -1019,5 +995,37 @@ mod tests {
         assert_eq!(pair.primary.hops, vec![n(1), n(2), n(4)]);
         let bk = pair.backup.expect("expected hop-bounded disjoint backup [1, 7, 4]");
         assert_eq!(bk.hops, vec![n(1), n(7), n(4)]);
+    }
+
+    #[test]
+    fn sub_ms_negative_2cycle_still_extracts_simple_path_without_degrading() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut g = TopologyGraph::new();
+        // Intra-region sub-ms pair (2 <-> 3) whose reciprocal sum is slightly negative (-0.25 ms),
+        // above gauge.rs's -1.0 ms hard-cycle cutoff.
+        g.insert_edge(n(1), n(2), mk(0.30, 1000.0, 0.0));
+        g.insert_edge(n(2), n(3), mk(-0.15, 1000.0, 0.0));
+        g.insert_edge(n(3), n(2), mk(-0.10, 1000.0, 0.0));
+        g.insert_edge(n(2), n(4), mk(10.0, 1000.0, 0.0));
+        g.insert_edge(n(3), n(4), mk(12.0, 1000.0, 0.0));
+
+        // Both cached single-source and uncached solvers must extract the simple path [1, 2, 4]
+        // instead of selecting a looping walk [1, 2, 3, 2, 4] and returning None (degraded).
+        let (p, degraded) = solve_color10_with_fallback(&g, n(1), n(4), 5, 0.02, true)
+            .expect("must extract simple path despite sub-ms negative 2-cycle");
+        assert!(!degraded, "must not mark path degraded when simple path exists");
+        assert_eq!(p.hops, vec![n(1), n(2), n(4)]);
+
+        let dg = g.to_dense();
+        let mut cache = SingleSourceCache::new();
+        let (p_cached, deg_cached) = solve_color10_cached(&g, &dg, &mut cache, n(1), n(4), 5, 0.02, true)
+            .expect("cached solver must also extract simple path");
+        assert!(!deg_cached);
+        assert_eq!(p_cached.hops, vec![n(1), n(2), n(4)]);
+
+        let w = solve_color20_widest_path(&g, n(1), n(4), 5, Some(100.0), 0.02, false)
+            .expect("color20 widest-path must also extract simple path");
+        assert!(!w.degraded);
+        assert_eq!(w.path.hops, vec![n(1), n(2), n(4)]);
     }
 }

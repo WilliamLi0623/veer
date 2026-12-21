@@ -18,7 +18,7 @@
 
 **veer** 是一个用纯 Rust 编写的小巧 Linux 守护进程：感知节点之间**每个方向**的时延、丢包与带宽变化，在头端本地算路，并直接写入 Linux 原生 Segment Routing 数据面（SRv6 或 SR-MPLS）。
 
-无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.27 MiB` `x86_64` / `~1.82 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.5 MiB`）与 `veerctl`（`~1.37 MiB` `x86_64` / `~1.14 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.8 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
+无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.35 MiB` `x86_64` / `~1.88 MiB` `aarch64`，`x86_64` CI 门禁 `< 2.5 MiB`）与 `veerctl`（`~1.44 MiB` `x86_64` / `~1.19 MiB` `aarch64`，`x86_64` CI 门禁 `< 1.8 MiB`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
 
 ## 为什么做它
 
@@ -121,7 +121,8 @@ flowchart LR
 - **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回，并在 Linux `6.12 LTS` 与 `7.0` 双轨真实内核 T2 CI 中端到端自动验证（见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积**：`veerd` `~2.27 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.82 MiB`（`aarch64`），`veerctl` `~1.37 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`）/ `~1.14 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute`），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **极小静态体积**：`veerd` `~2.35 MiB`（`x86_64`，CI 门禁 `< 2.5 MiB`）/ `~1.88 MiB`（`aarch64`），`veerctl` `~1.44 MiB`（`x86_64`，CI 门禁 `< 1.8 MiB`）/ `~1.19 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`te-compute` 及离主循环 HTTP 渲染），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **控制面规模扩展、按需中继与流量预算估算（`v0.5.0`）**：默认启用按需中继 `relay_mode = "demand"`（`relay_rho = 2`），单侧零线缆协议改动即可把全互联 LSA 中继副本从 `d^2` 降至 `d*(1+rho)`（保持 `PROTOCOL_VERSION = 2` 向下兼容，可随时通过 `relay_mode = "blind"` 即时回退）；配合去量化丢包阈值与指数发包退避（`lsa_min_interval_ms = 2000`）、基于单调时钟静默窗口的洪泛库回收（`probe.max_nodes`、`probe.flood_evict_after_s`）、138 条恒定基数控制面指标、`veerctl estimate` 带宽/配额/余量建模，以及归档的 Linux `7.0.14` 多节点（最高 `N = 50`）规模基准（见 [`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v050-archived)）
 - **多传输邻接：IPv4/IPv6 双栈与 Multi-WAN 自动选路（`v0.4.0`）**：每个邻居可挂载最多 4 条预置 WireGuard 传输隧道（`[[probe.adjacencies.transports]]`，支持 `primary-only` / `failover`（主链路恢复后阻尼回切）/ `per-direction`）；通过参考传输隔离 Gauge + 精确无钟单向差值 `r_ab^k - r_ab^ref` 与主链路失效恒定差值拼接、静默黑洞感知控制面选路、能力位门控 `MsgType 9 (EdgeTransport)`（保持 `PROTOCOL_VERSION = 2` 向下兼容）、单调最小 MTU、`RTM_NEWNEXTHOP` 原子替换（`metric 512` `/48` 覆盖并保留/自愈 `proto 4` 基线），以及 `te_transport_*` / `/v1/graph.transports` / `/v1/plan.planned_transport_switches` 遥测，已在 Linux `6.12 LTS` 与 `7.0` 双内核端到端实测验证（`scripts/test-multi-transport-netns.sh`）
 - **分阶段安全执行模式（`v0.3.0`）**：`veerd --mode observe|simulate|apply`（或配置项 `execution_mode`；CLI 仅允许权限降级、进程期内不可变、严禁 HTTP API 提权）。`Observe` 保留探测、LSA 泛洪、gauge 与 S-BFD 反射器且零写入；`Simulate` 运行完整 CSPF 与类型隔离的 `ShadowPlanner`，通过 `GET /v1/plan` 与 `veerctl plan` 展示与内核路由表的差异，底层由 netlink + WireGuard 写防火墙双保险兜底（`te_write_blocked_total == 0` 不变量与 `te_execution_mode` 指标）
 - **部署前兼容性预检、配置生成、流量预算与校验（`v0.3.0+`）**：`veerctl init --out <path> [--netns <ns>]` 生成权限 `0600`、默认 `execution_mode = "observe"`、操作系统 CSPRNG 32 字节 PSK 的最小安全起手配置（拒绝覆盖已有文件，支持自动扫描 `wg-*` 并将 `wg-<peer>-<tx>` 自动分组为多传输邻接）；`veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]` 执行 14 项只读 / 临时匿名 netns 诊断（含 IPv6 rpfilter、WireGuard `AllowedIPs`、endpoint 地址族与 `scale_headroom` 规模余量 / 实时跳数直径检查；退出码 `0` PASS / `2` WARN / `1` FAIL，默认脱敏）；`veerctl estimate [--config <path> | --nodes N ...]` 在部署前估算含 WireGuard 封装的控制面带宽、月流量配额、Prometheus 序列数、内存与硬上限余量；`veerd --check-config [--json]` 原生校验配置，便于接入 `systemd` `ExecStartPre`
@@ -168,12 +169,12 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 
 ## 基准测试说明
 
-实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（145+ 单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test`、双轨真实内核 T2 CI（`Linux 6.12 LTS` + 托管 `ubuntu-latest`）、`bench/ab/run.sh` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列与线上 RSS）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)** 与 **[docs/evidence.md](docs/evidence.md)**（英文）。
+实验服务器**没有物理 10GbE 网卡**。仓库中的吞吐数据均来自单机闭环 `veth` 线束或单核 CPU 微基准，**不是**物理线速或 RFC 2544 NDR/PDR 结果。仓库可直接复现的检查包括 `cargo test --workspace --locked`（198+ 单测）、`cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert`（9 场景合成时钟评测：`12 / 222,240` 路由秒错误对比 `RTT/2` 的 `60,158`，另含 fast-attack 与 20 头端防振荡门禁）、`veerctl verify-k1 --self-test`、双轨真实内核 T2 CI（`Linux 6.12 LTS` + 托管 `ubuntu-latest`，含 `t2-scale-smoke`）、`scripts/bench-control-plane-scale.sh`（附归档 `v0.5.0` Linux `7.0.14` 原始数据于 `bench/scale/results/v0.5.0/`）、`bench/ab/run.sh` 及 `scripts/bench/bench-64b.sh`（需 Linux 及可选 VPP）；其余早期单次实验数据（`5/20/174/280.5 ms` 切换、`1.79 Gbps` 云链路吞吐、XDP/VPP Mpps、`12 ms` eBPF 热更新、`789` 条指标序列）为作者报告值，原始日志未随仓库归档。详见 **[docs/benchmarks.md](docs/benchmarks.md)** 与 **[docs/evidence.md](docs/evidence.md)**（英文）。
 
 ## 文档导航
 
 - [交互式官网与模拟器](https://williamli0623.github.io/veer/) · [多发行版签名包源](https://williamli0623.github.io/veer/packages/)
-- [验证与 A/B 证据清单（`v0.4.0`，英文）](docs/evidence.md) · [多节点长稳 Soak 测试方法（英文）](docs/soak-methodology.md)
+- [验证与 A/B 证据清单（`v0.5.0`，英文）](docs/evidence.md) · [多节点长稳 Soak 测试方法（英文）](docs/soak-methodology.md)
 - [测量模型与规范固定（英文）](docs/measurement.md)
 - [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（英文）](docs/flex-algo-tilfa.md)
 - [基准测试与切换耗时拆解（英文）](docs/benchmarks.md) · [预注册 A/B 故障矩阵（`eval/ab/matrix.toml`）](eval/ab/matrix.toml)

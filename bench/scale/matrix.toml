@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Pre-registered control-plane scalability benchmark matrix (v0.5.0).
+# See docs/plans/v0.5.0.md Section 3.5 for topology, methodology, and gates G1-G11.
+
+[defaults]
+probe_interval_ms = 100
+mtu_interval_s = 60
+lsa_full_refresh_s = 4
+lsa_ttl_s = 10
+lsa_min_interval_ms = 2000
+relay_rho = 2
+netem_delay_ms = 5
+
+# ---------------------------------------------------------------------------
+# CI T2 Hosted Smoke Cells (t2-scale-smoke) & Linux 6.12 LTS Guest Cells
+# ---------------------------------------------------------------------------
+[[cells]]
+id = "S-N4-blind-L0.5"
+suite = ["ci-smoke", "612-smoke", "standalone"]
+topology = "hub"
+nodes = 4
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "S-N4-demand-L0.5"
+suite = ["ci-smoke", "612-smoke", "standalone"]
+topology = "hub"
+nodes = 4
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "S-N10-blind-L0.5"
+suite = ["ci-smoke", "standalone"]
+topology = "hub"
+nodes = 10
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "S-N10-demand-L0.5"
+suite = ["ci-smoke", "standalone"]
+topology = "hub"
+nodes = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "C-N10-blind"
+suite = ["ci-smoke", "standalone"]
+topology = "cut"
+nodes = 10
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.0
+warm_s = 20
+measure_s = 35
+cut_duration_s = 20
+local_edges_only = false
+
+[[cells]]
+id = "C-N10-demand"
+suite = ["ci-smoke", "standalone"]
+topology = "cut"
+nodes = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 20
+measure_s = 35
+cut_duration_s = 20
+local_edges_only = false
+
+# ---------------------------------------------------------------------------
+# Standalone Multi-Node Scale Matrix (8+ vCPU, 16+ GiB RAM)
+# ---------------------------------------------------------------------------
+[[cells]]
+id = "S-N10-blind-L0"
+suite = ["standalone"]
+topology = "hub"
+nodes = 10
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N10-demand-L0"
+suite = ["standalone"]
+topology = "hub"
+nodes = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N20-blind-L0"
+suite = ["standalone"]
+topology = "hub"
+nodes = 20
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N20-demand-L0"
+suite = ["standalone"]
+topology = "hub"
+nodes = 20
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N20-blind-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 20
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N20-demand-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 20
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 60
+local_edges_only = false
+
+[[cells]]
+id = "S-N32-blind-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 32
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 30
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "S-N32-demand-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 32
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 30
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "S-N50-demand-L0"
+suite = ["standalone"]
+topology = "hub"
+nodes = 50
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 35
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "S-N50-blind-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 50
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 35
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "S-N50-demand-L0.5"
+suite = ["standalone"]
+topology = "hub"
+nodes = 50
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 35
+measure_s = 60
+local_edges_only = true
+
+[[cells]]
+id = "C-N20-blind"
+suite = ["standalone"]
+topology = "cut"
+nodes = 20
+transports = 1
+relay_mode = "blind"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 35
+cut_duration_s = 20
+local_edges_only = false
+
+[[cells]]
+id = "C-N20-demand"
+suite = ["standalone"]
+topology = "cut"
+nodes = 20
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 35
+cut_duration_s = 20
+local_edges_only = false
+
+[[cells]]
+id = "P-N10-T2-blind-L0.5"
+suite = ["standalone"]
+topology = "per-pair"
+nodes = 10
+transports = 2
+relay_mode = "blind"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "P-N10-T2-demand-L0.5"
+suite = ["standalone"]
+topology = "per-pair"
+nodes = 10
+transports = 2
+relay_mode = "demand"
+loss_pct = 0.5
+warm_s = 25
+measure_s = 45
+local_edges_only = false
+
+[[cells]]
+id = "W-N4"
+suite = ["standalone"]
+topology = "wireguard"
+nodes = 4
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 25
+measure_s = 45
+local_edges_only = false

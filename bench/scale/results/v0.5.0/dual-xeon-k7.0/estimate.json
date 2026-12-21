@@ -1,0 +1,1159 @@
+{
+  "C-N10-blind": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 90.0,
+        "inner_bps": 72000.0,
+        "wire_bps": 123840.0,
+        "monthly_gb": 40.12416
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.3,
+        "inner_bps": 1790.4,
+        "wire_bps": 1948.8,
+        "monthly_gb": 0.6314112000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 20.25,
+        "inner_bps": 98496.0,
+        "wire_bps": 108216.0,
+        "monthly_gb": 35.061984
+      }
+    ],
+    "totals": {
+      "inner_bps": 172286.4,
+      "wire_bps": 234004.8,
+      "monthly_tx_gb": 75.8175552,
+      "blind_wire_bps": 234004.8,
+      "blind_monthly_tx_gb": 75.8175552,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1323,
+    "state_bytes": 104472,
+    "headroom": []
+  },
+  "C-N10-demand": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 90.0,
+        "inner_bps": 72000.0,
+        "wire_bps": 123840.0,
+        "monthly_gb": 40.12416
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.3,
+        "inner_bps": 1790.4,
+        "wire_bps": 1948.8,
+        "monthly_gb": 0.6314112000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 6.75,
+        "inner_bps": 32832.0,
+        "wire_bps": 36072.0,
+        "monthly_gb": 11.687328
+      }
+    ],
+    "totals": {
+      "inner_bps": 106622.4,
+      "wire_bps": 161860.8,
+      "monthly_tx_gb": 52.4428992,
+      "blind_wire_bps": 234004.8,
+      "blind_monthly_tx_gb": 75.8175552,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1323,
+    "state_bytes": 104472,
+    "headroom": []
+  },
+  "C-N20-blind": {
+    "inputs": {
+      "nodes": 20,
+      "degree": 19,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 19"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 190.0,
+        "inner_bps": 152000.0,
+        "wire_bps": 261440.0,
+        "monthly_gb": 84.70656000000001
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6333333333333333,
+        "inner_bps": 3779.733333333333,
+        "wire_bps": 4114.133333333333,
+        "monthly_gb": 1.3329792
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 180.5,
+        "inner_bps": 921272.0,
+        "wire_bps": 1022352.0,
+        "monthly_gb": 331.242048
+      }
+    ],
+    "totals": {
+      "inner_bps": 1077051.7333333334,
+      "wire_bps": 1287906.1333333333,
+      "monthly_tx_gb": 417.2815872,
+      "blind_wire_bps": 1287906.1333333333,
+      "blind_monthly_tx_gb": 417.2815872,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 4843,
+    "state_bytes": 443232,
+    "headroom": [
+      {
+        "id": "L10",
+        "severity": "warn",
+        "detail": "relay_mode = \"blind\" at degree 19 produces O(d^2) relay amplification",
+        "remediation": "Use relay_mode = \"demand\" with relay_rho = 2"
+      }
+    ]
+  },
+  "C-N20-demand": {
+    "inputs": {
+      "nodes": 20,
+      "degree": 19,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 19"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 190.0,
+        "inner_bps": 152000.0,
+        "wire_bps": 261440.0,
+        "monthly_gb": 84.70656000000001
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6333333333333333,
+        "inner_bps": 3779.733333333333,
+        "wire_bps": 4114.133333333333,
+        "monthly_gb": 1.3329792
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 28.5,
+        "inner_bps": 145464.0,
+        "wire_bps": 161424.0,
+        "monthly_gb": 52.301376000000005
+      }
+    ],
+    "totals": {
+      "inner_bps": 301243.73333333334,
+      "wire_bps": 426978.13333333336,
+      "monthly_tx_gb": 138.3409152,
+      "blind_wire_bps": 1287906.1333333333,
+      "blind_monthly_tx_gb": 417.2815872,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 4843,
+    "state_bytes": 443232,
+    "headroom": []
+  },
+  "P-N10-T2-blind-L0.5": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 2.0,
+      "multi_transport_adjs": 9,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 180.0,
+        "inner_bps": 144000.0,
+        "wire_bps": 247680.0,
+        "monthly_gb": 80.24832
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6,
+        "inner_bps": 3580.8,
+        "wire_bps": 3897.6,
+        "monthly_gb": 1.2628224000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 20.25,
+        "inner_bps": 98496.0,
+        "wire_bps": 108216.0,
+        "monthly_gb": 35.061984
+      },
+      {
+        "kind": "edge_transport",
+        "pps": 20.25,
+        "inner_bps": 98496.0,
+        "wire_bps": 108216.0,
+        "monthly_gb": 35.061984
+      }
+    ],
+    "totals": {
+      "inner_bps": 344572.8,
+      "wire_bps": 468009.6,
+      "monthly_tx_gb": 151.6351104,
+      "blind_wire_bps": 468009.6,
+      "blind_monthly_tx_gb": 151.6351104,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1458,
+    "state_bytes": 126342,
+    "headroom": []
+  },
+  "P-N10-T2-demand-L0.5": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 2.0,
+      "multi_transport_adjs": 9,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 180.0,
+        "inner_bps": 144000.0,
+        "wire_bps": 247680.0,
+        "monthly_gb": 80.24832
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6,
+        "inner_bps": 3580.8,
+        "wire_bps": 3897.6,
+        "monthly_gb": 1.2628224000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 6.75,
+        "inner_bps": 32832.0,
+        "wire_bps": 36072.0,
+        "monthly_gb": 11.687328
+      },
+      {
+        "kind": "edge_transport",
+        "pps": 6.75,
+        "inner_bps": 32832.0,
+        "wire_bps": 36072.0,
+        "monthly_gb": 11.687328
+      }
+    ],
+    "totals": {
+      "inner_bps": 213244.8,
+      "wire_bps": 323721.6,
+      "monthly_tx_gb": 104.8857984,
+      "blind_wire_bps": 468009.6,
+      "blind_monthly_tx_gb": 151.6351104,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1458,
+    "state_bytes": 126342,
+    "headroom": []
+  },
+  "S-N10-blind-L0.5": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 90.0,
+        "inner_bps": 72000.0,
+        "wire_bps": 123840.0,
+        "monthly_gb": 40.12416
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.3,
+        "inner_bps": 1790.4,
+        "wire_bps": 1948.8,
+        "monthly_gb": 0.6314112000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 20.25,
+        "inner_bps": 98496.0,
+        "wire_bps": 108216.0,
+        "monthly_gb": 35.061984
+      }
+    ],
+    "totals": {
+      "inner_bps": 172286.4,
+      "wire_bps": 234004.8,
+      "monthly_tx_gb": 75.8175552,
+      "blind_wire_bps": 234004.8,
+      "blind_monthly_tx_gb": 75.8175552,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1323,
+    "state_bytes": 104472,
+    "headroom": []
+  },
+  "S-N10-demand-L0.5": {
+    "inputs": {
+      "nodes": 10,
+      "degree": 9,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 9"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 90.0,
+        "inner_bps": 72000.0,
+        "wire_bps": 123840.0,
+        "monthly_gb": 40.12416
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.3,
+        "inner_bps": 1790.4,
+        "wire_bps": 1948.8,
+        "monthly_gb": 0.6314112000000001
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 6.75,
+        "inner_bps": 32832.0,
+        "wire_bps": 36072.0,
+        "monthly_gb": 11.687328
+      }
+    ],
+    "totals": {
+      "inner_bps": 106622.4,
+      "wire_bps": 161860.8,
+      "monthly_tx_gb": 52.4428992,
+      "blind_wire_bps": 234004.8,
+      "blind_monthly_tx_gb": 75.8175552,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1323,
+    "state_bytes": 104472,
+    "headroom": []
+  },
+  "S-N20-blind-L0.5": {
+    "inputs": {
+      "nodes": 20,
+      "degree": 19,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 19"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 190.0,
+        "inner_bps": 152000.0,
+        "wire_bps": 261440.0,
+        "monthly_gb": 84.70656000000001
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6333333333333333,
+        "inner_bps": 3779.733333333333,
+        "wire_bps": 4114.133333333333,
+        "monthly_gb": 1.3329792
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 180.5,
+        "inner_bps": 921272.0,
+        "wire_bps": 1022352.0,
+        "monthly_gb": 331.242048
+      }
+    ],
+    "totals": {
+      "inner_bps": 1077051.7333333334,
+      "wire_bps": 1287906.1333333333,
+      "monthly_tx_gb": 417.2815872,
+      "blind_wire_bps": 1287906.1333333333,
+      "blind_monthly_tx_gb": 417.2815872,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 4843,
+    "state_bytes": 443232,
+    "headroom": [
+      {
+        "id": "L10",
+        "severity": "warn",
+        "detail": "relay_mode = \"blind\" at degree 19 produces O(d^2) relay amplification",
+        "remediation": "Use relay_mode = \"demand\" with relay_rho = 2"
+      }
+    ]
+  },
+  "S-N20-demand-L0.5": {
+    "inputs": {
+      "nodes": 20,
+      "degree": 19,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 19"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 190.0,
+        "inner_bps": 152000.0,
+        "wire_bps": 261440.0,
+        "monthly_gb": 84.70656000000001
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.6333333333333333,
+        "inner_bps": 3779.733333333333,
+        "wire_bps": 4114.133333333333,
+        "monthly_gb": 1.3329792
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 28.5,
+        "inner_bps": 145464.0,
+        "wire_bps": 161424.0,
+        "monthly_gb": 52.301376000000005
+      }
+    ],
+    "totals": {
+      "inner_bps": 301243.73333333334,
+      "wire_bps": 426978.13333333336,
+      "monthly_tx_gb": 138.3409152,
+      "blind_wire_bps": 1287906.1333333333,
+      "blind_monthly_tx_gb": 417.2815872,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 4843,
+    "state_bytes": 443232,
+    "headroom": []
+  },
+  "S-N32-blind-L0.5": {
+    "inputs": {
+      "nodes": 32,
+      "degree": 31,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": true,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 31"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 310.0,
+        "inner_bps": 248000.0,
+        "wire_bps": 426560.0,
+        "monthly_gb": 138.20544
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 1.0333333333333334,
+        "inner_bps": 6166.933333333333,
+        "wire_bps": 6712.533333333334,
+        "monthly_gb": 2.1748608000000003
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 481.03388888888884,
+        "inner_bps": 3840574.5688888887,
+        "wire_bps": 4109953.5466666664,
+        "monthly_gb": 1331.6249491199999
+      }
+    ],
+    "totals": {
+      "inner_bps": 4094741.502222222,
+      "wire_bps": 4543226.08,
+      "monthly_tx_gb": 1472.00524992,
+      "blind_wire_bps": 4543226.08,
+      "blind_monthly_tx_gb": 1472.00524992,
+      "lsa_orig_hz": 0.25027777777777777
+    },
+    "prometheus_series": 1075,
+    "state_bytes": 545352,
+    "headroom": [
+      {
+        "id": "L10",
+        "severity": "warn",
+        "detail": "relay_mode = \"blind\" at degree 31 produces O(d^2) relay amplification",
+        "remediation": "Use relay_mode = \"demand\" with relay_rho = 2"
+      }
+    ]
+  },
+  "S-N32-demand-L0.5": {
+    "inputs": {
+      "nodes": 32,
+      "degree": 31,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": true,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 31"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 310.0,
+        "inner_bps": 248000.0,
+        "wire_bps": 426560.0,
+        "monthly_gb": 138.20544
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 1.0333333333333334,
+        "inner_bps": 6166.933333333333,
+        "wire_bps": 6712.533333333334,
+        "monthly_gb": 2.1748608000000003
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 46.55166666666666,
+        "inner_bps": 371668.50666666665,
+        "wire_bps": 397737.44,
+        "monthly_gb": 128.86693056000001
+      }
+    ],
+    "totals": {
+      "inner_bps": 625835.44,
+      "wire_bps": 831009.9733333334,
+      "monthly_tx_gb": 269.24723136000006,
+      "blind_wire_bps": 4543226.08,
+      "blind_monthly_tx_gb": 1472.00524992,
+      "lsa_orig_hz": 0.25027777777777777
+    },
+    "prometheus_series": 1075,
+    "state_bytes": 545352,
+    "headroom": []
+  },
+  "S-N4-blind-L0.5": {
+    "inputs": {
+      "nodes": 4,
+      "degree": 3,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "blind",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 3"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 30.0,
+        "inner_bps": 24000.0,
+        "wire_bps": 41280.0,
+        "monthly_gb": 13.37472
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.1,
+        "inner_bps": 596.8,
+        "wire_bps": 649.6,
+        "monthly_gb": 0.21047040000000003
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 2.25,
+        "inner_bps": 4464.0,
+        "wire_bps": 5688.0,
+        "monthly_gb": 1.842912
+      }
+    ],
+    "totals": {
+      "inner_bps": 29060.8,
+      "wire_bps": 47617.6,
+      "monthly_tx_gb": 15.4281024,
+      "blind_wire_bps": 47617.6,
+      "blind_monthly_tx_gb": 15.4281024,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 363,
+    "state_bytes": 13728,
+    "headroom": []
+  },
+  "S-N4-demand-L0.5": {
+    "inputs": {
+      "nodes": 4,
+      "degree": 3,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 3"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 30.0,
+        "inner_bps": 24000.0,
+        "wire_bps": 41280.0,
+        "monthly_gb": 13.37472
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.1,
+        "inner_bps": 596.8,
+        "wire_bps": 649.6,
+        "monthly_gb": 0.21047040000000003
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 2.25,
+        "inner_bps": 4464.0,
+        "wire_bps": 5688.0,
+        "monthly_gb": 1.842912
+      }
+    ],
+    "totals": {
+      "inner_bps": 29060.8,
+      "wire_bps": 47617.6,
+      "monthly_tx_gb": 15.4281024,
+      "blind_wire_bps": 47617.6,
+      "blind_monthly_tx_gb": 15.4281024,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 363,
+    "state_bytes": 13728,
+    "headroom": []
+  },
+  "S-N50-demand-L0": {
+    "inputs": {
+      "nodes": 50,
+      "degree": 49,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": true,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 49"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 490.0,
+        "inner_bps": 392000.0,
+        "wire_bps": 674240.0,
+        "monthly_gb": 218.45376000000002
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 1.6333333333333333,
+        "inner_bps": 9747.733333333334,
+        "wire_bps": 10610.133333333333,
+        "monthly_gb": 3.4376832
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 147.0,
+        "inner_bps": 944328.0,
+        "wire_bps": 1025472.0,
+        "monthly_gb": 332.252928
+      }
+    ],
+    "totals": {
+      "inner_bps": 1346075.7333333334,
+      "wire_bps": 1710322.1333333333,
+      "monthly_tx_gb": 554.1443712,
+      "blind_wire_bps": 17434226.133333333,
+      "blind_monthly_tx_gb": 5648.6892672,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 1579,
+    "state_bytes": 1313592,
+    "headroom": []
+  },
+  "S-N50-demand-L0.5": {
+    "inputs": {
+      "nodes": 50,
+      "degree": 49,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.005,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": true,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 49"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 490.0,
+        "inner_bps": 392000.0,
+        "wire_bps": 674240.0,
+        "monthly_gb": 218.45376000000002
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 1.6333333333333333,
+        "inner_bps": 9747.733333333334,
+        "wire_bps": 10610.133333333333,
+        "monthly_gb": 3.4376832
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 147.16333333333333,
+        "inner_bps": 945377.2533333333,
+        "wire_bps": 1026611.4133333333,
+        "monthly_gb": 332.62209792
+      }
+    ],
+    "totals": {
+      "inner_bps": 1347124.9866666666,
+      "wire_bps": 1711461.5466666666,
+      "monthly_tx_gb": 554.51354112,
+      "blind_wire_bps": 17452836.55111111,
+      "blind_monthly_tx_gb": 5654.71904256,
+      "lsa_orig_hz": 0.25027777777777777
+    },
+    "prometheus_series": 1579,
+    "state_bytes": 1313592,
+    "headroom": []
+  },
+  "W-N4": {
+    "inputs": {
+      "nodes": 4,
+      "degree": 3,
+      "transports_per_adj": 1.0,
+      "multi_transport_adjs": 0,
+      "transports_on_multi_adj": 2,
+      "underlay": "ipv4",
+      "relay_mode": "demand",
+      "rho": 2,
+      "origination": "v05",
+      "lsa_min_interval_ms": 2000,
+      "lsa_refresh_s": 4,
+      "probe_interval_ms": 100,
+      "mtu_interval_s": 60,
+      "loss_rate": 0.0,
+      "unhealthy_frac": 0.0,
+      "flex_algos": 0,
+      "srlg_per_edge": 0,
+      "sbfd_policies": 0,
+      "avg_hops": 1.5,
+      "reply_hops": 1.5,
+      "dual_send_factor": 1.0,
+      "local_edges_only": false,
+      "month_days": 30.0,
+      "monthly_quota_gb": null,
+      "backend": "srv6-usid"
+    },
+    "assumptions": [
+      "assumed full mesh degree d = N - 1 = 3"
+    ],
+    "per_kind": [
+      {
+        "kind": "probe",
+        "pps": 30.0,
+        "inner_bps": 24000.0,
+        "wire_bps": 41280.0,
+        "monthly_gb": 13.37472
+      },
+      {
+        "kind": "mtu_probe",
+        "pps": 0.1,
+        "inner_bps": 596.8,
+        "wire_bps": 649.6,
+        "monthly_gb": 0.21047040000000003
+      },
+      {
+        "kind": "edge_lsa",
+        "pps": 2.25,
+        "inner_bps": 4464.0,
+        "wire_bps": 5688.0,
+        "monthly_gb": 1.842912
+      }
+    ],
+    "totals": {
+      "inner_bps": 29060.8,
+      "wire_bps": 47617.6,
+      "monthly_tx_gb": 15.4281024,
+      "blind_wire_bps": 47617.6,
+      "blind_monthly_tx_gb": 15.4281024,
+      "lsa_orig_hz": 0.25
+    },
+    "prometheus_series": 363,
+    "state_bytes": 13728,
+    "headroom": []
+  }
+}

@@ -398,128 +398,144 @@ impl LazyApiCache {
         self.snapshot = Arc::new(snap);
     }
 
+    #[cfg(test)]
+    fn get_sync(&mut self, ep: ApiEndpoint) -> Arc<str> {
+        match self.try_get_or_snapshot(ep) {
+            Ok(hit) => hit,
+            Err((gen_id, snap)) => {
+                let s = render_endpoint_sync(&snap, ep);
+                self.store_rendered(ep, gen_id, Arc::clone(&s));
+                s
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn get_metrics(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.metrics {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(render_metrics_only(&self.snapshot));
-        self.metrics = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
+        self.get_sync(ApiEndpoint::Metrics)
     }
 
-    pub fn get_graph(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.graph {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(render_graph_json(&self.snapshot.telemetry));
-        self.graph = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
-    }
-
-    pub fn get_geomap(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.geomap {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(build_geomap_json(
-            &self.snapshot.telemetry,
-            &self.snapshot.paths,
-            &self.snapshot.coords,
-        ));
-        self.geomap = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
-    }
-
-    pub fn get_paths(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.paths {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(
-            serde_json::to_string(&self.snapshot.paths).unwrap_or_else(|_| "[]".to_string()),
-        );
-        self.paths = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
-    }
-
-    pub fn get_events(&mut self) -> Arc<str> {
-        let eg = self.snapshot.events_gen;
-        if let Some((cg, ref s)) = self.events {
-            if cg == eg {
-                return Arc::clone(s);
-            }
-        }
-        let mut buf = String::new();
-        for ev in &self.snapshot.events {
-            if let Ok(line) = serde_json::to_string(ev) {
-                buf.push_str(&line);
-                buf.push('\n');
-            }
-        }
-        let s: Arc<str> = Arc::from(buf);
-        self.events = Some((eg, Arc::clone(&s)));
-        self.render_count += 1;
-        s
-    }
-
+    #[cfg(test)]
     pub fn get_flex(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.flex {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(
-            serde_json::to_string(&self.snapshot.flex_algos).unwrap_or_else(|_| "[]".to_string()),
-        );
-        self.flex = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
+        self.get_sync(ApiEndpoint::Flex)
     }
 
+    #[cfg(test)]
     pub fn get_wg(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.wg {
-            if cg == g {
-                return Arc::clone(s);
-            }
-        }
-        let s: Arc<str> = Arc::from(
-            serde_json::to_string(&self.snapshot.wg_peers).unwrap_or_else(|_| "[]".to_string()),
-        );
-        self.wg = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
+        self.get_sync(ApiEndpoint::Wg)
     }
 
+    #[cfg(test)]
     pub fn get_plan(&mut self) -> Arc<str> {
-        let g = self.snapshot.generation;
-        if let Some((cg, ref s)) = self.plan {
-            if cg == g {
-                return Arc::clone(s);
+        self.get_sync(ApiEndpoint::Plan)
+    }
+
+    /// Lock-free cache lookup helper for off-reactor rendering (returns `Ok(cached)` on hit,
+    /// or `Err((gen, Arc<ApiSnapshot>))` on miss so rendering happens outside the `RwLock`!).
+    pub fn try_get_or_snapshot(&self, ep: ApiEndpoint) -> Result<Arc<str>, (u64, Arc<ApiSnapshot>)> {
+        let target_gen = match ep {
+            ApiEndpoint::Events => self.snapshot.events_gen,
+            _ => self.snapshot.generation,
+        };
+        let slot = match ep {
+            ApiEndpoint::Metrics => &self.metrics,
+            ApiEndpoint::Graph => &self.graph,
+            ApiEndpoint::Geomap => &self.geomap,
+            ApiEndpoint::Paths => &self.paths,
+            ApiEndpoint::Events => &self.events,
+            ApiEndpoint::Flex => &self.flex,
+            ApiEndpoint::Wg => &self.wg,
+            ApiEndpoint::Plan => &self.plan,
+        };
+        if let Some((cg, ref s)) = *slot {
+            if cg == target_gen {
+                return Ok(Arc::clone(s));
             }
         }
-        let s: Arc<str> = Arc::from(
-            serde_json::to_string_pretty(&self.snapshot.plan).unwrap_or_else(|_| "{}".to_string()),
-        );
-        self.plan = Some((g, Arc::clone(&s)));
-        self.render_count += 1;
-        s
+        Err((target_gen, Arc::clone(&self.snapshot)))
     }
+
+    /// Stores an off-reactor rendered payload if the generation still matches.
+    pub fn store_rendered(&mut self, ep: ApiEndpoint, gen_id: u64, rendered: Arc<str>) {
+        let cur_gen = match ep {
+            ApiEndpoint::Events => self.snapshot.events_gen,
+            _ => self.snapshot.generation,
+        };
+        if cur_gen != gen_id {
+            return;
+        }
+        let slot = match ep {
+            ApiEndpoint::Metrics => &mut self.metrics,
+            ApiEndpoint::Graph => &mut self.graph,
+            ApiEndpoint::Geomap => &mut self.geomap,
+            ApiEndpoint::Paths => &mut self.paths,
+            ApiEndpoint::Events => &mut self.events,
+            ApiEndpoint::Flex => &mut self.flex,
+            ApiEndpoint::Wg => &mut self.wg,
+            ApiEndpoint::Plan => &mut self.plan,
+        };
+        *slot = Some((gen_id, rendered));
+        self.render_count += 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiEndpoint {
+    Metrics,
+    Graph,
+    Geomap,
+    Paths,
+    Events,
+    Flex,
+    Wg,
+    Plan,
+}
+
+fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint) -> Arc<str> {
+    match ep {
+        ApiEndpoint::Metrics => Arc::from(render_metrics_only(snap)),
+        ApiEndpoint::Graph => Arc::from(render_graph_json(&snap.telemetry)),
+        ApiEndpoint::Geomap => Arc::from(build_geomap_json(&snap.telemetry, &snap.paths, &snap.coords)),
+        ApiEndpoint::Paths => Arc::from(
+            serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
+        ),
+        ApiEndpoint::Events => {
+            let mut buf = String::new();
+            for ev in &snap.events {
+                if let Ok(line) = serde_json::to_string(ev) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            Arc::from(buf)
+        }
+        ApiEndpoint::Flex => Arc::from(
+            serde_json::to_string(&snap.flex_algos).unwrap_or_else(|_| "[]".to_string()),
+        ),
+        ApiEndpoint::Wg => Arc::from(
+            serde_json::to_string(&snap.wg_peers).unwrap_or_else(|_| "[]".to_string()),
+        ),
+        ApiEndpoint::Plan => Arc::from(
+            serde_json::to_string_pretty(&snap.plan).unwrap_or_else(|_| "{}".to_string()),
+        ),
+    }
+}
+
+/// Renders an API/Prometheus endpoint off the `current_thread` reactor and outside the `RwLock`
+/// write lock so heavy scrapes on CPU-throttled VMs never stall `sec_tick` or `probe_tick`.
+async fn get_rendered_offthread(cache: &Arc<RwLock<LazyApiCache>>, ep: ApiEndpoint) -> Arc<str> {
+    let (gen_id, snap) = match cache.read().unwrap_or_else(|e| e.into_inner()).try_get_or_snapshot(ep) {
+        Ok(hit) => return hit,
+        Err(miss) => miss,
+    };
+    let rendered = tokio::task::spawn_blocking(move || render_endpoint_sync(&snap, ep))
+        .await
+        .unwrap_or_else(|_| Arc::from(""));
+    cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .store_rendered(ep, gen_id, Arc::clone(&rendered));
+    rendered
 }
 
 #[derive(Serialize)]
@@ -1080,35 +1096,35 @@ pub async fn serve_agent_http(
             } else {
                 match (method.as_str(), path.as_str()) {
                     ("GET" | "HEAD", "/metrics") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_metrics();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Metrics).await;
                         ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_graph();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Graph).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_geomap();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Geomap).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_paths();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Paths).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/events") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_events();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Events).await;
                         ("200 OK", "application/x-ndjson", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/flex") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_flex();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Flex).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/wg") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_wg();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Wg).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("GET" | "HEAD", "/v1/plan") => {
-                        lazy_arc = c.write().unwrap_or_else(|e| e.into_inner()).get_plan();
+                        lazy_arc = get_rendered_offthread(&c, ApiEndpoint::Plan).await;
                         ("200 OK", "application/json", lazy_arc.as_ref())
                     }
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
@@ -1524,5 +1540,36 @@ mod tests {
                 "local_edges_only={local_only}: rendered {actual} != estimate {est}"
             );
         }
+    }
+
+    #[test]
+    fn offthread_cache_hit_miss_and_stale_generation_rejection() {
+        let mut cache = LazyApiCache::default();
+        let s1 = ApiSnapshot { events_gen: 7, ..Default::default() };
+        cache.publish(s1);
+
+        // First lookup misses and returns generation 1 + cloned Arc<ApiSnapshot>.
+        let (gen1, _snap1) = cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap_err();
+        assert_eq!(gen1, 1);
+
+        // Storing matching generation populates cache and increments render_count.
+        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::from("m_v1"));
+        assert_eq!(cache.render_count, 1);
+        assert_eq!(&*cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap(), "m_v1");
+
+        // Publish generation 2; old gen1 payload must be rejected by store_rendered.
+        let s2 = ApiSnapshot { events_gen: 7, ..Default::default() };
+        cache.publish(s2);
+        let (gen2, _snap2) = cache.try_get_or_snapshot(ApiEndpoint::Metrics).unwrap_err();
+        assert_eq!(gen2, 2);
+        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::from("stale_v1"));
+        assert_eq!(cache.render_count, 1);
+        assert!(cache.try_get_or_snapshot(ApiEndpoint::Metrics).is_err());
+
+        // Events endpoint tracks events_gen independently from generation.
+        let (eg, _) = cache.try_get_or_snapshot(ApiEndpoint::Events).unwrap_err();
+        assert_eq!(eg, 7);
+        cache.store_rendered(ApiEndpoint::Events, eg, Arc::from("ev_7"));
+        assert_eq!(&*cache.try_get_or_snapshot(ApiEndpoint::Events).unwrap(), "ev_7");
     }
 }
