@@ -549,13 +549,22 @@ async fn handle_fast_delay_triggers(
                 last_local_tx_entries,
                 active_outbound,
             );
+            let hard_down = crate::compute::collect_hard_down_peers(
+                cfg.probe.node_id,
+                &cfg.probe.adjacencies,
+                lsa_db,
+                prev_down_peers,
+                &BTreeMap::new(),
+                now_fi,
+                i64::MAX,
+            );
             let req = ComputeReq {
                 topology_gen,
                 stats_tick_gen,
                 now_ns: now_fi,
                 my_id: cfg.probe.node_id,
                 reset_nodes: std::mem::take(pending_reset_nodes),
-                admin_down: prev_down_peers.clone(),
+                admin_down: hard_down,
                 silent_down: silent_down_peers.clone(),
                 observations: fobs,
                 indep_rtts: frtts,
@@ -1461,6 +1470,8 @@ pub(crate) fn run_agent(
         let mut last_fast_compute_ns: u64 = 0;
         let mut prev_down_peers: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_down_peers: BTreeSet<NodeId> = BTreeSet::new();
+        let mut silent_since_ns: BTreeMap<NodeId, i64> = BTreeMap::new();
+        let mut plr_notified_silent: BTreeSet<NodeId> = BTreeSet::new();
         let mut probe_stall_grace_until_ns: i64 = 0;
         let mut nf_frozen = false;
 
@@ -1803,6 +1814,9 @@ pub(crate) fn run_agent(
                             last_sent_entries: &last_sent_entries,
                             incoming: &mut incoming,
                             silent_down_peers: &mut silent_down_peers,
+                            silent_since_ns: &mut silent_since_ns,
+                            plr_notified_silent: &mut plr_notified_silent,
+                            long_silent_thr_ns: probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000),
                             prev_down_peers: &prev_down_peers,
                             down_tx_ifaces: &down_tx_ifaces,
                             active_outbound: &active_outbound,
@@ -1885,31 +1899,57 @@ pub(crate) fn run_agent(
                         );
                     }
                     silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    silent_since_ns.retain(|pid, _| silent_down_peers.contains(pid));
+                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
+                    for &pid in &silent_down_peers {
+                        silent_since_ns.entry(pid).or_insert(now_i);
+                    }
+                    let long_silent_thr_ns = probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
+                    let hard_down = crate::compute::collect_hard_down_peers(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &prev_down_peers,
+                        &silent_since_ns,
+                        now_i,
+                        long_silent_thr_ns,
+                    );
+                    let uplink_congested = crate::compute::detect_local_uplink_congestion_live(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &incoming,
+                        |pid| tx_tracker.active_ref_tx(pid),
+                        &hard_down,
+                        &silent_down_peers,
+                        None,
+                    );
                     let newly_silent: Vec<NodeId> = silent_down_peers
                         .iter()
                         .copied()
                         .filter(|pid| !prev_silent.contains(pid))
                         .collect();
-                    if !newly_silent.is_empty() {
-                        let uplink_congested = crate::compute::detect_local_uplink_congestion_live(
-                            cfg.probe.node_id,
-                            &cfg.probe.adjacencies,
-                            &lsa_db,
-                            &incoming,
-                            &prev_down_peers,
-                            &silent_down_peers,
-                            None,
+                    // Opus W3 P1-3: Any silent peer that was deferred during congestion gets PLR
+                    // failover once congestion lifts OR once it crosses `long_silent_thr_ns`.
+                    let action_silent: Vec<NodeId> = silent_down_peers
+                        .iter()
+                        .copied()
+                        .filter(|pid| {
+                            !plr_notified_silent.contains(pid)
+                                && (!uplink_congested || hard_down.contains(pid))
+                        })
+                        .collect();
+                    if !newly_silent.is_empty() && uplink_congested && action_silent.is_empty() {
+                        eprintln!(
+                            "INFO suppressing fast_silent_probe_failover for {:?}: shared-fate local uplink congestion",
+                            newly_silent
                         );
-                        if uplink_congested {
-                            eprintln!(
-                                "INFO suppressing fast_silent_probe_failover for {:?}: shared-fate local uplink congestion",
-                                newly_silent
-                            );
-                        } else {
+                    } else if !action_silent.is_empty() {
                         topology_gen = topology_gen.wrapping_add(1);
-                        let mut all_down = prev_down_peers.clone();
+                        let mut all_down = hard_down.clone();
                         for pid in &silent_down_peers { all_down.insert(*pid); }
-                        for &pid in &newly_silent {
+                        for &pid in &action_silent {
+                            plr_notified_silent.insert(pid);
                             if let Some(ge) = last_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) {
                                 ge.link_down = true;
                             }
@@ -1917,7 +1957,7 @@ pub(crate) fn run_agent(
                         let pruned_graph = last_graph.clone();
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
-                            for &pid in &newly_silent {
+                            for &pid in &action_silent {
                                 flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
@@ -1934,7 +1974,7 @@ pub(crate) fn run_agent(
                         if !last_local_entries.is_empty() {
                             let now_u = now_i.max(0) as u64;
                             let mut should_send = false;
-                            for &pid in &newly_silent {
+                            for &pid in &action_silent {
                                 let d = urgent_lsa_damp.entry(pid).or_insert(UrgentLsaDamp { last_sent_ns: 0, backoff_s: 1 });
                                 let elapsed_s = now_u.saturating_sub(d.last_sent_ns) / 1_000_000_000;
                                 if d.last_sent_ns == 0 || elapsed_s >= d.backoff_s {
@@ -1946,7 +1986,7 @@ pub(crate) fn run_agent(
                             if should_send {
                                 let mut urgent = last_local_entries.clone();
                                 for e in &mut urgent {
-                                    if newly_silent.contains(&e.peer_id) {
+                                    if action_silent.contains(&e.peer_id) {
                                         e.flags |= LSA_FLAG_LINK_DOWN;
                                     }
                                 }
@@ -1966,7 +2006,6 @@ pub(crate) fn run_agent(
                                     Err(_) => lsa_encode_errors += 1,
                                 }
                             }
-                        }
                         }
                     }
                 }
@@ -1989,14 +2028,25 @@ pub(crate) fn run_agent(
                     }
                     last_graph = resp.graph;
                     last_solution = resp.solution;
+                    let now_resp_ns = mono_raw_ns();
+                    let long_silent_thr_ns = probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
+                    let hard_down_resp = crate::compute::collect_hard_down_peers(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &prev_down_peers,
+                        &silent_since_ns,
+                        now_resp_ns,
+                        long_silent_thr_ns,
+                    );
                     let effective_down = if resp.local_uplink_congested {
-                        prev_down_peers.clone()
+                        hard_down_resp
                     } else {
-                        let mut d = prev_down_peers.clone();
+                        let mut d = hard_down_resp;
                         for pid in &silent_down_peers { d.insert(*pid); }
                         d
                     };
-                    let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                    let mono_s = (now_resp_ns / 1_000_000_000).max(0) as u64;
                     let all_mtus_verified = cfg
                         .probe
                         .adjacencies
@@ -2230,6 +2280,9 @@ pub(crate) fn run_agent(
                         last_sent_entries: &last_sent_entries,
                         incoming: &mut incoming,
                         silent_down_peers: &mut silent_down_peers,
+                        silent_since_ns: &mut silent_since_ns,
+                        plr_notified_silent: &mut plr_notified_silent,
+                        long_silent_thr_ns: probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000),
                         prev_down_peers: &prev_down_peers,
                         down_tx_ifaces: &down_tx_ifaces,
                         active_outbound: &active_outbound,
@@ -2654,6 +2707,11 @@ pub(crate) fn run_agent(
                         st.tick_1s(now_ns);
                     }
                     silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    silent_since_ns.retain(|pid, _| silent_down_peers.contains(pid));
+                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
+                    for &pid in &silent_down_peers {
+                        silent_since_ns.entry(pid).or_insert(now_ns);
+                    }
                     let any_newly_down = silent_down_peers.iter().any(|pid| !prev_silent_sec.contains(pid));
                     let transport_snaps = tx_tracker.update_and_build_snapshots(
                         &cfg.probe.adjacencies,
@@ -2921,7 +2979,17 @@ pub(crate) fn run_agent(
                     );
 
                     let t_gauge_start = Instant::now();
-                    let mut all_down_now = prev_down_peers.clone();
+                    let long_silent_thr_ns = probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
+                    let hard_down_now = crate::compute::collect_hard_down_peers(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &prev_down_peers,
+                        &silent_since_ns,
+                        now_ns,
+                        long_silent_thr_ns,
+                    );
+                    let mut all_down_now = hard_down_now.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
                     let mut local_uplink_congested_now = false;
                     let mut sbfd_pri_failed_vec = vec![false; policies.len()];
@@ -2974,7 +3042,7 @@ pub(crate) fn run_agent(
                             now_ns,
                             my_id: cfg.probe.node_id,
                             reset_nodes: std::mem::take(&mut pending_reset_nodes),
-                            admin_down: prev_down_peers.clone(),
+                            admin_down: hard_down_now.clone(),
                             silent_down: silent_down_peers.clone(),
                             observations: obs_for_req,
                             indep_rtts: rtts_for_req,
@@ -3003,14 +3071,14 @@ pub(crate) fn run_agent(
                             crate::compute::detect_local_uplink_congestion_obs(
                                 &observations,
                                 cfg.probe.node_id,
-                                &prev_down_peers,
+                                &hard_down_now,
                                 &silent_down_peers,
                             );
                         solution = if local_uplink_congested_now {
                             let masked_obs = crate::compute::mask_local_congestion_down_obs(
                                 &observations,
                                 cfg.probe.node_id,
-                                &prev_down_peers,
+                                &hard_down_now,
                             );
                             solve_gauge_warm_at(&masked_obs, &indep_rtts, &mut inline_warm, now_ns)
                         } else {
@@ -3023,7 +3091,7 @@ pub(crate) fn run_agent(
                                 sol,
                                 &transport_adjustments,
                                 cfg.probe.node_id,
-                                &prev_down_peers,
+                                &hard_down_now,
                                 &silent_down_peers,
                                 local_uplink_congested_now,
                             )
@@ -3137,7 +3205,7 @@ pub(crate) fn run_agent(
                                     ObjectiveKind::FlexAlgo => (None, false),
                                 };
                                 let effective_down_now = if local_uplink_congested_now {
-                                    &prev_down_peers
+                                    &hard_down_now
                                 } else {
                                     &all_down_now
                                 };
@@ -3307,7 +3375,7 @@ pub(crate) fn run_agent(
 
                         // Compute candidate using fixed solvers (C1, M1, M2).
                         let effective_down_now = if local_uplink_congested_now {
-                            &prev_down_peers
+                            &hard_down_now
                         } else {
                             &all_down_now
                         };

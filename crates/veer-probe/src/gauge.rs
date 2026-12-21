@@ -698,6 +698,7 @@ pub fn solve_gauge_warm_at(
     // while catching every negative cycle with sum < -L * 0.5 ms (2-cycles < -1 ms, 3-cycles < -1.5 ms)
     // in 1..3 passes with O(N) per-pass parent-walk early exit.
     let mut min_shifted_w: i128 = i128::MAX;
+    let mut min_reduced_w: i128 = i128::MAX;
     let mut bf_edges: Vec<(usize, usize, i128, i128)> = Vec::with_capacity(bidir_obs.len());
     for (&k, &obs) in &bidir_obs {
         let si = node_idx[&k.src];
@@ -706,7 +707,11 @@ pub fn solve_gauge_warm_at(
             continue;
         }
         let w_raw = obs.raw_offset_ns as i128;
-        let w_shifted = w_raw - (potentials_ns[di] - potentials_ns[si]) + BF_SHIFT_DELTA_NS;
+        let w_red = w_raw - (potentials_ns[di] - potentials_ns[si]);
+        if w_red < min_reduced_w {
+            min_reduced_w = w_red;
+        }
+        let w_shifted = w_red + BF_SHIFT_DELTA_NS;
         if w_shifted < min_shifted_w {
             min_shifted_w = w_shifted;
         }
@@ -718,11 +723,49 @@ pub fn solve_gauge_warm_at(
         find_negative_cycles_shifted_bf(n, &nodes, &bf_edges, &mut negative_cycles)
     };
     warm.last_bf_passes = bf_passes;
-    let neg_bf_1ms = pair_neg_1ms || bf_found_1ms;
-    let neg_raw_detected = pair_neg_raw || bf_found_1ms;
 
-    // T1-6: Run short-cycle DFS immediately when negative cycle detected, topology changed, or every 10 ticks.
-    // Also covers (-1.5, -1.0] ms 3-cycles below the shifted BF 3-cycle shift of 1.5 ms.
+    // Opus W3 P2-3: Exact 3-cycle check covering `(-1.5, -1.0] ms` across ALL nodes (not capped by
+    // the 16-cycle display DFS). By pigeonhole, any 3-cycle with sum < -1.0 ms has at least one edge
+    // with reduced weight < -333_333 ns, so healthy graphs skip this in O(1).
+    let mut exact_3cyc_1ms = false;
+    if min_reduced_w < -333_333 {
+        let mut out_adj: Vec<Vec<(usize, i128)>> = vec![Vec::new(); n];
+        for &(si, di, w_raw, _) in &bf_edges {
+            out_adj[si].push((di, w_raw));
+        }
+        for &(u, v, w_uv, w_shifted) in &bf_edges {
+            let w_red = w_shifted - BF_SHIFT_DELTA_NS;
+            if w_red >= -333_333 {
+                continue;
+            }
+            for &(x, w_vx) in &out_adj[v] {
+                if x == u || x == v {
+                    continue;
+                }
+                if let Some(&(_, w_xu)) = out_adj[x].iter().find(|&&(dst, _)| dst == u) {
+                    if w_uv.saturating_add(w_vx).saturating_add(w_xu) < -1_000_000 {
+                        exact_3cyc_1ms = true;
+                        if negative_cycles.len() < MAX_REPORTED_NEG_CYCLES {
+                            let mut cyc = vec![nodes[u], nodes[v], nodes[x]];
+                            if let Some((min_pos, _)) =
+                                cyc.iter().enumerate().min_by_key(|&(_, nid)| nid)
+                            {
+                                cyc.rotate_left(min_pos);
+                            }
+                            if !negative_cycles.contains(&cyc) {
+                                negative_cycles.push(cyc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let neg_bf_1ms = pair_neg_1ms || bf_found_1ms || exact_3cyc_1ms;
+    let neg_raw_detected = pair_neg_raw || bf_found_1ms || exact_3cyc_1ms;
+
+    // T1-6: Run short-cycle display DFS immediately when negative cycle detected, topology changed, or every 10 ticks.
     let need_cycle_dfs = neg_raw_detected
         || topo_changed
         || warm.cached_cycles.is_empty()
@@ -1711,5 +1754,34 @@ mod tests {
         let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
         assert!(sol.negative_cycle_detected);
         assert_eq!(sol.negative_cycles.len(), 4, "must cap reported cycles at 4");
+    }
+
+    #[test]
+    fn exact_3cycle_check_catches_high_node_neg_1_2ms_cycle() {
+        // Opus W3 P2-3: 8-node full mesh where node 1 alone saturates the 16-cycle display DFS,
+        // and a real -1.2 ms 3-cycle sits strictly on high-ID nodes {6, 7, 8} (inside (-1.5, -1.0] ms).
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut obs = BTreeMap::new();
+        for u in 1u16..=8 {
+            for v in (u + 1)..=8 {
+                obs.insert(EdgeKey::new(n(u), n(v)), mk(10.0, 10.0));
+                obs.insert(EdgeKey::new(n(v), n(u)), mk(10.0, 10.0));
+            }
+        }
+        obs.insert(EdgeKey::new(n(6), n(7)), mk(-0.40, 10.0));
+        obs.insert(EdgeKey::new(n(7), n(6)), mk(20.0, 10.0));
+        obs.insert(EdgeKey::new(n(7), n(8)), mk(-0.40, 10.0));
+        obs.insert(EdgeKey::new(n(8), n(7)), mk(20.0, 10.0));
+        obs.insert(EdgeKey::new(n(8), n(6)), mk(-0.40, 10.0));
+        obs.insert(EdgeKey::new(n(6), n(8)), mk(20.0, 10.0));
+
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(sol.negative_cycle_detected, "must catch -1.2 ms 3-cycle on high nodes {{6,7,8}}");
+        assert!(
+            sol.negative_cycles.contains(&vec![n(6), n(7), n(8)]),
+            "expected [6, 7, 8] in negative_cycles, got {:?}",
+            sol.negative_cycles
+        );
     }
 }
