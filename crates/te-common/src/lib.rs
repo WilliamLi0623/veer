@@ -3,6 +3,7 @@ pub mod flex_algo;
 pub mod flood;
 pub mod limits;
 pub mod netns;
+pub mod origination;
 pub mod policy;
 pub mod scale;
 pub mod types;
@@ -15,6 +16,7 @@ pub use config::{
 };
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::{FloodAcceptOutcome, FloodDb};
+pub use origination::{OriginationDecision, OriginationLimiter, OriginationTrigger};
 pub use netns::{
     check_netns_identity, is_default_allowlisted_netns, is_reserved_netns_name, run_in_netns,
     validate_netns_name, NetnsHandle, NetnsIdentity, NetnsMode, NSFS_MAGIC,

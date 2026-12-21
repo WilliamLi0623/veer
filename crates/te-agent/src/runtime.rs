@@ -2,12 +2,12 @@
 use crate::api::{
     serve_agent_http, AgentExtraCounters, ApiSnapshot, ControlFrameKind, ControlPlaneCounters,
     ControlTxPath, EbpfMetricsSnapshot, FloodDbKind, FloodDbStat, LazyApiCache,
-    PolicyPathSnapshot, SbfdMetricsSnapshot, SecTickTimingsUs,
+    OriginationCounters, PolicyPathSnapshot, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
-    eval_path_excursion_ms, eval_path_in_graph, lsa_entries_changed, run_compute_job, ComputeReq,
-    ComputeResp, PolicyRuntime, SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle,
-    SbfdSessionPlan, UrgentLsaDamp,
+    classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph, run_compute_job, ComputeReq,
+    ComputeResp, LsaChangeClass, PolicyRuntime, SbfdFailoverNotice, SbfdPolicyBackupPlan,
+    SbfdSessionHandle, SbfdSessionPlan, UrgentLsaDamp,
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
@@ -30,8 +30,8 @@ use crate::sbfd::{
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
     build_outbound_candidates, peer_supports_multi_transport, residual_capacity_mbps,
-    EdgeTransportDb, PeerTransportSelector, TransportMeasurementTracker, TransportProposal,
-    TransportSelectorConfig,
+    EdgeTransportDb, EdgeTxChangeClass, PeerTransportSelector, TransportMeasurementTracker,
+    TransportProposal, TransportSelectorConfig,
 };
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -446,6 +446,8 @@ async fn handle_fast_delay_triggers(
     lsa_seq: &mut u64,
     lsa_encode_errors: &mut u64,
     ctrl_counters: &mut ControlPlaneCounters,
+    lsa_limiter: &mut te_common::OriginationLimiter,
+    orig_counters: &mut OriginationCounters,
 ) {
     if !fast_attack_triggered && !urgent_delay_lsa_rx {
         return;
@@ -466,6 +468,8 @@ async fn handle_fast_delay_triggers(
         *last_local_entries = fe.clone();
         *last_sent_entries = fe.clone();
         *lsa_seq += 1;
+        let _ = lsa_limiter.poll(now_fu / 1_000_000, te_common::OriginationTrigger::Exempt);
+        orig_counters.lsa_urgent_delay = orig_counters.lsa_urgent_delay.saturating_add(1);
         let mut all_d = prev_down_peers.clone();
         for pid in silent_down_peers { all_d.insert(*pid); }
         match encode_edge_lsa_fragments_with_caps(
@@ -1216,6 +1220,15 @@ pub(crate) fn run_agent(
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
+        let mut orig_counters = OriginationCounters::default();
+        let effective_lsa_refresh_ms = cfg
+            .lsa_full_refresh_s
+            .min((cfg.probe.lsa_ttl_s / 2).max(1))
+            .saturating_mul(1000);
+        let mut lsa_limiter =
+            te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, effective_lsa_refresh_ms);
+        let mut edge_tx_limiter =
+            te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, effective_lsa_refresh_ms);
         for adj in &cfg.probe.adjacencies {
             node_names.insert(adj.peer_id, adj.peer_name.clone());
             adj_map.insert(adj.peer_id, adj.clone());
@@ -1727,6 +1740,7 @@ pub(crate) fn run_agent(
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
+                        &mut lsa_limiter, &mut orig_counters,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
@@ -1816,6 +1830,8 @@ pub(crate) fn run_agent(
                                     }
                                 }
                                 lsa_seq += 1;
+                                let _ = lsa_limiter.poll(now_u / 1_000_000, te_common::OriginationTrigger::Exempt);
+                                orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
@@ -2115,6 +2131,7 @@ pub(crate) fn run_agent(
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
+                        &mut lsa_limiter, &mut orig_counters,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
@@ -2210,6 +2227,8 @@ pub(crate) fn run_agent(
                                     }
                                 }
                                 lsa_seq += 1;
+                                let _ = lsa_limiter.poll(now_u / 1_000_000, te_common::OriginationTrigger::Exempt);
+                                orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
@@ -2300,6 +2319,8 @@ pub(crate) fn run_agent(
                                     }
                                 }
                                 lsa_seq += 1;
+                                let _ = lsa_limiter.poll(now_u / 1_000_000, te_common::OriginationTrigger::Exempt);
+                                orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
                                         for wire in frags {
@@ -2613,30 +2634,60 @@ pub(crate) fn run_agent(
                     }
 
                     last_local_entries = local_entries.clone();
-                    // P2-3: Incremental fragmented LSA flooding (or full refresh every <= lsa_ttl_s / 2).
-                    let delta_changed = lsa_entries_changed(&last_sent_entries, &local_entries);
+                    // v0.5.0 PR 2: Origination rate-limiting + dequantized thresholds + urgent exemptions.
+                    let now_ms = now_ns.max(0) as u64 / 1_000_000;
+                    let lsa_change = classify_lsa_change(&last_sent_entries, &local_entries);
                     let effective_lsa_refresh_s = cfg.lsa_full_refresh_s.min((cfg.probe.lsa_ttl_s / 2).max(1));
                     let need_refresh = startup_ticks.saturating_sub(last_lsa_sec) >= effective_lsa_refresh_s;
-                    if !local_entries.is_empty() && (any_newly_down || delta_changed || need_refresh) {
-                        last_lsa_sec = startup_ticks;
-                        last_sent_entries = local_entries.clone();
-                        lsa_seq += 1;
-                        match encode_edge_lsa_fragments_with_caps(
-                            cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &local_entries, &my_auth_key,
-                        ) {
-                            Ok(frags) => {
-                                for wire in frags {
-                                    for adj in &cfg.probe.adjacencies {
-                                        send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
+                    let effective_lsa_class = if any_newly_down {
+                        LsaChangeClass::UrgentDown
+                    } else {
+                        lsa_change
+                    };
+                    if !local_entries.is_empty() && (need_refresh || effective_lsa_class != LsaChangeClass::None) {
+                        let trig = if effective_lsa_class.is_exempt() {
+                            te_common::OriginationTrigger::Exempt
+                        } else if need_refresh {
+                            te_common::OriginationTrigger::Refresh
+                        } else {
+                            te_common::OriginationTrigger::Delta
+                        };
+                        if lsa_limiter.poll(now_ms, trig).should_send() {
+                            match effective_lsa_class {
+                                LsaChangeClass::UrgentDown => orig_counters.lsa_urgent_down += 1,
+                                LsaChangeClass::UrgentDelay => orig_counters.lsa_urgent_delay += 1,
+                                LsaChangeClass::Topology => orig_counters.lsa_topology += 1,
+                                LsaChangeClass::AttrGen => orig_counters.lsa_attr_gen += 1,
+                                LsaChangeClass::MtuDecrease => orig_counters.lsa_mtu_decrease += 1,
+                                LsaChangeClass::Delta => {
+                                    if need_refresh {
+                                        orig_counters.lsa_refresh += 1;
+                                    } else {
+                                        orig_counters.lsa_delta += 1;
                                     }
                                 }
+                                LsaChangeClass::None => orig_counters.lsa_refresh += 1,
                             }
-                            Err(_) => lsa_encode_errors += 1,
+                            last_lsa_sec = startup_ticks;
+                            last_sent_entries = local_entries.clone();
+                            lsa_seq += 1;
+                            match encode_edge_lsa_fragments_with_caps(
+                                cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &local_entries, &my_auth_key,
+                            ) {
+                                Ok(frags) => {
+                                    for wire in frags {
+                                        for adj in &cfg.probe.adjacencies {
+                                            send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
+                                        }
+                                    }
+                                }
+                                Err(_) => lsa_encode_errors += 1,
+                            }
                         }
                     }
 
-                    // v0.4.0 PR 2 + Opus P2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising
-                    // peers on material change or <= lsa_ttl_s / 2 refresh (avoids O(N*E)/s idle flood).
+                    // v0.4.0 PR 2 + v0.5.0 PR 2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising
+                    // peers with dequantized loss thresholds, origination damping, and urgent exemptions.
                     let local_tx_entries = tx_tracker.build_local_edge_transport_entries(
                         &cfg.probe.adjacencies,
                         &incoming,
@@ -2646,38 +2697,65 @@ pub(crate) fn run_agent(
                         ttl_ns,
                     );
                     last_local_tx_entries = local_tx_entries.clone();
-                    let tx_changed = EdgeTransportDb::entries_materially_changed(
+                    let tx_change = EdgeTransportDb::classify_change(
                         &last_sent_tx_entries,
                         &local_tx_entries,
                     );
                     let tx_need_refresh =
                         startup_ticks.saturating_sub(last_edge_tx_sec) >= effective_lsa_refresh_s;
-                    if !local_tx_entries.is_empty() && (any_newly_down || tx_changed || tx_need_refresh) {
-                        last_edge_tx_sec = startup_ticks;
-                        last_sent_tx_entries = local_tx_entries.clone();
-                        let tx_pkts = edge_tx_db.build_outbound_packets(
-                            cfg.probe.node_id,
-                            lsa_ttl_cfg,
-                            boot_epoch,
-                            &my_auth_key,
-                            &local_tx_entries,
-                        );
-                        for wire in tx_pkts {
-                            for adj in &cfg.probe.adjacencies {
-                                if peer_supports_multi_transport(&lsa_db, adj.peer_id) {
-                                    send_control_to_peer(
-                                        cfg.probe.node_id,
-                                        adj,
-                                        &adj_sockets,
-                                        &down_tx_ifaces,
-                                        &incoming,
-                                        &edge_tx_db,
-                                        &active_outbound,
-                                        &wire,
-                                        ControlTxPath::Origin,
-                                        &mut ctrl_counters,
-                                    )
-                                    .await;
+                    let effective_tx_class = if any_newly_down {
+                        EdgeTxChangeClass::UrgentDown
+                    } else {
+                        tx_change
+                    };
+                    if !local_tx_entries.is_empty() && (tx_need_refresh || effective_tx_class != EdgeTxChangeClass::None) {
+                        let tx_trig = if effective_tx_class.is_exempt() {
+                            te_common::OriginationTrigger::Exempt
+                        } else if tx_need_refresh {
+                            te_common::OriginationTrigger::Refresh
+                        } else {
+                            te_common::OriginationTrigger::Delta
+                        };
+                        if edge_tx_limiter.poll(now_ms, tx_trig).should_send() {
+                            match effective_tx_class {
+                                EdgeTxChangeClass::UrgentDown => orig_counters.tx_urgent_down += 1,
+                                EdgeTxChangeClass::Topology => orig_counters.tx_topology += 1,
+                                EdgeTxChangeClass::TxState => orig_counters.tx_state += 1,
+                                EdgeTxChangeClass::Delta => {
+                                    if tx_need_refresh {
+                                        orig_counters.tx_refresh += 1;
+                                    } else {
+                                        orig_counters.tx_delta += 1;
+                                    }
+                                }
+                                EdgeTxChangeClass::None => orig_counters.tx_refresh += 1,
+                            }
+                            last_edge_tx_sec = startup_ticks;
+                            last_sent_tx_entries = local_tx_entries.clone();
+                            let tx_pkts = edge_tx_db.build_outbound_packets(
+                                cfg.probe.node_id,
+                                lsa_ttl_cfg,
+                                boot_epoch,
+                                &my_auth_key,
+                                &local_tx_entries,
+                            );
+                            for wire in tx_pkts {
+                                for adj in &cfg.probe.adjacencies {
+                                    if peer_supports_multi_transport(&lsa_db, adj.peer_id) {
+                                        send_control_to_peer(
+                                            cfg.probe.node_id,
+                                            adj,
+                                            &adj_sockets,
+                                            &down_tx_ifaces,
+                                            &incoming,
+                                            &edge_tx_db,
+                                            &active_outbound,
+                                            &wire,
+                                            ControlTxPath::Origin,
+                                            &mut ctrl_counters,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                         }
@@ -3570,6 +3648,14 @@ pub(crate) fn run_agent(
                             last_cap_reject_counts[idx] = cur_rej;
                         }
                     }
+                    orig_counters.attr_refresh = flex_rt.attr_orig_refresh;
+                    orig_counters.attr_quant = flex_rt.attr_orig_quant;
+                    orig_counters.suppressed_lsa = lsa_limiter.suppressed;
+                    orig_counters.suppressed_tx = edge_tx_limiter.suppressed;
+                    orig_counters.suppressed_attr = flex_rt.attr_limiter.suppressed;
+                    orig_counters.interval_ms_lsa = lsa_limiter.current_interval_ms();
+                    orig_counters.interval_ms_tx = edge_tx_limiter.current_interval_ms();
+                    orig_counters.interval_ms_attr = flex_rt.attr_limiter.current_interval_ms();
                     let extra = AgentExtraCounters {
                         verify_errors,
                         apply_errors,
@@ -3601,6 +3687,7 @@ pub(crate) fn run_agent(
                         write_blocked_total: blocked_now,
                         control: ctrl_counters,
                         flood_dbs,
+                        origination: orig_counters,
                     };
                     let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
                     api_cache.write().unwrap_or_else(|e| e.into_inner()).publish(ApiSnapshot {

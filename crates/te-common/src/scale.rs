@@ -467,6 +467,16 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
         }
     }
 
+    // L11: Legacy origination damping disabled (lsa_min_interval_ms == 0)
+    if cfg.lsa_min_interval_ms == 0 {
+        findings.push(ScaleFinding {
+            id: "L11",
+            severity: ScaleSeverity::Warn,
+            detail: "lsa_min_interval_ms = 0 disables delta origination damping (up to 1 Hz LSA storms under loss)".to_string(),
+            remediation: Some("Use default lsa_min_interval_ms = 2000 to bound delta origination rate".to_string()),
+        });
+    }
+
     // L12: State memory estimate > 12 MiB (40% of MemoryMax=30M)
     const STATE_WARN_BYTES: usize = 12 * 1024 * 1024;
     if estimated_state_bytes > STATE_WARN_BYTES {

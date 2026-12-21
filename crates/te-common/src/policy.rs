@@ -258,6 +258,10 @@ pub struct AgentConfig {
     /// Stage 6 (P2-3): Interval for unconditional full-refresh LSA broadcast (seconds, default 4; clamped <= lsa_ttl_s / 2).
     #[serde(default = "default_lsa_full_refresh_s")]
     pub lsa_full_refresh_s: u64,
+    /// v0.5.0: Minimum interval between delta-driven LSA / MsgType 9 / EdgeAttr originations (ms).
+    /// Default 2000 ms (backs off to effective full refresh under churn); 0 disables damping (legacy).
+    #[serde(default = "default_lsa_min_interval_ms")]
+    pub lsa_min_interval_ms: u64,
     /// Stage 6 (P2-5) / T1-3: Offload heavy gauge + CSPF computation to a dedicated worker thread.
     #[serde(default = "default_true")]
     pub offload_compute_thread: bool,
@@ -371,6 +375,9 @@ fn default_lsa_flood_ttl() -> u8 {
 fn default_lsa_full_refresh_s() -> u64 {
     4
 }
+fn default_lsa_min_interval_ms() -> u64 {
+    2000
+}
 
 impl AgentConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, String> {
@@ -421,6 +428,18 @@ impl AgentConfig {
         }
         if self.lsa_full_refresh_s == 0 {
             return Err("lsa_full_refresh_s must be >= 1".to_string());
+        }
+        let max_min_interval_ms = self
+            .lsa_full_refresh_s
+            .min((self.probe.lsa_ttl_s / 2).max(1))
+            .saturating_mul(1000);
+        if self.lsa_min_interval_ms != 0
+            && (self.lsa_min_interval_ms < 250 || self.lsa_min_interval_ms > max_min_interval_ms)
+        {
+            return Err(format!(
+                "lsa_min_interval_ms {} must be 0 (disabled) or in 250..={max_min_interval_ms}",
+                self.lsa_min_interval_ms
+            ));
         }
         if self.min_hold_s > self.max_hold_s {
             return Err("min_hold_s must be <= max_hold_s".to_string());

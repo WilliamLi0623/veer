@@ -244,6 +244,37 @@ impl FloodDbStat {
     }
 }
 
+/// Fixed-cardinality origination counts, suppression counts, and active backoff intervals (v0.5.0 PR 2).
+/// Emits exactly 14 + 3 + 3 = 20 Prometheus series independent of cluster size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OriginationCounters {
+    // edge_lsa (7 reasons)
+    pub lsa_refresh: u64,
+    pub lsa_delta: u64,
+    pub lsa_urgent_down: u64,
+    pub lsa_urgent_delay: u64,
+    pub lsa_topology: u64,
+    pub lsa_attr_gen: u64,
+    pub lsa_mtu_decrease: u64,
+    // edge_transport (5 reasons)
+    pub tx_refresh: u64,
+    pub tx_delta: u64,
+    pub tx_urgent_down: u64,
+    pub tx_state: u64,
+    pub tx_topology: u64,
+    // edge_attr (2 reasons)
+    pub attr_refresh: u64,
+    pub attr_quant: u64,
+    // suppressed (3 kinds)
+    pub suppressed_lsa: u64,
+    pub suppressed_tx: u64,
+    pub suppressed_attr: u64,
+    // active limiter interval_ms (3 kinds)
+    pub interval_ms_lsa: u64,
+    pub interval_ms_tx: u64,
+    pub interval_ms_attr: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentExtraCounters {
     pub verify_errors: u64,
@@ -283,6 +314,8 @@ pub struct AgentExtraCounters {
     pub control: ControlPlaneCounters,
     /// Flood database entry, version-map, eviction, and reject telemetry (v0.5.0).
     pub flood_dbs: [FloodDbStat; FloodDbKind::COUNT],
+    /// Origination counts, suppression counts, and active limiter intervals (v0.5.0 PR 2).
+    pub origination: OriginationCounters,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -778,6 +811,30 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
         let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"older\"}} {}", s.rejects_older);
         let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"capacity\"}} {}", s.rejects_capacity);
     }
+    let o = &extra.origination;
+    let _ = writeln!(out, "# HELP te_lsa_originations_total Local control-plane originations by frame kind and trigger reason.\n# TYPE te_lsa_originations_total counter");
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"refresh\"}} {}", o.lsa_refresh);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"delta\"}} {}", o.lsa_delta);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_down\"}} {}", o.lsa_urgent_down);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_delay\"}} {}", o.lsa_urgent_delay);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"topology\"}} {}", o.lsa_topology);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"attr_gen\"}} {}", o.lsa_attr_gen);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"mtu_decrease\"}} {}", o.lsa_mtu_decrease);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"refresh\"}} {}", o.tx_refresh);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"delta\"}} {}", o.tx_delta);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"urgent_down\"}} {}", o.tx_urgent_down);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"tx_state\"}} {}", o.tx_state);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"topology\"}} {}", o.tx_topology);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"refresh\"}} {}", o.attr_refresh);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"quant\"}} {}", o.attr_quant);
+    let _ = writeln!(out, "# HELP te_lsa_origination_suppressed_total Delta originations deferred by the origination rate limiter.\n# TYPE te_lsa_origination_suppressed_total counter");
+    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_lsa\"}} {}", o.suppressed_lsa);
+    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_transport\"}} {}", o.suppressed_tx);
+    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_attr\"}} {}", o.suppressed_attr);
+    let _ = writeln!(out, "# HELP te_lsa_origination_interval_ms Current active delta origination backoff interval in milliseconds.\n# TYPE te_lsa_origination_interval_ms gauge");
+    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_lsa\"}} {}", o.interval_ms_lsa);
+    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_transport\"}} {}", o.interval_ms_tx);
+    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_attr\"}} {}", o.interval_ms_attr);
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
