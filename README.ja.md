@@ -18,7 +18,7 @@
 
 **veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.35 MiB` `x86_64` / `~1.88 MiB` `aarch64`）・`veerctl`（`~1.44 MiB` `x86_64` / `~1.19 MiB` `aarch64`）。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.44 MiB` `x86_64` `< 2.75 MiB` ゲート / `aarch64` `< 2.5 MiB` ゲート）・`veerctl`（`~1.47 MiB` `x86_64` / `~1.19 MiB` `aarch64`）。
 
 ## なぜ必要か
 
@@ -90,7 +90,7 @@ flowchart LR
 - **段階的安全モード・事前診断・初期設定生成（`v0.3.0+`）**：`veerctl init`（`0600`・デフォルト `observe`・CSPRNG PSK、`wg-<peer>-<tx>` マルチトランスポート自動グループ化）、`veerctl doctor`（16 項目の読み取り専用／匿名 netns 診断、`scale_headroom`・`sid_partition`・Route B `l2_mtu` 含む）、`veerctl estimate`、`veerd --check-config`、`--mode observe|simulate|apply` と `veerctl plan`（netlink/WG 書き込みファイアウォール）。
 - **厳格 MTU 枝刈りと Route B L2 ガイド（`v0.6.0` Wave 4）**：ポリシー単位の `min_path_mtu`（`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` イベント）および Flex-Algo `min_link_mtu`、Suurballe-Tarjan Color 30、Route B L2 ガイド（[`docs/l2-route-b.md`](docs/l2-route-b.md)）、凍結済み L2 ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）。
 - **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0+`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、マルチトランスポート切替・ブラックホール試験、6 種の障害注入、規模スモーク（`t2-scale-smoke`）、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
-- **極小フットプリント**：静的 `musl` `veerd ~2.35 MiB`（`x86_64` `< 2.5 MiB` ゲート / `~1.88 MiB` `aarch64`）、`veerctl ~1.44 MiB`（`x86_64` `< 1.8 MiB` ゲート / `~1.19 MiB` `aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
+- **極小フットプリント**：静的 `musl` `veerd ~2.44 MiB`（`x86_64` `< 2.75 MiB` ゲート / `aarch64` `< 2.5 MiB` ゲート）、`veerctl ~1.47 MiB`（`x86_64` `< 1.8 MiB` ゲート / `~1.19 MiB` `aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
 - **ドキュメント**：[検証・A/B 根拠（`v0.5.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
