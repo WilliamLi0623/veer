@@ -30,49 +30,119 @@ pub struct WidestResult {
     pub degraded: bool, // true if min_capacity_mbps constraint had to be relaxed
 }
 
-/// P2-1: Per-tick single-source shortest-path DP table shared across policies with identical
-/// `(src, max_hops, max_loss_ratio, unit_cost)` keys (turns 100-policy solve from O(P·H·E) into O(H·E)).
+/// H11: Compact 16-byte label for 2-label non-backtracking hop-bounded DP.
+/// Maintaining two labels per `(k, node)` with distinct immediate predecessors forbids
+/// immediate 2-cycle bounces (`u -> v -> u`), making hop-bounded DP exact whenever all
+/// negative cycles are 2-cycles (sub-ms intra-region noise) while guaranteeing a simple path
+/// is always extracted whenever one exists within `max_hops`.
+#[derive(Debug, Clone, Copy)]
+struct DpLabel {
+    dist: f64,
+    prev_node: u32,
+    prev_label: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<DpLabel>() == 16);
+
+impl DpLabel {
+    const EMPTY: Self = Self {
+        dist: f64::INFINITY,
+        prev_node: u32::MAX,
+        prev_label: 0,
+    };
+}
+
+#[inline]
+fn best_nonbacktracking(prev_slot: &[DpLabel; 2], dst: u32) -> Option<(f64, u8)> {
+    let l0 = prev_slot[0];
+    if l0.dist.is_finite() {
+        if l0.prev_node != dst {
+            return Some((l0.dist, 0));
+        }
+        let l1 = prev_slot[1];
+        if l1.dist.is_finite() {
+            return Some((l1.dist, 1));
+        }
+    }
+    None
+}
+
+#[inline]
+fn insert_dp_label(slot: &mut [DpLabel; 2], cand: f64, prev_node: u32, prev_label: u8) {
+    let new_lbl = DpLabel {
+        dist: cand,
+        prev_node,
+        prev_label,
+    };
+    if slot[0].prev_node == prev_node {
+        if cand < slot[0].dist - 1e-9 {
+            slot[0] = new_lbl;
+        }
+        return;
+    }
+    if cand < slot[0].dist - 1e-9 {
+        slot[1] = slot[0];
+        slot[0] = new_lbl;
+        return;
+    }
+    if slot[1].prev_node == prev_node {
+        if cand < slot[1].dist - 1e-9 {
+            slot[1] = new_lbl;
+        }
+        return;
+    }
+    if cand < slot[1].dist - 1e-9 {
+        slot[1] = new_lbl;
+    }
+}
+
+/// P2-1 + H11: Per-tick single-source non-backtracking 2-label shortest-path DP table shared
+/// across policies with identical `(src, max_hops, max_loss_ratio, unit_cost)` keys.
 #[derive(Debug, Clone)]
 struct SsTable {
     n: usize,
     max_hops: usize,
     src_idx: usize,
-    best_dist: Vec<f64>,
-    parent: Vec<usize>,
+    labels: Vec<[DpLabel; 2]>,
 }
 
-/// Traces back the minimum-cost **simple** (loop-free) path across `k in 1..=max_hops`.
-/// Skipping non-simple walks prevents sub-millisecond asynchronous sampling noise (e.g. a
-/// `-0.3 ms` intra-region 2-cycle under cloud VM CPU steal, below the `-1.0 ms` negative-cycle
-/// freeze threshold) from poisoning `best_k` and falsely marking policies `degraded = true`.
+/// Traces back the minimum-cost **simple** (loop-free) path across `k in 1..=max_hops` and both
+/// non-backtracking labels (`0..2`).
 fn extract_best_simple_hops(
     nodes: &[NodeId],
     n: usize,
     max_hops: usize,
     dst_idx: usize,
-    best_dist: &[f64],
-    parent: &[usize],
+    labels: &[[DpLabel; 2]],
 ) -> Option<Vec<NodeId>> {
-    let mut cands: Vec<(f64, usize)> = Vec::with_capacity(max_hops);
+    let mut cands: Vec<(f64, usize, u8)> = Vec::with_capacity(max_hops * 2);
     for k in 1..=max_hops {
-        let c = best_dist[k * n + dst_idx];
-        if c.is_finite() {
-            cands.push((c, k));
+        let slot = &labels[k * n + dst_idx];
+        for (lbl_idx, l) in slot.iter().enumerate() {
+            if l.dist.is_finite() {
+                cands.push((l.dist, k, lbl_idx as u8));
+            }
         }
     }
-    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, k) in cands {
+    cands.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, k, start_lbl) in cands {
         let mut cur_k = k;
         let mut cur = dst_idx;
+        let mut cur_lbl = start_lbl;
         let mut hops = Vec::with_capacity(cur_k + 1);
         hops.push(nodes[cur]);
         let mut simple = true;
         while cur_k > 0 {
-            let prev = parent[cur_k * n + cur];
-            if prev == usize::MAX {
+            let entry = labels[cur_k * n + cur][cur_lbl as usize];
+            if entry.prev_node == u32::MAX {
                 simple = false;
                 break;
             }
+            let prev = entry.prev_node as usize;
             let pnode = nodes[prev];
             if hops.contains(&pnode) {
                 simple = false;
@@ -80,6 +150,7 @@ fn extract_best_simple_hops(
             }
             hops.push(pnode);
             cur = prev;
+            cur_lbl = entry.prev_label;
             cur_k -= 1;
         }
         if simple {
@@ -96,14 +167,7 @@ impl SsTable {
         if dst_idx == self.src_idx {
             return None;
         }
-        extract_best_simple_hops(
-            &dg.nodes,
-            self.n,
-            self.max_hops,
-            dst_idx,
-            &self.best_dist,
-            &self.parent,
-        )
+        extract_best_simple_hops(&dg.nodes, self.n, self.max_hops, dst_idx, &self.labels)
     }
 }
 
@@ -148,29 +212,31 @@ fn compute_ss_table(
     }
     let src_idx = dg.idx(src)?;
     let size = (max_hops + 1) * n;
-    let mut best_dist = vec![f64::INFINITY; size];
-    let mut parent = vec![usize::MAX; size];
-    best_dist[src_idx] = 0.0;
+    let mut labels = vec![[DpLabel::EMPTY; 2]; size];
+    labels[src_idx][0] = DpLabel {
+        dist: 0.0,
+        prev_node: u32::MAX,
+        prev_label: 0,
+    };
 
     for k in 1..=max_hops {
         let prev_row = (k - 1) * n;
         let cur_row = k * n;
         for u in 0..n {
-            let pd = best_dist[prev_row + u];
-            if !pd.is_finite() {
+            let prev_slot = labels[prev_row + u];
+            if !prev_slot[0].dist.is_finite() {
                 continue;
             }
+            let u32_u = u as u32;
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
                 if e.loss_ratio > max_loss_ratio {
                     continue;
                 }
+                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst as u32) else {
+                    continue;
+                };
                 let w = if unit_cost { 1.0 } else { e.cost };
-                let cand = pd + w;
-                let slot = cur_row + e.dst;
-                if cand < best_dist[slot] - 1e-9 {
-                    best_dist[slot] = cand;
-                    parent[slot] = u;
-                }
+                insert_dp_label(&mut labels[cur_row + e.dst], pd + w, u32_u, src_lbl);
             }
         }
     }
@@ -178,8 +244,7 @@ fn compute_ss_table(
         n,
         max_hops,
         src_idx,
-        best_dist,
-        parent,
+        labels,
     })
 }
 
@@ -299,28 +364,26 @@ fn bellman_ford_cost(
         return None;
     }
 
-    let mut best_dist = vec![f64::INFINITY; (max_hops + 1) * n];
-    let mut parent = vec![usize::MAX; (max_hops + 1) * n];
-    best_dist[s_i] = 0.0;
+    let mut labels = vec![[DpLabel::EMPTY; 2]; (max_hops + 1) * n];
+    labels[s_i][0] = DpLabel {
+        dist: 0.0,
+        prev_node: u32::MAX,
+        prev_label: 0,
+    };
 
     for k in 1..=max_hops {
         let prev_row = (k - 1) * n;
         let cur_row = k * n;
         for &(u, v, w) in &active {
-            let pd = best_dist[prev_row + u];
-            if !pd.is_finite() {
+            let prev_slot = labels[prev_row + u];
+            let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, v as u32) else {
                 continue;
-            }
-            let cand = pd + w;
-            let slot = cur_row + v;
-            if cand < best_dist[slot] - 1e-9 {
-                best_dist[slot] = cand;
-                parent[slot] = u;
-            }
+            };
+            insert_dp_label(&mut labels[cur_row + v], pd + w, u as u32, src_lbl);
         }
     }
 
-    let hops = extract_best_simple_hops(&nodes, n, max_hops, d_i, &best_dist, &parent)?;
+    let hops = extract_best_simple_hops(&nodes, n, max_hops, d_i, &labels)?;
     graph.summarize_path(&hops)
 }
 
@@ -413,34 +476,36 @@ fn two_phase_widest(
         return None;
     }
 
-    // Phase 2: flat min-cost DP restricted to edges with bandwidth >= max_width.
-    let mut best_d = vec![f64::INFINITY; (max_hops + 1) * n];
-    let mut parent = vec![usize::MAX; (max_hops + 1) * n];
-    best_d[s_i] = 0.0;
+    // Phase 2: flat non-backtracking 2-label min-cost DP restricted to edges with bandwidth >= max_width (H11).
+    let mut labels = vec![[DpLabel::EMPTY; 2]; (max_hops + 1) * n];
+    labels[s_i][0] = DpLabel {
+        dist: 0.0,
+        prev_node: u32::MAX,
+        prev_label: 0,
+    };
     for k in 1..=max_hops {
         let prev_row = (k - 1) * n;
         let cur_row = k * n;
         for u in 0..n {
-            let pd = best_d[prev_row + u];
-            if !pd.is_finite() {
+            let prev_slot = labels[prev_row + u];
+            if !prev_slot[0].dist.is_finite() {
                 continue;
             }
+            let u32_u = u as u32;
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
                 let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
                 if e.capacity_mbps < min_cap || bw < max_width - 1e-6 || e.loss_ratio > max_loss {
                     continue;
                 }
+                let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst as u32) else {
+                    continue;
+                };
                 let w = if dg.negative_cycle { 1.0 } else { e.cost };
-                let cand = pd + w;
-                let slot = cur_row + e.dst;
-                if cand < best_d[slot] - 1e-9 {
-                    best_d[slot] = cand;
-                    parent[slot] = u;
-                }
+                insert_dp_label(&mut labels[cur_row + e.dst], pd + w, u32_u, src_lbl);
             }
         }
     }
-    let hops = extract_best_simple_hops(&dg.nodes, n, max_hops, d_i, &best_d, &parent)?;
+    let hops = extract_best_simple_hops(&dg.nodes, n, max_hops, d_i, &labels)?;
     graph.summarize_path(&hops)
 }
 
@@ -1124,6 +1189,186 @@ mod tests {
                 c20_new.as_ref().map(|w| (&w.path.hops, w.degraded)),
                 "seed {seed}: Color 20 dense vs uncached mismatch"
             );
+        }
+    }
+
+    /// Brute-force simple-path DFS oracle for small graphs (N <= 8, max_hops <= 5).
+    fn brute_force_best_simple(
+        g: &TopologyGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss: f64,
+    ) -> Option<f64> {
+        let mut best = f64::INFINITY;
+        let mut visited = BTreeSet::new();
+        visited.insert(src);
+        #[allow(clippy::too_many_arguments)]
+        fn dfs(
+            g: &TopologyGraph,
+            cur: NodeId,
+            dst: NodeId,
+            hops_left: usize,
+            max_loss: f64,
+            cost: f64,
+            visited: &mut BTreeSet<NodeId>,
+            best: &mut f64,
+        ) {
+            if cur == dst {
+                if cost < *best {
+                    *best = cost;
+                }
+                return;
+            }
+            if hops_left == 0 {
+                return;
+            }
+            for (&k, e) in &g.edges {
+                if k.src == cur && !e.link_down && e.loss_ratio <= max_loss && !visited.contains(&k.dst) {
+                    visited.insert(k.dst);
+                    dfs(g, k.dst, dst, hops_left - 1, max_loss, cost + e.color10_cost(), visited, best);
+                    visited.remove(&k.dst);
+                }
+            }
+        }
+        dfs(g, src, dst, max_hops, max_loss, 0.0, &mut visited, &mut best);
+        if best.is_finite() { Some(best) } else { None }
+    }
+
+    #[test]
+    fn nonbacktracking_matches_bruteforce_oracle() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let is_simple = |hops: &[NodeId]| -> bool {
+            let mut seen = BTreeSet::new();
+            hops.iter().all(|&x| seen.insert(x))
+        };
+        let mut checked_nonempty = 0usize;
+        for seed in 1u64..=10_000u64 {
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next_u64 = || {
+                st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let nodes = 4 + (next_u64() % 5) as u16; // N in 4..=8
+            let max_hops = 3 + (next_u64() % 3) as usize; // H in 3..=5
+            // Give each node a random clock potential so directed edges can be negative while
+            // all >=3-cycles remain non-negative; then inject sub-ms negative 2-cycles on 1..2 pairs.
+            let pots: Vec<f64> = (0..=nodes as usize)
+                .map(|_| ((next_u64() % 40) as f64) - 20.0)
+                .collect();
+            let neg_pair_u = 1 + (next_u64() % (nodes - 1) as u64) as u16;
+            let neg_pair_v = neg_pair_u + 1;
+            let mut g = TopologyGraph::new();
+            for u in 1..=nodes {
+                for v in (u + 1)..=nodes {
+                    if (next_u64() % 100) > 55 && !(u == neg_pair_u && v == neg_pair_v) {
+                        continue;
+                    }
+                    let (base_uv, base_vu) = if u == neg_pair_u && v == neg_pair_v {
+                        // Sub-ms negative 2-cycle: sum = -0.35 ms (all >=3-cycles stay >= 0).
+                        (-0.20, -0.15)
+                    } else {
+                        (
+                            1.0 + (next_u64() % 15) as f64,
+                            1.0 + (next_u64() % 15) as f64,
+                        )
+                    };
+                    let d_uv = base_uv + (pots[v as usize] - pots[u as usize]);
+                    let d_vu = base_vu + (pots[u as usize] - pots[v as usize]);
+                    g.insert_edge(n(u), n(v), mk(d_uv, 500.0, 0.0));
+                    g.insert_edge(n(v), n(u), mk(d_vu, 500.0, 0.0));
+                }
+            }
+            let src = n(1);
+            let dst = n(nodes);
+            let oracle = brute_force_best_simple(&g, src, dst, max_hops, 0.05);
+            let res_c10 = solve_color10_bellman_ford(
+                &g, src, dst, max_hops, 0.05, &BTreeSet::new(), &BTreeSet::new(),
+            );
+            let res_ss = solve_color10_with_fallback(&g, src, dst, max_hops, 0.05, false);
+            match oracle {
+                None => {
+                    assert!(res_c10.is_none(), "seed {seed}: bellman_ford returned path when none exists");
+                    assert!(res_ss.is_none(), "seed {seed}: ss_table returned path when none exists");
+                }
+                Some(opt_cost) => {
+                    checked_nonempty += 1;
+                    let p_bf = res_c10.expect("seed must find simple path in bellman_ford");
+                    let (p_ss, deg) = res_ss.expect("seed must find simple path in ss_table");
+                    assert!(!deg, "seed {seed}: must not degrade when valid simple path exists");
+                    assert!(is_simple(&p_bf.hops), "seed {seed}: non-simple bf {:?}", p_bf.hops);
+                    assert!(is_simple(&p_ss.hops), "seed {seed}: non-simple ss {:?}", p_ss.hops);
+                    assert!(
+                        (p_bf.cost_ms - opt_cost).abs() <= 1e-6,
+                        "seed {seed}: bf cost {} != oracle {} (hops {:?})",
+                        p_bf.cost_ms, opt_cost, p_bf.hops
+                    );
+                    assert!(
+                        (p_ss.cost_ms - opt_cost).abs() <= 1e-6,
+                        "seed {seed}: ss cost {} != oracle {} (hops {:?})",
+                        p_ss.cost_ms, opt_cost, p_ss.hops
+                    );
+                }
+            }
+        }
+        assert!(checked_nonempty > 5_000, "expected >5000 connected oracle checks, got {checked_nonempty}");
+    }
+
+    #[test]
+    fn never_none_when_simple_path_exists() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let is_simple = |hops: &[NodeId]| -> bool {
+            let mut seen = BTreeSet::new();
+            hops.iter().all(|&x| seen.insert(x))
+        };
+        // Adversarial graph containing BOTH negative 2-cycles AND negative 3-cycles alongside
+        // long (4-hop) unique simple paths: non-backtracking DP must NEVER return None.
+        for seed in 1u64..=1_000u64 {
+            let mut st = seed.wrapping_mul(0xa076_1d64_78bd_642f);
+            let mut next_u64 = || {
+                st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let mut g = TopologyGraph::new();
+            // Guaranteed 4-hop simple backbone: 1 -> 2 -> 3 -> 4 -> 5
+            g.insert_edge(n(1), n(2), mk(5.0, 500.0, 0.0));
+            g.insert_edge(n(2), n(3), mk(5.0, 500.0, 0.0));
+            g.insert_edge(n(3), n(4), mk(5.0, 500.0, 0.0));
+            g.insert_edge(n(4), n(5), mk(5.0, 500.0, 0.0));
+            // Attach adversarial negative 2-cycle (2 <-> 6) and negative 3-cycle (2 -> 7 -> 8 -> 2).
+            g.insert_edge(n(2), n(6), mk(-3.0, 500.0, 0.0));
+            g.insert_edge(n(6), n(2), mk(-3.0, 500.0, 0.0));
+            g.insert_edge(n(2), n(7), mk(-4.0, 500.0, 0.0));
+            g.insert_edge(n(7), n(8), mk(-4.0, 500.0, 0.0));
+            g.insert_edge(n(8), n(2), mk(-4.0, 500.0, 0.0));
+            // Random extra edges including negative weights on nodes 1..=8.
+            for u in 1u16..=8 {
+                for v in 1u16..=8 {
+                    if u == v || (next_u64() % 100) > 25 {
+                        continue;
+                    }
+                    let d = ((next_u64() % 20) as f64) - 5.0;
+                    g.edges.entry(EdgeKey::new(n(u), n(v))).or_insert_with(|| mk(d, 500.0, 0.0));
+                }
+            }
+            let (p_c10, deg) = solve_color10_with_fallback(&g, n(1), n(5), 5, 0.05, false)
+                .expect("Color 10 must never return None when a 4-hop simple path exists");
+            assert!(!deg);
+            assert!(is_simple(&p_c10.hops), "seed {seed}: non-simple Color 10 {:?}", p_c10.hops);
+            let p_bf = solve_color10_bellman_ford(
+                &g, n(1), n(5), 5, 0.05, &BTreeSet::new(), &BTreeSet::new(),
+            )
+            .expect("bellman_ford_cost must never return None when simple path exists");
+            assert!(is_simple(&p_bf.hops), "seed {seed}: non-simple bf {:?}", p_bf.hops);
+            let w_c20 = solve_color20_widest_path(&g, n(1), n(5), 5, None, 0.05, false)
+                .expect("Color 20 must never return None when simple path exists");
+            assert!(is_simple(&w_c20.path.hops), "seed {seed}: non-simple Color 20 {:?}", w_c20.path.hops);
         }
     }
 }

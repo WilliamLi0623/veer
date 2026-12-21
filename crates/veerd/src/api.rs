@@ -1307,6 +1307,7 @@ mod tests {
                 cycles: vec![],
                 negative_cycle_detected: false,
                 negative_cycle_raw_detected: false,
+                negative_cycles: Vec::new(),
                 gauge_inconsistency_ms: 0.0,
                 gauge_inconsistent: false,
             }),
@@ -1538,6 +1539,7 @@ mod tests {
             gauge_inconsistent: false,
             negative_cycle_detected: false,
             negative_cycle_raw_detected: false,
+            negative_cycles: Vec::new(),
         });
         // 5 peers, 1 multi-transport peer (2 transports) -> total_transports=6, multi_adj_transports=2.
         for p in 2..=(n as u16) {

@@ -26,6 +26,8 @@ const DRIFT_HISTORY_MAX: usize = 60; // keep up to 60 min of quiet snapshots per
 const DRIFT_MIN_SAMPLES: usize = 4;
 const DRIFT_MIN_SPAN_S: f64 = 180.0;
 const MAX_DRIFT_NS_PER_S: f64 = 500_000.0; // +-500 ppm clamp
+const BF_SHIFT_DELTA_NS: i128 = 500_000; // +0.5 ms per-edge shift for H4 delta-shifted BF
+const MAX_REPORTED_NEG_CYCLES: usize = 4;
 const INCONSISTENCY_THRESH_MS: f64 = 2.0;
 
 #[derive(Debug, Clone)]
@@ -65,6 +67,9 @@ pub struct GaugeSolution {
     pub cycles: Vec<CycleReport>,
     pub negative_cycle_detected: bool,
     pub negative_cycle_raw_detected: bool,
+    /// Up to 4 canonicalized directed negative cycles (`< -1.0 ms`) discovered by the O(E)
+    /// pair pass and delta-shifted reduced-weight Bellman-Ford (H4).
+    pub negative_cycles: Vec<Vec<NodeId>>,
     pub gauge_inconsistency_ms: f64,
     pub gauge_inconsistent: bool,
 }
@@ -209,6 +214,8 @@ pub struct GaugeWarmState {
     pub nodes: Vec<NodeId>,
     pub potentials_ns: Vec<f64>,
     pub last_iterations: usize,
+    /// Number of shifted Bellman-Ford relaxation passes executed during the last solve (H4).
+    pub last_bf_passes: usize,
     logical_now_ns: i64,
     last_now_ns: Option<i64>,
     pair_states: BTreeMap<(NodeId, NodeId), PairClockState>,
@@ -664,27 +671,58 @@ pub fn solve_gauge_warm_at(
         potentials_ms.insert(nid, potentials_ns[i] as f64 / 1_000_000.0);
     }
 
-    // T1-6: O(E) reduced-weight precheck using exact i128 potentials.
-    // Since w'(u,v) = w(u,v) - (pi_v - pi_u) preserves all cycle sums identically,
-    // min(w') >= 0 proves strictly zero negative cycles without running Bellman-Ford.
-    let mut min_reduced_w: i128 = i128::MAX;
-    let mut bf_edges: Vec<(usize, usize, i128)> = Vec::with_capacity(bidir_obs.len());
+    // H4 (a): Exact O(E) bidirectional pair pass before shifted BF.
+    // Sub-ms negative pairs (-1 ms <= s < 0) set `pair_neg_raw` without freezing; pairs < -1 ms
+    // freeze immediately, record `[a, b]` (up to 4), and mask both directions before shifted BF.
+    let mut pair_neg_raw = false;
+    let mut pair_neg_1ms = false;
+    let mut negative_cycles: Vec<Vec<NodeId>> = Vec::new();
+    let mut masked_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(ai, bi, a, b) in &warm.cached_pairs {
+        let s = bidir_obs[&EdgeKey::new(a, b)].raw_offset_ns as i128
+            + bidir_obs[&EdgeKey::new(b, a)].raw_offset_ns as i128;
+        if s < 0 {
+            pair_neg_raw = true;
+            if s < -1_000_000 {
+                pair_neg_1ms = true;
+                masked_pairs.insert((ai.min(bi), ai.max(bi)));
+                if negative_cycles.len() < MAX_REPORTED_NEG_CYCLES {
+                    negative_cycles.push(vec![a, b]);
+                }
+            }
+        }
+    }
+
+    // H4 (b): Delta-shifted reduced-weight BF on `w'' = w - (pi_v - pi_u) + 0.5 ms`.
+    // Preserves cycle sums up to +L * 0.5 ms so sub-ms noise pairs never trigger O(N*E) BF spins,
+    // while catching every negative cycle with sum < -L * 0.5 ms (2-cycles < -1 ms, 3-cycles < -1.5 ms)
+    // in 1..3 passes with O(N) per-pass parent-walk early exit.
+    let mut min_shifted_w: i128 = i128::MAX;
+    let mut bf_edges: Vec<(usize, usize, i128, i128)> = Vec::with_capacity(bidir_obs.len());
     for (&k, &obs) in &bidir_obs {
         let si = node_idx[&k.src];
         let di = node_idx[&k.dst];
-        let w = obs.raw_offset_ns as i128;
-        let rw = w - (potentials_ns[di] - potentials_ns[si]);
-        if rw < min_reduced_w {
-            min_reduced_w = rw;
+        if !masked_pairs.is_empty() && masked_pairs.contains(&(si.min(di), si.max(di))) {
+            continue;
         }
-        bf_edges.push((si, di, w));
+        let w_raw = obs.raw_offset_ns as i128;
+        let w_shifted = w_raw - (potentials_ns[di] - potentials_ns[si]) + BF_SHIFT_DELTA_NS;
+        if w_shifted < min_shifted_w {
+            min_shifted_w = w_shifted;
+        }
+        bf_edges.push((si, di, w_raw, w_shifted));
     }
-    let (neg_raw_detected, neg_bf_1ms) = if min_reduced_w >= 0 {
-        (false, false)
+    let (bf_found_1ms, bf_passes) = if min_shifted_w >= 0 || negative_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
+        (false, 0)
     } else {
-        find_negative_cycle_bf(n, &bf_edges)
+        find_negative_cycles_shifted_bf(n, &nodes, &bf_edges, &mut negative_cycles)
     };
+    warm.last_bf_passes = bf_passes;
+    let neg_bf_1ms = pair_neg_1ms || bf_found_1ms;
+    let neg_raw_detected = pair_neg_raw || bf_found_1ms;
+
     // T1-6: Run short-cycle DFS immediately when negative cycle detected, topology changed, or every 10 ticks.
+    // Also covers (-1.5, -1.0] ms 3-cycles below the shifted BF 3-cycle shift of 1.5 ms.
     let need_cycle_dfs = neg_raw_detected
         || topo_changed
         || warm.cached_cycles.is_empty()
@@ -696,6 +734,7 @@ pub fn solve_gauge_warm_at(
     let cycles = warm.cached_cycles.clone();
     let cycle_neg_1ms = cycles.iter().any(|c| c.forward_sum_ms < -1.0);
     let negative_cycle_detected = neg_bf_1ms || cycle_neg_1ms;
+    let neg_raw_detected = neg_raw_detected || cycle_neg_1ms;
 
     let mut edges = BTreeMap::new();
     for (&k, &obs) in &bidir_obs {
@@ -744,14 +783,174 @@ pub fn solve_gauge_warm_at(
         cycles,
         negative_cycle_detected,
         negative_cycle_raw_detected: neg_raw_detected,
+        negative_cycles,
         gauge_inconsistency_ms,
         gauge_inconsistent,
     })
 }
 
-/// Virtual-source Bellman-Ford: returns `(has_neg_raw, has_neg_below_1ms)`.
-/// When pass `n` relaxes vertex `x`, walks back `n` parent hops to guarantee landing on
-/// the negative cycle and sums its exact `i128` edge weights.
+/// H4: Delta-shifted reduced-weight Bellman-Ford with O(N) per-pass parent-walk early exit and
+/// multi-cycle extraction (masking found cycle edges between rounds, up to `MAX_REPORTED_NEG_CYCLES`).
+///
+/// Each edge tuple is `(u, v, w_raw_ns, w_shifted_ns)` where `w_shifted_ns = w_raw - (pi_v - pi_u) + 500_000`.
+/// Returns `(found_any_cycle_below_1ms, total_bf_passes)`.
+fn find_negative_cycles_shifted_bf(
+    n: usize,
+    nodes: &[NodeId],
+    edges: &[(usize, usize, i128, i128)],
+    out_cycles: &mut Vec<Vec<NodeId>>,
+) -> (bool, usize) {
+    if n < 2 || edges.is_empty() || out_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
+        return (false, 0);
+    }
+    let mut masked = vec![false; edges.len()];
+    let mut dist = vec![0i128; n];
+    let mut parent: Vec<Option<(usize, usize)>> = vec![None; n];
+    let mut relaxed_verts: Vec<usize> = Vec::with_capacity(n);
+    let mut relaxed_stamp = vec![0u32; n];
+    let mut pass_checked = vec![0u32; n];
+    let mut walk_stamp = vec![0u32; n];
+    let mut stamp: u32 = 0;
+    let mut total_passes: usize = 0;
+    let mut found_any = false;
+
+    while out_cycles.len() < MAX_REPORTED_NEG_CYCLES {
+        // Skip round immediately if all remaining unmasked edges have w_shifted >= 0.
+        let mut min_w = i128::MAX;
+        for (i, &(_, _, _, ws)) in edges.iter().enumerate() {
+            if !masked[i] && ws < min_w {
+                min_w = ws;
+            }
+        }
+        if min_w >= 0 {
+            break;
+        }
+
+        dist.fill(0);
+        parent.fill(None);
+        let mut round_cycle: Option<(Vec<NodeId>, Vec<usize>)> = None;
+
+        for _pass in 0..n {
+            total_passes += 1;
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                relaxed_stamp.fill(0);
+                pass_checked.fill(0);
+                walk_stamp.fill(0);
+                stamp = 1;
+            }
+            let rel_mark = stamp;
+            relaxed_verts.clear();
+            for (eidx, &(u, v, _, ws)) in edges.iter().enumerate() {
+                if masked[eidx] {
+                    continue;
+                }
+                let cand = dist[u].saturating_add(ws);
+                if cand < dist[v] {
+                    dist[v] = cand;
+                    parent[v] = Some((u, eidx));
+                    if relaxed_stamp[v] != rel_mark {
+                        relaxed_stamp[v] = rel_mark;
+                        relaxed_verts.push(v);
+                    }
+                }
+            }
+            if relaxed_verts.is_empty() {
+                break;
+            }
+
+            // O(N) total parent-walk cycle check across vertices relaxed in this pass.
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                relaxed_stamp.fill(0);
+                pass_checked.fill(0);
+                walk_stamp.fill(0);
+                stamp = 1;
+            }
+            let pass_mark = stamp;
+            for &start_v in &relaxed_verts {
+                if pass_checked[start_v] == pass_mark {
+                    continue;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    relaxed_stamp.fill(0);
+                    pass_checked.fill(0);
+                    walk_stamp.fill(0);
+                    stamp = 1;
+                }
+                let cur_walk = stamp;
+                let mut cur = start_v;
+                let mut entry = None;
+                for _ in 0..=n {
+                    if walk_stamp[cur] == cur_walk {
+                        entry = Some(cur);
+                        break;
+                    }
+                    if pass_checked[cur] == pass_mark {
+                        break;
+                    }
+                    walk_stamp[cur] = cur_walk;
+                    pass_checked[cur] = pass_mark;
+                    match parent[cur] {
+                        Some((p, _)) => cur = p,
+                        None => break,
+                    }
+                }
+                if let Some(cyc_start) = entry {
+                    let mut cyc_verts = Vec::new();
+                    let mut cyc_edges = Vec::new();
+                    let mut raw_sum_ns: i128 = 0;
+                    let mut c = cyc_start;
+                    loop {
+                        cyc_verts.push(c);
+                        let Some((p, eidx)) = parent[c] else {
+                            cyc_verts.clear();
+                            break;
+                        };
+                        cyc_edges.push(eidx);
+                        raw_sum_ns = raw_sum_ns.saturating_add(edges[eidx].2);
+                        c = p;
+                        if c == cyc_start || cyc_verts.len() > n {
+                            break;
+                        }
+                    }
+                    if !cyc_verts.is_empty() && c == cyc_start && raw_sum_ns < -1_000_000 {
+                        cyc_verts.reverse();
+                        let mut node_cyc: Vec<NodeId> =
+                            cyc_verts.iter().map(|&idx| nodes[idx]).collect();
+                        if let Some((min_pos, _)) =
+                            node_cyc.iter().enumerate().min_by_key(|&(_, nid)| nid)
+                        {
+                            node_cyc.rotate_left(min_pos);
+                        }
+                        round_cycle = Some((node_cyc, cyc_edges));
+                        break;
+                    }
+                }
+            }
+            if round_cycle.is_some() {
+                break;
+            }
+        }
+
+        match round_cycle {
+            Some((node_cyc, cyc_edges)) => {
+                found_any = true;
+                out_cycles.push(node_cyc);
+                for eidx in cyc_edges {
+                    masked[eidx] = true;
+                }
+            }
+            None => break,
+        }
+    }
+
+    (found_any, total_passes)
+}
+
+/// Exact virtual-source Bellman-Ford kept in tests to cross-check reduced-weight prechecks.
+#[cfg(test)]
 fn find_negative_cycle_bf(n: usize, edges: &[(usize, usize, i128)]) -> (bool, bool) {
     if n < 2 || edges.is_empty() {
         return (false, false);
@@ -1419,5 +1618,98 @@ mod tests {
         assert_eq!(s_rejoin.node_potentials_ms[&n1], 0.0);
         let r23 = s_rejoin.edges[&EdgeKey::new(n2, n3)].delay_ms;
         assert!((r23 - 20.0).abs() <= 0.5, "expected ~20 ms after anchor rejoin, got {r23}");
+    }
+
+    #[test]
+    fn bf_detects_real_cycle_beside_noise_pair() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut obs = BTreeMap::new();
+        // 6-node mesh with clean symmetric 10 ms edges.
+        for u in 1u16..=6 {
+            for v in (u + 1)..=6 {
+                obs.insert(EdgeKey::new(n(u), n(v)), mk(10.0, 10.0));
+                obs.insert(EdgeKey::new(n(v), n(u)), mk(10.0, 10.0));
+            }
+        }
+        // Inject a sub-ms noise pair on (1 <-> 2): sum = -0.3 ms (must NOT mask real cycles).
+        obs.insert(EdgeKey::new(n(1), n(2)), mk(-0.15, 0.2));
+        obs.insert(EdgeKey::new(n(2), n(1)), mk(-0.15, 0.2));
+        // Inject a real -5.0 ms directed 3-cycle on 4 -> 5 -> 6 -> 4 (reverse edges +20 ms).
+        obs.insert(EdgeKey::new(n(4), n(5)), mk(-2.0, 10.0));
+        obs.insert(EdgeKey::new(n(5), n(4)), mk(20.0, 10.0));
+        obs.insert(EdgeKey::new(n(5), n(6)), mk(-2.0, 10.0));
+        obs.insert(EdgeKey::new(n(6), n(5)), mk(20.0, 10.0));
+        obs.insert(EdgeKey::new(n(6), n(4)), mk(-1.0, 10.0));
+        obs.insert(EdgeKey::new(n(4), n(6)), mk(20.0, 10.0));
+
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(sol.negative_cycle_raw_detected);
+        assert!(sol.negative_cycle_detected);
+        assert!(
+            sol.negative_cycles.contains(&vec![n(4), n(5), n(6)]),
+            "expected [4, 5, 6] in negative_cycles, got {:?}",
+            sol.negative_cycles
+        );
+    }
+
+    #[test]
+    fn shifted_bf_subms_noise_pairs_do_not_freeze_and_converge_fast() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut obs = BTreeMap::new();
+        // 6-node 3-AZ intra-region cluster: intra-AZ pairs (1,2), (3,4), (5,6) have pair sums
+        // spread across [-0.8, +0.1] ms with asymmetric VM CPU steal so w_shifted < 0 actually
+        // exercises shifted BF, while inter-AZ links are 1.0 ms symmetric.
+        for u in 1u16..=6 {
+            for v in (u + 1)..=6 {
+                obs.insert(EdgeKey::new(n(u), n(v)), mk(1.0, 1.0));
+                obs.insert(EdgeKey::new(n(v), n(u)), mk(1.0, 1.0));
+            }
+        }
+        // Pair (1,2): sum = -0.80 ms (-0.75 + -0.05 -> w_shifted(1->2) = -0.25 ms < 0).
+        obs.insert(EdgeKey::new(n(1), n(2)), mk(-0.75, 0.2));
+        obs.insert(EdgeKey::new(n(2), n(1)), mk(-0.05, 0.2));
+        // Pair (3,4): sum = -0.45 ms (-0.60 + +0.15 -> w_shifted(3->4) = -0.10 ms < 0).
+        obs.insert(EdgeKey::new(n(3), n(4)), mk(-0.60, 0.2));
+        obs.insert(EdgeKey::new(n(4), n(3)), mk(0.15, 0.2));
+        // Pair (5,6): sum = +0.10 ms (+0.05 + +0.05).
+        obs.insert(EdgeKey::new(n(5), n(6)), mk(0.05, 0.2));
+        obs.insert(EdgeKey::new(n(6), n(5)), mk(0.05, 0.2));
+
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(!sol.negative_cycle_detected, "sub-ms noise pairs must not freeze");
+        assert!(sol.negative_cycle_raw_detected, "raw 2-cycle < 0 sets raw flag");
+        assert!(sol.negative_cycles.is_empty());
+        assert!(
+            warm.last_bf_passes >= 1 && warm.last_bf_passes <= 3,
+            "expected shifted BF in 1..=3 passes on sub-ms noise pairs, got {}",
+            warm.last_bf_passes
+        );
+    }
+
+    #[test]
+    fn shifted_bf_extracts_up_to_four_disjoint_negative_cycles() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut obs = BTreeMap::new();
+        // 15 nodes with 5 disjoint -6 ms 3-cycles connected into one graph.
+        for g in 0u16..5 {
+            let a = g * 3 + 1;
+            let b = g * 3 + 2;
+            let c = g * 3 + 3;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                obs.insert(EdgeKey::new(n(u), n(v)), mk(-2.0, 10.0));
+                obs.insert(EdgeKey::new(n(v), n(u)), mk(20.0, 10.0));
+            }
+            if g + 1 < 5 {
+                let next_a = (g + 1) * 3 + 1;
+                obs.insert(EdgeKey::new(n(a), n(next_a)), mk(10.0, 10.0));
+                obs.insert(EdgeKey::new(n(next_a), n(a)), mk(10.0, 10.0));
+            }
+        }
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(sol.negative_cycle_detected);
+        assert_eq!(sol.negative_cycles.len(), 4, "must cap reported cycles at 4");
     }
 }
