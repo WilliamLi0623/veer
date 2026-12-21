@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic synthetic clock evaluation harness for `veer`'s measurement core.
 //! Exercises `IncomingEdgeStats`, `solve_gauge_warm_at`, and `solve_color10_with_fallback`
-//! across 9 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
-//! recovery, 2-node attribution expiry, 4-node full mesh) and compares against RTT/2.
+//! across 10 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
+//! recovery, 2-node attribution expiry, 4-node full mesh, 6-node sub-ms intra-region noise)
+//! and compares against RTT/2.
 
 use std::collections::BTreeMap;
 use veer_common::{EdgeKey, NodeId};
@@ -451,8 +452,119 @@ fn main() {
         }
         verify_fast_attack_and_oscillation();
         verify_dual_transport_drift_and_splice();
+        verify_s8_subms_intra_region();
         println!("CLOCK_HARNESS_ASSERT_OK");
     }
+}
+
+/// Scenario 10 (`S8_subms_intra_region`, v0.6.0 H4):
+/// 6-node intra-region mesh with bidirectional pair sums spread across `[-0.8, +0.1] ms`:
+/// asserts zero false freezes, shifted BF <= 3 passes per tick, and detection of a real
+/// `-5 ms` 3-cycle alongside a `-0.3 ms` noise pair (`bf_detects_real_cycle_beside_noise_pair`).
+fn verify_s8_subms_intra_region() {
+    let n = |id: u16| NodeId::new(id).unwrap();
+    let mut rng = Rng(0x5eed_c10c_0000_000a);
+    let mut warm = GaugeWarmState::default();
+    let mut max_bf_passes = 0usize;
+    let mut freezes = 0u64;
+    let base_pots_ns: [i64; 6] = [0, 750_000_000, -420_000_000, 1_100_000_000, -900_000_000, 310_000_000];
+
+    for tick in 1..=600i64 {
+        let now_ns = tick * 1_000_000_000;
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for u in 1u16..=6 {
+            for v in (u + 1)..=6 {
+                let same_az = (u - 1) / 2 == (v - 1) / 2;
+                let (d_uv_ms, d_vu_ms, irtt_ns) = if same_az {
+                    // Intra-AZ pair sums spread over [-0.8, +0.1] ms with asymmetric steal
+                    // (drives w_shifted < 0 so shifted BF runs and converges in <= 3 passes).
+                    let pair_sum_ms = -0.80 + 0.90 * rng.uniform();
+                    let asym_ms = -0.35 + 0.70 * rng.uniform();
+                    (pair_sum_ms * 0.5 + asym_ms, pair_sum_ms * 0.5 - asym_ms, 350_000i64)
+                } else {
+                    // Cross-AZ intra-region links (~1.0-1.5 ms symmetric).
+                    let d = 1.0 + 0.5 * rng.uniform();
+                    (d, d, (d * 2_000_000.0).round() as i64)
+                };
+                let pot_diff = base_pots_ns[(v - 1) as usize] - base_pots_ns[(u - 1) as usize];
+                let raw_uv = (d_uv_ms * 1_000_000.0).round() as i64 + pot_diff;
+                let raw_vu = (d_vu_ms * 1_000_000.0).round() as i64 - pot_diff;
+                let mk_o = |raw_ns: i64| DirectedObservation {
+                    raw_offset_ns: raw_ns,
+                    baseline_offset_ns: raw_ns,
+                    p95_offset_ns: raw_ns,
+                    jitter_ms: 0.05,
+                    loss_short: 0.0,
+                    loss_long: 0.0,
+                    capacity_mbps: 1000.0,
+                    residual_mbps: 1000.0,
+                    effective_mtu: 8976,
+                    mtu_verified: true,
+                    link_down: false,
+                };
+                obs.insert(EdgeKey::new(n(u), n(v)), mk_o(raw_uv));
+                obs.insert(EdgeKey::new(n(v), n(u)), mk_o(raw_vu));
+                rtts.insert(EdgeKey::new(n(u), n(v)), irtt_ns);
+                rtts.insert(EdgeKey::new(n(v), n(u)), irtt_ns);
+            }
+        }
+        let sol = solve_gauge_warm_at(&obs, &rtts, &mut warm, now_ns).expect("S8 solve");
+        if sol.negative_cycle_detected {
+            freezes += 1;
+        }
+        if warm.last_bf_passes > max_bf_passes {
+            max_bf_passes = warm.last_bf_passes;
+        }
+    }
+
+    // Also verify real -5 ms 3-cycle beside a -0.3 ms noise pair (`bf_detects_real_cycle_beside_noise_pair`).
+    let mut obs_cyc = BTreeMap::new();
+    let mk_c = |ms: f64| DirectedObservation {
+        raw_offset_ns: (ms * 1_000_000.0).round() as i64,
+        baseline_offset_ns: 10_000_000,
+        p95_offset_ns: (ms * 1_000_000.0).round() as i64,
+        jitter_ms: 0.1,
+        loss_short: 0.0,
+        loss_long: 0.0,
+        capacity_mbps: 1000.0,
+        residual_mbps: 1000.0,
+        effective_mtu: 8976,
+        mtu_verified: true,
+        link_down: false,
+    };
+    for u in 1u16..=6 {
+        for v in (u + 1)..=6 {
+            obs_cyc.insert(EdgeKey::new(n(u), n(v)), mk_c(10.0));
+            obs_cyc.insert(EdgeKey::new(n(v), n(u)), mk_c(10.0));
+        }
+    }
+    obs_cyc.insert(EdgeKey::new(n(1), n(2)), mk_c(-0.15));
+    obs_cyc.insert(EdgeKey::new(n(2), n(1)), mk_c(-0.15));
+    obs_cyc.insert(EdgeKey::new(n(4), n(5)), mk_c(-2.0));
+    obs_cyc.insert(EdgeKey::new(n(5), n(4)), mk_c(20.0));
+    obs_cyc.insert(EdgeKey::new(n(5), n(6)), mk_c(-2.0));
+    obs_cyc.insert(EdgeKey::new(n(6), n(5)), mk_c(20.0));
+    obs_cyc.insert(EdgeKey::new(n(6), n(4)), mk_c(-1.0));
+    obs_cyc.insert(EdgeKey::new(n(4), n(6)), mk_c(20.0));
+    let mut warm_cyc = GaugeWarmState::default();
+    let sol_cyc = solve_gauge_warm_at(&obs_cyc, &BTreeMap::new(), &mut warm_cyc, 1_000_000_000).unwrap();
+    let real_cyc_ok = sol_cyc.negative_cycle_detected
+        && sol_cyc.negative_cycles.contains(&vec![n(4), n(5), n(6)]);
+
+    println!(
+        "| S8_subms_intra_region | 6n 600s | freezes={freezes} | max_bf_passes={max_bf_passes} | real_3cyc={real_cyc_ok} | [-0.8,+0.1]ms | ok |"
+    );
+    assert_eq!(freezes, 0, "S8_subms_intra_region falsely froze {freezes} times");
+    assert!(
+        max_bf_passes <= 3,
+        "S8_subms_intra_region exceeded 3 shifted-BF passes (got {max_bf_passes})"
+    );
+    assert!(
+        real_cyc_ok,
+        "bf_detects_real_cycle_beside_noise_pair failed: neg={} cycles={:?}",
+        sol_cyc.negative_cycle_detected, sol_cyc.negative_cycles
+    );
 }
 
 fn verify_fast_attack_and_oscillation() {

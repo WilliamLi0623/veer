@@ -722,6 +722,7 @@ mod tests {
             cycles: Vec::new(),
             negative_cycle_detected: false,
             negative_cycle_raw_detected: false,
+            negative_cycles: Vec::new(),
             gauge_inconsistency_ms: 0.0,
             gauge_inconsistent: false,
         };

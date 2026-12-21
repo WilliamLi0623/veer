@@ -178,7 +178,7 @@ pub fn render_prometheus_scoped_with_capacity(
     );
     let _ = writeln!(
         out,
-        "# HELP te_cycle_inconsistency_raw_total Ticks where a directed cycle sum was < 0.0 ms.\n# TYPE te_cycle_inconsistency_raw_total counter\nte_cycle_inconsistency_raw_total {}",
+        "# HELP te_cycle_inconsistency_raw_total Ticks with a raw negative 2-cycle (< 0.0 ms) or any negative cycle < -1.0 ms.\n# TYPE te_cycle_inconsistency_raw_total counter\nte_cycle_inconsistency_raw_total {}",
         snap.counters.cycle_inconsistencies_raw
     );
 
