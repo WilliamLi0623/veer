@@ -75,6 +75,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-gnu,aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -86,10 +87,12 @@ jobs:
           cargo test --workspace --locked
           cargo test -p veer-dataplane --features fault-inject --locked
 
-      - name: Run clippy
+      - name: Run clippy & non-Linux target compile checks
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p veerd --features fault-inject --all-targets --locked -- -D warnings
+          cargo check --workspace --locked --target x86_64-pc-windows-gnu
+          cargo check --workspace --locked --target aarch64-apple-darwin
 
   rust-clock-harness:
     name: Synthetic Clock & Gauge Harness
@@ -150,6 +153,44 @@ jobs:
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
+
+      - name: Upload x86_64 release-bloat per-crate size report
+        if: always() && success()
+        run: |
+          set -euo pipefail
+          cargo build --profile release-bloat --locked --target x86_64-unknown-linux-musl -p veerd -p veerctl
+          mkdir -p bloat-report
+          python3 - <<'PY' > bloat-report/bloat-summary.txt
+          import subprocess, collections, re
+          for bin_name in ("veerd", "veerctl"):
+              path = f"target/x86_64-unknown-linux-musl/release-bloat/{bin_name}"
+              out = subprocess.check_output(["nm", "--size-sort", "-S", "--demangle", path], text=True, errors="replace")
+              by_crate = collections.Counter()
+              total = 0
+              for line in out.splitlines():
+                  parts = line.split(None, 3)
+                  if len(parts) < 4:
+                      continue
+                  try:
+                      sz = int(parts[1], 16)
+                  except ValueError:
+                      continue
+                  sym = parts[3]
+                  m = re.match(r"<?([a-zA-Z0-9_]+)::", sym)
+                  k = m.group(1) if m else "<other/libc>"
+                  by_crate[k] += sz
+                  total += sz
+              print(f"=== {bin_name} (symbol total {total:,} B) ===")
+              for k, v in by_crate.most_common(30):
+                  print(f"  {v:9,d} B  ({v*100.0/max(total,1):5.2f}%)  {k}")
+          PY
+          cat bloat-report/bloat-summary.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloat-x86_64
+          path: bloat-report/bloat-summary.txt
+          retention-days: 14
 
   rust-musl-aarch64:
     name: Static Musl (aarch64)

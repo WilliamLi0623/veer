@@ -170,16 +170,29 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V05
 }
 
-/// Estimates steady-state control-plane heap footprint (bytes) including transient `/metrics` render.
-pub fn estimate_state_bytes(
+/// Breakdown of steady-state and peak control-plane heap footprint (bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StateBytes {
+    pub steady: usize,
+    pub render_peak: usize,
+    pub tick_peak: usize,
+}
+
+/// Estimates control-plane heap footprint including 24-hour aged telemetry structures
+/// (`BaselineWindow` 1,440 buckets per transport, `PairClockState` 24-hour RTT buckets per pair,
+/// per-transport RX buffers, and transient `/metrics` render copies).
+pub fn estimate_state_bytes_aged(
     n_est: usize,
     degree: usize,
+    total_transports: usize,
     multi_adj_count: usize,
     has_flex: bool,
     local_edges_only: bool,
-) -> usize {
+    aged: bool,
+) -> StateBytes {
     let n_o = n_est.saturating_sub(1);
     let e_total = n_est.saturating_mul(n_est.saturating_sub(1));
+    let pairs = e_total / 2;
     let k_tx = if multi_adj_count > 0 {
         n_o.saturating_mul(multi_adj_count)
     } else {
@@ -191,14 +204,56 @@ pub fn estimate_state_bytes(
     } else {
         e_total
     };
-    let state = n_o
+    let flood_and_graph = n_o
         .saturating_mul(degree)
         .saturating_mul(112)
         .saturating_add(k_tx.saturating_mul(270))
         .saturating_add(k_attr.saturating_mul(140))
         .saturating_add(e_total.saturating_mul(400));
+    // Pre-O4 per-transport 24h BaselineWindow (VecDeque cap 2048 * 24 B = 48 KiB + ring/stats ~4 KiB).
+    let incoming_per_tx = if aged { 52 * 1024 } else { 4 * 1024 };
+    let incoming_bytes = total_transports.saturating_mul(incoming_per_tx);
+    // Pre-O4 PairClockState (VecDeque cap 24 * 32 B + BTree node overhead ~890 B/pair) + NodeClockModel.
+    let gauge_bytes = if aged {
+        pairs.saturating_mul(890).saturating_add(n_est.saturating_mul(1024))
+    } else {
+        pairs.saturating_mul(256).saturating_add(n_est.saturating_mul(256))
+    };
+    // Pre-O4 per-transport 9,024 B RX buffer.
+    let rx_buf_bytes = total_transports.saturating_mul(9_024);
+    let steady = flood_and_graph
+        .saturating_add(incoming_bytes)
+        .saturating_add(gauge_bytes)
+        .saturating_add(rx_buf_bytes);
+    // Pre-O3 `/metrics` render allocates a growing String + Arc::from(String) copy while old cache lives (~2x).
     let prom_render = e_prom.saturating_mul(660);
-    state.saturating_add(prom_render)
+    let render_peak = steady.saturating_add(prom_render.saturating_mul(2));
+    let tick_peak = steady.saturating_add(e_total.saturating_mul(400));
+    StateBytes {
+        steady,
+        render_peak,
+        tick_peak,
+    }
+}
+
+/// Estimates steady-state control-plane heap footprint (bytes) including transient `/metrics` render.
+pub fn estimate_state_bytes(
+    n_est: usize,
+    degree: usize,
+    multi_adj_count: usize,
+    has_flex: bool,
+    local_edges_only: bool,
+) -> usize {
+    estimate_state_bytes_aged(
+        n_est,
+        degree,
+        degree.saturating_add(multi_adj_count),
+        multi_adj_count,
+        has_flex,
+        local_edges_only,
+        true,
+    )
+    .render_peak
 }
 
 /// Quick baseline per-node monthly TX estimate (decimal GB, 30-day month) using current config parameters.
@@ -346,13 +401,16 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
         cfg.flex_algos.len(),
         cfg.prometheus_local_edges_only,
     );
-    let estimated_state_bytes = estimate_state_bytes(
+    let estimated_state_bytes = estimate_state_bytes_aged(
         n_est,
         d,
+        total_transports,
         multi_adj_count,
         !cfg.flex_algos.is_empty(),
         cfg.prometheus_local_edges_only,
-    );
+        true,
+    )
+    .render_peak;
     let estimated_monthly_tx_gb = estimate_monthly_tx_gb_baseline(cfg, n_est);
 
     let mut findings = Vec::new();

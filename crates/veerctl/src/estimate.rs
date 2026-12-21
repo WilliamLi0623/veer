@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use veer_common::origination::{OriginationLimiter, OriginationTrigger};
 use veer_common::policy::{AgentConfig, DataplaneKind, ObjectiveKind, RelayMode};
 use veer_common::scale::{
-    count_sbfd_rule_tables, estimate_prometheus_series, estimate_state_bytes, FloodCapacities,
+    count_sbfd_rule_tables, estimate_prometheus_series, estimate_state_bytes_aged, FloodCapacities,
     ScaleFinding, ScaleSeverity, DEFAULT_FIXED_FDS, DEFAULT_MAX_LSA_ORIGINS,
     DEFAULT_SYSTEMD_NOFILE, MAX_FLOOD_EDGE_KEYS, MAX_SBFD_RULE_SLOTS,
 };
@@ -938,13 +938,16 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         flex_algos,
         local_edges_only,
     );
-    let state_bytes = estimate_state_bytes(
+    let state_bytes = estimate_state_bytes_aged(
         nodes,
         degree,
+        total_tx_count,
         multi_adj_count,
         flex_algos > 0,
         local_edges_only,
-    );
+        true,
+    )
+    .render_peak;
 
     // Headroom checks (L3..L12 + NodeKeyCache + fragment limit + optional monthly quota).
     let caps = FloodCapacities::derive(cfg_ref.and_then(|c| c.probe.max_nodes));
