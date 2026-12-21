@@ -184,7 +184,7 @@ pub struct EdgeFlexMeta {
 }
 
 fn default_flex_edge_mtu() -> u16 {
-    9000
+    1280
 }
 
 impl EdgeFlexMeta {

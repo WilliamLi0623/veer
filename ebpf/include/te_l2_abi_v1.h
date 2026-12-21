@@ -7,7 +7,18 @@
  * Map spec (v0.7.0):
  *   BPF_MAP_TYPE_HASH, max_entries = TE_L2_MAP_MAX_ENTRIES (2048, aligned to the
  *   1,792 End.DX2 function slots in 0xF800..=0xFEFF), preallocated (~152 B/entry
- *   including kernel hash bucket overhead, ~311 KiB total).
+ *   including kernel hash bucket overhead, ~304 KiB = 311,296 B total).
+ *
+ * Field conventions:
+ *   - All multi-byte integers (`ifindex`, `vlan`, `abi_version`, `flags`,
+ *     `hdr_len`, `max_frame`, `oif_ifindex`) use host byte order.
+ *   - `vlan` holds the 12-bit 802.1Q VLAN ID (`1..=4094`, or `0` for port mode),
+ *     never the full 16-bit TCI.
+ *   - `segs[0..n_segs-1]` are stored in forward forwarding order (`segs[0]` = DA
+ *     container); the eBPF encapsulator writes `segs[1..]` into the reduced SRH in
+ *     RFC 8754 reversed order.
+ *   - `max_frame` caps the customer Ethernet frame length after optional VLAN strip
+ *     (the exact L2 payload length encapsulated into outer SRv6).
  */
 #ifndef VEER_TE_L2_ABI_V1_H
 #define VEER_TE_L2_ABI_V1_H

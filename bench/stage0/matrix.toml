@@ -64,5 +64,5 @@ gates = ["v0.7-route-c"]
 [[cases]]
 id = "S0-9"
 name = "seg6_lwt_headroom_and_real_overhead_n1_n2_n3"
-description = "Measures exact kernel seg6_lwt_headroom (expected 64/88/104 B) and wire real_overhead (expected 40/64/80 B) for n=1,2,3 containers"
+description = "Measures exact kernel seg6_lwt_headroom (expected 64/80/96 B = 40 + 8 + 16*n) and wire real_overhead (expected 40/64/80 B) for n=1,2,3 containers"
 gates = ["v0.6-f4-constants", "v0.6-a6-multi-container"]

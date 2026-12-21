@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "install.path.obs": "Prometheus スクレイプ例、アラート定義（<code>te-alerts.yml</code>）、Grafana Geomap JSON。",
   "install.path.selinux": "SELinux Enforcing ホスト向けポリシーガイド、<code>runbook.md</code>、ライセンス本文。",
   "install.profile.title": "リリースビルドプロファイル",
-  "install.profile.body": "ワークスペース全体はバイナリサイズ最小化のため <code>opt-level = \"z\"</code>・<code>lto = true</code>・<code>codegen-units = 1</code>・<code>panic = \"abort\"</code>・<code>strip = true</code> を使用し、ホットパスの MAC 速度のため <code>blake3</code> のみ <code>opt-level = 3</code> に上書きしています。",
+  "install.profile.body": "ワークスペース全体はバイナリサイズ最小化のため <code>opt-level = \"z\"</code>・<code>lto = true</code>・<code>codegen-units = 1</code>・<code>panic = \"abort\"</code>・<code>strip = true</code> を使用し、ホットパスの MAC 速度のため <code>blake3</code> のみ <code>opt-level = 2</code> に上書きしています。",
 
   "config.title": "設定（<code>veerd.toml</code>）",
   "config.lede": "役割に合うテンプレートを <code>/etc/veer/veerd.toml</code>（<code>chmod 600</code>）にコピーし、プレースホルダーの IP と PSK を置き換えてください。",
@@ -179,7 +179,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.tune": "制限付き書き込み 2 段階目：Bearer 認証・トークン一致・レート制限後に差分をコミット。",
   "api.curl.label": "エージェント起動と疎通確認",
   "api.rca.title": "読み取り専用 RCA・護欄検証 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、14 項目事前診断（<code>veerctl doctor</code>）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>）、護欄検証ツールを提供します。",
+  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、16 項目事前診断（<code>veerctl doctor</code>、<code>sid_partition</code> と Route B <code>l2_mtu</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>）、護欄検証ツールを提供します。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
   "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",

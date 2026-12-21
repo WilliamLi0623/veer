@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "install.path.obs": "Prometheus 抓取範例、告警規則（<code>te-alerts.yml</code>）與 Grafana Geomap 儀表板 JSON。",
   "install.path.selinux": "SELinux 強制模式主機的策略指引，以及 <code>runbook.md</code> 與授權文字。",
   "install.profile.title": "Release 建置設定說明",
-  "install.profile.body": "工作區全域採用 <code>opt-level = \"z\"</code>、<code>lto = true</code>、<code>codegen-units = 1</code>、<code>panic = \"abort\"</code> 與 <code>strip = true</code> 以縮減體積，並僅將 <code>blake3</code> 覆寫為 <code>opt-level = 3</code> 以維持熱點 MAC 速率。",
+  "install.profile.body": "工作區全域採用 <code>opt-level = \"z\"</code>、<code>lto = true</code>、<code>codegen-units = 1</code>、<code>panic = \"abort\"</code> 與 <code>strip = true</code> 以縮減體積，並僅將 <code>blake3</code> 覆寫為 <code>opt-level = 2</code> 以維持熱點 MAC 速率。",
 
   "config.title": "設定說明（<code>veerd.toml</code>）",
   "config.lede": "將對應角色的範本複製到 <code>/etc/veer/veerd.toml</code>（權限設為 <code>chmod 600</code>），並替換佔位位址與 PSK。",
@@ -179,7 +179,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.tune": "受控寫入第 2 步：經 Bearer 驗證、權杖核對與限流後提交確切 dry-run 差異。",
   "api.curl.label": "啟動代理程式並驗證端點",
   "api.rca.title": "唯讀 RCA 與護欄測試 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、14 項預檢診斷（<code>veerctl doctor</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
+  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、16 項預檢診斷（<code>veerctl doctor</code>，含 <code>sid_partition</code> 與 Route B <code>l2_mtu</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
 
   "ops.title": "維運、滾動升級與告警處置",
   "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。",

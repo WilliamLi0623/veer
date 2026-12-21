@@ -76,12 +76,10 @@ pub fn encode_usid_carriers(
         let cap_for_transit = if is_last {
             4 // leave room for egress + func (max 4 transit + egress + func = 6 slots)
         } else {
-            // Fill up to 6 transit hops, unless doing so would leave 0 transit hops in a
-            // non-last container? No: if `transit.len() - cursor` fits across remaining
-            // containers cleanly, taking min(6, transit.len() - cursor) leaves remaining
-            // transit <= 4 for the last container (verified for all n_hops in 6..=17:
+            // Fill up to 6 transit hops; for all n_hops in 6..=17, taking min(6, remaining)
+            // leaves at most 4 transit hops for the last container alongside `(egress, func)`:
             // n=6 -> 5 + [eg,fn]; n=7..11 -> 6 + [0..4, eg, fn]; n=12 -> 6 + 5 + [eg,fn];
-            // n=13..17 -> 6 + 6 + [0..4, eg, fn]).
+            // n=13..17 -> 6 + 6 + [0..4, eg, fn].
             6
         };
         let take = (transit.len() - cursor).min(cap_for_transit);

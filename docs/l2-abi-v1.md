@@ -11,36 +11,36 @@ This document freezes the BPF map key and value ABI shared between `veerd` (user
 - **Map type:** `BPF_MAP_TYPE_HASH`
 - **Flags:** preallocated (default kernel hash behavior, zero runtime allocation on packet path)
 - **`max_entries`:** `2048` (`TE_L2_MAP_MAX_ENTRIES`, aligned to the `1,792` `End.DX2` function slots in `0xF800..=0xFEFF` from `crates/veer-common/src/sid_space.rs`)
-- **Estimated kernel memory:** `~152 B` per entry including `htab_elem` overhead (`~311 KiB` total)
+- **Estimated kernel memory:** `~152 B` per entry including `htab_elem` overhead (`311,296 B`, about `304 KiB` total)
 
 ---
 
 ## 2. Struct Layouts (Verified on Both C and Rust)
 
-### Key: `struct te_l2_pw_key_v1` (`8 B`, align `4`)
+### Key: `struct te_l2_pw_key_v1` (`8 B`, align `4`, host byte order)
 
 | Offset | Size | Field | Description |
 | :--- | :---: | :--- | :--- |
-| `0` | 4 B | `ifindex` (`__u32`) | Customer Attachment Circuit (AC) interface index inside target `netns` |
-| `4` | 2 B | `vlan` (`__u16`) | Outer 802.1Q VLAN ID (`1..=4094`), or `0` for port-based E-Line |
+| `0` | 4 B | `ifindex` (`__u32`) | Customer Attachment Circuit (AC) interface index inside target `netns` (host endian) |
+| `4` | 2 B | `vlan` (`__u16`) | 12-bit outer 802.1Q VLAN ID (`1..=4094`, host endian; never full TCI), or `0` for port-based E-Line |
 | `6` | 2 B | `pad` (`__u16`) | Reserved; must be `0` |
 
-### Value: `struct te_l2_pw_v1` (`80 B`, align `4`)
+### Value: `struct te_l2_pw_v1` (`80 B`, align `4`, host byte order)
 
 | Offset | Size | Field | Description |
 | :--- | :---: | :--- | :--- |
-| `0` | 4 B | `abi_version` (`__u32`) | Must equal `TE_L2_ABI_VERSION` (`1`) |
-| `4` | 2 B | `flags` (`__u16`) | Bit 0 `vlan_strip`, Bit 1 `counters`, Bit 2 `flex_carrier` |
+| `0` | 4 B | `abi_version` (`__u32`) | Must equal `TE_L2_ABI_VERSION` (`1`, host endian) |
+| `4` | 2 B | `flags` (`__u16`) | Bit 0 `vlan_strip`, Bit 1 `counters`, Bit 2 `flex_carrier` (host endian) |
 | `6` | 1 B | `n_segs` (`__u8`) | Number of NEXT-C-SID containers (`1..=3`) |
 | `7` | 1 B | `color` (`__u8`) | Steering TE Color (`10`, `20`, `30`) or Flex-Algo ID (`128..=255`) |
-| `8` | 2 B | `hdr_len` (`__u16`) | Constant `bpf_skb_change_head` / `bpf_skb_store_bytes` length: `54` (`n=1`), `78` (`n=2`), `94` (`n=3`) = `Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]` |
-| `10` | 2 B | `max_frame` (`__u16`) | Maximum customer Ethernet frame length (`min_verified_mtu - S`), enforced in-program via `TC_ACT_SHOT` (customer endpoints never see outer IPv6 PTB) |
-| `12` | 4 B | `oif_ifindex` (`__u32`) | `bpf_redirect` target `sr0` interface index |
-| `16` | 16 B | `src6` (`__u8[16]`) | Outer IPv6 source address (`sr tunsrc`) |
-| `32` | 48 B | `segs[3][16]` (`__u8[3][16]`) | `segs[0]` = outer IPv6 DA container; `segs[1..n_segs-1]` = reduced SRH containers |
+| `8` | 2 B | `hdr_len` (`__u16`) | Constant `bpf_skb_change_head` / `bpf_skb_store_bytes` length (host endian): `54` (`n=1`), `78` (`n=2`), `94` (`n=3`) = `Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]` |
+| `10` | 2 B | `max_frame` (`__u16`) | Maximum customer Ethernet frame length after optional `vlan_strip` (`min_verified_mtu - S`, host endian), enforced in-program via `TC_ACT_SHOT` (customer endpoints never see outer IPv6 PTB) |
+| `12` | 4 B | `oif_ifindex` (`__u32`) | `bpf_redirect` target `sr0` interface index (host endian) |
+| `16` | 16 B | `src6` (`__u8[16]`) | Outer IPv6 source address (`sr tunsrc`, network byte order) |
+| `32` | 48 B | `segs[3][16]` (`__u8[3][16]`) | Stored in forward forwarding order (network byte order per 128-bit address): `segs[0]` = outer IPv6 DA container; `segs[1..n_segs-1]` are written by the BPF encapsulator into the reduced SRH in RFC 8754 reversed order |
 
 ---
 
 ## 3. Kernel Verification Provenance
 
-All 3 constant-length `bpf_skb_change_head` + `bpf_skb_store_bytes` branches (`54 / 78 / 94 B`), GSO/GRO super-packet handling (`skb->gso_segs > 1`), in-program `max_frame` drops, 2-container `End` next-csid SRH shift into `End.DX2` (`SL = 0`), nested TI-LFA decap into Flex `End.DX2`, and `seg6_lwt_headroom` (`64 / 80 / 96 B`) + wire `real_overhead` (`40 / 64 / 80 B`) were verified end-to-end on real Linux `6.12.117 LTS` and `7.0.14` kernels in Joint Stage 0 (`bench/stage0/results/v0.6.0/`).
+All 3 constant-length `bpf_skb_change_head` + `bpf_skb_store_bytes` branches (`54 / 78 / 94 B`), veth GSO/GRO super-packet handling (`skb->gso_segs > 1`, note: hardware NIC TSO segmentation validation remains for `v0.7` Route C), in-program `max_frame` drops, 2-container `End` next-csid SRH shift into `End.DX2` (`SL = 0`), nested TI-LFA decap into Flex `End.DX2`, and `seg6_lwt_headroom` (`64 / 80 / 96 B`) + wire `real_overhead` (`40 / 64 / 80 B`) were verified end-to-end on real Linux `6.12.117 LTS` and `7.0.14` kernels in Joint Stage 0 (`bench/stage0/results/v0.6.0/`).

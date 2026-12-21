@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use veer_common::{AbstractPath, EdgeKey, EdgeLsaEntry, NodeId, ObjectiveKind};
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_dense_mtu, solve_color30_cached_mtu, AntiFlapState,
+    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu, AntiFlapState,
     GraphEdge, SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{DesiredRoute, RouteKey};
@@ -93,7 +93,13 @@ pub(crate) type ComputePolicySpec = (
     u16,
     Option<Vec<NodeId>>,
 );
-pub(crate) type ComputeCandidate = (Option<AbstractPath>, Option<AbstractPath>, Option<AbstractPath>, bool);
+pub(crate) type ComputeCandidate = (
+    Option<AbstractPath>,
+    Option<AbstractPath>,
+    Option<AbstractPath>,
+    bool,
+    bool, // true iff cand is None solely due to hard min_path_mtu (unconstrained path exists)
+);
 
 /// Computes the hard required underlay MTU threshold `min_path_mtu + backend.real_overhead(max_hops)`
 /// for a policy (`0` when unconstrained, `F3`).
@@ -417,18 +423,18 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     {
         let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
         let emergency = match active_hops.as_deref() {
-            Some(hops) => !hops_valid_in_graph(hops, &graph),
+            Some(hops) => !hops_valid_in_graph(hops, &graph, *req_mtu),
             None => true,
         };
-        let res = match obj {
+        let (cand, pri_slot, bk, deg) = match obj {
             ObjectiveKind::MinLatency => match solve_color10_cached_mtu(
                 &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu,
             ) {
                 Some((path, deg)) => (Some(path), None, None, deg),
                 None => (None, None, None, true),
             },
-            ObjectiveKind::WidestPath => match solve_color20_dense_mtu(
-                &graph, &dg, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
+            ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
+                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
             ) {
                 Some(w) => (Some(w.path), None, None, w.degraded),
                 None => (None, None, None, true),
@@ -454,7 +460,13 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             },
             ObjectiveKind::FlexAlgo => (None, None, None, false),
         };
-        candidates.push(res);
+        let mtu_infeasible_only = *req_mtu > 0
+            && cand.is_none()
+            && solve_color10_cached_mtu(
+                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
+            )
+            .is_some();
+        candidates.push((cand, pri_slot, bk, deg, mtu_infeasible_only));
     }
     let cspf_us = t_c.elapsed().as_micros() as u64;
     ComputeResp {
@@ -570,12 +582,24 @@ pub(crate) struct UrgentLsaDamp {
     pub(crate) backoff_s: u64,
 }
 
-fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph) -> bool {
+fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph, required_underlay_mtu: u16) -> bool {
     if hops.len() < 2 {
         return false;
     }
-    hops.windows(2)
-        .all(|w| g.edges.get(&EdgeKey::new(w[0], w[1])).is_some_and(|e| !e.link_down))
+    hops.windows(2).all(|w| {
+        g.edges.get(&EdgeKey::new(w[0], w[1])).is_some_and(|e| {
+            if e.link_down {
+                return false;
+            }
+            if required_underlay_mtu > 0 {
+                let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+                if eff_mtu < required_underlay_mtu {
+                    return false;
+                }
+            }
+            true
+        })
+    })
 }
 
 pub(crate) fn eval_path_in_graph(
@@ -583,6 +607,7 @@ pub(crate) fn eval_path_in_graph(
     g: &TopologyGraph,
     down_peers: &BTreeSet<NodeId>,
     use_residual_bw: bool,
+    required_underlay_mtu: u16,
 ) -> Option<(f64, f64)> {
     if path.hops.len() < 2 || down_peers.contains(&path.hops[1]) {
         return None;
@@ -593,6 +618,12 @@ pub(crate) fn eval_path_in_graph(
         let e = g.edges.get(&EdgeKey::new(w[0], w[1]))?;
         if e.link_down {
             return None;
+        }
+        if required_underlay_mtu > 0 {
+            let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+            if eff_mtu < required_underlay_mtu {
+                return None;
+            }
         }
         cost += e.color10_cost();
         let bw = if use_residual_bw {
@@ -1194,9 +1225,15 @@ mod tests {
         assert!(resp.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "non-admin-down 1->2 must stay alive under shared-fate uplink congestion");
         let cur_path = mk_path(&[1, 2]);
         assert!(
-            eval_path_in_graph(&cur_path, &resp.graph, &BTreeSet::new(), false).is_some(),
+            eval_path_in_graph(&cur_path, &resp.graph, &BTreeSet::new(), false, 0).is_some(),
             "active [1, 2] stays valid so 0-tick failover onto 50 Mbps Micro does not fire"
         );
+        // Opus W4 P1-1: incumbent path failing required_underlay_mtu must return None (cur_valid = false).
+        assert!(
+            eval_path_in_graph(&cur_path, &resp.graph, &BTreeSet::new(), false, 1500).is_none(),
+            "incumbent path below required_underlay_mtu must fail eval_path_in_graph"
+        );
+        assert!(!hops_valid_in_graph(&cur_path.hops, &resp.graph, 1500));
         // Verify zero-lag live detector (used on rx.rs & probe_tick) agrees with LSA short loss.
         let mk_adj = |pid: u16| veer_common::AdjConfig {
             peer_id: NodeId::new(pid).unwrap(),

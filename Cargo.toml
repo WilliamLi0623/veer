@@ -47,7 +47,7 @@ strip = true
 
 # P0-9: Optimize hot-path MAC crate for speed while keeping overall veerd binary size compact.
 [profile.release.package.blake3]
-opt-level = 3
+opt-level = 2
 
 [profile.ci-fast]
 inherits = "release"

@@ -198,8 +198,9 @@ impl ShadowPlanner {
             return;
         };
         sp.degraded = degraded;
+        let req_mtu = crate::compute::required_underlay_mtu_for_policy(&sp.rule, cfg.default_backend);
         let (cur_valid, cur_cost, cur_bw) = match &sp.sm.active {
-            Some(cur) => match eval_path_in_graph(cur, graph, all_down, sp.rule.use_residual_bw) {
+            Some(cur) => match eval_path_in_graph(cur, graph, all_down, sp.rule.use_residual_bw, req_mtu) {
                 Some((c, bw)) => (true, Some(c), Some(bw)),
                 None => (false, None, None),
             },
@@ -261,7 +262,11 @@ impl ShadowPlanner {
             }
             Proposal::NoChange => {
                 sp.frozen = false;
-                if let Some(ref active) = sp.sm.active {
+                if let Some(ref mut active) = sp.sm.active {
+                    if let Some(fresh) = graph.summarize_path(&active.hops) {
+                        active.min_verified_mtu = fresh.min_verified_mtu;
+                        active.all_mtu_verified = fresh.all_mtu_verified;
+                    }
                     let kind = sp.rule.backend.unwrap_or(cfg.default_backend);
                     let backend = create_backend(kind);
                     if let Ok(desired) = compile_policy_route(
@@ -293,7 +298,7 @@ impl ShadowPlanner {
             return;
         };
         let sf = sp.rule.service_func.unwrap_or(cfg.service_func);
-        if let Ok(desired) = veer_dataplane::compile_flex_policy_route(
+        match veer_dataplane::compile_flex_policy_route(
             backend_ctx,
             &fa.ula_prefix,
             sp.rule.table_id,
@@ -303,14 +308,19 @@ impl ShadowPlanner {
             sf,
             min_mtu,
         ) {
-            let changed = sp.desired.as_ref() != Some(&desired);
-            if changed && sp.desired.is_some() {
-                sp.planned_switches += 1;
+            Ok(desired) => {
+                let changed = sp.desired.as_ref() != Some(&desired);
+                if changed && sp.desired.is_some() {
+                    sp.planned_switches += 1;
+                }
+                let backend = create_backend(sp.rule.backend.unwrap_or(cfg.default_backend));
+                sp.summary = backend.human_summary(&desired);
+                sp.desired = Some(desired);
+                sp.last_reason = format!("flex_algo_{}", fa.algo);
             }
-            let backend = create_backend(sp.rule.backend.unwrap_or(cfg.default_backend));
-            sp.summary = backend.human_summary(&desired);
-            sp.desired = Some(desired);
-            sp.last_reason = format!("flex_algo_{}", fa.algo);
+            Err(e) => {
+                eprintln!("WARN simulate flex policy '{}': {e}", sp.rule.name);
+            }
         }
     }
 
@@ -787,5 +797,46 @@ mod tests {
         );
         assert_eq!(snap_missing.policies[0].diff_status, "missing");
         assert!(!snap_missing.policies[0].kernel_present);
+    }
+
+    #[test]
+    fn simulate_flex_policy_uses_min_link_mtu() {
+        let mut cfg = mk_cfg();
+        cfg.flex_algos.push(FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: Some(1380),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        });
+        cfg.policies[0].objective = veer_common::ObjectiveKind::FlexAlgo;
+        cfg.policies[0].flex_algo = Some(128);
+        let bctx = BackendContext {
+            route_proto: 199,
+            sr_dev: "sr0".to_string(),
+            usid_prefix: "fd7e:7e00".to_string(),
+            full_prefix: "fd7e:7e0f".to_string(),
+            service_func: 0xd010,
+            mpls_neighbors: BTreeMap::new(),
+            mpls_adj_labels: BTreeMap::new(),
+            mpls_node_labels: BTreeMap::new(),
+        };
+        let mut planner = ShadowPlanner::new(&cfg);
+        let fa = &cfg.flex_algos[0];
+        let eff_mtu = fa.min_link_mtu.unwrap_or(1420);
+        planner.step_flex_policy(0, &cfg, &bctx, fa, eff_mtu);
+        let desired = planner.policies[0].desired.as_ref().expect("flex desired");
+        // 1380 underlay - 40 real_overhead = 1340 inner; + 64 headroom = 1404 route_mtu.
+        assert_eq!(desired.inner_mtu, 1340);
+        assert_eq!(desired.route_mtu, 1404);
     }
 }

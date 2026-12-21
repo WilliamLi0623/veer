@@ -116,7 +116,6 @@ impl TopologyGraph {
         }
         let mut cursor = offsets[..n].to_vec();
         let total = offsets[n];
-        let mut dsts = vec![0usize; total];
         let mut edges = vec![
             DenseEdge {
                 cost: 0.0,
@@ -137,7 +136,6 @@ impl TopologyGraph {
             let v = node_to_idx[&k.dst];
             let pos = cursor[u];
             cursor[u] += 1;
-            dsts[pos] = v;
             edges[pos] = DenseEdge {
                 cost: e.color10_cost(),
                 loss_ratio: e.loss_ratio,
@@ -152,7 +150,6 @@ impl TopologyGraph {
             nodes,
             node_to_idx,
             offsets,
-            dsts,
             edges,
             negative_cycle: self.negative_cycle,
         }
@@ -210,13 +207,18 @@ impl MtuTiers {
     }
 
     /// Maps a required underlay MTU `T` to `(tier_id, effective_min_mtu)`.
-    /// - `T == 0` -> `Some((0, 0))` (unconstrained).
+    /// - `T == 0` or `T <= min_edge_mtu` -> `Some((0, 0))` (unconstrained, sharing tier 0 cache).
     /// - `T > max_edge_mtu` -> `None` (infeasible across entire graph).
     /// - Otherwise -> smallest tier `t >= T` with `tier_id in 1..=8`.
     #[inline]
     pub fn tier_for_threshold(&self, required_underlay_mtu: u16) -> Option<(u8, u16)> {
         if required_underlay_mtu == 0 {
             return Some((0, 0));
+        }
+        if let Some(&min_edge) = self.thresholds.first() {
+            if required_underlay_mtu <= min_edge {
+                return Some((0, 0));
+            }
         }
         let pos = self
             .thresholds
@@ -232,7 +234,6 @@ pub struct DenseGraph {
     pub nodes: Vec<NodeId>,
     pub node_to_idx: BTreeMap<NodeId, usize>,
     pub offsets: Vec<usize>,
-    pub dsts: Vec<usize>,
     pub edges: Vec<DenseEdge>,
     pub negative_cycle: bool,
 }
@@ -353,8 +354,12 @@ mod tests {
         assert_eq!(tiers_many.thresholds().len(), MtuTiers::MAX_TIERS);
         for t in (1280u16..=2680).step_by(37) {
             let (tid, eff) = tiers_many.tier_for_threshold(t).expect("<= max must resolve");
-            assert!(tid >= 1 && tid <= MtuTiers::MAX_TIERS as u8);
-            assert!(eff >= t, "tier {eff} must be conservative (>= {t})");
+            if t <= tiers_many.thresholds()[0] {
+                assert_eq!((tid, eff), (0, 0));
+            } else {
+                assert!(tid >= 1 && tid <= MtuTiers::MAX_TIERS as u8);
+                assert!(eff >= t, "tier {eff} must be conservative (>= {t})");
+            }
         }
         assert!(tiers_many.tier_for_threshold(2681).is_none());
     }

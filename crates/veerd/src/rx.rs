@@ -26,8 +26,8 @@ use veer_common::{
     TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_dense_mtu, solve_color30_cached_mtu, SingleSourceCache,
-    TopologyGraph,
+    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu,
+    SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
 use veer_probe::lsa::LsaDb;
@@ -417,12 +417,13 @@ pub(crate) async fn handle_rx_frame(
                                         .map(|(pa, _)| pa)
                                     }
                                     ObjectiveKind::WidestPath => {
-                                        let (dg, _) = cached_dense.get_or_insert_with(|| {
+                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color20_dense_mtu(
+                                        solve_color20_cached_mtu(
                                             ctx.last_graph,
                                             dg,
+                                            cc,
                                             ctx.cfg.probe.node_id,
                                             p.rule.endpoint,
                                             max_h,
