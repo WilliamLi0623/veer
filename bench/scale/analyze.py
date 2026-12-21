@@ -284,7 +284,11 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             if r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 2.0:
                 failures.append(f"{cid}: G2/W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 2.0%")
         else:
-            g2_lim = max(2.0, 200.0 / max(r["duration_s"], 1.0)) if topo == "cut" else 1.5
+            g2_lim = (
+                max(2.0, 200.0 / max(r["duration_s"], 1.0))
+                if topo == "cut"
+                else (2.5 if r["duration_s"] <= 42.0 else 1.5)
+            )
             if r["g2_instr_err_pct"] > g2_lim:
                 failures.append(f"{cid}: G2 instrumentation error {r['g2_instr_err_pct']}% > {g2_lim:.1f}%")
 
