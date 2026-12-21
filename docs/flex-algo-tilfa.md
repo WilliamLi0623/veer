@@ -2,7 +2,7 @@
 
 This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric TI-LFA (Option A1)** repair computation, the independent **`k=1` exhaustive simulation verifier** (`veerctl verify-k1`), and the Linux `6.12` / `7.0` kernel probe matrix backing the design.
 
-> **Naming & Runtime Scope (`v0.3.0`):** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). `veerd` integrates local FAD origination, `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation and stale-destination withdrawal, and PLR hold timers behind explicit config (`flex_algos`). End-to-end 6-node netns kernel integration (`scripts/test-flex-tilfa-netns.sh`) runs automatically in dual-kernel T2 CI on both Linux `6.12 LTS` (`virtme-ng` KVM) and hosted `ubuntu-latest` (`Linux 7.0.x`).
+> **Naming & Runtime Scope (`v0.6.0`):** Flex-Algo implements **RFC 9350 semantics** (not full RFC conformance), and `veerctl verify-k1` performs **exhaustive simulation** (not formal verification). `veerd` integrates local FAD origination (with optional `min_link_mtu` conditional FAD digest), `EdgeAttr` flooding, cluster-wide capability gating, live `proto 201` / `table 1601` / `unreachable` installation and stale-destination withdrawal, batched `verify_routes_batch`, steady-tick Flex memoization, Regime A Johnson SPT-DAG (`CAP16_FAD_SEMANTICS_2` gated with mixed-epoch APSP fallback), and PLR hold timers behind explicit config (`flex_algos`). End-to-end 6-node netns kernel integration (`scripts/test-flex-tilfa-netns.sh`) runs automatically in dual-kernel T2 CI on both Linux `6.12 LTS` (`virtme-ng` KVM) and hosted `ubuntu-latest` (`Linux 7.0.x`).
 
 ## 1. Architecture Summary
 
@@ -58,6 +58,9 @@ Executed inside isolated temporary network namespaces (`proto 201`, ULA `fd7e:7e
     - `1412 B` DF payload (`+48 B = 1460 B` inner, `+40 B = 1500 B` wire): `3/3` received, `0%` loss on both kernels.
     - `1413 B` DF payload (`> 1460 B` inner): `0/1` received, `+1` errors on both kernels.
     - `Icmp6InTimeExcds` delta during `3 s` hold timer: `0` on both kernels.
-- **Dual-arch static `musl` binaries (`< 2.5 MiB` `veerd` / `< 1.8 MiB` `veerctl` `x86_64` CI gates):**
-  - `veerd`: **`~2.00 MiB`** (`x86_64`) / **`~1.61 MiB`** (`aarch64`).
-  - `veerctl`: **`~0.85 MiB`** (`x86_64`) / **`~0.74 MiB`** (`aarch64`).
+- **Dual-arch static `musl` binaries (`v0.6.0`, `< 2.75 MiB` `x86_64` / `< 2.50 MiB` `aarch64` `veerd` CI gates; `< 1.80 MiB` `veerctl`):**
+  - `veerd`: **`2.54 MiB`** (`2,663,472 B` `x86_64`) / **`2.02 MiB`** (`2,115,552 B` `aarch64`).
+  - `veerctl`: **`1.58 MiB`** (`1,660,656 B` `x86_64`) / **`1.30 MiB`** (`1,366,680 B` `aarch64`).
+- **Wave 3 & Regime A (`v0.6.0`) scaling benchmarks (workspace `opt-level = "z"`):**
+  - `N = 200, d = 10` Flex + TI-LFA (`flex_memoization_hits_on_steady_tick_and_invalidates_on_change_n200_d10`): **`40 us`** memo hit (`<= 100 us` gate) / **`4.05 ms`** warm change recompute (`<= 5 ms` gate).
+  - `N = 1000, d = 10` Regime A SPT-DAG (`spt_dag_n1000_d10_change_and_heap_budget`): **`15.08 ms`** (`<= 50 ms` gate), `FlexAlgoTable` heap **`1.46 MiB`** (`1,532,360 B <= 4 MiB` gate); verified bit-identical to APSP across 10,000 random asymmetric seeds (`spt_dag_next_hops_equal_apsp`).
