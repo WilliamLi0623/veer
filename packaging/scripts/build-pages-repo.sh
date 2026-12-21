@@ -64,7 +64,7 @@ printf '%s' "$RELEASE_APK_PASSPHRASE" > "${TMP_ROOT}/apk.pass"
 
 gpg --batch --yes --pinentry-mode loopback --passphrase-file "${TMP_ROOT}/gpg.pass" \
   --import "${TMP_ROOT}/gpg.priv" >/dev/null 2>&1
-GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
+GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr" && !found{print $10; found=1}')"
 if [[ -z "$GPG_FPR" ]]; then
   echo "ERROR: failed to determine imported GPG fingerprint" >&2
   exit 1

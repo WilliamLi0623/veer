@@ -47,7 +47,7 @@ jobs:
             changed="$(git diff --name-only "${PUSH_BEFORE}...${PUSH_AFTER}")"
             echo "Changed files:"
             echo "$changed"
-            if echo "$changed" | grep -qE '^(packaging/scripts/|\.github/workflows/pages\.yml$)'; then
+            if grep -qE '^(packaging/scripts/|\.github/workflows/pages\.yml$)' <<<"$changed"; then
               echo "run_smoke=true" >> "$GITHUB_OUTPUT"
             else
               echo "run_smoke=false" >> "$GITHUB_OUTPUT"
@@ -100,7 +100,7 @@ jobs:
             ver="$(awk '/^Version:/{sub(/-.*/,"",$2); print $2; exit}' _site/apt/dists/stable/main/binary-amd64/Packages)"
           fi
           if [[ -z "$ver" ]]; then
-            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
           fi
           if [[ -d _site/apt ]]; then
             bash packaging/scripts/write-repo-helpers.sh packaging/keys _site "$site_url" "$ver"

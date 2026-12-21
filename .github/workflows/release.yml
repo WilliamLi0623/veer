@@ -53,7 +53,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          cargo_ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
             if [[ "$ver" != "$cargo_ver" ]]; then
@@ -135,7 +135,9 @@ jobs:
           for b in veerd veerctl; do
             f="target/${{ matrix.rust_target }}/release/${b}"
             test -x "$f"
-            file "$f" | tee /dev/stderr | grep -qE "statically linked|static-pie linked"
+            file_desc="$(file "$f")"
+            echo "$file_desc" >&2
+            grep -qE "statically linked|static-pie linked" <<<"$file_desc"
             if grep -a -q "VEER_FI" "$f"; then
               echo "ERROR: release binary ${f} unexpectedly contains VEER_FI fault-inject symbol" >&2
               exit 1
@@ -318,7 +320,7 @@ jobs:
             case "${{ matrix.kind }}" in
               deb)
                 pkg=$(ls /dist/*.deb)
-                dpkg-deb -c "$pkg" | grep -q "/usr/share/doc/veer/SELINUX.md"
+                dpkg-deb -c "$pkg" | grep "/usr/share/doc/veer/SELINUX.md" >/dev/null
                 mkdir -p /etc/srv6-lab
                 printf "node_id = 1\n" > /etc/srv6-lab/agent.toml
                 dpkg -i "$pkg" | tee /tmp/postinst.log
@@ -330,7 +332,9 @@ jobs:
               rpm)
                 pkg=$(ls /dist/*.rpm)
                 rpm --import /keys/veer-release.asc
-                rpm --checksig "$pkg" | tee /dev/stderr | grep -q "digests signatures OK"
+                sig_out="$(rpm --checksig "$pkg")"
+                echo "$sig_out" >&2
+                printf "%s\n" "$sig_out" | grep "digests signatures OK" >/dev/null
                 rpm -ivh "$pkg"
                 verify
                 test -f /usr/share/doc/veer/SELINUX.md
@@ -353,7 +357,7 @@ jobs:
                 pacman-key --lsign-key 84CD1E8FC84D9A738FE87774F76E50F057095219
                 pacman -U --noconfirm "$pkg"
                 verify
-                pacman -Ql veer | grep -q "/usr/share/doc/veer/SELINUX.md"
+                pacman -Ql veer | grep "/usr/share/doc/veer/SELINUX.md" >/dev/null
                 pacman -R --noconfirm veer
                 ;;
             esac
@@ -430,7 +434,7 @@ jobs:
           if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
             ver="${INPUT_VERSION}"
             if [[ -z "$ver" ]]; then
-              ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+              ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
             fi
             tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
           fi
@@ -502,7 +506,7 @@ jobs:
           elif [[ -n "${INPUT_VERSION}" ]]; then
             ver="${INPUT_VERSION}"
           else
-            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
           fi
           cname="${PAGES_CNAME:-}"
           cname="${cname#https://}"
@@ -556,7 +560,8 @@ jobs:
           test -s _site/apk/aarch64/APKINDEX.tar.gz
           test -s _site/arch/aarch64/veer.db.sig
           for arch in x86_64 aarch64; do
-            tar -tzf "_site/apk/${arch}/APKINDEX.tar.gz" | grep -qx '\.SIGN\.RSA\.veer-release\.rsa\.pub'
+            apk_entries="$(tar -tzf "_site/apk/${arch}/APKINDEX.tar.gz")"
+            grep -qx '\.SIGN\.RSA\.veer-release\.rsa\.pub' <<<"$apk_entries"
           done
           export GNUPGHOME="$(mktemp -d)"
           trap 'rm -rf "$GNUPGHOME"' EXIT
@@ -627,7 +632,7 @@ jobs:
             if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
               ver="${INPUT_VERSION}"
               if [[ -z "$ver" ]]; then
-                ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+                ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
               fi
               tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
             fi
