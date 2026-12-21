@@ -22,7 +22,7 @@ VERSION="$4"
 GPG_FPR="${5:-}"
 
 if [[ -z "$GPG_FPR" ]]; then
-  GPG_FPR="$(gpg --show-keys --with-colons "${KEYS_DIR}/veer-release.asc" | awk -F: '$1=="fpr"{print $10; exit}')"
+  GPG_FPR="$(gpg --show-keys --with-colons "${KEYS_DIR}/veer-release.asc" | awk -F: '$1=="fpr" && !found{print $10; found=1}')"
 fi
 if [[ -z "$GPG_FPR" ]]; then
   echo "ERROR: failed to determine OpenPGP fingerprint from ${KEYS_DIR}/veer-release.asc" >&2
