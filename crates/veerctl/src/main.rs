@@ -116,9 +116,9 @@ fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
 fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
     println!("  init   --out <path> [--netns <ns>] [--node-id <1..65535>] [--node-name <name>] [--metrics-bind <127.0.0.1:9186>] [--backend srv6-usid|srv6-full|sr-mpls] [--route-proto <199>]");
-    println!("  mesh   keygen --out <path>");
+    println!("  mesh   <keygen|sign-registry|validate|plan|render> ...");
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
-    println!("  estimate [--config <path>] [--nodes N] [--degree D] [--transports T] [--underlay ipv4|ipv6] [--relay-mode demand|blind] [--rho R] [--loss-rate p] [--monthly-quota-gb Q] [--json]");
+    println!("  estimate [--config <path>] [--nodes N] [--degree D] [--transports T] [--underlay ipv4|ipv6] [--relay-mode demand|blind] [--rho R] [--loss-rate p] [--adaptive-quiet-frac q] [--monthly-quota-gb Q] [--json]");
     println!("  plan   [--agent-url <http://127.0.0.1:9186>]");
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");

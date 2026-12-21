@@ -139,7 +139,7 @@ pub(crate) async fn handle_rx_frame(
     rx_ns: i64,
     ctx: &mut RxFrameCtx<'_>,
 ) {
-    let (pkt, is_v3) = match ctx.identity_rt.decode_rx_frame(
+    let (pkt, is_v3, probe_interval_log2) = match ctx.identity_rt.decode_rx_frame(
         &data,
         rx_ns,
         ctx.psk,
@@ -149,7 +149,11 @@ pub(crate) async fn handle_rx_frame(
         ctx.edge_tx_db,
         ctx.wg_nat,
     ) {
-        RxDecodeOutcome::Ok { pkt, is_v3 } => (pkt, is_v3),
+        RxDecodeOutcome::Ok {
+            pkt,
+            is_v3,
+            probe_interval_log2,
+        } => (pkt, is_v3, probe_interval_log2),
         RxDecodeOutcome::StructureLsa(sp) => {
             // A3: Always emit per-hop StructureAck back to sender when verified; accept & relay if newer.
             if let Some(adj) = ctx.adj_map.get(&from_peer) {
@@ -218,6 +222,59 @@ pub(crate) async fn handle_rx_frame(
         }
         RxDecodeOutcome::MetricLsa(mp) => {
             if mp.origin != ctx.cfg.probe.node_id {
+                // Merge MetricLsa telemetry with StructureLsa topology/MTU/caps so LsaDb and
+                // RelayView stay 100% live in V3 without redundant 4 s v2-style EdgeLsa floods.
+                let st_opt = ctx.identity_rt.structure_db.get(mp.origin).map(|s| &s.packet);
+                let caps = st_opt
+                    .map(|s| ((s.caps16 & 0x00ff) as u8) | veer_common::LSA_CAP_V3_READY)
+                    .unwrap_or(ctx.base_lsa_caps | veer_common::LSA_CAP_V3_READY);
+                let attr_gen16 = st_opt.map(|s| s.attr_gen16).unwrap_or(0);
+                let synth_entries: Vec<veer_common::EdgeLsaEntry> = mp
+                    .entries
+                    .iter()
+                    .map(|m| {
+                        let se = st_opt.and_then(|s| s.entries.iter().find(|e| e.peer_id == m.peer_id));
+                        veer_common::EdgeLsaEntry {
+                            peer_id: m.peer_id,
+                            flags: u16::from(m.flags),
+                            peer_epoch: m.peer_epoch,
+                            raw_offset_ns: m.raw_offset_ns,
+                            baseline_offset_ns: m.baseline_offset_ns,
+                            p95_offset_ns: m.p95_offset_ns,
+                            jitter_us: m.jitter_us,
+                            loss_long_ppm: m.loss_long_ppm,
+                            loss_short_ppm: m.loss_short_ppm,
+                            capacity_mbps_x10: se
+                                .map(|e| e.capacity_mbps_x10.min(u16::MAX as u32) as u16)
+                                .unwrap_or(10_000),
+                            residual_mbps_x10: m.residual_mbps_x10.min(u16::MAX as u32) as u16,
+                            effective_mtu: se.map(|e| e.effective_mtu).unwrap_or(1420),
+                            attr_gen16,
+                            indep_rtt_us: m.indep_rtt_us,
+                        }
+                    })
+                    .collect();
+                let synth_lsa = veer_common::EdgeLsaPacket {
+                    origin: mp.origin,
+                    ttl: mp.ttl,
+                    boot_epoch: mp.boot_epoch,
+                    lsa_seq: mp.seq as u64,
+                    frag_idx: mp.frag_idx,
+                    frag_cnt: mp.frag_cnt,
+                    caps,
+                    entries: synth_entries,
+                };
+                if matches!(
+                    ctx.lsa_db.accept_detailed(synth_lsa, rx_ns),
+                    veer_common::FloodAcceptOutcome::Accepted
+                ) {
+                    ctx.relay_view.apply_origin(
+                        ctx.cfg.probe.node_id,
+                        mp.origin,
+                        ctx.last_sent_entries,
+                        ctx.lsa_db,
+                    );
+                }
                 ctx.ctrl_counters
                     .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
                 let mut fwd = data;
@@ -299,6 +356,7 @@ pub(crate) async fn handle_rx_frame(
                 .incoming
                 .entry((p.src, from_tx))
                 .or_insert_with(|| IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms));
+            st.set_peer_probe_interval_log2(if is_v3 { probe_interval_log2 } else { 0 });
             let pr = st.epoch_resets;
             let ps = st.stale_epoch_drops;
             let was_down = st.link_down;

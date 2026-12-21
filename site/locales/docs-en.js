@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES.en = {
   "api.tune": "Guarded write step 2: commits exact dry-run diff after Bearer auth, token match, and rate limit.",
   "api.curl.label": "Start the agent and verify endpoints",
   "api.rca.title": "Read-only RCA and guardrail test CLI (<code>veerctl</code>)",
-  "api.rca.body": "<code>veerctl</code> (compat symlink <code>te-rca</code>) provides read-only root-cause analysis, 16-check preflight diagnostics (<code>veerctl doctor</code>, including <code>sid_partition</code> and Route B <code>l2_mtu</code>), starter config generation (<code>veerctl init</code>), pre-deploy control-plane bandwidth/quota/series modeling (<code>veerctl estimate</code>), <code>Simulate</code> plan inspection (<code>veerctl plan</code>), and a loopback guardrail harness.",
+  "api.rca.body": "<code>veerctl</code> (compat symlink <code>te-rca</code>) provides read-only root-cause analysis, 16-check preflight diagnostics (<code>veerctl doctor</code>, including <code>sid_partition</code> and Route B <code>l2_mtu</code>), starter config generation (<code>veerctl init</code>), pre-deploy control-plane bandwidth/quota/series modeling (<code>veerctl estimate</code>, including <code>--adaptive-quiet-frac</code>), <code>veer/v3</code> fleet lifecycle tooling (<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> plan inspection (<code>veerctl plan</code>), and a loopback guardrail harness.",
 
   "ops.title": "Operations, rolling upgrades &amp; alert playbooks",
   "ops.upgrade.intro": "Always upgrade in <b>egress / transit &rarr; headend</b> order and preserve <code>veerd.prev</code> for instant binary fallback.",

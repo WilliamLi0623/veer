@@ -330,6 +330,28 @@ impl FlexAlgoRuntime {
         out
     }
 
+    /// Returns `true` iff `peer` is either currently held in PLR state or used as a primary ECMP
+    /// next-hop by `me` in any active Flex-Algo table (H17 pin rule).
+    pub(crate) fn is_active_or_held_neighbor(&self, me: NodeId, peer: NodeId) -> bool {
+        if self.plr_holds.keys().any(|&(_, nh)| nh == peer) {
+            return true;
+        }
+        for tbl in self.tables.values() {
+            if let Some(&me_idx) = tbl.node_idx.get(&me) {
+                if let Some(&peer_idx) = tbl.node_idx.get(&peer) {
+                    if let Some(row) = tbl.next_hops.first() {
+                        if tbl.next_hops_owner == Some(me_idx)
+                            && row.iter().any(|nhs| nhs.contains(&peer_idx))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Triggers PLR hold state, freezing the pre-failure table and repairs for `fa.plr_hold_s`.
     pub(crate) fn on_neighbor_down(&mut self, cfg: &AgentConfig, failed_nh: NodeId, mono_s: u64) {
         let me = cfg.probe.node_id;

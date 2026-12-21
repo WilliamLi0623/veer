@@ -18,13 +18,17 @@ use veer_common::{
     MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache, OriginVerifyLimiter, Packet,
     StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
     StructureTransportEntry, V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController,
-    WireEpochMode, WireError, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT,
-    CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
+    WireEpochMode, WireError, CAP16_ADAPTIVE_PROBE, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
+    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
 use veer_probe::lsa::LsaDb;
 
 pub(crate) enum RxDecodeOutcome {
-    Ok { pkt: Packet, is_v3: bool },
+    Ok {
+        pkt: Packet,
+        is_v3: bool,
+        probe_interval_log2: u8,
+    },
     StructureLsa(StructureLsaPacket),
     MetricLsa(MetricLsaPacket),
     Csnp(CsnpPacket),
@@ -156,7 +160,7 @@ impl IdentityRuntime {
     pub(crate) fn local_caps16(&self, base_caps: u8) -> u16 {
         let mut c = base_caps as u16;
         if self.is_v3_ready() {
-            c |= CAP16_V3 | CAP16_UA_ADVERT | CAP16_FAD_SEMANTICS_2;
+            c |= CAP16_V3 | CAP16_UA_ADVERT | CAP16_ADAPTIVE_PROBE | CAP16_FAD_SEMANTICS_2;
             if self.usid_max_containers >= 2 && self.stage0_mc_verified {
                 c |= CAP16_MULTI_CONTAINER;
             }
@@ -205,8 +209,8 @@ impl IdentityRuntime {
         }
         let id = self.node_identity.as_ref()?;
         let caps16 = self.local_caps16(base_caps);
-        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(32));
-        for adj in cfg.probe.adjacencies.iter().take(32) {
+        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(64));
+        for adj in cfg.probe.adjacencies.iter().take(64) {
             let lsa_e = local_entries.iter().find(|e| e.peer_id == adj.peer_id);
             let flags = lsa_e.map(|e| e.flags as u8).unwrap_or(0);
             let eff_mtu = lsa_e.map(|e| e.effective_mtu).unwrap_or(adj.configured_mtu);
@@ -279,9 +283,9 @@ impl IdentityRuntime {
         Some((pkt, wire))
     }
 
-    /// Builds a signed `veer/v3` `MetricLsa` (`MsgType 11`, `A2`) with linear baseline drift slope
-    /// (`baseline_slope_ns_per_s`). Re-advertises only when `|actual - predicted|` reaches the
-    /// significance threshold, link/loss state shifts, or `cfg.metric_refresh_s` elapses.
+    /// Builds signed `veer/v3` `MetricLsa` fragment(s) (`MsgType 11`, `A2`) with linear baseline
+    /// drift slope (`baseline_slope_ns_per_s`). Re-advertises only when `|actual - predicted|`
+    /// reaches the significance threshold, link/loss state shifts, or `cfg.metric_refresh_s` elapses.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_build_metric_lsa(
         &mut self,
@@ -289,19 +293,22 @@ impl IdentityRuntime {
         local_entries: &[EdgeLsaEntry],
         ttl: u8,
         boot_epoch: u64,
+        lsa_seq: &mut u64,
         base_caps: u8,
         mono_s: u64,
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         if self.active_epoch() != ActiveWireEpoch::V3 || local_entries.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let id = self.node_identity.as_ref()?;
+        let Some(id) = self.node_identity.as_ref() else {
+            return Vec::new();
+        };
         let caps16 = self.local_caps16(base_caps);
         let due_refresh = self.last_metric_tx_s == 0
             || mono_s.saturating_sub(self.last_metric_tx_s) >= cfg.metric_refresh_s;
         let mut significant = due_refresh;
-        let mut entries = Vec::with_capacity(local_entries.len().min(16));
-        for e in local_entries.iter().take(16) {
+        let mut entries = Vec::with_capacity(local_entries.len());
+        for e in local_entries {
             let slope = if let Some(&(prev_b, prev_s)) = self.last_baseline_sample.get(&e.peer_id) {
                 let dt = mono_s.saturating_sub(prev_s);
                 if dt >= 5 {
@@ -346,22 +353,38 @@ impl IdentityRuntime {
             entries.push(m);
         }
         if !significant {
-            return None;
+            return Vec::new();
         }
-        self.metric_seq = self.metric_seq.wrapping_add(1).max(1);
-        let pkt = MetricLsaPacket {
-            origin: self.my_id,
-            ttl,
-            boot_epoch,
-            seq: self.metric_seq,
-            entries: entries.clone(),
+        *lsa_seq = lsa_seq.saturating_add(1).max(1);
+        self.metric_seq = (*lsa_seq as u32).max(1);
+        let chunks: Vec<&[MetricAdjEntry]> = entries.chunks(veer_common::MAX_METRIC_ADJS).collect();
+        let frag_cnt = if chunks.len() <= 1 {
+            0u8
+        } else {
+            chunks.len().min(15) as u8
         };
-        let wire = encode_v3_metric_lsa(&pkt, caps16, id).ok()?;
-        self.last_metric_tx_s = mono_s;
-        for m in entries {
-            self.last_sent_metric.insert(m.peer_id, (m, mono_s));
+        let mut wires = Vec::with_capacity(chunks.len());
+        for (idx, ch) in chunks.iter().take(15).enumerate() {
+            let pkt = MetricLsaPacket {
+                origin: self.my_id,
+                ttl,
+                boot_epoch,
+                seq: self.metric_seq,
+                frag_idx: if frag_cnt == 0 { 0 } else { idx as u8 },
+                frag_cnt,
+                entries: ch.to_vec(),
+            };
+            if let Ok(wire) = encode_v3_metric_lsa(&pkt, caps16, id) {
+                wires.push(wire);
+            }
         }
-        Some(wire)
+        if !wires.is_empty() {
+            self.last_metric_tx_s = mono_s;
+            for m in entries {
+                self.last_sent_metric.insert(m.peer_id, (m, mono_s));
+            }
+        }
+        wires
     }
 
     /// Encodes a per-hop pair-MAC `StructureAck` (`MsgType 13`, `A3`) to `peer_id`.
@@ -610,6 +633,12 @@ impl IdentityRuntime {
                             hdr.boot_epoch,
                             hdr.seq,
                         ),
+                        MsgType::MetricLsa => {
+                            let fsub = hdr.frag as u16;
+                            seen_map
+                                .get(&(hdr.msg_type as u8, hdr.node_id, fsub))
+                                .is_some_and(|&(ep, sq)| (hdr.boot_epoch, hdr.seq) <= (ep, sq))
+                        }
                         _ => seen_map
                             .get(&(hdr.msg_type as u8, hdr.node_id, subkey))
                             .is_some_and(|&(ep, sq)| (hdr.boot_epoch, hdr.seq) <= (ep, sq)),
@@ -623,11 +652,12 @@ impl IdentityRuntime {
                         },
                         MsgType::MetricLsa => match decode_metric_lsa_payload(&hdr, payload) {
                             Ok(pkt) => {
+                                let fsub = hdr.frag as u16;
                                 if self.v3_flood_seen.len() < 8192
-                                    || self.v3_flood_seen.contains_key(&(hdr.msg_type as u8, hdr.node_id, 0))
+                                    || self.v3_flood_seen.contains_key(&(hdr.msg_type as u8, hdr.node_id, fsub))
                                 {
                                     self.v3_flood_seen.insert(
-                                        (hdr.msg_type as u8, hdr.node_id, 0),
+                                        (hdr.msg_type as u8, hdr.node_id, fsub),
                                         (hdr.boot_epoch, hdr.seq),
                                     );
                                 }
@@ -649,7 +679,11 @@ impl IdentityRuntime {
                                         (hdr.boot_epoch, hdr.seq),
                                     );
                                 }
-                                RxDecodeOutcome::Ok { pkt, is_v3: true }
+                                RxDecodeOutcome::Ok {
+                                    pkt,
+                                    is_v3: true,
+                                    probe_interval_log2: 0,
+                                }
                             }
                             Err(_) => RxDecodeOutcome::Rejected,
                         },
@@ -669,7 +703,11 @@ impl IdentityRuntime {
                             Err(_) => RxDecodeOutcome::Rejected,
                         },
                         _ => match decode_v3_legacy_payload(&hdr, payload) {
-                            Ok(pkt) => RxDecodeOutcome::Ok { pkt, is_v3: true },
+                            Ok(pkt) => RxDecodeOutcome::Ok {
+                                pkt,
+                                is_v3: true,
+                                probe_interval_log2: hdr.probe_interval_log2,
+                            },
                             Err(_) => RxDecodeOutcome::Rejected,
                         },
                     },
@@ -700,7 +738,11 @@ impl IdentityRuntime {
                             }
                         }
                     }
-                    RxDecodeOutcome::Ok { pkt, is_v3: false }
+                    RxDecodeOutcome::Ok {
+                        pkt,
+                        is_v3: false,
+                        probe_interval_log2: 0,
+                    }
                 }
                 Err(WireError::TooShort) | Err(_) => RxDecodeOutcome::Rejected,
             }
@@ -877,7 +919,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let lsa_db2 = LsaDb::new(10);
         let mut kc2 = NodeKeyCache::new();
         match rt2.decode_rx_frame(&v3_wire, now1, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2) {
-            RxDecodeOutcome::Ok { pkt: Packet::EdgeLsa(p), is_v3 } => {
+            RxDecodeOutcome::Ok { pkt: Packet::EdgeLsa(p), is_v3, .. } => {
                 assert!(is_v3);
                 assert_eq!(p.origin, NodeId::new(1).unwrap());
                 assert_eq!(p.lsa_seq, 10);
