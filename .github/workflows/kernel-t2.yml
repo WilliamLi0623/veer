@@ -329,7 +329,7 @@ jobs:
           bash ./scripts/bench-control-plane-scale.sh \
             --mode 612-smoke \
             --warm-s 15 \
-            --measure-s 25 \
+            --measure-s 40 \
             --out /tmp/veer-scale-612 \
             --veerd "$PWD/target/ci-fast/veerd" \
             --veerctl "$PWD/target/ci-fast/veerctl" \
