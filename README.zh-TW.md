@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.35 MiB` `x86_64` / `~1.88 MiB` `aarch64`）與 `veerctl`（`~1.44 MiB` `x86_64` / `~1.19 MiB` `aarch64`），`N = 10` 全互連實測峰值 RSS 約 `2.8 MiB`（`N = 50` 仍低於 `20 MiB`）。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.44 MiB` `x86_64`，`< 2.75 MiB` 門禁 / `aarch64` `< 2.5 MiB` 門禁）與 `veerctl`（`~1.47 MiB` `x86_64` / `~1.19 MiB` `aarch64`），`N = 10` 全互連實測峰值 RSS 約 `2.8 MiB`（`N = 50` 仍低於 `20 MiB`）。
 
 ## 為什麼做它
 
@@ -95,7 +95,7 @@ flowchart LR
 - **安全執行模式、預檢與快速初始化（`v0.3.0+`）**：`veerctl init`（`0600` 權限、預設 `observe` 模式、CSPRNG PSK，並自動將 `wg-<peer>-<tx>` 分組為多傳輸設定）、`veerctl doctor`（16 項唯讀與匿名 netns 診斷，含 IPv6 rpfilter、WireGuard `AllowedIPs`、`scale_headroom` 規模餘量、`sid_partition` 與 Route B `l2_mtu` 檢查）、`veerctl estimate`、`veerd --check-config`、`--mode observe|simulate|apply` 與 `veerctl plan`（netlink/WG 寫入防火牆保護）。
 - **硬 MTU 剪枝與 Route B L2 指南（`v0.6.0` Wave 4）**：支援策略級 `min_path_mtu`（`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` 事件）與 Flex-Algo `min_link_mtu`，搭配分支劃分 Suurballe-Tarjan Color 30 求解、Route B L2-over-L3 指南（[`docs/l2-route-b.md`](docs/l2-route-b.md)）及凍結之 L2 ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）。
 - **雙軌真實核心 CI 與 A/B 套件（`v0.3.0+`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、多傳輸雙棧倒換與黑洞測試、6 項故障注入、控制平面規模煙霧測試（`t2-scale-smoke`）與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
-- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.35 MiB`（`x86_64` `< 2.5 MiB` 門禁 / `~1.88 MiB` `aarch64`）、`veerctl ~1.44 MiB`（`x86_64` `< 1.8 MiB` 門禁 / `~1.19 MiB` `aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.44 MiB`（`x86_64` `< 2.75 MiB` 門禁 / `aarch64` `< 2.5 MiB` 門禁）、`veerctl ~1.47 MiB`（`x86_64` `< 1.8 MiB` 門禁 / `~1.19 MiB` `aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
 - **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 

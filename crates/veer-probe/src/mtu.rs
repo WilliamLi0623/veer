@@ -182,6 +182,39 @@ pub async fn run_mtu_probe_for_transport_counted(
     st: &mut MtuState,
     seq_counter: &mut u32,
 ) -> Option<usize> {
+    run_mtu_probe_for_transport_counted_with(
+        sock,
+        my_id,
+        peer_id,
+        remote_addr,
+        remote_port,
+        boot_epoch,
+        psk,
+        st,
+        seq_counter,
+        |w| w,
+    )
+    .await
+}
+
+/// Runs one MTU probe round using `wrap_wire` to optionally encapsulate the v2 frame in `veer/v3`
+/// while preserving the exact DF-tested UDP payload length (`candidate - 28`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mtu_probe_for_transport_counted_with<F>(
+    sock: &UdpSocket,
+    my_id: NodeId,
+    peer_id: NodeId,
+    remote_addr: std::net::Ipv4Addr,
+    remote_port: u16,
+    boot_epoch: u64,
+    psk: &[u8; 32],
+    st: &mut MtuState,
+    seq_counter: &mut u32,
+    mut wrap_wire: F,
+) -> Option<usize>
+where
+    F: FnMut(Vec<u8>) -> Vec<u8>,
+{
     st.on_miss();
     let target = SocketAddrV4::new(remote_addr, remote_port);
     let mut candidate = st.next_probe_l3_mtu();
@@ -201,7 +234,7 @@ pub async fn run_mtu_probe_for_transport_counted(
             probe_size: payload_len,
             echo_epoch: 0,
         };
-        let wire = encode_mtu_probe(&pkt, psk).ok()?;
+        let wire = wrap_wire(encode_mtu_probe(&pkt, psk).ok()?);
         match sock.send_to(&wire, target).await {
             Ok(sent) => {
                 st.in_flight_seq = *seq_counter;

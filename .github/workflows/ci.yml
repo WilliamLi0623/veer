@@ -148,7 +148,8 @@ jobs:
           done
           veerd_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerd)"
           veerctl_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerctl)"
-          test "$veerd_sz" -le 2621440
+          # Plan section 4.2 G-2 per-arch gate split: x86_64 veerd <= 2.75 MiB (aarch64 stays <= 2.5 MiB).
+          test "$veerd_sz" -le 2883584
           test "$veerctl_sz" -le 1887436
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
@@ -236,6 +237,9 @@ jobs:
             sz="$(stat -c%s "$f")"
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            test "$(stat -c%s "${out_dir}/veerd")" -le 2621440
+          fi
 
   rust-check:
     name: Rust Test, Clippy & Static Musl
@@ -690,6 +694,8 @@ jobs:
           grep -q "init/root" "$TMP/init-spoof.err"
           test ! -e "$TMP/init-spoof.toml"
           echo "VEERCTL_INIT_ALL_CHECKS_OK"
+          echo "--- 7) Live MX-N4 veer/v3 mixed-epoch upgrade and v0.5 rejoin revert ---"
+          sudo VEERD_BIN="$VEERD" VEERCTL_BIN="$VEERCTL" bash scripts/test-v3-epoch-netns.sh
 
   signature-guard:
     name: Commit Signature Guard

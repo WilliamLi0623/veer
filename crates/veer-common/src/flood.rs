@@ -79,6 +79,19 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
         self.gen
     }
 
+    /// O(log N) read-only dedup-before-verify peek: returns `true` iff `(boot_epoch, seq)`
+    /// is already `<= highest_seen` for `(origin, key)` (duplicate or older replay).
+    pub fn would_reject_stale_or_dup(&self, origin: NodeId, key: &K, boot_epoch: u64, seq: u64) -> bool
+    where
+        K: Clone,
+    {
+        if let Some(&(seen_ep, seen_seq, _)) = self.highest_seen.get(&(origin, key.clone())) {
+            (boot_epoch, seq) <= (seen_ep, seen_seq)
+        } else {
+            false
+        }
+    }
+
     /// Accepts `(origin, key, value)` iff `(boot_epoch, seq)` is strictly newer than any
     /// previously seen version for `(origin, key)`.
     pub fn accept(

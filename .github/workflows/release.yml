@@ -145,8 +145,11 @@ jobs:
             echo "SIZE_${{ matrix.nfpm_arch }} ${b}=$(stat -c%s "$f") bytes"
           done
           if [[ "${{ matrix.nfpm_arch }}" == "amd64" ]]; then
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2621440
+            # Plan section 4.2 G-2 per-arch gate split: x86_64 veerd <= 2.75 MiB, aarch64 <= 2.5 MiB.
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2883584
             test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1887436
+          else
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2621440
           fi
 
       - name: Build, sign, and verify .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz

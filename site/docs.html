@@ -473,6 +473,7 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
                 <tr><th scope="row"><code>victorialogs_url</code> / <code>event_log_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.log">Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).</td></tr>
                 <tr><th scope="row"><code>agent_write_enabled</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.write">Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.</td></tr>
                 <tr><th scope="row"><code>write_min_interval_s</code></th><td class="type">u64</td><td class="def"><code>30</code></td><td data-i18n="cfg.a.wint">Minimum monotonic interval between committed bounded-write tunes.</td></tr>
+                <tr><th scope="row"><code>[identity] mode / wire_epoch</code></th><td class="type">table</td><td class="def"><code>"off"</code> / <code>"auto"</code></td><td data-i18n="cfg.a.identity">Optional Ed25519/X25519 node identity and signed registry (<code>off</code>, <code>observe</code>, or <code>enforce</code>) with negotiated <code>veer/v3</code> epoch upgrade (<code>veerctl mesh keygen</code>).</td></tr>
               </tbody>
             </table>
           </div>

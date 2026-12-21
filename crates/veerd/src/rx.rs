@@ -5,6 +5,7 @@ use crate::api::{
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
+use crate::identity_rt::{decrement_frame_ttl_in_place, IdentityRuntime, RxDecodeOutcome};
 use crate::netns_io::send_control_to_peer;
 use crate::relay::{
     is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers, RelayClass, RelayPolicy,
@@ -19,11 +20,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use veer_common::{
-    decode_packet_with_cache, decrement_edge_attr_ttl_in_place,
-    decrement_edge_transport_ttl_in_place, decrement_endpoint_observe_ttl_in_place,
-    decrement_lsa_ttl_in_place, decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig,
-    AgentConfig, EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent,
-    TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    decrement_edge_attr_ttl_in_place, decrement_edge_transport_ttl_in_place,
+    decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
+    decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey,
+    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, TransportId,
+    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
     solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu,
@@ -40,7 +41,9 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) cfg: &'a AgentConfig,
     pub(crate) psk: &'a [u8; 32],
     pub(crate) boot_epoch: u64,
+    pub(crate) base_lsa_caps: u8,
     pub(crate) key_cache: &'a mut NodeKeyCache,
+    pub(crate) identity_rt: &'a mut IdentityRuntime,
     pub(crate) counters: &'a mut Counters,
     pub(crate) ctrl_counters: &'a mut ControlPlaneCounters,
     pub(crate) relay_policy: RelayPolicy,
@@ -136,15 +139,30 @@ pub(crate) async fn handle_rx_frame(
     rx_ns: i64,
     ctx: &mut RxFrameCtx<'_>,
 ) {
-    let pkt = match decode_packet_with_cache(&data, ctx.psk, ctx.key_cache) {
-        Ok(p) => p,
-        Err(_) => {
+    let (pkt, is_v3) = match ctx.identity_rt.decode_rx_frame(
+        &data,
+        rx_ns,
+        ctx.psk,
+        ctx.key_cache,
+        ctx.lsa_db,
+        ctx.flex_rt,
+        ctx.edge_tx_db,
+        ctx.wg_nat,
+    ) {
+        RxDecodeOutcome::Ok { pkt, is_v3 } => (pkt, is_v3),
+        RxDecodeOutcome::DuplicateV3 => {
+            if let Some(kind) = ControlFrameKind::from_wire_frame(&data) {
+                if kind.is_flooded() {
+                    ctx.ctrl_counters.record_rx(kind, ControlRxResult::Duplicate);
+                }
+            }
+            return;
+        }
+        RxDecodeOutcome::Rejected => {
             ctx.counters.auth_failures += 1;
-            if let Some(first) = data.first().copied() {
-                if let Some(kind) = ControlFrameKind::from_wire_header_byte(first) {
-                    if kind.is_flooded() {
-                        ctx.ctrl_counters.record_rx(kind, ControlRxResult::Rejected);
-                    }
+            if let Some(kind) = ControlFrameKind::from_wire_frame(&data) {
+                if kind.is_flooded() {
+                    ctx.ctrl_counters.record_rx(kind, ControlRxResult::Rejected);
                 }
             }
             return;
@@ -236,7 +254,10 @@ pub(crate) async fn handle_rx_frame(
                     probe_size: mp.probe_size,
                     echo_epoch: mp.boot_epoch,
                 };
-                if let Ok(wire) = encode_mtu_probe(&ack, ctx.psk) {
+                if let Ok(v2_wire) = encode_mtu_probe(&ack, ctx.psk) {
+                    let wire = ctx
+                        .identity_rt
+                        .wrap_origin_p2p_v2(mp.src, v2_wire, ctx.base_lsa_caps, 0);
                     if let Some(sock) = ctx.adj_sockets.get(&(mp.src, from_tx)) {
                         if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
@@ -283,7 +304,7 @@ pub(crate) async fn handle_rx_frame(
                         ctx.lsa_db,
                     );
                     let mut fwd = data;
-                    if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
+                    if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_lsa_ttl_in_place).is_some() {
                         let class = if urgent_lsa {
                             RelayClass::Urgent
                         } else {
@@ -517,7 +538,13 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             let mut fwd = data;
-            if veer_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
+            if decrement_frame_ttl_in_place(
+                &mut fwd,
+                is_v3,
+                veer_common::decrement_flex_algo_ttl_in_place,
+            )
+            .is_some()
+            {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::FlexAlgo,
@@ -555,7 +582,7 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             let mut fwd = data;
-            if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_attr_ttl_in_place).is_some() {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::EdgeAttr,
@@ -592,7 +619,7 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             let mut fwd = data;
-            if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_endpoint_observe_ttl_in_place).is_some() {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::EndpointObserve,
@@ -688,7 +715,7 @@ pub(crate) async fn handle_rx_frame(
                 return;
             }
             let mut fwd = data;
-            if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_punch_coord_ttl_in_place).is_some() {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::PunchCoord,
@@ -727,7 +754,7 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             let mut fwd = data;
-            if decrement_edge_transport_ttl_in_place(&mut fwd).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_transport_ttl_in_place).is_some() {
                 let class = if urgent_et {
                     RelayClass::Urgent
                 } else {
