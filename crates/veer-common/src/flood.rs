@@ -37,6 +37,8 @@ pub struct FloodDb<K: Ord, V> {
     pub rejects_duplicate: u64,
     pub rejects_older: u64,
     pub rejects_capacity: u64,
+    /// Monotonic generation bumped on every live-table mutation (accept, expire, evict).
+    gen: u64,
 }
 
 impl<K: Ord + Clone, V> FloodDb<K, V> {
@@ -67,7 +69,14 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
             rejects_duplicate: 0,
             rejects_older: 0,
             rejects_capacity: 0,
+            gen: 0,
         }
+    }
+
+    /// Monotonic generation bumped whenever live entries or version history change.
+    #[inline]
+    pub fn gen(&self) -> u64 {
+        self.gen
     }
 
     /// Accepts `(origin, key, value)` iff `(boot_epoch, seq)` is strictly newer than any
@@ -110,6 +119,7 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
             self.highest_seen
                 .insert(map_key.clone(), (boot_epoch, seq, now_raw_ns));
             self.by_key.insert(map_key, (value, now_raw_ns));
+            self.gen = self.gen.wrapping_add(1);
             return FloodAcceptOutcome::Accepted;
         }
 
@@ -120,6 +130,7 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
         self.highest_seen
             .insert(map_key.clone(), (boot_epoch, seq, now_raw_ns));
         self.by_key.insert(map_key, (value, now_raw_ns));
+        self.gen = self.gen.wrapping_add(1);
         FloodAcceptOutcome::Accepted
     }
 
@@ -147,6 +158,7 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
         if let Some(victim) = candidate {
             self.highest_seen.remove(&victim);
             self.evictions_capacity = self.evictions_capacity.saturating_add(1);
+            self.gen = self.gen.wrapping_add(1);
             true
         } else {
             self.last_cap_sweep_raw_ns = now_raw_ns;
@@ -155,8 +167,12 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
     }
 
     pub fn expire(&mut self, now_raw_ns: i64) {
+        let before = self.by_key.len();
         self.by_key
             .retain(|_, (_, rx_ns)| now_raw_ns.saturating_sub(*rx_ns) <= self.ttl_ns);
+        if self.by_key.len() != before {
+            self.gen = self.gen.wrapping_add(1);
+        }
     }
 
     /// Evicts dead `highest_seen` keys that have no live value and have not received an accepted
@@ -171,7 +187,10 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
             by_key.contains_key(k) || now_raw_ns.saturating_sub(last_accept) < evict_after_ns
         });
         let removed = before.saturating_sub(self.highest_seen.len());
-        self.evictions_silence = self.evictions_silence.saturating_add(removed as u64);
+        if removed > 0 {
+            self.evictions_silence = self.evictions_silence.saturating_add(removed as u64);
+            self.gen = self.gen.wrapping_add(1);
+        }
         removed
     }
 

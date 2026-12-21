@@ -75,17 +75,57 @@ impl EdgeHealth {
     }
 }
 
-/// Compact 2-bit directed-edge health matrix rebuilt from `LsaDb` + local `last_sent_entries`.
+/// Compact 2-bit directed-edge health matrix maintained from `LsaDb` + local `last_sent_entries` (H9).
 /// At `N = 256` nodes, the matrix uses at most `256 * 256 / 4 = 16 KiB`.
+/// Supports incremental per-origin updates (`apply_origin`) and generation-guarded `rebuild_if_changed`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RelayView {
     nodes: Vec<NodeId>,
     index: BTreeMap<NodeId, usize>,
     /// 2 bits per `(a_idx * n + b_idx)` directed edge `a -> b`.
     matrix: Vec<u8>,
+    /// Last seen `lsa_db.current_epoch(origin)` per remote origin (epoch bump forces full rebuild).
+    origin_epochs: BTreeMap<NodeId, u64>,
+    /// Per-origin list of peers toward which that origin currently advertises `LSA_FLAG_IFACE_DOWN`.
+    iface_down_by_origin: BTreeMap<NodeId, Vec<NodeId>>,
+    /// Generation tracking for skipping redundant `sec_tick` rebuilds (H9).
+    initialized: bool,
+    last_lsa_gen: u64,
+    last_local_hash: [u8; 32],
+}
+
+fn hash_local_entries(entries: &[EdgeLsaEntry]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for e in entries {
+        h.update(&e.peer_id.get().to_le_bytes());
+        h.update(&e.flags.to_le_bytes());
+        h.update(&e.peer_epoch.to_le_bytes());
+        h.update(&e.loss_short_ppm.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
 }
 
 impl RelayView {
+    /// Rebuilds the directed health matrix ONLY when `lsa_db.gen()` or `last_sent_entries`
+    /// health fields changed since the last build/update (H9). Returns `true` if rebuilt.
+    pub(crate) fn rebuild_if_changed(
+        &mut self,
+        me: NodeId,
+        last_sent_entries: &[EdgeLsaEntry],
+        lsa_db: &LsaDb,
+    ) -> bool {
+        let lsa_gen = lsa_db.gen();
+        let local_hash = hash_local_entries(last_sent_entries);
+        if self.initialized
+            && self.last_lsa_gen == lsa_gen
+            && self.last_local_hash == local_hash
+        {
+            return false;
+        }
+        self.rebuild(me, last_sent_entries, lsa_db);
+        true
+    }
+
     /// Rebuilds the directed health matrix from `lsa_db` and the local node's `last_sent_entries`
     /// (matching what remote peers see for edges terminating at `me`).
     pub(crate) fn rebuild(
@@ -97,6 +137,11 @@ impl RelayView {
         self.nodes.clear();
         self.index.clear();
         self.matrix.clear();
+        self.origin_epochs.clear();
+        self.iface_down_by_origin.clear();
+        self.last_lsa_gen = lsa_db.gen();
+        self.last_local_hash = hash_local_entries(last_sent_entries);
+        self.initialized = true;
 
         self.insert_node(me);
         for e in last_sent_entries {
@@ -125,27 +170,137 @@ impl RelayView {
 
         let down_mask = LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
 
-        // Remote origins' LSAs describe incoming edges `entry.peer_id -> origin`.
-        // When an origin reports local `IFACE_DOWN` toward a peer, both directions fail, so
-        // proactively mark `origin -> entry.peer_id` Unhealthy before the peer's own LSA arrives.
+        // Pass 1: populate columns from remote origins and local `last_sent_entries`.
         for (origin, e) in lsa_db.all_entries() {
             if origin == me {
                 continue;
             }
+            if let Some(ep) = lsa_db.current_epoch(origin) {
+                self.origin_epochs.entry(origin).or_insert(ep);
+            }
             let h = classify_entry_health(e, lsa_db, down_mask);
             self.set_health(e.peer_id, origin, h);
             if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
-                self.set_health(origin, e.peer_id, EdgeHealth::Unhealthy);
+                let list = self.iface_down_by_origin.entry(origin).or_default();
+                if !list.contains(&e.peer_id) {
+                    list.push(e.peer_id);
+                }
             }
         }
-        // Local node's incoming edges use `last_sent_entries` (identical to what other nodes hold).
         for e in last_sent_entries {
             let h = classify_entry_health(e, lsa_db, down_mask);
             self.set_health(e.peer_id, me, h);
             if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
-                self.set_health(me, e.peer_id, EdgeHealth::Unhealthy);
+                let list = self.iface_down_by_origin.entry(me).or_default();
+                if !list.contains(&e.peer_id) {
+                    list.push(e.peer_id);
+                }
             }
         }
+
+        // Pass 2: apply order-independent `IFACE_DOWN` reverse overrides (`origin -> peer`).
+        let overrides: Vec<(NodeId, Vec<NodeId>)> = self
+            .iface_down_by_origin
+            .iter()
+            .map(|(&o, ps)| (o, ps.clone()))
+            .collect();
+        for (origin, peers) in overrides {
+            for p in peers {
+                self.set_health(origin, p, EdgeHealth::Unhealthy);
+            }
+        }
+    }
+
+    /// Incrementally updates `RelayView` for a single accepted remote `origin` LSA (H9).
+    /// Rewrites column `origin` (`* -> origin`) and `origin`'s `IFACE_DOWN` reverse cells
+    /// (`origin -> *`) in O(N), falling back to full [`Self::rebuild`] when the node set grows,
+    /// `origin`'s boot epoch changed (affecting `classify_entry_health` on other columns), or
+    /// `lsa_db` mutated outside this origin.
+    pub(crate) fn apply_origin(
+        &mut self,
+        me: NodeId,
+        origin: NodeId,
+        last_sent_entries: &[EdgeLsaEntry],
+        lsa_db: &LsaDb,
+    ) {
+        if origin == me || !self.initialized || self.nodes.is_empty() {
+            self.rebuild(me, last_sent_entries, lsa_db);
+            return;
+        }
+        // Fallback if local entries changed or `origin` is new or epoch changed.
+        let local_hash = hash_local_entries(last_sent_entries);
+        let cur_ep = lsa_db.current_epoch(origin);
+        let prev_ep = self.origin_epochs.get(&origin).copied();
+        let Some(&oi) = self.index.get(&origin) else {
+            self.rebuild(me, last_sent_entries, lsa_db);
+            return;
+        };
+        if local_hash != self.last_local_hash || cur_ep != prev_ep {
+            self.rebuild(me, last_sent_entries, lsa_db);
+            return;
+        }
+        // Fallback if any peer in `origin`'s live fragments is not yet in `self.index`.
+        for e in lsa_db.entries_for_origin(origin) {
+            if !self.index.contains_key(&e.peer_id) {
+                self.rebuild(me, last_sent_entries, lsa_db);
+                return;
+            }
+        }
+
+        let n = self.nodes.len();
+        let down_mask = LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
+
+        // 1) Clear column `oi` (`* -> origin`) and repopulate from `origin`'s live entries.
+        for ai in 0..n {
+            self.set_health_idx(ai, oi, EdgeHealth::Unknown);
+        }
+        let mut new_down: Vec<NodeId> = Vec::new();
+        for e in lsa_db.entries_for_origin(origin) {
+            let h = classify_entry_health(e, lsa_db, down_mask);
+            self.set_health(e.peer_id, origin, h);
+            if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 && !new_down.contains(&e.peer_id) {
+                new_down.push(e.peer_id);
+            }
+        }
+        // Re-apply any other origin `x`'s `IFACE_DOWN` override targeting `origin` (`x -> origin`).
+        let incoming_overrides: Vec<NodeId> = self
+            .iface_down_by_origin
+            .iter()
+            .filter(|&(&other, peers)| other != origin && peers.contains(&origin))
+            .map(|(&other, _)| other)
+            .collect();
+        for other in incoming_overrides {
+            self.set_health(other, origin, EdgeHealth::Unhealthy);
+        }
+
+        // 2) Update `origin`'s own `IFACE_DOWN` reverse overrides (`origin -> peer`).
+        let prev_down = self.iface_down_by_origin.remove(&origin).unwrap_or_default();
+        for old_p in &prev_down {
+            if !new_down.contains(old_p) {
+                // Restore `(origin -> old_p)` from `old_p`'s own LSA / `last_sent_entries`.
+                let restored = if *old_p == me {
+                    last_sent_entries
+                        .iter()
+                        .find(|e| e.peer_id == origin)
+                        .map(|e| classify_entry_health(e, lsa_db, down_mask))
+                        .unwrap_or(EdgeHealth::Unknown)
+                } else {
+                    lsa_db
+                        .latest_entry(*old_p, origin)
+                        .map(|e| classify_entry_health(e, lsa_db, down_mask))
+                        .unwrap_or(EdgeHealth::Unknown)
+                };
+                self.set_health(origin, *old_p, restored);
+            }
+        }
+        for &p in &new_down {
+            self.set_health(origin, p, EdgeHealth::Unhealthy);
+        }
+        if !new_down.is_empty() {
+            self.iface_down_by_origin.insert(origin, new_down);
+        }
+
+        self.last_lsa_gen = lsa_db.gen();
     }
 
     fn insert_node(&mut self, n: NodeId) {
@@ -157,12 +312,22 @@ impl RelayView {
         let (Some(&ai), Some(&bi)) = (self.index.get(&a), self.index.get(&b)) else {
             return;
         };
+        self.set_health_idx(ai, bi, h);
+    }
+
+    #[inline]
+    fn set_health_idx(&mut self, ai: usize, bi: usize, h: EdgeHealth) {
         let n = self.nodes.len();
         let cell = ai * n + bi;
         let byte_idx = cell >> 2;
         let shift = (cell & 3) * 2;
         let mask = !(0b11u8 << shift);
         self.matrix[byte_idx] = (self.matrix[byte_idx] & mask) | ((h as u8) << shift);
+    }
+
+    #[inline]
+    fn node_idx_fast(&self, id: NodeId) -> Option<usize> {
+        self.nodes.binary_search(&id).ok()
     }
 
     #[allow(dead_code)]
@@ -280,8 +445,8 @@ pub(crate) fn select_relay_peers(
         _ => policy.rho as usize,
     };
 
-    let oi_opt = view.index.get(&origin).copied();
-    let mi_opt = view.index.get(&me).copied();
+    let oi_opt = view.node_idx_fast(origin);
+    let mi_opt = view.node_idx_fast(me);
     let origin_to_me_healthy = match (oi_opt, mi_opt) {
         (Some(oi), Some(mi)) => view.health_idx(oi, mi) == EdgeHealth::Healthy,
         _ => false,
@@ -310,7 +475,7 @@ pub(crate) fn select_relay_peers(
 
         // Check direct edge `origin -> target`. Any non-Healthy status (Unknown or Unhealthy)
         // triggers unconditional Fallback relay (guarantees R1 lossless equivalence & R4 warm-up).
-        let ti_opt = view.index.get(&target).copied();
+        let ti_opt = view.node_idx_fast(target);
         let direct_healthy = match (oi_opt, ti_opt) {
             (Some(oi), Some(ti)) => view.health_idx(oi, ti) == EdgeHealth::Healthy,
             _ => false,
@@ -853,5 +1018,125 @@ mod tests {
             .collect();
         view.rebuild(n1, &synthetic_local, &lsa_db);
         assert_eq!(view.health(n2, n3), EdgeHealth::Unknown);
+    }
+
+    #[test]
+    fn incremental_equals_full_rebuild() {
+        // Property test (H9): random sequence of accepts (normal, lossy, LINK_DOWN, IFACE_DOWN
+        // set/clear, epoch bumps, new origins), expirations, evictions, and local updates;
+        // assert cell-by-cell equivalence AND identical `select_relay_peers` after every step.
+        let n_nodes: u16 = 8;
+        let me = NodeId::new(1).unwrap();
+        let all_nodes: Vec<NodeId> = (1..=n_nodes).map(|i| NodeId::new(i).unwrap()).collect();
+        let adjs: Vec<AdjConfig> = (2..=n_nodes).map(mk_adj).collect();
+        let policy = RelayPolicy {
+            mode: RelayMode::Demand,
+            rho: 2,
+        };
+
+        let mut lsa_db = LsaDb::with_limits(5, 32, 15);
+        let mut inc_view = RelayView::default();
+        let mut ref_view = RelayView::default();
+        let mut epochs = [100u64; 10];
+        let mut seqs = [0u64; 10];
+        let mut local_entries: Vec<EdgeLsaEntry> = (2..=6).map(|p| mk_lsa_entry(p, 0, 0)).collect();
+        inc_view.rebuild(me, &local_entries, &lsa_db);
+
+        let mut rng = 0xfeed_beef_cafe_0009u64;
+        let mut next = || {
+            rng = splitmix64(rng);
+            rng
+        };
+
+        let mut now_ns: i64 = 1_000_000_000;
+        for step in 0..400u64 {
+            now_ns += 500_000_000;
+            let op = next() % 10;
+            if op < 7 {
+                // Accept a remote LSA (possibly with epoch bump, IFACE_DOWN toggle, or new peer).
+                let orig_u = 2 + (next() % (n_nodes as u64 - 1)) as u16;
+                let origin = NodeId::new(orig_u).unwrap();
+                if next() % 15 == 0 {
+                    epochs[orig_u as usize] += 1;
+                    seqs[orig_u as usize] = 0;
+                }
+                seqs[orig_u as usize] += 1;
+                let mut entries = Vec::new();
+                for p in 1..=n_nodes {
+                    if p == orig_u || (next() % 5 == 0) {
+                        continue;
+                    }
+                    let flags = match next() % 8 {
+                        0 => LSA_FLAG_IFACE_DOWN,
+                        1 => LSA_FLAG_LINK_DOWN,
+                        _ => 0,
+                    };
+                    let loss_ppm = if next() % 6 == 0 { 150_000 } else { 0 };
+                    let mut e = mk_lsa_entry(p, flags, loss_ppm);
+                    // Sometimes stale peer_epoch to test epoch-based Unknown invalidation.
+                    e.peer_epoch = if next() % 10 == 0 {
+                        epochs[p as usize].saturating_sub(1)
+                    } else {
+                        epochs[p as usize]
+                    };
+                    entries.push(e);
+                }
+                let pkt = EdgeLsaPacket {
+                    origin,
+                    ttl: 4,
+                    boot_epoch: epochs[orig_u as usize],
+                    lsa_seq: seqs[orig_u as usize],
+                    caps: 0,
+                    frag_idx: 0,
+                    frag_cnt: 1,
+                    entries,
+                };
+                if lsa_db.accept(pkt, now_ns) {
+                    inc_view.apply_origin(me, origin, &local_entries, &lsa_db);
+                }
+            } else if op == 7 {
+                // Expire + evict_silent + generation-guarded rebuild_if_changed.
+                let gen_before = lsa_db.gen();
+                lsa_db.expire(now_ns);
+                let _ = lsa_db.evict_silent(now_ns);
+                let rebuilt = inc_view.rebuild_if_changed(me, &local_entries, &lsa_db);
+                if lsa_db.gen() == gen_before {
+                    assert!(!rebuilt, "step {step}: unchanged gen must skip rebuild");
+                }
+            } else {
+                // Mutate local_entries (including IFACE_DOWN toggle) and rebuild_if_changed.
+                let idx = (next() as usize) % local_entries.len();
+                local_entries[idx].flags = if local_entries[idx].flags == 0 {
+                    LSA_FLAG_IFACE_DOWN
+                } else {
+                    0
+                };
+                assert!(inc_view.rebuild_if_changed(me, &local_entries, &lsa_db));
+                assert!(
+                    !inc_view.rebuild_if_changed(me, &local_entries, &lsa_db),
+                    "second call without mutation must be a no-op"
+                );
+            }
+
+            ref_view.rebuild(me, &local_entries, &lsa_db);
+            for &a in &all_nodes {
+                for &b in &all_nodes {
+                    assert_eq!(
+                        inc_view.health(a, b),
+                        ref_view.health(a, b),
+                        "step {step} cell ({a}->{b}) mismatch"
+                    );
+                }
+            }
+            let sample_orig = NodeId::new(2 + (step % (n_nodes as u64 - 1)) as u16).unwrap();
+            let sample_from = NodeId::new(2 + ((step + 1) % (n_nodes as u64 - 1)) as u16).unwrap();
+            let d_inc = select_relay_peers(
+                policy, &inc_view, me, sample_orig, sample_from, 100, RelayClass::Telemetry, &adjs,
+            );
+            let d_ref = select_relay_peers(
+                policy, &ref_view, me, sample_orig, sample_from, 100, RelayClass::Telemetry, &adjs,
+            );
+            assert_eq!(d_inc, d_ref, "step {step}: select_relay_peers diverged");
+        }
     }
 }

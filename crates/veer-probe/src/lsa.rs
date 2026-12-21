@@ -30,6 +30,10 @@ pub struct LsaDb {
     pub rejects_duplicate: u64,
     pub rejects_older: u64,
     pub rejects_capacity: u64,
+    /// Monotonic generation bumped on every content mutation (accept, expire, evict) (H9).
+    gen: u64,
+    /// Monotonic generation bumped only when any origin's `attr_gen16` or `caps` changes (H6-X4).
+    flex_meta_gen: u64,
 }
 
 impl Default for LsaDb {
@@ -65,7 +69,35 @@ impl LsaDb {
             rejects_duplicate: 0,
             rejects_older: 0,
             rejects_capacity: 0,
+            gen: 0,
+            flex_meta_gen: 0,
         }
+    }
+
+    /// Monotonic generation counter bumped whenever `LsaDb` content changes (H9).
+    #[inline]
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// Monotonic generation bumped whenever any origin's `attr_gen16`, `caps`, or live fragment
+    /// membership changes (used by Flex-Algo memoization to skip redundant `LsaDb` scans).
+    #[inline]
+    pub fn flex_meta_gen(&self) -> u64 {
+        self.flex_meta_gen
+    }
+
+    /// O(1) check whether any live fragment belongs to an origin other than `me`.
+    pub fn has_remote_origins(&self, me: NodeId) -> bool {
+        self.by_origin_frag
+            .keys()
+            .next()
+            .is_some_and(|&(o, _)| o != me)
+            || self
+                .by_origin_frag
+                .keys()
+                .next_back()
+                .is_some_and(|&(o, _)| o != me)
     }
 
     fn has_live_origin(&self, origin: NodeId) -> bool {
@@ -97,6 +129,7 @@ impl LsaDb {
         if let Some(victim) = candidate {
             self.highest_seen_epoch.remove(&victim);
             self.evictions_capacity = self.evictions_capacity.saturating_add(1);
+            self.gen = self.gen.wrapping_add(1);
             true
         } else {
             self.last_cap_sweep_raw_ns = now_raw_ns;
@@ -155,6 +188,23 @@ impl LsaDb {
             lsa.origin,
             (lsa.boot_epoch, lsa.lsa_seq, fcnt, bitmap, now_raw_ns),
         );
+        let new_attr_gen = lsa
+            .entries
+            .iter()
+            .find(|e| e.attr_gen16 != 0)
+            .map(|e| e.attr_gen16)
+            .unwrap_or(0);
+        let new_caps = lsa.caps;
+        let prev_meta = self.by_origin_frag.get(&(lsa.origin, fidx)).map(|s| {
+            let ag = s
+                .packet
+                .entries
+                .iter()
+                .find(|e| e.attr_gen16 != 0)
+                .map(|e| e.attr_gen16)
+                .unwrap_or(0);
+            (s.packet.caps, ag)
+        });
         self.by_origin_frag.insert(
             (lsa.origin, fidx),
             StoredLsa {
@@ -162,12 +212,21 @@ impl LsaDb {
                 received_raw_ns: now_raw_ns,
             },
         );
+        self.gen = self.gen.wrapping_add(1);
+        if prev_meta != Some((new_caps, new_attr_gen)) {
+            self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+        }
         FloodAcceptOutcome::Accepted
     }
 
     pub fn expire(&mut self, now_raw_ns: i64) {
+        let before = self.by_origin_frag.len();
         self.by_origin_frag
             .retain(|_, s| now_raw_ns.saturating_sub(s.received_raw_ns) <= self.ttl_ns);
+        if self.by_origin_frag.len() != before {
+            self.gen = self.gen.wrapping_add(1);
+            self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+        }
     }
 
     /// Evicts dead `highest_seen_epoch` origins that have no live fragments and have not had an
@@ -187,7 +246,10 @@ impl LsaDb {
                 live || now_raw_ns.saturating_sub(last_accept) < evict_after_ns
             });
         let removed = before.saturating_sub(self.highest_seen_epoch.len());
-        self.evictions_silence = self.evictions_silence.saturating_add(removed as u64);
+        if removed > 0 {
+            self.evictions_silence = self.evictions_silence.saturating_add(removed as u64);
+            self.gen = self.gen.wrapping_add(1);
+        }
         removed
     }
 
@@ -203,6 +265,16 @@ impl LsaDb {
         self.by_origin_frag
             .values()
             .flat_map(|s| s.packet.entries.iter().map(move |e| (s.packet.origin, e)))
+    }
+
+    /// Iterates live `EdgeLsaEntry` items belonging strictly to `origin` (O(frags), H9).
+    pub fn entries_for_origin(
+        &self,
+        origin: NodeId,
+    ) -> impl Iterator<Item = &veer_common::EdgeLsaEntry> {
+        self.by_origin_frag
+            .range((origin, 0)..=(origin, u8::MAX))
+            .flat_map(|(_, s)| s.packet.entries.iter())
     }
 
     /// Returns the previous clock-free excursion (`raw_offset_ns - baseline_offset_ns`)
@@ -242,6 +314,16 @@ impl LsaDb {
             .next()
             .map(|(_, s)| s.packet.caps)
             .unwrap_or(0)
+    }
+
+    /// Returns the non-zero `attr_gen16` advertised by active LSA fragments of `origin`, or `0`.
+    pub fn origin_attr_gen16(&self, origin: NodeId) -> u16 {
+        for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
+            if let Some(e) = stored.packet.entries.iter().find(|e| e.attr_gen16 != 0) {
+                return e.attr_gen16;
+            }
+        }
+        0
     }
 
     /// Returns `true` iff at least one active origin exists and every active origin advertises

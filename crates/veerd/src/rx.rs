@@ -270,8 +270,9 @@ pub(crate) async fn handle_rx_frame(
                         *ctx.urgent_delay_lsa_rx = true;
                     }
                     if urgent_lsa {
-                        ctx.relay_view.rebuild(
+                        ctx.relay_view.apply_origin(
                             ctx.cfg.probe.node_id,
+                            lsa.origin,
                             ctx.last_sent_entries,
                             ctx.lsa_db,
                         );
