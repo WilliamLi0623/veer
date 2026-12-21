@@ -20,11 +20,11 @@ All forwarding, probing, eBPF classifiers, and SRv6/SR-MPLS routes run strictly 
    ```bash
    make -C ebpf clean all
    ```
-3. Stage binaries atomically (`install -m 755 te-agent.new /usr/local/bin/te-agent.new && mv -f ...`), copy `*.bpf.o` to `/usr/local/lib/veer/`, run:
+3. Stage binaries atomically (`install -m 755 veerd.new /usr/local/bin/veerd.new && mv -f ...`), copy `*.bpf.o` to `/usr/local/lib/veer/`, run:
    ```bash
    ./scripts/ebpf/setup-client-veth.sh <role>
    ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
-   systemctl daemon-reload && systemctl restart te-agent
+   systemctl daemon-reload && systemctl restart veerd
    ```
    *(Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.)*
 
@@ -60,8 +60,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 | Alert | Trigger | Action |
 | :--- | :--- | :--- |
 | **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `0m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` & `/v1/graph.json` closure errors. Agents fail-static unless active path fails. |
-| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` or `up{job="veer"} == 0` for `1m` | Inspect `journalctl -u te-agent -n 50`, `te_dataplane_verify_errors_total`, and underlay link state (`ip -n srv6-lab -br link`). If `verify_errors` climbs, roll back to previous binary or run `--rollback`. |
-| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` or `changes(te_start_time_seconds[1h]) > 0` for `2m` | Check `te_event_ship_drops_total`, policy count, cgroup `memory.peak`/`oom_kill`, and `oif_stats` entries (`bpftool map show`). Restart `te-agent` safely (active `proto 199` forwarding routes persist across restarts). |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` or `up{job="veer"} == 0` for `1m` | Inspect `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, and underlay link state (`ip -n srv6-lab -br link`). If `verify_errors` climbs, roll back to previous binary or run `--rollback`. |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` or `changes(te_start_time_seconds[1h]) > 0` for `2m` | Check `te_event_ship_drops_total`, policy count, cgroup `memory.peak`/`oom_kill`, and `oif_stats` entries (`bpftool map show`). Restart `veerd` safely (active `proto 199` forwarding routes persist across restarts). |
 
 ## 5. Atomic Rollback (Zero Impact to Host / Tailscale)
 
@@ -69,9 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ```bash
 # 1) Stop agent
-systemctl stop te-agent
+systemctl stop veerd
 # 2) Remove all proto 199 routes (v4, v6, MPLS) and policy rules
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+/usr/local/bin/veerd --config /etc/veer/veerd.toml --rollback
 # 3) Detach and verify zero TCX / End.BPF hooks
 ./scripts/ebpf/teardown-ebpf.sh <role>
 # 4) Optional: remove WAN QoS qdisc
@@ -90,42 +90,42 @@ ip -d -n srv6-lab rule show | grep -c 'proto 199'        # expect 0
 
 ## 5.1 Rolling Upgrade Order & Optional Observability Fields
 
-Upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/te-agent.prev` before atomic `mv -f`).
+Upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/veerd.prev` before atomic `mv -f`).
 
-- **Upgrading from `<= v0.2.2` with `manage_fwmark_rules = true`**: starting in `v0.2.3`, S-BFD probe fwmark rules use dedicated priorities **`500..=798`** (separate from Color policy rules starting at **`800+`**) to avoid priority collisions with 6+ S-BFD sessions. Run `veerd --config /etc/srv6-lab/agent.toml --rollback` once before starting `v0.2.3` so legacy `790+` proto-owned S-BFD rules are cleanly removed rather than left as duplicates.
+- **Upgrading from `<= v0.2.2` with `manage_fwmark_rules = true`**: starting in `v0.2.3`, S-BFD probe fwmark rules use dedicated priorities **`500..=798`** (separate from Color policy rules starting at **`800+`**) to avoid priority collisions with 6+ S-BFD sessions. Run `veerd --config /etc/veer/veerd.toml --rollback` once before starting `v0.2.3` so legacy `790+` proto-owned S-BFD rules are cleanly removed rather than left as duplicates.
 
-Optional observability config fields in `/etc/srv6-lab/agent.toml`:
+Optional observability config fields in `/etc/veer/veerd.toml`:
 - `victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"` (must be `http://`, no CRLF/userinfo, numeric `u16` port)
 - `event_log_path = "/var/lib/srv6-lab/events.jsonl"` (managed by `StateDirectory=srv6-lab`, auto-rotates at `1 MiB` to `.1`)
 - `[node_coords]` (`"<node_id>" = [lat, lon]`, city-level coordinates for `/v1/geomap`)
 
 ## 5.2 Daily Health Audit Procedure
 
-During steady-state operation, avoid restarting `te-agent` unnecessarily. Check daily:
+During steady-state operation, avoid restarting `veerd` unnecessarily. Check daily:
 ```bash
-systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent
-cat /sys/fs/cgroup/system.slice/te-agent.service/memory.events
+systemctl show -p NRestarts,MemoryCurrent,MemoryPeak veerd
+cat /sys/fs/cgroup/system.slice/veerd.service/memory.events
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_start_time_seconds|te_heartbeat_unix_ms|te_policy_runtime_switch_total|te_event_ship_|te_event_log_errors_total)'
 ```
 
 ## 6. Hot eBPF Rule Management
 
 ```bash
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl lpm-del --prefix 10.97.4.2/32
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 0.0.0.0 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf lpm-del --prefix 10.97.4.2/32
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 0.0.0.0 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
 ## 7. Common Failure Modes
 
 - **S-BFD `primary_up=0` after config change**: confirm BOTH `fast_probe_src` (TX overlay IP) and `fast_probe_reflector_ip` (peer's `fast_probe_dst`) are set inside `vrf-c10` and that return policy rules match `from <reflector_ip> to <src_ip>`.
 - **S-BFD return-path behavior & `te_sbfd_both_slots_dead_total`**: if the return path fails completely, both primary and backup slots time out together, `veer-sbfd` increments the edge-triggered `te_sbfd_both_slots_dead_total` counter, and does **not** falsely fail over onto a dead backup. If the return path shares the exact failed bidirectional primary link, S-BFD cannot observe backup liveness; recovery falls back to the `300 ms` silent-probe detector plus urgent `LINK_DOWN` LSA (~`0.4-0.6 s`).
-- **Runtime defaults (`v0.2.2`)**: `offload_compute_thread = true` by default (single-owner `GaugeWarmState` on `te-compute`; queue-full skips increment `te_compute_offload_drops_total` without running inline compute), and `severe_hold_override = false` by default (opt-in only; allows breaking an active hold-down window on severe clock-free active-path excursion while still blocking immediate ping-pong back to `prev_active_hops` and rate-limiting to once per `max_hold_s`).
-- **BPF ABI mismatch error in `te-ebpf-ctl` / `te_ebpf_read_errors_total`**: `.bpf.o` and userspace binary versions drifted; re-run `attach-ebpf.sh` with matching `.bpf.o`.
+- **Runtime defaults (`v0.2.2`)**: `offload_compute_thread = true` by default (single-owner `GaugeWarmState` on `veer-compute`; queue-full skips increment `te_compute_offload_drops_total` without running inline compute), and `severe_hold_override = false` by default (opt-in only; allows breaking an active hold-down window on severe clock-free active-path excursion while still blocking immediate ping-pong back to `prev_active_hops` and rate-limiting to once per `max_hold_s`).
+- **BPF ABI mismatch error in `veerctl ebpf` / `te_ebpf_read_errors_total`**: `.bpf.o` and userspace binary versions drifted; re-run `attach-ebpf.sh` with matching `.bpf.o`.
 - **DF=1 TCP stalls from client netns**: confirm client default route MTU is capped to inner SRv6-uSID-over-WG MTU (`1380`).
-- **Frequent `fast_e2e_sbfd_failover` on trans-Pacific / high-RTT links (`RTT > 150 ms`)**: the low-RTT defaults (`fast_probe_interval_ms = 20`, `fast_probe_timeout_ms = 80`) are tighter than normal WAN jitter on long paths. Raise them in `agent.toml` (for example `fast_probe_interval_ms = 30`, `fast_probe_timeout_ms = 180`) to avoid false failovers while keeping low-RTT metro/regional defaults unchanged.
+- **Frequent `fast_e2e_sbfd_failover` on trans-Pacific / high-RTT links (`RTT > 150 ms`)**: the low-RTT defaults (`fast_probe_interval_ms = 20`, `fast_probe_timeout_ms = 80`) are tighter than normal WAN jitter on long paths. Raise them in `veerd.toml` (for example `fast_probe_interval_ms = 30`, `fast_probe_timeout_ms = 180`) to avoid false failovers while keeping low-RTT metro/regional defaults unchanged.
 - **Multi-Transport Dual-Stack IPv4/IPv6 & Multi-WAN (`v0.4.0`)**:
   - Provision one WireGuard device per candidate transport (e.g. `wg-sjc-4` over IPv4 and `wg-sjc-6` over IPv6, up to 4 transports per peer) with distinct inner `/30` IPv4 probe addresses and `AllowedIPs = 0.0.0.0/0, ::/0` (or at minimum covering `usid_prefix`, `full_prefix`, and any Flex-Algo ULA blocks).
   - `transport_mode` semantics: `primary-only` (default, byte-compatible with `v0.3.x`), `failover` (fast failover to a healthy backup when primary is dead or severely degraded, followed by damped return to primary after hold-down and `confirm_ticks` once primary recovers), and `per-direction` (independent per-direction latency/jitter/loss/bias steering with hold-down, rolling hourly switch budget, and immediate failover).

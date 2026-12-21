@@ -336,11 +336,11 @@ jobs:
           out = subprocess.check_output(["/tmp/uapi_check"], text=True)
           expected = dict(line.split("=") for line in out.strip().splitlines())
           src = (
-              pathlib.Path("crates/te-dataplane/src/netlink.rs").read_text()
+              pathlib.Path("crates/veer-dataplane/src/netlink.rs").read_text()
               + "\n"
-              + pathlib.Path("crates/te-dataplane/src/wg_netlink.rs").read_text()
+              + pathlib.Path("crates/veer-dataplane/src/wg_netlink.rs").read_text()
               + "\n"
-              + pathlib.Path("crates/te-ebpf/src/lib.rs").read_text()
+              + pathlib.Path("crates/veer-ebpf/src/lib.rs").read_text()
           )
           for name, val in expected.items():
               m = re.search(rf"const {name}:\s*(?:u\d+|libc::c_long)\s*=\s*(\d+);", src)

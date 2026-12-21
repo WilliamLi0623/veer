@@ -11,7 +11,7 @@
 - **免時鐘同步的單向延遲量測**：有向鄰接探針交換 4 個時間戳記，並在泛洪圖上執行規範固定（gauge fixing），無需次毫秒級 PTP／NTP 同步即可區分去程與回程延遲。
 - **轉發關鍵路徑無中心 PCE**：各節點透過點對點鄰接泛洪經認證的帶內 LSA，頭端本機執行 CSPF；嚴格來源路由確保暫態收斂期間天然無迴圈。
 - **嚴格隔離的服務存取**：所有轉發、探針、eBPF 分類器與路由皆限制在 `netns: srv6-lab` 內並使用未指派協定 `proto 199`，不更動宿主路由、現有網路命名空間、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（恆為 `0`）。
-- **極小靜態資源佔用**：單執行緒 `tokio`（`current_thread`）、直接 `AF_NETLINK` 與 `SYS_bpf` 系統呼叫及靜態 `musl` 建置，使 `te-agent` 體積僅 `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`），線上 RSS `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）。
+- **極小靜態資源佔用**：單執行緒 `tokio`（`current_thread`）、直接 `AF_NETLINK` 與 `SYS_bpf` 系統呼叫及靜態 `musl` 建置，使 `veerd` 體積僅 `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`），線上 RSS `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）。
 
 ## 端到端架構
 
@@ -40,7 +40,7 @@ flowchart LR
     subgraph Obs["帶外可觀測性與 AI 維運"]
         M["HTTP/1.1 API<br/>/metrics, /v1/graph, /v1/geomap,<br/>/v1/paths, /v1/events, /healthz"]
         V["VictoriaLogs 上報器<br/>有界非同步 mpsc(128)"]
-        R["te-rca (唯讀)<br/>heuristic / local-claude"]
+        R["veerctl (唯讀)<br/>heuristic / local-claude"]
         PG["PolicyGuard (預設關閉)<br/>迴環 + >=32 B 權杖 + dry-run"]
         M --> R
         PG --> H
@@ -51,7 +51,7 @@ flowchart LR
     H --> V
 ```
 
-## 遙測與規範固定（`te-probe`）
+## 遙測與規範固定（`veer-probe`）
 
 每條鄰接使用每節點 BLAKE3 衍生金鑰執行認證 UDP 探針（`probe_port = 52010`），並執行防重放與 `boot_epoch` 校驗。
 
@@ -59,7 +59,7 @@ flowchart LR
 - **規範固定（Gauge Fixing）**：相鄰連線觀測值求解各節點相對時鐘偏移位勢函數，在消除時鐘偏差的同時完整保留真實非對稱差異（`A->B` 對比 `B->A`）。偵測到時鐘跳躍時自動重設 `boot_epoch` 並清空濾波器。
 - **LSA 泛洪**：經認證的 `EdgeLsaPacket` 沿點對點鄰接泛洪（TTL 遞減），僅在 `UP -> DOWN` 轉態時按對端指數退避傳送緊急 LSA。
 
-## 本機 CSPF 與 TE Color（`te-cspf`）
+## 本機 CSPF 與 TE Color（`veer-cspf`）
 
 求解器僅讀取有向圖並輸出與資料面無關的 `AbstractPath`（`Vec<NodeId>` 及代價、RTT、瓶頸頻寬與已驗證 MTU）。
 
@@ -75,7 +75,7 @@ flowchart LR
 - **故障倒換**：本機連線中斷、帶 `LINK_DOWN` 旗標的緊急 LSA 及 Color 30 S-BFD 逾時皆會立即繞過保持期、遲滯與負環凍結。實測靜默端到端黑洞下 Color 30 S-BFD 倒換 **`p95 = 280.51 ms`**，恢復保持期 **`10 s`**。
 - **兩階段提交（2PC）**：`propose()` 絕不修改現行狀態；僅當 `install_route()` 與 `verify_route()` 皆成功後才呼叫 `commit_install()`。每 `10 s` 的週期性核心稽核會自動修復漂移的 `proto 199` 路由。
 
-## 可插拔資料面後端（`te-dataplane`）
+## 可插拔資料面後端（`veer-dataplane`）
 
 所有後端實作 `trait DataplaneBackend`，透過直接 `AF_NETLINK` `NETLINK_ROUTE` 在 `netns: srv6-lab`（`proto 199`）內管理路由。
 
@@ -88,17 +88,17 @@ flowchart LR
 - **MTU 明確補償**：`seg6` 路由依 `route_mtu = min_path_underlay_mtu - real_overhead + kernel_lwtunnel_headroom` 明確寫入，不依賴 `dev sr0` 的隱式 PMTUD。
 - **SID 段保護**：透過高優先權規則 `ip -6 rule pref 100 to <SID_BLOCK>/32 lookup main` 防止外層查表遭 `skb->mark` 劫持。
 
-## eBPF 資料面增強（`ebpf/`、`crates/te-ebpf`）
+## eBPF 資料面增強（`ebpf/`、`crates/veer-ebpf`）
 
 - **TCX 入向分類器（`te_tc_classifier.bpf.c`）**：透過 TCX 掛載於 `veth-te`，依固定優先順序比對：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。對 IPv4 分片略過 `flow_rules`，並對租戶送出的 SRv6 SRH、SID 段與探針連接埠（`52010`/`52030`）執行丟棄（`TC_ACT_SHOT`）。
-- **熱更新與 ABI 安全**：`te-ebpf-ctl` 直接以純 Rust 呼叫 `SYS_bpf`，存取前強制透過 `BPF_OBJ_GET_INFO_BY_FD` 校驗 map 的 `type`、`key_size` 與 `value_size`。熱更新耗時 `12.067 ms`、`0%` 遺失；BPF map 總 `bytes_memlock` 為 `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）。
+- **熱更新與 ABI 安全**：`veerctl ebpf` 直接以純 Rust 呼叫 `SYS_bpf`，存取前強制透過 `BPF_OBJ_GET_INFO_BY_FD` 校驗 map 的 `type`、`key_size` 與 `value_size`。熱更新耗時 `12.067 ms`、`0%` 遺失；BPF map 總 `bytes_memlock` 為 `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）。
 - **實驗性 `End.BPF`（`te_end_bpf.bpf.c`）**：基於 `SEG6_LOCAL_ACTION_END_T`（`table=254`），helper 成功後回傳 `BPF_REDIRECT`，不使用 `bpf_skb_pull_data`。
 - **Multi-VRF 與服務鏈**：支援 `vrf-c20`（`table 120`，功能號 `0xD020`）與 `vrf-sc`（`table 150`，`End.T 0xD050`）。
 
 ## 可觀測性、唯讀 RCA 與有界寫入護欄
 
 - **可觀測性開銷**：4 節點即時 Prometheus 序列總數 `789`（預算 `< 2000`），帶外擷取頻寬 `30.06 kbps`（預算 `< 100 kbps`）。`EventShipperHandle` 使用有界通道 `mpsc::channel(128)`、`try_send` 非阻塞投遞與 `2 s` HTTP 逾時，同時寫入本機輪替 JSONL 與 VictoriaLogs。
-- **唯讀 LLM RCA（`crates/te-rca`）**：在去洩漏 12 例混沌測試集（剝離 `case_id`、`node_name` 與原則名稱，直讀原始匿名邊／節點／事件）上，決定性 `heuristic` 達 **`12/12`（`100.0%`）**，加固隔離的 `local-claude` 達 **`11/12`（`91.7%`）**。LLM 輸出絕不直接驅動路由變更。
+- **唯讀 LLM RCA（`crates/veerctl`）**：在去洩漏 12 例混沌測試集（剝離 `case_id`、`node_name` 與原則名稱，直讀原始匿名邊／節點／事件）上，決定性 `heuristic` 達 **`12/12`（`100.0%`）**，加固隔離的 `local-claude` 達 **`11/12`（`91.7%`）**。LLM 輸出絕不直接驅動路由變更。
 - **有界寫入護欄（`policy_guard.rs`）**：預設 `agent_write_enabled = false`（嚴格唯讀）。啟用時 `AgentConfig::validate` 強制 `metrics_bind` 為迴環位址且 `api_write_token` 長度 `≥ 32 B`；每次寫入皆須經 Bearer 認證、`#[serde(deny_unknown_fields)]`、硬數值邊界、無控制字元 `reason`、兩步驟 dry-run／commit（單次有效 BLAKE3 `dry_run_token`）、commit 前通道 permit 預留、單調時鐘限流與稽核日誌。
 
 ## 延伸閱讀

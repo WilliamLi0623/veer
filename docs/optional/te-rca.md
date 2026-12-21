@@ -1,14 +1,14 @@
-# Optional Module: Read-Only RCA & Bounded-Write Guardrails (`te-rca`)
+# Optional Module: Read-Only RCA & Bounded-Write Guardrails (`veerctl`)
 
-> **Completely optional and off by default.** `veer`'s routing, telemetry, eBPF classification, and failover loops **never** depend on `te-rca` or any LLM. You do not need to build or run `te-rca` to use `veer`.
+> **Completely optional and off by default.** `veer`'s routing, telemetry, eBPF classification, and failover loops **never** depend on `veerctl` or any LLM. You do not need to build or run `veerctl` to use `veer`.
 
 ## What it does
 
-- **`crates/te-rca` (read-only CLI):**
+- **`crates/veerctl` (read-only CLI):**
   - `heuristic` backend: deterministic anomaly classifier over multi-node edge/node/event snapshots.
   - `local-claude` backend: invokes an external `claude` CLI on anonymized raw JSON (`edges`, `nodes`, `events` — zero `case_id`, `node_name`, or `policy` labels) with cleared environment allowlist, `--tools ""`, `--setting-sources ""`, `--strict-mcp-config`, and a 45 s timeout.
   - Output is strictly informational JSON and is **never** wired directly to route mutations.
-- **`PolicyGuard` (`crates/te-agent/src/policy_guard.rs`):**
+- **`PolicyGuard` (`crates/veerd/src/policy_guard.rs`):**
   - **Disabled by default (`agent_write_enabled = false`)**, leaving all HTTP endpoints strictly read-only.
   - When explicitly enabled for bounded parameter tuning (only hysteresis and loss thresholds, never topology/netns/protocol/security keys), `AgentConfig::validate()` requires:
     - loopback-only `metrics_bind`, and

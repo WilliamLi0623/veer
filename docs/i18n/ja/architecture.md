@@ -11,7 +11,7 @@
 - **時刻同期不要の片道遅延計測**：有向隣接プローブで 4 つのタイムスタンプを交換し、フラッディングされたグラフに対してゲージ固定（gauge fixing）を実行するため、サブミリ秒の PTP／NTP 同期なしで往路・復路の遅延差を保持できます。
 - **転送クリティカルパスに中央 PCE を置かない**：各ノードがポイントツーポイント隣接上で認証付きインバンド LSA をフラッディングし、ヘッドエンドローカルで CSPF を実行します。厳密なソースルーティングにより、過渡的な収束中でも転送ループを防止します。
 - **厳格に隔離されたサービス収容**：転送・プローブ・eBPF 分類器・ルートはすべて `netns: srv6-lab` 内に閉じ込め、未割り当ての `proto 199` を使用します。ホストルート、既存のルーティング名前空間、Tailscale、`net.netfilter.nf_hooks_lwtunnel`（`0` 固定）は変更しません。
-- **極小の静的フットプリント**：シングルスレッド `tokio`（`current_thread`）、直接の `AF_NETLINK`／`SYS_bpf` 呼び出し、静的 `musl` ビルドにより、`te-agent` は `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`）、実運用 RSS は `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）に収まります。
+- **極小の静的フットプリント**：シングルスレッド `tokio`（`current_thread`）、直接の `AF_NETLINK`／`SYS_bpf` 呼び出し、静的 `musl` ビルドにより、`veerd` は `1.245 MB`（`x86_64`）／`1.057 MB`（`aarch64`）、実運用 RSS は `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）に収まります。
 
 ## エンドツーエンド構成
 
@@ -40,7 +40,7 @@ flowchart LR
     subgraph Obs["帯域外可観測性と AI 運用"]
         M["HTTP/1.1 API<br/>/metrics, /v1/graph, /v1/geomap,<br/>/v1/paths, /v1/events, /healthz"]
         V["VictoriaLogs 送信器<br/>境界付き非同期 mpsc(128)"]
-        R["te-rca (読み取り専用)<br/>heuristic / local-claude"]
+        R["veerctl (読み取り専用)<br/>heuristic / local-claude"]
         PG["PolicyGuard (デフォルト無効)<br/>ループバック + >=32 B トークン + dry-run"]
         M --> R
         PG --> H
@@ -51,7 +51,7 @@ flowchart LR
     H --> V
 ```
 
-## テレメトリとゲージ固定（`te-probe`）
+## テレメトリとゲージ固定（`veer-probe`）
 
 すべての隣接でノードごとの BLAKE3 派生鍵を用いた認証付き UDP プローブ（`probe_port = 52010`）を動作させ、リプレイ防止と `boot_epoch` 検証を行います。
 
@@ -59,7 +59,7 @@ flowchart LR
 - **ゲージ固定（Gauge Fixing）**：隣接リンク観測値から各ノードの相対クロックオフセットポテンシャルを解くことで、時刻ずれを除去しつつ真の非対称性（`A->B` vs `B->A`）を維持します。クロックステップを検出した場合は `boot_epoch` を自動リセットし、フィルタを初期化します。
 - **LSA フラッディング**：認証付き `EdgeLsaPacket` を TTL 減算付きでフラッディングし、`UP -> DOWN` 遷移時のみピア単位の指数バックオフ付き緊急 LSA を送信します。
 
-## ローカル CSPF と TE Color（`te-cspf`）
+## ローカル CSPF と TE Color（`veer-cspf`）
 
 ソルバは有向グラフのみを入力とし、データプレーン非依存の `AbstractPath`（`Vec<NodeId>`、コスト、RTT、ボトルネック帯域、検証済み MTU）を出力します。
 
@@ -75,7 +75,7 @@ flowchart LR
 - **障害時のフェイルオーバー**：ローカルリンクダウン、`LINK_DOWN` 付き緊急 LSA、Color 30 S-BFD タイムアウトは、ホールドダウン・ヒステリシス・負閉路フリーズを即座にバイパスします。サイレント E2E ブラックホールでの Color 30 S-BFD 切り替えは **`p95 = 280.51 ms`**、復旧ホールドは **`10 s`** です。
 - **2 フェーズコミット（2PC）**：`propose()` は現行状態を変更しません。`install_route()` と `verify_route()` の両方が成功した場合にのみ `commit_install()` を実行します。`10 s` 周期のカーネル監査でドリフトした `proto 199` ルートを自動修復します。
 
-## プラガブルデータプレーンバックエンド（`te-dataplane`）
+## プラガブルデータプレーンバックエンド（`veer-dataplane`）
 
 すべてのバックエンドは `trait DataplaneBackend` を実装し、`netns: srv6-lab`（`proto 199`）内で直接 `AF_NETLINK` `NETLINK_ROUTE` を用いてルートを管理します。
 
@@ -88,17 +88,17 @@ flowchart LR
 - **MTU 明示補正**：`seg6` ルートでは `dev sr0` 越しの暗黙的 PMTUD に依存せず、`route_mtu = min_path_underlay_mtu - real_overhead + kernel_lwtunnel_headroom` を明示的に設定します。
 - **SID ブロック保護**：高優先度の `ip -6 rule pref 100 to <SID_BLOCK>/32 lookup main` により、外側ルックアップが `skb->mark` に乗っ取られるのを防ぎます。
 
-## eBPF 拡張（`ebpf/`、`crates/te-ebpf`）
+## eBPF 拡張（`ebpf/`、`crates/veer-ebpf`）
 
 - **TCX イングレス分類器（`te_tc_classifier.bpf.c`）**：TCX で `veth-te` にアタッチし、`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` の決定論的順序で分類します。IPv4 フラグメントでは `flow_rules` をスキップし、テナントからの SRv6 SRH・SID ブロック・プローブポート（`52010`/`52030`）をドロップ（`TC_ACT_SHOT`）します。
-- **ホット更新と ABI 安全性**：`te-ebpf-ctl` は純 Rust で `SYS_bpf` を直接呼び出し、アクセス前に必ず `BPF_OBJ_GET_INFO_BY_FD` で map の `type`・`key_size`・`value_size` を検証します。ホット更新は `12.067 ms`、`0%` ロス、BPF map 合計 `bytes_memlock` は `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）です。
+- **ホット更新と ABI 安全性**：`veerctl ebpf` は純 Rust で `SYS_bpf` を直接呼び出し、アクセス前に必ず `BPF_OBJ_GET_INFO_BY_FD` で map の `type`・`key_size`・`value_size` を検証します。ホット更新は `12.067 ms`、`0%` ロス、BPF map 合計 `bytes_memlock` は `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）です。
 - **実験的 `End.BPF`（`te_end_bpf.bpf.c`）**：`SEG6_LOCAL_ACTION_END_T`（`table=254`）を用い、`bpf_skb_pull_data` なしでヘルパー成功時に `BPF_REDIRECT` を返します。
 - **Multi-VRF とサービスチェイン**：`vrf-c20`（`table 120`、機能号 `0xD020`）と `vrf-sc`（`table 150`、`End.T 0xD050`）に対応します。
 
 ## 可観測性・読み取り専用 RCA・境界付き書き込み
 
 - **可観測性コスト**：4 ノード合計の Prometheus 時系列数は `789`（予算 `< 2000`）、帯域外スクレイプ帯域は `30.06 kbps`（予算 `< 100 kbps`）です。`EventShipperHandle` は境界付き `mpsc::channel(128)`・非ブロッキング `try_send`・`2 s` タイムアウトでローカルローテーション JSONL と VictoriaLogs に送信します。
-- **読み取り専用 LLM RCA（`crates/te-rca`）**：リーク除去済み 12 件評価セット（`case_id`・`node_name`・ポリシー名を除去した生テレメトリ）で、決定論的 `heuristic` が **`12/12`（`100.0%`）**、隔離強化した `local-claude` が **`11/12`（`91.7%`）** を記録しました。LLM 出力はルート変更に直接接続されません。
+- **読み取り専用 LLM RCA（`crates/veerctl`）**：リーク除去済み 12 件評価セット（`case_id`・`node_name`・ポリシー名を除去した生テレメトリ）で、決定論的 `heuristic` が **`12/12`（`100.0%`）**、隔離強化した `local-claude` が **`11/12`（`91.7%`）** を記録しました。LLM 出力はルート変更に直接接続されません。
 - **境界付き書き込みガードレール（`policy_guard.rs`）**：デフォルトは `agent_write_enabled = false`（完全読み取り専用）です。有効化時は `AgentConfig::validate` がループバック `metrics_bind` と `32 B` 以上の `api_write_token` を強制します。変更は Bearer 認証、`#[serde(deny_unknown_fields)]`、数値境界、制御文字なしの `reason`、2 段階 dry-run／commit（使い捨て BLAKE3 `dry_run_token`）、コミット前のチャネル permit 予約、単調クロックによるレート制限、監査ログを必須とします。
 
 ## 関連ドキュメント

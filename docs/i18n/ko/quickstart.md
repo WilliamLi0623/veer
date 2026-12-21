@@ -25,7 +25,7 @@
 
 - **IPv4 전용 언더레이(`srv6-usid`)**: WireGuard/GRE 터널 외부는 순수 IPv4를 유지하고, `srv6-usid`는 터널 내부에서만 사설 ULA SID(`fd7e:7e00::/32`)를 캡슐화하며 `End.DT46`으로 IPv4 트래픽을 전달합니다.
 - **커널 IPv6 비활성화(`sr-mpls`)**: `default_backend = "sr-mpls"`(MPLS over GRE over IPv4, 홉당 `4 B` 라벨, 포워딩 평면 IPv6 불필요)를 사용합니다. `mpls_router` 및 `mpls_iptunnel` 모듈을 로드하고 WireGuard 링크에 GRE-over-WireGuard(`mgre-*`)를 추가하며 `manage_locator_routes = false`를 설정하세요.
-- **`v0.1.0` 시작 시 참고**: `v0.1.0`의 `te-agent`는 `sr-mpls` 모드에서도 시작 시 `fd7e:7e00::/32` IPv6 보호 규칙 2개를 등록합니다. `ipv6.disable=1` 환경에서 이를 자동 건너뛰는 기능은 `v0.2.0`에 반영될 예정입니다.
+- **`v0.1.0` 시작 시 참고**: `v0.1.0`의 `veerd`는 `sr-mpls` 모드에서도 시작 시 `fd7e:7e00::/32` IPv6 보호 규칙 2개를 등록합니다. `ipv6.disable=1` 환경에서 이를 자동 건너뛰는 기능은 `v0.2.0`에 반영될 예정입니다.
 
 ## 릴리스 패키지로 설치
 
@@ -57,7 +57,7 @@ grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include 
 sudo pacman -Sy --noconfirm veer/veer
 ```
 
-설치 경로: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, `/etc/srv6-lab/agent.toml.example`. SELinux enforcing 환경은 [`packaging/selinux/README.md`](../../../packaging/selinux/README.md)를 참조하세요.
+설치 경로: `/usr/bin/te-{agent,probe,ebpf-ctl,rca}`, `/usr/lib/veer/*.bpf.o`, `/usr/lib/systemd/system/te-{agent,probe}.service`, `/etc/veer/veerd.toml.example`. SELinux enforcing 환경은 [`packaging/selinux/README.md`](../../../packaging/selinux/README.md)를 참조하세요.
 
 ## 빌드 및 테스트
 
@@ -73,7 +73,7 @@ cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf clean all
 ```
 
-## 최소 `agent.toml` 예제
+## 최소 `veerd.toml` 예제
 
 `AgentConfig`는 `#[serde(deny_unknown_fields)]`가 적용되어 알 수 없는 필드가 있으면 시작 시 즉시 거부됩니다.
 
@@ -170,7 +170,7 @@ use_residual_bw = false
 | `confirm_ticks` | u32 | `3` | 전환 전 연속으로 개선 조건을 충족해야 하는 tick 수. |
 | `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 지수 백오프 홀드다운 하한/상한(초). |
 | `decay_s` | u64 | `300` | 홀드다운 단계적 반감 간격(초). |
-| `offload_compute_thread` | bool | `true` | 무거운 게이지 고정 및 CSPF 계산을 전용 `te-compute` 스레드로 오프로드합니다. |
+| `offload_compute_thread` | bool | `true` | 무거운 게이지 고정 및 CSPF 계산을 전용 `veer-compute` 스레드로 오프로드합니다. |
 | `severe_hold_override` | bool | `false` | 선택 옵션(기본 꺼짐): 활성 경로의 심각한 지연 급증 시 `max_hold_s`마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단합니다. |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD 프로브용 UDP 포트. |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 전송 주기(ms). |
@@ -212,7 +212,7 @@ use_residual_bw = false
 
 ```bash
 # te-agent 실행
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+/usr/local/bin/veerd --config /etc/veer/veerd.toml
 
 # 상태, 경로, 지도, 메트릭 확인
 curl -s http://<NODE_MGMT_IP>:9186/healthz
@@ -234,20 +234,20 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 | `POST` | `/v1/policies?dry_run=1` | *(`agent_write_enabled = true` 필요)* 경계를 검증하고 diff와 일회용 `dry_run_token`(`TTL 60 s`)을 반환합니다. |
 | `POST` | `/v1/policies/tune` | *(`agent_write_enabled = true` 필요)* Bearer 인증, 토큰 일치, 속도 제한 검증 후 정확한 dry-run diff를 반영합니다. |
 
-## eBPF 핫 룰 관리(`te-ebpf-ctl`)
+## eBPF 핫 룰 관리(`veerctl ebpf`)
 
 ```bash
 # 기본 DSCP 및 프로브 포트 매핑 초기화
-te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
 # te-agent 재시작 없이 LPM, DSCP, 5-tuple 규칙 관리
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
-## 읽기 전용 RCA 및 가드레일 테스트(`te-rca`)
+## 읽기 전용 RCA 및 가드레일 테스트(`veerctl`)
 
 ```bash
 # 12개 카오스 RCA 평가 세트 실행(목표 >= 75%)

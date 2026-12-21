@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/te-common",
-    "crates/te-probe",
-    "crates/te-cspf",
-    "crates/te-dataplane",
-    "crates/te-ebpf",
-    "crates/te-agent",
-    "crates/te-rca",
+    "crates/veer-common",
+    "crates/veer-probe",
+    "crates/veer-cspf",
+    "crates/veer-dataplane",
+    "crates/veer-ebpf",
+    "crates/veerd",
+    "crates/veerctl",
     "tools/clock-harness",
     "tools/ab-probe",
 ]
@@ -24,11 +24,11 @@ keywords = ["networking", "srv6", "wireguard", "traffic-engineering", "linux"]
 categories = ["network-programming"]
 
 [workspace.dependencies]
-te-common = { package = "veer-common", version = "0.5.0", path = "crates/te-common" }
-te-cspf = { package = "veer-cspf", version = "0.5.0", path = "crates/te-cspf" }
-te-dataplane = { package = "veer-dataplane", version = "0.5.0", path = "crates/te-dataplane" }
-te-ebpf = { package = "veer-ebpf", version = "0.5.0", path = "crates/te-ebpf" }
-te-probe = { package = "veer-probe", version = "0.5.0", path = "crates/te-probe" }
+veer-common = { version = "0.5.0", path = "crates/veer-common" }
+veer-cspf = { version = "0.5.0", path = "crates/veer-cspf" }
+veer-dataplane = { version = "0.5.0", path = "crates/veer-dataplane" }
+veer-ebpf = { version = "0.5.0", path = "crates/veer-ebpf" }
+veer-probe = { version = "0.5.0", path = "crates/veer-probe" }
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 getrandom = "0.2"
 libc = "0.2"

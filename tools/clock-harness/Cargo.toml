@@ -8,6 +8,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-te-common.workspace = true
-te-cspf.workspace = true
-te-probe.workspace = true
+veer-common.workspace = true
+veer-cspf.workspace = true
+veer-probe.workspace = true

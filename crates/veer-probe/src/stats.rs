@@ -1,0 +1,1045 @@
+use std::collections::VecDeque;
+
+const SHORT_LOSS_WINDOW: usize = veer_common::limits::SHORT_LOSS_WINDOW_PKTS;
+const LONG_LOSS_WINDOW: usize = veer_common::limits::LONG_LOSS_WINDOW_PKTS;
+const BASELINE_BUCKET_NS: i64 = 60 * 1_000_000_000; // 60s buckets
+const BASELINE_BUCKETS: usize = 1440; // 24-hour quiet lower-envelope horizon
+const MAX_OUTLIER_DROP_NS: i64 = 50_000_000; // reject sudden -50ms single-sample downward glitch
+const BASELINE_EXCURSION_NS: i64 = 3_000_000; // hold buckets >3ms above quiet fit out of slope fitting
+const MAX_CLOCK_DRIFT_NS_PER_S: f64 = 500_000.0; // +-500 ppm clamp
+
+/// 64-bit sliding anti-replay window for strictly monotonic u64 sequence numbers.
+#[derive(Debug, Default, Clone)]
+pub struct ReplayWindow {
+    highest: u64,
+    bitmap: u64,
+    initialized: bool,
+}
+
+impl ReplayWindow {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns true if `seq` is accepted (fresh and unseen), false if duplicate or too old.
+    pub fn check_and_record(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.highest {
+            let diff = seq - self.highest;
+            if diff >= 64 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << diff) | 1;
+            }
+            self.highest = seq;
+            return true;
+        }
+        let diff = self.highest - seq;
+        if diff >= 64 {
+            return false;
+        }
+        let mask = 1u64 << diff;
+        if (self.bitmap & mask) != 0 {
+            return false;
+        }
+        self.bitmap |= mask;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MinBucket {
+    bucket_id: i64,
+    sample_ns: i64,
+    min_val_ns: i64,
+}
+
+/// 24-hour rolling minimum lower-envelope window with exact sample-timestamp linear skew
+/// regression (eliminating the 30 s * drift bucket-quantization bias) and excursion gating
+/// so sustained path delay steps do not contaminate the quiet clock-drift fit.
+///
+/// NOTE: Without an external clock reference, static one-way asymmetry is fundamentally
+/// unidentifiable; this baseline assumes baseline symmetry across each bidirectional pair.
+/// Same-source/same-dest path differences and directed cycle sums remain strictly invariant.
+#[derive(Debug, Clone)]
+struct BaselineWindow {
+    buckets: VecDeque<MinBucket>,
+    anchor_t_ns: Option<i64>,
+    anchor_val: i64,
+    pending_outlier: Option<(i64, u8)>,
+    in_excursion: bool,
+    excursion_since_ns: Option<i64>,
+    // P0-6: Cached robust lower-envelope fit `(t0_ns, v0_ns, slope_ns_per_s, min_intercept_ns)`.
+    cached_fit: Option<(i64, i64, f64, f64)>,
+    dirty: bool,
+}
+
+impl BaselineWindow {
+    fn new() -> Self {
+        Self {
+            buckets: VecDeque::with_capacity(64),
+            anchor_t_ns: None,
+            anchor_val: 0,
+            pending_outlier: None,
+            in_excursion: false,
+            excursion_since_ns: None,
+            cached_fit: None,
+            dirty: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buckets.clear();
+        self.anchor_t_ns = None;
+        self.anchor_val = 0;
+        self.pending_outlier = None;
+        self.in_excursion = false;
+        self.excursion_since_ns = None;
+        self.cached_fit = None;
+        self.dirty = false;
+    }
+
+    fn record(&mut self, now_ns: i64, raw_offset_ns: i64) {
+        let bucket = now_ns / BASELINE_BUCKET_NS;
+        let est_opt = self.estimate_at_cached(now_ns);
+        if let Some(est) = est_opt {
+            // Reject isolated downward glitch > 50 ms unless confirmed by 3 consecutive samples.
+            if raw_offset_ns < est.saturating_sub(MAX_OUTLIER_DROP_NS) {
+                match self.pending_outlier {
+                    Some((_v, cnt)) if cnt + 1 >= 3 => {
+                        self.reset();
+                    }
+                    Some((_, cnt)) => {
+                        self.pending_outlier = Some((raw_offset_ns, cnt + 1));
+                        return;
+                    }
+                    None => {
+                        self.pending_outlier = Some((raw_offset_ns, 1));
+                        return;
+                    }
+                }
+            } else {
+                self.pending_outlier = None;
+            }
+        }
+
+        // Always evict buckets older than the 24-hour rolling horizon before checking excursions.
+        let mut evicted = false;
+        while let Some(front) = self.buckets.front() {
+            if bucket - front.bucket_id >= BASELINE_BUCKETS as i64 {
+                self.buckets.pop_front();
+                evicted = true;
+            } else {
+                break;
+            }
+        }
+        if evicted {
+            self.dirty = true;
+            if self.buckets.is_empty() {
+                self.anchor_t_ns = None;
+                self.in_excursion = false;
+                self.excursion_since_ns = None;
+                self.cached_fit = None;
+            }
+        }
+
+        if self.anchor_t_ns.is_none() {
+            self.anchor_t_ns = Some(now_ns);
+            self.anchor_val = raw_offset_ns;
+        }
+        if let Some(last) = self.buckets.back_mut() {
+            if last.bucket_id == bucket {
+                if raw_offset_ns < last.min_val_ns {
+                    last.min_val_ns = raw_offset_ns;
+                    last.sample_ns = now_ns;
+                    self.in_excursion = false;
+                    self.excursion_since_ns = None;
+                    self.dirty = true;
+                }
+                return;
+            }
+        }
+        // Change-point excursion gate: keep sustained upward steps out of the quiet fit,
+        // but re-anchor after the full 24h rolling horizon so permanent shifts converge cleanly.
+        if self.buckets.len() >= 4 {
+            if let Some(est) = self.estimate_at_cached(now_ns) {
+                let above_fit = raw_offset_ns.saturating_sub(est) > BASELINE_EXCURSION_NS;
+                let jumped_from_prev = self
+                    .buckets
+                    .back()
+                    .is_some_and(|prev| raw_offset_ns.saturating_sub(prev.min_val_ns) > BASELINE_EXCURSION_NS);
+                if above_fit && (self.in_excursion || jumped_from_prev) {
+                    let since = *self.excursion_since_ns.get_or_insert(now_ns);
+                    let horizon_ns = BASELINE_BUCKETS as i64 * BASELINE_BUCKET_NS;
+                    if now_ns.saturating_sub(since) >= horizon_ns {
+                        self.reset();
+                        self.anchor_t_ns = Some(now_ns);
+                        self.anchor_val = raw_offset_ns;
+                    } else {
+                        self.in_excursion = true;
+                        return;
+                    }
+                } else {
+                    self.in_excursion = false;
+                    self.excursion_since_ns = None;
+                }
+            }
+        }
+        self.buckets.push_back(MinBucket {
+            bucket_id: bucket,
+            sample_ns: now_ns,
+            min_val_ns: raw_offset_ns,
+        });
+        while self.buckets.len() > BASELINE_BUCKETS {
+            self.buckets.pop_front();
+        }
+        self.dirty = true;
+    }
+
+    fn recompute_fit(&self) -> Option<(i64, i64, f64, f64)> {
+        if self.buckets.len() < 4 {
+            return None;
+        }
+        let t0 = self.anchor_t_ns?;
+        let v0 = self.anchor_val;
+        let pts: Vec<(f64, f64)> = self
+            .buckets
+            .iter()
+            .map(|b| ((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64))
+            .collect();
+        let mean_x = pts.iter().map(|(x, _)| *x).sum::<f64>() / pts.len() as f64;
+        let mean_y = pts.iter().map(|(_, y)| *y).sum::<f64>() / pts.len() as f64;
+        let var_x = pts.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>();
+        let slope = if var_x > 1e-6 {
+            let cov = pts
+                .iter()
+                .map(|(x, y)| (x - mean_x) * (y - mean_y))
+                .sum::<f64>();
+            cov / var_x
+        } else {
+            0.0
+        };
+        let mut resids: Vec<(f64, f64, f64)> = pts
+            .into_iter()
+            .map(|(x, y)| (x, y, y - (mean_y + slope * (x - mean_x))))
+            .collect();
+        resids.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        let keep = (resids.len() / 2).max(2);
+        let lower = &resids[..keep];
+        let lx = lower.iter().map(|(x, _, _)| *x).sum::<f64>() / lower.len() as f64;
+        let ly = lower.iter().map(|(_, y, _)| *y).sum::<f64>() / lower.len() as f64;
+        let lvar = lower.iter().map(|(x, _, _)| (x - lx).powi(2)).sum::<f64>();
+        let lslope = if lvar > 1e-6 {
+            let lcov = lower
+                .iter()
+                .map(|(x, y, _)| (x - lx) * (y - ly))
+                .sum::<f64>();
+            (lcov / lvar).clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
+        } else {
+            0.0
+        };
+        let min_intercept = lower
+            .iter()
+            .map(|(x, y, _)| y - lslope * x)
+            .fold(f64::INFINITY, f64::min);
+        Some((t0, v0, lslope, min_intercept))
+    }
+
+    fn eval_fit(fit: (i64, i64, f64, f64), now_ns: i64) -> i64 {
+        let (t0, v0, lslope, min_intercept) = fit;
+        let dt_s = (now_ns - t0) as f64 / 1e9;
+        v0.saturating_add((min_intercept + lslope * dt_s).round() as i64)
+    }
+
+    fn estimate_at_cached(&mut self, now_ns: i64) -> Option<i64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        if self.buckets.len() < 4 {
+            return self.buckets.iter().map(|b| b.min_val_ns).min();
+        }
+        if self.dirty || self.cached_fit.is_none() {
+            self.cached_fit = self.recompute_fit();
+            self.dirty = false;
+        }
+        self.cached_fit.map(|f| Self::eval_fit(f, now_ns))
+    }
+
+    /// Estimates the lower-envelope baseline offset at `now_ns` (uses cached fit when clean).
+    fn estimate_at(&self, now_ns: i64) -> Option<i64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        if self.buckets.len() < 4 {
+            return self.buckets.iter().map(|b| b.min_val_ns).min();
+        }
+        if !self.dirty {
+            if let Some(fit) = self.cached_fit {
+                return Some(Self::eval_fit(fit, now_ns));
+            }
+        }
+        self.recompute_fit().map(|f| Self::eval_fit(f, now_ns))
+    }
+}
+
+/// P2-8: Compact fixed-size bitmap ring tracker (O(1) push, O(1) OOO recovery, O(1) ratio).
+/// Long window (1000 bits) takes 128 B instead of ~16 KB `VecDeque<(u64, bool)>`.
+#[derive(Debug, Clone)]
+struct BitRing<const WORDS: usize> {
+    bits: [u64; WORDS], // 1 = received, 0 = lost
+    cap: usize,
+    head: usize, // next write slot
+    len: usize,
+    lost: usize,
+    head_seq: Option<u64>,
+}
+
+impl<const WORDS: usize> BitRing<WORDS> {
+    fn new(cap: usize) -> Self {
+        assert!(cap <= WORDS * 64);
+        Self {
+            bits: [0u64; WORDS],
+            cap,
+            head: 0,
+            len: 0,
+            lost: 0,
+            head_seq: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.bits = [0u64; WORDS];
+        self.head = 0;
+        self.len = 0;
+        self.lost = 0;
+        self.head_seq = None;
+    }
+
+    #[inline]
+    fn get_bit(&self, idx: usize) -> bool {
+        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set_bit(&mut self, idx: usize, val: bool) {
+        let mask = 1u64 << (idx & 63);
+        if val {
+            self.bits[idx >> 6] |= mask;
+        } else {
+            self.bits[idx >> 6] &= !mask;
+        }
+    }
+
+    fn push(&mut self, seq: u64, received: bool) {
+        if self.len == self.cap {
+            let old = self.get_bit(self.head);
+            if !old {
+                self.lost -= 1;
+            }
+        } else {
+            self.len += 1;
+        }
+        self.set_bit(self.head, received);
+        if !received {
+            self.lost += 1;
+        }
+        self.head = (self.head + 1) % self.cap;
+        self.head_seq = Some(seq);
+    }
+
+    fn mark_received_ooo(&mut self, seq: u64) {
+        let Some(latest) = self.head_seq else {
+            return;
+        };
+        if seq > latest {
+            return;
+        }
+        let age = latest - seq;
+        if age as usize >= self.len {
+            return;
+        }
+        let idx = (self.head + self.cap - 1 - age as usize) % self.cap;
+        if !self.get_bit(idx) {
+            self.set_bit(idx, true);
+            self.lost -= 1;
+        }
+    }
+
+    #[inline]
+    fn ratio(&self) -> f64 {
+        if self.len == 0 {
+            0.0
+        } else {
+            self.lost as f64 / self.len as f64
+        }
+    }
+}
+
+/// Out-of-order-aware, time-advancing loss tracker over 100-pkt and 1000-pkt bitmap rings.
+#[derive(Debug, Clone)]
+struct LossWindow {
+    last_seq: Option<u64>,
+    short_ring: BitRing<2>,  // 100 slots = 16 B
+    long_ring: BitRing<16>,  // 1000 slots = 128 B
+}
+
+impl Default for LossWindow {
+    fn default() -> Self {
+        Self {
+            last_seq: None,
+            short_ring: BitRing::new(SHORT_LOSS_WINDOW),
+            long_ring: BitRing::new(LONG_LOSS_WINDOW),
+        }
+    }
+}
+
+impl LossWindow {
+    fn reset(&mut self) {
+        self.last_seq = None;
+        self.short_ring.reset();
+        self.long_ring.reset();
+    }
+
+    fn push(&mut self, seq: u64, received: bool) {
+        self.short_ring.push(seq, received);
+        self.long_ring.push(seq, received);
+    }
+
+    fn record_seq(&mut self, seq: u64) {
+        match self.last_seq {
+            None => {
+                self.push(seq, true);
+                self.last_seq = Some(seq);
+            }
+            Some(prev) if seq > prev => {
+                let gap = (seq - prev - 1).min(LONG_LOSS_WINDOW as u64);
+                let start = seq - gap;
+                for missing in start..seq {
+                    self.push(missing, false);
+                }
+                self.push(seq, true);
+                self.last_seq = Some(seq);
+            }
+            Some(_prev) => {
+                // O(1) out-of-order recovery: flip previously assumed loss bit back to received.
+                self.short_ring.mark_received_ooo(seq);
+                self.long_ring.mark_received_ooo(seq);
+            }
+        }
+    }
+
+    /// Advances loss slots when no packet arrived during an entire tick (blackhole detection).
+    fn advance_missed(&mut self, count: usize) {
+        let Some(prev) = self.last_seq else {
+            return;
+        };
+        let n = count.min(SHORT_LOSS_WINDOW);
+        for i in 1..=n as u64 {
+            self.push(prev + i, false);
+        }
+        self.last_seq = Some(prev + n as u64);
+    }
+
+    #[inline]
+    fn short_ratio(&self) -> f64 {
+        self.short_ring.ratio()
+    }
+
+    #[inline]
+    fn long_ratio(&self) -> f64 {
+        self.long_ring.ratio()
+    }
+}
+
+/// P0-6: Fixed-size direct-mapped ring recording local TX timestamps (O(1), zero heap alloc).
+#[derive(Debug, Clone)]
+struct TxHistory {
+    slots: [(u64, i64); 128], // (seq, tx_mono_raw_ns)
+}
+
+impl TxHistory {
+    fn new() -> Self {
+        Self {
+            slots: [(0, 0); 128],
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, seq: u64, tx_ns: i64) {
+        self.slots[(seq as usize) & 127] = (seq, tx_ns);
+    }
+
+    #[inline]
+    fn lookup(&self, seq: u64) -> Option<i64> {
+        if seq == 0 {
+            return None;
+        }
+        let (s, ts) = self.slots[(seq as usize) & 127];
+        if s == seq { Some(ts) } else { None }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeSnapshot {
+    pub peer_epoch: u64,
+    pub raw_offset_ns: i64,
+    pub baseline_offset_ns: i64,
+    pub p95_offset_ns: i64,
+    pub jitter_ms: f64,
+    pub loss_short: f64,
+    pub loss_long: f64,
+    #[allow(dead_code)]
+    pub rx_count: u64,
+    pub last_rx_ns: i64,
+    #[allow(dead_code)]
+    pub last_seq: u64,
+    pub link_down: bool,
+    pub indep_rtt_ns: Option<i64>,
+}
+
+/// Per-incoming-directed-edge telemetry state using i64-anchored relative deltas
+/// and strictly monotonic 64-bit `boot_epoch`.
+#[derive(Debug, Clone)]
+pub struct IncomingEdgeStats {
+    pub peer_epoch: u64,
+    pub replay: ReplayWindow,
+    loss: LossWindow,
+    baseline: BaselineWindow,
+    tx_history: TxHistory,
+    anchor_ns: Option<i64>,
+    ewma_delta_ns: Option<f64>,
+    alpha: f64,
+    sec_samples: Vec<i64>,
+    last_raw_offset_ns: Option<i64>,
+    prev_raw_offset_ns: Option<i64>,
+    pub jitter_ns: f64,
+    pub p95_offset_ns: i64,
+    #[allow(dead_code)]
+    pub rx_count: u64,
+    pub last_rx_ns: i64,
+    #[allow(dead_code)]
+    pub last_seq: u64,
+    pub last_packet_rx_raw_ns: i64,
+    pub replay_drops: u64,
+    pub epoch_resets: u64,
+    pub stale_epoch_drops: u64,
+    pub link_down: bool,
+    pub last_tick_delta_ns: Option<i64>,
+    prev_tick_ewma_ns: Option<f64>,
+    indep_rtt_ewma_ns: Option<f64>,
+    probe_interval_ms: u64,
+    expected_pps: usize,
+    got_sample_this_tick: bool,
+    silent_ticks: u32,
+    consecutive_rx_after_down: u32,
+    // T1-7: Compact 8-slot ring of (raw_offset_ns, sample_4ts_rtt_ns) for RTT-gated fast attack.
+    recent_attack: [(i64, Option<i64>); 8],
+    recent_attack_head: usize,
+    recent_attack_len: usize,
+}
+
+impl IncomingEdgeStats {
+    pub fn new(alpha: f64, probe_interval_ms: u64) -> Self {
+        let pps = (1000 / probe_interval_ms.max(10)).max(1) as usize;
+        Self {
+            peer_epoch: 0,
+            replay: ReplayWindow::default(),
+            loss: LossWindow::default(),
+            baseline: BaselineWindow::new(),
+            tx_history: TxHistory::new(),
+            anchor_ns: None,
+            ewma_delta_ns: None,
+            alpha,
+            sec_samples: Vec::with_capacity(32),
+            last_raw_offset_ns: None,
+            prev_raw_offset_ns: None,
+            jitter_ns: 0.0,
+            p95_offset_ns: 0,
+            rx_count: 0,
+            last_rx_ns: 0,
+            last_seq: 0,
+            last_packet_rx_raw_ns: 0,
+            replay_drops: 0,
+            epoch_resets: 0,
+            stale_epoch_drops: 0,
+            link_down: false,
+            last_tick_delta_ns: None,
+            prev_tick_ewma_ns: None,
+            indep_rtt_ewma_ns: None,
+            probe_interval_ms: probe_interval_ms.max(10),
+            expected_pps: pps,
+            got_sample_this_tick: false,
+            silent_ticks: 0,
+            consecutive_rx_after_down: 0,
+            recent_attack: [(0, None); 8],
+            recent_attack_head: 0,
+            recent_attack_len: 0,
+        }
+    }
+
+    pub fn record_tx(&mut self, seq: u64, tx_ns: i64) {
+        self.tx_history.record(seq, tx_ns);
+    }
+
+    pub fn reset_filters(&mut self) {
+        self.loss.reset();
+        self.baseline.reset();
+        self.anchor_ns = None;
+        self.ewma_delta_ns = None;
+        self.sec_samples.clear();
+        self.last_raw_offset_ns = None;
+        self.prev_raw_offset_ns = None;
+        self.jitter_ns = 0.0;
+        self.p95_offset_ns = 0;
+        self.last_tick_delta_ns = None;
+        self.prev_tick_ewma_ns = None;
+        self.indep_rtt_ewma_ns = None;
+        self.link_down = false;
+        self.silent_ticks = 0;
+        self.consecutive_rx_after_down = 0;
+        self.recent_attack = [(0, None); 8];
+        self.recent_attack_head = 0;
+        self.recent_attack_len = 0;
+    }
+
+    /// P0-3: Returns the monotonic deadline at which this adjacency is considered silently dead.
+    #[allow(dead_code)]
+    pub fn silent_deadline_ns(&self, threshold_ns: i64) -> Option<i64> {
+        if self.rx_count == 0 || self.link_down || self.last_packet_rx_raw_ns <= 0 {
+            return None;
+        }
+        Some(self.last_packet_rx_raw_ns.saturating_add(threshold_ns))
+    }
+
+    /// P0-3: Sub-second silent timeout check (returns `true` strictly on the UP -> DOWN edge).
+    #[allow(dead_code)]
+    pub fn check_silent_timeout(&mut self, now_ns: i64, threshold_ns: i64) -> bool {
+        if self.rx_count == 0 || self.link_down || self.last_packet_rx_raw_ns <= 0 {
+            return false;
+        }
+        if now_ns.saturating_sub(self.last_packet_rx_raw_ns) >= threshold_ns {
+            self.link_down = true;
+            self.consecutive_rx_after_down = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Strict monotonic epoch check (Mythos Stage 1 C3):
+    /// - `epoch < self.peer_epoch` => DROP as stale replay!
+    /// - `epoch > self.peer_epoch` => legitimate peer restart/clock reset -> reset filters!
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_probe(
+        &mut self,
+        epoch: u64,
+        seq: u64,
+        tx_raw_ns: i64,
+        rx_raw_ns: i64,
+        my_boot_epoch: u64,
+        echo_peer_epoch: u64,
+        echo_seq: u64,
+        echo_dwell_ns: u64,
+    ) -> bool {
+        if self.peer_epoch != 0 {
+            if epoch < self.peer_epoch {
+                self.stale_epoch_drops += 1;
+                return false;
+            }
+            if epoch > self.peer_epoch {
+                self.replay.reset();
+                self.reset_filters();
+                self.epoch_resets += 1;
+            }
+        }
+        self.peer_epoch = epoch;
+
+        if !self.replay.check_and_record(seq) {
+            self.replay_drops += 1;
+            return false;
+        }
+
+        // Independent 4-timestamp RTT in local CLOCK_MONOTONIC_RAW domain (Mythos C2)!
+        let mut sample_rtt_ns: Option<i64> = None;
+        if echo_peer_epoch == my_boot_epoch {
+            if let Some(local_tx) = self.tx_history.lookup(echo_seq) {
+                let raw_span = rx_raw_ns.saturating_sub(local_tx);
+                let rtt = raw_span.saturating_sub(echo_dwell_ns as i64);
+                if rtt > 0 && rtt < 10_000_000_000 {
+                    sample_rtt_ns = Some(rtt);
+                    let rf = rtt as f64;
+                    self.indep_rtt_ewma_ns = Some(match self.indep_rtt_ewma_ns {
+                        None => rf,
+                        Some(p) => self.alpha * rf + (1.0 - self.alpha) * p,
+                    });
+                }
+            }
+        }
+
+        let raw_offset_ns = rx_raw_ns.saturating_sub(tx_raw_ns);
+        self.recent_attack[self.recent_attack_head] = (raw_offset_ns, sample_rtt_ns);
+        self.recent_attack_head = (self.recent_attack_head + 1) & 7;
+        if self.recent_attack_len < 8 {
+            self.recent_attack_len += 1;
+        }
+        let anchor = *self.anchor_ns.get_or_insert(raw_offset_ns);
+        let rel_ns = raw_offset_ns.saturating_sub(anchor);
+
+        if let Some(prev) = self.prev_raw_offset_ns {
+            let d = (raw_offset_ns as i128 - prev as i128).abs() as f64;
+            self.jitter_ns += (d - self.jitter_ns) / 16.0;
+        }
+        self.prev_raw_offset_ns = Some(raw_offset_ns);
+        self.last_raw_offset_ns = Some(raw_offset_ns);
+
+        if self.sec_samples.len() < 256 {
+            self.sec_samples.push(rel_ns);
+        }
+        self.loss.record_seq(seq);
+        self.baseline.record(rx_raw_ns, raw_offset_ns);
+        self.rx_count += 1;
+        self.last_rx_ns = rx_raw_ns;
+        self.last_packet_rx_raw_ns = rx_raw_ns;
+        self.last_seq = seq;
+        self.got_sample_this_tick = true;
+        self.silent_ticks = 0;
+        if self.link_down {
+            // P0-3: Require >= 3 consecutive received probes before clearing silent link_down.
+            self.consecutive_rx_after_down = self.consecutive_rx_after_down.saturating_add(1);
+            if self.consecutive_rx_after_down >= 3 {
+                self.link_down = false;
+                self.consecutive_rx_after_down = 0;
+            }
+        }
+        true
+    }
+
+    /// T1-7: Upward-only RTT-gated fast attack over the last 8 probes.
+    /// Snaps EWMA upward only when ALL 8 recent samples show a sustained upward OWD shift >= theta
+    /// confirmed by an equivalent 4-TS RTT increase >= 0.8 * theta (blocks clock steps & spikes).
+    pub fn check_fast_attack(&mut self) -> bool {
+        if self.recent_attack_len < 8 {
+            return false;
+        }
+        let (Some(anchor), Some(ewma_rel), Some(rtt_ewma)) =
+            (self.anchor_ns, self.ewma_delta_ns, self.indep_rtt_ewma_ns)
+        else {
+            return false;
+        };
+        let mut min_owd = i64::MAX;
+        let mut min_rtt = i64::MAX;
+        for &(owd, rtt_opt) in &self.recent_attack {
+            let Some(rtt) = rtt_opt else {
+                return false;
+            };
+            if owd < min_owd {
+                min_owd = owd;
+            }
+            if rtt < min_rtt {
+                min_rtt = rtt;
+            }
+        }
+        let cur_owd = anchor.saturating_add(ewma_rel.round() as i64);
+        let spread = self.p95_offset_ns.saturating_sub(cur_owd).max(0);
+        let theta = 20_000_000i64.max(spread.saturating_mul(4));
+        if min_owd.saturating_sub(cur_owd) >= theta
+            && min_rtt.saturating_sub(rtt_ewma.round() as i64) >= (theta * 4) / 5
+        {
+            self.ewma_delta_ns = Some(min_owd.saturating_sub(anchor) as f64);
+            self.indep_rtt_ewma_ns = Some(min_rtt as f64);
+            return true;
+        }
+        false
+    }
+
+    pub fn tick_1s(&mut self, now_ns: i64) {
+        if !self.got_sample_this_tick || self.sec_samples.is_empty() {
+            if self.rx_count > 0 {
+                self.silent_ticks = self.silent_ticks.saturating_add(1);
+                if self.probe_interval_ms <= 1000 {
+                    self.loss.advance_missed(self.expected_pps);
+                    self.consecutive_rx_after_down = 0;
+                    if self.silent_ticks >= 3 {
+                        self.link_down = true;
+                    }
+                } else {
+                    // For slow probe intervals (> 1 s, up to 5 s), silence within a single probe
+                    // period is normal and must not advance packet loss or reset recovery.
+                    let period_ticks = self.probe_interval_ms.div_ceil(1000) as u32;
+                    let grace_ticks = period_ticks.saturating_add(1);
+                    if self.silent_ticks >= grace_ticks {
+                        self.consecutive_rx_after_down = 0;
+                        if (self.silent_ticks - grace_ticks).is_multiple_of(period_ticks) {
+                            self.loss.advance_missed(1);
+                        }
+                    }
+                    let down_ticks = period_ticks.saturating_mul(3).saturating_add(1);
+                    if self.silent_ticks >= down_ticks {
+                        self.link_down = true;
+                    }
+                }
+            }
+            self.got_sample_this_tick = false;
+            return;
+        }
+        self.got_sample_this_tick = false;
+        self.sec_samples.sort_unstable();
+        let min_rel = self.sec_samples[0];
+        let p95_idx = ((self.sec_samples.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(self.sec_samples.len() - 1);
+        let p95_rel = self.sec_samples[p95_idx];
+        let anchor = self.anchor_ns.unwrap_or(0);
+        self.p95_offset_ns = anchor.saturating_add(p95_rel);
+
+        let min_f = min_rel as f64;
+        let new_ewma = match self.ewma_delta_ns {
+            None => min_f,
+            Some(prev) => self.alpha * min_f + (1.0 - self.alpha) * prev,
+        };
+        if let Some(prev_tick) = self.prev_tick_ewma_ns {
+            self.last_tick_delta_ns = Some((new_ewma - prev_tick).round() as i64);
+        }
+        self.prev_tick_ewma_ns = Some(new_ewma);
+        self.ewma_delta_ns = Some(new_ewma);
+        let _ = self.check_fast_attack();
+        self.sec_samples.clear();
+        let _ = now_ns;
+    }
+
+    pub fn snapshot(&self, now_ns: i64) -> Option<EdgeSnapshot> {
+        let anchor = self.anchor_ns?;
+        let ewma_rel = self.ewma_delta_ns?;
+        let raw_offset_ns = anchor.saturating_add(ewma_rel.round() as i64);
+        let baseline_offset_ns = self.baseline.estimate_at(now_ns).unwrap_or(raw_offset_ns);
+        Some(EdgeSnapshot {
+            peer_epoch: self.peer_epoch,
+            raw_offset_ns,
+            baseline_offset_ns,
+            p95_offset_ns: self.p95_offset_ns,
+            jitter_ms: self.jitter_ns / 1_000_000.0,
+            loss_short: self.loss.short_ratio(),
+            loss_long: self.loss.long_ratio(),
+            rx_count: self.rx_count,
+            last_rx_ns: self.last_rx_ns,
+            last_seq: self.last_seq,
+            link_down: self.link_down,
+            indep_rtt_ns: self.indep_rtt_ewma_ns.map(|v| v.round() as i64),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn last_raw_ns(&self) -> Option<i64> {
+        self.last_raw_offset_ns
+    }
+
+    /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
+    /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
+    /// epoch/replay/baseline state intact.
+    pub fn reset_ewma_for_recovery(&mut self) {
+        self.ewma_delta_ns = None;
+        self.prev_tick_ewma_ns = None;
+        self.last_tick_delta_ns = None;
+    }
+}
+
+/// Tracks interface RX byte counters from netlink IFLA_STATS64.
+#[derive(Debug, Default, Clone)]
+pub struct IfaceRateTracker {
+    last_bytes: Option<u64>,
+    last_ns: i64,
+    pub util_mbps: f64,
+}
+
+impl IfaceRateTracker {
+    pub fn update(&mut self, rx_bytes: u64, now_ns: i64) -> f64 {
+        if let Some(prev) = self.last_bytes {
+            let dt_ns = now_ns.saturating_sub(self.last_ns);
+            if dt_ns > 0 && rx_bytes >= prev {
+                let db = rx_bytes - prev;
+                self.util_mbps = (db as f64 * 8.0) / (dt_ns as f64 / 1000.0);
+            }
+        }
+        self.last_bytes = Some(rx_bytes);
+        self.last_ns = now_ns;
+        self.util_mbps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_and_older_epoch_rejected() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(200, 10, 0, 5_000_000, 1, 0, 0, 0));
+        // Old epoch replay must be rejected WITHOUT resetting state!
+        assert!(!st.record_probe(100, 1, 0, 999_000_000, 1, 0, 0, 0));
+        assert_eq!(st.peer_epoch, 200);
+        assert_eq!(st.stale_epoch_drops, 1);
+        assert_eq!(st.epoch_resets, 0);
+        // Higher epoch resets cleanly
+        assert!(st.record_probe(300, 1, 0, 5_000_000, 1, 0, 0, 0));
+        assert_eq!(st.epoch_resets, 1);
+        assert_eq!(st.peer_epoch, 300);
+    }
+
+    #[test]
+    fn independent_4ts_rtt_computed_locally() {
+        let mut st = IncomingEdgeStats::new(1.0, 100);
+        st.record_tx(7, 1_000_000_000); // sent at t=1000ms
+        // Arrived back at t=1105ms with remote dwell 5ms => RTT = 100ms
+        assert!(st.record_probe(1, 1, 0, 1_105_000_000, 55, 55, 7, 5_000_000));
+        st.tick_1s(1_105_000_000);
+        let sn = st.snapshot(1_105_000_000).unwrap();
+        assert_eq!(sn.indep_rtt_ns, Some(100_000_000));
+    }
+
+    #[test]
+    fn out_of_order_recovers_and_blackhole_advances_loss() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(1, 1, 1000, 10_001_000, 1, 0, 0, 0));
+        assert!(st.record_probe(1, 3, 3000, 10_003_000, 1, 0, 0, 0)); // gap=2
+        st.tick_1s(10_003_000);
+        assert!(st.snapshot(10_003_000).unwrap().loss_short > 0.3);
+        // Late packet 2 arrives -> flips loss back to 0!
+        assert!(st.record_probe(1, 2, 2000, 10_004_000, 1, 0, 0, 0));
+        st.tick_1s(10_004_000);
+        assert_eq!(st.snapshot(10_004_000).unwrap().loss_short, 0.0);
+        // 3 silent seconds -> link_down=true & loss jumps sharply
+        for i in 1..=3 {
+            st.tick_1s(10_004_000 + i * 1_000_000_000);
+        }
+        let sn = st.snapshot(13_004_000_000).unwrap();
+        assert!(sn.link_down);
+        assert!(sn.loss_short > 0.85);
+    }
+
+    #[test]
+    fn sustained_congestion_and_negative_outlier_protected() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        let base = 10_000_000_000_000_000i64;
+        // 20 minutes of clean baseline at +5ms
+        for min in 0..20i64 {
+            let t = min * 60_000_000_000;
+            assert!(st.record_probe(1, (min + 1) as u64, t, t + base + 5_000_000, 1, 0, 0, 0));
+            st.tick_1s(t);
+        }
+        // Single -200ms glitch must be ignored
+        let t_g = 21 * 60_000_000_000;
+        assert!(st.record_probe(1, 21, t_g, t_g + base - 200_000_000, 1, 0, 0, 0));
+        st.tick_1s(t_g);
+        let sn = st.snapshot(t_g).unwrap();
+        assert!((sn.baseline_offset_ns - (base + 5_000_000)).abs() < 1_000_000);
+    }
+
+    #[test]
+    fn cached_baseline_matches_full_recompute_and_loss_ring_is_compact() {
+        let mut bw = BaselineWindow::new();
+        let base = 5_000_000_000i64;
+        for min in 0..80i64 {
+            let t = min * 60_000_000_000;
+            let sample = base + min * 10_000 + ((min % 5) * 100_000);
+            bw.record(t, sample);
+            // Mid-bucket update that does NOT lower min must preserve exact fit without recompute.
+            bw.record(t + 10_000_000_000, sample + 5_000_000);
+            let cached = bw.estimate_at_cached(t + 15_000_000_000);
+            let full = bw.recompute_fit().map(|f| BaselineWindow::eval_fit(f, t + 15_000_000_000));
+            if min >= 3 {
+                assert_eq!(cached, full);
+            }
+        }
+        // Compact struct size verification (P2-8)
+        assert!(
+            std::mem::size_of::<IncomingEdgeStats>() < 6144,
+            "IncomingEdgeStats too large: {}",
+            std::mem::size_of::<IncomingEdgeStats>()
+        );
+    }
+
+    #[test]
+    fn sub_second_silent_timeout_and_three_probe_recovery() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(1, 1, 0, 1_000_000_000, 1, 0, 0, 0));
+        let thr = 300_000_000i64; // 300 ms
+        assert_eq!(st.silent_deadline_ns(thr), Some(1_300_000_000));
+        assert!(!st.check_silent_timeout(1_299_000_000, thr));
+        assert!(st.check_silent_timeout(1_300_000_000, thr));
+        assert!(!st.check_silent_timeout(1_400_000_000, thr)); // edge-triggered only once
+        assert!(st.link_down);
+        // Requires 3 consecutive probes to recover
+        assert!(st.record_probe(1, 2, 0, 1_500_000_000, 1, 0, 0, 0));
+        assert!(st.link_down);
+        assert!(st.record_probe(1, 3, 0, 1_600_000_000, 1, 0, 0, 0));
+        assert!(st.link_down);
+        assert!(st.record_probe(1, 4, 0, 1_700_000_000, 1, 0, 0, 0));
+        assert!(!st.link_down);
+    }
+
+    #[test]
+    fn permanent_step_reconverges_baseline_after_24h_horizon() {
+        let mut bw = BaselineWindow::new();
+        let base_ms = 5_000_000i64;
+        let step_ms = 15_000_000i64;
+        // 30 minutes quiet baseline at +5 ms.
+        for min in 0..30i64 {
+            bw.record(min * 60_000_000_000, base_ms);
+        }
+        // Permanent +10 ms step (to +15 ms) for 25 hours (1500 minutes).
+        for min in 30..(30 + 1500) {
+            let t_ns = min * 60_000_000_000;
+            bw.record(t_ns, step_ms);
+            if min == 30 + 720 {
+                // At +12 h, excursion gate keeps baseline near original +5 ms.
+                let est = bw.estimate_at(t_ns).unwrap();
+                assert!((est - base_ms).abs() < 1_000_000, "expected ~5 ms at +12h, got {est}");
+            }
+        }
+        // Past 24 h horizon (+25 h), baseline must have re-anchored to +15 ms.
+        let t_end = (30 + 1500) * 60_000_000_000;
+        let est_end = bw.estimate_at(t_end).unwrap();
+        assert!((est_end - step_ms).abs() < 1_000_000, "expected ~15 ms at +25h, got {est_end}");
+    }
+
+    #[test]
+    fn slow_5s_probe_interval_never_false_triggers_link_down() {
+        let mut st = IncomingEdgeStats::new(0.2, 5000);
+        let mut seq = 0u64;
+        // Run 60 seconds with 1 probe every 5 seconds and 0% loss.
+        for sec in 0..60i64 {
+            let t_ns = (sec + 1) * 1_000_000_000;
+            if sec % 5 == 0 {
+                seq += 1;
+                assert!(st.record_probe(1, seq, t_ns, t_ns + 10_000_000, 1, 0, 0, 0));
+            }
+            st.tick_1s(t_ns);
+            let sn = st.snapshot(t_ns).unwrap();
+            assert!(!sn.link_down, "false link_down at sec={sec}");
+            assert_eq!(sn.loss_short, 0.0, "false loss at sec={sec}");
+        }
+        // Genuine blackout (> 3 * 5 s + 1 s = 16 s) must mark link_down.
+        for extra in 1..=17i64 {
+            let t_ns = (60 + extra) * 1_000_000_000;
+            st.tick_1s(t_ns);
+        }
+        assert!(st.link_down, "expected link_down after 17 silent seconds");
+        // Resuming 3 probes spaced 5 s apart must recover link_down cleanly.
+        for step in 0..15i64 {
+            let t_ns = (78 + step) * 1_000_000_000;
+            if step % 5 == 0 {
+                seq += 1;
+                assert!(st.record_probe(1, seq, t_ns, t_ns + 10_000_000, 1, 0, 0, 0));
+            }
+            st.tick_1s(t_ns);
+        }
+        assert!(!st.link_down, "expected recovery after 3 healthy 5 s probes");
+    }
+}

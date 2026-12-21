@@ -11,7 +11,7 @@ Back to [README](../../../README.md) | [Quickstart](quickstart.md) | [Runbook](r
 - **Clock-sync-free one-way delay:** Directed edge probes exchange four timestamps and run gauge fixing on the flooded graph so forward and return delays remain distinct without requiring sub-millisecond PTP or NTP accuracy.
 - **No central PCE in the forwarding path:** Each node floods authenticated in-band LSAs over point-to-point adjacencies and runs headend-local CSPF. Strict source routing prevents forwarding loops during transient convergence.
 - **Isolated service ingress:** All forwarding, probing, eBPF classifiers, and routes stay inside `netns: srv6-lab` using unassigned `proto 199`. Host routing, existing routing namespaces, Tailscale, and `net.netfilter.nf_hooks_lwtunnel` (kept at `0`) are untouched.
-- **Tiny static footprint:** Single-threaded `tokio` (`current_thread`), direct `AF_NETLINK` and `SYS_bpf` calls, and static `musl` builds produce `te-agent` at `1.245 MB` (`x86_64`) / `1.057 MB` (`aarch64`) with `1.39-1.62 MB` live RSS (`MemoryHigh=24M`, `MemoryMax=30M`).
+- **Tiny static footprint:** Single-threaded `tokio` (`current_thread`), direct `AF_NETLINK` and `SYS_bpf` calls, and static `musl` builds produce `veerd` at `1.245 MB` (`x86_64`) / `1.057 MB` (`aarch64`) with `1.39-1.62 MB` live RSS (`MemoryHigh=24M`, `MemoryMax=30M`).
 
 ## End-to-end architecture
 
@@ -40,7 +40,7 @@ flowchart LR
     subgraph Obs["Out-of-Band Observability & AI Ops"]
         M["HTTP/1.1 API<br/>/metrics, /v1/graph, /v1/geomap,<br/>/v1/paths, /v1/events, /healthz"]
         V["VictoriaLogs Shipper<br/>bounded async mpsc(128)"]
-        R["te-rca (read-only)<br/>heuristic / local-claude"]
+        R["veerctl (read-only)<br/>heuristic / local-claude"]
         PG["PolicyGuard (default off)<br/>loopback + >=32 B token + dry-run"]
         M --> R
         PG --> H
@@ -51,7 +51,7 @@ flowchart LR
     H --> V
 ```
 
-## Telemetry and gauge fixing (`te-probe`)
+## Telemetry and gauge fixing (`veer-probe`)
 
 Every adjacency runs authenticated UDP probes (`probe_port = 52010`) with per-node BLAKE3-derived keys and anti-replay boot-epoch checks.
 
@@ -59,7 +59,7 @@ Every adjacency runs authenticated UDP probes (`probe_port = 52010`) with per-no
 - **Gauge fixing:** Adjacent link observations yield relative clock-offset potentials per node. Solving potentials removes clock skew while preserving true asymmetric differences (`A->B` vs `B->A`). Clock steps trigger automatic `boot_epoch` resets and filter clearing.
 - **LSA flooding:** Authenticated `EdgeLsaPacket` updates flood across point-to-point adjacencies with TTL decrement and per-peer damped urgent notifications on `UP -> DOWN` transitions.
 
-## Local CSPF and TE colors (`te-cspf`)
+## Local CSPF and TE colors (`veer-cspf`)
 
 The solver consumes only the directed graph and outputs backend-agnostic `AbstractPath` objects (`Vec<NodeId>` plus cost, RTT, bottleneck capacity, and verified MTU).
 
@@ -75,7 +75,7 @@ The solver consumes only the directed graph and outputs backend-agnostic `Abstra
 - **Failure failover:** Local link-down events, urgent LSAs reporting `LINK_DOWN`, and Color 30 S-BFD timeouts bypass hold-down, hysteresis, and negative-cycle freeze immediately. Color 30 S-BFD achieved `p95 = 280.51 ms` failover on silent end-to-end blackholes with a `10 s` recovery hold.
 - **Two-phase commit:** `propose()` never mutates active state. `commit_install()` runs only after `install_route()` and `verify_route()` both succeed. A periodic `10 s` kernel audit self-heals drifted `proto 199` routes.
 
-## Pluggable data-plane backends (`te-dataplane`)
+## Pluggable data-plane backends (`veer-dataplane`)
 
 All backends implement `trait DataplaneBackend` and manage routes via direct `AF_NETLINK` `NETLINK_ROUTE` calls in `netns: srv6-lab` (`proto 199`).
 
@@ -88,17 +88,17 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 - **MTU compensation:** `seg6` routes compute `route_mtu = min_path_underlay_mtu - real_overhead + kernel_lwtunnel_headroom` explicitly rather than relying on implicit PMTUD across `dev sr0`.
 - **SID block protection:** High-priority `ip -6 rule pref 100 to <SID_BLOCK>/32 lookup main` prevents `skb->mark` hijacking during outer lookups.
 
-## eBPF enhancements (`ebpf/`, `crates/te-ebpf`)
+## eBPF enhancements (`ebpf/`, `crates/veer-ebpf`)
 
 - **TCX ingress classifier (`te_tc_classifier.bpf.c`):** Attached to `veth-te` via TCX with deterministic precedence: `flow_rules` -> `dscp_map` -> `lpm_rules_v4` -> `default_color`. Skips `flow_rules` on IPv4 fragments and drops tenant SRv6 SRH, SID-block, and probe-port (`52010`/`52030`) traffic (`TC_ACT_SHOT`).
-- **Hot updates and ABI safety:** `te-ebpf-ctl` invokes `SYS_bpf` directly in pure Rust and validates map `type`, `key_size`, and `value_size` via `BPF_OBJ_GET_INFO_BY_FD` before every access. Hot rule updates complete in `12.067 ms` with `0%` packet loss. Total BPF map `bytes_memlock` is `71.6 KiB` (`2 vCPU`) / `233.3 KiB` (`40 vCPU`).
+- **Hot updates and ABI safety:** `veerctl ebpf` invokes `SYS_bpf` directly in pure Rust and validates map `type`, `key_size`, and `value_size` via `BPF_OBJ_GET_INFO_BY_FD` before every access. Hot rule updates complete in `12.067 ms` with `0%` packet loss. Total BPF map `bytes_memlock` is `71.6 KiB` (`2 vCPU`) / `233.3 KiB` (`40 vCPU`).
 - **Experimental `End.BPF` (`te_end_bpf.bpf.c`):** Uses `SEG6_LOCAL_ACTION_END_T` (`table=254`) returning `BPF_REDIRECT` on helper success without `bpf_skb_pull_data`.
 - **Multi-VRF and service chaining:** Supports `vrf-c20` (`table 120`, function `0xD020`) and `vrf-sc` (`table 150`, `End.T 0xD050`).
 
 ## Observability, read-only RCA, and bounded writes
 
 - **Observability footprint:** Across 4 live nodes, Prometheus scrapes `789` total series (`< 2000` budget) at `30.06 kbps` out-of-band bandwidth (`< 100 kbps` budget). `EventShipperHandle` uses a bounded `mpsc::channel(128)` with non-blocking `try_send` and `2 s` HTTP timeout to feed local rotating JSONL and VictoriaLogs.
-- **Read-only LLM RCA (`crates/te-rca`):** Evaluates telemetry over 12 cases (zero ground-truth leakage, anonymized raw edges/nodes/events). The deterministic `heuristic` backend scores `12/12` (`100.0%`), and the isolated `local-claude` backend scores `11/12` (`91.7%`). LLM output is never wired directly to route mutations.
+- **Read-only LLM RCA (`crates/veerctl`):** Evaluates telemetry over 12 cases (zero ground-truth leakage, anonymized raw edges/nodes/events). The deterministic `heuristic` backend scores `12/12` (`100.0%`), and the isolated `local-claude` backend scores `11/12` (`91.7%`). LLM output is never wired directly to route mutations.
 - **Bounded-write guardrails (`policy_guard.rs`):** `agent_write_enabled` defaults to `false` (strictly read-only). When enabled, `AgentConfig::validate` requires a loopback `metrics_bind` and an `api_write_token` of at least 32 bytes. Every change requires Bearer auth, strict `#[serde(deny_unknown_fields)]`, hard numeric bounds, control-character-free `reason`, mandatory 2-step dry-run (`POST /v1/policies?dry_run=1` -> single-use BLAKE3-bound `dry_run_token` -> `POST /v1/policies/tune`), channel-permit reservation before commit, monotonic rate limiting, and audit event logging.
 
 ## Further reading

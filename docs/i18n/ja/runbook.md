@@ -7,7 +7,7 @@
 本ランブックでは、`veer` のデプロイ、ヘルスチェック、アラート対応、アトミックロールバック、および 定常運用試験の日次確認手順を説明します。
 
 > [!NOTE]
-> **v0.1 互換境界：** 既存の crate／バイナリ名（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）は v0.2 移行まで維持されます。KDF ドメイン文字列、eBPF パス（`/usr/local/lib/veer/`、`/usr/lib/veer/`）、Prometheus job（`job="veer"`）、VictoriaLogs ラベル（`app="veer"`）は `veer` に統一済みです。
+> **v0.1 互換境界：** 既存の crate／バイナリ名（`veerd`、`veer-probe`、`veerctl ebpf`、`veerctl`）は v0.2 移行まで維持されます。KDF ドメイン文字列、eBPF パス（`/usr/local/lib/veer/`、`/usr/lib/veer/`）、Prometheus job（`job="veer"`）、VictoriaLogs ラベル（`app="veer"`）は `veer` に統一済みです。
 
 ## 1. 分離境界
 
@@ -19,7 +19,7 @@
 
 ## 2. デプロイとローリングアップグレード
 
-ローリングアップグレード順序：**`egress / transit → headend`**（アトミック置換前に `/usr/local/bin/te-agent.prev` を保存してください）。
+ローリングアップグレード順序：**`egress / transit → headend`**（アトミック置換前に `/usr/local/bin/veerd.prev` を保存してください）。
 
 1. 静的 `musl` バイナリをクロスコンパイルします：
    ```bash
@@ -30,22 +30,22 @@
    ```bash
    make -C ebpf clean all
    ```
-3. バイナリをアトミック置換し、`te-agent` を再起動します：
+3. バイナリをアトミック置換し、`veerd` を再起動します：
    ```bash
-   install -m 755 te-agent.new /usr/local/bin/te-agent.new
-   cp -a /usr/local/bin/te-agent /usr/local/bin/te-agent.prev
-   mv -f /usr/local/bin/te-agent.new /usr/local/bin/te-agent
+   install -m 755 veerd.new /usr/local/bin/veerd.new
+   cp -a /usr/local/bin/veerd /usr/local/bin/veerd.prev
+   mv -f /usr/local/bin/veerd.new /usr/local/bin/veerd
    # *.bpf.o を /usr/local/lib/veer/ にコピー
    ./scripts/ebpf/setup-client-veth.sh <role>
    ./scripts/ebpf/attach-ebpf.sh <role> /usr/local/lib/veer
-   systemctl daemon-reload && systemctl restart te-agent
+   systemctl daemon-reload && systemctl restart veerd
    ```
    任意の WAN 優先制御：`./scripts/chaos/apply-qos-prio.sh <role> apply`。
 
 ## 3. ヘルスチェック
 
 ```bash
-systemctl is-active te-agent
+systemctl is-active veerd
 curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
@@ -62,8 +62,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 | アラート | 発火条件 | 対応手順 |
 | :--- | :--- | :--- |
 | **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` が `2m` 継続 | 全 PoP の `chronyc tracking`、`te_node_clock_potential_ms`、`/v1/graph.json` の閉路誤差を確認します。現行経路が健全な間、エージェントは fail-static を維持します。 |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` または `degraded == 1` が `1m` 継続 | `journalctl -u te-agent -n 50`、`te_dataplane_verify_errors_total`、`ip -n srv6-lab -br link` を確認します。`verify_errors` が増加する場合は `te-agent.prev` への切り戻しまたは `--rollback` を実行します。 |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` が `5m` 継続 | `te_event_ship_drops_total`、ポリシー数、`oif_stats` エントリ数（`bpftool map show`）を確認します。`te-agent` は安全に再起動でき、投入済みの `proto 199` ルートは維持されます。 |
+| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` または `degraded == 1` が `1m` 継続 | `journalctl -u veerd -n 50`、`te_dataplane_verify_errors_total`、`ip -n srv6-lab -br link` を確認します。`verify_errors` が増加する場合は `veerd.prev` への切り戻しまたは `--rollback` を実行します。 |
+| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` が `5m` 継続 | `te_event_ship_drops_total`、ポリシー数、`oif_stats` エントリ数（`bpftool map show`）を確認します。`veerd` は安全に再起動でき、投入済みの `proto 199` ルートは維持されます。 |
 
 ## 5. アトミックロールバック
 
@@ -71,9 +71,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ```bash
 # 1) エージェント停止
-systemctl stop te-agent
+systemctl stop veerd
 # 2) proto 199 の全ルート（IPv4/IPv6/MPLS）とポリシールールを削除
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml --rollback
+/usr/local/bin/veerd --config /etc/veer/veerd.toml --rollback
 # 3) TCX / End.BPF フックをデタッチし残存ゼロを確認
 ./scripts/ebpf/teardown-ebpf.sh <role>
 # 4) 任意：QoS qdisc を削除
@@ -93,27 +93,27 @@ ip -n srv6-lab rule show protocol 199 | wc -l            # 期待値 0
 
 ## 6. 日次ヘルス監査
 
-v0.1 期間中はカオススクリプトの実行や `te-agent` の再起動を行わず、読み取り専用で毎日確認します。
+v0.1 期間中はカオススクリプトの実行や `veerd` の再起動を行わず、読み取り専用で毎日確認します。
 
 ```bash
-systemctl show -p NRestarts,MemoryCurrent,MemoryPeak te-agent
-cat /sys/fs/cgroup/system.slice/te-agent.service/memory.events
+systemctl show -p NRestarts,MemoryCurrent,MemoryPeak veerd
+cat /sys/fs/cgroup/system.slice/veerd.service/memory.events
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_start_time_seconds|te_heartbeat_unix_ms|te_policy_runtime_switch_total|te_event_ship_|te_event_log_errors_total)'
 ```
 
 ## 7. eBPF ホットルール操作
 
 ```bash
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl lpm-del --prefix 10.97.4.2/32
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf lpm-del --prefix 10.97.4.2/32
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
 ## 8. よくある障害パターン
 
 - **設定変更後に S-BFD `primary_up=0`**：`fast_probe_src`（送信側 overlay IP）と `fast_probe_reflector_ip`（対向の `fast_probe_dst`）の両方が `vrf-c10` 内に設定され、復路ポリシールールが `from <reflector_ip> to <src_ip>` に一致していることを確認してください。
-- **`te-ebpf-ctl` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。
+- **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。
 - **クライアント netns からの `DF=1` TCP が停滞**：クライアントのデフォルトルート MTU が SRv6-uSID-over-WG 内側 MTU（`1380`）に制限されていることを確認してください。
 - **境界付き書き込み API 有効時に起動拒否**：`agent_write_enabled = true` の場合、`metrics_bind` がループバックアドレスであり、`api_write_token` が 32 バイト以上であることを確認してください。

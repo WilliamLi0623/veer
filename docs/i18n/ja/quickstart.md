@@ -25,7 +25,7 @@
 
 - **IPv4 のみのアンダーレイ（`srv6-usid`）**：WireGuard/GRE トンネル外層は純 IPv4 のまま、`srv6-usid` はトンネル内部でプライベート ULA SID（`fd7e:7e00::/32`）を使用し、`End.DT46` で IPv4 トラフィックを転送します。
 - **カーネル IPv6 無効化（`sr-mpls`）**：`default_backend = "sr-mpls"`（MPLS over GRE over IPv4、1 ホップ `4 B` ラベル、転送面で IPv6 不要）を指定します。`mpls_router` / `mpls_iptunnel` をロードし、WireGuard リンクには GRE-over-WireGuard（`mgre-*`）を重ね、`manage_locator_routes = false` を設定してください。
-- **`v0.1.0` 起動時の補足**：`v0.1.0` の `te-agent` は `sr-mpls` モードでも起動時に `fd7e:7e00::/32` の IPv6 保護ルールを 2 本登録します。`ipv6.disable=1` 環境で自動的にスキップする対応は `v0.2.0` で予定されています。
+- **`v0.1.0` 起動時の補足**：`v0.1.0` の `veerd` は `sr-mpls` モードでも起動時に `fd7e:7e00::/32` の IPv6 保護ルールを 2 本登録します。`ipv6.disable=1` 環境で自動的にスキップする対応は `v0.2.0` で予定されています。
 
 ## リリースパッケージからのインストール
 
@@ -57,7 +57,7 @@ grep -qxF "Include = /etc/pacman.d/veer.conf" /etc/pacman.conf || echo "Include 
 sudo pacman -Sy --noconfirm veer/veer
 ```
 
-インストール先：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/veer/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service`、`/etc/srv6-lab/agent.toml.example`。SELinux enforcing 環境では [`packaging/selinux/README.md`](../../../packaging/selinux/README.md) を参照してください。
+インストール先：`/usr/bin/te-{agent,probe,ebpf-ctl,rca}`、`/usr/lib/veer/*.bpf.o`、`/usr/lib/systemd/system/te-{agent,probe}.service`、`/etc/veer/veerd.toml.example`。SELinux enforcing 環境では [`packaging/selinux/README.md`](../../../packaging/selinux/README.md) を参照してください。
 
 ## ビルドとテスト
 
@@ -73,7 +73,7 @@ cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
 make -C ebpf clean all
 ```
 
-## 最小構成の `agent.toml`
+## 最小構成の `veerd.toml`
 
 `AgentConfig` は `#[serde(deny_unknown_fields)]` を有効にしており、未知のキーが含まれていると起動時に即座に拒否されます。
 
@@ -170,7 +170,7 @@ use_residual_bw = false
 | `confirm_ticks` | u32 | `3` | 切り替え前に連続して改善を満たすべき tick 数。 |
 | `min_hold_s` / `max_hold_s` | u64 | `30` / `600` | 指数バックオフホールドダウンの下限・上限（秒）。 |
 | `decay_s` | u64 | `300` | ホールドダウンを段階的に半減させる間隔（秒）。 |
-| `offload_compute_thread` | bool | `true` | 重いゲージ固定および CSPF 計算を専用 `te-compute` スレッドへオフロードします。 |
+| `offload_compute_thread` | bool | `true` | 重いゲージ固定および CSPF 計算を専用 `veer-compute` スレッドへオフロードします。 |
 | `severe_hold_override` | bool | `false` | 任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に `max_hold_s` ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止します。 |
 | `fast_probe_port` | u16 | `52030` | Color 30 S-BFD プローブ用 UDP ポート。 |
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 送信間隔（ms）。 |
@@ -212,7 +212,7 @@ use_residual_bw = false
 
 ```bash
 # te-agent を起動
-/usr/local/bin/te-agent --config /etc/srv6-lab/agent.toml
+/usr/local/bin/veerd --config /etc/veer/veerd.toml
 
 # ヘルス・経路・マップ・メトリクスを確認
 curl -s http://<NODE_MGMT_IP>:9186/healthz
@@ -234,20 +234,20 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 | `POST` | `/v1/policies?dry_run=1` | *（`agent_write_enabled = true` 必須）* 境界を検証し、diff と使い捨て `dry_run_token`（`TTL 60 s`）を返します。 |
 | `POST` | `/v1/policies/tune` | *（`agent_write_enabled = true` 必須）* Bearer 認証・トークン一致・レート制限を経て dry-run diff を適用します。 |
 
-## eBPF ホットルール更新（`te-ebpf-ctl`）
+## eBPF ホットルール更新（`veerctl ebpf`）
 
 ```bash
 # デフォルトの DSCP・プローブポートマッピングを初期化
-te-ebpf-ctl init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
+veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
 # te-agent を再起動せずに LPM・DSCP・5 タプルルールを操作
-te-ebpf-ctl lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
-te-ebpf-ctl dscp-set --dscp 46 --color 10
-te-ebpf-ctl flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
-te-ebpf-ctl stats --prom
+veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
+veerctl ebpf dscp-set --dscp 46 --color 10
+veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
+veerctl ebpf stats --prom
 ```
 
-## 読み取り専用 RCA・ガードレール検証（`te-rca`）
+## 読み取り専用 RCA・ガードレール検証（`veerctl`）
 
 ```bash
 # 12 件のカオス RCA 評価セットを実行（目標 >= 75%）
