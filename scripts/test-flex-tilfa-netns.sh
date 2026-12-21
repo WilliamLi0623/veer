@@ -162,11 +162,12 @@ for i in 1 2 3 4 5 6; do
   PIDS+=("$!")
 done
 
-echo "[1/5] Waiting for Flex-Algo 128 convergence (expect exact participants [1,2,3,4,5] + >=4 TI-LFA repairs)..."
+echo "[1/5] Waiting for Flex-Algo 128 convergence on nodes 1 and 4 (expect exact participants [1,2,3,4,5] + >=4 TI-LFA repairs)..."
 converged=0
 for _ in $(seq 1 30); do
-  ok="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); ok=bool(d and sorted(d[0]["participants"]) == [1,2,3,4,5] and (d[0]["repairs_direct_lfa"] + d[0]["repairs_protected"]) >= 4); print("OK" if ok else "WAIT")' 2>/dev/null || echo WAIT)"
-  if [[ "$ok" == "OK" ]]; then
+  ok1="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); ok=bool(d and sorted(d[0]["participants"]) == [1,2,3,4,5] and (d[0]["repairs_direct_lfa"] + d[0]["repairs_protected"]) >= 4); print("OK" if ok else "WAIT")' 2>/dev/null || echo WAIT)"
+  ok4="$(curl -sf http://127.0.0.1:19284/v1/flex | python3 -c 'import json,sys; d=json.load(sys.stdin); ok=bool(d and sorted(d[0]["participants"]) == [1,2,3,4,5]); print("OK" if ok else "WAIT")' 2>/dev/null || echo WAIT)"
+  if [[ "$ok1" == "OK" && "$ok4" == "OK" ]]; then
     converged=1
     break
   fi

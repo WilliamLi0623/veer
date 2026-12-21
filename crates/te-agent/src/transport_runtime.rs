@@ -587,6 +587,23 @@ impl TransportMeasurementTracker {
     }
 }
 
+/// Classification of changes between `last_sent_tx_entries` and `local_tx_entries` (v0.5.0 PR 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeTxChangeClass {
+    None,
+    Delta,
+    TxState,
+    Topology,
+    UrgentDown,
+}
+
+impl EdgeTxChangeClass {
+    #[inline]
+    pub(crate) const fn is_exempt(self) -> bool {
+        !matches!(self, Self::None | Self::Delta)
+    }
+}
+
 /// Capability-gated flood database for `MsgType 9 (EdgeTransport)` summaries.
 #[derive(Debug)]
 pub(crate) struct EdgeTransportDb {
@@ -697,35 +714,67 @@ impl EdgeTransportDb {
             .is_some_and(|m| (m.flags & EDGE_TX_FLAG_DOWN) != 0)
     }
 
-    /// Returns true when `cur` differs materially from `prev` (flags, active echo, MTU,
-    /// loss >= 0.1%, or delta >= 1.5 ms), avoiding unnecessary O(N*E)/s MsgType 9 floods.
+    /// Classifies material changes between `prev` and `cur` using dequantized loss thresholds
+    /// (`LOSS_SHORT_DELTA_PPM = 30_000`, `LOSS_LONG_DELTA_PPM = 5_000`) and urgent exemptions.
+    pub(crate) fn classify_change(
+        prev: &[EdgeTransportEntry],
+        cur: &[EdgeTransportEntry],
+    ) -> EdgeTxChangeClass {
+        let mut best = EdgeTxChangeClass::None;
+        let upgrade = |cur_best: &mut EdgeTxChangeClass, cand: EdgeTxChangeClass| {
+            if (cand as u8) > (*cur_best as u8) {
+                *cur_best = cand;
+            }
+        };
+        if prev.len() != cur.len() {
+            upgrade(&mut best, EdgeTxChangeClass::Topology);
+            if cur.iter().any(|e| {
+                e.transports
+                    .iter()
+                    .any(|m| (m.flags & EDGE_TX_FLAG_DOWN) != 0)
+            }) {
+                return EdgeTxChangeClass::UrgentDown;
+            }
+            return best;
+        }
+        for (a, b) in prev.iter().zip(cur.iter()) {
+            if a.peer_id != b.peer_id || a.transports.len() != b.transports.len() {
+                upgrade(&mut best, EdgeTxChangeClass::Topology);
+                continue;
+            }
+            if a.active_tx_echo != b.active_tx_echo {
+                upgrade(&mut best, EdgeTxChangeClass::TxState);
+            }
+            for (ma, mb) in a.transports.iter().zip(b.transports.iter()) {
+                if ma.tx_id != mb.tx_id {
+                    upgrade(&mut best, EdgeTxChangeClass::Topology);
+                    continue;
+                }
+                if (ma.flags & EDGE_TX_FLAG_DOWN) == 0 && (mb.flags & EDGE_TX_FLAG_DOWN) != 0 {
+                    return EdgeTxChangeClass::UrgentDown;
+                }
+                if ma.flags != mb.flags
+                    || ma.effective_mtu != mb.effective_mtu
+                    || ma.loss_short_ppm.abs_diff(mb.loss_short_ppm)
+                        >= te_common::limits::LOSS_SHORT_DELTA_PPM
+                    || ma.loss_long_ppm.abs_diff(mb.loss_long_ppm)
+                        >= te_common::limits::LOSS_LONG_DELTA_PPM
+                    || ma.delta_ns_vs_ref.abs_diff(mb.delta_ns_vs_ref) >= 1_500_000
+                {
+                    upgrade(&mut best, EdgeTxChangeClass::Delta);
+                }
+            }
+        }
+        best
+    }
+
+    /// Returns true when `cur` differs materially from `prev`.
+    #[allow(dead_code)]
     pub(crate) fn entries_materially_changed(
         prev: &[EdgeTransportEntry],
         cur: &[EdgeTransportEntry],
     ) -> bool {
-        if prev.len() != cur.len() {
-            return true;
-        }
-        for (a, b) in prev.iter().zip(cur.iter()) {
-            if a.peer_id != b.peer_id
-                || a.active_tx_echo != b.active_tx_echo
-                || a.transports.len() != b.transports.len()
-            {
-                return true;
-            }
-            for (ma, mb) in a.transports.iter().zip(b.transports.iter()) {
-                if ma.tx_id != mb.tx_id
-                    || ma.flags != mb.flags
-                    || ma.effective_mtu != mb.effective_mtu
-                    || ma.loss_short_ppm.abs_diff(mb.loss_short_ppm) >= 1_000
-                    || ma.loss_long_ppm.abs_diff(mb.loss_long_ppm) >= 1_000
-                    || ma.delta_ns_vs_ref.abs_diff(mb.delta_ns_vs_ref) >= 1_500_000
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        Self::classify_change(prev, cur) != EdgeTxChangeClass::None
     }
 
     /// Encodes local `EdgeTransportEntry` list into authenticated packets bounded by BOTH

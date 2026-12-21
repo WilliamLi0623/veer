@@ -97,6 +97,11 @@ pub(crate) struct FlexAlgoRuntime {
     attr_gen16: u16,
     last_flex_tx_s: Option<u64>,
     last_attr_tx_s: Option<u64>,
+    /// Preserves a suppressed `DelayQuantizer` change across rate-limited ticks until actually sent.
+    pending_quant_change: bool,
+    pub(crate) attr_limiter: te_common::OriginationLimiter,
+    pub(crate) attr_orig_refresh: u64,
+    pub(crate) attr_orig_quant: u64,
     pub(crate) tables: BTreeMap<u8, FlexAlgoTable>,
     pub(crate) repairs: BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
     pub(crate) plr_holds: BTreeMap<(u8, NodeId), PlrHoldState>,
@@ -108,6 +113,7 @@ impl FlexAlgoRuntime {
         let ttl_s = cfg.probe.lsa_ttl_s.max(30);
         let caps = te_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
         let evict_s = cfg.probe.flood_evict_after_s;
+        let max_attr_ms = EDGE_ATTR_REFRESH_S * 1000;
         Self {
             adverts: FloodDb::with_eviction(ttl_s, caps.flex_adverts, evict_s),
             edge_attrs: FloodDb::with_eviction(ttl_s, caps.edge_keys, evict_s),
@@ -117,6 +123,10 @@ impl FlexAlgoRuntime {
             attr_gen16: 1,
             last_flex_tx_s: None,
             last_attr_tx_s: None,
+            pending_quant_change: false,
+            attr_limiter: te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, max_attr_ms),
+            attr_orig_refresh: 0,
+            attr_orig_quant: 0,
             tables: BTreeMap::new(),
             repairs: BTreeMap::new(),
             plr_holds: BTreeMap::new(),
@@ -239,7 +249,6 @@ impl FlexAlgoRuntime {
             }
         }
 
-        let mut quant_changed = false;
         let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len());
         for adj in &cfg.probe.adjacencies {
             // Do not advertise fabricated 0 delay when no gauge measurement exists yet (Opus P1-4).
@@ -248,7 +257,7 @@ impl FlexAlgoRuntime {
             };
             let (q_us, changed) = self.quantizer.update(adj.peer_id, raw_us);
             if changed {
-                quant_changed = true;
+                self.pending_quant_change = true;
             }
             entries.push(EdgeAttrEntry {
                 peer_id: adj.peer_id,
@@ -258,29 +267,40 @@ impl FlexAlgoRuntime {
                 srlg_ids: adj.srlg_ids.iter().copied().take(te_common::MAX_SRLG_PER_EDGE).collect(),
             });
         }
-        let attr_due = quant_changed
-            || self
-                .last_attr_tx_s
-                .is_none_or(|last| mono_s.saturating_sub(last) >= EDGE_ATTR_REFRESH_S);
-        if attr_due && !entries.is_empty() {
-            if quant_changed {
-                self.attr_gen16 = self.attr_gen16.wrapping_add(1).max(1);
-                for e in &mut entries {
-                    e.attr_gen16 = self.attr_gen16;
+        let refresh_due = self
+            .last_attr_tx_s
+            .is_none_or(|last| mono_s.saturating_sub(last) >= EDGE_ATTR_REFRESH_S);
+        if !entries.is_empty() && (refresh_due || self.pending_quant_change) {
+            let trig = if refresh_due {
+                te_common::OriginationTrigger::Refresh
+            } else {
+                te_common::OriginationTrigger::Delta
+            };
+            let now_ms = mono_s.saturating_mul(1000);
+            if self.attr_limiter.poll(now_ms, trig).should_send() {
+                if self.pending_quant_change {
+                    self.attr_gen16 = self.attr_gen16.wrapping_add(1).max(1);
+                    for e in &mut entries {
+                        e.attr_gen16 = self.attr_gen16;
+                    }
+                    self.pending_quant_change = false;
+                    self.attr_orig_quant = self.attr_orig_quant.saturating_add(1);
+                } else {
+                    self.attr_orig_refresh = self.attr_orig_refresh.saturating_add(1);
                 }
-            }
-            self.last_attr_tx_s = Some(mono_s);
-            for chunk in entries.chunks(te_common::MAX_EDGE_ATTR_ENTRIES) {
-                self.edge_attr_seq += 1;
-                let pkt = EdgeAttrPacket {
-                    origin: cfg.probe.node_id,
-                    ttl,
-                    boot_epoch,
-                    seq: self.edge_attr_seq,
-                    entries: chunk.to_vec(),
-                };
-                if let Ok(wire) = encode_edge_attr_with_key(&pkt, my_auth_key) {
-                    out.push(wire);
+                self.last_attr_tx_s = Some(mono_s);
+                for chunk in entries.chunks(te_common::MAX_EDGE_ATTR_ENTRIES) {
+                    self.edge_attr_seq += 1;
+                    let pkt = EdgeAttrPacket {
+                        origin: cfg.probe.node_id,
+                        ttl,
+                        boot_epoch,
+                        seq: self.edge_attr_seq,
+                        entries: chunk.to_vec(),
+                    };
+                    if let Ok(wire) = encode_edge_attr_with_key(&pkt, my_auth_key) {
+                        out.push(wire);
+                    }
                 }
             }
         }
@@ -1891,5 +1911,58 @@ mod tests {
             Some("veth-n2-6"),
             "PLR Step A must use active transport 2"
         );
+    }
+
+    #[test]
+    fn suppressed_quant_change_is_sent_later() {
+        let raw = r#"
+default_backend = "srv6-usid"
+lsa_min_interval_ms = 2000
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1128
+route_proto = 200
+"#;
+        let cfg = AgentConfig::from_toml_str(raw).unwrap();
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let key = [7u8; 32];
+        let n2 = NodeId::new(2).unwrap();
+
+        // t=1s: initial refresh sends FlexAlgo + EdgeAttr (gen=2).
+        let mut d1 = BTreeMap::new();
+        d1.insert(n2, 10_000);
+        let p1 = rt.maybe_build_outbound_packets(&cfg, 1, &key, &d1, 1);
+        assert_eq!(p1.len(), 2);
+        let gen_after_t1 = rt.local_attr_gen16(&cfg);
+
+        // t=2s (1 s < 2 s min interval): quantizer jumps to 20_000 us -> suppressed, NOT lost!
+        let mut d2 = BTreeMap::new();
+        d2.insert(n2, 20_000);
+        let p2 = rt.maybe_build_outbound_packets(&cfg, 1, &key, &d2, 2);
+        assert!(p2.is_empty(), "delta EdgeAttr at t=2s must be suppressed");
+        assert_eq!(rt.attr_limiter.suppressed, 1);
+        assert_eq!(rt.local_attr_gen16(&cfg), gen_after_t1);
+
+        // t=3s (2 s >= 2 s min interval): same 20_000 us (quantizer returns changed=false),
+        // yet pending_quant_change fires and emits the deferred EdgeAttr!
+        let p3 = rt.maybe_build_outbound_packets(&cfg, 1, &key, &d2, 3);
+        assert_eq!(p3.len(), 1, "deferred EdgeAttr must be sent at t=3s");
+        assert!(rt.local_attr_gen16(&cfg) > gen_after_t1);
+        assert_eq!(rt.attr_orig_quant, 2);
     }
 }

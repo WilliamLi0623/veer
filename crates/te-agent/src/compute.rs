@@ -216,39 +216,92 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     }
 }
 
-/// P2-3: Returns true if any adjacency entry changed enough to warrant an incremental LSA update.
-/// Uses gauge-independent `baseline_offset_ns` (not `raw_offset_ns` which includes inter-host clock offset).
-pub(crate) fn lsa_entries_changed(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -> bool {
-    if prev.len() != cur.len() {
-        return true;
+/// Classification of changes between `last_sent_entries` and `local_entries` (v0.5.0 PR 2).
+/// Precedence: `UrgentDown > UrgentDelay > Topology > AttrGen > MtuDecrease > Delta > None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LsaChangeClass {
+    None,
+    Delta,
+    MtuDecrease,
+    AttrGen,
+    Topology,
+    UrgentDelay,
+    UrgentDown,
+}
+
+impl LsaChangeClass {
+    #[inline]
+    pub(crate) const fn is_exempt(self) -> bool {
+        !matches!(self, Self::None | Self::Delta)
     }
+}
+
+/// Classifies whether `cur` differs from `prev` and whether the change bypasses origination damping.
+/// Uses dequantized loss thresholds (`LOSS_SHORT_DELTA_PPM = 30_000`, `LOSS_LONG_DELTA_PPM = 5_000`)
+/// and relative jitter (`max(500, prev_jitter / 4)`) so single-probe drops never trigger LSA storms.
+pub(crate) fn classify_lsa_change(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -> LsaChangeClass {
+    let mut best = LsaChangeClass::None;
+    let upgrade = |cur_best: &mut LsaChangeClass, cand: LsaChangeClass| {
+        if (cand as u8) > (*cur_best as u8) {
+            *cur_best = cand;
+        }
+    };
+    if prev.len() != cur.len() {
+        upgrade(&mut best, LsaChangeClass::Topology);
+        // Still inspect cur for newly-down flags if prev was non-empty.
+        let down_mask = te_common::LSA_FLAG_LINK_DOWN | te_common::LSA_FLAG_IFACE_DOWN;
+        if cur.iter().any(|e| {
+            let had_down = prev
+                .iter()
+                .find(|p| p.peer_id == e.peer_id)
+                .is_some_and(|p| (p.flags & down_mask) != 0);
+            !had_down && (e.flags & down_mask) != 0
+        }) {
+            return LsaChangeClass::UrgentDown;
+        }
+        return best;
+    }
+    let down_mask = te_common::LSA_FLAG_LINK_DOWN | te_common::LSA_FLAG_IFACE_DOWN;
     for (a, b) in prev.iter().zip(cur.iter()) {
-        if a.peer_id != b.peer_id
-            || a.flags != b.flags
-            || a.effective_mtu != b.effective_mtu
-            || a.capacity_mbps_x10 != b.capacity_mbps_x10
-            || a.attr_gen16 != b.attr_gen16
-        {
-            return true;
+        if a.peer_id != b.peer_id {
+            upgrade(&mut best, LsaChangeClass::Topology);
+            continue;
         }
-        if (a.baseline_offset_ns as i128 - b.baseline_offset_ns as i128).abs() >= 1_000_000 {
-            return true;
+        if (a.flags & down_mask) == 0 && (b.flags & down_mask) != 0 {
+            return LsaChangeClass::UrgentDown;
         }
-        // T1-1: Detect clock-free excursion shifts (`raw - baseline`) even when baseline is frozen.
         let prev_exc = a.raw_offset_ns as i128 - a.baseline_offset_ns as i128;
         let cur_exc = b.raw_offset_ns as i128 - b.baseline_offset_ns as i128;
-        if (prev_exc - cur_exc).abs() >= 1_000_000 {
-            return true;
+        if cur_exc >= 20_000_000 && (prev_exc < 20_000_000 || (cur_exc - prev_exc) >= 20_000_000) {
+            upgrade(&mut best, LsaChangeClass::UrgentDelay);
         }
-        if a.jitter_us.abs_diff(b.jitter_us) >= 500
+        if a.attr_gen16 != b.attr_gen16 {
+            upgrade(&mut best, LsaChangeClass::AttrGen);
+        }
+        if b.effective_mtu < a.effective_mtu {
+            upgrade(&mut best, LsaChangeClass::MtuDecrease);
+        }
+        let jitter_thr = 500u32.max(a.jitter_us / 4);
+        if a.flags != b.flags
+            || b.effective_mtu > a.effective_mtu
+            || a.capacity_mbps_x10 != b.capacity_mbps_x10
+            || (a.baseline_offset_ns as i128 - b.baseline_offset_ns as i128).abs() >= 1_000_000
+            || (prev_exc - cur_exc).abs() >= 1_000_000
+            || a.jitter_us.abs_diff(b.jitter_us) >= jitter_thr
             || a.residual_mbps_x10.abs_diff(b.residual_mbps_x10) >= 50
-            || a.loss_long_ppm.abs_diff(b.loss_long_ppm) >= 5_000
-            || a.loss_short_ppm.abs_diff(b.loss_short_ppm) >= 10_000
+            || a.loss_long_ppm.abs_diff(b.loss_long_ppm) >= te_common::limits::LOSS_LONG_DELTA_PPM
+            || a.loss_short_ppm.abs_diff(b.loss_short_ppm) >= te_common::limits::LOSS_SHORT_DELTA_PPM
         {
-            return true;
+            upgrade(&mut best, LsaChangeClass::Delta);
         }
     }
-    false
+    best
+}
+
+/// P2-3: Returns true if any adjacency entry changed enough to warrant an incremental LSA update.
+#[allow(dead_code)]
+pub(crate) fn lsa_entries_changed(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -> bool {
+    classify_lsa_change(prev, cur) != LsaChangeClass::None
 }
 
 pub(crate) struct UrgentLsaDamp {
@@ -599,5 +652,77 @@ mod tests {
         assert!((resp.graph.edges[&EdgeKey::new(n1, n2)].delay_ms - 12.0).abs() < 0.1);
         let cand = resp.candidates[0].0.as_ref().unwrap();
         assert_eq!(cand.hops, vec![n1, n2]);
+    }
+
+    fn mk_lsa_entry(peer_id: u16) -> EdgeLsaEntry {
+        EdgeLsaEntry {
+            peer_id: NodeId::new(peer_id).unwrap(),
+            flags: 0,
+            peer_epoch: 1,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 11_000_000,
+            jitter_us: 200,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 900,
+            effective_mtu: 1420,
+            attr_gen16: 1,
+            indep_rtt_us: 20_000,
+        }
+    }
+
+    #[test]
+    fn single_loss_and_slide_out_never_trigger() {
+        let base = vec![mk_lsa_entry(2)];
+        // 1 lost probe in 100-pkt short window = 10_000 ppm; 2 lost = 20_000 ppm (< 30_000).
+        let mut one_drop = base.clone();
+        one_drop[0].loss_short_ppm = 10_000;
+        one_drop[0].loss_long_ppm = 1_000;
+        assert_eq!(classify_lsa_change(&base, &one_drop), LsaChangeClass::None);
+        // Slide-out back to 0 also does not trigger.
+        assert_eq!(classify_lsa_change(&one_drop, &base), LsaChangeClass::None);
+
+        let mut two_drops = base.clone();
+        two_drops[0].loss_short_ppm = 20_000;
+        assert_eq!(classify_lsa_change(&base, &two_drops), LsaChangeClass::None);
+
+        // 3 lost probes (30_000 ppm) triggers Delta.
+        let mut three_drops = base.clone();
+        three_drops[0].loss_short_ppm = 30_000;
+        assert_eq!(classify_lsa_change(&base, &three_drops), LsaChangeClass::Delta);
+    }
+
+    #[test]
+    fn silent_tick_always_triggers() {
+        let base = vec![mk_lsa_entry(2)];
+        // Full silent tick at 10 pps adds 10 losses = 100_000 ppm -> always triggers Delta.
+        let mut silent = base.clone();
+        silent[0].loss_short_ppm = 100_000;
+        assert_eq!(classify_lsa_change(&base, &silent), LsaChangeClass::Delta);
+
+        // LINK_DOWN flag triggers UrgentDown (exempt from limiter).
+        let mut down = base.clone();
+        down[0].flags |= te_common::LSA_FLAG_LINK_DOWN;
+        assert_eq!(classify_lsa_change(&base, &down), LsaChangeClass::UrgentDown);
+        assert!(classify_lsa_change(&base, &down).is_exempt());
+    }
+
+    #[test]
+    fn attr_gen_change_bypasses_limiter() {
+        let base = vec![mk_lsa_entry(2)];
+        let mut gen_bump = base.clone();
+        gen_bump[0].attr_gen16 = 2;
+        let cls = classify_lsa_change(&base, &gen_bump);
+        assert_eq!(cls, LsaChangeClass::AttrGen);
+        assert!(cls.is_exempt());
+
+        // MTU decrease is exempt; MTU increase is routine Delta.
+        let mut mtu_drop = base.clone();
+        mtu_drop[0].effective_mtu = 1380;
+        assert_eq!(classify_lsa_change(&base, &mtu_drop), LsaChangeClass::MtuDecrease);
+        assert!(classify_lsa_change(&base, &mtu_drop).is_exempt());
+        assert_eq!(classify_lsa_change(&mtu_drop, &base), LsaChangeClass::Delta);
     }
 }

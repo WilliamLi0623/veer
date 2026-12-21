@@ -84,6 +84,14 @@ Reproduce locally with `cargo run --release --locked -p veer-clock-harness -- --
 - **Simultaneous unconfirmed step changes:** If a hypervisor pauses or steps `CLOCK_MONOTONIC_RAW`, `boot_epoch` resets protect against stale offsets, though transient samples during the step may cause brief conservatism until re-baselining completes.
 - **Negative-cycle freeze:** When a transient artifact creates a directed cycle sum `< -1.0 ms`, normal latency re-optimization freezes while failure failover (link down / S-BFD) bypasses the freeze so traffic is never blackholed.
 
+## Control-plane origination damping & dequantized thresholds (`v0.5.0`)
+
+To prevent routine single-probe loss or minor jitter from causing cluster-wide 1 Hz flooding storms on dense meshes:
+
+- **Dequantized loss thresholds (`te_common::limits`):** Both `EdgeLsa` and `MsgType 9 (EdgeTransport)` require `>= 30,000 ppm` change on the 100-packet short loss window (3 sample steps) and `>= 5,000 ppm` change on the 1000-packet long window (5 sample steps) before triggering a delta origination. Single-packet drops (`10,000 ppm`) and their 10 s window slide-outs never trigger full LSA re-flooding, while a silent 1 s outage tick (`100,000 ppm` at 10 pps) always triggers.
+- **Relative jitter deadband:** `EdgeLsa` delta triggers require `jitter_us` change `>= max(500 us, prev_jitter_us / 4)`.
+- **Origination rate limiter (`lsa_min_interval_ms = 2000` default; `0` disables):** Routine telemetry deltas are paced to at least `lsa_min_interval_ms` and back off exponentially up to the effective periodic refresh interval `min(lsa_full_refresh_s, lsa_ttl_s / 2)` (`4 s` default), bounding steady-state origination rate to `[0.25, 0.5] Hz`. Urgent events (`LSA_FLAG_LINK_DOWN`, `LSA_FLAG_IFACE_DOWN`, `>= 20 ms` delay excursion jump, `EDGE_TX_FLAG_DOWN`, topology peer changes, Flex-Algo `attr_gen16` bumps, MTU decreases, and periodic soft-state refreshes) always bypass the limiter.
+
 ## Why not STAMP / TWAMP?
 
 RFC 8762 (STAMP) and RFC 5357 (TWAMP) are excellent standards for **measuring** paths, and `veer`'s 4-timestamp echo borrows directly from the same intuition. However, `veer` needed:
