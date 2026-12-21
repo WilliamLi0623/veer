@@ -110,6 +110,27 @@ impl ControlFrameKind {
             _ => None,
         }
     }
+
+    #[inline]
+    pub fn from_wire_frame(wire: &[u8]) -> Option<Self> {
+        let first = *wire.first()?;
+        if first == veer_common::PROTOCOL_VERSION_V3 {
+            let mt = *wire.get(2)?;
+            match mt {
+                1 => Some(Self::Probe),
+                3 => Some(Self::MtuProbe),
+                4 | 10 | 11 => Some(Self::EdgeLsa),
+                5 => Some(Self::FlexAlgo),
+                6 => Some(Self::EndpointObserve),
+                7 => Some(Self::PunchCoord),
+                8 => Some(Self::EdgeAttr),
+                9 => Some(Self::EdgeTransport),
+                _ => None,
+            }
+        } else {
+            Self::from_wire_header_byte(first)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,10 +190,8 @@ impl ControlPlaneCounters {
 
     #[inline]
     pub fn record_tx_wire(&mut self, wire: &[u8], path: ControlTxPath, sent_bytes: usize) {
-        if let Some(first) = wire.first().copied() {
-            if let Some(kind) = ControlFrameKind::from_wire_header_byte(first) {
-                self.record_tx(kind, path, sent_bytes);
-            }
+        if let Some(kind) = ControlFrameKind::from_wire_frame(wire) {
+            self.record_tx(kind, path, sent_bytes);
         }
     }
 
@@ -338,6 +357,10 @@ pub struct AgentExtraCounters {
     pub origination: OriginationCounters,
     /// Unified flood relay decision telemetry (v0.5.0 PR 3).
     pub relay: RelayCounters,
+    /// `veer/v3` Ed25519/X25519 identity verification counters (`O5`, v0.6.0).
+    pub identity_verify: veer_common::IdentityVerifyCounters,
+    /// Active transmit wire epoch (`v2` or `v3`, `O5`, v0.6.0).
+    pub active_wire_epoch: veer_common::ActiveWireEpoch,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -979,6 +1002,17 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "# HELP te_cspf_pair_rejected_total Color 30 disjoint pairs rejected by simplicity or disjointness validation.\n# TYPE te_cspf_pair_rejected_total counter");
     let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"non_simple\"}} {cspf_rej_non_simple}");
     let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"not_disjoint\"}} {cspf_rej_not_disjoint}");
+    let iv = &extra.identity_verify;
+    let _ = writeln!(out, "# HELP te_identity_verify_total Node identity verification outcomes for veer/v3 frames.\n# TYPE te_identity_verify_total counter");
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"ok\"}} {}", iv.ok);
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"bad_sig\"}} {}", iv.bad_sig);
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"unknown_node\"}} {}", iv.unknown_node);
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"revoked\"}} {}", iv.revoked);
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"budget\"}} {}", iv.budget);
+    let _ = writeln!(out, "# HELP te_identity_verify_us_total Cumulative microseconds spent in Ed25519 signature verification.\n# TYPE te_identity_verify_us_total counter\nte_identity_verify_us_total {}", iv.verify_us_total);
+    let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
+    let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
+    let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));
     if !extra.write_rejects.is_empty() {
         let _ = writeln!(out, "# HELP te_write_guardrail_rejects_total Rejected bounded-write requests by reason.\n# TYPE te_write_guardrail_rejects_total counter");
         for (reason, cnt) in &extra.write_rejects {

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod flex_algo;
 pub mod flood;
+pub mod identity;
 pub mod limits;
 pub mod netns;
 pub mod origination;
@@ -10,6 +11,7 @@ pub mod sid_space;
 pub mod types;
 pub mod wire;
 pub mod wire_size;
+pub mod wire_v3;
 
 pub use config::{
     parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig, ResolvedTransport,
@@ -17,6 +19,12 @@ pub use config::{
 };
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::{FloodAcceptOutcome, FloodDb};
+pub use identity::{
+    encode_hex, parse_hex_32, parse_hex_64, verify_ed25519_sig, ActiveWireEpoch, IdentityConfig,
+    IdentityMode, IdentityVerifyCounters, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
+    RegistryLookup, RegistryNodeRecord, VerifiedNodeEntry, VerifiedRegistry, WireEpochController,
+    WireEpochMode,
+};
 pub use origination::{OriginationDecision, OriginationLimiter, OriginationTrigger};
 #[cfg(target_os = "linux")]
 pub use netns::apply_control_qos;
@@ -48,7 +56,17 @@ pub use wire::{
     EDGE_ATTR_HEADER_LEN, EDGE_TRANSPORT_HEADER_LEN, EDGE_TRANSPORT_METRIC_LEN,
     EDGE_TX_FLAG_DOWN, EDGE_TX_FLAG_IS_REF, EDGE_TX_FLAG_MTU_VERIFIED,
     ENDPOINT_OBSERVE_PACKET_LEN, FLEX_ALGO_PACKET_LEN, LSA_CAP_FLEX_ALGO,
-    LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
-    LSA_FLAG_MTU_VERIFIED, MAX_EDGE_ATTR_ENTRIES, MAX_EDGE_TRANSPORT_ENTRIES, MAX_LSA_ENTRIES,
-    MAX_SRLG_PER_EDGE, PROBE_PACKET_LEN, PROTOCOL_VERSION, PUNCH_COORD_PACKET_LEN,
+    LSA_CAP_MULTI_TRANSPORT, LSA_CAP_V3_READY, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN,
+    LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED, MAX_EDGE_ATTR_ENTRIES, MAX_EDGE_TRANSPORT_ENTRIES,
+    MAX_LSA_ENTRIES, MAX_SRLG_PER_EDGE, PROBE_PACKET_LEN, PROTOCOL_VERSION,
+    PUNCH_COORD_PACKET_LEN,
+};
+pub use wire_v3::{
+    decode_v3_legacy_payload, decrement_v3_ttl_in_place, encode_v3_flooded_frame,
+    encode_v3_p2p_frame, is_v3_flooded_type, parse_v3_header, v3_trailer_len,
+    verify_v3_flooded_frame, verify_v3_p2p_frame, wrap_v2_wire_as_v3_flooded,
+    wrap_v2_wire_as_v3_p2p, V3FloodVerifyResult, V3Header, CAP16_ADAPTIVE_PROBE,
+    CAP16_DYN_FLOOD, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_FLEX_ALGO,
+    CAP16_MULTI_CONTAINER, CAP16_MULTI_TRANSPORT, CAP16_UA_ADVERT, CAP16_V3, CAP16_WG_NAT,
+    PROTOCOL_VERSION_V3, V3_HEADER_LEN, V3_MAC_LEN, V3_SIG_LEN,
 };

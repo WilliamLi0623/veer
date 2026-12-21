@@ -347,6 +347,55 @@ impl LsaDb {
         }
         seen_any
     }
+
+    /// Returns `true` iff every active remote origin advertises `cap_mask` AND satisfies `pred(origin)`.
+    /// Used by E3 `WireEpochController` to verify every live origin is V3-ready and in `VerifiedRegistry`.
+    pub fn all_origins_satisfy<F>(&self, cap_mask: u8, mut pred: F) -> bool
+    where
+        F: FnMut(NodeId) -> bool,
+    {
+        let mut seen_any = false;
+        for s in self.by_origin_frag.values() {
+            seen_any = true;
+            if (s.packet.caps & cap_mask) != cap_mask || !pred(s.packet.origin) {
+                return false;
+            }
+        }
+        seen_any
+    }
+
+    /// O(log N) read-only dedup-before-verify peek for `EdgeLsa` (`O5`): returns `true` iff
+    /// `(origin, boot_epoch, lsa_seq, frag_idx, frag_cnt)` would be rejected as duplicate/stale.
+    pub fn would_reject_stale_or_dup(
+        &self,
+        origin: NodeId,
+        boot_epoch: u64,
+        lsa_seq: u64,
+        frag_idx: u8,
+        frag_cnt: u8,
+    ) -> bool {
+        let fcnt = frag_cnt.max(1);
+        let fidx = if fcnt == 1 { 0 } else { frag_idx };
+        if fidx >= fcnt {
+            return true;
+        }
+        let Some(&(seen_ep, seen_seq, seen_fcnt, seen_bm, _)) =
+            self.highest_seen_epoch.get(&origin)
+        else {
+            return false;
+        };
+        let incoming_ver = (boot_epoch, lsa_seq);
+        let seen_ver = (seen_ep, seen_seq);
+        if incoming_ver < seen_ver {
+            return true;
+        }
+        if incoming_ver == seen_ver {
+            let word = (fidx / 64) as usize;
+            let bit = 1u64 << (fidx % 64);
+            return fcnt != seen_fcnt || (seen_bm[word] & bit) != 0;
+        }
+        false
+    }
 }
 
 #[cfg(test)]

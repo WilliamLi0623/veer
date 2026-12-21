@@ -3,6 +3,7 @@ mod api;
 mod compute;
 mod dataplane_sync;
 mod flex_runtime;
+mod identity_rt;
 mod netns_io;
 mod planner;
 mod policy_guard;

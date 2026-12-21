@@ -112,6 +112,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
+  "cfg.a.identity": "任意の Ed25519/X25519 ノードアイデンティティと署名済みレジストリ（<code>off</code> / <code>observe</code> / <code>enforce</code>）。<code>veer/v3</code> ワイヤエポックへの自動ネゴシエーション移行に対応（<code>veerctl mesh keygen</code>）。",
 
   "cfg.p.id": "一意なノード ID と表示名。",
   "cfg.p.netns": "プローブと経路制御に使う隔離 Linux ネットワーク名前空間。",

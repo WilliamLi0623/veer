@@ -690,6 +690,8 @@ jobs:
           grep -q "init/root" "$TMP/init-spoof.err"
           test ! -e "$TMP/init-spoof.toml"
           echo "VEERCTL_INIT_ALL_CHECKS_OK"
+          echo "--- 7) Live MX-N4 veer/v3 mixed-epoch upgrade and v0.5 rejoin revert ---"
+          sudo VEERD_BIN="$VEERD" VEERCTL_BIN="$VEERCTL" bash scripts/test-v3-epoch-netns.sh
 
   signature-guard:
     name: Commit Signature Guard

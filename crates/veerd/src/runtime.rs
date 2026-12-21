@@ -15,6 +15,7 @@ use crate::dataplane_sync::{
     reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
+use crate::identity_rt::IdentityRuntime;
 use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
     send_control_to_peer, wait_shutdown_signal,
@@ -63,7 +64,7 @@ use veer_probe::gauge::{
 };
 use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::{Counters, TelemetrySnapshot};
-use veer_probe::mtu::{run_mtu_probe_for_transport_counted, MtuState};
+use veer_probe::mtu::{run_mtu_probe_for_transport_counted_with, MtuState};
 use veer_probe::netlink_stats::AsyncNetnsLinkStats;
 use veer_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
 use tokio::net::{TcpListener, UdpSocket};
@@ -395,6 +396,8 @@ async fn send_wg_nudges(
     my_id: NodeId,
     boot_epoch: u64,
     my_auth_key: &[u8; 32],
+    identity_rt: &IdentityRuntime,
+    base_lsa_caps: u8,
     ctrl_counters: &mut ControlPlaneCounters,
 ) {
     for peer_id in peers {
@@ -427,7 +430,8 @@ async fn send_wg_nudges(
                     echo_seq: 0,
                     echo_dwell_ns: 0,
                 };
-                if let Ok(wire) = encode_probe_with_key(&pkt, my_auth_key) {
+                if let Ok(v2_wire) = encode_probe_with_key(&pkt, my_auth_key) {
+                    let wire = identity_rt.wrap_origin_probe_v2(adj.peer_id, &v2_wire, base_lsa_caps, 0);
                     if let Some(sock) = adj_sockets.get(&key) {
                         if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
@@ -460,8 +464,10 @@ async fn handle_fast_delay_triggers(
     attr_gen16: u16,
     lsa_ttl_cfg: u8,
     boot_epoch: u64,
+    base_lsa_caps: u8,
     lsa_caps: u8,
     my_auth_key: &[u8; 32],
+    identity_rt: &IdentityRuntime,
     adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     policies: &[PolicyRuntime],
     shadow_planner: &ShadowPlanner,
@@ -511,7 +517,8 @@ async fn handle_fast_delay_triggers(
             cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, *lsa_seq, lsa_caps, &fe, my_auth_key,
         ) {
             Ok(frags) => {
-                for wire in frags {
+                for v2_wire in frags {
+                    let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                     for adj in &cfg.probe.adjacencies {
                         if !all_d.contains(&adj.peer_id) {
                             send_control_to_peer(
@@ -972,6 +979,11 @@ pub(crate) fn run_agent(
 ) -> Result<(), String> {
     let mut cfg = AgentConfig::from_file(&cfg_path)?;
     check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks)?;
+    let mut identity_rt = if rollback_mode {
+        IdentityRuntime::disabled(cfg.probe.node_id)
+    } else {
+        IdentityRuntime::load_from_config(&cfg)?
+    };
 
     // Effective mode is immutable for process lifetime; CLI --mode can only downgrade privilege.
     let effective_mode = ExecutionMode::effective(cli_mode, cfg.execution_mode);
@@ -1313,9 +1325,13 @@ pub(crate) fn run_agent(
                                 // Keepalive probes & MTU probes use a dedicated priority channel so
                                 // dense-mesh LSA/flood bursts can never starve probes or trigger
                                 // false silent-down cascades.
-                                let is_probe = buf[..n]
-                                    .first()
-                                    .is_some_and(|&b| matches!(b & 0x0F, 1 | 3));
+                                let is_probe = match buf.get(..n) {
+                                    Some([veer_common::PROTOCOL_VERSION_V3, _, mt, ..]) => {
+                                        matches!(*mt, 1 | 3)
+                                    }
+                                    Some([b, ..]) => matches!(b & 0x0F, 1 | 3),
+                                    _ => false,
+                                };
                                 let dst = if is_probe { &p_tx } else { &f_tx };
                                 if dst.try_send((peer_id, tx_id, buf[..n].to_vec(), rx_ns)).is_err() {
                                     drops.fetch_add(1, Ordering::Relaxed);
@@ -1474,8 +1490,10 @@ pub(crate) fn run_agent(
             .metrics_bind
             .parse::<std::net::SocketAddr>()
             .is_ok_and(|sa| sa.ip().is_loopback());
-        // Advertise MsgType 5..=9 relay/multi-transport capabilities in LSA header buf[7].
-        let lsa_caps: u8 = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT | LSA_CAP_MULTI_TRANSPORT;
+        // Advertise MsgType 5..=9 relay/multi-transport capabilities in LSA header buf[7],
+        // plus LSA_CAP_V3_READY (bit 3) when local identity & registry are ready for E3 upgrade.
+        let base_lsa_caps: u8 = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT | LSA_CAP_MULTI_TRANSPORT;
+        let lsa_caps: u8 = identity_rt.effective_lsa_caps(base_lsa_caps);
         let mut lsa_seq: u64 = 0;
         let mut mtu_seq: u32 = 0;
         let mut startup_ticks: u64 = 0;
@@ -1835,7 +1853,9 @@ pub(crate) fn run_agent(
                             cfg: &cfg,
                             psk: &psk,
                             boot_epoch,
+                            base_lsa_caps,
                             key_cache: &mut key_cache,
+                            identity_rt: &mut identity_rt,
                             counters: &mut counters,
                             ctrl_counters: &mut ctrl_counters,
                             relay_policy,
@@ -1884,8 +1904,8 @@ pub(crate) fn run_agent(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
                         &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
-                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
-                        &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
+                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
+                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -1894,7 +1914,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
                     ).await;
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
@@ -2025,7 +2045,8 @@ pub(crate) fn run_agent(
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
-                                        for wire in frags {
+                                        for v2_wire in frags {
+                                            let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
                                                 if !all_down.contains(&adj.peer_id) {
                                                     send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
@@ -2316,7 +2337,9 @@ pub(crate) fn run_agent(
                         cfg: &cfg,
                         psk: &psk,
                         boot_epoch,
+                        base_lsa_caps,
                         key_cache: &mut key_cache,
+                        identity_rt: &mut identity_rt,
                         counters: &mut counters,
                         ctrl_counters: &mut ctrl_counters,
                         relay_policy,
@@ -2373,8 +2396,8 @@ pub(crate) fn run_agent(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
                         &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
-                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, lsa_caps,
-                        &my_auth_key, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
+                        flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
+                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -2383,7 +2406,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
                     ).await;
                 }
                 _ = async {
@@ -2479,7 +2502,8 @@ pub(crate) fn run_agent(
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
-                                        for wire in frags {
+                                        for v2_wire in frags {
+                                            let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
                                                     send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
@@ -2571,7 +2595,8 @@ pub(crate) fn run_agent(
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
                                 match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
                                     Ok(frags) => {
-                                        for wire in frags {
+                                        for v2_wire in frags {
+                                            let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
                                                 if !down_now.contains(&adj.peer_id) {
                                                     send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
@@ -2626,7 +2651,8 @@ pub(crate) fn run_agent(
                                 boot_epoch, seq: next_seq, tx_mono_raw_ns: now_tx,
                                 echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
                             };
-                            if let Ok(wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                            if let Ok(v2_wire) = encode_probe_with_key(&pkt, &my_auth_key) {
+                                let wire = identity_rt.wrap_origin_probe_v2(adj.peer_id, &v2_wire, base_lsa_caps, 0);
                                 if let Ok(sent) = adj_sockets[&key].send_to(&wire, SocketAddrV4::new(tx_cfg.remote_addr, tx_cfg.remote_port)).await {
                                     ctrl_counters.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, sent);
                                     tx_seq.insert(key, next_seq);
@@ -2650,7 +2676,7 @@ pub(crate) fn run_agent(
                                 continue;
                             }
                             let st = mtu_states.get_mut(&key).unwrap();
-                            if let Some(sent) = run_mtu_probe_for_transport_counted(
+                            if let Some(sent) = run_mtu_probe_for_transport_counted_with(
                                 &adj_sockets[&key],
                                 cfg.probe.node_id,
                                 adj.peer_id,
@@ -2660,6 +2686,7 @@ pub(crate) fn run_agent(
                                 &psk,
                                 st,
                                 &mut mtu_seq,
+                                |w| identity_rt.wrap_origin_p2p_v2(adj.peer_id, w, base_lsa_caps, 0),
                             )
                             .await
                             {
@@ -2680,6 +2707,9 @@ pub(crate) fn run_agent(
                     edge_tx_db.expire(now_ns);
                     flex_rt.expire(now_ns);
                     wg_nat.expire(now_ns);
+                    if let Some(new_ep) = identity_rt.tick_e3_negotiation(&lsa_db, mono_s) {
+                        eprintln!("WIRE_EPOCH_TRANSITION epoch={}", new_ep.as_str());
+                    }
                     if startup_ticks.is_multiple_of(10) {
                         let _ = lsa_db.evict_silent(now_ns);
                         let _ = edge_tx_db.evict_silent(now_ns);
@@ -2705,7 +2735,7 @@ pub(crate) fn run_agent(
                                 }
                                 let st = mtu_states.get_mut(&key).unwrap();
                                 if !st.verified {
-                                    if let Some(sent) = run_mtu_probe_for_transport_counted(
+                                    if let Some(sent) = run_mtu_probe_for_transport_counted_with(
                                         &adj_sockets[&key],
                                         cfg.probe.node_id,
                                         adj.peer_id,
@@ -2715,6 +2745,7 @@ pub(crate) fn run_agent(
                                         &psk,
                                         st,
                                         &mut mtu_seq,
+                                        |w| identity_rt.wrap_origin_p2p_v2(adj.peer_id, w, base_lsa_caps, 0),
                                     )
                                     .await
                                     {
@@ -2929,7 +2960,8 @@ pub(crate) fn run_agent(
                                 cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &local_entries, &my_auth_key,
                             ) {
                                 Ok(frags) => {
-                                    for wire in frags {
+                                    for v2_wire in frags {
+                                        let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                         for adj in &cfg.probe.adjacencies {
                                             send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                         }
@@ -2996,7 +3028,8 @@ pub(crate) fn run_agent(
                                 &my_auth_key,
                                 &local_tx_entries,
                             );
-                            for wire in tx_pkts {
+                            for v2_wire in tx_pkts {
+                                let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                 for adj in &cfg.probe.adjacencies {
                                     if peer_supports_multi_transport(&lsa_db, adj.peer_id) {
                                         send_control_to_peer(
@@ -3748,7 +3781,8 @@ pub(crate) fn run_agent(
                             &outgoing_delay_us,
                             mono_s,
                         );
-                        for wire in outbound {
+                        for v2_wire in outbound {
+                            let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                             for adj in &cfg.probe.adjacencies {
                                 send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                             }
@@ -3793,7 +3827,8 @@ pub(crate) fn run_agent(
                             mono_s,
                         );
                         wg_out.extend(punch_out);
-                        for wire in wg_out {
+                        for v2_wire in wg_out {
+                            let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                             for adj in &cfg.probe.adjacencies {
                                 send_control_to_peer(
                                     cfg.probe.node_id,
@@ -3812,7 +3847,7 @@ pub(crate) fn run_agent(
                         }
                         send_wg_nudges(
                             nudge_peers, &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                            cfg.probe.node_id, boot_epoch, &my_auth_key, &mut ctrl_counters,
+                            cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
                         ).await;
                     }
 
@@ -4062,6 +4097,8 @@ pub(crate) fn run_agent(
                         flood_dbs,
                         origination: orig_counters,
                         relay: relay_counters,
+                        identity_verify: identity_rt.counters,
+                        active_wire_epoch: identity_rt.active_epoch(),
                     };
                     if cached_events_arc.0 != events_gen {
                         let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();

@@ -112,6 +112,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.log": "Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).",
   "cfg.a.write": "Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.",
   "cfg.a.wint": "Minimum monotonic interval between committed bounded-write tunes.",
+  "cfg.a.identity": "Optional Ed25519/X25519 node identity and signed registry (<code>off</code>, <code>observe</code>, or <code>enforce</code>) with negotiated <code>veer/v3</code> epoch upgrade (<code>veerctl mesh keygen</code>).",
 
   "cfg.p.id": "Unique node identifier and human-readable label.",
   "cfg.p.netns": "Isolated Linux network namespace used for probing and routing.",

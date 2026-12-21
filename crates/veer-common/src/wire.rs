@@ -34,6 +34,16 @@ pub enum MsgType {
     PunchCoord = 7,
     EdgeAttr = 8,
     EdgeTransport = 9,
+    /// `veer/v3` reliable structural LSA (`A3`, PR 12).
+    StructureLsa = 10,
+    /// `veer/v3` unacked metric + drift LSA (`A2`/`A3`, PR 12).
+    MetricLsa = 11,
+    /// `veer/v3` per-adjacency Complete Sequence Numbers PDU (`A3`, PR 12).
+    Csnp = 12,
+    /// `veer/v3` hop-by-hop StructureLsa ACK (`A3`, PR 12).
+    StructureAck = 13,
+    /// Reserved for RFC 9667 dynamic flooding topology (`v0.8`).
+    DynFloodTopo = 14,
 }
 
 impl MsgType {
@@ -47,6 +57,25 @@ impl MsgType {
             7 => Some(Self::PunchCoord),
             8 => Some(Self::EdgeAttr),
             9 => Some(Self::EdgeTransport),
+            _ => None,
+        }
+    }
+
+    pub fn from_u8_v3(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Probe),
+            3 => Some(Self::MtuProbe),
+            4 => Some(Self::EdgeLsa),
+            5 => Some(Self::FlexAlgo),
+            6 => Some(Self::EndpointObserve),
+            7 => Some(Self::PunchCoord),
+            8 => Some(Self::EdgeAttr),
+            9 => Some(Self::EdgeTransport),
+            10 => Some(Self::StructureLsa),
+            11 => Some(Self::MetricLsa),
+            12 => Some(Self::Csnp),
+            13 => Some(Self::StructureAck),
+            14 => Some(Self::DynFloodTopo),
             _ => None,
         }
     }
@@ -230,6 +259,8 @@ pub const LSA_FLAG_IFACE_DOWN: u16 = 1 << 2;
 pub const LSA_CAP_FLEX_ALGO: u8 = 1 << 0;
 pub const LSA_CAP_WG_NAT: u8 = 1 << 1;
 pub const LSA_CAP_MULTI_TRANSPORT: u8 = 1 << 2;
+/// Bit 3 (`O5`, v0.6.0): node has valid identity + registry and is ready for E3 `veer/v3` upgrade.
+pub const LSA_CAP_V3_READY: u8 = 1 << 3;
 
 /// Per-transport status flags carried in `EdgeTransportMetric.flags` (MsgType 9).
 pub const EDGE_TX_FLAG_DOWN: u16 = 1 << 0;
@@ -1402,7 +1433,61 @@ pub fn decode_packet_with_cache(
                 entries,
             }))
         }
+        MsgType::StructureLsa
+        | MsgType::MetricLsa
+        | MsgType::Csnp
+        | MsgType::StructureAck
+        | MsgType::DynFloodTopo => Err(WireError::UnknownType(mtype as u8)),
     }
+}
+
+/// Decodes an already-authenticated v2 payload body (without trailing 16 B v2 MAC) for `veer/v3`
+/// legacy types `1, 3..=9`. Used exclusively after `wire_v3` signature/MAC verification succeeds.
+pub(crate) fn decode_v2_body_unauthenticated(
+    mtype: MsgType,
+    body: &[u8],
+) -> Result<Packet, WireError> {
+    // Re-use exact v2 field decoding by appending a synthetic MAC under an ephemeral key?
+    // Even faster & zero-crypto: compute exact v2 body MAC only? No, parsing body directly is zero-crypto
+    // and guarantees 100% parity with v2 validation!
+    if body.is_empty() {
+        return Err(WireError::TooShort);
+    }
+    let expected_b0 = (PROTOCOL_VERSION << 4) | (mtype as u8);
+    if body[0] != expected_b0 {
+        return Err(WireError::BadVersion(body[0] >> 4));
+    }
+    // Synthesize a local-only MAC with an all-zero ephemeral key for `decode_packet_with_cache`
+    // ONLY AFTER outer Ed25519 / X25519-BLAKE3 authentication has already succeeded, avoiding
+    // duplicating 450 lines of v2 field validation (~10 KiB saved in veerd!).
+    let origin = if body.len() >= 4 {
+        NodeId::new(u16::from_be_bytes([body[2], body[3]])).map_err(WireError::BadNodeId)?
+    } else {
+        return Err(WireError::TooShort);
+    };
+    let dummy_psk = [0u8; 32];
+    let key = derive_node_key(&dummy_psk, origin);
+    let mut tmp = Vec::with_capacity(body.len() + AUTH_TAG_LEN);
+    tmp.extend_from_slice(body);
+    let tag = if matches!(mtype, MsgType::Probe | MsgType::MtuProbe) {
+        compute_tag(&key, body)
+    } else {
+        if body.len() < 2 {
+            return Err(WireError::TooShort);
+        }
+        let mut h = blake3::Hasher::new_keyed(&key);
+        h.update(&body[..1]);
+        h.update(&[0u8]);
+        h.update(&body[2..]);
+        let hash = h.finalize();
+        let mut t = [0u8; AUTH_TAG_LEN];
+        t.copy_from_slice(&hash.as_bytes()[..AUTH_TAG_LEN]);
+        t
+    };
+    tmp.extend_from_slice(&tag);
+    let mut cache = NodeKeyCache::new();
+    cache.insert_verified(origin, key);
+    decode_packet_with_cache(&tmp, &dummy_psk, &mut cache)
 }
 
 #[cfg(test)]

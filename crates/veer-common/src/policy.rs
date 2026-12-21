@@ -325,6 +325,9 @@ pub struct AgentConfig {
     /// Reserved names (`default`, `host`, `root`, `init`, `prod*`) remain rejected unconditionally.
     #[serde(default)]
     pub allowed_custom_netns: Vec<String>,
+    /// Optional `[identity]` section for `veer/v3` Ed25519/X25519 node identity & E3 epoch negotiation (`O5`).
+    #[serde(default)]
+    pub identity: crate::identity::IdentityConfig,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -440,6 +443,7 @@ impl AgentConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.probe.validate()?;
+        self.identity.validate()?;
         for custom in &self.allowed_custom_netns {
             crate::netns::validate_netns_name(custom, &[], false).map_err(|e| {
                 format!("invalid allowed_custom_netns entry '{custom}': {e}")

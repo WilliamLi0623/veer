@@ -4,6 +4,7 @@ mod doctor;
 mod estimate;
 mod init;
 mod llm;
+mod mesh;
 
 use correlator::{correlate_case, RcaCase};
 use llm::{analyze, RcaBackend, RcaVerdict};
@@ -115,6 +116,7 @@ fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
 fn print_veerctl_usage() {
     println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
     println!("  init   --out <path> [--netns <ns>] [--node-id <1..65535>] [--node-name <name>] [--metrics-bind <127.0.0.1:9186>] [--backend srv6-usid|srv6-full|sr-mpls] [--route-proto <199>]");
+    println!("  mesh   keygen --out <path>");
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
     println!("  estimate [--config <path>] [--nodes N] [--degree D] [--transports T] [--underlay ipv4|ipv6] [--relay-mode demand|blind] [--rho R] [--loss-rate p] [--monthly-quota-gb Q] [--json]");
     println!("  plan   [--agent-url <http://127.0.0.1:9186>]");
@@ -398,6 +400,13 @@ fn main() -> Result<(), String> {
             "init" => {
                 let opts = init::parse_init_args(&args[1..])?;
                 return init::run_init(&opts);
+            }
+            "mesh" => {
+                let code = mesh::run_mesh_cli(&args[1..])?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
             }
             "doctor" => {
                 let opts = parse_doctor_args(&args[1..])?;

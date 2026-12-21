@@ -32,6 +32,15 @@ max_hold_s = 600
 # Optional HTTP parameter-tuning API write guard (does NOT disable kernel routing):
 # agent_write_enabled = false
 
+# Optional veer/v3 per-node Ed25519/X25519 identity and signed mesh registry (default off):
+# Generate per-node key outside any Git repo via: `veerctl mesh keygen --out /etc/veer/node.key`
+# [identity]
+# mode = "off"                    # off | observe | enforce
+# node_key_path = "/etc/veer/node.key"
+# registry_path = "/etc/veer/registry.toml"
+# mesh_admin_pk = ""              # 64-hex-char admin Ed25519 public key (required unless mode = "off")
+# wire_epoch = "auto"             # v2 | auto (auto upgrades to veer/v3 once all live origins advertise V3_READY for 3 * lsa_ttl_s)
+
 [probe]
 node_id = 1
 node_name = "node-a"

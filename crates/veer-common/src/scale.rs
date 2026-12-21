@@ -145,6 +145,8 @@ pub fn estimate_prometheus_series_with_cycles(
 ) -> usize {
     const S_FIXED: usize = 38;
     const S_NEW_V05: usize = 139;
+    /// O5 (`v0.6.0`): `te_identity_verify_total` (5) + `te_identity_verify_us_total` (1) + `te_wire_epoch` (2).
+    const S_NEW_V06_IDENTITY: usize = 8;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;
@@ -168,6 +170,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + K_SBFD.saturating_mul(sbfd_policies)
         + flex_series
         + S_NEW_V05
+        + S_NEW_V06_IDENTITY
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).

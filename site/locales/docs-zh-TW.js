@@ -112,6 +112,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.log": "選用 HTTP JSONL 匯入端點與本機輪替事件日誌（<code>1 MiB</code> 輪替）。",
   "cfg.a.write": "啟用有界寫入 API；開啟時必須使用 loopback <code>metrics_bind</code> 與 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "兩次有界寫入調校提交間的最小單調時間間隔（s）。",
+  "cfg.a.identity": "可選的 Ed25519/X25519 節點身分與管理員簽章註冊表（<code>off</code> / <code>observe</code> / <code>enforce</code>），支援協商升級至 <code>veer/v3</code> 協定紀元（<code>veerctl mesh keygen</code>）。",
 
   "cfg.p.id": "唯一節點編號與可讀名稱。",
   "cfg.p.netns": "用於探測與路由的隔離 Linux 網路命名空間。",

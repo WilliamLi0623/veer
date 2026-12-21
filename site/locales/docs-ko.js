@@ -112,6 +112,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.log": "선택적 HTTP JSONL 전송 엔드포인트와 로컬 순환 이벤트 로그 (<code>1 MiB</code> 순환).",
   "cfg.a.write": "제한된 쓰기 API 활성화 (루프백 <code>metrics_bind</code>와 <code>api_write_token &ge; 32 B</code> 필수).",
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",
+  "cfg.a.identity": "선택적 Ed25519/X25519 노드 신원 및 서명된 레지스트리(<code>off</code> / <code>observe</code> / <code>enforce</code>)와 자동 협상 기반 <code>veer/v3</code> 와이어 에포크 전환(<code>veerctl mesh keygen</code>).",
 
   "cfg.p.id": "고유 노드 식별자 및 표시 이름.",
   "cfg.p.netns": "프로브와 라우팅에 사용하는 격리 Linux 네트워크 네임스페이스.",
