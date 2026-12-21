@@ -1,7 +1,7 @@
 # Maintainer: Xuanming Li <61577379+WilliamLi0623@users.noreply.github.com>
 # SPDX-License-Identifier: MIT OR Apache-2.0
 pkgname=veer-bin
-pkgver=0.4.1
+pkgver=0.5.0
 pkgrel=1
 pkgdesc="Directional network latency measurement and SRv6/SR-MPLS traffic engineering daemon"
 arch=('x86_64' 'aarch64')
@@ -18,8 +18,8 @@ options=('!strip' '!debug')
 install=veer-bin.install
 source_x86_64=("veer-${pkgver}-linux-amd64.tar.gz::${url}/releases/download/v${pkgver}/veer-${pkgver}-linux-amd64.tar.gz")
 source_aarch64=("veer-${pkgver}-linux-arm64.tar.gz::${url}/releases/download/v${pkgver}/veer-${pkgver}-linux-arm64.tar.gz")
-sha256sums_x86_64=('0ec9165c5891ed444ad735c2df380358e6b2945f9464121527f4b336c93987ca')
-sha256sums_aarch64=('e1dad2e504fcd4c474d18a0c2d19b6ad62d8f54876e46a066e984da0f57c641f')
+sha256sums_x86_64=('ead7b006b9eb1eec7178b4d1e5446193a065024fe8571f9ea2993891b37174ad')
+sha256sums_aarch64=('4d6f09f8799592d573bd72a703c45c97180386fa841d725b6993d2cb50f19cc1')
 
 package() {
   local _arch="amd64"
