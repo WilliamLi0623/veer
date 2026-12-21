@@ -57,9 +57,15 @@ impl ReplayWindow {
 
 #[derive(Debug, Clone, Copy)]
 struct MinBucket {
-    bucket_id: i64,
     sample_ns: i64,
     min_val_ns: i64,
+}
+
+impl MinBucket {
+    #[inline]
+    const fn bucket_id(self) -> i64 {
+        self.sample_ns / BASELINE_BUCKET_NS
+    }
 }
 
 /// 24-hour rolling minimum lower-envelope window with exact sample-timestamp linear skew
@@ -134,7 +140,7 @@ impl BaselineWindow {
         // Always evict buckets older than the 24-hour rolling horizon before checking excursions.
         let mut evicted = false;
         while let Some(front) = self.buckets.front() {
-            if bucket - front.bucket_id >= BASELINE_BUCKETS as i64 {
+            if bucket - front.bucket_id() >= BASELINE_BUCKETS as i64 {
                 self.buckets.pop_front();
                 evicted = true;
             } else {
@@ -156,7 +162,7 @@ impl BaselineWindow {
             self.anchor_val = raw_offset_ns;
         }
         if let Some(last) = self.buckets.back_mut() {
-            if last.bucket_id == bucket {
+            if last.bucket_id() == bucket {
                 if raw_offset_ns < last.min_val_ns {
                     last.min_val_ns = raw_offset_ns;
                     last.sample_ns = now_ns;
@@ -193,14 +199,21 @@ impl BaselineWindow {
                 }
             }
         }
+        // O4: Evict before pushing and grow with `reserve_exact` capped at `BASELINE_BUCKETS`
+        // (1,440) so VecDeque never doubles from 1024 to 2048 (halving 24h aged heap per edge).
+        while self.buckets.len() >= BASELINE_BUCKETS {
+            self.buckets.pop_front();
+        }
+        if self.buckets.len() == self.buckets.capacity() {
+            let cur_cap = self.buckets.capacity().max(64);
+            let target_cap = (cur_cap.saturating_mul(2)).min(BASELINE_BUCKETS);
+            let extra = target_cap.saturating_sub(self.buckets.len()).max(1);
+            self.buckets.reserve_exact(extra);
+        }
         self.buckets.push_back(MinBucket {
-            bucket_id: bucket,
             sample_ns: now_ns,
             min_val_ns: raw_offset_ns,
         });
-        while self.buckets.len() > BASELINE_BUCKETS {
-            self.buckets.pop_front();
-        }
         self.dirty = true;
     }
 

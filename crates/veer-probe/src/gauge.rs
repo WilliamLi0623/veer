@@ -69,20 +69,33 @@ pub struct GaugeSolution {
     pub gauge_inconsistent: bool,
 }
 
+/// O4: Zero-heap-allocation 24-hour rolling RTT floor ring buffer (`[u32; 24]` in microseconds,
+/// covering up to 4,294 s at 1 us precision -> 136 B total struct size vs ~890 B VecDeque).
 #[derive(Debug, Clone)]
 struct PairClockState {
-    rtt_hour_buckets: VecDeque<(i64, i128)>,
+    rtt_ring_us: [u32; RTT_WINDOW_HOURS],
+    last_hour: i64,
+    valid_mask: u32,
     smooth_jitter_ms: f64,
     quiet_ticks: u64,
     last_quiet_ns: i64,
 }
 
 impl PairClockState {
+    #[inline]
+    fn ns_to_us_sat(rtt_ns: i128) -> u32 {
+        (rtt_ns.max(0) / 1_000).min(u32::MAX as i128) as u32
+    }
+
     fn new(now_ns: i64, seed_rtt_ns: i128, inst_j: f64) -> Self {
-        let mut buckets = VecDeque::with_capacity(RTT_WINDOW_HOURS);
-        buckets.push_back((now_ns.div_euclid(HOUR_NS), seed_rtt_ns));
+        let hour = now_ns.div_euclid(HOUR_NS);
+        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+        let mut rtt_ring_us = [0u32; RTT_WINDOW_HOURS];
+        rtt_ring_us[slot] = Self::ns_to_us_sat(seed_rtt_ns);
         Self {
-            rtt_hour_buckets: buckets,
+            rtt_ring_us,
+            last_hour: hour,
+            valid_mask: 1u32 << slot,
             smooth_jitter_ms: inst_j,
             quiet_ticks: 0,
             last_quiet_ns: now_ns,
@@ -91,32 +104,41 @@ impl PairClockState {
 
     fn update_rtt(&mut self, now_ns: i64, rtt_ns: i128) -> i128 {
         let hour = now_ns.div_euclid(HOUR_NS);
-        if let Some((last_h, min_v)) = self.rtt_hour_buckets.back_mut() {
-            if *last_h == hour {
-                if rtt_ns < *min_v {
-                    *min_v = rtt_ns;
-                }
-            } else {
-                self.rtt_hour_buckets.push_back((hour, rtt_ns));
+        let rtt_us = Self::ns_to_us_sat(rtt_ns);
+        let gap = hour - self.last_hour;
+        if gap >= RTT_WINDOW_HOURS as i64 || gap < 0 {
+            self.valid_mask = 0;
+            self.last_hour = hour;
+        } else if gap > 0 {
+            for step in 1..=gap {
+                let s = (self.last_hour + step).rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+                self.valid_mask &= !(1u32 << s);
+            }
+            self.last_hour = hour;
+        }
+        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+        if (self.valid_mask & (1u32 << slot)) != 0 {
+            if rtt_us < self.rtt_ring_us[slot] {
+                self.rtt_ring_us[slot] = rtt_us;
             }
         } else {
-            self.rtt_hour_buckets.push_back((hour, rtt_ns));
+            self.rtt_ring_us[slot] = rtt_us;
+            self.valid_mask |= 1u32 << slot;
         }
-        while self.rtt_hour_buckets.len() > RTT_WINDOW_HOURS {
-            self.rtt_hour_buckets.pop_front();
-        }
-        while let Some(&(front_h, _)) = self.rtt_hour_buckets.front() {
-            if hour - front_h >= RTT_WINDOW_HOURS as i64 {
-                self.rtt_hour_buckets.pop_front();
-            } else {
-                break;
+        let mut min_v = u32::MAX;
+        let mut mask = self.valid_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.rtt_ring_us[idx] < min_v {
+                min_v = self.rtt_ring_us[idx];
             }
         }
-        self.rtt_hour_buckets
-            .iter()
-            .map(|&(_, v)| v)
-            .min()
-            .unwrap_or(rtt_ns)
+        if min_v == u32::MAX {
+            rtt_ns
+        } else {
+            (min_v as i128) * 1_000
+        }
     }
 }
 
