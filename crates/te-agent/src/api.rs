@@ -1363,4 +1363,166 @@ mod tests {
         assert_eq!(relay_series, 30);
         assert_eq!(tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series, 138);
     }
+
+    #[test]
+    fn prometheus_series_count_matches_estimate() {
+        use std::collections::BTreeMap;
+        use te_common::{EdgeKey, NodeId};
+        use te_probe::gauge::{CycleReport, GaugeSolution, SolvedEdge};
+        use te_probe::metrics::TransportMetricSnapshot;
+
+        let n = 6usize;
+        let d = n - 1;
+        let mut node_potentials_ms = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        for u in 1..=(n as u16) {
+            let nu = NodeId::new(u).unwrap();
+            node_potentials_ms.insert(nu, 0.0);
+            for v in 1..=(n as u16) {
+                if u == v {
+                    continue;
+                }
+                edges.insert(
+                    EdgeKey::new(nu, NodeId::new(v).unwrap()),
+                    SolvedEdge {
+                        delay_ms: 10.0,
+                        baseline_delay_ms: 10.0,
+                        p95_delay_ms: 11.0,
+                        raw_offset_ms: 10.0,
+                        rtt_ms: Some(20.0),
+                        indep_rtt_ms: Some(20.0),
+                        loss_long: 0.0,
+                        loss_short: 0.0,
+                        jitter_ms: 0.2,
+                        capacity_mbps: 100.0,
+                        residual_mbps: 90.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                        attribution_valid: true,
+                        attribution_age_s: 0,
+                    },
+                );
+            }
+        }
+        let cycles = vec![
+            CycleReport {
+                label: "1->2->3->1".to_string(),
+                forward_sum_ms: 30.0,
+                reverse_sum_ms: Some(30.0),
+                indep_rtt_sum_ms: Some(60.0),
+                closure_error_ms: Some(0.1),
+            },
+            CycleReport {
+                label: "1->3->4->1".to_string(),
+                forward_sum_ms: 30.0,
+                reverse_sum_ms: Some(30.0),
+                indep_rtt_sum_ms: Some(60.0),
+                closure_error_ms: Some(0.1),
+            },
+        ];
+
+        let mut snap = ApiSnapshot::default();
+        snap.telemetry.node_id = 1;
+        snap.telemetry.solution = Some(GaugeSolution {
+            anchor_node: NodeId::new(1).unwrap(),
+            node_potentials_ms,
+            edges,
+            cycles,
+            gauge_inconsistency_ms: 0.1,
+            gauge_inconsistent: false,
+            negative_cycle_detected: false,
+            negative_cycle_raw_detected: false,
+        });
+        // 5 peers, 1 multi-transport peer (2 transports) -> total_transports=6, multi_adj_transports=2.
+        for p in 2..=(n as u16) {
+            let pid = NodeId::new(p).unwrap();
+            snap.telemetry.counters.adj_configured_mtu.insert((pid, format!("wg-{p}-4")), 1420);
+            snap.telemetry.counters.adj_effective_mtu.insert((pid, format!("wg-{p}-4")), 1420);
+            snap.telemetry.counters.adj_mtu_verified.insert((pid, format!("wg-{p}-4")), true);
+        }
+        let n2 = NodeId::new(2).unwrap();
+        snap.telemetry.counters.adj_configured_mtu.insert((n2, "wg-2-6".to_string()), 1400);
+        snap.telemetry.counters.adj_effective_mtu.insert((n2, "wg-2-6".to_string()), 1400);
+        snap.telemetry.counters.adj_mtu_verified.insert((n2, "wg-2-6".to_string()), true);
+        for (tid, iface) in [(1u8, "wg-2-4"), (2u8, "wg-2-6")] {
+            snap.telemetry.transports.push(TransportMetricSnapshot {
+                peer_id: 2,
+                peer_name: "n2".to_string(),
+                transport_id: tid,
+                transport_name: format!("t{tid}"),
+                iface: iface.to_string(),
+                underlay: "ipv4".to_string(),
+                is_reference: tid == 1,
+                active_outbound: tid == 1,
+                delta_ms_vs_ref: Some(0.0),
+                jitter_ms: 0.1,
+                loss_short: 0.0,
+                loss_long: 0.0,
+                indep_rtt_ms: Some(20.0),
+                asymmetry_divergence_ms: Some(0.0),
+                effective_mtu: 1400,
+                mtu_verified: true,
+                rx_mbps: 1.0,
+                link_down: false,
+                iface_down: false,
+                peer_reported_active_tx: 1,
+                mismatch_fallback: false,
+            });
+        }
+        snap.paths.push(PolicyPathSnapshot {
+            name: "c10".to_string(),
+            endpoint: 4,
+            color: 10,
+            table_id: 1010,
+            dst_prefix: "10.10.0.0/24".to_string(),
+            backend: "srv6-usid".to_string(),
+            active_hops: vec![1, 4],
+            backup_hops: vec![],
+            active_cost_ms: 10.0,
+            route_mtu: 1380,
+            inner_mtu: 1380,
+            summary: "fd7e::".to_string(),
+            switches: 1,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: true,
+            using_backup: false,
+        });
+        snap.extra.sbfd.push(SbfdMetricsSnapshot {
+            enabled: true,
+            policy: "c30".to_string(),
+            ..Default::default()
+        });
+        snap.flex_algos.push(FlexAlgoStatusSnapshot {
+            algo: 128,
+            table_id: 1128,
+            route_proto: 200,
+            capability_ready: true,
+            participating: true,
+            participants: vec![1, 2, 3],
+            used_rtt_fallback: false,
+            min_cycle_weight: 5.0,
+            repairs_direct_lfa: 1,
+            repairs_protected: 1,
+            repairs_budget_exceeded: 0,
+            repairs_unreachable: 0,
+            plr_hold_active: false,
+            plr_failed_neighbors: vec![],
+        });
+
+        for local_only in [false, true] {
+            snap.extra.prometheus_local_edges_only = local_only;
+            let prom = render_metrics_only(&snap);
+            let actual = prom.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+            let est = te_common::scale::estimate_prometheus_series_with_cycles(
+                n, d, 6, 2, 1, 1, 1, 2, local_only,
+            );
+            assert_eq!(
+                actual, est,
+                "local_edges_only={local_only}: rendered {actual} != estimate {est}"
+            );
+        }
+    }
 }
