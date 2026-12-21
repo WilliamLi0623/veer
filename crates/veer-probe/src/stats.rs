@@ -603,8 +603,21 @@ impl AdaptiveProbeLadder {
     }
 
     /// Returns `true` if a probe should be emitted at `now_ms`, updating `last_tx_ms`.
+    /// At `k == 0`, always returns `true` so sub-millisecond `probe_tick` jitter never drops
+    /// a probe (preserving exact C2 v0.5.0 cadence). For `k > 0`, applies a `base / 4` alignment
+    /// margin so integer-ms timer jitter never skips an extra base tick.
     pub fn should_send(&mut self, now_ms: u64) -> bool {
-        if self.last_tx_ms == 0 || now_ms.saturating_sub(self.last_tx_ms) >= self.current_interval_ms() {
+        if self.k == 0 {
+            self.last_tx_ms = now_ms;
+            return true;
+        }
+        let margin = self.base_interval_ms / 4;
+        if self.last_tx_ms == 0
+            || now_ms
+                .saturating_sub(self.last_tx_ms)
+                .saturating_add(margin)
+                >= self.current_interval_ms()
+        {
             self.last_tx_ms = now_ms;
             true
         } else {
@@ -1286,5 +1299,20 @@ mod tests {
         // 300ms base caps at k=1 (600ms <= 1000ms, since 1200ms > 1000ms).
         let l300 = AdaptiveProbeLadder::new(300);
         assert_eq!(l300.max_k(), 1);
+
+        // Sub-ms timer jitter at k=0 (99 ms gaps) must NEVER skip a probe tick!
+        let mut lj = AdaptiveProbeLadder::new(100);
+        for &t in &[100u64, 199, 298, 397, 496] {
+            assert!(lj.should_send(t), "k=0 skipped tick at t={t}");
+        }
+        // At k=3 (800 ms), 799 ms elapsed sends while 699 ms skips.
+        lj.update(1_000, true, false);
+        lj.update(61_000, true, false);
+        lj.update(181_000, true, false);
+        lj.update(781_000, true, false);
+        assert_eq!(lj.k(), 3);
+        assert!(lj.should_send(781_000));
+        assert!(!lj.should_send(781_699));
+        assert!(lj.should_send(781_799));
     }
 }
