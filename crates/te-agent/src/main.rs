@@ -6,6 +6,7 @@ mod flex_runtime;
 mod netns_io;
 mod planner;
 mod policy_guard;
+mod relay;
 mod runtime;
 mod rx;
 mod sbfd;

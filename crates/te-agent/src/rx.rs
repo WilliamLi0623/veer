@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::api::{ControlFrameKind, ControlPlaneCounters, ControlRxResult, ControlTxPath};
+use crate::api::{
+    ControlFrameKind, ControlPlaneCounters, ControlRxResult, ControlTxPath, RelayCounters,
+};
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
 use crate::netns_io::send_control_to_peer;
+use crate::relay::{
+    is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers, RelayClass, RelayPolicy,
+    RelayView,
+};
 use crate::shipper::EventShipperHandle;
 use crate::transport_runtime::{
     peer_supports_multi_transport, EdgeTransportDb, TransportMeasurementTracker,
@@ -37,6 +43,10 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) key_cache: &'a mut NodeKeyCache,
     pub(crate) counters: &'a mut Counters,
     pub(crate) ctrl_counters: &'a mut ControlPlaneCounters,
+    pub(crate) relay_policy: RelayPolicy,
+    pub(crate) relay_view: &'a mut RelayView,
+    pub(crate) relay_counters: &'a mut RelayCounters,
+    pub(crate) last_sent_entries: &'a [te_common::EdgeLsaEntry],
     pub(crate) incoming: &'a mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
@@ -66,6 +76,52 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) fast_attack_triggered: &'a mut bool,
     pub(crate) urgent_delay_lsa_rx: &'a mut bool,
     pub(crate) allow_writes: bool,
+}
+
+/// Shared relay dispatcher across all 6 flooded control-plane frame types (v0.5.0 PR 3).
+#[allow(clippy::too_many_arguments)]
+async fn relay_frame_to_peers(
+    ctx: &mut RxFrameCtx<'_>,
+    kind: ControlFrameKind,
+    origin: NodeId,
+    from_peer: NodeId,
+    origin_epoch: u64,
+    class: RelayClass,
+    fwd: &[u8],
+    require_multi_tx_cap: bool,
+) {
+    let decisions = select_relay_peers(
+        ctx.relay_policy,
+        ctx.relay_view,
+        ctx.cfg.probe.node_id,
+        origin,
+        from_peer,
+        origin_epoch,
+        class,
+        &ctx.cfg.probe.adjacencies,
+    );
+    for (idx, decision) in decisions {
+        let adj = &ctx.cfg.probe.adjacencies[idx];
+        if require_multi_tx_cap && !peer_supports_multi_transport(ctx.lsa_db, adj.peer_id) {
+            continue;
+        }
+        ctx.relay_counters.record(kind, decision as usize);
+        if decision.should_send() {
+            send_control_to_peer(
+                ctx.cfg.probe.node_id,
+                adj,
+                ctx.adj_sockets,
+                ctx.down_tx_ifaces,
+                ctx.incoming,
+                ctx.edge_tx_db,
+                ctx.active_outbound,
+                fwd,
+                ControlTxPath::Relay,
+                ctx.ctrl_counters,
+            )
+            .await;
+        }
+    }
 }
 
 /// N1: Single shared handler for all incoming probe, MTU-probe, EdgeLSA, and FlexAlgo frames
@@ -205,6 +261,7 @@ pub(crate) async fn handle_rx_frame(
                     .unwrap_or(0);
                 prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
             });
+            let urgent_lsa = is_edge_lsa_urgent(&lsa, ctx.lsa_db, has_delay_jump);
             match ctx.lsa_db.accept_detailed(lsa.clone(), rx_ns) {
                 te_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
@@ -212,13 +269,31 @@ pub(crate) async fn handle_rx_frame(
                     if has_delay_jump {
                         *ctx.urgent_delay_lsa_rx = true;
                     }
+                    if urgent_lsa {
+                        ctx.relay_view.rebuild(
+                            ctx.cfg.probe.node_id,
+                            ctx.last_sent_entries,
+                            ctx.lsa_db,
+                        );
+                    }
                     let mut fwd = data;
                     if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
-                        for adj in &ctx.cfg.probe.adjacencies {
-                            if adj.peer_id != from_peer && adj.peer_id != lsa.origin {
-                                send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                            }
-                        }
+                        let class = if urgent_lsa {
+                            RelayClass::Urgent
+                        } else {
+                            RelayClass::Telemetry
+                        };
+                        relay_frame_to_peers(
+                            ctx,
+                            ControlFrameKind::EdgeLsa,
+                            lsa.origin,
+                            from_peer,
+                            lsa.boot_epoch,
+                            class,
+                            &fwd,
+                            false,
+                        )
+                        .await;
                     }
                 // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
                 // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
@@ -385,11 +460,17 @@ pub(crate) async fn handle_rx_frame(
             }
             let mut fwd = data;
             if te_common::decrement_flex_algo_ttl_in_place(&mut fwd).is_some() {
-                for adj in &ctx.cfg.probe.adjacencies {
-                    if adj.peer_id != from_peer && adj.peer_id != fa.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                    }
-                }
+                relay_frame_to_peers(
+                    ctx,
+                    ControlFrameKind::FlexAlgo,
+                    fa.origin,
+                    from_peer,
+                    fa.boot_epoch,
+                    RelayClass::FlexConsistency,
+                    &fwd,
+                    false,
+                )
+                .await;
             }
         }
         Packet::EdgeAttr(ea) => {
@@ -417,11 +498,17 @@ pub(crate) async fn handle_rx_frame(
             }
             let mut fwd = data;
             if decrement_edge_attr_ttl_in_place(&mut fwd).is_some() {
-                for adj in &ctx.cfg.probe.adjacencies {
-                    if adj.peer_id != from_peer && adj.peer_id != ea.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                    }
-                }
+                relay_frame_to_peers(
+                    ctx,
+                    ControlFrameKind::EdgeAttr,
+                    ea.origin,
+                    from_peer,
+                    ea.boot_epoch,
+                    RelayClass::FlexConsistency,
+                    &fwd,
+                    false,
+                )
+                .await;
             }
         }
         Packet::EndpointObserve(eo) => {
@@ -448,11 +535,17 @@ pub(crate) async fn handle_rx_frame(
             }
             let mut fwd = data;
             if decrement_endpoint_observe_ttl_in_place(&mut fwd).is_some() {
-                for adj in &ctx.cfg.probe.adjacencies {
-                    if adj.peer_id != from_peer && adj.peer_id != eo.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                    }
-                }
+                relay_frame_to_peers(
+                    ctx,
+                    ControlFrameKind::EndpointObserve,
+                    eo.origin,
+                    from_peer,
+                    eo.boot_epoch,
+                    RelayClass::NatSignal,
+                    &fwd,
+                    false,
+                )
+                .await;
             }
         }
         Packet::PunchCoord(pc) => {
@@ -538,20 +631,27 @@ pub(crate) async fn handle_rx_frame(
             }
             let mut fwd = data;
             if decrement_punch_coord_ttl_in_place(&mut fwd).is_some() {
-                for adj in &ctx.cfg.probe.adjacencies {
-                    if adj.peer_id != from_peer && adj.peer_id != pc.origin {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                    }
-                }
+                relay_frame_to_peers(
+                    ctx,
+                    ControlFrameKind::PunchCoord,
+                    pc.origin,
+                    from_peer,
+                    pc.boot_epoch,
+                    RelayClass::NatSignal,
+                    &fwd,
+                    false,
+                )
+                .await;
             }
         }
         Packet::EdgeTransport(et) => {
-            // v0.4.0: Deduplicate, store, and capability-gated flood MsgType 9 summaries.
+            // v0.4.0 + v0.5.0: Deduplicate, store, and capability-gated demand relay MsgType 9.
             if et.origin == ctx.cfg.probe.node_id {
                 ctx.ctrl_counters
                     .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
                 return;
             }
+            let urgent_et = is_edge_transport_urgent(&et, ctx.edge_tx_db);
             match ctx.edge_tx_db.accept_detailed(&et, rx_ns) {
                 te_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
@@ -570,14 +670,22 @@ pub(crate) async fn handle_rx_frame(
             }
             let mut fwd = data;
             if decrement_edge_transport_ttl_in_place(&mut fwd).is_some() {
-                for adj in &ctx.cfg.probe.adjacencies {
-                    if adj.peer_id != from_peer
-                        && adj.peer_id != et.origin
-                        && peer_supports_multi_transport(ctx.lsa_db, adj.peer_id)
-                    {
-                        send_control_to_peer(ctx.cfg.probe.node_id, adj, ctx.adj_sockets, ctx.down_tx_ifaces, ctx.incoming, ctx.edge_tx_db, ctx.active_outbound, &fwd, ControlTxPath::Relay, ctx.ctrl_counters).await;
-                    }
-                }
+                let class = if urgent_et {
+                    RelayClass::Urgent
+                } else {
+                    RelayClass::Telemetry
+                };
+                relay_frame_to_peers(
+                    ctx,
+                    ControlFrameKind::EdgeTransport,
+                    et.origin,
+                    from_peer,
+                    et.boot_epoch,
+                    class,
+                    &fwd,
+                    true,
+                )
+                .await;
             }
         }
     }
