@@ -108,6 +108,13 @@ impl RelayView {
         }
         self.nodes.sort_unstable();
         self.nodes.dedup();
+        // Bound RelayView matrix memory (<= 64 KiB at 512 nodes); if an anomalous/spoofed
+        // peer_id set exceeds the cap, clear the view so demand relay safely falls back to blind.
+        const MAX_RELAY_VIEW_NODES: usize = 512;
+        if self.nodes.len() > MAX_RELAY_VIEW_NODES {
+            self.nodes.clear();
+            return;
+        }
         for (idx, &nid) in self.nodes.iter().enumerate() {
             self.index.insert(nid, idx);
         }
@@ -119,17 +126,25 @@ impl RelayView {
         let down_mask = LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
 
         // Remote origins' LSAs describe incoming edges `entry.peer_id -> origin`.
+        // When an origin reports local `IFACE_DOWN` toward a peer, both directions fail, so
+        // proactively mark `origin -> entry.peer_id` Unhealthy before the peer's own LSA arrives.
         for (origin, e) in lsa_db.all_entries() {
             if origin == me {
                 continue;
             }
             let h = classify_entry_health(e, lsa_db, down_mask);
             self.set_health(e.peer_id, origin, h);
+            if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
+                self.set_health(origin, e.peer_id, EdgeHealth::Unhealthy);
+            }
         }
         // Local node's incoming edges use `last_sent_entries` (identical to what other nodes hold).
         for e in last_sent_entries {
             let h = classify_entry_health(e, lsa_db, down_mask);
             self.set_health(e.peer_id, me, h);
+            if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
+                self.set_health(me, e.peer_id, EdgeHealth::Unhealthy);
+            }
         }
     }
 
@@ -804,5 +819,39 @@ mod tests {
 
         let et_still_down = mk_et(3, EDGE_TX_FLAG_DOWN);
         assert!(!is_edge_transport_urgent(&et_still_down, &tx_db));
+    }
+
+    #[test]
+    fn iface_down_marks_origin_outbound_unhealthy_and_view_caps_at_512() {
+        let mut lsa_db = LsaDb::new(10);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        // Node 2 reports local IFACE_DOWN toward node 3; even before node 3 reports,
+        // `2 -> 3` must be marked Unhealthy so relays do not prune traffic to 3.
+        assert!(lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 10,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: 0,
+                entries: vec![mk_lsa_entry(3, LSA_FLAG_IFACE_DOWN, 0)],
+            },
+            1_000_000_000,
+        ));
+        let mut view = RelayView::default();
+        view.rebuild(n1, &[], &lsa_db);
+        assert_eq!(view.health(n3, n2), EdgeHealth::Unhealthy);
+        assert_eq!(view.health(n2, n3), EdgeHealth::Unhealthy);
+
+        // Exceeding MAX_RELAY_VIEW_NODES (512) clears view so demand mode falls back to blind.
+        let synthetic_local: Vec<EdgeLsaEntry> = (2u16..=515u16)
+            .map(|id| mk_lsa_entry(id, 0, 0))
+            .collect();
+        view.rebuild(n1, &synthetic_local, &lsa_db);
+        assert_eq!(view.health(n2, n3), EdgeHealth::Unknown);
     }
 }

@@ -280,9 +280,10 @@ pub struct AgentConfig {
     #[serde(default = "default_lsa_full_refresh_s")]
     pub lsa_full_refresh_s: u64,
     /// v0.5.0: Minimum interval between delta-driven LSA / MsgType 9 / EdgeAttr originations (ms).
-    /// Default 2000 ms (backs off to effective full refresh under churn); 0 disables damping (legacy).
-    #[serde(default = "default_lsa_min_interval_ms")]
-    pub lsa_min_interval_ms: u64,
+    /// When omitted (`None`), defaults to `2000` clamped to `min(lsa_full_refresh_s, lsa_ttl_s/2) * 1000`
+    /// so v0.4.1 configs with small refresh/TTL remain valid. Set `0` to disable damping (legacy).
+    #[serde(default)]
+    pub lsa_min_interval_ms: Option<u64>,
     /// v0.5.0: Control-plane flood relay mode (`demand` default, `blind` for legacy v0.4.1 behavior).
     #[serde(default)]
     pub relay_mode: RelayMode,
@@ -402,14 +403,21 @@ fn default_lsa_flood_ttl() -> u8 {
 fn default_lsa_full_refresh_s() -> u64 {
     4
 }
-fn default_lsa_min_interval_ms() -> u64 {
-    2000
-}
 fn default_relay_rho() -> u8 {
     2
 }
 
 impl AgentConfig {
+    /// Effective LSA origination damping floor in ms.
+    /// Defaults to `2000` clamped to `min(lsa_full_refresh_s, max(lsa_ttl_s/2, 1)) * 1000`
+    /// when `lsa_min_interval_ms` is omitted.
+    pub fn effective_lsa_min_interval_ms(&self) -> u64 {
+        let cap = self
+            .lsa_full_refresh_s
+            .min((self.probe.lsa_ttl_s / 2).max(1))
+            .saturating_mul(1000);
+        self.lsa_min_interval_ms.unwrap_or_else(|| 2000u64.min(cap))
+    }
     pub fn from_toml_str(raw: &str) -> Result<Self, String> {
         let cfg: Self = toml::from_str(raw)
             .map_err(|e| format!("failed to parse agent TOML: {e}"))?;
@@ -463,13 +471,12 @@ impl AgentConfig {
             .lsa_full_refresh_s
             .min((self.probe.lsa_ttl_s / 2).max(1))
             .saturating_mul(1000);
-        if self.lsa_min_interval_ms != 0
-            && (self.lsa_min_interval_ms < 250 || self.lsa_min_interval_ms > max_min_interval_ms)
-        {
-            return Err(format!(
-                "lsa_min_interval_ms {} must be 0 (disabled) or in 250..={max_min_interval_ms}",
-                self.lsa_min_interval_ms
-            ));
+        if let Some(v) = self.lsa_min_interval_ms {
+            if v != 0 && (v < 250 || v > max_min_interval_ms) {
+                return Err(format!(
+                    "lsa_min_interval_ms {v} must be 0 (disabled) or in 250..={max_min_interval_ms}"
+                ));
+            }
         }
         if self.relay_rho > 8 {
             return Err(format!("relay_rho {} must be in 0..=8", self.relay_rho));

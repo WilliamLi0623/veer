@@ -525,7 +525,7 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
     }
 
     // L11: Legacy origination damping disabled (lsa_min_interval_ms == 0)
-    if cfg.lsa_min_interval_ms == 0 {
+    if cfg.effective_lsa_min_interval_ms() == 0 {
         findings.push(ScaleFinding {
             id: "L11",
             severity: ScaleSeverity::Warn,
@@ -649,5 +649,53 @@ mod tests {
             );
         let pcfg: crate::ProbeConfig = toml::from_str(&sanitized_probe).unwrap();
         pcfg.validate().unwrap();
+
+        // Explicit v0.4.1 compatibility fixtures: lsa_full_refresh_s = 1 and lsa_ttl_s = 3
+        // without mentioning lsa_min_interval_ms must validate and clamp default to 1000 ms.
+        let v041_refresh1 = r#"
+lsa_full_refresh_s = 1
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.0.0.1"
+remote_addr = "10.0.0.2"
+configured_mtu = 1420
+capacity_mbps = 100.0
+"#;
+        let cfg1 = AgentConfig::from_toml_str(v041_refresh1)
+            .expect("v0.4.1 config with lsa_full_refresh_s = 1 must still validate");
+        assert_eq!(cfg1.effective_lsa_min_interval_ms(), 1000);
+
+        let v041_ttl3 = r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+lsa_ttl_s = 3
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.0.0.1"
+remote_addr = "10.0.0.2"
+configured_mtu = 1420
+capacity_mbps = 100.0
+"#;
+        let cfg2 = AgentConfig::from_toml_str(v041_ttl3)
+            .expect("v0.4.1 config with lsa_ttl_s = 3 must still validate");
+        assert_eq!(cfg2.effective_lsa_min_interval_ms(), 1000);
+
+        // Explicit out-of-range user value must still be rejected.
+        let bad_explicit = format!("lsa_min_interval_ms = 2000\n{v041_refresh1}");
+        assert!(AgentConfig::from_toml_str(&bad_explicit).is_err());
     }
 }

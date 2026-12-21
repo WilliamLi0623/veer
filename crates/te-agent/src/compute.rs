@@ -134,11 +134,15 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             // independent 4-timestamp RTT, lift both directions symmetrically to >= 0.05 ms RTT.
             // This preserves directional asymmetry (d_uv - d_vu) and leaves real < -1 ms cycles intact.
             let mut base_delay_ms = e.delay_ms;
-            if !sol.negative_cycle_detected && e.indep_rtt_ms.is_some_and(|r| r > 0.0) {
+            if !sol.negative_cycle_detected {
                 if let Some(rev) = sol.edges.get(&EdgeKey::new(k.dst, k.src)) {
-                    let pair_sum = e.delay_ms + rev.delay_ms;
-                    if (-1.0..0.05).contains(&pair_sum) {
-                        base_delay_ms += (0.05 - pair_sum) * 0.5;
+                    let has_pos_indep = e.indep_rtt_ms.is_some_and(|r| r > 0.0)
+                        || rev.indep_rtt_ms.is_some_and(|r| r > 0.0);
+                    if has_pos_indep {
+                        let pair_sum = e.delay_ms + rev.delay_ms;
+                        if (-1.0..0.05).contains(&pair_sum) {
+                            base_delay_ms += (0.05 - pair_sum) * 0.5;
+                        }
                     }
                 }
             }

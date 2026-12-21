@@ -1154,7 +1154,7 @@ pub(crate) fn run_agent(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
-        .max_blocking_threads(1)
+        .max_blocking_threads(2)
         .build()
         .map_err(|e| format!("tokio init failed: {e}"))?;
 
@@ -1266,10 +1266,14 @@ pub(crate) fn run_agent(
             .lsa_full_refresh_s
             .min((cfg.probe.lsa_ttl_s / 2).max(1))
             .saturating_mul(1000);
-        let mut lsa_limiter =
-            te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, effective_lsa_refresh_ms);
-        let mut edge_tx_limiter =
-            te_common::OriginationLimiter::new(cfg.lsa_min_interval_ms, effective_lsa_refresh_ms);
+        let mut lsa_limiter = te_common::OriginationLimiter::new(
+            cfg.effective_lsa_min_interval_ms(),
+            effective_lsa_refresh_ms,
+        );
+        let mut edge_tx_limiter = te_common::OriginationLimiter::new(
+            cfg.effective_lsa_min_interval_ms(),
+            effective_lsa_refresh_ms,
+        );
         for adj in &cfg.probe.adjacencies {
             node_names.insert(adj.peer_id, adj.peer_name.clone());
             adj_map.insert(adj.peer_id, adj.clone());
