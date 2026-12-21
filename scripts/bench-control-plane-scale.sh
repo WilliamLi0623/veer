@@ -580,30 +580,88 @@ PY
   sleep "$warm_s"
 
   # -------------------------------------------------------------------------
+  # Phase-locked snapshot helper: waits for each node's `te_heartbeat_unix_ms`
+  # edge (new `sec_tick` publish) in parallel and immediately reads netdev
+  # counters within < 5 ms so G2 never suffers up to 1.0 s sec_tick phase skew.
+  # -------------------------------------------------------------------------
+  snapshot_phase() {
+    local phase="$1"
+    python3 - "$phase" "$n" "$topo" "$cdir" <<'PY'
+import concurrent.futures, json, re, subprocess, sys, time, urllib.request
+
+phase, n, topo, cdir = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+hb_re = re.compile(r'^te_heartbeat_unix_ms\s+(\d+)', re.M)
+
+def read_hb(prom_txt: str) -> int:
+    m = hb_re.search(prom_txt)
+    return int(m.group(1)) if m else 0
+
+def read_netdev(i: int):
+    ns = f"srv6-lab-sc-n{i}"
+    raw = subprocess.check_output(["ip", "-n", ns, "-s", "-j", "link", "show"], text=True)
+    devs = json.loads(raw)
+    if topo in ("hub", "cut"):
+        d = next(x for x in devs if x["ifname"] == "lab0")
+        s = d["stats64"]
+        return (s["tx"]["bytes"], s["tx"]["packets"], s["rx"]["bytes"], s["rx"]["packets"], 0, 0)
+    elif topo == "per-pair":
+        tb = tp = rb = rp = 0
+        for d in devs:
+            if d["ifname"].startswith("pt"):
+                s = d["stats64"]
+                tb += s["tx"]["bytes"]; tp += s["tx"]["packets"]
+                rb += s["rx"]["bytes"]; rp += s["rx"]["packets"]
+        return (tb, tp, rb, rp, 0, 0)
+    else:
+        tb = tp = rb = rp = ob = op = 0
+        for d in devs:
+            if d["ifname"].startswith("wgn"):
+                s = d["stats64"]
+                tb += s["tx"]["bytes"]; tp += s["tx"]["packets"]
+                rb += s["rx"]["bytes"]; rp += s["rx"]["packets"]
+            elif d["ifname"] == "u0":
+                s = d["stats64"]
+                ob = s["tx"]["bytes"]; op = s["tx"]["packets"]
+        return (tb, tp, rb, rp, ob, op)
+
+def snap_node(i: int):
+    url_m = f"http://127.0.0.1:{19300 + i}/metrics"
+    url_g = f"http://127.0.0.1:{19300 + i}/v1/graph"
+    prom = urllib.request.urlopen(url_m, timeout=2).read().decode("utf-8")
+    hb0 = read_hb(prom)
+    deadline = time.monotonic() + 1.3
+    while time.monotonic() < deadline:
+        time.sleep(0.015)
+        cand = urllib.request.urlopen(url_m, timeout=2).read().decode("utf-8")
+        hb1 = read_hb(cand)
+        if hb1 > hb0:
+            prom = cand
+            break
+    stats = read_netdev(i)
+    graph = urllib.request.urlopen(url_g, timeout=2).read()
+    with open(f"{cdir}/raw/{phase}_n{i}.prom", "w", encoding="utf-8") as f:
+        f.write(prom)
+    with open(f"{cdir}/raw/{phase}_n{i}.graph.json", "wb") as f:
+        f.write(graph)
+    return (i, stats)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(n, 16)) as ex:
+    rows = sorted(ex.map(snap_node, range(1, n + 1)), key=lambda x: x[0])
+
+with open(f"{cdir}/netdev.csv", "a", encoding="utf-8") as f:
+    for i, (tb, tp, rb, rp, ob, op) in rows:
+        f.write(f"{phase},{i},{tb},{tp},{rb},{rp},{ob},{op}\n")
+PY
+  }
+
+  # -------------------------------------------------------------------------
   # Snapshot t0
   # -------------------------------------------------------------------------
-  local t0_ms
-  t0_ms="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
   echo "phase,node,tx_bytes,tx_packets,rx_bytes,rx_packets,outer_tx_bytes,outer_tx_packets" > "${cdir}/netdev.csv"
   echo "elapsed_s,node,vmrss_kib,vmhwm_kib,open_fds,sec_tick_total_us,sec_tick_max60_us" > "${cdir}/rss.csv"
-
-  for i in $(seq 1 "$n"); do
-    local ns="srv6-lab-sc-n${i}"
-    local stats outer_stats
-    if [[ "$topo" == "hub" || "$topo" == "cut" ]]; then
-      stats="$(read_link_stats_json "$ns" lab0)"
-      outer_stats="0,0"
-    elif [[ "$topo" == "per-pair" ]]; then
-      stats="$(sum_all_ifaces_stats "$ns" "pt")"
-      outer_stats="0,0"
-    else
-      stats="$(sum_all_ifaces_stats "$ns" "wgn")"
-      outer_stats="$(read_link_stats_json "$ns" u0 | cut -d, -f1-2)"
-    fi
-    echo "t0,${i},${stats},${outer_stats}" >> "${cdir}/netdev.csv"
-    curl -sf --max-time 2 "http://127.0.0.1:$((19300 + i))/metrics" > "${cdir}/raw/t0_n${i}.prom"
-    curl -sf --max-time 2 "http://127.0.0.1:$((19300 + i))/v1/graph" > "${cdir}/raw/t0_n${i}.graph.json"
-  done
+  snapshot_phase t0
+  local t0_ms
+  t0_ms="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
 
   # -------------------------------------------------------------------------
   # Measurement window (regular sampling OR asymmetric cut test for C-* cells)
@@ -686,26 +744,12 @@ PY
   # -------------------------------------------------------------------------
   # Snapshot t1 + Gate G11 (zero proto 199 writes in Observe mode)
   # -------------------------------------------------------------------------
+  snapshot_phase t1
   local t1_ms
   t1_ms="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
   local proto199_writes=0
   for i in $(seq 1 "$n"); do
     local ns="srv6-lab-sc-n${i}"
-    local stats outer_stats
-    if [[ "$topo" == "hub" || "$topo" == "cut" ]]; then
-      stats="$(read_link_stats_json "$ns" lab0)"
-      outer_stats="0,0"
-    elif [[ "$topo" == "per-pair" ]]; then
-      stats="$(sum_all_ifaces_stats "$ns" "pt")"
-      outer_stats="0,0"
-    else
-      stats="$(sum_all_ifaces_stats "$ns" "wgn")"
-      outer_stats="$(read_link_stats_json "$ns" u0 | cut -d, -f1-2)"
-    fi
-    echo "t1,${i},${stats},${outer_stats}" >> "${cdir}/netdev.csv"
-    curl -sf --max-time 2 "http://127.0.0.1:$((19300 + i))/metrics" > "${cdir}/raw/t1_n${i}.prom"
-    curl -sf --max-time 2 "http://127.0.0.1:$((19300 + i))/v1/graph" > "${cdir}/raw/t1_n${i}.graph.json"
-
     local pid="${PIDS[$((i - 1))]}"
     local rss_kib hwm_kib fds
     rss_kib="$(awk '/^VmRSS:/{print $2}' "/proc/${pid}/status" 2>/dev/null || echo 0)"

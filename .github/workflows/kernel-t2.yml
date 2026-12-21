@@ -140,23 +140,25 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: kernel-t2-latest
+          key: kernel-t2-scale-musl
           cache-all-crates: true
 
       - name: Install networking test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 nftables
+          sudo apt-get install -y --no-install-recommends iproute2 nftables musl-tools
 
-      - name: Build veerd and veerctl
+      - name: Build static musl veerd and veerctl
         run: |
           set -euo pipefail
-          cargo build --profile ci-fast --locked -p veerd -p veerctl
-          test -x target/ci-fast/veerd
-          test -x target/ci-fast/veerctl
+          cargo build --profile ci-fast --target x86_64-unknown-linux-musl --locked -p veerd -p veerctl
+          test -x target/x86_64-unknown-linux-musl/ci-fast/veerd
+          test -x target/x86_64-unknown-linux-musl/ci-fast/veerctl
 
       - name: Run control-plane scale smoke (S-N4, S-N10, C-N10 blind vs demand, G1-G11)
         run: |
@@ -165,10 +167,10 @@ jobs:
           sudo bash ./scripts/bench-control-plane-scale.sh \
             --mode ci-smoke \
             --warm-s 15 \
-            --measure-s 30 \
+            --measure-s 40 \
             --out /tmp/veer-scale-ci \
-            --veerd "$PWD/target/ci-fast/veerd" \
-            --veerctl "$PWD/target/ci-fast/veerctl" \
+            --veerd "$PWD/target/x86_64-unknown-linux-musl/ci-fast/veerd" \
+            --veerctl "$PWD/target/x86_64-unknown-linux-musl/ci-fast/veerctl" \
             --host-tag github-hosted-latest
           sudo rm -rf /tmp/veer-scale-ci
 

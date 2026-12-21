@@ -93,8 +93,8 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
                 tick_totals.append(tt)
 
     # Parse per-node Prometheus deltas
-    app_inner_bytes_per_node = []
-    netdev_inner_bytes_per_node = []
+    app_inner_bps_per_node = []
+    netdev_inner_bps_per_node = []
     probe_inner_bps_nodes = []
     lsa_inner_bps_nodes = []
     lsa_relay_bps_nodes = []
@@ -114,6 +114,9 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         p1_txt = (cdir / "raw" / f"t1_n{i}.prom").read_text()
         m0 = parse_prom(p0_txt)
         m1 = parse_prom(p1_txt)
+        hb0 = sum_metric(m0, "te_heartbeat_unix_ms")
+        hb1 = sum_metric(m1, "te_heartbeat_unix_ms")
+        node_dur = (hb1 - hb0) / 1000.0 if (hb1 > hb0 and (hb1 - hb0) >= 1000.0) else dur
         if i == 1:
             prom_series_n1 = sum(1 for ln in p1_txt.splitlines() if ln and not ln.startswith("#"))
 
@@ -127,13 +130,13 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         tx_b = sum_metric(m1, "te_control_tx_bytes_total") - sum_metric(m0, "te_control_tx_bytes_total")
         tx_p = sum_metric(m1, "te_control_tx_packets_total") - sum_metric(m0, "te_control_tx_packets_total")
         app_inner_b = tx_b + 28.0 * tx_p
-        app_inner_bytes_per_node.append(app_inner_b)
+        app_inner_bps_per_node.append(app_inner_b * 8.0 / node_dur)
 
         nd_tx_b = t1_net[i]["tx_bytes"] - t0_net[i]["tx_bytes"]
         nd_tx_p = t1_net[i]["tx_packets"] - t0_net[i]["tx_packets"]
         # Ethernet header is 14 B on veth (hub/per-pair); WireGuard devices are pure L3 (0 B L2 hdr).
         l2_hdr = 0 if topo == "wireguard" else 14
-        netdev_inner_bytes_per_node.append(max(0.0, nd_tx_b - l2_hdr * nd_tx_p))
+        netdev_inner_bps_per_node.append(max(0.0, nd_tx_b - l2_hdr * nd_tx_p) * 8.0 / node_dur)
 
         if topo == "wireguard":
             out_b = t1_net[i]["outer_tx_bytes"] - t0_net[i]["outer_tx_bytes"]
@@ -150,18 +153,18 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
 
         pb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="probe"')
         pp = sum_metric(m1, "te_control_tx_packets_total", 'kind="probe"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="probe"')
-        probe_inner_bps_nodes.append((pb + 28.0 * pp) * 8.0 / dur)
+        probe_inner_bps_nodes.append((pb + 28.0 * pp) * 8.0 / node_dur)
 
         lb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa"')
         lp = sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa"')
-        lsa_inner_bps_nodes.append((lb + 28.0 * lp) * 8.0 / dur)
+        lsa_inner_bps_nodes.append((lb + 28.0 * lp) * 8.0 / node_dur)
 
         lrb = sum_metric(m1, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"')
         lrp = sum_metric(m1, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"') - sum_metric(m0, "te_control_tx_packets_total", 'kind="edge_lsa",path="relay"')
-        lsa_relay_bps_nodes.append((lrb + 28.0 * lrp) * 8.0 / dur)
+        lsa_relay_bps_nodes.append((lrb + 28.0 * lrp) * 8.0 / node_dur)
 
         lo = sum_metric(m1, "te_lsa_originations_total", 'kind="edge_lsa"') - sum_metric(m0, "te_lsa_originations_total", 'kind="edge_lsa"')
-        lsa_orig_hz_nodes.append(lo / dur)
+        lsa_orig_hz_nodes.append(lo / node_dur)
 
         rx_drops_total += int(sum_metric(m1, "te_rx_channel_drops_total") - sum_metric(m0, "te_rx_channel_drops_total"))
         cap_rejects_total += int(sum_metric(m1, "te_flood_db_rejects_total", 'reason="capacity"'))
@@ -171,8 +174,8 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         et_ent = int(sum_metric(m1, "te_flood_db_entries", 'db="edge_transport"'))
         edge_tx_entries_min = et_ent if edge_tx_entries_min is None else min(edge_tx_entries_min, et_ent)
 
-    mean_app_inner_bps = (sum(app_inner_bytes_per_node) / n) * 8.0 / dur
-    mean_netdev_inner_bps = (sum(netdev_inner_bytes_per_node) / n) * 8.0 / dur
+    mean_app_inner_bps = sum(app_inner_bps_per_node) / n
+    mean_netdev_inner_bps = sum(netdev_inner_bps_per_node) / n
     mean_probe_inner_bps = sum(probe_inner_bps_nodes) / n
     mean_lsa_inner_bps = sum(lsa_inner_bps_nodes) / n
     mean_lsa_relay_bps = sum(lsa_relay_bps_nodes) / n
