@@ -8,23 +8,33 @@ use crate::wg_nat::WgNatRuntime;
 use std::collections::BTreeMap;
 use std::path::Path;
 use veer_common::{
-    decode_packet_with_cache, decode_v3_legacy_payload, decrement_v3_ttl_in_place,
-    parse_hex_32, verify_v3_flooded_frame, verify_v3_p2p_frame, wrap_v2_wire_as_v3_flooded,
-    wrap_v2_wire_as_v3_p2p, ActiveWireEpoch, AgentConfig, IdentityMode, IdentityVerifyCounters,
-    MeshRegistry, MsgType, NodeId, NodeIdentity, NodeKeyCache, OriginVerifyLimiter, Packet,
-    V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode,
-    WireError, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
+    decode_csnp_payload, decode_metric_lsa_payload, decode_packet_with_cache,
+    decode_structure_ack_payload, decode_structure_lsa_payload, decode_v3_legacy_payload,
+    decrement_v3_ttl_in_place, default_ua_sid, encode_v3_csnp, encode_v3_metric_lsa,
+    encode_v3_structure_ack, encode_v3_structure_lsa, parse_hex_32, running_kernel_release,
+    stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame, verify_v3_p2p_frame,
+    wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p, ActiveWireEpoch, AgentConfig, CsnpPacket,
+    EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, MeshRegistry, MetricAdjEntry,
+    MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache, OriginVerifyLimiter, Packet,
+    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
+    StructureTransportEntry, V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController,
+    WireEpochMode, WireError, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT,
+    CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
 use veer_probe::lsa::LsaDb;
 
 pub(crate) enum RxDecodeOutcome {
     Ok { pkt: Packet, is_v3: bool },
+    StructureLsa(StructureLsaPacket),
+    MetricLsa(MetricLsaPacket),
+    Csnp(CsnpPacket),
+    StructureAck(StructureAckPacket),
     DuplicateV3,
     Rejected,
 }
 
 /// Manages local node identity keys, verified mesh registry, per-origin verify rate limiter,
-/// dedup-before-verify tracking, and E3 wire-epoch state.
+/// dedup-before-verify tracking, E3 wire-epoch state, and Regime A reliable Structure/Metric state.
 pub(crate) struct IdentityRuntime {
     pub(crate) mode: IdentityMode,
     pub(crate) wire_epoch_cfg: WireEpochMode,
@@ -34,8 +44,20 @@ pub(crate) struct IdentityRuntime {
     pub(crate) verify_limiter: OriginVerifyLimiter,
     pub(crate) counters: IdentityVerifyCounters,
     pub(crate) epoch_ctl: WireEpochController,
+    pub(crate) structure_db: StructureDb,
+    pub(crate) stage0_mc_verified: bool,
+    pub(crate) usid_max_containers: u8,
+    structure_seq: u32,
+    metric_seq: u32,
+    p2p_ctl_seq: u32,
+    last_structure_tx_s: u64,
+    last_metric_tx_s: u64,
+    last_csnp_tx_s: u64,
+    last_structure_hash: [u8; 32],
+    last_baseline_sample: BTreeMap<NodeId, (i64, u64)>,
+    last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
     /// Fallback `(msg_type, origin, subkey) -> (boot_epoch, highest_seq)` dedup table for
-    /// non-EdgeLsa flooded v3 frames (`EdgeAttr`, `EdgeTransport`, `EndpointObserve`, `PunchCoord`).
+    /// non-EdgeLsa flooded v3 frames (`EdgeAttr`, `EdgeTransport`, `EndpointObserve`, `PunchCoord`, `MetricLsa`).
     v3_flood_seen: BTreeMap<(u8, NodeId, u16), (u64, u32)>,
 }
 
@@ -50,6 +72,18 @@ impl IdentityRuntime {
             verify_limiter: OriginVerifyLimiter::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::default(),
+            structure_db: StructureDb::new(300, 256),
+            stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
+            usid_max_containers: 1,
+            structure_seq: 0,
+            metric_seq: 0,
+            p2p_ctl_seq: 0,
+            last_structure_tx_s: 0,
+            last_metric_tx_s: 0,
+            last_csnp_tx_s: 0,
+            last_structure_hash: [0u8; 32],
+            last_baseline_sample: BTreeMap::new(),
+            last_sent_metric: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
     }
@@ -57,13 +91,17 @@ impl IdentityRuntime {
     pub(crate) fn load_from_config(cfg: &AgentConfig) -> Result<Self, String> {
         let ic = &cfg.identity;
         if ic.mode == IdentityMode::Off {
-            return Ok(Self::disabled(cfg.probe.node_id));
+            let mut rt = Self::disabled(cfg.probe.node_id);
+            rt.usid_max_containers = cfg.usid_max_containers;
+            return Ok(rt);
         }
         let admin_pk = parse_hex_32(&ic.mesh_admin_pk)?;
         let node_id = NodeIdentity::load_seed_file(Path::new(&ic.node_key_path))?;
         let mesh_reg = MeshRegistry::from_file(Path::new(&ic.registry_path))?;
         let verified = VerifiedRegistry::build(&mesh_reg, &admin_pk, cfg.probe.node_id, &node_id)?;
         let hold_s = cfg.probe.lsa_ttl_s.saturating_mul(3).max(1);
+        let max_orig = cfg.probe.max_nodes.map(usize::from).unwrap_or(256).clamp(2, 1024);
+        let struct_ttl = cfg.structure_refresh_s.saturating_mul(3).max(90);
         Ok(Self {
             mode: ic.mode,
             wire_epoch_cfg: ic.wire_epoch,
@@ -73,6 +111,18 @@ impl IdentityRuntime {
             verify_limiter: OriginVerifyLimiter::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::new(hold_s),
+            structure_db: StructureDb::new(struct_ttl, max_orig),
+            stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
+            usid_max_containers: cfg.usid_max_containers,
+            structure_seq: 0,
+            metric_seq: 0,
+            p2p_ctl_seq: 0,
+            last_structure_tx_s: 0,
+            last_metric_tx_s: 0,
+            last_csnp_tx_s: 0,
+            last_structure_hash: [0u8; 32],
+            last_baseline_sample: BTreeMap::new(),
+            last_sent_metric: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         })
     }
@@ -101,14 +151,280 @@ impl IdentityRuntime {
         }
     }
 
-    /// Returns the frozen 16-bit `caps16` for v3 frames.
+    /// Returns the frozen 16-bit `caps16` for v3 frames (`A4`, `A6`, `A7`; DX2 & DYN_FLOOD stay 0).
     #[inline]
     pub(crate) fn local_caps16(&self, base_caps: u8) -> u16 {
         let mut c = base_caps as u16;
         if self.is_v3_ready() {
-            c |= CAP16_V3;
+            c |= CAP16_V3 | CAP16_UA_ADVERT | CAP16_FAD_SEMANTICS_2;
+            if self.usid_max_containers >= 2 && self.stage0_mc_verified {
+                c |= CAP16_MULTI_CONTAINER;
+            }
         }
         c
+    }
+
+    /// Returns `true` iff active wire epoch is `V3` and every node in `nodes` (including local)
+    /// advertises all bits in `cap_mask` via live `StructureLsa`s (`A4`/`A6`).
+    pub(crate) fn all_nodes_support_caps16(
+        &self,
+        nodes: &[NodeId],
+        base_caps: u8,
+        cap_mask: u16,
+    ) -> bool {
+        if self.active_epoch() != ActiveWireEpoch::V3 {
+            return false;
+        }
+        self.structure_db.all_nodes_advertise_caps16(
+            nodes,
+            self.my_id,
+            self.local_caps16(base_caps),
+            cap_mask,
+        )
+    }
+
+    /// Builds a signed `veer/v3` `StructureLsa` (`MsgType 10`, `A3`/`A7`) when structural state
+    /// (adjacencies, uA slots, transports, caps16, attr_gen16, verified MTU) changed or
+    /// `cfg.structure_refresh_s` elapsed. Stores local copy in `structure_db` for CSNP repair.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_build_structure_lsa(
+        &mut self,
+        cfg: &AgentConfig,
+        local_entries: &[EdgeLsaEntry],
+        mtu_states: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::mtu::MtuState>,
+        down_tx_ifaces: &std::collections::BTreeSet<(NodeId, veer_common::TransportId)>,
+        attr_gen16: u16,
+        ttl: u8,
+        boot_epoch: u64,
+        base_caps: u8,
+        mono_s: u64,
+        now_raw_ns: i64,
+    ) -> Option<(StructureLsaPacket, Vec<u8>)> {
+        if self.active_epoch() != ActiveWireEpoch::V3 {
+            return None;
+        }
+        let id = self.node_identity.as_ref()?;
+        let caps16 = self.local_caps16(base_caps);
+        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(32));
+        for adj in cfg.probe.adjacencies.iter().take(32) {
+            let lsa_e = local_entries.iter().find(|e| e.peer_id == adj.peer_id);
+            let flags = lsa_e.map(|e| e.flags as u8).unwrap_or(0);
+            let eff_mtu = lsa_e.map(|e| e.effective_mtu).unwrap_or(adj.configured_mtu);
+            let cap_x10 = lsa_e
+                .map(|e| u32::from(e.capacity_mbps_x10))
+                .unwrap_or((adj.capacity_mbps * 10.0).round() as u32);
+            let transports = adj
+                .resolved_transports()
+                .into_iter()
+                .map(|tx| {
+                    let key = (adj.peer_id, tx.id);
+                    let st = mtu_states.get(&key);
+                    let mut tflags = 0u8;
+                    if down_tx_ifaces.contains(&key) {
+                        tflags |= veer_common::EDGE_TX_FLAG_DOWN as u8;
+                    }
+                    if st.is_some_and(|m| m.verified) {
+                        tflags |= veer_common::EDGE_TX_FLAG_MTU_VERIFIED as u8;
+                    }
+                    StructureTransportEntry {
+                        tx_id: tx.id,
+                        flags: tflags,
+                        effective_mtu: st.map(|m| m.effective_mtu).unwrap_or(1280),
+                    }
+                })
+                .collect();
+            entries.push(StructureAdjEntry {
+                peer_id: adj.peer_id,
+                ua_sid: default_ua_sid(adj.peer_id),
+                flags,
+                effective_mtu: eff_mtu,
+                capacity_mbps_x10: cap_x10,
+                transports,
+            });
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(&caps16.to_be_bytes());
+        h.update(&attr_gen16.to_be_bytes());
+        for e in &entries {
+            h.update(&e.peer_id.get().to_be_bytes());
+            h.update(&e.ua_sid.to_be_bytes());
+            h.update(&[e.flags]);
+            h.update(&e.effective_mtu.to_be_bytes());
+            h.update(&e.capacity_mbps_x10.to_be_bytes());
+            for t in &e.transports {
+                h.update(&[t.tx_id.get(), t.flags]);
+                h.update(&t.effective_mtu.to_be_bytes());
+            }
+        }
+        let digest = *h.finalize().as_bytes();
+        let due_refresh = self.last_structure_tx_s == 0
+            || mono_s.saturating_sub(self.last_structure_tx_s) >= cfg.structure_refresh_s;
+        if !due_refresh && digest == self.last_structure_hash {
+            return None;
+        }
+        self.structure_seq = self.structure_seq.wrapping_add(1).max(1);
+        let pkt = StructureLsaPacket {
+            origin: self.my_id,
+            ttl,
+            boot_epoch,
+            seq: self.structure_seq,
+            caps16,
+            attr_gen16,
+            entries,
+        };
+        let wire = encode_v3_structure_lsa(&pkt, id).ok()?;
+        self.last_structure_tx_s = mono_s;
+        self.last_structure_hash = digest;
+        self.structure_db.accept(pkt.clone(), wire.clone(), now_raw_ns);
+        Some((pkt, wire))
+    }
+
+    /// Builds a signed `veer/v3` `MetricLsa` (`MsgType 11`, `A2`) with linear baseline drift slope
+    /// (`baseline_slope_ns_per_s`). Re-advertises only when `|actual - predicted|` reaches the
+    /// significance threshold, link/loss state shifts, or `cfg.metric_refresh_s` elapses.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_build_metric_lsa(
+        &mut self,
+        cfg: &AgentConfig,
+        local_entries: &[EdgeLsaEntry],
+        ttl: u8,
+        boot_epoch: u64,
+        base_caps: u8,
+        mono_s: u64,
+    ) -> Option<Vec<u8>> {
+        if self.active_epoch() != ActiveWireEpoch::V3 || local_entries.is_empty() {
+            return None;
+        }
+        let id = self.node_identity.as_ref()?;
+        let caps16 = self.local_caps16(base_caps);
+        let due_refresh = self.last_metric_tx_s == 0
+            || mono_s.saturating_sub(self.last_metric_tx_s) >= cfg.metric_refresh_s;
+        let mut significant = due_refresh;
+        let mut entries = Vec::with_capacity(local_entries.len().min(16));
+        for e in local_entries.iter().take(16) {
+            let slope = if let Some(&(prev_b, prev_s)) = self.last_baseline_sample.get(&e.peer_id) {
+                let dt = mono_s.saturating_sub(prev_s);
+                if dt >= 5 {
+                    let delta = e.baseline_offset_ns as i128 - prev_b as i128;
+                    (delta / (dt as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.last_baseline_sample
+                .insert(e.peer_id, (e.baseline_offset_ns, mono_s));
+            let m = MetricAdjEntry {
+                peer_id: e.peer_id,
+                flags: e.flags as u8,
+                peer_epoch: e.peer_epoch,
+                raw_offset_ns: e.raw_offset_ns,
+                baseline_offset_ns: e.baseline_offset_ns,
+                baseline_slope_ns_per_s: slope,
+                p95_offset_ns: e.p95_offset_ns,
+                jitter_us: e.jitter_us,
+                loss_long_ppm: e.loss_long_ppm,
+                loss_short_ppm: e.loss_short_ppm,
+                residual_mbps_x10: u32::from(e.residual_mbps_x10),
+                indep_rtt_us: e.indep_rtt_us,
+            };
+            if !significant {
+                match self.last_sent_metric.get(&e.peer_id) {
+                    None => significant = true,
+                    Some(&(prev, sent_s)) => {
+                        let dt = mono_s.saturating_sub(sent_s) as i64;
+                        if prev.flags != m.flags
+                            || prev.exceeds_metric_significance(m.baseline_offset_ns, dt)
+                            || (m.loss_short_ppm as i64 - prev.loss_short_ppm as i64).abs() >= 10_000
+                        {
+                            significant = true;
+                        }
+                    }
+                }
+            }
+            entries.push(m);
+        }
+        if !significant {
+            return None;
+        }
+        self.metric_seq = self.metric_seq.wrapping_add(1).max(1);
+        let pkt = MetricLsaPacket {
+            origin: self.my_id,
+            ttl,
+            boot_epoch,
+            seq: self.metric_seq,
+            entries: entries.clone(),
+        };
+        let wire = encode_v3_metric_lsa(&pkt, caps16, id).ok()?;
+        self.last_metric_tx_s = mono_s;
+        for m in entries {
+            self.last_sent_metric.insert(m.peer_id, (m, mono_s));
+        }
+        Some(wire)
+    }
+
+    /// Encodes a per-hop pair-MAC `StructureAck` (`MsgType 13`, `A3`) to `peer_id`.
+    pub(crate) fn build_structure_ack_wire(
+        &mut self,
+        peer_id: NodeId,
+        boot_epoch: u64,
+        acked_origin: NodeId,
+        acked_boot_epoch: u64,
+        acked_seq: u32,
+        base_caps: u8,
+    ) -> Option<Vec<u8>> {
+        let pair_key = self.registry.as_ref()?.pair_mac_key(peer_id)?;
+        self.p2p_ctl_seq = self.p2p_ctl_seq.wrapping_add(1).max(1);
+        let pkt = StructureAckPacket {
+            src: self.my_id,
+            dst: peer_id,
+            boot_epoch,
+            seq: self.p2p_ctl_seq,
+            acked_origin,
+            acked_boot_epoch,
+            acked_seq,
+        };
+        encode_v3_structure_ack(&pkt, self.local_caps16(base_caps), &pair_key).ok()
+    }
+
+    /// Builds periodic (every 30 s) per-adjacency pair-MAC `Csnp` summary frames (`MsgType 12`, `A3`).
+    pub(crate) fn maybe_build_periodic_csnps(
+        &mut self,
+        peers: &[NodeId],
+        boot_epoch: u64,
+        base_caps: u8,
+        mono_s: u64,
+    ) -> Vec<(NodeId, Vec<u8>)> {
+        if self.active_epoch() != ActiveWireEpoch::V3 || self.structure_db.is_empty() {
+            return Vec::new();
+        }
+        if self.last_csnp_tx_s != 0 && mono_s.saturating_sub(self.last_csnp_tx_s) < 30 {
+            return Vec::new();
+        }
+        self.last_csnp_tx_s = mono_s;
+        let caps16 = self.local_caps16(base_caps);
+        let mut out = Vec::new();
+        let Some(ref reg) = self.registry else {
+            return out;
+        };
+        for &peer_id in peers {
+            let Some(pair_key) = reg.pair_mac_key(peer_id) else {
+                continue;
+            };
+            let packets = self.structure_db.build_csnp_packets(
+                self.my_id,
+                peer_id,
+                boot_epoch,
+                &mut self.p2p_ctl_seq,
+            );
+            for pkt in packets {
+                if let Ok(wire) = encode_v3_csnp(&pkt, caps16, &pair_key) {
+                    out.push((peer_id, wire));
+                }
+            }
+        }
+        out
     }
 
     /// Advances E3 single-epoch negotiation once per second based on live `LsaDb` origins.
@@ -268,6 +584,7 @@ impl IdentityRuntime {
                     _ => 0,
                 };
                 let seen_map = &self.v3_flood_seen;
+                let sdb = &self.structure_db;
                 let res = verify_v3_flooded_frame(
                     data,
                     reg,
@@ -288,14 +605,38 @@ impl IdentityRuntime {
                             hdr.boot_epoch,
                             hdr.seq as u64,
                         ),
+                        MsgType::StructureLsa => sdb.would_reject_stale_or_dup(
+                            hdr.node_id,
+                            hdr.boot_epoch,
+                            hdr.seq,
+                        ),
                         _ => seen_map
                             .get(&(hdr.msg_type as u8, hdr.node_id, subkey))
                             .is_some_and(|&(ep, sq)| (hdr.boot_epoch, hdr.seq) <= (ep, sq)),
                     },
                 );
                 match res {
-                    V3FloodVerifyResult::Accepted { hdr, payload } => {
-                        match decode_v3_legacy_payload(&hdr, payload) {
+                    V3FloodVerifyResult::Accepted { hdr, payload } => match hdr.msg_type {
+                        MsgType::StructureLsa => match decode_structure_lsa_payload(&hdr, payload) {
+                            Ok(pkt) => RxDecodeOutcome::StructureLsa(pkt),
+                            Err(_) => RxDecodeOutcome::Rejected,
+                        },
+                        MsgType::MetricLsa => match decode_metric_lsa_payload(&hdr, payload) {
+                            Ok(pkt) => {
+                                if self.v3_flood_seen.len() < 8192
+                                    || self.v3_flood_seen.contains_key(&(hdr.msg_type as u8, hdr.node_id, 0))
+                                {
+                                    self.v3_flood_seen.insert(
+                                        (hdr.msg_type as u8, hdr.node_id, 0),
+                                        (hdr.boot_epoch, hdr.seq),
+                                    );
+                                }
+                                RxDecodeOutcome::MetricLsa(pkt)
+                            }
+                            Err(_) => RxDecodeOutcome::Rejected,
+                        },
+                        MsgType::DynFloodTopo => RxDecodeOutcome::DuplicateV3, // reserved v0.8
+                        _ => match decode_v3_legacy_payload(&hdr, payload) {
                             Ok(pkt) => {
                                 if !matches!(hdr.msg_type, MsgType::EdgeLsa | MsgType::FlexAlgo)
                                     && (self.v3_flood_seen.len() < 8192
@@ -311,16 +652,26 @@ impl IdentityRuntime {
                                 RxDecodeOutcome::Ok { pkt, is_v3: true }
                             }
                             Err(_) => RxDecodeOutcome::Rejected,
-                        }
-                    }
+                        },
+                    },
                     V3FloodVerifyResult::Duplicate => RxDecodeOutcome::DuplicateV3,
                     _ => RxDecodeOutcome::Rejected,
                 }
             } else {
                 match verify_v3_p2p_frame(data, reg, &mut self.counters) {
-                    Ok((hdr, payload)) => match decode_v3_legacy_payload(&hdr, payload) {
-                        Ok(pkt) => RxDecodeOutcome::Ok { pkt, is_v3: true },
-                        Err(_) => RxDecodeOutcome::Rejected,
+                    Ok((hdr, payload)) => match hdr.msg_type {
+                        MsgType::Csnp => match decode_csnp_payload(&hdr, payload) {
+                            Ok(pkt) => RxDecodeOutcome::Csnp(pkt),
+                            Err(_) => RxDecodeOutcome::Rejected,
+                        },
+                        MsgType::StructureAck => match decode_structure_ack_payload(&hdr, payload) {
+                            Ok(pkt) => RxDecodeOutcome::StructureAck(pkt),
+                            Err(_) => RxDecodeOutcome::Rejected,
+                        },
+                        _ => match decode_v3_legacy_payload(&hdr, payload) {
+                            Ok(pkt) => RxDecodeOutcome::Ok { pkt, is_v3: true },
+                            Err(_) => RxDecodeOutcome::Rejected,
+                        },
                     },
                     Err(_) => RxDecodeOutcome::Rejected,
                 }
@@ -418,6 +769,18 @@ mod tests {
             verify_limiter: OriginVerifyLimiter::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::new(5),
+            structure_db: StructureDb::new(300, 64),
+            stage0_mc_verified: true,
+            usid_max_containers: 1,
+            structure_seq: 0,
+            metric_seq: 0,
+            p2p_ctl_seq: 0,
+            last_structure_tx_s: 0,
+            last_metric_tx_s: 0,
+            last_csnp_tx_s: 0,
+            last_structure_hash: [0u8; 32],
+            last_baseline_sample: BTreeMap::new(),
+            last_sent_metric: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
     }

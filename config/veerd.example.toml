@@ -41,6 +41,12 @@ max_hold_s = 600
 # mesh_admin_pk = ""              # 64-hex-char admin Ed25519 public key (required unless mode = "off")
 # wire_epoch = "auto"             # v2 | auto (auto upgrades to veer/v3 once all live origins advertise V3_READY for 3 * lsa_ttl_s)
 
+# Optional Regime A (veer/v3) scale & multi-container controls (safe defaults):
+# metric_refresh_s = 30           # MetricLsa full refresh interval (5..=300 s)
+# structure_refresh_s = 300       # StructureLsa full refresh interval (30..=3600 s)
+# pic_nexthops = false            # opt-in shared PIC seg6 nexthop objects (probed at startup in Apply mode)
+# usid_max_containers = 1         # 1 (default 5 hops) or 2 (up to 11 hops when Stage 0 verified & all path nodes advertise bit 5)
+
 [probe]
 node_id = 1
 node_name = "node-a"
@@ -49,7 +55,7 @@ probe_port = 52010
 probe_bind = "0.0.0.0"
 metrics_bind = "<NODE_MGMT_IP>:9186"
 psk_hex = "<64_HEX_CHAR_PSK>"
-# max_nodes = 64                  # optional 2..=256 (derives flood DB caps; unset => 256 origins, 8192 edge keys)
+# max_nodes = 64                  # optional 2..=1024 (> 256 requires [identity] mode != "off"; unset => 256 origins, 8192 edge keys)
 # flood_evict_after_s = 3600      # dead highest_seen silence eviction window (0 = legacy never evict)
 # probe_dscp = 48                 # control-plane UDP DSCP (0..=63, default 48 = CS6 + SO_PRIORITY=6; 0 disables)
 

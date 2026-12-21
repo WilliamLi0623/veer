@@ -640,6 +640,7 @@ mod tests {
             mpls_neighbors: BTreeMap::new(),
             mpls_adj_labels: BTreeMap::new(),
             mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
         };
         let mut planner = ShadowPlanner::new(&cfg);
         let g_init = mk_graph(20.0);
@@ -752,6 +753,7 @@ mod tests {
             mpls_neighbors: BTreeMap::new(),
             mpls_adj_labels: BTreeMap::new(),
             mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
         };
         let backend = create_backend(cfg.default_backend);
         let desired = compile_policy_route(
@@ -829,6 +831,7 @@ mod tests {
             mpls_neighbors: BTreeMap::new(),
             mpls_adj_labels: BTreeMap::new(),
             mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
         };
         let mut planner = ShadowPlanner::new(&cfg);
         let fa = &cfg.flex_algos[0];

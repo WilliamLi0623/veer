@@ -37,13 +37,18 @@ impl K1VerifyReport {
     }
 }
 
-/// Independent Floyd-Warshall oracle (`O(N^3)` — zero shared code with `flex_algo.rs`).
+/// Independent all-pairs oracle (zero shared code with `flex_algo.rs`):
+/// - For `N <= 300`: standalone `O(N^3)` Floyd-Warshall.
+/// - For `N > 300` (`A4`): standalone `N` Johnson-reweighted Dijkstras (`O(N * E log N)`).
 pub fn oracle_floyd_warshall(
     participants: &[NodeId],
     edges: &BTreeMap<(usize, usize), f64>,
     failure: Option<FailureTarget>,
 ) -> Vec<Vec<f64>> {
     let n = participants.len();
+    if n > 300 {
+        return oracle_n_dijkstras(participants, edges, failure);
+    }
     let mut d = vec![vec![f64::INFINITY; n]; n];
     for (i, row) in d.iter_mut().enumerate() {
         if failure.is_none_or(|f| !f.blocks_node(participants[i])) {
@@ -81,6 +86,95 @@ pub fn oracle_floyd_warshall(
         }
     }
     d
+}
+
+fn oracle_n_dijkstras(
+    participants: &[NodeId],
+    edges: &BTreeMap<(usize, usize), f64>,
+    failure: Option<FailureTarget>,
+) -> Vec<Vec<f64>> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+    #[derive(Clone, Copy)]
+    struct Item(f64, usize);
+    impl Eq for Item {}
+    impl PartialEq for Item {
+        fn eq(&self, o: &Self) -> bool {
+            self.1 == o.1 && self.0.to_bits() == o.0.to_bits()
+        }
+    }
+    impl Ord for Item {
+        fn cmp(&self, o: &Self) -> Ordering {
+            o.0.partial_cmp(&self.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| o.1.cmp(&self.1))
+        }
+    }
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+
+    let n = participants.len();
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for (&(u, v), &w) in edges {
+        if let Some(f) = failure {
+            if f.blocks_edge(participants[u], participants[v])
+                || f.blocks_node(participants[u])
+                || f.blocks_node(participants[v])
+            {
+                continue;
+            }
+        }
+        adj[u].push((v, w));
+    }
+    // Independent Bellman-Ford for reweighting potentials.
+    let mut h = vec![0.0f64; n];
+    for _ in 0..n {
+        let mut changed = false;
+        for u in 0..n {
+            for &(v, w) in &adj[u] {
+                if h[u] + w < h[v] - 1e-12 {
+                    h[v] = h[u] + w;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut all = vec![vec![f64::INFINITY; n]; n];
+    let mut heap = BinaryHeap::with_capacity(n);
+    for s in 0..n {
+        if failure.is_some_and(|f| f.blocks_node(participants[s])) {
+            continue;
+        }
+        let mut dr = vec![f64::INFINITY; n];
+        heap.clear();
+        dr[s] = 0.0;
+        heap.push(Item(0.0, s));
+        while let Some(Item(cost, u)) = heap.pop() {
+            if cost > dr[u] + 1e-12 {
+                continue;
+            }
+            for &(v, w) in &adj[u] {
+                let wr = (w + h[u] - h[v]).max(0.0);
+                let nd = cost + wr;
+                if nd < dr[v] - 1e-12 {
+                    dr[v] = nd;
+                    heap.push(Item(nd, v));
+                }
+            }
+        }
+        for v in 0..n {
+            if dr[v].is_finite() {
+                all[s][v] = dr[v] - h[s] + h[v];
+            }
+        }
+    }
+    all
 }
 
 fn oracle_ecmp_next_hops(

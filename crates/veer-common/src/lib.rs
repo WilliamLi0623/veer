@@ -6,6 +6,7 @@ pub mod limits;
 pub mod netns;
 pub mod origination;
 pub mod policy;
+pub mod regime_a;
 pub mod scale;
 pub mod sid_space;
 pub mod types;
@@ -35,6 +36,18 @@ pub use netns::{
 pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
     ObjectiveKind, PolicyRule, RelayMode, TeEvent,
+};
+pub use regime_a::{
+    decode_csnp_payload, decode_dyn_flood_topo_payload, decode_metric_lsa_payload,
+    decode_structure_ack_payload, decode_structure_lsa_payload, default_ua_sid,
+    encode_csnp_payload, encode_dyn_flood_topo_payload, encode_metric_lsa_payload,
+    encode_structure_ack_payload, encode_structure_lsa_payload, encode_v3_csnp,
+    encode_v3_dyn_flood_topo, encode_v3_metric_lsa, encode_v3_structure_ack,
+    encode_v3_structure_lsa, running_kernel_release, stage0_multi_container_verified_for_kernel,
+    CsnpEntry, CsnpPacket, DynFloodTopoPacket, MetricAdjEntry, MetricLsaPacket, StoredStructureLsa,
+    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
+    StructureTransportEntry, MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES, MAX_METRIC_ADJS,
+    MAX_STRUCTURE_ADJS,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,
