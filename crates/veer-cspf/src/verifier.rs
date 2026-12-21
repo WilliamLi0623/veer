@@ -4,7 +4,7 @@
 //! uses standalone Floyd-Warshall + brute-force `(node, remaining_segments)` SID packet walks
 //! under adversarial ECMP next-hop choices.
 
-use crate::flex_algo::{compute_flex_algo_table, FlexAlgoTable, FlexGraphInput};
+use crate::flex_algo::{compute_flex_algo_table_full, FlexAlgoTable, FlexGraphInput};
 use crate::tilfa::{compute_tilfa_repair, FailureTarget, RepairSegment, RepairStatus, TiLfaRepair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -303,7 +303,7 @@ fn has_cycle(n: usize, adj: &[Vec<usize>]) -> bool {
 
 /// Runs Checks 1–3 out-of-process (`te-rca` or property tests).
 pub fn verify_flex_algo_k1(fad: &FlexAlgoDef, input: &FlexGraphInput) -> K1VerifyReport {
-    let Some(table) = compute_flex_algo_table(fad, input) else {
+    let Some(table) = compute_flex_algo_table_full(fad, input) else {
         return K1VerifyReport {
             algo: fad.algo,
             participants: 0,
@@ -328,7 +328,7 @@ pub fn verify_flex_algo_k1(fad: &FlexAlgoDef, input: &FlexGraphInput) -> K1Verif
     let mut steady_state_ok = true;
     for u in 0..n {
         for d in 0..n {
-            let got = table.dist[u][d];
+            let got = table.dist_idx(u, d);
             let exp = pre_dist[u][d];
             if got.is_finite() != exp.is_finite() || (got.is_finite() && (got - exp).abs() > ORACLE_EPS) {
                 steady_state_ok = false;
@@ -573,8 +573,8 @@ mod tests {
                     let v = (ek.dst.get() - 1) as usize;
                     meta.quantized_delay_ms += psi[u] - psi[v];
                 }
-                let t1 = compute_flex_algo_table(&fad, &input).unwrap();
-                let t2 = compute_flex_algo_table(&fad, &shifted).unwrap();
+                let t1 = compute_flex_algo_table_full(&fad, &input).unwrap();
+                let t2 = compute_flex_algo_table_full(&fad, &shifted).unwrap();
                 assert_eq!(t1.next_hops, t2.next_hops, "seed={seed}: next-hops changed under gauge!");
                 for u in 0..n {
                     for d in 0..n {
@@ -637,7 +637,7 @@ mod tests {
                 rtt_ms: 20.0,
             });
         }
-        let table = compute_flex_algo_table(&fad, &input).unwrap();
+        let table = compute_flex_algo_table_full(&fad, &input).unwrap();
         assert!(table.used_rtt_fallback);
         assert!(table.min_cycle_weight >= fad.cycle_epsilon_ms);
     }
@@ -652,7 +652,7 @@ mod tests {
         for m in input.edges.values_mut() {
             m.loss_ratio = 0.0;
         }
-        let table = compute_flex_algo_table(&fad, &input).unwrap();
+        let table = compute_flex_algo_table_full(&fad, &input).unwrap();
         assert!(!table.used_rtt_fallback, "healthy zero-loss LogLoss graph must not fall back to RTT");
         assert!(table.min_cycle_weight >= fad.cycle_epsilon_ms);
     }
@@ -665,6 +665,6 @@ mod tests {
             exclude_any_affinity: 0x4,
             ..fad_local.clone()
         };
-        assert!(compute_flex_algo_table(&fad_diff, &input).is_none());
+        assert!(compute_flex_algo_table_full(&fad_diff, &input).is_none());
     }
 }

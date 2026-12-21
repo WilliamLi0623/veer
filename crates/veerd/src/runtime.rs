@@ -2837,8 +2837,8 @@ pub(crate) fn run_agent(
                         }
                     }
 
-                    // Refresh RelayView every sec_tick from latest expired LsaDb + last_sent_entries.
-                    relay_view.rebuild(cfg.probe.node_id, &last_sent_entries, &lsa_db);
+                    // Refresh RelayView on sec_tick only when LsaDb gen or local health changed (H9).
+                    relay_view.rebuild_if_changed(cfg.probe.node_id, &last_sent_entries, &lsa_db);
 
                     // v0.4.0 PR 2 + v0.5.0 PR 2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising
                     // peers with dequantized loss thresholds, origination damping, and urgent exemptions.

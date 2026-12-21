@@ -5,7 +5,10 @@ pub mod solver;
 pub mod tilfa;
 pub mod verifier;
 
-pub use flex_algo::{compute_flex_algo_table, dijkstra_johnson_from, FlexAlgoTable, FlexGraphInput};
+pub use flex_algo::{
+    compute_flex_algo_table, compute_flex_algo_table_for_node, compute_flex_algo_table_full,
+    dijkstra_johnson_from, FlexAlgoTable, FlexGraphInput,
+};
 pub use graph::{DenseEdge, DenseGraph, GraphEdge, TopologyGraph};
 pub use hysteresis::{AntiFlapConfig, AntiFlapState, Proposal};
 pub use solver::{
@@ -14,7 +17,10 @@ pub use solver::{
     solve_color30_cached, solve_color30_disjoint_pair, DisjointPaths, SingleSourceCache,
     WidestResult,
 };
-pub use tilfa::{compute_tilfa_repair, FailureTarget, RepairSegment, RepairStatus, TiLfaRepair};
+pub use tilfa::{
+    compute_tilfa_repair, compute_tilfa_repairs_for_plr, FailureTarget, RepairSegment,
+    RepairStatus, TiLfaRepair,
+};
 pub use verifier::{
     build_random_asymmetric_flex_input, oracle_floyd_warshall, verify_flex_algo_k1, K1VerifyReport,
 };

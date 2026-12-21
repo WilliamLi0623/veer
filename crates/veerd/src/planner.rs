@@ -322,7 +322,7 @@ impl ShadowPlanner {
         write_blocked_total: u64,
         desired_keys: &BTreeSet<RouteKey>,
         kernel_v4: &BTreeMap<RouteKey, ObservedRoute>,
-        flex_plans: &[FlexDataplanePlan],
+        flex_plans: &[std::sync::Arc<FlexDataplanePlan>],
         kernel_v6_by_algo: &BTreeMap<u8, BTreeMap<RouteKeyV6, ObservedV6Route>>,
         resolve_oif: F,
     ) -> PlanSnapshot

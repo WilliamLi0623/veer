@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::flex_algo::{FlexAlgoTable, FLEX_EPS_TIE};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use veer_common::NodeId;
 
 /// Failure protected by TI-LFA Option A1 (RFC 9855 semantics on directed graphs).
@@ -101,46 +101,95 @@ impl PartialOrd for HeapItem {
     }
 }
 
-/// Checks whether ANY pre-failure ECMP shortest path from `src` to `dst` in `G` touches `failure`.
-/// Uses strict-inequality pre-failure distance comparisons to stay exact under arbitrary ECMP.
+/// Pre-resolved failure descriptor for zero-lookup O(1) shortest-path avoidance checks (H6-X2).
+#[derive(Debug, Clone, Copy)]
+enum ResolvedFailure {
+    None,
+    Node(usize),
+    Link {
+        u: usize,
+        v: usize,
+        w_uv: Option<f64>,
+        w_vu: Option<f64>,
+    },
+}
+
+impl ResolvedFailure {
+    fn resolve(table: &FlexAlgoTable, failure: FailureTarget) -> Self {
+        match failure {
+            FailureTarget::Node { failed, .. } => match table.node_idx.get(&failed).copied() {
+                Some(f_idx) => Self::Node(f_idx),
+                None => Self::None,
+            },
+            FailureTarget::Link { u, v } => {
+                match (table.node_idx.get(&u).copied(), table.node_idx.get(&v).copied()) {
+                    (Some(ui), Some(vi)) => Self::Link {
+                        u: ui,
+                        v: vi,
+                        w_uv: table.edge_weights.get(&(ui, vi)).copied(),
+                        w_vu: table.edge_weights.get(&(vi, ui)).copied(),
+                    },
+                    _ => Self::None,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn avoids_all_ecmp(self, table: &FlexAlgoTable, src_idx: usize, dst_idx: usize) -> bool {
+        let d_sd = table.dist_idx(src_idx, dst_idx);
+        if !d_sd.is_finite() {
+            return false;
+        }
+        match self {
+            Self::None => true,
+            Self::Node(f_idx) => {
+                if src_idx == f_idx || dst_idx == f_idx {
+                    return false;
+                }
+                let d_sf = table.dist_idx(src_idx, f_idx);
+                let d_fd = table.dist_idx(f_idx, dst_idx);
+                !(d_sf.is_finite() && d_fd.is_finite() && (d_sf + d_fd - d_sd).abs() <= FLEX_EPS_TIE)
+            }
+            Self::Link { u, v, w_uv, w_vu } => {
+                if let Some(w) = w_uv {
+                    let d_su = table.dist_idx(src_idx, u);
+                    let d_vd = table.dist_idx(v, dst_idx);
+                    if d_su.is_finite()
+                        && d_vd.is_finite()
+                        && (d_su + w + d_vd - d_sd).abs() <= FLEX_EPS_TIE
+                    {
+                        return false;
+                    }
+                }
+                if let Some(w) = w_vu {
+                    let d_sv = table.dist_idx(src_idx, v);
+                    let d_ud = table.dist_idx(u, dst_idx);
+                    if d_sv.is_finite()
+                        && d_ud.is_finite()
+                        && (d_sv + w + d_ud - d_sd).abs() <= FLEX_EPS_TIE
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Checks in O(1) whether ANY pre-failure ECMP shortest path from `src` to `dst` in `G` touches
+/// `failure` (H6-X2). Equivalent to scanning every edge on the shortest-path DAG:
+/// - Node `x` lies on some shortest path iff `|d(s, x) + d(x, t) - d(s, t)| <= FLEX_EPS_TIE`.
+/// - Link `(u, v)` lies on some shortest path iff either blocked direction satisfies
+///   `|d(s, a) + w(a, b) + d(b, t) - d(s, t)| <= FLEX_EPS_TIE`.
 pub fn avoids_failure_all_ecmp(
     table: &FlexAlgoTable,
     src_idx: usize,
     dst_idx: usize,
     failure: FailureTarget,
 ) -> bool {
-    if !table.dist[src_idx][dst_idx].is_finite() {
-        return false;
-    }
-    let src_id = table.participants[src_idx];
-    let dst_id = table.participants[dst_idx];
-    if failure.blocks_node(src_id) || failure.blocks_node(dst_id) {
-        return false;
-    }
-    // Check all edges `(u, v)` lying on at least one shortest path from `src_idx` to `dst_idx`.
-    let n = table.participants.len();
-    for u in 0..n {
-        if !table.dist[src_idx][u].is_finite() {
-            continue;
-        }
-        let u_id = table.participants[u];
-        for &(v, w) in &table.adj[u] {
-            if !table.dist[v][dst_idx].is_finite() {
-                continue;
-            }
-            let on_sp = (table.dist[src_idx][u] + w + table.dist[v][dst_idx]
-                - table.dist[src_idx][dst_idx])
-                .abs()
-                <= FLEX_EPS_TIE;
-            if on_sp {
-                let v_id = table.participants[v];
-                if failure.blocks_edge(u_id, v_id) || failure.blocks_node(v_id) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    ResolvedFailure::resolve(table, failure).avoids_all_ecmp(table, src_idx, dst_idx)
 }
 
 /// Mythos 2.3 Bug-1 corrected pre-failure P-space predicate (strict inequality for ECMP).
@@ -153,16 +202,16 @@ pub fn is_extended_p_node(
     link_w: f64,
     node_protect: bool,
 ) -> bool {
-    let d_np = table.dist[nbr_idx][p_idx];
-    let d_ep = table.dist[failed_idx][p_idx];
+    let d_np = table.dist_idx(nbr_idx, p_idx);
+    let d_ep = table.dist_idx(failed_idx, p_idx);
     if !d_np.is_finite() || !d_ep.is_finite() {
         return false;
     }
     if node_protect {
-        let d_ne = table.dist[nbr_idx][failed_idx];
+        let d_ne = table.dist_idx(nbr_idx, failed_idx);
         d_ne.is_finite() && d_np < d_ne + d_ep - FLEX_EPS_TIE
     } else {
-        let d_ns = table.dist[nbr_idx][plr_idx];
+        let d_ns = table.dist_idx(nbr_idx, plr_idx);
         d_ns.is_finite() && d_np < d_ns + link_w + d_ep - FLEX_EPS_TIE
     }
 }
@@ -177,17 +226,84 @@ pub fn is_q_node(
     link_w: f64,
     node_protect: bool,
 ) -> bool {
-    let d_qd = table.dist[q_idx][dst_idx];
-    let d_ed = table.dist[failed_idx][dst_idx];
+    let d_qd = table.dist_idx(q_idx, dst_idx);
+    let d_ed = table.dist_idx(failed_idx, dst_idx);
     if !d_qd.is_finite() || !d_ed.is_finite() {
         return false;
     }
     if node_protect {
-        let d_qe = table.dist[q_idx][failed_idx];
+        let d_qe = table.dist_idx(q_idx, failed_idx);
         d_qe.is_finite() && d_qd < d_qe + d_ed - FLEX_EPS_TIE
     } else {
-        let d_qs = table.dist[q_idx][plr_idx];
+        let d_qs = table.dist_idx(q_idx, plr_idx);
         d_qs.is_finite() && d_qd < d_qs + link_w + d_ed - FLEX_EPS_TIE
+    }
+}
+
+/// Full single-source post-convergence SPT from `src_idx` in `G \ failure` (H6-X3).
+/// Shared across all destinations protected against the same failure target.
+struct FailureSpt {
+    src_idx: usize,
+    d_red: Vec<f64>,
+    parent: Vec<usize>,
+}
+
+impl FailureSpt {
+    fn compute(table: &FlexAlgoTable, src_idx: usize, failure: FailureTarget) -> Self {
+        let n = table.participants.len();
+        let mut d_red = vec![f64::INFINITY; n];
+        let mut parent = vec![usize::MAX; n];
+        let mut heap = BinaryHeap::with_capacity(n);
+        d_red[src_idx] = 0.0;
+        heap.push(HeapItem { cost: 0.0, node: src_idx });
+        while let Some(HeapItem { cost, node: u }) = heap.pop() {
+            if cost > d_red[u] + 1e-12 {
+                continue;
+            }
+            let u_id = table.participants[u];
+            let pu = table.potentials[u];
+            for &(v, w) in &table.adj[u] {
+                let v_id = table.participants[v];
+                if failure.blocks_edge(u_id, v_id) || failure.blocks_node(v_id) {
+                    continue;
+                }
+                let w_red = (w + pu - table.potentials[v]).max(0.0);
+                let nd = cost + w_red;
+                if nd < d_red[v] - 1e-12 {
+                    d_red[v] = nd;
+                    parent[v] = u;
+                    heap.push(HeapItem { cost: nd, node: v });
+                }
+            }
+        }
+        Self { src_idx, d_red, parent }
+    }
+
+    fn extract_path(&self, table: &FlexAlgoTable, dst_idx: usize) -> Option<(Vec<usize>, f64)> {
+        if !self.d_red[dst_idx].is_finite() {
+            return None;
+        }
+        let n = table.participants.len();
+        let mut path = Vec::new();
+        let mut cur = dst_idx;
+        for _ in 0..=n {
+            path.push(cur);
+            if cur == self.src_idx {
+                break;
+            }
+            let p = self.parent[cur];
+            if p == usize::MAX {
+                return None;
+            }
+            cur = p;
+        }
+        if *path.last()? != self.src_idx {
+            return None;
+        }
+        path.reverse();
+        let cost =
+            self.d_red[dst_idx] - table.potentials[self.src_idx] + table.potentials[dst_idx];
+        Some((path, cost))
     }
 }
 
@@ -212,12 +328,13 @@ fn post_convergence_path(
             break;
         }
         let u_id = table.participants[u];
+        let pu = table.potentials[u];
         for &(v, w) in &table.adj[u] {
             let v_id = table.participants[v];
             if failure.blocks_edge(u_id, v_id) || failure.blocks_node(v_id) {
                 continue;
             }
-            let w_red = (w + table.potentials[u] - table.potentials[v]).max(0.0);
+            let w_red = (w + pu - table.potentials[v]).max(0.0);
             let nd = cost + w_red;
             if nd < d_red[v] - 1e-12 {
                 d_red[v] = nd;
@@ -251,7 +368,7 @@ fn post_convergence_path(
 }
 
 /// Greedily encodes a post-convergence path `P` in `G \ F` into a loop-free, F-avoiding SRv6
-/// segment list under pre-failure forwarding tables (Mythos 2.3 Bug-2 fix for asymmetric graphs).
+/// segment list under pre-failure forwarding tables (Mythos 2.3 Bug-2 fix; O(L^2) via H6-X2).
 fn encode_repair_greedy(
     table: &FlexAlgoTable,
     path: &[usize],
@@ -260,10 +377,11 @@ fn encode_repair_greedy(
     if path.len() < 2 {
         return Vec::new();
     }
+    let resolved = ResolvedFailure::resolve(table, failure);
     let dst = *path.last().unwrap();
     // If direct next-hop `path[1]` already avoids `F` along all pre-failure ECMP paths to `dst`,
     // this is a zero-encap direct LFA!
-    if avoids_failure_all_ecmp(table, path[1], dst, failure) {
+    if resolved.avoids_all_ecmp(table, path[1], dst) {
         return Vec::new();
     }
     let mut segs = Vec::new();
@@ -274,7 +392,7 @@ fn encode_repair_greedy(
         // ECMP shortest paths that strictly avoid `failure`.
         let mut best_k = cur_pos;
         for (k, &cand) in path.iter().enumerate().skip(cur_pos + 1) {
-            if avoids_failure_all_ecmp(table, cur, cand, failure) {
+            if resolved.avoids_all_ecmp(table, cur, cand) {
                 best_k = k;
             } else {
                 break;
@@ -292,7 +410,7 @@ fn encode_repair_greedy(
         } else {
             let target = path[best_k];
             segs.push(RepairSegment::NodeSid(table.participants[target]));
-            if best_k == path.len() - 1 || avoids_failure_all_ecmp(table, target, dst, failure) {
+            if best_k == path.len() - 1 || resolved.avoids_all_ecmp(table, target, dst) {
                 break;
             }
             cur_pos = best_k;
@@ -301,48 +419,14 @@ fn encode_repair_greedy(
     segs
 }
 
-/// Computes TI-LFA Option A1 repair for `(plr, dst)` protecting primary next-hop `primary_nh`.
-/// Defaults to **node protection** of `primary_nh`, falling back to **link protection** when
-/// `dst == primary_nh` or node protection disconnects `dst`.
-pub fn compute_tilfa_repair(
+fn finalize_repair(
     table: &FlexAlgoTable,
     plr: NodeId,
-    primary_nh: NodeId,
     dst: NodeId,
+    failure: FailureTarget,
+    mode: &'static str,
+    path_opt: Option<(Vec<usize>, f64)>,
 ) -> TiLfaRepair {
-    let link_fail = FailureTarget::Link { u: plr, v: primary_nh };
-    let node_fail = FailureTarget::Node {
-        failed: primary_nh,
-        plr,
-    };
-
-    let (Some(&plr_i), Some(&dst_i)) = (table.node_idx.get(&plr), table.node_idx.get(&dst)) else {
-        return TiLfaRepair {
-            plr,
-            dst,
-            failure: link_fail,
-            protection_mode: "none",
-            first_hop: None,
-            segments: Vec::new(),
-            post_conv_path: Vec::new(),
-            post_conv_cost: f64::INFINITY,
-            slots_used: 0,
-            extra_overhead_bytes: 0,
-            status: RepairStatus::Unreachable,
-        };
-    };
-
-    // Try node protection first when dst != primary_nh; otherwise fall back to link protection.
-    let (failure, mode, path_opt) = if dst != primary_nh {
-        if let Some(p) = post_convergence_path(table, plr_i, dst_i, node_fail) {
-            (node_fail, "node", Some(p))
-        } else {
-            (link_fail, "link-fallback", post_convergence_path(table, plr_i, dst_i, link_fail))
-        }
-    } else {
-        (link_fail, "link", post_convergence_path(table, plr_i, dst_i, link_fail))
-    };
-
     let Some((path_idxs, post_conv_cost)) = path_opt else {
         return TiLfaRepair {
             plr,
@@ -394,5 +478,209 @@ pub fn compute_tilfa_repair(
         slots_used,
         extra_overhead_bytes,
         status,
+    }
+}
+
+/// Computes TI-LFA Option A1 repair for `(plr, dst)` protecting primary next-hop `primary_nh`.
+/// Defaults to **node protection** of `primary_nh`, falling back to **link protection** when
+/// `dst == primary_nh` or node protection disconnects `dst`.
+pub fn compute_tilfa_repair(
+    table: &FlexAlgoTable,
+    plr: NodeId,
+    primary_nh: NodeId,
+    dst: NodeId,
+) -> TiLfaRepair {
+    let link_fail = FailureTarget::Link { u: plr, v: primary_nh };
+    let node_fail = FailureTarget::Node {
+        failed: primary_nh,
+        plr,
+    };
+
+    let (Some(&plr_i), Some(&dst_i)) = (table.node_idx.get(&plr), table.node_idx.get(&dst)) else {
+        return finalize_repair(table, plr, dst, link_fail, "none", None);
+    };
+
+    // Try node protection first when dst != primary_nh; otherwise fall back to link protection.
+    let (failure, mode, path_opt) = if dst != primary_nh {
+        if let Some(p) = post_convergence_path(table, plr_i, dst_i, node_fail) {
+            (node_fail, "node", Some(p))
+        } else {
+            (link_fail, "link-fallback", post_convergence_path(table, plr_i, dst_i, link_fail))
+        }
+    } else {
+        (link_fail, "link", post_convergence_path(table, plr_i, dst_i, link_fail))
+    };
+
+    finalize_repair(table, plr, dst, failure, mode, path_opt)
+}
+
+/// Batched TI-LFA repair computation for all destinations reachable from `plr` (H6-X3).
+/// Groups destinations by their first ECMP `primary_nh` and runs at most ONE full Dijkstra per
+/// `(primary_nh, node_fail)` and (lazily when needed) ONE per `(primary_nh, link_fail)`,
+/// producing results bit-identical to calling [`compute_tilfa_repair`] per destination.
+pub fn compute_tilfa_repairs_for_plr(
+    table: &FlexAlgoTable,
+    plr: NodeId,
+) -> Vec<(NodeId, NodeId, TiLfaRepair)> {
+    let Some(&plr_i) = table.node_idx.get(&plr) else {
+        return Vec::new();
+    };
+    let mut by_primary: BTreeMap<NodeId, Vec<(usize, NodeId)>> = BTreeMap::new();
+    for (dst_i, &dst) in table.participants.iter().enumerate() {
+        if dst == plr {
+            continue;
+        }
+        let primary_nh = if let Some(nhs) = table.stored_next_hops_idx(plr_i, dst_i) {
+            nhs.first().map(|&nh_i| table.participants[nh_i])
+        } else {
+            table.ecmp_next_hops(plr, dst).into_iter().next()
+        };
+        if let Some(pnh) = primary_nh {
+            by_primary.entry(pnh).or_default().push((dst_i, dst));
+        }
+    }
+
+    let mut out = Vec::with_capacity(table.participants.len().saturating_sub(1));
+    for (primary_nh, dsts) in by_primary {
+        let node_fail = FailureTarget::Node {
+            failed: primary_nh,
+            plr,
+        };
+        let link_fail = FailureTarget::Link {
+            u: plr,
+            v: primary_nh,
+        };
+        let need_node_spt = dsts.iter().any(|&(_, d)| d != primary_nh);
+        let node_spt = need_node_spt.then(|| FailureSpt::compute(table, plr_i, node_fail));
+        let mut link_spt: Option<FailureSpt> = None;
+
+        for (dst_i, dst) in dsts {
+            let (failure, mode, path_opt) = if dst != primary_nh {
+                if let Some(p) = node_spt.as_ref().and_then(|s| s.extract_path(table, dst_i)) {
+                    (node_fail, "node", Some(p))
+                } else {
+                    let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
+                    (link_fail, "link-fallback", ls.extract_path(table, dst_i))
+                }
+            } else {
+                let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
+                (link_fail, "link", ls.extract_path(table, dst_i))
+            };
+            let rep = finalize_repair(table, plr, dst, failure, mode, path_opt);
+            out.push((primary_nh, dst, rep));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flex_algo::compute_flex_algo_table_full;
+    use crate::verifier::build_random_asymmetric_flex_input;
+    use veer_common::{FlexAlgoDef, FlexMetricKind};
+
+    fn ref_avoids_failure_scan(
+        table: &FlexAlgoTable,
+        src_idx: usize,
+        dst_idx: usize,
+        failure: FailureTarget,
+    ) -> bool {
+        if !table.dist_idx(src_idx, dst_idx).is_finite() {
+            return false;
+        }
+        let src_id = table.participants[src_idx];
+        let dst_id = table.participants[dst_idx];
+        if failure.blocks_node(src_id) || failure.blocks_node(dst_id) {
+            return false;
+        }
+        let n = table.participants.len();
+        for u in 0..n {
+            if !table.dist_idx(src_idx, u).is_finite() {
+                continue;
+            }
+            let u_id = table.participants[u];
+            for &(v, w) in &table.adj[u] {
+                if !table.dist_idx(v, dst_idx).is_finite() {
+                    continue;
+                }
+                let on_sp = (table.dist_idx(src_idx, u) + w + table.dist_idx(v, dst_idx)
+                    - table.dist_idx(src_idx, dst_idx))
+                .abs()
+                    <= FLEX_EPS_TIE;
+                if on_sp {
+                    let v_id = table.participants[v];
+                    if failure.blocks_edge(u_id, v_id) || failure.blocks_node(v_id) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn o1_avoids_failure_and_batched_spt_match_reference_10k_seeds() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let mut checked_repairs = 0usize;
+        for seed in 1u64..=10_000u64 {
+            let n_nodes = 4 + (seed % 5) as usize; // 4..=8 nodes
+            let (input, _) = build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let Some(table) = compute_flex_algo_table_full(&fad, &input) else {
+                continue;
+            };
+            let plr = table.participants[0];
+            let batched = compute_tilfa_repairs_for_plr(&table, plr);
+            let mut by_dst = BTreeMap::new();
+            for (pnh, dst, rep) in batched {
+                by_dst.insert((pnh, dst), rep);
+            }
+            for (d_i, &dst) in table.participants.iter().enumerate() {
+                if dst == plr {
+                    continue;
+                }
+                let Some(&nh_i) = table.next_hops[0][d_i].first() else {
+                    continue;
+                };
+                let pnh = table.participants[nh_i];
+                let old = compute_tilfa_repair(&table, plr, pnh, dst);
+                let new = by_dst
+                    .get(&(pnh, dst))
+                    .expect("batched result must contain every reachable dst");
+                assert_eq!(old.segments, new.segments, "seed {seed} dst {dst} segments");
+                assert_eq!(old.status, new.status, "seed {seed} dst {dst} status");
+                assert_eq!(old.first_hop, new.first_hop, "seed {seed} dst {dst} first_hop");
+                assert_eq!(old.post_conv_path, new.post_conv_path, "seed {seed} dst {dst} path");
+                assert_eq!(old.protection_mode, new.protection_mode, "seed {seed} dst {dst} mode");
+                checked_repairs += 1;
+
+                // Cross-check O(1) avoids_failure_all_ecmp vs full edge scan on first 500 seeds.
+                if seed <= 500 {
+                    for s_i in 0..table.participants.len() {
+                        assert_eq!(
+                            avoids_failure_all_ecmp(&table, s_i, d_i, old.failure),
+                            ref_avoids_failure_scan(&table, s_i, d_i, old.failure),
+                            "seed {seed} s={s_i} d={d_i} failure={:?}",
+                            old.failure
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked_repairs > 40_000, "checked {checked_repairs} repairs across 10k seeds");
     }
 }
