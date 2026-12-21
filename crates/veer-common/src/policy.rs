@@ -572,9 +572,10 @@ impl AgentConfig {
         if !self.flex_algos.is_empty() {
             let mut seen_ifaces = BTreeSet::new();
             for adj in &self.probe.adjacencies {
-                if adj.peer_id.get() > 0x0FFF {
+                if adj.peer_id.get() > crate::sid_space::FLEX_PEER_ID_MAX {
                     return Err(format!(
-                        "flex_algos requires peer_id <= 4095 (got {}) to avoid uA slot aliasing",
+                        "flex_algos requires peer_id <= {} (got {}) to avoid uA slot aliasing",
+                        crate::sid_space::FLEX_PEER_ID_MAX,
                         adj.peer_id
                     ));
                 }
@@ -595,9 +596,13 @@ impl AgentConfig {
                     }
                 }
             }
-            if !(0xD000..=0xDFFE).contains(&self.service_func) {
+            if !(crate::sid_space::FLEX_SERVICE_FUNC_MIN..=crate::sid_space::FLEX_SERVICE_FUNC_MAX)
+                .contains(&self.service_func)
+            {
                 return Err(format!(
-                    "flex_algos requires service_func in 0xD000..=0xDFFE (got 0x{:04x}) to avoid uA/DT4 collisions",
+                    "flex_algos requires service_func in 0x{:04x}..=0x{:04x} (got 0x{:04x}) to avoid uA/DT4 collisions",
+                    crate::sid_space::FLEX_SERVICE_FUNC_MIN,
+                    crate::sid_space::FLEX_SERVICE_FUNC_MAX,
                     self.service_func
                 ));
             }

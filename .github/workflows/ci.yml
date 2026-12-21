@@ -342,15 +342,25 @@ jobs:
           #include <linux/if_addr.h>
           #include <linux/if_link.h>
           #include <linux/lwtunnel.h>
+          #include <linux/seg6_iptunnel.h>
           #include <linux/seg6_local.h>
           #include <linux/wireguard.h>
           #include <linux/nexthop.h>
           int main(void) {
               printf("LWTUNNEL_ENCAP_SEG6_LOCAL=%d\n", LWTUNNEL_ENCAP_SEG6_LOCAL);
+              printf("SEG6_IPTUN_MODE_ENCAP=%d\n", SEG6_IPTUN_MODE_ENCAP);
+              printf("SEG6_IPTUN_MODE_L2ENCAP=%d\n", SEG6_IPTUN_MODE_L2ENCAP);
+              printf("SEG6_IPTUN_MODE_ENCAP_RED=%d\n", SEG6_IPTUN_MODE_ENCAP_RED);
+              printf("SEG6_IPTUN_MODE_L2ENCAP_RED=%d\n", SEG6_IPTUN_MODE_L2ENCAP_RED);
+              printf("SEG6_LOCAL_SRH=%d\n", SEG6_LOCAL_SRH);
               printf("SEG6_LOCAL_TABLE=%d\n", SEG6_LOCAL_TABLE);
               printf("SEG6_LOCAL_NH6=%d\n", SEG6_LOCAL_NH6);
+              printf("SEG6_LOCAL_OIF=%d\n", SEG6_LOCAL_OIF);
+              printf("SEG6_LOCAL_COUNTERS=%d\n", SEG6_LOCAL_COUNTERS);
+              printf("SEG6_LOCAL_ACTION_END_DX2=%d\n", SEG6_LOCAL_ACTION_END_DX2);
               printf("SEG6_LOCAL_ACTION_END_DT6=%d\n", SEG6_LOCAL_ACTION_END_DT6);
               printf("SEG6_LOCAL_ACTION_END_DT4=%d\n", SEG6_LOCAL_ACTION_END_DT4);
+              printf("SEG6_LOCAL_ACTION_END_B6_ENCAP=%d\n", SEG6_LOCAL_ACTION_END_B6_ENCAP);
               printf("SEG6_LOCAL_FLV_OP_NEXT_CSID=%d\n", SEG6_LOCAL_FLV_OP_NEXT_CSID);
               printf("NHA_RES_GROUP=%d\n", NHA_RES_GROUP);
               printf("WGDEVICE_A_PUBLIC_KEY=%d\n", WGDEVICE_A_PUBLIC_KEY);
@@ -444,9 +454,10 @@ jobs:
           d = json.load(open(sys.argv[1]))
           rc = int(sys.argv[2])
           assert d["summary"]["exit_code"] == rc, (d["summary"], rc)
-          assert len(d["checks"]) >= 14, len(d["checks"])
+          assert len(d["checks"]) >= 15, len(d["checks"])
           assert "multi_transport_config" in {c["id"] for c in d["checks"]}
           assert "scale_headroom" in {c["id"] for c in d["checks"]}
+          assert "sid_partition" in {c["id"] for c in d["checks"]}
           print("UNPRIV_DOCTOR_OK:", d["summary"])
           PY
 

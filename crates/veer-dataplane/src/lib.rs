@@ -8,10 +8,11 @@ pub use backends::{
     Srv6FullBackend, Srv6UsidBackend,
 };
 pub use netlink::{
-    check_observed_v4_route, check_observed_v6_route, check_rtnetlink_write_allowed,
-    encode_seg6_local_nlas, is_mutating_rtnetlink_msg, parse_seg6_local_nlas,
-    probe_kernel_features_in_anon_netns, KernelFeatureProbe, NetnsRouteProgrammer, ObservedRoute,
-    ObservedRule, RouteKey, WriteMode, WriteScope, AF_INET6_NL, AF_INET_NL,
+    check_observed_v4_route, check_observed_v6_route, check_observed_v6_routes_batch,
+    check_rtnetlink_write_allowed, encode_seg6_local_nlas, is_mutating_rtnetlink_msg,
+    parse_seg6_local_nlas, probe_kernel_features_in_anon_netns, KernelFeatureProbe,
+    NetnsRouteProgrammer, ObservedRoute, ObservedRule, RouteKey, WriteMode, WriteScope,
+    AF_INET6_NL, AF_INET_NL,
 };
 pub use wg_netlink::{
     encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,
@@ -44,11 +45,16 @@ pub enum RouteActionV6 {
     Blackhole,
 }
 
-/// Linux `SEG6_LOCAL_*` behaviors used by Flex-Algo and asymmetric TI-LFA (Linux 6.12+/7.0).
+/// Linux `SEG6_LOCAL_*` behaviors used by Flex-Algo, asymmetric TI-LFA, and future L2/BSID
+/// extensions (Linux 6.12+/7.0). `EndDx2` and `EndB6Encaps` are encoded/parsed in v0.6.0 (`F2`)
+/// for codec & uAPI readiness and are NOT installed by `veerd` in v0.6.0 (`EndB6Encaps` is
+/// strictly L3-only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seg6LocalSpec {
     EndNextCsid,
     EndXNextCsid { nh6: Ipv6Addr },
+    EndDx2 { oif: u32 },
+    EndB6Encaps { srh: Vec<Ipv6Addr> },
     EndDt6Table { table: u32 },
     EndDt6VrfTable { vrftable: u32 },
     EndDt4VrfTable { vrftable: u32 },

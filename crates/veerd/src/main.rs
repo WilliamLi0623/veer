@@ -252,12 +252,15 @@ fn check_config_report(
     } else {
         veer_common::AgentConfig::from_file(config).map(|c| {
             let scale_rep = veer_common::scale::assess(&c);
-            let scale_warnings: Vec<String> = scale_rep
+            let mut scale_warnings: Vec<String> = scale_rep
                 .findings
                 .iter()
                 .filter(|f| f.severity != veer_common::scale::ScaleSeverity::Info)
                 .map(|f| format!("[{}] {}", f.id, f.detail))
                 .collect();
+            for sid_w in veer_common::sid_space::audit_config_sid_partition(&c) {
+                scale_warnings.push(format!("[sid_partition] {sid_w}"));
+            }
             ValidatedCfgSummary {
                 node_id: c.probe.node_id.get(),
                 node_name: c.probe.node_name,

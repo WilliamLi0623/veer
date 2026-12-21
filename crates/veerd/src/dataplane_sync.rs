@@ -83,7 +83,12 @@ pub(crate) fn apply_peer_transport_2pc(
     let overrides = build_main_transport_override_routes(cfg, adj.peer_id, main_nh.id)?;
     for r in &overrides {
         programmer.install_v6_route(r)?;
-        programmer.verify_v6_route(r)?;
+    }
+    for (r, res) in overrides
+        .iter()
+        .zip(programmer.verify_v6_routes_batch(&overrides))
+    {
+        res.map_err(|e| format!("verify {:?}/{}: {e}", r.dst, r.prefix_len))?;
     }
 
     for fa in &cfg.flex_algos {
@@ -465,6 +470,9 @@ pub(crate) struct StartupDesiredSpec {
     pub(crate) v6_flex_rules: BTreeMap<u8, (u32, u32, Ipv6Addr, u8)>,
     /// Desired protocol-owned nexthops `(proto, nh_id)` preserved across startup reconciliation.
     pub(crate) nexthops: BTreeSet<(u8, u32)>,
+    /// Registered local SID routes `(proto, RouteKeyV6)` preserved across startup reconciliation
+    /// so future L2 `End.DX2` and custom local SIDs are never reaped as orphans (`F2`).
+    pub(crate) v6_local_sids: BTreeSet<(u8, RouteKeyV6)>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -549,7 +557,9 @@ pub(crate) fn compute_orphan_plan(
         }
     }
     for (key, obs) in &snap.v6_main_routes {
-        if !desired.v6_main_routes.contains(key) {
+        if !desired.v6_main_routes.contains(key)
+            && !desired.v6_local_sids.contains(&(desired.route_proto, key.clone()))
+        {
             plan.v6_routes
                 .push((desired.route_proto, key.clone(), obs.scope, obs.metric));
         }
@@ -557,7 +567,9 @@ pub(crate) fn compute_orphan_plan(
     // Cross-table Flex-Algo orphans (in-table Flex-Algo routes are reconciled by apply_flex_plans).
     for (proto, expected_tid, routes) in &snap.v6_flex_routes {
         for (key, obs) in routes {
-            if key.table_id != *expected_tid {
+            if key.table_id != *expected_tid
+                && !desired.v6_local_sids.contains(&(*proto, key.clone()))
+            {
                 plan.v6_routes.push((*proto, key.clone(), obs.scope, obs.metric));
             }
         }
@@ -815,5 +827,41 @@ mod tests {
         let plan_nh = compute_orphan_plan(&snap, &desired);
         assert!(plan_nh.nexthops.contains(&(199, stale_nh)));
         assert!(!plan_nh.nexthops.contains(&(199, keep_nh)));
+    }
+
+    #[test]
+    fn orphan_reaper_skips_registered_v6_local_sids() {
+        let dx2_keep: Ipv6Addr = "fd7e:7e00:1:f801::".parse().unwrap();
+        let dx2_stale: Ipv6Addr = "fd7e:7e00:1:f802::".parse().unwrap();
+        let k_keep = RouteKeyV6 { table_id: 254, dst: dx2_keep, prefix_len: 64 };
+        let k_stale = RouteKeyV6 { table_id: 254, dst: dx2_stale, prefix_len: 64 };
+        let mk = |k: &RouteKeyV6| ObservedV6Route {
+            key: k.clone(),
+            proto: 199,
+            rtm_type: 1,
+            scope: 0,
+            oif_index: 5,
+            gateway: None,
+            mtu: None,
+            metric: Some(128),
+            nexthop_id: None,
+            encap_type: Some(7),
+            seg6_mode: None,
+            seg6_segs: Vec::new(),
+            seg6_local: Some(veer_dataplane::Seg6LocalSpec::EndDx2 { oif: 5 }),
+        };
+        let mut snap = BootDataplaneSnapshot::default();
+        snap.v6_main_routes.insert(k_keep.clone(), mk(&k_keep));
+        snap.v6_main_routes.insert(k_stale.clone(), mk(&k_stale));
+
+        let mut desired = StartupDesiredSpec {
+            route_proto: 199,
+            ..Default::default()
+        };
+        desired.v6_local_sids.insert((199, k_keep.clone()));
+
+        let plan = compute_orphan_plan(&snap, &desired);
+        assert_eq!(plan.v6_routes.len(), 1);
+        assert_eq!(plan.v6_routes[0].1, k_stale);
     }
 }

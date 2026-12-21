@@ -6,6 +6,7 @@ pub mod netns;
 pub mod origination;
 pub mod policy;
 pub mod scale;
+pub mod sid_space;
 pub mod types;
 pub mod wire;
 pub mod wire_size;

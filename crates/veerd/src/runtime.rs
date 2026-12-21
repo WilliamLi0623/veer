@@ -1160,6 +1160,7 @@ pub(crate) fn run_agent(
         v6_main_rules: desired_v6_main_rules,
         v6_flex_rules: build_flex_desired_rules(&cfg),
         nexthops: BTreeSet::new(),
+        v6_local_sids: BTreeSet::new(),
     };
     populate_multi_transport_desired_spec(&cfg, &mut startup_desired);
     eprintln!(
