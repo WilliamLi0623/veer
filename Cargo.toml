@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -24,11 +24,11 @@ keywords = ["networking", "srv6", "wireguard", "traffic-engineering", "linux"]
 categories = ["network-programming"]
 
 [workspace.dependencies]
-te-common = { package = "veer-common", version = "0.4.0", path = "crates/te-common" }
-te-cspf = { package = "veer-cspf", version = "0.4.0", path = "crates/te-cspf" }
-te-dataplane = { package = "veer-dataplane", version = "0.4.0", path = "crates/te-dataplane" }
-te-ebpf = { package = "veer-ebpf", version = "0.4.0", path = "crates/te-ebpf" }
-te-probe = { package = "veer-probe", version = "0.4.0", path = "crates/te-probe" }
+te-common = { package = "veer-common", version = "0.4.1", path = "crates/te-common" }
+te-cspf = { package = "veer-cspf", version = "0.4.1", path = "crates/te-cspf" }
+te-dataplane = { package = "veer-dataplane", version = "0.4.1", path = "crates/te-dataplane" }
+te-ebpf = { package = "veer-ebpf", version = "0.4.1", path = "crates/te-ebpf" }
+te-probe = { package = "veer-probe", version = "0.4.1", path = "crates/te-probe" }
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 getrandom = "0.2"
 libc = "0.2"
