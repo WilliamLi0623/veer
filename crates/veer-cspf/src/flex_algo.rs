@@ -759,7 +759,7 @@ impl FlexAlgoTable {
         let ans = row[v];
         // Bound memoized repair-node rows to <= 256 so heap stays strictly <= 4 MiB at N=1000.
         if cache.len() >= 256 {
-            let owner = self.next_hops_owner;
+            let owner = self.next_hops_owner.filter(|&o| o < self.adj.len());
             let evict_key = cache
                 .keys()
                 .copied()

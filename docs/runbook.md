@@ -1,4 +1,4 @@
-# Operations Runbook — `veer`
+# Operations Runbook: `veer`
 
 ## 1. Architecture & Isolation Boundaries
 
@@ -150,6 +150,7 @@ veerctl ebpf stats --prom
 - **Node Identity & `veer/v3` Single Wire Epoch (`[identity]`)**:
   - Generate each node's `0600` Ed25519/X25519 seed outside any Git working tree with `veerctl mesh keygen --out /etc/veer/node.key`, then distribute an admin-signed `registry.toml` and set `[identity] mode = "observe"` or `"enforce"`, `mesh_admin_pk = "<64-hex>"`, and `wire_epoch = "auto"`.
   - Under `wire_epoch = "auto"`, nodes stay on `veer/v2` while any live `v0.5` origin lacks `LSA_CAP_V3_READY`, upgrade to `veer/v3` (Ed25519 signatures on flooded frames with dedup-before-verify and 64/s per-origin verify budget; X25519+BLAKE3 pair MACs on probes and MTU probes) once every live origin advertises `LSA_CAP_V3_READY` continuously for `3 * lsa_ttl_s`, and revert TX to `veer/v2` within one LSA refresh if a non-revoked `v0.5` node rejoins.
+  - In `mode = "enforce"`, `veer/v2` frames are accepted only from origins explicitly listed in the signed `registry.toml` with `roles = ["legacy-v2"]` (unknown or revoked origins are dropped, and once an origin has been authenticated on `veer/v3`, forged `v2` downgrade frames for that origin at `boot_epoch <= v3_seen[origin]` are rejected). Because `veer/v2` shares a cluster PSK, revoking a `legacy-v2` node also requires rotating the cluster PSK (or removing the `legacy-v2` role and completing the `veer/v3` upgrade). Updating `registry.toml` (adding/revoking nodes or changing roles) takes effect on `veerd` restart (`systemctl restart veerd`; active `proto 199` routes stay intact across restart; live hot-reload is tracked in `docs/plans/v0.7.0.md`).
   - Monitor verification outcomes and epoch transitions via `te_identity_verify_total{result}`, `te_identity_verify_us_total`, and `te_wire_epoch{epoch="v2|v3"}`.
 - **Regime A (`veer/v3` 1k-Node Scale, SPT-DAG Flex, Multi-Container uSID)**:
   - Once active on `veer/v3`, nodes emit reliable `StructureLsa` (`MsgType 10`, acked per hop by `StructureAck` `MsgType 13` with `2*RTT + 50 ms` retransmit and reconciled every 30 s by per-adjacency `Csnp` `MsgType 12`, refreshable via `structure_refresh_s = 300`) carrying per-adjacency `uA` slots (`0xE000 | (peer & 0x0FFF)`) and `caps16`, alongside unacked drift-extrapolated `MetricLsa` (`MsgType 11`, refreshable via `metric_refresh_s = 30`).

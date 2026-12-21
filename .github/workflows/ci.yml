@@ -151,9 +151,18 @@ jobs:
           # Plan section 4.2 G-2 per-arch gate split: x86_64 veerd <= 2.75 MiB (aarch64 stays <= 2.5 MiB).
           test "$veerd_sz" -le 2883584
           test "$veerctl_sz" -le 1887436
+          if [[ "$veerd_sz" -gt 2785280 ]]; then
+            echo "::warning::veerd x86_64 (${veerd_sz} B) crossed O6 trigger threshold (2,785,280 B)"
+          fi
+          if [[ "$veerctl_sz" -gt 1677722 ]]; then
+            echo "::warning::veerctl x86_64 (${veerctl_sz} B) crossed 1.60 MiB soft limit (1,677,722 B)"
+          fi
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
+          # Gate W5 P2-21: enforce release-profile N=1000 Flex (<= 50 ms) and Ed25519 verify CPU (<= 2%) assertions.
+          cargo test --release --locked -p veer-cspf spt_dag_n1000 -- --nocapture
+          cargo test --release --locked -p veerd identity_verify_100_per_sec_cpu_budget -- --nocapture
 
       - name: Upload x86_64 release-bloat per-crate size report
         if: always() && success()
@@ -215,7 +224,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request" && "${GITHUB_HEAD_REF:-}" != release/* ]]; then
             profile_args=(--profile ci-fast)
             out_dir="target/aarch64-unknown-linux-musl/ci-fast"
           else
@@ -237,7 +246,7 @@ jobs:
             sz="$(stat -c%s "$f")"
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+          if [[ "$EVENT_NAME" != "pull_request" || "${GITHUB_HEAD_REF:-}" == release/* ]]; then
             test "$(stat -c%s "${out_dir}/veerd")" -le 2621440
           fi
 

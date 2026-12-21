@@ -133,6 +133,7 @@ pub struct MetricLsaPacket {
     pub ttl: u8,
     pub boot_epoch: u64,
     pub seq: u32,
+    pub caps16: u16,
     pub frag_idx: u8,
     pub frag_cnt: u8,
     pub entries: Vec<MetricAdjEntry>,
@@ -147,12 +148,16 @@ pub struct CsnpEntry {
 }
 
 /// `MsgType 12` (`Csnp`): per-adjacency periodic summary of live `StructureLsa` versions (p2p).
+/// Carries an explicit inclusive `[range_start, range_end]` origin range so multi-chunk CSNPs
+/// at `N > 64` never trigger cross-chunk repair storms (`P0-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsnpPacket {
     pub src: NodeId,
     pub dst: NodeId,
     pub boot_epoch: u64,
     pub seq: u32,
+    pub range_start: u16,
+    pub range_end: u16,
     pub entries: Vec<CsnpEntry>,
 }
 
@@ -370,6 +375,7 @@ pub fn decode_metric_lsa_payload(
         ttl: hdr.ttl,
         boot_epoch: hdr.boot_epoch,
         seq: hdr.seq,
+        caps16: hdr.caps16,
         frag_idx: hdr.frag_idx(),
         frag_cnt: hdr.frag_cnt(),
         entries,
@@ -398,13 +404,15 @@ pub fn encode_v3_metric_lsa(
 }
 
 pub fn encode_csnp_payload(pkt: &CsnpPacket) -> Result<Vec<u8>, WireError> {
-    if pkt.entries.len() > MAX_CSNP_ENTRIES {
-        return Err(WireError::TooManyEntries(pkt.entries.len()));
+    if pkt.entries.len() > MAX_CSNP_ENTRIES || pkt.range_start == 0 || pkt.range_start > pkt.range_end {
+        return Err(WireError::BadLength);
     }
-    let mut out = Vec::with_capacity(4 + pkt.entries.len() * CSNP_ENTRY_LEN);
+    let mut out = Vec::with_capacity(8 + pkt.entries.len() * CSNP_ENTRY_LEN);
     out.extend_from_slice(&pkt.dst.get().to_be_bytes());
     out.push(pkt.entries.len() as u8);
-    out.push(0);
+    out.push(0); // flags (reserved)
+    out.extend_from_slice(&pkt.range_start.to_be_bytes());
+    out.extend_from_slice(&pkt.range_end.to_be_bytes());
     for e in &pkt.entries {
         out.extend_from_slice(&e.origin.get().to_be_bytes());
         out.extend_from_slice(&e.boot_epoch.to_be_bytes());
@@ -414,16 +422,22 @@ pub fn encode_csnp_payload(pkt: &CsnpPacket) -> Result<Vec<u8>, WireError> {
 }
 
 pub fn decode_csnp_payload(hdr: &V3Header, payload: &[u8]) -> Result<CsnpPacket, WireError> {
-    if hdr.msg_type != MsgType::Csnp || payload.len() < 4 {
+    if hdr.msg_type != MsgType::Csnp || payload.len() < 8 {
         return Err(WireError::BadLength);
     }
     let dst = NodeId::new(u16::from_be_bytes([payload[0], payload[1]]))
         .map_err(WireError::BadNodeId)?;
     let count = payload[2] as usize;
-    if count > MAX_CSNP_ENTRIES || payload.len() != 4 + count * CSNP_ENTRY_LEN {
+    let range_start = u16::from_be_bytes([payload[4], payload[5]]);
+    let range_end = u16::from_be_bytes([payload[6], payload[7]]);
+    if count > MAX_CSNP_ENTRIES
+        || range_start == 0
+        || range_start > range_end
+        || payload.len() != 8 + count * CSNP_ENTRY_LEN
+    {
         return Err(WireError::BadLength);
     }
-    let mut off = 4usize;
+    let mut off = 8usize;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let origin = NodeId::new(u16::from_be_bytes([payload[off], payload[off + 1]]))
@@ -442,6 +456,8 @@ pub fn decode_csnp_payload(hdr: &V3Header, payload: &[u8]) -> Result<CsnpPacket,
         dst,
         boot_epoch: hdr.boot_epoch,
         seq: hdr.seq,
+        range_start,
+        range_end,
         entries,
     })
 }
@@ -719,9 +735,16 @@ impl StructureDb {
         rtt_ms: f64,
         now_raw_ns: i64,
     ) {
-        if self.pending_acks.len() >= 4096
+        let global_cap = self.max_origins.saturating_mul(64).max(4096);
+        if self.pending_acks.len() >= global_cap
             && !self.pending_acks.contains_key(&(peer_id, origin))
         {
+            return;
+        }
+        let lo = NodeId::new(crate::types::MIN_NODE_ID).unwrap();
+        let hi = NodeId::new(crate::types::MAX_NODE_ID).unwrap();
+        let peer_count = self.pending_acks.range((peer_id, lo)..=(peer_id, hi)).count();
+        if peer_count >= self.max_origins && !self.pending_acks.contains_key(&(peer_id, origin)) {
             return;
         }
         let rto_ms = (2.0 * rtt_ms.clamp(1.0, 2000.0) + 50.0) as i64;
@@ -771,7 +794,9 @@ impl StructureDb {
         out
     }
 
-    /// Builds `CsnpPacket` chunks summarizing all live `StructureLsa` versions for neighbor `dst`.
+    /// Builds ranged `CsnpPacket` chunks summarizing all live `StructureLsa` versions for `dst`.
+    /// Each chunk covers an explicit disjoint inclusive origin range `[range_start, range_end]`
+    /// partitioning `1..=0xFFFF` so `N > 64` never causes cross-chunk repair storms (`P0-2`).
     pub fn build_csnp_packets(
         &self,
         src: NodeId,
@@ -789,25 +814,47 @@ impl StructureDb {
             })
             .collect();
         if all.is_empty() {
-            return Vec::new();
+            *seq_counter = seq_counter.wrapping_add(1).max(1);
+            return vec![CsnpPacket {
+                src,
+                dst,
+                boot_epoch,
+                seq: *seq_counter,
+                range_start: 1,
+                range_end: u16::MAX,
+                entries: Vec::new(),
+            }];
         }
-        all.chunks(MAX_CSNP_ENTRIES)
-            .map(|chunk| {
-                *seq_counter = seq_counter.wrapping_add(1).max(1);
-                CsnpPacket {
-                    src,
-                    dst,
-                    boot_epoch,
-                    seq: *seq_counter,
-                    entries: chunk.to_vec(),
-                }
-            })
-            .collect()
+        let chunks: Vec<&[CsnpEntry]> = all.chunks(MAX_CSNP_ENTRIES).collect();
+        let n_chunks = chunks.len();
+        let mut out = Vec::with_capacity(n_chunks);
+        for (i, chunk) in chunks.iter().enumerate() {
+            *seq_counter = seq_counter.wrapping_add(1).max(1);
+            let range_start = if i == 0 {
+                1u16
+            } else {
+                chunk[0].origin.get()
+            };
+            let range_end = if i + 1 == n_chunks {
+                u16::MAX
+            } else {
+                chunks[i + 1][0].origin.get().saturating_sub(1).max(range_start)
+            };
+            out.push(CsnpPacket {
+                src,
+                dst,
+                boot_epoch,
+                seq: *seq_counter,
+                range_start,
+                range_end,
+                entries: chunk.to_vec(),
+            });
+        }
+        out
     }
 
-    /// Compares a peer's `CsnpPacket` against our live `StructureDb` and returns the signed wire
-    /// frames for every origin where we hold a newer version than the peer advertised (or where
-    /// the peer omitted an origin we hold). Sending those frames repairs lost StructureLSAs (`A3`).
+    /// Compares a peer's ranged `CsnpPacket` against our live `StructureDb`, repairing ONLY
+    /// origins inside `[peer_csnp.range_start, peer_csnp.range_end]` where we hold a newer version.
     pub fn diff_csnp_missing_for_peer(&self, peer_csnp: &CsnpPacket) -> Vec<Vec<u8>> {
         let mut peer_versions: BTreeMap<NodeId, (u64, u32)> = BTreeMap::new();
         for e in &peer_csnp.entries {
@@ -815,6 +862,10 @@ impl StructureDb {
         }
         let mut repair_wires = Vec::new();
         for (&origin, st) in &self.entries {
+            let oid = origin.get();
+            if oid < peer_csnp.range_start || oid > peer_csnp.range_end {
+                continue;
+            }
             let my_ver = (st.packet.boot_epoch, st.packet.seq);
             let peer_has = peer_versions.get(&origin).copied();
             if peer_has.is_none_or(|pv| pv < my_ver) {
@@ -912,6 +963,7 @@ mod tests {
             ttl: 4,
             boot_epoch: 100,
             seq: 8,
+            caps16: caps,
             frag_idx: 0,
             frag_cnt: 0,
             entries: vec![MetricAdjEntry {
@@ -947,6 +999,8 @@ mod tests {
             dst: n2,
             boot_epoch: 100,
             seq: 1,
+            range_start: 1,
+            range_end: u16::MAX,
             entries: vec![CsnpEntry { origin: n1, boot_epoch: 100, seq: 7 }],
         };
         let cwire = encode_v3_csnp(&csnp, caps, &pair_key).unwrap();
@@ -1021,6 +1075,8 @@ mod tests {
             dst: n1,
             boot_epoch: 60,
             seq: 1,
+            range_start: 1,
+            range_end: u16::MAX,
             entries: vec![],
         };
         let _ = db2.build_csnp_packets(n2, n1, 60, &mut seq2);
@@ -1052,5 +1108,48 @@ mod tests {
         assert!(!stage0_multi_container_verified_for_kernel("6.6.44-lts"));
         assert!(!stage0_multi_container_verified_for_kernel("6.1.0-28-amd64"));
         assert!(!stage0_multi_container_verified_for_kernel(""));
+    }
+
+    /// P0-2 gate: multi-chunk CSNP at N=300 (5 chunks) produces 0 repairs when synced and
+    /// repairs ONLY the 1 missing origin when a single entry is deleted.
+    #[test]
+    fn csnp_multi_chunk_n300_zero_repairs_when_synced() {
+        let mut db1 = StructureDb::new(300, 512);
+        let mut db2 = StructureDb::new(300, 512);
+        for i in 1u16..=300 {
+            let orig = NodeId::new(i).unwrap();
+            let sp = StructureLsaPacket {
+                origin: orig,
+                ttl: 4,
+                boot_epoch: 10,
+                seq: 1,
+                caps16: CAP16_V3,
+                attr_gen16: 0,
+                entries: Vec::new(),
+            };
+            db1.accept(sp.clone(), vec![i as u8], 1_000_000_000);
+            if i != 137 {
+                db2.accept(sp, vec![i as u8], 1_000_000_000);
+            }
+        }
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let mut seq = 0u32;
+        let chunks = db2.build_csnp_packets(n2, n1, 10, &mut seq);
+        assert_eq!(chunks.len(), 5);
+        let mut repairs = Vec::new();
+        for c in &chunks {
+            repairs.extend(db1.diff_csnp_missing_for_peer(c));
+        }
+        assert_eq!(repairs.len(), 1, "expected exactly 1 repair for missing origin 137");
+        assert_eq!(repairs[0], vec![137u8]);
+
+        // Once origin 137 is present in db2, all 5 chunks produce 0 repairs.
+        db2.accept(db1.get(NodeId::new(137).unwrap()).unwrap().packet.clone(), vec![137], 2_000_000_000);
+        let synced_chunks = db2.build_csnp_packets(n2, n1, 10, &mut seq);
+        assert_eq!(synced_chunks.len(), 5);
+        for c in &synced_chunks {
+            assert!(db1.diff_csnp_missing_for_peer(c).is_empty());
+        }
     }
 }

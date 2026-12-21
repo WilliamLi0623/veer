@@ -688,7 +688,7 @@ fn build_snapshot_maps(
             indep_rtt_us: sn.indep_rtt_ns.map(|ns| (ns / 1000).clamp(0, u32::MAX as i64) as u32).unwrap_or(0),
         });
     }
-    for (origin, e) in lsa_db.all_entries() {
+    for (origin, e, ext_base_ns) in lsa_db.all_entries_extrapolated(now_ns) {
         let key = EdgeKey::new(e.peer_id, origin);
         if key.dst == cfg.probe.node_id { continue; }
         if let Some(known_ep) = lsa_db.current_epoch(e.peer_id) {
@@ -698,7 +698,7 @@ fn build_snapshot_maps(
             indep_rtts.entry(key).or_insert((e.indep_rtt_us as i64).saturating_mul(1000));
         }
         observations.entry(key).or_insert(DirectedObservation {
-            raw_offset_ns: e.raw_offset_ns, baseline_offset_ns: e.baseline_offset_ns,
+            raw_offset_ns: e.raw_offset_ns, baseline_offset_ns: ext_base_ns,
             p95_offset_ns: e.p95_offset_ns, jitter_ms: e.jitter_us as f64 / 1000.0,
             loss_short: e.loss_short_ppm as f64 / 1_000_000.0,
             loss_long: e.loss_long_ppm as f64 / 1_000_000.0,
@@ -1788,11 +1788,13 @@ pub(crate) fn run_agent(
         tokio::pin!(shutdown);
 
         loop {
-            // P0-3: Compute nearest sub-second silent probe deadline.
+            // P0-3 + Gate W5 P0-1: Compute nearest sub-second silent probe deadline using each
+            // edge's H17-scaled silent threshold so k >= 2 never spins on sleep(0).
             let now_loop_ns = mono_raw_ns().max(0) as u64;
             let mut next_silent_dl: Option<i64> = None;
             for st in incoming.values() {
-                if let Some(d) = st.silent_deadline_ns(probe_silent_thr_ns) {
+                let eff_thr = compute_probe_silent_thr_ns(st.effective_probe_interval_ms());
+                if let Some(d) = st.silent_deadline_ns(eff_thr) {
                     let d = d.max(probe_stall_grace_until_ns);
                     next_silent_dl = Some(next_silent_dl.map_or(d, |cur| cur.min(d)));
                 }
@@ -2677,20 +2679,22 @@ pub(crate) fn run_agent(
                             let mtu_probing = mtu_states
                                 .get(&key)
                                 .is_some_and(|m| m.pending_ack || !m.verified);
-                            let (tx_loss_or_down, tx_excursion) =
+                            let (tx_loss_or_down, tx_excursion, peer_pin_req) =
                                 if let Some(st) = incoming.get_mut(&key) {
                                     (
                                         st.link_down || st.has_short_loss(),
                                         st.current_excursion_abs_ns(p_now as i64) > 3_000_000,
+                                        st.peer_pin_requested,
                                     )
                                 } else {
-                                    (true, false)
+                                    (true, false, false)
                                 };
                             let pinned = is_flex_plr_nbr
                                 || is_unsbfd_first_hop
                                 || mtu_probing
                                 || tx_loss_or_down
                                 || tx_excursion
+                                || peer_pin_req
                                 || down_tx_ifaces.contains(&key);
                             let ladder = adaptive_ladders
                                 .entry(key)
@@ -2704,6 +2708,13 @@ pub(crate) fn run_agent(
                                 continue;
                             }
                             let probe_k = ladder.k();
+                            // P1-7: Request peer to pin its sender ladder whenever OUR local
+                            // incoming direction from that peer sees loss, down, or > 3 ms excursion.
+                            let probe_flags = if tx_loss_or_down || tx_excursion {
+                                veer_common::PROBE_FLAG_PIN_REQ
+                            } else {
+                                0
+                            };
                             let next_seq = tx_seq.get(&key).copied().unwrap_or(0) + 1;
                             let now_tx = mono_raw_ns();
                             let (echo_epoch, echo_seq, echo_dwell) = incoming
@@ -2717,7 +2728,7 @@ pub(crate) fn run_agent(
                                 (0, 0)
                             };
                             let pkt = ProbePacket {
-                                flags: 0, src: cfg.probe.node_id, dst: adj.peer_id,
+                                flags: probe_flags, src: cfg.probe.node_id, dst: adj.peer_id,
                                 active_tx_id, probe_tx_id,
                                 boot_epoch, seq: next_seq, tx_mono_raw_ns: now_tx,
                                 echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
@@ -2778,15 +2789,9 @@ pub(crate) fn run_agent(
                     edge_tx_db.expire(now_ns);
                     flex_rt.expire(now_ns);
                     wg_nat.expire(now_ns);
-                    identity_rt.structure_db.expire(now_ns);
+                    identity_rt.expire(now_ns);
                     if let Some(new_ep) = identity_rt.tick_e3_negotiation(&lsa_db, mono_s) {
                         eprintln!("WIRE_EPOCH_TRANSITION epoch={}", new_ep.as_str());
-                        if new_ep == veer_common::ActiveWireEpoch::V3 {
-                            let v3_ttl_s = cfg.metric_refresh_s.saturating_mul(3).max(cfg.probe.lsa_ttl_s);
-                            lsa_db.set_ttl_s(v3_ttl_s);
-                        } else {
-                            lsa_db.set_ttl_s(cfg.probe.lsa_ttl_s);
-                        }
                     }
                     if startup_ticks.is_multiple_of(10) {
                         let _ = lsa_db.evict_silent(now_ns);
@@ -2956,7 +2961,7 @@ pub(crate) fn run_agent(
                         });
                     }
 
-                    for (origin, e) in lsa_db.all_entries() {
+                    for (origin, e, ext_base_ns) in lsa_db.all_entries_extrapolated(now_ns) {
                         let key = EdgeKey::new(e.peer_id, origin);
                         if key.dst == cfg.probe.node_id { continue; }
                         if let Some(known_ep) = lsa_db.current_epoch(e.peer_id) {
@@ -2972,7 +2977,7 @@ pub(crate) fn run_agent(
                             indep_rtts.entry(key).or_insert((e.indep_rtt_us as i64).saturating_mul(1000));
                         }
                         observations.entry(key).or_insert(DirectedObservation {
-                            raw_offset_ns: e.raw_offset_ns, baseline_offset_ns: e.baseline_offset_ns,
+                            raw_offset_ns: e.raw_offset_ns, baseline_offset_ns: ext_base_ns,
                             p95_offset_ns: e.p95_offset_ns, jitter_ms: e.jitter_us as f64 / 1000.0,
                             loss_short: e.loss_short_ppm as f64 / 1_000_000.0,
                             loss_long: e.loss_long_ppm as f64 / 1_000_000.0,
@@ -3006,12 +3011,13 @@ pub(crate) fn run_agent(
                     } else {
                         lsa_change
                     };
-                    // In V2 epoch, flood full EdgeLsa; in V3 epoch, StructureLsa (300 s) +
-                    // MetricLsa (30 s) replace redundant 4 s EdgeLsa refreshes while urgent downs
-                    // still emit immediately.
-                    if identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V2
-                        && !local_entries.is_empty()
-                        && (need_refresh || effective_lsa_class != LsaChangeClass::None)
+                    // P1-5: In V2 epoch flood full EdgeLsa; in V3 epoch exempt urgent classes
+                    // (UrgentDown, UrgentDelay, Topology, AttrGen, RelayHealth, MtuDecrease) still
+                    // emit immediate v3-wrapped EdgeLsa while steady refreshes use StructureLsa + MetricLsa.
+                    let in_v2_epoch = identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V2;
+                    if !local_entries.is_empty()
+                        && ((in_v2_epoch && (need_refresh || effective_lsa_class != LsaChangeClass::None))
+                            || (!in_v2_epoch && effective_lsa_class.is_exempt()))
                     {
                         let trig = if effective_lsa_class.is_exempt() {
                             veer_common::OriginationTrigger::Exempt
@@ -3104,7 +3110,7 @@ pub(crate) fn run_agent(
                                 );
                             }
                         }
-                        for m_wire in identity_rt.maybe_build_metric_lsa(
+                        let m_wires = identity_rt.maybe_build_metric_lsa(
                             &cfg,
                             &local_entries,
                             lsa_ttl_cfg,
@@ -3112,7 +3118,13 @@ pub(crate) fn run_agent(
                             &mut lsa_seq,
                             base_lsa_caps,
                             mono_s,
-                        ) {
+                            effective_lsa_class != LsaChangeClass::None,
+                        );
+                        if !m_wires.is_empty() {
+                            // P2-6: Keep last_sent_entries fresh in V3 so RelayView local health stays current.
+                            last_sent_entries = local_entries.clone();
+                        }
+                        for m_wire in m_wires {
                             for adj in &cfg.probe.adjacencies {
                                 send_control_to_peer(
                                     cfg.probe.node_id,
@@ -4581,5 +4593,24 @@ mod tests {
         p.last_inner_mtu = 1240;
         sync_route_mtu_below_v6_min(&mut p, "n1", DataplaneKind::Srv6Usid, &shipper, &mut events, &mut ev_gen);
         assert_eq!(events.len(), 2);
+    }
+
+    /// Gate W5 P0-1 regression: at k=3 (800 ms adaptive cadence), per-edge silent deadline uses
+    /// `compute_probe_silent_thr_ns(800) = 2,800 ms` rather than base `350 ms`, preventing busy-loop
+    /// `sleep(0)` wakeups between probes.
+    #[test]
+    fn h17_silent_deadline_scales_with_k3_no_busy_loop() {
+        let mut st = veer_probe::stats::IncomingEdgeStats::new(0.2, 100);
+        let t0_ns = 10_000_000_000i64;
+        st.set_peer_probe_interval_log2(3);
+        assert_eq!(st.effective_probe_interval_ms(), 800);
+        assert!(st.record_probe(1, 1, t0_ns, t0_ns, 1, 0, 0, 0));
+        let eff_thr = compute_probe_silent_thr_ns(st.effective_probe_interval_ms());
+        assert_eq!(eff_thr, 2_800_000_000);
+        let dl = st.silent_deadline_ns(eff_thr).expect("deadline");
+        // At t0 + 700 ms (just before next k=3 probe), deadline is still 2,100 ms in the future!
+        let now_700ms = t0_ns + 700_000_000;
+        assert_eq!(dl - now_700ms, 2_100_000_000);
+        assert!(!st.check_silent_timeout(now_700ms, eff_thr));
     }
 }

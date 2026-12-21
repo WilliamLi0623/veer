@@ -2485,8 +2485,9 @@ mod imp {
         }
 
         /// Startup Apply-mode capability probe (`A5`): confirms whether the running kernel
-        /// permits `LWTUNNEL_ENCAP_SEG6` on `RTM_NEWNEXTHOP` objects inside the isolated netns,
-        /// cleaning up the ephemeral probe ID (`0x00FF_FFFE`) before returning.
+        /// permits `LWTUNNEL_ENCAP_SEG6` on `RTM_NEWNEXTHOP` objects inside the isolated netns.
+        /// Uses `NLM_F_CREATE | NLM_F_EXCL` so a foreign nexthop at `PROBE_NH_ID` is never
+        /// overwritten, and deletes ONLY when this probe created it (`P2-16`).
         pub fn probe_pic_seg6_nexthop_support(
             &mut self,
             oif_name: &str,
@@ -2494,11 +2495,29 @@ mod imp {
             test_seg: Ipv6Addr,
         ) -> bool {
             const PROBE_NH_ID: u32 = 0x00FF_FFFE;
-            let ok = self
-                .install_pic_seg6_nexthop(PROBE_NH_ID, proto, oif_name, true, &[test_seg])
+            let Ok(oif) = self.ifindex(oif_name) else {
+                return false;
+            };
+            let Ok(srh) = encode_seg6_iptunnel_srh(true, &[test_seg]) else {
+                return false;
+            };
+            let mut body = vec![0u8; 8];
+            body[0] = libc::AF_INET as u8;
+            body[1] = RT_SCOPE_UNIVERSE;
+            body[2] = proto;
+            push_nla(&mut body, NHA_ID, &PROBE_NH_ID.to_ne_bytes());
+            push_nla(&mut body, NHA_OIF, &oif.to_ne_bytes());
+            push_nla(&mut body, NHA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+            push_nested_nla(&mut body, NHA_ENCAP, |enc| {
+                push_nla(enc, SEG6_IPTUNNEL_SRH, &srh);
+            });
+            let created = self
+                .send_and_ack(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_EXCL, &body)
                 .is_ok();
-            let _ = self.delete_nexthop(PROBE_NH_ID, proto);
-            ok
+            if created {
+                let _ = self.delete_nexthop(PROBE_NH_ID, proto);
+            }
+            created
         }
 
         /// Installs or atomically replaces a resilient nexthop group (`NEXTHOP_GRP_TYPE_RES`).

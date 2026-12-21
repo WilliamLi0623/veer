@@ -665,8 +665,10 @@ pub struct IncomingEdgeStats {
     recent_attack: [(i64, Option<i64>); 8],
     recent_attack_head: usize,
     recent_attack_len: usize,
-    // H17: Peer adaptive probe cadence log2 step `k in 0..=3` + 5-sample trailing min ring.
+    // H17: Peer adaptive probe cadence log2 step `k in 0..=3`, reverse pin request flag,
+    // and 5-sample trailing min ring.
     adaptive_k: u8,
+    pub peer_pin_requested: bool,
     trailing_rel_samples: [i64; 5],
     trailing_head: u8,
     trailing_len: u8,
@@ -758,6 +760,7 @@ impl IncomingEdgeStats {
             recent_attack_head: 0,
             recent_attack_len: 0,
             adaptive_k: 0,
+            peer_pin_requested: false,
             trailing_rel_samples: [0; 5],
             trailing_head: 0,
             trailing_len: 0,
@@ -788,6 +791,7 @@ impl IncomingEdgeStats {
         self.recent_attack_head = 0;
         self.recent_attack_len = 0;
         self.adaptive_k = 0;
+        self.peer_pin_requested = false;
         self.expected_pps = (1000 / self.probe_interval_ms.max(10)).max(1) as usize;
         self.trailing_rel_samples = [0; 5];
         self.trailing_head = 0;
@@ -952,24 +956,27 @@ impl IncomingEdgeStats {
         if !self.got_sample_this_tick || self.sec_samples.is_empty() {
             if self.rx_count > 0 {
                 self.silent_ticks = self.silent_ticks.saturating_add(1);
-                if self.probe_interval_ms <= 1000 {
+                let eff_ms = self.effective_probe_interval_ms();
+                if eff_ms < 500 {
                     self.loss.advance_missed(self.expected_pps);
                     self.consecutive_rx_after_down = 0;
                     if self.silent_ticks >= 3 {
                         self.link_down = true;
                     }
                 } else {
-                    // For slow probe intervals (> 1 s, up to 5 s), silence within a single probe
-                    // period is normal and must not advance packet loss or reset recovery.
-                    let period_ticks = self.probe_interval_ms.div_ceil(1000) as u32;
+                    // For slow or H17-adapted probe intervals (>= 500 ms, up to 5 s), a single
+                    // phase-empty 1 s tick must not advance loss or spuriously trigger link_down (P2-18).
+                    let period_ticks = eff_ms.div_ceil(1000).max(1) as u32;
                     let grace_ticks = period_ticks.saturating_add(1);
                     if self.silent_ticks >= grace_ticks {
                         self.consecutive_rx_after_down = 0;
                         if (self.silent_ticks - grace_ticks).is_multiple_of(period_ticks) {
-                            self.loss.advance_missed(1);
+                            self.loss.advance_missed(self.expected_pps.min(1));
                         }
                     }
-                    let down_ticks = period_ticks.saturating_mul(3).saturating_add(1);
+                    let down_ticks = (eff_ms.saturating_mul(3) + eff_ms / 2)
+                        .div_ceil(1000)
+                        .max(3) as u32;
                     if self.silent_ticks >= down_ticks {
                         self.link_down = true;
                     }

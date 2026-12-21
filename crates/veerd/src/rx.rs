@@ -222,21 +222,35 @@ pub(crate) async fn handle_rx_frame(
         }
         RxDecodeOutcome::MetricLsa(mp) => {
             if mp.origin != ctx.cfg.probe.node_id {
-                // Merge MetricLsa telemetry with StructureLsa topology/MTU/caps so LsaDb and
-                // RelayView stay 100% live in V3 without redundant 4 s v2-style EdgeLsa floods.
+                // P1-6: Never fabricate a verified 1420 B MTU or borrow local caps when
+                // StructureLsa is absent; use conservative 1280 B unverified MTU and mp.caps16.
                 let st_opt = ctx.identity_rt.structure_db.get(mp.origin).map(|s| &s.packet);
                 let caps = st_opt
-                    .map(|s| ((s.caps16 & 0x00ff) as u8) | veer_common::LSA_CAP_V3_READY)
-                    .unwrap_or(ctx.base_lsa_caps | veer_common::LSA_CAP_V3_READY);
+                    .map(|s| ((s.caps16 & 0x000f) as u8) | veer_common::LSA_CAP_V3_READY)
+                    .unwrap_or(((mp.caps16 & 0x000f) as u8) | veer_common::LSA_CAP_V3_READY);
                 let attr_gen16 = st_opt.map(|s| s.attr_gen16).unwrap_or(0);
+                let mut slopes = Vec::with_capacity(mp.entries.len());
                 let synth_entries: Vec<veer_common::EdgeLsaEntry> = mp
                     .entries
                     .iter()
                     .map(|m| {
+                        slopes.push(m.baseline_slope_ns_per_s);
                         let se = st_opt.and_then(|s| s.entries.iter().find(|e| e.peer_id == m.peer_id));
+                        let (eff_mtu, cap_x10, flags) = match se {
+                            Some(e) => (
+                                e.effective_mtu,
+                                e.capacity_mbps_x10.min(u16::MAX as u32) as u16,
+                                u16::from(m.flags),
+                            ),
+                            None => (
+                                1280,
+                                0,
+                                u16::from(m.flags) & !veer_common::LSA_FLAG_MTU_VERIFIED,
+                            ),
+                        };
                         veer_common::EdgeLsaEntry {
                             peer_id: m.peer_id,
-                            flags: u16::from(m.flags),
+                            flags,
                             peer_epoch: m.peer_epoch,
                             raw_offset_ns: m.raw_offset_ns,
                             baseline_offset_ns: m.baseline_offset_ns,
@@ -244,11 +258,9 @@ pub(crate) async fn handle_rx_frame(
                             jitter_us: m.jitter_us,
                             loss_long_ppm: m.loss_long_ppm,
                             loss_short_ppm: m.loss_short_ppm,
-                            capacity_mbps_x10: se
-                                .map(|e| e.capacity_mbps_x10.min(u16::MAX as u32) as u16)
-                                .unwrap_or(10_000),
+                            capacity_mbps_x10: cap_x10,
                             residual_mbps_x10: m.residual_mbps_x10.min(u16::MAX as u32) as u16,
-                            effective_mtu: se.map(|e| e.effective_mtu).unwrap_or(1420),
+                            effective_mtu: eff_mtu,
                             attr_gen16,
                             indep_rtt_us: m.indep_rtt_us,
                         }
@@ -264,38 +276,89 @@ pub(crate) async fn handle_rx_frame(
                     caps,
                     entries: synth_entries,
                 };
-                if matches!(
-                    ctx.lsa_db.accept_detailed(synth_lsa, rx_ns),
-                    veer_common::FloodAcceptOutcome::Accepted
-                ) {
-                    ctx.relay_view.apply_origin(
-                        ctx.cfg.probe.node_id,
-                        mp.origin,
-                        ctx.last_sent_entries,
-                        ctx.lsa_db,
-                    );
-                }
-                ctx.ctrl_counters
-                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
-                let mut fwd = data;
-                if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
-                    relay_frame_to_peers(
-                        ctx,
-                        ControlFrameKind::EdgeLsa,
-                        mp.origin,
-                        from_peer,
-                        mp.boot_epoch,
-                        RelayClass::Telemetry,
-                        &fwd,
-                        false,
-                    )
-                    .await;
+                // P1-5: Same delay-jump & urgent classification as EdgeLsa!
+                let has_delay_jump = synth_lsa.entries.iter().any(|e| {
+                    let new_exc = e.raw_offset_ns as i128 - e.baseline_offset_ns as i128;
+                    if new_exc < 20_000_000 {
+                        return false;
+                    }
+                    let prev_exc = ctx
+                        .lsa_db
+                        .prev_entry_excursion_ns(synth_lsa.origin, e.peer_id)
+                        .unwrap_or(0);
+                    prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
+                });
+                let urgent_lsa = is_edge_lsa_urgent(&synth_lsa, ctx.lsa_db, has_delay_jump);
+                // P1-3: Per-fragment V3 TTL independent of global lsa_ttl_s so V3->V2 revert never expires live origins.
+                let v3_ttl_ns = (ctx
+                    .cfg
+                    .metric_refresh_s
+                    .saturating_mul(3)
+                    .max(ctx.cfg.probe.lsa_ttl_s) as i64)
+                    .saturating_mul(1_000_000_000);
+                // P2-5: Only count Accepted & relay when LsaDb accepts the MetricLsa.
+                match ctx
+                    .lsa_db
+                    .accept_detailed_with_meta(synth_lsa.clone(), rx_ns, v3_ttl_ns, slopes)
+                {
+                    veer_common::FloodAcceptOutcome::Accepted => {
+                        ctx.ctrl_counters
+                            .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+                        if has_delay_jump {
+                            *ctx.urgent_delay_lsa_rx = true;
+                        }
+                        ctx.relay_view.apply_origin(
+                            ctx.cfg.probe.node_id,
+                            mp.origin,
+                            ctx.last_sent_entries,
+                            ctx.lsa_db,
+                        );
+                        let mut fwd = data;
+                        if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
+                            let class = if urgent_lsa {
+                                RelayClass::Urgent
+                            } else {
+                                RelayClass::Telemetry
+                            };
+                            relay_frame_to_peers(
+                                ctx,
+                                ControlFrameKind::EdgeLsa,
+                                mp.origin,
+                                from_peer,
+                                mp.boot_epoch,
+                                class,
+                                &fwd,
+                                false,
+                            )
+                            .await;
+                        }
+                        // Trigger immediate urgent failover if MetricLsa carries LINK_DOWN / IFACE_DOWN.
+                        if synth_lsa
+                            .entries
+                            .iter()
+                            .any(|e| (e.flags & (LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN)) != 0)
+                        {
+                            *ctx.urgent_delay_lsa_rx = true;
+                        }
+                    }
+                    veer_common::FloodAcceptOutcome::CapacityRejected => {
+                        ctx.ctrl_counters
+                            .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Rejected);
+                    }
+                    veer_common::FloodAcceptOutcome::Duplicate
+                    | veer_common::FloodAcceptOutcome::Older => {
+                        ctx.ctrl_counters
+                            .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
+                    }
                 }
             }
             return;
         }
         RxDecodeOutcome::Csnp(csnp) => {
-            if csnp.src == from_peer && csnp.dst == ctx.cfg.probe.node_id {
+            if csnp.src == from_peer
+                && csnp.dst == ctx.cfg.probe.node_id
+                && ctx.identity_rt.accept_csnp_seq(csnp.src, csnp.boot_epoch, csnp.seq)
+            {
                 let repairs = ctx.identity_rt.structure_db.diff_csnp_missing_for_peer(&csnp);
                 if let Some(adj) = ctx.adj_map.get(&from_peer) {
                     for wire in repairs {
@@ -324,6 +387,45 @@ pub(crate) async fn handle_rx_frame(
             return;
         }
         RxDecodeOutcome::DuplicateV3 => {
+            // P1-2: Acknowledge duplicate StructureLsa copies using our already-verified stored
+            // version (zero Ed25519 crypto) so relaying peers stop retransmitting 5x.
+            if data.first() == Some(&veer_common::PROTOCOL_VERSION_V3)
+                && data.get(2) == Some(&(veer_common::MsgType::StructureLsa as u8))
+            {
+                if let Ok((hdr, _, _)) = veer_common::parse_v3_header(&data) {
+                    if let Some(st) = ctx.identity_rt.structure_db.get(hdr.node_id) {
+                        let stored_ver = (st.packet.boot_epoch, st.packet.seq);
+                        if stored_ver >= (hdr.boot_epoch, hdr.seq) {
+                            let (ack_orig, ack_ep, ack_seq) =
+                                (st.packet.origin, st.packet.boot_epoch, st.packet.seq);
+                            if let Some(adj) = ctx.adj_map.get(&from_peer) {
+                                if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
+                                    from_peer,
+                                    ctx.boot_epoch,
+                                    ack_orig,
+                                    ack_ep,
+                                    ack_seq,
+                                    ctx.base_lsa_caps,
+                                ) {
+                                    send_control_to_peer(
+                                        ctx.cfg.probe.node_id,
+                                        adj,
+                                        ctx.adj_sockets,
+                                        ctx.down_tx_ifaces,
+                                        ctx.incoming,
+                                        ctx.edge_tx_db,
+                                        ctx.active_outbound,
+                                        &ack_wire,
+                                        ControlTxPath::Origin,
+                                        ctx.ctrl_counters,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(kind) = ControlFrameKind::from_wire_frame(&data) {
                 if kind.is_flooded() {
                     ctx.ctrl_counters.record_rx(kind, ControlRxResult::Duplicate);
@@ -357,6 +459,7 @@ pub(crate) async fn handle_rx_frame(
                 .entry((p.src, from_tx))
                 .or_insert_with(|| IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms));
             st.set_peer_probe_interval_log2(if is_v3 { probe_interval_log2 } else { 0 });
+            st.peer_pin_requested = (p.flags & veer_common::PROBE_FLAG_PIN_REQ) != 0;
             let pr = st.epoch_resets;
             let ps = st.stale_epoch_drops;
             let was_down = st.link_down;

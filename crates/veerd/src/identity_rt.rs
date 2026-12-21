@@ -39,6 +39,11 @@ pub(crate) enum RxDecodeOutcome {
 
 /// Manages local node identity keys, verified mesh registry, per-origin verify rate limiter,
 /// dedup-before-verify tracking, E3 wire-epoch state, and Regime A reliable Structure/Metric state.
+/// Sliding 64-bit seen-window entry: `(boot_epoch, highest_seq, seen_bitmap, last_seen_raw_ns)`.
+type FloodSeenKey = (u8, NodeId, u16);
+type FloodSeenWindow = (u64, u32, u64, i64);
+type FloodSeenMap = BTreeMap<FloodSeenKey, FloodSeenWindow>;
+
 pub(crate) struct IdentityRuntime {
     pub(crate) mode: IdentityMode,
     pub(crate) wire_epoch_cfg: WireEpochMode,
@@ -58,11 +63,84 @@ pub(crate) struct IdentityRuntime {
     last_metric_tx_s: u64,
     last_csnp_tx_s: u64,
     last_structure_hash: [u8; 32],
-    last_baseline_sample: BTreeMap<NodeId, (i64, u64)>,
+    /// `(baseline_ns, sample_mono_s, last_slope_ns_per_s)` updated only when `dt >= 5 s` (`P1-4`).
+    last_baseline_sample: BTreeMap<NodeId, (i64, u64, i32)>,
     last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
-    /// Fallback `(msg_type, origin, subkey) -> (boot_epoch, highest_seq)` dedup table for
-    /// non-EdgeLsa flooded v3 frames (`EdgeAttr`, `EdgeTransport`, `EndpointObserve`, `PunchCoord`, `MetricLsa`).
-    v3_flood_seen: BTreeMap<(u8, NodeId, u16), (u64, u32)>,
+    /// Per-origin `v3` epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
+    /// whose `boot_epoch <= v3_seen[origin]` in `Enforce` mode (unless role `legacy-v2`).
+    v3_seen: BTreeMap<NodeId, u64>,
+    /// Per-peer CSNP replay high-water mark `(boot_epoch, seq)` (`P2-2`).
+    csnp_hw: BTreeMap<NodeId, (u64, u32)>,
+    /// 64-bit sliding seen-window `(boot_epoch, highest_seq, seen_bitmap, last_seen_raw_ns)` per
+    /// `(msg_type, origin, subkey)` so out-of-order multi-packet `EdgeTransport`/`EdgeAttr` floods
+    /// are never dropped (`P1-8`) and stale entries evict cleanly (`P2-1`).
+    v3_flood_seen: FloodSeenMap,
+}
+
+/// Checks whether `(boot_epoch, seq)` was already seen in a 64-bit sliding window `(ep, hi, bm)`.
+#[inline]
+fn window_would_reject(entry: Option<&FloodSeenWindow>, boot_epoch: u64, seq: u32) -> bool {
+    let Some(&(ep, hi, bm, _)) = entry else {
+        return false;
+    };
+    if boot_epoch < ep {
+        return true;
+    }
+    if boot_epoch > ep {
+        return false;
+    }
+    if seq > hi {
+        return false;
+    }
+    let delta = hi - seq;
+    if delta >= 64 {
+        true
+    } else {
+        (bm & (1u64 << delta)) != 0
+    }
+}
+
+/// Records `(boot_epoch, seq)` into a bounded, age-evicting 64-bit sliding window map (`P1-8`/`P2-1`).
+fn window_record(
+    map: &mut FloodSeenMap,
+    key: FloodSeenKey,
+    boot_epoch: u64,
+    seq: u32,
+    now_raw_ns: i64,
+) {
+    if !map.contains_key(&key) && map.len() >= 8192 {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, &(_, _, _, ts))| ts)
+            .map(|(&k, _)| k)
+        {
+            map.remove(&oldest);
+        }
+    }
+    match map.get_mut(&key) {
+        Some((ep, hi, bm, ts)) => {
+            *ts = now_raw_ns;
+            if boot_epoch > *ep {
+                *ep = boot_epoch;
+                *hi = seq;
+                *bm = 1u64;
+            } else if boot_epoch == *ep {
+                if seq > *hi {
+                    let shift = seq - *hi;
+                    *bm = if shift >= 64 { 1u64 } else { (*bm << shift) | 1u64 };
+                    *hi = seq;
+                } else {
+                    let delta = *hi - seq;
+                    if delta < 64 {
+                        *bm |= 1u64 << delta;
+                    }
+                }
+            }
+        }
+        None => {
+            map.insert(key, (boot_epoch, seq, 1u64, now_raw_ns));
+        }
+    }
 }
 
 impl IdentityRuntime {
@@ -88,6 +166,8 @@ impl IdentityRuntime {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
+            v3_seen: BTreeMap::new(),
+            csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
     }
@@ -127,8 +207,31 @@ impl IdentityRuntime {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
+            v3_seen: BTreeMap::new(),
+            csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         })
+    }
+
+    /// Periodic maintenance: expires stale `StructureDb` entries and sweeps `v3_flood_seen`
+    /// entries older than 300 s (`P2-1`).
+    pub(crate) fn expire(&mut self, now_raw_ns: i64) {
+        self.structure_db.expire(now_raw_ns);
+        let max_age_ns: i64 = 300_000_000_000;
+        self.v3_flood_seen
+            .retain(|_, &mut (_, _, _, ts)| now_raw_ns.saturating_sub(ts) <= max_age_ns);
+    }
+
+    /// Replay check for peer CSNPs (`P2-2`): returns `true` iff strictly newer than `csnp_hw[src]`.
+    pub(crate) fn accept_csnp_seq(&mut self, src: NodeId, boot_epoch: u64, seq: u32) -> bool {
+        let ver = (boot_epoch, seq);
+        if self.csnp_hw.get(&src).is_some_and(|&prev| ver <= prev) {
+            return false;
+        }
+        if self.csnp_hw.len() < 2048 || self.csnp_hw.contains_key(&src) {
+            self.csnp_hw.insert(src, ver);
+        }
+        true
     }
 
     #[inline]
@@ -296,6 +399,7 @@ impl IdentityRuntime {
         lsa_seq: &mut u64,
         base_caps: u8,
         mono_s: u64,
+        force_delta: bool,
     ) -> Vec<Vec<u8>> {
         if self.active_epoch() != ActiveWireEpoch::V3 || local_entries.is_empty() {
             return Vec::new();
@@ -306,22 +410,30 @@ impl IdentityRuntime {
         let caps16 = self.local_caps16(base_caps);
         let due_refresh = self.last_metric_tx_s == 0
             || mono_s.saturating_sub(self.last_metric_tx_s) >= cfg.metric_refresh_s;
-        let mut significant = due_refresh;
+        let mut significant = due_refresh || force_delta;
         let mut entries = Vec::with_capacity(local_entries.len());
         for e in local_entries {
-            let slope = if let Some(&(prev_b, prev_s)) = self.last_baseline_sample.get(&e.peer_id) {
-                let dt = mono_s.saturating_sub(prev_s);
-                if dt >= 5 {
-                    let delta = e.baseline_offset_ns as i128 - prev_b as i128;
-                    (delta / (dt as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32
-                } else {
+            // P1-4: Advance anchor sample ONLY when dt >= 5 s so slope is non-zero over 1 s ticks.
+            let slope = match self.last_baseline_sample.get(&e.peer_id).copied() {
+                Some((prev_b, prev_s, prev_slope)) => {
+                    let dt = mono_s.saturating_sub(prev_s);
+                    if dt >= 5 {
+                        let delta = e.baseline_offset_ns as i128 - prev_b as i128;
+                        let new_slope =
+                            (delta / (dt as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32;
+                        self.last_baseline_sample
+                            .insert(e.peer_id, (e.baseline_offset_ns, mono_s, new_slope));
+                        new_slope
+                    } else {
+                        prev_slope
+                    }
+                }
+                None => {
+                    self.last_baseline_sample
+                        .insert(e.peer_id, (e.baseline_offset_ns, mono_s, 0));
                     0
                 }
-            } else {
-                0
             };
-            self.last_baseline_sample
-                .insert(e.peer_id, (e.baseline_offset_ns, mono_s));
             let m = MetricAdjEntry {
                 peer_id: e.peer_id,
                 flags: e.flags as u8,
@@ -370,6 +482,7 @@ impl IdentityRuntime {
                 ttl,
                 boot_epoch,
                 seq: self.metric_seq,
+                caps16,
                 frag_idx: if frag_cnt == 0 { 0 } else { idx as u8 },
                 frag_cnt,
                 entries: ch.to_vec(),
@@ -635,106 +748,143 @@ impl IdentityRuntime {
                         ),
                         MsgType::MetricLsa => {
                             let fsub = hdr.frag as u16;
-                            seen_map
-                                .get(&(hdr.msg_type as u8, hdr.node_id, fsub))
-                                .is_some_and(|&(ep, sq)| (hdr.boot_epoch, hdr.seq) <= (ep, sq))
+                            window_would_reject(
+                                seen_map.get(&(hdr.msg_type as u8, hdr.node_id, fsub)),
+                                hdr.boot_epoch,
+                                hdr.seq,
+                            )
                         }
-                        _ => seen_map
-                            .get(&(hdr.msg_type as u8, hdr.node_id, subkey))
-                            .is_some_and(|&(ep, sq)| (hdr.boot_epoch, hdr.seq) <= (ep, sq)),
+                        _ => window_would_reject(
+                            seen_map.get(&(hdr.msg_type as u8, hdr.node_id, subkey)),
+                            hdr.boot_epoch,
+                            hdr.seq,
+                        ),
                     },
                 );
                 match res {
-                    V3FloodVerifyResult::Accepted { hdr, payload } => match hdr.msg_type {
-                        MsgType::StructureLsa => match decode_structure_lsa_payload(&hdr, payload) {
-                            Ok(pkt) => RxDecodeOutcome::StructureLsa(pkt),
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                        MsgType::MetricLsa => match decode_metric_lsa_payload(&hdr, payload) {
-                            Ok(pkt) => {
-                                let fsub = hdr.frag as u16;
-                                if self.v3_flood_seen.len() < 8192
-                                    || self.v3_flood_seen.contains_key(&(hdr.msg_type as u8, hdr.node_id, fsub))
-                                {
-                                    self.v3_flood_seen.insert(
+                    V3FloodVerifyResult::Accepted { hdr, payload } => {
+                        let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
+                        if hdr.boot_epoch > *e_slot {
+                            *e_slot = hdr.boot_epoch;
+                        }
+                        match hdr.msg_type {
+                            MsgType::StructureLsa => match decode_structure_lsa_payload(&hdr, payload) {
+                                Ok(pkt) => RxDecodeOutcome::StructureLsa(pkt),
+                                Err(_) => RxDecodeOutcome::Rejected,
+                            },
+                            MsgType::MetricLsa => match decode_metric_lsa_payload(&hdr, payload) {
+                                Ok(pkt) => {
+                                    let fsub = hdr.frag as u16;
+                                    window_record(
+                                        &mut self.v3_flood_seen,
                                         (hdr.msg_type as u8, hdr.node_id, fsub),
-                                        (hdr.boot_epoch, hdr.seq),
+                                        hdr.boot_epoch,
+                                        hdr.seq,
+                                        rx_ns,
                                     );
+                                    RxDecodeOutcome::MetricLsa(pkt)
                                 }
-                                RxDecodeOutcome::MetricLsa(pkt)
-                            }
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                        MsgType::DynFloodTopo => RxDecodeOutcome::DuplicateV3, // reserved v0.8
-                        _ => match decode_v3_legacy_payload(&hdr, payload) {
-                            Ok(pkt) => {
-                                if !matches!(hdr.msg_type, MsgType::EdgeLsa | MsgType::FlexAlgo)
-                                    && (self.v3_flood_seen.len() < 8192
-                                        || self
-                                            .v3_flood_seen
-                                            .contains_key(&(hdr.msg_type as u8, hdr.node_id, subkey)))
-                                {
-                                    self.v3_flood_seen.insert(
-                                        (hdr.msg_type as u8, hdr.node_id, subkey),
-                                        (hdr.boot_epoch, hdr.seq),
-                                    );
+                                Err(_) => RxDecodeOutcome::Rejected,
+                            },
+                            MsgType::DynFloodTopo => RxDecodeOutcome::DuplicateV3, // reserved v0.8
+                            _ => match decode_v3_legacy_payload(&hdr, payload) {
+                                Ok(pkt) => {
+                                    if !matches!(hdr.msg_type, MsgType::EdgeLsa | MsgType::FlexAlgo) {
+                                        window_record(
+                                            &mut self.v3_flood_seen,
+                                            (hdr.msg_type as u8, hdr.node_id, subkey),
+                                            hdr.boot_epoch,
+                                            hdr.seq,
+                                            rx_ns,
+                                        );
+                                    }
+                                    RxDecodeOutcome::Ok {
+                                        pkt,
+                                        is_v3: true,
+                                        probe_interval_log2: 0,
+                                    }
                                 }
-                                RxDecodeOutcome::Ok {
-                                    pkt,
-                                    is_v3: true,
-                                    probe_interval_log2: 0,
-                                }
-                            }
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                    },
+                                Err(_) => RxDecodeOutcome::Rejected,
+                            },
+                        }
+                    }
                     V3FloodVerifyResult::Duplicate => RxDecodeOutcome::DuplicateV3,
                     _ => RxDecodeOutcome::Rejected,
                 }
             } else {
                 match verify_v3_p2p_frame(data, reg, &mut self.counters) {
-                    Ok((hdr, payload)) => match hdr.msg_type {
-                        MsgType::Csnp => match decode_csnp_payload(&hdr, payload) {
-                            Ok(pkt) => RxDecodeOutcome::Csnp(pkt),
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                        MsgType::StructureAck => match decode_structure_ack_payload(&hdr, payload) {
-                            Ok(pkt) => RxDecodeOutcome::StructureAck(pkt),
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                        _ => match decode_v3_legacy_payload(&hdr, payload) {
-                            Ok(pkt) => RxDecodeOutcome::Ok {
-                                pkt,
-                                is_v3: true,
-                                probe_interval_log2: hdr.probe_interval_log2,
+                    Ok((hdr, payload)) => {
+                        let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
+                        if hdr.boot_epoch > *e_slot {
+                            *e_slot = hdr.boot_epoch;
+                        }
+                        match hdr.msg_type {
+                            MsgType::Csnp => match decode_csnp_payload(&hdr, payload) {
+                                Ok(pkt) => RxDecodeOutcome::Csnp(pkt),
+                                Err(_) => RxDecodeOutcome::Rejected,
                             },
-                            Err(_) => RxDecodeOutcome::Rejected,
-                        },
-                    },
+                            MsgType::StructureAck => match decode_structure_ack_payload(&hdr, payload) {
+                                Ok(pkt) => RxDecodeOutcome::StructureAck(pkt),
+                                Err(_) => RxDecodeOutcome::Rejected,
+                            },
+                            _ => match decode_v3_legacy_payload(&hdr, payload) {
+                                Ok(pkt) => RxDecodeOutcome::Ok {
+                                    pkt,
+                                    is_v3: true,
+                                    probe_interval_log2: hdr.probe_interval_log2,
+                                },
+                                Err(_) => RxDecodeOutcome::Rejected,
+                            },
+                        }
+                    }
                     Err(_) => RxDecodeOutcome::Rejected,
                 }
             }
         } else {
-            // Legacy veer/v2 frame: accepted in Off/Observe/Auto so v0.5 join/rejoin triggers
-            // immediate E3 downgrade within one refresh. In Enforce mode, explicitly revoked nodes
-            // in the verified registry are rejected even on v2 so they cannot force a downgrade.
+            // Legacy veer/v2 frame:
+            // - In Off/Observe: accepted under PSK for zero-friction mixed-version migration.
+            // - In Enforce (P1-1):
+            //   1. Revoked origins are rejected (`counters.revoked += 1`).
+            //   2. Unknown origins (not in admin-signed registry) are rejected (`counters.unknown_node += 1`),
+            //      preventing unknown-ID forced downgrade attacks.
+            //   3. Active origins without the signed `legacy-v2` role are rejected on v2 once
+            //      authenticated v3 traffic from them has been seen at >= boot_epoch (`v3_seen` latch).
             match decode_packet_with_cache(data, psk, key_cache) {
                 Ok(pkt) => {
                     if self.mode == IdentityMode::Enforce {
                         if let Some(ref reg) = self.registry {
-                            let origin = match &pkt {
-                                Packet::Probe(p) => p.src,
-                                Packet::MtuProbe(p) => p.src,
-                                Packet::EdgeLsa(p) => p.origin,
-                                Packet::FlexAlgo(p) => p.origin,
-                                Packet::EndpointObserve(p) => p.origin,
-                                Packet::PunchCoord(p) => p.origin,
-                                Packet::EdgeAttr(p) => p.origin,
-                                Packet::EdgeTransport(p) => p.origin,
+                            let (origin, pkt_epoch) = match &pkt {
+                                Packet::Probe(p) => (p.src, p.boot_epoch),
+                                Packet::MtuProbe(p) => (p.src, p.boot_epoch),
+                                Packet::EdgeLsa(p) => (p.origin, p.boot_epoch),
+                                Packet::FlexAlgo(p) => (p.origin, p.boot_epoch),
+                                Packet::EndpointObserve(p) => (p.origin, p.boot_epoch),
+                                Packet::PunchCoord(p) => (p.origin, p.boot_epoch),
+                                Packet::EdgeAttr(p) => (p.origin, p.boot_epoch),
+                                Packet::EdgeTransport(p) => (p.origin, p.boot_epoch),
                             };
-                            if matches!(reg.lookup(origin), veer_common::RegistryLookup::Revoked) {
-                                self.counters.revoked = self.counters.revoked.saturating_add(1);
-                                return RxDecodeOutcome::Rejected;
+                            match reg.lookup(origin) {
+                                veer_common::RegistryLookup::Revoked => {
+                                    self.counters.revoked = self.counters.revoked.saturating_add(1);
+                                    return RxDecodeOutcome::Rejected;
+                                }
+                                veer_common::RegistryLookup::Unknown => {
+                                    self.counters.unknown_node =
+                                        self.counters.unknown_node.saturating_add(1);
+                                    return RxDecodeOutcome::Rejected;
+                                }
+                                veer_common::RegistryLookup::Active(_) => {
+                                    let allow_legacy = reg.has_role(origin, "legacy-v2");
+                                    if !allow_legacy
+                                        && self
+                                            .v3_seen
+                                            .get(&origin)
+                                            .is_some_and(|&v3_ep| pkt_epoch <= v3_ep)
+                                    {
+                                        self.counters.bad_sig = self.counters.bad_sig.saturating_add(1);
+                                        return RxDecodeOutcome::Rejected;
+                                    }
+                                }
                             }
                         }
                     }
@@ -823,6 +973,8 @@ mod tests {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
+            v3_seen: BTreeMap::new(),
+            csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
     }
@@ -1007,5 +1159,255 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let elapsed_us = t0.elapsed().as_micros();
         eprintln!("BENCH identity_verify_100_ed25519: {elapsed_us}us ({:.2}% of 1 core/s)", elapsed_us as f64 / 10_000.0);
         assert_eq!(cnt.ok, 100);
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_us <= 20_000,
+            "100 Ed25519 verifications took {elapsed_us} us (> 20 ms / 2% CPU budget)"
+        );
+    }
+
+    /// P1-1 + P1-8 regression: Enforce mode rejects unknown-ID v2 downgrade injection and
+    /// forged active-origin v2 frames after v3 latch, while 64-bit seen-window accepts reordered
+    /// multi-packet floods (`seq N+1` then `seq N`).
+    #[test]
+    fn enforce_blocks_v2_downgrade_and_forgery_and_window_accepts_reordered_floods() {
+        let seeds = [(1, [1; 32]), (2, [2; 32])];
+        let mut rt1 = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let mut rt2 = mk_id_rt(2, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let psk = [0x42; 32];
+        let base_caps = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT | LSA_CAP_MULTI_TRANSPORT;
+        let cfg2 = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 2
+node_name = "n2"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        let flex_rt2 = FlexAlgoRuntime::new(&cfg2);
+        let edge_tx_db2 = EdgeTransportDb::new(10);
+        let wg_nat2 = WgNatRuntime::new(&cfg2);
+        let lsa_db2 = LsaDb::new(10);
+        let mut kc2 = NodeKeyCache::new();
+
+        // 1) Unknown node_id=99 v2 LSA MUST be rejected in Enforce mode!
+        let k99 = veer_common::derive_node_key(&psk, NodeId::new(99).unwrap());
+        let unk_v2 = encode_edge_lsa_fragments_with_caps(
+            NodeId::new(99).unwrap(),
+            4,
+            10,
+            1,
+            base_caps,
+            &[EdgeLsaEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                flags: 2,
+                peer_epoch: 10,
+                raw_offset_ns: 10_000_000,
+                baseline_offset_ns: 10_000_000,
+                p95_offset_ns: 10_000_000,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 1000,
+                effective_mtu: 1420,
+                attr_gen16: 0,
+                indep_rtt_us: 20_000,
+            }],
+            &k99,
+        )
+        .unwrap();
+        assert!(matches!(
+            rt2.decode_rx_frame(&unk_v2[0], 1_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt2.counters.unknown_node, 1);
+
+        // 2) Latch node 1 at boot_epoch=100 via authentic v3 frame, then reject forged v2 at epoch=100.
+        let mut lsa_db1 = LsaDb::new(10);
+        lsa_db1.accept(
+            veer_common::EdgeLsaPacket {
+                origin: NodeId::new(2).unwrap(),
+                ttl: 4,
+                boot_epoch: 100,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 1,
+                caps: rt2.effective_lsa_caps(base_caps),
+                entries: vec![],
+            },
+            1_000_000_000,
+        );
+        rt1.tick_e3_negotiation(&lsa_db1, 1);
+        rt1.tick_e3_negotiation(&lsa_db1, 6);
+        assert_eq!(rt1.active_epoch(), ActiveWireEpoch::V3);
+        let k1 = veer_common::derive_node_key(&psk, NodeId::new(1).unwrap());
+        let v2_from_1 = encode_edge_lsa_fragments_with_caps(
+            NodeId::new(1).unwrap(),
+            4,
+            100,
+            5,
+            rt1.effective_lsa_caps(base_caps),
+            &[EdgeLsaEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                flags: 2,
+                peer_epoch: 100,
+                raw_offset_ns: 10_000_000,
+                baseline_offset_ns: 10_000_000,
+                p95_offset_ns: 10_000_000,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 1000,
+                effective_mtu: 1420,
+                attr_gen16: 0,
+                indep_rtt_us: 20_000,
+            }],
+            &k1,
+        )
+        .unwrap();
+        let v3_from_1 = rt1.wrap_origin_flood_v2(v2_from_1[0].clone(), base_caps);
+        assert!(matches!(
+            rt2.decode_rx_frame(&v3_from_1, 2_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            RxDecodeOutcome::Ok { is_v3: true, .. }
+        ));
+        // Forged v2 claiming node 1 at same epoch=100 MUST be rejected!
+        assert!(matches!(
+            rt2.decode_rx_frame(&v2_from_1[0], 3_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            RxDecodeOutcome::Rejected
+        ));
+
+        // 3) P1-8: 64-bit seen-window accepts reordered seq 10 then seq 9, rejects duplicate seq 9.
+        let mut win = BTreeMap::new();
+        let key = (9u8, NodeId::new(1).unwrap(), 0u16);
+        assert!(!window_would_reject(win.get(&key), 100, 10));
+        window_record(&mut win, key, 100, 10, 1_000_000_000);
+        assert!(!window_would_reject(win.get(&key), 100, 9));
+        window_record(&mut win, key, 100, 9, 1_000_000_000);
+        assert!(window_would_reject(win.get(&key), 100, 9));
+        assert!(window_would_reject(win.get(&key), 100, 10));
+    }
+
+    /// Gate W5 P1-4 regression: sender updates baseline sample only when dt >= 5 s (non-zero slope)
+    /// and receiver `LsaDb::all_entries_extrapolated` applies `baseline + slope * dt`.
+    #[test]
+    fn a2_drift_slope_computed_over_5s_and_extrapolated_at_receiver() {
+        let seeds = [(1, [1; 32]), (2, [2; 32])];
+        let mut rt1 = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let rt2 = mk_id_rt(2, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let base_caps = LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT | LSA_CAP_MULTI_TRANSPORT;
+        let cfg1 = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        // Force rt1 to V3.
+        let mut lsa_db1 = LsaDb::new(10);
+        lsa_db1.accept(
+            veer_common::EdgeLsaPacket {
+                origin: NodeId::new(2).unwrap(),
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 1,
+                caps: rt2.effective_lsa_caps(base_caps),
+                entries: vec![],
+            },
+            1_000_000_000,
+        );
+        rt1.tick_e3_negotiation(&lsa_db1, 1);
+        rt1.tick_e3_negotiation(&lsa_db1, 6);
+        assert_eq!(rt1.active_epoch(), ActiveWireEpoch::V3);
+
+        let mut lsa_seq = 1u64;
+        // Feed 1 s ticks with +20,000 ns/s (20 ppm) steady drift from t=10s to t=15s.
+        let mut last_wire = Vec::new();
+        for t in 10u64..=15 {
+            let base_ns = 10_000_000i64 + ((t - 10) as i64) * 20_000;
+            let entries = vec![EdgeLsaEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                flags: 2,
+                peer_epoch: 1,
+                raw_offset_ns: base_ns,
+                baseline_offset_ns: base_ns,
+                p95_offset_ns: base_ns,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 1000,
+                effective_mtu: 1420,
+                attr_gen16: 0,
+                indep_rtt_us: 20_000,
+            }];
+            let ws = rt1.maybe_build_metric_lsa(
+                &cfg1,
+                &entries,
+                4,
+                1,
+                &mut lsa_seq,
+                base_caps,
+                t,
+                t == 15,
+            );
+            if let Some(w) = ws.into_iter().next() {
+                last_wire = w;
+            }
+        }
+        assert!(!last_wire.is_empty());
+        let (hdr, payload, _) = veer_common::parse_v3_header(&last_wire).unwrap();
+        let dec = veer_common::decode_metric_lsa_payload(&hdr, payload).unwrap();
+        assert_eq!(dec.entries[0].baseline_slope_ns_per_s, 20_000);
+
+        // Receiver stores MetricLsa with slope=20_000 ns/s at t=15s; 10s later at t=25s,
+        // `all_entries_extrapolated` predicts `10_100_000 + 20_000 * 10 = 10_300_000 ns`.
+        let mut rx_db = LsaDb::new(10);
+        let synth = veer_common::EdgeLsaPacket {
+            origin: NodeId::new(1).unwrap(),
+            ttl: 4,
+            boot_epoch: 1,
+            lsa_seq: dec.seq as u64,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: base_caps | LSA_CAP_V3_READY,
+            entries: vec![EdgeLsaEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                flags: 2,
+                peer_epoch: 1,
+                raw_offset_ns: dec.entries[0].raw_offset_ns,
+                baseline_offset_ns: dec.entries[0].baseline_offset_ns,
+                p95_offset_ns: dec.entries[0].p95_offset_ns,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 1000,
+                effective_mtu: 1420,
+                attr_gen16: 0,
+                indep_rtt_us: 20_000,
+            }],
+        };
+        rx_db.accept_detailed_with_meta(
+            synth,
+            15_000_000_000,
+            90_000_000_000,
+            vec![dec.entries[0].baseline_slope_ns_per_s],
+        );
+        let (_, _, ext_base) = rx_db
+            .all_entries_extrapolated(25_000_000_000)
+            .next()
+            .unwrap();
+        assert_eq!(ext_base, 10_300_000);
     }
 }
