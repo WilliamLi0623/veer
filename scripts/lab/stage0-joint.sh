@@ -214,7 +214,7 @@ int s0_l2_encap(struct __sk_buff *skb) {
     return bpf_redirect(cfg->target_ifindex, cfg->redirect_flags);
 }
 
-char _license[] SEC("license") = "Dual MIT/GPL";
+char _license[] SEC("license") = "MIT";
 EOF
 }
 

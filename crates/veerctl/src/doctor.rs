@@ -1282,7 +1282,7 @@ fn check_mtu_overhead(
                         tx.iface, real_mtu, tx.configured_mtu
                     ));
                 }
-                (real_mtu as u16).min(tx.configured_mtu)
+                u16::try_from(real_mtu).unwrap_or(u16::MAX).min(tx.configured_mtu)
             } else {
                 tx.configured_mtu
             };
@@ -1322,16 +1322,16 @@ fn check_mtu_overhead(
             }
         }
         if let Some(min_path_mtu) = pol.min_path_mtu {
-            let min_oh = pol_bk.real_overhead(1);
-            let req_underlay = min_path_mtu.saturating_add(min_oh);
+            // Align with daemon `required_underlay_mtu_for_policy` (`real_overhead(max_hops)`).
+            let req_underlay = min_path_mtu.saturating_add(pol_worst_oh);
             if max_base_mtu < req_underlay {
                 warns.push(format!(
-                    "policy '{}' min_path_mtu={} B requires underlay MTU >= {} B (1-hop {} overhead={} B), exceeding max local adjacency MTU {} B",
+                    "policy '{}' min_path_mtu={} B requires underlay MTU >= {} B ({} max-hop overhead={} B), exceeding max local adjacency MTU {} B",
                     pol.name,
                     min_path_mtu,
                     req_underlay,
                     pol_kind.as_str(),
-                    min_oh,
+                    pol_worst_oh,
                     max_base_mtu
                 ));
             }
@@ -1919,7 +1919,7 @@ fn evaluate_l2_mtu_links(
     for adj in &cfg.probe.adjacencies {
         for tx in adj.resolved_transports() {
             let eff = if let Some(&real) = iface_mtus.get(tx.iface.as_str()) {
-                (real as u16).min(tx.configured_mtu)
+                u16::try_from(real).unwrap_or(u16::MAX).min(tx.configured_mtu)
             } else {
                 tx.configured_mtu
             };

@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "install.path.obs": "Prometheus 스크레이프 예시, 알림 규칙 (<code>te-alerts.yml</code>), Grafana Geomap JSON.",
   "install.path.selinux": "SELinux Enforcing 호스트용 정책 가이드, <code>runbook.md</code> 및 라이선스 전문.",
   "install.profile.title": "Release 빌드 프로파일",
-  "install.profile.body": "워크스페이스 전체는 최소 크기를 위해 <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, <code>strip = true</code>를 사용하고, 핫패스 MAC 속도를 위해 <code>blake3</code>만 <code>opt-level = 3</code>으로 오버라이드합니다.",
+  "install.profile.body": "워크스페이스 전체는 최소 크기를 위해 <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, <code>strip = true</code>를 사용하고, 핫패스 MAC 속도를 위해 <code>blake3</code>만 <code>opt-level = 2</code>로 오버라이드합니다.",
 
   "config.title": "설정 (<code>veerd.toml</code>)",
   "config.lede": "역할에 맞는 템플릿을 <code>/etc/veer/veerd.toml</code>(<code>chmod 600</code>)에 복사하고 플레이스홀더 IP와 PSK를 교체하세요.",
@@ -179,7 +179,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.tune": "보호된 쓰기 2단계: Bearer 인증, 토큰 검증, 속도 제한 후 diff 커밋.",
   "api.curl.label": "에이전트 시작 및 엔드포인트 확인",
   "api.rca.title": "읽기 전용 RCA 및 가드레일 검증 CLI (<code>veerctl</code>)",
-  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 14개 사전 진단(<code>veerctl doctor</code>), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>) 및 가드레일 검증 도구를 제공합니다.",
+  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 16개 사전 진단(<code>veerctl doctor</code>, <code>sid_partition</code> 및 Route B <code>l2_mtu</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>) 및 가드레일 검증 도구를 제공합니다.",
 
   "ops.title": "운영, 롤링 업그레이드 및 알림 대응",
   "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요.",

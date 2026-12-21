@@ -388,15 +388,21 @@ fn encode_raw_srh(segs_forward: &[Ipv6Addr]) -> Result<Vec<u8>, String> {
 }
 
 /// Parses raw RFC 8754 `struct ipv6_sr_hdr` back into forward-ordered `Vec<Ipv6Addr>`.
+/// Uses `first_segment + 1` (`srh[4] + 1`, RFC 8754 `Last Entry`) bounded by `hdrlen / 2`
+/// so trailing SRH TLVs are never misparsed as extra segments.
 fn parse_raw_srh(srh: &[u8]) -> Option<Vec<Ipv6Addr>> {
     if srh.len() < 8 || srh[2] != 4 {
         return None;
     }
     let hdrlen = srh[1] as usize;
-    if hdrlen == 0 || !hdrlen.is_multiple_of(2) {
+    if hdrlen < 2 {
         return None;
     }
-    let count = hdrlen / 2;
+    let max_segs_in_hdr = hdrlen / 2;
+    let count = (srh[4] as usize) + 1;
+    if count == 0 || count > max_segs_in_hdr {
+        return None;
+    }
     let needed = 8usize.checked_add(count.checked_mul(16)?)?;
     if srh.len() < needed {
         return None;
@@ -540,7 +546,7 @@ pub fn encode_v6_delroute_body(
 }
 
 /// Encodes nested `SEG6_LOCAL_*` attributes for Linux `LWTUNNEL_ENCAP_SEG6_LOCAL`.
-pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
+pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(64);
     match *spec {
         Seg6LocalSpec::EndNextCsid => {
@@ -565,10 +571,9 @@ pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
             push_nla(&mut buf, SEG6_LOCAL_OIF, &oif.to_ne_bytes());
         }
         Seg6LocalSpec::EndB6Encaps { ref srh } => {
+            let raw = encode_raw_srh(srh)?;
             push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_B6_ENCAP.to_ne_bytes());
-            if let Ok(raw) = encode_raw_srh(srh) {
-                push_nla(&mut buf, SEG6_LOCAL_SRH, &raw);
-            }
+            push_nla(&mut buf, SEG6_LOCAL_SRH, &raw);
         }
         Seg6LocalSpec::EndDt6Table { table } => {
             push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
@@ -587,7 +592,7 @@ pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Vec<u8> {
             push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
         }
     }
-    buf
+    Ok(buf)
 }
 
 /// Parses nested `SEG6_LOCAL_*` attributes back into a `Seg6LocalSpec` for 2PC verification.
@@ -846,6 +851,12 @@ pub fn check_observed_v6_routes_batch(
             let expected_oif = match expected_oifs.get(idx) {
                 Some(Ok(o)) => *o,
                 Some(Err(e)) => return Err(e.clone()),
+                None if r.oif_name.is_some() => {
+                    return Err(format!(
+                        "missing expected_oif resolution entry for route index {idx} (oif={:?})",
+                        r.oif_name
+                    ));
+                }
                 None => None,
             };
             let dump = dumps
@@ -1252,7 +1263,7 @@ mod imp {
             }
             let mut links = Vec::new();
             let mut buf = vec![0u8; 65536];
-            for _ in 0..32 {
+            for _ in 0..128 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
                     return Err(format!("RTM_GETLINK recv failed/timeout: {}", std::io::Error::last_os_error()));
@@ -1263,9 +1274,13 @@ mod imp {
                 while off + 16 <= tot {
                     let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
                     let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
                     let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
                     if mlen < 16 || off + mlen > tot {
                         return Err("truncated RTM_GETLINK frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        return Err("RTM_GETLINK dump interrupted (NLM_F_DUMP_INTR)".to_string());
                     }
                     if mseq == target_seq {
                         if mtype == NLMSG_DONE {
@@ -2203,7 +2218,7 @@ mod imp {
                 }
                 EncapSpecV6::Seg6Local(spec) => {
                     push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6_LOCAL.to_ne_bytes());
-                    let local_nlas = encode_seg6_local_nlas(spec);
+                    let local_nlas = encode_seg6_local_nlas(spec)?;
                     push_nested_nla(&mut body, RTA_ENCAP, |e| {
                         e.extend_from_slice(&local_nlas);
                     });
@@ -2340,18 +2355,9 @@ mod imp {
                                         for (et, ev) in parse_nlas(v) {
                                             if et == SEG6_IPTUNNEL_SRH && ev.len() >= 12 {
                                                 seg6_mode = Some(u32::from_ne_bytes(ev[0..4].try_into().unwrap()));
-                                                let srh = &ev[4..];
-                                                let count = (srh[1] as usize) / 2;
-                                                let mut rev = Vec::with_capacity(count);
-                                                for i in 0..count {
-                                                    let so = 8 + i * 16;
-                                                    if so + 16 <= srh.len() {
-                                                        let b: [u8; 16] = srh[so..so + 16].try_into().unwrap();
-                                                        rev.push(Ipv6Addr::from(b));
-                                                    }
+                                                if let Some(parsed) = parse_raw_srh(&ev[4..]) {
+                                                    seg6_segs = parsed;
                                                 }
-                                                rev.reverse();
-                                                seg6_segs = rev;
                                             }
                                         }
                                     }
@@ -3250,18 +3256,23 @@ mod tests {
     #[test]
     fn seg6local_roundtrip_dx2_b6() {
         let dx2 = Seg6LocalSpec::EndDx2 { oif: 42 };
-        let enc_dx2 = encode_seg6_local_nlas(&dx2);
+        let enc_dx2 = encode_seg6_local_nlas(&dx2).unwrap();
         assert_eq!(parse_seg6_local_nlas(&enc_dx2), Some(dx2));
 
         let s1: Ipv6Addr = "fd7e:7e0f:2::1".parse().unwrap();
         let s2: Ipv6Addr = "fd7e:7e0f:4::d010".parse().unwrap();
         let b6 = Seg6LocalSpec::EndB6Encaps { srh: vec![s1, s2] };
-        let enc_b6 = encode_seg6_local_nlas(&b6);
+        let enc_b6 = encode_seg6_local_nlas(&b6).unwrap();
         assert_eq!(parse_seg6_local_nlas(&enc_b6), Some(b6));
 
-        // Empty SRH in End.B6.Encaps must fail cleanly on parse (never panic or fabricate).
-        let enc_empty = encode_seg6_local_nlas(&Seg6LocalSpec::EndB6Encaps { srh: Vec::new() });
-        assert_eq!(parse_seg6_local_nlas(&enc_empty), None);
+        // Empty SRH in End.B6.Encaps must fail cleanly on encode (never emit malformed NLA).
+        assert!(encode_seg6_local_nlas(&Seg6LocalSpec::EndB6Encaps { srh: Vec::new() }).is_err());
+
+        // parse_raw_srh uses first_segment + 1 so trailing SRH TLVs are ignored cleanly.
+        let mut srh_with_tlv = encode_raw_srh(&[s1, s2]).unwrap();
+        srh_with_tlv[1] += 2; // +16 B trailing TLV
+        srh_with_tlv.extend_from_slice(&[0u8; 16]);
+        assert_eq!(parse_raw_srh(&srh_with_tlv), Some(vec![s1, s2]));
 
         // uAPI constant values verified against <linux/seg6_local.h> & <linux/seg6_iptunnel.h>.
         assert_eq!(SEG6_LOCAL_ACTION_END_DX2, 4);
@@ -3371,7 +3382,7 @@ mod tests {
             Seg6LocalSpec::EndDt46VrfTable { vrftable: 1020 },
         ];
         for spec in specs {
-            let encoded = encode_seg6_local_nlas(&spec);
+            let encoded = encode_seg6_local_nlas(&spec).unwrap();
             assert_eq!(parse_seg6_local_nlas(&encoded), Some(spec));
         }
         assert!(seg6_local_nlas_roundtrip_check());
@@ -3385,7 +3396,7 @@ mod tests {
     }
 
     fn seg6_local_nlas_roundtrip_check() -> bool {
-        let end_raw = encode_seg6_local_nlas(&Seg6LocalSpec::EndNextCsid);
+        let end_raw = encode_seg6_local_nlas(&Seg6LocalSpec::EndNextCsid).unwrap();
         // First NLA: len=8, type=SEG6_LOCAL_ACTION(1), val=END(1)
         u16::from_ne_bytes([end_raw[2], end_raw[3]]) == 1
             && u32::from_ne_bytes(end_raw[4..8].try_into().unwrap()) == 1

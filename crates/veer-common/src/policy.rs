@@ -715,9 +715,15 @@ impl AgentConfig {
                 ));
             }
             if let Some(sf) = p.service_func {
-                if sf < 0xD000 {
+                if sf < crate::sid_space::L3_DECAP_MIN {
                     return Err(format!(
                         "policy '{}' service_func 0x{:04x} must be >= 0xD000",
+                        p.name, sf
+                    ));
+                }
+                if p.objective == ObjectiveKind::FlexAlgo && crate::sid_space::is_ua_range(sf) {
+                    return Err(format!(
+                        "policy '{}' Flex-Algo service_func 0x{:04x} falls in reserved uA range 0xE000..=0xEFFF",
                         p.name, sf
                     ));
                 }

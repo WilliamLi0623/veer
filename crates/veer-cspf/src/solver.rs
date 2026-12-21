@@ -693,6 +693,92 @@ impl SuurballeSpt {
             prev_node_idx = next_idx;
         }
 
+        // Step 0 (Opus W4 P1-2): Unbounded residual search on hop-bounded P1 is ONLY cycle-free
+        // when `cost(p1_hops) == p1_dist[t_v]` (when `cost(p1_hops) > p1_dist[t_v]`,
+        // `P1_unbounded U rev(p1_hops)` forms a strictly negative cycle through `s_v` and `t_v`,
+        // so unbounded BF/SPFA can never yield a simple path). When equal-cost tie-breaking chose
+        // a shorter `p1_hops`, `w_red >= 0` still holds on `G_res(p1_hops)`, so a single fast
+        // non-negative Dijkstra solves it in ~10 us without SPFA blowup.
+        let p1_cost: f64 = p1_arcs.iter().map(|&(_, _, w)| w).sum();
+        if (p1_cost - self.p1_dist[t_v]).abs() <= 1e-9 {
+            self.d2_stamp[self.s_v] = st;
+            self.d2[self.s_v] = 0.0;
+            self.p2_parent[self.s_v] = (usize::MAX, 0.0);
+            self.heap.clear();
+            self.heap.push(StHeapItem { cost: 0.0, vert: self.s_v as u32 });
+            let mut reached = false;
+            while let Some(StHeapItem { cost, vert }) = self.heap.pop() {
+                let u = vert as usize;
+                if self.d2_stamp[u] == st && cost > self.d2[u] + 1e-12 {
+                    continue;
+                }
+                if u == t_v {
+                    reached = true;
+                    break;
+                }
+                if self.rev_at_stamp[u] == st {
+                    let (v, neg_w) = self.rev_at_target[u];
+                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    if cost < old_dv - 1e-12 {
+                        self.d2_stamp[v] = st;
+                        self.d2[v] = cost;
+                        self.p2_parent[v] = (u, neg_w);
+                        self.heap.push(StHeapItem { cost, vert: v as u32 });
+                    }
+                }
+                for eidx in self.offsets[u]..self.offsets[u + 1] {
+                    if self.rev_edge_mark[eidx] == st {
+                        continue;
+                    }
+                    let wr = self.w_red[eidx];
+                    if !wr.is_finite() {
+                        continue;
+                    }
+                    let v = self.dsts[eidx] as usize;
+                    let cand = cost + wr;
+                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    if cand < old_dv - 1e-12 {
+                        self.d2_stamp[v] = st;
+                        self.d2[v] = cand;
+                        self.p2_parent[v] = (u, self.w_raw[eidx]);
+                        self.heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                    }
+                }
+            }
+            if reached {
+                let mut cur = t_v;
+                let mut p2_unb = Vec::with_capacity(max_hops * 2 + 2);
+                let mut ok = true;
+                for _ in 0..=n_verts {
+                    if cur == self.s_v {
+                        break;
+                    }
+                    let (u, w) = self.p2_parent[cur];
+                    if u == usize::MAX {
+                        ok = false;
+                        break;
+                    }
+                    p2_unb.push((u, cur, w));
+                    cur = u;
+                }
+                if ok && cur == self.s_v {
+                    p2_unb.reverse();
+                    if let Some(pair) = trace_pair_from_arcs(
+                        graph,
+                        &self.vert_to_node,
+                        self.s_v,
+                        t_v,
+                        &p1_arcs,
+                        &p2_unb,
+                        max_hops,
+                        node_disjoint,
+                    ) {
+                        return Some(pair);
+                    }
+                }
+            }
+        }
+
         // Step 1: Frontier-tracked step-bounded residual DP on cached CSR (at most 2*max_hops - 1 passes).
         let max_split_steps = if node_disjoint {
             max_hops.saturating_mul(2).saturating_sub(1)
@@ -1255,6 +1341,29 @@ pub fn solve_color20_dense(
     )
 }
 
+/// Color 20 with hard underlay MTU pruning reusing `SingleSourceCache` `MtuTiers` (`F3`, Opus W4 P2-21).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color20_cached_mtu(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    min_capacity_mbps: Option<f64>,
+    max_loss_ratio: f64,
+    use_residual_bw: bool,
+    required_underlay_mtu: u16,
+) -> Option<WidestResult> {
+    if src == dst || max_hops == 0 {
+        return None;
+    }
+    let (_, eff_min_mtu) = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
+    solve_color20_with_min_mtu(
+        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, eff_min_mtu,
+    )
+}
+
 /// Color 20 with hard underlay MTU pruning in both phases (`F3`: never relaxes `required_underlay_mtu`).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_color20_dense_mtu(
@@ -1278,6 +1387,23 @@ pub fn solve_color20_dense_mtu(
             .tier_for_threshold(required_underlay_mtu)?
             .1
     };
+    solve_color20_with_min_mtu(
+        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, eff_min_mtu,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_color20_with_min_mtu(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    min_capacity_mbps: Option<f64>,
+    max_loss_ratio: f64,
+    use_residual_bw: bool,
+    eff_min_mtu: u16,
+) -> Option<WidestResult> {
     if let Some(min_cap) = min_capacity_mbps {
         if let Some(p) = two_phase_widest(
             graph, dg, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw, eff_min_mtu,
@@ -1475,6 +1601,8 @@ pub fn solve_color30_cached_mtu(
     })
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn bhandari_disjoint(
     graph: &TopologyGraph,
@@ -2357,10 +2485,13 @@ mod tests {
                 let st_res = cache.solve_suurballe_cached(
                     &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
                 );
+                let fast_res = cache.solve_color30_pair_fast(
+                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
+                );
                 let bh_res = bhandari_disjoint(&g, &dg, src, dst, 5, 0.02, node_disjoint, 0);
                 if let Some((sa, sb)) = st_res {
                     accepted += 1;
-                    let (ba, bb) = bh_res.expect("if Suurballe finds pair, Bhandari must also find pair");
+                    let (ba, bb) = bh_res.as_ref().expect("if Suurballe finds pair, Bhandari must also find pair");
                     let st_cost = sa.cost_ms + sb.cost_ms;
                     let bh_cost = ba.cost_ms + bb.cost_ms;
                     assert!(
@@ -2368,9 +2499,65 @@ mod tests {
                         "seed {seed} nd={node_disjoint}: Suurballe cost {st_cost} != Bhandari cost {bh_cost}"
                     );
                 }
+                // Bidirectional completeness (Opus W4 P1-2): whenever Bhandari finds a pair,
+                // the full Color 30 fast path + fallback must also find a pair with cost <= Bhandari.
+                if let Some((ba, bb)) = bh_res {
+                    let (fa, fb) = fast_res.unwrap_or_else(|| {
+                        panic!("seed {seed} nd={node_disjoint}: Bhandari found pair but fast path returned None")
+                    });
+                    assert!(
+                        fa.cost_ms + fb.cost_ms <= ba.cost_ms + bb.cost_ms + 1e-9,
+                        "seed {seed} nd={node_disjoint}: fast cost {} > Bhandari cost {}",
+                        fa.cost_ms + fb.cost_ms,
+                        ba.cost_ms + bb.cost_ms
+                    );
+                }
             }
         }
         assert!(accepted > 10_000, "expected >10000 accepted differential pairs, got {accepted}");
+
+        // Larger-graph hop-bounded bidirectional differential test (20..36 nodes, max_hops in 3..=5).
+        let mut hop_bounded_checked = 0usize;
+        for seed in 1u64..=300u64 {
+            let n_nodes = 20 + (seed % 17) as usize;
+            let max_h = 3 + (seed % 3) as usize;
+            let mut g = TopologyGraph::new();
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut next_u64 = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                rng
+            };
+            for u in 1u16..=(n_nodes as u16) {
+                let uid = NodeId::new(u).unwrap();
+                for &off in &[1i32, -1, 3, -3, 7, -7] {
+                    let v = ((((u as i32 - 1) + off).rem_euclid(n_nodes as i32)) + 1) as u16;
+                    let vid = NodeId::new(v).unwrap();
+                    let d = 1.0 + ((next_u64() >> 32) % 30) as f64;
+                    g.insert_edge(uid, vid, mk(d, 1000.0, 0.0));
+                }
+            }
+            let dg = g.to_dense();
+            let mut cache = SingleSourceCache::new();
+            let src = NodeId::new(1).unwrap();
+            let dst = NodeId::new((n_nodes / 2 + 1) as u16).unwrap();
+            for node_disjoint in [true, false] {
+                let fast_res = cache.solve_color30_pair_fast(&g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, 0);
+                let bh_res = bhandari_disjoint(&g, &dg, src, dst, max_h, 0.02, node_disjoint, 0);
+                if let Some((ba, bb)) = bh_res {
+                    hop_bounded_checked += 1;
+                    let (fa, fb) = fast_res.unwrap_or_else(|| {
+                        panic!("large seed {seed} n={n_nodes} h={max_h} nd={node_disjoint}: Bhandari found pair, fast path missed")
+                    });
+                    assert!(
+                        fa.cost_ms + fb.cost_ms <= ba.cost_ms + bb.cost_ms + 1e-9,
+                        "large seed {seed} n={n_nodes} h={max_h} nd={node_disjoint}: fast cost {} > Bhandari {}",
+                        fa.cost_ms + fb.cost_ms,
+                        ba.cost_ms + bb.cost_ms
+                    );
+                }
+            }
+        }
+        assert!(hop_bounded_checked >= 200, "expected >= 200 large-graph hop-bounded checks, got {hop_bounded_checked}");
     }
 
     #[test]

@@ -210,7 +210,7 @@ make -C ebpf clean all</code></pre><button type="button" class="copy js-only" da
 
       <div class="callout">
         <p class="callout-title" data-i18n="install.profile.title">Release build profile</p>
-        <p data-i18n="install.profile.body">The workspace builds with global <code>opt-level = "z"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = "abort"</code>, and <code>strip = true</code> for minimal binary size, while overriding only <code>blake3</code> to <code>opt-level = 3</code> for hot-path MAC speed.</p>
+        <p data-i18n="install.profile.body">The workspace builds with global <code>opt-level = "z"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = "abort"</code>, and <code>strip = true</code> for minimal binary size, while overriding only <code>blake3</code> to <code>opt-level = 2</code> for hot-path MAC speed.</p>
       </div>
     </section>
 
@@ -633,7 +633,7 @@ curl -s http://&lt;NODE_MGMT_IP&gt;:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://&lt;NODE_MGMT_IP&gt;:9186/metrics | grep -E '^(te_policy_dataplane_in_sync|te_sec_tick_duration_us|te_sbfd_|te_process_rss_bytes|te_ebpf_security_drops_total)'</code></pre><button type="button" class="copy js-only" data-copy="dcmd-api" data-i18n="docs.copy">Copy</button></div>
 
       <h3 data-i18n="api.rca.title">Read-only RCA and guardrail test CLI (<code>veerctl</code>)</h3>
-      <p data-i18n="api.rca.body"><code>veerctl</code> runs root-cause analysis on anonymized telemetry with zero write authority, and includes a loopback harness for verifying bounded-write guardrails.</p>
+      <p data-i18n="api.rca.body"><code>veerctl</code> (compat symlink <code>te-rca</code>) provides read-only root-cause analysis, 16-check preflight diagnostics (<code>veerctl doctor</code>, including <code>sid_partition</code> and Route B <code>l2_mtu</code>), starter config generation (<code>veerctl init</code>), pre-deploy control-plane bandwidth/quota/series modeling (<code>veerctl estimate</code>), <code>Simulate</code> plan inspection (<code>veerctl plan</code>), and a loopback guardrail harness.</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-rca"># Evaluate the 12-case anonymized RCA suite
 cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend heuristic
 cargo run --release -p veerctl -- eval-suite --dir eval/rca-cases --backend local-claude

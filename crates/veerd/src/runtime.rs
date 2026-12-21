@@ -49,7 +49,7 @@ use veer_common::{
     LSA_FLAG_MTU_VERIFIED,
 };
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_dense_mtu, solve_color30_cached_mtu, AntiFlapConfig,
+    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu, AntiFlapConfig,
     AntiFlapState, Proposal, SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{
@@ -172,10 +172,10 @@ fn collect_link_down_plans(
                     )
                     .map(|(pa, _)| pa)
                 } else if p.rule.objective == ObjectiveKind::WidestPath {
-                    let (dg, _) = cached_dense
+                    let (dg, cc) = cached_dense
                         .get_or_insert_with(|| (pruned_graph.to_dense(), SingleSourceCache::new()));
-                    solve_color20_dense_mtu(
-                        pruned_graph, dg, cfg.probe.node_id, p.rule.endpoint, max_h,
+                    solve_color20_cached_mtu(
+                        pruned_graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
                         p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw,
                         req_mtu,
                     )
@@ -2087,7 +2087,7 @@ pub(crate) fn run_agent(
                         continue;
                     }
                     if effective_mode == ExecutionMode::Simulate {
-                        for (pidx, (cand, _, _, degraded)) in resp.candidates.into_iter().enumerate() {
+                        for (pidx, (cand, _, _, degraded, _)) in resp.candidates.into_iter().enumerate() {
                             if pidx >= policies.len() { break; }
                             if policies[pidx].rule.objective == ObjectiveKind::FlexAlgo {
                                 continue;
@@ -2112,7 +2112,7 @@ pub(crate) fn run_agent(
                     }
                     let mut staged: Vec<StagedComputeInstall> = Vec::new();
                     let mut routes: Vec<DesiredRoute> = Vec::new();
-                    for (pidx, (cand, new_pri_slot, new_backup, degraded)) in resp.candidates.into_iter().enumerate() {
+                    for (pidx, (cand, new_pri_slot, new_backup, degraded, mtu_infeasible_only)) in resp.candidates.into_iter().enumerate() {
                         if pidx >= policies.len() { break; }
                         let p = &mut policies[pidx];
                         if p.rule.objective == ObjectiveKind::FlexAlgo {
@@ -2133,55 +2133,23 @@ pub(crate) fn run_agent(
                         p.backup = new_backup;
                         p.degraded = degraded;
                         p.refresh_using_backup();
-                        if p.rule.min_path_mtu.is_some() && cand.is_none() {
-                            p.degraded = true;
-                            if !p.mtu_infeasible {
-                                p.mtu_infeasible = true;
-                                let kind = p.rule.backend.unwrap_or(cfg.default_backend);
-                                let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                                    &p.rule,
-                                    cfg.default_backend,
-                                );
-                                let cur_hops: Vec<u16> = p
-                                    .sm
-                                    .active
-                                    .as_ref()
-                                    .map(|a| a.hops.iter().map(|h| h.get()).collect())
-                                    .unwrap_or_default();
-                                let ev = TeEvent {
-                                    ts_unix_ms: now_unix_ms(),
-                                    node: cfg.probe.node_name.clone(),
-                                    policy: p.rule.name.clone(),
-                                    color: p.rule.color.0,
-                                    backend: kind.as_str().to_string(),
-                                    reason: "PolicyMtuInfeasible".to_string(),
-                                    old_hops: cur_hops.clone(),
-                                    new_hops: cur_hops,
-                                    old_summary: p.last_summary.clone(),
-                                    new_summary: format!(
-                                        "infeasible min_path_mtu={} (required underlay >= {} B)",
-                                        p.rule.min_path_mtu.unwrap_or(0),
-                                        req_mtu
-                                    ),
-                                    old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
-                                    new_cost_ms: 0.0,
-                                };
-                                eprintln!(
-                                    "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
-                                    p.rule.name,
-                                    p.rule.min_path_mtu.unwrap_or(0),
-                                    req_mtu
-                                );
-                                shipper.try_ship(ev.clone());
-                                events.push_back(ev);
-                                while events.len() > 64 { events.pop_front(); }
-                                events_gen = events_gen.wrapping_add(1);
-                            }
-                        } else if cand.is_some() {
-                            p.mtu_infeasible = false;
-                        }
+                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
+                            &p.rule,
+                            cfg.default_backend,
+                        );
+                        sync_policy_mtu_infeasible(
+                            p,
+                            &cfg.probe.node_name,
+                            p.rule.backend.unwrap_or(cfg.default_backend),
+                            req_mtu,
+                            mtu_infeasible_only,
+                            cand.is_some(),
+                            &shipper,
+                            &mut events,
+                            &mut events_gen,
+                        );
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &effective_down, p.rule.use_residual_bw) {
+                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &effective_down, p.rule.use_residual_bw, req_mtu) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },
@@ -3212,6 +3180,8 @@ pub(crate) fn run_agent(
                     };
 
                     let mut path_snaps = Vec::with_capacity(policies.len());
+                    // Opus W4 P2-20: Build DenseGraph + SingleSourceCache ONCE per tick for inline/Simulate paths.
+                    let mut inline_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
                     for (pidx, p) in policies.iter_mut().enumerate() {
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let backend = create_backend(kind);
@@ -3239,26 +3209,28 @@ pub(crate) fn run_agent(
                                     });
                                     if ready {
                                         if let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == aid) {
-                                            let min_mtu = cfg
-                                                .probe
-                                                .adjacencies
-                                                .iter()
-                                                .map(|a| {
-                                                    mtu_states
-                                                        .get(&(a.peer_id, TransportId::PRIMARY))
-                                                        .filter(|m| m.verified)
-                                                        .map(|m| m.effective_mtu)
-                                                        .unwrap_or(a.configured_mtu)
-                                                })
-                                                .min()
-                                                .unwrap_or(1420);
+                                            // Opus W4 P1-3: Match live Apply by honoring `fa.min_link_mtu` in Simulate too.
+                                            let min_mtu = fa.min_link_mtu.unwrap_or_else(|| {
+                                                cfg.probe
+                                                    .adjacencies
+                                                    .iter()
+                                                    .map(|a| {
+                                                        mtu_states
+                                                            .get(&(a.peer_id, TransportId::PRIMARY))
+                                                            .filter(|m| m.verified)
+                                                            .map(|m| m.effective_mtu)
+                                                            .unwrap_or(a.configured_mtu)
+                                                    })
+                                                    .min()
+                                                    .unwrap_or(1420)
+                                            });
                                             shadow_planner.step_flex_policy(pidx, &cfg, &backend_ctx, fa, min_mtu);
                                         }
                                     }
                                 }
                             } else if !offload_active {
-                                let dg_sim = graph.to_dense();
-                                let mut cc_sim = SingleSourceCache::new();
+                                let (dg_sim, cc_sim) = inline_dense
+                                    .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
                                 let req_mtu = crate::compute::required_underlay_mtu_for_policy(
                                     &p.rule,
                                     cfg.default_backend,
@@ -3267,26 +3239,28 @@ pub(crate) fn run_agent(
                                     ObjectiveKind::MinLatency => {
                                         let emergency = shadow_planner.active_hops(pidx).is_none_or(|h| {
                                             h.windows(2).any(|w| {
-                                                graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| e.link_down)
+                                                graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| {
+                                                    e.link_down || (req_mtu > 0 && (if e.mtu_verified { e.effective_mtu } else { 1280 }) < req_mtu)
+                                                })
                                             })
                                         });
                                         match solve_color10_cached_mtu(
-                                            &graph, &dg_sim, &mut cc_sim, cfg.probe.node_id, p.rule.endpoint,
+                                            &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
                                             max_hops, p.rule.max_loss_ratio, emergency, req_mtu,
                                         ) {
                                             Some((path, deg)) => (Some(path), deg),
                                             None => (None, true),
                                         }
                                     }
-                                    ObjectiveKind::WidestPath => match solve_color20_dense_mtu(
-                                        &graph, &dg_sim, cfg.probe.node_id, p.rule.endpoint, max_hops,
+                                    ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
+                                        &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint, max_hops,
                                         p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
                                     ) {
                                         Some(w) => (Some(w.path), w.degraded),
                                         None => (None, true),
                                     },
                                     ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
-                                        &graph, &dg_sim, &mut cc_sim, cfg.probe.node_id, p.rule.endpoint,
+                                        &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
                                         max_hops, p.rule.max_loss_ratio, req_mtu,
                                     ) {
                                         Some(pair) => (Some(pair.primary), pair.backup.is_none()),
@@ -3333,6 +3307,7 @@ pub(crate) fn run_agent(
 
                         // Handle FlexAlgo policies regardless of offload_compute_thread setting.
                         if p.rule.objective == ObjectiveKind::FlexAlgo {
+                            p.degraded = false; // Opus W4 P2-1: clear stale degraded flag before MTU re-check.
                             if !nf_frozen {
                                 if let Some(aid) = p.rule.flex_algo {
                                     let ready = last_flex_snaps.iter().any(|s| {
@@ -3358,32 +3333,39 @@ pub(crate) fn run_agent(
                                                 .min()
                                                 .unwrap_or(1420)
                                         });
-                                        if let Ok(desired) = veer_dataplane::compile_flex_policy_route(
+                                        match veer_dataplane::compile_flex_policy_route(
                                             &backend_ctx, &fa.ula_prefix, p.rule.table_id,
                                             p.route_key.dst, p.route_key.prefix_len, p.rule.endpoint, sf, min_mtu,
                                         ) {
-                                            let changed = p.last_desired.as_ref() != Some(&desired);
-                                            let audit_mismatch = kernel_snapshot
-                                                .as_ref()
-                                                .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                            if changed || !p.in_sync || audit_mismatch.is_some() {
-                                                if let Some(ref reason) = audit_mismatch {
-                                                    eprintln!("AUDIT: self-healing flex policy '{}': {reason}", p.rule.name);
-                                                }
-                                                match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
-                                                    Ok(()) => {
-                                                        p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
-                                                        p.last_route_mtu = desired.route_mtu;
-                                                        p.last_inner_mtu = desired.inner_mtu;
-                                                        p.last_desired = Some(desired);
-                                                        p.in_sync = true;
+                                            Ok(desired) => {
+                                                let changed = p.last_desired.as_ref() != Some(&desired);
+                                                let audit_mismatch = kernel_snapshot
+                                                    .as_ref()
+                                                    .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
+                                                if changed || !p.in_sync || audit_mismatch.is_some() {
+                                                    if let Some(ref reason) = audit_mismatch {
+                                                        eprintln!("AUDIT: self-healing flex policy '{}': {reason}", p.rule.name);
                                                     }
-                                                    Err(e) => {
-                                                        apply_errors += 1;
-                                                        p.in_sync = false;
-                                                        eprintln!("WARN flex policy '{}': {e}", p.rule.name);
+                                                    match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
+                                                        Ok(()) => {
+                                                            p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
+                                                            p.last_route_mtu = desired.route_mtu;
+                                                            p.last_inner_mtu = desired.inner_mtu;
+                                                            p.last_desired = Some(desired);
+                                                            p.in_sync = true;
+                                                        }
+                                                        Err(e) => {
+                                                            apply_errors += 1;
+                                                            p.in_sync = false;
+                                                            eprintln!("WARN flex policy '{}': {e}", p.rule.name);
+                                                        }
                                                     }
                                                 }
+                                            }
+                                            Err(e) => {
+                                                apply_errors += 1;
+                                                p.in_sync = false;
+                                                eprintln!("WARN compile flex policy '{}': {e}", p.rule.name);
                                             }
                                         }
                                     }
@@ -3423,7 +3405,12 @@ pub(crate) fn run_agent(
                         // P2-5 + T1-3: When compute is offloaded to `te-compute`, never run inline CSPF here
                         // (even on queue-full drops); only run periodic self-healing + snapshot publication.
                         if offload_active {
-                            if let Some(ref active) = p.sm.active {
+                            if let Some(ref mut active) = p.sm.active {
+                                // Opus W4 P1-1: refresh cached active path MTU without disturbing hysteresis baseline RTT.
+                                if let Some(fresh) = last_graph.summarize_path(&active.hops) {
+                                    active.min_verified_mtu = fresh.min_verified_mtu;
+                                    active.all_mtu_verified = fresh.all_mtu_verified;
+                                }
                                 if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
                                     let audit_mismatch = kernel_snapshot
                                         .as_ref()
@@ -3486,37 +3473,37 @@ pub(crate) fn run_agent(
                         } else {
                             &all_down_now
                         };
+                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
+                            &p.rule,
+                            cfg.default_backend,
+                        );
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &graph, effective_down_now, p.rule.use_residual_bw) {
+                            Some(cur) => match eval_path_in_graph(cur, &graph, effective_down_now, p.rule.use_residual_bw, req_mtu) {
                                 Some((c, bw)) => (true, Some(c), Some(bw)),
                                 None => (false, None, None),
                             },
                             None => (true, None, None),
                         };
 
-                        let dg_inline = graph.to_dense();
-                        let mut cc_inline = SingleSourceCache::new();
-                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                            &p.rule,
-                            cfg.default_backend,
-                        );
+                        let (dg_inline, cc_inline) = inline_dense
+                            .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
                         let (cand, new_pri_slot, new_backup, degraded) = match p.rule.objective {
                             ObjectiveKind::MinLatency => match solve_color10_cached_mtu(
-                                &graph, &dg_inline, &mut cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
                                 max_hops, p.rule.max_loss_ratio, !cur_valid, req_mtu,
                             ) {
                                 Some((path, deg)) => (Some(path), None, None, deg),
                                 None => (None, None, None, true),
                             },
-                            ObjectiveKind::WidestPath => match solve_color20_dense_mtu(
-                                &graph, &dg_inline, cfg.probe.node_id, p.rule.endpoint, max_hops,
+                            ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
+                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint, max_hops,
                                 p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
                             ) {
                                 Some(w) => (Some(w.path), None, None, w.degraded),
                                 None => (None, None, None, true),
                             },
                             ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
-                                &graph, &dg_inline, &mut cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
                                 max_hops, p.rule.max_loss_ratio, req_mtu,
                             ) {
                                 Some(pair) => {
@@ -3533,47 +3520,13 @@ pub(crate) fn run_agent(
                             },
                             ObjectiveKind::FlexAlgo => (None, None, None, false),
                         };
-                        if p.rule.min_path_mtu.is_some() && cand.is_none() {
-                            if !p.mtu_infeasible {
-                                p.mtu_infeasible = true;
-                                let cur_hops: Vec<u16> = p
-                                    .sm
-                                    .active
-                                    .as_ref()
-                                    .map(|a| a.hops.iter().map(|h| h.get()).collect())
-                                    .unwrap_or_default();
-                                let ev = TeEvent {
-                                    ts_unix_ms: now_unix_ms(),
-                                    node: cfg.probe.node_name.clone(),
-                                    policy: p.rule.name.clone(),
-                                    color: p.rule.color.0,
-                                    backend: kind.as_str().to_string(),
-                                    reason: "PolicyMtuInfeasible".to_string(),
-                                    old_hops: cur_hops.clone(),
-                                    new_hops: cur_hops,
-                                    old_summary: p.last_summary.clone(),
-                                    new_summary: format!(
-                                        "infeasible min_path_mtu={} (required underlay >= {} B)",
-                                        p.rule.min_path_mtu.unwrap_or(0),
-                                        req_mtu
-                                    ),
-                                    old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
-                                    new_cost_ms: 0.0,
-                                };
-                                eprintln!(
-                                    "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
-                                    p.rule.name,
-                                    p.rule.min_path_mtu.unwrap_or(0),
-                                    req_mtu
-                                );
-                                shipper.try_ship(ev.clone());
-                                events.push_back(ev);
-                                while events.len() > 64 { events.pop_front(); }
-                                events_gen = events_gen.wrapping_add(1);
-                            }
-                        } else if cand.is_some() {
-                            p.mtu_infeasible = false;
-                        }
+                        let mtu_infeasible_only = req_mtu > 0
+                            && cand.is_none()
+                            && solve_color10_cached_mtu(
+                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                                max_hops, 1.0, true, 0,
+                            )
+                            .is_some();
                         // P1-6: Compare ONLY `.hops` so cost/RTT jitter never churns S-BFD path_gen!
                         if new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops) {
                             p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
@@ -3585,53 +3538,17 @@ pub(crate) fn run_agent(
                         p.backup = new_backup;
                         p.degraded = degraded;
                         p.refresh_using_backup();
-                        if p.rule.min_path_mtu.is_some() && cand.is_none() {
-                            p.degraded = true;
-                            if !p.mtu_infeasible {
-                                p.mtu_infeasible = true;
-                                let kind = p.rule.backend.unwrap_or(cfg.default_backend);
-                                let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                                    &p.rule,
-                                    cfg.default_backend,
-                                );
-                                let cur_hops: Vec<u16> = p
-                                    .sm
-                                    .active
-                                    .as_ref()
-                                    .map(|a| a.hops.iter().map(|h| h.get()).collect())
-                                    .unwrap_or_default();
-                                let ev = TeEvent {
-                                    ts_unix_ms: now_unix_ms(),
-                                    node: cfg.probe.node_name.clone(),
-                                    policy: p.rule.name.clone(),
-                                    color: p.rule.color.0,
-                                    backend: kind.as_str().to_string(),
-                                    reason: "PolicyMtuInfeasible".to_string(),
-                                    old_hops: cur_hops.clone(),
-                                    new_hops: cur_hops,
-                                    old_summary: p.last_summary.clone(),
-                                    new_summary: format!(
-                                        "infeasible min_path_mtu={} (required underlay >= {} B)",
-                                        p.rule.min_path_mtu.unwrap_or(0),
-                                        req_mtu
-                                    ),
-                                    old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
-                                    new_cost_ms: 0.0,
-                                };
-                                eprintln!(
-                                    "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
-                                    p.rule.name,
-                                    p.rule.min_path_mtu.unwrap_or(0),
-                                    req_mtu
-                                );
-                                shipper.try_ship(ev.clone());
-                                events.push_back(ev);
-                                while events.len() > 64 { events.pop_front(); }
-                                events_gen = events_gen.wrapping_add(1);
-                            }
-                        } else if cand.is_some() {
-                            p.mtu_infeasible = false;
-                        }
+                        sync_policy_mtu_infeasible(
+                            p,
+                            &cfg.probe.node_name,
+                            kind,
+                            req_mtu,
+                            mtu_infeasible_only,
+                            cand.is_some(),
+                            &shipper,
+                            &mut events,
+                            &mut events_gen,
+                        );
 
                         // Two-phase commit: propose does NOT mutate `p.sm.active`!
                         let old_hops: Vec<u16> = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
@@ -3709,8 +3626,12 @@ pub(crate) fn run_agent(
                             }
                             Proposal::NoChange => {
                                 p.frozen = false;
-                                // Refresh MTU on change OR self-heal missing/tampered kernel route!
-                                if let Some(ref active) = p.sm.active {
+                                // Refresh active path MTU from latest graph without disturbing hysteresis baseline RTT (Opus W4 P1-1).
+                                if let Some(ref mut active) = p.sm.active {
+                                    if let Some(fresh) = graph.summarize_path(&active.hops) {
+                                        active.min_verified_mtu = fresh.min_verified_mtu;
+                                        active.all_mtu_verified = fresh.all_mtu_verified;
+                                    }
                                     if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
                                         let audit_mismatch = kernel_snapshot
                                             .as_ref()
@@ -4165,6 +4086,67 @@ pub(crate) fn run_agent(
         }
         Ok(())
     })
+}
+
+/// F3 (Opus W4 P2-7): Deduplicated edge-triggered `PolicyMtuInfeasible` emitter.
+/// Fires only when `min_path_mtu` caused infeasibility while an unconstrained path exists
+/// (distinguishing MTU infeasibility from graph partitions).
+#[allow(clippy::too_many_arguments)]
+fn sync_policy_mtu_infeasible(
+    p: &mut PolicyRuntime,
+    node_name: &str,
+    kind: veer_common::DataplaneKind,
+    req_mtu: u16,
+    mtu_infeasible_only: bool,
+    cand_found: bool,
+    shipper: &EventShipperHandle,
+    events: &mut VecDeque<TeEvent>,
+    events_gen: &mut u64,
+) {
+    if mtu_infeasible_only {
+        p.degraded = true;
+        if !p.mtu_infeasible {
+            p.mtu_infeasible = true;
+            let cur_hops: Vec<u16> = p
+                .sm
+                .active
+                .as_ref()
+                .map(|a| a.hops.iter().map(|h| h.get()).collect())
+                .unwrap_or_default();
+            let ev = TeEvent {
+                ts_unix_ms: now_unix_ms(),
+                node: node_name.to_string(),
+                policy: p.rule.name.clone(),
+                color: p.rule.color.0,
+                backend: kind.as_str().to_string(),
+                reason: "PolicyMtuInfeasible".to_string(),
+                old_hops: cur_hops.clone(),
+                new_hops: cur_hops,
+                old_summary: p.last_summary.clone(),
+                new_summary: format!(
+                    "infeasible min_path_mtu={} (required underlay >= {} B)",
+                    p.rule.min_path_mtu.unwrap_or(0),
+                    req_mtu
+                ),
+                old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
+                new_cost_ms: 0.0,
+            };
+            eprintln!(
+                "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
+                p.rule.name,
+                p.rule.min_path_mtu.unwrap_or(0),
+                req_mtu
+            );
+            shipper.try_ship(ev.clone());
+            events.push_back(ev);
+            while events.len() > 64 {
+                events.pop_front();
+            }
+            *events_gen = events_gen.wrapping_add(1);
+        }
+    } else if cand_found {
+        p.mtu_infeasible = false;
+    }
 }
 
 /// F4: Surfaces `inner_mtu < 1280` (IPv6 minimum) via `degraded = true` and an edge-triggered

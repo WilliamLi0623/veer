@@ -69,7 +69,7 @@ The automated T2 CI job runs `--smoke` on every PR to guarantee the harness, `ve
 
 ## 5. Joint Stage 0 Kernel Verification (`S0-1..S0-9`, `v0.6.0`)
 
-Before enabling multi-container SRv6 uSID carriers (`A6`), freezing the L2 carrier map ABI v1 (`F4`), or building `v0.7` Route C L2 forwarding, [`scripts/lab/stage0-joint.sh`](../scripts/lab/stage0-joint.sh) executes the 9 pre-registered kernel cases in [`bench/stage0/matrix.toml`](../bench/stage0/matrix.toml) inside ephemeral `srv6-lab-l2-*` namespaces (`proto 199`) with byte-identical root-netns before/after verification (`expires <N>sec` SLAAC RA countdown normalized).
+Before enabling multi-container SRv6 uSID carriers (`A6`), freezing the L2 carrier map ABI v1 (`F4`), or building `v0.7` Route C L2 forwarding, [`scripts/lab/stage0-joint.sh`](../scripts/lab/stage0-joint.sh) executes the 9 pre-registered kernel cases in [`bench/stage0/matrix.toml`](../bench/stage0/matrix.toml) inside ephemeral `srv6-lab-l2-*` namespaces (`proto 199`) with byte-identical before/after verification of host root-netns IPv4/IPv6 routes, policy rules, `nftables` ruleset, and `net.netfilter.nf_hooks_lwtunnel` (`expires <N>sec` SLAAC RA countdown normalized; kernel tunnel modules are preloaded before taking the baseline snapshot).
 
 Both archived runs passed **9/9** (`root_netns_byte_identical = true`):
 - Linux `7.0.14-34-pve` (`x86_64`): [`bench/stage0/results/v0.6.0/dual-xeon-k7.0/summary.md`](../bench/stage0/results/v0.6.0/dual-xeon-k7.0/summary.md)
@@ -79,13 +79,13 @@ Both archived runs passed **9/9** (`root_netns_byte_identical = true`):
 | :--- | :--- | :--- |
 | **`S0-1`** | **PASS** | Transit `End` next-csid + egress `End.DX2` decapsulates to `oif` with bidirectional L2 Ethernet delivery |
 | **`S0-2`** | **PASS** | TCX ingress `bpf_skb_change_head` + constant-length `bpf_skb_store_bytes` (`54 B` / `78 B` / `94 B`) into `sr0` passes verifier and delivers live `End.DX2` frames |
-| **`S0-3`** | **PASS** | 256 KiB TCP stream with GSO/GRO enabled (`200+` GSO super-packets) completes across TCX L2 encap + `End.DX2` with exact SHA-256 match |
+| **`S0-3`** | **PASS** | 256 KiB TCP stream over `veth` with GSO/GRO enabled (`200+` GSO super-packets) completes across TCX L2 encap + `End.DX2` with exact SHA-256 match (hardware NIC TSO segmentation remains for `v0.7` Route C) |
 | **`S0-4`** | **PASS** | In-program `max_frame = 1380 B` passes 1342 B frames and drops 1422 B frames (`TC_ACT_SHOT`, counter verified) |
 | **`S0-5`** | **PASS** | Route B over SRv6 uSID (`U=1420, S=40 -> L3=1380`): `DF=1` max payload matches `GRETAP = 1342 B` (`L=38`), `VXLAN = 1330 B` (`L=50`), `L2TPv3-IP (l2spec none) = 1342 B` (`L=38`) |
 | **`S0-6`** | **PASS** | 2-container `encap.red` + `End` next-csid SRH container shift succeeds for both L3 (`End.DT4`) and L2 (`End.DX2` with SRH `segments_left == 0`), unlocking PR 12 `A6` |
 | **`S0-7`** | **PASS** | `End.B6.Encaps` rejects plain IPv6 without inbound SRH and adds `64 B` (`40 B` IPv6 + `24 B` full SRH; `128 B` combined L2 encap + B6 overhead), confirming L2 rejection |
 | **`S0-8`** | **PASS** | Nested TI-LFA outer SRv6 (`nh=41`) decapsulates via `End.DT6` into Flex table `1601` and hits `End.DX2` |
-| **`S0-9`** | **PASS** | Measured exact `seg6_lwt_headroom(n=1,2,3) = 64 / 80 / 96 B` (`40 + 8 + 16*n`) and wire `real_overhead(n=1,2,3) = 40 / 64 / 80 B` on both kernels |
+| **`S0-9`** | **PASS** | Measured exact `seg6_lwt_headroom(n=1,2,3) = 64 / 80 / 96 B` (`40 + 8 + 16*n`, correcting an earlier `88/104 B` arithmetic prose typo in the pre-run plan) and wire `real_overhead(n=1,2,3) = 40 / 64 / 80 B` on both kernels |
 
 ## 6. Disclosed Methodological Limitations
 
