@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::api::{ControlPlaneCounters, ControlTxPath};
 #[cfg(target_os = "linux")]
 use crate::sbfd::enable_so_timestampns;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -189,12 +190,17 @@ pub(crate) async fn send_control_to_peer(
     edge_tx_db: &crate::transport_runtime::EdgeTransportDb,
     active_outbound: &BTreeMap<NodeId, TransportId>,
     wire: &[u8],
+    path: ControlTxPath,
+    ctrl_counters: &mut ControlPlaneCounters,
 ) {
     for tx in select_control_transports(my_id, adj, down_txs, incoming, edge_tx_db, active_outbound) {
         if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
-            let _ = sock
+            if let Ok(sent) = sock
                 .send_to(wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
-                .await;
+                .await
+            {
+                ctrl_counters.record_tx_wire(wire, path, sent);
+            }
         }
     }
 }

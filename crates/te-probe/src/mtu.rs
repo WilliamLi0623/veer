@@ -154,6 +154,34 @@ pub async fn run_mtu_probe_for_transport(
     st: &mut MtuState,
     seq_counter: &mut u32,
 ) {
+    let _ = run_mtu_probe_for_transport_counted(
+        sock,
+        my_id,
+        peer_id,
+        remote_addr,
+        remote_port,
+        boot_epoch,
+        psk,
+        st,
+        seq_counter,
+    )
+    .await;
+}
+
+/// Runs one MTU probe round and returns `Some(udp_payload_bytes)` when a datagram
+/// was actually transmitted on `sock` (local `EMSGSIZE` steps emit no packet).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mtu_probe_for_transport_counted(
+    sock: &UdpSocket,
+    my_id: NodeId,
+    peer_id: NodeId,
+    remote_addr: std::net::Ipv4Addr,
+    remote_port: u16,
+    boot_epoch: u64,
+    psk: &[u8; 32],
+    st: &mut MtuState,
+    seq_counter: &mut u32,
+) -> Option<usize> {
     st.on_miss();
     let target = SocketAddrV4::new(remote_addr, remote_port);
     let mut candidate = st.next_probe_l3_mtu();
@@ -173,25 +201,21 @@ pub async fn run_mtu_probe_for_transport(
             probe_size: payload_len,
             echo_epoch: 0,
         };
-        let Ok(wire) = encode_mtu_probe(&pkt, psk) else {
-            return;
-        };
+        let wire = encode_mtu_probe(&pkt, psk).ok()?;
         match sock.send_to(&wire, target).await {
-            Ok(_) => {
+            Ok(sent) => {
                 st.in_flight_seq = *seq_counter;
                 st.in_flight_size = payload_len;
                 st.pending_ack = true;
-                return;
+                return Some(sent);
             }
             Err(e) if e.raw_os_error() == Some(err_msgsize()) => {
-                let Some(next) = st.on_local_emsgsize(candidate) else {
-                    return;
-                };
-                candidate = next;
+                candidate = st.on_local_emsgsize(candidate)?;
             }
-            Err(_) => return,
+            Err(_) => return None,
         }
     }
+    None
 }
 
 pub async fn run_mtu_probe_for_adj(

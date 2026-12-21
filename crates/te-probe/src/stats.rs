@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
-const SHORT_LOSS_WINDOW: usize = 100;
-const LONG_LOSS_WINDOW: usize = 1000;
+const SHORT_LOSS_WINDOW: usize = te_common::limits::SHORT_LOSS_WINDOW_PKTS;
+const LONG_LOSS_WINDOW: usize = te_common::limits::LONG_LOSS_WINDOW_PKTS;
 const BASELINE_BUCKET_NS: i64 = 60 * 1_000_000_000; // 60s buckets
 const BASELINE_BUCKETS: usize = 1440; // 24-hour quiet lower-envelope horizon
 const MAX_OUTLIER_DROP_NS: i64 = 50_000_000; // reject sudden -50ms single-sample downward glitch

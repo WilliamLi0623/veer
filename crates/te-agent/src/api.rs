@@ -38,6 +38,150 @@ pub struct SbfdMetricsSnapshot {
     pub stale_drops: u64,
 }
 
+/// Zero-allocation control-plane frame classification for TX/RX instrumentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ControlFrameKind {
+    Probe = 0,
+    MtuProbe = 1,
+    EdgeLsa = 2,
+    FlexAlgo = 3,
+    EdgeAttr = 4,
+    EndpointObserve = 5,
+    PunchCoord = 6,
+    EdgeTransport = 7,
+}
+
+impl ControlFrameKind {
+    pub const COUNT: usize = 8;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Probe,
+        Self::MtuProbe,
+        Self::EdgeLsa,
+        Self::FlexAlgo,
+        Self::EdgeAttr,
+        Self::EndpointObserve,
+        Self::PunchCoord,
+        Self::EdgeTransport,
+    ];
+
+    pub const FLOODED: [Self; 6] = [
+        Self::EdgeLsa,
+        Self::FlexAlgo,
+        Self::EdgeAttr,
+        Self::EndpointObserve,
+        Self::PunchCoord,
+        Self::EdgeTransport,
+    ];
+
+    #[inline]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::MtuProbe => "mtu_probe",
+            Self::EdgeLsa => "edge_lsa",
+            Self::FlexAlgo => "flex_algo",
+            Self::EdgeAttr => "edge_attr",
+            Self::EndpointObserve => "endpoint_observe",
+            Self::PunchCoord => "punch_coord",
+            Self::EdgeTransport => "edge_transport",
+        }
+    }
+
+    #[inline]
+    pub const fn is_flooded(self) -> bool {
+        !matches!(self, Self::Probe | Self::MtuProbe)
+    }
+
+    #[inline]
+    pub const fn from_wire_header_byte(b0: u8) -> Option<Self> {
+        match b0 & 0x0F {
+            1 => Some(Self::Probe),
+            3 => Some(Self::MtuProbe),
+            4 => Some(Self::EdgeLsa),
+            5 => Some(Self::FlexAlgo),
+            6 => Some(Self::EndpointObserve),
+            7 => Some(Self::PunchCoord),
+            8 => Some(Self::EdgeAttr),
+            9 => Some(Self::EdgeTransport),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ControlTxPath {
+    Origin = 0,
+    Relay = 1,
+}
+
+impl ControlTxPath {
+    #[inline]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ControlRxResult {
+    Accepted = 0,
+    Duplicate = 1,
+    Rejected = 2,
+}
+
+impl ControlRxResult {
+    pub const ALL: [Self; 3] = [Self::Accepted, Self::Duplicate, Self::Rejected];
+
+    #[inline]
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Duplicate => "duplicate",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Fixed-size, zero-allocation counters for control-plane TX bytes/packets and flooded RX frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControlPlaneCounters {
+    pub tx_bytes: [[u64; 2]; ControlFrameKind::COUNT],
+    pub tx_packets: [[u64; 2]; ControlFrameKind::COUNT],
+    pub rx_frames: [[u64; 3]; ControlFrameKind::COUNT],
+}
+
+impl ControlPlaneCounters {
+    #[inline]
+    pub fn record_tx(&mut self, kind: ControlFrameKind, path: ControlTxPath, udp_payload_bytes: usize) {
+        let k = kind as usize;
+        let p = path as usize;
+        self.tx_bytes[k][p] = self.tx_bytes[k][p].saturating_add(udp_payload_bytes as u64);
+        self.tx_packets[k][p] = self.tx_packets[k][p].saturating_add(1);
+    }
+
+    #[inline]
+    pub fn record_tx_wire(&mut self, wire: &[u8], path: ControlTxPath, sent_bytes: usize) {
+        if let Some(first) = wire.first().copied() {
+            if let Some(kind) = ControlFrameKind::from_wire_header_byte(first) {
+                self.record_tx(kind, path, sent_bytes);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_rx(&mut self, kind: ControlFrameKind, result: ControlRxResult) {
+        let k = kind as usize;
+        let r = result as usize;
+        self.rx_frames[k][r] = self.rx_frames[k][r].saturating_add(1);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentExtraCounters {
     pub verify_errors: u64,
@@ -73,6 +217,8 @@ pub struct AgentExtraCounters {
     pub execution_mode_val: u8,
     /// Defense-in-depth firewall counter (must remain 0 in Observe/Simulate modes).
     pub write_blocked_total: u64,
+    /// Control-plane TX bytes/packets and flooded RX frame instrumentation (v0.5.0).
+    pub control: ControlPlaneCounters,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -494,6 +640,57 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "# HELP te_lsa_encode_errors_total Failed EdgeLSA encode attempts.\n# TYPE te_lsa_encode_errors_total counter\nte_lsa_encode_errors_total {}", extra.lsa_encode_errors);
     let _ = writeln!(out, "# HELP te_sbfd_stall_skips_total S-BFD death checks skipped due to veer-sbfd worker stall.\n# TYPE te_sbfd_stall_skips_total counter\nte_sbfd_stall_skips_total {}", extra.sbfd_stall_skips);
     let _ = writeln!(out, "# HELP te_compute_offload_drops_total Offloaded compute requests skipped because worker queue was full.\n# TYPE te_compute_offload_drops_total counter\nte_compute_offload_drops_total {}", extra.compute_offload_drops);
+    let _ = writeln!(out, "# HELP te_control_tx_bytes_total Control-plane UDP payload bytes transmitted per frame kind and path.\n# TYPE te_control_tx_bytes_total counter");
+    for kind in ControlFrameKind::ALL {
+        let kl = kind.as_label();
+        let ki = kind as usize;
+        let _ = writeln!(
+            out,
+            "te_control_tx_bytes_total{{kind=\"{kl}\",path=\"{}\"}} {}",
+            ControlTxPath::Origin.as_label(),
+            extra.control.tx_bytes[ki][ControlTxPath::Origin as usize]
+        );
+        if kind.is_flooded() {
+            let _ = writeln!(
+                out,
+                "te_control_tx_bytes_total{{kind=\"{kl}\",path=\"{}\"}} {}",
+                ControlTxPath::Relay.as_label(),
+                extra.control.tx_bytes[ki][ControlTxPath::Relay as usize]
+            );
+        }
+    }
+    let _ = writeln!(out, "# HELP te_control_tx_packets_total Control-plane UDP datagrams transmitted per frame kind and path.\n# TYPE te_control_tx_packets_total counter");
+    for kind in ControlFrameKind::ALL {
+        let kl = kind.as_label();
+        let ki = kind as usize;
+        let _ = writeln!(
+            out,
+            "te_control_tx_packets_total{{kind=\"{kl}\",path=\"{}\"}} {}",
+            ControlTxPath::Origin.as_label(),
+            extra.control.tx_packets[ki][ControlTxPath::Origin as usize]
+        );
+        if kind.is_flooded() {
+            let _ = writeln!(
+                out,
+                "te_control_tx_packets_total{{kind=\"{kl}\",path=\"{}\"}} {}",
+                ControlTxPath::Relay.as_label(),
+                extra.control.tx_packets[ki][ControlTxPath::Relay as usize]
+            );
+        }
+    }
+    let _ = writeln!(out, "# HELP te_control_rx_frames_total Flooded control-plane frames received per kind and outcome.\n# TYPE te_control_rx_frames_total counter");
+    for kind in ControlFrameKind::FLOODED {
+        let kl = kind.as_label();
+        let ki = kind as usize;
+        for res in ControlRxResult::ALL {
+            let _ = writeln!(
+                out,
+                "te_control_rx_frames_total{{kind=\"{kl}\",result=\"{}\"}} {}",
+                res.as_label(),
+                extra.control.rx_frames[ki][res as usize]
+            );
+        }
+    }
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
@@ -948,5 +1145,39 @@ mod tests {
         assert!(prom.contains("te_wg_punch_attempts_total 1"));
         assert!(!prom.contains("pubkey"));
         assert!(!prom.contains("endpoint="));
+    }
+
+    #[test]
+    fn control_plane_counters_monotonic_and_constant_cardinality() {
+        let mut c = ControlPlaneCounters::default();
+        c.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, 72);
+        c.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, 72);
+        let fake_lsa = [((te_common::PROTOCOL_VERSION << 4) | (te_common::MsgType::EdgeLsa as u8))];
+        c.record_tx_wire(&fake_lsa, ControlTxPath::Origin, 220);
+        c.record_tx_wire(&fake_lsa, ControlTxPath::Relay, 220);
+        c.record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+        c.record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
+        c.record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
+
+        let mut cache = LazyApiCache::default();
+        let mut snap = ApiSnapshot::default();
+        snap.extra.control = c;
+        cache.publish(snap);
+        let prom = cache.get_metrics();
+
+        assert!(prom.contains("te_control_tx_bytes_total{kind=\"probe\",path=\"origin\"} 144"));
+        assert!(prom.contains("te_control_tx_packets_total{kind=\"probe\",path=\"origin\"} 2"));
+        assert!(prom.contains("te_control_tx_bytes_total{kind=\"edge_lsa\",path=\"origin\"} 220"));
+        assert!(prom.contains("te_control_tx_bytes_total{kind=\"edge_lsa\",path=\"relay\"} 220"));
+        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"accepted\"} 1"));
+        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"duplicate\"} 1"));
+        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_transport\",result=\"rejected\"} 1"));
+
+        let tx_bytes_series = prom.lines().filter(|l| l.starts_with("te_control_tx_bytes_total{")).count();
+        let tx_pkts_series = prom.lines().filter(|l| l.starts_with("te_control_tx_packets_total{")).count();
+        let rx_series = prom.lines().filter(|l| l.starts_with("te_control_rx_frames_total{")).count();
+        assert_eq!(tx_bytes_series, 14);
+        assert_eq!(tx_pkts_series, 14);
+        assert_eq!(rx_series, 18);
     }
 }
