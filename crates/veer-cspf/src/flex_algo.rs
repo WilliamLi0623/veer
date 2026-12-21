@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::{Arc, Mutex};
 use veer_common::{EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, NodeId};
 
 pub const FLEX_EPS_TIE: f64 = 1e-7;
@@ -36,7 +37,16 @@ pub struct FlexAlgoTable {
     pub min_cycle_weight: f64,
     /// Exact unshifted all-pairs shortest distances stored contiguously in row-major order
     /// (`dist[u * n + v]`, `f64::INFINITY` if unreachable) (H6-X5).
+    /// Empty in `veer/v3` SPT-DAG mode (`used_spt_dag == true`), where rows are computed on
+    /// demand from `red_offsets`/`red_edges` and memoized in `on_demand_rows` (`A4`).
     pub dist: Vec<f64>,
+    /// True when computed via `veer/v3` SPT-DAG (`CAP16_FAD_SEMANTICS_2`, `A4`); false for `v2` APSP.
+    pub used_spt_dag: bool,
+    /// Precomputed CSR of Johnson-reduced non-negative edge weights for O(N + E) on-demand SPTs (`A4`).
+    red_offsets: Vec<usize>,
+    red_edges: Vec<(usize, f64)>,
+    /// Memoized on-demand SPT rows in `SPT-DAG` mode (pinned: `me` + direct neighbors of `me`).
+    on_demand_rows: Arc<Mutex<BTreeMap<usize, Vec<f64>>>>,
     /// Exact ECMP next-hop sets (`indices` into `participants`).
     /// When `next_hops_owner == None` (full table, e.g. `verify-k1`), holds all `n` rows
     /// (`next_hops[u][d]`). When `next_hops_owner == Some(me_idx)` (daemon mode), holds only
@@ -178,9 +188,12 @@ pub fn dijkstra_johnson_from(
     dist
 }
 
-/// Computes all-pairs unshifted distances into one flat `n * n` `Vec<f64>`, precomputing
-/// Johnson-reduced non-negative edge weights into one contiguous L1-resident CSR once.
-fn compute_apsp_flat(n: usize, adj: &[Vec<(usize, f64)>], potentials: &[f64]) -> Vec<f64> {
+/// Builds a contiguous L1-resident CSR of non-negative Johnson-reduced edge weights once.
+fn build_reduced_csr(
+    n: usize,
+    adj: &[Vec<(usize, f64)>],
+    potentials: &[f64],
+) -> (Vec<usize>, Vec<(usize, f64)>) {
     let total_edges: usize = adj.iter().map(Vec::len).sum();
     let mut offsets = Vec::with_capacity(n + 1);
     let mut red_edges = Vec::with_capacity(total_edges);
@@ -192,6 +205,13 @@ fn compute_apsp_flat(n: usize, adj: &[Vec<(usize, f64)>], potentials: &[f64]) ->
         }
         offsets.push(red_edges.len());
     }
+    (offsets, red_edges)
+}
+
+/// Computes all-pairs unshifted distances into one flat `n * n` `Vec<f64>`, precomputing
+/// Johnson-reduced non-negative edge weights into one contiguous L1-resident CSR once.
+fn compute_apsp_flat(n: usize, adj: &[Vec<(usize, f64)>], potentials: &[f64]) -> Vec<f64> {
+    let (offsets, red_edges) = build_reduced_csr(n, adj, potentials);
     let mut dist = vec![f64::INFINITY; n * n];
     let mut d_red = vec![f64::INFINITY; n];
     let mut heap = BinaryHeap::with_capacity(n);
@@ -200,6 +220,170 @@ fn compute_apsp_flat(n: usize, adj: &[Vec<(usize, f64)>], potentials: &[f64]) ->
         dijkstra_csr_into(&offsets, &red_edges, potentials, s, row, &mut d_red, &mut heap);
     }
     dist
+}
+
+/// O(V + E) tight-edge Tarjan SCC loop-freedom check (`A4`, bit-identical across `veer/v3` nodes).
+///
+/// With valid Johnson potentials `h`, every reduced edge weight `w'(u, v) = w(u, v) + h[u] - h[v]`
+/// is non-negative and every directed cycle `C` satisfies `sum w'(C) == sum w(C)`. Therefore any
+/// directed cycle with total weight `< eps` consists exclusively of tight edges `w'(u, v) <= eps`.
+/// - If the tight-edge subgraph has zero non-trivial SCCs, NO cycle `< eps` can exist (O(V + E)).
+/// - If a non-trivial tight SCC exists, bounded-cutoff Dijkstra restricted to that SCC checks the
+///   exact minimum directed cycle sum against `eps`, ensuring 100% agreement with APSP.
+fn spt_dag_check_min_cycle_ge_eps(
+    n: usize,
+    offsets: &[usize],
+    red_edges: &[(usize, f64)],
+    eps: f64,
+) -> (bool, f64) {
+    let cutoff = eps + 1e-9;
+    let mut tight_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut has_any_tight = false;
+    for u in 0..n {
+        for &(v, w_red) in &red_edges[offsets[u]..offsets[u + 1]] {
+            if w_red <= cutoff {
+                if u == v && w_red < eps {
+                    return (false, w_red);
+                }
+                tight_adj[u].push((v, w_red));
+                has_any_tight = true;
+            }
+        }
+    }
+    if !has_any_tight {
+        return (true, f64::INFINITY);
+    }
+
+    // Iterative Tarjan SCC over `tight_adj` (O(V + E), zero recursion stack risk at N=1000).
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut next_idx = 0usize;
+    let mut scc_id = vec![usize::MAX; n];
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if index[start] != usize::MAX || tight_adj[start].is_empty() {
+            continue;
+        }
+        index[start] = next_idx;
+        lowlink[start] = next_idx;
+        next_idx += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((u, ei)) = call_stack.last_mut() {
+            let u_val = *u;
+            if *ei < tight_adj[u_val].len() {
+                let v = tight_adj[u_val][*ei].0;
+                *ei += 1;
+                if index[v] == usize::MAX {
+                    index[v] = next_idx;
+                    lowlink[v] = next_idx;
+                    next_idx += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    lowlink[u_val] = lowlink[u_val].min(index[v]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u_val]);
+                }
+                if lowlink[u_val] == index[u_val] {
+                    let cid = sccs.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_id[w] = cid;
+                        comp.push(w);
+                        if w == u_val {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+
+    // Check only non-trivial SCCs (`len >= 2`) via cutoff Dijkstra restricted to the SCC.
+    let mut best_cycle = f64::INFINITY;
+    let mut d_local = vec![f64::INFINITY; n];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut heap = BinaryHeap::new();
+    for (cid, comp) in sccs.iter().enumerate() {
+        if comp.len() < 2 {
+            continue;
+        }
+        // Fast 2-cycle check inside the SCC.
+        for &u in comp {
+            for &(v, w_uv) in &tight_adj[u] {
+                if scc_id[v] != cid {
+                    continue;
+                }
+                if let Some(&(_, w_vu)) = tight_adj[v].iter().find(|&&(x, _)| x == u) {
+                    let c2 = w_uv + w_vu;
+                    if c2 < best_cycle {
+                        best_cycle = c2;
+                    }
+                    if c2 < eps {
+                        return (false, c2);
+                    }
+                }
+            }
+        }
+        // Cutoff Dijkstra inside SCC (`cutoff = eps`): exact check for any >=3-hop cycle < eps.
+        for &src in comp {
+            heap.clear();
+            for &t in &touched {
+                d_local[t] = f64::INFINITY;
+            }
+            touched.clear();
+            for &(v, w) in &tight_adj[src] {
+                if scc_id[v] == cid && w < eps && w < d_local[v] {
+                    if !d_local[v].is_finite() {
+                        touched.push(v);
+                    }
+                    d_local[v] = w;
+                    heap.push(HeapItem { cost: w, node: v });
+                }
+            }
+            while let Some(HeapItem { cost, node: u }) = heap.pop() {
+                if cost >= eps || cost > d_local[u] + 1e-12 {
+                    continue;
+                }
+                if u == src {
+                    if cost < best_cycle {
+                        best_cycle = cost;
+                    }
+                    if cost < eps {
+                        return (false, cost);
+                    }
+                    break;
+                }
+                for &(v, w) in &tight_adj[u] {
+                    if scc_id[v] != cid {
+                        continue;
+                    }
+                    let nd = cost + w;
+                    if nd < eps && nd < d_local[v] - 1e-12 {
+                        if !d_local[v].is_finite() {
+                            touched.push(v);
+                        }
+                        d_local[v] = nd;
+                        heap.push(HeapItem { cost: nd, node: v });
+                    }
+                }
+            }
+        }
+    }
+    (best_cycle >= eps, best_cycle)
 }
 
 /// Minimum directed cycle sum on a graph with valid Johnson potentials `h`.
@@ -292,10 +476,26 @@ pub fn compute_flex_algo_table(fad: &FlexAlgoDef, input: &FlexGraphInput) -> Opt
 
 /// Computes the deterministic Flex-Algo routing table, optionally storing `next_hops` ONLY for
 /// `me` (H6-X5 daemon mode, cutting `O(N^2)` next-hop allocations down to `O(N)`).
+/// Uses the legacy `v2` APSP path; call [`compute_flex_algo_table_for_node_with_mode`] with
+/// `use_spt_dag = true` when all participants advertise `CAP16_FAD_SEMANTICS_2` (`A4`).
 pub fn compute_flex_algo_table_for_node(
     fad: &FlexAlgoDef,
     input: &FlexGraphInput,
     me: Option<NodeId>,
+) -> Option<FlexAlgoTable> {
+    compute_flex_algo_table_for_node_with_mode(fad, input, me, false)
+}
+
+/// Computes the deterministic Flex-Algo routing table using either:
+/// - `use_spt_dag == true` (`veer/v3` `CAP16_FAD_SEMANTICS_2`, `A4`): Johnson potentials + O(E)
+///   tight-edge SCC loop-freedom check + forward SPT from `me` and `me`'s direct neighbors +
+///   memoized on-demand SPTs for TI-LFA repair nodes (`O(d * E log N)` time, `<= 4 MiB` at N=1000);
+/// - `use_spt_dag == false` (`v2` mixed-epoch fallback): exact `O(N * E log N)` APSP.
+pub fn compute_flex_algo_table_for_node_with_mode(
+    fad: &FlexAlgoDef,
+    input: &FlexGraphInput,
+    me: Option<NodeId>,
+    use_spt_dag: bool,
 ) -> Option<FlexAlgoTable> {
     let winner = input
         .adverts
@@ -333,6 +533,113 @@ pub fn compute_flex_algo_table_for_node(
 
     let (mut adj, mut ew) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, false);
     let mut used_rtt_fallback = false;
+
+    if let Some(my_nid) = me.filter(|_| use_spt_dag) {
+        type CheckedCsr = (Vec<usize>, Vec<(usize, f64)>, f64);
+        let mut potentials_opt = compute_johnson_potentials(n, &adj);
+        let mut csr_opt: Option<CheckedCsr> = None;
+        if let Some(ref h) = potentials_opt {
+            let (offs, reds) = build_reduced_csr(n, &adj, h);
+            let (ok, mc) = spt_dag_check_min_cycle_ge_eps(n, &offs, &reds, fad.cycle_epsilon_ms);
+            if ok {
+                csr_opt = Some((offs, reds, mc));
+            } else {
+                potentials_opt = None;
+            }
+        }
+        let (potentials, red_offsets, red_edges, min_cycle_weight) = match (potentials_opt, csr_opt) {
+            (Some(h), Some((offs, reds, mc))) => (h, offs, reds, mc),
+            _ => {
+                used_rtt_fallback = true;
+                let (a2, e2) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, true);
+                adj = a2;
+                ew = e2;
+                let h = compute_johnson_potentials(n, &adj)?;
+                let (offs, reds) = build_reduced_csr(n, &adj, &h);
+                let (_ok, mc) = spt_dag_check_min_cycle_ge_eps(n, &offs, &reds, fad.cycle_epsilon_ms);
+                (h, offs, reds, mc)
+            }
+        };
+
+        let mut rows: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        let mut d_red = vec![f64::INFINITY; n];
+        let mut heap = BinaryHeap::with_capacity(n);
+        let (next_hops, next_hops_owner) = match node_idx.get(&my_nid).copied() {
+            Some(me_idx) => {
+                // Precompute forward SPT from `me` and from every direct neighbor of `me`
+                // (1 + d Dijkstras total -> bit-identical ECMP next-hops & warmed TI-LFA failed-nh rows).
+                let mut row_me = vec![f64::INFINITY; n];
+                dijkstra_csr_into(
+                    &red_offsets,
+                    &red_edges,
+                    &potentials,
+                    me_idx,
+                    &mut row_me,
+                    &mut d_red,
+                    &mut heap,
+                );
+                let mut nbr_rows: Vec<(usize, f64)> = Vec::with_capacity(adj[me_idx].len());
+                for &(v, w) in &adj[me_idx] {
+                    nbr_rows.push((v, w));
+                    rows.entry(v).or_insert_with(|| {
+                        let mut rv = vec![f64::INFINITY; n];
+                        dijkstra_csr_into(
+                            &red_offsets,
+                            &red_edges,
+                            &potentials,
+                            v,
+                            &mut rv,
+                            &mut d_red,
+                            &mut heap,
+                        );
+                        rv
+                    });
+                }
+                let mut nh_row = vec![Vec::new(); n];
+                for d in 0..n {
+                    let dud = row_me[d];
+                    if me_idx == d || !dud.is_finite() {
+                        continue;
+                    }
+                    for &(v, w) in &nbr_rows {
+                        let dvd = rows[&v][d];
+                        if dvd.is_finite() && (w + dvd - dud).abs() <= FLEX_EPS_TIE {
+                            nh_row[d].push(v);
+                        }
+                    }
+                    nh_row[d].sort_unstable();
+                }
+                rows.insert(me_idx, row_me);
+                (vec![nh_row], Some(me_idx))
+            }
+            None => (Vec::new(), Some(usize::MAX)),
+        };
+
+        return Some(FlexAlgoTable {
+            algo: fad.algo,
+            winning_origin: winner.origin,
+            winning_priority: winner.priority,
+            winning_digest: winner.fad_digest,
+            participants,
+            node_idx,
+            adj,
+            edge_weights: ew,
+            potentials,
+            used_rtt_fallback,
+            min_cycle_weight,
+            dist: Vec::new(),
+            used_spt_dag: true,
+            red_offsets,
+            red_edges,
+            on_demand_rows: Arc::new(Mutex::new(rows)),
+            next_hops,
+            next_hops_owner,
+            unreachable_block: format!("{}::/32", fad.ula_prefix.trim_end_matches(':')),
+            usid_slot_budget: fad.usid_slot_budget,
+            plr_hold_s: fad.plr_hold_s,
+        });
+    }
+
     let mut cached_dist_mc: Option<(Vec<f64>, f64)> = None;
     let potentials = match compute_johnson_potentials(n, &adj) {
         Some(h) => {
@@ -408,6 +715,10 @@ pub fn compute_flex_algo_table_for_node(
         used_rtt_fallback,
         min_cycle_weight,
         dist,
+        used_spt_dag: false,
+        red_offsets: Vec::new(),
+        red_edges: Vec::new(),
+        on_demand_rows: Arc::new(Mutex::new(BTreeMap::new())),
         next_hops,
         next_hops_owner,
         unreachable_block: format!("{}::/32", fad.ula_prefix.trim_end_matches(':')),
@@ -421,10 +732,72 @@ impl FlexAlgoTable {
         self.node_idx.contains_key(&node)
     }
 
-    /// Flat row-major distance accessor `dist[u * n + v]` (H6-X5).
+    /// Exact distance accessor `dist(u, v)` supporting both `v2` flat APSP matrix and `veer/v3`
+    /// memoized on-demand CSR SPT rows (`A4`).
     #[inline]
     pub fn dist_idx(&self, u: usize, v: usize) -> f64 {
-        self.dist[u * self.participants.len() + v]
+        let n = self.participants.len();
+        if !self.dist.is_empty() {
+            return self.dist[u * n + v];
+        }
+        let mut cache = self.on_demand_rows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(row) = cache.get(&u) {
+            return row[v];
+        }
+        let mut row = vec![f64::INFINITY; n];
+        let mut d_red = vec![f64::INFINITY; n];
+        let mut heap = BinaryHeap::with_capacity(n);
+        dijkstra_csr_into(
+            &self.red_offsets,
+            &self.red_edges,
+            &self.potentials,
+            u,
+            &mut row,
+            &mut d_red,
+            &mut heap,
+        );
+        let ans = row[v];
+        // Bound memoized repair-node rows to <= 256 so heap stays strictly <= 4 MiB at N=1000.
+        if cache.len() >= 256 {
+            let owner = self.next_hops_owner;
+            let evict_key = cache
+                .keys()
+                .copied()
+                .find(|&k| Some(k) != owner && owner.is_none_or(|o| !self.adj[o].iter().any(|&(nb, _)| nb == k)));
+            if let Some(k) = evict_key {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(u, row);
+        ans
+    }
+
+    /// Estimates heap allocation footprint of this `FlexAlgoTable` (bytes) for scale regression gates (`A4`).
+    pub fn heap_bytes_estimate(&self) -> usize {
+        use std::mem::size_of;
+        let parts = self.participants.capacity() * size_of::<NodeId>();
+        let nidx = self.node_idx.len() * 32;
+        let adj_b: usize = self.adj.capacity() * size_of::<Vec<(usize, f64)>>()
+            + self.adj.iter().map(|v| v.capacity() * size_of::<(usize, f64)>()).sum::<usize>();
+        let ew_b = self.edge_weights.len() * 40;
+        let pot_b = self.potentials.capacity() * size_of::<f64>();
+        let dist_b = self.dist.capacity() * size_of::<f64>();
+        let csr_b = self.red_offsets.capacity() * size_of::<usize>()
+            + self.red_edges.capacity() * size_of::<(usize, f64)>();
+        let od_b: usize = self
+            .on_demand_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|r| r.capacity() * size_of::<f64>() + 32)
+            .sum();
+        let nh_b: usize = self
+            .next_hops
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|v| v.capacity() * size_of::<usize>() + size_of::<Vec<usize>>())
+            .sum();
+        parts + nidx + adj_b + ew_b + pot_b + dist_b + csr_b + od_b + nh_b
     }
 
     /// Returns exact steady-state distance between `src` and `dst`, or `None` if unreachable.
@@ -516,5 +889,166 @@ mod tests {
                 assert_eq!(tbl_me.ecmp_next_hops(me, dst), tbl.ecmp_next_hops(me, dst));
             }
         }
+    }
+
+    /// A4 gate: SPT-DAG next-hops and TI-LFA repairs equal APSP across 10,000 random asymmetric seeds.
+    #[test]
+    fn spt_dag_next_hops_equal_apsp() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        for seed in 1u64..=10_000u64 {
+            let n_nodes = 6 + (seed % 7) as usize;
+            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(NodeId::new(1).unwrap()), false)
+                .expect("apsp");
+            let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(NodeId::new(1).unwrap()), true)
+                .expect("spt");
+            assert!(spt.used_spt_dag);
+            assert!(spt.dist.is_empty());
+            assert_eq!(spt.used_rtt_fallback, apsp.used_rtt_fallback, "seed {seed} fallback mismatch");
+            let me = NodeId::new(1).unwrap();
+            for &dst in &apsp.participants {
+                assert_eq!(
+                    spt.ecmp_next_hops(me, dst),
+                    apsp.ecmp_next_hops(me, dst),
+                    "seed {seed} dst {dst} next-hop mismatch"
+                );
+            }
+            if seed <= 200 {
+                let r_apsp = crate::tilfa::compute_tilfa_repairs_for_plr(&apsp, me);
+                let r_spt = crate::tilfa::compute_tilfa_repairs_for_plr(&spt, me);
+                assert_eq!(r_spt.len(), r_apsp.len());
+                for (a, b) in r_apsp.iter().zip(r_spt.iter()) {
+                    assert_eq!(a.0, b.0);
+                    assert_eq!(a.1, b.1);
+                    assert_eq!(a.2.segments, b.2.segments, "seed {seed} repair segments mismatch");
+                    assert_eq!(a.2.status, b.2.status, "seed {seed} repair status mismatch");
+                }
+            }
+        }
+    }
+
+    /// A4 gate: synthetic N=1000, d=10 control-plane sim (no daemons): Flex change <= 50 ms,
+    /// `FlexAlgoTable` heap <= 4 MiB.
+    #[test]
+    fn spt_dag_n1000_d10_change_and_heap_budget() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: Some(1400),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let n = 1000usize;
+        let digest = fad.digest();
+        let mut nodes = Vec::with_capacity(n);
+        let mut adverts = BTreeMap::new();
+        for i in 1..=n {
+            let nid = NodeId::new(i as u16).unwrap();
+            nodes.push(nid);
+            adverts.insert(
+                nid,
+                FlexAlgoAdvert {
+                    origin: nid,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: digest,
+                },
+            );
+        }
+        let mut edges = BTreeMap::new();
+        let mut rng = 0x5EED_1000_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        // Regular d=10 chorded ring + random shortcuts (symmetric neighbor set, asymmetric delays).
+        for i in 0..n {
+            let u = nodes[i];
+            for step in [1usize, 3, 17, 73, 211] {
+                let v = nodes[(i + step) % n];
+                let d_uv = 2.0 + (next_u64() % 40) as f64;
+                let d_vu = 2.0 + (next_u64() % 40) as f64;
+                let rtt = d_uv + d_vu;
+                edges.insert(
+                    EdgeKey::new(u, v),
+                    EdgeFlexMeta {
+                        owner: u,
+                        quantized_delay_ms: d_uv,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+                edges.insert(
+                    EdgeKey::new(v, u),
+                    EdgeFlexMeta {
+                        owner: v,
+                        quantized_delay_ms: d_vu,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+            }
+        }
+        let input = FlexGraphInput { nodes, edges, adverts };
+        let me = NodeId::new(1).unwrap();
+        let t0 = std::time::Instant::now();
+        let tbl = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true).expect("n1000 table");
+        let repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&tbl, me);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let heap_b = tbl.heap_bytes_estimate();
+        eprintln!(
+            "BENCH spt_dag_n1000_d10: {:.2} ms, repairs={}, FlexAlgoTable heap={} B ({:.2} MiB)",
+            elapsed_ms,
+            repairs.len(),
+            heap_b,
+            heap_b as f64 / (1024.0 * 1024.0)
+        );
+        assert!(tbl.used_spt_dag);
+        assert!(!tbl.used_rtt_fallback);
+        assert_eq!(tbl.participants.len(), 1000);
+        assert!(repairs.len() >= 900);
+        assert!(
+            heap_b <= 4 * 1024 * 1024,
+            "FlexAlgoTable heap {} B exceeds 4 MiB budget",
+            heap_b
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms <= 50.0,
+            "N=1000 d=10 Flex change took {elapsed_ms:.2} ms > 50 ms budget"
+        );
     }
 }

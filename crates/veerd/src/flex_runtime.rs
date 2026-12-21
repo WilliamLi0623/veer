@@ -9,8 +9,8 @@ use veer_common::{
     FlexMetricKind, FloodDb, NodeId, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
 };
 use veer_cspf::{
-    compute_flex_algo_table_for_node, compute_tilfa_repairs_for_plr, FlexAlgoTable, FlexGraphInput,
-    RepairSegment, RepairStatus, TiLfaRepair,
+    compute_flex_algo_table_for_node_with_mode, compute_tilfa_repairs_for_plr, FlexAlgoTable,
+    FlexGraphInput, RepairSegment, RepairStatus, TiLfaRepair,
 };
 use veer_dataplane::{
     encode_tilfa_repair_carrier, flex_adj_func, flex_func_48, flex_node_locator_48, flex_sid_64,
@@ -503,6 +503,7 @@ impl FlexAlgoRuntime {
         fa: &FlexAlgoDef,
         cap_ready: bool,
         include_rtt_fallback: bool,
+        use_spt_dag: bool,
     ) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut buf = [0u8; 512];
@@ -534,6 +535,7 @@ impl FlexAlgoRuntime {
             fa.route_proto,
             fa.metric as u8,
             u8::from(include_rtt_fallback),
+            u8::from(use_spt_dag),
         ]);
         push(&mut h, &mut buf, &mut pos, &fa.digest());
         push(&mut h, &mut buf, &mut pos, &fa.table_id.to_le_bytes());
@@ -607,6 +609,7 @@ impl FlexAlgoRuntime {
         *h.finalize().as_bytes()
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recompute_and_plan(
         &mut self,
@@ -617,6 +620,33 @@ impl FlexAlgoRuntime {
         down_peers: &BTreeSet<NodeId>,
         active_outbound: &BTreeMap<NodeId, TransportId>,
         mono_s: u64,
+    ) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
+        self.recompute_and_plan_with_spt_dag(
+            cfg,
+            lsa_db,
+            observations,
+            indep_rtts,
+            down_peers,
+            active_outbound,
+            mono_s,
+            false,
+        )
+    }
+
+    /// Recomputes Flex-Algo tables and TI-LFA plans; uses `veer/v3` SPT-DAG (`A4`) only when
+    /// `use_spt_dag == true` (all participants advertise `CAP16_FAD_SEMANTICS_2`), otherwise falls
+    /// back to `v2` APSP so mixed-epoch fleets stay bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recompute_and_plan_with_spt_dag(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        observations: &BTreeMap<EdgeKey, DirectedObservation>,
+        indep_rtts: &BTreeMap<EdgeKey, i64>,
+        down_peers: &BTreeSet<NodeId>,
+        active_outbound: &BTreeMap<NodeId, TransportId>,
+        mono_s: u64,
+        use_spt_dag: bool,
     ) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
         if cfg.flex_algos.is_empty() {
             return (Vec::new(), Vec::new());
@@ -659,6 +689,7 @@ impl FlexAlgoRuntime {
                 fa,
                 cap_ready,
                 prev_rtt_fb,
+                use_spt_dag,
             );
             if let Some(cached) = self.memo.get(&fa.algo) {
                 if cached.key == memo_key {
@@ -674,7 +705,9 @@ impl FlexAlgoRuntime {
 
             let input =
                 self.build_flex_graph_input(cfg, lsa_db, observations, indep_rtts, down_peers, fa);
-            let Some(table) = compute_flex_algo_table_for_node(fa, &input, Some(me)) else {
+            let Some(table) =
+                compute_flex_algo_table_for_node_with_mode(fa, &input, Some(me), use_spt_dag)
+            else {
                 // Opus W3 P2-2: Clear stale table and repairs so a later `on_neighbor_down`
                 // cannot freeze an obsolete topology into `PlrHoldState`.
                 self.tables.remove(&fa.algo);
@@ -703,7 +736,7 @@ impl FlexAlgoRuntime {
                 let final_key = if prev_rtt_fb {
                     self.compute_memo_key(
                         cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                        cap_ready, false,
+                        cap_ready, false, use_spt_dag,
                     )
                 } else {
                     memo_key
@@ -791,7 +824,7 @@ impl FlexAlgoRuntime {
             let final_key = if used_rtt_fb != prev_rtt_fb {
                 self.compute_memo_key(
                     cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                    cap_ready, used_rtt_fb,
+                    cap_ready, used_rtt_fb, use_spt_dag,
                 )
             } else {
                 memo_key
@@ -2369,5 +2402,118 @@ route_proto = 200
         let chg_us = t_chg.elapsed().as_micros();
         eprintln!("BENCH flex_n200_d10_change: miss_cold={miss_us}us miss_warm={chg_us}us hit={hit_us}us");
         assert_eq!(rt.memo_misses, 2, "EdgeAttr change must invalidate Flex memo cache");
+    }
+
+    /// A4 gate: mixed-epoch Flex fleets (missing `CAP16_FAD_SEMANTICS_2` on any participant)
+    /// MUST use the `v2` APSP path; homogeneous `v3` fleets use SPT-DAG with identical plans.
+    #[test]
+    fn mixed_epoch_flex_uses_apsp() {
+        let cfg = mk_cfg(vec![FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        }]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut lsa_db = LsaDb::new(10);
+        let now_ns = 10_000_000_000i64;
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let digest = cfg.flex_algos[0].digest();
+        for &orig in &[n2, n3] {
+            lsa_db.accept(
+                EdgeLsaPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    lsa_seq: 1,
+                    frag_idx: 0,
+                    frag_cnt: 1,
+                    caps: LSA_CAP_FLEX_ALGO,
+                    entries: vec![EdgeLsaEntry {
+                        peer_id: if orig == n2 { n1 } else { n2 },
+                        flags: 2,
+                        peer_epoch: 1,
+                        raw_offset_ns: 10_000_000,
+                        baseline_offset_ns: 10_000_000,
+                        p95_offset_ns: 10_000_000,
+                        jitter_us: 100,
+                        loss_long_ppm: 0,
+                        loss_short_ppm: 0,
+                        capacity_mbps_x10: 1000,
+                        residual_mbps_x10: 1000,
+                        effective_mtu: 1420,
+                        attr_gen16: 1,
+                        indep_rtt_us: 20_000,
+                    }],
+                },
+                now_ns,
+            );
+            rt.accept_advert(
+                &FlexAlgoPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    seq: 1,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: digest,
+                },
+                now_ns,
+            );
+        }
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for &(a, b) in &[(n1, n2), (n2, n1), (n2, n3), (n3, n2), (n1, n3), (n3, n1)] {
+            obs.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts.insert(EdgeKey::new(a, b), 20_000_000);
+        }
+        for (orig, peers) in [(n2, vec![n1, n3]), (n3, vec![n1, n2])] {
+            rt.accept_edge_attr(
+                &EdgeAttrPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    seq: 1,
+                    entries: peers
+                        .into_iter()
+                        .map(|p| EdgeAttrEntry {
+                            peer_id: p,
+                            attr_gen16: 1,
+                            affinity_bits: 0,
+                            quantized_delay_us: 10_000,
+                            srlg_ids: Vec::new(),
+                        })
+                        .collect(),
+                },
+                now_ns,
+            );
+        }
+        // Mixed-epoch: use_spt_dag = false -> MUST use APSP (`used_spt_dag == false`).
+        let (p_apsp, _) = rt.recompute_and_plan_with_spt_dag(
+            &cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1, false,
+        );
+        assert!(!rt.tables[&128].used_spt_dag);
+        assert!(!rt.tables[&128].dist.is_empty());
+
+        // Homogeneous v3 (all participants advertise bit 9): use_spt_dag = true -> SPT-DAG with identical routes.
+        let (p_spt, _) = rt.recompute_and_plan_with_spt_dag(
+            &cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2, true,
+        );
+        assert!(rt.tables[&128].used_spt_dag);
+        assert!(rt.tables[&128].dist.is_empty());
+        assert_eq!(p_apsp[0].dest_routes, p_spt[0].dest_routes);
     }
 }

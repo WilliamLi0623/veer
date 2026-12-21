@@ -560,6 +560,11 @@ pub struct IncomingEdgeStats {
 }
 
 impl IncomingEdgeStats {
+    #[inline]
+    pub fn indep_rtt_ms(&self) -> Option<f64> {
+        self.indep_rtt_ewma_ns.map(|ns| ns / 1_000_000.0)
+    }
+
     pub fn new(alpha: f64, probe_interval_ms: u64) -> Self {
         let pps = (1000 / probe_interval_ms.max(10)).max(1) as usize;
         Self {

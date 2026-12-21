@@ -1234,7 +1234,7 @@ pub(crate) fn run_agent(
             }
         }
     }
-    let backend_ctx = BackendContext {
+    let mut backend_ctx = BackendContext {
         route_proto: cfg.route_proto,
         sr_dev: cfg.sr_dev.clone(),
         usid_prefix: cfg.usid_prefix.clone(),
@@ -1243,7 +1243,22 @@ pub(crate) fn run_agent(
         mpls_neighbors,
         mpls_adj_labels,
         mpls_node_labels,
+        max_usid_containers: 1,
     };
+    if cfg.pic_nexthops && allow_writes {
+        if let Ok(probe_sid) = veer_dataplane::encode_usid_carrier(
+            &cfg.usid_prefix,
+            &[cfg.probe.node_id],
+            cfg.service_func,
+        ) {
+            let pic_ok = programmer.probe_pic_seg6_nexthop_support(
+                &cfg.sr_dev,
+                cfg.route_proto,
+                probe_sid,
+            );
+            eprintln!("PIC_NEXTHOPS_PROBE supported={pic_ok}");
+        }
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -2707,6 +2722,7 @@ pub(crate) fn run_agent(
                     edge_tx_db.expire(now_ns);
                     flex_rt.expire(now_ns);
                     wg_nat.expire(now_ns);
+                    identity_rt.structure_db.expire(now_ns);
                     if let Some(new_ep) = identity_rt.tick_e3_negotiation(&lsa_db, mono_s) {
                         eprintln!("WIRE_EPOCH_TRANSITION epoch={}", new_ep.as_str());
                     }
@@ -2975,6 +2991,123 @@ pub(crate) fn run_agent(
                     // Refresh RelayView on sec_tick only when LsaDb gen or local health changed (H9).
                     relay_view.rebuild_if_changed(cfg.probe.node_id, &last_sent_entries, &lsa_db);
 
+                    // Regime A (A2/A3/A7): When active wire epoch is V3, emit reliable StructureLsa
+                    // (with per-adj uA + caps16), drift-extrapolated MetricLsa, StructureAck
+                    // retransmits (2*RTT + 50 ms), and periodic 30 s per-adjacency Csnp summaries.
+                    if identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3 {
+                        if let Some((sp, s_wire)) = identity_rt.maybe_build_structure_lsa(
+                            &cfg,
+                            &local_entries,
+                            &mtu_states,
+                            &down_tx_ifaces,
+                            flex_rt.local_attr_gen16(&cfg),
+                            lsa_ttl_cfg,
+                            boot_epoch,
+                            base_lsa_caps,
+                            mono_s,
+                            now_ns,
+                        ) {
+                            for adj in &cfg.probe.adjacencies {
+                                send_control_to_peer(
+                                    cfg.probe.node_id,
+                                    adj,
+                                    &adj_sockets,
+                                    &down_tx_ifaces,
+                                    &incoming,
+                                    &edge_tx_db,
+                                    &active_outbound,
+                                    &s_wire,
+                                    ControlTxPath::Origin,
+                                    &mut ctrl_counters,
+                                )
+                                .await;
+                                let rtt_ms = incoming
+                                    .get(&(adj.peer_id, TransportId::PRIMARY))
+                                    .and_then(|s| s.indep_rtt_ms())
+                                    .unwrap_or(50.0);
+                                identity_rt.structure_db.track_pending_ack(
+                                    adj.peer_id,
+                                    sp.origin,
+                                    sp.boot_epoch,
+                                    sp.seq,
+                                    s_wire.clone(),
+                                    rtt_ms,
+                                    now_ns,
+                                );
+                            }
+                        }
+                        if let Some(m_wire) = identity_rt.maybe_build_metric_lsa(
+                            &cfg,
+                            &local_entries,
+                            lsa_ttl_cfg,
+                            boot_epoch,
+                            base_lsa_caps,
+                            mono_s,
+                        ) {
+                            for adj in &cfg.probe.adjacencies {
+                                send_control_to_peer(
+                                    cfg.probe.node_id,
+                                    adj,
+                                    &adj_sockets,
+                                    &down_tx_ifaces,
+                                    &incoming,
+                                    &edge_tx_db,
+                                    &active_outbound,
+                                    &m_wire,
+                                    ControlTxPath::Origin,
+                                    &mut ctrl_counters,
+                                )
+                                .await;
+                            }
+                        }
+                        let retransmits = identity_rt.structure_db.poll_retransmits(now_ns, |pid| {
+                            incoming
+                                .get(&(pid, TransportId::PRIMARY))
+                                .and_then(|s| s.indep_rtt_ms())
+                                .unwrap_or(50.0)
+                        });
+                        for (pid, r_wire) in retransmits {
+                            if let Some(adj) = adj_map.get(&pid) {
+                                send_control_to_peer(
+                                    cfg.probe.node_id,
+                                    adj,
+                                    &adj_sockets,
+                                    &down_tx_ifaces,
+                                    &incoming,
+                                    &edge_tx_db,
+                                    &active_outbound,
+                                    &r_wire,
+                                    ControlTxPath::Relay,
+                                    &mut ctrl_counters,
+                                )
+                                .await;
+                            }
+                        }
+                        let peer_ids: Vec<NodeId> = cfg.probe.adjacencies.iter().map(|a| a.peer_id).collect();
+                        for (pid, c_wire) in identity_rt.maybe_build_periodic_csnps(
+                            &peer_ids,
+                            boot_epoch,
+                            base_lsa_caps,
+                            mono_s,
+                        ) {
+                            if let Some(adj) = adj_map.get(&pid) {
+                                send_control_to_peer(
+                                    cfg.probe.node_id,
+                                    adj,
+                                    &adj_sockets,
+                                    &down_tx_ifaces,
+                                    &incoming,
+                                    &edge_tx_db,
+                                    &active_outbound,
+                                    &c_wire,
+                                    ControlTxPath::Origin,
+                                    &mut ctrl_counters,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
                     // v0.4.0 PR 2 + v0.5.0 PR 2: Emit MsgType 9 (EdgeTransport) ONLY to capability-advertising
                     // peers with dequantized loss thresholds, origination damping, and urgent exemptions.
                     let local_tx_entries = tx_tracker.build_local_edge_transport_entries(
@@ -3082,6 +3215,31 @@ pub(crate) fn run_agent(
                     let mut solution = last_solution.clone();
                     let mut graph = last_graph.clone();
                     let offload_active = compute_tx_opt.is_some();
+                    // Regime A (A4/A6): Evaluate mesh-wide caps16 across observed live nodes.
+                    let mut live_nodes_set = BTreeSet::new();
+                    live_nodes_set.insert(cfg.probe.node_id);
+                    for adj in &cfg.probe.adjacencies {
+                        live_nodes_set.insert(adj.peer_id);
+                    }
+                    for ek in observations.keys() {
+                        live_nodes_set.insert(ek.src);
+                        live_nodes_set.insert(ek.dst);
+                    }
+                    let live_nodes: Vec<NodeId> = live_nodes_set.into_iter().collect();
+                    let mc_enabled_now = cfg.usid_max_containers >= 2
+                        && identity_rt.stage0_mc_verified
+                        && identity_rt.all_nodes_support_caps16(
+                            &live_nodes,
+                            base_lsa_caps,
+                            veer_common::CAP16_MULTI_CONTAINER,
+                        );
+                    backend_ctx.max_usid_containers = if mc_enabled_now { 2 } else { 1 };
+                    let use_flex_spt_dag = identity_rt.all_nodes_support_caps16(
+                        &live_nodes,
+                        base_lsa_caps,
+                        veer_common::CAP16_FAD_SEMANTICS_2,
+                    );
+
                     if let Some(ref ctx_tx) = compute_tx_opt {
                         let (obs_for_req, rtts_for_req) = if cfg.flex_algos.is_empty() {
                             (std::mem::take(&mut observations), std::mem::take(&mut indep_rtts))
@@ -3095,7 +3253,10 @@ pub(crate) fn run_agent(
                                 .iter()
                                 .enumerate()
                                 .map(|(pidx, p)| {
-                                    let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                                    let mh = veer_dataplane::effective_max_hops(
+                                        p.rule.backend.unwrap_or(cfg.default_backend),
+                                        mc_enabled_now,
+                                    );
                                     let req_mtu = crate::compute::required_underlay_mtu_for_policy(
                                         &p.rule,
                                         cfg.default_backend,
@@ -3218,7 +3379,7 @@ pub(crate) fn run_agent(
                     for (pidx, p) in policies.iter_mut().enumerate() {
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let backend = create_backend(kind);
-                        let max_hops = backend.max_hops();
+                        let max_hops = veer_dataplane::effective_max_hops(kind, mc_enabled_now);
 
                         if effective_mode == ExecutionMode::Observe {
                             path_snaps.push(PolicyPathSnapshot {
@@ -3379,7 +3540,13 @@ pub(crate) fn run_agent(
                                                     if let Some(ref reason) = audit_mismatch {
                                                         eprintln!("AUDIT: self-healing flex policy '{}': {reason}", p.rule.name);
                                                     }
-                                                    match programmer.install_route(&desired).and_then(|()| programmer.verify_route(&desired)) {
+                                                    match programmer.install_route(&desired).and_then(|()| {
+                                                        programmer
+                                                            .verify_routes_batch(std::slice::from_ref(&desired))
+                                                            .into_iter()
+                                                            .next()
+                                                            .unwrap_or(Ok(()))
+                                                    }) {
                                                         Ok(()) => {
                                                             p.last_summary = format!("flex-algo {} -> {}", fa.algo, fa.ula_prefix);
                                                             p.last_route_mtu = desired.route_mtu;
@@ -3453,7 +3620,13 @@ pub(crate) fn run_agent(
                                         if let Some(ref reason) = audit_mismatch {
                                             eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
                                         }
-                                        if programmer.install_route(&desired).is_ok() && programmer.verify_route(&desired).is_ok() {
+                                        if programmer.install_route(&desired).is_ok()
+                                            && programmer
+                                                .verify_routes_batch(std::slice::from_ref(&desired))
+                                                .into_iter()
+                                                .next()
+                                                .is_some_and(|r| r.is_ok())
+                                        {
                                             p.in_sync = true;
                                             p.last_summary = backend.human_summary(&desired);
                                             p.last_route_mtu = desired.route_mtu;
@@ -3599,7 +3772,12 @@ pub(crate) fn run_agent(
                                     p.frozen = true;
                                 } else if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &chosen) {
                                     match programmer.install_route(&desired) {
-                                        Ok(()) => match programmer.verify_route(&desired) {
+                                        Ok(()) => match programmer
+                                            .verify_routes_batch(std::slice::from_ref(&desired))
+                                            .into_iter()
+                                            .next()
+                                            .unwrap_or(Ok(()))
+                                        {
                                             Ok(()) => {
                                                 // Sync fixed primary/backup probe tables (never follows active!).
                                                 sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
@@ -3674,7 +3852,13 @@ pub(crate) fn run_agent(
                                             if let Some(ref reason) = audit_mismatch {
                                                 eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
                                             }
-                                            if programmer.install_route(&desired).is_ok() && programmer.verify_route(&desired).is_ok() {
+                                            if programmer.install_route(&desired).is_ok()
+                                            && programmer
+                                                .verify_routes_batch(std::slice::from_ref(&desired))
+                                                .into_iter()
+                                                .next()
+                                                .is_some_and(|r| r.is_ok())
+                                        {
                                                 p.in_sync = true;
                                                 p.last_summary = backend.human_summary(&desired);
                                                 p.last_route_mtu = desired.route_mtu;
@@ -3787,7 +3971,7 @@ pub(crate) fn run_agent(
                                 send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                             }
                         }
-                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan(
+                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_spt_dag(
                             &cfg,
                             &lsa_db,
                             &observations,
@@ -3795,6 +3979,7 @@ pub(crate) fn run_agent(
                             &all_down_now,
                             &active_outbound,
                             mono_s,
+                            use_flex_spt_dag,
                         );
                         if allow_writes && !nf_frozen && !flex_plans.is_empty() {
                             flex_rt.dataplane_errors += apply_flex_plans(&mut programmer, &flex_plans);

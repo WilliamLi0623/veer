@@ -113,6 +113,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.write": "啟用有界寫入 API；開啟時必須使用 loopback <code>metrics_bind</code> 與 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "兩次有界寫入調校提交間的最小單調時間間隔（s）。",
   "cfg.a.identity": "可選的 Ed25519/X25519 節點身分與管理員簽章註冊表（<code>off</code> / <code>observe</code> / <code>enforce</code>），支援協商升級至 <code>veer/v3</code> 協定紀元（<code>veerctl mesh keygen</code>）。",
+  "cfg.a.regime_a": "Regime A <code>veer/v3</code> 控制項：設為 <code>2</code> 可於 Stage 0 驗證通過之核心啟用雙容器 11 跳 uSID；<code>pic_nexthops</code> 啟動時探測共享 PIC seg6 nexthop；另支援 <code>metric_refresh_s</code>（<code>30</code>）與 <code>structure_refresh_s</code>（<code>300</code>）。",
 
   "cfg.p.id": "唯一節點編號與可讀名稱。",
   "cfg.p.netns": "用於探測與路由的隔離 Linux 網路命名空間。",

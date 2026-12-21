@@ -15,6 +15,20 @@ pub struct BackendContext {
     pub mpls_neighbors: BTreeMap<NodeId, (String, Ipv4Addr, u16)>,
     pub mpls_adj_labels: BTreeMap<EdgeKey, u32>,
     pub mpls_node_labels: BTreeMap<NodeId, u32>,
+    /// Maximum NEXT-C-SID containers permitted on `srv6-usid` (`1` by default; `2` when A6
+    /// Stage 0 kernel check + `usid_max_containers = 2` + path `CAP16_MULTI_CONTAINER` hold).
+    pub max_usid_containers: u8,
+}
+
+/// Returns effective max node hops for `kind`: `11` on `srv6-usid` when `allow_two_containers`
+/// is true (2 containers, `A6`), otherwise `create_backend(kind).max_hops()` (`5`).
+#[inline]
+pub fn effective_max_hops(kind: DataplaneKind, allow_two_containers: bool) -> usize {
+    if kind == DataplaneKind::Srv6Usid && allow_two_containers {
+        11
+    } else {
+        create_backend(kind).max_hops()
+    }
 }
 
 fn parse_prefix_bytes(prefix: &str) -> Result<[u8; 4], String> {
@@ -178,9 +192,21 @@ impl DataplaneBackend for Srv6UsidBackend {
         if path.hops.len() < 2 {
             return Err("path must contain at least [headend, endpoint]".to_string());
         }
-        let carrier = encode_usid_carrier(&ctx.usid_prefix, &path.hops[1..], ctx.service_func)?;
-        let real = self.real_overhead(path.hops.len() - 1);
-        let headroom = self.kernel_headroom(path.hops.len() - 1);
+        let n_hops = path.hops.len() - 1;
+        let segs = if n_hops <= 5 {
+            vec![encode_usid_carrier(&ctx.usid_prefix, &path.hops[1..], ctx.service_func)?]
+        } else if ctx.max_usid_containers >= 2 && n_hops <= 11 {
+            encode_usid_carriers(&ctx.usid_prefix, &path.hops[1..], ctx.service_func)?
+        } else {
+            return Err(format!(
+                "srv6-usid supports 1..={} hops with max_usid_containers={} (got {})",
+                if ctx.max_usid_containers >= 2 { 11 } else { 5 },
+                ctx.max_usid_containers.max(1),
+                n_hops
+            ));
+        };
+        let real = self.real_overhead(n_hops);
+        let headroom = self.kernel_headroom(n_hops);
         let (route_mtu, inner_mtu) = compensated_route_mtu(path.min_verified_mtu, real, headroom);
         Ok(DesiredRoute {
             table_id,
@@ -194,15 +220,19 @@ impl DataplaneBackend for Srv6UsidBackend {
             oif_name: ctx.sr_dev.clone(),
             encap: EncapSpec::Seg6 {
                 reduced: true,
-                segs: vec![carrier],
+                segs,
             },
             backend: self.kind(),
         })
     }
     fn human_summary(&self, route: &DesiredRoute) -> String {
         match &route.encap {
-            EncapSpec::Seg6 { segs, .. } => {
+            EncapSpec::Seg6 { segs, .. } if segs.len() == 1 => {
                 format!("srv6-usid encap.red [{}] mtu={} (inner={})", segs[0], route.route_mtu, route.inner_mtu)
+            }
+            EncapSpec::Seg6 { segs, .. } => {
+                let s: Vec<String> = segs.iter().map(ToString::to_string).collect();
+                format!("srv6-usid encap.red [{}] mtu={} (inner={})", s.join(", "), route.route_mtu, route.inner_mtu)
             }
             _ => "invalid".to_string(),
         }
@@ -537,6 +567,7 @@ mod tests {
             mpls_neighbors: mn,
             mpls_adj_labels: adj,
             mpls_node_labels: svc,
+            max_usid_containers: 1,
         }
     }
 
@@ -703,5 +734,37 @@ mod tests {
             RepairHop::Adj(n2, n4),
         ];
         assert!(encode_tilfa_repair_carrier("fd7e:7e80", &too_many, n4, Some(0xd010)).is_err());
+    }
+
+    #[test]
+    fn multi_container_srv6_usid_compile_requires_opt_in_and_sets_64_80_overhead() {
+        let mut ctx = test_ctx();
+        let hops: Vec<NodeId> = (1..=8).map(|i| NodeId::new(i).unwrap()).collect(); // 7 node hops
+        let path = AbstractPath {
+            hops,
+            cost_ms: 42.0,
+            path_rtt_ms: 84.0,
+            min_capacity_mbps: 1000.0,
+            min_residual_mbps: 1000.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        };
+        let bk = Srv6UsidBackend;
+        // Disabled at max_usid_containers = 1.
+        assert!(bk.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path).is_err());
+        // Enabled at max_usid_containers = 2 -> 2 containers, 64 B real overhead, 80 B headroom.
+        ctx.max_usid_containers = 2;
+        let route = bk.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path).unwrap();
+        assert_eq!(route.real_overhead, 64);
+        assert_eq!(route.kernel_headroom, 80);
+        assert_eq!(route.inner_mtu, 1356);
+        assert_eq!(route.route_mtu, 1436);
+        match route.encap {
+            EncapSpec::Seg6 { reduced, ref segs } => {
+                assert!(reduced);
+                assert_eq!(segs.len(), 2);
+            }
+            _ => panic!("expected seg6 encap"),
+        }
     }
 }

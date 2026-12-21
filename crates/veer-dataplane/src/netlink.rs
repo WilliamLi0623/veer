@@ -272,6 +272,10 @@ const NHA_OIF: u16 = 5;
 #[cfg(target_os = "linux")]
 const NHA_GATEWAY: u16 = 6;
 #[cfg(target_os = "linux")]
+const NHA_ENCAP_TYPE: u16 = 7;
+#[cfg(target_os = "linux")]
+const NHA_ENCAP: u16 = 8;
+#[cfg(target_os = "linux")]
 const NHA_RES_GROUP: u16 = 12;
 #[cfg(target_os = "linux")]
 const NHA_RES_GROUP_BUCKETS: u16 = 1;
@@ -2449,6 +2453,54 @@ mod imp {
                 .map_err(|e| format!("{e:?}"))
         }
 
+        /// Installs or atomically replaces a shared PIC SRv6 encap nexthop object (`A5`).
+        pub fn install_pic_seg6_nexthop(
+            &mut self,
+            id: u32,
+            proto: u8,
+            oif_name: &str,
+            reduced: bool,
+            segs: &[Ipv6Addr],
+        ) -> Result<(), String> {
+            let oif = match self.ifindex(oif_name) {
+                Ok(i) => i,
+                Err(_) => {
+                    self.refresh_if_indices()?;
+                    self.ifindex(oif_name)?
+                }
+            };
+            let srh = encode_seg6_iptunnel_srh(reduced, segs)?;
+            let mut body = vec![0u8; 8];
+            body[0] = libc::AF_INET as u8;
+            body[1] = RT_SCOPE_UNIVERSE;
+            body[2] = proto;
+            push_nla(&mut body, NHA_ID, &id.to_ne_bytes());
+            push_nla(&mut body, NHA_OIF, &oif.to_ne_bytes());
+            push_nla(&mut body, NHA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+            push_nested_nla(&mut body, NHA_ENCAP, |enc| {
+                push_nla(enc, SEG6_IPTUNNEL_SRH, &srh);
+            });
+            self.send_and_ack(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_REPLACE, &body)
+                .map_err(|e| format!("{e:?}"))
+        }
+
+        /// Startup Apply-mode capability probe (`A5`): confirms whether the running kernel
+        /// permits `LWTUNNEL_ENCAP_SEG6` on `RTM_NEWNEXTHOP` objects inside the isolated netns,
+        /// cleaning up the ephemeral probe ID (`0x00FF_FFFE`) before returning.
+        pub fn probe_pic_seg6_nexthop_support(
+            &mut self,
+            oif_name: &str,
+            proto: u8,
+            test_seg: Ipv6Addr,
+        ) -> bool {
+            const PROBE_NH_ID: u32 = 0x00FF_FFFE;
+            let ok = self
+                .install_pic_seg6_nexthop(PROBE_NH_ID, proto, oif_name, true, &[test_seg])
+                .is_ok();
+            let _ = self.delete_nexthop(PROBE_NH_ID, proto);
+            ok
+        }
+
         /// Installs or atomically replaces a resilient nexthop group (`NEXTHOP_GRP_TYPE_RES`).
         pub fn install_resilient_nh_group(&mut self, grp: &ResilientNhGroupSpec) -> Result<(), String> {
             if grp.members.is_empty() {
@@ -3195,6 +3247,24 @@ mod imp {
         }
         pub fn install_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
             self.check_write(104)
+        }
+        pub fn install_pic_seg6_nexthop(
+            &mut self,
+            _id: u32,
+            _proto: u8,
+            _oif_name: &str,
+            _reduced: bool,
+            _segs: &[Ipv6Addr],
+        ) -> Result<(), String> {
+            self.check_write(104)
+        }
+        pub fn probe_pic_seg6_nexthop_support(
+            &mut self,
+            _oif_name: &str,
+            _proto: u8,
+            _test_seg: Ipv6Addr,
+        ) -> bool {
+            false
         }
         pub fn install_resilient_nh_group(&mut self, _grp: &ResilientNhGroupSpec) -> Result<(), String> {
             self.check_write(104)

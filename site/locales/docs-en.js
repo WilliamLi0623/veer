@@ -113,6 +113,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.write": "Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.",
   "cfg.a.wint": "Minimum monotonic interval between committed bounded-write tunes.",
   "cfg.a.identity": "Optional Ed25519/X25519 node identity and signed registry (<code>off</code>, <code>observe</code>, or <code>enforce</code>) with negotiated <code>veer/v3</code> epoch upgrade (<code>veerctl mesh keygen</code>).",
+  "cfg.a.regime_a": "Regime A <code>veer/v3</code> controls: set <code>2</code> for 2-container 11-hop uSID on Stage-0-verified kernels, <code>pic_nexthops</code> to probe shared PIC seg6 nexthops, plus <code>metric_refresh_s</code> (<code>30</code>) and <code>structure_refresh_s</code> (<code>300</code>).",
 
   "cfg.p.id": "Unique node identifier and human-readable label.",
   "cfg.p.netns": "Isolated Linux network namespace used for probing and routing.",

@@ -418,9 +418,16 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
 
     let mut findings = Vec::new();
 
-    // L3: LsaDb origin headroom (FAIL if exceeding derived cap; WARN at >= 80% of 256 hard ceiling)
-    let lsa_hard_pct = (n_remote * 100) / DEFAULT_MAX_LSA_ORIGINS;
-    if n_remote > caps.lsa_origins {
+    // L3: LsaDb origin headroom (FAIL if exceeding derived cap; WARN at >= 80% of ceiling)
+    let lsa_ceiling = if cfg.identity.mode != crate::identity::IdentityMode::Off
+        && cfg.probe.max_nodes.is_some_and(|n| n > DEFAULT_MAX_LSA_ORIGINS as u16)
+    {
+        1024usize
+    } else {
+        DEFAULT_MAX_LSA_ORIGINS
+    };
+    let lsa_hard_pct = (n_remote * 100) / lsa_ceiling;
+    if n_remote > caps.lsa_origins && lsa_ceiling == DEFAULT_MAX_LSA_ORIGINS {
         findings.push(ScaleFinding {
             id: "L3",
             severity: ScaleSeverity::Fail,
@@ -428,16 +435,16 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
                 "LsaDb origin headroom exceeded: {n_remote} remote origins > cap {}",
                 caps.lsa_origins
             ),
-            remediation: Some("Raise probe.max_nodes (up to 256) or reduce cluster size".to_string()),
+            remediation: Some("Raise probe.max_nodes (up to 256, or 1024 with veer/v3 identity) or reduce cluster size".to_string()),
         });
     } else if lsa_hard_pct >= 80 {
         findings.push(ScaleFinding {
             id: "L3",
             severity: ScaleSeverity::Warn,
             detail: format!(
-                "LsaDb origin utilization at {lsa_hard_pct}% of hard ceiling ({n_remote}/{DEFAULT_MAX_LSA_ORIGINS})"
+                "LsaDb origin utilization at {lsa_hard_pct}% of ceiling ({n_remote}/{lsa_ceiling})"
             ),
-            remediation: Some("Keep cluster size below 256 origins".to_string()),
+            remediation: Some(format!("Keep cluster size below {lsa_ceiling} origins")),
         });
     }
 
@@ -622,6 +629,52 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
         ),
         remediation: None,
     });
+
+    // L14 (Regime A / A1): Flex-Algo participant bound (<= 0x0FFF) and NodeId zones 0..=3 reserved for core/PoP/ABR.
+    if !cfg.flex_algos.is_empty() {
+        let max_flex_id = crate::sid_space::FLEX_PEER_ID_MAX;
+        let bad_id = cfg.probe.node_id.get() > max_flex_id
+            || cfg.probe.adjacencies.iter().any(|a| a.peer_id.get() > max_flex_id)
+            || n_est > (max_flex_id as usize);
+        if bad_id {
+            findings.push(ScaleFinding {
+                id: "L14",
+                severity: ScaleSeverity::Fail,
+                detail: format!(
+                    "Flex-Algo participant IDs and mesh size (N_est={n_est}) must stay <= 0x{max_flex_id:04x} ({max_flex_id})"
+                ),
+                remediation: Some("Assign Flex-Algo participant NodeIds within 1..=4095".to_string()),
+            });
+        }
+    }
+    if n_est > DEFAULT_MAX_LSA_ORIGINS {
+        let uses_reserved_zone = cfg.probe.node_id.get() <= 3
+            || cfg.probe.adjacencies.iter().any(|a| a.peer_id.get() <= 3);
+        if uses_reserved_zone {
+            findings.push(ScaleFinding {
+                id: "L14",
+                severity: ScaleSeverity::Warn,
+                detail: "NodeId values 0..=3 are reserved for core/PoP/ABR zones in Regime A (> 256 nodes) meshes".to_string(),
+                remediation: Some("Assign leaf/regular nodes NodeId >= 4 when scaling past 256 nodes".to_string()),
+            });
+        }
+    }
+
+    // L15 (Regime A / A1): max_nodes > 256 requires veer/v3 identity with wire_epoch = "auto".
+    if cfg.probe.max_nodes.is_some_and(|n| n > DEFAULT_MAX_LSA_ORIGINS as u16)
+        && (cfg.identity.mode == crate::identity::IdentityMode::Off
+            || cfg.identity.wire_epoch == crate::identity::WireEpochMode::V2)
+    {
+        findings.push(ScaleFinding {
+            id: "L15",
+            severity: ScaleSeverity::Fail,
+            detail: format!(
+                "probe.max_nodes = {} (> 256) requires [identity] mode != \"off\" and wire_epoch = \"auto\" (veer/v3)",
+                cfg.probe.max_nodes.unwrap_or(0)
+            ),
+            remediation: Some("Enable [identity] mode = \"observe\" or \"enforce\" with wire_epoch = \"auto\"".to_string()),
+        });
+    }
 
     ScaleReport {
         summary: ScaleSummary {

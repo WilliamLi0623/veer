@@ -269,8 +269,9 @@ pub(crate) fn apply_failover_2pc(
         eprintln!("ERROR failover install '{}': {e}", p.rule.name);
         return false;
     }
-    if let Err(ve) = programmer.verify_route(&desired) {
-        // Strict 2PC (Mythos M2): NEVER commit_install when verify_route fails!
+    let verify_res = programmer.verify_routes_batch(std::slice::from_ref(&desired));
+    if let Some(Err(ve)) = verify_res.into_iter().next() {
+        // Strict 2PC (Mythos M2 + A5 batch verify everywhere): NEVER commit_install on verify failure!
         *verify_errors += 1;
         p.in_sync = false;
         eprintln!("ERROR failover verify '{}': {ve}", p.rule.name);

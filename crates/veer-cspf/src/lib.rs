@@ -6,7 +6,8 @@ pub mod tilfa;
 pub mod verifier;
 
 pub use flex_algo::{
-    compute_flex_algo_table, compute_flex_algo_table_for_node, compute_flex_algo_table_full,
+    compute_flex_algo_table, compute_flex_algo_table_for_node,
+    compute_flex_algo_table_for_node_with_mode, compute_flex_algo_table_full,
     dijkstra_johnson_from, FlexAlgoTable, FlexGraphInput,
 };
 pub use graph::{DenseEdge, DenseGraph, GraphEdge, MtuTiers, TopologyGraph};

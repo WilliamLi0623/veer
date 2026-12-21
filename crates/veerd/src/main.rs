@@ -455,6 +455,7 @@ mod tests {
             mpls_neighbors: BTreeMap::new(),
             mpls_adj_labels: BTreeMap::new(),
             mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
         };
         let rule = PolicyRule {
             name: "sc-test".to_string(),

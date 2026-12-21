@@ -328,6 +328,19 @@ pub struct AgentConfig {
     /// Optional `[identity]` section for `veer/v3` Ed25519/X25519 node identity & E3 epoch negotiation (`O5`).
     #[serde(default)]
     pub identity: crate::identity::IdentityConfig,
+    /// Regime A (`A2`): `MetricLsa` full refresh interval in seconds (`5..=300`, default `30`).
+    #[serde(default = "default_metric_refresh_s")]
+    pub metric_refresh_s: u64,
+    /// Regime A (`A3`): `StructureLsa` full refresh interval in seconds (`30..=3600`, default `300`).
+    #[serde(default = "default_structure_refresh_s")]
+    pub structure_refresh_s: u64,
+    /// Regime A (`A5`): opt-in shared PIC nexthop objects (`false` by default; probes kernel at startup).
+    #[serde(default)]
+    pub pic_nexthops: bool,
+    /// Regime A (`A6`): maximum NEXT-C-SID containers (`1..=2`, default `1`; `2` activates 11-hop
+    /// multi-container encoding only when Stage 0 passed for running kernel & all path nodes advertise bit 5).
+    #[serde(default = "default_usid_max_containers")]
+    pub usid_max_containers: u8,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
 }
@@ -410,6 +423,15 @@ fn default_lsa_flood_ttl() -> u8 {
 fn default_lsa_full_refresh_s() -> u64 {
     4
 }
+fn default_metric_refresh_s() -> u64 {
+    30
+}
+fn default_structure_refresh_s() -> u64 {
+    300
+}
+fn default_usid_max_containers() -> u8 {
+    1
+}
 fn default_relay_rho() -> u8 {
     2
 }
@@ -444,6 +466,32 @@ impl AgentConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.probe.validate()?;
         self.identity.validate()?;
+        if self.probe.max_nodes.is_some_and(|n| n > 256)
+            && self.identity.mode == crate::identity::IdentityMode::Off
+        {
+            return Err(
+                "probe.max_nodes > 256 (Regime A scale) requires [identity] mode = \"observe\" or \"enforce\""
+                    .to_string(),
+            );
+        }
+        if !(5..=300).contains(&self.metric_refresh_s) {
+            return Err(format!(
+                "metric_refresh_s {} out of range 5..=300",
+                self.metric_refresh_s
+            ));
+        }
+        if !(30..=3600).contains(&self.structure_refresh_s) {
+            return Err(format!(
+                "structure_refresh_s {} out of range 30..=3600",
+                self.structure_refresh_s
+            ));
+        }
+        if !(1..=2).contains(&self.usid_max_containers) {
+            return Err(format!(
+                "usid_max_containers {} out of range 1..=2",
+                self.usid_max_containers
+            ));
+        }
         for custom in &self.allowed_custom_netns {
             crate::netns::validate_netns_name(custom, &[], false).map_err(|e| {
                 format!("invalid allowed_custom_netns entry '{custom}': {e}")

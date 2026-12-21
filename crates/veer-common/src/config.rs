@@ -361,8 +361,8 @@ impl ProbeConfig {
         }
         let _ = self.psk_bytes()?;
         if let Some(mn) = self.max_nodes {
-            if !(2..=256).contains(&mn) {
-                return Err(format!("max_nodes {mn} out of range 2..=256"));
+            if !(2..=1024).contains(&mn) {
+                return Err(format!("max_nodes {mn} out of range 2..=1024"));
             }
             if self.adjacencies.len() + 1 > mn as usize {
                 return Err(format!(

@@ -150,6 +150,122 @@ pub(crate) async fn handle_rx_frame(
         ctx.wg_nat,
     ) {
         RxDecodeOutcome::Ok { pkt, is_v3 } => (pkt, is_v3),
+        RxDecodeOutcome::StructureLsa(sp) => {
+            // A3: Always emit per-hop StructureAck back to sender when verified; accept & relay if newer.
+            if let Some(adj) = ctx.adj_map.get(&from_peer) {
+                if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
+                    from_peer,
+                    ctx.boot_epoch,
+                    sp.origin,
+                    sp.boot_epoch,
+                    sp.seq,
+                    ctx.base_lsa_caps,
+                ) {
+                    send_control_to_peer(
+                        ctx.cfg.probe.node_id,
+                        adj,
+                        ctx.adj_sockets,
+                        ctx.down_tx_ifaces,
+                        ctx.incoming,
+                        ctx.edge_tx_db,
+                        ctx.active_outbound,
+                        &ack_wire,
+                        ControlTxPath::Origin,
+                        ctx.ctrl_counters,
+                    )
+                    .await;
+                }
+            }
+            if sp.origin != ctx.cfg.probe.node_id
+                && ctx.identity_rt.structure_db.accept(sp.clone(), data.clone(), rx_ns)
+            {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+                let mut fwd = data;
+                if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
+                    relay_frame_to_peers(
+                        ctx,
+                        ControlFrameKind::EdgeLsa,
+                        sp.origin,
+                        from_peer,
+                        sp.boot_epoch,
+                        RelayClass::Urgent,
+                        &fwd,
+                        false,
+                    )
+                    .await;
+                    for adj in &ctx.cfg.probe.adjacencies {
+                        if adj.peer_id != from_peer && adj.peer_id != sp.origin {
+                            let rtt_ms = ctx
+                                .incoming
+                                .get(&(adj.peer_id, TransportId::PRIMARY))
+                                .and_then(|s| s.indep_rtt_ms())
+                                .unwrap_or(50.0);
+                            ctx.identity_rt.structure_db.track_pending_ack(
+                                adj.peer_id,
+                                sp.origin,
+                                sp.boot_epoch,
+                                sp.seq,
+                                fwd.clone(),
+                                rtt_ms,
+                                rx_ns,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        RxDecodeOutcome::MetricLsa(mp) => {
+            if mp.origin != ctx.cfg.probe.node_id {
+                ctx.ctrl_counters
+                    .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+                let mut fwd = data;
+                if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
+                    relay_frame_to_peers(
+                        ctx,
+                        ControlFrameKind::EdgeLsa,
+                        mp.origin,
+                        from_peer,
+                        mp.boot_epoch,
+                        RelayClass::Telemetry,
+                        &fwd,
+                        false,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+        RxDecodeOutcome::Csnp(csnp) => {
+            if csnp.src == from_peer && csnp.dst == ctx.cfg.probe.node_id {
+                let repairs = ctx.identity_rt.structure_db.diff_csnp_missing_for_peer(&csnp);
+                if let Some(adj) = ctx.adj_map.get(&from_peer) {
+                    for wire in repairs {
+                        send_control_to_peer(
+                            ctx.cfg.probe.node_id,
+                            adj,
+                            ctx.adj_sockets,
+                            ctx.down_tx_ifaces,
+                            ctx.incoming,
+                            ctx.edge_tx_db,
+                            ctx.active_outbound,
+                            &wire,
+                            ControlTxPath::Relay,
+                            ctx.ctrl_counters,
+                        )
+                        .await;
+                    }
+                }
+            }
+            return;
+        }
+        RxDecodeOutcome::StructureAck(ack) => {
+            if ack.src == from_peer && ack.dst == ctx.cfg.probe.node_id {
+                let _ = ctx.identity_rt.structure_db.on_ack(&ack);
+            }
+            return;
+        }
         RxDecodeOutcome::DuplicateV3 => {
             if let Some(kind) = ControlFrameKind::from_wire_frame(&data) {
                 if kind.is_flooded() {
