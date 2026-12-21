@@ -248,7 +248,7 @@ impl FloodDbStat {
 /// Emits exactly 14 + 3 + 3 = 20 Prometheus series independent of cluster size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OriginationCounters {
-    // edge_lsa (7 reasons)
+    // edge_lsa (8 reasons)
     pub lsa_refresh: u64,
     pub lsa_delta: u64,
     pub lsa_urgent_down: u64,
@@ -256,6 +256,7 @@ pub struct OriginationCounters {
     pub lsa_topology: u64,
     pub lsa_attr_gen: u64,
     pub lsa_mtu_decrease: u64,
+    pub lsa_relay_health: u64,
     // edge_transport (5 reasons)
     pub tx_refresh: u64,
     pub tx_delta: u64,
@@ -866,6 +867,7 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"topology\"}} {}", o.lsa_topology);
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"attr_gen\"}} {}", o.lsa_attr_gen);
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"mtu_decrease\"}} {}", o.lsa_mtu_decrease);
+    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"relay_health\"}} {}", o.lsa_relay_health);
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"refresh\"}} {}", o.tx_refresh);
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"delta\"}} {}", o.tx_delta);
     let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"urgent_down\"}} {}", o.tx_urgent_down);
@@ -901,6 +903,10 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
         }
     }
     let _ = writeln!(out, "# HELP te_write_commits_total Total bounded-write AI agent parameter commits.\n# TYPE te_write_commits_total counter\nte_write_commits_total {}", extra.write_commits);
+    let (cspf_rej_non_simple, cspf_rej_not_disjoint) = veer_cspf::cspf_pair_rejected_counts();
+    let _ = writeln!(out, "# HELP te_cspf_pair_rejected_total Color 30 disjoint pairs rejected by simplicity or disjointness validation.\n# TYPE te_cspf_pair_rejected_total counter");
+    let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"non_simple\"}} {cspf_rej_non_simple}");
+    let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"not_disjoint\"}} {cspf_rej_not_disjoint}");
     if !extra.write_rejects.is_empty() {
         let _ = writeln!(out, "# HELP te_write_guardrail_rejects_total Rejected bounded-write requests by reason.\n# TYPE te_write_guardrail_rejects_total counter");
         for (reason, cnt) in &extra.write_rejects {
@@ -1386,9 +1392,9 @@ mod tests {
         let orig_series = prom.lines().filter(|l| l.starts_with("te_lsa_originat")).count();
         let relay_series = prom.lines().filter(|l| l.starts_with("te_flood_relay_frames_total{")).count();
         assert_eq!(db_series, 42);
-        assert_eq!(orig_series, 20);
+        assert_eq!(orig_series, 21);
         assert_eq!(relay_series, 30);
-        assert_eq!(tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series, 138);
+        assert_eq!(tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series, 139);
     }
 
     #[test]

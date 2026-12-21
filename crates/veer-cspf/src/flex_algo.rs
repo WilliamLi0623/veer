@@ -232,6 +232,7 @@ pub fn compute_flex_algo_table(fad: &FlexAlgoDef, input: &FlexGraphInput) -> Opt
 
     let (mut adj, mut ew) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, false);
     let mut used_rtt_fallback = false;
+    let mut cached_dist_mc: Option<(Vec<Vec<f64>>, f64)> = None;
     let potentials = match compute_johnson_potentials(n, &adj) {
         Some(h) => {
             let trial_dist: Vec<Vec<f64>> = (0..n)
@@ -245,6 +246,8 @@ pub fn compute_flex_algo_table(fad: &FlexAlgoDef, input: &FlexGraphInput) -> Opt
                 ew = e2;
                 compute_johnson_potentials(n, &adj)?
             } else {
+                // H6-X1: Reuse trial_dist directly when potentials are kept (bit-identical, halves APSP).
+                cached_dist_mc = Some((trial_dist, mc));
                 h
             }
         }
@@ -257,10 +260,16 @@ pub fn compute_flex_algo_table(fad: &FlexAlgoDef, input: &FlexGraphInput) -> Opt
         }
     };
 
-    let dist: Vec<Vec<f64>> = (0..n)
-        .map(|s| dijkstra_johnson_from(n, &adj, &potentials, s))
-        .collect();
-    let min_cycle_weight = min_directed_cycle_weight(&adj, &dist);
+    let (dist, min_cycle_weight) = match cached_dist_mc {
+        Some(pair) => pair,
+        None => {
+            let d: Vec<Vec<f64>> = (0..n)
+                .map(|s| dijkstra_johnson_from(n, &adj, &potentials, s))
+                .collect();
+            let mc = min_directed_cycle_weight(&adj, &d);
+            (d, mc)
+        }
+    };
 
     let mut next_hops = vec![vec![Vec::new(); n]; n];
     for u in 0..n {
@@ -319,5 +328,46 @@ impl FlexAlgoTable {
             .iter()
             .map(|&v| self.participants[v])
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flex_table_bit_identical_x1_matches_fresh_apsp() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        for seed in 1u64..=200u64 {
+            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, 10, &fad);
+            let tbl = compute_flex_algo_table(&fad, &input).expect("table");
+            let n = tbl.participants.len();
+            let fresh: Vec<Vec<f64>> = (0..n)
+                .map(|s| dijkstra_johnson_from(n, &tbl.adj, &tbl.potentials, s))
+                .collect();
+            for u in 0..n {
+                for v in 0..n {
+                    assert_eq!(
+                        tbl.dist[u][v].to_bits(),
+                        fresh[u][v].to_bits(),
+                        "seed {seed} pair ({u},{v}) mismatch"
+                    );
+                }
+            }
+        }
     }
 }

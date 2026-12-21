@@ -50,7 +50,7 @@ use veer_common::{
 };
 use veer_cspf::{
     solve_color10_with_fallback, solve_color20_widest_path, solve_color30_disjoint_pair,
-    AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph,
+    AntiFlapConfig, AntiFlapState, Proposal, TopologyGraph,
 };
 use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
@@ -692,17 +692,21 @@ fn run_sbfd_worker(
     let mut dbuf = [0u8; 128];
 
     #[cfg(target_os = "linux")]
-    let mut poll_fds: Vec<libc::pollfd> = {
+    let (mut poll_fds, poll_slots): (Vec<libc::pollfd>, Vec<(usize, u8)>) = {
         use std::os::unix::io::AsRawFd;
-        let mut v = Vec::with_capacity(sessions.len() * 3);
-        for s in &sessions {
-            v.push(libc::pollfd { fd: s.tx_pri_std.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            v.push(libc::pollfd { fd: s.tx_bk_std.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let mut fds = Vec::with_capacity(sessions.len() * 3);
+        let mut slots = Vec::with_capacity(sessions.len() * 3);
+        for (si, s) in sessions.iter().enumerate() {
+            fds.push(libc::pollfd { fd: s.tx_pri_std.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            slots.push((si, 0));
+            fds.push(libc::pollfd { fd: s.tx_bk_std.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+            slots.push((si, 1));
             if let Some(ref sh) = s.shared_tx_std {
-                v.push(libc::pollfd { fd: sh.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                fds.push(libc::pollfd { fd: sh.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                slots.push((si, 2));
             }
         }
-        v
+        (fds, slots)
     };
 
     while !stop.load(Ordering::Relaxed) {
@@ -719,12 +723,17 @@ fn run_sbfd_worker(
             }
         }
         let wait_ms = wake_ns.saturating_sub(now_u).div_ceil(1_000_000).min(250) as i32;
-        if wait_ms > 0 {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, wait_ms);
+        #[cfg(target_os = "linux")]
+        let poll_rc = if !poll_fds.is_empty() {
+            unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, wait_ms.max(0)) }
+        } else {
+            if wait_ms > 0 {
+                std::thread::sleep(Duration::from_millis((wait_ms as u64).min(5)));
             }
-            #[cfg(not(target_os = "linux"))]
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        if wait_ms > 0 {
             std::thread::sleep(Duration::from_millis((wait_ms as u64).min(5)));
         }
         if stop.load(Ordering::Relaxed) {
@@ -732,6 +741,25 @@ fn run_sbfd_worker(
         }
 
         let now_u = mono_raw_ns().max(0) as u64;
+        #[cfg(target_os = "linux")]
+        if poll_rc > 0 {
+            for (pfd, &(si, slot)) in poll_fds.iter_mut().zip(poll_slots.iter()) {
+                if (pfd.revents & (libc::POLLIN | libc::POLLERR)) != 0 {
+                    let s = &sessions[si];
+                    match slot {
+                        0 => drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf),
+                        1 => drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf),
+                        _ => {
+                            if let Some(ref sh) = s.shared_tx_std {
+                                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+                            }
+                        }
+                    }
+                    pfd.revents = 0;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         for s in &sessions {
             drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf);
             drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
@@ -2733,6 +2761,7 @@ pub(crate) fn run_agent(
                                 LsaChangeClass::UrgentDelay => orig_counters.lsa_urgent_delay += 1,
                                 LsaChangeClass::Topology => orig_counters.lsa_topology += 1,
                                 LsaChangeClass::AttrGen => orig_counters.lsa_attr_gen += 1,
+                                LsaChangeClass::RelayHealth => orig_counters.lsa_relay_health += 1,
                                 LsaChangeClass::MtuDecrease => orig_counters.lsa_mtu_decrease += 1,
                                 LsaChangeClass::Delta => {
                                     if need_refresh {
@@ -2923,29 +2952,18 @@ pub(crate) fn run_agent(
                             inline_warm.reset_node_history(nid);
                         }
                         solution = solve_gauge_warm_at(&observations, &indep_rtts, &mut inline_warm, now_ns);
-                        graph = TopologyGraph::new();
-                        if let Some(ref sol) = solution {
+                        graph = if let Some(ref sol) = solution {
                             if sol.negative_cycle_detected { counters.cycle_inconsistencies += 1; }
                             if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
-                            graph.negative_cycle = sol.negative_cycle_detected;
-                            for (&k, e) in &sol.edges {
-                                let (delay_ms, jitter_ms, loss_ratio) = match transport_adjustments.get(&k) {
-                                    Some(adj) => (
-                                        (e.delay_ms + adj.delta_ms).max(0.05),
-                                        adj.jitter_ms,
-                                        adj.loss_long,
-                                    ),
-                                    None => (e.delay_ms, e.jitter_ms, e.loss_long),
-                                };
-                                graph.insert_edge(k.src, k.dst, GraphEdge {
-                                    delay_ms, jitter_ms, loss_ratio,
-                                    rtt_ms: e.rtt_ms.unwrap_or(0.0), capacity_mbps: e.capacity_mbps,
-                                    residual_mbps: e.residual_mbps, effective_mtu: e.effective_mtu,
-                                    mtu_verified: e.mtu_verified,
-                                    link_down: e.link_down || (k.src == cfg.probe.node_id && all_down_now.contains(&k.dst)),
-                                });
-                            }
-                        }
+                            crate::compute::build_cspf_graph(
+                                sol,
+                                &transport_adjustments,
+                                cfg.probe.node_id,
+                                &all_down_now,
+                            )
+                        } else {
+                            TopologyGraph::new()
+                        };
                         last_graph = graph.clone();
                         last_solution = solution.clone();
                         timings_us.gauge = t_gauge_start.elapsed().as_micros() as u64;

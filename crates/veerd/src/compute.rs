@@ -117,60 +117,71 @@ pub(crate) struct ComputeResp {
     pub(crate) cspf_us: u64,
 }
 
+/// Shared CSPF graph builder used by both offloaded (`veer-compute`) and inline paths (H5).
+/// Applies the symmetric sub-ms negative-RTT guard, multi-transport adjustments with `is_finite`
+/// / clamp guards, and local-down peer pruning identically across both paths.
+pub(crate) fn build_cspf_graph(
+    sol: &GaugeSolution,
+    transport_adjustments: &BTreeMap<EdgeKey, EdgeTransportAdjustment>,
+    my_id: NodeId,
+    local_down_peers: &BTreeSet<NodeId>,
+) -> TopologyGraph {
+    let mut graph = TopologyGraph::new();
+    graph.negative_cycle = sol.negative_cycle_detected;
+    for (&k, e) in &sol.edges {
+        let local_down = k.src == my_id && local_down_peers.contains(&k.dst);
+        let mut base_delay_ms = e.delay_ms;
+        if !sol.negative_cycle_detected {
+            if let Some(rev) = sol.edges.get(&EdgeKey::new(k.dst, k.src)) {
+                let has_pos_indep = e.indep_rtt_ms.is_some_and(|r| r > 0.0)
+                    || rev.indep_rtt_ms.is_some_and(|r| r > 0.0);
+                if has_pos_indep {
+                    let pair_sum = e.delay_ms + rev.delay_ms;
+                    if (-1.0..0.05).contains(&pair_sum) {
+                        base_delay_ms += (0.05 - pair_sum) * 0.5;
+                    }
+                }
+            }
+        }
+        let (delay_ms, jitter_ms, loss_ratio) = match transport_adjustments.get(&k) {
+            Some(adj) if adj.delta_ms.is_finite() => (
+                (base_delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
+                if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
+                if adj.loss_long.is_finite() { adj.loss_long.clamp(0.0, 1.0) } else { e.loss_long },
+            ),
+            _ => (base_delay_ms, e.jitter_ms, e.loss_long),
+        };
+        graph.insert_edge(
+            k.src,
+            k.dst,
+            GraphEdge {
+                delay_ms,
+                jitter_ms,
+                loss_ratio,
+                rtt_ms: e.rtt_ms.unwrap_or(0.0),
+                capacity_mbps: e.capacity_mbps,
+                residual_mbps: e.residual_mbps,
+                effective_mtu: e.effective_mtu,
+                mtu_verified: e.mtu_verified,
+                link_down: e.link_down || local_down,
+            },
+        );
+    }
+    graph
+}
+
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
     let t_g = Instant::now();
     for nid in &req.reset_nodes {
         warm.reset_node_history(*nid);
     }
     let solution = solve_gauge_warm_at(&req.observations, &req.indep_rtts, warm, req.now_ns);
-    let mut graph = TopologyGraph::new();
-    if let Some(ref sol) = solution {
-        graph.negative_cycle = sol.negative_cycle_detected;
-        for (&k, e) in &sol.edges {
-            let local_down = k.src == req.my_id
-                && (req.admin_down.contains(&k.dst) || req.silent_down.contains(&k.dst));
-            // Sub-millisecond intra-region negative-RTT guard: when a cloud VM's CPU steal
-            // creates a tiny (-1.0 ms .. 0.05 ms) asynchronous reciprocal sum despite a positive
-            // independent 4-timestamp RTT, lift both directions symmetrically to >= 0.05 ms RTT.
-            // This preserves directional asymmetry (d_uv - d_vu) and leaves real < -1 ms cycles intact.
-            let mut base_delay_ms = e.delay_ms;
-            if !sol.negative_cycle_detected {
-                if let Some(rev) = sol.edges.get(&EdgeKey::new(k.dst, k.src)) {
-                    let has_pos_indep = e.indep_rtt_ms.is_some_and(|r| r > 0.0)
-                        || rev.indep_rtt_ms.is_some_and(|r| r > 0.0);
-                    if has_pos_indep {
-                        let pair_sum = e.delay_ms + rev.delay_ms;
-                        if (-1.0..0.05).contains(&pair_sum) {
-                            base_delay_ms += (0.05 - pair_sum) * 0.5;
-                        }
-                    }
-                }
-            }
-            let (delay_ms, jitter_ms, loss_ratio) = match req.transport_adjustments.get(&k) {
-                Some(adj) if adj.delta_ms.is_finite() => (
-                    (base_delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
-                    if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
-                    if adj.loss_long.is_finite() { adj.loss_long.clamp(0.0, 1.0) } else { e.loss_long },
-                ),
-                _ => (base_delay_ms, e.jitter_ms, e.loss_long),
-            };
-            graph.insert_edge(
-                k.src,
-                k.dst,
-                GraphEdge {
-                    delay_ms,
-                    jitter_ms,
-                    loss_ratio,
-                    rtt_ms: e.rtt_ms.unwrap_or(0.0),
-                    capacity_mbps: e.capacity_mbps,
-                    residual_mbps: e.residual_mbps,
-                    effective_mtu: e.effective_mtu,
-                    mtu_verified: e.mtu_verified,
-                    link_down: e.link_down || local_down,
-                },
-            );
-        }
-    }
+    let mut local_down_peers = req.admin_down.clone();
+    local_down_peers.extend(req.silent_down.iter().copied());
+    let graph = match solution.as_ref() {
+        Some(sol) => build_cspf_graph(sol, &req.transport_adjustments, req.my_id, &local_down_peers),
+        None => TopologyGraph::new(),
+    };
     let gauge_us = t_g.elapsed().as_micros() as u64;
 
     let t_c = Instant::now();
@@ -233,13 +244,14 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     }
 }
 
-/// Classification of changes between `last_sent_entries` and `local_entries` (v0.5.0 PR 2).
-/// Precedence: `UrgentDown > UrgentDelay > Topology > AttrGen > MtuDecrease > Delta > None`.
+/// Classification of changes between `last_sent_entries` and `local_entries` (v0.5.0 PR 2 / v0.6.0 H8).
+/// Precedence: `UrgentDown > UrgentDelay > Topology > AttrGen > RelayHealth > MtuDecrease > Delta > None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LsaChangeClass {
     None,
     Delta,
     MtuDecrease,
+    RelayHealth,
     AttrGen,
     Topology,
     UrgentDelay,
@@ -297,6 +309,13 @@ pub(crate) fn classify_lsa_change(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -
         }
         if b.effective_mtu < a.effective_mtu {
             upgrade(&mut best, LsaChangeClass::MtuDecrease);
+        }
+        // H8: Upward crossing of RELAY_LOSSY_PPM (10%) bypasses delta damping so remote RelayViews
+        // stop pruning relays immediately; downward recovery remains a damped Delta.
+        if a.loss_short_ppm < veer_common::limits::RELAY_LOSSY_PPM
+            && b.loss_short_ppm >= veer_common::limits::RELAY_LOSSY_PPM
+        {
+            upgrade(&mut best, LsaChangeClass::RelayHealth);
         }
         let jitter_thr = 500u32.max(a.jitter_us / 4);
         if a.flags != b.flags
@@ -714,10 +733,11 @@ mod tests {
     #[test]
     fn silent_tick_always_triggers() {
         let base = vec![mk_lsa_entry(2)];
-        // Full silent tick at 10 pps adds 10 losses = 100_000 ppm -> always triggers Delta.
+        // Full silent tick at 10 pps adds 10 losses = 100_000 ppm (crosses RELAY_LOSSY_PPM upward -> RelayHealth exempt).
         let mut silent = base.clone();
         silent[0].loss_short_ppm = 100_000;
-        assert_eq!(classify_lsa_change(&base, &silent), LsaChangeClass::Delta);
+        assert_eq!(classify_lsa_change(&base, &silent), LsaChangeClass::RelayHealth);
+        assert!(classify_lsa_change(&base, &silent).is_exempt());
 
         // LINK_DOWN flag triggers UrgentDown (exempt from limiter).
         let mut down = base.clone();
@@ -810,5 +830,58 @@ mod tests {
         assert!(!resp.candidates[0].3, "to-n2 must not degrade");
         assert!(!resp.candidates[1].3, "to-n6 must not degrade");
         assert_eq!(resp.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
+
+        // H5: Inline shared `build_cspf_graph` produces identical edges to offloaded `run_compute_job`.
+        let inline_g = build_cspf_graph(
+            resp.solution.as_ref().unwrap(),
+            &BTreeMap::new(),
+            n1,
+            &BTreeSet::new(),
+        );
+        assert_eq!(inline_g.negative_cycle, resp.graph.negative_cycle);
+        assert_eq!(inline_g.edges.len(), resp.graph.edges.len());
+        for (k, e_off) in &resp.graph.edges {
+            let e_in = &inline_g.edges[k];
+            assert_eq!(e_in.delay_ms.to_bits(), e_off.delay_ms.to_bits());
+            assert_eq!(e_in.link_down, e_off.link_down);
+        }
+    }
+
+    #[test]
+    fn relay_lossy_upward_crossing_is_exempt_and_downward_is_delta() {
+        let base = vec![EdgeLsaEntry {
+            peer_id: NodeId::new(2).unwrap(),
+            flags: 0,
+            peer_epoch: 1,
+            raw_offset_ns: 20_000_000,
+            baseline_offset_ns: 20_000_000,
+            p95_offset_ns: 20_500_000,
+            jitter_us: 200,
+            loss_long_ppm: 0,
+            loss_short_ppm: 90_000, // just below 100k RELAY_LOSSY_PPM
+            capacity_mbps_x10: 10_000,
+            residual_mbps_x10: 9_000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 40_000,
+        }];
+        let mut crossed_up = base.clone();
+        crossed_up[0].loss_short_ppm = 110_000; // +20k ppm (< 30k delta thr) but crosses 100k upward!
+        let cls_up = classify_lsa_change(&base, &crossed_up);
+        assert_eq!(cls_up, LsaChangeClass::RelayHealth);
+        assert!(cls_up.is_exempt());
+
+        // Downward crossing back to 60k ppm is routine Delta (not exempt).
+        let mut crossed_down = crossed_up.clone();
+        crossed_down[0].loss_short_ppm = 60_000;
+        let cls_down = classify_lsa_change(&crossed_up, &crossed_down);
+        assert_eq!(cls_down, LsaChangeClass::Delta);
+        assert!(!cls_down.is_exempt());
+
+        // Verify RelayHealth bypasses OriginationLimiter immediately after a prior send.
+        let mut lim = veer_common::OriginationLimiter::new(2000, 4000);
+        assert!(lim.poll(1_000, veer_common::OriginationTrigger::Delta).should_send());
+        assert!(!lim.poll(1_200, veer_common::OriginationTrigger::Delta).should_send());
+        assert!(lim.poll(1_200, veer_common::OriginationTrigger::Exempt).should_send());
     }
 }

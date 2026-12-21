@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::graph::{DenseGraph, TopologyGraph};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use veer_common::{AbstractPath, EdgeKey, NodeId};
+
+static CSPF_PAIR_REJECTED_NON_SIMPLE: AtomicU64 = AtomicU64::new(0);
+static CSPF_PAIR_REJECTED_NOT_DISJOINT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative Color 30 pair-validation rejections `(non_simple, not_disjoint)`.
+pub fn cspf_pair_rejected_counts() -> (u64, u64) {
+    (
+        CSPF_PAIR_REJECTED_NON_SIMPLE.load(Ordering::Relaxed),
+        CSPF_PAIR_REJECTED_NOT_DISJOINT.load(Ordering::Relaxed),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct DisjointPaths {
@@ -693,16 +705,36 @@ fn trace_pair_from_arcs(
     };
     let na = to_nodes(&path_a_v);
     let nb = to_nodes(&path_b_v);
+    let src_id = vert_to_node[s_v];
+    let dst_id = vert_to_node[t_v];
+    let is_simple_sd = |p: &[NodeId]| -> bool {
+        if p.len() < 2 || p.first() != Some(&src_id) || p.last() != Some(&dst_id) {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        p.iter().all(|&nid| seen.insert(nid))
+    };
+    if !is_simple_sd(&na) || !is_simple_sd(&nb) {
+        CSPF_PAIR_REJECTED_NON_SIMPLE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     if na.len() - 1 > max_hops || nb.len() - 1 > max_hops {
         return None;
     }
-    if !node_disjoint {
+    if node_disjoint {
+        let mid_a: BTreeSet<NodeId> = na[1..na.len() - 1].iter().copied().collect();
+        if nb[1..nb.len() - 1].iter().any(|nid| mid_a.contains(nid)) {
+            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    } else {
         let undir = |p: &[NodeId]| -> BTreeSet<(NodeId, NodeId)> {
             p.windows(2)
                 .map(|w| if w[0] < w[1] { (w[0], w[1]) } else { (w[1], w[0]) })
                 .collect()
         };
         if !undir(&na).is_disjoint(&undir(&nb)) {
+            CSPF_PAIR_REJECTED_NOT_DISJOINT.fetch_add(1, Ordering::Relaxed);
             return None;
         }
     }
@@ -1027,5 +1059,71 @@ mod tests {
             .expect("color20 widest-path must also extract simple path");
         assert!(!w.degraded);
         assert_eq!(w.path.hops, vec![n(1), n(2), n(4)]);
+    }
+
+    #[test]
+    fn color30_never_emits_repeated_nodes_with_negative_2cycles() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let is_simple = |hops: &[NodeId]| -> bool {
+            let mut seen = BTreeSet::new();
+            hops.iter().all(|&x| seen.insert(x))
+        };
+        for seed in 1u64..=500u64 {
+            let mut st = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next_u64 = || {
+                st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let mut g = TopologyGraph::new();
+            let nodes = 8u16;
+            for u in 1..=nodes {
+                for v in 1..=nodes {
+                    if u == v || (next_u64() % 100) > 45 {
+                        continue;
+                    }
+                    let d = if (u == 2 && v == 3) || (u == 3 && v == 2) {
+                        -0.15
+                    } else {
+                        1.0 + (next_u64() % 30) as f64
+                    };
+                    g.insert_edge(n(u), n(v), mk(d, 500.0, 0.0));
+                }
+            }
+            if let Some(pair) = solve_color30_disjoint_pair(&g, n(1), n(8), 5, 0.05) {
+                assert!(is_simple(&pair.primary.hops), "seed {seed}: non-simple primary {:?}", pair.primary.hops);
+                if let Some(ref bk) = pair.backup {
+                    assert!(is_simple(&bk.hops), "seed {seed}: non-simple backup {:?}", bk.hops);
+                    if pair.node_disjoint {
+                        let ma: BTreeSet<_> = pair.primary.hops[1..pair.primary.hops.len() - 1].iter().copied().collect();
+                        assert!(
+                            bk.hops[1..bk.hops.len() - 1].iter().all(|x| !ma.contains(x)),
+                            "seed {seed}: overlapping intermediates {:?} vs {:?}",
+                            pair.primary.hops,
+                            bk.hops
+                        );
+                    }
+                }
+            }
+            // H7: Shared dense graph + SingleSourceCache matches uncached wrappers identically.
+            let dg = g.to_dense();
+            let mut cc = SingleSourceCache::new();
+            let c10_old = solve_color10_with_fallback(&g, n(1), n(8), 5, 0.05, true);
+            let c10_new = solve_color10_cached(&g, &dg, &mut cc, n(1), n(8), 5, 0.05, true);
+            assert_eq!(
+                c10_old.as_ref().map(|(p, d)| (&p.hops, *d)),
+                c10_new.as_ref().map(|(p, d)| (&p.hops, *d)),
+                "seed {seed}: Color 10 cached vs uncached mismatch"
+            );
+            let c20_old = solve_color20_widest_path(&g, n(1), n(8), 5, Some(100.0), 0.05, false);
+            let c20_new = solve_color20_dense(&g, &dg, n(1), n(8), 5, Some(100.0), 0.05, false);
+            assert_eq!(
+                c20_old.as_ref().map(|w| (&w.path.hops, w.degraded)),
+                c20_new.as_ref().map(|w| (&w.path.hops, w.degraded)),
+                "seed {seed}: Color 20 dense vs uncached mismatch"
+            );
+        }
     }
 }
