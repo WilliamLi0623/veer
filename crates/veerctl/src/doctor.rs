@@ -1303,10 +1303,25 @@ fn check_mtu_overhead(
             }
         }
     }
-    // F3: Check per-policy hard min_path_mtu against local adjacency MTU ceiling.
+    // F3 + F4: Check per-policy hard min_path_mtu and IPv6 minimum inner MTU (< 1280 B).
     for pol in &c.policies {
+        let pol_kind = pol.backend.unwrap_or(c.default_backend);
+        let pol_bk = create_backend(pol_kind);
+        let pol_worst_oh = pol_bk.real_overhead(pol_bk.max_hops());
+        if min_inner != u16::MAX {
+            let pol_min_inner = max_base_mtu.saturating_sub(pol_worst_oh);
+            if pol.backend.is_some() && pol_min_inner < 1280 {
+                warns.push(format!(
+                    "policy '{}' ({}) inner MTU {} B < 1280 B IPv6 minimum (max local underlay={} B, worst overhead={} B)",
+                    pol.name,
+                    pol_kind.as_str(),
+                    pol_min_inner,
+                    max_base_mtu,
+                    pol_worst_oh
+                ));
+            }
+        }
         if let Some(min_path_mtu) = pol.min_path_mtu {
-            let pol_bk = create_backend(pol.backend.unwrap_or(c.default_backend));
             let min_oh = pol_bk.real_overhead(1);
             let req_underlay = min_path_mtu.saturating_add(min_oh);
             if max_base_mtu < req_underlay {
@@ -1315,7 +1330,7 @@ fn check_mtu_overhead(
                     pol.name,
                     min_path_mtu,
                     req_underlay,
-                    pol.backend.unwrap_or(c.default_backend).as_str(),
+                    pol_kind.as_str(),
                     min_oh,
                     max_base_mtu
                 ));

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Frozen L2 carrier map ABI v1 (`F4`, Veer v0.6.0).
+//!
+//! Mirrors `ebpf/include/te_l2_abi_v1.h` byte-for-byte with compile-time size,
+//! alignment, and field-offset assertions. No eBPF program or map is loaded in
+//! `v0.6.0`; `v0.7.0` Route C (`te_l2_pw.bpf.c`) binds directly to this ABI.
+
+use core::mem::{align_of, offset_of, size_of};
+
+pub const TE_L2_ABI_VERSION: u32 = 1;
+pub const TE_L2_MAP_MAX_ENTRIES: u32 = 2048;
+
+pub const TE_L2_FLAG_VLAN_STRIP: u16 = 1 << 0;
+pub const TE_L2_FLAG_COUNTERS: u16 = 1 << 1;
+pub const TE_L2_FLAG_FLEX_CARRIER: u16 = 1 << 2;
+
+/// Encapsulation outer header length (`Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]`).
+#[inline]
+pub const fn l2_encap_hdr_len(n_segs: u8) -> Option<u16> {
+    match n_segs {
+        1 => Some(54),
+        2 => Some(78),
+        3 => Some(94),
+        _ => None,
+    }
+}
+
+/// Lookup key (`struct te_l2_pw_key_v1`, 8 B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeL2PwKeyV1 {
+    pub ifindex: u32,
+    pub vlan: u16,
+    pub pad: u16,
+}
+
+/// Carrier entry (`struct te_l2_pw_v1`, 80 B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeL2PwV1 {
+    pub abi_version: u32,
+    pub flags: u16,
+    pub n_segs: u8,
+    pub color: u8,
+    pub hdr_len: u16,
+    pub max_frame: u16,
+    pub oif_ifindex: u32,
+    pub src6: [u8; 16],
+    pub segs: [[u8; 16]; 3],
+}
+
+const _: () = assert!(size_of::<TeL2PwKeyV1>() == 8);
+const _: () = assert!(align_of::<TeL2PwKeyV1>() == 4);
+const _: () = assert!(offset_of!(TeL2PwKeyV1, ifindex) == 0);
+const _: () = assert!(offset_of!(TeL2PwKeyV1, vlan) == 4);
+const _: () = assert!(offset_of!(TeL2PwKeyV1, pad) == 6);
+
+const _: () = assert!(size_of::<TeL2PwV1>() == 80);
+const _: () = assert!(align_of::<TeL2PwV1>() == 4);
+const _: () = assert!(offset_of!(TeL2PwV1, abi_version) == 0);
+const _: () = assert!(offset_of!(TeL2PwV1, flags) == 4);
+const _: () = assert!(offset_of!(TeL2PwV1, n_segs) == 6);
+const _: () = assert!(offset_of!(TeL2PwV1, color) == 7);
+const _: () = assert!(offset_of!(TeL2PwV1, hdr_len) == 8);
+const _: () = assert!(offset_of!(TeL2PwV1, max_frame) == 10);
+const _: () = assert!(offset_of!(TeL2PwV1, oif_ifindex) == 12);
+const _: () = assert!(offset_of!(TeL2PwV1, src6) == 16);
+const _: () = assert!(offset_of!(TeL2PwV1, segs) == 32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l2_abi_v1_layout_and_hdr_lengths() {
+        assert_eq!(size_of::<TeL2PwKeyV1>(), 8);
+        assert_eq!(size_of::<TeL2PwV1>(), 80);
+        assert_eq!(l2_encap_hdr_len(0), None);
+        assert_eq!(l2_encap_hdr_len(1), Some(54));
+        assert_eq!(l2_encap_hdr_len(2), Some(78));
+        assert_eq!(l2_encap_hdr_len(3), Some(94));
+        assert_eq!(l2_encap_hdr_len(4), None);
+
+        let v = TeL2PwV1 {
+            abi_version: TE_L2_ABI_VERSION,
+            flags: TE_L2_FLAG_VLAN_STRIP | TE_L2_FLAG_COUNTERS,
+            n_segs: 2,
+            color: 10,
+            hdr_len: 78,
+            max_frame: 1356,
+            oif_ifindex: 7,
+            src6: [0xfd, 0x7e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            segs: [[0u8; 16]; 3],
+        };
+        assert_eq!(v.abi_version, 1);
+        assert_eq!(v.hdr_len, 78);
+    }
+}

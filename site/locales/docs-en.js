@@ -70,7 +70,7 @@ window.VEER_DOCS_LOCALES.en = {
   "install.path.obs": "Prometheus scrape example, alert rules (<code>te-alerts.yml</code>), and Grafana Geomap JSON.",
   "install.path.selinux": "Policy guidance for enforcing SELinux hosts, plus <code>runbook.md</code> and license texts.",
   "install.profile.title": "Release build profile",
-  "install.profile.body": "The workspace builds with global <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, and <code>strip = true</code> for minimal binary size, while overriding only <code>veer-cspf</code> and <code>blake3</code> to <code>opt-level = 3</code> for hot-path solver and MAC speed (<code>veer-probe</code> stays at <code>\"z\"</code> to stay well under the <code>2.5 MiB</code> <code>x86_64</code> <code>veerd</code> CI gate).",
+  "install.profile.body": "The workspace builds with global <code>opt-level = \"z\"</code>, <code>lto = true</code>, <code>codegen-units = 1</code>, <code>panic = \"abort\"</code>, and <code>strip = true</code> for minimal binary size, while overriding only <code>blake3</code> to <code>opt-level = 3</code> for hot-path MAC speed.",
 
   "config.title": "Configuration (<code>veerd.toml</code>)",
   "config.lede": "Copy the matching role template below to <code>/etc/veer/veerd.toml</code> with <code>chmod 600</code> and replace placeholder addresses and PSKs.",

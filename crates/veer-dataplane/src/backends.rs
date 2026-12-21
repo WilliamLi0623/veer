@@ -29,6 +29,81 @@ fn parse_prefix_bytes(prefix: &str) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
+/// Returns the number of 128-bit NEXT-C-SID containers required for `hops` node hops plus
+/// 1 trailing 16-bit function slot (`ceil((hops + 1) / 6)` -> 1..=5 => 1, 6..=11 => 2, 12..=17 => 3).
+#[inline]
+pub const fn usid_container_count(hops: usize) -> usize {
+    let h = if hops == 0 { 1 } else { hops };
+    (h + 1).div_ceil(6)
+}
+
+/// Packs 1..=17 node hops plus a trailing 16-bit function slot across 1..=3 NEXT-C-SID
+/// carriers (`lblen=32, nflen=16`, up to 6 16-bit slots per 128-bit container).
+/// Never splits the final `(egress_node, func)` pair across two containers so egress
+/// `End.DT4` / `End.DX2` `/64` lookup (`<prefix>:<egress>:<func>::/64`) always matches
+/// in the final container (verified by Joint Stage 0 S0-6 on Linux 6.12 LTS and 7.0).
+pub fn encode_usid_carriers(
+    prefix: &str,
+    transit_and_egress: &[NodeId],
+    func: u16,
+) -> Result<Vec<Ipv6Addr>, String> {
+    if transit_and_egress.is_empty() || transit_and_egress.len() > 17 {
+        return Err(format!(
+            "srv6-usid multi-container supports 1..=17 node hops (got {})",
+            transit_and_egress.len()
+        ));
+    }
+    if func < veer_common::sid_space::L3_DECAP_MIN {
+        return Err(format!("uSID function 0x{func:04x} must be >= 0xD000"));
+    }
+    let pfx = parse_prefix_bytes(prefix)?;
+    let n_hops = transit_and_egress.len();
+    let n_containers = usid_container_count(n_hops);
+    if n_containers == 1 {
+        return Ok(vec![encode_usid_carrier(prefix, transit_and_egress, func)?]);
+    }
+    // Keep `(egress, func)` together in the last container: transit hops fill earlier
+    // containers with at most 6 slots each, reserving at least 2 slots in the last container.
+    let transit = &transit_and_egress[..n_hops - 1];
+    let egress = transit_and_egress[n_hops - 1];
+    let mut containers: Vec<Ipv6Addr> = Vec::with_capacity(n_containers);
+    let mut cursor = 0usize;
+    for c_idx in 0..n_containers {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&pfx);
+        let mut slot = 2usize;
+        let is_last = c_idx + 1 == n_containers;
+        let cap_for_transit = if is_last {
+            4 // leave room for egress + func (max 4 transit + egress + func = 6 slots)
+        } else {
+            // Fill up to 6 transit hops, unless doing so would leave 0 transit hops in a
+            // non-last container? No: if `transit.len() - cursor` fits across remaining
+            // containers cleanly, taking min(6, transit.len() - cursor) leaves remaining
+            // transit <= 4 for the last container (verified for all n_hops in 6..=17:
+            // n=6 -> 5 + [eg,fn]; n=7..11 -> 6 + [0..4, eg, fn]; n=12 -> 6 + 5 + [eg,fn];
+            // n=13..17 -> 6 + 6 + [0..4, eg, fn]).
+            6
+        };
+        let take = (transit.len() - cursor).min(cap_for_transit);
+        for &node in &transit[cursor..cursor + take] {
+            let off = slot * 2;
+            b[off..off + 2].copy_from_slice(&node.get().to_be_bytes());
+            slot += 1;
+        }
+        cursor += take;
+        if is_last {
+            let eoff = slot * 2;
+            b[eoff..eoff + 2].copy_from_slice(&egress.get().to_be_bytes());
+            slot += 1;
+            let foff = slot * 2;
+            b[foff..foff + 2].copy_from_slice(&func.to_be_bytes());
+        }
+        containers.push(Ipv6Addr::from(b));
+    }
+    debug_assert_eq!(cursor, transit.len());
+    Ok(containers)
+}
+
 /// Packs a NEXT-C-SID uSID carrier (`lblen=32, nflen=16`, up to 5 node hops + 1 function slot).
 pub fn encode_usid_carrier(prefix: &str, transit_and_egress: &[NodeId], func: u16) -> Result<Ipv6Addr, String> {
     if transit_and_egress.is_empty() || transit_and_egress.len() > 5 {
@@ -76,13 +151,23 @@ impl DataplaneBackend for Srv6UsidBackend {
         DataplaneKind::Srv6Usid
     }
     fn max_hops(&self) -> usize {
-        5
+        5 // Stays 5 until PR 12 A6 negotiates LSA_CAP_MULTI_CONTAINER and usid_max_containers = 2.
     }
-    fn real_overhead(&self, _hops: usize) -> u16 {
-        40
+    fn real_overhead(&self, hops: usize) -> u16 {
+        // Joint Stage 0 S0-9 verified on Linux 6.12 LTS and 7.0:
+        // c=1 -> 40 B (no SRH), c=2 -> 64 B (40 + 8 + 16), c=3 -> 80 B (40 + 8 + 32).
+        let c = usid_container_count(hops) as u16;
+        if c <= 1 {
+            40
+        } else {
+            40 + 8 + 16 * (c - 1)
+        }
     }
-    fn kernel_headroom(&self, _hops: usize) -> u16 {
-        64 // observed in Stage 0 C1: kernel seg6 encap.red single-SID deducts 64 B
+    fn kernel_headroom(&self, hops: usize) -> u16 {
+        // Joint Stage 0 S0-9 verified on Linux 6.12 LTS and 7.0 (`seg6_lwt_headroom`):
+        // 40 + 8 + 16*c -> c=1: 64 B, c=2: 80 B, c=3: 96 B.
+        let c = usid_container_count(hops) as u16;
+        40 + 8 + 16 * c
     }
     fn compile(
         &self,
@@ -501,6 +586,79 @@ mod tests {
     fn usid_rejects_more_than_5_hops() {
         let hops: Vec<NodeId> = (1..=6).map(|i| NodeId::new(i).unwrap()).collect();
         assert!(encode_usid_carrier("fd7e:7e00", &hops, 0xd010).is_err());
+    }
+
+    #[test]
+    fn max_hops_still_5() {
+        assert_eq!(Srv6UsidBackend.max_hops(), 5);
+    }
+
+    #[test]
+    fn container_overhead_40_64_80() {
+        for h in 1..=5 {
+            assert_eq!(usid_container_count(h), 1);
+            assert_eq!(Srv6UsidBackend.real_overhead(h), 40);
+        }
+        for h in 6..=11 {
+            assert_eq!(usid_container_count(h), 2);
+            assert_eq!(Srv6UsidBackend.real_overhead(h), 64);
+        }
+        for h in 12..=17 {
+            assert_eq!(usid_container_count(h), 3);
+            assert_eq!(Srv6UsidBackend.real_overhead(h), 80);
+        }
+    }
+
+    #[test]
+    fn headroom_64_80_96_stage0_verified() {
+        // Empirically verified in Joint Stage 0 S0-9 on Linux 6.12.117 LTS and 7.0.14.
+        for h in 1..=5 {
+            assert_eq!(Srv6UsidBackend.kernel_headroom(h), 64);
+        }
+        for h in 6..=11 {
+            assert_eq!(Srv6UsidBackend.kernel_headroom(h), 80);
+        }
+        for h in 12..=17 {
+            assert_eq!(Srv6UsidBackend.kernel_headroom(h), 96);
+        }
+    }
+
+    #[test]
+    fn encode_usid_carriers_multi_container_keeps_egress_func_together() {
+        // 1..=5 hops match single-carrier encoder bit-for-bit.
+        let h5: Vec<NodeId> = (2..=6).map(|i| NodeId::new(i).unwrap()).collect();
+        assert_eq!(
+            encode_usid_carriers("fd7e:7e00", &h5, 0xd010).unwrap(),
+            vec![encode_usid_carrier("fd7e:7e00", &h5, 0xd010).unwrap()]
+        );
+
+        // 6 hops: Container 0 gets 5 transit nodes, Container 1 gets [egress=7, 0xd010] together!
+        let h6: Vec<NodeId> = (2..=7).map(|i| NodeId::new(i).unwrap()).collect();
+        let c6 = encode_usid_carriers("fd7e:7e00", &h6, 0xd010).unwrap();
+        assert_eq!(c6.len(), 2);
+        assert_eq!(c6[0], "fd7e:7e00:2:3:4:5:6:0".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(c6[1], "fd7e:7e00:7:d010::".parse::<Ipv6Addr>().unwrap());
+
+        // 11 hops: Container 0 gets 6 transit nodes, Container 1 gets 4 transit + egress + func.
+        let h11: Vec<NodeId> = (2..=12).map(|i| NodeId::new(i).unwrap()).collect();
+        let c11 = encode_usid_carriers("fd7e:7e00", &h11, 0xd010).unwrap();
+        assert_eq!(c11.len(), 2);
+        assert_eq!(c11[0], "fd7e:7e00:2:3:4:5:6:7".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(c11[1], "fd7e:7e00:8:9:a:b:c:d010".parse::<Ipv6Addr>().unwrap());
+
+        // 12 hops: Container 0 gets 6, Container 1 gets 5, Container 2 gets [egress=13, 0xd010].
+        let h12: Vec<NodeId> = (2..=13).map(|i| NodeId::new(i).unwrap()).collect();
+        let c12 = encode_usid_carriers("fd7e:7e00", &h12, 0xd010).unwrap();
+        assert_eq!(c12.len(), 3);
+        assert_eq!(c12[0], "fd7e:7e00:2:3:4:5:6:7".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(c12[1], "fd7e:7e00:8:9:a:b:c:0".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(c12[2], "fd7e:7e00:d:d010::".parse::<Ipv6Addr>().unwrap());
+
+        // 17 hops max; 18 hops rejected.
+        let h17: Vec<NodeId> = (2..=18).map(|i| NodeId::new(i).unwrap()).collect();
+        assert_eq!(encode_usid_carriers("fd7e:7e00", &h17, 0xd010).unwrap().len(), 3);
+        let h18: Vec<NodeId> = (2..=19).map(|i| NodeId::new(i).unwrap()).collect();
+        assert!(encode_usid_carriers("fd7e:7e00", &h18, 0xd010).is_err());
     }
 
     #[test]

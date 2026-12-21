@@ -1,0 +1,46 @@
+# Frozen L2 Carrier Map ABI v1 (`te_l2_abi_v1.h`)
+
+This document freezes the BPF map key and value ABI shared between `veerd` (userspace control plane, [`crates/veer-ebpf/src/l2_abi.rs`](../crates/veer-ebpf/src/l2_abi.rs)) and the upcoming `v0.7.0` TCX ingress L2 pseudowire encapsulator (`ebpf/te_l2_pw.bpf.c`, [`ebpf/include/te_l2_abi_v1.h`](../ebpf/include/te_l2_abi_v1.h)).
+
+> **Status in `v0.6.0`:** ABI header and Rust structs are frozen and verified in CI (`eBPF Bytecode` C `_Static_assert`s and Rust `const` `size_of`/`offset_of!` assertions). No `te_l2_pw.bpf.o` program or BPF map is compiled or loaded in `v0.6.0`.
+
+---
+
+## 1. Map Specification (for `v0.7.0`)
+
+- **Map type:** `BPF_MAP_TYPE_HASH`
+- **Flags:** preallocated (default kernel hash behavior, zero runtime allocation on packet path)
+- **`max_entries`:** `2048` (`TE_L2_MAP_MAX_ENTRIES`, aligned to the `1,792` `End.DX2` function slots in `0xF800..=0xFEFF` from `crates/veer-common/src/sid_space.rs`)
+- **Estimated kernel memory:** `~152 B` per entry including `htab_elem` overhead (`~311 KiB` total)
+
+---
+
+## 2. Struct Layouts (Verified on Both C and Rust)
+
+### Key: `struct te_l2_pw_key_v1` (`8 B`, align `4`)
+
+| Offset | Size | Field | Description |
+| :--- | :---: | :--- | :--- |
+| `0` | 4 B | `ifindex` (`__u32`) | Customer Attachment Circuit (AC) interface index inside target `netns` |
+| `4` | 2 B | `vlan` (`__u16`) | Outer 802.1Q VLAN ID (`1..=4094`), or `0` for port-based E-Line |
+| `6` | 2 B | `pad` (`__u16`) | Reserved; must be `0` |
+
+### Value: `struct te_l2_pw_v1` (`80 B`, align `4`)
+
+| Offset | Size | Field | Description |
+| :--- | :---: | :--- | :--- |
+| `0` | 4 B | `abi_version` (`__u32`) | Must equal `TE_L2_ABI_VERSION` (`1`) |
+| `4` | 2 B | `flags` (`__u16`) | Bit 0 `vlan_strip`, Bit 1 `counters`, Bit 2 `flex_carrier` |
+| `6` | 1 B | `n_segs` (`__u8`) | Number of NEXT-C-SID containers (`1..=3`) |
+| `7` | 1 B | `color` (`__u8`) | Steering TE Color (`10`, `20`, `30`) or Flex-Algo ID (`128..=255`) |
+| `8` | 2 B | `hdr_len` (`__u16`) | Constant `bpf_skb_change_head` / `bpf_skb_store_bytes` length: `54` (`n=1`), `78` (`n=2`), `94` (`n=3`) = `Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]` |
+| `10` | 2 B | `max_frame` (`__u16`) | Maximum customer Ethernet frame length (`min_verified_mtu - S`), enforced in-program via `TC_ACT_SHOT` (customer endpoints never see outer IPv6 PTB) |
+| `12` | 4 B | `oif_ifindex` (`__u32`) | `bpf_redirect` target `sr0` interface index |
+| `16` | 16 B | `src6` (`__u8[16]`) | Outer IPv6 source address (`sr tunsrc`) |
+| `32` | 48 B | `segs[3][16]` (`__u8[3][16]`) | `segs[0]` = outer IPv6 DA container; `segs[1..n_segs-1]` = reduced SRH containers |
+
+---
+
+## 3. Kernel Verification Provenance
+
+All 3 constant-length `bpf_skb_change_head` + `bpf_skb_store_bytes` branches (`54 / 78 / 94 B`), GSO/GRO super-packet handling (`skb->gso_segs > 1`), in-program `max_frame` drops, 2-container `End` next-csid SRH shift into `End.DX2` (`SL = 0`), nested TI-LFA decap into Flex `End.DX2`, and `seg6_lwt_headroom` (`64 / 80 / 96 B`) + wire `real_overhead` (`40 / 64 / 80 B`) were verified end-to-end on real Linux `6.12.117 LTS` and `7.0.14` kernels in Joint Stage 0 (`bench/stage0/results/v0.6.0/`).
