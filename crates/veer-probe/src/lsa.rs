@@ -171,10 +171,19 @@ impl LsaDb {
                 }
                 bitmap = seen_bm;
             } else {
-                // Strictly newer version: drop stale trailing fragments from older count.
+                // Strictly newer version: drop stale trailing fragments in O(frags) (Opus W3 P2-1/N5).
                 let origin = lsa.origin;
-                self.by_origin_frag
-                    .retain(|&(o, idx), _| o != origin || idx < fcnt);
+                let stale_keys: Vec<(NodeId, u8)> = self
+                    .by_origin_frag
+                    .range((origin, fcnt)..=(origin, u8::MAX))
+                    .map(|(&k, _)| k)
+                    .collect();
+                if !stale_keys.is_empty() {
+                    for k in stale_keys {
+                        self.by_origin_frag.remove(&k);
+                    }
+                    self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+                }
             }
         } else if self.highest_seen_epoch.len() >= self.max_origins
             && !self.try_evict_one_dead_origin(now_raw_ns)

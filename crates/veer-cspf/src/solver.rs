@@ -33,8 +33,9 @@ pub struct WidestResult {
 /// H11: Compact 16-byte label for 2-label non-backtracking hop-bounded DP.
 /// Maintaining two labels per `(k, node)` with distinct immediate predecessors forbids
 /// immediate 2-cycle bounces (`u -> v -> u`), making hop-bounded DP exact whenever all
-/// negative cycles are 2-cycles (sub-ms intra-region noise) while guaranteeing a simple path
-/// is always extracted whenever one exists within `max_hops`.
+/// negative cycles are 2-cycles (sub-ms intra-region noise) and guaranteeing minimum-hop simple
+/// path extraction whenever all negative cycles have length 2 (any undetected longer negative
+/// cycle falls back safely via `max_loss = 1.0` / emergency unit-cost search).
 #[derive(Debug, Clone, Copy)]
 struct DpLabel {
     dist: f64,

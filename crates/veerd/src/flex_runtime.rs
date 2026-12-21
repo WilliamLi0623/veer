@@ -575,7 +575,8 @@ impl FlexAlgoRuntime {
         push(&mut h, &mut buf, &mut pos, &[0xfc]);
 
         // Chunk-buffered live edge set (and unquantized loss/RTT only when needed by metric or RTT fallback).
-        let hash_unquant_rtt = include_rtt_fallback || fa.metric != FlexMetricKind::QuantizedBaselineDelay;
+        // Opus W3 P2-7: LogLoss never reads `rtt_ms` unless `include_rtt_fallback == true`.
+        let hash_unquant_rtt = include_rtt_fallback;
         let hash_loss = fa.metric == FlexMetricKind::LogLoss;
         let has_down = !down_peers.is_empty();
         for (&ek, obs) in observations {
@@ -664,6 +665,10 @@ impl FlexAlgoRuntime {
             let input =
                 self.build_flex_graph_input(cfg, lsa_db, observations, indep_rtts, down_peers, fa);
             let Some(table) = compute_flex_algo_table_for_node(fa, &input, Some(me)) else {
+                // Opus W3 P2-2: Clear stale table and repairs so a later `on_neighbor_down`
+                // cannot freeze an obsolete topology into `PlrHoldState`.
+                self.tables.remove(&fa.algo);
+                self.repairs.retain(|&(a, _, _), _| a != fa.algo);
                 let snap = FlexAlgoStatusSnapshot {
                     algo: fa.algo,
                     table_id: fa.table_id,

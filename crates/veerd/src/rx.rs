@@ -49,6 +49,9 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) last_sent_entries: &'a [veer_common::EdgeLsaEntry],
     pub(crate) incoming: &'a mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
+    pub(crate) silent_since_ns: &'a mut BTreeMap<NodeId, i64>,
+    pub(crate) plr_notified_silent: &'a mut BTreeSet<NodeId>,
+    pub(crate) long_silent_thr_ns: i64,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
     pub(crate) down_tx_ifaces: &'a BTreeSet<(NodeId, TransportId)>,
     pub(crate) active_outbound: &'a BTreeMap<NodeId, TransportId>,
@@ -190,6 +193,8 @@ pub(crate) async fn handle_rx_frame(
                         mst.reset_search_on_recovery();
                     }
                     ctx.silent_down_peers.remove(&p.src);
+                    ctx.silent_since_ns.remove(&p.src);
+                    ctx.plr_notified_silent.remove(&p.src);
                 }
                 let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
                 if from_tx == ref_tx && st.check_fast_attack() {
@@ -269,14 +274,14 @@ pub(crate) async fn handle_rx_frame(
                     if has_delay_jump {
                         *ctx.urgent_delay_lsa_rx = true;
                     }
-                    if urgent_lsa {
-                        ctx.relay_view.apply_origin(
-                            ctx.cfg.probe.node_id,
-                            lsa.origin,
-                            ctx.last_sent_entries,
-                            ctx.lsa_db,
-                        );
-                    }
+                    // H9 + Opus W3 P1-1/P2-8: Update RelayView incrementally on EVERY accepted
+                    // EdgeLsa so `last_lsa_gen` never skips non-urgent origins and sec_tick skips O(N^2) rebuilds.
+                    ctx.relay_view.apply_origin(
+                        ctx.cfg.probe.node_id,
+                        lsa.origin,
+                        ctx.last_sent_entries,
+                        ctx.lsa_db,
+                    );
                     let mut fwd = data;
                     if decrement_lsa_ttl_in_place(&mut fwd).is_some() {
                         let class = if urgent_lsa {
@@ -302,18 +307,29 @@ pub(crate) async fn handle_rx_frame(
                 // remote probe-timeout `LSA_FLAG_LINK_DOWN` for `(my_id -> origin)` (carrier
                 // `LSA_FLAG_IFACE_DOWN` still fails over immediately).
                 let my_id = ctx.cfg.probe.node_id;
+                let hard_down = crate::compute::collect_hard_down_peers(
+                    my_id,
+                    &ctx.cfg.probe.adjacencies,
+                    ctx.lsa_db,
+                    ctx.prev_down_peers,
+                    ctx.silent_since_ns,
+                    rx_ns,
+                    ctx.long_silent_thr_ns,
+                );
                 let mut down_edges = BTreeSet::new();
                 for e in &lsa.entries {
                     if (e.flags & LSA_FLAG_LINK_DOWN) != 0 {
                         let is_local_probe_timeout =
                             e.peer_id == my_id && (e.flags & LSA_FLAG_IFACE_DOWN) == 0;
                         let suppress = is_local_probe_timeout
+                            && !hard_down.contains(&lsa.origin)
                             && crate::compute::detect_local_uplink_congestion_live(
                                 my_id,
                                 &ctx.cfg.probe.adjacencies,
                                 ctx.lsa_db,
                                 ctx.incoming,
-                                ctx.prev_down_peers,
+                                |pid| ctx.tx_tracker.active_ref_tx(pid),
+                                &hard_down,
                                 ctx.silent_down_peers,
                                 Some(lsa.origin),
                             );

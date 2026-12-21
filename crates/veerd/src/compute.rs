@@ -123,50 +123,82 @@ pub(crate) struct ComputeResp {
 const UPLINK_CONGESTION_LOSS_THR: f64 = 0.05;
 
 /// Computes effective CSPF edge loss from short (100-pkt / ~10 s) and long (1000-pkt / ~100 s)
-/// loss windows: `min(loss_long, 2 * loss_short)`.
+/// loss windows: `min(loss_long, 2 * loss_short + 0.005)`.
 ///
-/// Steady loss (`loss_short ≈ loss_long`) passes through unchanged (`loss_long`), single-packet
-/// glitches stay damped by `loss_long`, and brief uplink saturation bursts clear within ~10 s
-/// once `loss_short` drops instead of poisoning the 100 s long window.
+/// - Steady loss (`>= 3%`) stays pruned even when a 100-pkt short window fluctuates down to 1 drop
+///   (`2 * 0.01 + 0.005 = 0.025 > 0.02`), eliminating the 19.5% binomial low-bias flap (Opus W3 P2-5).
+/// - Single-packet glitches stay damped by `loss_long`.
+/// - Brief uplink saturation bursts clear within ~10 s once `loss_short` drops to `0%`
+///   (`min(0.04, 0.005) = 0.005 <= 0.02`) instead of poisoning the 100 s long window.
+/// - Non-finite `loss_short` safely falls back to `loss_long` (never hides real loss).
 #[inline]
 pub(crate) fn effective_cspf_loss(loss_short: f64, loss_long: f64) -> f64 {
-    let ls = if loss_short.is_finite() {
-        loss_short.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let ll = if loss_long.is_finite() {
         loss_long.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    ll.min(ls * 2.0)
+    if !loss_short.is_finite() {
+        return ll;
+    }
+    let ls = loss_short.clamp(0.0, 1.0);
+    ll.min(ls * 2.0 + 0.005)
+}
+
+/// Builds the authoritative hard-down peer set (`local_admin_down ∪ remote_iface_down ∪ long_silent`).
+/// Peers in this set are NEVER unmasked by the local uplink congestion guard and NEVER counted
+/// toward `total_admin_up` (fixes Opus W3 P1-2 & P1-3).
+pub(crate) fn collect_hard_down_peers(
+    my_id: NodeId,
+    adjs: &[veer_common::AdjConfig],
+    lsa_db: &veer_probe::lsa::LsaDb,
+    local_admin_down: &BTreeSet<NodeId>,
+    silent_since_ns: &BTreeMap<NodeId, i64>,
+    now_ns: i64,
+    long_silent_thr_ns: i64,
+) -> BTreeSet<NodeId> {
+    let mut hard = local_admin_down.clone();
+    for adj in adjs {
+        let pid = adj.peer_id;
+        if lsa_db
+            .latest_entry(pid, my_id)
+            .is_some_and(|e| (e.flags & veer_common::LSA_FLAG_IFACE_DOWN) != 0)
+        {
+            hard.insert(pid);
+        }
+    }
+    for (&pid, &since) in silent_since_ns {
+        if now_ns.saturating_sub(since) >= long_silent_thr_ns {
+            hard.insert(pid);
+        }
+    }
+    hard
 }
 
 /// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
 /// (BEFORE `solve_gauge_warm_at` filters out `link_down` pairs):
-/// returns `true` when at least 3 admin-up local peers exist and at least 2 of them
-/// (covering `>= 50%` of admin-up local peers) simultaneously show `silent_down`, `link_down`,
-/// or `loss_short >= 5%` on their local outgoing or incoming adjacency observation.
+/// returns `true` when at least 3 non-hard-down local peers exist, at least 2 of them
+/// (covering `>= 50%`) simultaneously show `silent_down`, `link_down`, or `loss_short >= 5%`,
+/// AND at least 1 of those peers is alive-and-lossy (`!silent_down && !link_down && loss_short >= 5%`).
 ///
-/// Single-link failures (`congested == 1`), small 2-peer topologies (`total_admin_up < 3`), and
-/// explicit interface/carrier `admin_down` events never trigger this guard.
+/// Single-link failures, small 2-peer topologies, local/remote carrier `IFACE_DOWN` (`hard_down`),
+/// long-dead peers (`hard_down`), and simultaneous dark crashes (`alive_lossy == 0`) never trigger.
 pub(crate) fn detect_local_uplink_congestion_obs(
     observations: &BTreeMap<EdgeKey, DirectedObservation>,
     my_id: NodeId,
-    admin_down: &BTreeSet<NodeId>,
+    hard_down: &BTreeSet<NodeId>,
     silent_down: &BTreeSet<NodeId>,
 ) -> bool {
     let mut local_peers: BTreeSet<NodeId> = BTreeSet::new();
     for &k in observations.keys() {
-        if k.src == my_id && k.dst != my_id && !admin_down.contains(&k.dst) {
+        if k.src == my_id && k.dst != my_id && !hard_down.contains(&k.dst) {
             local_peers.insert(k.dst);
-        } else if k.dst == my_id && k.src != my_id && !admin_down.contains(&k.src) {
+        } else if k.dst == my_id && k.src != my_id && !hard_down.contains(&k.src) {
             local_peers.insert(k.src);
         }
     }
     for &pid in silent_down {
-        if pid != my_id && !admin_down.contains(&pid) {
+        if pid != my_id && !hard_down.contains(&pid) {
             local_peers.insert(pid);
         }
     }
@@ -175,32 +207,38 @@ pub(crate) fn detect_local_uplink_congestion_obs(
         return false;
     }
     let mut congested = 0usize;
+    let mut alive_lossy = 0usize;
     for pid in local_peers {
-        let out_cong = observations
-            .get(&EdgeKey::new(my_id, pid))
-            .is_some_and(|o| o.link_down || o.loss_short >= UPLINK_CONGESTION_LOSS_THR);
-        let in_cong = observations
-            .get(&EdgeKey::new(pid, my_id))
-            .is_some_and(|o| o.link_down || o.loss_short >= UPLINK_CONGESTION_LOSS_THR);
-        if silent_down.contains(&pid) || out_cong || in_cong {
+        let out_obs = observations.get(&EdgeKey::new(my_id, pid));
+        let in_obs = observations.get(&EdgeKey::new(pid, my_id));
+        let is_silent = silent_down.contains(&pid);
+        let any_down = is_silent
+            || out_obs.is_some_and(|o| o.link_down)
+            || in_obs.is_some_and(|o| o.link_down);
+        let any_lossy = out_obs.is_some_and(|o| o.loss_short >= UPLINK_CONGESTION_LOSS_THR)
+            || in_obs.is_some_and(|o| o.loss_short >= UPLINK_CONGESTION_LOSS_THR);
+        if any_down || any_lossy {
             congested += 1;
+            if !any_down && any_lossy {
+                alive_lossy += 1;
+            }
         }
     }
-    congested >= 2 && congested.saturating_mul(2) >= total_admin_up
+    congested >= 2 && alive_lossy >= 1 && congested.saturating_mul(2) >= total_admin_up
 }
 
-/// Clears transient probe-timeout `link_down` flags on non-`admin_down` local edges when
+/// Clears transient probe-timeout `link_down` flags on non-`hard_down` local edges when
 /// shared-fate local uplink congestion is active so `solve_gauge_warm_at` does not drop
 /// otherwise live local pairs before CSPF graph construction.
 pub(crate) fn mask_local_congestion_down_obs(
     observations: &BTreeMap<EdgeKey, DirectedObservation>,
     my_id: NodeId,
-    admin_down: &BTreeSet<NodeId>,
+    hard_down: &BTreeSet<NodeId>,
 ) -> BTreeMap<EdgeKey, DirectedObservation> {
     let mut masked = observations.clone();
     for (&k, obs) in &mut masked {
-        if (k.src == my_id && !admin_down.contains(&k.dst))
-            || (k.dst == my_id && !admin_down.contains(&k.src))
+        if (k.src == my_id && !hard_down.contains(&k.dst))
+            || (k.dst == my_id && !hard_down.contains(&k.src))
         {
             obs.link_down = false;
         }
@@ -210,43 +248,47 @@ pub(crate) fn mask_local_congestion_down_obs(
 
 /// Live zero-lag shared-fate local uplink congestion detector used on `probe_tick` and urgent
 /// `EdgeLsa` RX (`rx.rs`), inspecting live `LsaDb` short-window loss / `LINK_DOWN` reports for
-/// `(my_id -> peer)` and live `IncomingEdgeStats` for `(peer -> my_id)`.
+/// `(my_id -> peer)` and ONLY the reference transport `ref_tx_of(peer)` in `IncomingEdgeStats`
+/// (Opus W3 P1-2, P1-3, P2-9).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_local_uplink_congestion_live(
     my_id: NodeId,
     adjs: &[veer_common::AdjConfig],
     lsa_db: &veer_probe::lsa::LsaDb,
     incoming: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::stats::IncomingEdgeStats>,
-    admin_down: &BTreeSet<NodeId>,
+    ref_tx_of: impl Fn(NodeId) -> veer_common::TransportId,
+    hard_down: &BTreeSet<NodeId>,
     silent_down: &BTreeSet<NodeId>,
     extra_congested_peer: Option<NodeId>,
 ) -> bool {
     const LOSS_SHORT_PPM_THR: u32 = 50_000; // 5%
     let mut total_admin_up = 0usize;
     let mut congested = 0usize;
+    let mut alive_lossy = 0usize;
     for adj in adjs {
         let pid = adj.peer_id;
-        if admin_down.contains(&pid) {
+        if hard_down.contains(&pid) {
             continue;
         }
         total_admin_up += 1;
-        let remote_out_cong = lsa_db.latest_entry(pid, my_id).is_some_and(|e| {
-            (e.flags & veer_common::LSA_FLAG_LINK_DOWN) != 0
-                || e.loss_short_ppm >= LOSS_SHORT_PPM_THR
-        });
-        let local_in_cong = adj.resolved_transports().iter().any(|t| {
-            incoming
-                .get(&(pid, t.id))
-                .is_some_and(|st| st.link_down || st.loss_short() >= UPLINK_CONGESTION_LOSS_THR)
-        });
-        if silent_down.contains(&pid)
-            || extra_congested_peer == Some(pid)
-            || remote_out_cong
-            || local_in_cong
-        {
+        let remote_entry = lsa_db.latest_entry(pid, my_id);
+        let remote_down =
+            remote_entry.is_some_and(|e| (e.flags & veer_common::LSA_FLAG_LINK_DOWN) != 0);
+        let remote_lossy = remote_entry.is_some_and(|e| e.loss_short_ppm >= LOSS_SHORT_PPM_THR);
+        let ref_st = incoming.get(&(pid, ref_tx_of(pid)));
+        let local_down = ref_st.is_some_and(|st| st.link_down);
+        let local_lossy = ref_st.is_some_and(|st| st.loss_short() >= UPLINK_CONGESTION_LOSS_THR);
+        let any_down =
+            silent_down.contains(&pid) || extra_congested_peer == Some(pid) || remote_down || local_down;
+        let any_lossy = remote_lossy || local_lossy;
+        if any_down || any_lossy {
             congested += 1;
+            if !any_down && any_lossy {
+                alive_lossy += 1;
+            }
         }
     }
-    total_admin_up >= 3 && congested >= 2 && congested.saturating_mul(2) >= total_admin_up
+    total_admin_up >= 3 && congested >= 2 && alive_lossy >= 1 && congested.saturating_mul(2) >= total_admin_up
 }
 
 /// Shared CSPF graph builder used by both offloaded (`veer-compute`) and inline paths (H5).
@@ -1057,14 +1099,17 @@ mod tests {
 
     #[test]
     fn burst_loss_recovers_fast_while_steady_loss_stays_pruned() {
-        // Steady 3% loss (loss_short == loss_long == 0.03) stays > 2% threshold.
+        // Steady 3% loss stays > 2% threshold, including when 100-pkt short window fluctuates to 1% (Opus W3 P2-5).
         assert!((effective_cspf_loss(0.03, 0.03) - 0.03).abs() < 1e-9);
+        assert!((effective_cspf_loss(0.01, 0.03) - 0.025).abs() < 1e-9);
         // Single-packet glitch (1% short, 0.1% long) remains damped by long window.
         assert!((effective_cspf_loss(0.01, 0.001) - 0.001).abs() < 1e-9);
         // Post-burst recovery: long window still poisoned at 3.4% (100 s), but short window cleared
-        // to 0.5% (~10 s) -> effective loss drops to 1.0% (<= 2.0%), restoring optimal path immediately.
-        assert!((effective_cspf_loss(0.005, 0.034) - 0.010).abs() < 1e-9);
-        assert!((effective_cspf_loss(0.0, 0.040) - 0.0).abs() < 1e-9);
+        // to 0.5% / 0.0% (~10 s) -> effective loss drops to 1.5% / 0.5% (<= 2.0%), restoring optimal path.
+        assert!((effective_cspf_loss(0.005, 0.034) - 0.015).abs() < 1e-9);
+        assert!((effective_cspf_loss(0.0, 0.040) - 0.005).abs() < 1e-9);
+        // Non-finite loss_short must never hide real loss_long.
+        assert!((effective_cspf_loss(f64::NAN, 0.05) - 0.05).abs() < 1e-9);
     }
 
     #[test]
@@ -1177,6 +1222,7 @@ mod tests {
                 &adjs,
                 &lsa_db,
                 &BTreeMap::new(),
+                |_| veer_common::TransportId::PRIMARY,
                 &BTreeSet::new(),
                 &BTreeSet::new(),
                 Some(n2),
@@ -1191,12 +1237,88 @@ mod tests {
                 &adjs,
                 &clean_db,
                 &BTreeMap::new(),
+                |_| veer_common::TransportId::PRIMARY,
                 &BTreeSet::new(),
                 &BTreeSet::from([n2]),
                 Some(n2),
             ),
             "live guard must not suppress single-link failure"
         );
+        // Opus W3 P1-2 + P1-3: 3 peers (n2, n3, n5). Peer n2 reports remote LSA_FLAG_IFACE_DOWN
+        // and stops probes; peer n3 has 6% loss. Remote IFACE_DOWN MUST land in hard_down, so
+        // congestion guard MUST NOT fire and n2 MUST remain pruned.
+        let mut lsa_ifdown = veer_probe::lsa::LsaDb::new(10);
+        let mut e2 = mk_lsa_entry(1);
+        e2.flags = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+        lsa_ifdown.accept(
+            veer_common::EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                caps: 0,
+                frag_idx: 0,
+                frag_cnt: 1,
+                entries: vec![e2],
+            },
+            1_000_000_000,
+        );
+        let adjs3 = vec![mk_adj(2), mk_adj(3), mk_adj(5)];
+        let hard_down = collect_hard_down_peers(
+            n1,
+            &adjs3,
+            &lsa_ifdown,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1_000_000_000,
+            2_000_000_000,
+        );
+        assert!(hard_down.contains(&n2), "remote LSA_FLAG_IFACE_DOWN must be in hard_down");
+        let mut obs3 = BTreeMap::new();
+        obs3.insert(EdgeKey::new(n1, n2), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs3.insert(EdgeKey::new(n2, n1), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs3.insert(EdgeKey::new(n1, n3), mk_o(30, 1000.0, 0.06, 0.06, false));
+        obs3.insert(EdgeKey::new(n3, n1), mk_o(30, 1000.0, 0.0, 0.0, false));
+        obs3.insert(EdgeKey::new(n1, n5), mk_o(30, 1000.0, 0.0, 0.0, false));
+        obs3.insert(EdgeKey::new(n5, n1), mk_o(30, 1000.0, 0.0, 0.0, false));
+        assert!(
+            !detect_local_uplink_congestion_obs(&obs3, n1, &hard_down, &BTreeSet::from([n2])),
+            "1 remote IFACE_DOWN + 1 lossy peer must NOT trigger uplink congestion"
+        );
+        let masked_check = mask_local_congestion_down_obs(&obs3, n1, &hard_down);
+        assert!(masked_check[&EdgeKey::new(n1, n2)].link_down, "remote IFACE_DOWN edge must stay link_down");
+
+        // Opus W3 P1-3: Two simultaneous completely dark peer crashes (alive_lossy == 0) must NOT suppress failover.
+        let mut obs_dark = BTreeMap::new();
+        obs_dark.insert(EdgeKey::new(n1, n2), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs_dark.insert(EdgeKey::new(n2, n1), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs_dark.insert(EdgeKey::new(n1, n3), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs_dark.insert(EdgeKey::new(n3, n1), mk_o(30, 1000.0, 0.0, 0.0, true));
+        obs_dark.insert(EdgeKey::new(n1, n5), mk_o(30, 1000.0, 0.0, 0.0, false));
+        obs_dark.insert(EdgeKey::new(n5, n1), mk_o(30, 1000.0, 0.0, 0.0, false));
+        assert!(
+            !detect_local_uplink_congestion_obs(
+                &obs_dark,
+                n1,
+                &BTreeSet::new(),
+                &BTreeSet::from([n2, n3]),
+            ),
+            "simultaneous dark crashes with 0 alive-lossy peers must NOT suppress failover"
+        );
+
+        // Opus W3 P1-3: Long-silent dead peer (>= 2s) lands in hard_down and is excluded from total_admin_up.
+        let mut silent_since = BTreeMap::new();
+        silent_since.insert(n2, 1_000_000_000i64);
+        let hard_long = collect_hard_down_peers(
+            n1,
+            &adjs3,
+            &clean_db,
+            &BTreeSet::new(),
+            &silent_since,
+            4_000_000_000,
+            2_000_000_000,
+        );
+        assert!(hard_long.contains(&n2), "peer silent >= 2s must be promoted to hard_down");
 
         // 2) Admin/carrier down on 1->2 MUST still prune 1->2 even if other links are congested.
         let resp_admin = run_compute_job(

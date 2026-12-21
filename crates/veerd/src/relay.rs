@@ -215,7 +215,7 @@ impl RelayView {
     /// Rewrites column `origin` (`* -> origin`) and `origin`'s `IFACE_DOWN` reverse cells
     /// (`origin -> *`) in O(N), falling back to full [`Self::rebuild`] when the node set grows,
     /// `origin`'s boot epoch changed (affecting `classify_entry_health` on other columns), or
-    /// `lsa_db` mutated outside this origin.
+    /// `lsa_db.gen()` jumped by more than 1 since the last synced view (Opus W3 P1-1).
     pub(crate) fn apply_origin(
         &mut self,
         me: NodeId,
@@ -223,7 +223,11 @@ impl RelayView {
         last_sent_entries: &[EdgeLsaEntry],
         lsa_db: &LsaDb,
     ) {
-        if origin == me || !self.initialized || self.nodes.is_empty() {
+        if origin == me
+            || !self.initialized
+            || self.nodes.is_empty()
+            || lsa_db.gen() != self.last_lsa_gen.wrapping_add(1)
+        {
             self.rebuild(me, last_sent_entries, lsa_db);
             return;
         }
@@ -1049,6 +1053,7 @@ mod tests {
         };
 
         let mut now_ns: i64 = 1_000_000_000;
+        let mut view_synced = true;
         for step in 0..400u64 {
             now_ns += 500_000_000;
             let op = next() % 10;
@@ -1092,7 +1097,16 @@ mod tests {
                     entries,
                 };
                 if lsa_db.accept(pkt, now_ns) {
-                    inc_view.apply_origin(me, origin, &local_entries, &lsa_db);
+                    // Opus W3 P1-1 regression check: every 7th accept skips calling `apply_origin`
+                    // immediately (simulating a missed/unapplied mutation), then the next `apply_origin`
+                    // or `rebuild_if_changed` MUST detect the gen gap and resync without drifting!
+                    if step % 7 != 3 {
+                        inc_view.apply_origin(me, origin, &local_entries, &lsa_db);
+                        view_synced = true;
+                    } else {
+                        view_synced = false;
+                        continue;
+                    }
                 }
             } else if op == 7 {
                 // Expire + evict_silent + generation-guarded rebuild_if_changed.
@@ -1100,9 +1114,10 @@ mod tests {
                 lsa_db.expire(now_ns);
                 let _ = lsa_db.evict_silent(now_ns);
                 let rebuilt = inc_view.rebuild_if_changed(me, &local_entries, &lsa_db);
-                if lsa_db.gen() == gen_before {
+                if view_synced && lsa_db.gen() == gen_before {
                     assert!(!rebuilt, "step {step}: unchanged gen must skip rebuild");
                 }
+                view_synced = true;
             } else {
                 // Mutate local_entries (including IFACE_DOWN toggle) and rebuild_if_changed.
                 let idx = (next() as usize) % local_entries.len();
@@ -1112,6 +1127,7 @@ mod tests {
                     0
                 };
                 assert!(inc_view.rebuild_if_changed(me, &local_entries, &lsa_db));
+                view_synced = true;
                 assert!(
                     !inc_view.rebuild_if_changed(me, &local_entries, &lsa_db),
                     "second call without mutation must be a no-op"
