@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "release": "v0.6.0",
+  "host_tag": "cloud-x86-k6.12",
+  "kernel_release": "6.12.117+deb13-cloud-amd64",
+  "arch": "x86_64",
+  "root_netns_byte_identical": true,
+  "all_pass": true,
+  "passed": 9,
+  "total": 9,
+  "cases": [
+    {
+      "id": "S0-1",
+      "metrics": {
+        "pe1_stats": {
+          "dropped_max_frame": 0,
+          "encap_err": 0,
+          "gso_pkts": 0,
+          "passed": 5
+        },
+        "pe2_stats": {
+          "dropped_max_frame": 0,
+          "encap_err": 0,
+          "gso_pkts": 0,
+          "passed": 4
+        },
+        "ping_ok": true
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-2",
+      "metrics": {
+        "hdr_54b_ok": true,
+        "hdr_78b_ok": true,
+        "hdr_94b_ok": true,
+        "stats_78b": {
+          "dropped_max_frame": 0,
+          "encap_err": 0,
+          "gso_pkts": 0,
+          "passed": 3
+        },
+        "stats_94b": {
+          "dropped_max_frame": 0,
+          "encap_err": 0,
+          "gso_pkts": 0,
+          "passed": 3
+        }
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-3",
+      "metrics": {
+        "bytes_transferred": 262144,
+        "pe1_stats": {
+          "dropped_max_frame": 0,
+          "encap_err": 0,
+          "gso_pkts": 202,
+          "passed": 413
+        },
+        "sha256_match": true
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-4",
+      "metrics": {
+        "max_frame": 1380,
+        "oversize_1422b_dropped": true,
+        "pe1_stats": {
+          "dropped_max_frame": 3,
+          "encap_err": 0,
+          "gso_pkts": 0,
+          "passed": 3
+        },
+        "small_1342b_pass": true
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-5",
+      "metrics": {
+        "gretap_measured_mtu": 1342,
+        "l2tpv3_ip_measured_mtu": 1342,
+        "srv6_s": 40,
+        "underlay_u": 1420,
+        "vxlan_measured_mtu": 1330
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-6",
+      "metrics": {
+        "l2_2container_srh_sl0_dx2_ok": true,
+        "l3_2container_encap_red_next_csid_ok": true
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-7",
+      "metrics": {
+        "b6_added_overhead_b": 64,
+        "inbound_srh_accepted": true,
+        "l2_encap_plus_b6_overhead_b": 128,
+        "plain_ipv6_rejected": true,
+        "wire_ipv6_len": 168
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-8",
+      "metrics": {
+        "flex_table_id": 1601,
+        "nested_tilfa_dt6_to_dx2_ok": true,
+        "outer_nested_ip6_hits": 2
+      },
+      "status": "PASS"
+    },
+    {
+      "id": "S0-9",
+      "metrics": {
+        "headroom_n1": 64,
+        "headroom_n2": 80,
+        "headroom_n3": 96,
+        "real_overhead_n1": 40,
+        "real_overhead_n2": 64,
+        "real_overhead_n3": 80
+      },
+      "status": "PASS"
+    }
+  ]
+}

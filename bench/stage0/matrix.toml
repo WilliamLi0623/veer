@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Pre-registered Joint Stage 0 kernel verification matrix (v0.6.0 PR 8b / F5).
+#
+# All cases execute inside ephemeral `srv6-lab-l2-*` network namespaces using
+# unassigned route protocol 199. Root network namespace routes, rules, nftables
+# ruleset, and `net.netfilter.nf_hooks_lwtunnel` MUST be byte-identical before
+# and after the run.
+
+[meta]
+version = "0.6.0"
+script = "scripts/lab/stage0-joint.sh"
+route_proto = 199
+netns_prefix = "srv6-lab-l2"
+required_kernels = ["6.12", "7.0"]
+
+[[cases]]
+id = "S0-1"
+name = "end_dx2_decap_to_oif"
+description = "SRv6 NEXT-C-SID transit End + egress End.DX2 decapsulation to customer oif with Ethernet frame delivery"
+gates = ["v0.7-route-c"]
+
+[[cases]]
+id = "S0-2"
+name = "tcx_change_head_constant_store_bytes"
+description = "TCX ingress bpf_skb_change_head + constant-length bpf_skb_store_bytes (54, 78, 94 B) into sr0 and live End.DX2 delivery"
+gates = ["v0.7-route-c"]
+
+[[cases]]
+id = "S0-3"
+name = "tcx_gso_gro_oversize_stream"
+description = "TCP stream across TCX L2 encap + End.DX2 with GSO/GRO enabled and SHA-256 payload verification"
+gates = ["v0.7-route-c"]
+
+[[cases]]
+id = "S0-4"
+name = "tcx_in_program_max_frame_drop"
+description = "In-program max_frame drop (TC_ACT_SHOT) for oversize customer frames while passing in-budget frames"
+gates = ["v0.7-route-c"]
+
+[[cases]]
+id = "S0-5"
+name = "route_b_l2_mtu_arithmetic"
+description = "GRETAP, IP6GRETAP, L2TPv3-IP, and VXLAN over SRv6 uSID L3 policy DF=1 max payload verification against U - S - L"
+gates = ["v0.6-f6-route-b"]
+
+[[cases]]
+id = "S0-6"
+name = "two_container_encap_red_next_csid_srh_dx2"
+description = "2-container encap.red + End next-csid SRH container shift + End.DT4 and End.DX2 decap with SRH segments_left == 0"
+gates = ["v0.6-a6-multi-container", "v0.7-route-c"]
+
+[[cases]]
+id = "S0-7"
+name = "end_b6_encaps_srh_requirement_and_overhead"
+description = "End.B6.Encaps rejects plain IPv6 without inbound SRH and adds full SRH overhead (confirms L2 rejection)"
+gates = ["v0.6-architecture-confirmation"]
+
+[[cases]]
+id = "S0-8"
+name = "tilfa_nested_decap_hits_dx2_in_flex_table"
+description = "Nested TI-LFA outer SRv6 encap decapsulates via End.DT6 into Flex table and hits End.DX2 SID"
+gates = ["v0.7-route-c"]
+
+[[cases]]
+id = "S0-9"
+name = "seg6_lwt_headroom_and_real_overhead_n1_n2_n3"
+description = "Measures exact kernel seg6_lwt_headroom (expected 64/88/104 B) and wire real_overhead (expected 40/64/80 B) for n=1,2,3 containers"
+gates = ["v0.6-f4-constants", "v0.6-a6-multi-container"]

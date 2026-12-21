@@ -67,7 +67,27 @@ The automated T2 CI job runs `--smoke` on every PR to guarantee the harness, `ve
 - **Calibration & gate verifier**: [`bench/scale/analyze.py`](../bench/scale/analyze.py) cross-checks application counters (`te_control_tx_bytes_total + 28 * pkts`) against netdev `tx_bytes - 14 * pkts` (`G2`), calibrates against `veerctl estimate --json` (`G1`), validates graph completeness and zero capacity rejects (`G3`), checks zero RX drops (`G4`), verifies `demand` relay reduction (`G5`), origination rate bounds (`G6`), asymmetric cut delivery & observer convergence (`G7`), RSS/tick budgets (`G8`/`G9`), and real `wireguard.ko` outer byte overhead (`W-N4`).
 - **Archived Linux `7.0.14` evidence**: full sanitized archive (`manifest.json`, `summary.json`, `summary.md`, `estimate.json`, compressed `rss.csv.zst`, `netdev.csv.zst`, and representative `raw/*.prom.zst`) is committed under [`bench/scale/results/v0.5.0/dual-xeon-k7.0/`](../bench/scale/results/v0.5.0/dual-xeon-k7.0/) and summarized in [`docs/benchmarks.md`](benchmarks.md#6-control-plane-scale-v050-archived).
 
-## 5. Disclosed Methodological Limitations
+## 5. Joint Stage 0 Kernel Verification (`S0-1..S0-9`, `v0.6.0`)
+
+Before enabling multi-container SRv6 uSID carriers (`A6`), freezing the L2 carrier map ABI v1 (`F4`), or building `v0.7` Route C L2 forwarding, [`scripts/lab/stage0-joint.sh`](../scripts/lab/stage0-joint.sh) executes the 9 pre-registered kernel cases in [`bench/stage0/matrix.toml`](../bench/stage0/matrix.toml) inside ephemeral `srv6-lab-l2-*` namespaces (`proto 199`) with byte-identical root-netns before/after verification (`expires <N>sec` SLAAC RA countdown normalized).
+
+Both archived runs passed **9/9** (`root_netns_byte_identical = true`):
+- Linux `7.0.14-34-pve` (`x86_64`): [`bench/stage0/results/v0.6.0/dual-xeon-k7.0/summary.md`](../bench/stage0/results/v0.6.0/dual-xeon-k7.0/summary.md)
+- Linux `6.12.117+deb13-cloud-amd64` (`x86_64`): [`bench/stage0/results/v0.6.0/cloud-x86-k6.12/summary.md`](../bench/stage0/results/v0.6.0/cloud-x86-k6.12/summary.md)
+
+| Case | Result (`6.12 LTS` & `7.0`) | Verified Kernel Measurement |
+| :--- | :--- | :--- |
+| **`S0-1`** | **PASS** | Transit `End` next-csid + egress `End.DX2` decapsulates to `oif` with bidirectional L2 Ethernet delivery |
+| **`S0-2`** | **PASS** | TCX ingress `bpf_skb_change_head` + constant-length `bpf_skb_store_bytes` (`54 B` / `78 B` / `94 B`) into `sr0` passes verifier and delivers live `End.DX2` frames |
+| **`S0-3`** | **PASS** | 256 KiB TCP stream with GSO/GRO enabled (`200+` GSO super-packets) completes across TCX L2 encap + `End.DX2` with exact SHA-256 match |
+| **`S0-4`** | **PASS** | In-program `max_frame = 1380 B` passes 1342 B frames and drops 1422 B frames (`TC_ACT_SHOT`, counter verified) |
+| **`S0-5`** | **PASS** | Route B over SRv6 uSID (`U=1420, S=40 -> L3=1380`): `DF=1` max payload matches `GRETAP = 1342 B` (`L=38`), `VXLAN = 1330 B` (`L=50`), `L2TPv3-IP (l2spec none) = 1342 B` (`L=38`) |
+| **`S0-6`** | **PASS** | 2-container `encap.red` + `End` next-csid SRH container shift succeeds for both L3 (`End.DT4`) and L2 (`End.DX2` with SRH `segments_left == 0`), unlocking PR 12 `A6` |
+| **`S0-7`** | **PASS** | `End.B6.Encaps` rejects plain IPv6 without inbound SRH and adds `64 B` (`40 B` IPv6 + `24 B` full SRH; `128 B` combined L2 encap + B6 overhead), confirming L2 rejection |
+| **`S0-8`** | **PASS** | Nested TI-LFA outer SRv6 (`nh=41`) decapsulates via `End.DT6` into Flex table `1601` and hits `End.DX2` |
+| **`S0-9`** | **PASS** | Measured exact `seg6_lwt_headroom(n=1,2,3) = 64 / 80 / 96 B` (`40 + 8 + 16*n`) and wire `real_overhead(n=1,2,3) = 40 / 64 / 80 B` on both kernels |
+
+## 6. Disclosed Methodological Limitations
 
 1. **Shared host clock & CPU in single-host netns tests**: Single-host namespaces share one `CLOCK_MONOTONIC_RAW` and compete for host CPU cores. Both `bench/ab/run.sh` and `scripts/bench-control-plane-scale.sh` test protocol behavior, flooding overhead, and kernel interaction under zero oscillator drift; independent crystal skew, step jumps, and anchor exit are evaluated separately by `veer-clock-harness`, and multi-host WAN soak runs remain necessary for long-duration production validation.
 2. **Shared-bridge inner bytes & WireGuard outer calibration scope**: Scale cells `S-*`, `C-*`, and `P-*` measure inner L3 control-plane bytes over a shared Linux software bridge (`lab0`) and validate outer WireGuard framing (`W_U(L)`) with real `wireguard.ko` devices at `N = 4` (`W-N4`) only; `N >= 10` outer WireGuard totals are derived by applying the validated analytic `W_U(L)` formula rather than instantiating 2,450 software WireGuard devices on one host.
