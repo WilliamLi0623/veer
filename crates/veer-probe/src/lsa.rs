@@ -74,6 +74,12 @@ impl LsaDb {
         }
     }
 
+    /// Updates the live-fragment expiration TTL (used when transitioning `v2 <-> v3` so
+    /// `MetricLsa` refresh cadence `metric_refresh_s` never prematurely expires healthy origins).
+    pub fn set_ttl_s(&mut self, ttl_s: u64) {
+        self.ttl_ns = (ttl_s.max(1) as i64).saturating_mul(1_000_000_000);
+    }
+
     /// Monotonic generation counter bumped whenever `LsaDb` content changes (H9).
     #[inline]
     pub fn gen(&self) -> u64 {

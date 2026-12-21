@@ -31,7 +31,7 @@ Pure-Rust Linux kernel asymmetric SRv6/SR-MPLS traffic-engineering daemon (`MIT 
 - `crates/veer-ebpf`: direct `SYS_bpf` map/program control with ABI verification and `veerctl ebpf` (`te-ebpf-ctl`) CLI.
 - `crates/veerd`: single-threaded `tokio` daemon (`current_thread`), S-BFD, HTTP/metrics/geomap, VictoriaLogs shipper, `policy_guard`.
 - `crates/veerctl`: read-only telemetry correlator, `doctor`, `init`, `estimate`, `plan`, heuristic/`local-claude` RCA, and bounded-write guardrail verifier.
-- `tools/clock-harness`: deterministic 10-scenario synthetic clock/drift evaluation harness (`publish = false`, CI-enforced).
+- `tools/clock-harness`: deterministic 11-scenario synthetic clock/drift/adaptive-cadence evaluation harness (`publish = false`, CI-enforced).
 - `tools/ab-probe`: ground-truth `CLOCK_MONOTONIC_RAW` UDP probe for A/B netns evaluation (`publish = false`).
 - `ebpf/`: uAPI C eBPF programs (`te_tc_classifier.bpf.c`, `te_end_bpf.bpf.c`, `te_xdp_bench.bpf.c`, plus archived prototype `experimental/te_wg_obfs_proto.bpf.c`).
 

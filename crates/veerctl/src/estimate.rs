@@ -93,6 +93,8 @@ pub struct EstimateOptions {
     pub local_edges_only: Option<bool>,
     pub month_days: f64,
     pub monthly_quota_gb: Option<f64>,
+    /// H17: Fraction of transports operating in steady quiet state (`0.0..=1.0`, default `0.0`).
+    pub adaptive_quiet_frac: f64,
     pub json: bool,
 }
 
@@ -126,6 +128,7 @@ impl Default for EstimateOptions {
             local_edges_only: None,
             month_days: 30.0,
             monthly_quota_gb: None,
+            adaptive_quiet_frac: 0.0,
             json: false,
         }
     }
@@ -380,6 +383,16 @@ pub fn parse_estimate_args(args: &[String]) -> Result<EstimateOptions, String> {
                 o.monthly_quota_gb = Some(q);
                 i += 2;
             }
+            "--adaptive-quiet-frac" => {
+                let q: f64 = next(i, flag)?
+                    .parse()
+                    .map_err(|_| "invalid --adaptive-quiet-frac (use 0.0..=1.0)")?;
+                if !(0.0..=1.0).contains(&q) || !q.is_finite() {
+                    return Err("--adaptive-quiet-frac must be in [0.0, 1.0]".to_string());
+                }
+                o.adaptive_quiet_frac = q;
+                i += 2;
+            }
             "--json" => {
                 o.json = true;
                 i += 1;
@@ -404,7 +417,7 @@ fn print_estimate_help() {
     println!("                   [--mtu-interval-s 60] [--loss-rate p] [--unhealthy-frac u]");
     println!("                   [--flex-algos K] [--srlg-per-edge s] [--sbfd-policies P]");
     println!("                   [--avg-hops H] [--reply-hops Hr] [--dual-send worst|none|<frac>]");
-    println!("                   [--local-edges-only] [--month-days 30] [--monthly-quota-gb Q] [--json]");
+    println!("                   [--local-edges-only] [--adaptive-quiet-frac 0..1] [--month-days 30] [--monthly-quota-gb Q] [--json]");
 }
 
 /// Exact Skellam tail `q(p) = P(|K1 - K2| >= 3)` for independent `K1, K2 ~ Poisson(100 * p)`.
@@ -788,8 +801,17 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
 
     let mut per_kind = Vec::new();
 
-    // 1. Probe
-    let probe_pps = (total_tx_count as f64) * (1000.0 / (probe_interval_ms as f64));
+    // 1. Probe (H17: optional steady quiet fraction `q` scaled by max ladder interval <= 1000 ms)
+    let mut max_adap_ms = probe_interval_ms;
+    for cand in 1u32..=3 {
+        let step_ms = probe_interval_ms.saturating_mul(1u64 << cand);
+        if step_ms <= 1000 {
+            max_adap_ms = step_ms;
+        }
+    }
+    let q_adap = opts.adaptive_quiet_frac.clamp(0.0, 1.0);
+    let adap_factor = (1.0 - q_adap) + q_adap * (probe_interval_ms as f64 / max_adap_ms as f64);
+    let probe_pps = (total_tx_count as f64) * (1000.0 / (probe_interval_ms as f64)) * adap_factor;
     let probe_inner_bps = probe_pps * (inner_l3_bytes(PROBE_PACKET_LEN) as f64) * 8.0;
     let probe_wire_bps = probe_pps * (probe_wire_bytes(u_ov) as f64) * 8.0;
     per_kind.push(PerKindEstimate {
@@ -1341,5 +1363,44 @@ mod tests {
         let param_rep = compute_estimate(&param_opts).unwrap();
         assert!((cfg_rep.totals.wire_bps - param_rep.totals.wire_bps).abs() < 1e-6);
         assert!((cfg_rep.totals.inner_bps - param_rep.totals.inner_bps).abs() < 1e-6);
+    }
+
+    #[test]
+    fn adaptive_quiet_frac_models_h17_probe_reduction() {
+        let base = compute_estimate(&EstimateOptions {
+            nodes: Some(32),
+            relay_mode: Some(RelayMode::Demand),
+            loss_rate: 0.0,
+            adaptive_quiet_frac: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let adap_v2 = compute_estimate(&EstimateOptions {
+            nodes: Some(32),
+            relay_mode: Some(RelayMode::Demand),
+            loss_rate: 0.0,
+            adaptive_quiet_frac: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let base_probe = base.per_kind.iter().find(|k| k.kind == "probe").unwrap().inner_bps;
+        let adap_probe = adap_v2.per_kind.iter().find(|k| k.kind == "probe").unwrap().inner_bps;
+        // Exact -87.5% probe TX reduction at steady k=3 (800 ms vs 100 ms base).
+        assert!((adap_probe / base_probe - 0.125).abs() < 1e-9);
+        // Combined veer/v3 Regime A (metric_refresh_s = 30) + H17 adaptive quiet cadence:
+        let adap_v3 = compute_estimate(&EstimateOptions {
+            nodes: Some(32),
+            relay_mode: Some(RelayMode::Demand),
+            loss_rate: 0.0,
+            lsa_refresh_s: Some(30),
+            adaptive_quiet_frac: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            adap_v3.totals.inner_bps / 1000.0 <= 378.0,
+            "S-N32-demand-L0-adaptive model {:.1} kbps > 378 kbps",
+            adap_v3.totals.inner_bps / 1000.0
+        );
     }
 }

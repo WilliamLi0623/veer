@@ -66,7 +66,7 @@ use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::{Counters, TelemetrySnapshot};
 use veer_probe::mtu::{run_mtu_probe_for_transport_counted_with, MtuState};
 use veer_probe::netlink_stats::AsyncNetnsLinkStats;
-use veer_probe::stats::{IfaceRateTracker, IncomingEdgeStats};
+use veer_probe::stats::{AdaptiveProbeLadder, IfaceRateTracker, IncomingEdgeStats};
 use tokio::net::{TcpListener, UdpSocket};
 
 struct SbfdWorkerSession {
@@ -1367,6 +1367,7 @@ pub(crate) fn run_agent(
         node_names.insert(cfg.probe.node_id, cfg.probe.node_name.clone());
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
+        let mut adaptive_ladders: BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder> = BTreeMap::new();
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
         let mut orig_counters = OriginationCounters::default();
@@ -1393,6 +1394,10 @@ pub(crate) fn run_agent(
             adj_map.insert(adj.peer_id, adj.clone());
             for tx_cfg in adj.resolved_transports() {
                 mtu_states.insert((adj.peer_id, tx_cfg.id), MtuState::new(tx_cfg.configured_mtu));
+                adaptive_ladders.insert(
+                    (adj.peer_id, tx_cfg.id),
+                    AdaptiveProbeLadder::new(cfg.probe.probe_interval_ms),
+                );
                 counters.adj_configured_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), tx_cfg.configured_mtu);
                 counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), 1280);
                 counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), false);
@@ -1947,7 +1952,9 @@ pub(crate) fn run_agent(
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
                             if let Some(st) = incoming.get_mut(&(adj.peer_id, tx_cfg.id)) {
-                                if st.check_silent_timeout(now_i, probe_silent_thr_ns) {
+                                let eff_thr_ns =
+                                    compute_probe_silent_thr_ns(st.effective_probe_interval_ms());
+                                if st.check_silent_timeout(now_i, eff_thr_ns) {
                                     any_tx_newly_silent = true;
                                 }
                             }
@@ -2640,7 +2647,26 @@ pub(crate) fn run_agent(
                     if p_gap > p_exp.saturating_mul(2) {
                         probe_stall_grace_until_ns = (p_now as i64).saturating_add(probe_silent_thr_ns);
                     }
+                    let now_tx_ms = p_now / 1_000_000;
+                    let in_v3 = identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3;
                     for adj in &cfg.probe.adjacencies {
+                        let peer_adaptive = in_v3
+                            && identity_rt
+                                .structure_db
+                                .get(adj.peer_id)
+                                .is_some_and(|s| {
+                                    (s.packet.caps16 & veer_common::CAP16_ADAPTIVE_PROBE) != 0
+                                });
+                        // H17 pin conditions: Flex PLR neighbor OR first hop of any active policy without S-BFD.
+                        let is_flex_plr_nbr = !cfg.flex_algos.is_empty()
+                            && flex_rt.is_active_or_held_neighbor(cfg.probe.node_id, adj.peer_id);
+                        let is_unsbfd_first_hop = policies.iter().any(|p| {
+                            p.rule.fast_probe_dst.is_none()
+                                && p.sm
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| a.hops.get(1) == Some(&adj.peer_id))
+                        });
                         let has_extra = adj.has_extra_transports();
                         let active_id = active_outbound
                             .get(&adj.peer_id)
@@ -2648,6 +2674,36 @@ pub(crate) fn run_agent(
                             .unwrap_or(TransportId::PRIMARY);
                         for tx_cfg in adj.resolved_transports() {
                             let key = (adj.peer_id, tx_cfg.id);
+                            let mtu_probing = mtu_states
+                                .get(&key)
+                                .is_some_and(|m| m.pending_ack || !m.verified);
+                            let (tx_loss_or_down, tx_excursion) =
+                                if let Some(st) = incoming.get_mut(&key) {
+                                    (
+                                        st.link_down || st.has_short_loss(),
+                                        st.current_excursion_abs_ns(p_now as i64) > 3_000_000,
+                                    )
+                                } else {
+                                    (true, false)
+                                };
+                            let pinned = is_flex_plr_nbr
+                                || is_unsbfd_first_hop
+                                || mtu_probing
+                                || tx_loss_or_down
+                                || tx_excursion
+                                || down_tx_ifaces.contains(&key);
+                            let ladder = adaptive_ladders
+                                .entry(key)
+                                .or_insert_with(|| AdaptiveProbeLadder::new(cfg.probe.probe_interval_ms));
+                            if tx_loss_or_down {
+                                ladder.pin_after_recovery(now_tx_ms);
+                            } else {
+                                ladder.update(now_tx_ms, peer_adaptive, pinned);
+                            }
+                            if !ladder.should_send(now_tx_ms) {
+                                continue;
+                            }
+                            let probe_k = ladder.k();
                             let next_seq = tx_seq.get(&key).copied().unwrap_or(0) + 1;
                             let now_tx = mono_raw_ns();
                             let (echo_epoch, echo_seq, echo_dwell) = incoming
@@ -2667,7 +2723,7 @@ pub(crate) fn run_agent(
                                 echo_peer_epoch: echo_epoch, echo_seq, echo_dwell_ns: echo_dwell,
                             };
                             if let Ok(v2_wire) = encode_probe_with_key(&pkt, &my_auth_key) {
-                                let wire = identity_rt.wrap_origin_probe_v2(adj.peer_id, &v2_wire, base_lsa_caps, 0);
+                                let wire = identity_rt.wrap_origin_probe_v2(adj.peer_id, &v2_wire, base_lsa_caps, probe_k);
                                 if let Ok(sent) = adj_sockets[&key].send_to(&wire, SocketAddrV4::new(tx_cfg.remote_addr, tx_cfg.remote_port)).await {
                                     ctrl_counters.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, sent);
                                     tx_seq.insert(key, next_seq);
@@ -2725,6 +2781,12 @@ pub(crate) fn run_agent(
                     identity_rt.structure_db.expire(now_ns);
                     if let Some(new_ep) = identity_rt.tick_e3_negotiation(&lsa_db, mono_s) {
                         eprintln!("WIRE_EPOCH_TRANSITION epoch={}", new_ep.as_str());
+                        if new_ep == veer_common::ActiveWireEpoch::V3 {
+                            let v3_ttl_s = cfg.metric_refresh_s.saturating_mul(3).max(cfg.probe.lsa_ttl_s);
+                            lsa_db.set_ttl_s(v3_ttl_s);
+                        } else {
+                            lsa_db.set_ttl_s(cfg.probe.lsa_ttl_s);
+                        }
                     }
                     if startup_ticks.is_multiple_of(10) {
                         let _ = lsa_db.evict_silent(now_ns);
@@ -2944,7 +3006,13 @@ pub(crate) fn run_agent(
                     } else {
                         lsa_change
                     };
-                    if !local_entries.is_empty() && (need_refresh || effective_lsa_class != LsaChangeClass::None) {
+                    // In V2 epoch, flood full EdgeLsa; in V3 epoch, StructureLsa (300 s) +
+                    // MetricLsa (30 s) replace redundant 4 s EdgeLsa refreshes while urgent downs
+                    // still emit immediately.
+                    if identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V2
+                        && !local_entries.is_empty()
+                        && (need_refresh || effective_lsa_class != LsaChangeClass::None)
+                    {
                         let trig = if effective_lsa_class.is_exempt() {
                             veer_common::OriginationTrigger::Exempt
                         } else if need_refresh {
@@ -3036,11 +3104,12 @@ pub(crate) fn run_agent(
                                 );
                             }
                         }
-                        if let Some(m_wire) = identity_rt.maybe_build_metric_lsa(
+                        for m_wire in identity_rt.maybe_build_metric_lsa(
                             &cfg,
                             &local_entries,
                             lsa_ttl_cfg,
                             boot_epoch,
+                            &mut lsa_seq,
                             base_lsa_caps,
                             mono_s,
                         ) {

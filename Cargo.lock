@@ -410,6 +410,7 @@ dependencies = [
 name = "veerctl"
 version = "0.5.0"
 dependencies = [
+ "basic-toml",
  "getrandom",
  "libc",
  "serde",

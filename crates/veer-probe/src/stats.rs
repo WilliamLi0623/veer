@@ -518,6 +518,114 @@ pub struct EdgeSnapshot {
     pub indep_rtt_ns: Option<i64>,
 }
 
+/// H17 (`v0.6.0`): Per-adjacency adaptive probe cadence sender ladder (`k in 0..=3`,
+/// interval = `base * 2^k <= 1000 ms`; promotes after `60 s / 120 s / 600 s` quiet;
+/// immediately returns to `k = 0` on any trigger or pin condition).
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveProbeLadder {
+    base_interval_ms: u64,
+    k: u8,
+    quiet_since_ms: u64,
+    pin_until_ms: u64,
+    last_tx_ms: u64,
+}
+
+impl AdaptiveProbeLadder {
+    pub fn new(base_interval_ms: u64) -> Self {
+        Self {
+            base_interval_ms: base_interval_ms.max(10),
+            k: 0,
+            quiet_since_ms: 0,
+            pin_until_ms: 0,
+            last_tx_ms: 0,
+        }
+    }
+
+    #[inline]
+    pub fn k(&self) -> u8 {
+        self.k
+    }
+
+    /// Maximum ladder step `k in 0..=3` such that `base_interval_ms * 2^k <= 1000 ms`.
+    #[inline]
+    pub fn max_k(&self) -> u8 {
+        let mut best = 0u8;
+        for cand in 1u8..=3 {
+            if self.base_interval_ms.saturating_mul(1u64 << cand) <= 1000 {
+                best = cand;
+            }
+        }
+        best
+    }
+
+    #[inline]
+    pub fn current_interval_ms(&self) -> u64 {
+        if self.k == 0 {
+            self.base_interval_ms
+        } else {
+            self.base_interval_ms
+                .saturating_mul(1u64 << self.k)
+                .min(1000)
+        }
+    }
+
+    /// Pins this adjacency to `k = 0` for 60 s following link recovery (`H17`).
+    pub fn pin_after_recovery(&mut self, now_ms: u64) {
+        self.k = 0;
+        self.quiet_since_ms = now_ms;
+        self.pin_until_ms = now_ms.saturating_add(60_000);
+    }
+
+    /// Advances or resets the ladder at monotonic time `now_ms`.
+    pub fn update(&mut self, now_ms: u64, peer_supports_adaptive: bool, pinned: bool) {
+        if self.quiet_since_ms == 0 {
+            self.quiet_since_ms = now_ms;
+        }
+        if !peer_supports_adaptive || pinned || now_ms < self.pin_until_ms {
+            self.k = 0;
+            self.quiet_since_ms = now_ms;
+            return;
+        }
+        let max_k = self.max_k();
+        if self.k >= max_k {
+            return;
+        }
+        let hold_ms = match self.k {
+            0 => 60_000u64,
+            1 => 120_000u64,
+            2 => 600_000u64,
+            _ => return,
+        };
+        if now_ms.saturating_sub(self.quiet_since_ms) >= hold_ms {
+            self.k += 1;
+            self.quiet_since_ms = now_ms;
+        }
+    }
+
+    /// Returns `true` if a probe should be emitted at `now_ms`, updating `last_tx_ms`.
+    /// At `k == 0`, always returns `true` so sub-millisecond `probe_tick` jitter never drops
+    /// a probe (preserving exact C2 v0.5.0 cadence). For `k > 0`, applies a `base / 4` alignment
+    /// margin so integer-ms timer jitter never skips an extra base tick.
+    pub fn should_send(&mut self, now_ms: u64) -> bool {
+        if self.k == 0 {
+            self.last_tx_ms = now_ms;
+            return true;
+        }
+        let margin = self.base_interval_ms / 4;
+        if self.last_tx_ms == 0
+            || now_ms
+                .saturating_sub(self.last_tx_ms)
+                .saturating_add(margin)
+                >= self.current_interval_ms()
+        {
+            self.last_tx_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Per-incoming-directed-edge telemetry state using i64-anchored relative deltas
 /// and strictly monotonic 64-bit `boot_epoch`.
 #[derive(Debug, Clone)]
@@ -557,12 +665,61 @@ pub struct IncomingEdgeStats {
     recent_attack: [(i64, Option<i64>); 8],
     recent_attack_head: usize,
     recent_attack_len: usize,
+    // H17: Peer adaptive probe cadence log2 step `k in 0..=3` + 5-sample trailing min ring.
+    adaptive_k: u8,
+    trailing_rel_samples: [i64; 5],
+    trailing_head: u8,
+    trailing_len: u8,
 }
 
 impl IncomingEdgeStats {
     #[inline]
     pub fn indep_rtt_ms(&self) -> Option<f64> {
         self.indep_rtt_ewma_ns.map(|ns| ns / 1_000_000.0)
+    }
+
+    /// Effective peer probe interval in ms accounting for H17 `probe_interval_log2` (`k in 0..=3`).
+    #[inline]
+    pub fn effective_probe_interval_ms(&self) -> u64 {
+        if self.adaptive_k == 0 {
+            self.probe_interval_ms
+        } else {
+            self.probe_interval_ms
+                .saturating_mul(1u64 << self.adaptive_k)
+                .min(1000)
+        }
+    }
+
+    /// Updates receiver-side `expected_pps` and silent threshold scaling from a v3 probe header's
+    /// `probe_interval_log2` (`H17`).
+    #[inline]
+    pub fn set_peer_probe_interval_log2(&mut self, k: u8) {
+        let mut eff_k = 0u8;
+        let capped = k.min(3);
+        for cand in 1..=capped {
+            if self.probe_interval_ms.saturating_mul(1u64 << cand) <= 1000 {
+                eff_k = cand;
+            }
+        }
+        if eff_k != self.adaptive_k {
+            self.adaptive_k = eff_k;
+            self.expected_pps = (1000 / self.effective_probe_interval_ms().max(10)).max(1) as usize;
+        }
+    }
+
+    #[inline]
+    pub fn has_short_loss(&self) -> bool {
+        self.loss.short_ratio() > 0.0
+    }
+
+    /// Returns `|last_raw_offset - baseline|` in nanoseconds for H17 excursion pinning (> 3 ms).
+    #[inline]
+    pub fn current_excursion_abs_ns(&mut self, now_ns: i64) -> i64 {
+        let Some(raw) = self.last_raw_offset_ns else {
+            return 0;
+        };
+        let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
+        (raw as i128 - base as i128).unsigned_abs().min(i64::MAX as u128) as i64
     }
 
     pub fn new(alpha: f64, probe_interval_ms: u64) -> Self {
@@ -600,6 +757,10 @@ impl IncomingEdgeStats {
             recent_attack: [(0, None); 8],
             recent_attack_head: 0,
             recent_attack_len: 0,
+            adaptive_k: 0,
+            trailing_rel_samples: [0; 5],
+            trailing_head: 0,
+            trailing_len: 0,
         }
     }
 
@@ -626,6 +787,11 @@ impl IncomingEdgeStats {
         self.recent_attack = [(0, None); 8];
         self.recent_attack_head = 0;
         self.recent_attack_len = 0;
+        self.adaptive_k = 0;
+        self.expected_pps = (1000 / self.probe_interval_ms.max(10)).max(1) as usize;
+        self.trailing_rel_samples = [0; 5];
+        self.trailing_head = 0;
+        self.trailing_len = 0;
     }
 
     /// P0-3: Returns the monotonic deadline at which this adjacency is considered silently dead.
@@ -720,6 +886,11 @@ impl IncomingEdgeStats {
         if self.sec_samples.len() < 256 {
             self.sec_samples.push(rel_ns);
         }
+        self.trailing_rel_samples[self.trailing_head as usize] = rel_ns;
+        self.trailing_head = (self.trailing_head + 1) % 5;
+        if self.trailing_len < 5 {
+            self.trailing_len += 1;
+        }
         self.loss.record_seq(seq);
         self.baseline.record(rx_raw_ns, raw_offset_ns);
         self.rx_count += 1;
@@ -809,7 +980,23 @@ impl IncomingEdgeStats {
         }
         self.got_sample_this_tick = false;
         self.sec_samples.sort_unstable();
-        let min_rel = self.sec_samples[0];
+        // H17: When peer adapts probe cadence (k > 0), take a trailing 5-sample minimum so
+        // 400-800 ms cadence keeps baseline jitter immunity without changing k=0 / S0..S8 bit-identity.
+        let min_rel = if self.adaptive_k > 0 && self.trailing_len > 0 {
+            let mut m = self.sec_samples[0];
+            for &sample in self
+                .trailing_rel_samples
+                .iter()
+                .take(self.trailing_len as usize)
+            {
+                if sample < m {
+                    m = sample;
+                }
+            }
+            m
+        } else {
+            self.sec_samples[0]
+        };
         let p95_idx = ((self.sec_samples.len() as f64 * 0.95).ceil() as usize)
             .saturating_sub(1)
             .min(self.sec_samples.len() - 1);
@@ -1064,5 +1251,68 @@ mod tests {
             st.tick_1s(t_ns);
         }
         assert!(!st.link_down, "expected recovery after 3 healthy 5 s probes");
+    }
+
+    #[test]
+    fn adaptive_probe_ladder_promotes_pins_and_demotes() {
+        let mut l = AdaptiveProbeLadder::new(100);
+        assert_eq!(l.max_k(), 3);
+        assert_eq!(l.current_interval_ms(), 100);
+
+        // Without peer capability, stays at k=0 forever.
+        l.update(1_000, false, false);
+        l.update(1_000_000, false, false);
+        assert_eq!(l.k(), 0);
+
+        // With peer capability: 60s -> k=1 (200ms), +120s -> k=2 (400ms), +600s -> k=3 (800ms).
+        l.update(1_000_000, true, false);
+        l.update(1_059_900, true, false);
+        assert_eq!(l.k(), 0);
+        l.update(1_060_000, true, false);
+        assert_eq!(l.k(), 1);
+        assert_eq!(l.current_interval_ms(), 200);
+        l.update(1_179_900, true, false);
+        assert_eq!(l.k(), 1);
+        l.update(1_180_000, true, false);
+        assert_eq!(l.k(), 2);
+        assert_eq!(l.current_interval_ms(), 400);
+        l.update(1_779_900, true, false);
+        assert_eq!(l.k(), 2);
+        l.update(1_780_000, true, false);
+        assert_eq!(l.k(), 3);
+        assert_eq!(l.current_interval_ms(), 800);
+
+        // Immediate demotion on pin trigger.
+        l.update(1_780_100, true, true);
+        assert_eq!(l.k(), 0);
+        assert_eq!(l.current_interval_ms(), 100);
+
+        // 60s pin after recovery blocks promotion until pin expires + 60s quiet.
+        l.pin_after_recovery(2_000_000);
+        l.update(2_059_000, true, false);
+        assert_eq!(l.k(), 0);
+        l.update(2_060_000, true, false);
+        assert_eq!(l.k(), 0);
+        l.update(2_120_000, true, false);
+        assert_eq!(l.k(), 1);
+
+        // 300ms base caps at k=1 (600ms <= 1000ms, since 1200ms > 1000ms).
+        let l300 = AdaptiveProbeLadder::new(300);
+        assert_eq!(l300.max_k(), 1);
+
+        // Sub-ms timer jitter at k=0 (99 ms gaps) must NEVER skip a probe tick!
+        let mut lj = AdaptiveProbeLadder::new(100);
+        for &t in &[100u64, 199, 298, 397, 496] {
+            assert!(lj.should_send(t), "k=0 skipped tick at t={t}");
+        }
+        // At k=3 (800 ms), 799 ms elapsed sends while 699 ms skips.
+        lj.update(1_000, true, false);
+        lj.update(61_000, true, false);
+        lj.update(181_000, true, false);
+        lj.update(781_000, true, false);
+        assert_eq!(lj.k(), 3);
+        assert!(lj.should_send(781_000));
+        assert!(!lj.should_send(781_699));
+        assert!(lj.should_send(781_799));
     }
 }

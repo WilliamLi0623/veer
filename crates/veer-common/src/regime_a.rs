@@ -8,7 +8,7 @@ use crate::wire::{MsgType, WireError};
 use crate::wire_v3::{encode_v3_flooded_frame, encode_v3_p2p_frame, V3Header};
 use std::collections::BTreeMap;
 
-pub const MAX_STRUCTURE_ADJS: usize = 32;
+pub const MAX_STRUCTURE_ADJS: usize = 64;
 pub const MAX_METRIC_ADJS: usize = 16;
 pub const METRIC_ADJ_ENTRY_LEN: usize = 59;
 pub const MAX_CSNP_ENTRIES: usize = 64;
@@ -133,6 +133,8 @@ pub struct MetricLsaPacket {
     pub ttl: u8,
     pub boot_epoch: u64,
     pub seq: u32,
+    pub frag_idx: u8,
+    pub frag_cnt: u8,
     pub entries: Vec<MetricAdjEntry>,
 }
 
@@ -368,6 +370,8 @@ pub fn decode_metric_lsa_payload(
         ttl: hdr.ttl,
         boot_epoch: hdr.boot_epoch,
         seq: hdr.seq,
+        frag_idx: hdr.frag_idx(),
+        frag_cnt: hdr.frag_cnt(),
         entries,
     })
 }
@@ -387,7 +391,7 @@ pub fn encode_v3_metric_lsa(
         boot_epoch: pkt.boot_epoch,
         seq: pkt.seq,
         probe_interval_log2: 0,
-        frag: 0,
+        frag: V3Header::pack_frag(pkt.frag_idx, pkt.frag_cnt),
         payload_len: 0,
     };
     encode_v3_flooded_frame(hdr, &payload, identity)
@@ -908,6 +912,8 @@ mod tests {
             ttl: 4,
             boot_epoch: 100,
             seq: 8,
+            frag_idx: 0,
+            frag_cnt: 0,
             entries: vec![MetricAdjEntry {
                 peer_id: n2,
                 flags: 2,
