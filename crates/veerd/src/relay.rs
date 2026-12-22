@@ -239,13 +239,11 @@ impl RelayView {
         last_sent_entries: &[EdgeLsaEntry],
         lsa_db: &LsaDb,
     ) {
-        self.nodes.clear();
+        let old_nodes = std::mem::take(&mut self.nodes);
+        let old_matrix = std::mem::take(&mut self.matrix);
         self.index.clear();
-        self.matrix.clear();
         self.origin_epochs.clear();
         self.iface_down_by_origin.clear();
-        self.generation = self.generation.wrapping_add(1);
-        self.memo.clear();
         self.last_lsa_gen = lsa_db.gen();
         self.last_local_hash = hash_local_entries(last_sent_entries);
         self.initialized = true;
@@ -265,6 +263,10 @@ impl RelayView {
         const MAX_RELAY_VIEW_NODES: usize = 512;
         if self.nodes.len() > MAX_RELAY_VIEW_NODES {
             self.nodes.clear();
+            if !old_nodes.is_empty() || !old_matrix.is_empty() {
+                self.generation = self.generation.wrapping_add(1);
+                self.memo.clear();
+            }
             return;
         }
         for (idx, &nid) in self.nodes.iter().enumerate() {
@@ -286,7 +288,7 @@ impl RelayView {
                 self.origin_epochs.entry(origin).or_insert(ep);
             }
             let h = classify_entry_health(e, lsa_db, down_mask);
-            self.set_health(e.peer_id, origin, h);
+            let _ = self.set_health(e.peer_id, origin, h);
             if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
                 let list = self.iface_down_by_origin.entry(origin).or_default();
                 if !list.contains(&e.peer_id) {
@@ -296,7 +298,7 @@ impl RelayView {
         }
         for e in last_sent_entries {
             let h = classify_entry_health(e, lsa_db, down_mask);
-            self.set_health(e.peer_id, me, h);
+            let _ = self.set_health(e.peer_id, me, h);
             if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
                 let list = self.iface_down_by_origin.entry(me).or_default();
                 if !list.contains(&e.peer_id) {
@@ -313,8 +315,13 @@ impl RelayView {
             .collect();
         for (origin, peers) in overrides {
             for p in peers {
-                self.set_health(origin, p, EdgeHealth::Unhealthy);
+                let _ = self.set_health(origin, p, EdgeHealth::Unhealthy);
             }
+        }
+        // Gate W3 P2-14: Only invalidate H15 relay memo when the node set or health matrix actually changed!
+        if self.nodes != old_nodes || self.matrix != old_matrix {
+            self.generation = self.generation.wrapping_add(1);
+            self.memo.clear();
         }
     }
 
@@ -361,27 +368,33 @@ impl RelayView {
         let n = self.nodes.len();
         let down_mask = LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
 
-        // 1) Clear column `oi` (`* -> origin`) and repopulate from `origin`'s live entries.
-        for ai in 0..n {
-            self.set_health_idx(ai, oi, EdgeHealth::Unknown);
-        }
+        // Gate W3 P2-14: Compute the new column `(* -> origin)` first and compare cell-by-cell so
+        // steady-state periodic LSA refreshes that change ZERO health bits preserve `generation`
+        // and keep H15 relay memoization hitting (>95% in steady state)!
+        let mut new_col = vec![EdgeHealth::Unknown; n];
         let mut new_down: Vec<NodeId> = Vec::new();
         for e in lsa_db.entries_for_origin(origin) {
-            let h = classify_entry_health(e, lsa_db, down_mask);
-            self.set_health(e.peer_id, origin, h);
+            if let Some(&pi) = self.index.get(&e.peer_id) {
+                new_col[pi] = classify_entry_health(e, lsa_db, down_mask);
+            }
             if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 && !new_down.contains(&e.peer_id) {
                 new_down.push(e.peer_id);
             }
         }
         // Re-apply any other origin `x`'s `IFACE_DOWN` override targeting `origin` (`x -> origin`).
-        let incoming_overrides: Vec<NodeId> = self
-            .iface_down_by_origin
-            .iter()
-            .filter(|&(&other, peers)| other != origin && peers.contains(&origin))
-            .map(|(&other, _)| other)
-            .collect();
-        for other in incoming_overrides {
-            self.set_health(other, origin, EdgeHealth::Unhealthy);
+        for (&other, peers) in &self.iface_down_by_origin {
+            if other != origin && peers.contains(&origin) {
+                if let Some(&other_i) = self.index.get(&other) {
+                    new_col[other_i] = EdgeHealth::Unhealthy;
+                }
+            }
+        }
+
+        let mut matrix_changed = false;
+        for (ai, &h) in new_col.iter().enumerate() {
+            if self.set_health_idx(ai, oi, h) {
+                matrix_changed = true;
+            }
         }
 
         // 2) Update `origin`'s own `IFACE_DOWN` reverse overrides (`origin -> peer`).
@@ -401,18 +414,24 @@ impl RelayView {
                         .map(|e| classify_entry_health(e, lsa_db, down_mask))
                         .unwrap_or(EdgeHealth::Unknown)
                 };
-                self.set_health(origin, *old_p, restored);
+                if self.set_health(origin, *old_p, restored) {
+                    matrix_changed = true;
+                }
             }
         }
         for &p in &new_down {
-            self.set_health(origin, p, EdgeHealth::Unhealthy);
+            if self.set_health(origin, p, EdgeHealth::Unhealthy) {
+                matrix_changed = true;
+            }
         }
         if !new_down.is_empty() {
             self.iface_down_by_origin.insert(origin, new_down);
         }
 
-        self.generation = self.generation.wrapping_add(1);
-        self.memo.clear();
+        if matrix_changed {
+            self.generation = self.generation.wrapping_add(1);
+            self.memo.clear();
+        }
         self.last_lsa_gen = lsa_db.gen();
     }
 
@@ -421,21 +440,24 @@ impl RelayView {
     }
 
     #[inline]
-    fn set_health(&mut self, a: NodeId, b: NodeId, h: EdgeHealth) {
+    fn set_health(&mut self, a: NodeId, b: NodeId, h: EdgeHealth) -> bool {
         let (Some(&ai), Some(&bi)) = (self.index.get(&a), self.index.get(&b)) else {
-            return;
+            return false;
         };
-        self.set_health_idx(ai, bi, h);
+        self.set_health_idx(ai, bi, h)
     }
 
     #[inline]
-    fn set_health_idx(&mut self, ai: usize, bi: usize, h: EdgeHealth) {
+    fn set_health_idx(&mut self, ai: usize, bi: usize, h: EdgeHealth) -> bool {
         let n = self.nodes.len();
         let cell = ai * n + bi;
         let byte_idx = cell >> 2;
         let shift = (cell & 3) * 2;
+        let old = self.matrix[byte_idx];
         let mask = !(0b11u8 << shift);
-        self.matrix[byte_idx] = (self.matrix[byte_idx] & mask) | ((h as u8) << shift);
+        let new = (old & mask) | ((h as u8) << shift);
+        self.matrix[byte_idx] = new;
+        new != old
     }
 
     #[inline]
@@ -1408,5 +1430,77 @@ mod tests {
         assert!(hits > 500, "expected substantial memo hits, got {hits}");
         assert!(misses > 100, "expected misses across invalidations, got {misses}");
         assert!(bypasses > 500, "expected Urgent/NatSignal bypasses, got {bypasses}");
+
+        // Gate W3 P2-14: Steady-state periodic EdgeLsa refreshes where health bits do NOT change
+        // must keep `view.generation` unchanged so `apply_origin` right before relay lookup HITS!
+        let mut steady_hits = 0u64;
+        let mut steady_misses = 0u64;
+        let healthy_entries = |orig: NodeId| -> Vec<EdgeLsaEntry> {
+            all_nodes
+                .iter()
+                .filter(|&&p| p != orig)
+                .map(|&p| {
+                    let mut ent = mk_lsa_entry(p.get(), 0, 0);
+                    ent.peer_epoch = epochs[p.get() as usize];
+                    ent
+                })
+                .collect()
+        };
+        // Seed every origin once with healthy entries.
+        for origin_id in 2..=n_nodes {
+            let orig = NodeId::new(origin_id as u16).unwrap();
+            seqs[origin_id] += 1;
+            now_ns += 10_000_000;
+            let lsa = EdgeLsaPacket {
+                origin: orig,
+                ttl: 4,
+                boot_epoch: epochs[origin_id],
+                lsa_seq: seqs[origin_id],
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: 0,
+                entries: healthy_entries(orig),
+            };
+            assert!(lsa_db.accept(lsa, now_ns));
+            view.apply_origin(me, orig, &local_entries, &lsa_db);
+        }
+        // Now run 200 steady refresh rounds: every accepted EdgeLsa calls `apply_origin` right
+        // before `select_relay_peers_memo` (matching `rx.rs` exact order).
+        for round in 0..20u64 {
+            for origin_id in 2..=n_nodes {
+                let orig = NodeId::new(origin_id as u16).unwrap();
+                let from = orig;
+                seqs[origin_id] += 1;
+                now_ns += 10_000_000;
+                let lsa = EdgeLsaPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: epochs[origin_id],
+                    lsa_seq: seqs[origin_id],
+                    frag_idx: 0,
+                    frag_cnt: 0,
+                    caps: 0,
+                    entries: healthy_entries(orig),
+                };
+                assert!(lsa_db.accept(lsa, now_ns));
+                view.apply_origin(me, orig, &local_entries, &lsa_db);
+                let (res, hit_opt) = select_relay_peers_memo(
+                    policy, &mut view, me, orig, from, epochs[origin_id], RelayClass::Telemetry, &adjs,
+                );
+                let expected = select_relay_peers(
+                    policy, &view, me, orig, from, epochs[origin_id], RelayClass::Telemetry, &adjs,
+                );
+                assert_eq!(res.as_ref(), expected.as_slice());
+                if round > 0 {
+                    if hit_opt == Some(true) {
+                        steady_hits += 1;
+                    } else {
+                        steady_misses += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(steady_misses, 0, "steady refreshes must not invalidate memo");
+        assert!(steady_hits >= 250, "expected >= 250 steady hits, got {steady_hits}");
     }
 }

@@ -2052,5 +2052,73 @@ mod tests {
             seen.insert(rp.seq);
         }
         assert_eq!(seen.len(), SBFD_REFL_BATCH);
+
+        // Gate W3 P2-16: Exercise 3-copy slot-1 replies (unmarked legacy copy 0 + 2 SO_MARK copies)
+        // inside `SbfdReflectorBatcher`:
+        // - Under CAP_NET_ADMIN / root: all 3 copies succeed (`sent == 3`, `multi_sent == 1`, `!saw_eperm`).
+        // - Without CAP_NET_ADMIN: unmarked copy 0 STILL succeeds (`sent == 1`, Invariant SB1) and
+        //   marked copies set `saw_eperm == true` (Gate W1 P2-1).
+        let slot1_probe = encode_sbfd(
+            &SbfdPacket {
+                is_reply: false,
+                multi_ok: true,
+                path_slot: 1,
+                return_leg: SBFD_LEG_LEGACY,
+                src: n1,
+                dst: n2,
+                seq: 1001,
+                tx_mono_raw_ns: 99_000_000,
+            },
+            &key,
+        );
+        client.send_to(&slot1_probe, refl_addr).unwrap();
+        let n1_rx = batcher.recv_batch(&refl).expect("recv slot-1 probe");
+        assert_eq!(n1_rx, 1);
+        batcher.clear_tx();
+        let (bytes, src, local_ip) = batcher.rx_item(0);
+        let pkt = decode_sbfd(bytes, &key).expect("decode slot-1 probe");
+        assert!(pkt.multi_ok && pkt.path_slot == 1);
+        let mk_r = |leg: u8| {
+            encode_sbfd(
+                &SbfdPacket {
+                    is_reply: true,
+                    multi_ok: false,
+                    path_slot: 1,
+                    return_leg: leg,
+                    src: n2,
+                    dst: pkt.src,
+                    seq: pkt.seq,
+                    tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                },
+                &key,
+            )
+        };
+        batcher.push_tx_replies(
+            0,
+            src,
+            local_ip,
+            &[
+                (mk_r(SBFD_LEG_LEGACY), None),
+                (mk_r(SBFD_LEG_PRIMARY), Some(101)),
+                (mk_r(SBFD_LEG_BACKUP), Some(102)),
+            ],
+        );
+        let (sent_m, multi_m, saw_eperm) = batcher.flush_tx(&refl);
+        assert!(sent_m >= 1, "Invariant SB1: unmarked legacy copy 0 must always transmit");
+        if saw_eperm {
+            assert_eq!(sent_m, 1);
+            assert_eq!(multi_m, 0);
+        } else {
+            assert_eq!(sent_m, 3);
+            assert_eq!(multi_m, 1);
+        }
+        let mut got_legs = Vec::new();
+        for _ in 0..sent_m {
+            let (rn, _) = client.recv_from(&mut rbuf).expect("recv slot-1 reply");
+            let rp = decode_sbfd(&rbuf[..rn], &key).expect("decode slot-1 reply");
+            assert!(rp.is_reply && rp.seq == 1001);
+            got_legs.push(rp.return_leg);
+        }
+        assert!(got_legs.contains(&SBFD_LEG_LEGACY));
     }
 }

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Frozen L2 carrier map ABI v1 (`F4`, Veer v0.6.0).
+//! Frozen L2 carrier map ABI v1 (`F4`, frozen in v0.6.0; active in v0.7.0).
 //!
 //! Mirrors `ebpf/include/te_l2_abi_v1.h` byte-for-byte with compile-time size,
-//! alignment, and field-offset assertions. No eBPF program or map is loaded in
-//! `v0.6.0`; `v0.7.0` Route C (`te_l2_pw.bpf.c`) binds directly to this ABI.
+//! alignment, and field-offset assertions for Route C (`ebpf/te_l2_pw.bpf.c`).
 
 use core::mem::{align_of, offset_of, size_of};
 
@@ -15,6 +14,11 @@ pub const TE_L2_FLAG_COUNTERS: u16 = 1 << 1;
 pub const TE_L2_FLAG_FLEX_CARRIER: u16 = 1 << 2;
 pub const TE_L2_FLAG_DROP: u16 = 1 << 3;
 pub const TE_L2_FLAG_REDIRECT_EGRESS: u16 = 1 << 4;
+
+/// Required destination MAC on `sr0` so `bpf_redirect(sr0, BPF_F_INGRESS)` passes `eth_type_trans()`
+/// as `PACKET_HOST` rather than dropping as `PACKET_OTHERHOST` (Gate W3 P1-1).
+pub const TE_L2_OUTER_DST_MAC: [u8; 6] = [0x02, 0x56, 0x45, 0x45, 0x52, 0x01];
+pub const TE_L2_OUTER_DST_MAC_STR: &str = "02:56:45:45:52:01";
 
 /// Encapsulation outer header length (`Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]`).
 #[inline]

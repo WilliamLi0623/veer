@@ -295,6 +295,11 @@ impl BaselineWindow {
         self.cached_fit.map(|f| Self::eval_fit(f, now_ns))
     }
 
+    #[inline]
+    fn cached_slope_ns_per_s(&self) -> f64 {
+        self.cached_fit.map(|(_, _, s, _)| s).unwrap_or(0.0)
+    }
+
     /// Estimates the lower-envelope baseline offset at `now_ns` (uses cached fit when clean).
     fn estimate_at(&self, now_ns: i64) -> Option<i64> {
         if self.buckets.is_empty() {
@@ -814,9 +819,20 @@ impl IncomingEdgeStats {
         }
     }
 
+    /// Gate W3 P2-9: Drift-compensated H19 divergence removing steady-state EWMA lag
+    /// `slope * (1/alpha_slow - 1/alpha) = slope * (7 / alpha)` so high relative crystal drift
+    /// (e.g. 100 ppm -> 3.5 ms raw lag) never permanently pins H17 at `k = 0`.
+    #[inline]
+    pub fn detrended_divergence_ns(&self) -> f64 {
+        let raw_div = self.divergence_ns();
+        let slope = self.baseline.cached_slope_ns_per_s();
+        let lag_s = 7.0 / self.alpha.max(1e-3);
+        raw_div - slope * lag_s
+    }
+
     /// Returns `true` when H17 adaptive cadence should pin to `k = 0` due to delay excursion:
-    /// sustained smoothed excursion (`|ewma - baseline| > 3 ms`), H19 min-EWMA divergence
-    /// (`|ewma_fast - ewma_slow| > 3 ms`), or an immediate severe single-sample jump
+    /// sustained smoothed excursion (`|ewma - baseline| > 3 ms`), drift-compensated H19 min-EWMA
+    /// divergence (`|detrended_divergence| > 3 ms`), or an immediate severe single-sample jump
     /// (`|raw - baseline| > 10 ms`), preventing isolated 3-9 ms host scheduler blips on quiet
     /// meshes from wiping multi-minute quiet hold timers.
     #[inline]
@@ -824,10 +840,10 @@ impl IncomingEdgeStats {
         let Some(raw) = self.last_raw_offset_ns else {
             return false;
         };
-        if self.divergence_ns().abs() > 3_000_000.0 {
+        let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
+        if self.detrended_divergence_ns().abs() > 3_000_000.0 {
             return true;
         }
-        let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
         let raw_exc = (raw as i128 - base as i128).unsigned_abs();
         if raw_exc > 10_000_000 {
             return true;
@@ -1530,5 +1546,44 @@ mod tests {
                 assert_eq!(got.3.to_bits(), exp.3.to_bits(), "intercept mismatch at min={min}");
             }
         }
+    }
+
+    #[test]
+    fn h19_detrended_divergence_immune_to_100ppm_drift() {
+        // Gate W3 P2-9: 100 ppm relative crystal drift (100_000 ns/s) creates ~3.5 ms raw
+        // `ewma_fast - ewma_slow` lag at alpha=0.2, which must NOT pin H17 once baseline slope fits.
+        let mut st = IncomingEdgeStats::new(0.2, 200);
+        let base_off = 50_000_000_000i64;
+        let drift_ns_per_s = 100_000i64; // 100 ppm
+        let mut seq = 0u64;
+        for t_s in 1..=420i64 {
+            let rx_ns = t_s * 1_000_000_000;
+            let raw_off = base_off + t_s * drift_ns_per_s;
+            let tx_ns = rx_ns - raw_off;
+            seq += 1;
+            assert!(st.record_probe(1, seq, tx_ns, rx_ns, 1, 0, 0, 0));
+            st.tick_1s(rx_ns);
+        }
+        assert!(
+            st.divergence_ns().abs() > 3_000_000.0,
+            "raw divergence should exceed 3 ms at 100 ppm, got {}",
+            st.divergence_ns()
+        );
+        assert!(
+            !st.is_h17_excursion_pinned(420 * 1_000_000_000),
+            "detrended H19 divergence must NOT pin H17 under pure 100 ppm crystal drift (detrended={})",
+            st.detrended_divergence_ns()
+        );
+
+        // Real +6 ms one-way congestion step MUST still pin H17 promptly.
+        for t_s in 421..=430i64 {
+            let rx_ns = t_s * 1_000_000_000;
+            let raw_off = base_off + t_s * drift_ns_per_s + 6_000_000;
+            let tx_ns = rx_ns - raw_off;
+            seq += 1;
+            assert!(st.record_probe(1, seq, tx_ns, rx_ns, 1, 0, 0, 0));
+            st.tick_1s(rx_ns);
+        }
+        assert!(st.is_h17_excursion_pinned(430 * 1_000_000_000));
     }
 }

@@ -1405,4 +1405,93 @@ fn verify_s10_oneway_congest_4n() {
         downweight_ticks > 1000,
         "S10 expected H12 robust downweighting to fire across sawtooth ticks, got {downweight_ticks}"
     );
+
+    // Gate W3 P2-10: Combined +5 ppm crystal frequency step on node B DURING active one-way
+    // sawtooth congestion on A->B (30 min): non-AB error must stay <= 0.5 ms with 0 freezes.
+    let mut warm_comb = GaugeWarmState::default();
+    let mut stats_comb: BTreeMap<EdgeKey, IncomingEdgeStats> = BTreeMap::new();
+    let mut seqs_comb: BTreeMap<EdgeKey, u64> = BTreeMap::new();
+    for &(_, _, k) in &edges_list {
+        stats_comb.insert(k, IncomingEdgeStats::new(0.2, 200));
+        seqs_comb.insert(k, 0);
+    }
+    let mut comb_non_ab_err = 0.0f64;
+    let mut comb_freezes = 0u64;
+    for t_s in 0..1860u64 {
+        let ab_extra_ms = if t_s < 60 {
+            0.0
+        } else {
+            2.8 * (((t_s - 60) % 300) as f64 / 299.0)
+        };
+        let mut true_map = BTreeMap::new();
+        for &(u, v, k) in &edges_list {
+            let base = true_delay_ms(ScenarioKind::Control, u, v, t_s, 0);
+            let td = if u == 1 && v == 2 { base + ab_extra_ms } else { base };
+            true_map.insert((u, v), td);
+            let st = stats_comb.get_mut(&k).unwrap();
+            for p in 0..5u64 {
+                let t_tx_s = t_s as f64 + (p as f64) * 0.2;
+                let noise_ms = rng.exp_ms(0.2);
+                let t_rx_s = t_tx_s + (td + noise_ms) / 1000.0;
+                // Apply +5 ppm crystal frequency step on node 2 at t = 600 s during sawtooth!
+                let tx_ns = node_clock_ns(ScenarioKind::FreqShiftB5ppm, u, t_tx_s, 600);
+                let rx_ns = node_clock_ns(ScenarioKind::FreqShiftB5ppm, v, t_rx_s, 600);
+                let s = seqs_comb.entry(k).or_insert(0);
+                *s += 1;
+                st.record_probe(1, *s, tx_ns, rx_ns, 1, 0, 0, 0);
+            }
+            let tick_ns = node_clock_ns(ScenarioKind::FreqShiftB5ppm, v, (t_s + 1) as f64, 600);
+            st.tick_1s(tick_ns);
+        }
+        let anchor_now_ns = node_clock_ns(ScenarioKind::FreqShiftB5ppm, 1, (t_s + 1) as f64, 600);
+        let mut obs = BTreeMap::new();
+        for &(_u, v, k) in &edges_list {
+            let v_now_ns = node_clock_ns(ScenarioKind::FreqShiftB5ppm, v, (t_s + 1) as f64, 600);
+            if let Some(sn) = stats_comb[&k].snapshot(v_now_ns) {
+                obs.insert(
+                    k,
+                    DirectedObservation {
+                        raw_offset_ns: sn.raw_offset_ns,
+                        baseline_offset_ns: sn.baseline_offset_ns,
+                        p95_offset_ns: sn.p95_offset_ns,
+                        jitter_ms: sn.jitter_ms,
+                        loss_short: sn.loss_short,
+                        loss_long: sn.loss_long,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: sn.link_down,
+                    },
+                );
+            }
+        }
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm_comb, anchor_now_ns) else {
+            continue;
+        };
+        if t_s < 60 {
+            continue;
+        }
+        if sol.negative_cycle_detected {
+            comb_freezes += 1;
+        }
+        for (&k, e) in &sol.edges {
+            let u = k.src.get();
+            let v = k.dst.get();
+            if !((u == 1 && v == 2) || (u == 2 && v == 1)) {
+                let err = (e.delay_ms - true_map[&(u, v)]).abs();
+                if err > comb_non_ab_err {
+                    comb_non_ab_err = err;
+                }
+            }
+        }
+    }
+    println!(
+        "| S10b_freq_plus_congest | 1800s | +5ppm@600s | non_AB={comb_non_ab_err:.2}ms | freezes={comb_freezes} | ok |"
+    );
+    assert!(
+        comb_non_ab_err <= 0.5,
+        "S10b combined freq-step + one-way sawtooth non-AB err {comb_non_ab_err:.3} ms > 0.5 ms"
+    );
+    assert_eq!(comb_freezes, 0, "S10b had {comb_freezes} false freezes");
 }

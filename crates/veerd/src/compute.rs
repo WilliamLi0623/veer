@@ -408,13 +408,15 @@ pub(crate) const SELF_LOAD_MAX_COMP_MS: f64 = 20.0;
 ///   and clears `negative_cycle = false` so unaffected policies optimize on real directed delays
 ///   (never unit cost!).
 /// - **H13**: for local outgoing edges `(my_id -> peer)` with utilization `u >= 0.7`, clamps
-///   `delay_ms` down toward `baseline_delay_ms + jitter_ms` (capped by `SELF_LOAD_MAX_COMP_MS`
-///   so genuine severe degradations under load are never hidden).
+///   `delay_ms` down toward `(baseline_delay_ms + adj_delta_ms).max(0.05) + jitter_ms` (Gate W3
+///   P2-8: accounts for active non-reference transport delta and floors baseline at 0.05 ms,
+///   capped by `SELF_LOAD_MAX_COMP_MS` so genuine severe degradations under load are never hidden).
 ///
 /// NEVER used for failover (`emergency == true`) or current-path validity checks.
 pub(crate) fn build_reopt_cspf_graph(
     base_graph: &TopologyGraph,
     sol: Option<&GaugeSolution>,
+    transport_adjustments: &BTreeMap<EdgeKey, EdgeTransportAdjustment>,
     my_id: NodeId,
     local_out_util: &BTreeMap<NodeId, f64>,
 ) -> (TopologyGraph, usize) {
@@ -435,7 +437,12 @@ pub(crate) fn build_reopt_cspf_graph(
                 continue;
             }
             if let Some(se) = s.edges.get(&k) {
-                let target = se.baseline_delay_ms + e.jitter_ms.max(0.0);
+                let adj_delta = transport_adjustments
+                    .get(&k)
+                    .filter(|a| a.delta_ms.is_finite())
+                    .map(|a| a.delta_ms.clamp(-10_000.0, 10_000.0))
+                    .unwrap_or(0.0);
+                let target = (se.baseline_delay_ms + adj_delta).max(0.05) + e.jitter_ms.max(0.0);
                 let capped_target = target.max(e.delay_ms - SELF_LOAD_MAX_COMP_MS);
                 if capped_target < e.delay_ms - 1e-6 {
                     e.delay_ms = capped_target;
@@ -445,6 +452,45 @@ pub(crate) fn build_reopt_cspf_graph(
         }
     }
     (g, compensated)
+}
+
+/// Gate W3 P1-2: Returns `true` if a policy must solve on the unmodified `base_graph` rather than
+/// the H14-pruned `reopt_graph` (failover, frozen on `C`, or initial install when headend/endpoint
+/// is in `C`), keeping initial installs working and keeping Color 30 S-BFD slots armed!
+#[inline]
+pub(crate) fn should_use_base_graph_for_policy(
+    failover_emergency: bool,
+    neg_frozen: bool,
+    active_hops: Option<&[NodeId]>,
+    my_id: NodeId,
+    endpoint: NodeId,
+    sol: Option<&GaugeSolution>,
+) -> bool {
+    if failover_emergency || neg_frozen {
+        return true;
+    }
+    active_hops.is_none()
+        && sol
+            .and_then(|s| s.scoped_negative_cycle_nodes.as_ref())
+            .is_some_and(|c| c.contains(&my_id) || c.contains(&endpoint))
+}
+
+/// Gate W3 P2-12: Constructs an active `SoftCapPenalty` ONLY for `MinLatency` and `DisjointPair`
+/// so `WidestPath` active-path costs always match Color 20 candidate costs.
+#[inline]
+pub(crate) fn soft_cap_penalty_for_objective(
+    objective: ObjectiveKind,
+    min_capacity_mbps: Option<f64>,
+    low_capacity_penalty_ms: Option<f64>,
+) -> SoftCapPenalty {
+    if matches!(
+        objective,
+        ObjectiveKind::MinLatency | ObjectiveKind::DisjointPair
+    ) {
+        SoftCapPenalty::from_options(min_capacity_mbps, low_capacity_penalty_ms)
+    } else {
+        SoftCapPenalty::NONE
+    }
 }
 
 /// H14: Returns whether a policy with active path `active_hops` is frozen by a negative cycle.
@@ -481,6 +527,7 @@ pub(crate) fn stabilize_backup_slot_path(
 ) -> Option<AbstractPath> {
     stabilize_backup_slot_path_pen(
         graph,
+        graph,
         pri_hops,
         prev_bk_hops,
         fresh_bk,
@@ -496,7 +543,8 @@ pub(crate) fn stabilize_backup_slot_path(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stabilize_backup_slot_path_pen(
-    graph: &TopologyGraph,
+    liveness_graph: &TopologyGraph,
+    cost_graph: &TopologyGraph,
     pri_hops: &[NodeId],
     prev_bk_hops: Option<&[NodeId]>,
     fresh_bk: Option<AbstractPath>,
@@ -534,9 +582,12 @@ pub(crate) fn stabilize_backup_slot_path_pen(
             return fresh_bk;
         }
     }
-    // Validate per-edge liveness, loss ratio, and hard MTU constraints on the current graph.
+    // Gate W3 P1-2: Validate per-edge liveness, loss ratio, and hard MTU constraints against the
+    // unmodified `liveness_graph` so an unaffected policy's existing backup crossing `C` is not
+    // falsely disarmed by H14 pruning, then summarize cost on `cost_graph` (falling back to
+    // `liveness_graph` if `prev_hops` crosses `C`).
     for w in prev_hops.windows(2) {
-        let Some(e) = graph.edges.get(&EdgeKey::new(w[0], w[1])) else {
+        let Some(e) = liveness_graph.edges.get(&EdgeKey::new(w[0], w[1])) else {
             return fresh_bk;
         };
         if e.link_down || e.loss_ratio > max_loss {
@@ -547,9 +598,10 @@ pub(crate) fn stabilize_backup_slot_path_pen(
             return fresh_bk;
         }
     }
-    // Gate W1 P1-4 + H21: use `graph.summarize_path_with_penalty()` so `prev_path.cost_ms` uses
-    // the exact same cost units (delay + jitter + loss + soft capacity penalty) as `fresh_bk.cost_ms`.
-    let Some(prev_path) = graph.summarize_path_with_penalty(prev_hops, cap_pen) else {
+    let Some(prev_path) = cost_graph
+        .summarize_path_with_penalty(prev_hops, cap_pen)
+        .or_else(|| liveness_graph.summarize_path_with_penalty(prev_hops, cap_pen))
+    else {
         return fresh_bk;
     };
     match fresh_bk {
@@ -617,8 +669,13 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         ),
         None => TopologyGraph::new(),
     };
-    let (reopt_graph, self_load_compensated_edges) =
-        build_reopt_cspf_graph(&graph, solution.as_ref(), req.my_id, &req.local_out_util);
+    let (reopt_graph, self_load_compensated_edges) = build_reopt_cspf_graph(
+        &graph,
+        solution.as_ref(),
+        &req.transport_adjustments,
+        req.my_id,
+        &req.local_out_util,
+    );
     let gauge_us = t_g.elapsed().as_micros() as u64;
 
     let t_c = Instant::now();
@@ -648,15 +705,29 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         let failover_emergency = active_hops
             .as_deref()
             .is_some_and(|hops| !hops_valid_in_graph(hops, &graph, *req_mtu));
+        let neg_frozen = is_policy_neg_frozen(
+            solution.as_ref(),
+            graph.negative_cycle,
+            active_hops.as_deref(),
+        );
         let emergency = failover_emergency || active_hops.is_none();
-        // H13 & H14: Failover ALWAYS uses unmodified `graph`; normal re-optimization uses
-        // `reopt_graph` (self-load clamped & scoped negative-cycle pruned with negative_cycle=false).
-        let (sg, sdg, scache) = if failover_emergency {
+        // H13 & H14 + Gate W3 P1-2: Use unmodified `graph` when failing over, frozen on `C`, or
+        // installing an initial path whose headend/endpoint is in `C`; keep `reopt_graph` for all
+        // other policies so unaffected policies never receive unit-cost paths.
+        let use_base = should_use_base_graph_for_policy(
+            failover_emergency,
+            neg_frozen,
+            active_hops.as_deref(),
+            req.my_id,
+            *endpoint,
+            solution.as_ref(),
+        );
+        let (sg, sdg, scache) = if use_base {
             (&graph, &dg_base, &mut cache_base)
         } else {
             (&reopt_graph, &dg_reopt, &mut cache_reopt)
         };
-        let cap_pen = SoftCapPenalty::from_options(*min_cap, *low_cap_pen);
+        let cap_pen = soft_cap_penalty_for_objective(*obj, *min_cap, *low_cap_pen);
         let (cand, pri_slot, bk, deg) = match obj {
             ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
                 sg, sdg, scache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu, cap_pen,
@@ -675,6 +746,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             ) {
                 Some(pair) => {
                     let stable_bk = stabilize_backup_slot_path_pen(
+                        &graph,
                         sg,
                         &pair.primary.hops,
                         prev_bk_hops.as_deref(),
@@ -2241,5 +2313,253 @@ mod tests {
         assert!(!resp.reopt_graph.edges.contains_key(&EdgeKey::new(n4, n5)));
         let cand = resp.candidates[0].0.as_ref().expect("unaffected policy must compute real path");
         assert_eq!(cand.hops, vec![n1, n3, n2], "scoped reopt_graph must use real latencies, never unit cost");
+    }
+
+    #[test]
+    fn scoped_freeze_initial_install_endpoint_in_c() {
+        // Gate W3 P1-2: Headend 1 -> Endpoint 4 where 4<->5 forms a negative pair (C = {4, 5}).
+        // Even with active_hops = None, initial install MUST still succeed via base_graph emergency!
+        let (n1, n2, n4, n5) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(4).unwrap(),
+            NodeId::new(5).unwrap(),
+        );
+        let mk_o = |ms: i64| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.2,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        for &(a, b, d) in &[(n1, n2, 10), (n2, n4, 10), (n4, n5, -5)] {
+            obs.insert(EdgeKey::new(a, b), mk_o(d));
+            obs.insert(EdgeKey::new(b, a), mk_o(d));
+        }
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![(
+                    0,
+                    n4,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    None,
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert!(resp.solution.as_ref().unwrap().scoped_negative_cycle_nodes.is_some());
+        let cand = resp.candidates[0]
+            .0
+            .as_ref()
+            .expect("initial install with endpoint in C must not return None");
+        assert_eq!(cand.hops, vec![n1, n2, n4]);
+    }
+
+    #[test]
+    fn scoped_freeze_keeps_sbfd_slots() {
+        // Gate W3 P1-2: Color 30 policy whose active path touches C (or whose backup crosses C)
+        // must keep BOTH primary_slot_path and backup armed instead of overwriting with None!
+        let (n1, n2, n3, n4, n5) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+            NodeId::new(5).unwrap(),
+        );
+        let mk_o = |ms: i64| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.2,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        // 1<->2 direct, 1<->3<->2 and 1<->4<->2 disjoint paths; 4<->5 negative pair (C = {4, 5}).
+        for &(a, b, d) in &[
+            (n1, n2, 10),
+            (n1, n3, 15),
+            (n3, n2, 15),
+            (n1, n4, 12),
+            (n4, n2, 12),
+            (n4, n5, -5),
+        ] {
+            obs.insert(EdgeKey::new(a, b), mk_o(d));
+            obs.insert(EdgeKey::new(b, a), mk_o(d));
+        }
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![
+                    // Policy 0: frozen Color 30 active [1, 4, 2] touching C={4,5} -> keeps pri+bk!
+                    (
+                        0,
+                        n2,
+                        ObjectiveKind::DisjointPair,
+                        5,
+                        0.02,
+                        None,
+                        None,
+                        false,
+                        0,
+                        Some(vec![n1, n4, n2]),
+                        Some(vec![n1, n2]),
+                    ),
+                    // Policy 1: unaffected Color 30 active [1, 2], previous backup [1, 4, 2] crossing C!
+                    (
+                        1,
+                        n2,
+                        ObjectiveKind::DisjointPair,
+                        5,
+                        0.02,
+                        None,
+                        None,
+                        false,
+                        0,
+                        Some(vec![n1, n2]),
+                        Some(vec![n1, n4, n2]),
+                    ),
+                ],
+                sbfd_pri_failed: vec![false, false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        // Policy 0 (frozen on C) must retain BOTH primary and backup S-BFD slots.
+        assert!(resp.candidates[0].1.is_some(), "frozen Color 30 primary S-BFD slot was disarmed");
+        assert!(resp.candidates[0].2.is_some(), "frozen Color 30 backup S-BFD slot was disarmed");
+        // Policy 1 (unaffected) keeps a valid backup slot (prev [1, 4, 2] stays alive on base_graph).
+        assert!(resp.candidates[1].1.is_some());
+        assert!(resp.candidates[1].2.is_some(), "unaffected Color 30 backup S-BFD slot was dropped");
+    }
+
+    #[test]
+    fn fast_delay_trigger_honors_self_load_clamp() {
+        // Gate W3 P1-4 + P2-8: A +18 ms self-load jump at u=0.85 on a non-reference transport
+        // (delta_ms = +5 ms) stays clamped to baseline + delta + jitter (26 ms) and does NOT
+        // reroute onto a 30 ms alternate when local_out_util is propagated into ComputeReq.
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
+        let mk_o = |raw_ms: i64, base_ms: i64| DirectedObservation {
+            raw_offset_ns: raw_ms * 1_000_000,
+            baseline_offset_ns: base_ms * 1_000_000,
+            p95_offset_ns: raw_ms * 1_000_000,
+            jitter_ms: 1.0,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        obs.insert(EdgeKey::new(n1, n2), mk_o(38, 20)); // +18 ms self-load bloat
+        obs.insert(EdgeKey::new(n2, n1), mk_o(20, 20));
+        obs.insert(EdgeKey::new(n1, n3), mk_o(15, 15));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(15, 15));
+        obs.insert(EdgeKey::new(n3, n2), mk_o(15, 15));
+        obs.insert(EdgeKey::new(n2, n3), mk_o(15, 15));
+
+        let mut adjs = BTreeMap::new();
+        adjs.insert(
+            EdgeKey::new(n1, n2),
+            EdgeTransportAdjustment {
+                delta_ms: 5.0,
+                jitter_ms: 1.0,
+                loss_short: 0.0,
+                loss_long: 0.0,
+            },
+        );
+        let mut util = BTreeMap::new();
+        util.insert(n2, 0.85);
+
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: adjs,
+                local_out_util: util,
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert_eq!(resp.self_load_compensated_edges, 1);
+        let clamped_12 = resp.reopt_graph.edges[&EdgeKey::new(n1, n2)].delay_ms;
+        // Target = (20 + 5).max(0.05) + 1 = 26.0 ms (honoring +5 ms non-reference transport delta!).
+        assert!((clamped_12 - 26.0).abs() < 0.25, "expected ~26.0 ms, got {clamped_12}");
+        assert_eq!(resp.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
     }
 }

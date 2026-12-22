@@ -6,7 +6,8 @@ use crate::api::{
 };
 use crate::compute::{
     build_reopt_cspf_graph, classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph_pen,
-    is_policy_neg_frozen, run_compute_job, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
+    is_policy_neg_frozen, run_compute_job, should_use_base_graph_for_policy,
+    soft_cap_penalty_for_objective, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
     SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, UrgentLsaDamp,
     SELF_LOAD_UTIL_JITTER_THR,
 };
@@ -61,7 +62,7 @@ use veer_common::{
 use veer_cspf::{
     confirm_jitter_bit, solve_color10_cached_mtu, solve_color10_cached_mtu_pen,
     solve_color20_cached_mtu, solve_color30_cached_mtu_pen, AntiFlapConfig, AntiFlapState,
-    Proposal, SingleSourceCache, SoftCapPenalty, TopologyGraph,
+    Proposal, SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
@@ -190,9 +191,14 @@ fn collect_link_down_plans(
                 } else if p.rule.objective == ObjectiveKind::MinLatency {
                     let (dg, cc) = cached_dense
                         .get_or_insert_with(|| (pruned_graph.to_dense(), SingleSourceCache::new()));
-                    solve_color10_cached_mtu(
+                    let cap_pen = soft_cap_penalty_for_objective(
+                        p.rule.objective,
+                        p.rule.min_capacity_mbps,
+                        p.rule.low_capacity_penalty_ms,
+                    );
+                    solve_color10_cached_mtu_pen(
                         pruned_graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
-                        p.rule.max_loss_ratio, true, req_mtu,
+                        p.rule.max_loss_ratio, true, req_mtu, cap_pen,
                     )
                     .map(|(pa, _)| pa)
                 } else if p.rule.objective == ObjectiveKind::WidestPath {
@@ -489,6 +495,7 @@ async fn handle_fast_delay_triggers(
     silent_down_peers: &BTreeSet<NodeId>,
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
+    last_local_out_util: &BTreeMap<NodeId, f64>,
     lsa_db: &LsaDb,
     edge_tx_db: &EdgeTransportDb,
     attr_gen16: u16,
@@ -635,7 +642,7 @@ async fn handle_fast_delay_triggers(
                 observations: fobs,
                 indep_rtts: frtts,
                 transport_adjustments,
-                local_out_util: BTreeMap::new(),
+                local_out_util: last_local_out_util.clone(),
                 policy_specs,
                 sbfd_pri_failed: pf_v,
                 hyst_abs_ms: cfg.hysteresis_abs_ms,
@@ -1752,6 +1759,12 @@ pub(crate) fn run_agent(
             let Some(ref pin_dir) = cfg.ebpf_pin_dir else {
                 return;
             };
+            // Gate W3 P1-3: Refresh kernel ifindex map via RTM_GETLINK before reading ifindices so
+            // re-created interfaces (new ifindex) update `oif_slot_by_ifindex` immediately.
+            if let Err(e) = programmer.refresh_if_indices() {
+                eprintln!("WARN eBPF oif_slot_by_ifindex refresh_if_indices failed: {e}");
+                return;
+            }
             let mut live_tx: Vec<(String, u32)> = Vec::new();
             for adj in &cfg.probe.adjacencies {
                 for tx in adj.resolved_transports() {
@@ -2405,7 +2418,8 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps,
+                        &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -2718,7 +2732,8 @@ pub(crate) fn run_agent(
                             &mut events,
                             &mut events_gen,
                         );
-                        let cap_pen = SoftCapPenalty::from_options(
+                        let cap_pen = soft_cap_penalty_for_objective(
+                            p.rule.objective,
                             p.rule.min_capacity_mbps,
                             p.rule.low_capacity_penalty_ms,
                         );
@@ -2971,7 +2986,8 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps, &lsa_db, &edge_tx_db,
+                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps,
+                        &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
@@ -4082,6 +4098,7 @@ pub(crate) fn run_agent(
                         build_reopt_cspf_graph(
                             &graph,
                             solution.as_ref(),
+                            &transport_adjustments,
                             cfg.probe.node_id,
                             &last_local_out_util,
                         )
@@ -4148,7 +4165,8 @@ pub(crate) fn run_agent(
                                     &p.rule,
                                     cfg.default_backend,
                                 );
-                                let cap_pen = SoftCapPenalty::from_options(
+                                let cap_pen = soft_cap_penalty_for_objective(
+                                    p.rule.objective,
                                     p.rule.min_capacity_mbps,
                                     p.rule.low_capacity_penalty_ms,
                                 );
@@ -4160,8 +4178,21 @@ pub(crate) fn run_agent(
                                         })
                                     })
                                 });
+                                let neg_frozen = is_policy_neg_frozen(
+                                    solution.as_ref(),
+                                    graph.negative_cycle,
+                                    sim_active_hops.as_deref(),
+                                );
                                 let emergency = failover_emergency || sim_active_hops.is_none();
-                                let (sg, (dg_sim, cc_sim)) = if failover_emergency {
+                                let use_base = should_use_base_graph_for_policy(
+                                    failover_emergency,
+                                    neg_frozen,
+                                    sim_active_hops.as_deref(),
+                                    cfg.probe.node_id,
+                                    p.rule.endpoint,
+                                    solution.as_ref(),
+                                );
+                                let (sg, (dg_sim, cc_sim)) = if use_base {
                                     (
                                         &graph,
                                         inline_dense_base.get_or_insert_with(|| {
@@ -4445,7 +4476,8 @@ pub(crate) fn run_agent(
                             &p.rule,
                             cfg.default_backend,
                         );
-                        let cap_pen = SoftCapPenalty::from_options(
+                        let cap_pen = soft_cap_penalty_for_objective(
+                            p.rule.objective,
                             p.rule.min_capacity_mbps,
                             p.rule.low_capacity_penalty_ms,
                         );
@@ -4469,8 +4501,21 @@ pub(crate) fn run_agent(
                         };
 
                         let failover_emergency = !cur_valid;
+                        let neg_frozen_inline = is_policy_neg_frozen(
+                            solution.as_ref(),
+                            graph.negative_cycle,
+                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                        );
                         let emergency = failover_emergency || p.sm.active.is_none();
-                        let (sg, (dg_inline, cc_inline)) = if failover_emergency {
+                        let use_base = should_use_base_graph_for_policy(
+                            failover_emergency,
+                            neg_frozen_inline,
+                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                            cfg.probe.node_id,
+                            p.rule.endpoint,
+                            solution.as_ref(),
+                        );
+                        let (sg, (dg_inline, cc_inline)) = if use_base {
                             (
                                 &graph,
                                 inline_dense_base.get_or_insert_with(|| {
@@ -4506,6 +4551,7 @@ pub(crate) fn run_agent(
                             ) {
                                 Some(pair) => {
                                     let stable_bk = crate::compute::stabilize_backup_slot_path_pen(
+                                        &graph,
                                         sg,
                                         &pair.primary.hops,
                                         p.backup.as_ref().map(|b| b.hops.as_slice()),
@@ -4967,6 +5013,9 @@ pub(crate) fn run_agent(
                                 }
                                 Err(_) => {
                                     ebpf_read_errors += 1;
+                                    // Gate W3 P2-6: Clear stale eBPF rates so netlink TX fallback engages immediately.
+                                    ebpf_oif_tx_mbps.clear();
+                                    prev_ebpf_oif_bytes.clear();
                                 }
                             }
                         }

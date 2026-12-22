@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use veer_common::scale::estimate_state_bytes_aged;
 use veer_common::{EdgeKey, NodeId};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
-use veer_probe::metrics::{render_prometheus_scoped_with_capacity, Counters, TelemetrySnapshot};
+use veer_probe::metrics::{Counters, TelemetrySnapshot};
 use veer_probe::stats::IncomingEdgeStats;
 
 struct CountingAlloc;
@@ -141,7 +141,8 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     let rx_bufs: Vec<Vec<u8>> = (0..D).map(|_| vec![0u8; 1500]).collect();
     let after_rx = rx_bufs.iter().map(|b| b.capacity()).sum::<usize>();
 
-    // 4. Full-export `/metrics` render using O3 pre-sized `Arc<String>` (zero doubling & zero Arc::from copy).
+    // 4. Full-export `/metrics` render using O3 Step 2 64 KiB chunk rope (never allocates one
+    //    contiguous multi-megabyte buffer; matches production `LazyApiCache` `/metrics` path).
     let snap = TelemetrySnapshot {
         node_id: 1,
         node_name: "n1".to_string(),
@@ -153,24 +154,55 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     };
     let warm_only_snapshot_probe = std::mem::size_of_val(&warm);
     let _ = warm_only_snapshot_probe;
-    // Warm up cap_hint like LazyApiCache::prev_metrics_len does after scrape #1.
-    let cap_hint = {
-        let first = render_prometheus_scoped_with_capacity(&snap, false, 4096);
-        let len = first.len();
-        len + len / 8
-    };
+
+    const CHUNK_SZ: usize = 64 * 1024;
+    struct RopeSink {
+        chunks: Vec<Box<[u8]>>,
+        cur: Vec<u8>,
+        len: usize,
+    }
+    impl std::fmt::Write for RopeSink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let mut rem = s.as_bytes();
+            self.len += rem.len();
+            while !rem.is_empty() {
+                let space = CHUNK_SZ - self.cur.len();
+                if rem.len() < space {
+                    self.cur.extend_from_slice(rem);
+                    break;
+                }
+                let (head, tail) = rem.split_at(space);
+                self.cur.extend_from_slice(head);
+                let full = std::mem::replace(&mut self.cur, Vec::with_capacity(CHUNK_SZ));
+                self.chunks.push(full.into_boxed_slice());
+                rem = tail;
+            }
+            Ok(())
+        }
+    }
     let live_before_render = LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     PEAK_BYTES.store(base_live + live_before_render, Ordering::Relaxed);
-    let rendered = render_prometheus_scoped_with_capacity(&snap, false, cap_hint);
-    let cached: std::sync::Arc<String> = std::sync::Arc::new(rendered);
+    let mut rope = RopeSink {
+        chunks: Vec::new(),
+        cur: Vec::with_capacity(CHUNK_SZ),
+        len: 0,
+    };
+    veer_probe::metrics::render_prometheus_scoped_to(&snap, false, &mut rope);
+    if !rope.cur.is_empty() {
+        rope.chunks.push(rope.cur.into_boxed_slice());
+    }
+    let cached = std::sync::Arc::new((rope.chunks, rope.len));
     let render_peak_total = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     let render_delta = render_peak_total.saturating_sub(live_before_render);
+    for (i, ch) in cached.0.iter().enumerate() {
+        assert!(ch.len() <= CHUNK_SZ, "O3 Step 2 chunk {i} exceeded 64 KiB: {}", ch.len());
+    }
 
     // Measure exact heap owned by `incoming`, `warm`, and the 1-time thread-local `FIT_SCRATCH`
     // separately via drop deltas so thread-local scratch reuse (34 KiB once) is not misattributed
     // per-edge or per-pair.
     let pairs = N as usize * (N as usize - 1) / 2;
-    let prom_bytes = cached.len();
+    let prom_bytes = cached.1;
     assert_eq!(rx_bufs.len(), D);
     assert_eq!(incoming.len(), D);
     drop(cached);

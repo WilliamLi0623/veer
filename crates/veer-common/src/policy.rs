@@ -735,6 +735,15 @@ impl AgentConfig {
                 }
             }
             if let Some(pen) = p.low_capacity_penalty_ms {
+                if !matches!(
+                    p.objective,
+                    ObjectiveKind::MinLatency | ObjectiveKind::DisjointPair
+                ) {
+                    return Err(format!(
+                        "policy '{}' low_capacity_penalty_ms is only supported on min-latency and disjoint-pair objectives",
+                        p.name
+                    ));
+                }
                 if !(pen.is_finite() && pen > 0.0) {
                     return Err(format!(
                         "policy '{}' low_capacity_penalty_ms {} must be finite and > 0.0",
@@ -1321,5 +1330,11 @@ table_id = 1010
         assert!(AgentConfig::from_toml_str(&zero_pen).is_err());
         let neg_pen = format!("{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = -5.0\n");
         assert!(AgentConfig::from_toml_str(&neg_pen).is_err());
+        // Gate W3 P2-12: WidestPath must reject low_capacity_penalty_ms to keep cost units consistent.
+        let widest_pen = format!(
+            "{}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = 50.0\n",
+            v06.replace("min-latency", "widest-path")
+        );
+        assert!(AgentConfig::from_toml_str(&widest_pen).is_err());
     }
 }
