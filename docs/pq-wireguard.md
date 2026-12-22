@@ -44,7 +44,7 @@ Before implementing the rotator state machine, [`scripts/lab/stage0-pq.sh`](../s
 
 ### 2.2 Configuration, Doctor #17, Metrics & Operations (`PR 5`)
 
-Enable native `veer-pqk/1` on `veerd` nodes running `identity.mode = "hybrid"` or `"enforce"` with `wg_write_enabled = true`:
+Enable native `veer-pqk/1` on `veerd` nodes running `identity.mode = "observe"` or `"enforce"` with `wg_write_enabled = true`:
 
 ```toml
 wg_write_enabled = true    # required for kernel PSK installation (allowed even with nat_role = "disabled")
@@ -58,3 +58,12 @@ wg_pq_drain = false        # set true for one final M1..M4 commit to all-zero be
 - **Safety & external-writer protection:** PSKs exist only in RAM (`zeroize` on drop, `LimitCORE=0` in systemd units) and are never written to `wg_state_path`, logs, metrics, `/v1/*`, or `Debug`. `veerd --rollback` freezes rotation without writing PSKs. If an external writer (such as Rosenpass) changes a peer's kernel PSK after the first rotation, `veerd` halts rotation for that peer and increments `te_wg_pq_rotations_total{result="external_writer"}`.
 - **Diagnostics & observability:** `veerctl doctor` check #17 (`wg_pq_psk`) validates config gates, transport `wg_public_key` coverage, `wireguard` genl availability, aggregate zero-PSK peer count (constant-time check, no key output), and stalled peers (`age > 135 s`). Ten constant-cardinality Prometheus series are exported: `te_wg_pq_psk_state{state="pq|degraded_zero"}`, `te_wg_pq_rotations_total{result="ok|nack|timeout|bad_auth|external_writer"}`, `te_wg_pq_ladder_steps_total{rung="prev|zero"}`, and `te_wg_pq_kem_us_total`.
 - **Clean decommission (`wg_pq_drain = true`):** Performs one final M1..M4 commit installing the all-zero PSK on both peers, then halts rotation without disrupting active WireGuard sessions.
+
+### 2.3 0-Byte PQ `veer/v3` Pair-MAC & Dual-Kernel T2 Fault Suite (`PR 6`)
+
+Once a peer's `TransportId::PRIMARY` (`tx_id = 1`) `veer-pqk/1` rotation commits a fresh hybrid epoch secret `S_e`, `veerd` automatically upgrades all point-to-point `veer/v3` frames (`Probe`, `MtuProbe`, `Csnp`, `StructureAck`) with **0 extra wire bytes**:
+
+- **Hybrid key derivation:** `k_pq = blake3::derive_key("veer/v3/pair-mac-pq", classic_pair_key || S_e || min_id || max_id)` (never weaker than classical X25519+BLAKE3 `classic_pair_key`).
+- **Dual-key transition & classic latch:** `min` switches transmit key after M4 `ok`, `max` after valid M3. Receivers try `{k_pq_cur, k_pq_prev, k_classic}` in order (`verify_v3_p2p_frame_keys`). After the first `k_pq`-verified frame from a peer, `k_classic` latches off to prevent downgrade; it re-enables cleanly on an authenticated peer `v3` `boot_epoch` advance (single-side `veerd` restart) or `degraded_zero` state until the next rotation commits.
+- **Telemetry:** Exports 3 constant-cardinality Prometheus series: `te_identity_pair_mac_total{key="pq_cur|pq_prev|classic"}`.
+- **Real-kernel T2 suite:** [`scripts/test-wg-pq-psk-netns.sh`](../scripts/test-wg-pq-psk-netns.sh) validates all 7 real-kernel scenarios (10 steady rotations with 0 loss, 3 s install skew, M4 drop + cached replay, M3 drop -> ladder rung `prev`, single-side `veerd` restart classic fallback + PQ recovery, interface re-creation reboot model `degraded_zero -> pq`, and `--rollback` PSK freeze) plus root-netns zero-contamination in `kernel-t2.yml` on both Linux `7.0.x` and `6.12 LTS`.

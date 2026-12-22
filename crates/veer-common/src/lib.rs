@@ -22,8 +22,8 @@ pub use config::{
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::{FloodAcceptOutcome, FloodDb};
 pub use identity::{
-    encode_hex, parse_hex_32, parse_hex_64, read_persisted_registry_generation,
-    read_persisted_registry_state, verify_ed25519_sig,
+    derive_pair_mac_pq_key, encode_hex, parse_hex_32, parse_hex_64,
+    read_persisted_registry_generation, read_persisted_registry_state, verify_ed25519_sig,
     write_persisted_registry_generation_atomic, write_persisted_registry_state_atomic,
     x25519_diffie_hellman, x25519_public_from_secret,
     ActiveWireEpoch, IdentityConfig, IdentityMode, PersistedRegistryState,
@@ -94,7 +94,8 @@ pub use wire_v3::{
     decode_v3_legacy_payload, decrement_v3_ttl_in_place, encode_v3_flooded_frame,
     encode_v3_p2p_frame, is_v3_flooded_type, parse_v3_header, v3_trailer_len,
     verify_v3_flooded_frame, verify_v3_flooded_frame_from_peer, verify_v3_p2p_frame,
-    wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p, V3FloodVerifyResult, V3Header,
+    verify_v3_p2p_frame_keys, wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p, PairMacCounters,
+    PairMacKeyKind, V3FloodVerifyResult, V3Header,
     CAP16_ADAPTIVE_PROBE, CAP16_DYN_FLOOD, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_FLEX_ALGO,
     CAP16_MULTI_CONTAINER, CAP16_MULTI_TRANSPORT, CAP16_UA_ADVERT, CAP16_V3, CAP16_WG_NAT,
     PROTOCOL_VERSION_V3, V3_HEADER_LEN, V3_MAC_LEN, V3_SIG_LEN,

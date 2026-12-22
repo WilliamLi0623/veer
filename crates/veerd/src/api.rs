@@ -383,6 +383,8 @@ pub struct AgentExtraCounters {
     pub sbfd_late_arm_failovers_total: u64,
     /// `veer-pqk/1` hybrid PQ WireGuard PSK rotation telemetry (`v0.7.0` Wave 2 PR 5, 10 series).
     pub pqk: crate::pqk::PqkMetrics,
+    /// `veer/v3` point-to-point pair-MAC verification key counters (`v0.7.0` Wave 2 PR 6, 3 series).
+    pub identity_pair_mac: veer_common::PairMacCounters,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1039,6 +1041,10 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_identity_verify_total{{result=\"budget\"}} {}", iv.budget);
     let _ = writeln!(out, "te_identity_verify_total{{result=\"ingress_damped\"}} {}", iv.ingress_damped);
     let _ = writeln!(out, "# HELP te_identity_verify_us_total Cumulative microseconds spent in Ed25519 signature verification.\n# TYPE te_identity_verify_us_total counter\nte_identity_verify_us_total {}", iv.verify_us_total);
+    let _ = writeln!(out, "# HELP te_identity_pair_mac_total Verified veer/v3 point-to-point frames by pair-MAC key tier.\n# TYPE te_identity_pair_mac_total counter");
+    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"pq_cur\"}} {}", extra.identity_pair_mac.pq_cur);
+    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"pq_prev\"}} {}", extra.identity_pair_mac.pq_prev);
+    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"classic\"}} {}", extra.identity_pair_mac.classic);
     let _ = writeln!(out, "# HELP te_identity_registry_generation Active verified mesh registry generation (0 when identity mode is off).\n# TYPE te_identity_registry_generation gauge\nte_identity_registry_generation {}", extra.identity_registry_generation);
     let _ = writeln!(out, "# HELP te_identity_registry_reloads_total Live SIGHUP mesh registry reload outcomes.\n# TYPE te_identity_registry_reloads_total counter");
     let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"ok\"}} {}", extra.identity_registry_reloads_ok);
