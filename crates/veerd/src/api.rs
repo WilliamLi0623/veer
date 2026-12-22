@@ -373,6 +373,14 @@ pub struct AgentExtraCounters {
     pub probe_adaptive_pin_flaps_total: u64,
     /// Targeted single-origin ranged CSNP `[o, o]` repair requests transmitted (`W5 #2`).
     pub structure_csnp_requests_total: u64,
+    /// Multi-path slot-1 S-BFD reflector replies transmitted (`PR 3b` R1).
+    pub sbfd_reflector_multi_replies_total: u64,
+    /// First-arriving S-BFD reply leg counts across all sessions (`PR 3b` R1).
+    pub sbfd_reply_first_leg_legacy: u64,
+    pub sbfd_reply_first_leg_primary: u64,
+    pub sbfd_reply_first_leg_backup: u64,
+    /// S-BFD failovers triggered inside the bounded late-arm window (`PR 3b` R2).
+    pub sbfd_late_arm_failovers_total: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1036,6 +1044,12 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"invalid\"}} {}", extra.identity_registry_reloads_invalid);
     let _ = writeln!(out, "# HELP te_probe_adaptive_pin_flaps_total Total H17 adaptive probe pin-to-unpin transitions across adjacencies.\n# TYPE te_probe_adaptive_pin_flaps_total counter\nte_probe_adaptive_pin_flaps_total {}", extra.probe_adaptive_pin_flaps_total);
     let _ = writeln!(out, "# HELP te_structure_csnp_requests_total Targeted single-origin ranged CSNP repair requests transmitted.\n# TYPE te_structure_csnp_requests_total counter\nte_structure_csnp_requests_total {}", extra.structure_csnp_requests_total);
+    let _ = writeln!(out, "# HELP te_sbfd_reflector_multi_replies_total Slot-1 S-BFD probes answered with multi-path reflector replies.\n# TYPE te_sbfd_reflector_multi_replies_total counter\nte_sbfd_reflector_multi_replies_total {}", extra.sbfd_reflector_multi_replies_total);
+    let _ = writeln!(out, "# HELP te_sbfd_reply_first_leg_total Accepted S-BFD replies by first-arriving return leg.\n# TYPE te_sbfd_reply_first_leg_total counter");
+    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"legacy\"}} {}", extra.sbfd_reply_first_leg_legacy);
+    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"primary\"}} {}", extra.sbfd_reply_first_leg_primary);
+    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"backup\"}} {}", extra.sbfd_reply_first_leg_backup);
+    let _ = writeln!(out, "# HELP te_sbfd_late_arm_failovers_total S-BFD failovers triggered inside the bounded late-arm window.\n# TYPE te_sbfd_late_arm_failovers_total counter\nte_sbfd_late_arm_failovers_total {}", extra.sbfd_late_arm_failovers_total);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));

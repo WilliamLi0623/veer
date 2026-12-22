@@ -172,7 +172,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.col.path": "エンドポイント",
   "api.col.purpose": "用途",
   "api.healthz": "死活監視（<code>ok</code>）。<code>HEAD</code> も受理。",
-  "api.metrics": "Prometheus 形式出力（<code>text/plain; version=0.0.4</code>）。<code>te_edge_*</code>・<code>te_policy_*</code>・<code>te_transport_*</code> と 156 本の定数カーディナリティ制御面/Flood/中継/ID 系列（<code>te_control_*</code>・<code>te_flood_db_*</code>・<code>te_lsa_origination*</code>・<code>te_flood_relay_frames_total</code>・<code>te_cspf_pair_rejected_total</code>・<code>te_identity_verify_*</code>・<code>te_identity_registry_*</code>・<code>te_probe_adaptive_pin_flaps_total</code>・<code>te_structure_csnp_requests_total</code>・<code>te_wire_epoch</code>）を含む。",
+  "api.metrics": "Prometheus 形式出力（<code>text/plain; version=0.0.4</code>）。<code>te_edge_*</code>・<code>te_policy_*</code>・<code>te_transport_*</code> と 161 本の定数カーディナリティ制御面/Flood/中継/ID/S-BFD 系列（<code>te_control_*</code>・<code>te_flood_db_*</code>・<code>te_lsa_origination*</code>・<code>te_flood_relay_frames_total</code>・<code>te_cspf_pair_rejected_total</code>・<code>te_identity_verify_*</code>・<code>te_identity_registry_*</code>・<code>te_probe_adaptive_pin_flaps_total</code>・<code>te_structure_csnp_requests_total</code>・<code>te_sbfd_reflector_multi_replies_total</code>・<code>te_sbfd_reply_first_leg_total</code>・<code>te_sbfd_late_arm_failovers_total</code>・<code>te_wire_epoch</code>）を含む。",
   "api.graph": "ゲージ固定後の有向トポロジスナップショットとマルチトランスポート <code>transports</code> 配列（別名：<code>/v1/graph.json</code>）。",
   "api.geomap": "Grafana Geomap 用の都市座標・有向辺・アクティブ SID スタック。",
   "api.paths": "現在のポリシー経路・MTU・同期フラグ・切替回数（別名：<code>/v1/policies</code>）。",

@@ -503,14 +503,53 @@ fn check_config(config_path: Option<&str>) -> (DoctorCheck, Option<AgentConfig>)
                 cfg.flex_algos.len(),
                 redact_bind_addr(&cfg.probe.metrics_bind),
             );
+            let mut warns: Vec<String> = Vec::new();
+            let mut rems: Vec<String> = Vec::new();
             if let Some(pw) = perm_warn {
+                warns.push(pw);
+                rems.push(format!("chmod 600 {path_str}"));
+            }
+            let has_sbfd = cfg
+                .policies
+                .iter()
+                .any(|p| p.objective == veer_common::ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some());
+            if has_sbfd {
+                if !cfg.manage_fwmark_rules {
+                    warns.push(
+                        "S-BFD fast_probe_dst configured while manage_fwmark_rules = false (S-BFD sessions will not start)"
+                            .to_string(),
+                    );
+                    rems.push("Set manage_fwmark_rules = true to enable Color 30 S-BFD probe rules (500..=798)".to_string());
+                }
+                if cfg.fast_probe_reflector_ip.is_none() {
+                    warns.push(
+                        "S-BFD fast_probe_dst configured without fast_probe_reflector_ip (reflector binds 0.0.0.0; set explicit overlay IP for reliable reciprocal return-path matching)"
+                            .to_string(),
+                    );
+                    rems.push("Set fast_probe_reflector_ip to this node's VRF overlay IP (matching peer fast_probe_dst)".to_string());
+                }
+                let sbfd_tbls = veer_common::scale::count_sbfd_rule_tables(&cfg);
+                if sbfd_tbls > veer_common::scale::MAX_SBFD_RULE_SLOTS {
+                    warns.push(format!(
+                        "S-BFD probe tables ({sbfd_tbls}) exceed rule band 500..=798 ({} slots); excess sessions will be skipped",
+                        veer_common::scale::MAX_SBFD_RULE_SLOTS
+                    ));
+                    rems.push("Keep distinct S-BFD primary/backup probe tables <= 299".to_string());
+                }
+            }
+            let hint = if has_sbfd {
+                "; HINT: configure reciprocal Color 30 policies on both endpoints with fast_probe_src inside peer dst_prefix for disjoint S-BFD return-path reflection"
+            } else {
+                ""
+            };
+            if !warns.is_empty() {
                 (
                     DoctorCheck {
                         id: "config_validation",
                         name: "Config schema validation",
                         status: CheckStatus::Warn,
-                        detail: format!("{summary}; WARN: {pw}"),
-                        remediation: Some(format!("chmod 600 {path_str}")),
+                        detail: format!("{summary}; WARN: {}{hint}", warns.join("; ")),
+                        remediation: (!rems.is_empty()).then(|| rems.join("; ")),
                     },
                     Some(cfg),
                 )
@@ -520,7 +559,7 @@ fn check_config(config_path: Option<&str>) -> (DoctorCheck, Option<AgentConfig>)
                         id: "config_validation",
                         name: "Config schema validation",
                         status: CheckStatus::Pass,
-                        detail: summary,
+                        detail: format!("{summary}{hint}"),
                         remediation: None,
                     },
                     Some(cfg),

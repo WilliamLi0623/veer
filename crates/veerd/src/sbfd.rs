@@ -14,6 +14,12 @@ use veer_common::NodeId;
 pub const SBFD_MAGIC: &[u8; 4] = b"SBFD";
 pub const SBFD_WIRE_LEN: usize = 48;
 pub const SBFD_FLAG_REPLY: u8 = 0x01;
+/// Set on `v0.7.0+` S-BFD probes to opt in to multi-path slot-1 reflector replies (`PR 3b` R1).
+/// `v0.6.0` reflectors read only bit 0 (`SBFD_FLAG_REPLY`) and answer with one legacy reply.
+pub const SBFD_FLAG_MULTI_OK: u8 = 0x02;
+pub const SBFD_LEG_LEGACY: u8 = 0;
+pub const SBFD_LEG_PRIMARY: u8 = 1;
+pub const SBFD_LEG_BACKUP: u8 = 2;
 pub const SBFD_MIN_ARM_REPLIES: u64 = 3;
 pub const SBFD_MAX_FRESHNESS_NS: u64 = 1_000_000_000; // 1 s
 pub const SBFD_RECOVERY_HOLD_NS: u64 = 10_000_000_000; // 10 s
@@ -37,7 +43,12 @@ impl SbfdKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SbfdPacket {
     pub is_reply: bool,
+    /// Probe opt-in flag (`SBFD_FLAG_MULTI_OK` in byte 5 bit 1; `false` on `v0.6.0` headends).
+    pub multi_ok: bool,
     pub path_slot: u8,
+    /// Return leg tag in byte 7 (`0` legacy, `1` primary probe table, `2` backup probe table).
+    /// Always `0` on probes and on replies to `v0.6.0` headends (`multi_ok == false`).
+    pub return_leg: u8,
     pub src: NodeId,
     pub dst: NodeId,
     pub seq: u64,
@@ -48,8 +59,16 @@ pub fn encode_sbfd(pkt: &SbfdPacket, key: &SbfdKey) -> [u8; SBFD_WIRE_LEN] {
     let mut buf = [0u8; SBFD_WIRE_LEN];
     buf[0..4].copy_from_slice(SBFD_MAGIC);
     buf[4] = 1;
-    buf[5] = if pkt.is_reply { SBFD_FLAG_REPLY } else { 0 };
+    let mut flags = 0u8;
+    if pkt.is_reply {
+        flags |= SBFD_FLAG_REPLY;
+    }
+    if pkt.multi_ok {
+        flags |= SBFD_FLAG_MULTI_OK;
+    }
+    buf[5] = flags;
     buf[6] = pkt.path_slot;
+    buf[7] = pkt.return_leg;
     buf[8..10].copy_from_slice(&pkt.src.get().to_be_bytes());
     buf[10..12].copy_from_slice(&pkt.dst.get().to_be_bytes());
     buf[12..20].copy_from_slice(&pkt.seq.to_be_bytes());
@@ -75,7 +94,9 @@ pub fn decode_sbfd(buf: &[u8], key: &SbfdKey) -> Option<SbfdPacket> {
     let dst = NodeId::new(u16::from_be_bytes([buf[10], buf[11]])).ok()?;
     Some(SbfdPacket {
         is_reply: (buf[5] & SBFD_FLAG_REPLY) != 0,
+        multi_ok: (buf[5] & SBFD_FLAG_MULTI_OK) != 0,
         path_slot: buf[6],
+        return_leg: buf[7],
         src,
         dst,
         seq: u64::from_be_bytes(buf[12..20].try_into().ok()?),
@@ -83,22 +104,142 @@ pub fn decode_sbfd(buf: &[u8], key: &SbfdKey) -> Option<SbfdPacket> {
     })
 }
 
-/// Pure, virtual-clock-testable S-BFD session state machine (Mythos M1/M2/M3).
+/// Immutable reciprocal Color 30 return-table mapping passed into `veer-sbfd-refl` (`PR 3b` R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflReturn {
+    pub peer: NodeId,
+    pub net: u32,
+    pub mask: u32,
+    pub pri_mark: u32,
+    pub bk_mark: u32,
+}
+
+impl ReflReturn {
+    pub fn from_cidr(
+        peer: NodeId,
+        dst: Ipv4Addr,
+        prefix_len: u8,
+        pri_mark: u32,
+        bk_mark: u32,
+    ) -> Self {
+        let mask = if prefix_len == 0 {
+            0u32
+        } else if prefix_len >= 32 {
+            u32::MAX
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        let net = u32::from(dst) & mask;
+        Self {
+            peer,
+            net,
+            mask,
+            pri_mark,
+            bk_mark,
+        }
+    }
+}
+
+/// Longest-prefix match of `(peer, probe_src_ip)` against reciprocal Color 30 `ReflReturn` rules.
+pub fn match_refl_return(
+    entries: &[ReflReturn],
+    peer: NodeId,
+    src_ip: Ipv4Addr,
+) -> Option<(usize, &ReflReturn)> {
+    let ip_u = u32::from(src_ip);
+    let mut best: Option<(usize, u32, &ReflReturn)> = None;
+    for (idx, e) in entries.iter().enumerate() {
+        if e.peer == peer && (ip_u & e.mask) == e.net {
+            let plen = e.mask.count_ones();
+            if best.is_none_or(|(_, bp, _)| plen > bp) {
+                best = Some((idx, plen, e));
+            }
+        }
+    }
+    best.map(|(idx, _, e)| (idx, e))
+}
+
+/// Per-entry abuse rate limiter for reflector multi-copy replies (`PR 3b` R1).
+/// Allows a burst of 6 probes (covering 3-probe R3 fast re-arm) and refills at `2x` the
+/// configured steady backup probe rate (`2 / (5 * fast_probe_interval_ms)`).
+#[derive(Debug, Clone)]
+pub struct ReflMultiLimiter {
+    buckets: Vec<(u128, u64)>,
+    refill_per_ns_scaled: u128,
+}
+
+impl ReflMultiLimiter {
+    const SCALE: u128 = 1_000_000_000;
+    const BURST: u128 = 6;
+
+    pub fn new(entry_count: usize, fast_probe_interval_ms: u64) -> Self {
+        let iv_ms = fast_probe_interval_ms.max(1) as u128;
+        let refill_per_ns_scaled = (2 * Self::SCALE) / (5 * iv_ms * 1_000_000);
+        Self {
+            buckets: vec![(Self::BURST * Self::SCALE, 0); entry_count],
+            refill_per_ns_scaled: refill_per_ns_scaled.max(1),
+        }
+    }
+
+    pub fn allow(&mut self, idx: usize, now_ns: u64) -> bool {
+        let Some((tokens, last_ns)) = self.buckets.get_mut(idx) else {
+            return false;
+        };
+        let max_scaled = Self::BURST * Self::SCALE;
+        if *last_ns == 0 {
+            *last_ns = now_ns;
+        } else {
+            let dt = now_ns.saturating_sub(*last_ns) as u128;
+            *tokens = tokens
+                .saturating_add(dt.saturating_mul(self.refill_per_ns_scaled))
+                .min(max_scaled);
+            *last_ns = now_ns;
+        }
+        if *tokens >= Self::SCALE {
+            *tokens -= Self::SCALE;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Pure, virtual-clock-testable S-BFD session state machine (Mythos M1/M2/M3 + PR 3b R1/R2/R3).
 #[derive(Debug, Clone, Default)]
 pub struct SbfdSlotState {
     pub rx_count: u64,
     pub last_rx_ns: u64,
     pub last_seq: u64,
+    /// Highest probe sequence already sent when this slot last changed path (0 if never reset
+    /// with a monotonic sequence floor). Replies with `seq <= reset_prev_seq` and
+    /// `tx_mono_raw_ns <= reset_ns` are pre-change in-flight probes from the old path: they must
+    /// neither falsely arm the new path nor increment `replay_drops` on out-of-order arrival.
+    reset_prev_seq: u64,
+    reset_ns: u64,
+    /// Small 8-slot ring of `(seq, tx_mono_raw_ns, copies_seen)` for pre-reset in-flight drain.
+    pre_reset_copies: [(u64, i64, u8); 8],
+    pre_reset_copies_head: u8,
+    /// Small 8-slot ring of `(seq, tx_mono_raw_ns, dup_copies_seen)` for slot-1 multi-path
+    /// duplicate suppression even when a slower return leg for `seq - 1` arrives after the
+    /// faster leg for `seq` during R3 fast re-arm (`PR 3b` R1).
+    recent_copies: [(u64, i64, u8); 8],
+    recent_copies_head: u8,
     pub rtt_ms: f64,
     pub replay_drops: u64,
     pub stale_drops: u64,
 }
 
 impl SbfdSlotState {
-    pub fn reset(&mut self) {
+    pub fn reset_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
         self.rx_count = 0;
         self.last_rx_ns = 0;
-        self.last_seq = 0;
+        self.last_seq = prev_sent_seq;
+        self.reset_prev_seq = prev_sent_seq;
+        self.reset_ns = now_ns;
+        self.pre_reset_copies = [(0, 0, 0); 8];
+        self.pre_reset_copies_head = 0;
+        self.recent_copies = [(0, 0, 0); 8];
+        self.recent_copies_head = 0;
         self.rtt_ms = 0.0;
     }
 
@@ -125,8 +266,14 @@ pub struct SbfdSessionState {
     pub bk: SbfdSlotState,
     pub primary_failed: bool,
     pub pri_healthy_since_ns: Option<u64>,
+    pub pri_dead_since_ns: Option<u64>,
+    pri_dead_bk_was_unarmed: bool,
     pub failover_count: u64,
+    pub late_arm_failover_count: u64,
     pub both_slots_dead_count: u64,
+    pub reply_first_leg_legacy: u64,
+    pub reply_first_leg_primary: u64,
+    pub reply_first_leg_backup: u64,
     both_dead_active: bool,
 }
 
@@ -140,36 +287,101 @@ impl SbfdSessionState {
             bk: SbfdSlotState::default(),
             primary_failed: false,
             pri_healthy_since_ns: None,
+            pri_dead_since_ns: None,
+            pri_dead_bk_was_unarmed: false,
             failover_count: 0,
+            late_arm_failover_count: 0,
             both_slots_dead_count: 0,
+            reply_first_leg_legacy: 0,
+            reply_first_leg_primary: 0,
+            reply_first_leg_backup: 0,
             both_dead_active: false,
         }
     }
 
     /// Clears stale timestamps and counters when the primary slot path changes (Mythos M1).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_primary_path_changed(&mut self, now_ns: u64) {
-        self.pri.reset();
+        self.on_primary_path_changed_at(now_ns, 0);
+    }
+
+    /// Clears stale timestamps and sets a monotonic sequence floor `prev_sent_seq` so in-flight
+    /// probes from the old primary path cannot falsely arm the new path or trigger false replays.
+    pub fn on_primary_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
+        self.pri.reset_at(now_ns, prev_sent_seq);
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
+        self.pri_dead_since_ns = None;
+        self.pri_dead_bk_was_unarmed = false;
         self.both_dead_active = false;
     }
 
-    /// Clears stale timestamps when the backup slot path changes.
-    pub fn on_backup_path_changed(&mut self) {
-        self.bk.reset();
+    /// Clears stale timestamps and sets a monotonic sequence floor `prev_sent_seq` so in-flight
+    /// probes from the old backup path cannot falsely arm the new path or trigger false replays.
+    pub fn on_backup_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
+        self.bk.reset_at(now_ns, prev_sent_seq);
         self.both_dead_active = false;
     }
 
-    /// Validates source node, strict sequence monotonicity, and echo freshness (Mythos M3).
+    /// Validates source node, strict sequence monotonicity (tolerating up to 2 extra multi-path
+    /// copies with identical `(seq, tx_mono_raw_ns)` on slot 1 without counting `replay_drops`,
+    /// `PR 3b` R1), and echo freshness (Mythos M3).
     pub fn on_reply(&mut self, pkt: &SbfdPacket, now_ns: u64) -> bool {
         if !pkt.is_reply || pkt.dst != self.my_id || pkt.src != self.peer_id {
             return false;
         }
+        let is_bk = pkt.path_slot == 1;
         let slot = match pkt.path_slot {
             0 => &mut self.pri,
             1 => &mut self.bk,
             _ => return false,
         };
+        if pkt.seq > 0 && pkt.seq <= slot.reset_prev_seq {
+            if pkt.tx_mono_raw_ns <= 0 {
+                slot.stale_drops += 1;
+                return false;
+            }
+            let tx = pkt.tx_mono_raw_ns as u64;
+            if tx > now_ns || now_ns.saturating_sub(tx) > SBFD_MAX_FRESHNESS_NS {
+                slot.stale_drops += 1;
+                return false;
+            }
+            if tx <= slot.reset_ns {
+                let max_copies: u8 = if is_bk { 3 } else { 1 };
+                if let Some(entry) = slot
+                    .pre_reset_copies
+                    .iter_mut()
+                    .find(|e| e.0 == pkt.seq && e.1 == pkt.tx_mono_raw_ns)
+                {
+                    if entry.2 < max_copies {
+                        entry.2 += 1;
+                        return false;
+                    }
+                } else {
+                    let idx = (slot.pre_reset_copies_head as usize) & 7;
+                    slot.pre_reset_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 1);
+                    slot.pre_reset_copies_head = slot.pre_reset_copies_head.wrapping_add(1);
+                    return false;
+                }
+            }
+        }
+        if is_bk && pkt.seq > slot.reset_prev_seq && pkt.seq <= slot.last_seq {
+            if let Some(entry) = slot.recent_copies.iter_mut().find(|e| {
+                e.0 == pkt.seq && e.1 == pkt.tx_mono_raw_ns && e.2 < 2
+            }) {
+                if pkt.tx_mono_raw_ns <= 0 {
+                    slot.stale_drops += 1;
+                    return false;
+                }
+                let tx = pkt.tx_mono_raw_ns as u64;
+                if tx > now_ns || now_ns.saturating_sub(tx) > SBFD_MAX_FRESHNESS_NS {
+                    slot.stale_drops += 1;
+                    return false;
+                }
+                entry.2 += 1;
+                return false;
+            }
+        }
         if pkt.seq <= slot.last_seq {
             slot.replay_drops += 1;
             return false;
@@ -184,19 +396,80 @@ impl SbfdSessionState {
             return false;
         }
         slot.last_seq = pkt.seq;
+        if is_bk {
+            let idx = (slot.recent_copies_head as usize) & 7;
+            slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
+            slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
+        }
         slot.last_rx_ns = slot.last_rx_ns.max(now_ns);
         slot.rx_count += 1;
         // Guard against backward clamp underflow (Mythos 6.2 P2-2).
         slot.rtt_ms = now_ns.saturating_sub(tx) as f64 / 1_000_000.0;
+        if pkt.path_slot == 0 {
+            self.pri_dead_since_ns = None;
+            self.pri_dead_bk_was_unarmed = false;
+        }
+        match pkt.return_leg {
+            SBFD_LEG_PRIMARY => self.reply_first_leg_primary += 1,
+            SBFD_LEG_BACKUP => self.reply_first_leg_backup += 1,
+            _ => self.reply_first_leg_legacy += 1,
+        }
         true
     }
 
     /// Returns true strictly once on primary death while backup is confirmed alive.
     /// P0-5: Supports independent primary and backup timeouts (e.g., 60 ms / 300 ms).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_failover(&self, now_ns: u64, pri_timeout_ns: u64, bk_timeout_ns: u64) -> bool {
         !self.primary_failed
             && self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns)
             && self.bk.is_alive(now_ns, bk_timeout_ns)
+    }
+
+    /// Bounded late-arm failover evaluation (`PR 3b` R2).
+    /// While primary is dead-armed and `!primary_failed`, evaluates `should_failover` across
+    /// `[pri_dead_since_ns, pri_dead_since_ns + bk_timeout_ns]`. Returns `Some(is_late_arm)` when
+    /// failover should trigger (`is_late_arm == true` when backup finished arming after primary died).
+    pub fn eval_failover_window(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+    ) -> Option<bool> {
+        if self.primary_failed {
+            return None;
+        }
+        if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
+            self.pri_dead_since_ns = None;
+            self.pri_dead_bk_was_unarmed = false;
+            return None;
+        }
+        let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
+        let dead_since = match self.pri_dead_since_ns {
+            Some(t) => t,
+            None => {
+                self.pri_dead_since_ns = Some(now_ns);
+                self.pri_dead_bk_was_unarmed = !bk_alive;
+                now_ns
+            }
+        };
+        if now_ns.saturating_sub(dead_since) > bk_timeout_ns {
+            return None;
+        }
+        if bk_alive {
+            Some(self.pri_dead_bk_was_unarmed)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true when primary is dead and we are still within the bounded late-arm window.
+    #[inline]
+    pub fn in_late_arm_window(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
+        !self.primary_failed
+            && self
+                .pri_dead_since_ns
+                .is_some_and(|t0| now_ns.saturating_sub(t0) <= bk_timeout_ns)
     }
 
     /// Edge-triggered counter for simultaneous primary+backup slot timeouts (e.g. broken return path).
@@ -223,7 +496,7 @@ impl SbfdSessionState {
     }
 
     /// P0-5: Returns the exact monotonic nanosecond deadline when the primary slot expires,
-    /// allowing `tokio::select!` to wake immediately via `sleep_until` instead of waiting for a 20 ms tick.
+    /// allowing the worker `poll()` to wake immediately instead of waiting for a 20 ms tick.
     pub fn next_failover_deadline_ns(&self, pri_timeout_ns: u64) -> Option<u64> {
         if self.primary_failed || self.pri.rx_count < SBFD_MIN_ARM_REPLIES || self.pri.last_rx_ns == 0 {
             return None;
@@ -234,10 +507,21 @@ impl SbfdSessionState {
     }
 
     /// Marks primary as failed (suppresses CSPF oscillation back to silent blackhole).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_failed_over(&mut self) {
+        self.mark_failed_over_with_late(false);
+    }
+
+    /// Marks primary as failed and optionally records a late-arm failover (`PR 3b` R2).
+    pub fn mark_failed_over_with_late(&mut self, is_late_arm: bool) {
         self.primary_failed = true;
         self.pri_healthy_since_ns = None;
+        self.pri_dead_since_ns = None;
+        self.pri_dead_bk_was_unarmed = false;
         self.failover_count += 1;
+        if is_late_arm {
+            self.late_arm_failover_count += 1;
+        }
     }
 
     /// Tracks continuous primary health while failed over; clears `primary_failed` only after `hold_ns`.
@@ -418,7 +702,9 @@ pub fn open_sbfd_shared_tx_in_netns(
     })
 }
 
-/// P2-4: Sends a batch of S-BFD probes with per-packet `SO_MARK` cmsg via `sendmmsg(2)`.
+/// P2-4 + PR 3b: Sends a batch of S-BFD probes with per-packet aligned `SO_MARK` cmsg via
+/// `sendmmsg(2)`, skipping any individual failing index so a dead primary leg cannot abort
+/// the backup probe in the same batch.
 #[cfg(target_os = "linux")]
 pub fn send_sbfd_batch_marked(
     fd: std::os::unix::io::RawFd,
@@ -430,8 +716,8 @@ pub fn send_sbfd_batch_marked(
     let n = items.len();
     let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(n);
     let mut iovs: Vec<libc::iovec> = Vec::with_capacity(n);
-    let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u32>() as u32) as usize };
-    let mut cmsgs = vec![0u8; n * cmsg_len];
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u32>() as u32) as usize };
+    let mut cmsgs: Vec<AlignedCmsg> = (0..n).map(|_| AlignedCmsg([0u8; 256])).collect();
     let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(n);
 
     for (i, (wire, addr, mark)) in items.iter().enumerate() {
@@ -444,34 +730,206 @@ pub fn send_sbfd_batch_marked(
             iov_base: wire.as_ptr() as *mut _,
             iov_len: SBFD_WIRE_LEN,
         });
-        let cptr = unsafe { cmsgs.as_mut_ptr().add(i * cmsg_len) };
-        unsafe {
-            let cm = cptr as *mut libc::cmsghdr;
-            (*cm).cmsg_level = libc::SOL_SOCKET;
-            (*cm).cmsg_type = libc::SO_MARK;
-            (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, *mark);
-        }
-    }
-    for i in 0..n {
         let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
-        m.msg_hdr.msg_name = &mut addrs[i] as *mut _ as *mut _;
-        m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
-        m.msg_hdr.msg_iov = &mut iovs[i];
-        m.msg_hdr.msg_iovlen = 1;
-        m.msg_hdr.msg_control = unsafe { cmsgs.as_mut_ptr().add(i * cmsg_len) as *mut _ };
-        m.msg_hdr.msg_controllen = cmsg_len as _;
+        m.msg_hdr.msg_control = cmsgs[i].0.as_mut_ptr() as *mut _;
+        m.msg_hdr.msg_controllen = cmsg_space as _;
+        unsafe {
+            let cm = libc::CMSG_FIRSTHDR(&m.msg_hdr);
+            if !cm.is_null() {
+                (*cm).cmsg_level = libc::SOL_SOCKET;
+                (*cm).cmsg_type = libc::SO_MARK;
+                (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
+                std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, *mark);
+            }
+        }
         msgs.push(m);
     }
-    let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), n as u32, 0) };
-    if rc < 0 {
-        Err(std::io::Error::last_os_error())
+    for i in 0..n {
+        msgs[i].msg_hdr.msg_name = &mut addrs[i] as *mut _ as *mut _;
+        msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+        msgs[i].msg_hdr.msg_iov = &mut iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    let mut total_sent = 0usize;
+    let mut off = 0usize;
+    let mut last_err: Option<std::io::Error> = None;
+    while off < n {
+        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr().add(off), (n - off) as u32, 0) };
+        if rc > 0 {
+            let sent = rc as usize;
+            total_sent += sent;
+            off += sent;
+        } else {
+            last_err = Some(std::io::Error::last_os_error());
+            off += 1;
+        }
+    }
+    if total_sent > 0 {
+        Ok(total_sent)
     } else {
-        Ok(rc as usize)
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("sendmmsg failed")))
     }
 }
 
-/// Opens the VRF-bound S-BFD reflector socket inside `netns`.
+/// PR 3b (R1): Receives a single S-BFD probe on the reflector socket, capturing the probed local
+/// destination IP via `IP_PKTINFO` (even when bound to `0.0.0.0`).
+#[cfg(target_os = "linux")]
+pub fn recv_sbfd_with_pktinfo(
+    sock: &std::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddrV4, Option<Ipv4Addr>)> {
+    use std::os::unix::io::AsRawFd;
+    let fd = sock.as_raw_fd();
+    let mut addr_storage: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut _,
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = AlignedCmsg([0u8; 256]);
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_name = &mut addr_storage as *mut _ as *mut _;
+    hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+    hdr.msg_iov = &mut iov;
+    hdr.msg_iovlen = 1;
+    hdr.msg_control = cmsg_buf.0.as_mut_ptr() as *mut _;
+    hdr.msg_controllen = cmsg_buf.0.len() as _;
+
+    let n = unsafe { libc::recvmsg(fd, &mut hdr, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut local_ip: Option<Ipv4Addr> = None;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
+                let min_len =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
+                if (*cmsg).cmsg_len as usize >= min_len {
+                    let pi: libc::in_pktinfo =
+                        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo);
+                    let spec = Ipv4Addr::from(u32::from_be(pi.ipi_spec_dst.s_addr));
+                    let dst = Ipv4Addr::from(u32::from_be(pi.ipi_addr.s_addr));
+                    local_ip = if !spec.is_unspecified() {
+                        Some(spec)
+                    } else if !dst.is_unspecified() {
+                        Some(dst)
+                    } else {
+                        None
+                    };
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+        }
+    }
+    let ip = Ipv4Addr::from(u32::from_be(addr_storage.sin_addr.s_addr));
+    let port = u16::from_be(addr_storage.sin_port);
+    Ok((n as usize, SocketAddrV4::new(ip, port), local_ip))
+}
+
+/// PR 3b (R1): Transmits 1 to 3 S-BFD reflector reply copies in one `sendmmsg(2)` call using
+/// aligned cmsg buffers (`IP_PKTINFO` + optional `SO_MARK`). Index 0 MUST be the legacy unmarked
+/// copy (Invariant SB1). Returns `(sent_count, saw_eperm)`.
+#[cfg(target_os = "linux")]
+pub fn send_sbfd_reflector_replies(
+    sock: &std::net::UdpSocket,
+    dst: SocketAddrV4,
+    local_ip: Option<Ipv4Addr>,
+    replies: &[([u8; SBFD_WIRE_LEN], Option<u32>)],
+) -> (usize, bool) {
+    use std::os::unix::io::AsRawFd;
+    if replies.is_empty() {
+        return (0, false);
+    }
+    let fd = sock.as_raw_fd();
+    let n = replies.len().min(3);
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    sa.sin_family = libc::AF_INET as _;
+    sa.sin_port = dst.port().to_be();
+    sa.sin_addr.s_addr = u32::from_ne_bytes(dst.ip().octets());
+
+    let mut iovs: [libc::iovec; 3] = unsafe { std::mem::zeroed() };
+    let mut cmsgs: [AlignedCmsg; 3] = [
+        AlignedCmsg([0u8; 256]),
+        AlignedCmsg([0u8; 256]),
+        AlignedCmsg([0u8; 256]),
+    ];
+    let mut msgs: [libc::mmsghdr; 3] = unsafe { std::mem::zeroed() };
+    let pktinfo_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize };
+    let mark_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u32>() as u32) as usize };
+
+    for i in 0..n {
+        let (wire, mark_opt) = &replies[i];
+        iovs[i] = libc::iovec {
+            iov_base: wire.as_ptr() as *mut _,
+            iov_len: SBFD_WIRE_LEN,
+        };
+        let mut total_cmsg = 0usize;
+        if local_ip.is_some() {
+            total_cmsg += pktinfo_space;
+        }
+        if mark_opt.is_some() {
+            total_cmsg += mark_space;
+        }
+        if total_cmsg > 0 {
+            msgs[i].msg_hdr.msg_control = cmsgs[i].0.as_mut_ptr() as *mut _;
+            msgs[i].msg_hdr.msg_controllen = total_cmsg as _;
+            unsafe {
+                let mut cm = libc::CMSG_FIRSTHDR(&msgs[i].msg_hdr);
+                if let Some(lip) = local_ip {
+                    if !cm.is_null() {
+                        (*cm).cmsg_level = libc::IPPROTO_IP;
+                        (*cm).cmsg_type = libc::IP_PKTINFO;
+                        (*cm).cmsg_len =
+                            libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+                        let mut pi: libc::in_pktinfo = std::mem::zeroed();
+                        pi.ipi_ifindex = 0;
+                        pi.ipi_spec_dst.s_addr = u32::from_ne_bytes(lip.octets());
+                        std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut libc::in_pktinfo, pi);
+                        cm = libc::CMSG_NXTHDR(&msgs[i].msg_hdr, cm);
+                    }
+                }
+                if let Some(mark) = *mark_opt {
+                    if !cm.is_null() {
+                        (*cm).cmsg_level = libc::SOL_SOCKET;
+                        (*cm).cmsg_type = libc::SO_MARK;
+                        (*cm).cmsg_len =
+                            libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
+                        std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, mark);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        msgs[i].msg_hdr.msg_name = &mut sa as *mut _ as *mut _;
+        msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+        msgs[i].msg_hdr.msg_iov = &mut iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+
+    let mut total_sent = 0usize;
+    let mut saw_eperm = false;
+    let mut off = 0usize;
+    while off < n {
+        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr().add(off), (n - off) as u32, 0) };
+        if rc > 0 {
+            let sent = rc as usize;
+            total_sent += sent;
+            off += sent;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                saw_eperm = true;
+            }
+            off += 1;
+        }
+    }
+    (total_sent, saw_eperm)
+}
+
+/// Opens the VRF-bound S-BFD reflector socket inside `netns` with `IP_PKTINFO` enabled (`PR 3b` R1).
 #[cfg(target_os = "linux")]
 pub fn open_sbfd_reflector_in_netns(
     ns: &veer_common::NetnsHandle,
@@ -502,6 +960,16 @@ pub fn open_sbfd_reflector_in_netns(
                 "sbfd SO_BINDTODEVICE({vrf}) failed: {}",
                 std::io::Error::last_os_error()
             ));
+        }
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_PKTINFO,
+                &one as *const _ as *const _,
+                std::mem::size_of::<libc::c_int>() as _,
+            );
         }
         veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
         s.bind(&SocketAddr::V4(SocketAddrV4::new(bind_ip, port)).into())
@@ -643,6 +1111,36 @@ pub fn open_sbfd_tx_pair_in_netns(
     Ok((s1.into(), s2.into()))
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn recv_sbfd_with_pktinfo(
+    sock: &std::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddrV4, Option<Ipv4Addr>)> {
+    let (n, src) = sock.recv_from(buf)?;
+    match src {
+        SocketAddr::V4(v4) => Ok((n, v4, None)),
+        SocketAddr::V6(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected ipv6 source on ipv4 sbfd socket",
+        )),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn send_sbfd_reflector_replies(
+    sock: &std::net::UdpSocket,
+    dst: SocketAddrV4,
+    _local_ip: Option<Ipv4Addr>,
+    replies: &[([u8; SBFD_WIRE_LEN], Option<u32>)],
+) -> (usize, bool) {
+    if let Some((wire, _)) = replies.first() {
+        if sock.send_to(wire, dst).is_ok() {
+            return (1, false);
+        }
+    }
+    (0, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,7 +1148,9 @@ mod tests {
     fn mk_reply(src: u16, dst: u16, slot: u8, seq: u64, tx_ns: i64) -> SbfdPacket {
         SbfdPacket {
             is_reply: true,
+            multi_ok: false,
             path_slot: slot,
+            return_leg: SBFD_LEG_LEGACY,
             src: NodeId::new(src).unwrap(),
             dst: NodeId::new(dst).unwrap(),
             seq,
@@ -765,5 +1265,200 @@ mod tests {
         assert!(!sm.check_both_slots_dead(2230 * ms, 60 * ms, 300 * ms));
         assert!(sm.check_both_slots_dead(3000 * ms, 60 * ms, 300 * ms));
         assert_eq!(sm.both_slots_dead_count, 2);
+    }
+
+    /// PR 3b R1 KAT: Verbatim `v0.6.0` decoder ignores `SBFD_FLAG_MULTI_OK` (bit 1 of byte 5)
+    /// and byte 7 (`return_leg`) while verifying the exact same 16 B MAC over bytes 0..32.
+    #[test]
+    fn sbfd_v06_decoder_ignores_multi_ok_flag() {
+        let key = SbfdKey::from_psk(&[0x77u8; 32]);
+        let probe = SbfdPacket {
+            is_reply: false,
+            multi_ok: true,
+            path_slot: 1,
+            return_leg: SBFD_LEG_LEGACY,
+            src: NodeId::new(1).unwrap(),
+            dst: NodeId::new(2).unwrap(),
+            seq: 42,
+            tx_mono_raw_ns: 9_000_000_000,
+        };
+        let wire = encode_sbfd(&probe, &key);
+        assert_eq!(wire.len(), SBFD_WIRE_LEN);
+        assert_eq!(wire[5], SBFD_FLAG_MULTI_OK);
+        assert_eq!(wire[7], 0);
+        // Simulate verbatim v0.6.0 decoder (checks magic/ver/MAC, reads only bit 0 of byte 5).
+        assert_eq!(&wire[0..4], SBFD_MAGIC);
+        assert_eq!(wire[4], 1);
+        assert_eq!(key.mac(&wire[..32]), &wire[32..48]);
+        assert_eq!(wire[5] & SBFD_FLAG_REPLY, 0);
+        assert_eq!(wire[6], 1);
+        assert_eq!(decode_sbfd(&wire, &key), Some(probe));
+    }
+
+    /// PR 3b R1 KAT: Reply without `multi_ok` flag (e.g. to a `v0.6.0` headend) is byte-identical
+    /// to `v0.6.0` (`buf[5] == SBFD_FLAG_REPLY`, `buf[7] == 0`).
+    #[test]
+    fn sbfd_reply_without_flag_byte_identical_to_v06() {
+        let key = SbfdKey::from_psk(&[0x55u8; 32]);
+        let reply = SbfdPacket {
+            is_reply: true,
+            multi_ok: false,
+            path_slot: 1,
+            return_leg: SBFD_LEG_LEGACY,
+            src: NodeId::new(2).unwrap(),
+            dst: NodeId::new(1).unwrap(),
+            seq: 99,
+            tx_mono_raw_ns: 12_345_678_900,
+        };
+        let wire = encode_sbfd(&reply, &key);
+        let mut expected = [0u8; SBFD_WIRE_LEN];
+        expected[0..4].copy_from_slice(SBFD_MAGIC);
+        expected[4] = 1;
+        expected[5] = SBFD_FLAG_REPLY;
+        expected[6] = 1;
+        expected[7] = 0;
+        expected[8..10].copy_from_slice(&2u16.to_be_bytes());
+        expected[10..12].copy_from_slice(&1u16.to_be_bytes());
+        expected[12..20].copy_from_slice(&99u64.to_be_bytes());
+        expected[20..28].copy_from_slice(&12_345_678_900i64.to_be_bytes());
+        let mac = key.mac(&expected[..32]);
+        expected[32..48].copy_from_slice(&mac);
+        assert_eq!(wire, expected);
+    }
+
+    /// PR 3b R1: Up to 2 duplicate slot-1 reply copies with identical `(seq, tx_mono_raw_ns)` are
+    /// ignored without incrementing `replay_drops`; a 4th copy or older seq IS counted.
+    #[test]
+    fn sbfd_duplicate_copy_not_counted_as_replay() {
+        let ms = 1_000_000u64;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 100 * ms);
+        let mk_leg = |leg: u8, seq: u64, tx: i64| SbfdPacket {
+            is_reply: true,
+            multi_ok: false,
+            path_slot: 1,
+            return_leg: leg,
+            src: NodeId::new(2).unwrap(),
+            dst: NodeId::new(1).unwrap(),
+            seq,
+            tx_mono_raw_ns: tx,
+        };
+        assert!(sm.on_reply(&mk_leg(SBFD_LEG_BACKUP, 10, 500 * ms as i64), 560 * ms));
+        assert_eq!(sm.reply_first_leg_backup, 1);
+        assert_eq!(sm.bk.replay_drops, 0);
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_PRIMARY, 10, 500 * ms as i64), 565 * ms));
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 10, 500 * ms as i64), 570 * ms));
+        assert_eq!(sm.bk.replay_drops, 0);
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 10, 500 * ms as i64), 575 * ms));
+        assert_eq!(sm.bk.replay_drops, 1);
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 9, 480 * ms as i64), 580 * ms));
+        assert_eq!(sm.bk.replay_drops, 2);
+
+        // Out-of-order slower-leg copy for seq 11 arriving AFTER faster-leg seq 12 -> 0 replay_drops!
+        assert!(sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 11, 600 * ms as i64), 630 * ms));
+        assert!(sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 12, 620 * ms as i64), 650 * ms));
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_BACKUP, 11, 600 * ms as i64), 660 * ms));
+        assert_eq!(sm.bk.replay_drops, 2);
+    }
+
+    /// PR 3b R2: If backup is still re-arming when primary hits its deadline, late-arm failover
+    /// fires as soon as backup receives its 3rd reply inside `[dead_since, dead_since + bk_timeout]`.
+    #[test]
+    fn sbfd_late_arm_fires_when_backup_arms_after_deadline() {
+        let ms = 1_000_000u64;
+        let pri_to = 200 * ms;
+        let bk_to = 600 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+        }
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 1, 1060 * ms as i64), 1100 * ms));
+
+        assert_eq!(sm.eval_failover_window(1320 * ms, pri_to, bk_to), None);
+        assert!(sm.in_late_arm_window(1320 * ms, bk_to));
+
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 2, 1300 * ms as i64), 1360 * ms));
+        assert_eq!(sm.eval_failover_window(1360 * ms, pri_to, bk_to), None);
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 3, 1320 * ms as i64), 1380 * ms));
+
+        assert_eq!(sm.eval_failover_window(1380 * ms, pri_to, bk_to), Some(true));
+        sm.mark_failed_over_with_late(true);
+        assert_eq!(sm.failover_count, 1);
+        assert_eq!(sm.late_arm_failover_count, 1);
+        assert_eq!(sm.eval_failover_window(1390 * ms, pri_to, bk_to), None);
+    }
+
+    /// PR 3b R2: Late-arm window closes after `pri_dead_since_ns + bk_timeout_ns`.
+    #[test]
+    fn sbfd_late_arm_window_bounded() {
+        let ms = 1_000_000u64;
+        let pri_to = 200 * ms;
+        let bk_to = 600 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+        }
+        assert_eq!(sm.eval_failover_window(1320 * ms, pri_to, bk_to), None);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(2, 1, 1, seq, (1940 + seq * 10) as i64 * ms as i64), (1970 + seq * 10) * ms));
+        }
+        assert!(!sm.in_late_arm_window(2000 * ms, bk_to));
+        assert_eq!(sm.eval_failover_window(2000 * ms, pri_to, bk_to), None);
+    }
+
+    /// PR 3b R1: `match_refl_return` selects the longest-prefix match for `(peer, src_ip)`.
+    #[test]
+    fn refl_return_longest_prefix_match() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let table = vec![
+            ReflReturn::from_cidr(n1, Ipv4Addr::new(10, 97, 0, 0), 16, 1031, 1032),
+            ReflReturn::from_cidr(n1, Ipv4Addr::new(10, 97, 1, 0), 24, 1041, 1042),
+            ReflReturn::from_cidr(n1, Ipv4Addr::new(10, 97, 1, 2), 32, 1051, 1052),
+            ReflReturn::from_cidr(n2, Ipv4Addr::new(10, 97, 1, 2), 32, 1061, 1062),
+        ];
+        assert_eq!(
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 2)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            Some((1051, 1052))
+        );
+        assert_eq!(
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 9)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            Some((1041, 1042))
+        );
+        assert_eq!(
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 9, 9)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            Some((1031, 1032))
+        );
+        assert_eq!(
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 98, 1, 2)),
+            None
+        );
+        assert_eq!(
+            match_refl_return(&table, n2, Ipv4Addr::new(10, 97, 1, 2)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            Some((1061, 1062))
+        );
+    }
+
+    /// Monotonic seq floor on path change drains slower old-path in-flight replies without
+    /// falsely arming the new path or counting false `replay_drops`, while still rejecting
+    /// excess replays of pre-reset packets.
+    #[test]
+    fn sbfd_path_change_drains_inflight_without_false_arm_or_replay() {
+        let ms = 1_000_000u64;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        // Old slow primary path sent seq 1..=5 up to t=1100ms, then switched to a faster path at t=1110ms.
+        sm.on_primary_path_changed_at(1110 * ms, 5);
+        // Pre-reset seq 4 arriving before seq 6 must NOT arm the new path and must NOT count as replay.
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 4, 1080 * ms as i64), 1150 * ms));
+        assert_eq!(sm.pri.rx_count, 0);
+        assert_eq!(sm.pri.replay_drops, 0);
+        // New faster path seq 6 arrives first.
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 6, 1120 * ms as i64), 1160 * ms));
+        assert_eq!(sm.pri.rx_count, 1);
+        // Old slow path seq 5 arrives after seq 6 -> drained cleanly with 0 replay_drops.
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 5, 1100 * ms as i64), 1170 * ms));
+        assert_eq!(sm.pri.replay_drops, 0);
+        // Replaying old seq 5 a second time on slot 0 MUST count as a replay drop.
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 5, 1100 * ms as i64), 1175 * ms));
+        assert_eq!(sm.pri.replay_drops, 1);
     }
 }

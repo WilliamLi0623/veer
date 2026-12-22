@@ -25,9 +25,11 @@ use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
 use crate::relay::{RelayPolicy, RelayView};
 use crate::rx::{handle_rx_frame, RxFrameCtx};
 use crate::sbfd::{
-    decode_sbfd, encode_sbfd, open_sbfd_reflector_in_netns, open_sbfd_shared_tx_in_netns,
-    open_sbfd_tx_pair_in_netns, recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts, SbfdKey,
-    SbfdPacket, SbfdSessionState, SBFD_RECOVERY_HOLD_NS,
+    decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
+    open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns, recv_sbfd_with_pktinfo,
+    recv_udp_with_kernel_ts, send_sbfd_reflector_replies, try_recv_udp_with_kernel_ts,
+    ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP,
+    SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY, SBFD_MIN_ARM_REPLIES, SBFD_RECOVERY_HOLD_NS,
 };
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
@@ -575,6 +577,7 @@ async fn handle_fast_delay_triggers(
                         p.rule.use_residual_bw,
                         req_mtu,
                         active_h,
+                        p.backup.as_ref().map(|b| b.hops.clone()),
                     )
                 }).collect()
             };
@@ -605,6 +608,8 @@ async fn handle_fast_delay_triggers(
                 transport_adjustments,
                 policy_specs,
                 sbfd_pri_failed: pf_v,
+                hyst_abs_ms: cfg.hysteresis_abs_ms,
+                hyst_rtt_pct: cfg.hysteresis_rtt_pct,
             };
             match ctx_tx.try_send(req) {
                 Ok(()) => *last_fast_compute_ns = now_fu,
@@ -733,6 +738,10 @@ fn run_sbfd_worker(
     let mut consecutive_stall_skips = 0u32;
     let mut tick_count = 0u64;
     let mut dbuf = [0u8; 128];
+    #[cfg(feature = "fault-inject")]
+    let fi_legacy_mode = std::env::var("VEER_FI_SBFD_LEGACY_MODE").ok().as_deref() == Some("1");
+    #[cfg(not(feature = "fault-inject"))]
+    let fi_legacy_mode = false;
 
     #[cfg(target_os = "linux")]
     let (mut poll_fds, poll_slots): (Vec<libc::pollfd>, Vec<(usize, u8)>) = {
@@ -759,7 +768,11 @@ fn run_sbfd_worker(
             if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
                 continue;
             }
-            if let Some(d) = s.state.lock().unwrap_or_else(|e| e.into_inner()).next_failover_deadline_ns(pri_timeout_ns) {
+            let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_late_arm_window(now_u, bk_timeout_ns) {
+                // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
+                wake_ns = wake_ns.min(now_u.saturating_add(5_000_000).max(s.backoff_until_ns));
+            } else if let Some(d) = st.next_failover_deadline_ns(pri_timeout_ns) {
                 if d > s.last_eval_deadline_ns {
                     wake_ns = wake_ns.min(d.max(stall_grace_until_ns).max(s.backoff_until_ns));
                 }
@@ -784,6 +797,31 @@ fn run_sbfd_worker(
         }
 
         let now_u = mono_raw_ns().max(0) as u64;
+        // Sync path-change generation resets BEFORE draining RX replies so in-flight probes
+        // from a slower previous path cannot falsely arm the new path or increment replay_drops.
+        for s in &mut sessions {
+            let (ready, pri_gen, bk_gen) = {
+                let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
+                (pl.ready, pl.pri_path_gen, pl.bk_path_gen)
+            };
+            if !ready {
+                s.was_ready = false;
+                continue;
+            }
+            let became_ready = !s.was_ready;
+            if became_ready || pri_gen != s.last_pri_gen || bk_gen != s.last_bk_gen {
+                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                if became_ready || pri_gen != s.last_pri_gen {
+                    st.on_primary_path_changed_at(now_u, s.seq);
+                    s.last_pri_gen = pri_gen;
+                }
+                if became_ready || bk_gen != s.last_bk_gen {
+                    st.on_backup_path_changed_at(now_u, s.seq);
+                    s.last_bk_gen = bk_gen;
+                }
+                s.was_ready = true;
+            }
+        }
         #[cfg(target_os = "linux")]
         if poll_rc > 0 {
             for (pfd, &(si, slot)) in poll_fds.iter_mut().zip(poll_slots.iter()) {
@@ -826,6 +864,15 @@ fn run_sbfd_worker(
             }
             tick_count = tick_count.wrapping_add(1);
             let send_backup = tick_count.is_multiple_of(5);
+            #[cfg(feature = "fault-inject")]
+            let fi_reset_bk = std::env::var("VEER_FI_SBFD_RESET_BACKUP_FILE")
+                .ok()
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+                .map(|p| {
+                    let _ = std::fs::remove_file(&p);
+                    true
+                })
+                .unwrap_or(false);
             for s in &mut sessions {
                 let (ready, pri_gen, bk_gen) = {
                     let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,31 +884,49 @@ fn run_sbfd_worker(
                 }
                 let became_ready = !s.was_ready;
                 s.was_ready = true;
-                {
+                let bk_rearming = {
                     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                     if became_ready || pri_gen != s.last_pri_gen {
-                        st.on_primary_path_changed(now_u);
+                        st.on_primary_path_changed_at(now_u, s.seq);
                         s.last_pri_gen = pri_gen;
                     }
                     if became_ready || bk_gen != s.last_bk_gen {
-                        st.on_backup_path_changed();
+                        st.on_backup_path_changed_at(now_u, s.seq);
                         s.last_bk_gen = bk_gen;
                     }
-                }
+                    #[cfg(feature = "fault-inject")]
+                    if fi_reset_bk {
+                        st.on_backup_path_changed_at(now_u, s.seq);
+                    }
+                    // PR 3b R3 fast re-arm: probe slot 1 every tick until 3 replies arm it.
+                    !fi_legacy_mode && st.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                };
                 s.seq += 1;
                 let target_addr = SocketAddrV4::new(s.dst_ip, fast_probe_port);
                 let p_wire = encode_sbfd(
                     &SbfdPacket {
-                        is_reply: false, path_slot: 0, src: my_id,
-                        dst: s.dst_id, seq: s.seq, tx_mono_raw_ns: now_u as i64,
+                        is_reply: false,
+                        multi_ok: true,
+                        path_slot: 0,
+                        return_leg: SBFD_LEG_LEGACY,
+                        src: my_id,
+                        dst: s.dst_id,
+                        seq: s.seq,
+                        tx_mono_raw_ns: now_u as i64,
                     },
                     &key,
                 );
-                if send_backup {
+                if send_backup || bk_rearming {
                     let b_wire = encode_sbfd(
                         &SbfdPacket {
-                            is_reply: false, path_slot: 1, src: my_id,
-                            dst: s.dst_id, seq: s.seq, tx_mono_raw_ns: now_u as i64,
+                            is_reply: false,
+                            multi_ok: true,
+                            path_slot: 1,
+                            return_leg: SBFD_LEG_LEGACY,
+                            src: my_id,
+                            dst: s.dst_id,
+                            seq: s.seq,
+                            tx_mono_raw_ns: now_u as i64,
                         },
                         &key,
                     );
@@ -896,17 +961,29 @@ fn run_sbfd_worker(
             if now_u < s.backoff_until_ns {
                 continue;
             }
-            let (eval_dl, do_failover) = {
+            let (eval_dl, failover_late_opt) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = st.check_recovery(now_u, pri_timeout_ns, SBFD_RECOVERY_HOLD_NS);
                 let _ = st.check_both_slots_dead(now_u, pri_timeout_ns, bk_timeout_ns);
                 let dl = st.next_failover_deadline_ns(pri_timeout_ns).unwrap_or(0);
-                (dl, st.should_failover(now_u, pri_timeout_ns, bk_timeout_ns))
+                // PR 3b R2: Bounded late-arm window replaces single-shot deadline latch.
+                let fo = if fi_legacy_mode {
+                    if dl == 0 || dl <= s.last_eval_deadline_ns {
+                        None
+                    } else if st.should_failover(now_u, pri_timeout_ns, bk_timeout_ns) {
+                        Some(false)
+                    } else {
+                        if dl <= now_u {
+                            s.last_eval_deadline_ns = dl;
+                        }
+                        None
+                    }
+                } else {
+                    st.eval_failover_window(now_u, pri_timeout_ns, bk_timeout_ns)
+                };
+                (dl, fo)
             };
-            if eval_dl == 0 || eval_dl <= s.last_eval_deadline_ns {
-                continue;
-            }
-            if do_failover {
+            if let Some(is_late_arm) = failover_late_opt {
                 let (nf_frozen, targets) = {
                     let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
                     (
@@ -922,7 +999,7 @@ fn run_sbfd_worker(
                     continue;
                 }
                 if targets.is_empty() {
-                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over();
+                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
                     s.last_eval_deadline_ns = eval_dl;
                     continue;
                 }
@@ -954,7 +1031,7 @@ fn run_sbfd_worker(
                     }
                 }
                 if !committed.is_empty() {
-                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over();
+                    s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
                     s.last_eval_deadline_ns = eval_dl;
                 } else {
                     s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns.saturating_mul(2));
@@ -965,8 +1042,6 @@ fn run_sbfd_worker(
                     apply_errors: apply_err,
                     verify_errors: verify_err,
                 });
-            } else if eval_dl <= now_u {
-                s.last_eval_deadline_ns = eval_dl;
             }
         }
     }
@@ -1095,6 +1170,7 @@ pub(crate) fn run_agent(
     // Optional automatic fwmark -> policy table rules (proto-owned for clean rollback; Apply mode only).
     // S-BFD probe rules occupy dedicated band 500..=798 (higher priority than color rules at 800+).
     let mut sbfd_init_specs: Vec<(usize, NodeId, std::net::Ipv4Addr, std::net::Ipv4Addr, u32, u32)> = Vec::new();
+    let mut sbfd_refl_returns: Vec<ReflReturn> = Vec::new();
     let mut desired_v4_rules: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
     if allow_writes && cfg.manage_fwmark_rules {
         let mut seen_color_table = BTreeSet::new();
@@ -1116,14 +1192,24 @@ pub(crate) fn run_agent(
                     p.fast_probe_dst,
                     p.fast_probe_src,
                 ) {
-                    if seen_sbfd_tables.insert(pt) && sbfd_pref < 799 {
+                    let need_pt = !seen_sbfd_tables.contains(&pt);
+                    let need_bt = !seen_sbfd_tables.contains(&bt) && bt != pt;
+                    let needed = (u32::from(need_pt)) + (u32::from(need_bt));
+                    if sbfd_pref.saturating_add(needed) > 799 {
+                        eprintln!(
+                            "WARN S-BFD fwmark band 500..=798 exhausted (pref={sbfd_pref}); skipping S-BFD session for policy '{}'",
+                            p.name
+                        );
+                        continue;
+                    }
+                    if seen_sbfd_tables.insert(pt) {
                         if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, pt, pt) {
                             eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={pt} failed: {e}");
                         }
                         desired_v4_rules.insert((sbfd_pref, pt, pt));
                         sbfd_pref += 1;
                     }
-                    if seen_sbfd_tables.insert(bt) && sbfd_pref < 799 {
+                    if seen_sbfd_tables.insert(bt) {
                         if let Err(e) = programmer.ensure_v4_fwmark_rule(sbfd_pref, bt, bt) {
                             eprintln!("WARN sbfd fwmark rule pref={sbfd_pref} table={bt} failed: {e}");
                         }
@@ -1131,6 +1217,9 @@ pub(crate) fn run_agent(
                         sbfd_pref += 1;
                     }
                     sbfd_init_specs.push((idx, p.endpoint, dst_ip, src_ip, pt, bt));
+                    if let Ok((net_ip, plen)) = parse_ipv4_cidr(&p.dst_prefix) {
+                        sbfd_refl_returns.push(ReflReturn::from_cidr(p.endpoint, net_ip, plen, pt, bt));
+                    }
                 }
             }
         }
@@ -1627,26 +1716,46 @@ pub(crate) fn run_agent(
         let mut probe_tick = tokio::time::interval(Duration::from_millis(cfg.probe.probe_interval_ms));
         probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let sbfd_refl_multi_replies = Arc::new(AtomicU64::new(0));
         if let Some(refl_std) = sbfd_refl_std {
             let _ = refl_std.set_nonblocking(false);
             let _ = refl_std.set_read_timeout(Some(Duration::from_millis(250)));
             let key_r = sbfd_key;
             let my_id = cfg.probe.node_id;
             let stop_r = Arc::clone(&shutdown_flag);
+            let multi_cnt = Arc::clone(&sbfd_refl_multi_replies);
+            let refl_returns = sbfd_refl_returns;
+            let refl_iv_ms = cfg.fast_probe_interval_ms;
             let _ = std::thread::Builder::new()
                 .name("veer-sbfd-refl".to_string())
                 .stack_size(64 * 1024)
                 .spawn(move || {
                     let mut buf = [0u8; 128];
+                    let mut limiter = ReflMultiLimiter::new(refl_returns.len(), refl_iv_ms);
+                    let mut marks_latched_off = false;
+                    #[cfg(feature = "fault-inject")]
+                    let fi_legacy_only = std::env::var("VEER_FI_SBFD_LEGACY_REPLY")
+                        .ok()
+                        .as_deref()
+                        == Some("1")
+                        || std::env::var("VEER_FI_SBFD_LEGACY_MODE")
+                            .ok()
+                            .as_deref()
+                            == Some("1");
+                    #[cfg(not(feature = "fault-inject"))]
+                    let fi_legacy_only = false;
                     while !stop_r.load(Ordering::Relaxed) {
-                        match refl_std.recv_from(&mut buf) {
-                            Ok((n, src)) => {
+                        match recv_sbfd_with_pktinfo(&refl_std, &mut buf) {
+                            Ok((n, src, local_ip)) => {
                                 if let Some(pkt) = decode_sbfd(&buf[..n], &key_r) {
                                     if !pkt.is_reply && pkt.dst == my_id {
-                                        let wire = encode_sbfd(
+                                        // Invariant SB1: index 0 is ALWAYS the legacy unmarked reply.
+                                        let legacy_wire = encode_sbfd(
                                             &SbfdPacket {
                                                 is_reply: true,
+                                                multi_ok: false,
                                                 path_slot: pkt.path_slot,
+                                                return_leg: SBFD_LEG_LEGACY,
                                                 src: my_id,
                                                 dst: pkt.src,
                                                 seq: pkt.seq,
@@ -1654,7 +1763,64 @@ pub(crate) fn run_agent(
                                             },
                                             &key_r,
                                         );
-                                        let _ = refl_std.send_to(&wire, src);
+                                        let mut copies = [([0u8; 48], None); 3];
+                                        copies[0] = (legacy_wire, None);
+                                        let mut count = 1usize;
+                                        if pkt.path_slot == 1
+                                            && pkt.multi_ok
+                                            && !marks_latched_off
+                                            && !fi_legacy_only
+                                        {
+                                            if let Some((eidx, rr)) =
+                                                match_refl_return(&refl_returns, pkt.src, *src.ip())
+                                            {
+                                                let now_r = mono_raw_ns().max(0) as u64;
+                                                if limiter.allow(eidx, now_r) {
+                                                    let pri_wire = encode_sbfd(
+                                                        &SbfdPacket {
+                                                            is_reply: true,
+                                                            multi_ok: false,
+                                                            path_slot: pkt.path_slot,
+                                                            return_leg: SBFD_LEG_PRIMARY,
+                                                            src: my_id,
+                                                            dst: pkt.src,
+                                                            seq: pkt.seq,
+                                                            tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                        },
+                                                        &key_r,
+                                                    );
+                                                    let bk_wire = encode_sbfd(
+                                                        &SbfdPacket {
+                                                            is_reply: true,
+                                                            multi_ok: false,
+                                                            path_slot: pkt.path_slot,
+                                                            return_leg: SBFD_LEG_BACKUP,
+                                                            src: my_id,
+                                                            dst: pkt.src,
+                                                            seq: pkt.seq,
+                                                            tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                        },
+                                                        &key_r,
+                                                    );
+                                                    copies[1] = (pri_wire, Some(rr.pri_mark));
+                                                    copies[2] = (bk_wire, Some(rr.bk_mark));
+                                                    count = 3;
+                                                }
+                                            }
+                                        }
+                                        let (sent, saw_eperm) = send_sbfd_reflector_replies(
+                                            &refl_std,
+                                            src,
+                                            local_ip,
+                                            &copies[..count],
+                                        );
+                                        if saw_eperm {
+                                            marks_latched_off = true;
+                                            eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies");
+                                        }
+                                        if count > 1 && sent > 1 {
+                                            multi_cnt.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
@@ -2680,6 +2846,19 @@ pub(crate) fn run_agent(
                     }
                     let now_tx_ms = p_now / 1_000_000;
                     let in_v3 = identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3;
+                    // PR 3b R3 H17 coupling: exempt S-BFD first hop from probe-ladder pin ONLY
+                    // while BOTH primary and backup S-BFD slots are confirmed alive.
+                    let mut sbfd_both_alive_pol = vec![false; policies.len()];
+                    for sess in &sbfd_handles {
+                        let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let both_up = st.pri.is_alive(p_now, pri_timeout_ns)
+                            && st.bk.is_alive(p_now, bk_timeout_ns);
+                        for &pidx in &sess.policy_indices {
+                            if pidx < sbfd_both_alive_pol.len() {
+                                sbfd_both_alive_pol[pidx] = both_up;
+                            }
+                        }
+                    }
                     for adj in &cfg.probe.adjacencies {
                         let peer_adaptive = in_v3
                             && identity_rt
@@ -2688,11 +2867,11 @@ pub(crate) fn run_agent(
                                 .is_some_and(|s| {
                                     (s.packet.caps16 & veer_common::CAP16_ADAPTIVE_PROBE) != 0
                                 });
-                        // H17 pin conditions: Flex PLR neighbor OR first hop of any active policy without S-BFD.
+                        // H17 pin conditions: Flex PLR neighbor OR first hop of any active policy without dual-slot-alive S-BFD.
                         let is_flex_plr_nbr = !cfg.flex_algos.is_empty()
                             && flex_rt.is_active_or_held_neighbor(cfg.probe.node_id, adj.peer_id);
-                        let is_unsbfd_first_hop = policies.iter().any(|p| {
-                            p.rule.fast_probe_dst.is_none()
+                        let is_unsbfd_first_hop = policies.iter().enumerate().any(|(pidx, p)| {
+                            (p.rule.fast_probe_dst.is_none() || !sbfd_both_alive_pol[pidx])
                                 && p.sm
                                     .active
                                     .as_ref()
@@ -3404,6 +3583,7 @@ pub(crate) fn run_agent(
                                         p.rule.use_residual_bw,
                                         req_mtu,
                                         active_h,
+                                        p.backup.as_ref().map(|b| b.hops.clone()),
                                     )
                                 })
                                 .collect()
@@ -3421,6 +3601,8 @@ pub(crate) fn run_agent(
                             transport_adjustments: transport_adjustments.clone(),
                             policy_specs,
                             sbfd_pri_failed: sbfd_pri_failed_vec.clone(),
+                            hyst_abs_ms: cfg.hysteresis_abs_ms,
+                            hyst_rtt_pct: cfg.hysteresis_rtt_pct,
                         };
                         match ctx_tx.try_send(req) {
                             Ok(()) => {}
@@ -3841,13 +4023,23 @@ pub(crate) fn run_agent(
                                 max_hops, p.rule.max_loss_ratio, req_mtu,
                             ) {
                                 Some(pair) => {
-                                    let deg = pair.backup.is_none();
+                                    let stable_bk = crate::compute::stabilize_backup_slot_path(
+                                        &graph,
+                                        &pair.primary.hops,
+                                        p.backup.as_ref().map(|b| b.hops.as_slice()),
+                                        pair.backup,
+                                        req_mtu,
+                                        p.rule.max_loss_ratio,
+                                        cfg.hysteresis_abs_ms,
+                                        cfg.hysteresis_rtt_pct,
+                                    );
+                                    let deg = stable_bk.is_none();
                                     let pri_slot = Some(pair.primary.clone());
                                     if sbfd_pri_failed {
                                         // Suppress oscillation back to silent-blackholed primary until 10 s recovery hold passes (Mythos M2).
-                                        (pair.backup.clone().or_else(|| Some(pair.primary.clone())), pri_slot, pair.backup, deg)
+                                        (stable_bk.clone().or_else(|| Some(pair.primary.clone())), pri_slot, stable_bk, deg)
                                     } else {
-                                        (Some(pair.primary), pri_slot, pair.backup, deg)
+                                        (Some(pair.primary), pri_slot, stable_bk, deg)
                                     }
                                 }
                                 None => (None, None, None, true),
@@ -4197,8 +4389,16 @@ pub(crate) fn run_agent(
 
                     let now_u_m = mono_raw_ns().max(0) as u64;
                     let mut sbfd_snaps: Vec<SbfdMetricsSnapshot> = Vec::new();
+                    let mut sbfd_leg_legacy = 0u64;
+                    let mut sbfd_leg_primary = 0u64;
+                    let mut sbfd_leg_backup = 0u64;
+                    let mut sbfd_late_arm_total = 0u64;
                     for s in &sbfd_handles {
                         let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        sbfd_leg_legacy = sbfd_leg_legacy.saturating_add(st.reply_first_leg_legacy);
+                        sbfd_leg_primary = sbfd_leg_primary.saturating_add(st.reply_first_leg_primary);
+                        sbfd_leg_backup = sbfd_leg_backup.saturating_add(st.reply_first_leg_backup);
+                        sbfd_late_arm_total = sbfd_late_arm_total.saturating_add(st.late_arm_failover_count);
                         for &pidx in &s.policy_indices {
                             sbfd_snaps.push(SbfdMetricsSnapshot {
                                 enabled: true,
@@ -4422,6 +4622,12 @@ pub(crate) fn run_agent(
                             .map(|l| l.pin_flaps_total())
                             .sum(),
                         structure_csnp_requests_total: identity_rt.structure_csnp_requests_total,
+                        sbfd_reflector_multi_replies_total: sbfd_refl_multi_replies
+                            .load(Ordering::Relaxed),
+                        sbfd_reply_first_leg_legacy: sbfd_leg_legacy,
+                        sbfd_reply_first_leg_primary: sbfd_leg_primary,
+                        sbfd_reply_first_leg_backup: sbfd_leg_backup,
+                        sbfd_late_arm_failovers_total: sbfd_late_arm_total,
                     };
                     if cached_events_arc.0 != events_gen {
                         let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
