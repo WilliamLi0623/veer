@@ -18,7 +18,7 @@
 
 **veer**는 순수 Rust로 작성된 가벼운 Linux 데몬입니다. 노드 간 **각 방향의** 지연·손실·대역폭 변화를 측정하고, 헤드엔드에서 로컬로 경로를 계산하여 Linux 커널 기본 Segment Routing 데이터플레인(SRv6 / SR-MPLS)에 설치합니다.
 
-PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. 정적 `musl` 바이너리 `veerd`(`~2.54 MiB` `x86_64` `< 2.75 MiB` 게이트 / `~2.02 MiB` `aarch64` `< 2.50 MiB` 게이트)·`veerctl`(`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`).
+PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. 정적 `musl` 바이너리 `veerd`(`~2.54 MiB` `x86_64` / `~2.02 MiB` `aarch64`)·`veerctl`(`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`).
 
 ## 왜 필요한가
 
@@ -91,7 +91,7 @@ flowchart LR
 - **`veer/v3` 노드 신원·Regime A 1k 확장·적응형 프로빙(`v0.6.0`)**: 순수 Rust `ed25519-compact` 기반 Ed25519 서명 및 X25519+BLAKE3 MAC, 서명된 `registry.toml`과 E3 혼합 에포크 협상(실제 `v0.5.0` 혼합 `MX-N10` 검증), 신뢰성 `StructureLsa`/`MetricLsa` 분리(`max_nodes <= 1024`), Johnson SPT-DAG Flex-Algo(`N = 1000` `15.08 ms` / `1.46 MiB`), 2-컨테이너 11홉 `srv6-usid`(Stage 0 9/9 PASS), H17 적응형 프로브(`N = 32` TX `-52.8%`), `veerctl mesh keygen/validate/plan/render`, 22/22 PASS Linux `7.0.14` 아카이브(`N = 50` `13.39 MiB` `v3 enforce`, `N = 100 (d = 10)` `7.87 MiB` `v3 enforce`, [`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v060-archived)).
 - **엄격한 MTU 가지치기 및 Route B L2 가이드(`v0.6.0`)**: 정책별 `min_path_mtu`(`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` 이벤트) 및 Flex-Algo `min_link_mtu`, Suurballe-Tarjan Color 30, Route B L2 가이드([`docs/l2-route-b.md`](docs/l2-route-b.md)), 동결된 L2 ABI v1([`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)).
 - **실제 커널 T1/T2 CI 및 A/B 비교 스위트(`v0.3.0+`)**: Linux `6.12 LTS`(`virtme-ng` KVM) 및 `7.0`에서 eBPF verifier, Flex-Algo TI-LFA, WireGuard NAT, 멀티 트랜스포트 듀얼스택/블랙홀 테스트, 6종 장애 주입, 혼합 에포크 `MX-N4`, 규모 스모크(`t2-scale-smoke`) 및 `veer` vs `babeld` vs 정적 라우팅 A/B 스모크 테스트를 자동 검증.
-- **초경량 리소스**: 정적 `musl` `veerd ~2.54 MiB`(`x86_64` `< 2.75 MiB` 게이트 / `~2.02 MiB` `aarch64` `< 2.50 MiB` 게이트), `veerctl ~1.58 MiB`(`x86_64` `< 1.80 MiB` 게이트 / `~1.30 MiB` `aarch64`), `veerd --rollback` 범위 롤백.
+- **초경량 리소스**: 정적 `musl` `veerd ~2.54 MiB`(`x86_64`) / `~2.02 MiB`(`aarch64`), `veerctl ~1.58 MiB`(`x86_64`) / `~1.30 MiB`(`aarch64`), `veerd --rollback` 범위 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 및 **[docs/evidence.md](docs/evidence.md)** 참조.
 - **문서**: [변경 이력(`v0.6.0`)](CHANGELOG.md) · [검증 및 A/B 근거(`v0.6.0`)](docs/evidence.md) · [장기 Soak 테스트 방법론](docs/soak-methodology.md) · [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 

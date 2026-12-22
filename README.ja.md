@@ -18,7 +18,7 @@
 
 **veer** は純 Rust 製の軽量 Linux デーモンです。ノード間の**方向ごと**に遅延・パケットロス・帯域の変化を計測し、ヘッドエンドでローカル算路して、Linux カーネル標準の Segment Routing データプレーン（SRv6 / SR-MPLS）へ反映します。
 
-PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.54 MiB` `x86_64` `< 2.75 MiB` ゲート / `~2.02 MiB` `aarch64` `< 2.50 MiB` ゲート）・`veerctl`（`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`）。
+PTP・GPS 時刻同期なし。SDN コントローラーなし。DPDK なし。静的 `musl` バイナリ `veerd`（`~2.54 MiB` `x86_64` / `~2.02 MiB` `aarch64`）・`veerctl`（`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`）。
 
 ## なぜ必要か
 
@@ -91,7 +91,7 @@ flowchart LR
 - **`veer/v3` ノード ID・Regime A 1k スケール・適応プローブ（`v0.6.0`）**：純 Rust `ed25519-compact` による Ed25519 署名と X25519+BLAKE3 MAC、署名付き `registry.toml` と E3 混在エポック切替（実 `v0.5.0` 混在 `MX-N10` 検証済み）、`StructureLsa`/`MetricLsa` 分離（`max_nodes <= 1024`）、Johnson SPT-DAG Flex-Algo（`N = 1000` `15.08 ms` / `1.46 MiB`）、2 コンテナ 11 ホップ `srv6-usid`（Stage 0 9/9 PASS）、H17 適応プローブ（`N = 32` TX `-52.8%`）、`veerctl mesh keygen/validate/plan/render`、22/22 PASS Linux `7.0.14` アーカイブ（`N = 50` `13.39 MiB` `v3 enforce`、`N = 100 (d = 10)` `7.87 MiB` `v3 enforce`、[`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v060-archived)）。
 - **厳格 MTU 枝刈りと Route B L2 ガイド（`v0.6.0`）**：ポリシー単位の `min_path_mtu`（`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` イベント）および Flex-Algo `min_link_mtu`、Suurballe-Tarjan Color 30、Route B L2 ガイド（[`docs/l2-route-b.md`](docs/l2-route-b.md)）、凍結済み L2 ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）。
 - **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0+`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、マルチトランスポート切替・ブラックホール試験、6 種の障害注入、混在エポック `MX-N4`、規模スモーク（`t2-scale-smoke`）、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
-- **極小フットプリント**：静的 `musl` `veerd ~2.54 MiB`（`x86_64` `< 2.75 MiB` ゲート / `~2.02 MiB` `aarch64` `< 2.50 MiB` ゲート）、`veerctl ~1.58 MiB`（`x86_64` `< 1.80 MiB` ゲート / `~1.30 MiB` `aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
+- **極小フットプリント**：静的 `musl` `veerd ~2.54 MiB`（`x86_64`）/ `~2.02 MiB`（`aarch64`）、`veerctl ~1.58 MiB`（`x86_64`）/ `~1.30 MiB`（`aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
 - **ドキュメント**：[変更履歴（`v0.6.0`）](CHANGELOG.md) · [検証・A/B 根拠（`v0.6.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
