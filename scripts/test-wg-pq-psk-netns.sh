@@ -917,9 +917,21 @@ bad2_split="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
 }
 
 # Step B: Remove blackhole, then live-recreate primary wg0 on n2 under running daemons (N1)!
+n2_ok_pre="$(prom_val 19482 'te_wg_pq_rotations_total{result="ok"}')"
 ip netns exec "$NS2" nft delete table ip pq9_blackhole_pri 2>/dev/null || true
 create_wg_dev "$NS2" wg0 "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30" "10.219.1.0/30"
-wait_metric_ge 19482 'te_wg_pq_psk_state{state="degraded_zero"}' 1 8
+# n1 is already on the zero PSK, so a new rotation can commit before n2 polls the new interface. n2 then
+# never reports degraded_zero; the higher rotation count shows the same recovery.
+for _ in {1..32}; do
+  n2_deg_re="$(prom_val 19482 'te_wg_pq_psk_state{state="degraded_zero"}')"
+  n2_ok_re="$(prom_val 19482 'te_wg_pq_rotations_total{result="ok"}')"
+  (( n2_deg_re >= 1 || n2_ok_re > n2_ok_pre )) && break
+  sleep 0.25
+done
+(( n2_deg_re >= 1 || n2_ok_re > n2_ok_pre )) || {
+  echo "FAIL [PQ-9]: n2 neither fell back to zero nor rotated after wg0 re-creation (degraded_zero=${n2_deg_re}, ok=${n2_ok_pre}->${n2_ok_re})" >&2
+  exit 1
+}
 pq1_re_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
 pq2_re_pre="$(prom_val 19482 'te_identity_pair_mac_total{key="pq_cur"}')"
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_re_pre + 4))" 6
