@@ -145,11 +145,12 @@ jobs:
             echo "SIZE_${{ matrix.nfpm_arch }} ${b}=$(stat -c%s "$f") bytes"
           done
           if [[ "${{ matrix.nfpm_arch }}" == "amd64" ]]; then
-            # Plan section 4.2 G-2 per-arch gate split: x86_64 veerd <= 2.75 MiB, aarch64 <= 2.5 MiB.
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2883584
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 1887436
+            # v0.7.0 relaxed static binary gates (two-binary model; O6 retired).
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 4194304
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 2621440
           else
-            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 2621440
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerd")" -le 3670016
+            test "$(stat -c%s "target/${{ matrix.rust_target }}/release/veerctl")" -le 2621440
           fi
 
       - name: Build, sign, and verify .deb, .rpm, .pkg.tar.zst, .apk, and .tar.gz

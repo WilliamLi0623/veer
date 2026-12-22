@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.54 MiB` `x86_64`，`< 2.75 MiB` 門禁 / `~2.02 MiB` `aarch64`，`< 2.50 MiB` 門禁）與 `veerctl`（`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`），`N = 50` 全互連實測峰值 RSS 約 `13.17 MiB`（`v3 enforce` `13.39 MiB`），`N = 100 (d = 10)` `v3 enforce` 僅 `7.87 MiB`。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~2.54 MiB` `x86_64` / `~2.02 MiB` `aarch64`）與 `veerctl`（`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`），`N = 50` 全互連實測峰值 RSS 約 `13.17 MiB`（`v3 enforce` `13.39 MiB`），`N = 100 (d = 10)` `v3 enforce` 僅 `7.87 MiB`。
 
 ## 為什麼做它
 
@@ -96,7 +96,7 @@ flowchart LR
 - **`veer/v3` 節點身分、Regime A 千節點引擎與自適應探測（`v0.6.0`）**：純 Rust `ed25519-compact` 實作 Ed25519 泛洪簽章與 X25519+BLAKE3 點對點 MAC、管理員簽章 `registry.toml` 與 `legacy-v2` 混合紀元升級（`MX-N10` 實測 5 × `v0.5.0` + 5 × `v0.6.0` 通過）、可靠 `StructureLsa`/`MetricLsa` 拆分（`max_nodes <= 1024`）、Johnson SPT-DAG Flex-Algo（`N = 1000` `15.08 ms` / `1.46 MiB`）、雙容器 11 跳 `srv6-usid`（`usid_max_containers = 2`，Stage 0 9/9 PASS）、H17 幾何自適應探測（`N = 32` 總 TX 降 `52.8%`）與 `veerctl mesh keygen/validate/plan/render`，附 22/22 全綠歸檔基準（[`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v060-archived)）。
 - **硬 MTU 剪枝與 Route B L2 指南（`v0.6.0`）**：支援策略級 `min_path_mtu`（`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` 事件）與 Flex-Algo `min_link_mtu`，搭配分支劃分 Suurballe-Tarjan Color 30 求解、Route B L2-over-L3 指南（[`docs/l2-route-b.md`](docs/l2-route-b.md)）及凍結之 L2 ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）。
 - **雙軌真實核心 CI 與 A/B 套件（`v0.3.0+`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、多傳輸雙棧倒換與黑洞測試、6 項故障注入、混合紀元 `MX-N4`、控制平面規模煙霧測試（`t2-scale-smoke`）與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
-- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.54 MiB`（`x86_64` `< 2.75 MiB` 門禁 / `~2.02 MiB` `aarch64` `< 2.50 MiB` 門禁）、`veerctl ~1.58 MiB`（`x86_64` `< 1.80 MiB` 門禁 / `~1.30 MiB` `aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~2.54 MiB`（`x86_64`）/ `~2.02 MiB`（`aarch64`）、`veerctl ~1.58 MiB`（`x86_64`）/ `~1.30 MiB`（`aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
 - **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 

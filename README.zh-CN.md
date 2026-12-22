@@ -18,7 +18,7 @@
 
 **veer** 是一个用纯 Rust 编写的小巧 Linux 守护进程：感知节点之间**每个方向**的时延、丢包与带宽变化，在头端本地算路，并直接写入 Linux 原生 Segment Routing 数据面（SRv6 或 SR-MPLS）。
 
-无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.54 MiB` `x86_64`，CI 门禁 `< 2.75 MiB` / `~2.02 MiB` `aarch64`，`< 2.50 MiB` 门禁）与 `veerctl`（`~1.58 MiB` `x86_64`，CI 门禁 `< 1.80 MiB` / `~1.30 MiB` `aarch64`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
+无需 PTP / GPS 时钟同步，无需集中式 SDN 控制器，无需 DPDK。构建为两个静态 `musl` 二进制：`veerd`（`~2.54 MiB` `x86_64` / `~2.02 MiB` `aarch64`）与 `veerctl`（`~1.58 MiB` `x86_64` / `~1.30 MiB` `aarch64`），并提供兼容符号链接（`te-agent`、`te-probe`、`te-ebpf-ctl`、`te-rca`）。
 
 ## 为什么做它
 
@@ -121,7 +121,7 @@ flowchart LR
 - **Flex-Algo（RFC 9350 语义）、非对称 TI-LFA（Option A1）与内核 `wireguard.ko` NAT 穿透**：已接入 `veerd` 主循环并受配置与能力门禁保护，支持过期目标 Flex-Algo IPv6 路由自动撤回，并在 Linux `6.12 LTS` 与 `7.0` 双轨真实内核 T2 CI 中端到端自动验证（见 [`docs/flex-algo-tilfa.md`](docs/flex-algo-tilfa.md)）
 - **3 种 TE Color 与防抖**：事件驱动 `RTMGRP_LINK`、紧急 LSA 与 `20 ms` S-BFD 保活（作者报告的实验切换数据见 [`docs/benchmarks.md`](docs/benchmarks.md#4-color-30-failover-breakdown)；原始日志未入库）
 - **eBPF/TCX 分类器**：由 `scripts/ebpf/attach-ebpf.sh` 通过 `bpftool` 加载挂载；`veerd` / `veerctl` 通过纯 Rust `SYS_bpf` 执行 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新规则 map 与读取 per-CPU 计数
-- **极小静态体积**：`veerd` `~2.54 MiB`（`x86_64`，CI 门禁 `< 2.75 MiB`）/ `~2.02 MiB`（`aarch64`，`< 2.50 MiB` 门禁），`veerctl` `~1.58 MiB`（`x86_64`，CI 门禁 `< 1.80 MiB`）/ `~1.30 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`veer-compute` 及离主循环 HTTP 渲染），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
+- **极小静态体积**：`veerd` `~2.54 MiB`（`x86_64`）/ `~2.02 MiB`（`aarch64`），`veerctl` `~1.58 MiB`（`x86_64`）/ `~1.30 MiB`（`aarch64`），`current_thread` `tokio` 主循环配合独立阻塞 OS 线程（`veer-sbfd`、`veer-sbfd-refl`、`veer-nl-stats`、`veer-compute` 及离主循环 HTTP 渲染），用户态零 C 依赖（`ebpf/*.bpf.c` 为内核 uAPI C）
 - **`veer/v3` 节点身份认证、Regime A 千节点引擎与自适应探测（`v0.6.0`）**：基于纯 Rust `ed25519-compact` 实现每节点 Ed25519 洪泛签名（先去重后验签 + 64/s 每源限流）与 X25519+BLAKE3 点对点 MAC、管理员签名 `registry.toml` 吊销与 `legacy-v2` 角色隔离、无中断 E3 协议纪元协商（`wire_epoch = "auto"`，在 `MX-N10` 中与 5 个真实 `v0.5.0` 进程联调通过）、可靠 `StructureLsa`/`MetricLsa` 拆分（`probe.max_nodes` 最高 `1024`）、Johnson SPT-DAG Flex-Algo（`N = 1000, d = 10` 耗时 `15.08 ms` / 堆 `1.46 MiB`）、可选双容器 11 跳 `srv6-usid`（`usid_max_containers = 2`，双内核 Stage 0 9/9 PASS）、H17 几何自适应探测（`N = 32` 实测总 TX 降 `52.8%`，线束静默降 `86.7%`）以及 `veerctl mesh keygen/validate/plan/render` 集群编排工具
 - **硬 MTU 剪枝与 Route B L2 隧道指南（`v0.6.0`）**：支持策略级 `min_path_mtu`（`1280..=9000`，绝不软降级，无解时上报 `PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min`）与 Flex-Algo `min_link_mtu`（条件进入 FAD 摘要），配套分支划分一对多 Suurballe-Tarjan Color 30 求解（`1.72 ms` @ `N = 200, P = 100`）、偏移 BF + 双标签无回溯 DP、Route B L2-over-L3 部署指南（[`docs/l2-route-b.md`](docs/l2-route-b.md)）及冻结的 `v0.7` L2 载体 Map ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）
 - **控制面规模扩展、按需中继与流量预算估算（`v0.5.0+`）**：默认启用按需中继 `relay_mode = "demand"`（`relay_rho = 2`），单侧把全互联 LSA 中继副本从 `d^2` 降至 `d*(1+rho)`（保持 `PROTOCOL_VERSION = 2` 向下兼容，可随时通过 `relay_mode = "blind"` 即时回退）；配合去量化丢包阈值与指数发包退避（`lsa_min_interval_ms = 2000`）、单调静默窗口洪泛库回收、149 条恒定基数控制面/身份指标、`veerctl estimate [--adaptive-quiet-frac q]`，以及 22/22 全绿归档的 Linux `7.0.14` 规模基准（`N = 50` `13.17 MiB` `v2` / `13.39 MiB` `v3 enforce`，`N = 100 (d = 10)` `7.87 MiB` `v3 enforce` 且 TX 较 `v2` 降 `50.8%`；见 [`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale-v060-archived)）
@@ -180,7 +180,7 @@ make -C ebpf   # 需在 Linux 主机安装 clang + libbpf-dev
 - [测量模型与规范固定（英文）](docs/measurement.md)
 - [Flex-Algo（RFC 9350 语义）与非对称 TI-LFA（英文）](docs/flex-algo-tilfa.md)
 - [基准测试与切换耗时拆解（英文）](docs/benchmarks.md) · [预注册 A/B 故障矩阵（`eval/ab/matrix.toml`）](eval/ab/matrix.toml)
-- [架构详解](docs/i18n/zh-CN/architecture.md) · [快速上手与配置](docs/i18n/zh-CN/quickstart.md) · [运维手册](docs/i18n/zh-CN/runbook.md)
+- [架构详解](docs/i18n/zh-CN/architecture.md) · [快速上手与配置](docs/i18n/zh-CN/quickstart.md) · [运维手册](docs/i18n/zh-CN/runbook.md) · [后量子 WireGuard（英文）](docs/pq-wireguard.md)
 - [打包配置](packaging/nfpm.yaml) · [SELinux](packaging/selinux/README.md) · [Grafana Geomap](deploy/grafana/veer-geomap.json) · [告警与记录规则](deploy/observability/te-recording-rules.yml)
 - 可选组件（默认关闭）：[只读 RCA 辅助工具 `veerctl` / `te-rca`（英文）](docs/optional/te-rca.md)
 - [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)

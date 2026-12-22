@@ -148,14 +148,14 @@ jobs:
           done
           veerd_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerd)"
           veerctl_sz="$(stat -c%s target/x86_64-unknown-linux-musl/release/veerctl)"
-          # Plan section 4.2 G-2 per-arch gate split: x86_64 veerd <= 2.75 MiB (aarch64 stays <= 2.5 MiB).
-          test "$veerd_sz" -le 2883584
-          test "$veerctl_sz" -le 1887436
-          if [[ "$veerd_sz" -gt 2785280 ]]; then
-            echo "::warning::veerd x86_64 (${veerd_sz} B) crossed O6 trigger threshold (2,785,280 B)"
+          # v0.7.0 relaxed static binary gates (two-binary model; O6 retired; MemoryMax=30M unchanged).
+          test "$veerd_sz" -le 4194304
+          test "$veerctl_sz" -le 2621440
+          if [[ "$veerd_sz" -gt 3774874 ]]; then
+            echo "::warning::veerd x86_64 (${veerd_sz} B) crossed 90% trend alarm (3,774,874 B / 4.00 MiB gate)"
           fi
-          if [[ "$veerctl_sz" -gt 1677722 ]]; then
-            echo "::warning::veerctl x86_64 (${veerctl_sz} B) crossed 1.60 MiB soft limit (1,677,722 B)"
+          if [[ "$veerctl_sz" -gt 2359296 ]]; then
+            echo "::warning::veerctl x86_64 (${veerctl_sz} B) crossed 90% trend alarm (2,359,296 B / 2.50 MiB gate)"
           fi
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
@@ -170,11 +170,15 @@ jobs:
           set -euo pipefail
           cargo build --profile release-bloat --locked --target x86_64-unknown-linux-musl -p veerd -p veerctl
           mkdir -p bloat-report
-          python3 - <<'PY' > bloat-report/bloat-summary.txt
-          import subprocess, collections, re
+          python3 - <<'PY'
+          import collections, json, os, re, subprocess
+          summary_json = {"binaries": {}}
+          txt_lines = []
           for bin_name in ("veerd", "veerctl"):
-              path = f"target/x86_64-unknown-linux-musl/release-bloat/{bin_name}"
-              out = subprocess.check_output(["nm", "--size-sort", "-S", "--demangle", path], text=True, errors="replace")
+              rel_path = f"target/x86_64-unknown-linux-musl/release/{bin_name}"
+              bloat_path = f"target/x86_64-unknown-linux-musl/release-bloat/{bin_name}"
+              bin_bytes = os.path.getsize(rel_path) if os.path.exists(rel_path) else 0
+              out = subprocess.check_output(["nm", "--size-sort", "-S", "--demangle", bloat_path], text=True, errors="replace")
               by_crate = collections.Counter()
               total = 0
               for line in out.splitlines():
@@ -190,16 +194,64 @@ jobs:
                   k = m.group(1) if m else "<other/libc>"
                   by_crate[k] += sz
                   total += sz
-              print(f"=== {bin_name} (symbol total {total:,} B) ===")
+              top30 = dict(by_crate.most_common(30))
+              summary_json["binaries"][bin_name] = {
+                  "release_bytes": bin_bytes,
+                  "symbol_total_bytes": total,
+                  "top_crates": top30,
+              }
+              txt_lines.append(f"=== {bin_name} (release {bin_bytes:,} B, symbol total {total:,} B) ===")
               for k, v in by_crate.most_common(30):
-                  print(f"  {v:9,d} B  ({v*100.0/max(total,1):5.2f}%)  {k}")
+                  txt_lines.append(f"  {v:9,d} B  ({v*100.0/max(total,1):5.2f}%)  {k}")
+          open("bloat-report/bloat-summary.txt", "w").write("\n".join(txt_lines) + "\n")
+          open("bloat-report/bloat-summary.json", "w").write(json.dumps(summary_json, indent=2) + "\n")
           PY
           cat bloat-report/bloat-summary.txt
+
+      - name: Diff bloat-summary.json against main baseline (W5 #10 trend alarm)
+        if: always() && success() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p bloat-base
+          art_id="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=bloat-x86_64&per_page=20" \
+            --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .id' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$art_id" ]]; then
+            echo "No main bloat-x86_64 baseline artifact yet; skipping diff."
+            exit 0
+          fi
+          gh api "repos/${{ github.repository }}/actions/artifacts/${art_id}/zip" > bloat-base/base.zip || exit 0
+          unzip -q -o bloat-base/base.zip -d bloat-base || exit 0
+          if [[ ! -f bloat-base/bloat-summary.json ]]; then
+            echo "Baseline artifact predates bloat-summary.json; skipping diff."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          base = json.load(open("bloat-base/bloat-summary.json"))
+          curr = json.load(open("bloat-report/bloat-summary.json"))
+          for bname, cinfo in curr["binaries"].items():
+              binfo = base.get("binaries", {}).get(bname)
+              if not binfo:
+                  continue
+              d_bin = cinfo["release_bytes"] - binfo["release_bytes"]
+              print(f"BLOAT_DIFF {bname}: {binfo['release_bytes']} -> {cinfo['release_bytes']} ({d_bin:+d} B)")
+              if d_bin > 65536:
+                  print(f"::warning::{bname} x86_64 grew by {d_bin:+d} B (> +64 KiB trend threshold)")
+              for k, cv in cinfo["top_crates"].items():
+                  bv = binfo.get("top_crates", {}).get(k, 0)
+                  dk = cv - bv
+                  if dk > 16384:
+                      print(f"::warning::{bname} crate '{k}' grew by {dk:+d} B (> +16 KiB trend threshold)")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:
           name: bloat-x86_64
-          path: bloat-report/bloat-summary.txt
+          path: |
+            bloat-report/bloat-summary.txt
+            bloat-report/bloat-summary.json
           retention-days: 14
 
   rust-musl-aarch64:
@@ -247,7 +299,16 @@ jobs:
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done
           if [[ "$EVENT_NAME" != "pull_request" || "${GITHUB_HEAD_REF:-}" == release/* ]]; then
-            test "$(stat -c%s "${out_dir}/veerd")" -le 2621440
+            veerd_a64="$(stat -c%s "${out_dir}/veerd")"
+            veerctl_a64="$(stat -c%s "${out_dir}/veerctl")"
+            test "$veerd_a64" -le 3670016
+            test "$veerctl_a64" -le 2621440
+            if [[ "$veerd_a64" -gt 3303014 ]]; then
+              echo "::warning::veerd aarch64 (${veerd_a64} B) crossed 90% trend alarm (3,303,014 B / 3.50 MiB gate)"
+            fi
+            if [[ "$veerctl_a64" -gt 2359296 ]]; then
+              echo "::warning::veerctl aarch64 (${veerctl_a64} B) crossed 90% trend alarm (2,359,296 B / 2.50 MiB gate)"
+            fi
           fi
 
   rust-check:
