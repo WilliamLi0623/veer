@@ -19,16 +19,20 @@ Active L2 dataplane installation (`End.DX2` routes + `te_l2_pw_map` writes) acti
 2. `l2_write_enabled = true` (default is `false`).
 3. `[identity] mode != "off"` and active wire epoch `veer/v3` (required to authenticate `CAP16_END_DX2` bit 6 in `StructureLsa`).
 4. Running kernel has archived Stage 0 `End.DX2` verification (`Linux 6.12 LTS` or `7.0`).
-5. Every local `End.DX2` `/64` route (`table 254`, plus `fa.table_id` for Flex-Algo services) passes `verify_v6_routes_batch`.
+5. Local `End.DX2` `/64` routes (`table 254`, plus `fa.table_id` for Flex-Algo services) for all present AC interfaces pass verify-first `verify_v6_routes_batch` (a missing AC isolates only its own PWs; clearing `CAP16_END_DX2` once verified is debounced across 3 consecutive failed ticks).
 
-Only once all 5 gates hold does a PE advertise `CAP16_END_DX2` (bit 6). Headends refuse to program forwarding carriers toward any egress PE that does not advertise bit 6 (`state = "down"`, `reason = "egress_no_end_dx2"`), and install a fail-closed `TE_L2_FLAG_DROP` entry so customer frames on a configured PW are never leaked into the host network stack.
+Only once all 5 gates hold does a PE advertise `CAP16_END_DX2` (bit 6). Headends refuse to program forwarding carriers toward any egress PE that does not advertise bit 6 (`state = "down"`, `reason = "egress_no_end_dx2"`), and install a fail-closed `TE_L2_FLAG_DROP` entry so customer frames on a configured PW are never leaked into the host network stack. On VLAN-only ACs (services with `vlan > 0` and no port-mode `vlan = 0`), `veerd` additionally installs a fail-closed `TE_L2_FLAG_DROP` sentinel at `(ac_ifindex, 0)` so untagged or unknown-VLAN frames never reach the PE host stack.
 
 ### Kernel & AC Hygiene
 
 - **Pure L2 AC interfaces:** AC interfaces must live inside the isolated target `netns`, carry no IPv4 or global IPv6 addresses, and preferably set `ip -n <netns> link set dev <ac> addrgenmode none`.
 - **`sr0` MAC (`TE_L2_OUTER_DST_MAC`):** `bpf_redirect(sr0, BPF_F_INGRESS)` executes `eth_type_trans()`, which drops frames as `PACKET_OTHERHOST` unless `sr0` carries `02:56:45:45:52:01`. `scripts/ebpf/attach-l2pw.sh` configures this MAC automatically and `veerctl doctor` check #18 (`l2_services`) verifies it.
 - **AC GRO & `veth` CE TSO/GSO:** Linux `6.12` and `7.0` have no `inet6_offloads[IPPROTO_ETHERNET]` GSO handler and `input_action_end_dx2()` checks `skb->len - ETH_HLEN > odev->mtu` without exempting `skb_is_gso()`. `attach-l2pw.sh` disables `gro` on each AC; for `veth`-attached CE namespaces, also disable `tso` and `gso` on the CE peer (`ethtool -K <ce> tso off gso off`; TX checksum offload may stay enabled).
-- **MTU budget:** Set customer AC/CE MTU to at most `min_underlay_mtu - S - 14` (subtract an extra `4 B` when carrying an unstripped 802.1Q VLAN tag), where `S = 40 B` for `c = 1` / Flex-Algo and `S = 64 B` for `c = 2`. Frames exceeding `max_frame` are dropped in-program (`te_l2_pw_dropped_max_frame_total`) rather than generating outer IPv6 Packet Too Big messages that customer L2 endpoints cannot interpret.
+- **MTU budget (untagged and VLAN-tagged):** Let `max_frame = min_underlay_mtu - S` (`S = 40 B` for `c = 1` / Flex-Algo, `S = 64 B` for `c = 2`).
+  - For **untagged** frames, set AC and CE IP MTU to at most `max_frame - 14`.
+  - For **unstripped 802.1Q VLAN-tagged** frames (`vlan > 0 && vlan_strip = false`, or port-mode PWs carrying tagged frames), egress `End.DX2` enforces `skb->len - 14 <= AC_MTU`, which becomes `CE_IP_MTU + 4 <= AC_MTU` because the 4 B VLAN tag remains in the frame. Therefore, set tagged CE subinterface IP MTU to at most **`min(AC_MTU - 4, max_frame - 18)`** (reported directly by `veerctl doctor` check #18 as `tagged_ce_mtu<=...`).
+  - Frames exceeding `max_frame` are dropped in-program (`te_l2_pw_dropped_max_frame_total`) rather than generating outer IPv6 Packet Too Big messages that customer L2 endpoints cannot interpret.
+- **Asymmetric `vlan_strip` note (`v0.7.0`):** Setting `vlan_strip = true` removes the 802.1Q tag at ingress only; egress `End.DX2` does not push a VLAN tag back onto return frames. Use `vlan_strip = true` only for intentional tagged-to-untagged / asymmetric handoff (`veerctl doctor` check #18 emits a warning when enabled).
 
 ---
 
@@ -71,8 +75,8 @@ remote_dx2_func = 0xF802
 
 Validation rules:
 - `l2_services` count is capped at `1,792` (aligned to `0xF800..=0xFEFF`).
-- Service names, `local_dx2_func`, and `(ac_iface, vlan)` must be unique; `local_dx2_func` and `remote_dx2_func` must fall in `0xF800..=0xFEFF`.
-- `vlan_strip = true` requires `vlan` in `1..=4094`.
+- Service names, `local_dx2_func`, and `(ac_iface, vlan)` must be unique; `local_dx2_func` and `remote_dx2_func` must fall in `0xF800..=0xFEFF`, and `local_dx2_func` cannot collide with `service_func` or any policy's `service_func`.
+- `vlan_strip = true` requires `vlan` in `1..=4094` (ingress-only strip; see Section 1).
 - `ac_iface` cannot collide with `lo`, `sr_dev`, `vrf_name`, or any underlay transport interface.
 - For `color in {10, 20, 30}`, a matching `[[policies]]` with backend `srv6-usid` must exist; for `color >= 128`, a matching `[[flex_algos]]` must exist.
 
@@ -93,7 +97,8 @@ curl -s http://127.0.0.1:9186/v1/l2 | jq .
 `veerd` updates `te_l2_pw_map` strictly **after** the parent L3 policy commits (including S-BFD fast failover, `RTMGRP_LINK` down, silent probe failover, urgent LSA failover, and offloaded/inline compute commits):
 1. `BPF_MAP_UPDATE_ELEM` writes the new `TeL2PwV1`.
 2. `BPF_MAP_LOOKUP_ELEM` reads back and checks byte-for-byte equality.
-3. On mismatch or error, `veerd` restores the previously committed valid value (or installs `TE_L2_FLAG_DROP` if none exists), increments `te_l2_pw_installs_total{result="verify_fail|reverted"}`, and marks the service `degraded`.
+3. On mismatch or error, `veerd` restores the previously committed valid value (or installs `TE_L2_FLAG_DROP` if none exists, or always `TE_L2_FLAG_DROP` when the desired state itself is `DROP`), increments `te_l2_pw_installs_total{result="verify_fail|reverted"}`, and marks the service `degraded`.
+4. **Hitless Apply restart & stale-key pruning:** On Apply startup, `veerd` seeds `committed` from the existing pinned `te_l2_pw_map`, preserves valid pre-restart carriers under a bounded 15 s `restart_hold` (`state = "degraded"`, `reason = "restart_hold"`) until v3 state and parent policies reconverge, and prunes stale keys belonging to removed or reconfigured services. Reloading the map inode via `attach-l2pw.sh` invalidates cached entries and repopulates the fresh map immediately.
 
 ### Observability (Zero Per-PW Prometheus Cardinality)
 - **Per-PW state:** read-only `GET /v1/l2` JSON (never exported as Prometheus labels).
@@ -106,4 +111,4 @@ curl -s http://127.0.0.1:9186/v1/l2 | jq .
 ```bash
 sudo veerd --config /etc/veer/veerd.toml --rollback
 ```
-`--rollback` removes all `route_proto`-owned `End.DX2` routes (both `table 254` and Flex tables) and deletes every entry from pinned `te_l2_pw_map`. The TCX program remains attached as a pass-through (`TC_ACT_OK` on map miss) until detached by the operator teardown command (`nsenter --net=/run/netns/<ns> bpftool net detach tcx_ingress dev <ac>`).
+`--rollback` clears every entry from pinned `te_l2_pw_map` first (reverting ACs to pass-through before removing decap routes), then removes all `route_proto`-owned `End.DX2` routes (both `table 254` and Flex tables), and exits non-zero if map cleanup fails on a present pin path. The TCX program remains attached as a pass-through (`TC_ACT_OK` on map miss) until detached by the operator teardown command (`nsenter --net=/run/netns/<ns> bpftool net detach tcx_ingress dev <ac>`).

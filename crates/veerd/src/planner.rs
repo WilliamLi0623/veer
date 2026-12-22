@@ -12,9 +12,11 @@ use crate::flex_runtime::{compute_stale_v6_keys, FlexAlgoStatusSnapshot, FlexDat
 use crate::transport_runtime::{
     PeerTransportSelector, TransportCandidateInput, TransportProposal, TransportSelectorConfig,
 };
-use serde::Serialize;
+use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 use veer_common::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, ExecutionMode, FlexAlgoDef, L2ServiceConfig,
     NodeId, ObjectiveKind, PolicyRule, TransportId,
@@ -89,34 +91,166 @@ pub struct PlannedL2Diff {
     pub action: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct L2ServiceStatusSnapshot {
-    pub name: String,
+/// Immutable per-service metadata built once at startup and shared via `Arc` (`Gate W4 P2-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L2ServiceStaticMeta {
+    pub name: Box<str>,
     pub egress: u16,
     pub color: u8,
-    pub ac_iface: String,
+    pub ac_iface: Box<str>,
     pub vlan: u16,
     pub vlan_strip: bool,
-    pub local_dx2_func: String,
-    pub remote_dx2_func: String,
-    /// One of: `"up"`, `"degraded"`, `"down"`, `"simulated"`, `"observe_only"`.
-    pub state: String,
-    pub reason: String,
+    pub local_dx2_func: u16,
+    pub remote_dx2_func: u16,
+    pub dx2_sid: Ipv6Addr,
+}
+
+/// Zero-allocation compact per-PW runtime status published to `/v1/l2` (`Gate W4 P2-2`).
+/// 1,792 PWs * <= 72 B = <= 126 KiB total, keeping total L2 control-plane heap well under 512 KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L2ServiceCompactStatus {
+    pub state: &'static str,
+    pub reason: &'static str,
     pub n_segs: u8,
     pub hdr_len: u16,
     pub max_frame: u16,
-    pub segs: Vec<String>,
-    pub dx2_sid: String,
+    pub segs: [Ipv6Addr; 2],
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+const _: () = assert!(std::mem::size_of::<L2ServiceCompactStatus>() <= 72);
+
+impl Default for L2ServiceCompactStatus {
+    fn default() -> Self {
+        Self {
+            state: "down",
+            reason: "initializing",
+            n_segs: 0,
+            hdr_len: 0,
+            max_frame: 0,
+            segs: [Ipv6Addr::UNSPECIFIED; 2],
+        }
+    }
+}
+
+/// Builds immutable per-service static metadata once at startup for zero-churn `/v1/l2` publishing.
+pub(crate) fn build_l2_static_meta(cfg: &AgentConfig) -> Arc<[L2ServiceStaticMeta]> {
+    cfg.l2_services
+        .iter()
+        .map(|svc| L2ServiceStaticMeta {
+            name: svc.name.clone().into_boxed_str(),
+            egress: svc.egress.get(),
+            color: svc.color,
+            ac_iface: svc.ac_iface.clone().into_boxed_str(),
+            vlan: svc.vlan,
+            vlan_strip: svc.vlan_strip,
+            local_dx2_func: svc.local_dx2_func,
+            remote_dx2_func: svc.remote_dx2_func,
+            dx2_sid: local_dx2_sid_addr(cfg, svc),
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+struct L2ServiceJsonRow<'a> {
+    meta: &'a L2ServiceStaticMeta,
+    st: &'a L2ServiceCompactStatus,
+}
+
+impl Serialize for L2ServiceJsonRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("L2ServiceStatusSnapshot", 15)?;
+        s.serialize_field("name", &*self.meta.name)?;
+        s.serialize_field("egress", &self.meta.egress)?;
+        s.serialize_field("color", &self.meta.color)?;
+        s.serialize_field("ac_iface", &*self.meta.ac_iface)?;
+        s.serialize_field("vlan", &self.meta.vlan)?;
+        s.serialize_field("vlan_strip", &self.meta.vlan_strip)?;
+        s.serialize_field("local_dx2_func", &format!("0x{:04x}", self.meta.local_dx2_func))?;
+        s.serialize_field("remote_dx2_func", &format!("0x{:04x}", self.meta.remote_dx2_func))?;
+        s.serialize_field("state", self.st.state)?;
+        s.serialize_field("reason", self.st.reason)?;
+        s.serialize_field("n_segs", &self.st.n_segs)?;
+        s.serialize_field("hdr_len", &self.st.hdr_len)?;
+        s.serialize_field("max_frame", &self.st.max_frame)?;
+        let n = (self.st.n_segs as usize).min(2);
+        let segs_slice = &self.st.segs[..n];
+        struct SegsSeq<'a>(&'a [Ipv6Addr]);
+        impl Serialize for SegsSeq<'_> {
+            fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                let mut seq = ser.serialize_seq(Some(self.0.len()))?;
+                for ip in self.0 {
+                    seq.serialize_element(&ip.to_string())?;
+                }
+                seq.end()
+            }
+        }
+        s.serialize_field("segs", &SegsSeq(segs_slice))?;
+        s.serialize_field("dx2_sid", &format!("{}/64", self.meta.dx2_sid))?;
+        s.end()
+    }
+}
+
+struct L2ServicesSeq<'a> {
+    meta: &'a [L2ServiceStaticMeta],
+    statuses: &'a [L2ServiceCompactStatus],
+}
+
+impl Serialize for L2ServicesSeq<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = self.meta.len().min(self.statuses.len());
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for i in 0..len {
+            seq.serialize_element(&L2ServiceJsonRow {
+                meta: &self.meta[i],
+                st: &self.statuses[i],
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct L2ApiSnapshot {
-    pub execution_mode: String,
+    pub execution_mode: &'static str,
     pub l2_write_enabled: bool,
-    pub pin_dir: String,
-    pub services: Vec<L2ServiceStatusSnapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_dir: Arc<str>,
+    pub static_meta: Arc<[L2ServiceStaticMeta]>,
+    pub statuses: Arc<[L2ServiceCompactStatus]>,
     pub stats: Option<TeL2PwStatsV1>,
+}
+
+impl Default for L2ApiSnapshot {
+    fn default() -> Self {
+        Self {
+            execution_mode: "",
+            l2_write_enabled: false,
+            pin_dir: Arc::from(""),
+            static_meta: Arc::from([]),
+            statuses: Arc::from([]),
+            stats: None,
+        }
+    }
+}
+
+impl Serialize for L2ApiSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = if self.stats.is_some() { 5 } else { 4 };
+        let mut s = serializer.serialize_struct("L2ApiSnapshot", fields)?;
+        s.serialize_field("execution_mode", self.execution_mode)?;
+        s.serialize_field("l2_write_enabled", &self.l2_write_enabled)?;
+        s.serialize_field("pin_dir", &*self.pin_dir)?;
+        s.serialize_field(
+            "services",
+            &L2ServicesSeq {
+                meta: &self.static_meta,
+                statuses: &self.statuses,
+            },
+        )?;
+        if let Some(ref st) = self.stats {
+            s.serialize_field("stats", st)?;
+        }
+        s.end()
+    }
 }
 
 /// Planned carrier parameters computed for one `L2ServiceConfig` from its parent policy or Flex-Algo.
@@ -129,8 +263,8 @@ pub(crate) struct PlannedL2Carrier {
     pub flags: u16,
 }
 
-/// Formats this node's local `End.DX2` `/64` prefix for `svc`.
-pub(crate) fn format_local_dx2_sid(cfg: &AgentConfig, svc: &L2ServiceConfig) -> String {
+/// Computes this node's local `End.DX2` `/64` base IPv6 address for `svc`.
+pub(crate) fn local_dx2_sid_addr(cfg: &AgentConfig, svc: &L2ServiceConfig) -> Ipv6Addr {
     let prefix = if svc.color >= 128 {
         cfg.flex_algos
             .iter()
@@ -140,10 +274,17 @@ pub(crate) fn format_local_dx2_sid(cfg: &AgentConfig, svc: &L2ServiceConfig) -> 
     } else {
         cfg.usid_prefix.as_str()
     };
-    match flex_sid_64(prefix, cfg.probe.node_id, svc.local_dx2_func) {
-        Ok((sid, plen)) => format!("{sid}/{plen}"),
-        Err(_) => format!("{prefix}:{:x}:{:x}::/64", cfg.probe.node_id.get(), svc.local_dx2_func),
-    }
+    flex_sid_64(prefix, cfg.probe.node_id, svc.local_dx2_func)
+        .map(|(sid, _)| sid)
+        .unwrap_or(Ipv6Addr::UNSPECIFIED)
+}
+
+#[inline]
+fn segs_to_pair(segs: &[Ipv6Addr]) -> [Ipv6Addr; 2] {
+    [
+        segs.first().copied().unwrap_or(Ipv6Addr::UNSPECIFIED),
+        segs.get(1).copied().unwrap_or(Ipv6Addr::UNSPECIFIED),
+    ]
 }
 
 /// Computes the desired Route C L2 carrier segments, `hdr_len`, `max_frame`, and flags for `svc`
@@ -730,24 +871,55 @@ impl ShadowPlanner {
         }
     }
 
-    /// Computes read-only Simulate `PlannedL2Diff` and `/v1/l2` status snapshots for all configured
-    /// `[[l2_services]]` multiplexed onto shadow parent policies / Flex-Algos.
+    /// Computes read-only Simulate `PlannedL2Diff` and compact `/v1/l2` status snapshots for all
+    /// configured `[[l2_services]]` multiplexed onto shadow parent policies / Flex-Algos.
+    /// Gate W4 P2-13: Checks egress `CAP16_END_DX2` and surfaces stale keys in `observed_l2` as
+    /// `action = "delete_stale"`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_l2_diffs_and_status<F>(
+    pub(crate) fn build_l2_diffs_and_status<F, E>(
         &self,
         cfg: &AgentConfig,
         max_usid_containers: u8,
         flex_snaps: &[FlexAlgoStatusSnapshot],
         flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
         observed_l2: &BTreeMap<TeL2PwKeyV1, TeL2PwV1>,
+        egress_has_dx2: E,
         resolve_oif: F,
-    ) -> (Vec<PlannedL2Diff>, Vec<L2ServiceStatusSnapshot>)
+    ) -> (Vec<PlannedL2Diff>, Arc<[L2ServiceCompactStatus]>)
     where
         F: Fn(&str) -> Option<u32>,
+        E: Fn(NodeId) -> bool,
     {
         let mut diffs = Vec::with_capacity(cfg.l2_services.len());
         let mut statuses = Vec::with_capacity(cfg.l2_services.len());
         let sr_oif = resolve_oif(&cfg.sr_dev);
+        let mut expected_keys = BTreeSet::new();
+        let mut ac_has_port_mode = BTreeSet::new();
+        let mut ac_has_vlan = BTreeSet::new();
+        for svc in &cfg.l2_services {
+            if let Some(ifidx) = resolve_oif(&svc.ac_iface) {
+                expected_keys.insert(TeL2PwKeyV1 {
+                    ifindex: ifidx,
+                    vlan: svc.vlan,
+                    pad: 0,
+                });
+                if svc.vlan == 0 {
+                    ac_has_port_mode.insert(ifidx);
+                } else {
+                    ac_has_vlan.insert(ifidx);
+                }
+            }
+        }
+        // Gate W4 P2-16: VLAN-only ACs expect a sentinel `(ifidx, 0)` DROP entry.
+        for ifidx in ac_has_vlan {
+            if !ac_has_port_mode.contains(&ifidx) {
+                expected_keys.insert(TeL2PwKeyV1 {
+                    ifindex: ifidx,
+                    vlan: 0,
+                    pad: 0,
+                });
+            }
+        }
 
         for svc in &cfg.l2_services {
             let parent_pair = if svc.color < 128 {
@@ -775,51 +947,47 @@ impl ShadowPlanner {
                 })
             });
             let old_segs = obs.map(extract_observed_segs).unwrap_or_default();
-            let dx2_sid = format_local_dx2_sid(cfg, svc);
 
-            match plan_l2_service_carrier(
-                cfg,
-                svc,
-                max_usid_containers,
-                parent_pair,
-                flex_snaps,
-                flex_min_mtu_by_algo,
-            ) {
+            let planned_res = if !egress_has_dx2(svc.egress) {
+                Err("egress_no_end_dx2")
+            } else {
+                plan_l2_service_carrier(
+                    cfg,
+                    svc,
+                    max_usid_containers,
+                    parent_pair,
+                    flex_snaps,
+                    flex_min_mtu_by_algo,
+                )
+            };
+
+            match planned_res {
                 Ok(planned) => {
                     let new_segs: Vec<String> =
                         planned.segs.iter().map(ToString::to_string).collect();
-                    let action = match obs {
-                        None => "install",
+                    let (action, sim_reason) = match obs {
+                        None => ("install", "simulate_install"),
                         Some(o) if observed_matches_planned(o, &planned, svc.color, sr_oif) => {
-                            "in_sync"
+                            ("in_sync", "simulate_in_sync")
                         }
-                        Some(_) => "update",
+                        Some(_) => ("update", "simulate_update"),
                     };
                     diffs.push(PlannedL2Diff {
                         service: svc.name.clone(),
                         egress: svc.egress.get(),
                         color: svc.color,
                         old_segs,
-                        new_segs: new_segs.clone(),
+                        new_segs,
                         max_frame: planned.max_frame,
                         action: action.to_string(),
                     });
-                    statuses.push(L2ServiceStatusSnapshot {
-                        name: svc.name.clone(),
-                        egress: svc.egress.get(),
-                        color: svc.color,
-                        ac_iface: svc.ac_iface.clone(),
-                        vlan: svc.vlan,
-                        vlan_strip: svc.vlan_strip,
-                        local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
-                        remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
-                        state: "simulated".to_string(),
-                        reason: format!("simulate_{action}"),
+                    statuses.push(L2ServiceCompactStatus {
+                        state: "simulated",
+                        reason: sim_reason,
                         n_segs: planned.n_segs,
                         hdr_len: planned.hdr_len,
                         max_frame: planned.max_frame,
-                        segs: new_segs,
-                        dx2_sid,
+                        segs: segs_to_pair(&planned.segs),
                     });
                 }
                 Err(reason) => {
@@ -836,31 +1004,36 @@ impl ShadowPlanner {
                         max_frame: 0,
                         action: action.to_string(),
                     });
-                    statuses.push(L2ServiceStatusSnapshot {
-                        name: svc.name.clone(),
-                        egress: svc.egress.get(),
-                        color: svc.color,
-                        ac_iface: svc.ac_iface.clone(),
-                        vlan: svc.vlan,
-                        vlan_strip: svc.vlan_strip,
-                        local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
-                        remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
-                        state: "down".to_string(),
-                        reason: reason.to_string(),
+                    statuses.push(L2ServiceCompactStatus {
+                        state: "down",
+                        reason,
                         n_segs: 0,
                         hdr_len: 0,
                         max_frame: 0,
-                        segs: Vec::new(),
-                        dx2_sid,
+                        segs: [Ipv6Addr::UNSPECIFIED; 2],
                     });
                 }
             }
         }
-        (diffs, statuses)
+        // Gate W4 P2-13: Surface stale pinned map keys not belonging to any configured service.
+        for (k, v) in observed_l2 {
+            if !expected_keys.contains(k) {
+                diffs.push(PlannedL2Diff {
+                    service: format!("stale(ifindex={},vlan={})", k.ifindex, k.vlan),
+                    egress: 0,
+                    color: v.color,
+                    old_segs: extract_observed_segs(v),
+                    new_segs: Vec::new(),
+                    max_frame: 0,
+                    action: "delete_stale".to_string(),
+                });
+            }
+        }
+        (diffs, statuses.into())
     }
 }
 
-/// Builds `/v1/l2` status snapshots for non-Simulate modes (`Observe` or `Apply` prior to PR 10 install).
+/// Builds compact `/v1/l2` status snapshots for non-Simulate modes (`Observe` or disabled `Apply`).
 pub(crate) fn build_non_simulate_l2_status(
     mode: ExecutionMode,
     cfg: &AgentConfig,
@@ -868,7 +1041,7 @@ pub(crate) fn build_non_simulate_l2_status(
     policies: &[PolicyRuntime],
     flex_snaps: &[FlexAlgoStatusSnapshot],
     flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
-) -> Vec<L2ServiceStatusSnapshot> {
+) -> Arc<[L2ServiceCompactStatus]> {
     let mut out = Vec::with_capacity(cfg.l2_services.len());
     for svc in &cfg.l2_services {
         let parent_pair = if svc.color < 128 {
@@ -887,7 +1060,6 @@ pub(crate) fn build_non_simulate_l2_status(
         } else {
             None
         };
-        let dx2_sid = format_local_dx2_sid(cfg, svc);
         let (state, reason, n_segs, hdr_len, max_frame, segs) = match plan_l2_service_carrier(
             cfg,
             svc,
@@ -897,13 +1069,13 @@ pub(crate) fn build_non_simulate_l2_status(
             flex_min_mtu_by_algo,
         ) {
             Ok(p) => {
-                let seg_strs = p.segs.iter().map(ToString::to_string).collect();
+                let seg_pair = segs_to_pair(&p.segs);
                 if mode == ExecutionMode::Observe {
-                    ("observe_only", "observe_mode", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                    ("observe_only", "observe_mode", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
                 } else if !cfg.l2_write_enabled {
-                    ("down", "l2_write_disabled", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                    ("down", "l2_write_disabled", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
                 } else {
-                    ("down", "awaiting_l2_install", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                    ("down", "awaiting_l2_install", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
                 }
             }
             Err(why) => {
@@ -912,28 +1084,19 @@ pub(crate) fn build_non_simulate_l2_status(
                 } else {
                     "down"
                 };
-                (st, why, 0, 0, 0, Vec::new())
+                (st, why, 0, 0, 0, [Ipv6Addr::UNSPECIFIED; 2])
             }
         };
-        out.push(L2ServiceStatusSnapshot {
-            name: svc.name.clone(),
-            egress: svc.egress.get(),
-            color: svc.color,
-            ac_iface: svc.ac_iface.clone(),
-            vlan: svc.vlan,
-            vlan_strip: svc.vlan_strip,
-            local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
-            remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
-            state: state.to_string(),
-            reason: reason.to_string(),
+        out.push(L2ServiceCompactStatus {
+            state,
+            reason,
             n_segs,
             hdr_len,
             max_frame,
             segs,
-            dx2_sid,
         });
     }
-    out
+    out.into()
 }
 
 pub(crate) fn build_non_simulate_plan_snapshot(
@@ -1462,8 +1625,16 @@ remote_dx2_func = 0xF803
             },
         );
 
-        let (diffs, statuses) =
-            planner.build_l2_diffs_and_status(&cfg, 1, &flex_snaps, &flex_mtus, &obs, resolve_if);
+        let static_meta = build_l2_static_meta(&cfg);
+        let (diffs, statuses) = planner.build_l2_diffs_and_status(
+            &cfg,
+            1,
+            &flex_snaps,
+            &flex_mtus,
+            &obs,
+            |_| true,
+            resolve_if,
+        );
         assert_eq!(diffs.len(), 3);
         assert_eq!(statuses.len(), 3);
 
@@ -1484,7 +1655,36 @@ remote_dx2_func = 0xF803
         assert_eq!(diffs[2].old_segs, Vec::<String>::new());
         assert_eq!(diffs[2].new_segs, vec!["fd7e:7e80:1:f803::"]);
         assert_eq!(diffs[2].max_frame, 1360);
-        assert_eq!(statuses[2].dx2_sid, "fd7e:7e80:2:f803::/64");
+        assert_eq!(format!("{}/64", static_meta[2].dx2_sid), "fd7e:7e80:2:f803::/64");
+
+        // Gate W4 P2-13: Missing egress CAP16_END_DX2 emits drop_down/unplanned and extra map keys
+        // emit delete_stale.
+        obs.insert(
+            TeL2PwKeyV1 { ifindex: 99, vlan: 200, pad: 0 },
+            TeL2PwV1 {
+                abi_version: TE_L2_ABI_VERSION,
+                flags: TE_L2_FLAG_COUNTERS,
+                n_segs: 1,
+                color: 10,
+                hdr_len: 54,
+                max_frame: 1380,
+                oif_ifindex: 5,
+                src6: [0; 16],
+                segs: [seg_a.octets(), [0; 16], [0; 16]],
+            },
+        );
+        let (diffs_no_dx2, statuses_no_dx2) = planner.build_l2_diffs_and_status(
+            &cfg,
+            1,
+            &flex_snaps,
+            &flex_mtus,
+            &obs,
+            |_| false,
+            resolve_if,
+        );
+        assert_eq!(diffs_no_dx2[0].action, "drop_down");
+        assert_eq!(statuses_no_dx2[0].reason, "egress_no_end_dx2");
+        assert!(diffs_no_dx2.iter().any(|d| d.action == "delete_stale" && d.service == "stale(ifindex=99,vlan=200)"));
 
         // When Flex egress drops out while an entry exists in kernel map -> action == "drop_down".
         obs.insert(
@@ -1501,8 +1701,15 @@ remote_dx2_func = 0xF803
                 segs: ["fd7e:7e80:1:f803::".parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
             },
         );
-        let (diffs_down, statuses_down) =
-            planner.build_l2_diffs_and_status(&cfg, 1, &[], &flex_mtus, &obs, resolve_if);
+        let (diffs_down, statuses_down) = planner.build_l2_diffs_and_status(
+            &cfg,
+            1,
+            &[],
+            &flex_mtus,
+            &obs,
+            |_| true,
+            resolve_if,
+        );
         assert_eq!(diffs_down[2].action, "drop_down");
         assert_eq!(diffs_down[2].new_segs, Vec::<String>::new());
         assert_eq!(statuses_down[2].state, "down");

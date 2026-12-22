@@ -705,9 +705,11 @@ impl LazyApiCache {
         if cur_gen != gen_id {
             return;
         }
-        // Avoid pinning multi-hundred-KiB /v1/graph or /v1/geomap JSON strings in memory at N >= 50
-        // so transient VmHWM stays tight after the HTTP response finishes writing.
-        if matches!(ep, ApiEndpoint::Graph | ApiEndpoint::Geomap) && rendered.len() > 262_144 {
+        // Avoid pinning multi-hundred-KiB /v1/graph, /v1/geomap, or /v1/l2 JSON strings in memory
+        // (Gate W4 P2-2: bounds transient VmHWM even at 1,792 L2 PWs).
+        if matches!(ep, ApiEndpoint::Graph | ApiEndpoint::Geomap | ApiEndpoint::L2)
+            && rendered.len() > 262_144
+        {
             self.render_count += 1;
             return;
         }
@@ -2198,26 +2200,31 @@ mod tests {
         let mut cache = LazyApiCache::default();
         let snap = ApiSnapshot {
             l2: L2ApiSnapshot {
-                execution_mode: "simulate".to_string(),
+                execution_mode: "simulate",
                 l2_write_enabled: false,
-                pin_dir: veer_common::DEFAULT_L2_PW_PIN_DIR.to_string(),
-                services: vec![crate::planner::L2ServiceStatusSnapshot {
-                    name: "eline-a".to_string(),
+                pin_dir: Arc::from(veer_common::DEFAULT_L2_PW_PIN_DIR),
+                static_meta: Arc::from([crate::planner::L2ServiceStaticMeta {
+                    name: "eline-a".into(),
                     egress: 7,
                     color: 10,
-                    ac_iface: "veth-ac1".to_string(),
+                    ac_iface: "veth-ac1".into(),
                     vlan: 0,
                     vlan_strip: false,
-                    local_dx2_func: "0xf801".to_string(),
-                    remote_dx2_func: "0xf801".to_string(),
-                    state: "simulated".to_string(),
-                    reason: "simulate_install".to_string(),
+                    local_dx2_func: 0xf801,
+                    remote_dx2_func: 0xf801,
+                    dx2_sid: "fd7e:7e00:1:f801::".parse().unwrap(),
+                }]),
+                statuses: Arc::from([crate::planner::L2ServiceCompactStatus {
+                    state: "simulated",
+                    reason: "simulate_install",
                     n_segs: 1,
                     hdr_len: 54,
                     max_frame: 1380,
-                    segs: vec!["fd7e:7e00:7:f801::".to_string()],
-                    dx2_sid: "fd7e:7e00:1:f801::/64".to_string(),
-                }],
+                    segs: [
+                        "fd7e:7e00:7:f801::".parse().unwrap(),
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                    ],
+                }]),
                 stats: None,
             },
             ..Default::default()

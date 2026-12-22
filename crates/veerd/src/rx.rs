@@ -194,7 +194,16 @@ pub(crate) async fn handle_rx_frame(
             {
                 ctx.ctrl_counters
                     .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
-                ctx.lsa_db.apply_structure_metadata(&sp);
+                if ctx.lsa_db.apply_structure_metadata(&sp) {
+                    // Gate W4 P2-12: Keep RelayView incrementally synchronized when StructureLsa
+                    // patches LsaDb so sec_tick avoids an O(N^2) full rebuild.
+                    ctx.relay_view.apply_origin(
+                        ctx.cfg.probe.node_id,
+                        sp.origin,
+                        ctx.last_sent_entries,
+                        ctx.lsa_db,
+                    );
+                }
                 let mut fwd = data;
                 if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
                     relay_frame_to_peers(
@@ -339,7 +348,7 @@ pub(crate) async fn handle_rx_frame(
                 // P2-5: Only count Accepted & relay when LsaDb accepts the MetricLsa.
                 match ctx
                     .lsa_db
-                    .accept_detailed_with_meta(synth_lsa.clone(), rx_ns, v3_ttl_ns, slopes)
+                    .accept_v3_metric_lsa(synth_lsa.clone(), rx_ns, v3_ttl_ns, slopes)
                 {
                     veer_common::FloodAcceptOutcome::Accepted => {
                         ctx.ctrl_counters
@@ -550,6 +559,7 @@ pub(crate) async fn handle_rx_frame(
             let pr = st.epoch_resets;
             let ps = st.stale_epoch_drops;
             let was_down = st.link_down;
+            let was_never_heard = st.rx_count == 0;
             if !st.record_probe(
                 p.boot_epoch,
                 p.seq,
@@ -584,8 +594,10 @@ pub(crate) async fn handle_rx_frame(
                     ctx.identity_rt.reoriginate_on_next_tick();
                     ctx.identity_rt.on_local_boot_epoch_bump();
                 }
-                if was_down && !st.link_down {
-                    st.reset_ewma_for_recovery();
+                if (was_down || was_never_heard) && !st.link_down {
+                    if was_down {
+                        st.reset_ewma_for_recovery();
+                    }
                     if let Some(mst) = ctx.mtu_states.get_mut(&(p.src, from_tx)) {
                         mst.reset_search_on_recovery();
                     }
@@ -673,20 +685,27 @@ pub(crate) async fn handle_rx_frame(
             let urgent_lsa = is_edge_lsa_urgent(&lsa, ctx.lsa_db, has_delay_jump);
             // Exempt v3-wrapped EdgeLsas must NOT shorten a veer/v3 origin's TTL back to the
             // 10 s v2 `lsa_ttl_s`, because v3 origins refresh steady state on `metric_refresh_s`.
-            let frag_ttl_ns = if is_v3 {
+            let (frag_ttl_ns, carried_slopes) = if is_v3 {
                 let local_v3_s = veer_common::effective_metric_lsa_ttl_s(
                     ctx.cfg.metric_refresh_s,
                     ctx.cfg.probe.lsa_ttl_s,
                     0,
                 );
                 let local_v3_ns = (local_v3_s as i64).saturating_mul(1_000_000_000);
-                local_v3_ns.max(ctx.lsa_db.origin_max_ttl_ns(lsa.origin))
+                // Gate W4 P2-11: Carry over per-peer A2 drift slopes across exempt v3 EdgeLsas.
+                let slopes = ctx
+                    .lsa_db
+                    .existing_slopes_for_entries(lsa.origin, &lsa.entries);
+                (local_v3_ns.max(ctx.lsa_db.origin_max_ttl_ns(lsa.origin)), slopes)
             } else {
-                (ctx.cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000)
+                (
+                    (ctx.cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000),
+                    Vec::new(),
+                )
             };
             match ctx
                 .lsa_db
-                .accept_detailed_with_meta(lsa.clone(), rx_ns, frag_ttl_ns, Vec::new())
+                .accept_detailed_with_meta(lsa.clone(), rx_ns, frag_ttl_ns, carried_slopes)
             {
                 veer_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters

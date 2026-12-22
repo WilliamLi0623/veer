@@ -17,6 +17,9 @@ pub struct StoredLsa {
     pub ttl_ns: i64,
     /// Optional per-entry linear baseline drift slopes (ns/s, `A2`/`P1-4`, empty for `v2`).
     pub baseline_slopes: Vec<i32>,
+    /// True iff this fragment was synthesized from a `veer/v3` `MetricLsa` (where `StructureLsa`
+    /// is authoritative for MTU/capacity/attr_gen16); false for `EdgeLsa` (Gate W4 P2-12).
+    pub from_metric_lsa: bool,
 }
 
 /// Strictly ordered `(boot_epoch, lsa_seq)` fragmented LSA database (Mythos Stage 1 C3/M5 + Stage 6 P2-3).
@@ -172,6 +175,28 @@ impl LsaDb {
         frag_ttl_ns: i64,
         baseline_slopes: Vec<i32>,
     ) -> FloodAcceptOutcome {
+        self.accept_detailed_inner(lsa, now_raw_ns, frag_ttl_ns, baseline_slopes, false)
+    }
+
+    /// Detailed acceptance for a fragment synthesized from `veer/v3` `MetricLsa` (`Gate W4 P2-12`).
+    pub fn accept_v3_metric_lsa(
+        &mut self,
+        lsa: EdgeLsaPacket,
+        now_raw_ns: i64,
+        frag_ttl_ns: i64,
+        baseline_slopes: Vec<i32>,
+    ) -> FloodAcceptOutcome {
+        self.accept_detailed_inner(lsa, now_raw_ns, frag_ttl_ns, baseline_slopes, true)
+    }
+
+    fn accept_detailed_inner(
+        &mut self,
+        lsa: EdgeLsaPacket,
+        now_raw_ns: i64,
+        frag_ttl_ns: i64,
+        baseline_slopes: Vec<i32>,
+        from_metric_lsa: bool,
+    ) -> FloodAcceptOutcome {
         let fcnt = lsa.frag_cnt.max(1);
         let fidx = if fcnt == 1 { 0 } else { lsa.frag_idx };
         if fidx >= fcnt {
@@ -248,6 +273,7 @@ impl LsaDb {
                 received_raw_ns: now_raw_ns,
                 ttl_ns: frag_ttl_ns.max(1_000_000_000),
                 baseline_slopes,
+                from_metric_lsa,
             },
         );
         self.gen = self.gen.wrapping_add(1);
@@ -402,6 +428,38 @@ impl LsaDb {
             .unwrap_or(0)
     }
 
+    /// Carries over existing per-peer A2 linear drift slopes for `origin` aligned 1:1 with
+    /// `entries` so exempt v3-wrapped `EdgeLsa` updates never erase active drift extrapolation
+    /// (`Gate W4 P2-11`).
+    pub fn existing_slopes_for_entries(
+        &self,
+        origin: NodeId,
+        entries: &[veer_common::EdgeLsaEntry],
+    ) -> Vec<i32> {
+        let mut any_nonzero = false;
+        let mut slopes = Vec::with_capacity(entries.len());
+        for e in entries {
+            let mut found = 0i32;
+            'outer: for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
+                for (idx, prev) in stored.packet.entries.iter().enumerate() {
+                    if prev.peer_id == e.peer_id {
+                        found = stored.baseline_slopes.get(idx).copied().unwrap_or(0);
+                        break 'outer;
+                    }
+                }
+            }
+            if found != 0 {
+                any_nonzero = true;
+            }
+            slopes.push(found);
+        }
+        if any_nonzero {
+            slopes
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Synchronizes structural metadata (`effective_mtu`, `LSA_FLAG_MTU_VERIFIED`,
     /// `capacity_mbps_x10`, `attr_gen16`, and `caps`) from a newly accepted `veer/v3`
     /// `StructureLsa` into any already-stored fragments for `sp.origin`.
@@ -409,6 +467,11 @@ impl LsaDb {
     /// Prevents `MetricLsa`-before-`StructureLsa` or post-PMTU `StructureLsa` races from
     /// leaving `LsaDb` pinned at conservative `1280 B` / unverified MTU or stale `attr_gen16`
     /// until the next `metric_refresh_s` cycle.
+    ///
+    /// Gate W4 P2-12 invariants:
+    /// - Requires strict `stored.packet.boot_epoch == sp.boot_epoch` (never cross-epoch patch).
+    /// - For exempt `EdgeLsa` fragments (`!from_metric_lsa`), never lets a delayed older
+    ///   `StructureLsa` raise `effective_mtu` above a verified `EdgeLsa` `MtuDecrease`.
     pub fn apply_structure_metadata(&mut self, sp: &StructureLsaPacket) -> bool {
         let new_caps = ((sp.caps16 & 0x000f) as u8) | LSA_CAP_V3_READY;
         let mut any_changed = false;
@@ -417,7 +480,7 @@ impl LsaDb {
             .by_origin_frag
             .range_mut((sp.origin, 0)..=(sp.origin, u8::MAX))
         {
-            if stored.packet.boot_epoch > sp.boot_epoch {
+            if stored.packet.boot_epoch != sp.boot_epoch {
                 continue;
             }
             if stored.packet.caps != new_caps {
@@ -425,17 +488,37 @@ impl LsaDb {
                 meta_changed = true;
                 any_changed = true;
             }
+            let from_metric = stored.from_metric_lsa;
             for entry in &mut stored.packet.entries {
-                if entry.attr_gen16 != sp.attr_gen16 {
+                if from_metric && entry.attr_gen16 != sp.attr_gen16 {
                     entry.attr_gen16 = sp.attr_gen16;
                     meta_changed = true;
                     any_changed = true;
                 }
                 if let Some(se) = sp.entries.iter().find(|e| e.peer_id == entry.peer_id) {
-                    let new_mtu = se.effective_mtu;
-                    let new_cap = se.capacity_mbps_x10.min(u16::MAX as u32) as u16;
-                    let new_flags = (entry.flags & !LSA_FLAG_MTU_VERIFIED)
-                        | (u16::from(se.flags) & LSA_FLAG_MTU_VERIFIED);
+                    let new_cap = if from_metric || entry.capacity_mbps_x10 == 0 {
+                        se.capacity_mbps_x10.min(u16::MAX as u32) as u16
+                    } else {
+                        entry.capacity_mbps_x10
+                    };
+                    let se_verified = (u16::from(se.flags) & LSA_FLAG_MTU_VERIFIED) != 0;
+                    let cur_verified = (entry.flags & LSA_FLAG_MTU_VERIFIED) != 0;
+                    // For MetricLsa-synthesized fragments, StructureLsa owns MTU authoritatively.
+                    // For exempt EdgeLsa fragments, allow upgrading from unverified or lowering MTU,
+                    // but never raise above a verified EdgeLsa MTU (guards against delayed StructureLsa).
+                    let allow_mtu_update = from_metric
+                        || !cur_verified
+                        || !se_verified
+                        || se.effective_mtu <= entry.effective_mtu;
+                    let (new_mtu, new_flags) = if allow_mtu_update {
+                        (
+                            se.effective_mtu,
+                            (entry.flags & !LSA_FLAG_MTU_VERIFIED)
+                                | (u16::from(se.flags) & LSA_FLAG_MTU_VERIFIED),
+                        )
+                    } else {
+                        (entry.effective_mtu, entry.flags)
+                    };
                     if entry.effective_mtu != new_mtu
                         || entry.capacity_mbps_x10 != new_cap
                         || entry.flags != new_flags
@@ -937,7 +1020,10 @@ mod tests {
             caps: LSA_CAP_V3_READY,
             entries: vec![e],
         };
-        assert!(db.accept(pkt, 1_000_000_000));
+        assert_eq!(
+            db.accept_v3_metric_lsa(pkt, 1_000_000_000, 90_000_000_000, vec![250]),
+            FloodAcceptOutcome::Accepted
+        );
         let gen0 = db.gen();
         let fgen0 = db.flex_meta_gen();
 
@@ -975,12 +1061,41 @@ mod tests {
         assert_eq!(db.gen(), gen1);
         assert_eq!(db.flex_meta_gen(), fgen1);
 
-        // Older boot_epoch StructureLsa cannot overwrite newer stored fragments.
-        let mut stale_sp = sp;
+        // Gate W4 P2-12: Different boot_epoch (older OR newer) never cross-epoch patches stored fragment.
+        let mut stale_sp = sp.clone();
         stale_sp.boot_epoch = 50;
         stale_sp.entries[0].effective_mtu = 1280;
         assert!(!db.apply_structure_metadata(&stale_sp));
+        stale_sp.boot_epoch = 200;
+        assert!(!db.apply_structure_metadata(&stale_sp));
         assert_eq!(db.latest_entry(n4, n5).unwrap().effective_mtu, 1520);
+
+        // Gate W4 P2-11 + P2-12: Exempt v3 EdgeLsa carries over slopes and rejects delayed
+        // StructureLsa raising MTU above a verified EdgeLsa MtuDecrease.
+        let mut dec_e = mk_entry(5);
+        dec_e.effective_mtu = 1380;
+        dec_e.flags = LSA_FLAG_MTU_VERIFIED;
+        dec_e.attr_gen16 = 5;
+        let carried = db.existing_slopes_for_entries(n4, std::slice::from_ref(&dec_e));
+        assert_eq!(carried, vec![250]);
+        let dec_pkt = EdgeLsaPacket {
+            origin: n4,
+            ttl: 8,
+            boot_epoch: 100,
+            lsa_seq: 3,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: 0x03 | LSA_CAP_V3_READY,
+            entries: vec![dec_e],
+        };
+        assert_eq!(
+            db.accept_detailed_with_meta(dec_pkt, 2_000_000_000, 90_000_000_000, carried),
+            FloodAcceptOutcome::Accepted
+        );
+        // Delayed StructureLsa with old 1520 MTU must NOT raise above verified 1380 EdgeLsa!
+        assert!(!db.apply_structure_metadata(&sp));
+        assert_eq!(db.latest_entry(n4, n5).unwrap().effective_mtu, 1380);
+        assert_eq!(db.latest_entry(n4, n5).unwrap().attr_gen16, 5);
     }
 
     #[test]

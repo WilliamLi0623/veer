@@ -92,6 +92,7 @@ pub struct FlexAlgoStatusSnapshot {
 /// `plr_first_hop_routes` MUST be installed and verified BEFORE `dest_routes` (Opus P0-3 / Probe #3).
 #[derive(Debug, Clone)]
 pub(crate) struct FlexDataplanePlan {
+    pub(crate) algo: u8,
     pub(crate) rule: (u32, std::net::Ipv6Addr, u8, u32, u8),
     pub(crate) unreachable_guard: DesiredV6Route,
     pub(crate) local_sids: Vec<DesiredV6Route>,
@@ -351,6 +352,14 @@ impl FlexAlgoRuntime {
             }
         }
         false
+    }
+
+    /// Returns `true` iff `algo` has a live Flex-Algo table at `me` with at least one ECMP next-hop
+    /// toward `dst` (Gate W4 P2-9: ensures unreachable participants do not mark Flex L2 PWs `up`).
+    pub(crate) fn has_route_to(&self, algo: u8, me: NodeId, dst: NodeId) -> bool {
+        self.tables
+            .get(&algo)
+            .is_some_and(|tbl| !tbl.ecmp_next_hops(me, dst).is_empty())
     }
 
     /// Triggers PLR hold state, freezing the pre-failure table and repairs for `fa.plr_hold_s`.
@@ -1265,6 +1274,7 @@ fn build_flex_plan(
     }
 
     Ok(FlexDataplanePlan {
+        algo: fa.algo,
         rule: (pref, block_addr, block_len, fa.table_id, fa.route_proto),
         unreachable_guard,
         local_sids,
@@ -1277,6 +1287,7 @@ fn build_withdraw_only_flex_plan(fa: &FlexAlgoDef) -> Result<FlexDataplanePlan, 
     let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
     let pref = 110u32.saturating_add((fa.algo.saturating_sub(128)) as u32);
     Ok(FlexDataplanePlan {
+        algo: fa.algo,
         rule: (pref, block_addr, block_len, fa.table_id, fa.route_proto),
         unreachable_guard: DesiredV6Route {
             table_id: fa.table_id,
@@ -1344,12 +1355,15 @@ where
 /// then withdraws stale routes no longer present in the plan while keeping `unreachable_guard`.
 /// Dumps each table once to skip unchanged routes (avoids fib6 sernum churn, Opus P1-5).
 /// Fails closed: if ANY `plr_first_hop_routes` entry fails, skips `dest_routes` and withdrawal (Opus P0-3).
+/// Returns `(total_errors, algos_installed_cleanly)` so Flex L2 services require verified algo install (`P2-9`).
 pub(crate) fn apply_flex_plans(
     programmer: &mut NetnsRouteProgrammer,
     plans: &[Arc<FlexDataplanePlan>],
-) -> u64 {
+) -> (u64, BTreeSet<u8>) {
     let mut errs = 0u64;
+    let mut ok_algos = BTreeSet::new();
     for plan in plans {
+        let mut plan_errs = 0u64;
         let (pref, prefix, plen, tid, proto) = plan.rule;
         if let Err(e) = programmer.ensure_v6_table_rule(pref, prefix, plen, tid, proto) {
             errs += 1;
@@ -1370,6 +1384,7 @@ pub(crate) fn apply_flex_plans(
             }
             if let Err(e) = programmer.install_v6_route(route) {
                 errs += 1;
+                plan_errs += 1;
                 step_a_ok = false;
                 eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
                 continue;
@@ -1383,6 +1398,7 @@ pub(crate) fn apply_flex_plans(
             {
                 if let Err(ve) = res {
                     errs += 1;
+                    plan_errs += 1;
                     step_a_ok = false;
                     eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
                 }
@@ -1398,6 +1414,7 @@ pub(crate) fn apply_flex_plans(
             }
             if let Err(e) = programmer.install_v6_route(route) {
                 errs += 1;
+                plan_errs += 1;
                 eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
                 continue;
             }
@@ -1410,6 +1427,7 @@ pub(crate) fn apply_flex_plans(
             {
                 if let Err(ve) = res {
                     errs += 1;
+                    plan_errs += 1;
                     eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
                 }
             }
@@ -1418,6 +1436,7 @@ pub(crate) fn apply_flex_plans(
             for (stale_key, scope, metric) in compute_stale_v6_keys(plan, &existing) {
                 if let Err(e) = programmer.delete_v6_route_with_metric(&stale_key, proto, scope, metric) {
                     errs += 1;
+                    plan_errs += 1;
                     eprintln!(
                         "WARN flex withdraw {:?}/{}: {e}",
                         stale_key.dst, stale_key.prefix_len
@@ -1425,8 +1444,11 @@ pub(crate) fn apply_flex_plans(
                 }
             }
         }
+        if plan_errs == 0 {
+            ok_algos.insert(plan.algo);
+        }
     }
-    errs
+    (errs, ok_algos)
 }
 
 #[cfg(test)]
