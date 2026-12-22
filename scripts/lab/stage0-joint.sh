@@ -815,7 +815,7 @@ t_end = time.time() + 2.5
 while time.time() < t_end and len(lens) < 2:
     try:
         pkt, addr = s.recvfrom(4096)
-        if addr[2] == socket.PACKET_HOST and len(pkt) > 100 and pkt[12:14] == b"\x86\xdd":
+        if addr[2] == socket.PACKET_HOST and len(pkt) > 100 and pkt[12:14] == b"\x86\xdd" and pkt[20] == 43:
             lens.append(len(pkt) - 14)
     except socket.timeout:
         break
@@ -1060,15 +1060,15 @@ if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt" > "${WOR
 fi
 
 # Emit sanitized results JSON + Markdown summary into OUT_DIR
-python3 - "$RESULTS_JSONL" "$OUT_DIR" "$HOST_TAG" "$KREL" "$(uname -m)" "$ROOT_CLEAN" <<'PY'
+python3 - "$RESULTS_JSONL" "$OUT_DIR" "$HOST_TAG" "$KREL" "$(uname -m)" "$ROOT_CLEAN" "${VEER_RELEASE:-v0.7.0}" <<'PY'
 import json, pathlib, sys
-jsonl_path, out_dir, host_tag, krel, arch, root_clean = sys.argv[1:7]
+jsonl_path, out_dir, host_tag, krel, arch, root_clean, rel_tag = sys.argv[1:8]
 root_ok = (root_clean == "true")
 cases = [json.loads(line) for line in pathlib.Path(jsonl_path).read_text().splitlines() if line.strip()]
 all_pass = root_ok and all(c["status"] == "PASS" for c in cases)
 summary = {
     "schema_version": 1,
-    "release": "v0.6.0",
+    "release": rel_tag,
     "host_tag": host_tag,
     "kernel_release": krel,
     "arch": arch,

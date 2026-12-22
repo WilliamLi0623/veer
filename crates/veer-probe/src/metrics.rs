@@ -57,11 +57,12 @@ pub struct TelemetrySnapshot {
     pub node_name: String,
     pub boot_epoch: u64,
     pub node_names: BTreeMap<NodeId, String>,
-    pub solution: Option<GaugeSolution>,
+    pub solution: Option<Arc<GaugeSolution>>,
     pub counters: Counters,
     pub transports: Vec<TransportMetricSnapshot>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct GraphJson {
     node_id: u16,
@@ -79,6 +80,7 @@ struct GraphJson {
     transports: Vec<TransportMetricSnapshot>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct GraphNodeJson {
     id: u16,
@@ -86,6 +88,7 @@ struct GraphNodeJson {
     clock_potential_ms: f64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct GraphEdgeJson {
     src: u16,
@@ -108,6 +111,7 @@ struct GraphEdgeJson {
     attribution_age_s: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct GraphCycleJson {
     label: String,
@@ -115,6 +119,183 @@ struct GraphCycleJson {
     reverse_sum_ms: Option<f64>,
     indep_rtt_sum_ms: Option<f64>,
     closure_error_ms: Option<f64>,
+}
+
+enum BorrowedNodeName<'a> {
+    Borrowed(&'a str),
+    Fallback(u16),
+}
+
+impl Serialize for BorrowedNodeName<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Borrowed(s) => serializer.serialize_str(s),
+            Self::Fallback(id) => serializer.collect_str(&format_args!("node-{id}")),
+        }
+    }
+}
+
+struct GraphNodeRef<'a> {
+    id: u16,
+    name: BorrowedNodeName<'a>,
+    clock_potential_ms: f64,
+}
+
+impl Serialize for GraphNodeRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("GraphNodeJson", 3)?;
+        s.serialize_field("id", &self.id)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("clock_potential_ms", &self.clock_potential_ms)?;
+        s.end()
+    }
+}
+
+struct GraphNodesSeq<'a> {
+    sol: Option<&'a GaugeSolution>,
+    node_names: &'a BTreeMap<NodeId, String>,
+}
+
+impl Serialize for GraphNodesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(sol) = self.sol else {
+            return serializer.serialize_seq(Some(0))?.end();
+        };
+        let mut seq = serializer.serialize_seq(Some(sol.node_potentials_ms.len()))?;
+        for (&id, &pot) in &sol.node_potentials_ms {
+            let name = match self.node_names.get(&id) {
+                Some(n) => BorrowedNodeName::Borrowed(n.as_str()),
+                None => BorrowedNodeName::Fallback(id.get()),
+            };
+            seq.serialize_element(&GraphNodeRef {
+                id: id.get(),
+                name,
+                clock_potential_ms: pot,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct GraphEdgeRef<'a> {
+    k: veer_common::EdgeKey,
+    e: &'a crate::gauge::SolvedEdge,
+}
+
+impl Serialize for GraphEdgeRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("GraphEdgeJson", 18)?;
+        s.serialize_field("src", &self.k.src.get())?;
+        s.serialize_field("dst", &self.k.dst.get())?;
+        s.serialize_field("delay_ms", &self.e.delay_ms)?;
+        s.serialize_field("baseline_delay_ms", &self.e.baseline_delay_ms)?;
+        s.serialize_field("p95_delay_ms", &self.e.p95_delay_ms)?;
+        s.serialize_field("raw_offset_ms", &self.e.raw_offset_ms)?;
+        s.serialize_field("rtt_ms", &self.e.rtt_ms)?;
+        s.serialize_field("indep_rtt_ms", &self.e.indep_rtt_ms)?;
+        s.serialize_field("jitter_ms", &self.e.jitter_ms)?;
+        s.serialize_field("loss_ratio", &self.e.loss_long)?;
+        s.serialize_field("loss_short_ratio", &self.e.loss_short)?;
+        s.serialize_field("capacity_mbps", &self.e.capacity_mbps)?;
+        s.serialize_field("residual_mbps", &self.e.residual_mbps)?;
+        s.serialize_field("effective_mtu", &self.e.effective_mtu)?;
+        s.serialize_field("mtu_verified", &self.e.mtu_verified)?;
+        s.serialize_field("link_down", &self.e.link_down)?;
+        s.serialize_field("attribution_valid", &self.e.attribution_valid)?;
+        s.serialize_field("attribution_age_s", &self.e.attribution_age_s)?;
+        s.end()
+    }
+}
+
+struct GraphEdgesSeq<'a>(Option<&'a GaugeSolution>);
+
+impl Serialize for GraphEdgesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(sol) = self.0 else {
+            return serializer.serialize_seq(Some(0))?.end();
+        };
+        let mut seq = serializer.serialize_seq(Some(sol.edges.len()))?;
+        for (&k, e) in &sol.edges {
+            seq.serialize_element(&GraphEdgeRef { k, e })?;
+        }
+        seq.end()
+    }
+}
+
+struct GraphCycleRef<'a>(&'a crate::gauge::CycleReport);
+
+impl Serialize for GraphCycleRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("GraphCycleJson", 5)?;
+        s.serialize_field("label", self.0.label.as_str())?;
+        s.serialize_field("forward_sum_ms", &self.0.forward_sum_ms)?;
+        s.serialize_field("reverse_sum_ms", &self.0.reverse_sum_ms)?;
+        s.serialize_field("indep_rtt_sum_ms", &self.0.indep_rtt_sum_ms)?;
+        s.serialize_field("closure_error_ms", &self.0.closure_error_ms)?;
+        s.end()
+    }
+}
+
+struct GraphCyclesSeq<'a>(Option<&'a GaugeSolution>);
+
+impl Serialize for GraphCyclesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(sol) = self.0 else {
+            return serializer.serialize_seq(Some(0))?.end();
+        };
+        let mut seq = serializer.serialize_seq(Some(sol.cycles.len()))?;
+        for c in &sol.cycles {
+            seq.serialize_element(&GraphCycleRef(c))?;
+        }
+        seq.end()
+    }
+}
+
+struct GraphJsonRef<'a> {
+    snap: &'a TelemetrySnapshot,
+    rss_bytes: u64,
+}
+
+impl Serialize for GraphJsonRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let sol = self.snap.solution.as_deref();
+        let fields = if self.snap.transports.is_empty() { 11 } else { 12 };
+        let mut s = serializer.serialize_struct("GraphJson", fields)?;
+        s.serialize_field("node_id", &self.snap.node_id)?;
+        s.serialize_field("node_name", self.snap.node_name.as_str())?;
+        s.serialize_field("boot_epoch", &self.snap.boot_epoch)?;
+        s.serialize_field("rss_bytes", &self.rss_bytes)?;
+        s.serialize_field("anchor_node", &sol.map(|x| x.anchor_node.get()))?;
+        s.serialize_field("negative_cycle", &sol.is_some_and(|x| x.negative_cycle_detected))?;
+        s.serialize_field(
+            "gauge_inconsistency_ms",
+            &sol.map_or(0.0, |x| x.gauge_inconsistency_ms),
+        )?;
+        s.serialize_field(
+            "gauge_inconsistent",
+            &sol.is_some_and(|x| x.gauge_inconsistent),
+        )?;
+        s.serialize_field(
+            "nodes",
+            &GraphNodesSeq {
+                sol,
+                node_names: &self.snap.node_names,
+            },
+        )?;
+        s.serialize_field("edges", &GraphEdgesSeq(sol))?;
+        s.serialize_field("cycles", &GraphCyclesSeq(sol))?;
+        if !self.snap.transports.is_empty() {
+            s.serialize_field("transports", self.snap.transports.as_slice())?;
+        }
+        s.end()
+    }
 }
 
 pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
@@ -423,87 +604,24 @@ pub fn render_prometheus_scoped_to_with_rss(
     }
 }
 
-pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
-    let (node_cap, edge_cap, cyc_cap) = snap
-        .solution
-        .as_ref()
-        .map(|s| (s.node_potentials_ms.len(), s.edges.len(), s.cycles.len()))
-        .unwrap_or((0, 0, 0));
-    let mut nodes = Vec::with_capacity(node_cap);
-    let mut edges = Vec::with_capacity(edge_cap);
-    let mut cycles = Vec::with_capacity(cyc_cap);
-    let mut anchor_node = None;
-    let mut negative_cycle = false;
-    let mut gauge_inconsistency_ms = 0.0;
-    let mut gauge_inconsistent = false;
-
-    if let Some(sol) = &snap.solution {
-        anchor_node = Some(sol.anchor_node.get());
-        negative_cycle = sol.negative_cycle_detected;
-        gauge_inconsistency_ms = sol.gauge_inconsistency_ms;
-        gauge_inconsistent = sol.gauge_inconsistent;
-        for (&id, &pot) in &sol.node_potentials_ms {
-            let name = snap
-                .node_names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("node-{id}"));
-            nodes.push(GraphNodeJson {
-                id: id.get(),
-                name,
-                clock_potential_ms: pot,
-            });
-        }
-        for (&k, e) in &sol.edges {
-            edges.push(GraphEdgeJson {
-                src: k.src.get(),
-                dst: k.dst.get(),
-                delay_ms: e.delay_ms,
-                baseline_delay_ms: e.baseline_delay_ms,
-                p95_delay_ms: e.p95_delay_ms,
-                raw_offset_ms: e.raw_offset_ms,
-                rtt_ms: e.rtt_ms,
-                indep_rtt_ms: e.indep_rtt_ms,
-                jitter_ms: e.jitter_ms,
-                loss_ratio: e.loss_long,
-                loss_short_ratio: e.loss_short,
-                capacity_mbps: e.capacity_mbps,
-                residual_mbps: e.residual_mbps,
-                effective_mtu: e.effective_mtu,
-                mtu_verified: e.mtu_verified,
-                link_down: e.link_down,
-                attribution_valid: e.attribution_valid,
-                attribution_age_s: e.attribution_age_s,
-            });
-        }
-        for c in &sol.cycles {
-            cycles.push(GraphCycleJson {
-                label: c.label.clone(),
-                forward_sum_ms: c.forward_sum_ms,
-                reverse_sum_ms: c.reverse_sum_ms,
-                indep_rtt_sum_ms: c.indep_rtt_sum_ms,
-                closure_error_ms: c.closure_error_ms,
-            });
-        }
-    }
-
-    let g = GraphJson {
-        node_id: snap.node_id,
-        node_name: snap.node_name.clone(),
-        boot_epoch: snap.boot_epoch,
+/// Streams `/v1/graph` JSON directly from `snap` into any `std::io::Write` sink without
+/// allocating intermediate `Vec`s or a single contiguous buffer (`v0.7.0` peak `VmHWM` fix).
+pub fn render_graph_json_to<W: std::io::Write>(
+    snap: &TelemetrySnapshot,
+    out: &mut W,
+) -> std::io::Result<()> {
+    let g = GraphJsonRef {
+        snap,
         rss_bytes: process_rss_bytes(),
-        anchor_node,
-        negative_cycle,
-        gauge_inconsistency_ms,
-        gauge_inconsistent,
-        nodes,
-        edges,
-        cycles,
-        transports: snap.transports.clone(),
     };
-    let est_bytes = edge_cap.saturating_mul(400).saturating_add(4096);
+    serde_json::to_writer(out, &g).map_err(std::io::Error::other)
+}
+
+pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {
+    let edge_cap = snap.solution.as_ref().map_or(0, |s| s.edges.len());
+    let est_bytes = edge_cap.saturating_mul(384).saturating_add(4096);
     let mut buf = Vec::with_capacity(est_bytes);
-    if serde_json::to_writer(&mut buf, &g).is_ok() {
+    if render_graph_json_to(snap, &mut buf).is_ok() {
         String::from_utf8(buf).unwrap_or_else(|_| "{}".to_string())
     } else {
         "{}".to_string()
@@ -636,5 +754,114 @@ mod tests {
         let g1 = render_graph_json(&snap);
         assert!(g1.contains("\"transports\""));
         assert!(g1.contains("\"wg-b-6\""));
+    }
+
+    #[test]
+    fn streaming_graph_json_matches_owned_struct_byte_for_byte() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let mut node_potentials_ms = BTreeMap::new();
+        node_potentials_ms.insert(n1, 0.0);
+        node_potentials_ms.insert(n2, 1.25);
+        let mut edges = BTreeMap::new();
+        edges.insert(
+            veer_common::EdgeKey::new(n1, n2),
+            crate::gauge::SolvedEdge {
+                delay_ms: 12.5,
+                baseline_delay_ms: 10.0,
+                p95_delay_ms: 15.0,
+                raw_offset_ms: 13.75,
+                rtt_ms: Some(25.0),
+                indep_rtt_ms: Some(24.9),
+                jitter_ms: 0.4,
+                loss_long: 0.01,
+                loss_short: 0.02,
+                capacity_mbps: 1000.0,
+                residual_mbps: 900.0,
+                effective_mtu: 1420,
+                mtu_verified: true,
+                link_down: false,
+                attribution_valid: true,
+                attribution_age_s: 5,
+            },
+        );
+        let sol = GaugeSolution {
+            anchor_node: n1,
+            node_potentials_ms,
+            edges,
+            cycles: vec![crate::gauge::CycleReport {
+                label: "1-2-1".to_string(),
+                nodes: vec![n1, n2],
+                forward_sum_ms: 12.5,
+                reverse_sum_ms: Some(12.5),
+                indep_rtt_sum_ms: Some(24.9),
+                closure_error_ms: Some(0.1),
+            }],
+            negative_cycle_detected: false,
+            negative_cycle_raw_detected: false,
+            negative_cycles: Vec::new(),
+            scoped_negative_cycle_nodes: None,
+            robust_downweighted_pairs: 0,
+            gauge_inconsistency_ms: 0.15,
+            gauge_inconsistent: false,
+        };
+        let mut node_names = BTreeMap::new();
+        node_names.insert(n1, "alpha".to_string());
+        // Leave n2 absent to cover BorrowedNodeName::Fallback.
+        let snap = TelemetrySnapshot {
+            node_id: 1,
+            node_name: "alpha".to_string(),
+            boot_epoch: 42,
+            node_names,
+            solution: Some(Arc::new(sol.clone())),
+            counters: Counters::default(),
+            transports: Vec::new(),
+        };
+        let rss = 123_456u64;
+        let streamed = serde_json::to_string(&GraphJsonRef { snap: &snap, rss_bytes: rss }).unwrap();
+        let owned = serde_json::to_string(&GraphJson {
+            node_id: snap.node_id,
+            node_name: snap.node_name.clone(),
+            boot_epoch: snap.boot_epoch,
+            rss_bytes: rss,
+            anchor_node: Some(sol.anchor_node.get()),
+            negative_cycle: sol.negative_cycle_detected,
+            gauge_inconsistency_ms: sol.gauge_inconsistency_ms,
+            gauge_inconsistent: sol.gauge_inconsistent,
+            nodes: vec![
+                GraphNodeJson { id: 1, name: "alpha".to_string(), clock_potential_ms: 0.0 },
+                GraphNodeJson { id: 2, name: "node-2".to_string(), clock_potential_ms: 1.25 },
+            ],
+            edges: vec![GraphEdgeJson {
+                src: 1,
+                dst: 2,
+                delay_ms: 12.5,
+                baseline_delay_ms: 10.0,
+                p95_delay_ms: 15.0,
+                raw_offset_ms: 13.75,
+                rtt_ms: Some(25.0),
+                indep_rtt_ms: Some(24.9),
+                jitter_ms: 0.4,
+                loss_ratio: 0.01,
+                loss_short_ratio: 0.02,
+                capacity_mbps: 1000.0,
+                residual_mbps: 900.0,
+                effective_mtu: 1420,
+                mtu_verified: true,
+                link_down: false,
+                attribution_valid: true,
+                attribution_age_s: 5,
+            }],
+            cycles: vec![GraphCycleJson {
+                label: "1-2-1".to_string(),
+                forward_sum_ms: 12.5,
+                reverse_sum_ms: Some(12.5),
+                indep_rtt_sum_ms: Some(24.9),
+                closure_error_ms: Some(0.1),
+            }],
+            transports: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(streamed, owned);
     }
 }

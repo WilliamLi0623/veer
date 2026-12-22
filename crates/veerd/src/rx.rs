@@ -111,7 +111,7 @@ async fn relay_frame_to_peers(
         ctx.relay_counters.record_memo(hit);
     }
     for &(idx, decision) in decisions.iter() {
-        let adj = &ctx.cfg.probe.adjacencies[idx];
+        let adj = &ctx.cfg.probe.adjacencies[usize::from(idx)];
         if require_multi_tx_cap && !peer_supports_multi_transport(ctx.lsa_db, adj.peer_id) {
             continue;
         }

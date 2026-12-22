@@ -1,0 +1,34 @@
+{
+  "host_tag": "dual-xeon-k7.0",
+  "kernel": "7.0.14-34-pve",
+  "arch": "x86_64",
+  "cpus": {
+    "tx": 8,
+    "dut": 10,
+    "rx": 12
+  },
+  "trials": 3,
+  "duration_s": 4,
+  "root_netns_byte_identical": true,
+  "timestamp_utc": "2026-12-22T13:39:53Z",
+  "l3_end_dt4": {
+    "runs_mpps": [
+      0.5519,
+      0.5539,
+      0.5528
+    ],
+    "mean_mpps": 0.5529,
+    "median_mpps": 0.5528
+  },
+  "l2_tcx_end_dx2": {
+    "runs_mpps": [
+      0.5372,
+      0.5442,
+      0.5488
+    ],
+    "mean_mpps": 0.5434,
+    "median_mpps": 0.5442
+  },
+  "l2_vs_l3_ratio_pct": 98.44,
+  "gate_ge_90_pct": true
+}

@@ -1,0 +1,16 @@
+{
+  "host_tag": "dual-xeon-k7.0",
+  "kernel": "7.0.14-34-pve",
+  "arch": "x86_64",
+  "cpus": 40,
+  "cpu_model": "Intel(R) Xeon(R) CPU E5-2630 v4 @ 2.20GHz",
+  "git_commit": "unknown",
+  "veerd_version": "veerd 0.7.0",
+  "veerd_sha256": "576b38151bdc0f19a957c7d234e55484d4cfd66ac413a3a51dd1a6a7c1f438b9",
+  "veerd_v06_version": "veerd 0.6.0",
+  "veerd_v06_sha256": "4683a712534bab4e96ac09a71d2c0c1a1aac9f0689ea9efe61e97f6d35b4e740",
+  "veerctl_sha256": "7cb03dd33e9de5cf343f4fe83a6726cd961da51c0c58d3fa88fa14f1e0c43118",
+  "matrix_sha256": "ee0125f219ce6802dee22a657d2ee8fcf38b1fc637e8fb8989f4db782fa39eb2",
+  "git_base_commit": "40ec4ba",
+  "timestamp_utc": "2026-12-22T15:00:24Z"
+}

@@ -33,7 +33,7 @@ pub(crate) enum RelayClass {
 
 /// Per-target relay outcome (maps 1:1 to `te_flood_relay_frames_total{kind,decision}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
+#[repr(u8)]
 pub(crate) enum RelayDecision {
     Blind = 0,
     Urgent = 1,
@@ -81,18 +81,20 @@ impl EdgeHealth {
 /// Maximum entries retained in the H15 demand-relay LRU memoization table.
 pub(crate) const RELAY_MEMO_CAPACITY: usize = 512;
 
-type RelayMemoKey = (u64, NodeId, NodeId, u64, u8);
+/// Keyed by `(origin, from_peer, origin_epoch, class)`; `RelayView` clears the entire LRU
+/// whenever `generation` advances, so the generation word does not need to be stored per entry.
+type RelayMemoKey = (NodeId, NodeId, u64, u8);
 
 #[derive(Debug, Clone)]
 struct RelayMemoNode {
     key: RelayMemoKey,
-    val: Arc<[(usize, RelayDecision)]>,
+    val: Arc<[(u16, RelayDecision)]>,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
 /// H15: Compact bounded O(1) LRU cache for demand-relay `select_relay_peers` decisions.
-/// Keyed by `(RelayView generation, origin, from_peer, origin_epoch, class)`.
+/// Keyed by `(origin, from_peer, origin_epoch, class)` within the current `RelayView` generation.
 /// Cleared in O(1) whenever `RelayView` mutates (`rebuild` or `apply_origin`).
 #[derive(Debug, Clone, Default)]
 struct RelayMemo {
@@ -140,7 +142,7 @@ impl RelayMemo {
         self.head = Some(idx);
     }
 
-    fn get(&mut self, key: &RelayMemoKey) -> Option<Arc<[(usize, RelayDecision)]>> {
+    fn get(&mut self, key: &RelayMemoKey) -> Option<Arc<[(u16, RelayDecision)]>> {
         let &idx = self.index.get(key)?;
         if self.head != Some(idx) {
             self.detach(idx);
@@ -149,7 +151,7 @@ impl RelayMemo {
         Some(Arc::clone(&self.nodes[idx].val))
     }
 
-    fn insert(&mut self, key: RelayMemoKey, val: Arc<[(usize, RelayDecision)]>) {
+    fn insert(&mut self, key: RelayMemoKey, val: Arc<[(u16, RelayDecision)]>) {
         if let Some(&idx) = self.index.get(&key) {
             self.nodes[idx].val = val;
             if self.head != Some(idx) {
@@ -555,7 +557,9 @@ pub(crate) fn is_edge_transport_urgent(
     })
 }
 
-/// H15: Memoized demand-relay lookup keyed by `(view.generation, origin, from_peer, origin_epoch, class)`.
+/// H15: Memoized demand-relay lookup keyed by `(origin, from_peer, origin_epoch, class)` within
+/// the current `RelayView` generation (cleared automatically on every generation advance).
+/// Compact `(u16, RelayDecision)` tuples keep each entry at `4 B` instead of `16 B`.
 /// `Urgent` and `NatSignal` classes always bypass the memo (S2).
 /// Returns `(decisions, Some(is_hit))` for memoized classes or `(decisions, None)` on bypass.
 #[allow(clippy::too_many_arguments)]
@@ -568,16 +572,23 @@ pub(crate) fn select_relay_peers_memo(
     origin_epoch: u64,
     class: RelayClass,
     adjs: &[AdjConfig],
-) -> (Arc<[(usize, RelayDecision)]>, Option<bool>) {
+) -> (Arc<[(u16, RelayDecision)]>, Option<bool>) {
+    let pack = |v: Vec<(usize, RelayDecision)>| -> Arc<[(u16, RelayDecision)]> {
+        v.into_iter()
+            .filter_map(|(i, d)| u16::try_from(i).ok().map(|i16| (i16, d)))
+            .collect::<Vec<_>>()
+            .into()
+    };
     if matches!(class, RelayClass::Urgent | RelayClass::NatSignal) {
-        let computed = select_relay_peers(policy, view, me, origin, from_peer, origin_epoch, class, adjs);
-        return (Arc::from(computed), None);
+        let computed =
+            select_relay_peers(policy, view, me, origin, from_peer, origin_epoch, class, adjs);
+        return (pack(computed), None);
     }
-    let key: RelayMemoKey = (view.generation, origin, from_peer, origin_epoch, class as u8);
+    let key: RelayMemoKey = (origin, from_peer, origin_epoch, class as u8);
     if let Some(hit) = view.memo.get(&key) {
         return (hit, Some(true));
     }
-    let computed: Arc<[(usize, RelayDecision)]> = Arc::from(select_relay_peers(
+    let computed = pack(select_relay_peers(
         policy, view, me, origin, from_peer, origin_epoch, class, adjs,
     ));
     view.memo.insert(key, Arc::clone(&computed));
@@ -1412,7 +1423,9 @@ mod tests {
             let (memo_res, hit_opt) =
                 select_relay_peers_memo(policy, &mut view, me, orig, from, ep, class, &adjs);
             let ref_res = select_relay_peers(policy, &view, me, orig, from, ep, class, &adjs);
-            assert_eq!(memo_res.as_ref(), ref_res.as_slice(), "step {step} memo mismatch");
+            let memo_expanded: Vec<(usize, RelayDecision)> =
+                memo_res.iter().map(|&(i, d)| (usize::from(i), d)).collect();
+            assert_eq!(memo_expanded, ref_res, "step {step} memo mismatch");
             assert!(view.memo.len() <= RELAY_MEMO_CAPACITY);
 
             match class {
@@ -1490,7 +1503,9 @@ mod tests {
                 let expected = select_relay_peers(
                     policy, &view, me, orig, from, epochs[origin_id], RelayClass::Telemetry, &adjs,
                 );
-                assert_eq!(res.as_ref(), expected.as_slice());
+                let res_expanded: Vec<(usize, RelayDecision)> =
+                    res.iter().map(|&(i, d)| (usize::from(i), d)).collect();
+                assert_eq!(res_expanded, expected);
                 if round > 0 {
                     if hit_opt == Some(true) {
                         steady_hits += 1;
