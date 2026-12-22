@@ -23,7 +23,9 @@ use crate::netns_io::{
     open_pqk_sockets_in_netns, rebind_recreated_iface, send_control_to_peer, wait_shutdown_signal,
     SighupWatcher,
 };
-use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
+use crate::planner::{
+    build_non_simulate_l2_status, build_non_simulate_plan_snapshot, L2ApiSnapshot, ShadowPlanner,
+};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
 use crate::pqk::{PqkOutbound, PqkRuntime};
 use crate::relay::{RelayPolicy, RelayView};
@@ -5142,7 +5144,32 @@ pub(crate) fn run_agent(
                     }
 
                     let blocked_now = write_blocked_total.load(Ordering::Relaxed);
-                    let plan_snap = if effective_mode == ExecutionMode::Simulate {
+                    let mut flex_min_mtu_by_algo: BTreeMap<u8, u16> = BTreeMap::new();
+                    if !cfg.l2_services.is_empty() && !cfg.flex_algos.is_empty() {
+                        let min_adj_mtu = cfg
+                            .probe
+                            .adjacencies
+                            .iter()
+                            .map(|a| {
+                                mtu_states
+                                    .get(&(a.peer_id, TransportId::PRIMARY))
+                                    .filter(|m| m.verified)
+                                    .map(|m| m.effective_mtu)
+                                    .unwrap_or(a.configured_mtu)
+                            })
+                            .min()
+                            .unwrap_or(1420);
+                        for fa in &cfg.flex_algos {
+                            flex_min_mtu_by_algo.insert(fa.algo, fa.min_link_mtu.unwrap_or(min_adj_mtu));
+                        }
+                    }
+                    let l2_pin_dir = cfg.effective_l2_pw_pin_dir();
+                    let l2_stats = if !cfg.l2_services.is_empty() {
+                        veer_ebpf::read_l2_pw_stats(l2_pin_dir).ok()
+                    } else {
+                        None
+                    };
+                    let (plan_snap, l2_services_status) = if effective_mode == ExecutionMode::Simulate {
                         let kv4 = kernel_snapshot.unwrap_or_default();
                         let mut kv6_by_algo = BTreeMap::new();
                         for fa in &cfg.flex_algos {
@@ -5151,7 +5178,7 @@ pub(crate) fn run_agent(
                                 .unwrap_or_default();
                             kv6_by_algo.insert(fa.algo, m);
                         }
-                        shadow_planner.build_snapshot(
+                        let mut ps = shadow_planner.build_snapshot(
                             &cfg,
                             converged,
                             blocked_now,
@@ -5160,9 +5187,39 @@ pub(crate) fn run_agent(
                             &latest_flex_plans,
                             &kv6_by_algo,
                             |name| programmer.ifindex(name).ok(),
-                        )
+                        );
+                        let l2_status = if cfg.l2_services.is_empty() {
+                            Vec::new()
+                        } else {
+                            let mut observed_l2 = BTreeMap::new();
+                            if let Ok(m) = veer_ebpf::L2PwMap::open_checked(l2_pin_dir, true) {
+                                for svc in &cfg.l2_services {
+                                    if let Ok(ifidx) = programmer.ifindex(&svc.ac_iface) {
+                                        let key = veer_ebpf::l2_abi::TeL2PwKeyV1 {
+                                            ifindex: ifidx,
+                                            vlan: svc.vlan,
+                                            pad: 0,
+                                        };
+                                        if let Ok(Some(v)) = m.lookup(&key) {
+                                            observed_l2.insert(key, v);
+                                        }
+                                    }
+                                }
+                            }
+                            let (diffs, statuses) = shadow_planner.build_l2_diffs_and_status(
+                                &cfg,
+                                backend_ctx.max_usid_containers,
+                                &last_flex_snaps,
+                                &flex_min_mtu_by_algo,
+                                &observed_l2,
+                                |name| programmer.ifindex(name).ok(),
+                            );
+                            ps.l2_services = diffs;
+                            statuses
+                        };
+                        (ps, l2_status)
                     } else {
-                        build_non_simulate_plan_snapshot(
+                        let ps = build_non_simulate_plan_snapshot(
                             effective_mode,
                             &cfg,
                             converged,
@@ -5170,7 +5227,27 @@ pub(crate) fn run_agent(
                             &policies,
                             &startup_desired.v4_routes,
                             kernel_snapshot.as_ref(),
-                        )
+                        );
+                        let l2_status = if cfg.l2_services.is_empty() {
+                            Vec::new()
+                        } else {
+                            build_non_simulate_l2_status(
+                                effective_mode,
+                                &cfg,
+                                backend_ctx.max_usid_containers,
+                                &policies,
+                                &last_flex_snaps,
+                                &flex_min_mtu_by_algo,
+                            )
+                        };
+                        (ps, l2_status)
+                    };
+                    let l2_snap = L2ApiSnapshot {
+                        execution_mode: effective_mode.as_str().to_string(),
+                        l2_write_enabled: cfg.l2_write_enabled,
+                        pin_dir: l2_pin_dir.to_string(),
+                        services: l2_services_status,
+                        stats: l2_stats,
                     };
                     let flood_dbs = [
                         FloodDbStat {
@@ -5310,6 +5387,7 @@ pub(crate) fn run_agent(
                         flex_algos: Arc::new(last_flex_snaps.clone()),
                         wg_peers: Arc::new(wg_nat.last_snapshots.clone()),
                         plan: plan_snap,
+                        l2: l2_snap,
                     });
                     timings_us.render = t_pub_start.elapsed().as_micros() as u64;
                 }

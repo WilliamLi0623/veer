@@ -8,20 +8,26 @@
 
 use crate::compute::{eval_path_excursion_ms, PolicyRuntime};
 use crate::dataplane_sync::compile_policy_route;
-use crate::flex_runtime::{compute_stale_v6_keys, FlexDataplanePlan};
+use crate::flex_runtime::{compute_stale_v6_keys, FlexAlgoStatusSnapshot, FlexDataplanePlan};
 use crate::transport_runtime::{
     PeerTransportSelector, TransportCandidateInput, TransportProposal, TransportSelectorConfig,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 use veer_common::{
-    parse_ipv4_cidr, AbstractPath, AgentConfig, ExecutionMode, FlexAlgoDef, NodeId, PolicyRule,
-    TransportId,
+    parse_ipv4_cidr, AbstractPath, AgentConfig, ExecutionMode, FlexAlgoDef, L2ServiceConfig,
+    NodeId, ObjectiveKind, PolicyRule, TransportId,
 };
 use veer_cspf::{AntiFlapConfig, AntiFlapState, Proposal, TopologyGraph};
 use veer_dataplane::{
-    check_observed_v4_route, check_observed_v6_route, create_backend, BackendContext, DesiredRoute,
-    ObservedRoute, ObservedV6Route, RouteKey, RouteKeyV6,
+    check_observed_v4_route, check_observed_v6_route, create_backend, encode_usid_carriers,
+    flex_sid_64, BackendContext, DesiredRoute, ObservedRoute, ObservedV6Route, RouteKey,
+    RouteKeyV6,
+};
+use veer_ebpf::l2_abi::{
+    l2_encap_hdr_len, TeL2PwKeyV1, TeL2PwStatsV1, TeL2PwV1, TE_L2_ABI_VERSION,
+    TE_L2_FLAG_COUNTERS, TE_L2_FLAG_DROP, TE_L2_FLAG_FLEX_CARRIER, TE_L2_FLAG_VLAN_STRIP,
 };
 use veer_probe::gauge::GaugeSolution;
 
@@ -71,6 +77,177 @@ pub struct PlannedTransportDiff {
     pub diff_status: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedL2Diff {
+    pub service: String,
+    pub egress: u16,
+    pub color: u8,
+    pub old_segs: Vec<String>,
+    pub new_segs: Vec<String>,
+    pub max_frame: u16,
+    /// One of: `"install"`, `"update"`, `"in_sync"`, `"drop_down"`, `"unplanned"`, `"observe_only"`.
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct L2ServiceStatusSnapshot {
+    pub name: String,
+    pub egress: u16,
+    pub color: u8,
+    pub ac_iface: String,
+    pub vlan: u16,
+    pub vlan_strip: bool,
+    pub local_dx2_func: String,
+    pub remote_dx2_func: String,
+    /// One of: `"up"`, `"degraded"`, `"down"`, `"simulated"`, `"observe_only"`.
+    pub state: String,
+    pub reason: String,
+    pub n_segs: u8,
+    pub hdr_len: u16,
+    pub max_frame: u16,
+    pub segs: Vec<String>,
+    pub dx2_sid: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct L2ApiSnapshot {
+    pub execution_mode: String,
+    pub l2_write_enabled: bool,
+    pub pin_dir: String,
+    pub services: Vec<L2ServiceStatusSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<TeL2PwStatsV1>,
+}
+
+/// Planned carrier parameters computed for one `L2ServiceConfig` from its parent policy or Flex-Algo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedL2Carrier {
+    pub segs: Vec<Ipv6Addr>,
+    pub n_segs: u8,
+    pub hdr_len: u16,
+    pub max_frame: u16,
+    pub flags: u16,
+}
+
+/// Formats this node's local `End.DX2` `/64` prefix for `svc`.
+pub(crate) fn format_local_dx2_sid(cfg: &AgentConfig, svc: &L2ServiceConfig) -> String {
+    let prefix = if svc.color >= 128 {
+        cfg.flex_algos
+            .iter()
+            .find(|f| f.algo == svc.color)
+            .map(|f| f.ula_prefix.as_str())
+            .unwrap_or(cfg.usid_prefix.as_str())
+    } else {
+        cfg.usid_prefix.as_str()
+    };
+    match flex_sid_64(prefix, cfg.probe.node_id, svc.local_dx2_func) {
+        Ok((sid, plen)) => format!("{sid}/{plen}"),
+        Err(_) => format!("{prefix}:{:x}:{:x}::/64", cfg.probe.node_id.get(), svc.local_dx2_func),
+    }
+}
+
+/// Computes the desired Route C L2 carrier segments, `hdr_len`, `max_frame`, and flags for `svc`
+/// by multiplexing onto its parent `(egress, color)` policy or Flex-Algo (zero per-PW policy duplication).
+pub(crate) fn plan_l2_service_carrier(
+    cfg: &AgentConfig,
+    svc: &L2ServiceConfig,
+    max_usid_containers: u8,
+    parent_path_and_inner_mtu: Option<(&AbstractPath, u16)>,
+    flex_snaps: &[FlexAlgoStatusSnapshot],
+    flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
+) -> Result<PlannedL2Carrier, &'static str> {
+    let mut flags = TE_L2_FLAG_COUNTERS;
+    if svc.vlan_strip {
+        flags |= TE_L2_FLAG_VLAN_STRIP;
+    }
+    if svc.color >= 128 {
+        flags |= TE_L2_FLAG_FLEX_CARRIER;
+        let Some(fa) = cfg.flex_algos.iter().find(|f| f.algo == svc.color) else {
+            return Err("flex_algo_missing");
+        };
+        let ready = flex_snaps.iter().any(|s| {
+            s.algo == fa.algo
+                && s.capability_ready
+                && s.participants.contains(&svc.egress.get())
+        });
+        if !ready {
+            return Err("flex_egress_not_ready");
+        }
+        let min_u = flex_min_mtu_by_algo
+            .get(&fa.algo)
+            .copied()
+            .or(fa.min_link_mtu)
+            .unwrap_or(1420);
+        let max_frame = min_u.max(1280).saturating_sub(40);
+        let (seg, _) = flex_sid_64(&fa.ula_prefix, svc.egress, svc.remote_dx2_func)
+            .map_err(|_| "flex_sid_encode_failed")?;
+        return Ok(PlannedL2Carrier {
+            segs: vec![seg],
+            n_segs: 1,
+            hdr_len: 54,
+            max_frame,
+            flags,
+        });
+    }
+
+    let Some((path, parent_inner_mtu)) = parent_path_and_inner_mtu else {
+        return Err("parent_unplanned");
+    };
+    if path.hops.len() < 2 {
+        return Err("parent_path_too_short");
+    }
+    let segs = encode_usid_carriers(&cfg.usid_prefix, &path.hops[1..], svc.remote_dx2_func)
+        .map_err(|_| "carrier_encode_failed")?;
+    let n_segs = u8::try_from(segs.len()).map_err(|_| "carrier_count_overflow")?;
+    if n_segs > max_usid_containers {
+        return Err("exceeds_max_containers");
+    }
+    let hdr_len = l2_encap_hdr_len(n_segs).ok_or("unsupported_hdr_len")?;
+    Ok(PlannedL2Carrier {
+        segs,
+        n_segs,
+        hdr_len,
+        max_frame: parent_inner_mtu,
+        flags,
+    })
+}
+
+fn extract_observed_segs(val: &TeL2PwV1) -> Vec<String> {
+    let n = (val.n_segs as usize).min(val.segs.len());
+    (0..n)
+        .map(|i| Ipv6Addr::from(val.segs[i]).to_string())
+        .collect()
+}
+
+fn observed_matches_planned(
+    obs: &TeL2PwV1,
+    planned: &PlannedL2Carrier,
+    color: u8,
+    expected_oif: Option<u32>,
+) -> bool {
+    if obs.abi_version != TE_L2_ABI_VERSION
+        || (obs.flags & TE_L2_FLAG_DROP) != 0
+        || obs.flags != planned.flags
+        || obs.n_segs != planned.n_segs
+        || obs.color != color
+        || obs.hdr_len != planned.hdr_len
+        || obs.max_frame != planned.max_frame
+    {
+        return false;
+    }
+    if let Some(oif) = expected_oif {
+        if obs.oif_ifindex != oif {
+            return false;
+        }
+    }
+    for (i, seg) in planned.segs.iter().enumerate() {
+        if i >= obs.segs.len() || obs.segs[i] != seg.octets() {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PlanSnapshot {
     pub execution_mode: String,
@@ -82,6 +259,8 @@ pub struct PlanSnapshot {
     pub flex_algos: Vec<PlannedFlexDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub planned_transport_switches: Vec<PlannedTransportDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub l2_services: Vec<PlannedL2Diff>,
 }
 
 struct ShadowPolicyState {
@@ -547,8 +726,214 @@ impl ShadowPlanner {
             extra_v4_routes,
             flex_algos,
             planned_transport_switches,
+            l2_services: Vec::new(),
         }
     }
+
+    /// Computes read-only Simulate `PlannedL2Diff` and `/v1/l2` status snapshots for all configured
+    /// `[[l2_services]]` multiplexed onto shadow parent policies / Flex-Algos.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_l2_diffs_and_status<F>(
+        &self,
+        cfg: &AgentConfig,
+        max_usid_containers: u8,
+        flex_snaps: &[FlexAlgoStatusSnapshot],
+        flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
+        observed_l2: &BTreeMap<TeL2PwKeyV1, TeL2PwV1>,
+        resolve_oif: F,
+    ) -> (Vec<PlannedL2Diff>, Vec<L2ServiceStatusSnapshot>)
+    where
+        F: Fn(&str) -> Option<u32>,
+    {
+        let mut diffs = Vec::with_capacity(cfg.l2_services.len());
+        let mut statuses = Vec::with_capacity(cfg.l2_services.len());
+        let sr_oif = resolve_oif(&cfg.sr_dev);
+
+        for svc in &cfg.l2_services {
+            let parent_pair = if svc.color < 128 {
+                self.policies
+                    .iter()
+                    .find(|sp| {
+                        sp.rule.endpoint == svc.egress
+                            && sp.rule.color.0 == svc.color
+                            && sp.rule.objective != ObjectiveKind::FlexAlgo
+                    })
+                    .and_then(|sp| {
+                        let path = sp.sm.active.as_ref()?;
+                        let inner_mtu = sp.desired.as_ref().map(|d| d.inner_mtu)?;
+                        Some((path, inner_mtu))
+                    })
+            } else {
+                None
+            };
+
+            let obs = resolve_oif(&svc.ac_iface).and_then(|ifidx| {
+                observed_l2.get(&TeL2PwKeyV1 {
+                    ifindex: ifidx,
+                    vlan: svc.vlan,
+                    pad: 0,
+                })
+            });
+            let old_segs = obs.map(extract_observed_segs).unwrap_or_default();
+            let dx2_sid = format_local_dx2_sid(cfg, svc);
+
+            match plan_l2_service_carrier(
+                cfg,
+                svc,
+                max_usid_containers,
+                parent_pair,
+                flex_snaps,
+                flex_min_mtu_by_algo,
+            ) {
+                Ok(planned) => {
+                    let new_segs: Vec<String> =
+                        planned.segs.iter().map(ToString::to_string).collect();
+                    let action = match obs {
+                        None => "install",
+                        Some(o) if observed_matches_planned(o, &planned, svc.color, sr_oif) => {
+                            "in_sync"
+                        }
+                        Some(_) => "update",
+                    };
+                    diffs.push(PlannedL2Diff {
+                        service: svc.name.clone(),
+                        egress: svc.egress.get(),
+                        color: svc.color,
+                        old_segs,
+                        new_segs: new_segs.clone(),
+                        max_frame: planned.max_frame,
+                        action: action.to_string(),
+                    });
+                    statuses.push(L2ServiceStatusSnapshot {
+                        name: svc.name.clone(),
+                        egress: svc.egress.get(),
+                        color: svc.color,
+                        ac_iface: svc.ac_iface.clone(),
+                        vlan: svc.vlan,
+                        vlan_strip: svc.vlan_strip,
+                        local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
+                        remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
+                        state: "simulated".to_string(),
+                        reason: format!("simulate_{action}"),
+                        n_segs: planned.n_segs,
+                        hdr_len: planned.hdr_len,
+                        max_frame: planned.max_frame,
+                        segs: new_segs,
+                        dx2_sid,
+                    });
+                }
+                Err(reason) => {
+                    let action = match obs {
+                        Some(o) if (o.flags & TE_L2_FLAG_DROP) == 0 => "drop_down",
+                        _ => "unplanned",
+                    };
+                    diffs.push(PlannedL2Diff {
+                        service: svc.name.clone(),
+                        egress: svc.egress.get(),
+                        color: svc.color,
+                        old_segs,
+                        new_segs: Vec::new(),
+                        max_frame: 0,
+                        action: action.to_string(),
+                    });
+                    statuses.push(L2ServiceStatusSnapshot {
+                        name: svc.name.clone(),
+                        egress: svc.egress.get(),
+                        color: svc.color,
+                        ac_iface: svc.ac_iface.clone(),
+                        vlan: svc.vlan,
+                        vlan_strip: svc.vlan_strip,
+                        local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
+                        remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
+                        state: "down".to_string(),
+                        reason: reason.to_string(),
+                        n_segs: 0,
+                        hdr_len: 0,
+                        max_frame: 0,
+                        segs: Vec::new(),
+                        dx2_sid,
+                    });
+                }
+            }
+        }
+        (diffs, statuses)
+    }
+}
+
+/// Builds `/v1/l2` status snapshots for non-Simulate modes (`Observe` or `Apply` prior to PR 10 install).
+pub(crate) fn build_non_simulate_l2_status(
+    mode: ExecutionMode,
+    cfg: &AgentConfig,
+    max_usid_containers: u8,
+    policies: &[PolicyRuntime],
+    flex_snaps: &[FlexAlgoStatusSnapshot],
+    flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
+) -> Vec<L2ServiceStatusSnapshot> {
+    let mut out = Vec::with_capacity(cfg.l2_services.len());
+    for svc in &cfg.l2_services {
+        let parent_pair = if svc.color < 128 {
+            policies
+                .iter()
+                .find(|p| {
+                    p.rule.endpoint == svc.egress
+                        && p.rule.color.0 == svc.color
+                        && p.rule.objective != ObjectiveKind::FlexAlgo
+                })
+                .and_then(|p| {
+                    let path = p.sm.active.as_ref()?;
+                    let inner_mtu = p.last_desired.as_ref().map(|d| d.inner_mtu)?;
+                    Some((path, inner_mtu))
+                })
+        } else {
+            None
+        };
+        let dx2_sid = format_local_dx2_sid(cfg, svc);
+        let (state, reason, n_segs, hdr_len, max_frame, segs) = match plan_l2_service_carrier(
+            cfg,
+            svc,
+            max_usid_containers,
+            parent_pair,
+            flex_snaps,
+            flex_min_mtu_by_algo,
+        ) {
+            Ok(p) => {
+                let seg_strs = p.segs.iter().map(ToString::to_string).collect();
+                if mode == ExecutionMode::Observe {
+                    ("observe_only", "observe_mode", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                } else if !cfg.l2_write_enabled {
+                    ("down", "l2_write_disabled", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                } else {
+                    ("down", "awaiting_l2_install", p.n_segs, p.hdr_len, p.max_frame, seg_strs)
+                }
+            }
+            Err(why) => {
+                let st = if mode == ExecutionMode::Observe {
+                    "observe_only"
+                } else {
+                    "down"
+                };
+                (st, why, 0, 0, 0, Vec::new())
+            }
+        };
+        out.push(L2ServiceStatusSnapshot {
+            name: svc.name.clone(),
+            egress: svc.egress.get(),
+            color: svc.color,
+            ac_iface: svc.ac_iface.clone(),
+            vlan: svc.vlan,
+            vlan_strip: svc.vlan_strip,
+            local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
+            remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
+            state: state.to_string(),
+            reason: reason.to_string(),
+            n_segs,
+            hdr_len,
+            max_frame,
+            segs,
+            dx2_sid,
+        });
+    }
+    out
 }
 
 pub(crate) fn build_non_simulate_plan_snapshot(
@@ -625,6 +1010,7 @@ pub(crate) fn build_non_simulate_plan_snapshot(
         extra_v4_routes,
         flex_algos: Vec::new(),
         planned_transport_switches: Vec::new(),
+        l2_services: Vec::new(),
     }
 }
 
@@ -911,5 +1297,215 @@ mod tests {
         // 1380 underlay - 40 real_overhead = 1340 inner; + 64 headroom = 1404 route_mtu.
         assert_eq!(desired.inner_mtu, 1340);
         assert_eq!(desired.route_mtu, 1404);
+    }
+
+    #[test]
+    fn l2_simulate_diff_golden() {
+        let raw = r#"
+execution_mode = "simulate"
+default_backend = "srv6-usid"
+usid_prefix = "fd7e:7e00"
+sr_dev = "sr0"
+hysteresis_abs_ms = 3.0
+confirm_ticks = 1
+min_hold_s = 10
+
+[probe]
+node_id = 2
+node_name = "pe2"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 1
+peer_name = "pe1"
+iface = "wg-pe1"
+local_addr = "10.98.21.2"
+remote_addr = "10.98.21.1"
+remote_addr6 = "fd7e:7e01:21::1"
+configured_mtu = 1420
+capacity_mbps = 500.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1601
+route_proto = 201
+min_link_mtu = 1400
+
+[[policies]]
+name = "b-to-a-c10"
+endpoint = 1
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.1.0/24"
+table_id = 1010
+
+[[l2_services]]
+name = "eline-a"
+egress = 1
+color = 10
+ac_iface = "ac0"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xF801
+remote_dx2_func = 0xF801
+
+[[l2_services]]
+name = "eline-vlan100"
+egress = 1
+color = 10
+ac_iface = "ac0"
+vlan = 100
+vlan_strip = true
+local_dx2_func = 0xF802
+remote_dx2_func = 0xF802
+
+[[l2_services]]
+name = "eline-flex"
+egress = 1
+color = 128
+ac_iface = "ac1"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xF803
+remote_dx2_func = 0xF803
+"#;
+        let cfg = AgentConfig::from_toml_str(raw).unwrap();
+        let bctx = BackendContext {
+            route_proto: 199,
+            sr_dev: "sr0".to_string(),
+            usid_prefix: "fd7e:7e00".to_string(),
+            full_prefix: "fd7e:7e0f".to_string(),
+            service_func: 0xd010,
+            mpls_neighbors: BTreeMap::new(),
+            mpls_adj_labels: BTreeMap::new(),
+            mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
+        };
+        let mut planner = ShadowPlanner::new(&cfg);
+        let g = mk_graph(20.0);
+        // Install parent policy path [2, 3, 1] in shadow planner.
+        planner.step_policy(
+            0,
+            &cfg,
+            &bctx,
+            0,
+            1,
+            &g,
+            None,
+            &BTreeSet::new(),
+            Some(mk_path(&[2, 3, 1], 30.0)),
+            false,
+            false,
+        );
+        let flex_snaps = vec![FlexAlgoStatusSnapshot {
+            algo: 128,
+            table_id: 1601,
+            route_proto: 201,
+            capability_ready: true,
+            participating: true,
+            participants: vec![1, 2],
+            used_rtt_fallback: false,
+            min_cycle_weight: 0.0,
+            repairs_direct_lfa: 0,
+            repairs_protected: 0,
+            repairs_budget_exceeded: 0,
+            repairs_unreachable: 0,
+            plr_hold_active: false,
+            plr_failed_neighbors: Vec::new(),
+        }];
+        let mut flex_mtus = BTreeMap::new();
+        flex_mtus.insert(128u8, 1400u16);
+
+        let resolve_if = |name: &str| match name {
+            "sr0" => Some(5u32),
+            "ac0" => Some(10u32),
+            "ac1" => Some(11u32),
+            _ => None,
+        };
+
+        // Pre-seed observed kernel map:
+        // - eline-a (ac0, vlan=0): exact match -> "in_sync"
+        // - eline-vlan100 (ac0, vlan=100): stale direct carrier fd7e:7e00:1:f802:: -> "update"
+        // - eline-flex (ac1, vlan=0): missing -> "install"
+        let mut obs = BTreeMap::new();
+        let seg_a: Ipv6Addr = "fd7e:7e00:3:1:f801::".parse().unwrap();
+        let seg_b_old: Ipv6Addr = "fd7e:7e00:1:f802::".parse().unwrap();
+        obs.insert(
+            TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 },
+            TeL2PwV1 {
+                abi_version: TE_L2_ABI_VERSION,
+                flags: TE_L2_FLAG_COUNTERS,
+                n_segs: 1,
+                color: 10,
+                hdr_len: 54,
+                max_frame: 1380,
+                oif_ifindex: 5,
+                src6: [0; 16],
+                segs: [seg_a.octets(), [0; 16], [0; 16]],
+            },
+        );
+        obs.insert(
+            TeL2PwKeyV1 { ifindex: 10, vlan: 100, pad: 0 },
+            TeL2PwV1 {
+                abi_version: TE_L2_ABI_VERSION,
+                flags: TE_L2_FLAG_COUNTERS | TE_L2_FLAG_VLAN_STRIP,
+                n_segs: 1,
+                color: 10,
+                hdr_len: 54,
+                max_frame: 1380,
+                oif_ifindex: 5,
+                src6: [0; 16],
+                segs: [seg_b_old.octets(), [0; 16], [0; 16]],
+            },
+        );
+
+        let (diffs, statuses) =
+            planner.build_l2_diffs_and_status(&cfg, 1, &flex_snaps, &flex_mtus, &obs, resolve_if);
+        assert_eq!(diffs.len(), 3);
+        assert_eq!(statuses.len(), 3);
+
+        // 1. eline-a: in_sync on multiplexed [2, 3, 1] -> fd7e:7e00:3:1:f801::, max_frame=1380
+        assert_eq!(diffs[0].service, "eline-a");
+        assert_eq!(diffs[0].action, "in_sync");
+        assert_eq!(diffs[0].new_segs, vec!["fd7e:7e00:3:1:f801::"]);
+        assert_eq!(diffs[0].max_frame, 1380);
+        // 2. eline-vlan100: update from stale direct carrier to [2, 3, 1] -> fd7e:7e00:3:1:f802::
+        assert_eq!(diffs[1].service, "eline-vlan100");
+        assert_eq!(diffs[1].action, "update");
+        assert_eq!(diffs[1].old_segs, vec!["fd7e:7e00:1:f802::"]);
+        assert_eq!(diffs[1].new_segs, vec!["fd7e:7e00:3:1:f802::"]);
+        assert_eq!(diffs[1].max_frame, 1380);
+        // 3. eline-flex: install 40 B Flex carrier fd7e:7e80:1:f803::, max_frame=1400-40=1360
+        assert_eq!(diffs[2].service, "eline-flex");
+        assert_eq!(diffs[2].action, "install");
+        assert_eq!(diffs[2].old_segs, Vec::<String>::new());
+        assert_eq!(diffs[2].new_segs, vec!["fd7e:7e80:1:f803::"]);
+        assert_eq!(diffs[2].max_frame, 1360);
+        assert_eq!(statuses[2].dx2_sid, "fd7e:7e80:2:f803::/64");
+
+        // When Flex egress drops out while an entry exists in kernel map -> action == "drop_down".
+        obs.insert(
+            TeL2PwKeyV1 { ifindex: 11, vlan: 0, pad: 0 },
+            TeL2PwV1 {
+                abi_version: TE_L2_ABI_VERSION,
+                flags: TE_L2_FLAG_COUNTERS | TE_L2_FLAG_FLEX_CARRIER,
+                n_segs: 1,
+                color: 128,
+                hdr_len: 54,
+                max_frame: 1360,
+                oif_ifindex: 5,
+                src6: [0; 16],
+                segs: ["fd7e:7e80:1:f803::".parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
+            },
+        );
+        let (diffs_down, statuses_down) =
+            planner.build_l2_diffs_and_status(&cfg, 1, &[], &flex_mtus, &obs, resolve_if);
+        assert_eq!(diffs_down[2].action, "drop_down");
+        assert_eq!(diffs_down[2].new_segs, Vec::<String>::new());
+        assert_eq!(statuses_down[2].state, "down");
+        assert_eq!(statuses_down[2].reason, "flex_egress_not_ready");
     }
 }

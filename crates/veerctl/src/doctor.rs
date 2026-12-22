@@ -273,6 +273,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     // 17. Native veer-pqk/1 hybrid post-quantum WireGuard PSK rotation readiness (v0.7.0 PR 5)
     checks.push(check_wg_pq_psk(ns_handle.as_ref(), loaded_cfg.as_ref()));
 
+    // 18. Route C L2 E-Line pseudowire config, pinned ABI, TCX attach, MTU, sr0 MAC & AC hygiene (v0.7.0 PR 9)
+    checks.push(check_l2_services(ns_handle.as_ref(), loaded_cfg.as_ref()));
+
     let summary = summarize_checks(&checks);
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -2621,6 +2624,394 @@ fn check_wg_pq_psk(
     }
 }
 
+/// Pure evaluator for Check #18 (`l2_services`): audits config, DX2 partition collisions,
+/// pinned `te_l2_pw_map`/`te_l2_pw_stats` ABI, per-AC TCX ingress attachment, AC MTU vs
+/// derived `max_frame`, `sr_dev` existence/MTU/MAC (`02:56:45:45:52:01`), and AC zero-IP hygiene.
+struct L2DoctorObserved<'a> {
+    map_abi_ok: Result<String, String>,
+    stats_abi_ok: Result<String, String>,
+    expected_prog_id: Option<u32>,
+    links: Option<&'a [veer_dataplane::DetailedLinkInfo]>,
+    iface_addrs: Option<&'a BTreeMap<u32, Vec<veer_dataplane::ObservedIfaceAddr>>>,
+    tcx_progs_by_ifindex: &'a BTreeMap<u32, Result<Vec<u32>, String>>,
+}
+
+fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> DoctorCheck {
+    let mut fails = Vec::new();
+    let mut warns = Vec::new();
+    let mut infos = Vec::new();
+
+    infos.push(format!(
+        "{} service(s), l2_write_enabled={}, pin_dir={}",
+        cfg.l2_services.len(),
+        cfg.l2_write_enabled,
+        cfg.effective_l2_pw_pin_dir()
+    ));
+
+    if cfg.l2_write_enabled {
+        if cfg.identity.mode == veer_common::IdentityMode::Off {
+            fails.push("l2_write_enabled=true requires identity.mode != off at runtime".to_string());
+        }
+        if cfg.execution_mode != veer_common::ExecutionMode::Apply {
+            warns.push(format!(
+                "l2_write_enabled=true has no write effect in execution_mode={}",
+                cfg.execution_mode.as_str()
+            ));
+        }
+    }
+
+    // DX2 / SID partition collision check.
+    for finding in veer_common::sid_space::audit_config_sid_partition(cfg) {
+        if finding.contains("l2_service") || finding.contains("l2-end-dx2") {
+            fails.push(finding);
+        }
+    }
+
+    // Pinned map & stats ABI check.
+    match &obs.map_abi_ok {
+        Ok(msg) => infos.push(format!("map:{msg}")),
+        Err(e) => {
+            let m = format!("te_l2_pw_map ABI/pin check failed: {e}");
+            if cfg.l2_write_enabled {
+                fails.push(m);
+            } else {
+                warns.push(m);
+            }
+        }
+    }
+    match &obs.stats_abi_ok {
+        Ok(msg) => infos.push(format!("stats:{msg}")),
+        Err(e) => {
+            let m = format!("te_l2_pw_stats ABI/pin check failed: {e}");
+            if cfg.l2_write_enabled {
+                fails.push(m);
+            } else {
+                warns.push(m);
+            }
+        }
+    }
+
+    // Derive conservative underlay MTU budget U and SRv6 L2 encap overhead S.
+    let mut min_u = u16::MAX;
+    let mut iface_mtus: BTreeMap<&str, u32> = BTreeMap::new();
+    if let Some(links) = obs.links {
+        for l in links {
+            iface_mtus.insert(l.name.as_str(), l.mtu);
+        }
+    }
+    for adj in &cfg.probe.adjacencies {
+        for tx in adj.resolved_transports() {
+            let eff = if let Some(&real) = iface_mtus.get(tx.iface.as_str()) {
+                u16::try_from(real).unwrap_or(u16::MAX).min(tx.configured_mtu)
+            } else {
+                tx.configured_mtu
+            };
+            min_u = min_u.min(eff);
+        }
+    }
+    let eff_u = if min_u == u16::MAX { 1420 } else { min_u.max(1280) };
+    let worst_s_l3: u16 = if cfg.usid_max_containers >= 2 { 64 } else { 40 };
+
+    if let Some(links) = obs.links {
+        let link_by_name: BTreeMap<&str, &veer_dataplane::DetailedLinkInfo> =
+            links.iter().map(|l| (l.name.as_str(), l)).collect();
+
+        // Check redirect target sr_dev: existence, MTU, and Gate W3 P1-1 TE_L2_OUTER_DST_MAC.
+        match link_by_name.get(cfg.sr_dev.as_str()) {
+            None => fails.push(format!("redirect target '{}' not found in target netns", cfg.sr_dev)),
+            Some(sr) => {
+                if sr.mtu < 1280 {
+                    fails.push(format!(
+                        "redirect target '{}' MTU {} < 1280",
+                        sr.name, sr.mtu
+                    ));
+                } else if sr.mtu < eff_u as u32 {
+                    warns.push(format!(
+                        "redirect target '{}' MTU {} < underlay MTU {eff_u}",
+                        sr.name, sr.mtu
+                    ));
+                }
+                match sr.mac {
+                    Some(mac) if mac == veer_ebpf::l2_abi::TE_L2_OUTER_DST_MAC => {
+                        infos.push(format!(
+                            "sr_dev={}({}; mtu={})",
+                            sr.name,
+                            veer_ebpf::l2_abi::TE_L2_OUTER_DST_MAC_STR,
+                            sr.mtu
+                        ));
+                    }
+                    Some(mac) => {
+                        let got = format!(
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                        );
+                        let msg = format!(
+                            "redirect target '{}' MAC {} != required TE_L2_OUTER_DST_MAC ({})",
+                            sr.name,
+                            got,
+                            veer_ebpf::l2_abi::TE_L2_OUTER_DST_MAC_STR
+                        );
+                        if cfg.l2_write_enabled {
+                            fails.push(msg);
+                        } else {
+                            warns.push(msg);
+                        }
+                    }
+                    None => warns.push(format!(
+                        "redirect target '{}' has no Ethernet MAC (expected {})",
+                        sr.name,
+                        veer_ebpf::l2_abi::TE_L2_OUTER_DST_MAC_STR
+                    )),
+                }
+            }
+        }
+
+        // Group services by unique AC interface for link/TCX/IP/MTU checks.
+        let mut checked_acs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for svc in &cfg.l2_services {
+            let Some(ac_link) = link_by_name.get(svc.ac_iface.as_str()) else {
+                if checked_acs.insert(svc.ac_iface.as_str()) {
+                    fails.push(format!(
+                        "AC interface '{}' not found in target netns",
+                        svc.ac_iface
+                    ));
+                }
+                continue;
+            };
+
+            let svc_s: u16 = if svc.color >= 128 { 40 } else { worst_s_l3 };
+            let svc_u: u16 = if svc.color >= 128 {
+                cfg.flex_algos
+                    .iter()
+                    .find(|f| f.algo == svc.color)
+                    .and_then(|f| f.min_link_mtu)
+                    .unwrap_or(eff_u)
+                    .max(1280)
+            } else {
+                eff_u
+            };
+            let max_frame = svc_u.saturating_sub(svc_s);
+            let vlan_extra: u32 = if svc.vlan > 0 && !svc.vlan_strip { 4 } else { 0 };
+            let ac_frame_len = ac_link.mtu.saturating_add(14).saturating_add(vlan_extra);
+            if ac_frame_len > max_frame as u32 {
+                let rec_mtu = max_frame.saturating_sub(14 + vlan_extra as u16);
+                let msg = format!(
+                    "service '{}' AC '{}' frame={} B (mtu={}+14{}) exceeds max_frame={} B (U={}, S={}); lower AC/CE MTU to <= {rec_mtu}",
+                    svc.name,
+                    svc.ac_iface,
+                    ac_frame_len,
+                    ac_link.mtu,
+                    if vlan_extra > 0 { "+4" } else { "" },
+                    max_frame,
+                    svc_u,
+                    svc_s
+                );
+                if cfg.l2_write_enabled {
+                    fails.push(msg);
+                } else {
+                    warns.push(msg);
+                }
+            }
+
+            if !checked_acs.insert(svc.ac_iface.as_str()) {
+                continue;
+            }
+
+            // TCX ingress attachment check.
+            match obs.tcx_progs_by_ifindex.get(&ac_link.ifindex) {
+                Some(Ok(ids)) if ids.is_empty() => {
+                    let msg = format!("AC '{}' has no TCX ingress program attached", svc.ac_iface);
+                    if cfg.l2_write_enabled {
+                        fails.push(msg);
+                    } else {
+                        warns.push(msg);
+                    }
+                }
+                Some(Ok(ids)) => {
+                    if let Some(exp_id) = obs.expected_prog_id {
+                        if !ids.contains(&exp_id) {
+                            let msg = format!(
+                                "AC '{}' TCX ingress prog_ids={ids:?} does not include pinned te_l2_pw_encap id={exp_id}",
+                                svc.ac_iface
+                            );
+                            if cfg.l2_write_enabled {
+                                fails.push(msg);
+                            } else {
+                                warns.push(msg);
+                            }
+                        }
+                    }
+                }
+                Some(Err(e)) => warns.push(format!(
+                    "TCX query failed on AC '{}': {e}",
+                    svc.ac_iface
+                )),
+                None => warns.push(format!(
+                    "TCX attachment not probed on AC '{}'",
+                    svc.ac_iface
+                )),
+            }
+
+            // AC zero-IP hygiene check: fail on IPv4 or global IPv6, warn on fe80:: link-local.
+            if let Some(addrs) = obs.iface_addrs.and_then(|m| m.get(&ac_link.ifindex)) {
+                let mut non_ll = Vec::new();
+                let mut ll = Vec::new();
+                for a in addrs {
+                    if a.is_link_local {
+                        ll.push(a.addr.as_str());
+                    } else {
+                        non_ll.push(a.addr.as_str());
+                    }
+                }
+                if !non_ll.is_empty() {
+                    fails.push(format!(
+                        "AC '{}' carries IP address(es) [{}] (L2 ACs must be pure L2 with no IP config)",
+                        svc.ac_iface,
+                        non_ll.join(", ")
+                    ));
+                }
+                if !ll.is_empty() {
+                    warns.push(format!(
+                        "AC '{}' has IPv6 link-local [{}] (consider `ip link set dev {} addrgenmode none`)",
+                        svc.ac_iface,
+                        ll.join(", "),
+                        svc.ac_iface
+                    ));
+                }
+            }
+        }
+    }
+
+    if !fails.is_empty() {
+        let mut all = fails;
+        all.extend(warns);
+        DoctorCheck {
+            id: "l2_services",
+            name: "Route C L2 E-Line services (ABI, TCX, MTU, AC hygiene)",
+            status: CheckStatus::Fail,
+            detail: all.join("; "),
+            remediation: Some(
+                "Run `sudo NETNS=<ns> ./scripts/ebpf/attach-l2pw.sh <ac...>`, strip IP addresses from AC interfaces, align AC/CE MTU <= U - S - 14, and verify sr0 MAC is 02:56:45:45:52:01 (see docs/l2-abi-v1.md)"
+                    .to_string(),
+            ),
+        }
+    } else if !warns.is_empty() {
+        DoctorCheck {
+            id: "l2_services",
+            name: "Route C L2 E-Line services (ABI, TCX, MTU, AC hygiene)",
+            status: CheckStatus::Warn,
+            detail: format!("{}; {}", infos.join("; "), warns.join("; ")),
+            remediation: Some(
+                "Attach te_l2_pw via scripts/ebpf/attach-l2pw.sh, set `addrgenmode none` on L2 ACs, and verify AC/CE MTU <= max_frame - 14"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DoctorCheck {
+            id: "l2_services",
+            name: "Route C L2 E-Line services (ABI, TCX, MTU, AC hygiene)",
+            status: CheckStatus::Pass,
+            detail: infos.join("; "),
+            remediation: None,
+        }
+    }
+}
+
+/// Check #18 (`v0.7.0` Wave 4 PR 9): Route C L2 E-Line services audit.
+fn check_l2_services(
+    ns_handle: Option<&veer_common::NetnsHandle>,
+    cfg: Option<&AgentConfig>,
+) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            id: "l2_services",
+            name: "Route C L2 E-Line services (ABI, TCX, MTU, AC hygiene)",
+            status: CheckStatus::Skip,
+            detail: "no --config provided; pass --config to audit [[l2_services]]".to_string(),
+            remediation: None,
+        };
+    };
+    if cfg.l2_services.is_empty() {
+        return DoctorCheck {
+            id: "l2_services",
+            name: "Route C L2 E-Line services (ABI, TCX, MTU, AC hygiene)",
+            status: CheckStatus::Skip,
+            detail: "no [[l2_services]] configured".to_string(),
+            remediation: None,
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ns_handle;
+        let empty_tcx = BTreeMap::new();
+        let obs = L2DoctorObserved {
+            map_abi_ok: Err("BPF syscall requires Linux".to_string()),
+            stats_abi_ok: Err("BPF syscall requires Linux".to_string()),
+            expected_prog_id: None,
+            links: None,
+            iface_addrs: None,
+            tcx_progs_by_ifindex: &empty_tcx,
+        };
+        let mut chk = evaluate_l2_services_check(cfg, &obs);
+        if chk.status == CheckStatus::Warn {
+            chk.status = CheckStatus::Skip;
+            chk.detail = format!("Linux netlink/eBPF inspection required ({})", chk.detail);
+        }
+        chk
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let pin_dir = cfg.effective_l2_pw_pin_dir();
+        let map_abi_ok = veer_ebpf::L2PwMap::open_checked(pin_dir, true)
+            .map(|_| "ABI ok (HASH, ks=8, vs=80, max=2048)".to_string());
+        let stats_abi_ok = veer_ebpf::read_l2_pw_stats(pin_dir)
+            .map(|st| format!("ABI ok (passed={}, drop_mf={})", st.passed, st.dropped_max_frame));
+        let expected_prog_id = Path::new(pin_dir)
+            .parent()
+            .map(|p| p.join("progs").join("te_l2_pw_encap"))
+            .and_then(|pp| veer_ebpf::read_pinned_prog_id(&pp.to_string_lossy()).ok());
+
+        let mut links_opt = None;
+        let mut addrs_opt = None;
+        let mut tcx_map: BTreeMap<u32, Result<Vec<u32>, String>> = BTreeMap::new();
+        if let Some(ns) = ns_handle {
+            if let Ok(mut prog) =
+                veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(ns.clone(), cfg.route_proto)
+            {
+                if let Ok(links) = prog.list_all_links_detailed() {
+                    let ac_names: std::collections::BTreeSet<&str> = cfg
+                        .l2_services
+                        .iter()
+                        .map(|s| s.ac_iface.as_str())
+                        .collect();
+                    for l in &links {
+                        if ac_names.contains(l.name.as_str()) {
+                            let idx = l.ifindex;
+                            let res = ns.run(move || veer_ebpf::query_tcx_ingress_progs(idx));
+                            tcx_map.insert(idx, res);
+                        }
+                    }
+                    links_opt = Some(links);
+                }
+                if let Ok(addrs) = prog.list_iface_addrs() {
+                    addrs_opt = Some(addrs);
+                }
+            }
+        }
+        let obs = L2DoctorObserved {
+            map_abi_ok,
+            stats_abi_ok,
+            expected_prog_id,
+            links: links_opt.as_deref(),
+            iface_addrs: addrs_opt.as_ref(),
+            tcx_progs_by_ifindex: &tcx_map,
+        };
+        evaluate_l2_services_check(cfg, &obs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3024,6 +3415,7 @@ capacity_mbps = 300.0
             mtu,
             is_virtual: true,
             kind: kind.map(str::to_string),
+            mac: None,
         };
         let ok_links = vec![
             mk_link("wg-n2", Some("wireguard"), 1420),
@@ -3079,5 +3471,170 @@ capacity_mbps = 100.0
         let chk = check_wg_pq_psk(None, Some(&pq_cfg));
         assert_eq!(chk.id, "wg_pq_psk");
         assert!(matches!(chk.status, CheckStatus::Pass | CheckStatus::Warn | CheckStatus::Fail));
+    }
+
+    #[test]
+    fn l2_services_doctor_check_matrix() {
+        assert_eq!(check_l2_services(None, None).status, CheckStatus::Skip);
+
+        let toml = r#"
+execution_mode = "apply"
+l2_write_enabled = true
+default_backend = "srv6-usid"
+sr_dev = "sr0"
+[identity]
+mode = "enforce"
+mesh_admin_pk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+[probe]
+node_id = 1
+node_name = "pe1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19995"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = 7
+peer_name = "pe7"
+iface = "wg-pe7"
+local_addr = "10.98.17.1"
+remote_addr = "10.98.17.2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+[[policies]]
+name = "to-pe7-c10"
+endpoint = 7
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.7.0/24"
+table_id = 1010
+[[l2_services]]
+name = "eline-a"
+egress = 7
+color = 10
+ac_iface = "ac0"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xF801
+remote_dx2_func = 0xF801
+"#;
+        let cfg = AgentConfig::from_toml_str(toml).unwrap();
+        let good_links = vec![
+            veer_dataplane::DetailedLinkInfo {
+                name: "wg-pe7".to_string(),
+                ifindex: 2,
+                mtu: 1420,
+                is_virtual: true,
+                kind: Some("wireguard".to_string()),
+                mac: None,
+            },
+            veer_dataplane::DetailedLinkInfo {
+                name: "sr0".to_string(),
+                ifindex: 3,
+                mtu: 1500,
+                is_virtual: true,
+                kind: Some("dummy".to_string()),
+                mac: Some(veer_ebpf::l2_abi::TE_L2_OUTER_DST_MAC),
+            },
+            veer_dataplane::DetailedLinkInfo {
+                name: "ac0".to_string(),
+                ifindex: 10,
+                mtu: 1366, // 1366 + 14 = 1380 <= 1420 - 40 = 1380
+                is_virtual: true,
+                kind: Some("veth".to_string()),
+                mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
+            },
+        ];
+        let empty_addrs: BTreeMap<u32, Vec<veer_dataplane::ObservedIfaceAddr>> = BTreeMap::new();
+        let mut good_tcx = BTreeMap::new();
+        good_tcx.insert(10u32, Ok(vec![42u32]));
+
+        let ok_chk = evaluate_l2_services_check(
+            &cfg,
+            &L2DoctorObserved {
+                map_abi_ok: Ok("ABI ok".to_string()),
+                stats_abi_ok: Ok("ABI ok".to_string()),
+                expected_prog_id: Some(42),
+                links: Some(&good_links),
+                iface_addrs: Some(&empty_addrs),
+                tcx_progs_by_ifindex: &good_tcx,
+            },
+        );
+        assert_eq!(ok_chk.status, CheckStatus::Pass, "{ok_chk:?}");
+
+        // 1. AC with IPv4 address -> Fail
+        let mut bad_addrs = BTreeMap::new();
+        bad_addrs.insert(
+            10u32,
+            vec![veer_dataplane::ObservedIfaceAddr {
+                family: 2,
+                addr: "198.51.100.1/24".to_string(),
+                is_link_local: false,
+            }],
+        );
+        let ip_fail = evaluate_l2_services_check(
+            &cfg,
+            &L2DoctorObserved {
+                map_abi_ok: Ok("ABI ok".to_string()),
+                stats_abi_ok: Ok("ABI ok".to_string()),
+                expected_prog_id: Some(42),
+                links: Some(&good_links),
+                iface_addrs: Some(&bad_addrs),
+                tcx_progs_by_ifindex: &good_tcx,
+            },
+        );
+        assert_eq!(ip_fail.status, CheckStatus::Fail);
+        assert!(ip_fail.detail.contains("carries IP address"));
+
+        // 2. Wrong sr0 MAC (Gate W3 P1-1) -> Fail
+        let mut wrong_mac_links = good_links.clone();
+        wrong_mac_links[1].mac = Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x99]);
+        let mac_fail = evaluate_l2_services_check(
+            &cfg,
+            &L2DoctorObserved {
+                map_abi_ok: Ok("ABI ok".to_string()),
+                stats_abi_ok: Ok("ABI ok".to_string()),
+                expected_prog_id: Some(42),
+                links: Some(&wrong_mac_links),
+                iface_addrs: Some(&empty_addrs),
+                tcx_progs_by_ifindex: &good_tcx,
+            },
+        );
+        assert_eq!(mac_fail.status, CheckStatus::Fail);
+        assert!(mac_fail.detail.contains("TE_L2_OUTER_DST_MAC"));
+
+        // 3. AC MTU exceeding max_frame -> Fail
+        let mut big_ac = good_links.clone();
+        big_ac[2].mtu = 1500; // 1514 > 1380
+        let mtu_fail = evaluate_l2_services_check(
+            &cfg,
+            &L2DoctorObserved {
+                map_abi_ok: Ok("ABI ok".to_string()),
+                stats_abi_ok: Ok("ABI ok".to_string()),
+                expected_prog_id: Some(42),
+                links: Some(&big_ac),
+                iface_addrs: Some(&empty_addrs),
+                tcx_progs_by_ifindex: &good_tcx,
+            },
+        );
+        assert_eq!(mtu_fail.status, CheckStatus::Fail);
+        assert!(mtu_fail.detail.contains("exceeds max_frame"));
+
+        // 4. Missing TCX attachment -> Fail
+        let mut no_tcx = BTreeMap::new();
+        no_tcx.insert(10u32, Ok(Vec::new()));
+        let tcx_fail = evaluate_l2_services_check(
+            &cfg,
+            &L2DoctorObserved {
+                map_abi_ok: Ok("ABI ok".to_string()),
+                stats_abi_ok: Ok("ABI ok".to_string()),
+                expected_prog_id: Some(42),
+                links: Some(&good_links),
+                iface_addrs: Some(&empty_addrs),
+                tcx_progs_by_ifindex: &no_tcx,
+            },
+        );
+        assert_eq!(tcx_fail.status, CheckStatus::Fail);
+        assert!(tcx_fail.detail.contains("no TCX ingress program"));
     }
 }

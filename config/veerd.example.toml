@@ -129,3 +129,16 @@ color = 30
 objective = "disjoint-pair"
 dst_prefix = "10.99.4.30/32"
 table_id = 1030
+
+# Optional Wave 4 Route C L2 E-Line pseudowires (multiplexed onto (egress, color) policies or Flex-Algos):
+# l2_write_enabled = false        # default false; Apply mode + identity.mode != "off" required at runtime
+# l2_pw_pin_dir = "/sys/fs/bpf/te_l2pw/maps"
+# [[l2_services]]
+# name = "eline-a"
+# egress = 4
+# color = 10                      # 10 | 20 | 30 | 128..=255 (Flex 40 B carrier)
+# ac_iface = "veth-ac1"           # pure L2 attachment circuit (no IP config) inside target netns
+# vlan = 0                        # 0 = port mode; 1..=4094 = 802.1Q VLAN ID
+# vlan_strip = false
+# local_dx2_func = 0xF801         # local End.DX2 slot (0xF800..=0xFEFF)
+# remote_dx2_func = 0xF801        # remote egress End.DX2 slot (0xF800..=0xFEFF)

@@ -48,6 +48,7 @@ curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/flex | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/wg | jq .
+curl -s http://<NODE_MGMT_IP>:9186/v1/l2 | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
 ip -n srv6-lab route show proto 199

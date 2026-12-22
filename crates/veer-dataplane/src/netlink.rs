@@ -156,12 +156,20 @@ pub struct RouteKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedIfaceAddr {
+    pub family: u8,
+    pub addr: String,
+    pub is_link_local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailedLinkInfo {
     pub name: String,
     pub ifindex: u32,
     pub mtu: u32,
     pub is_virtual: bool,
     pub kind: Option<String>,
+    pub mac: Option<[u8; 6]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +217,8 @@ const NLA_F_NESTED: u16 = 0x8000;
 const RTM_NEWLINK: u16 = 16;
 #[cfg(target_os = "linux")]
 const RTM_NEWADDR: u16 = 20;
+#[cfg(target_os = "linux")]
+const RTM_GETADDR: u16 = 22;
 #[cfg(any(target_os = "linux", feature = "fault-inject"))]
 const RTM_NEWROUTE: u16 = 24;
 #[cfg(any(target_os = "linux", feature = "fault-inject"))]
@@ -228,6 +238,8 @@ const RTM_DELNEXTHOP: u16 = 105;
 #[cfg(target_os = "linux")]
 const RTM_GETNEXTHOP: u16 = 106;
 
+#[cfg(target_os = "linux")]
+const IFLA_ADDRESS: u16 = 1;
 #[cfg(target_os = "linux")]
 const IFLA_IFNAME: u16 = 3;
 #[cfg(target_os = "linux")]
@@ -1303,8 +1315,13 @@ mod imp {
                             let mut mtu = 0u32;
                             let mut has_linkinfo = false;
                             let mut kind = None;
+                            let mut mac = None;
                             for (t, v) in parse_nlas(&buf[off + 32..off + mlen]) {
-                                if t == IFLA_IFNAME && !v.is_empty() {
+                                if t == IFLA_ADDRESS && v.len() == 6 {
+                                    let mut arr = [0u8; 6];
+                                    arr.copy_from_slice(v);
+                                    mac = Some(arr);
+                                } else if t == IFLA_IFNAME && !v.is_empty() {
                                     if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
                                         if let Ok(s) = cs.to_str() {
                                             name = Some(s.to_string());
@@ -1341,6 +1358,7 @@ mod imp {
                                     mtu,
                                     is_virtual,
                                     kind,
+                                    mac,
                                 });
                             }
                         }
@@ -1352,6 +1370,92 @@ mod imp {
                 }
             }
             Err("RTM_GETLINK exceeded max frames".to_string())
+        }
+
+        /// Read-only `RTM_GETADDR` dump mapping `ifindex -> Vec<ObservedIfaceAddr>`
+        /// for `veerctl doctor` #18 AC IP hygiene checks (zero writes).
+        pub fn list_iface_addrs(&mut self) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            // 16 B nlmsghdr + 8 B struct ifaddrmsg (family=0 dumps AF_INET + AF_INET6).
+            let mut req = [0u8; 24];
+            req[0..4].copy_from_slice(&24u32.to_ne_bytes());
+            req[4..6].copy_from_slice(&RTM_GETADDR.to_ne_bytes());
+            req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            req[8..12].copy_from_slice(&target_seq.to_ne_bytes());
+            if unsafe { libc::send(self.fd, req.as_ptr() as *const _, req.len(), 0) } < 0 {
+                return Err(format!("RTM_GETADDR send failed: {}", std::io::Error::last_os_error()));
+            }
+            let mut out: BTreeMap<u32, Vec<ObservedIfaceAddr>> = BTreeMap::new();
+            let mut buf = vec![0u8; 65536];
+            for _ in 0..128 {
+                let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+                if n <= 0 {
+                    return Err(format!("RTM_GETADDR recv failed/timeout: {}", std::io::Error::last_os_error()));
+                }
+                let mut off = 0usize;
+                let tot = n as usize;
+                let mut done = false;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
+                    let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        return Err("truncated RTM_GETADDR frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        return Err("RTM_GETADDR dump interrupted (NLM_F_DUMP_INTR)".to_string());
+                    }
+                    if mseq == target_seq {
+                        if mtype == NLMSG_DONE {
+                            done = true;
+                            break;
+                        }
+                        if mtype == NLMSG_ERROR {
+                            return Err("RTM_GETADDR returned NLMSG_ERROR".to_string());
+                        }
+                        if mtype == RTM_NEWADDR && mlen >= 24 {
+                            let fam = buf[off + 16];
+                            let plen = buf[off + 17];
+                            let ifidx = u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
+                            let mut local_bytes: Option<&[u8]> = None;
+                            let mut addr_bytes: Option<&[u8]> = None;
+                            for (t, v) in parse_nlas(&buf[off + 24..off + mlen]) {
+                                if t == IFA_LOCAL {
+                                    local_bytes = Some(v);
+                                } else if t == IFA_ADDRESS {
+                                    addr_bytes = Some(v);
+                                }
+                            }
+                            let chosen = local_bytes.or(addr_bytes);
+                            if let Some(raw) = chosen {
+                                if fam == AF_INET_NL && raw.len() == 4 {
+                                    let ip = Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]);
+                                    out.entry(ifidx).or_default().push(ObservedIfaceAddr {
+                                        family: fam,
+                                        addr: format!("{ip}/{plen}"),
+                                        is_link_local: false,
+                                    });
+                                } else if fam == AF_INET6_NL && raw.len() == 16 {
+                                    let b: [u8; 16] = raw.try_into().unwrap();
+                                    let ip6 = Ipv6Addr::from(b);
+                                    out.entry(ifidx).or_default().push(ObservedIfaceAddr {
+                                        family: fam,
+                                        addr: format!("{ip6}/{plen}"),
+                                        is_link_local: ip6.is_unicast_link_local(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    off += align4(mlen);
+                }
+                if done {
+                    return Ok(out);
+                }
+            }
+            Err("RTM_GETADDR exceeded max frames".to_string())
         }
 
         pub fn reconnect(&mut self) -> Result<(), String> {
@@ -3133,6 +3237,9 @@ mod imp {
         }
         pub fn list_all_links_detailed(&mut self) -> Result<Vec<DetailedLinkInfo>, String> {
             Ok(Vec::new())
+        }
+        pub fn list_iface_addrs(&mut self) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
+            Ok(BTreeMap::new())
         }
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
             self.check_write(32)

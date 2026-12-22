@@ -111,11 +111,13 @@ pub const fn is_ua_range(func: u16) -> bool {
     matches!(classify(func), SidClass::AdjacencyUa)
 }
 
-/// Audits global `service_func` and all per-policy `service_func` overrides against the
-/// canonical `0xD000..=0xD0FF` L3 VRF decap partition (C1-safe: emitted as `--check-config`
-/// warnings and `veerctl doctor` check #15 `sid_partition` failures, not hard parse rejections).
+/// Audits global `service_func`, per-policy `service_func` overrides, and `l2_services`
+/// `End.DX2` function slots against the disjoint 16-bit NEXT-C-SID partition (`F1`),
+/// including cross-partition DX2 collisions with legacy L3 `service_func` values.
 pub fn audit_config_sid_partition(cfg: &AgentConfig) -> Vec<String> {
     let mut findings = Vec::new();
+    let mut l3_funcs = std::collections::BTreeSet::new();
+    l3_funcs.insert(cfg.service_func);
     if !is_l3_vrf_decap(cfg.service_func) {
         let cls = classify(cfg.service_func);
         findings.push(format!(
@@ -128,6 +130,7 @@ pub fn audit_config_sid_partition(cfg: &AgentConfig) -> Vec<String> {
     }
     for p in &cfg.policies {
         if let Some(sf) = p.service_func {
+            l3_funcs.insert(sf);
             if !is_l3_vrf_decap(sf) {
                 let cls = classify(sf);
                 findings.push(format!(
@@ -139,6 +142,41 @@ pub fn audit_config_sid_partition(cfg: &AgentConfig) -> Vec<String> {
                     L3_DECAP_MAX,
                 ));
             }
+        }
+    }
+    let mut seen_dx2 = std::collections::BTreeMap::<u16, &str>::new();
+    for svc in &cfg.l2_services {
+        if classify(svc.local_dx2_func) != SidClass::L2EndDx2 {
+            findings.push(format!(
+                "l2_service '{}' local_dx2_func=0x{:04x} falls in '{}' partition (expected 0x{:04x}..=0x{:04x} l2-end-dx2)",
+                svc.name,
+                svc.local_dx2_func,
+                classify(svc.local_dx2_func).as_str(),
+                L2_DX2_MIN,
+                L2_DX2_MAX,
+            ));
+        }
+        if classify(svc.remote_dx2_func) != SidClass::L2EndDx2 {
+            findings.push(format!(
+                "l2_service '{}' remote_dx2_func=0x{:04x} falls in '{}' partition (expected 0x{:04x}..=0x{:04x} l2-end-dx2)",
+                svc.name,
+                svc.remote_dx2_func,
+                classify(svc.remote_dx2_func).as_str(),
+                L2_DX2_MIN,
+                L2_DX2_MAX,
+            ));
+        }
+        if let Some(prev) = seen_dx2.insert(svc.local_dx2_func, svc.name.as_str()) {
+            findings.push(format!(
+                "l2_service '{}' local_dx2_func=0x{:04x} collides with l2_service '{}'",
+                svc.name, svc.local_dx2_func, prev,
+            ));
+        }
+        if l3_funcs.contains(&svc.local_dx2_func) {
+            findings.push(format!(
+                "l2_service '{}' local_dx2_func=0x{:04x} collides with L3 service_func",
+                svc.name, svc.local_dx2_func,
+            ));
         }
     }
     findings
@@ -227,5 +265,24 @@ service_func = 0xD200
             .replace("service_func = 0xD200", "service_func = 0xD020");
         let cfg_clean = AgentConfig::from_toml_str(&clean).unwrap();
         assert!(audit_config_sid_partition(&cfg_clean).is_empty());
+
+        // DX2 collision with legacy service_func = 0xF800 must be flagged explicitly.
+        let dx2_collide = format!(
+            "{legacy_no_flex}
+[[l2_services]]
+name = \"pw1\"
+egress = 2
+color = 10
+ac_iface = \"ac0\"
+local_dx2_func = 0xF800
+remote_dx2_func = 0xF801
+"
+        );
+        let cfg_col = AgentConfig::from_toml_str(&dx2_collide).unwrap();
+        let f_col = audit_config_sid_partition(&cfg_col);
+        assert!(
+            f_col.iter().any(|s| s.contains("collides with L3 service_func")),
+            "expected DX2 collision finding, got {f_col:?}"
+        );
     }
 }

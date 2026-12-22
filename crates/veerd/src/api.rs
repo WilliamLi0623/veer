@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::flex_runtime::FlexAlgoStatusSnapshot;
-use crate::planner::PlanSnapshot;
+use crate::planner::{L2ApiSnapshot, PlanSnapshot};
 use crate::policy_guard::{PolicyGuard, TuneCommand};
 use crate::wg_nat::WgPeerStatusSnapshot;
 use serde::Serialize;
@@ -449,6 +449,7 @@ pub struct ApiSnapshot {
     pub flex_algos: Arc<Vec<FlexAlgoStatusSnapshot>>,
     pub wg_peers: Arc<Vec<WgPeerStatusSnapshot>>,
     pub plan: PlanSnapshot,
+    pub l2: L2ApiSnapshot,
 }
 
 impl Default for ApiSnapshot {
@@ -465,6 +466,7 @@ impl Default for ApiSnapshot {
             flex_algos: Arc::new(Vec::new()),
             wg_peers: Arc::new(Vec::new()),
             plan: PlanSnapshot::default(),
+            l2: L2ApiSnapshot::default(),
         }
     }
 }
@@ -551,6 +553,7 @@ pub struct LazyApiCache {
     flex: Option<(u64, Arc<String>)>,
     wg: Option<(u64, Arc<String>)>,
     plan: Option<(u64, Arc<String>)>,
+    l2: Option<(u64, Arc<String>)>,
     pub render_count: u64,
 }
 
@@ -600,6 +603,11 @@ impl LazyApiCache {
         self.get_sync(ApiEndpoint::Plan)
     }
 
+    #[cfg(test)]
+    pub fn get_l2(&mut self) -> Arc<String> {
+        self.get_sync(ApiEndpoint::L2)
+    }
+
     /// Lock-free read-side cache lookup for chunked `/metrics`.
     pub fn try_get_cached_metrics(&self) -> Option<Arc<RenderedBody>> {
         if let Some((cg, ref body)) = self.metrics {
@@ -646,6 +654,7 @@ impl LazyApiCache {
             ApiEndpoint::Flex => &self.flex,
             ApiEndpoint::Wg => &self.wg,
             ApiEndpoint::Plan => &self.plan,
+            ApiEndpoint::L2 => &self.l2,
         };
         if let Some((cg, ref s)) = *slot {
             if cg == target_gen {
@@ -673,6 +682,7 @@ impl LazyApiCache {
             ApiEndpoint::Flex => &mut self.flex,
             ApiEndpoint::Wg => &mut self.wg,
             ApiEndpoint::Plan => &mut self.plan,
+            ApiEndpoint::L2 => &mut self.l2,
         };
         if let Some((cg, ref s)) = *slot {
             if cg == target_gen {
@@ -707,6 +717,7 @@ impl LazyApiCache {
             ApiEndpoint::Flex => &mut self.flex,
             ApiEndpoint::Wg => &mut self.wg,
             ApiEndpoint::Plan => &mut self.plan,
+            ApiEndpoint::L2 => &mut self.l2,
         };
         *slot = Some((gen_id, rendered));
         self.render_count += 1;
@@ -722,6 +733,7 @@ pub enum ApiEndpoint {
     Flex,
     Wg,
     Plan,
+    L2,
 }
 
 fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) -> Arc<String> {
@@ -747,6 +759,9 @@ fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) ->
         }
         ApiEndpoint::Plan => {
             serde_json::to_string_pretty(&snap.plan).unwrap_or_else(|_| "{}".to_string())
+        }
+        ApiEndpoint::L2 => {
+            serde_json::to_string_pretty(&snap.l2).unwrap_or_else(|_| "{}".to_string())
         }
     };
     Arc::new(s)
@@ -1547,6 +1562,10 @@ pub async fn serve_agent_http(
                         Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
+                    ("GET" | "HEAD", "/v1/l2") => match get_rendered_offthread(&c, ApiEndpoint::L2).await {
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
+                    },
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         let (st, j) = run_dry_run_offthread(Arc::clone(&g), auth_header, req_body, now_mono_s).await;
                         owned_body = j;
@@ -2161,5 +2180,45 @@ mod tests {
         ));
         assert_eq!(st_err, sync_err.status);
         assert_eq!(async_err, sync_err.to_json());
+    }
+
+    #[test]
+    fn l2_api_endpoint_renders_per_pw_json_and_stays_out_of_prometheus() {
+        let mut cache = LazyApiCache::default();
+        let snap = ApiSnapshot {
+            l2: L2ApiSnapshot {
+                execution_mode: "simulate".to_string(),
+                l2_write_enabled: false,
+                pin_dir: veer_common::DEFAULT_L2_PW_PIN_DIR.to_string(),
+                services: vec![crate::planner::L2ServiceStatusSnapshot {
+                    name: "eline-a".to_string(),
+                    egress: 7,
+                    color: 10,
+                    ac_iface: "veth-ac1".to_string(),
+                    vlan: 0,
+                    vlan_strip: false,
+                    local_dx2_func: "0xf801".to_string(),
+                    remote_dx2_func: "0xf801".to_string(),
+                    state: "simulated".to_string(),
+                    reason: "simulate_install".to_string(),
+                    n_segs: 1,
+                    hdr_len: 54,
+                    max_frame: 1380,
+                    segs: vec!["fd7e:7e00:7:f801::".to_string()],
+                    dx2_sid: "fd7e:7e00:1:f801::/64".to_string(),
+                }],
+                stats: None,
+            },
+            ..Default::default()
+        };
+        cache.publish(snap);
+        let l2_json = cache.get_l2();
+        let parsed: serde_json::Value = serde_json::from_str(&l2_json).expect("valid /v1/l2 JSON");
+        assert_eq!(parsed["services"][0]["name"], "eline-a");
+        assert_eq!(parsed["services"][0]["max_frame"], 1380);
+        assert_eq!(parsed["services"][0]["segs"][0], "fd7e:7e00:7:f801::");
+        // Per-PW detail must never appear in Prometheus /metrics.
+        let metrics = cache.get_metrics();
+        assert!(!metrics.contains("eline-a"), "per-PW name leaked into /metrics");
     }
 }
