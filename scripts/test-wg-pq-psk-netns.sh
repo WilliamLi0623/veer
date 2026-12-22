@@ -296,18 +296,25 @@ wait_wg_ping() {
 # non-zero PSK (bouncing link down/up clears active session keypairs while preserving kernel PSK).
 verify_rehandshake_under_installed_psk() {
   local tag="$1"
-  local psk_before hs1_before hs2_before psk_after hs1_after hs2_after
-  psk_before="$(wait_psk_equal)"
-  hs1_before="$(wg_latest_hs "$NS1")"
-  hs2_before="$(wg_latest_hs "$NS2")"
-  sleep 1.1
-  ip -n "$NS2" link set wg0 down
-  ip -n "$NS2" link set wg0 up
-  psk_after="$(nl_psk_tag "$NS2" wg0)"
-  [[ "$psk_after" == "$psk_before" ]] || {
-    echo "FAIL [${tag}]: link bounce altered kernel PSK (${psk_before} -> ${psk_after})" >&2
-    exit 1
-  }
+  local psk_before hs1_before hs2_before psk_after hs1_after hs2_after attempt
+  for attempt in 1 2 3; do
+    psk_before="$(wait_psk_equal)"
+    hs1_before="$(wg_latest_hs "$NS1")"
+    hs2_before="$(wg_latest_hs "$NS2")"
+    sleep 1.1
+    ip -n "$NS2" link set wg0 down
+    ip -n "$NS2" link set wg0 up
+    psk_after="$(nl_psk_tag "$NS2" wg0)"
+    [[ "$psk_after" != "$psk_before" ]] || break
+    # A running veerd may rotate between the two reads (PQ-8). The bounce itself could only clear the
+    # key, so another non-zero key means: let the rotation settle and measure again.
+    if [[ -z "${PID1:-}" || "$psk_after" == "ZERO" || "$attempt" == 3 ]]; then
+      echo "FAIL [${tag}]: link bounce altered kernel PSK (${psk_before} -> ${psk_after})" >&2
+      exit 1
+    fi
+    echo "  [rehandshake:${tag}] veerd rotated during the check, retrying" >&2
+    sleep 3
+  done
   wait_wg_ping "$NS2" 10.219.1.1
   hs1_after="$(wg_latest_hs "$NS1")"
   hs2_after="$(wg_latest_hs "$NS2")"
