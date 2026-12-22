@@ -24,8 +24,10 @@ on:
 permissions:
   contents: read
 
+# A new push cancels the older run of the same PR. Every other run gets a group of its own, so each commit on
+# main keeps a complete result. (cancel-in-progress: false would still drop a queued run when a third arrives.)
 concurrency:
-  group: kernel-t2-${{ github.workflow }}-${{ github.ref }}
+  group: kernel-t2-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
