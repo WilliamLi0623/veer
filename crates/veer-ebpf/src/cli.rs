@@ -96,17 +96,25 @@ fn print_prom(r: &StatsReport) {
     println!("te_ebpf_color_bytes_total{{color=\"other\"}} {}", r.color_stats.other.bytes);
     println!("# TYPE te_ebpf_oif_packets_total counter");
     for e in &r.oif_stats {
-        println!(
-            "te_ebpf_oif_packets_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
-            e.ifindex, e.bucket, e.packets
-        );
+        if e.ifindex == crate::OIF_OVERFLOW_IFINDEX {
+            println!("te_ebpf_oif_packets_total{{ifindex=\"other\",bucket=\"{}\"}} {}", e.bucket, e.packets);
+        } else {
+            println!(
+                "te_ebpf_oif_packets_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
+                e.ifindex, e.bucket, e.packets
+            );
+        }
     }
     println!("# TYPE te_ebpf_oif_bytes_total counter");
     for e in &r.oif_stats {
-        println!(
-            "te_ebpf_oif_bytes_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
-            e.ifindex, e.bucket, e.bytes
-        );
+        if e.ifindex == crate::OIF_OVERFLOW_IFINDEX {
+            println!("te_ebpf_oif_bytes_total{{ifindex=\"other\",bucket=\"{}\"}} {}", e.bucket, e.bytes);
+        } else {
+            println!(
+                "te_ebpf_oif_bytes_total{{ifindex=\"{}\",bucket=\"{}\"}} {}",
+                e.ifindex, e.bucket, e.bytes
+            );
+        }
     }
     if let Some(ref eb) = r.end_bpf_stats {
         println!("# TYPE te_end_bpf_packets_total counter");

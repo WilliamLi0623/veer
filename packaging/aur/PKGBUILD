@@ -36,6 +36,7 @@ package() {
   ln -s veerctl "${pkgdir}/usr/bin/te-rca"
 
   install -Dm644 ebpf/te_tc_classifier.bpf.o "${pkgdir}/usr/lib/veer/te_tc_classifier.bpf.o"
+  install -Dm644 ebpf/te_l2_pw.bpf.o "${pkgdir}/usr/lib/veer/te_l2_pw.bpf.o"
   install -Dm644 ebpf/te_end_bpf.bpf.o "${pkgdir}/usr/lib/veer/te_end_bpf.bpf.o"
   install -Dm644 ebpf/te_xdp_bench.bpf.o "${pkgdir}/usr/lib/veer/te_xdp_bench.bpf.o"
 

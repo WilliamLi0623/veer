@@ -12,6 +12,205 @@ use std::net::Ipv4Addr;
 
 pub const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/te_stage3/maps";
 pub const DEFAULT_END_BPF_PIN: &str = "/sys/fs/bpf/tc/globals/end_bpf_stats";
+pub const DEFAULT_L2_PW_PIN_DIR: &str = "/sys/fs/bpf/te_l2pw/maps";
+
+/// H18 (`v0.7.0` PR 7): 256 per-CPU OIF stat slots (slots `0..=254` assigned by userspace via
+/// `oif_slot_by_ifindex`, slot `255` reserved for overflow exported as `iface="other"`).
+pub const TE_OIF_SLOTS: u32 = 256;
+pub const TE_OIF_MAX_ASSIGNED: usize = 255;
+pub const TE_OIF_OVERFLOW_SLOT: u32 = 255;
+pub const TE_OIF_BUCKETS: u32 = 5;
+pub const TE_OIF_LEGACY_ENTRIES: u32 = 32 * TE_OIF_BUCKETS; // 160
+pub const TE_OIF_NEW_ENTRIES: u32 = TE_OIF_SLOTS * TE_OIF_BUCKETS; // 1280
+/// Sentinel `ifindex` returned by `read_oif_stats` / `EbpfReader` for overflow slot 255 (`iface="other"`).
+pub const OIF_OVERFLOW_IFINDEX: u32 = u32::MAX;
+
+/// Detected kernel map layout for `oif_stats` via `BPF_OBJ_GET_INFO_BY_FD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OifLayout {
+    LegacyHash,
+    LegacyArray32,
+    AssignedArray256,
+}
+
+/// Classifies `oif_stats` map layout from kernel `BpfMapInfo` (`map_type`, `max_entries`).
+pub fn classify_oif_stats_layout(map_type: u32, max_entries: u32) -> Result<OifLayout, String> {
+    const MAP_TYPE_PERCPU_HASH: u32 = 5;
+    const MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+    match map_type {
+        MAP_TYPE_PERCPU_HASH => Ok(OifLayout::LegacyHash),
+        MAP_TYPE_PERCPU_ARRAY if max_entries == TE_OIF_LEGACY_ENTRIES => {
+            Ok(OifLayout::LegacyArray32)
+        }
+        MAP_TYPE_PERCPU_ARRAY if max_entries == TE_OIF_NEW_ENTRIES => {
+            Ok(OifLayout::AssignedArray256)
+        }
+        MAP_TYPE_PERCPU_ARRAY => Err(format!(
+            "unsupported oif_stats PERCPU_ARRAY max_entries={max_entries} (expected {TE_OIF_LEGACY_ENTRIES} or {TE_OIF_NEW_ENTRIES})"
+        )),
+        other => Err(format!("unexpected oif_stats map_type: {other}")),
+    }
+}
+
+/// Deterministic, restart-stable slot assignment diff for `oif_slot_by_ifindex` (H18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OifSlotPlan {
+    pub to_upsert: Vec<(u32, u32)>,
+    pub to_delete: Vec<u32>,
+    pub by_ifindex: std::collections::BTreeMap<u32, u32>,
+    pub assigned_count: usize,
+}
+
+/// Computes a stable `ifindex -> slot (0..=254)` plan preserving existing pinned assignments
+/// across restarts/re-syncs, deleting stale old-ifindex keys (e.g. after interface re-creation),
+/// and assigning new transport interfaces deterministically sorted by interface name (at most 255).
+pub fn compute_stable_oif_slot_plan(
+    existing: &std::collections::BTreeMap<u32, u32>,
+    live_transports: &[(String, u32)],
+) -> OifSlotPlan {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Deduplicate live transports by ifindex, keeping deterministic smallest iface name per ifindex.
+    let mut name_by_ifindex: BTreeMap<u32, String> = BTreeMap::new();
+    for (name, ifindex) in live_transports {
+        if *ifindex == 0 || *ifindex == OIF_OVERFLOW_IFINDEX {
+            continue;
+        }
+        name_by_ifindex
+            .entry(*ifindex)
+            .and_modify(|cur| {
+                if name < cur {
+                    *cur = name.clone();
+                }
+            })
+            .or_insert_with(|| name.clone());
+    }
+
+    let mut by_ifindex: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut used_slots: BTreeSet<u32> = BTreeSet::new();
+    let mut to_delete: Vec<u32> = Vec::new();
+    let mut to_upsert: Vec<(u32, u32)> = Vec::new();
+
+    // Pass 1: preserve valid existing assignments for still-live ifindices (zero counter shuffling!).
+    for (&ifindex, &slot) in existing {
+        if name_by_ifindex.contains_key(&ifindex)
+            && slot < TE_OIF_OVERFLOW_SLOT
+            && used_slots.insert(slot)
+        {
+            by_ifindex.insert(ifindex, slot);
+        } else {
+            to_delete.push(ifindex);
+        }
+    }
+
+    // Pass 2: assign remaining live transports deterministically sorted by (iface_name, ifindex).
+    let mut unassigned: Vec<(String, u32)> = name_by_ifindex
+        .into_iter()
+        .filter(|(ifidx, _)| !by_ifindex.contains_key(ifidx))
+        .map(|(ifidx, name)| (name, ifidx))
+        .collect();
+    unassigned.sort();
+
+    let mut next_free: u32 = 0;
+    for (_name, ifindex) in unassigned {
+        while next_free < TE_OIF_OVERFLOW_SLOT && used_slots.contains(&next_free) {
+            next_free += 1;
+        }
+        if next_free >= TE_OIF_OVERFLOW_SLOT {
+            // Overflow interfaces (beyond 255) fall through to slot 255 (`iface="other"`).
+            break;
+        }
+        used_slots.insert(next_free);
+        by_ifindex.insert(ifindex, next_free);
+        to_upsert.push((ifindex, next_free));
+        next_free += 1;
+    }
+
+    let assigned_count = by_ifindex.len();
+    OifSlotPlan {
+        to_upsert,
+        to_delete,
+        by_ifindex,
+        assigned_count,
+    }
+}
+
+/// Pure-Rust dual-layout OIF reader logic shared by Linux `EbpfReader` and cross-platform unit tests.
+/// On `AssignedArray256` (1280 entries), performs ONLY `5 * assigned + 5` lookups (never scans 1280!).
+pub fn decode_oif_array_stats<F>(
+    layout: OifLayout,
+    assigned_by_ifindex: Option<&std::collections::BTreeMap<u32, u32>>,
+    legacy_slot_ifindices: Option<&[u32; 32]>,
+    mut read_slot_sum: F,
+) -> Result<Vec<OifStatEntry>, String>
+where
+    F: FnMut(u32) -> Result<Option<PktStat>, String>,
+{
+    const BUCKETS: [u32; 5] = [0, 10, 20, 30, 99];
+    let mut out = Vec::new();
+    match layout {
+        OifLayout::LegacyArray32 => {
+            for slot in 0..TE_OIF_LEGACY_ENTRIES {
+                if let Some(st) = read_slot_sum(slot)? {
+                    if st.packets > 0 {
+                        let sidx = (slot / TE_OIF_BUCKETS) as usize;
+                        let real_if = legacy_slot_ifindices
+                            .and_then(|arr| arr.get(sidx).copied())
+                            .filter(|&v| v != 0)
+                            .unwrap_or(slot / TE_OIF_BUCKETS);
+                        out.push(OifStatEntry {
+                            ifindex: real_if,
+                            bucket: BUCKETS[(slot % TE_OIF_BUCKETS) as usize],
+                            packets: st.packets,
+                            bytes: st.bytes,
+                        });
+                    }
+                }
+            }
+        }
+        OifLayout::AssignedArray256 => {
+            if let Some(assigned) = assigned_by_ifindex {
+                for (&ifindex, &idx_slot) in assigned {
+                    if idx_slot >= TE_OIF_OVERFLOW_SLOT {
+                        continue;
+                    }
+                    let base = idx_slot * TE_OIF_BUCKETS;
+                    for (b_idx, &bucket) in BUCKETS.iter().enumerate() {
+                        if let Some(st) = read_slot_sum(base + b_idx as u32)? {
+                            if st.packets > 0 {
+                                out.push(OifStatEntry {
+                                    ifindex,
+                                    bucket,
+                                    packets: st.packets,
+                                    bytes: st.bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            // Always read overflow slot 255 (`iface="other"`).
+            let ov_base = TE_OIF_OVERFLOW_SLOT * TE_OIF_BUCKETS;
+            for (b_idx, &bucket) in BUCKETS.iter().enumerate() {
+                if let Some(st) = read_slot_sum(ov_base + b_idx as u32)? {
+                    if st.packets > 0 {
+                        out.push(OifStatEntry {
+                            ifindex: OIF_OVERFLOW_IFINDEX,
+                            bucket,
+                            packets: st.packets,
+                            bytes: st.bytes,
+                        });
+                    }
+                }
+            }
+        }
+        OifLayout::LegacyHash => {
+            return Err("decode_oif_array_stats called on LegacyHash layout".to_string());
+        }
+    }
+    out.sort_by_key(|e| (e.ifindex, e.bucket));
+    Ok(out)
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -393,12 +592,12 @@ mod imp {
 
     const BPF_MAP_TYPE_HASH: u32 = 1;
     const BPF_MAP_TYPE_ARRAY: u32 = 2;
-    const BPF_MAP_TYPE_PERCPU_HASH: u32 = 5;
     const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
     const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 
     const BPF_ANY: u64 = 0;
     const BPF_F_RDONLY: u32 = 1 << 3;
+    const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -477,14 +676,14 @@ mod imp {
     }
 
     /// Opens a pinned BPF map AND verifies its kernel metadata (`type`, `key_size`, `value_size`)
-    /// via `BPF_OBJ_GET_INFO_BY_FD` before any element access (prevents heap overflow on ABI drift — Mythos M9).
-    fn open_pinned_map_checked(
+    /// via `BPF_OBJ_GET_INFO_BY_FD` before any element access (prevents heap overflow on ABI drift - Mythos M9).
+    fn open_pinned_map_info(
         path: &str,
         rdonly: bool,
         exp_type: u32,
         exp_key_size: usize,
         exp_val_size: usize,
-    ) -> Result<BpfFd, String> {
+    ) -> Result<(BpfFd, BpfMapInfo), String> {
         let cpath = CString::new(path).map_err(|e| format!("invalid pin path '{path}': {e}"))?;
         let mut attr = BpfAttr { pad: [0u8; 128] };
         attr.obj = BpfAttrObjGet {
@@ -515,7 +714,34 @@ mod imp {
                 info.map_type, info.key_size, info.value_size
             ));
         }
-        Ok(wrapped)
+        Ok((wrapped, info))
+    }
+
+    fn open_pinned_map_checked(
+        path: &str,
+        rdonly: bool,
+        exp_type: u32,
+        exp_key_size: usize,
+        exp_val_size: usize,
+    ) -> Result<BpfFd, String> {
+        open_pinned_map_info(path, rdonly, exp_type, exp_key_size, exp_val_size).map(|(fd, _)| fd)
+    }
+
+    fn map_lookup<K, V: Copy + Default>(fd: RawFd, key: &K) -> Result<Option<V>, String> {
+        let mut val = V::default();
+        let mut attr = BpfAttr { pad: [0u8; 128] };
+        attr.map = BpfAttrMapElem {
+            map_fd: fd as u32,
+            pad0: 0,
+            key: key as *const K as usize as u64,
+            value_or_next_key: &mut val as *mut V as usize as u64,
+            flags: 0,
+        };
+        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>()) {
+            Ok(_) => Ok(Some(val)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(format!("BPF_MAP_LOOKUP_ELEM failed: {e}")),
+        }
     }
 
     fn map_update<K, V>(fd: RawFd, key: &K, val: &V) -> Result<(), String> {
@@ -775,7 +1001,7 @@ mod imp {
         Ok(known_empty_mask)
     }
 
-    fn open_oif_stats_any(pin_dir: &str) -> Result<(BpfFd, u32), String> {
+    fn open_oif_stats_any(pin_dir: &str) -> Result<(BpfFd, OifLayout), String> {
         let p = map_path(pin_dir, "oif_stats");
         let cpath = CString::new(p.as_str()).map_err(|e| format!("invalid pin path '{p}': {e}"))?;
         let mut attr = BpfAttr { pad: [0u8; 128] };
@@ -799,26 +1025,15 @@ mod imp {
         if info.value_size as usize != std::mem::size_of::<PktStat>() {
             return Err(format!("oif_stats value_size mismatch: {}", info.value_size));
         }
-        if info.map_type != BPF_MAP_TYPE_PERCPU_ARRAY && info.map_type != BPF_MAP_TYPE_PERCPU_HASH {
-            return Err(format!("unexpected oif_stats map_type: {}", info.map_type));
-        }
-        Ok((wrapped, info.map_type))
+        let layout = classify_oif_stats_layout(info.map_type, info.max_entries)?;
+        Ok((wrapped, layout))
     }
 
     fn read_oif_slot_ifindices_from_fd(sfd: RawFd) -> [u32; 32] {
         let mut out = [0u32; 32];
         for (i, slot_val) in out.iter_mut().enumerate() {
             let k = i as u32;
-            let mut v = 0u32;
-            let mut attr = BpfAttr { pad: [0u8; 128] };
-            attr.map = BpfAttrMapElem {
-                map_fd: sfd as u32,
-                pad0: 0,
-                key: &k as *const u32 as usize as u64,
-                value_or_next_key: &mut v as *mut u32 as usize as u64,
-                flags: 0,
-            };
-            if sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>()).is_ok() {
+            if let Ok(Some(v)) = map_lookup::<u32, u32>(sfd, &k) {
                 *slot_val = v;
             }
         }
@@ -839,41 +1054,237 @@ mod imp {
         }
     }
 
+    fn read_oif_slot_map_from_fd(fd: RawFd) -> Result<std::collections::BTreeMap<u32, u32>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut prev: Option<u32> = None;
+        for _ in 0..=TE_OIF_SLOTS {
+            let Some(k) = map_get_next_key::<u32>(fd, prev.as_ref())? else {
+                break;
+            };
+            if let Some(slot) = map_lookup::<u32, u32>(fd, &k)? {
+                out.insert(k, slot);
+            }
+            prev = Some(k);
+        }
+        Ok(out)
+    }
+
+    fn open_oif_slot_by_ifindex(pin_dir: &str, rdonly: bool) -> Result<BpfFd, String> {
+        let p = map_path(pin_dir, "oif_slot_by_ifindex");
+        let (fd, info) = open_pinned_map_info(&p, rdonly, BPF_MAP_TYPE_HASH, 4, 4)?;
+        if info.max_entries != TE_OIF_SLOTS {
+            return Err(format!(
+                "oif_slot_by_ifindex max_entries mismatch: got {}, expected {}",
+                info.max_entries, TE_OIF_SLOTS
+            ));
+        }
+        if (info.map_flags & BPF_F_RDONLY_PROG) == 0 {
+            return Err("oif_slot_by_ifindex missing required BPF_F_RDONLY_PROG flag".to_string());
+        }
+        Ok(fd)
+    }
+
+    fn map_update_percpu<K, V: Copy>(fd: RawFd, key: &K, vals: &[V]) -> Result<(), String> {
+        let stride = (std::mem::size_of::<V>() + 7) & !7;
+        let mut raw = vec![0u8; stride * vals.len()];
+        for (i, v) in vals.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    v as *const V as *const u8,
+                    raw.as_mut_ptr().add(i * stride),
+                    std::mem::size_of::<V>(),
+                );
+            }
+        }
+        let mut attr = BpfAttr { pad: [0u8; 128] };
+        attr.map = BpfAttrMapElem {
+            map_fd: fd as u32,
+            pad0: 0,
+            key: key as *const K as usize as u64,
+            value_or_next_key: raw.as_mut_ptr() as usize as u64,
+            flags: BPF_ANY,
+        };
+        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>())
+            .map_err(|e| format!("BPF_MAP_UPDATE_ELEM(percpu) failed: {e}"))?;
+        Ok(())
+    }
+
+    fn zero_oif_stats_slot(pin_dir: &str, idx_slot: u32) -> Result<(), String> {
+        let ncpus = possible_cpu_count()?;
+        let p = map_path(pin_dir, "oif_stats");
+        let (fd, info) = open_pinned_map_info(
+            &p,
+            false,
+            BPF_MAP_TYPE_PERCPU_ARRAY,
+            4,
+            std::mem::size_of::<PktStat>(),
+        )?;
+        if info.max_entries != TE_OIF_NEW_ENTRIES || idx_slot >= TE_OIF_OVERFLOW_SLOT {
+            return Ok(());
+        }
+        let zeros = vec![PktStat::default(); ncpus];
+        let base = idx_slot * TE_OIF_BUCKETS;
+        for b in 0..TE_OIF_BUCKETS {
+            let k = base + b;
+            map_update_percpu(fd.0, &k, &zeros)?;
+        }
+        Ok(())
+    }
+
+    /// Userspace writer managing `oif_slot_by_ifindex` (`BPF_F_RDONLY_PROG`, H18).
+    pub struct OifSlotWriter;
+
+    impl OifSlotWriter {
+        /// Synchronizes `oif_slot_by_ifindex` stably for `live_transports` (`(iface_name, ifindex)`).
+        /// Preserves existing assignments across restarts, deletes stale old-ifindex keys, zeroes
+        /// any reused `oif_stats` slot before assigning it to a new ifindex, and returns `Ok(None)`
+        /// when pinned maps use the legacy 160-entry layout (upgrade safe).
+        pub fn sync_slots(
+            pin_dir: &str,
+            live_transports: &[(String, u32)],
+        ) -> Result<Option<usize>, String> {
+            let p = map_path(pin_dir, "oif_slot_by_ifindex");
+            if !Path::new(&p).exists() {
+                return Ok(None);
+            }
+            let fd = open_oif_slot_by_ifindex(pin_dir, false)?;
+            let existing = read_oif_slot_map_from_fd(fd.0)?;
+            let plan = compute_stable_oif_slot_plan(&existing, live_transports);
+            let mut freed_slots = std::collections::BTreeSet::new();
+            for old_if in &plan.to_delete {
+                if let Some(&old_slot) = existing.get(old_if) {
+                    freed_slots.insert(old_slot);
+                }
+                map_delete(fd.0, old_if)?;
+            }
+            for &(ifindex, slot) in &plan.to_upsert {
+                if freed_slots.contains(&slot) {
+                    let _ = zero_oif_stats_slot(pin_dir, slot);
+                }
+                map_update(fd.0, &ifindex, &slot)?;
+            }
+            Ok(Some(plan.assigned_count))
+        }
+    }
+
+    /// Pure-Rust `SYS_bpf` wrapper for pinned Route C L2 pseudowire map (`te_l2_pw_map`, ABI v1).
+    pub struct L2PwMap {
+        fd: BpfFd,
+    }
+
+    impl L2PwMap {
+        /// Opens and ABI-verifies pinned `te_l2_pw_map` (HASH, ks=8, vs=80, max_entries=2048).
+        pub fn open_checked(pin_dir: &str, rdonly: bool) -> Result<Self, String> {
+            let p = map_path(pin_dir, "te_l2_pw_map");
+            let (fd, info) = open_pinned_map_info(
+                &p,
+                rdonly,
+                BPF_MAP_TYPE_HASH,
+                std::mem::size_of::<crate::l2_abi::TeL2PwKeyV1>(),
+                std::mem::size_of::<crate::l2_abi::TeL2PwV1>(),
+            )?;
+            if info.max_entries != crate::l2_abi::TE_L2_MAP_MAX_ENTRIES {
+                return Err(format!(
+                    "te_l2_pw_map max_entries mismatch: got {}, expected {}",
+                    info.max_entries,
+                    crate::l2_abi::TE_L2_MAP_MAX_ENTRIES
+                ));
+            }
+            Ok(Self { fd })
+        }
+
+        pub fn lookup(
+            &self,
+            key: &crate::l2_abi::TeL2PwKeyV1,
+        ) -> Result<Option<crate::l2_abi::TeL2PwV1>, String> {
+            map_lookup(self.fd.0, key)
+        }
+
+        pub fn update(
+            &self,
+            key: &crate::l2_abi::TeL2PwKeyV1,
+            val: &crate::l2_abi::TeL2PwV1,
+        ) -> Result<(), String> {
+            map_update(self.fd.0, key, val)
+        }
+
+        pub fn delete(&self, key: &crate::l2_abi::TeL2PwKeyV1) -> Result<(), String> {
+            map_delete(self.fd.0, key)
+        }
+
+        pub fn list_keys(&self) -> Result<Vec<crate::l2_abi::TeL2PwKeyV1>, String> {
+            let mut keys = Vec::new();
+            let mut prev: Option<crate::l2_abi::TeL2PwKeyV1> = None;
+            for _ in 0..=crate::l2_abi::TE_L2_MAP_MAX_ENTRIES {
+                let Some(k) = map_get_next_key::<crate::l2_abi::TeL2PwKeyV1>(self.fd.0, prev.as_ref())?
+                else {
+                    break;
+                };
+                keys.push(k);
+                prev = Some(k);
+            }
+            Ok(keys)
+        }
+    }
+
+    /// Reads summed per-CPU `te_l2_pw_stats` (`TeL2PwStatsV1`, 32 B) from `pin_dir`.
+    pub fn read_l2_pw_stats(pin_dir: &str) -> Result<crate::l2_abi::TeL2PwStatsV1, String> {
+        let ncpus = possible_cpu_count()?;
+        let p = map_path(pin_dir, "te_l2_pw_stats");
+        let (fd, info) = open_pinned_map_info(
+            &p,
+            true,
+            BPF_MAP_TYPE_PERCPU_ARRAY,
+            4,
+            std::mem::size_of::<crate::l2_abi::TeL2PwStatsV1>(),
+        )?;
+        if info.max_entries != 1 {
+            return Err(format!(
+                "te_l2_pw_stats max_entries mismatch: got {}, expected 1",
+                info.max_entries
+            ));
+        }
+        let mut sum = crate::l2_abi::TeL2PwStatsV1::default();
+        let k0 = 0u32;
+        if let Some(vals) = map_lookup_percpu::<u32, crate::l2_abi::TeL2PwStatsV1>(fd.0, &k0, ncpus)? {
+            for v in vals {
+                sum.passed = sum.passed.saturating_add(v.passed);
+                sum.dropped_max_frame = sum.dropped_max_frame.saturating_add(v.dropped_max_frame);
+                sum.encap_err = sum.encap_err.saturating_add(v.encap_err);
+                sum.gso_pkts = sum.gso_pkts.saturating_add(v.gso_pkts);
+            }
+        }
+        Ok(sum)
+    }
+
     fn read_oif_stats_from_fd(
         fd: RawFd,
-        map_type: u32,
+        layout: OifLayout,
         ncpus: usize,
-        slot_ifindices: Option<&[u32; 32]>,
+        assigned_slots: Option<&std::collections::BTreeMap<u32, u32>>,
+        legacy_slot_ifindices: Option<&[u32; 32]>,
     ) -> Result<Vec<OifStatEntry>, String> {
-        let mut out = Vec::new();
-        if map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
-            const BUCKETS: [u32; 5] = [0, 10, 20, 30, 99];
-            for slot in 0..160u32 {
-                if let Some(vals) = map_lookup_percpu::<u32, PktStat>(fd, &slot, ncpus)? {
-                    let mut pkts = 0u64;
-                    let mut bytes = 0u64;
-                    for v in vals {
-                        pkts = pkts.saturating_add(v.packets);
-                        bytes = bytes.saturating_add(v.bytes);
+        if matches!(layout, OifLayout::LegacyArray32 | OifLayout::AssignedArray256) {
+            return decode_oif_array_stats(
+                layout,
+                assigned_slots,
+                legacy_slot_ifindices,
+                |slot| {
+                    if let Some(vals) = map_lookup_percpu::<u32, PktStat>(fd, &slot, ncpus)? {
+                        let mut pkts = 0u64;
+                        let mut bytes = 0u64;
+                        for v in vals {
+                            pkts = pkts.saturating_add(v.packets);
+                            bytes = bytes.saturating_add(v.bytes);
+                        }
+                        Ok(Some(PktStat { packets: pkts, bytes }))
+                    } else {
+                        Ok(None)
                     }
-                    if pkts > 0 {
-                        let sidx = (slot / 5) as usize;
-                        let real_if = slot_ifindices
-                            .and_then(|arr| arr.get(sidx).copied())
-                            .filter(|&v| v != 0)
-                            .unwrap_or(slot / 5);
-                        out.push(OifStatEntry {
-                            ifindex: real_if,
-                            bucket: BUCKETS[(slot % 5) as usize],
-                            packets: pkts,
-                            bytes,
-                        });
-                    }
-                }
-            }
-            out.sort_by_key(|e| (e.ifindex, e.bucket));
-            return Ok(out);
+                },
+            );
         }
+        let mut out = Vec::new();
         // Legacy PERCPU_HASH: loop BPF_MAP_LOOKUP_BATCH (5.6+) until ENOENT; fall back to
         // GET_NEXT_KEY on EINVAL/EOPNOTSUPP (never trust unchanged input `count` on error).
         let stride = (std::mem::size_of::<PktStat>() + 7) & !7;
@@ -965,16 +1376,20 @@ mod imp {
 
     pub fn read_oif_stats(pin_dir: &str) -> Result<Vec<OifStatEntry>, String> {
         let ncpus = possible_cpu_count()?;
-        let (fd, map_type) = open_oif_stats_any(pin_dir)?;
-        let slot_ifs = if map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
-            Some(read_oif_slot_ifindices(pin_dir))
-        } else {
-            None
+        let (fd, layout) = open_oif_stats_any(pin_dir)?;
+        let (assigned, legacy_ifs) = match layout {
+            OifLayout::AssignedArray256 => {
+                let sfd = open_oif_slot_by_ifindex(pin_dir, true)?;
+                (Some(read_oif_slot_map_from_fd(sfd.0)?), None)
+            }
+            OifLayout::LegacyArray32 => (None, Some(read_oif_slot_ifindices(pin_dir))),
+            OifLayout::LegacyHash => (None, None),
         };
-        read_oif_stats_from_fd(fd.0, map_type, ncpus, slot_ifs.as_ref())
+        read_oif_stats_from_fd(fd.0, layout, ncpus, assigned.as_ref(), legacy_ifs.as_ref())
     }
 
-    /// P0-7: Cached BPF map reader keeping pinned FDs open across ticks.
+    /// P0-7 + H18: Cached BPF map reader keeping pinned FDs open across ticks with automatic
+    /// dual-layout (`160` legacy / `1280` 256-slot) detection via `BPF_OBJ_GET_INFO_BY_FD`.
     /// Automatically reopens if pin-path inode changes (checked every 30 s) or on read error.
     pub struct EbpfReader {
         pin_dir: String,
@@ -982,10 +1397,12 @@ mod imp {
         ncpus: usize,
         color_fd: Option<BpfFd>,
         color_ino: u64,
-        oif_fd: Option<(BpfFd, u32)>,
+        oif_fd: Option<(BpfFd, OifLayout)>,
         oif_ino: u64,
         oif_slot_fd: Option<BpfFd>,
         oif_slot_ino: u64,
+        oif_slots_assigned: usize,
+        oif_map_reloaded: bool,
         end_fd: Option<BpfFd>,
         end_ino: u64,
         last_stat_check: std::time::Instant,
@@ -1008,12 +1425,23 @@ mod imp {
                 oif_ino: 0,
                 oif_slot_fd: None,
                 oif_slot_ino: 0,
+                oif_slots_assigned: 0,
+                oif_map_reloaded: false,
                 end_fd: None,
                 end_ino: 0,
                 last_stat_check: std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(60))
                     .unwrap_or_else(std::time::Instant::now),
             }
+        }
+
+        pub fn oif_slots_assigned(&self) -> usize {
+            self.oif_slots_assigned
+        }
+
+        /// Returns `true` once after `oif_stats` / `oif_slot_by_ifindex` inode changed (e.g. eBPF reload).
+        pub fn take_oif_map_reloaded(&mut self) -> bool {
+            std::mem::take(&mut self.oif_map_reloaded)
         }
 
         fn maybe_refresh(&mut self) {
@@ -1037,14 +1465,32 @@ mod imp {
             if self.oif_fd.is_none() || oino != self.oif_ino {
                 self.oif_fd = open_oif_stats_any(&self.pin_dir).ok();
                 self.oif_ino = oino;
+                self.oif_slot_fd = None;
+                self.oif_slot_ino = 0;
             }
-            let sp = map_path(&self.pin_dir, "oif_slot_ifindex");
-            let sino = path_ino(&sp);
-            if self.oif_slot_fd.is_none() || sino != self.oif_slot_ino {
-                self.oif_slot_fd = open_pinned_map_checked(
-                    &sp, true, BPF_MAP_TYPE_ARRAY, 4, 4,
-                ).ok();
-                self.oif_slot_ino = sino;
+            match self.oif_fd.as_ref().map(|(_, l)| *l) {
+                Some(OifLayout::AssignedArray256) => {
+                    let sp = map_path(&self.pin_dir, "oif_slot_by_ifindex");
+                    let sino = path_ino(&sp);
+                    if self.oif_slot_fd.is_none() || sino != self.oif_slot_ino {
+                        self.oif_slot_fd = open_oif_slot_by_ifindex(&self.pin_dir, true).ok();
+                        self.oif_slot_ino = sino;
+                        if self.oif_slot_fd.is_some() {
+                            self.oif_map_reloaded = true;
+                        }
+                    }
+                }
+                Some(OifLayout::LegacyArray32) => {
+                    let sp = map_path(&self.pin_dir, "oif_slot_ifindex");
+                    let sino = path_ino(&sp);
+                    if self.oif_slot_fd.is_none() || sino != self.oif_slot_ino {
+                        self.oif_slot_fd = open_pinned_map_checked(
+                            &sp, true, BPF_MAP_TYPE_ARRAY, 4, 4,
+                        ).ok();
+                        self.oif_slot_ino = sino;
+                    }
+                }
+                _ => {}
             }
             if let Some(ref ep) = self.end_bpf_pin {
                 let eino = path_ino(ep);
@@ -1086,15 +1532,40 @@ mod imp {
                     return Err(e);
                 }
             };
-            let oif = if let Some((ref ofd, mtype)) = self.oif_fd {
-                let slot_ifs = if mtype == BPF_MAP_TYPE_PERCPU_ARRAY {
-                    self.oif_slot_fd
-                        .as_ref()
-                        .map(|sfd| read_oif_slot_ifindices_from_fd(sfd.0))
-                } else {
-                    None
+            let oif = if let Some((ref ofd, layout)) = self.oif_fd {
+                let (assigned, legacy_ifs) = match layout {
+                    OifLayout::AssignedArray256 => {
+                        let m = self
+                            .oif_slot_fd
+                            .as_ref()
+                            .and_then(|sfd| read_oif_slot_map_from_fd(sfd.0).ok())
+                            .unwrap_or_default();
+                        self.oif_slots_assigned = m.len();
+                        (Some(m), None)
+                    }
+                    OifLayout::LegacyArray32 => {
+                        let arr = self
+                            .oif_slot_fd
+                            .as_ref()
+                            .map(|sfd| read_oif_slot_ifindices_from_fd(sfd.0));
+                        self.oif_slots_assigned = arr
+                            .as_ref()
+                            .map(|a| a.iter().filter(|&&v| v != 0).count())
+                            .unwrap_or(0);
+                        (None, arr)
+                    }
+                    OifLayout::LegacyHash => {
+                        self.oif_slots_assigned = 0;
+                        (None, None)
+                    }
                 };
-                match read_oif_stats_from_fd(ofd.0, mtype, self.ncpus, slot_ifs.as_ref()) {
+                match read_oif_stats_from_fd(
+                    ofd.0,
+                    layout,
+                    self.ncpus,
+                    assigned.as_ref(),
+                    legacy_ifs.as_ref(),
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         self.oif_fd = None;
@@ -1103,6 +1574,7 @@ mod imp {
                     }
                 }
             } else {
+                self.oif_slots_assigned = 0;
                 Vec::new()
             };
             let end_st = if let Some(ref efd) = self.end_fd {
@@ -1352,9 +1824,28 @@ mod imp {
                 out.push((p, res));
             }
             let op = map_path(dir, "oif_stats");
-            let ores = open_oif_stats_any(dir)
-                .map(|(_, mt)| format!("ABI ok (type={mt}, vs={})", std::mem::size_of::<PktStat>()));
-            out.push((op, ores));
+            match open_oif_stats_any(dir) {
+                Ok((_, layout)) => {
+                    out.push((
+                        op,
+                        Ok(format!(
+                            "ABI ok (layout={layout:?}, vs={})",
+                            std::mem::size_of::<PktStat>()
+                        )),
+                    ));
+                    if layout == OifLayout::AssignedArray256 {
+                        let sp = map_path(dir, "oif_slot_by_ifindex");
+                        let sres = open_oif_slot_by_ifindex(dir, true).map(|_| {
+                            format!(
+                                "ABI ok (HASH, ks=4, vs=4, max_entries={}, BPF_F_RDONLY_PROG)",
+                                TE_OIF_SLOTS
+                            )
+                        });
+                        out.push((sp, sres));
+                    }
+                }
+                Err(e) => out.push((op, Err(e))),
+            }
         }
         if let Some(ep) = end_bpf_pin {
             let res = open_pinned_map_checked(
@@ -1426,9 +1917,52 @@ mod imp {
         pub fn new(_pin_dir: String, _end_bpf_pin: Option<String>) -> Self {
             Self
         }
+        pub fn oif_slots_assigned(&self) -> usize {
+            0
+        }
+        pub fn take_oif_map_reloaded(&mut self) -> bool {
+            false
+        }
         pub fn read_all(&mut self) -> Result<(ColorStatsSnapshot, Vec<OifStatEntry>, Option<EndBpfStats>), String> {
             Err("BPF syscall requires Linux".to_string())
         }
+    }
+    pub struct OifSlotWriter;
+    impl OifSlotWriter {
+        pub fn sync_slots(
+            _pin_dir: &str,
+            _live_transports: &[(String, u32)],
+        ) -> Result<Option<usize>, String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+    }
+    pub struct L2PwMap;
+    impl L2PwMap {
+        pub fn open_checked(_pin_dir: &str, _rdonly: bool) -> Result<Self, String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+        pub fn lookup(
+            &self,
+            _key: &crate::l2_abi::TeL2PwKeyV1,
+        ) -> Result<Option<crate::l2_abi::TeL2PwV1>, String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+        pub fn update(
+            &self,
+            _key: &crate::l2_abi::TeL2PwKeyV1,
+            _val: &crate::l2_abi::TeL2PwV1,
+        ) -> Result<(), String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+        pub fn delete(&self, _key: &crate::l2_abi::TeL2PwKeyV1) -> Result<(), String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+        pub fn list_keys(&self) -> Result<Vec<crate::l2_abi::TeL2PwKeyV1>, String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+    }
+    pub fn read_l2_pw_stats(_pin_dir: &str) -> Result<crate::l2_abi::TeL2PwStatsV1, String> {
+        Err("BPF syscall requires Linux".to_string())
     }
     pub fn run_xdp_test_run(
         _prog_pin: &str,
@@ -1545,5 +2079,136 @@ mod tests {
         assert!(verify_xdp_test_run_output("ipv6", 10, 1, &p6).is_err());
         p6[21] = 54;
         assert!(verify_xdp_test_run_output("ipv6", 10, 1, &p6).is_ok());
+    }
+
+    /// Wave 3 PR 7 (H18): deterministic sorted initial assignment, zero slot shuffling across
+    /// restart/re-sync, stale ifindex deletion on interface re-creation, and 255-slot cap.
+    #[test]
+    fn oif_slot_assignment_deterministic() {
+        use std::collections::BTreeMap;
+
+        // 1) Initial assignment sorts deterministically by interface name (regardless of input order).
+        let empty = BTreeMap::new();
+        let initial = compute_stable_oif_slot_plan(
+            &empty,
+            &[
+                ("wg-tyo".into(), 40),
+                ("gre-kix".into(), 12),
+                ("wg-sjc".into(), 25),
+            ],
+        );
+        assert_eq!(initial.assigned_count, 3);
+        assert!(initial.to_delete.is_empty());
+        assert_eq!(initial.by_ifindex.get(&12), Some(&0)); // gre-kix -> 0
+        assert_eq!(initial.by_ifindex.get(&25), Some(&1)); // wg-sjc  -> 1
+        assert_eq!(initial.by_ifindex.get(&40), Some(&2)); // wg-tyo  -> 2
+
+        // 2) Restart/re-sync with a new lexicographically earlier interface (`a-new`) preserves ALL
+        //    existing slots (`0, 1, 2` untouched -> zero counter shuffling!).
+        let added = compute_stable_oif_slot_plan(
+            &initial.by_ifindex,
+            &[
+                ("a-new".into(), 99),
+                ("gre-kix".into(), 12),
+                ("wg-sjc".into(), 25),
+                ("wg-tyo".into(), 40),
+            ],
+        );
+        assert_eq!(added.assigned_count, 4);
+        assert!(added.to_delete.is_empty());
+        assert_eq!(added.by_ifindex.get(&12), Some(&0));
+        assert_eq!(added.by_ifindex.get(&25), Some(&1));
+        assert_eq!(added.by_ifindex.get(&40), Some(&2));
+        assert_eq!(added.by_ifindex.get(&99), Some(&3));
+        assert_eq!(added.to_upsert, vec![(99, 3)]);
+
+        // 3) Interface re-creation (`wg-sjc` ifindex 25 -> 125): old key 25 is deleted and slot 1 reused.
+        let recreated = compute_stable_oif_slot_plan(
+            &added.by_ifindex,
+            &[
+                ("a-new".into(), 99),
+                ("gre-kix".into(), 12),
+                ("wg-sjc".into(), 125),
+                ("wg-tyo".into(), 40),
+            ],
+        );
+        assert_eq!(recreated.to_delete, vec![25]);
+        assert_eq!(recreated.by_ifindex.get(&125), Some(&1));
+        assert_eq!(recreated.by_ifindex.get(&12), Some(&0));
+        assert_eq!(recreated.by_ifindex.get(&40), Some(&2));
+        assert_eq!(recreated.by_ifindex.get(&99), Some(&3));
+
+        // 4) Hard cap at 255 assigned slots (slot 255 is strictly reserved for overflow `other`).
+        let many: Vec<(String, u32)> = (1..=270u32)
+            .map(|i| (format!("wg-{i:03}"), 1000 + i))
+            .collect();
+        let capped = compute_stable_oif_slot_plan(&empty, &many);
+        assert_eq!(capped.assigned_count, TE_OIF_MAX_ASSIGNED);
+        assert!(capped.by_ifindex.values().all(|&s| s < TE_OIF_OVERFLOW_SLOT));
+    }
+
+    /// Wave 3 PR 7 (H18): dual-layout 160 (legacy) & 1280 (256-slot) OIF reader detection,
+    /// bounded `5 * assigned + 5` lookup count on 1280, and overflow slot 255 -> `OIF_OVERFLOW_IFINDEX`.
+    #[test]
+    fn oif_reader_legacy_160_and_new_1280() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(classify_oif_stats_layout(6, 160).unwrap(), OifLayout::LegacyArray32);
+        assert_eq!(classify_oif_stats_layout(6, 1280).unwrap(), OifLayout::AssignedArray256);
+        assert_eq!(classify_oif_stats_layout(5, 512).unwrap(), OifLayout::LegacyHash);
+        assert!(classify_oif_stats_layout(6, 320).is_err());
+
+        // Legacy 160 layout: scans 160 slots and resolves real ifindex from `oif_slot_ifindex`.
+        let mut legacy_ifs = [0u32; 32];
+        legacy_ifs[7] = 39; // 39 & 31 == 7
+        let mut legacy_lookups = 0usize;
+        let legacy_res = decode_oif_array_stats(
+            OifLayout::LegacyArray32,
+            None,
+            Some(&legacy_ifs),
+            |slot| {
+                legacy_lookups += 1;
+                if slot == 7 * 5 + 1 {
+                    Ok(Some(PktStat { packets: 42, bytes: 4200 }))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy_lookups, 160);
+        assert_eq!(legacy_res.len(), 1);
+        assert_eq!(legacy_res[0].ifindex, 39);
+        assert_eq!(legacy_res[0].bucket, 10);
+        assert_eq!(legacy_res[0].packets, 42);
+
+        // New 1280 layout: reads ONLY `5 * assigned + 5` slots (NEVER scans 1280!), maps overflow to `other`.
+        let mut assigned = BTreeMap::new();
+        assigned.insert(39u32, 0u32);
+        assigned.insert(71u32, 1u32); // same mod-32 residue as 39 (7), now zero aliasing!
+        let mut new_lookups = 0usize;
+        let new_res = decode_oif_array_stats(
+            OifLayout::AssignedArray256,
+            Some(&assigned),
+            None,
+            |slot| {
+                new_lookups += 1;
+                match slot {
+                    1 => Ok(Some(PktStat { packets: 100, bytes: 10_000 })),        // slot 0 bucket 1 (c10)
+                    7 => Ok(Some(PktStat { packets: 200, bytes: 20_000 })),        // slot 1 bucket 2 (c20)
+                    1279 => Ok(Some(PktStat { packets: 5, bytes: 500 })),          // slot 255 bucket 4 (other)
+                    _ => Ok(None),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(new_lookups, 2 * 5 + 5, "must read ONLY assigned slots + overflow");
+        assert_eq!(new_res.len(), 3);
+        assert_eq!((new_res[0].ifindex, new_res[0].bucket, new_res[0].packets), (39, 10, 100));
+        assert_eq!((new_res[1].ifindex, new_res[1].bucket, new_res[1].packets), (71, 20, 200));
+        assert_eq!(
+            (new_res[2].ifindex, new_res[2].bucket, new_res[2].packets),
+            (OIF_OVERFLOW_IFINDEX, 99, 5)
+        );
     }
 }

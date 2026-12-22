@@ -105,8 +105,10 @@ struct {
     __type(value, struct pkt_stat);
 } color_stats SEC(".maps");
 
-/* P0-7 / P1-4: Direct-mapped per-CPU OIF stats array (32 slots * 5 buckets = 160 entries).
- * Cuts 40-vCPU oif_stats memlock from ~181 KiB down to ~102 KiB (total TC maps ~231 KiB -> ~152 KiB).
+/* H18 (`v0.7.0` PR 7): 256-slot per-CPU OIF stats array (256 slots * 5 buckets = 1280 entries).
+ * Slots 0..=254 are assigned deterministically by userspace via `oif_slot_by_ifindex`
+ * (`BPF_F_RDONLY_PROG`); slot 255 is the overflow bucket exported as `iface="other"`.
+ * Eliminates the v0.6 32-slot modulo aliasing and program-side array write.
  * Bucket index mapping:
  *   0 = probe/LSA/S-BFD (UDP control plane)
  *   1 = Color 10
@@ -114,20 +116,24 @@ struct {
  *   3 = Color 30
  *   4 = other / unmarked (99)
  */
+#define TE_OIF_SLOTS         256u
+#define TE_OIF_OVERFLOW_SLOT 255u
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 160);
+    __uint(max_entries, 1280);
     __type(key, __u32);
     __type(value, struct pkt_stat);
 } oif_stats SEC(".maps");
 
-/* Maps slot (ifindex & 31) -> exact kernel ifindex so interfaces with ifindex >= 32 report accurately. */
+/* Program-read-only hash mapping kernel ifindex -> assigned slot in 0..=254 (populated by veerd). */
 struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 32);
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, TE_OIF_SLOTS);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
     __type(key, __u32);
     __type(value, __u32);
-} oif_slot_ifindex SEC(".maps");
+} oif_slot_by_ifindex SEC(".maps");
 
 static __always_inline __u32 color_to_slot(__u32 color) {
     if (color == 10)
@@ -163,16 +169,16 @@ static __always_inline __u32 bucket_to_idx(__u32 bucket) {
 }
 
 static __always_inline void bump_oif_stat(__u32 ifindex, __u32 bucket, __u32 len) {
-    __u32 idx_slot = ifindex & 31;
-    __u32 slot = (idx_slot * 5) + bucket_to_idx(bucket);
+    __u32 *mapped = bpf_map_lookup_elem(&oif_slot_by_ifindex, &ifindex);
+    __u32 idx_slot = TE_OIF_OVERFLOW_SLOT;
+    if (mapped && *mapped < TE_OIF_OVERFLOW_SLOT) {
+        idx_slot = *mapped;
+    }
+    __u32 slot = (idx_slot * 5u) + bucket_to_idx(bucket);
     struct pkt_stat *st = bpf_map_lookup_elem(&oif_stats, &slot);
     if (st) {
         st->packets += 1;
         st->bytes += len;
-    }
-    __u32 *cur_if = bpf_map_lookup_elem(&oif_slot_ifindex, &idx_slot);
-    if (cur_if && *cur_if != ifindex) {
-        *cur_if = ifindex;
     }
 }
 

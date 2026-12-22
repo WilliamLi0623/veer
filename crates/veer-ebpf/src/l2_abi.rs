@@ -13,6 +13,8 @@ pub const TE_L2_MAP_MAX_ENTRIES: u32 = 2048;
 pub const TE_L2_FLAG_VLAN_STRIP: u16 = 1 << 0;
 pub const TE_L2_FLAG_COUNTERS: u16 = 1 << 1;
 pub const TE_L2_FLAG_FLEX_CARRIER: u16 = 1 << 2;
+pub const TE_L2_FLAG_DROP: u16 = 1 << 3;
+pub const TE_L2_FLAG_REDIRECT_EGRESS: u16 = 1 << 4;
 
 /// Encapsulation outer header length (`Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]`).
 #[inline]
@@ -67,9 +69,38 @@ const _: () = assert!(offset_of!(TeL2PwV1, oif_ifindex) == 12);
 const _: () = assert!(offset_of!(TeL2PwV1, src6) == 16);
 const _: () = assert!(offset_of!(TeL2PwV1, segs) == 32);
 
+/// Per-CPU L2 pseudowire TCX counters (`struct te_l2_pw_stats_v1`, 32 B).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TeL2PwStatsV1 {
+    pub passed: u64,
+    pub dropped_max_frame: u64,
+    pub encap_err: u64,
+    pub gso_pkts: u64,
+}
+
+const _: () = assert!(size_of::<TeL2PwStatsV1>() == 32);
+const _: () = assert!(align_of::<TeL2PwStatsV1>() == 8);
+const _: () = assert!(offset_of!(TeL2PwStatsV1, passed) == 0);
+const _: () = assert!(offset_of!(TeL2PwStatsV1, dropped_max_frame) == 8);
+const _: () = assert!(offset_of!(TeL2PwStatsV1, encap_err) == 16);
+const _: () = assert!(offset_of!(TeL2PwStatsV1, gso_pkts) == 24);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l2_pw_stats_layout() {
+        assert_eq!(size_of::<TeL2PwStatsV1>(), 32);
+        assert_eq!(align_of::<TeL2PwStatsV1>(), 8);
+        assert_eq!(offset_of!(TeL2PwStatsV1, passed), 0);
+        assert_eq!(offset_of!(TeL2PwStatsV1, dropped_max_frame), 8);
+        assert_eq!(offset_of!(TeL2PwStatsV1, encap_err), 16);
+        assert_eq!(offset_of!(TeL2PwStatsV1, gso_pkts), 24);
+        assert_eq!(TE_L2_FLAG_DROP, 1 << 3);
+        assert_eq!(TE_L2_FLAG_REDIRECT_EGRESS, 1 << 4);
+    }
 
     #[test]
     fn l2_abi_v1_layout_and_hdr_lengths() {

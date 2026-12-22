@@ -74,6 +74,10 @@ contents:
     dst: "/usr/lib/veer/te_tc_classifier.bpf.o"
     file_info:
       mode: 0644
+  - src: "./ebpf/te_l2_pw.bpf.o"
+    dst: "/usr/lib/veer/te_l2_pw.bpf.o"
+    file_info:
+      mode: 0644
   - src: "./ebpf/te_end_bpf.bpf.o"
     dst: "/usr/lib/veer/te_end_bpf.bpf.o"
     file_info:

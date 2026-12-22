@@ -2,7 +2,7 @@
 
 This document freezes the BPF map key and value ABI shared between `veerd` (userspace control plane, [`crates/veer-ebpf/src/l2_abi.rs`](../crates/veer-ebpf/src/l2_abi.rs)) and the upcoming `v0.7.0` TCX ingress L2 pseudowire encapsulator (`ebpf/te_l2_pw.bpf.c`, [`ebpf/include/te_l2_abi_v1.h`](../ebpf/include/te_l2_abi_v1.h)).
 
-> **Status in `v0.6.0`:** ABI header and Rust structs are frozen and verified in CI (`eBPF Bytecode` C `_Static_assert`s and Rust `const` `size_of`/`offset_of!` assertions). No `te_l2_pw.bpf.o` program or BPF map is compiled or loaded in `v0.6.0`.
+> **Status in `v0.7.0`:** `ebpf/te_l2_pw.bpf.c` (`SEC("tcx/ingress")`, `SEC("license") = "MIT"`, zero GPL-only helpers) is built, packaged (`/usr/lib/veer/te_l2_pw.bpf.o`), attached via `scripts/ebpf/attach-l2pw.sh`, and verifier-checked in CI alongside `L2PwMap` and `read_l2_pw_stats` in `crates/veer-ebpf`. The key (`8 B`) and value (`80 B`) layouts below remain frozen and byte-compatible with `v0.6.0`; additive flag bits (`TE_L2_FLAG_DROP`, `TE_L2_FLAG_REDIRECT_EGRESS`) and per-CPU `struct te_l2_pw_stats_v1` (`32 B`) were added without changing existing offsets.
 
 ---
 
@@ -30,7 +30,7 @@ This document freezes the BPF map key and value ABI shared between `veerd` (user
 | Offset | Size | Field | Description |
 | :--- | :---: | :--- | :--- |
 | `0` | 4 B | `abi_version` (`__u32`) | Must equal `TE_L2_ABI_VERSION` (`1`, host endian) |
-| `4` | 2 B | `flags` (`__u16`) | Bit 0 `vlan_strip`, Bit 1 `counters`, Bit 2 `flex_carrier` (host endian) |
+| `4` | 2 B | `flags` (`__u16`) | Bit 0 `vlan_strip`, Bit 1 `counters`, Bit 2 `flex_carrier`, Bit 3 `drop` (`TC_ACT_SHOT`), Bit 4 `redirect_egress` (redirect `flags=0` instead of `BPF_F_INGRESS`) (host endian) |
 | `6` | 1 B | `n_segs` (`__u8`) | Number of NEXT-C-SID containers (`1..=3`) |
 | `7` | 1 B | `color` (`__u8`) | Steering TE Color (`10`, `20`, `30`) or Flex-Algo ID (`128..=255`) |
 | `8` | 2 B | `hdr_len` (`__u16`) | Constant `bpf_skb_change_head` / `bpf_skb_store_bytes` length (host endian): `54` (`n=1`), `78` (`n=2`), `94` (`n=3`) = `Eth 14 + IPv6 40 [+ reduced SRH 8 + 16*(n-1)]` |
