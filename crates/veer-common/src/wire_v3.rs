@@ -417,15 +417,18 @@ fn verify_p2p_mac_with_key(buf: &[u8], body_len: usize, trailer: &[u8], key: &[u
     diff == 0
 }
 
-/// Verifies a point-to-point `veer/v3` frame trying `{pq_cur, pq_prev, classic}` in strict order
-/// (`v0.7.0` Wave 2 PR 6). When `allow_classic` is `false` (latched off after the first PQ-verified
-/// frame from that peer), classical MACs are rejected until the latch resets on peer `boot_epoch`
-/// change or `degraded_zero`.
+/// Verifies a point-to-point `veer/v3` frame trying `{pq_cur, pq_prev, pq_pending, classic}` in
+/// strict order (`v0.7.0` Wave 2 PR 6 + Gate W2 P1-5). `pq_pending` covers the receive-only
+/// candidate key held by `min` between sending M3 and receiving M4 so a lost M4 drops zero p2p
+/// frames. When `allow_classic` is `false` (latched off after the first PQ-verified frame from
+/// that peer), classical MACs are rejected until the latch resets on peer `boot_epoch` change or
+/// `degraded_zero`.
 pub fn verify_v3_p2p_frame_keys<'a>(
     buf: &'a [u8],
     registry: &VerifiedRegistry,
     pq_cur: Option<&[u8; 32]>,
     pq_prev: Option<&[u8; 32]>,
+    pq_pending: Option<&[u8; 32]>,
     allow_classic: bool,
     counters: &mut IdentityVerifyCounters,
 ) -> Result<(V3Header, &'a [u8], PairMacKeyKind), WireError> {
@@ -460,6 +463,12 @@ pub fn verify_v3_p2p_frame_keys<'a>(
             return Ok((hdr, payload, PairMacKeyKind::PqPrev));
         }
     }
+    if let Some(k) = pq_pending {
+        if verify_p2p_mac_with_key(buf, body_len, trailer, k) {
+            counters.ok = counters.ok.saturating_add(1);
+            return Ok((hdr, payload, PairMacKeyKind::PqCur));
+        }
+    }
     if allow_classic && verify_p2p_mac_with_key(buf, body_len, trailer, &classic_key) {
         counters.ok = counters.ok.saturating_add(1);
         return Ok((hdr, payload, PairMacKeyKind::Classic));
@@ -475,7 +484,7 @@ pub fn verify_v3_p2p_frame<'a>(
     registry: &VerifiedRegistry,
     counters: &mut IdentityVerifyCounters,
 ) -> Result<(V3Header, &'a [u8]), WireError> {
-    verify_v3_p2p_frame_keys(buf, registry, None, None, true, counters).map(|(h, p, _)| (h, p))
+    verify_v3_p2p_frame_keys(buf, registry, None, None, None, true, counters).map(|(h, p, _)| (h, p))
 }
 
 /// Wraps an already-encoded v2 wire frame (types `1, 3..=9`) into a frozen `veer/v3` frame by

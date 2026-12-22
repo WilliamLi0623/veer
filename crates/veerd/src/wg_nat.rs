@@ -791,7 +791,10 @@ impl WgNatRuntime {
         kernel_handshake_age_s: Option<u32>,
         mono_s: u64,
     ) -> Option<(String, [u8; 32], SocketAddr)> {
-        if !cfg.wg_write_enabled || pkt.dst_node != cfg.probe.node_id {
+        if cfg.nat_role == NatRole::Disabled
+            || !cfg.wg_write_enabled
+            || pkt.dst_node != cfg.probe.node_id
+        {
             return None;
         }
         let my_pk = local_pubkey?;
@@ -1161,5 +1164,37 @@ mod tests {
         assert_eq!(ep4, Some("198.51.100.1:51900".parse().unwrap()));
         assert_eq!(c6, NatClassification::ConeEim);
         assert_eq!(ep6, Some("[2001:db8:1::1]:51901".parse().unwrap()));
+    }
+
+    /// Gate W2 P1-6: `nat_role = "disabled"` must block inbound PunchCoord endpoint writes
+    /// even when `wg_write_enabled = true` (as required for native `veer-pqk/1`).
+    #[test]
+    fn nat_role_disabled_blocks_inbound_punch_even_when_wg_write_enabled() {
+        let (mut cfg, peer_pk) = mk_cfg(true, NatRole::NatDynamic);
+        cfg.nat_role = NatRole::Disabled;
+        let local_pk = [0x44u8; 32];
+        let peer_pkh = wg_pubkey_hash16(&peer_pk);
+        let local_pkh = wg_pubkey_hash16(&local_pk);
+        let mut rt = WgNatRuntime::new(&cfg);
+        rt.accept_observe(&mk_obs(3, 1, "198.51.100.9", 51900, peer_pkh, 0xaa), 0);
+        rt.accept_observe(&mk_obs(4, 1, "198.51.100.9", 51900, peer_pkh, 0xbb), 0);
+        let punch = PunchCoordPacket {
+            origin: NodeId::new(1).unwrap(),
+            ttl: 4,
+            boot_epoch: 1,
+            seq: 1,
+            dst_node: NodeId::new(2).unwrap(),
+            initiator_ip: "198.51.100.9".parse().unwrap(),
+            initiator_port: 51900,
+            punch_id: 1,
+            window_ms: 2000,
+            initiator_pubkey_hash: peer_pkh,
+            target_pubkey_hash: local_pkh,
+        };
+        assert!(
+            rt.validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10)
+                .is_none(),
+            "nat_role=disabled must block inbound PunchCoord even when wg_write_enabled=true"
+        );
     }
 }

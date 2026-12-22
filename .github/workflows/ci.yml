@@ -139,6 +139,12 @@ jobs:
 
       - name: Build static musl binaries (x86_64)
         run: |
+          # Gate W2 P2-18: ml-kem must NEVER enter veerctl dependency graph (veerd only).
+          if cargo tree -p veerctl -i ml-kem >/dev/null 2>&1; then
+            echo "ERROR: ml-kem unexpectedly present in veerctl dependency tree!" >&2
+            cargo tree -p veerctl -i ml-kem >&2
+            exit 1
+          fi
           cargo build --release --locked --target x86_64-unknown-linux-musl \
             -p veerd -p veerctl
           for b in veerd veerctl; do

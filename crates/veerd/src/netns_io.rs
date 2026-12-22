@@ -196,16 +196,27 @@ pub(crate) fn open_pqk_sockets_in_netns(
                 None
             };
             let v6 = if need_v6 {
-                let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
-                    .map_err(|e| format!("pqk v6 socket failed: {e}"))?;
-                s.set_only_v6(true).map_err(|e| e.to_string())?;
-                s.set_reuse_address(true).map_err(|e| e.to_string())?;
-                s.set_nonblocking(true).map_err(|e| e.to_string())?;
-                s.bind(
-                    &SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, pq_port, 0, 0)).into(),
-                )
-                .map_err(|e| format!("pqk v6 bind(:{pq_port}) failed: {e}"))?;
-                Some(s.into())
+                let res_v6: Result<std::net::UdpSocket, String> = (|| {
+                    let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+                        .map_err(|e| format!("pqk v6 socket failed: {e}"))?;
+                    s.set_only_v6(true).map_err(|e| e.to_string())?;
+                    s.set_reuse_address(true).map_err(|e| e.to_string())?;
+                    s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                    s.bind(
+                        &SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, pq_port, 0, 0))
+                            .into(),
+                    )
+                    .map_err(|e| format!("pqk v6 bind(:{pq_port}) failed: {e}"))?;
+                    Ok(s.into())
+                })();
+                match res_v6 {
+                    Ok(sock) => Some(sock),
+                    Err(e) if v4.is_some() => {
+                        eprintln!("WARN veer-pqk/1 IPv6 socket unavailable (continuing on IPv4): {e}");
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             };

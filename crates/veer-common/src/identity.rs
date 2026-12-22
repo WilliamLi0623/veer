@@ -390,7 +390,13 @@ impl NodeIdentity {
         kdf_in[..32].copy_from_slice(shared.as_ref());
         kdf_in[32..34].copy_from_slice(&min_id.to_be_bytes());
         kdf_in[34..36].copy_from_slice(&max_id.to_be_bytes());
-        Ok(blake3::derive_key("veer/v3/pair-mac", &kdf_in))
+        let derived = blake3::derive_key("veer/v3/pair-mac", &kdf_in);
+        for b in &mut kdf_in {
+            // SAFETY: `b` points to valid owned stack memory.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(derived)
     }
 }
 
@@ -565,13 +571,29 @@ impl MeshRegistry {
 }
 
 /// Verified per-node entry in runtime `VerifiedRegistry`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Custom `Debug` implementation redacts `pair_mac_key` (Gate W2 P2-13).
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedNodeEntry {
     pub node_id: NodeId,
     pub ed25519_pk: [u8; 32],
     pub pair_mac_key: Option<[u8; 32]>,
     pub roles: Vec<String>,
     pub revoked: bool,
+}
+
+impl std::fmt::Debug for VerifiedNodeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedNodeEntry")
+            .field("node_id", &self.node_id)
+            .field("ed25519_pk", &encode_hex(&self.ed25519_pk))
+            .field(
+                "pair_mac_key",
+                &self.pair_mac_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("roles", &self.roles)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
 }
 
 /// Result of looking up a sender `node_id` in `VerifiedRegistry` BEFORE running crypto.

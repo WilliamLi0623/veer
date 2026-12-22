@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional, ab-smoke, ab-restore]
+        suite: [functional, pq, ab-smoke, ab-restore]
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +59,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables wireguard-tools ethtool babeld
 
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
-        run: bash ./scripts/ci/build-t2-binaries.sh ${{ matrix.suite == 'functional' && '--fault-inject' || '' }}
+        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (matrix.suite == 'functional' || matrix.suite == 'pq') && '--fault-inject' || '' }}
 
       - name: Run real-kernel integration & 6 fault-injection tests (Hosted Latest)
         if: matrix.suite == 'functional'
@@ -114,8 +114,13 @@ jobs:
           echo "=== [T2-11] Recovery: re-created interface, clock set back, black-holed primary (RC-1..RC-3) ==="
           sudo VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
 
-          echo "=== [T2-12] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-7) ==="
-          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+      - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
+        if: matrix.suite == 'pq'
+        run: |
+          set -euo pipefail
+          echo "=== [T2-12] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-8 + 120s rekey) ==="
+          sudo PQ_TEST_REAL_120S=1 \
+               VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
@@ -223,7 +228,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional, scale]
+        suite: [functional, pq, scale]
     steps:
       - uses: actions/checkout@v4
 
@@ -309,7 +314,7 @@ jobs:
           ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
 
       - name: Build veerd, veerctl (and fault-inject veerd)
-        run: bash ./scripts/ci/build-t2-binaries.sh ${{ matrix.suite == 'functional' && '--fault-inject' || '' }}
+        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (matrix.suite == 'functional' || matrix.suite == 'pq') && '--fault-inject' || '' }}
 
       - name: Boot Linux 6.12 LTS in virtme-ng and run T2 suite
         env:
@@ -384,9 +389,11 @@ jobs:
 
             echo "=== [6.12 T2-10] Recovery: re-created interface, clock set back, black-holed primary ==="
             VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
-
-            echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-7) ==="
-            VEERD_BIN="$PWD/target/ci-fast/veerd" \
+            ;;
+          pq)
+            echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-8 + 120s rekey) ==="
+            PQ_TEST_REAL_120S=1 \
+              VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
