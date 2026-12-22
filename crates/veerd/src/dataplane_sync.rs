@@ -203,39 +203,55 @@ pub(crate) fn compile_policy_route(
     Ok(route)
 }
 
+/// Installs fixed primary/backup S-BFD probe table routes and returns `(pri_ok, bk_ok)` (`Gate W1 P1-2`).
 pub(crate) fn sync_probe_tables(
     programmer: &mut NetnsRouteProgrammer,
     backend: &dyn veer_dataplane::DataplaneBackend,
     ctx: &BackendContext,
     p: &PolicyRuntime,
     nf_frozen: bool,
-) {
+) -> (bool, bool) {
     if nf_frozen || p.rule.objective != ObjectiveKind::DisjointPair || p.rule.fast_probe_dst.is_none() {
-        return;
+        return (true, true);
     }
+    let mut pri_ok = true;
+    let mut bk_ok = true;
     if let (Some(pt), Some(bt)) = (p.rule.primary_probe_table, p.rule.backup_probe_table) {
         if pt <= 255 || bt <= 255 {
-            return;
+            return (true, true);
         }
         if let Some(ref pri) = p.primary_slot_path {
-            if let Ok(pd) = compile_policy_route(
+            match compile_policy_route(
                 backend, ctx, &p.rule, pt, p.route_key.dst, p.route_key.prefix_len, pri,
             ) {
-                if let Err(e) = programmer.install_route(&pd) {
-                    eprintln!("WARN probe table {pt} install failed for '{}': {e}", p.rule.name);
+                Ok(pd) => {
+                    if let Err(e) = programmer.install_route(&pd) {
+                        eprintln!("WARN probe table {pt} install failed for '{}': {e}", p.rule.name);
+                        pri_ok = false;
+                    }
+                }
+                Err(_) => {
+                    pri_ok = false;
                 }
             }
         }
         if let Some(ref bk) = p.backup {
-            if let Ok(bd) = compile_policy_route(
+            match compile_policy_route(
                 backend, ctx, &p.rule, bt, p.route_key.dst, p.route_key.prefix_len, bk,
             ) {
-                if let Err(e) = programmer.install_route(&bd) {
-                    eprintln!("WARN probe table {bt} install failed for '{}': {e}", p.rule.name);
+                Ok(bd) => {
+                    if let Err(e) = programmer.install_route(&bd) {
+                        eprintln!("WARN probe table {bt} install failed for '{}': {e}", p.rule.name);
+                        bk_ok = false;
+                    }
+                }
+                Err(_) => {
+                    bk_ok = false;
                 }
             }
         }
     }
+    (pri_ok, bk_ok)
 }
 
 #[allow(clippy::too_many_arguments)]

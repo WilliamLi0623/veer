@@ -122,30 +122,74 @@ impl IdentityConfig {
     }
 }
 
-/// Reads the persisted anti-rollback registry generation floor (`W5 #6`).
-/// Returns `Ok(None)` when the state file does not yet exist (first `v0.7.0` run).
-pub fn read_persisted_registry_generation(path: &Path) -> Result<Option<u64>, String> {
+/// Persisted anti-rollback registry floor (`W5 #6` + Gate W1 P2-5).
+/// Stores generation plus optional BLAKE3 digest of canonical registry bytes so a restart cannot
+/// silently accept differing content at the same generation number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedRegistryState {
+    pub generation: u64,
+    pub canonical_hash: Option<[u8; 32]>,
+}
+
+/// Reads the persisted anti-rollback registry state (`W5 #6` + Gate W1 P2-5).
+/// Accepts both legacy single-integer files (`"<gen>\n"`) and hash-pinned files
+/// (`"<gen> <blake3_hex64>\n"`). Returns `Ok(None)` when the file does not yet exist.
+pub fn read_persisted_registry_state(path: &Path) -> Result<Option<PersistedRegistryState>, String> {
     if !path.exists() {
         return Ok(None);
     }
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("read registry state {}: {e}", path.display()))?;
     let trimmed = raw.trim();
-    let gen_val = trimmed.parse::<u64>().map_err(|e| {
+    let mut parts = trimmed.split_whitespace();
+    let gen_s = parts.next().ok_or_else(|| {
+        format!(
+            "corrupted registry generation in {} ('{}')",
+            path.display(),
+            trimmed
+        )
+    })?;
+    let gen_val = gen_s.parse::<u64>().map_err(|e| {
         format!(
             "corrupted registry generation in {} ('{}'): {e}",
             path.display(),
             trimmed
         )
     })?;
-    Ok(Some(gen_val))
+    let canonical_hash = match parts.next() {
+        Some(hex) => Some(parse_hex_32(hex).map_err(|e| {
+            format!(
+                "corrupted registry hash in {} ('{}'): {e}",
+                path.display(),
+                hex
+            )
+        })?),
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "corrupted registry state in {}: unexpected trailing fields",
+            path.display()
+        ));
+    }
+    Ok(Some(PersistedRegistryState {
+        generation: gen_val,
+        canonical_hash,
+    }))
 }
 
-/// Atomically persists the registry generation floor via sibling tmp file + `fsync` + `rename`
-/// (+ parent directory `fsync` on Unix, `W5 #6`).
-pub fn write_persisted_registry_generation_atomic(
+/// Reads the persisted anti-rollback registry generation floor (`W5 #6`).
+/// Returns `Ok(None)` when the state file does not yet exist (first `v0.7.0` run).
+pub fn read_persisted_registry_generation(path: &Path) -> Result<Option<u64>, String> {
+    Ok(read_persisted_registry_state(path)?.map(|s| s.generation))
+}
+
+/// Atomically persists the registry generation floor and optional canonical BLAKE3 hash via
+/// sibling tmp file + `fsync` + `rename` (+ parent directory `fsync` on Unix, `W5 #6` + P2-5).
+pub fn write_persisted_registry_state_atomic(
     path: &Path,
     generation: u64,
+    canonical_hash: Option<&[u8; 32]>,
 ) -> Result<(), String> {
     use std::io::Write;
     let parent = path
@@ -171,7 +215,10 @@ pub fn write_persisted_registry_generation_atomic(
             use std::os::unix::fs::PermissionsExt;
             let _ = f.set_permissions(std::fs::Permissions::from_mode(0o640));
         }
-        let body = format!("{generation}\n");
+        let body = match canonical_hash {
+            Some(h) => format!("{generation} {}\n", encode_hex(h)),
+            None => format!("{generation}\n"),
+        };
         f.write_all(body.as_bytes())
             .map_err(|e| format!("write tmp registry state {}: {e}", tmp_path.display()))?;
         f.sync_all()
@@ -192,6 +239,14 @@ pub fn write_persisted_registry_generation_atomic(
         }
     }
     Ok(())
+}
+
+/// Atomically persists the registry generation floor (`W5 #6`).
+pub fn write_persisted_registry_generation_atomic(
+    path: &Path,
+    generation: u64,
+) -> Result<(), String> {
+    write_persisted_registry_state_atomic(path, generation, None)
 }
 
 /// Parses a 64-character hex string into 32 bytes.
@@ -639,19 +694,20 @@ impl OriginVerifyLimiter {
     }
 }
 
-/// Per-ingress-peer verify damping (`W5 #5`).
+/// Per-`(ingress_peer, origin)` verify damping (`W5 #5` + Gate W1 P1-6).
 ///
-/// Tracks a bad-signature token bucket per direct adjacency (`burst = 8`, `refill = 0.2/s`).
-/// When a peer exhausts its bucket, relayed frames (`hdr.node_id != from_peer`) from that peer
-/// are damped for `30 s` BEFORE touching the origin verify budget or Ed25519 crypto, while
-/// own-origin frames (`hdr.node_id == from_peer`) still verify.
+/// Tracks a bad-signature token bucket per `(from_peer, origin)` pair (`burst = 8`, `refill = 0.2/s`,
+/// bounded to `max_entries = 2048`). When `(from_peer, origin)` exhausts its bucket, relayed frames
+/// (`hdr.node_id != from_peer`) for that `(from_peer, origin)` are damped for `30 s` BEFORE touching
+/// the origin verify budget or Ed25519 crypto, while own-origin frames (`hdr.node_id == from_peer`)
+/// and unrelated origins relayed by `from_peer` (e.g. during rolling key rotation) remain unaffected.
 #[derive(Debug, Clone)]
 pub struct IngressVerifyDamper {
     burst: u64,
     damp_duration_ns: i64,
-    max_peers: usize,
-    /// `from_peer -> (tokens_scaled_by_1e10, last_refill_raw_ns, damped_until_raw_ns)`
-    peers: BTreeMap<NodeId, (u128, i64, i64)>,
+    max_entries: usize,
+    /// `(from_peer, origin) -> (tokens_scaled_by_1e10, last_refill_raw_ns, damped_until_raw_ns)`
+    entries: BTreeMap<(NodeId, NodeId), (u128, i64, i64)>,
 }
 
 impl Default for IngressVerifyDamper {
@@ -665,40 +721,41 @@ impl IngressVerifyDamper {
     const SCALE: u128 = 10_000_000_000;
     const REFILL_PER_NS: u128 = 2; // 0.2 tokens/s = 2e9 / 1e9 ns
 
-    pub fn new(burst: u64, damp_duration_ns: i64, max_peers: usize) -> Self {
+    pub fn new(burst: u64, damp_duration_ns: i64, max_entries: usize) -> Self {
         Self {
             burst: burst.max(1),
             damp_duration_ns: damp_duration_ns.max(1_000_000_000),
-            max_peers: max_peers.max(16),
-            peers: BTreeMap::new(),
+            max_entries: max_entries.max(16),
+            entries: BTreeMap::new(),
         }
     }
 
-    /// Returns `true` iff relayed frames from `from_peer` are currently damped at `now_raw_ns`.
+    /// Returns `true` iff relayed frames for `origin` arriving via `from_peer` are damped at `now_raw_ns`.
     #[inline]
-    pub fn is_damped(&self, from_peer: NodeId, now_raw_ns: i64) -> bool {
-        self.peers
-            .get(&from_peer)
+    pub fn is_damped(&self, from_peer: NodeId, origin: NodeId, now_raw_ns: i64) -> bool {
+        self.entries
+            .get(&(from_peer, origin))
             .is_some_and(|&(_, _, until)| now_raw_ns < until)
     }
 
-    /// Records a bad-signature verification failure from `from_peer` at `now_raw_ns`.
-    /// Returns `true` if the bucket reached exhaustion and `from_peer` entered the 30 s damp window.
-    pub fn record_bad_sig(&mut self, from_peer: NodeId, now_raw_ns: i64) -> bool {
+    /// Records a bad-signature verification failure for `(from_peer, origin)` at `now_raw_ns`.
+    /// Returns `true` if the bucket reached exhaustion and entered the 30 s damp window.
+    pub fn record_bad_sig(&mut self, from_peer: NodeId, origin: NodeId, now_raw_ns: i64) -> bool {
+        let key = (from_peer, origin);
         let max_scaled = (self.burst as u128).saturating_mul(Self::SCALE);
-        if !self.peers.contains_key(&from_peer) && self.peers.len() >= self.max_peers {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
             if let Some(oldest) = self
-                .peers
+                .entries
                 .iter()
                 .min_by_key(|(_, &(_, ts, _))| ts)
                 .map(|(&k, _)| k)
             {
-                self.peers.remove(&oldest);
+                self.entries.remove(&oldest);
             }
         }
         let entry = self
-            .peers
-            .entry(from_peer)
+            .entries
+            .entry(key)
             .or_insert((max_scaled, now_raw_ns, i64::MIN));
         let dt_ns = now_raw_ns.saturating_sub(entry.1).max(0) as u128;
         let refill = dt_ns.saturating_mul(Self::REFILL_PER_NS);
@@ -718,9 +775,10 @@ impl IngressVerifyDamper {
         }
     }
 
-    /// Removes damping state for `peer` (used on registry revocation reload, W5 #6).
-    pub fn purge_peer(&mut self, peer: NodeId) {
-        self.peers.remove(&peer);
+    /// Removes all damping entries referencing `node` as either ingress peer or origin (W5 #6 + P1-5).
+    pub fn purge_peer(&mut self, node: NodeId) {
+        self.entries
+            .retain(|&(from_peer, origin), _| from_peer != node && origin != node);
     }
 }
 

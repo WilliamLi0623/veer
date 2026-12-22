@@ -348,7 +348,7 @@ where
         return V3FloodVerifyResult::Duplicate;
     }
     if let (Some(peer), Some(damper)) = (from_peer, ingress_damper.as_deref()) {
-        if hdr.node_id != peer && damper.is_damped(peer, now_raw_ns) {
+        if hdr.node_id != peer && damper.is_damped(peer, hdr.node_id, now_raw_ns) {
             counters.ingress_damped = counters.ingress_damped.saturating_add(1);
             return V3FloodVerifyResult::IngressDamped;
         }
@@ -380,7 +380,7 @@ where
     } else {
         counters.bad_sig = counters.bad_sig.saturating_add(1);
         if let (Some(peer), Some(damper)) = (from_peer, ingress_damper) {
-            damper.record_bad_sig(peer, now_raw_ns);
+            damper.record_bad_sig(peer, hdr.node_id, now_raw_ns);
         }
         V3FloodVerifyResult::BadSig
     }
@@ -1010,6 +1010,85 @@ mod tests {
                 t0 + 31_000_000_000,
                 |_| false,
             ),
+            V3FloodVerifyResult::Accepted { .. }
+        ));
+    }
+
+    /// Gate W1 P1-6: rolling key rotation skew on origin X relayed via honest neighbor R must
+    /// damp only `(R, X)` and NEVER damp unrelated origin Y relayed by R.
+    #[test]
+    fn registry_skew_does_not_damp_other_origins() {
+        let admin = NodeIdentity::from_seed([0xAA; 32]).unwrap();
+        let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
+        let id2 = NodeIdentity::from_seed([0x22; 32]).unwrap(); // honest relay R
+        let id3_old = NodeIdentity::from_seed([0x33; 32]).unwrap(); // origin X old key on N1
+        let id3_new = NodeIdentity::from_seed([0x34; 32]).unwrap(); // origin X rotated key on R
+        let id4 = NodeIdentity::from_seed([0x44; 32]).unwrap(); // unrelated origin Y
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: vec![
+                RegistryNodeRecord { node_id: 1, ed25519_pk: encode_hex(&id1.ed25519_pk()), roles: vec!["node".into()], revoked: false },
+                RegistryNodeRecord { node_id: 2, ed25519_pk: encode_hex(&id2.ed25519_pk()), roles: vec!["node".into()], revoked: false },
+                RegistryNodeRecord { node_id: 3, ed25519_pk: encode_hex(&id3_old.ed25519_pk()), roles: vec!["node".into()], revoked: false },
+                RegistryNodeRecord { node_id: 4, ed25519_pk: encode_hex(&id4.ed25519_pk()), roles: vec!["node".into()], revoked: false },
+            ],
+        };
+        reg.sign_with_admin([0xAA; 32]).unwrap();
+        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), n1, &id1).unwrap();
+        let mut lim = OriginVerifyLimiter::default();
+        let mut damper = IngressVerifyDamper::default();
+        let mut cnt = IdentityVerifyCounters::default();
+        let t0 = 10_000_000_000i64;
+
+        // Honest relay n2 forwards 20 frames signed with n3's rotated key before n1 reloads.
+        for seq in 1..=20u32 {
+            let f = encode_v3_flooded_frame(
+                V3Header {
+                    ttl: 4,
+                    msg_type: MsgType::EdgeLsa,
+                    ttl_init: 4,
+                    node_id: n3,
+                    caps16: CAP16_V3,
+                    boot_epoch: 10,
+                    seq,
+                    probe_interval_log2: 0,
+                    frag: 0,
+                    payload_len: 0,
+                },
+                b"rotated-x",
+                &id3_new,
+            )
+            .unwrap();
+            let _ = verify_v3_flooded_frame_from_peer(&f, n2, &vr1, &mut lim, &mut damper, &mut cnt, t0, |_| false);
+        }
+        assert!(damper.is_damped(n2, n3, t0), "(n2, n3) must be damped");
+        assert!(!damper.is_damped(n2, n4, t0), "(n2, n4) must NOT be damped");
+
+        // Unrelated urgent frame from origin n4 relayed through n2 still verifies immediately.
+        let urgent_y = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::EdgeLsa,
+                ttl_init: 4,
+                node_id: n4,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 1,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            b"urgent-link-down-y",
+            &id4,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_v3_flooded_frame_from_peer(&urgent_y, n2, &vr1, &mut lim, &mut damper, &mut cnt, t0, |_| false),
             V3FloodVerifyResult::Accepted { .. }
         ));
     }

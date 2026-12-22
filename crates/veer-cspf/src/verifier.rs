@@ -438,10 +438,73 @@ fn verify_flex_algo_k1_with_mode(
     };
 
     let n = table.participants.len();
-    let pre_dist = oracle_floyd_warshall(&table.participants, &table.edge_weights, None);
+    // Gate W1 P2-15: independently rebuild filtered edge weights (including two-way usability,
+    // affinity/SRLG/MTU pruning, and independent cycle-sum fallback check) from `input` + `fad`.
+    let oracle_build_edges = |use_rtt: bool| -> BTreeMap<(usize, usize), f64> {
+        let mut ew = BTreeMap::new();
+        for (&ek, meta) in &input.edges {
+            let (Some(&u), Some(&v)) = (table.node_idx.get(&ek.src), table.node_idx.get(&ek.dst))
+            else {
+                continue;
+            };
+            if u == v || !meta.passes_constraints(fad) {
+                continue;
+            }
+            let rev = EdgeKey::new(ek.dst, ek.src);
+            if !input.edges.get(&rev).is_some_and(|r| r.passes_constraints(fad)) {
+                continue;
+            }
+            let w = if use_rtt {
+                (meta.rtt_ms / 2.0).max(fad.cycle_epsilon_ms)
+            } else {
+                meta.additive_metric(fad.metric, fad.cycle_epsilon_ms)
+            };
+            if w.is_finite() {
+                ew.insert((u, v), w);
+            }
+        }
+        ew
+    };
+    let oracle_primary = oracle_build_edges(false);
+    // Independent Floyd-Warshall check for minimum directed cycle sum (< cycle_epsilon_ms => RTT fallback).
+    let mut fw_cyc = vec![vec![f64::INFINITY; n]; n];
+    for (&(u, v), &w) in &oracle_primary {
+        fw_cyc[u][v] = fw_cyc[u][v].min(w);
+    }
+    for k in 0..n {
+        for i in 0..n {
+            if !fw_cyc[i][k].is_finite() {
+                continue;
+            }
+            for j in 0..n {
+                if !fw_cyc[k][j].is_finite() {
+                    continue;
+                }
+                let cand = fw_cyc[i][k] + fw_cyc[k][j];
+                if cand < fw_cyc[i][j] {
+                    fw_cyc[i][j] = cand;
+                }
+            }
+        }
+    }
+    let oracle_min_cyc = (0..n).map(|i| fw_cyc[i][i]).fold(f64::INFINITY, f64::min);
+    let oracle_needs_rtt = oracle_min_cyc < fad.cycle_epsilon_ms - 1e-12;
+    let oracle_edges = if oracle_needs_rtt {
+        oracle_build_edges(true)
+    } else {
+        oracle_primary
+    };
+    let pre_dist = oracle_floyd_warshall(&table.participants, &oracle_edges, None);
 
-    // Check 1: Steady-state cost & loop freedom vs independent Floyd-Warshall oracle.
-    let mut steady_state_ok = true;
+    // Check 1: Steady-state cost, fallback agreement & loop freedom vs independent Floyd-Warshall oracle.
+    let mut steady_state_ok = table.used_rtt_fallback == oracle_needs_rtt
+        && oracle_edges.len() == table.edge_weights.len()
+        && oracle_edges.iter().all(|(k, &v)| {
+            table
+                .edge_weights
+                .get(k)
+                .is_some_and(|&tv| (tv - v).abs() <= ORACLE_EPS)
+        });
     for u in 0..n {
         for d in 0..n {
             let got = table.dist_idx(u, d);
@@ -451,7 +514,7 @@ fn verify_flex_algo_k1_with_mode(
             }
             if u != d && exp.is_finite() {
                 let got_nhs = table.next_hops[u][d].clone();
-                let exp_nhs = oracle_ecmp_next_hops(&table.participants, &table.edge_weights, &pre_dist, u, d, None);
+                let exp_nhs = oracle_ecmp_next_hops(&table.participants, &oracle_edges, &pre_dist, u, d, None);
                 if got_nhs != exp_nhs {
                     steady_state_ok = false;
                 }
@@ -491,6 +554,8 @@ fn verify_flex_algo_k1_with_mode(
                 let nh = table.participants[nh_i];
                 let repair = compute_tilfa_repair(&table, s, nh, d);
                 repairs_checked += 1;
+                let post_dist = oracle_floyd_warshall(&table.participants, &oracle_edges, Some(repair.failure));
+                let exp_post = post_dist[s_i][d_i];
                 match repair.status {
                     RepairStatus::DirectLfa => repairs_direct_lfa += 1,
                     RepairStatus::Protected => repairs_protected += 1,
@@ -499,11 +564,16 @@ fn verify_flex_algo_k1_with_mode(
                     }
                     RepairStatus::Unreachable => {
                         repairs_unreachable += 1;
+                        // Gate W1 P2-15: fail if oracle proves (s, d) is still reachable under failure.
+                        if exp_post.is_finite() {
+                            sim_failures.push(format!(
+                                "({s}->{nh}, dst={d}, {:?}): TI-LFA reported Unreachable but oracle post_dist={exp_post:.3}",
+                                repair.failure
+                            ));
+                        }
                         continue;
                     }
                 }
-                let post_dist = oracle_floyd_warshall(&table.participants, &table.edge_weights, Some(repair.failure));
-                let exp_post = post_dist[s_i][d_i];
                 if !exp_post.is_finite() {
                     sim_failures.push(format!("oracle says ({s},{d}) unreachable under {:?}", repair.failure));
                     continue;
@@ -515,10 +585,10 @@ fn verify_flex_algo_k1_with_mode(
                 let mut union_adj = vec![Vec::new(); n];
                 for (u, slot) in union_adj.iter_mut().enumerate() {
                     let mut set = BTreeSet::new();
-                    for v in oracle_ecmp_next_hops(&table.participants, &table.edge_weights, &pre_dist, u, d_i, Some(repair.failure)) {
+                    for v in oracle_ecmp_next_hops(&table.participants, &oracle_edges, &pre_dist, u, d_i, Some(repair.failure)) {
                         set.insert(v);
                     }
-                    for v in oracle_ecmp_next_hops(&table.participants, &table.edge_weights, &post_dist, u, d_i, Some(repair.failure)) {
+                    for v in oracle_ecmp_next_hops(&table.participants, &oracle_edges, &post_dist, u, d_i, Some(repair.failure)) {
                         set.insert(v);
                     }
                     slot.extend(set);

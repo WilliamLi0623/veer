@@ -731,6 +731,8 @@ mod tests {
             backup: None,
             pri_path_gen: 0,
             bk_path_gen: 0,
+            pri_probe_dirty: false,
+            bk_probe_dirty: false,
             using_backup: false,
             last_desired: None,
             last_summary: String::new(),

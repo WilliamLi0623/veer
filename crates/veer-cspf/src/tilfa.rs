@@ -542,33 +542,80 @@ pub fn compute_tilfa_repairs_for_plr(
 
     let mut out = Vec::with_capacity(table.participants.len().saturating_sub(1));
     for (primary_nh, dsts) in by_primary {
-        let node_fail = FailureTarget::Node {
-            failed: primary_nh,
-            plr,
-        };
-        let link_fail = FailureTarget::Link {
-            u: plr,
-            v: primary_nh,
-        };
-        let need_node_spt = dsts.iter().any(|&(_, d)| d != primary_nh);
-        let node_spt = need_node_spt.then(|| FailureSpt::compute(table, plr_i, node_fail));
-        let mut link_spt: Option<FailureSpt> = None;
+        out.extend(compute_tilfa_repairs_for_single_primary_nh(table, plr, plr_i, primary_nh, &dsts));
+    }
+    out
+}
 
-        for (dst_i, dst) in dsts {
-            let (failure, mode, path_opt) = if dst != primary_nh {
-                if let Some(p) = node_spt.as_ref().and_then(|s| s.extract_path(table, dst_i)) {
-                    (node_fail, "node", Some(p))
-                } else {
-                    let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
-                    (link_fail, "link-fallback", ls.extract_path(table, dst_i))
-                }
+/// Per-primary-next-hop failure repair batch plus elapsed computation time in milliseconds.
+pub type PlrFailureRepairGroup = (NodeId, Vec<(NodeId, NodeId, TiLfaRepair)>, f64);
+
+/// Computes all TI-LFA repairs for a single primary next-hop failure (`Gate W1 P2-16` per-failure timing).
+pub fn compute_tilfa_repairs_for_plr_per_failure(
+    table: &FlexAlgoTable,
+    plr: NodeId,
+) -> Vec<PlrFailureRepairGroup> {
+    let Some(&plr_i) = table.node_idx.get(&plr) else {
+        return Vec::new();
+    };
+    let mut by_primary: BTreeMap<NodeId, Vec<(usize, NodeId)>> = BTreeMap::new();
+    for (dst_i, &dst) in table.participants.iter().enumerate() {
+        if dst == plr {
+            continue;
+        }
+        let primary_nh = if let Some(nhs) = table.stored_next_hops_idx(plr_i, dst_i) {
+            nhs.first().map(|&nh_i| table.participants[nh_i])
+        } else {
+            table.ecmp_next_hops(plr, dst).into_iter().next()
+        };
+        if let Some(pnh) = primary_nh {
+            by_primary.entry(pnh).or_default().push((dst_i, dst));
+        }
+    }
+    let mut groups = Vec::with_capacity(by_primary.len());
+    for (primary_nh, dsts) in by_primary {
+        let t0 = std::time::Instant::now();
+        let reps = compute_tilfa_repairs_for_single_primary_nh(table, plr, plr_i, primary_nh, &dsts);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        groups.push((primary_nh, reps, ms));
+    }
+    groups
+}
+
+fn compute_tilfa_repairs_for_single_primary_nh(
+    table: &FlexAlgoTable,
+    plr: NodeId,
+    plr_i: usize,
+    primary_nh: NodeId,
+    dsts: &[(usize, NodeId)],
+) -> Vec<(NodeId, NodeId, TiLfaRepair)> {
+    let node_fail = FailureTarget::Node {
+        failed: primary_nh,
+        plr,
+    };
+    let link_fail = FailureTarget::Link {
+        u: plr,
+        v: primary_nh,
+    };
+    let need_node_spt = dsts.iter().any(|&(_, d)| d != primary_nh);
+    let node_spt = need_node_spt.then(|| FailureSpt::compute(table, plr_i, node_fail));
+    let mut link_spt: Option<FailureSpt> = None;
+
+    let mut out = Vec::with_capacity(dsts.len());
+    for &(dst_i, dst) in dsts {
+        let (failure, mode, path_opt) = if dst != primary_nh {
+            if let Some(p) = node_spt.as_ref().and_then(|s| s.extract_path(table, dst_i)) {
+                (node_fail, "node", Some(p))
             } else {
                 let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
-                (link_fail, "link", ls.extract_path(table, dst_i))
-            };
-            let rep = finalize_repair(table, plr, dst, failure, mode, path_opt);
-            out.push((primary_nh, dst, rep));
-        }
+                (link_fail, "link-fallback", ls.extract_path(table, dst_i))
+            }
+        } else {
+            let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
+            (link_fail, "link", ls.extract_path(table, dst_i))
+        };
+        let rep = finalize_repair(table, plr, dst, failure, mode, path_opt);
+        out.push((primary_nh, dst, rep));
     }
     out
 }

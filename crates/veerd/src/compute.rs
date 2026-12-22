@@ -20,6 +20,10 @@ pub(crate) struct PolicyRuntime {
     pub(crate) backup: Option<AbstractPath>,
     pub(crate) pri_path_gen: u64,
     pub(crate) bk_path_gen: u64,
+    /// Gate W1 P1-2: retry flag when `sync_probe_tables` fails so `path_gen` is only published
+    /// after kernel probe tables actually reflect the new slot hops.
+    pub(crate) pri_probe_dirty: bool,
+    pub(crate) bk_probe_dirty: bool,
     pub(crate) using_backup: bool,
     pub(crate) last_desired: Option<DesiredRoute>,
     pub(crate) last_summary: String,
@@ -386,16 +390,19 @@ pub(crate) fn build_cspf_graph(
     graph
 }
 
-/// PR 3b (R3): Stabilizes the Color 30 S-BFD backup slot against minor WAN jitter.
-/// Keeps `prev_bk_hops` while it remains valid in `graph` (meeting `req_mtu` and `max_loss`),
-/// is node- and link-disjoint from `pri_hops`, and is not beaten by `fresh_bk` by more than
-/// `max(hyst_abs_ms, prev_rtt_ms * hyst_rtt_pct)`.
+/// PR 3b (R3) + Gate W1 (P1-4, P2-2, P2-3): Stabilizes the Color 30 S-BFD backup slot against
+/// minor WAN jitter. Keeps `prev_bk_hops` while it remains valid in `graph` (within `max_hops`,
+/// meeting `req_mtu` and `max_loss`), is disjoint from `pri_hops` (node-disjoint when
+/// `node_disjoint` is true, always directed-edge-disjoint), and is not beaten by `fresh_bk` by
+/// more than `max(hyst_abs_ms, prev_rtt_ms * hyst_rtt_pct)` using matching `color10_cost()` units.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stabilize_backup_slot_path(
     graph: &TopologyGraph,
     pri_hops: &[NodeId],
     prev_bk_hops: Option<&[NodeId]>,
     fresh_bk: Option<AbstractPath>,
+    max_hops: usize,
+    node_disjoint: bool,
     req_mtu: u16,
     max_loss: f64,
     hyst_abs_ms: f64,
@@ -406,31 +413,28 @@ pub(crate) fn stabilize_backup_slot_path(
     };
     if prev_hops.len() < 2
         || pri_hops.len() < 2
+        || prev_hops.len().saturating_sub(1) > max_hops
         || prev_hops.first() != pri_hops.first()
         || prev_hops.last() != pri_hops.last()
     {
         return fresh_bk;
     }
-    // Disjointness check: no shared intermediate nodes and no shared directed edges.
-    let pri_inner = &pri_hops[1..pri_hops.len() - 1];
-    if prev_hops[1..prev_hops.len() - 1]
-        .iter()
-        .any(|h| pri_inner.contains(h))
-    {
-        return fresh_bk;
+    // Disjointness check: skip intermediate-node test when fresh pair is only edge-disjoint (P2-3).
+    if node_disjoint {
+        let pri_inner = &pri_hops[1..pri_hops.len() - 1];
+        if prev_hops[1..prev_hops.len() - 1]
+            .iter()
+            .any(|h| pri_inner.contains(h))
+        {
+            return fresh_bk;
+        }
     }
     for bw in prev_hops.windows(2) {
         if pri_hops.windows(2).any(|pw| pw[0] == bw[0] && pw[1] == bw[1]) {
             return fresh_bk;
         }
     }
-    // Validate every edge of `prev_hops` on the current graph (liveness, loss, MTU).
-    let mut cost_ms = 0.0f64;
-    let mut rtt_ms = 0.0f64;
-    let mut min_cap = f64::INFINITY;
-    let mut min_res = f64::INFINITY;
-    let mut min_mtu = u16::MAX;
-    let mut all_ver = true;
+    // Validate per-edge liveness, loss ratio, and hard MTU constraints on the current graph.
     for w in prev_hops.windows(2) {
         let Some(e) = graph.edges.get(&EdgeKey::new(w[0], w[1])) else {
             return fresh_bk;
@@ -442,23 +446,11 @@ pub(crate) fn stabilize_backup_slot_path(
         if req_mtu > 0 && eff_mtu < req_mtu {
             return fresh_bk;
         }
-        cost_ms += e.delay_ms;
-        rtt_ms += e.rtt_ms;
-        min_cap = min_cap.min(e.capacity_mbps);
-        min_res = min_res.min(e.residual_mbps);
-        min_mtu = min_mtu.min(eff_mtu);
-        if !e.mtu_verified {
-            all_ver = false;
-        }
     }
-    let prev_path = AbstractPath {
-        hops: prev_hops.to_vec(),
-        cost_ms,
-        path_rtt_ms: rtt_ms,
-        min_capacity_mbps: if min_cap.is_finite() { min_cap } else { 0.0 },
-        min_residual_mbps: if min_res.is_finite() { min_res } else { 0.0 },
-        min_verified_mtu: if min_mtu == u16::MAX { 1280 } else { min_mtu },
-        all_mtu_verified: all_ver,
+    // Gate W1 P1-4: use `graph.summarize_path()` so `prev_path.cost_ms` uses the exact same
+    // `color10_cost()` units (delay + jitter + loss penalty) as `fresh_bk.cost_ms`.
+    let Some(prev_path) = graph.summarize_path(prev_hops) else {
+        return fresh_bk;
     };
     match fresh_bk {
         None => Some(prev_path),
@@ -474,6 +466,26 @@ pub(crate) fn stabilize_backup_slot_path(
             }
         }
     }
+}
+
+/// Gate W1 P1-3: Aligns Color 30 S-BFD `(pri_slot, bk_slot)` with the currently active traffic path.
+/// When `!pri_failed` and active traffic sits on `bk_slot` (because hysteresis kept the old primary
+/// while CSPF flipped the pair by a small margin), swaps `(pri_slot, bk_slot)` so slot 0 monitors
+/// the live active path and slot 1 holds the hot failover target, leaving CSPF `cand` unchanged.
+pub(crate) fn align_color30_sbfd_slots(
+    pri_failed: bool,
+    active_hops: Option<&[NodeId]>,
+    pri_slot: Option<AbstractPath>,
+    bk_slot: Option<AbstractPath>,
+) -> (Option<AbstractPath>, Option<AbstractPath>) {
+    if !pri_failed {
+        if let (Some(act), Some(pri), Some(bk)) = (active_hops, &pri_slot, &bk_slot) {
+            if act == bk.hops.as_slice() && act != pri.hops.as_slice() {
+                return (bk_slot, pri_slot);
+            }
+        }
+    }
+    (pri_slot, bk_slot)
 }
 
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
@@ -541,22 +553,29 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         &pair.primary.hops,
                         prev_bk_hops.as_deref(),
                         pair.backup,
+                        *max_hops,
+                        pair.node_disjoint,
                         *req_mtu,
                         *max_loss,
                         req.hyst_abs_ms,
                         req.hyst_rtt_pct,
                     );
                     let deg = stable_bk.is_none();
-                    let pri_slot = Some(pair.primary.clone());
+                    let (pri_slot, bk_slot) = align_color30_sbfd_slots(
+                        pri_failed,
+                        active_hops.as_deref(),
+                        Some(pair.primary.clone()),
+                        stable_bk,
+                    );
                     if pri_failed {
                         (
-                            stable_bk.clone().or_else(|| Some(pair.primary.clone())),
+                            bk_slot.clone().or_else(|| Some(pair.primary.clone())),
                             pri_slot,
-                            stable_bk,
+                            bk_slot,
                             deg,
                         )
                     } else {
-                        (Some(pair.primary), pri_slot, stable_bk, deg)
+                        (Some(pair.primary), pri_slot, bk_slot, deg)
                     }
                 }
                 None => (None, None, None, true),
@@ -807,6 +826,8 @@ mod tests {
             backup: None,
             pri_path_gen: 0,
             bk_path_gen: 0,
+            pri_probe_dirty: false,
+            bk_probe_dirty: false,
             using_backup: true,
             last_desired: None,
             last_summary: String::new(),
@@ -1587,6 +1608,8 @@ mod tests {
             &pri,
             Some(&prev_bk),
             Some(fresh_small),
+            5,
+            true,
             0,
             0.02,
             3.0,
@@ -1610,6 +1633,8 @@ mod tests {
             &pri,
             Some(&prev_bk),
             Some(fresh_big),
+            5,
+            true,
             0,
             0.02,
             3.0,
@@ -1632,6 +1657,8 @@ mod tests {
                 min_verified_mtu: 1420,
                 all_mtu_verified: true,
             }),
+            5,
+            true,
             0,
             0.02,
             3.0,
@@ -1639,5 +1666,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replaced.hops, vec![n1, n4, n2]);
+
+        // Gate W1 P2-2: if max_hops drops below prev_bk hop count (2 > 1), MUST replace with fresh.
+        let replaced_hops = stabilize_backup_slot_path(
+            &g,
+            &pri,
+            Some(&prev_bk),
+            Some(AbstractPath {
+                hops: vec![n1, n2],
+                cost_ms: 50.0,
+                path_rtt_ms: 100.0,
+                min_capacity_mbps: 1000.0,
+                min_residual_mbps: 1000.0,
+                min_verified_mtu: 1420,
+                all_mtu_verified: true,
+            }),
+            1,
+            true,
+            0,
+            0.02,
+            3.0,
+            0.10,
+        )
+        .unwrap();
+        assert_eq!(replaced_hops.hops, vec![n1, n2]);
+    }
+
+    /// Gate W1 P1-4: lossy previous backup must be scored with `color10_cost()` (matching fresh),
+    /// so a 31 ms + 1.5% loss backup (cost 46 ms) switches to a clean 36 ms fresh backup.
+    #[test]
+    fn backup_slot_hysteresis_switches_away_from_lossy_previous() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        let mut g = TopologyGraph::default();
+        let add = |g: &mut TopologyGraph, a: NodeId, b: NodeId, d: f64, loss: f64| {
+            g.edges.insert(
+                EdgeKey::new(a, b),
+                veer_cspf::GraphEdge {
+                    delay_ms: d,
+                    rtt_ms: d * 2.0,
+                    jitter_ms: 0.0,
+                    loss_ratio: loss,
+                    capacity_mbps: 1000.0,
+                    residual_mbps: 1000.0,
+                    link_down: false,
+                    effective_mtu: 1420,
+                    mtu_verified: true,
+                },
+            );
+        };
+        add(&mut g, n1, n2, 10.0, 0.0);
+        add(&mut g, n1, n3, 15.5, 0.015);
+        add(&mut g, n3, n2, 15.5, 0.0);
+        add(&mut g, n1, n4, 18.0, 0.0);
+        add(&mut g, n4, n2, 18.0, 0.0);
+
+        let fresh = g.summarize_path(&[n1, n4, n2]).unwrap();
+        let out = stabilize_backup_slot_path(
+            &g,
+            &[n1, n2],
+            Some(&[n1, n3, n2]),
+            Some(fresh.clone()),
+            5,
+            true,
+            0,
+            0.02,
+            3.0,
+            0.10,
+        )
+        .unwrap();
+        assert_eq!(out.hops, fresh.hops, "clean 36 ms path must beat lossy 46 ms path");
+    }
+
+    /// Gate W1 P1-3: when active path sits on the backup slot (hysteresis held active while CSPF
+    /// swapped primary/backup by 1 ms), align_color30_sbfd_slots keeps slot 0 tracking active.
+    #[test]
+    fn color30_swaps_sbfd_slots_when_active_matches_backup() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let p1 = AbstractPath {
+            hops: vec![n1, n2],
+            cost_ms: 21.0,
+            path_rtt_ms: 42.0,
+            min_capacity_mbps: 1000.0,
+            min_residual_mbps: 1000.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        };
+        let p2 = AbstractPath {
+            hops: vec![n1, n3, n2],
+            cost_ms: 20.0,
+            path_rtt_ms: 40.0,
+            min_capacity_mbps: 1000.0,
+            min_residual_mbps: 1000.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        };
+        let (pri, bk) = align_color30_sbfd_slots(false, Some(&p1.hops), Some(p2.clone()), Some(p1.clone()));
+        assert_eq!(pri.unwrap().hops, p1.hops);
+        assert_eq!(bk.unwrap().hops, p2.hops);
+        let (pri_f, bk_f) = align_color30_sbfd_slots(true, Some(&p1.hops), Some(p2.clone()), Some(p1.clone()));
+        assert_eq!(pri_f.unwrap().hops, p2.hops);
+        assert_eq!(bk_f.unwrap().hops, p1.hops);
     }
 }

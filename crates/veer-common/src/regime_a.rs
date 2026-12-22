@@ -727,7 +727,8 @@ struct PendingAck {
 #[derive(Debug)]
 pub struct StructureDb {
     entries: BTreeMap<NodeId, StoredStructureLsa>,
-    highest_seen: BTreeMap<NodeId, (u64, u32)>,
+    /// `origin -> (boot_epoch, seq, last_seen_raw_ns)` (Gate W1 P1-5: aged out after expiry).
+    highest_seen: BTreeMap<NodeId, (u64, u32, i64)>,
     pending_acks: BTreeMap<(NodeId, NodeId), PendingAck>,
     /// Per-peer acknowledged version high-water marks `(peer_id, origin) -> (boot_epoch, seq)` (`W5 #2`).
     acked_hw: BTreeMap<(NodeId, NodeId), (u64, u32)>,
@@ -750,7 +751,7 @@ impl StructureDb {
     pub fn would_reject_stale_or_dup(&self, origin: NodeId, boot_epoch: u64, seq: u32) -> bool {
         self.highest_seen
             .get(&origin)
-            .is_some_and(|&(ep, sq)| (boot_epoch, seq) <= (ep, sq))
+            .is_some_and(|&(ep, sq, _)| (boot_epoch, seq) <= (ep, sq))
     }
 
     /// Accepts a verified `StructureLsa` (or updates local origin's entry), returning `true` iff
@@ -763,7 +764,11 @@ impl StructureDb {
     ) -> bool {
         let origin = packet.origin;
         let ver = (packet.boot_epoch, packet.seq);
-        if self.highest_seen.get(&origin).is_some_and(|&prev| ver <= prev) {
+        if self
+            .highest_seen
+            .get(&origin)
+            .is_some_and(|&(ep, sq, _)| ver <= (ep, sq))
+        {
             return false;
         }
         if !self.entries.contains_key(&origin) && self.entries.len() >= self.max_origins {
@@ -773,7 +778,8 @@ impl StructureDb {
             .map(|s| (s.saturating_mul(3) as i64).saturating_mul(1_000_000_000))
             .unwrap_or(0);
         let entry_ttl_ns = self.ttl_ns.max(adv_ttl_ns);
-        self.highest_seen.insert(origin, ver);
+        self.highest_seen
+            .insert(origin, (packet.boot_epoch, packet.seq, now_raw_ns));
         self.entries.insert(
             origin,
             StoredStructureLsa {
@@ -1091,6 +1097,10 @@ impl StructureDb {
     pub fn expire(&mut self, now_raw_ns: i64) {
         self.entries
             .retain(|_, st| now_raw_ns.saturating_sub(st.received_raw_ns) <= st.ttl_ns);
+        let ttl_ns = self.ttl_ns;
+        self.highest_seen.retain(|origin, &mut (_, _, last_ns)| {
+            self.entries.contains_key(origin) || now_raw_ns.saturating_sub(last_ns) <= ttl_ns
+        });
     }
 }
 

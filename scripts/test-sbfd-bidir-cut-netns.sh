@@ -24,6 +24,7 @@ VEERD_BIN="${VEERD_BIN:-./target/ci-fast/veerd}"
 VEERD_FI_BIN="${VEERD_FI_BIN:-./target-fi/ci-fast/veerd}"
 AB_PROBE_BIN="${AB_PROBE_BIN:-./target/ci-fast/veer-ab-probe}"
 VEERD_V06_BIN="${VEERD_V06_BIN:-}"
+REQUIRE_FI="${REQUIRE_FI:-0}"
 
 for b in "$VEERD_BIN" "$AB_PROBE_BIN"; do
   if [[ ! -x "$b" ]]; then
@@ -31,6 +32,10 @@ for b in "$VEERD_BIN" "$AB_PROBE_BIN"; do
     exit 1
   fi
 done
+if [[ "$REQUIRE_FI" == "1" && ! -x "$VEERD_FI_BIN" ]]; then
+  echo "ERROR: REQUIRE_FI=1 set but fault-inject binary missing at '$VEERD_FI_BIN'" >&2
+  exit 1
+fi
 
 TMP_DIR="$(mktemp -d /tmp/veer-sbfd-t2.XXXXXX)"
 PIDS=()
@@ -256,7 +261,7 @@ start_all() {
 }
 
 measure_bidir_cut_outage_ms() {
-  local tag="$1" d_ab="$2" d_ba="$3" pre_cut_hook="${4:-}"
+  local tag="$1" d_ab="$2" d_ba="$3" pre_cut_hook="${4:-}" post_cut_hook="${5:-}"
   local recv_csv="${TMP_DIR}/${tag}_recv.csv"
   local sent_csv="${TMP_DIR}/${tag}_sent.csv"
   ip netns exec "${NSS[1]}" ip vrf exec vrf-c10 \
@@ -276,6 +281,9 @@ measure_bidir_cut_outage_ms() {
   # Bidirectional blackhole on A-B while keeping carrier UP (no RTMGRP_LINK!)
   tc -n "${NSS[0]}" qdisc replace dev vab root netem delay "${d_ab}ms" loss 100%
   tc -n "${NSS[1]}" qdisc replace dev vba root netem delay "${d_ba}ms" loss 100%
+  if [[ -n "$post_cut_hook" ]]; then
+    eval "$post_cut_hook"
+  fi
   wait "$cpid" || true
   sleep 0.3
   kill -TERM "$spid" 2>/dev/null || true
@@ -390,6 +398,28 @@ if [[ -x "$VEERD_FI_BIN" ]]; then
     echo "FAIL S3-green: fo=${fo_s3g_a}/${fo_s3g_b} bd=${bd_s3g_a} rep=${rep_s3g_a} outage=${s3g_outage}ms" >&2
     exit 1
   }
+
+  echo "=== [S3b-late-arm] Real-kernel R2 check: backup reset 140ms after cut -> late_arm_a >= 1 ==="
+  build_topology 30 30 25 25 25 25 35 35 35 35
+  write_all_cfgs 20 200 1
+  rm -f "$RESET_A"
+  start_all "$VEERD_FI_BIN" "$VEERD_BIN" \
+    "VEER_FI_SBFD_RESET_BACKUP_FILE=${RESET_A}" \
+    ""
+  wait_sbfd_both_up 19401 "S3b-A"
+  wait_sbfd_both_up 19402 "S3b-B"
+  sleep 0.5
+  read -r s3b_outage s3b_after _ < <(measure_bidir_cut_outage_ms "s3b" 30 30 "" "sleep 0.14; touch '${RESET_A}'")
+  sleep 0.5
+  fo_s3b_a="$(metric_val 19401 'te_sbfd_failover_total{policy="c30"}')"
+  la_s3b_a="$(metric_val 19401 'te_sbfd_late_arm_failovers_total')"
+  bd_s3b_a="$(metric_val 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')"
+  rep_s3b_a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
+  echo "  S3b result: outage=${s3b_outage}ms fo_a=${fo_s3b_a} late_arm_a=${la_s3b_a} both_dead=${bd_s3b_a} replay_a=${rep_s3b_a} rx_after=${s3b_after}"
+  [[ "${fo_s3b_a:-0}" == "1" && "${la_s3b_a:-0}" -ge 1 && "${bd_s3b_a:-0}" == "0" && "${rep_s3b_a:-0}" == "0" && "${s3b_outage:-9999}" -le 550 ]] || {
+    echo "FAIL S3b-late-arm: fo=${fo_s3b_a} late_arm=${la_s3b_a} bd=${bd_s3b_a} rep=${rep_s3b_a} outage=${s3b_outage}ms" >&2
+    exit 1
+  }
 fi
 
 echo "=== [S4] Asymmetric: B's backup slot IS the direct link (B primary=[2,3,1]=40ms, backup=[2,1]=55ms) ==="
@@ -423,12 +453,13 @@ rep_s5a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S5 result: B multi_replies=${mr_s5b} A replay_drops=${rep_s5a}"
 [[ "${mr_s5b:-1}" == "0" && "${rep_s5a:-1}" == "0" ]] || { echo "FAIL S5" >&2; exit 1; }
 
-echo "=== [S7] Deleted B backup probe table (1032) -> A backup stays UP via SB1 legacy copy ==="
+echo "=== [S7] Deleted BOTH B marked probe tables (1031+1032) -> A backup stays UP solely via SB1 legacy copy ==="
 build_topology 30 30 25 25 25 25 35 35 35 35
 write_all_cfgs 20 200 1
 start_all "$VEERD_BIN" "$VEERD_BIN" "" ""
 wait_sbfd_both_up 19401 "S7-A"
 wait_sbfd_both_up 19402 "S7-B"
+ip -n "${NSS[1]}" route flush table 1031
 ip -n "${NSS[1]}" route flush table 1032
 sleep 1.5
 bu_s7="$(metric_val 19401 'te_sbfd_backup_up{policy="c30"}')"

@@ -1013,11 +1013,13 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
             + (flex_algos as f64) * c_flex_blind * (fa_wire_len as f64) * 8.0 / 15.0;
     }
 
-    // 6. S-BFD
+    // 6. S-BFD (Gate W1 P2-17: 1.2 probe factor + 1.6 multi-path reflector reply factor).
     let mut sbfd_wire_bps = 0.0;
     if sbfd_policies > 0 {
         let f_pps = 1000.0 / (sbfd_interval_ms as f64);
-        let pps = (sbfd_policies as f64) * f_pps * 1.2 * (opts.avg_hops + opts.reply_hops)
+        let pps = (sbfd_policies as f64)
+            * f_pps
+            * (1.2 * opts.avg_hops + 1.6 * opts.reply_hops)
             / (nodes as f64);
         let inner_bps = pps * (sbfd_inner_bytes(srv6_overhead) as f64) * 8.0;
         sbfd_wire_bps = pps * (sbfd_wire_bytes(srv6_overhead, u_ov) as f64) * 8.0;

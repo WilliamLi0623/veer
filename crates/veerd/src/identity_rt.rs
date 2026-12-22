@@ -13,10 +13,10 @@ use veer_common::{
     decrement_v3_ttl_in_place, default_ua_sid, encode_metric_refresh_hint,
     encode_structure_refresh_hint, encode_v3_csnp, encode_v3_metric_lsa,
     encode_v3_structure_ack, encode_v3_structure_lsa, parse_hex_32,
-    read_persisted_registry_generation, running_kernel_release,
+    read_persisted_registry_state, running_kernel_release,
     stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame_from_peer,
     verify_v3_p2p_frame, wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p,
-    write_persisted_registry_generation_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
+    write_persisted_registry_state_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
     EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry,
     MetricAdjEntry, MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache,
     OriginVerifyLimiter, Packet, StructureAckPacket, StructureAdjEntry, StructureDb,
@@ -52,6 +52,19 @@ pub(crate) struct RegistryReloadResult {
     pub(crate) changed: bool,
     pub(crate) generation: u64,
     pub(crate) newly_revoked: Vec<NodeId>,
+    pub(crate) key_rotated: Vec<NodeId>,
+}
+
+impl RegistryReloadResult {
+    pub(crate) fn purged_nodes(&self) -> Vec<NodeId> {
+        let mut out = self.newly_revoked.clone();
+        for &nid in &self.key_rotated {
+            if !out.contains(&nid) {
+                out.push(nid);
+            }
+        }
+        out
+    }
 }
 
 pub(crate) struct IdentityRuntime {
@@ -220,20 +233,31 @@ impl IdentityRuntime {
         let admin_pk = parse_hex_32(&ic.mesh_admin_pk)?;
         let node_id = NodeIdentity::load_seed_file(Path::new(&ic.node_key_path))?;
         let state_path = Path::new(&ic.registry_state_path);
-        let persisted_gen = read_persisted_registry_generation(state_path)?;
+        let persisted = read_persisted_registry_state(state_path)?;
         let mesh_reg = MeshRegistry::from_file(Path::new(&ic.registry_path))?;
         let verified = VerifiedRegistry::build(&mesh_reg, &admin_pk, cfg.probe.node_id, &node_id)?;
         let canonical = mesh_reg.canonical_bytes()?;
-        if let Some(floor) = persisted_gen {
-            if mesh_reg.generation < floor {
+        let canonical_hash = *blake3::hash(&canonical).as_bytes();
+        if let Some(st) = persisted {
+            if mesh_reg.generation < st.generation {
                 return Err(format!(
                     "registry generation {} is older than persisted anti-rollback floor {} at {} (see docs/runbook.md for recovery)",
-                    mesh_reg.generation, floor, ic.registry_state_path
+                    mesh_reg.generation, st.generation, ic.registry_state_path
                 ));
             }
+            if mesh_reg.generation == st.generation {
+                if let Some(prev_hash) = st.canonical_hash {
+                    if prev_hash != canonical_hash {
+                        return Err(format!(
+                            "registry generation {} matches persisted floor at {} but canonical content differs (bump generation)",
+                            mesh_reg.generation, ic.registry_state_path
+                        ));
+                    }
+                }
+            }
         }
-        if persisted_gen.is_none_or(|floor| mesh_reg.generation > floor) {
-            write_persisted_registry_generation_atomic(state_path, mesh_reg.generation)?;
+        if persisted.is_none_or(|st| mesh_reg.generation > st.generation || st.canonical_hash.is_none()) {
+            write_persisted_registry_state_atomic(state_path, mesh_reg.generation, Some(&canonical_hash))?;
         }
         let hold_s = cfg.probe.lsa_ttl_s.saturating_mul(3).max(1);
         let max_orig = cfg.probe.max_nodes.map(usize::from).unwrap_or(256).clamp(2, 1024);
@@ -307,6 +331,7 @@ impl IdentityRuntime {
                 changed: false,
                 generation: 0,
                 newly_revoked: Vec::new(),
+                key_rotated: Vec::new(),
             });
         }
         let (Some(admin_pk), Some(my_id_obj), Some(active_reg)) = (
@@ -341,8 +366,8 @@ impl IdentityRuntime {
         };
         let active_gen = active_reg.generation;
         let state_path = Path::new(&self.registry_state_path);
-        let persisted_gen = match read_persisted_registry_generation(state_path) {
-            Ok(g) => g,
+        let persisted_gen = match read_persisted_registry_state(state_path) {
+            Ok(st) => st.map(|s| s.generation),
             Err(e) => {
                 self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
                 return Err(e);
@@ -365,6 +390,7 @@ impl IdentityRuntime {
                     changed: false,
                     generation: active_gen,
                     newly_revoked: Vec::new(),
+                    key_rotated: Vec::new(),
                 });
             }
             self.registry_reloads_rollback_rejected =
@@ -375,8 +401,11 @@ impl IdentityRuntime {
             ));
         }
 
-        // Persist generation floor atomically BEFORE swapping live registry state.
-        if let Err(e) = write_persisted_registry_generation_atomic(state_path, mesh_reg.generation) {
+        let new_hash = *blake3::hash(&new_canonical).as_bytes();
+        // Persist generation floor + canonical hash atomically BEFORE swapping live registry state.
+        if let Err(e) =
+            write_persisted_registry_state_atomic(state_path, mesh_reg.generation, Some(&new_hash))
+        {
             self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
             return Err(e);
         }
@@ -400,7 +429,14 @@ impl IdentityRuntime {
                 }
             }
         }
+        // Gate W1 P1-5: purge replay/LSDB state for BOTH revoked AND key-rotated nodes so a
+        // compromised old key that flooded boot_epoch=u64::MAX cannot lock out its replacement key.
         let mut purge_set: Vec<NodeId> = newly_revoked.clone();
+        for &nid in &key_rotated {
+            if !purge_set.contains(&nid) {
+                purge_set.push(nid);
+            }
+        }
         for (&nid, entry) in new_verified.iter_nodes() {
             if entry.revoked && !purge_set.contains(&nid) {
                 purge_set.push(nid);
@@ -416,11 +452,6 @@ impl IdentityRuntime {
             self.last_targeted_csnp_ns.remove(nid);
             self.v3_flood_seen.retain(|&(_, o, _), _| o != *nid);
         }
-        for nid in &key_rotated {
-            self.verify_limiter.purge_origin(*nid);
-            self.ingress_damper.purge_peer(*nid);
-            self.csnp_hw.remove(nid);
-        }
         let new_gen = new_verified.generation;
         self.registry = Some(new_verified);
         self.active_registry_canonical = Some(new_canonical);
@@ -429,6 +460,7 @@ impl IdentityRuntime {
             changed: true,
             generation: new_gen,
             newly_revoked,
+            key_rotated,
         })
     }
 
@@ -1974,7 +2006,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 
         let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
         assert_eq!(rt.registry_generation(), 2);
-        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(2));
+        assert_eq!(veer_common::read_persisted_registry_generation(&state_path).unwrap(), Some(2));
         // Enforce without any legacy-v2 node is on v3 from the first frame and stays there while alone.
         assert_eq!(rt.active_epoch(), ActiveWireEpoch::V3);
         assert_eq!(rt.tick_e3_negotiation(&LsaDb::new(10), 1), None);
@@ -1997,7 +2029,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert!(r_up.changed);
         assert_eq!(r_up.generation, 3);
         assert_eq!(rt.registry_generation(), 3);
-        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(3));
+        assert_eq!(veer_common::read_persisted_registry_generation(&state_path).unwrap(), Some(3));
         assert_eq!(rt.registry_reloads_ok, 2);
 
         // 4) Rollback to generation=2 on SIGHUP is rejected; active registry stays at gen 3!
@@ -2108,7 +2140,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         rt.v3_seen.insert(n2, 10);
         rt.accept_csnp_seq(n2, 10, 5);
         rt.verify_limiter.allow(n2, 1_000_000_000);
-        rt.ingress_damper.record_bad_sig(n2, 1_000_000_000);
+        rt.ingress_damper.record_bad_sig(n2, n2, 1_000_000_000);
         assert!(rt.structure_db.get(n2).is_some());
 
         // Revoke n2 in generation 2 and reload!
@@ -2137,6 +2169,127 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         ));
         assert_eq!(rt.counters.revoked, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Gate W1 P1-5 & P2-5: key rotation purges StructureDb/highest_seen/v3_seen so a compromised
+    /// old key flooding boot_epoch=u64::MAX cannot lock out its rotated replacement, and startup
+    /// rejects same-generation differing canonical content via persisted BLAKE3 hash.
+    #[test]
+    fn reload_key_rotation_purges_replay_state_and_startup_checks_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "veer-rot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let seed1 = [0x11; 32];
+        let id1 = NodeIdentity::from_seed(seed1).unwrap();
+        let id2_old = NodeIdentity::from_seed([0x22; 32]).unwrap();
+        let id2_new = NodeIdentity::from_seed([0x23; 32]).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let key1_path = dir.join("node1.key");
+        let reg_path = dir.join("registry.toml");
+        let state_path = dir.join("registry.generation");
+        write_test_key(&key1_path, seed1);
+
+        let write_reg = |gen: u64, pk2: &[u8; 32]| {
+            let mut reg = MeshRegistry {
+                generation: gen,
+                admin_sig: String::new(),
+                nodes: vec![
+                    RegistryNodeRecord {
+                        node_id: 1,
+                        ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                        roles: vec!["node".into()],
+                        revoked: false,
+                    },
+                    RegistryNodeRecord {
+                        node_id: 2,
+                        ed25519_pk: encode_hex(pk2),
+                        roles: vec!["node".into()],
+                        revoked: false,
+                    },
+                ],
+            };
+            reg.sign_with_admin(admin_seed).unwrap();
+            std::fs::write(&reg_path, reg.to_toml_string().unwrap()).unwrap();
+        };
+        write_reg(1, &id2_old.ed25519_pk());
+
+        let mut cfg = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-rot"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        cfg.identity.mode = IdentityMode::Enforce;
+        cfg.identity.node_key_path = key1_path.to_string_lossy().into_owned();
+        cfg.identity.registry_path = reg_path.to_string_lossy().into_owned();
+        cfg.identity.registry_state_path = state_path.to_string_lossy().into_owned();
+        cfg.identity.mesh_admin_pk = encode_hex(&admin.ed25519_pk());
+
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        // Compromised old key floods boot_epoch = u64::MAX.
+        let poisoned = StructureLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: u64::MAX,
+            seq: u32::MAX,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: vec![],
+        };
+        let wire_poison = encode_v3_structure_lsa(&poisoned, &id2_old).unwrap();
+        assert!(rt.structure_db.accept(poisoned, wire_poison, 1_000_000_000));
+        rt.v3_seen.insert(n2, u64::MAX);
+
+        // Same generation with rotated key must be rejected on restart (P2-5 hash check).
+        write_reg(1, &id2_new.ed25519_pk());
+        assert!(IdentityRuntime::load_from_config(&cfg).is_err());
+
+        // Bumped generation 2 rotates n2's key and purges replay/StructureDb state (P1-5).
+        write_reg(2, &id2_new.ed25519_pk());
+        let res = rt.reload_registry().unwrap();
+        assert!(res.changed);
+        assert_eq!(res.key_rotated, vec![n2]);
+        assert_eq!(res.purged_nodes(), vec![n2]);
+        assert!(!rt.structure_db.would_reject_stale_or_dup(n2, 1, 1));
+        assert!(!rt.v3_seen.contains_key(&n2));
+
+        // Fresh StructureLsa signed by n2's rotated key with normal boot_epoch=1 is accepted!
+        let fresh = StructureLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: 1,
+            seq: 1,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: vec![],
+        };
+        let wire_fresh = encode_v3_structure_lsa(&fresh, &id2_new).unwrap();
+        let psk = [0x42; 32];
+        let mut kc = NodeKeyCache::new();
+        let lsa_db = LsaDb::new(10);
+        let flex_rt = FlexAlgoRuntime::new(&cfg);
+        let edge_tx_db = EdgeTransportDb::new(10);
+        let wg_nat = WgNatRuntime::new(&cfg);
+        assert!(matches!(
+            rt.decode_rx_frame(n2, &wire_fresh, 2_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureLsa(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

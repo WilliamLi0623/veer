@@ -101,7 +101,7 @@ jobs:
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
           echo "=== [T2-9] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
-          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+          sudo REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
                bash ./scripts/test-sbfd-bidir-cut-netns.sh
@@ -362,7 +362,7 @@ jobs:
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
             echo "=== [6.12 T2-8] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
-            VEERD_BIN="$PWD/target/ci-fast/veerd" \
+            REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
@@ -388,7 +388,7 @@ jobs:
           EOF
           chmod +x "$PWD/.t2-guest.sh"
           trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
-          timeout 600 vng --verbose \
+          timeout -k 15 600 vng --verbose \
             --run "/boot/vmlinuz-${KVER}" \
             --user root \
             --memory 2G \

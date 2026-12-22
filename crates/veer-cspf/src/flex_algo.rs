@@ -1381,14 +1381,15 @@ mod tests {
         let ring_pairs: Vec<(usize, usize)> = (0..1000).map(|i| (i, (i + 1) % 1000)).collect();
         let ring_in = mk_input(1000, ring_pairs);
         let me = NodeId::new(1).unwrap();
-        let t_ring = std::time::Instant::now();
         let ring_tbl = compute_flex_algo_table_for_node_with_mode(&fad, &ring_in, Some(me), true)
             .expect("ring table");
-        let ring_repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&ring_tbl, me);
-        let ring_total_ms = t_ring.elapsed().as_secs_f64() * 1000.0;
-        let ring_deg = ring_tbl.adj[ring_tbl.node_idx[&me]].len().max(1) as f64;
-        let ring_per_fail_ms = ring_total_ms / ring_deg;
-        assert_eq!(ring_repairs.len(), 999);
+        let ring_groups = crate::tilfa::compute_tilfa_repairs_for_plr_per_failure(&ring_tbl, me);
+        let ring_count: usize = ring_groups.iter().map(|(_, r, _)| r.len()).sum();
+        let ring_max_fail_ms = ring_groups
+            .iter()
+            .map(|(_, _, ms)| *ms)
+            .fold(0.0f64, f64::max);
+        assert_eq!(ring_count, 999);
 
         // 2) Adversarial 32x32 grid (N = 1024, high ECMP + multi-hop P/Q intersection).
         let mut grid_pairs = Vec::new();
@@ -1404,31 +1405,32 @@ mod tests {
             }
         }
         let grid_in = mk_input(1024, grid_pairs);
-        // Center node (16, 16) has degree 4 -> 4 link/node failures.
+        // Center node (16, 16) has degree 4 -> 4 independent link/node failures.
         let center = NodeId::new((16 * 32 + 16 + 1) as u16).unwrap();
-        let t_grid = std::time::Instant::now();
         let grid_tbl = compute_flex_algo_table_for_node_with_mode(&fad, &grid_in, Some(center), true)
             .expect("grid table");
-        let grid_repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&grid_tbl, center);
-        let grid_total_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
-        let grid_deg = grid_tbl.adj[grid_tbl.node_idx[&center]].len().max(1) as f64;
-        let grid_per_fail_ms = grid_total_ms / grid_deg;
-        assert_eq!(grid_repairs.len(), 1023);
+        let grid_groups = crate::tilfa::compute_tilfa_repairs_for_plr_per_failure(&grid_tbl, center);
+        let grid_count: usize = grid_groups.iter().map(|(_, r, _)| r.len()).sum();
+        let grid_max_fail_ms = grid_groups
+            .iter()
+            .map(|(_, _, ms)| *ms)
+            .fold(0.0f64, f64::max);
+        assert_eq!(grid_count, 1023);
 
         eprintln!(
-            "BENCH spt_dag_adversarial_ring_grid: ring={ring_total_ms:.2} ms ({ring_per_fail_ms:.2} ms/fail, heap={} B), grid={grid_total_ms:.2} ms ({grid_per_fail_ms:.2} ms/fail, heap={} B)",
+            "BENCH spt_dag_adversarial_ring_grid: ring max_single_fail={ring_max_fail_ms:.2} ms (heap={} B), grid max_single_fail={grid_max_fail_ms:.2} ms (heap={} B)",
             ring_tbl.heap_bytes_estimate(),
             grid_tbl.heap_bytes_estimate(),
         );
         #[cfg(not(debug_assertions))]
         {
             assert!(
-                ring_per_fail_ms <= 50.0,
-                "N=1000 ring per-failure repair took {ring_per_fail_ms:.2} ms > 50 ms budget"
+                ring_max_fail_ms <= 50.0,
+                "N=1000 ring worst single-failure repair took {ring_max_fail_ms:.2} ms > 50 ms budget"
             );
             assert!(
-                grid_per_fail_ms <= 50.0,
-                "32x32 grid per-failure repair took {grid_per_fail_ms:.2} ms > 50 ms budget"
+                grid_max_fail_ms <= 50.0,
+                "32x32 grid worst single-failure repair took {grid_max_fail_ms:.2} ms > 50 ms budget"
             );
         }
     }

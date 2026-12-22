@@ -205,28 +205,54 @@ impl ReflMultiLimiter {
 }
 
 /// Pure, virtual-clock-testable S-BFD session state machine (Mythos M1/M2/M3 + PR 3b R1/R2/R3).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SbfdSlotState {
     pub rx_count: u64,
     pub last_rx_ns: u64,
     pub last_seq: u64,
+    /// Transmit timestamp (`tx_mono_raw_ns`) of `last_seq` for strict out-of-order validation.
+    last_tx_ns: i64,
+    /// 64-bit sliding anti-replay bitmap anchored at `last_seq` (bit 0 = `last_seq`, bit `d` = `last_seq - d`).
+    seen_bitmap: u64,
     /// Highest probe sequence already sent when this slot last changed path (0 if never reset
     /// with a monotonic sequence floor). Replies with `seq <= reset_prev_seq` and
     /// `tx_mono_raw_ns <= reset_ns` are pre-change in-flight probes from the old path: they must
     /// neither falsely arm the new path nor increment `replay_drops` on out-of-order arrival.
     reset_prev_seq: u64,
     reset_ns: u64,
-    /// Small 8-slot ring of `(seq, tx_mono_raw_ns, copies_seen)` for pre-reset in-flight drain.
-    pre_reset_copies: [(u64, i64, u8); 8],
+    /// 32-slot ring of `(seq, tx_mono_raw_ns, copies_seen)` for pre-reset in-flight drain
+    /// (covers up to 640 ms of in-flight probes at 20 ms cadence).
+    pre_reset_copies: [(u64, i64, u8); 32],
     pre_reset_copies_head: u8,
-    /// Small 8-slot ring of `(seq, tx_mono_raw_ns, dup_copies_seen)` for slot-1 multi-path
-    /// duplicate suppression even when a slower return leg for `seq - 1` arrives after the
-    /// faster leg for `seq` during R3 fast re-arm (`PR 3b` R1).
-    recent_copies: [(u64, i64, u8); 8],
+    /// 64-slot ring of `(seq, tx_mono_raw_ns, dup_copies_seen)` for slot-1 multi-path
+    /// duplicate suppression even across wide WAN RTT spreads (up to 1,280 ms at 20 ms cadence)
+    /// during R3 fast re-arm (`PR 3b` R1 + Gate W1 S4 fix).
+    recent_copies: [(u64, i64, u8); 64],
     recent_copies_head: u8,
     pub rtt_ms: f64,
     pub replay_drops: u64,
     pub stale_drops: u64,
+}
+
+impl Default for SbfdSlotState {
+    fn default() -> Self {
+        Self {
+            rx_count: 0,
+            last_rx_ns: 0,
+            last_seq: 0,
+            last_tx_ns: 0,
+            seen_bitmap: 0,
+            reset_prev_seq: 0,
+            reset_ns: 0,
+            pre_reset_copies: [(0, 0, 0); 32],
+            pre_reset_copies_head: 0,
+            recent_copies: [(0, 0, 0); 64],
+            recent_copies_head: 0,
+            rtt_ms: 0.0,
+            replay_drops: 0,
+            stale_drops: 0,
+        }
+    }
 }
 
 impl SbfdSlotState {
@@ -234,11 +260,13 @@ impl SbfdSlotState {
         self.rx_count = 0;
         self.last_rx_ns = 0;
         self.last_seq = prev_sent_seq;
+        self.last_tx_ns = 0;
+        self.seen_bitmap = 0;
         self.reset_prev_seq = prev_sent_seq;
         self.reset_ns = now_ns;
-        self.pre_reset_copies = [(0, 0, 0); 8];
+        self.pre_reset_copies = [(0, 0, 0); 32];
         self.pre_reset_copies_head = 0;
-        self.recent_copies = [(0, 0, 0); 8];
+        self.recent_copies = [(0, 0, 0); 64];
         self.recent_copies_head = 0;
         self.rtt_ms = 0.0;
     }
@@ -358,7 +386,7 @@ impl SbfdSessionState {
                         return false;
                     }
                 } else {
-                    let idx = (slot.pre_reset_copies_head as usize) & 7;
+                    let idx = (slot.pre_reset_copies_head as usize) & 31;
                     slot.pre_reset_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 1);
                     slot.pre_reset_copies_head = slot.pre_reset_copies_head.wrapping_add(1);
                     return false;
@@ -383,6 +411,27 @@ impl SbfdSessionState {
             }
         }
         if pkt.seq <= slot.last_seq {
+            let delta = slot.last_seq - pkt.seq;
+            if pkt.seq > slot.reset_prev_seq
+                && delta > 0
+                && delta < 64
+                && (slot.seen_bitmap & (1u64 << delta)) == 0
+                && pkt.tx_mono_raw_ns > 0
+                && pkt.tx_mono_raw_ns < slot.last_tx_ns
+            {
+                let tx = pkt.tx_mono_raw_ns as u64;
+                if tx > now_ns || now_ns.saturating_sub(tx) > SBFD_MAX_FRESHNESS_NS {
+                    slot.stale_drops += 1;
+                    return false;
+                }
+                slot.seen_bitmap |= 1u64 << delta;
+                if is_bk {
+                    let idx = (slot.recent_copies_head as usize) & 63;
+                    slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
+                    slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
+                }
+                return false;
+            }
             slot.replay_drops += 1;
             return false;
         }
@@ -395,9 +444,16 @@ impl SbfdSessionState {
             slot.stale_drops += 1;
             return false;
         }
+        let advance = pkt.seq.saturating_sub(slot.last_seq);
+        slot.seen_bitmap = if slot.last_seq == 0 || advance >= 64 {
+            1u64
+        } else {
+            (slot.seen_bitmap << advance) | 1u64
+        };
         slot.last_seq = pkt.seq;
+        slot.last_tx_ns = pkt.tx_mono_raw_ns;
         if is_bk {
-            let idx = (slot.recent_copies_head as usize) & 7;
+            let idx = (slot.recent_copies_head as usize) & 63;
             slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
             slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
         }
@@ -408,11 +464,14 @@ impl SbfdSessionState {
         if pkt.path_slot == 0 {
             self.pri_dead_since_ns = None;
             self.pri_dead_bk_was_unarmed = false;
-        }
-        match pkt.return_leg {
-            SBFD_LEG_PRIMARY => self.reply_first_leg_primary += 1,
-            SBFD_LEG_BACKUP => self.reply_first_leg_backup += 1,
-            _ => self.reply_first_leg_legacy += 1,
+        } else {
+            // Gate W1 P2-13: track first-arriving return leg on backup slot (slot 1) only so
+            // 5x-higher slot-0 legacy traffic does not skew the multi-path leg ratio.
+            match pkt.return_leg {
+                SBFD_LEG_PRIMARY => self.reply_first_leg_primary += 1,
+                SBFD_LEG_BACKUP => self.reply_first_leg_backup += 1,
+                _ => self.reply_first_leg_legacy += 1,
+            }
         }
         true
     }
@@ -796,7 +855,17 @@ pub fn send_sbfd_batch_marked(
     let mut off = 0usize;
     let mut last_err: Option<std::io::Error> = None;
     while off < n {
-        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr().add(off), (n - off) as u32, 0) };
+        // Gate W1 P2-11: invoke SYS_sendmmsg directly so 64-bit musl issues a true single syscall
+        // instead of its userspace sendmsg() compatibility loop.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sendmmsg,
+                fd,
+                msgs.as_mut_ptr().add(off),
+                (n - off) as libc::c_uint,
+                0 as libc::c_int,
+            )
+        };
         if rc > 0 {
             let sent = rc as usize;
             total_sent += sent;
@@ -955,14 +1024,25 @@ pub fn send_sbfd_reflector_replies(
     let mut saw_eperm = false;
     let mut off = 0usize;
     while off < n {
-        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr().add(off), (n - off) as u32, 0) };
+        // Gate W1 P2-11: invoke SYS_sendmmsg directly so 64-bit musl issues a true single syscall.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sendmmsg,
+                fd,
+                msgs.as_mut_ptr().add(off),
+                (n - off) as libc::c_uint,
+                0 as libc::c_int,
+            )
+        };
         if rc > 0 {
             let sent = rc as usize;
             total_sent += sent;
             off += sent;
         } else {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EPERM) {
+            // Gate W1 P2-1: only latch SO_MARK off when a marked copy (index >= 1) hits EPERM,
+            // never when unmarked legacy copy 0 fails (e.g. local firewall rule).
+            if off >= 1 && replies[off].1.is_some() && err.raw_os_error() == Some(libc::EPERM) {
                 saw_eperm = true;
             }
             off += 1;
@@ -1283,8 +1363,35 @@ mod tests {
         }
         // Both primary (60ms) and backup (300ms) have expired at 2000ms.
         assert!(!sm.should_failover(2000 * ms, 60 * ms, 300 * ms));
-        // Deadline is in the past; caller suppresses re-arming with last_eval_deadline_ns.
+        // Deadline is in the past; next_wake_ns suppresses spinning once pri_dead_since_ns is latched.
         assert_eq!(sm.next_failover_deadline_ns(60 * ms), Some(1170 * ms + 1));
+    }
+
+    /// Gate W1 P1-1: after `pri_dead_since_ns` is latched and the bounded late-arm window closes,
+    /// `eval_failover_and_latch` latches the expired deadline so `next_eval_wake_ns` returns `None`.
+    #[test]
+    fn sbfd_wake_does_not_spin_after_late_arm_window_closes() {
+        let ms = 1_000_000u64;
+        let pri_to = 200 * ms;
+        let bk_to = 600 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(
+                &mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1040 + seq * 20) * ms,
+            ));
+        }
+        let mut last_eval = 0u64;
+        assert_eq!(sm.eval_failover_and_latch(1320 * ms, pri_to, bk_to, &mut last_eval), None);
+        assert_eq!(
+            sm.next_eval_wake_ns(1400 * ms, pri_to, bk_to, last_eval, 0, 0),
+            Some(1405 * ms)
+        );
+        assert_eq!(sm.eval_failover_and_latch(2000 * ms, pri_to, bk_to, &mut last_eval), None);
+        assert_eq!(
+            sm.next_eval_wake_ns(2000 * ms, pri_to, bk_to, last_eval, 0, 0),
+            None
+        );
     }
 
     #[test]
@@ -1384,6 +1491,8 @@ mod tests {
             seq,
             tx_mono_raw_ns: tx,
         };
+        // Establish seq 9 first so replaying seq 9 after seq 10 is a true replay (not first-time reordering).
+        assert!(sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 9, 480 * ms as i64), 520 * ms));
         assert!(sm.on_reply(&mk_leg(SBFD_LEG_BACKUP, 10, 500 * ms as i64), 560 * ms));
         assert_eq!(sm.reply_first_leg_backup, 1);
         assert_eq!(sm.bk.replay_drops, 0);
@@ -1392,7 +1501,7 @@ mod tests {
         assert_eq!(sm.bk.replay_drops, 0);
         assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 10, 500 * ms as i64), 575 * ms));
         assert_eq!(sm.bk.replay_drops, 1);
-        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 9, 480 * ms as i64), 580 * ms));
+        assert!(!sm.on_reply(&mk_leg(SBFD_LEG_LEGACY, 9, 490 * ms as i64), 580 * ms));
         assert_eq!(sm.bk.replay_drops, 2);
 
         // Out-of-order slower-leg copy for seq 11 arriving AFTER faster-leg seq 12 -> 0 replay_drops!
@@ -1557,5 +1666,36 @@ mod tests {
         let wake = sm.next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0).expect("deadline re-armed");
         assert_eq!(wake, 7210 * ms + 1);
         assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), Some(false));
+    }
+
+    /// Remote return-path speedup can cause earlier-sent probes to arrive 1-2 packets after a
+    /// newer probe without any local path_gen change; 64-bit sliding bitmap + `tx < last_tx_ns`
+    /// accepts first-time late arrival with 0 `replay_drops` while rejecting any replay of it.
+    #[test]
+    fn sbfd_remote_return_speedup_reordering_not_counted_as_replay() {
+        let ms = 1_000_000u64;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 12, 1240 * ms as i64), 1280 * ms));
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 10, 1200 * ms as i64), 1285 * ms));
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 11, 1220 * ms as i64), 1290 * ms));
+        assert_eq!(sm.pri.replay_drops, 0);
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 10, 1200 * ms as i64), 1295 * ms));
+        assert_eq!(sm.pri.replay_drops, 1);
+
+        // Wide WAN RTT spread during R3 fast re-arm: 12 slot-1 fast-leg replies arrive before
+        // slow-leg copy 2 of the first seq returns -> 64-slot recent_copies dedupes with 0 replays!
+        let mut sm2 = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        for seq in 196..=207u64 {
+            let tx = (2000 + (seq - 196) * 20) as i64 * ms as i64;
+            let rx = (2120 + (seq - 196) * 20) * ms;
+            assert!(sm2.on_reply(&mk_reply(2, 1, 1, seq, tx), rx));
+        }
+        let mut slow196 = mk_reply(2, 1, 1, 196, 2000 * ms as i64);
+        slow196.return_leg = SBFD_LEG_BACKUP;
+        let mut slow197 = mk_reply(2, 1, 1, 197, 2020 * ms as i64);
+        slow197.return_leg = SBFD_LEG_BACKUP;
+        assert!(!sm2.on_reply(&slow196, 2360 * ms));
+        assert!(!sm2.on_reply(&slow197, 2380 * ms));
+        assert_eq!(sm2.bk.replay_drops, 0);
     }
 }

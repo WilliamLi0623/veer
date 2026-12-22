@@ -120,6 +120,9 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
 
@@ -216,16 +219,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bloat-base
-          art_id="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=bloat-x86_64&per_page=20" \
+          art_id="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=bloat-x86_64&per_page=100" \
             --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .id' 2>/dev/null | head -n 1 || true)"
           if [[ -z "$art_id" ]]; then
-            echo "No main bloat-x86_64 baseline artifact yet; skipping diff."
+            echo "::warning::No unexpired main bloat-x86_64 baseline artifact found; skipping bloat trend diff."
             exit 0
           fi
-          gh api "repos/${{ github.repository }}/actions/artifacts/${art_id}/zip" > bloat-base/base.zip || exit 0
-          unzip -q -o bloat-base/base.zip -d bloat-base || exit 0
+          if ! gh api "repos/${{ github.repository }}/actions/artifacts/${art_id}/zip" > bloat-base/base.zip; then
+            echo "::warning::Failed to download main bloat-x86_64 baseline artifact ${art_id}; skipping bloat trend diff."
+            exit 0
+          fi
+          if ! unzip -q -o bloat-base/base.zip -d bloat-base; then
+            echo "::warning::Failed to unzip main bloat-x86_64 baseline artifact ${art_id}; skipping bloat trend diff."
+            exit 0
+          fi
           if [[ ! -f bloat-base/bloat-summary.json ]]; then
-            echo "Baseline artifact predates bloat-summary.json; skipping diff."
+            echo "::warning::Baseline artifact ${art_id} predates bloat-summary.json; skipping bloat trend diff."
             exit 0
           fi
           python3 - <<'PY'

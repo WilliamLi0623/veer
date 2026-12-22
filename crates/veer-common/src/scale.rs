@@ -4,11 +4,15 @@
 //! Shared by `veerd` (startup & `--check-config`), `te-probe`, and `veerctl` (`doctor` & `estimate`)
 //! so capacity limits and warnings stay identical across every binary.
 
+use crate::identity::{IdentityMode, WireEpochMode};
 use crate::policy::{AgentConfig, ObjectiveKind};
 use crate::wire_size::{
     edge_attr_origination_wire_bytes, edge_transport_origination_wire_bytes,
     flex_algo_wire_bytes, lsa_origination_wire_bytes, mtu_ack_wire_bytes, mtu_probe_wire_bytes,
-    probe_wire_bytes, sbfd_wire_bytes, SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
+    probe_wire_bytes, sbfd_wire_bytes, v3_edge_attr_origination_wire_bytes,
+    v3_edge_transport_origination_wire_bytes, v3_flex_algo_wire_bytes,
+    v3_metric_lsa_origination_wire_bytes, v3_mtu_ack_wire_bytes, v3_probe_wire_bytes,
+    SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -298,12 +302,24 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     } else {
         WG_OVERHEAD_IPV4
     };
+    let is_v3 = cfg.identity.mode != IdentityMode::Off
+        && cfg.identity.wire_epoch != WireEpochMode::V2;
     let avg_mtu = mtu_sum.checked_div(total_tx_count).unwrap_or(1420);
     let pps = 1000.0 / (cfg.probe.probe_interval_ms.max(1) as f64);
-    let b_probe = (total_tx_count as f64) * pps * (probe_wire_bytes(avg_u) as f64) * 8.0;
+    let probe_w = if is_v3 {
+        v3_probe_wire_bytes(avg_u)
+    } else {
+        probe_wire_bytes(avg_u)
+    };
+    let b_probe = (total_tx_count as f64) * pps * (probe_w as f64) * 8.0;
     let mtu_interval = cfg.probe.mtu_interval_s.max(10) as f64;
+    let mtu_ack_w = if is_v3 {
+        v3_mtu_ack_wire_bytes(avg_u)
+    } else {
+        mtu_ack_wire_bytes(avg_u)
+    };
     let b_mtu = (total_tx_count as f64)
-        * ((mtu_probe_wire_bytes(avg_mtu, avg_u) + mtu_ack_wire_bytes(avg_u)) as f64)
+        * ((mtu_probe_wire_bytes(avg_mtu, avg_u) + mtu_ack_w) as f64)
         * 8.0
         / mtu_interval;
 
@@ -321,14 +337,21 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
             (d.saturating_add(d.saturating_mul(rho))) as f64
         }
     };
-    let b_lsa = c_copies * (lsa_origination_wire_bytes(d, avg_u) as f64) * r_lsa * 8.0;
+    let lsa_w = if is_v3 {
+        v3_metric_lsa_origination_wire_bytes(d, avg_u)
+    } else {
+        lsa_origination_wire_bytes(d, avg_u)
+    };
+    let b_lsa = c_copies * (lsa_w as f64) * r_lsa * 8.0;
 
     let b_tx = if let Some(avg_raw) = sum_multi_t.checked_div(multi_adj) {
         let avg_t = avg_raw.clamp(2, 4);
-        c_copies
-            * (edge_transport_origination_wire_bytes(multi_adj, avg_t, avg_u) as f64)
-            * r_lsa
-            * 8.0
+        let tx_w = if is_v3 {
+            v3_edge_transport_origination_wire_bytes(multi_adj, avg_t, avg_u)
+        } else {
+            edge_transport_origination_wire_bytes(multi_adj, avg_t, avg_u)
+        };
+        c_copies * (tx_w as f64) * r_lsa * 8.0
     } else {
         0.0
     };
@@ -341,8 +364,17 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
             .map(|a| a.srlg_ids.len())
             .sum::<usize>()
             / d;
-        c_copies * (edge_attr_origination_wire_bytes(d, avg_srlg, avg_u) as f64) * 8.0 / 30.0
-            + k * c_copies * (flex_algo_wire_bytes(avg_u) as f64) * 8.0 / 15.0
+        let attr_w = if is_v3 {
+            v3_edge_attr_origination_wire_bytes(d, avg_srlg, avg_u)
+        } else {
+            edge_attr_origination_wire_bytes(d, avg_srlg, avg_u)
+        };
+        let fa_w = if is_v3 {
+            v3_flex_algo_wire_bytes(avg_u)
+        } else {
+            flex_algo_wire_bytes(avg_u)
+        };
+        c_copies * (attr_w as f64) * 8.0 / 30.0 + k * c_copies * (fa_w as f64) * 8.0 / 15.0
     } else {
         0.0
     };
@@ -352,9 +384,11 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
         .filter(|p| p.objective == ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some())
         .count() as f64;
     let b_sbfd = if sbfd_p > 0.0 && n_est > 0 {
+        // Gate W1 P2-17: separate S-BFD probe factor (1.0 primary + 0.2 backup = 1.2) and
+        // multi-path reflector reply factor (1.0 primary + 0.2 * 3 backup copies = 1.6).
         let f_pps = 1000.0 / (cfg.fast_probe_interval_ms.max(1) as f64);
         let w = sbfd_wire_bytes(SRV6_USID_OVERHEAD, avg_u) as f64;
-        sbfd_p * f_pps * 1.2 * w * 2.0 * 8.0 / (n_est as f64)
+        sbfd_p * f_pps * (1.2 + 1.6) * w * 8.0 / (n_est as f64)
     } else {
         0.0
     };

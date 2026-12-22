@@ -417,6 +417,17 @@ pub(crate) async fn handle_rx_frame(
         }
         RxDecodeOutcome::StructureAck(ack) => {
             if ack.src == from_peer && ack.dst == ctx.cfg.probe.node_id {
+                // Gate W1 P2-4: ignore ACKs referencing origins not active in VerifiedRegistry
+                // so a neighbor cannot pollute acked_hw or starve targeted CSNP budgets.
+                let origin_active = ctx.identity_rt.registry.as_ref().is_none_or(|r| {
+                    matches!(
+                        r.lookup(ack.acked_origin),
+                        veer_common::RegistryLookup::Active(_)
+                    )
+                });
+                if !origin_active {
+                    return;
+                }
                 let _ = ctx.identity_rt.structure_db.on_ack(&ack);
                 // W5 #2: If peer's StructureAck reveals a newer version of `acked_origin` than we
                 // hold locally (missing or sequence gap), send a targeted ranged CSNP `[o, o]`.
