@@ -46,7 +46,7 @@ max_hold_s = 600
 # metric_refresh_s = 30           # MetricLsa full refresh interval (5..=300 s)
 # structure_refresh_s = 300       # StructureLsa full refresh interval (30..=3600 s)
 # pic_nexthops = false            # opt-in shared PIC seg6 nexthop objects (probed at startup in Apply mode)
-# usid_max_containers = 1         # 1 (default 5 hops) or 2 (up to 11 hops when Stage 0 verified & all path nodes advertise bit 5)
+# usid_max_containers = 2         # 2 (default in v0.7+, up to 11 hops when Stage 0 verified & all mesh nodes advertise bit 5) or 1 (force 5-hop single container)
 
 [probe]
 node_id = 1
@@ -103,6 +103,7 @@ capacity_mbps = 300.0
 # route_proto = 201
 # table_id = 1601
 # min_link_mtu = 1400             # optional hard per-link underlay MTU floor (1280..=9000; enters FAD digest when set)
+# ua_alloc = "local-index"        # optional sticky first-fit uA allocator (0xE000..=0xEFFF; scales Flex NodeId to 0xCFFF; requires CAP16_FAD_SEMANTICS_2)
 
 [[policies]]
 name = "to-node-d-c10"

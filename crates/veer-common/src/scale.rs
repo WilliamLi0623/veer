@@ -714,9 +714,19 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
         remediation: None,
     });
 
-    // L14 (Regime A / A1): Flex-Algo participant bound (<= 0x0FFF) and NodeId zones 0..=3 reserved for core/PoP/ABR.
+    // L14 (Regime A / A1 + Wave 5 PR 11): Flex-Algo participant bound (<= 0x0FFF by default,
+    // relaxed to <= 0xCFFF only when all Flex-Algos opt into `ua_alloc = "local-index"`), plus
+    // NodeId zones 0..=3 reserved for core/PoP/ABR above 256 nodes.
     if !cfg.flex_algos.is_empty() {
-        let max_flex_id = crate::sid_space::FLEX_PEER_ID_MAX;
+        let all_local_index = cfg
+            .flex_algos
+            .iter()
+            .all(|f| f.ua_alloc == Some(crate::flex_algo::UaAlloc::LocalIndex));
+        let max_flex_id = if all_local_index {
+            crate::sid_space::NODE_ID_MAX
+        } else {
+            crate::sid_space::FLEX_PEER_ID_MAX
+        };
         let bad_id = cfg.probe.node_id.get() > max_flex_id
             || cfg.probe.adjacencies.iter().any(|a| a.peer_id.get() > max_flex_id)
             || n_est > (max_flex_id as usize);
@@ -727,7 +737,11 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
                 detail: format!(
                     "Flex-Algo participant IDs and mesh size (N_est={n_est}) must stay <= 0x{max_flex_id:04x} ({max_flex_id})"
                 ),
-                remediation: Some("Assign Flex-Algo participant NodeIds within 1..=4095".to_string()),
+                remediation: Some(if all_local_index {
+                    "Assign Flex-Algo participant NodeIds within 1..=53247 (0xCFFF)".to_string()
+                } else {
+                    "Assign Flex-Algo participant NodeIds within 1..=4095, or opt into ua_alloc = \"local-index\"".to_string()
+                }),
             });
         }
     }

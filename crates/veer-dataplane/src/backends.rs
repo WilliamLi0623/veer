@@ -505,6 +505,19 @@ pub fn encode_tilfa_repair_carrier(
     dst: NodeId,
     tail_func: Option<u16>,
 ) -> Result<Ipv6Addr, String> {
+    encode_tilfa_repair_carrier_with_ua(ula_prefix, hops, dst, tail_func, None)
+}
+
+/// Wave 5 PR 11: Encodes a TI-LFA repair carrier using an explicit advertised [`veer_common::UaTable`]
+/// when `ua_table == Some(tbl)` (for `ua_alloc = "local-index"` algos). Fails closed (`Err`) if any
+/// `RepairHop::Adj(u, v)` is missing from `tbl` (leaves repair unprotected instead of aliasing).
+pub fn encode_tilfa_repair_carrier_with_ua(
+    ula_prefix: &str,
+    hops: &[RepairHop],
+    dst: NodeId,
+    tail_func: Option<u16>,
+    ua_table: Option<&veer_common::UaTable>,
+) -> Result<Ipv6Addr, String> {
     let norm = ula_prefix.trim().trim_end_matches(':');
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&parse_prefix_bytes(norm)?);
@@ -522,8 +535,14 @@ pub fn encode_tilfa_repair_carrier(
         match *h {
             RepairHop::Node(n) => push_slot(&mut b, &mut slot, n.get())?,
             RepairHop::Adj(u, v) => {
+                let ua_sid = match ua_table {
+                    Some(tbl) => tbl.resolve(u, v).ok_or_else(|| {
+                        format!("missing advertised local-index uA for adjacency ({u}->{v})")
+                    })?,
+                    None => flex_adj_func(v),
+                };
                 push_slot(&mut b, &mut slot, u.get())?;
-                push_slot(&mut b, &mut slot, flex_adj_func(v))?;
+                push_slot(&mut b, &mut slot, ua_sid)?;
             }
         }
     }
@@ -766,5 +785,41 @@ mod tests {
             }
             _ => panic!("expected seg6 encap"),
         }
+    }
+
+    #[test]
+    fn tilfa_uses_advertised_ua() {
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        // Colliding high NodeId: 0x1004 & 0x0FFF == 4 (would alias NodeId(4) under legacy flex_adj_func).
+        let n_hi = NodeId::new(0x1004).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert((n2, n_hi), 0xE019);
+        let ua_tbl = veer_common::UaTable::from_entries(entries);
+
+        // With advertised UaTable -> encodes exact advertised slot 0xE019 (NOT legacy 0xE004!).
+        let carrier = encode_tilfa_repair_carrier_with_ua(
+            "fd7e:7e80",
+            &[RepairHop::Node(n3), RepairHop::Adj(n2, n_hi)],
+            n_hi,
+            Some(0xD010),
+            Some(&ua_tbl),
+        )
+        .unwrap();
+        assert_eq!(
+            carrier,
+            "fd7e:7e80:3:2:e019:1004:d010:0".parse::<Ipv6Addr>().unwrap()
+        );
+
+        // Missing StructureLsa / missing (n2 -> n3) entry in UaTable -> MUST fail closed (Err),
+        // leaving the repair unprotected instead of silently aliasing.
+        assert!(encode_tilfa_repair_carrier_with_ua(
+            "fd7e:7e80",
+            &[RepairHop::Adj(n2, n3)],
+            n_hi,
+            Some(0xD010),
+            Some(&ua_tbl),
+        )
+        .is_err());
     }
 }

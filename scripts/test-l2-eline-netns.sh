@@ -256,7 +256,8 @@ min_hold_s = 2
 hysteresis_abs_ms = 2.0
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 160
-usid_max_containers = 2
+# Wave 5 PR 11: usid_max_containers now defaults to 2 (11-hop c=2 activates automatically once
+# all live mesh nodes advertise CAP16_MULTI_CONTAINER on Stage-0-verified Linux 6.12 / 7.0).
 manage_locator_routes = false
 EOF
   if [[ "$is_pe" == "1" ]]; then
@@ -484,15 +485,18 @@ PY
 # Real CE1 <-> CE2 data-plane traffic: ARP + ping + 128 KiB TCP (c=1) + VLAN 100 ping (Flex 128)
 wait_ce_ping() {
   local dst="$1" label="$2"
+  shift 2
   local attempt
   for attempt in $(seq 1 12); do
-    if ip netns exec srv6-lab-l2-ce1 ping -c 3 -i 0.2 -W 1 "$dst" >/dev/null 2>&1; then
+    if ip netns exec srv6-lab-l2-ce1 ping -c 3 -i 0.2 -W 1 "$@" "$dst" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
   done
   echo "FAIL [L2-1]: CE1 -> CE2 ping ${dst} (${label}) failed after retries" >&2
-  ip netns exec srv6-lab-l2-ce1 ping -c 3 -W 2 "$dst" >&2 || true
+  ip netns exec srv6-lab-l2-ce1 ping -c 3 -W 2 "$@" "$dst" >&2 || true
+  http_get "http://127.0.0.1:19681/v1/l2" >&2 || true
+  http_get "http://127.0.0.1:19687/v1/l2" >&2 || true
   ip -n srv6-lab-l2-n1 -6 route show table all >&2 || true
   ip -n srv6-lab-l2-n7 -6 route show table all >&2 || true
   return 1
@@ -501,7 +505,7 @@ wait_ce_ping 198.51.100.2 "c=1 port-mode"
 wait_ce_ping 198.51.101.2 "Flex-Algo 128 VLAN 100"
 # Gate W4 P1-6: Full-size 802.1Q VLAN 100 DF ping at CE1.100 IP MTU 1400 (1372 + 28 IP/ICMP = 1400 B;
 # tagged Eth frame = 1418 B -> End.DX2 checks 1418 - 14 = 1404 <= AC MTU 1420).
-ip netns exec srv6-lab-l2-ce1 ping -c 3 -i 0.2 -M do -s 1372 -W 2 198.51.101.2 >/dev/null
+wait_ce_ping 198.51.101.2 "Flex-Algo 128 VLAN 100 1400B DF" -M do -s 1372
 ip netns exec srv6-lab-l2-ce2 python3 - <<'PY' &
 import socket
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

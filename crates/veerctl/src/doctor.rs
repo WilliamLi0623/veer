@@ -3566,7 +3566,7 @@ remote_dx2_func = 0xF801
             veer_dataplane::DetailedLinkInfo {
                 name: "ac0".to_string(),
                 ifindex: 10,
-                mtu: 1366, // 1366 + 14 = 1380 <= 1420 - 40 = 1380
+                mtu: 1342, // default usid_max_containers=2 (S=64): 1342 + 14 = 1356 <= 1420 - 64
                 is_virtual: true,
                 kind: Some("veth".to_string()),
                 mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),

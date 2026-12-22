@@ -7,16 +7,17 @@ use std::sync::Arc;
 use veer_common::{
     encode_edge_attr_with_key, encode_flex_algo_with_key, AgentConfig, EdgeAttrEntry,
     EdgeAttrPacket, EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, FlexAlgoPacket,
-    FlexMetricKind, FloodDb, NodeId, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
+    FlexMetricKind, FloodDb, NodeId, TransportId, TransportMode, UaAlloc, UaTable,
+    LSA_CAP_FLEX_ALGO,
 };
 use veer_cspf::{
     compute_flex_algo_table_for_node_with_mode, compute_tilfa_repairs_for_plr, FlexAlgoTable,
     FlexGraphInput, RepairSegment, RepairStatus, TiLfaRepair,
 };
 use veer_dataplane::{
-    encode_tilfa_repair_carrier, flex_adj_func, flex_func_48, flex_node_locator_48, flex_sid_64,
-    format_v6_block_32, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, ObservedV6Route,
-    RepairHop, RouteActionV6, RouteKeyV6, Seg6LocalSpec,
+    encode_tilfa_repair_carrier_with_ua, flex_adj_func, flex_func_48, flex_node_locator_48,
+    flex_sid_64, format_v6_block_32, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer,
+    ObservedV6Route, RepairHop, RouteActionV6, RouteKeyV6, Seg6LocalSpec,
 };
 use veer_probe::gauge::DirectedObservation;
 use veer_probe::lsa::LsaDb;
@@ -536,6 +537,7 @@ impl FlexAlgoRuntime {
         cap_ready: bool,
         include_rtt_fallback: bool,
         use_spt_dag: bool,
+        ua_digest: Option<[u8; 32]>,
     ) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut buf = [0u8; 512];
@@ -579,6 +581,12 @@ impl FlexAlgoRuntime {
         push(&mut h, &mut buf, &mut pos, &cfg.service_func.to_le_bytes());
         push(&mut h, &mut buf, &mut pos, &fa.flex_vrf_table.unwrap_or(u32::MAX).to_le_bytes());
         push(&mut h, &mut buf, &mut pos, &fa.min_link_mtu.unwrap_or(0).to_le_bytes());
+        if let Some(ud) = ua_digest {
+            push(&mut h, &mut buf, &mut pos, &[1u8]);
+            push(&mut h, &mut buf, &mut pos, &ud);
+        } else {
+            push(&mut h, &mut buf, &mut pos, &[0u8]);
+        }
 
         // O(1) generation stamps for `adverts`, `edge_attrs`, and `LsaDb` origin `attr_gen16`/caps.
         push(&mut h, &mut buf, &mut pos, &self.adverts.gen().to_le_bytes());
@@ -668,6 +676,7 @@ impl FlexAlgoRuntime {
     /// Recomputes Flex-Algo tables and TI-LFA plans; uses `veer/v3` SPT-DAG (`A4`) only when
     /// `use_spt_dag == true` (all participants advertise `CAP16_FAD_SEMANTICS_2`), otherwise falls
     /// back to `v2` APSP so mixed-epoch fleets stay bit-identical.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recompute_and_plan_with_spt_dag(
         &mut self,
@@ -679,6 +688,35 @@ impl FlexAlgoRuntime {
         active_outbound: &BTreeMap<NodeId, TransportId>,
         mono_s: u64,
         use_spt_dag: bool,
+    ) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
+        self.recompute_and_plan_with_v3(
+            cfg,
+            lsa_db,
+            observations,
+            indep_rtts,
+            down_peers,
+            active_outbound,
+            mono_s,
+            use_spt_dag,
+            None,
+        )
+    }
+
+    /// Wave 5 PR 11: Recomputes Flex-Algo tables and TI-LFA plans with optional advertised
+    /// [`UaTable`] for `ua_alloc = "local-index"` algos (requires `CAP16_FAD_SEMANTICS_2` from
+    /// all participants; fails closed otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recompute_and_plan_with_v3(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        observations: &BTreeMap<EdgeKey, DirectedObservation>,
+        indep_rtts: &BTreeMap<EdgeKey, i64>,
+        down_peers: &BTreeSet<NodeId>,
+        active_outbound: &BTreeMap<NodeId, TransportId>,
+        mono_s: u64,
+        use_spt_dag: bool,
+        ua_table: Option<&UaTable>,
     ) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
         if cfg.flex_algos.is_empty() {
             return (Vec::new(), Vec::new());
@@ -707,6 +745,13 @@ impl FlexAlgoRuntime {
         let mut snaps = Vec::with_capacity(cfg.flex_algos.len());
 
         for (idx, fa) in cfg.flex_algos.iter().enumerate() {
+            let needs_local_ua = fa.ua_alloc == Some(UaAlloc::LocalIndex);
+            let algo_ua_table = if needs_local_ua { ua_table } else { None };
+            let algo_ua_digest = algo_ua_table.map(|t| t.digest());
+            // Wave 5 PR 11: Local-index uA algos strictly require CAP16_FAD_SEMANTICS_2 from all
+            // participants (`use_spt_dag == true`) AND a live UaTable; fail closed otherwise.
+            let algo_cap_ready = cap_ready && (!needs_local_ua || (use_spt_dag && algo_ua_table.is_some()));
+
             let prev_rtt_fb = self
                 .memo
                 .get(&fa.algo)
@@ -719,9 +764,10 @@ impl FlexAlgoRuntime {
                 down_peers,
                 active_outbound,
                 fa,
-                cap_ready,
+                algo_cap_ready,
                 prev_rtt_fb,
                 use_spt_dag,
+                algo_ua_digest,
             );
             if let Some(cached) = self.memo.get(&fa.algo) {
                 if cached.key == memo_key {
@@ -735,11 +781,14 @@ impl FlexAlgoRuntime {
             }
             self.memo_misses = self.memo_misses.saturating_add(1);
 
-            let input =
-                self.build_flex_graph_input(cfg, lsa_db, observations, indep_rtts, down_peers, fa);
-            let Some(table) =
+            let table_opt = if needs_local_ua && (!use_spt_dag || algo_ua_table.is_none()) {
+                None
+            } else {
+                let input =
+                    self.build_flex_graph_input(cfg, lsa_db, observations, indep_rtts, down_peers, fa);
                 compute_flex_algo_table_for_node_with_mode(fa, &input, Some(me), use_spt_dag)
-            else {
+            };
+            let Some(table) = table_opt else {
                 // Opus W3 P2-2: Clear stale table and repairs so a later `on_neighbor_down`
                 // cannot freeze an obsolete topology into `PlrHoldState`.
                 self.tables.remove(&fa.algo);
@@ -748,7 +797,7 @@ impl FlexAlgoRuntime {
                     algo: fa.algo,
                     table_id: fa.table_id,
                     route_proto: fa.route_proto,
-                    capability_ready: cap_ready,
+                    capability_ready: algo_cap_ready,
                     participating: false,
                     participants: Vec::new(),
                     used_rtt_fallback: false,
@@ -768,7 +817,7 @@ impl FlexAlgoRuntime {
                 let final_key = if prev_rtt_fb {
                     self.compute_memo_key(
                         cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                        cap_ready, false, use_spt_dag,
+                        algo_cap_ready, false, use_spt_dag, algo_ua_digest,
                     )
                 } else {
                     memo_key
@@ -819,7 +868,7 @@ impl FlexAlgoRuntime {
                 algo: fa.algo,
                 table_id: fa.table_id,
                 route_proto: fa.route_proto,
-                capability_ready: cap_ready,
+                capability_ready: algo_cap_ready,
                 participating,
                 participants: table.participants.iter().map(|n| n.get()).collect(),
                 used_rtt_fallback: table.used_rtt_fallback,
@@ -832,7 +881,7 @@ impl FlexAlgoRuntime {
                 plr_failed_neighbors: active_holds.iter().map(|h| h.failed_nh.get()).collect(),
             };
 
-            let plan_opt = if cap_ready {
+            let plan_opt = if algo_cap_ready {
                 let _ = idx;
                 let adj_map = adj_map_opt.get_or_insert_with(|| {
                     cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect()
@@ -845,6 +894,7 @@ impl FlexAlgoRuntime {
                     &active_holds,
                     adj_map,
                     active_outbound,
+                    algo_ua_table,
                 )
                 .ok()
                 .map(Arc::new)
@@ -856,7 +906,7 @@ impl FlexAlgoRuntime {
             let final_key = if used_rtt_fb != prev_rtt_fb {
                 self.compute_memo_key(
                     cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                    cap_ready, used_rtt_fb, use_spt_dag,
+                    algo_cap_ready, used_rtt_fb, use_spt_dag, algo_ua_digest,
                 )
             } else {
                 memo_key
@@ -897,6 +947,7 @@ fn active_tx_route_endpoint(
     (adj.iface.clone(), adj.remote_addr6, adj.configured_mtu)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_flex_plan(
     cfg: &AgentConfig,
     fa: &FlexAlgoDef,
@@ -905,6 +956,7 @@ fn build_flex_plan(
     active_holds: &[&PlrHoldState],
     adj_map: &BTreeMap<NodeId, &veer_common::AdjConfig>,
     active_outbound: &BTreeMap<NodeId, TransportId>,
+    ua_table: Option<&UaTable>,
 ) -> Result<FlexDataplanePlan, String> {
     let me = cfg.probe.node_id;
     let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
@@ -955,9 +1007,18 @@ fn build_flex_plan(
                 if nh6.is_unicast_link_local() {
                     continue; // Opus P1-6: End.X requires ULA/GUA nh6 on strict-lookup kernels.
                 }
-                // Opus P0-5: install local 16-bit uA NEXT-C-SID at <ula>:<uA>::/48 (not /64).
-                let (adj_sid, adj_len) =
-                    flex_func_48(&fa.ula_prefix, flex_adj_func(adj.peer_id))?;
+                // Opus P0-5 + Wave 5 PR 11: install local 16-bit uA NEXT-C-SID at <ula>:<uA>::/48.
+                // Under `ua_alloc = "local-index"`, resolve strictly from advertised `ua_table`
+                // (fail closed / skip if missing rather than aliasing).
+                let ua_func = if fa.ua_alloc == Some(UaAlloc::LocalIndex) {
+                    let Some(slot) = ua_table.and_then(|t| t.resolve(me, adj.peer_id)) else {
+                        continue;
+                    };
+                    slot
+                } else {
+                    flex_adj_func(adj.peer_id)
+                };
+                let (adj_sid, adj_len) = flex_func_48(&fa.ula_prefix, ua_func)?;
                 local_sids.push(DesiredV6Route {
                     table_id: fa.table_id,
                     dst: adj_sid,
@@ -1138,11 +1199,17 @@ fn build_flex_plan(
                                             RepairSegment::AdjSid(u, v) => RepairHop::Adj(u, v),
                                         })
                                         .collect();
-                                    if let Ok(carrier) = encode_tilfa_repair_carrier(
+                                    let encode_ua = if fa.ua_alloc == Some(UaAlloc::LocalIndex) {
+                                        ua_table
+                                    } else {
+                                        None
+                                    };
+                                    if let Ok(carrier) = encode_tilfa_repair_carrier_with_ua(
                                         &fa.ula_prefix,
                                         &rhops,
                                         dst,
                                         Some(cfg.service_func),
+                                        encode_ua,
                                     ) {
                                         let base = steer_mtu as u32;
                                         let compensated =
@@ -1539,6 +1606,7 @@ mod tests {
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -1889,6 +1957,7 @@ mod tests {
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -2461,6 +2530,7 @@ route_proto = 200
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -2560,5 +2630,139 @@ route_proto = 200
         assert!(rt.tables[&128].used_spt_dag);
         assert!(rt.tables[&128].dist.is_empty());
         assert_eq!(p_apsp[0].dest_routes, p_spt[0].dest_routes);
+    }
+
+    #[test]
+    fn local_index_ua_flex_plan_installs_advertised_slots_and_gates_on_cap_semantics_2() {
+        let mut fad = mk_fad();
+        fad.ua_alloc = Some(UaAlloc::LocalIndex);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n_hi = NodeId::new(0x1002).unwrap(); // collides low 12 bits with n2!
+        let mut cfg = mk_cfg(vec![fad.clone()]);
+        cfg.probe.adjacencies[0].peer_id = n2;
+        cfg.probe.adjacencies[0].remote_addr6 = Some("fd7e:7e01:12::2".parse().unwrap());
+        cfg.probe.adjacencies[1].peer_id = n_hi;
+        cfg.probe.adjacencies[1].remote_addr6 = Some("fd7e:7e01:13::2".parse().unwrap());
+        assert!(cfg.validate().is_ok(), "local-index Flex-Algo must accept peer_id 0x1002 <= 0xCFFF");
+
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut lsa_db = LsaDb::new(30);
+        let now_ns = 10_000_000_000i64;
+        let digest = fad.digest();
+        for orig in [n2, n_hi] {
+            lsa_db.accept(
+                veer_common::EdgeLsaPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    lsa_seq: 1,
+                    frag_idx: 0,
+                    frag_cnt: 1,
+                    caps: LSA_CAP_FLEX_ALGO,
+                    entries: vec![EdgeLsaEntry {
+                        peer_id: n1,
+                        flags: 2,
+                        peer_epoch: 1,
+                        raw_offset_ns: 10_000_000,
+                        baseline_offset_ns: 10_000_000,
+                        p95_offset_ns: 10_000_000,
+                        jitter_us: 100,
+                        loss_long_ppm: 0,
+                        loss_short_ppm: 0,
+                        capacity_mbps_x10: 1000,
+                        residual_mbps_x10: 1000,
+                        effective_mtu: 1420,
+                        attr_gen16: 1,
+                        indep_rtt_us: 20_000,
+                    }],
+                },
+                now_ns,
+            );
+            rt.accept_advert(
+                &FlexAlgoPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    seq: 1,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: digest,
+                },
+                now_ns,
+            );
+            rt.accept_edge_attr(
+                &EdgeAttrPacket {
+                    origin: orig,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    seq: 1,
+                    entries: vec![EdgeAttrEntry {
+                        peer_id: n1,
+                        attr_gen16: 1,
+                        affinity_bits: 0,
+                        quantized_delay_us: 10_000,
+                        srlg_ids: Vec::new(),
+                    }],
+                },
+                now_ns,
+            );
+        }
+        let mut obs = BTreeMap::new();
+        let mut rtts = BTreeMap::new();
+        for &(a, b) in &[(n1, n2), (n2, n1), (n1, n_hi), (n_hi, n1)] {
+            obs.insert(EdgeKey::new(a, b), mk_obs(0.0));
+            rtts.insert(EdgeKey::new(a, b), 20_000_000);
+        }
+
+        let mut alloc = veer_common::UaAllocator::default();
+        alloc.sync_peers(&[n2, n_hi], 10);
+        assert_eq!(alloc.slot_for(n2), Some(0xE002));
+        assert_eq!(alloc.slot_for(n_hi), Some(0xE000)); // non-colliding first-fit!
+        let ua_tbl = UaTable::from_structure_db(
+            &veer_common::StructureDb::new(300, 16),
+            n1,
+            alloc.active_map(),
+        );
+
+        // Without CAP16_FAD_SEMANTICS_2 (`use_spt_dag = false`) -> fails closed!
+        let (p_blocked, s_blocked) = rt.recompute_and_plan_with_v3(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            10,
+            false,
+            Some(&ua_tbl),
+        );
+        assert!(!s_blocked[0].participating);
+        assert!(p_blocked[0].local_sids.is_empty());
+
+        // With CAP16_FAD_SEMANTICS_2 (`use_spt_dag = true`) + UaTable -> installs distinct 0xE002 & 0xE000 End.X!
+        let (p_ok, s_ok) = rt.recompute_and_plan_with_v3(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            11,
+            true,
+            Some(&ua_tbl),
+        );
+        assert!(s_ok[0].participating);
+        let sid_addrs: Vec<std::net::Ipv6Addr> =
+            p_ok[0].local_sids.iter().map(|r| r.dst).collect();
+        assert!(
+            sid_addrs.contains(&"fd7e:7e80:e002::".parse().unwrap()),
+            "missing uA 0xE002 for n2: {sid_addrs:?}"
+        );
+        assert!(
+            sid_addrs.contains(&"fd7e:7e80:e000::".parse().unwrap()),
+            "missing non-aliased local-index uA 0xE000 for 0x1002: {sid_addrs:?}"
+        );
     }
 }

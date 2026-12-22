@@ -382,8 +382,9 @@ pub struct AgentConfig {
     /// Regime A (`A5`): opt-in shared PIC nexthop objects (`false` by default; probes kernel at startup).
     #[serde(default)]
     pub pic_nexthops: bool,
-    /// Regime A (`A6`): maximum NEXT-C-SID containers (`1..=2`, default `1`; `2` activates 11-hop
-    /// multi-container encoding only when Stage 0 passed for running kernel & all path nodes advertise bit 5).
+    /// Regime A (`A6`) + Wave 5 PR 11: maximum NEXT-C-SID containers (`1..=2`, default `2`;
+    /// activates 11-hop multi-container encoding only when Stage 0 passed for running kernel &
+    /// all live mesh nodes advertise `CAP16_MULTI_CONTAINER` bit 5).
     #[serde(default = "default_usid_max_containers")]
     pub usid_max_containers: u8,
     #[serde(default)]
@@ -494,7 +495,7 @@ fn default_structure_refresh_s() -> u64 {
     300
 }
 fn default_usid_max_containers() -> u8 {
-    1
+    2
 }
 fn default_relay_rho() -> u8 {
     2
@@ -697,15 +698,35 @@ impl AgentConfig {
                 ));
             }
         }
-        // Opus P0-1: Flex-Algo / TI-LFA require per-peer interfaces because WireGuard AllowedIPs overrides FIB gateways.
+        // Opus P0-1 + Wave 5 PR 11: Flex-Algo / TI-LFA require per-peer interfaces because
+        // WireGuard AllowedIPs overrides FIB gateways. Legacy uA (`ua_alloc = None`) caps Flex
+        // participant IDs at 0x0FFF; opting every Flex-Algo into `ua_alloc = "local-index"` relaxes
+        // the cap to `NODE_ID_MAX` (`0xCFFF`).
         if !self.flex_algos.is_empty() {
+            let all_local_index = self
+                .flex_algos
+                .iter()
+                .all(|fa| fa.ua_alloc == Some(crate::flex_algo::UaAlloc::LocalIndex));
+            let max_flex_id = if all_local_index {
+                crate::sid_space::NODE_ID_MAX
+            } else {
+                crate::sid_space::FLEX_PEER_ID_MAX
+            };
+            if self.probe.node_id.get() > max_flex_id {
+                return Err(format!(
+                    "flex_algos requires node_id <= 0x{max_flex_id:04x} ({max_flex_id}) (got {}); set ua_alloc = \"local-index\" to scale up to 0x{:04x}",
+                    self.probe.node_id,
+                    crate::sid_space::NODE_ID_MAX
+                ));
+            }
             let mut seen_ifaces = BTreeSet::new();
             for adj in &self.probe.adjacencies {
-                if adj.peer_id.get() > crate::sid_space::FLEX_PEER_ID_MAX {
+                if adj.peer_id.get() > max_flex_id {
                     return Err(format!(
-                        "flex_algos requires peer_id <= {} (got {}) to avoid uA slot aliasing",
-                        crate::sid_space::FLEX_PEER_ID_MAX,
-                        adj.peer_id
+                        "flex_algos requires peer_id <= {} (got {}) to avoid uA slot aliasing (set ua_alloc = \"local-index\" to scale up to {})",
+                        max_flex_id,
+                        adj.peer_id,
+                        crate::sid_space::NODE_ID_MAX
                     ));
                 }
                 for tx in adj.resolved_transports() {
@@ -1799,5 +1820,49 @@ name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF802
             });
         }
         assert!(over.validate().is_err());
+    }
+
+    #[test]
+    fn local_index_relaxes_flex_node_id_to_0xcfff() {
+        let mk = |extra_fa: &str, peer_id: u16| {
+            format!(
+                r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = {peer_id}
+peer_name = "p-hi"
+iface = "wg-hi"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_addr6 = "fd7e:7e01:12::2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1601
+route_proto = 201
+{extra_fa}
+"#
+            )
+        };
+        // Default (ua_alloc = None) MUST reject peer_id > 0x0FFF.
+        assert!(AgentConfig::from_toml_str(&mk("", 0x1001)).is_err());
+        // Opt-in ua_alloc = "local-index" accepts peer_id up to 0xCFFF and passes L14!
+        let cfg = AgentConfig::from_toml_str(&mk("ua_alloc = \"local-index\"", 0xCFFF)).unwrap();
+        assert_eq!(cfg.usid_max_containers, 2);
+        let rep = crate::scale::assess(&cfg);
+        assert!(
+            !rep.findings.iter().any(|f| f.id == "L14" && f.severity == crate::scale::ScaleSeverity::Fail),
+            "L14 should allow 0xCFFF under ua_alloc=local-index: {:?}",
+            rep.findings
+        );
     }
 }

@@ -721,6 +721,7 @@ mod tests {
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -881,5 +882,34 @@ mod tests {
             );
             assert_eq!(r_spt.repairs_unreachable, r_apsp.repairs_unreachable);
         }
+    }
+
+    #[test]
+    fn v06_fails_closed_on_local_index_fad() {
+        let v06_fad = mk_fad();
+        let v07_local_idx_fad = FlexAlgoDef {
+            ua_alloc: Some(veer_common::UaAlloc::LocalIndex),
+            ..v06_fad.clone()
+        };
+        assert_ne!(v06_fad.digest(), v07_local_idx_fad.digest());
+
+        // 1. v0.7 local-index fleet with one v0.6 peer (advertising v0.6 digest at lower priority):
+        //    v0.6 peer is cleanly excluded (0 leaks) while v0.7 nodes run local-index algo cleanly.
+        let (mut input, _) = build_random_asymmetric_flex_input(77, 8, &v07_local_idx_fad);
+        let n8 = NodeId::new(8).unwrap();
+        let adv8 = input.adverts.get_mut(&n8).unwrap();
+        adv8.priority = 100;
+        adv8.fad_digest = v06_fad.digest();
+        let rep = verify_flex_algo_k1_spt_dag(&v07_local_idx_fad, &input);
+        assert_eq!(rep.participants, 7);
+        assert_eq!(rep.partial_participation_leaks, 0);
+        assert!(rep.passed());
+
+        // 2. From the v0.6 node's viewpoint (local FAD has ua_alloc = None while winning fleet
+        //    digest has ua_alloc = Some(LocalIndex)), v0.6 fails closed (returns None)!
+        assert!(
+            compute_flex_algo_table_full(&v06_fad, &input).is_none(),
+            "v0.6 node must fail closed when winning FAD uses ua_alloc=local-index"
+        );
     }
 }

@@ -1431,6 +1431,7 @@ mod tests {
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: Some(1380),
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,

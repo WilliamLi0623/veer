@@ -5240,7 +5240,16 @@ pub(crate) fn run_agent(
                                 send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                             }
                         }
-                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_spt_dag(
+                        let ua_table_opt = if cfg
+                            .flex_algos
+                            .iter()
+                            .any(|fa| fa.ua_alloc == Some(veer_common::UaAlloc::LocalIndex))
+                        {
+                            Some(identity_rt.build_ua_table(&cfg, mono_s))
+                        } else {
+                            None
+                        };
+                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_v3(
                             &cfg,
                             &lsa_db,
                             &observations,
@@ -5249,6 +5258,7 @@ pub(crate) fn run_agent(
                             &active_outbound,
                             mono_s,
                             use_flex_spt_dag,
+                            ua_table_opt.as_ref(),
                         );
                         if allow_writes && !nf_frozen && !flex_plans.is_empty() {
                             let (errs, ok_algos) = apply_flex_plans(&mut programmer, &flex_plans);
