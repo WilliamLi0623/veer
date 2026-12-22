@@ -1040,7 +1040,7 @@ pub fn render_metrics_rope(snap: &ApiSnapshot) -> RenderedBody {
     w.finish()
 }
 
-fn render_metrics_to<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
+fn render_metrics_to(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     render_prometheus_scoped_to(
         &snap.telemetry,
         snap.extra.prometheus_local_edges_only,
@@ -1050,7 +1050,7 @@ fn render_metrics_to<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
 }
 
 #[cfg(test)]
-fn render_metrics_to_with_rss<W: std::fmt::Write>(snap: &ApiSnapshot, rss: u64, out: &mut W) {
+fn render_metrics_to_with_rss(snap: &ApiSnapshot, rss: u64, out: &mut dyn std::fmt::Write) {
     render_prometheus_scoped_to_with_rss(
         &snap.telemetry,
         snap.extra.prometheus_local_edges_only,
@@ -1060,7 +1060,7 @@ fn render_metrics_to_with_rss<W: std::fmt::Write>(snap: &ApiSnapshot, rss: u64, 
     render_metrics_tail(snap, out);
 }
 
-fn render_metrics_tail<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
+fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     let extra = &snap.extra;
     let paths = &snap.paths;
     let telemetry = &snap.telemetry;
@@ -1859,6 +1859,11 @@ mod tests {
         let cycles = vec![
             CycleReport {
                 label: "1->2->3->1".to_string(),
+                nodes: vec![
+                    NodeId::new(1).unwrap(),
+                    NodeId::new(2).unwrap(),
+                    NodeId::new(3).unwrap(),
+                ],
                 forward_sum_ms: 30.0,
                 reverse_sum_ms: Some(30.0),
                 indep_rtt_sum_ms: Some(60.0),
@@ -1866,6 +1871,11 @@ mod tests {
             },
             CycleReport {
                 label: "1->3->4->1".to_string(),
+                nodes: vec![
+                    NodeId::new(1).unwrap(),
+                    NodeId::new(3).unwrap(),
+                    NodeId::new(4).unwrap(),
+                ],
                 forward_sum_ms: 30.0,
                 reverse_sum_ms: Some(30.0),
                 indep_rtt_sum_ms: Some(60.0),

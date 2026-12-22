@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
-/* Frozen L2 pseudowire carrier map ABI v1 (F4, Veer v0.6.0).
+/* Frozen L2 pseudowire carrier map ABI v1 (F4, frozen in v0.6.0; active in v0.7.0).
  *
- * No eBPF program or live map is loaded in v0.6.0; v0.7.0 Route C (`te_l2_pw.bpf.c`)
- * binds directly to this exact layout.
+ * Route C (`ebpf/te_l2_pw.bpf.c`, MIT license) binds directly to this exact layout.
+ * `BPF_F_INGRESS` redirect onto `sr0` runs `eth_type_trans()`, so `sr0` must carry
+ * `TE_L2_OUTER_DST_MAC` (`02:56:45:45:52:01`, enforced by `attach-l2pw.sh` and `doctor`).
  *
  * Map spec (v0.7.0):
  *   BPF_MAP_TYPE_HASH, max_entries = TE_L2_MAP_MAX_ENTRIES (2048, aligned to the
@@ -34,6 +35,14 @@
 #define TE_L2_FLAG_FLEX_CARRIER    (1u << 2)
 #define TE_L2_FLAG_DROP            (1u << 3) /* Configured PW down -> TC_ACT_SHOT */
 #define TE_L2_FLAG_REDIRECT_EGRESS (1u << 4) /* Redirect flags=0 (egress) instead of BPF_F_INGRESS */
+
+/* Required L2 destination MAC on `sr0` so `bpf_redirect(sr0, BPF_F_INGRESS)` passes `eth_type_trans()`. */
+#define TE_L2_OUTER_DST_MAC_0 0x02u
+#define TE_L2_OUTER_DST_MAC_1 0x56u
+#define TE_L2_OUTER_DST_MAC_2 0x45u
+#define TE_L2_OUTER_DST_MAC_3 0x45u
+#define TE_L2_OUTER_DST_MAC_4 0x52u
+#define TE_L2_OUTER_DST_MAC_5 0x01u
 
 /* Lookup key: customer AC interface index + optional 802.1Q VLAN ID (0 = port mode). */
 struct te_l2_pw_key_v1 {

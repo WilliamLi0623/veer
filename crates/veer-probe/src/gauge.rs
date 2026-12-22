@@ -53,6 +53,8 @@ pub struct SolvedEdge {
 #[derive(Debug, Clone)]
 pub struct CycleReport {
     pub label: String,
+    /// Ordered cycle vertices (`Gate W3 P2-7` completeness check for H14 scoped freeze).
+    pub nodes: Vec<NodeId>,
     pub forward_sum_ms: f64,
     pub reverse_sum_ms: Option<f64>,
     pub indep_rtt_sum_ms: Option<f64>,
@@ -473,17 +475,18 @@ pub fn solve_gauge_warm_at(
             (f.raw_offset_ns as i128 - r.raw_offset_ns as i128) / 2
         };
         let j_w = (pst.smooth_jitter_ms as f64).max(0.5);
-        // H12: Cauchy downweight `w = 1 / (j_w^2 * (1 + (x / 1 ms)^2))` where
-        // `x = max(rtt_excess, |div_f - div_r|)` gated by a frequency-step sub-check:
-        // pure symmetric clock-rate shifts yield `div_f + div_r ~= 0` while one-way congestion
-        // yields `|div_f + div_r| ~= |div_f - div_r|`.
+        // H12 + Gate W3 P2-10: Cauchy downweight `w = 1 / (j_w^2 * (1 + (x / 1 ms)^2))` where
+        // `x = max(rtt_excess, |div_f - div_r|)` gated by a positive frequency-step sub-check:
+        // pure symmetric clock-rate shifts yield `div_f + div_r ~= 0` while active one-way
+        // congestion yields positive `div_f + div_r ~= |div_f - div_r|` (recovery `div_sum < 0`
+        // clears immediately rather than lingering for ~40 s).
         let (weight, cauchy_downweighted) = if pair_cold_quiet {
             (1.0 / (j_w * j_w), false)
         } else {
             let div_diff_ns = (div_f_ns - div_r_ns).abs();
-            let div_sum_ns = (div_f_ns + div_r_ns).abs();
-            let eff_div_ns = if div_sum_ns >= 0.35 * div_diff_ns {
-                div_diff_ns.min(2.5 * div_sum_ns)
+            let div_sum_pos_ns = (div_f_ns + div_r_ns).max(0.0);
+            let eff_div_ns = if div_sum_pos_ns > 0.0 && div_sum_pos_ns >= 0.35 * div_diff_ns {
+                div_diff_ns.min(2.5 * div_sum_pos_ns)
             } else {
                 0.0
             };
@@ -838,8 +841,10 @@ pub fn solve_gauge_warm_at(
     let negative_cycle_detected = neg_bf_1ms || cycle_neg_1ms;
     let neg_raw_detected = neg_raw_detected || cycle_neg_1ms;
 
-    // H14: Scoped negative-cycle freeze applies ONLY when `C` is complete:
-    // fewer than 4 cycles discovered, no cap truncation, and the display-DFS-only path did not fire.
+    // H14 + Gate W3 P2-7: Scoped negative-cycle freeze applies ONLY when `C` is complete:
+    // fewer than 4 cycles discovered, no cap truncation, display-DFS-only path did not fire, AND
+    // every display DFS cycle summing below -1.0 ms (such as a 4-cycle in `(-2, -1) ms`) has all
+    // of its vertices already inside `C`.
     let scoped_negative_cycle_nodes: Option<BTreeSet<NodeId>> = if negative_cycle_detected
         && !cycles_truncated
         && !display_only_neg
@@ -852,7 +857,15 @@ pub fn solve_gauge_warm_at(
                 c_nodes.insert(nid);
             }
         }
-        Some(c_nodes)
+        let display_uncovered = cycles
+            .iter()
+            .filter(|c| c.forward_sum_ms < -1.0)
+            .any(|c| c.nodes.iter().any(|nid| !c_nodes.contains(nid)));
+        if display_uncovered {
+            None
+        } else {
+            Some(c_nodes)
+        }
     } else {
         None
     };
@@ -1295,6 +1308,7 @@ fn evaluate_cycles_display(
             .join("-");
         reports.push(CycleReport {
             label,
+            nodes: cyc,
             forward_sum_ms: fwd_ms,
             reverse_sum_ms: rev_ms,
             indep_rtt_sum_ms,

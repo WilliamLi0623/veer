@@ -238,7 +238,8 @@ impl ShadowPlanner {
         };
         sp.degraded = degraded;
         let req_mtu = crate::compute::required_underlay_mtu_for_policy(&sp.rule, cfg.default_backend);
-        let cap_pen = veer_cspf::SoftCapPenalty::from_options(
+        let cap_pen = crate::compute::soft_cap_penalty_for_objective(
+            sp.rule.objective,
             sp.rule.min_capacity_mbps,
             sp.rule.low_capacity_penalty_ms,
         );

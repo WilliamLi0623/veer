@@ -27,7 +27,7 @@ use veer_common::{
     LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu,
+    solve_color10_cached_mtu_pen, solve_color20_cached_mtu, solve_color30_cached_mtu_pen,
     SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
@@ -800,12 +800,17 @@ pub(crate) async fn handle_rx_frame(
                             let cand = bk_ok.or_else(|| {
                                 let max_h = create_backend(p.rule.backend.unwrap_or(ctx.cfg.default_backend))
                                     .max_hops();
+                                let cap_pen = crate::compute::soft_cap_penalty_for_objective(
+                                    p.rule.objective,
+                                    p.rule.min_capacity_mbps,
+                                    p.rule.low_capacity_penalty_ms,
+                                );
                                 match p.rule.objective {
                                     ObjectiveKind::MinLatency => {
                                         let (dg, cc) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color10_cached_mtu(
+                                        solve_color10_cached_mtu_pen(
                                             ctx.last_graph,
                                             dg,
                                             cc,
@@ -815,6 +820,7 @@ pub(crate) async fn handle_rx_frame(
                                             p.rule.max_loss_ratio,
                                             true,
                                             req_mtu,
+                                            cap_pen,
                                         )
                                         .map(|(pa, _)| pa)
                                     }
@@ -840,7 +846,7 @@ pub(crate) async fn handle_rx_frame(
                                         let (dg, cc) = cached_dense.get_or_insert_with(|| {
                                             (ctx.last_graph.to_dense(), SingleSourceCache::new())
                                         });
-                                        solve_color30_cached_mtu(
+                                        solve_color30_cached_mtu_pen(
                                             ctx.last_graph,
                                             dg,
                                             cc,
@@ -849,6 +855,7 @@ pub(crate) async fn handle_rx_frame(
                                             max_h,
                                             p.rule.max_loss_ratio,
                                             req_mtu,
+                                            cap_pen,
                                         )
                                         .map(|pair| pair.primary)
                                     }

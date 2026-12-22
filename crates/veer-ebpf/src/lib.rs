@@ -1150,17 +1150,14 @@ mod imp {
             let fd = open_oif_slot_by_ifindex(pin_dir, false)?;
             let existing = read_oif_slot_map_from_fd(fd.0)?;
             let plan = compute_stable_oif_slot_plan(&existing, live_transports);
-            let mut freed_slots = std::collections::BTreeSet::new();
             for old_if in &plan.to_delete {
-                if let Some(&old_slot) = existing.get(old_if) {
-                    freed_slots.insert(old_slot);
-                }
                 map_delete(fd.0, old_if)?;
             }
+            // Gate W3 P2-5: Always zero every newly assigned slot in `to_upsert` before
+            // exposing it in `oif_slot_by_ifindex` (even if the previous interface was deleted in
+            // an earlier sync call), and propagate zeroing errors rather than discarding them.
             for &(ifindex, slot) in &plan.to_upsert {
-                if freed_slots.contains(&slot) {
-                    let _ = zero_oif_stats_slot(pin_dir, slot);
-                }
+                zero_oif_stats_slot(pin_dir, slot)?;
                 map_update(fd.0, &ifindex, &slot)?;
             }
             Ok(Some(plan.assigned_count))

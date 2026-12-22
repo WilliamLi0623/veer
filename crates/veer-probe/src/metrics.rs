@@ -139,24 +139,24 @@ pub fn render_prometheus_scoped_with_capacity(
     out
 }
 
-/// O3 Step 2: Streams Prometheus telemetry exposition directly into any `fmt::Write` sink
-/// (such as a 64 KiB chunk rope), guaranteeing byte-identical output with
-/// [`render_prometheus_scoped_with_capacity`].
-pub fn render_prometheus_scoped_to<W: std::fmt::Write>(
+/// O3 Step 2 + Gate W3 P2-15: Streams Prometheus telemetry exposition through dynamic dispatch
+/// (`&mut dyn std::fmt::Write`) so `String` and `ChunkRopeWriter` share a single monomorphized
+/// code copy while guaranteeing byte-identical output.
+pub fn render_prometheus_scoped_to(
     snap: &TelemetrySnapshot,
     local_edges_only: bool,
-    out: &mut W,
+    out: &mut dyn std::fmt::Write,
 ) {
     render_prometheus_scoped_to_with_rss(snap, local_edges_only, process_rss_bytes(), out);
 }
 
 /// Same as [`render_prometheus_scoped_to`] with an explicit RSS reading (avoids `/proc/self/statm`
 /// drift across back-to-back renders in byte-identity tests).
-pub fn render_prometheus_scoped_to_with_rss<W: std::fmt::Write>(
+pub fn render_prometheus_scoped_to_with_rss(
     snap: &TelemetrySnapshot,
     local_edges_only: bool,
     rss: u64,
-    out: &mut W,
+    out: &mut dyn std::fmt::Write,
 ) {
     let _ = writeln!(
         out,

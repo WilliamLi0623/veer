@@ -255,7 +255,9 @@ impl AntiFlapState {
         let live_old = current_path_updated_cost.or(Some(cur.cost_ms));
 
         // 2) Current path dead -> failover bypasses hold-down, hysteresis AND negative-cycle freeze (Mythos C1)!
+        // Gate W3 P2-13: clear confirm set so stale pre-outage persistence cannot survive an invalid-path tick.
         if !current_path_still_valid {
+            self.clear_confirm_set();
             return match candidate {
                 Some(cand) => Proposal::Install {
                     path: cand,

@@ -18,13 +18,27 @@
 
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
+#include <linux/in.h>
 #include <linux/in6.h>
+#include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/pkt_cls.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
 #include "include/te_l2_abi_v1.h"
+
+#ifndef ETH_P_IP
+#define ETH_P_IP 0x0800
+#endif
+#ifndef IPPROTO_TCP
+#define IPPROTO_TCP 6
+#endif
+#ifndef IPPROTO_UDP
+#define IPPROTO_UDP 17
+#endif
 
 #ifndef IPPROTO_ROUTING
 #define IPPROTO_ROUTING 43
@@ -110,13 +124,15 @@ static __always_inline void fill_outer_eth_ip6(
     __u8 nexthdr
 ) {
     struct ipv6hdr ip6 = {};
-    /* Local sr0 dummy/redirect target does not validate L2 MACs; set deterministic LAA MACs. */
-    eth->h_dest[0] = 0x02;
-    eth->h_dest[1] = 0x56;
-    eth->h_dest[2] = 0x45;
-    eth->h_dest[3] = 0x45;
-    eth->h_dest[4] = 0x52;
-    eth->h_dest[5] = 0x01;
+    /* Gate W3 P1-1: `bpf_redirect(sr0, BPF_F_INGRESS)` runs `eth_type_trans()` which requires
+     * outer dst MAC to match `sr0`'s L2 address (`02:56:45:45:52:01`, configured by
+     * `attach-l2pw.sh` and verified by `veerctl doctor`) or IPv6 receive drops as PACKET_OTHERHOST. */
+    eth->h_dest[0] = TE_L2_OUTER_DST_MAC_0;
+    eth->h_dest[1] = TE_L2_OUTER_DST_MAC_1;
+    eth->h_dest[2] = TE_L2_OUTER_DST_MAC_2;
+    eth->h_dest[3] = TE_L2_OUTER_DST_MAC_3;
+    eth->h_dest[4] = TE_L2_OUTER_DST_MAC_4;
+    eth->h_dest[5] = TE_L2_OUTER_DST_MAC_5;
     eth->h_source[0] = 0x02;
     eth->h_source[1] = 0x56;
     eth->h_source[2] = 0x45;
@@ -147,26 +163,64 @@ static __always_inline __u16 extract_vlan_id(struct __sk_buff *skb) {
     return 0;
 }
 
+/* Gate W3 P2-1: Parse actual L3 + L4 header length (`IPv4 ihl*4`, `IPv6 40 B`, `TCP doff*4`,
+ * `UDP 8 B`) so full-MSS TCP without timestamps (1460+54=1514 B) and UDP GSO (1472+42=1514 B)
+ * are never falsely dropped when `max_frame` equals the AC frame size. */
 static __always_inline __u32 estimate_gso_hdr_len(struct __sk_buff *skb) {
-    void *data = (void *)(long)skb->data;
-    void *data_end = (void *)(long)skb->data_end;
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end) {
-        return 86; /* Conservative IPv6+TCP+options upper bound */
+    struct ethhdr eth = {};
+    if (bpf_skb_load_bytes(skb, 0, &eth, sizeof(eth)) < 0) {
+        return 86u;
     }
-    __be16 proto = eth->h_proto;
-    __u32 vlan_extra = skb->vlan_present ? 4u : 0u;
+    __u32 off = sizeof(eth);
+    __be16 proto = eth.h_proto;
     if (proto == bpf_htons(ETH_P_8021Q)) {
-        struct vlan_eth_hdr *vh = data;
-        if ((void *)(vh + 1) <= data_end) {
-            proto = vh->h_vlan_encapsulated_proto;
-            vlan_extra = 4u;
+        struct vlan_eth_hdr vh = {};
+        if (bpf_skb_load_bytes(skb, 0, &vh, sizeof(vh)) < 0) {
+            return 90u;
         }
+        proto = vh.h_vlan_encapsulated_proto;
+        off = sizeof(vh);
     }
-    if (proto == bpf_htons(ETH_P_IPV6)) {
-        return 86u + vlan_extra; /* Eth(14) + IPv6(40) + TCP(32) [+ VLAN(4)] */
+
+    __u8 l4_proto = 0;
+    __u32 l3_len = 0;
+    if (proto == bpf_htons(ETH_P_IP)) {
+        struct iphdr ip4 = {};
+        if (bpf_skb_load_bytes(skb, off, &ip4, sizeof(ip4)) < 0) {
+            return off + 20u + 20u;
+        }
+        l3_len = (__u32)ip4.ihl * 4u;
+        if (l3_len < 20u || l3_len > 60u) {
+            l3_len = 20u;
+        }
+        l4_proto = ip4.protocol;
+    } else if (proto == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr ip6 = {};
+        if (bpf_skb_load_bytes(skb, off, &ip6, sizeof(ip6)) < 0) {
+            return off + 40u + 20u;
+        }
+        l3_len = 40u;
+        l4_proto = ip6.nexthdr;
+    } else {
+        return off + 52u;
     }
-    return 66u + vlan_extra; /* Eth(14) + IPv4(20) + TCP(32) [+ VLAN(4)] */
+
+    __u32 l4_off = off + l3_len;
+    __u32 l4_len = 20u;
+    if (l4_proto == IPPROTO_UDP) {
+        l4_len = sizeof(struct udphdr); /* 8 B */
+    } else if (l4_proto == IPPROTO_TCP) {
+        struct tcphdr tcp = {};
+        if (bpf_skb_load_bytes(skb, l4_off, &tcp, sizeof(tcp)) == 0) {
+            __u32 doff = (__u32)tcp.doff * 4u;
+            if (doff >= 20u && doff <= 60u) {
+                l4_len = doff;
+            }
+        }
+    } else {
+        l4_len = 32u; /* Conservative fallback for IPv6 ext headers / other L4 */
+    }
+    return l4_off + l4_len;
 }
 
 SEC("tcx/ingress")
@@ -227,6 +281,15 @@ int te_l2_pw_encap(struct __sk_buff *skb) {
         insert_hw_vlan = 1;
     }
 
+    /* Gate W3 P2-2: Reject QinQ frames (both strip and transparent modes) whenever an inner
+     * 802.1Q tag is promoted into hwaccel by `bpf_skb_vlan_pop()`, preventing `skb->vlan_present`
+     * from leaking onto the outer IPv6 frame. */
+    if (skb->vlan_present) {
+        if (st)
+            st->encap_err += 1;
+        return TC_ACT_SHOT;
+    }
+
     __u32 frame_len = skb->len + (insert_hw_vlan ? 4u : 0u);
     __u32 gso_size = skb->gso_size;
     if (gso_size > 0) {
@@ -246,12 +309,13 @@ int te_l2_pw_encap(struct __sk_buff *skb) {
 
     if (cfg.hdr_len == 54 && cfg.n_segs == 1) {
         __u32 payload_u32 = frame_len;
-        if (payload_u32 > 65535u && gso_size == 0) {
+        /* Gate W3 P2-3: Never emit IPv6 payload_len=0 without a Jumbo Payload HBH option. */
+        if (payload_u32 > 65535u) {
             if (st)
                 st->encap_err += 1;
             return TC_ACT_SHOT;
         }
-        __u16 payload_len = payload_u32 <= 65535u ? (__u16)payload_u32 : 0;
+        __u16 payload_len = (__u16)payload_u32;
         if (!insert_hw_vlan) {
             if (bpf_skb_change_head(skb, 54, 0) < 0) {
                 if (st)
@@ -284,12 +348,12 @@ int te_l2_pw_encap(struct __sk_buff *skb) {
         }
     } else if (cfg.hdr_len == 78 && cfg.n_segs == 2) {
         __u32 payload_u32 = frame_len + 24u;
-        if (payload_u32 > 65535u && gso_size == 0) {
+        if (payload_u32 > 65535u) {
             if (st)
                 st->encap_err += 1;
             return TC_ACT_SHOT;
         }
-        __u16 payload_len = payload_u32 <= 65535u ? (__u16)payload_u32 : 0;
+        __u16 payload_len = (__u16)payload_u32;
         if (!insert_hw_vlan) {
             if (bpf_skb_change_head(skb, 78, 0) < 0) {
                 if (st)

@@ -3137,6 +3137,9 @@ mod imp {
         pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
             self.check_write(32)
         }
+        pub fn refresh_if_indices(&mut self) -> Result<(), String> {
+            Ok(())
+        }
         pub fn ifindex(&self, name: &str) -> Result<u32, String> {
             Err(format!("unknown interface index for '{name}'"))
         }
