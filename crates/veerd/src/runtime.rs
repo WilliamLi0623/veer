@@ -1383,6 +1383,8 @@ pub(crate) fn run_agent(
         .map_err(|e| format!("tokio init failed: {e}"))?;
 
     rt.block_on(async move {
+        // Gate W1 P2-6: install SIGHUP handler immediately on runtime entry so early reloads never kill veerd.
+        let mut sighup = SighupWatcher::new();
         let mut adj_sockets: BTreeMap<(NodeId, TransportId), Arc<UdpSocket>> = BTreeMap::new();
         for (key, std_s) in std_sockets {
             adj_sockets.insert(key, Arc::new(UdpSocket::from_std(std_s).map_err(|e| e.to_string())?));
@@ -1542,6 +1544,8 @@ pub(crate) fn run_agent(
                     primary_slot_path: None,
                     pri_path_gen: 0,
                     bk_path_gen: 0,
+                    pri_probe_dirty: false,
+                    bk_probe_dirty: false,
                     using_backup: false,
                     last_desired: None,
                     last_summary: String::new(),
@@ -1758,7 +1762,9 @@ pub(crate) fn run_agent(
                 .spawn(move || {
                     let mut buf = [0u8; 128];
                     let mut limiter = ReflMultiLimiter::new(refl_returns.len(), refl_iv_ms);
-                    let mut marks_latched_off = false;
+                    // Gate W1 P2-1: latch SO_MARK off for 60 s on marked-copy EPERM, log on transition only.
+                    let mut marks_latched_until_ns: u64 = 0;
+                    let mut marks_warned = false;
                     #[cfg(feature = "fault-inject")]
                     let fi_legacy_only = std::env::var("VEER_FI_SBFD_LEGACY_REPLY")
                         .ok()
@@ -1792,15 +1798,18 @@ pub(crate) fn run_agent(
                                         let mut copies = [([0u8; 48], None); 3];
                                         copies[0] = (legacy_wire, None);
                                         let mut count = 1usize;
+                                        let now_r = mono_raw_ns().max(0) as u64;
+                                        if marks_warned && now_r >= marks_latched_until_ns {
+                                            marks_warned = false;
+                                        }
                                         if pkt.path_slot == 1
                                             && pkt.multi_ok
-                                            && !marks_latched_off
+                                            && now_r >= marks_latched_until_ns
                                             && !fi_legacy_only
                                         {
                                             if let Some((eidx, rr)) =
                                                 match_refl_return(&refl_returns, pkt.src, *src.ip())
                                             {
-                                                let now_r = mono_raw_ns().max(0) as u64;
                                                 if limiter.allow(eidx, now_r) {
                                                     let pri_wire = encode_sbfd(
                                                         &SbfdPacket {
@@ -1841,8 +1850,11 @@ pub(crate) fn run_agent(
                                             &copies[..count],
                                         );
                                         if saw_eperm {
-                                            marks_latched_off = true;
-                                            eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies");
+                                            marks_latched_until_ns = now_r.saturating_add(60_000_000_000);
+                                            if !marks_warned {
+                                                marks_warned = true;
+                                                eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies for 60 s");
+                                            }
                                         }
                                         if count > 1 && sent > 1 {
                                             multi_cnt.fetch_add(1, Ordering::Relaxed);
@@ -1978,7 +1990,6 @@ pub(crate) fn run_agent(
 
         let shutdown = wait_shutdown_signal();
         tokio::pin!(shutdown);
-        let mut sighup = SighupWatcher::new();
 
         loop {
             // P0-3 + Gate W5 P0-1: Compute nearest sub-second silent probe deadline using each
@@ -2003,21 +2014,23 @@ pub(crate) fn run_agent(
                 _ = sighup.recv() => {
                     match identity_rt.reload_registry() {
                         Ok(res) if res.changed => {
-                            for nid in &res.newly_revoked {
+                            let purged = res.purged_nodes();
+                            for nid in &purged {
                                 lsa_db.purge_origin(*nid);
                                 flex_rt.adverts.purge_origin(*nid);
                                 flex_rt.edge_attrs.purge_origin(*nid);
                                 edge_tx_db.purge_origin(*nid);
                                 wg_nat.purge_origin(*nid);
                             }
-                            if !res.newly_revoked.is_empty() {
+                            if !purged.is_empty() {
                                 relay_view.rebuild_if_changed(cfg.probe.node_id, &last_sent_entries, &lsa_db);
                                 topology_gen = topology_gen.wrapping_add(1);
                             }
                             eprintln!(
-                                "SIGHUP registry reloaded: generation={} revoked={:?}",
+                                "SIGHUP registry reloaded: generation={} revoked={:?} rotated={:?}",
                                 res.generation,
-                                res.newly_revoked.iter().map(|n| n.get()).collect::<Vec<_>>()
+                                res.newly_revoked.iter().map(|n| n.get()).collect::<Vec<_>>(),
+                                res.key_rotated.iter().map(|n| n.get()).collect::<Vec<_>>()
                             );
                         }
                         Ok(res) => {
@@ -2388,15 +2401,39 @@ pub(crate) fn run_agent(
                             p.frozen = true;
                             continue;
                         }
-                        // P1-6: Compare ONLY `.hops` so cost/RTT jitter never churns S-BFD path_gen!
-                        if new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops) {
-                            p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
-                        }
+                        // P1-6 + Gate W1 P1-2: Compare ONLY `.hops` so cost/RTT jitter never churns
+                        // S-BFD path_gen, and install probe tables BEFORE publishing path_gen!
+                        let pri_changed =
+                            new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops);
+                        let bk_changed =
+                            new_backup.as_ref().map(|x| &x.hops) != p.backup.as_ref().map(|x| &x.hops);
                         p.primary_slot_path = new_pri_slot;
-                        if new_backup.as_ref().map(|x| &x.hops) != p.backup.as_ref().map(|x| &x.hops) {
-                            p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
-                        }
                         p.backup = new_backup;
+                        if pri_changed || bk_changed || p.pri_probe_dirty || p.bk_probe_dirty {
+                            let kind = p.rule.backend.unwrap_or(cfg.default_backend);
+                            let backend = create_backend(kind);
+                            let (pri_ok, bk_ok) = if !nf_frozen {
+                                sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen)
+                            } else {
+                                (false, false)
+                            };
+                            if pri_changed || p.pri_probe_dirty {
+                                if pri_ok {
+                                    p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                    p.pri_probe_dirty = false;
+                                } else {
+                                    p.pri_probe_dirty = true;
+                                }
+                            }
+                            if bk_changed || p.bk_probe_dirty {
+                                if bk_ok {
+                                    p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                    p.bk_probe_dirty = false;
+                                } else {
+                                    p.bk_probe_dirty = true;
+                                }
+                            }
+                        }
                         p.degraded = degraded;
                         p.refresh_using_backup();
                         let req_mtu = crate::compute::required_underlay_mtu_for_policy(
@@ -2896,8 +2933,14 @@ pub(crate) fn run_agent(
                         // H17 pin conditions: Flex PLR neighbor OR first hop of any active policy without dual-slot-alive S-BFD.
                         let is_flex_plr_nbr = !cfg.flex_algos.is_empty()
                             && flex_rt.is_active_or_held_neighbor(cfg.probe.node_id, adj.peer_id);
+                        // Gate W1 P1-3: grant H17 exemption ONLY when active traffic actually sits on
+                        // primary_slot_path and both S-BFD slots are alive.
                         let is_unsbfd_first_hop = policies.iter().enumerate().any(|(pidx, p)| {
-                            (p.rule.fast_probe_dst.is_none() || !sbfd_both_alive_pol[pidx])
+                            let sbfd_covers_active = p.rule.fast_probe_dst.is_some()
+                                && sbfd_both_alive_pol[pidx]
+                                && p.primary_slot_path.as_ref().map(|x| &x.hops)
+                                    == p.sm.active.as_ref().map(|a| &a.hops);
+                            !sbfd_covers_active
                                 && p.sm
                                     .active
                                     .as_ref()
@@ -3973,8 +4016,16 @@ pub(crate) fn run_agent(
                                             p.in_sync = false;
                                         }
                                     }
-                                    if kernel_snapshot.is_some() {
-                                        sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                    if kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty {
+                                        let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                        if p.pri_probe_dirty && pri_ok {
+                                            p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                            p.pri_probe_dirty = false;
+                                        }
+                                        if p.bk_probe_dirty && bk_ok {
+                                            p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                            p.bk_probe_dirty = false;
+                                        }
                                     }
                                 }
                             }
@@ -4054,18 +4105,25 @@ pub(crate) fn run_agent(
                                         &pair.primary.hops,
                                         p.backup.as_ref().map(|b| b.hops.as_slice()),
                                         pair.backup,
+                                        max_hops,
+                                        pair.node_disjoint,
                                         req_mtu,
                                         p.rule.max_loss_ratio,
                                         cfg.hysteresis_abs_ms,
                                         cfg.hysteresis_rtt_pct,
                                     );
                                     let deg = stable_bk.is_none();
-                                    let pri_slot = Some(pair.primary.clone());
+                                    let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
+                                        sbfd_pri_failed,
+                                        p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                                        Some(pair.primary.clone()),
+                                        stable_bk,
+                                    );
                                     if sbfd_pri_failed {
                                         // Suppress oscillation back to silent-blackholed primary until 10 s recovery hold passes (Mythos M2).
-                                        (stable_bk.clone().or_else(|| Some(pair.primary.clone())), pri_slot, stable_bk, deg)
+                                        (bk_slot.clone().or_else(|| Some(pair.primary.clone())), pri_slot, bk_slot, deg)
                                     } else {
-                                        (Some(pair.primary), pri_slot, stable_bk, deg)
+                                        (Some(pair.primary), pri_slot, bk_slot, deg)
                                     }
                                 }
                                 None => (None, None, None, true),
@@ -4079,15 +4137,37 @@ pub(crate) fn run_agent(
                                 max_hops, 1.0, true, 0,
                             )
                             .is_some();
-                        // P1-6: Compare ONLY `.hops` so cost/RTT jitter never churns S-BFD path_gen!
-                        if new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops) {
-                            p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
-                        }
+                        // P1-6 + Gate W1 P1-2: Compare ONLY `.hops` and sync probe tables BEFORE
+                        // publishing path_gen so S-BFD never probes stale tables or arms on old routes.
+                        let pri_changed =
+                            new_pri_slot.as_ref().map(|x| &x.hops) != p.primary_slot_path.as_ref().map(|x| &x.hops);
+                        let bk_changed =
+                            new_backup.as_ref().map(|x| &x.hops) != p.backup.as_ref().map(|x| &x.hops);
                         p.primary_slot_path = new_pri_slot;
-                        if new_backup.as_ref().map(|x| &x.hops) != p.backup.as_ref().map(|x| &x.hops) {
-                            p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
-                        }
                         p.backup = new_backup;
+                        if allow_writes && (pri_changed || bk_changed || p.pri_probe_dirty || p.bk_probe_dirty) {
+                            let (pri_ok, bk_ok) = if !nf_frozen {
+                                sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen)
+                            } else {
+                                (false, false)
+                            };
+                            if pri_changed || p.pri_probe_dirty {
+                                if pri_ok {
+                                    p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                    p.pri_probe_dirty = false;
+                                } else {
+                                    p.pri_probe_dirty = true;
+                                }
+                            }
+                            if bk_changed || p.bk_probe_dirty {
+                                if bk_ok {
+                                    p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                    p.bk_probe_dirty = false;
+                                } else {
+                                    p.bk_probe_dirty = true;
+                                }
+                            }
+                        }
                         p.degraded = degraded;
                         p.refresh_using_backup();
                         sync_policy_mtu_infeasible(
@@ -4216,8 +4296,16 @@ pub(crate) fn run_agent(
                                             }
                                         }
                                         // Keep Color 30 fixed primary/backup probe tables synced on periodic audit.
-                                        if kernel_snapshot.is_some() {
-                                            sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                        if kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty {
+                                            let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                            if p.pri_probe_dirty && pri_ok {
+                                                p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                                p.pri_probe_dirty = false;
+                                            }
+                                            if p.bk_probe_dirty && bk_ok {
+                                                p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                                p.bk_probe_dirty = false;
+                                            }
                                         }
                                     }
                                 }
@@ -4847,6 +4935,8 @@ mod tests {
             backup: None,
             pri_path_gen: 0,
             bk_path_gen: 0,
+            pri_probe_dirty: false,
+            bk_probe_dirty: false,
             using_backup: false,
             last_desired: None,
             last_summary: "srv6-usid".to_string(),

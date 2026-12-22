@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/target-fi/
 **/*.rs.bk
 
 # Secrets, keys, and local inventories

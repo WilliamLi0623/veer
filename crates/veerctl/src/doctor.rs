@@ -2102,10 +2102,12 @@ fn check_l2_mtu(
 }
 
 /// Pure-Rust parser for a single Linux rtnetlink `RTM_NEWQDISC` payload (`struct tcmsg` + TLVs).
-/// Returns `Some((ifindex, flow_plimit))` when the qdisc kind is `"fq"` and `TCA_FQ_FLOW_PLIMIT` is present.
+/// Returns `Some((ifindex, flow_plimit, is_root))` when the qdisc kind is `"fq"` and
+/// `TCA_FQ_FLOW_PLIMIT` is present (`Gate W1 P2-10`: distinguishes root vs `mq` child qdiscs).
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_netlink_fq_qdisc_msg(payload: &[u8]) -> Option<(i32, u32)> {
+fn parse_netlink_fq_qdisc_msg(payload: &[u8]) -> Option<(i32, u32, bool)> {
     const TCMSG_LEN: usize = 20; // sizeof(struct tcmsg)
+    const TC_H_ROOT: u32 = 0xFFFF_FFFF;
     const TCA_KIND: u16 = 1;
     const TCA_OPTIONS: u16 = 2;
     const TCA_FQ_FLOW_PLIMIT: u16 = 2;
@@ -2113,6 +2115,8 @@ fn parse_netlink_fq_qdisc_msg(payload: &[u8]) -> Option<(i32, u32)> {
         return None;
     }
     let ifindex = i32::from_ne_bytes(payload[4..8].try_into().ok()?);
+    let tcm_parent = u32::from_ne_bytes(payload[12..16].try_into().ok()?);
+    let is_root = tcm_parent == TC_H_ROOT;
     let mut is_fq = false;
     let mut flow_plimit: Option<u32> = None;
     let mut off = TCMSG_LEN;
@@ -2145,7 +2149,7 @@ fn parse_netlink_fq_qdisc_msg(payload: &[u8]) -> Option<(i32, u32)> {
         off += (nla_len + 3) & !3;
     }
     if is_fq {
-        flow_plimit.map(|lim| (ifindex, lim))
+        flow_plimit.map(|lim| (ifindex, lim, is_root))
     } else {
         None
     }
@@ -2190,7 +2194,7 @@ fn parse_tc_qdisc_fq_flow_limits(raw: &str) -> Vec<(String, u32)> {
 /// Inspects root-netns underlay qdiscs via read-only `RTM_GETQDISC` netlink dump (zero subprocesses)
 /// and returns non-loopback interfaces running `fq` with `flow_limit <= 256`.
 #[cfg(target_os = "linux")]
-fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
+fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32, bool)> {
     const RTM_NEWQDISC: u16 = 36;
     const RTM_GETQDISC: u16 = 38;
     const NLMSG_DONE: u16 = 3;
@@ -2255,7 +2259,8 @@ fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
                 break 'recv_loop;
             }
             if msg_type == RTM_NEWQDISC {
-                if let Some((ifidx, lim)) = parse_netlink_fq_qdisc_msg(&buf[off + 16..off + msg_len])
+                if let Some((ifidx, lim, is_root)) =
+                    parse_netlink_fq_qdisc_msg(&buf[off + 16..off + msg_len])
                 {
                     if lim <= 256 && seen.insert(ifidx) {
                         let mut name_buf = [0u8; libc::IF_NAMESIZE];
@@ -2272,7 +2277,7 @@ fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
                             format!("if{ifidx}")
                         };
                         if name != "lo" {
-                            out.push((name, lim));
+                            out.push((name, lim, is_root));
                         }
                     }
                 }
@@ -2286,7 +2291,7 @@ fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
+fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32, bool)> {
     Vec::new()
 }
 
@@ -2347,15 +2352,21 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
         }
     }
 
-    // 11-node WAN S1 finding: warn if any root-netns underlay NIC runs `fq` with `flow_limit <= 256`
-    // (Linux default 100p is below trans-continental single-WG-5-tuple BDP and caused 12.4% tail drops).
-    for (iface, flow_limit) in detect_low_fq_flow_limit_underlays() {
+    // 11-node WAN S1 finding + Gate W1 P2-10: warn if any root-netns underlay NIC runs `fq` with
+    // `flow_limit <= 256`, tailoring remediation for single-queue root vs multi-queue (`mq`) child qdiscs.
+    for (iface, flow_limit, is_root) in detect_low_fq_flow_limit_underlays() {
         warns.push(format!(
             "[FQ_BDP] underlay NIC '{iface}' runs fq with flow_limit {flow_limit} <= 256 (below trans-continental single-WG-5-tuple BDP)"
         ));
-        let rem = format!(
-            "Raise fq flow_limit (e.g. `tc qdisc replace dev {iface} root fq limit 20000 flow_limit 4096`) or use fq_codel + Track B multi-Color isolation (see docs/runbook.md)"
-        );
+        let rem = if is_root {
+            format!(
+                "Raise fq flow_limit (e.g. `tc qdisc replace dev {iface} root fq limit 20000 flow_limit 4096`) or use fq_codel + Track B multi-Color isolation (see docs/runbook.md)"
+            )
+        } else {
+            format!(
+                "Underlay NIC '{iface}' uses a multi-queue parent qdisc (e.g. mq); update per-queue child qdiscs (`tc qdisc replace dev {iface} parent <major>:<minor> fq limit 20000 flow_limit 4096`) or set `sysctl -w net.core.default_qdisc=fq_codel` without replacing root mq (see docs/runbook.md)"
+            )
+        };
         if !remediations.contains(&rem) {
             remediations.push(rem);
         }
@@ -2666,7 +2677,10 @@ qdisc fq 8004: dev lo root refcnt 2 limit 10000p flow_limit 100p
         msg.extend_from_slice(&8u16.to_ne_bytes());
         msg.extend_from_slice(&2u16.to_ne_bytes());
         msg.extend_from_slice(&100u32.to_ne_bytes());
-        assert_eq!(parse_netlink_fq_qdisc_msg(&msg), Some((5, 100)));
+        assert_eq!(parse_netlink_fq_qdisc_msg(&msg), Some((5, 100, false)));
+        // TC_H_ROOT (0xFFFF_FFFF) at tcm_parent offset 12..16 reports is_root = true.
+        msg[12..16].copy_from_slice(&0xFFFF_FFFFu32.to_ne_bytes());
+        assert_eq!(parse_netlink_fq_qdisc_msg(&msg), Some((5, 100, true)));
 
         // Non-fq qdisc ("fq_codel\0") returns None.
         let mut codel = vec![0u8; 20];

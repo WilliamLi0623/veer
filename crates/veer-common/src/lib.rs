@@ -21,8 +21,10 @@ pub use config::{
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::{FloodAcceptOutcome, FloodDb};
 pub use identity::{
-    encode_hex, parse_hex_32, parse_hex_64, read_persisted_registry_generation, verify_ed25519_sig,
-    write_persisted_registry_generation_atomic, ActiveWireEpoch, IdentityConfig, IdentityMode,
+    encode_hex, parse_hex_32, parse_hex_64, read_persisted_registry_generation,
+    read_persisted_registry_state, verify_ed25519_sig,
+    write_persisted_registry_generation_atomic, write_persisted_registry_state_atomic,
+    ActiveWireEpoch, IdentityConfig, IdentityMode, PersistedRegistryState,
     IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
     RegistryLookup, RegistryNodeRecord, VerifiedNodeEntry, VerifiedRegistry, WireEpochController,
     WireEpochMode,
