@@ -18,7 +18,7 @@ use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnaps
 use crate::identity_rt::IdentityRuntime;
 use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
-    send_control_to_peer, wait_shutdown_signal,
+    send_control_to_peer, wait_shutdown_signal, SighupWatcher,
 };
 use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
@@ -1786,6 +1786,7 @@ pub(crate) fn run_agent(
 
         let shutdown = wait_shutdown_signal();
         tokio::pin!(shutdown);
+        let mut sighup = SighupWatcher::new();
 
         loop {
             // P0-3 + Gate W5 P0-1: Compute nearest sub-second silent probe deadline using each
@@ -1806,6 +1807,34 @@ pub(crate) fn run_agent(
                     shutdown_flag.store(true, Ordering::Relaxed);
                     eprintln!("veerd shutting down cleanly (installed proto {} routes stay intact)", cfg.route_proto);
                     break;
+                }
+                _ = sighup.recv() => {
+                    match identity_rt.reload_registry() {
+                        Ok(res) if res.changed => {
+                            for nid in &res.newly_revoked {
+                                lsa_db.purge_origin(*nid);
+                                flex_rt.adverts.purge_origin(*nid);
+                                flex_rt.edge_attrs.purge_origin(*nid);
+                                edge_tx_db.purge_origin(*nid);
+                                wg_nat.purge_origin(*nid);
+                            }
+                            if !res.newly_revoked.is_empty() {
+                                relay_view.rebuild_if_changed(cfg.probe.node_id, &last_sent_entries, &lsa_db);
+                                topology_gen = topology_gen.wrapping_add(1);
+                            }
+                            eprintln!(
+                                "SIGHUP registry reloaded: generation={} revoked={:?}",
+                                res.generation,
+                                res.newly_revoked.iter().map(|n| n.get()).collect::<Vec<_>>()
+                            );
+                        }
+                        Ok(res) => {
+                            eprintln!("SIGHUP registry unchanged: generation={}", res.generation);
+                        }
+                        Err(e) => {
+                            eprintln!("WARN SIGHUP registry reload rejected: {e}");
+                        }
+                    }
                 }
                 Some(notice) = sbfd_ev_rx.recv() => {
                     apply_errors += notice.apply_errors;
@@ -2684,38 +2713,47 @@ pub(crate) fn run_agent(
                                     || m.effective_mtu < m.configured_mtu
                                     || m.consecutive_misses > 0
                             });
-                            let (tx_loss_or_down, tx_excursion, peer_pin_req) =
+                            let (tx_loss_or_down, tx_excursion, peer_pin_req, send_pin_req) =
                                 if let Some(st) = incoming.get_mut(&key) {
-                                    (
-                                        st.link_down || st.has_short_loss(),
-                                        st.is_h17_excursion_pinned(p_now as i64),
-                                        st.peer_pin_requested,
-                                    )
+                                    let loss_down = st.link_down || st.has_short_loss();
+                                    let exc = st.is_h17_excursion_pinned(p_now as i64);
+                                    let peer_req = st.peer_pin_requested;
+                                    let sticky_req =
+                                        st.should_request_peer_pin(p_now as i64, loss_down || exc);
+                                    (loss_down, exc, peer_req, sticky_req)
                                 } else {
-                                    (true, false, false)
+                                    (true, false, false, true)
                                 };
-                            let pinned = is_flex_plr_nbr
-                                || is_unsbfd_first_hop
+                            let hard_pinned = is_flex_plr_nbr
                                 || mtu_probing
                                 || tx_loss_or_down
                                 || tx_excursion
                                 || peer_pin_req
                                 || down_tx_ifaces.contains(&key);
+                            let (pinned, cap_k) = if is_unsbfd_first_hop {
+                                if cfg.probe.adaptive_active_max_k == 0 {
+                                    (true, 0u8)
+                                } else {
+                                    (hard_pinned, cfg.probe.adaptive_active_max_k)
+                                }
+                            } else {
+                                (hard_pinned, 3u8)
+                            };
                             let ladder = adaptive_ladders
                                 .entry(key)
                                 .or_insert_with(|| AdaptiveProbeLadder::new(cfg.probe.probe_interval_ms));
                             if tx_loss_or_down {
                                 ladder.pin_after_recovery(now_tx_ms);
                             } else {
-                                ladder.update(now_tx_ms, peer_adaptive, pinned);
+                                ladder.update_with_max_k(now_tx_ms, peer_adaptive, pinned, cap_k);
                             }
                             if !ladder.should_send(now_tx_ms) {
                                 continue;
                             }
                             let probe_k = ladder.k();
-                            // P1-7: Request peer to pin its sender ladder whenever OUR local
-                            // incoming direction from that peer sees loss, down, or > 3 ms excursion.
-                            let probe_flags = if tx_loss_or_down || tx_excursion {
+                            // P1-7 + W5 #3: Request peer to pin its sender ladder whenever OUR
+                            // incoming direction sees loss, down, or > 3 ms excursion (sticky 30 s).
+                            let probe_flags = if send_pin_req {
                                 veer_common::PROBE_FLAG_PIN_REQ
                             } else {
                                 0
@@ -4374,6 +4412,16 @@ pub(crate) fn run_agent(
                         relay: relay_counters,
                         identity_verify: identity_rt.counters,
                         active_wire_epoch: identity_rt.active_epoch(),
+                        identity_registry_generation: identity_rt.registry_generation(),
+                        identity_registry_reloads_ok: identity_rt.registry_reloads_ok,
+                        identity_registry_reloads_rollback_rejected: identity_rt
+                            .registry_reloads_rollback_rejected,
+                        identity_registry_reloads_invalid: identity_rt.registry_reloads_invalid,
+                        probe_adaptive_pin_flaps_total: adaptive_ladders
+                            .values()
+                            .map(|l| l.pin_flaps_total())
+                            .sum(),
+                        structure_csnp_requests_total: identity_rt.structure_csnp_requests_total,
                     };
                     if cached_events_arc.0 != events_gen {
                         let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();

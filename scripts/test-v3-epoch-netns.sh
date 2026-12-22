@@ -179,6 +179,7 @@ EOF
 mode = "${id_mode}"
 node_key_path = "${TMP_DIR}/n${nid}.key"
 registry_path = "${TMP_DIR}/registry.toml"
+registry_state_path = "${TMP_DIR}/n${nid}.reg.gen"
 mesh_admin_pk = "${ADMIN_PK}"
 wire_epoch = "auto"
 EOF
@@ -266,8 +267,34 @@ sleep 3
 for port in 19301 19302; do
   ok="$(metric_val "$port" 'te_identity_verify_total{result="ok"}')"
   bad="$(metric_val "$port" 'te_identity_verify_total{result="bad_sig"}')"
-  echo "  Phase 2 port=${port}: v3=1 verify_ok=${ok} bad_sig=${bad}"
-  [[ "${ok:-0}" -gt 0 && "${bad:-0}" == "0" ]] || { echo "FAIL Phase 2 verify counters on port ${port}" >&2; exit 1; }
+  rgen="$(metric_val "$port" 'te_identity_registry_generation')"
+  echo "  Phase 2 port=${port}: v3=1 verify_ok=${ok} bad_sig=${bad} reg_gen=${rgen}"
+  [[ "${ok:-0}" -gt 0 && "${bad:-0}" == "0" && "${rgen:-0}" == "1" ]] || { echo "FAIL Phase 2 verify counters on port ${port}" >&2; exit 1; }
+done
+
+echo "=== [Phase 2b] Live SIGHUP registry hot-reload (gen 1 -> 2) & rollback rejection ==="
+cp "${TMP_DIR}/registry.toml" "${TMP_DIR}/registry.gen1.toml"
+sed 's/^generation = 1$/generation = 2/' "${TMP_DIR}/registry.unsigned.toml" > "${TMP_DIR}/registry.v2.unsigned.toml"
+"$VEERCTL_BIN" mesh sign-registry \
+  --admin-key "${TMP_DIR}/admin.key" \
+  --in "${TMP_DIR}/registry.v2.unsigned.toml" \
+  --out "${TMP_DIR}/registry.toml"
+kill -HUP "$PID1" "$PID2"
+sleep 2
+for port in 19301 19302; do
+  rgen="$(metric_val "$port" 'te_identity_registry_generation')"
+  rok="$(metric_val "$port" 'te_identity_registry_reloads_total{result="ok"}')"
+  echo "  Phase 2b upgrade port=${port}: reg_gen=${rgen} reloads_ok=${rok}"
+  [[ "${rgen:-0}" == "2" && "${rok:-0}" == "1" ]] || { echo "FAIL Phase 2b SIGHUP upgrade on port ${port}" >&2; exit 1; }
+done
+cp "${TMP_DIR}/registry.gen1.toml" "${TMP_DIR}/registry.toml"
+kill -HUP "$PID1" "$PID2"
+sleep 2
+for port in 19301 19302; do
+  rgen="$(metric_val "$port" 'te_identity_registry_generation')"
+  rrb="$(metric_val "$port" 'te_identity_registry_reloads_total{result="rollback_rejected"}')"
+  echo "  Phase 2b rollback port=${port}: reg_gen=${rgen} rollback_rejected=${rrb}"
+  [[ "${rgen:-0}" == "2" && "${rrb:-0}" == "1" ]] || { echo "FAIL Phase 2b rollback guard on port ${port}" >&2; exit 1; }
 done
 
 echo "=== [Phase 3] Rejoining legacy-v2 node n3: expecting immediate revert to v2 without losing live topology ==="

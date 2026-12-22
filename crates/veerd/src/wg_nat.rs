@@ -246,6 +246,11 @@ impl WgNatRuntime {
         self.observations.evict_silent(now_ns) + self.punch_seen.evict_silent(now_ns)
     }
 
+    pub(crate) fn purge_origin(&mut self, origin: NodeId) {
+        self.observations.purge_origin(origin);
+        self.punch_seen.purge_origin(origin);
+    }
+
     /// Requires at least 2 distinct reflectors (by `reflector_ip_hash`) matching `expected_pk_hash`
     /// and `underlay` address family. Same IP + identical port => `ConeEim`; same IP + differing
     /// ports => `Symmetric`.

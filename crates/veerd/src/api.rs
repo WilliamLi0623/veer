@@ -357,10 +357,22 @@ pub struct AgentExtraCounters {
     pub origination: OriginationCounters,
     /// Unified flood relay decision telemetry (v0.5.0 PR 3).
     pub relay: RelayCounters,
-    /// `veer/v3` Ed25519/X25519 identity verification counters (`O5`, v0.6.0).
+    /// `veer/v3` Ed25519/X25519 identity verification counters (`O5`, v0.6.0 + `W5 #5`, v0.7.0).
     pub identity_verify: veer_common::IdentityVerifyCounters,
     /// Active transmit wire epoch (`v2` or `v3`, `O5`, v0.6.0).
     pub active_wire_epoch: veer_common::ActiveWireEpoch,
+    /// Active verified `registry.toml` generation (0 when identity mode is off, `W5 #6`).
+    pub identity_registry_generation: u64,
+    /// Successful `SIGHUP` registry reloads (including idempotent identical reloads, `W5 #6`).
+    pub identity_registry_reloads_ok: u64,
+    /// `SIGHUP` registry reloads rejected by anti-rollback generation floor (`W5 #6`).
+    pub identity_registry_reloads_rollback_rejected: u64,
+    /// `SIGHUP` registry reloads rejected due to IO/parse/signature errors (`W5 #6`).
+    pub identity_registry_reloads_invalid: u64,
+    /// Cumulative H17 pin-to-unpin transitions across all adjacencies (`W5 #3`).
+    pub probe_adaptive_pin_flaps_total: u64,
+    /// Targeted single-origin ranged CSNP `[o, o]` repair requests transmitted (`W5 #2`).
+    pub structure_csnp_requests_total: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1015,7 +1027,15 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_identity_verify_total{{result=\"unknown_node\"}} {}", iv.unknown_node);
     let _ = writeln!(out, "te_identity_verify_total{{result=\"revoked\"}} {}", iv.revoked);
     let _ = writeln!(out, "te_identity_verify_total{{result=\"budget\"}} {}", iv.budget);
+    let _ = writeln!(out, "te_identity_verify_total{{result=\"ingress_damped\"}} {}", iv.ingress_damped);
     let _ = writeln!(out, "# HELP te_identity_verify_us_total Cumulative microseconds spent in Ed25519 signature verification.\n# TYPE te_identity_verify_us_total counter\nte_identity_verify_us_total {}", iv.verify_us_total);
+    let _ = writeln!(out, "# HELP te_identity_registry_generation Active verified mesh registry generation (0 when identity mode is off).\n# TYPE te_identity_registry_generation gauge\nte_identity_registry_generation {}", extra.identity_registry_generation);
+    let _ = writeln!(out, "# HELP te_identity_registry_reloads_total Live SIGHUP mesh registry reload outcomes.\n# TYPE te_identity_registry_reloads_total counter");
+    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"ok\"}} {}", extra.identity_registry_reloads_ok);
+    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"rollback_rejected\"}} {}", extra.identity_registry_reloads_rollback_rejected);
+    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"invalid\"}} {}", extra.identity_registry_reloads_invalid);
+    let _ = writeln!(out, "# HELP te_probe_adaptive_pin_flaps_total Total H17 adaptive probe pin-to-unpin transitions across adjacencies.\n# TYPE te_probe_adaptive_pin_flaps_total counter\nte_probe_adaptive_pin_flaps_total {}", extra.probe_adaptive_pin_flaps_total);
+    let _ = writeln!(out, "# HELP te_structure_csnp_requests_total Targeted single-origin ranged CSNP repair requests transmitted.\n# TYPE te_structure_csnp_requests_total counter\nte_structure_csnp_requests_total {}", extra.structure_csnp_requests_total);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));

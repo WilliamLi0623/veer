@@ -71,6 +71,9 @@ pub struct IdentityConfig {
     pub mesh_admin_pk: String,
     #[serde(default)]
     pub wire_epoch: WireEpochMode,
+    /// Persistent anti-rollback generation floor file (`W5 #6`, default `/var/lib/veer/registry.generation`).
+    #[serde(default = "default_registry_state_path")]
+    pub registry_state_path: String,
 }
 
 impl Default for IdentityConfig {
@@ -81,6 +84,7 @@ impl Default for IdentityConfig {
             registry_path: default_registry_path(),
             mesh_admin_pk: String::new(),
             wire_epoch: WireEpochMode::Auto,
+            registry_state_path: default_registry_state_path(),
         }
     }
 }
@@ -90,6 +94,9 @@ fn default_node_key_path() -> String {
 }
 fn default_registry_path() -> String {
     "/etc/veer/registry.toml".to_string()
+}
+fn default_registry_state_path() -> String {
+    "/var/lib/veer/registry.generation".to_string()
 }
 
 impl IdentityConfig {
@@ -103,10 +110,88 @@ impl IdentityConfig {
         if self.registry_path.trim().is_empty() {
             return Err("identity.registry_path must not be empty when identity.mode != off".to_string());
         }
+        if self.registry_state_path.trim().is_empty() {
+            return Err(
+                "identity.registry_state_path must not be empty when identity.mode != off"
+                    .to_string(),
+            );
+        }
         parse_hex_32(&self.mesh_admin_pk)
             .map_err(|e| format!("invalid identity.mesh_admin_pk: {e}"))?;
         Ok(())
     }
+}
+
+/// Reads the persisted anti-rollback registry generation floor (`W5 #6`).
+/// Returns `Ok(None)` when the state file does not yet exist (first `v0.7.0` run).
+pub fn read_persisted_registry_generation(path: &Path) -> Result<Option<u64>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read registry state {}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    let gen_val = trimmed.parse::<u64>().map_err(|e| {
+        format!(
+            "corrupted registry generation in {} ('{}'): {e}",
+            path.display(),
+            trimmed
+        )
+    })?;
+    Ok(Some(gen_val))
+}
+
+/// Atomically persists the registry generation floor via sibling tmp file + `fsync` + `rename`
+/// (+ parent directory `fsync` on Unix, `W5 #6`).
+pub fn write_persisted_registry_generation_atomic(
+    path: &Path,
+    generation: u64,
+) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create registry state dir {}: {e}", parent.display()))?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("registry.generation");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("open tmp registry state {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o640));
+        }
+        let body = format!("{generation}\n");
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("write tmp registry state {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync tmp registry state {}: {e}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 /// Parses a 64-character hex string into 32 bytes.
@@ -467,9 +552,13 @@ impl VerifiedRegistry {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (&NodeId, &VerifiedNodeEntry)> {
+        self.nodes.iter()
+    }
 }
 
-/// Fixed-cardinality `te_identity_verify_*` metrics (`O5`, 6 series independent of N).
+/// Fixed-cardinality `te_identity_verify_*` metrics (`O5` + `W5 #5`, 7 series independent of N).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdentityVerifyCounters {
     pub ok: u64,
@@ -477,6 +566,7 @@ pub struct IdentityVerifyCounters {
     pub unknown_node: u64,
     pub revoked: u64,
     pub budget: u64,
+    pub ingress_damped: u64,
     pub verify_us_total: u64,
 }
 
@@ -536,6 +626,96 @@ impl OriginVerifyLimiter {
         } else {
             false
         }
+    }
+
+    /// Removes the verify-budget bucket for `origin` (used on registry revocation reload, W5 #6).
+    pub fn purge_origin(&mut self, origin: NodeId) {
+        self.buckets.remove(&origin);
+    }
+}
+
+/// Per-ingress-peer verify damping (`W5 #5`).
+///
+/// Tracks a bad-signature token bucket per direct adjacency (`burst = 8`, `refill = 0.2/s`).
+/// When a peer exhausts its bucket, relayed frames (`hdr.node_id != from_peer`) from that peer
+/// are damped for `30 s` BEFORE touching the origin verify budget or Ed25519 crypto, while
+/// own-origin frames (`hdr.node_id == from_peer`) still verify.
+#[derive(Debug, Clone)]
+pub struct IngressVerifyDamper {
+    burst: u64,
+    damp_duration_ns: i64,
+    max_peers: usize,
+    /// `from_peer -> (tokens_scaled_by_1e10, last_refill_raw_ns, damped_until_raw_ns)`
+    peers: BTreeMap<NodeId, (u128, i64, i64)>,
+}
+
+impl Default for IngressVerifyDamper {
+    fn default() -> Self {
+        Self::new(8, 30_000_000_000, 2048)
+    }
+}
+
+impl IngressVerifyDamper {
+    /// Scale `1e10` makes `0.2 tokens/s` exactly `2` scaled units per nanosecond (zero rounding loss).
+    const SCALE: u128 = 10_000_000_000;
+    const REFILL_PER_NS: u128 = 2; // 0.2 tokens/s = 2e9 / 1e9 ns
+
+    pub fn new(burst: u64, damp_duration_ns: i64, max_peers: usize) -> Self {
+        Self {
+            burst: burst.max(1),
+            damp_duration_ns: damp_duration_ns.max(1_000_000_000),
+            max_peers: max_peers.max(16),
+            peers: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` iff relayed frames from `from_peer` are currently damped at `now_raw_ns`.
+    #[inline]
+    pub fn is_damped(&self, from_peer: NodeId, now_raw_ns: i64) -> bool {
+        self.peers
+            .get(&from_peer)
+            .is_some_and(|&(_, _, until)| now_raw_ns < until)
+    }
+
+    /// Records a bad-signature verification failure from `from_peer` at `now_raw_ns`.
+    /// Returns `true` if the bucket reached exhaustion and `from_peer` entered the 30 s damp window.
+    pub fn record_bad_sig(&mut self, from_peer: NodeId, now_raw_ns: i64) -> bool {
+        let max_scaled = (self.burst as u128).saturating_mul(Self::SCALE);
+        if !self.peers.contains_key(&from_peer) && self.peers.len() >= self.max_peers {
+            if let Some(oldest) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, &(_, ts, _))| ts)
+                .map(|(&k, _)| k)
+            {
+                self.peers.remove(&oldest);
+            }
+        }
+        let entry = self
+            .peers
+            .entry(from_peer)
+            .or_insert((max_scaled, now_raw_ns, i64::MIN));
+        let dt_ns = now_raw_ns.saturating_sub(entry.1).max(0) as u128;
+        let refill = dt_ns.saturating_mul(Self::REFILL_PER_NS);
+        entry.0 = entry.0.saturating_add(refill).min(max_scaled);
+        entry.1 = now_raw_ns;
+        if entry.0 >= Self::SCALE {
+            entry.0 -= Self::SCALE;
+            if entry.0 < Self::SCALE {
+                entry.2 = now_raw_ns.saturating_add(self.damp_duration_ns);
+                return true;
+            }
+            false
+        } else {
+            entry.0 = 0;
+            entry.2 = now_raw_ns.saturating_add(self.damp_duration_ns);
+            true
+        }
+    }
+
+    /// Removes damping state for `peer` (used on registry revocation reload, W5 #6).
+    pub fn purge_peer(&mut self, peer: NodeId) {
+        self.peers.remove(&peer);
     }
 }
 
@@ -795,5 +975,36 @@ mod tests {
         assert_eq!(ctl.active(), ActiveWireEpoch::V2);
         assert_eq!(ctl.transitions_to_v3, 1);
         assert_eq!(ctl.transitions_to_v2, 1);
+    }
+
+    /// W5 #6: Atomic persistence of registry generation floor (tmp + fsync + rename) leaves no
+    /// stray tmp files and parses cleanly across monotonic updates.
+    #[test]
+    fn registry_generation_persist_atomic() {
+        let uniq = format!(
+            "veer-reg-gen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        let state_path = dir.join("registry.generation");
+        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), None);
+
+        write_persisted_registry_generation_atomic(&state_path, 7).unwrap();
+        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(7));
+        write_persisted_registry_generation_atomic(&state_path, 42).unwrap();
+        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(42));
+
+        // Verify no leftover .tmp files remain in parent directory.
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["registry.generation".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -264,6 +264,18 @@ impl LsaDb {
         }
     }
 
+    /// Removes all live fragments and replay watermarks belonging to `origin`
+    /// (used on registry revocation reload, W5 #6).
+    pub fn purge_origin(&mut self, origin: NodeId) {
+        let before_live = self.by_origin_frag.len();
+        self.by_origin_frag.retain(|&(o, _), _| o != origin);
+        let removed_ver = self.highest_seen_epoch.remove(&origin).is_some();
+        if self.by_origin_frag.len() != before_live || removed_ver {
+            self.gen = self.gen.wrapping_add(1);
+            self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+        }
+    }
+
     /// Evicts dead `highest_seen_epoch` origins that have no live fragments and have not had an
     /// accepted update within `evict_after_ns`. Never evicts origins with live fragments.
     pub fn evict_silent(&mut self, now_raw_ns: i64) -> usize {

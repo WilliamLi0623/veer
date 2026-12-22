@@ -8,18 +8,21 @@ use crate::wg_nat::WgNatRuntime;
 use std::collections::BTreeMap;
 use std::path::Path;
 use veer_common::{
-    decode_csnp_payload, decode_metric_lsa_payload, decode_packet_with_cache,
-    decode_structure_ack_payload, decode_structure_lsa_payload, decode_v3_legacy_payload,
-    decrement_v3_ttl_in_place, default_ua_sid, encode_v3_csnp, encode_v3_metric_lsa,
-    encode_v3_structure_ack, encode_v3_structure_lsa, parse_hex_32, running_kernel_release,
-    stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame, verify_v3_p2p_frame,
-    wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p, ActiveWireEpoch, AgentConfig, CsnpPacket,
-    EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, MeshRegistry, MetricAdjEntry,
-    MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache, OriginVerifyLimiter, Packet,
-    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
-    StructureTransportEntry, V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController,
-    WireEpochMode, WireError, CAP16_ADAPTIVE_PROBE, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
-    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
+    decode_csnp_payload, decode_metric_lsa_payload, decode_structure_ack_payload,
+    decode_structure_lsa_payload, decode_v3_legacy_payload, decode_packet_with_cache,
+    decrement_v3_ttl_in_place, default_ua_sid, encode_metric_refresh_hint,
+    encode_structure_refresh_hint, encode_v3_csnp, encode_v3_metric_lsa,
+    encode_v3_structure_ack, encode_v3_structure_lsa, parse_hex_32,
+    read_persisted_registry_generation, running_kernel_release,
+    stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame_from_peer,
+    verify_v3_p2p_frame, wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p,
+    write_persisted_registry_generation_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
+    EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry,
+    MetricAdjEntry, MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache,
+    OriginVerifyLimiter, Packet, StructureAckPacket, StructureAdjEntry, StructureDb,
+    StructureLsaPacket, StructureTransportEntry, V3FloodVerifyResult, V3Header, VerifiedRegistry,
+    WireEpochController, WireEpochMode, WireError, CAP16_ADAPTIVE_PROBE, CAP16_FAD_SEMANTICS_2,
+    CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
 use veer_probe::lsa::LsaDb;
 
@@ -44,6 +47,13 @@ type FloodSeenKey = (u8, NodeId, u16);
 type FloodSeenWindow = (u64, u32, u64, i64);
 type FloodSeenMap = BTreeMap<FloodSeenKey, FloodSeenWindow>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegistryReloadResult {
+    pub(crate) changed: bool,
+    pub(crate) generation: u64,
+    pub(crate) newly_revoked: Vec<NodeId>,
+}
+
 pub(crate) struct IdentityRuntime {
     pub(crate) mode: IdentityMode,
     pub(crate) wire_epoch_cfg: WireEpochMode,
@@ -51,11 +61,21 @@ pub(crate) struct IdentityRuntime {
     pub(crate) node_identity: Option<NodeIdentity>,
     pub(crate) registry: Option<VerifiedRegistry>,
     pub(crate) verify_limiter: OriginVerifyLimiter,
+    pub(crate) ingress_damper: IngressVerifyDamper,
     pub(crate) counters: IdentityVerifyCounters,
     pub(crate) epoch_ctl: WireEpochController,
     pub(crate) structure_db: StructureDb,
     pub(crate) stage0_mc_verified: bool,
     pub(crate) usid_max_containers: u8,
+    admin_pk: Option<[u8; 32]>,
+    registry_path: String,
+    registry_state_path: String,
+    active_registry_canonical: Option<Vec<u8>>,
+    pub(crate) registry_reloads_ok: u64,
+    pub(crate) registry_reloads_rollback_rejected: u64,
+    pub(crate) registry_reloads_invalid: u64,
+    pub(crate) structure_csnp_requests_total: u64,
+    last_targeted_csnp_ns: BTreeMap<NodeId, i64>,
     structure_seq: u32,
     metric_seq: u32,
     p2p_ctl_seq: u32,
@@ -158,11 +178,21 @@ impl IdentityRuntime {
             node_identity: None,
             registry: None,
             verify_limiter: OriginVerifyLimiter::default(),
+            ingress_damper: IngressVerifyDamper::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::default(),
             structure_db: StructureDb::new(300, 256),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             usid_max_containers: 1,
+            admin_pk: None,
+            registry_path: String::new(),
+            registry_state_path: String::new(),
+            active_registry_canonical: None,
+            registry_reloads_ok: 0,
+            registry_reloads_rollback_rejected: 0,
+            registry_reloads_invalid: 0,
+            structure_csnp_requests_total: 0,
+            last_targeted_csnp_ns: BTreeMap::new(),
             structure_seq: 0,
             metric_seq: 0,
             p2p_ctl_seq: 0,
@@ -189,8 +219,22 @@ impl IdentityRuntime {
         }
         let admin_pk = parse_hex_32(&ic.mesh_admin_pk)?;
         let node_id = NodeIdentity::load_seed_file(Path::new(&ic.node_key_path))?;
+        let state_path = Path::new(&ic.registry_state_path);
+        let persisted_gen = read_persisted_registry_generation(state_path)?;
         let mesh_reg = MeshRegistry::from_file(Path::new(&ic.registry_path))?;
         let verified = VerifiedRegistry::build(&mesh_reg, &admin_pk, cfg.probe.node_id, &node_id)?;
+        let canonical = mesh_reg.canonical_bytes()?;
+        if let Some(floor) = persisted_gen {
+            if mesh_reg.generation < floor {
+                return Err(format!(
+                    "registry generation {} is older than persisted anti-rollback floor {} at {} (see docs/runbook.md for recovery)",
+                    mesh_reg.generation, floor, ic.registry_state_path
+                ));
+            }
+        }
+        if persisted_gen.is_none_or(|floor| mesh_reg.generation > floor) {
+            write_persisted_registry_generation_atomic(state_path, mesh_reg.generation)?;
+        }
         let hold_s = cfg.probe.lsa_ttl_s.saturating_mul(3).max(1);
         let max_orig = cfg.probe.max_nodes.map(usize::from).unwrap_or(256).clamp(2, 1024);
         let struct_ttl = cfg.structure_refresh_s.saturating_mul(3).max(90);
@@ -201,11 +245,21 @@ impl IdentityRuntime {
             node_identity: Some(node_id),
             registry: Some(verified),
             verify_limiter: OriginVerifyLimiter::default(),
+            ingress_damper: IngressVerifyDamper::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::new(hold_s),
             structure_db: StructureDb::new(struct_ttl, max_orig),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             usid_max_containers: cfg.usid_max_containers,
+            admin_pk: Some(admin_pk),
+            registry_path: ic.registry_path.clone(),
+            registry_state_path: ic.registry_state_path.clone(),
+            active_registry_canonical: Some(canonical),
+            registry_reloads_ok: 0,
+            registry_reloads_rollback_rejected: 0,
+            registry_reloads_invalid: 0,
+            structure_csnp_requests_total: 0,
+            last_targeted_csnp_ns: BTreeMap::new(),
             structure_seq: 0,
             metric_seq: 0,
             p2p_ctl_seq: 0,
@@ -223,13 +277,154 @@ impl IdentityRuntime {
         })
     }
 
+    /// Active verified registry generation (`0` when identity mode is off, `W5 #6`).
+    #[inline]
+    pub(crate) fn registry_generation(&self) -> u64 {
+        self.registry.as_ref().map_or(0, |r| r.generation)
+    }
+
+    /// Live `SIGHUP` hot-reload of `identity.registry_path` with monotonic anti-rollback persistence
+    /// and immediate state purging for newly revoked/removed nodes (`W5 #6`).
+    pub(crate) fn reload_registry(&mut self) -> Result<RegistryReloadResult, String> {
+        if self.mode == IdentityMode::Off {
+            return Ok(RegistryReloadResult {
+                changed: false,
+                generation: 0,
+                newly_revoked: Vec::new(),
+            });
+        }
+        let (Some(admin_pk), Some(my_id_obj), Some(active_reg)) = (
+            self.admin_pk,
+            self.node_identity.as_ref(),
+            self.registry.as_ref(),
+        ) else {
+            self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+            return Err("identity runtime not initialized".to_string());
+        };
+        let mesh_reg = match MeshRegistry::from_file(Path::new(&self.registry_path)) {
+            Ok(r) => r,
+            Err(e) => {
+                self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+                return Err(e);
+            }
+        };
+        let new_verified =
+            match VerifiedRegistry::build(&mesh_reg, &admin_pk, self.my_id, my_id_obj) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+                    return Err(e);
+                }
+            };
+        let new_canonical = match mesh_reg.canonical_bytes() {
+            Ok(c) => c,
+            Err(e) => {
+                self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+                return Err(e);
+            }
+        };
+        let active_gen = active_reg.generation;
+        let state_path = Path::new(&self.registry_state_path);
+        let persisted_gen = match read_persisted_registry_generation(state_path) {
+            Ok(g) => g,
+            Err(e) => {
+                self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+                return Err(e);
+            }
+        };
+        if mesh_reg.generation < active_gen
+            || persisted_gen.is_some_and(|floor| mesh_reg.generation < floor)
+        {
+            self.registry_reloads_rollback_rejected =
+                self.registry_reloads_rollback_rejected.saturating_add(1);
+            return Err(format!(
+                "registry rollback rejected: candidate generation {} < active {} / persisted {:?}",
+                mesh_reg.generation, active_gen, persisted_gen
+            ));
+        }
+        if mesh_reg.generation == active_gen {
+            if self.active_registry_canonical.as_deref() == Some(new_canonical.as_slice()) {
+                self.registry_reloads_ok = self.registry_reloads_ok.saturating_add(1);
+                return Ok(RegistryReloadResult {
+                    changed: false,
+                    generation: active_gen,
+                    newly_revoked: Vec::new(),
+                });
+            }
+            self.registry_reloads_rollback_rejected =
+                self.registry_reloads_rollback_rejected.saturating_add(1);
+            return Err(format!(
+                "registry generation {} unchanged with differing canonical content (bump generation)",
+                mesh_reg.generation
+            ));
+        }
+
+        // Persist generation floor atomically BEFORE swapping live registry state.
+        if let Err(e) = write_persisted_registry_generation_atomic(state_path, mesh_reg.generation) {
+            self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+            return Err(e);
+        }
+
+        let mut newly_revoked = Vec::new();
+        let mut key_rotated = Vec::new();
+        for (&nid, old_entry) in active_reg.iter_nodes() {
+            if nid == self.my_id {
+                continue;
+            }
+            match new_verified.lookup(nid) {
+                veer_common::RegistryLookup::Revoked | veer_common::RegistryLookup::Unknown => {
+                    if !old_entry.revoked {
+                        newly_revoked.push(nid);
+                    }
+                }
+                veer_common::RegistryLookup::Active(new_entry) => {
+                    if old_entry.ed25519_pk != new_entry.ed25519_pk {
+                        key_rotated.push(nid);
+                    }
+                }
+            }
+        }
+        let mut purge_set: Vec<NodeId> = newly_revoked.clone();
+        for (&nid, entry) in new_verified.iter_nodes() {
+            if entry.revoked && !purge_set.contains(&nid) {
+                purge_set.push(nid);
+            }
+        }
+        for nid in &purge_set {
+            self.structure_db.purge_origin(*nid);
+            self.verify_limiter.purge_origin(*nid);
+            self.ingress_damper.purge_peer(*nid);
+            self.v3_seen.remove(nid);
+            self.v2_probe_peers.remove(nid);
+            self.csnp_hw.remove(nid);
+            self.last_targeted_csnp_ns.remove(nid);
+            self.v3_flood_seen.retain(|&(_, o, _), _| o != *nid);
+        }
+        for nid in &key_rotated {
+            self.verify_limiter.purge_origin(*nid);
+            self.ingress_damper.purge_peer(*nid);
+            self.csnp_hw.remove(nid);
+        }
+        let new_gen = new_verified.generation;
+        self.registry = Some(new_verified);
+        self.active_registry_canonical = Some(new_canonical);
+        self.registry_reloads_ok = self.registry_reloads_ok.saturating_add(1);
+        Ok(RegistryReloadResult {
+            changed: true,
+            generation: new_gen,
+            newly_revoked,
+        })
+    }
+
     /// Periodic maintenance: expires stale `StructureDb` entries and sweeps `v3_flood_seen`
-    /// entries older than 300 s (`P2-1`).
+    /// entries older than 300 s (`P2-1`) plus stale targeted CSNP rate-limit entries (`W5 #2`).
     pub(crate) fn expire(&mut self, now_raw_ns: i64) {
         self.structure_db.expire(now_raw_ns);
         let max_age_ns: i64 = 300_000_000_000;
         self.v3_flood_seen
             .retain(|_, &mut (_, _, _, ts)| now_raw_ns.saturating_sub(ts) <= max_age_ns);
+        self.last_targeted_csnp_ns
+            .retain(|_, &mut ts| now_raw_ns.saturating_sub(ts) <= 60_000_000_000);
     }
 
     /// Replay check for peer CSNPs (`P2-2`): returns `true` iff strictly newer than `csnp_hw[src]`.
@@ -387,6 +582,7 @@ impl IdentityRuntime {
             seq: self.structure_seq,
             caps16,
             attr_gen16,
+            refresh_hint_30s: encode_structure_refresh_hint(cfg.structure_refresh_s),
             entries,
         };
         let wire = encode_v3_structure_lsa(&pkt, id).ok()?;
@@ -512,6 +708,7 @@ impl IdentityRuntime {
                 caps16,
                 frag_idx: if frag_cnt == 0 { 0 } else { idx as u8 },
                 frag_cnt,
+                refresh_hint_2s: encode_metric_refresh_hint(cfg.metric_refresh_s),
                 entries: ch.to_vec(),
             };
             if let Ok(wire) = encode_v3_metric_lsa(&pkt, caps16, id) {
@@ -549,6 +746,50 @@ impl IdentityRuntime {
             acked_seq,
         };
         encode_v3_structure_ack(&pkt, self.local_caps16(base_caps), &pair_key).ok()
+    }
+
+    /// Builds a targeted single-origin ranged `Csnp` repair request `[target_origin, target_origin]`
+    /// to `peer_id` using the shared monotonic `p2p_ctl_seq`, rate-limited to `<= 1/s` per origin (`W5 #2`).
+    pub(crate) fn maybe_build_targeted_csnp_request(
+        &mut self,
+        peer_id: NodeId,
+        target_origin: NodeId,
+        boot_epoch: u64,
+        base_caps: u8,
+        now_raw_ns: i64,
+    ) -> Option<Vec<u8>> {
+        if self.active_epoch() != ActiveWireEpoch::V3 || target_origin == self.my_id {
+            return None;
+        }
+        if let Some(&last_ns) = self.last_targeted_csnp_ns.get(&target_origin) {
+            if now_raw_ns.saturating_sub(last_ns) < 1_000_000_000 {
+                return None;
+            }
+        }
+        let pair_key = self.registry.as_ref()?.pair_mac_key(peer_id)?;
+        let pkt = self.structure_db.build_targeted_csnp_packet(
+            self.my_id,
+            peer_id,
+            boot_epoch,
+            &mut self.p2p_ctl_seq,
+            target_origin,
+        );
+        let wire = encode_v3_csnp(&pkt, self.local_caps16(base_caps), &pair_key).ok()?;
+        if !self.last_targeted_csnp_ns.contains_key(&target_origin)
+            && self.last_targeted_csnp_ns.len() >= 2048
+        {
+            if let Some(oldest) = self
+                .last_targeted_csnp_ns
+                .iter()
+                .min_by_key(|(_, &ts)| ts)
+                .map(|(&k, _)| k)
+            {
+                self.last_targeted_csnp_ns.remove(&oldest);
+            }
+        }
+        self.last_targeted_csnp_ns.insert(target_origin, now_raw_ns);
+        self.structure_csnp_requests_total = self.structure_csnp_requests_total.saturating_add(1);
+        Some(wire)
     }
 
     /// Builds periodic (every 30 s) per-adjacency pair-MAC `Csnp` summary frames (`MsgType 12`, `A3`).
@@ -736,11 +977,12 @@ impl IdentityRuntime {
         wrap_v2_wire_as_v3_p2p(&v2_wire, hdr, &pair_key).unwrap_or(v2_wire)
     }
 
-    /// Dual-epoch RX decoder enforcing the strict 6-step dedup-before-verify pipeline on
-    /// `veer/v3` frames while retaining `veer/v2` compatibility for E3 mixed-version meshes.
+    /// Dual-epoch RX decoder enforcing the strict dedup-before-verify pipeline (with per-ingress
+    /// peer damping `W5 #5`) on `veer/v3` frames while retaining `veer/v2` compatibility for E3.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_rx_frame(
         &mut self,
+        from_peer: NodeId,
         data: &[u8],
         rx_ns: i64,
         psk: &[u8; 32],
@@ -772,10 +1014,12 @@ impl IdentityRuntime {
                 };
                 let seen_map = &self.v3_flood_seen;
                 let sdb = &self.structure_db;
-                let res = verify_v3_flooded_frame(
+                let res = verify_v3_flooded_frame_from_peer(
                     data,
+                    from_peer,
                     reg,
                     &mut self.verify_limiter,
+                    &mut self.ingress_damper,
                     &mut self.counters,
                     rx_ns,
                     |hdr| match hdr.msg_type {
@@ -1029,11 +1273,21 @@ mod tests {
             node_identity: Some(my_id_obj),
             registry: Some(vr),
             verify_limiter: OriginVerifyLimiter::default(),
+            ingress_damper: IngressVerifyDamper::default(),
             counters: IdentityVerifyCounters::default(),
             epoch_ctl: WireEpochController::new(5),
             structure_db: StructureDb::new(300, 64),
             stage0_mc_verified: true,
             usid_max_containers: 1,
+            admin_pk: Some(admin.ed25519_pk()),
+            registry_path: String::new(),
+            registry_state_path: String::new(),
+            active_registry_canonical: reg.canonical_bytes().ok(),
+            registry_reloads_ok: 0,
+            registry_reloads_rollback_rejected: 0,
+            registry_reloads_invalid: 0,
+            structure_csnp_requests_total: 0,
+            last_targeted_csnp_ns: BTreeMap::new(),
             structure_seq: 0,
             metric_seq: 0,
             p2p_ctl_seq: 0,
@@ -1142,7 +1396,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let wg_nat2 = WgNatRuntime::new(&cfg2);
         let lsa_db2 = LsaDb::new(10);
         let mut kc2 = NodeKeyCache::new();
-        match rt2.decode_rx_frame(&v3_wire, now1, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2) {
+        match rt2.decode_rx_frame(NodeId::new(1).unwrap(), &v3_wire, now1, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2) {
             RxDecodeOutcome::Ok { pkt: Packet::EdgeLsa(p), is_v3, .. } => {
                 assert!(is_v3);
                 assert_eq!(p.origin, NodeId::new(1).unwrap());
@@ -1224,7 +1478,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let t0 = Instant::now();
         for f in &frames {
             assert!(matches!(
-                verify_v3_flooded_frame(f, reg2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+                veer_common::verify_v3_flooded_frame(f, reg2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
                 V3FloodVerifyResult::Accepted { .. }
             ));
         }
@@ -1293,7 +1547,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         )
         .unwrap();
         assert!(matches!(
-            rt2.decode_rx_frame(&unk_v2[0], 1_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            rt2.decode_rx_frame(NodeId::new(1).unwrap(), &unk_v2[0], 1_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
             RxDecodeOutcome::Rejected
         ));
         assert_eq!(rt2.counters.unknown_node, 1);
@@ -1362,12 +1616,12 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 
         let v3_from_1 = rt1.wrap_origin_flood_v2(v2_from_1[0].clone(), base_caps);
         assert!(matches!(
-            rt2.decode_rx_frame(&v3_from_1, 2_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            rt2.decode_rx_frame(NodeId::new(1).unwrap(), &v3_from_1, 2_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
             RxDecodeOutcome::Ok { is_v3: true, .. }
         ));
         // Forged v2 claiming node 1 at same epoch=100 MUST be rejected (past 10 s upgrade grace -> bad_sig++).
         assert!(matches!(
-            rt2.decode_rx_frame(&v2_from_1[0], 15_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
+            rt2.decode_rx_frame(NodeId::new(1).unwrap(), &v2_from_1[0], 15_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2),
             RxDecodeOutcome::Rejected
         ));
         assert_eq!(rt2.counters.bad_sig, 1);
@@ -1583,5 +1837,241 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let w3 = rt.wrap_origin_probe_v2(NodeId::new(3).unwrap(), &v2_probe, 0, 0);
         assert_ne!(w3[0], PROTOCOL_VERSION_V3);
         assert_eq!(w3.as_ref(), &v2_probe[..]);
+    }
+
+    fn write_test_key(path: &Path, seed: [u8; 32]) {
+        std::fs::write(path, encode_hex(&seed)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// W5 #6: SIGHUP hot-reload accepts strictly higher generations, treats identical same-gen
+    /// reloads as ok no-ops, rejects generation rollback or same-gen mutation, and enforces the
+    /// persisted anti-rollback floor across daemon restart.
+    #[test]
+    fn sighup_reload_rejects_generation_rollback() {
+        let uniq = format!(
+            "veer-sighup-rb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).unwrap();
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let seed1 = [0x11; 32];
+        let seed2 = [0x22; 32];
+        let id1 = NodeIdentity::from_seed(seed1).unwrap();
+        let id2 = NodeIdentity::from_seed(seed2).unwrap();
+        let key1_path = dir.join("n1.key");
+        let reg_path = dir.join("registry.toml");
+        let state_path = dir.join("registry.generation");
+        write_test_key(&key1_path, seed1);
+
+        let write_reg = |gen_val: u64, role2: &str| {
+            let mut reg = MeshRegistry {
+                generation: gen_val,
+                admin_sig: String::new(),
+                nodes: vec![
+                    RegistryNodeRecord {
+                        node_id: 1,
+                        ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                        roles: vec!["node".into()],
+                        revoked: false,
+                    },
+                    RegistryNodeRecord {
+                        node_id: 2,
+                        ed25519_pk: encode_hex(&id2.ed25519_pk()),
+                        roles: vec![role2.into()],
+                        revoked: false,
+                    },
+                ],
+            };
+            reg.sign_with_admin(admin_seed).unwrap();
+            std::fs::write(&reg_path, reg.to_toml_string().unwrap()).unwrap();
+        };
+
+        write_reg(2, "node");
+        let mut cfg = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        cfg.identity.mode = IdentityMode::Enforce;
+        cfg.identity.node_key_path = key1_path.to_string_lossy().into_owned();
+        cfg.identity.registry_path = reg_path.to_string_lossy().into_owned();
+        cfg.identity.registry_state_path = state_path.to_string_lossy().into_owned();
+        cfg.identity.mesh_admin_pk = encode_hex(&admin.ed25519_pk());
+
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(rt.registry_generation(), 2);
+        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(2));
+
+        // 1) Identical generation=2 reload is an idempotent no-op.
+        let r_noop = rt.reload_registry().unwrap();
+        assert!(!r_noop.changed);
+        assert_eq!(r_noop.generation, 2);
+        assert_eq!(rt.registry_reloads_ok, 1);
+
+        // 2) Same generation=2 with mutated content is rejected as rollback/equivocation.
+        write_reg(2, "core");
+        assert!(rt.reload_registry().is_err());
+        assert_eq!(rt.registry_reloads_rollback_rejected, 1);
+
+        // 3) Upgrade to generation=3 succeeds and updates persisted floor.
+        write_reg(3, "core");
+        let r_up = rt.reload_registry().unwrap();
+        assert!(r_up.changed);
+        assert_eq!(r_up.generation, 3);
+        assert_eq!(rt.registry_generation(), 3);
+        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(3));
+        assert_eq!(rt.registry_reloads_ok, 2);
+
+        // 4) Rollback to generation=2 on SIGHUP is rejected; active registry stays at gen 3!
+        write_reg(2, "node");
+        assert!(rt.reload_registry().is_err());
+        assert_eq!(rt.registry_generation(), 3);
+        assert_eq!(rt.registry_reloads_rollback_rejected, 2);
+
+        // 5) Restarting with generation=2 on disk against persisted floor 3 is a hard startup error!
+        assert!(IdentityRuntime::load_from_config(&cfg).is_err());
+
+        // 6) Corrupted signature increments invalid counter and preserves gen 3.
+        std::fs::write(&reg_path, "generation = 4\nadmin_sig = \"bad\"\n").unwrap();
+        assert!(rt.reload_registry().is_err());
+        assert_eq!(rt.registry_reloads_invalid, 1);
+        assert_eq!(rt.registry_generation(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W5 #6: Revoking a node via SIGHUP immediately purges its pair MAC key, StructureDb entry,
+    /// verify limiter bucket, ingress damper state, and v3_seen latch, and rejects subsequent frames.
+    #[test]
+    fn reload_revocation_purges_state() {
+        let uniq = format!(
+            "veer-sighup-rev-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).unwrap();
+        let admin_seed = [0xBB; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let seed1 = [0x11; 32];
+        let seed2 = [0x22; 32];
+        let id1 = NodeIdentity::from_seed(seed1).unwrap();
+        let id2 = NodeIdentity::from_seed(seed2).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let key1_path = dir.join("n1.key");
+        let reg_path = dir.join("registry.toml");
+        let state_path = dir.join("registry.generation");
+        write_test_key(&key1_path, seed1);
+
+        let write_reg = |gen_val: u64, n2_revoked: bool| {
+            let mut reg = MeshRegistry {
+                generation: gen_val,
+                admin_sig: String::new(),
+                nodes: vec![
+                    RegistryNodeRecord {
+                        node_id: 1,
+                        ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                        roles: vec!["node".into()],
+                        revoked: false,
+                    },
+                    RegistryNodeRecord {
+                        node_id: 2,
+                        ed25519_pk: encode_hex(&id2.ed25519_pk()),
+                        roles: vec!["node".into()],
+                        revoked: n2_revoked,
+                    },
+                ],
+            };
+            reg.sign_with_admin(admin_seed).unwrap();
+            std::fs::write(&reg_path, reg.to_toml_string().unwrap()).unwrap();
+        };
+
+        write_reg(1, false);
+        let mut cfg = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        cfg.identity.mode = IdentityMode::Enforce;
+        cfg.identity.node_key_path = key1_path.to_string_lossy().into_owned();
+        cfg.identity.registry_path = reg_path.to_string_lossy().into_owned();
+        cfg.identity.registry_state_path = state_path.to_string_lossy().into_owned();
+        cfg.identity.mesh_admin_pk = encode_hex(&admin.ed25519_pk());
+
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert!(rt.registry.as_ref().unwrap().pair_mac_key(n2).is_some());
+
+        // Populate state for n2 across StructureDb, v3_seen, csnp_hw, verify_limiter, ingress_damper.
+        let sp2 = StructureLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: 10,
+            seq: 1,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: vec![],
+        };
+        let wire2 = encode_v3_structure_lsa(&sp2, &id2).unwrap();
+        assert!(rt.structure_db.accept(sp2.clone(), wire2.clone(), 1_000_000_000));
+        rt.v3_seen.insert(n2, 10);
+        rt.accept_csnp_seq(n2, 10, 5);
+        rt.verify_limiter.allow(n2, 1_000_000_000);
+        rt.ingress_damper.record_bad_sig(n2, 1_000_000_000);
+        assert!(rt.structure_db.get(n2).is_some());
+
+        // Revoke n2 in generation 2 and reload!
+        write_reg(2, true);
+        let res = rt.reload_registry().unwrap();
+        assert!(res.changed);
+        assert_eq!(res.generation, 2);
+        assert_eq!(res.newly_revoked, vec![n2]);
+        assert!(rt.registry.as_ref().unwrap().pair_mac_key(n2).is_none());
+        assert!(rt.structure_db.get(n2).is_none());
+        assert!(!rt.v3_seen.contains_key(&n2));
+        assert!(!rt.csnp_hw.contains_key(&n2));
+
+        // Subsequent signed frame from revoked n2 is rejected as Revoked!
+        let psk = [0x42; 32];
+        let mut kc = NodeKeyCache::new();
+        let lsa_db = LsaDb::new(10);
+        let flex_rt = FlexAlgoRuntime::new(&cfg);
+        let edge_tx_db = EdgeTransportDb::new(10);
+        let wg_nat = WgNatRuntime::new(&cfg);
+        let sp2_new = StructureLsaPacket { seq: 2, ..sp2 };
+        let wire2_new = encode_v3_structure_lsa(&sp2_new, &id2).unwrap();
+        assert!(matches!(
+            rt.decode_rx_frame(n2, &wire2_new, 2_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt.counters.revoked, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

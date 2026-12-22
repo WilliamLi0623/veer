@@ -520,7 +520,15 @@ pub struct MeshPlanReport {
 }
 
 /// Computes fleet diffs, staged rollout order, predicted E3 epoch transition, and `estimate` deltas.
+/// Errors if `new.generation <= old.generation` so operators never generate a registry rejected
+/// by `SIGHUP` anti-rollback (`W5 #6`).
 pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport, String> {
+    if new.generation <= old.generation {
+        return Err(format!(
+            "new mesh generation ({}) must be strictly greater than old generation ({}) to pass registry anti-rollback",
+            new.generation, old.generation
+        ));
+    }
     let old_map: BTreeMap<u16, &MeshNodeSpec> = old.nodes.iter().map(|n| (n.node_id, n)).collect();
     let new_map: BTreeMap<u16, &MeshNodeSpec> = new.nodes.iter().map(|n| (n.node_id, n)).collect();
 
@@ -587,7 +595,7 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
 
     let mut rollout_steps = Vec::new();
     rollout_steps.push(format!(
-        "1. Distribute signed registry.toml (generation {}) to all active nodes before restarting daemons",
+        "1. Distribute signed registry.toml (generation {}) to all active nodes and trigger live hot-reload (`systemctl reload veerd` / SIGHUP)",
         new.generation.saturating_add(1)
     ));
     if !added_nodes.is_empty() || !rotated_keys.is_empty() {
@@ -601,6 +609,18 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
         rollout_steps.push(format!(
             "4. Drain and decommission revoked {:?} / removed {:?} nodes after verifying te_identity_verify_total",
             revoked_nodes, removed_nodes
+        ));
+    }
+    let mut pq_affected: Vec<u16> = revoked_nodes
+        .iter()
+        .chain(rotated_keys.iter())
+        .copied()
+        .collect();
+    pq_affected.sort_unstable();
+    pq_affected.dedup();
+    for nid in pq_affected {
+        rollout_steps.push(format!(
+            "PQ PSK (node {nid}): rotation with node {nid} halts; remove its WG peer on neighbors"
         ));
     }
 
@@ -1003,9 +1023,14 @@ mod tests {
         assert!(v_bad.findings.iter().any(|f| f.id == "sid_space" && f.severity == "fail"));
         assert!(v_bad.findings.iter().any(|f| f.id == "key_dup" && f.severity == "fail"));
 
-        // 3) Plan: v2 -> v3 upgrade + add node 3 + link 2-3
+        // 3) Plan: error if generation did not increase (W5 #6), then succeed with bumped generation.
         let mut new_mesh = old_mesh.clone();
         new_mesh.wire_epoch = WireEpochMode::Auto;
+        assert!(
+            plan_mesh_change(&old_mesh, &new_mesh).is_err(),
+            "plan_mesh_change must reject unchanged generation"
+        );
+        new_mesh.generation = old_mesh.generation + 1;
         new_mesh.nodes.push(MeshNodeSpec {
             node_id: 3,
             node_name: "node-c".into(),
@@ -1030,12 +1055,27 @@ mod tests {
         assert_eq!(plan.added_links, vec![(2, 3)]);
         assert!(plan.predicted_epoch_transition.contains("v2 -> v3"));
 
+        // Verify PQ PSK rollout step emitted for revoked & re-keyed nodes (W5 #6).
+        let mut rev_mesh = new_mesh.clone();
+        rev_mesh.generation = new_mesh.generation + 1;
+        rev_mesh.nodes[1].revoked = true;
+        let rev_plan = plan_mesh_change(&new_mesh, &rev_mesh).unwrap();
+        assert_eq!(rev_plan.revoked_nodes, vec![2]);
+        assert!(
+            rev_plan
+                .rollout_steps
+                .iter()
+                .any(|s| s.contains("rotation with node 2 halts; remove its WG peer on neighbors")),
+            "missing PQ PSK revocation step: {:?}",
+            rev_plan.rollout_steps
+        );
+
         // 4) Render: writes ONLY to out_dir, bumps generation + 1, valid admin sig, ZERO private key material!
         let out_dir = dir.join("rendered");
         let n_written = render_mesh(&new_mesh, &admin_key, &out_dir).unwrap();
         assert_eq!(n_written, 4); // registry.toml + 3 node configs
         let reg = MeshRegistry::from_file(&out_dir.join("registry.toml")).unwrap();
-        assert_eq!(reg.generation, 2);
+        assert_eq!(reg.generation, 3);
         reg.verify_admin_sig(&parse_hex_32(&admin_pk).unwrap()).unwrap();
         let v_with_cfgs = validate_mesh(&new_mesh, Some(&out_dir));
         assert_eq!(v_with_cfgs.exit_code, 0, "rendered validate findings: {:?}", v_with_cfgs.findings);

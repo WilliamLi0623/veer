@@ -381,6 +381,7 @@ for i in range(1, n + 1):
             f'mode = "{id_mode}"',
             f'node_key_path = "{cfg_dir}/n{i}.key"',
             f'registry_path = "{cfg_dir}/registry.toml"',
+            f'registry_state_path = "{cfg_dir}/n{i}.reg.gen"',
             f'mesh_admin_pk = "{admin_pk}"',
             f'wire_epoch = "{wire_ep}"',
             '',

@@ -638,6 +638,10 @@ impl EdgeTransportDb {
         self.db.evict_silent(now_raw_ns)
     }
 
+    pub(crate) fn purge_origin(&mut self, origin: NodeId) {
+        self.db.purge_origin(origin);
+    }
+
     pub(crate) fn db_ref(&self) -> &FloodDb<NodeId, EdgeTransportEntry> {
         &self.db
     }

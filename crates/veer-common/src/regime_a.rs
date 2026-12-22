@@ -73,6 +73,89 @@ pub struct StructureAdjEntry {
     pub transports: Vec<StructureTransportEntry>,
 }
 
+/// Encodes `structure_refresh_s` (`30..=3600`) into `StructureLsa` reserved byte `payload[3]`
+/// (`ceil(s / 30)` in `1..=120`; `0` means unknown / `v0.6.0` origin, Rule E5).
+#[inline]
+pub const fn encode_structure_refresh_hint(refresh_s: u64) -> u8 {
+    if refresh_s == 0 {
+        return 0;
+    }
+    let v = refresh_s.saturating_add(29) / 30;
+    if v < 1 {
+        1
+    } else if v > 120 {
+        120
+    } else {
+        v as u8
+    }
+}
+
+/// Decodes `StructureLsa` `refresh_hint_30s` to seconds (`0` -> `None`; `1..=120` -> `Some(h * 30)`).
+/// Values `> 120` clamp to `120` (3600 s max).
+#[inline]
+pub const fn decode_structure_refresh_hint_s(hint: u8) -> Option<u64> {
+    if hint == 0 {
+        None
+    } else {
+        let h = if hint > 120 { 120 } else { hint };
+        Some((h as u64) * 30)
+    }
+}
+
+/// Encodes `metric_refresh_s` (`5..=300`) into `MetricLsa` reserved byte `payload[1]`
+/// (`ceil(s / 2)` in `3..=150`; `0` means unknown / `v0.6.0` origin, Rule E5).
+#[inline]
+pub const fn encode_metric_refresh_hint(refresh_s: u64) -> u8 {
+    if refresh_s == 0 {
+        return 0;
+    }
+    let v = refresh_s.saturating_add(1) / 2;
+    if v < 3 {
+        3
+    } else if v > 150 {
+        150
+    } else {
+        v as u8
+    }
+}
+
+/// Decodes `MetricLsa` `refresh_hint_2s` to seconds (`0` -> `None`; nonzero -> `Some(clamped * 2)`).
+#[inline]
+pub const fn decode_metric_refresh_hint_s(hint: u8) -> Option<u64> {
+    if hint == 0 {
+        None
+    } else {
+        let h = if hint < 3 {
+            3
+        } else if hint > 150 {
+            150
+        } else {
+            hint
+        };
+        Some((h as u64) * 2)
+    }
+}
+
+/// Computes lengthen-only receiver TTL in seconds for a `MetricLsa` (`W5 #1` / Rule W3):
+/// `max(3 * max(local_metric_refresh_s, advertised_refresh_s), local_lsa_ttl_s)`.
+#[inline]
+pub const fn effective_metric_lsa_ttl_s(
+    local_metric_refresh_s: u64,
+    local_lsa_ttl_s: u64,
+    refresh_hint_2s: u8,
+) -> u64 {
+    let eff_refresh = match decode_metric_refresh_hint_s(refresh_hint_2s) {
+        Some(adv) if adv > local_metric_refresh_s => adv,
+        _ => local_metric_refresh_s,
+    };
+    let t = eff_refresh.saturating_mul(3);
+    if t > local_lsa_ttl_s {
+        t
+    } else {
+        local_lsa_ttl_s
+    }
+}
+
 /// `MsgType 10` (`StructureLsa`): slow-changing topology, uA slots, transports, caps16, `attr_gen16`,
 /// and verified MTU. Flooded with Ed25519 signature and acked per hop (`StructureAck` + `Csnp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +166,8 @@ pub struct StructureLsaPacket {
     pub seq: u32,
     pub caps16: u16,
     pub attr_gen16: u16,
+    /// `W5 #1` (Rule E5): `payload[3] = ceil(structure_refresh_s / 30)` (`1..=120`; `0` = v0.6 unknown).
+    pub refresh_hint_30s: u8,
     pub entries: Vec<StructureAdjEntry>,
 }
 
@@ -136,6 +221,8 @@ pub struct MetricLsaPacket {
     pub caps16: u16,
     pub frag_idx: u8,
     pub frag_cnt: u8,
+    /// `W5 #1` (Rule E5): `payload[1] = ceil(metric_refresh_s / 2)` (`3..=150`; `0` = v0.6 unknown).
+    pub refresh_hint_2s: u8,
     pub entries: Vec<MetricAdjEntry>,
 }
 
@@ -195,7 +282,7 @@ pub fn encode_structure_lsa_payload(pkt: &StructureLsaPacket) -> Result<Vec<u8>,
     let mut out = Vec::with_capacity(4 + pkt.entries.len() * 16);
     out.extend_from_slice(&pkt.attr_gen16.to_be_bytes());
     out.push(pkt.entries.len() as u8);
-    out.push(0); // reserved
+    out.push(pkt.refresh_hint_30s); // W5 #1 Rule E5 (0 on v0.6.0)
     for e in &pkt.entries {
         if e.transports.len() > 4 {
             return Err(WireError::TooManyEntries(e.transports.len()));
@@ -224,6 +311,7 @@ pub fn decode_structure_lsa_payload(
     }
     let attr_gen16 = u16::from_be_bytes([payload[0], payload[1]]);
     let count = payload[2] as usize;
+    let refresh_hint_30s = payload[3];
     if count > MAX_STRUCTURE_ADJS {
         return Err(WireError::TooManyEntries(count));
     }
@@ -278,6 +366,7 @@ pub fn decode_structure_lsa_payload(
         seq: hdr.seq,
         caps16: hdr.caps16,
         attr_gen16,
+        refresh_hint_30s,
         entries,
     })
 }
@@ -308,7 +397,7 @@ pub fn encode_metric_lsa_payload(pkt: &MetricLsaPacket) -> Result<Vec<u8>, WireE
     }
     let mut out = Vec::with_capacity(2 + pkt.entries.len() * METRIC_ADJ_ENTRY_LEN);
     out.push(pkt.entries.len() as u8);
-    out.push(0); // reserved
+    out.push(pkt.refresh_hint_2s); // W5 #1 Rule E5 (0 on v0.6.0)
     for e in &pkt.entries {
         out.extend_from_slice(&e.peer_id.get().to_be_bytes());
         out.push(e.flags);
@@ -334,6 +423,7 @@ pub fn decode_metric_lsa_payload(
         return Err(WireError::BadLength);
     }
     let count = payload[0] as usize;
+    let refresh_hint_2s = payload[1];
     if count > MAX_METRIC_ADJS || payload.len() != 2 + count * METRIC_ADJ_ENTRY_LEN {
         return Err(WireError::BadLength);
     }
@@ -378,6 +468,7 @@ pub fn decode_metric_lsa_payload(
         caps16: hdr.caps16,
         frag_idx: hdr.frag_idx(),
         frag_cnt: hdr.frag_cnt(),
+        refresh_hint_2s,
         entries,
     })
 }
@@ -617,6 +708,8 @@ pub struct StoredStructureLsa {
     pub packet: StructureLsaPacket,
     pub signed_wire: Vec<u8>,
     pub received_raw_ns: i64,
+    /// Per-entry lengthen-only TTL in nanoseconds (`W5 #1` / Rule W3: `3 * max(local, advertised)`).
+    pub ttl_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -628,13 +721,16 @@ struct PendingAck {
     wire: std::sync::Arc<[u8]>,
 }
 
-/// Reliable `StructureLsa` database with per-hop `StructureAck` retransmission (`2*RTT + 50 ms`)
-/// and periodic `Csnp` summary reconciliation (`A3`).
+/// Reliable `StructureLsa` database with per-hop `StructureAck` retransmission (`2*RTT + 50 ms`),
+/// per-peer ack high-water marks, per-peer retransmit budgets (max 16/call oldest-first), and
+/// periodic/targeted `Csnp` summary reconciliation (`A3` + `W5 #1/#2`).
 #[derive(Debug)]
 pub struct StructureDb {
     entries: BTreeMap<NodeId, StoredStructureLsa>,
     highest_seen: BTreeMap<NodeId, (u64, u32)>,
     pending_acks: BTreeMap<(NodeId, NodeId), PendingAck>,
+    /// Per-peer acknowledged version high-water marks `(peer_id, origin) -> (boot_epoch, seq)` (`W5 #2`).
+    acked_hw: BTreeMap<(NodeId, NodeId), (u64, u32)>,
     max_origins: usize,
     ttl_ns: i64,
 }
@@ -645,6 +741,7 @@ impl StructureDb {
             entries: BTreeMap::new(),
             highest_seen: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
+            acked_hw: BTreeMap::new(),
             max_origins: max_origins.max(2),
             ttl_ns: (ttl_s.max(30) as i64).saturating_mul(1_000_000_000),
         }
@@ -657,7 +754,7 @@ impl StructureDb {
     }
 
     /// Accepts a verified `StructureLsa` (or updates local origin's entry), returning `true` iff
-    /// strictly newer than `highest_seen`.
+    /// strictly newer than `highest_seen`. Applies lengthen-only per-entry TTL (`W5 #1` / Rule W3).
     pub fn accept(
         &mut self,
         packet: StructureLsaPacket,
@@ -672,6 +769,10 @@ impl StructureDb {
         if !self.entries.contains_key(&origin) && self.entries.len() >= self.max_origins {
             return false;
         }
+        let adv_ttl_ns = decode_structure_refresh_hint_s(packet.refresh_hint_30s)
+            .map(|s| (s.saturating_mul(3) as i64).saturating_mul(1_000_000_000))
+            .unwrap_or(0);
+        let entry_ttl_ns = self.ttl_ns.max(adv_ttl_ns);
         self.highest_seen.insert(origin, ver);
         self.entries.insert(
             origin,
@@ -679,9 +780,21 @@ impl StructureDb {
                 packet,
                 signed_wire,
                 received_raw_ns: now_raw_ns,
+                ttl_ns: entry_ttl_ns,
             },
         );
         true
+    }
+
+    /// Removes all stored entries, replay high-water marks, pending acks, and peer ack watermarks
+    /// referencing `origin` (used on registry revocation reload, W5 #6).
+    pub fn purge_origin(&mut self, origin: NodeId) {
+        self.entries.remove(&origin);
+        self.highest_seen.remove(&origin);
+        self.pending_acks
+            .retain(|&(peer, orig), _| peer != origin && orig != origin);
+        self.acked_hw
+            .retain(|&(peer, orig), _| peer != origin && orig != origin);
     }
 
     pub fn get(&self, origin: NodeId) -> Option<&StoredStructureLsa> {
@@ -722,7 +835,39 @@ impl StructureDb {
         true
     }
 
+    /// Records that `peer_id` has acknowledged (or delivered) `(origin, boot_epoch, seq)` (`W5 #2`),
+    /// monotonically advancing `acked_hw[(peer_id, origin)]` and clearing any covered pending ack.
+    pub fn record_peer_acked(
+        &mut self,
+        peer_id: NodeId,
+        origin: NodeId,
+        boot_epoch: u64,
+        seq: u32,
+    ) {
+        let ver = (boot_epoch, seq);
+        let key = (peer_id, origin);
+        let global_cap = self.max_origins.saturating_mul(64).max(4096);
+        match self.acked_hw.get_mut(&key) {
+            Some(existing) => {
+                if ver > *existing {
+                    *existing = ver;
+                }
+            }
+            None => {
+                if self.acked_hw.len() < global_cap {
+                    self.acked_hw.insert(key, ver);
+                }
+            }
+        }
+        if let Some(pa) = self.pending_acks.get(&key) {
+            if ver >= (pa.boot_epoch, pa.seq) {
+                self.pending_acks.remove(&key);
+            }
+        }
+    }
+
     /// Records a transmitted `StructureLsa` awaiting per-hop `StructureAck` from `peer_id`.
+    /// Skips tracking if `(peer_id, origin)` is already acked at an equal or newer version (`W5 #2`).
     /// Retransmit deadline is `now + 2 * rtt_ms + 50 ms` (`A3`).
     #[allow(clippy::too_many_arguments)]
     pub fn track_pending_ack(
@@ -735,6 +880,18 @@ impl StructureDb {
         rtt_ms: f64,
         now_raw_ns: i64,
     ) {
+        if self
+            .acked_hw
+            .get(&(peer_id, origin))
+            .is_some_and(|&acked| (boot_epoch, seq) <= acked)
+        {
+            return;
+        }
+        if let Some(existing) = self.pending_acks.get(&(peer_id, origin)) {
+            if (boot_epoch, seq) <= (existing.boot_epoch, existing.seq) {
+                return;
+            }
+        }
         let global_cap = self.max_origins.saturating_mul(64).max(4096);
         if self.pending_acks.len() >= global_cap
             && !self.pending_acks.contains_key(&(peer_id, origin))
@@ -760,42 +917,94 @@ impl StructureDb {
         );
     }
 
-    /// Clears pending ack state when a matching or newer `StructureAck` arrives from `peer_id`.
+    /// Records the peer's ack watermark (including acks originating from the `DuplicateV3` path)
+    /// and clears matching or older pending ack state. Returns `true` iff a pending entry cleared.
     pub fn on_ack(&mut self, ack: &StructureAckPacket) -> bool {
-        if let Some(pa) = self.pending_acks.get(&(ack.src, ack.acked_origin)) {
-            if (ack.acked_boot_epoch, ack.acked_seq) >= (pa.boot_epoch, pa.seq) {
-                self.pending_acks.remove(&(ack.src, ack.acked_origin));
-                return true;
-            }
-        }
-        false
+        let had_covered_pending = self
+            .pending_acks
+            .get(&(ack.src, ack.acked_origin))
+            .is_some_and(|pa| (ack.acked_boot_epoch, ack.acked_seq) >= (pa.boot_epoch, pa.seq));
+        self.record_peer_acked(ack.src, ack.acked_origin, ack.acked_boot_epoch, ack.acked_seq);
+        had_covered_pending
     }
 
-    /// Collects due retransmissions (`now_raw_ns >= next_retry_raw_ns`), capping retries at 5.
+    /// Collects due retransmissions (`now_raw_ns >= next_retry_raw_ns`), capping retries at 5
+    /// and limiting output to at most 16 frames per peer per call, oldest deadline first (`W5 #2`).
+    /// Excess due frames remain untouched and due for subsequent calls.
     pub fn poll_retransmits(
         &mut self,
         now_raw_ns: i64,
         rtt_ms_for: impl Fn(NodeId) -> f64,
     ) -> Vec<(NodeId, std::sync::Arc<[u8]>)> {
-        let mut out = Vec::new();
+        const MAX_PER_PEER_PER_CALL: usize = 16;
         let mut drop_keys = Vec::new();
-        for (&(peer_id, origin), pa) in &mut self.pending_acks {
+        let mut due_candidates: Vec<(NodeId, i64, NodeId)> = Vec::new();
+        for (&(peer_id, origin), pa) in &self.pending_acks {
             if now_raw_ns >= pa.next_retry_raw_ns {
                 if pa.retries >= 5 {
                     drop_keys.push((peer_id, origin));
-                    continue;
+                } else {
+                    due_candidates.push((peer_id, pa.next_retry_raw_ns, origin));
                 }
-                pa.retries += 1;
-                let rto_ms = (2.0 * rtt_ms_for(peer_id).clamp(1.0, 2000.0) + 50.0) as i64;
-                let backoff_ms = rto_ms.saturating_mul(1i64 << (pa.retries.min(4) - 1));
-                pa.next_retry_raw_ns = now_raw_ns.saturating_add(backoff_ms.saturating_mul(1_000_000));
-                out.push((peer_id, std::sync::Arc::clone(&pa.wire)));
             }
         }
         for k in drop_keys {
             self.pending_acks.remove(&k);
         }
+        due_candidates.sort_unstable();
+
+        let mut out = Vec::new();
+        let mut cur_peer: Option<NodeId> = None;
+        let mut peer_emitted = 0usize;
+        for (peer_id, _deadline, origin) in due_candidates {
+            if cur_peer != Some(peer_id) {
+                cur_peer = Some(peer_id);
+                peer_emitted = 0;
+            }
+            if peer_emitted >= MAX_PER_PEER_PER_CALL {
+                continue;
+            }
+            if let Some(pa) = self.pending_acks.get_mut(&(peer_id, origin)) {
+                pa.retries += 1;
+                let rto_ms = (2.0 * rtt_ms_for(peer_id).clamp(1.0, 2000.0) + 50.0) as i64;
+                let backoff_ms = rto_ms.saturating_mul(1i64 << (pa.retries.min(4) - 1));
+                pa.next_retry_raw_ns = now_raw_ns.saturating_add(backoff_ms.saturating_mul(1_000_000));
+                out.push((peer_id, std::sync::Arc::clone(&pa.wire)));
+                peer_emitted += 1;
+            }
+        }
         out
+    }
+
+    /// Builds a targeted single-origin ranged `CsnpPacket` (`range_start = range_end = origin`)
+    /// carrying either our stored stale version of `origin` or an empty entry list if absent.
+    /// `v0.6.0` responders repair ONLY `origin` via unchanged `diff_csnp_missing_for_peer` (`W5 #2`).
+    pub fn build_targeted_csnp_packet(
+        &self,
+        src: NodeId,
+        dst: NodeId,
+        boot_epoch: u64,
+        seq_counter: &mut u32,
+        target_origin: NodeId,
+    ) -> CsnpPacket {
+        *seq_counter = seq_counter.wrapping_add(1).max(1);
+        let entries = match self.entries.get(&target_origin) {
+            Some(st) => vec![CsnpEntry {
+                origin: st.packet.origin,
+                boot_epoch: st.packet.boot_epoch,
+                seq: st.packet.seq,
+            }],
+            None => Vec::new(),
+        };
+        CsnpPacket {
+            src,
+            dst,
+            boot_epoch,
+            seq: *seq_counter,
+            range_start: target_origin.get(),
+            range_end: target_origin.get(),
+            entries,
+        }
     }
 
     /// Builds ranged `CsnpPacket` chunks summarizing all live `StructureLsa` versions for `dst`.
@@ -881,7 +1090,7 @@ impl StructureDb {
 
     pub fn expire(&mut self, now_raw_ns: i64) {
         self.entries
-            .retain(|_, st| now_raw_ns.saturating_sub(st.received_raw_ns) <= self.ttl_ns);
+            .retain(|_, st| now_raw_ns.saturating_sub(st.received_raw_ns) <= st.ttl_ns);
     }
 }
 
@@ -940,6 +1149,7 @@ mod tests {
             seq: 7,
             caps16: caps,
             attr_gen16: 3,
+            refresh_hint_30s: encode_structure_refresh_hint(300),
             entries: vec![StructureAdjEntry {
                 peer_id: n2,
                 ua_sid: default_ua_sid(n2),
@@ -970,6 +1180,7 @@ mod tests {
             caps16: caps,
             frag_idx: 0,
             frag_cnt: 0,
+            refresh_hint_2s: encode_metric_refresh_hint(30),
             entries: vec![MetricAdjEntry {
                 peer_id: n2,
                 flags: 2,
@@ -1058,6 +1269,7 @@ mod tests {
             seq: 3,
             caps16: CAP16_V3 | CAP16_UA_ADVERT,
             attr_gen16: 1,
+            refresh_hint_30s: 10,
             entries: vec![StructureAdjEntry {
                 peer_id: n2,
                 ua_sid: default_ua_sid(n2),
@@ -1129,6 +1341,7 @@ mod tests {
                 seq: 1,
                 caps16: CAP16_V3,
                 attr_gen16: 0,
+                refresh_hint_30s: 10,
                 entries: Vec::new(),
             };
             db1.accept(sp.clone(), vec![i as u8], 1_000_000_000);
@@ -1155,5 +1368,370 @@ mod tests {
         for c in &synced_chunks {
             assert!(db1.diff_csnp_missing_for_peer(c).is_empty());
         }
+    }
+
+    /// Rule E5 KAT: verbatim v0.6.0 decoders never read `StructureLsa` `payload[3]` or
+    /// `MetricLsa` `payload[1]`, and both bytes sit inside the Ed25519 signature.
+    #[test]
+    fn v06_decoder_ignores_refresh_hint() {
+        let (id1, _id2, _vr1, vr2) = mk_pair();
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let caps = CAP16_V3 | CAP16_UA_ADVERT;
+
+        let sp = StructureLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 77,
+            seq: 3,
+            caps16: caps,
+            attr_gen16: 9,
+            refresh_hint_30s: encode_structure_refresh_hint(1200), // 40 (nonzero)
+            entries: vec![StructureAdjEntry {
+                peer_id: n2,
+                ua_sid: default_ua_sid(n2),
+                flags: 2,
+                effective_mtu: 1420,
+                capacity_mbps_x10: 10_000,
+                transports: vec![],
+            }],
+        };
+        let sp_zero = StructureLsaPacket {
+            refresh_hint_30s: 0,
+            ..sp.clone()
+        };
+        let wire_nz = encode_v3_structure_lsa(&sp, &id1).unwrap();
+        let wire_z = encode_v3_structure_lsa(&sp_zero, &id1).unwrap();
+
+        let mut lim = OriginVerifyLimiter::default();
+        let mut cnt = IdentityVerifyCounters::default();
+        let V3FloodVerifyResult::Accepted { hdr: h_nz, payload: p_nz } =
+            verify_v3_flooded_frame(&wire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        else {
+            panic!("nonzero structure hint failed verify");
+        };
+        let V3FloodVerifyResult::Accepted { hdr: h_z, payload: p_z } =
+            verify_v3_flooded_frame(&wire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        else {
+            panic!("zero structure hint failed verify");
+        };
+        assert_eq!(p_nz[3], 40);
+        assert_eq!(p_z[3], 0);
+        // Verbatim v0.6.0 decoder ignores payload[3]: bytes [0..3] and [4..] are identical.
+        assert_eq!(&p_nz[..3], &p_z[..3]);
+        assert_eq!(&p_nz[4..], &p_z[4..]);
+        let dec_nz = decode_structure_lsa_payload(&h_nz, p_nz).unwrap();
+        let dec_z = decode_structure_lsa_payload(&h_z, p_z).unwrap();
+        assert_eq!(dec_nz.attr_gen16, dec_z.attr_gen16);
+        assert_eq!(dec_nz.entries, dec_z.entries);
+        assert_eq!(dec_nz.refresh_hint_30s, 40);
+
+        // Tampering payload[3] MUST invalidate the Ed25519 signature (Rule E5(c)).
+        let mut tampered_s = wire_nz.clone();
+        tampered_s[crate::wire_v3::V3_HEADER_LEN + 3] ^= 0x01;
+        assert_eq!(
+            verify_v3_flooded_frame(&tampered_s, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            V3FloodVerifyResult::BadSig
+        );
+
+        let mp = MetricLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 77,
+            seq: 4,
+            caps16: caps,
+            frag_idx: 0,
+            frag_cnt: 0,
+            refresh_hint_2s: encode_metric_refresh_hint(150), // 75 (nonzero)
+            entries: vec![MetricAdjEntry {
+                peer_id: n2,
+                flags: 2,
+                peer_epoch: 10,
+                raw_offset_ns: 5_000_000,
+                baseline_offset_ns: 5_000_000,
+                baseline_slope_ns_per_s: 0,
+                p95_offset_ns: 5_000_000,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                residual_mbps_x10: 10_000,
+                indep_rtt_us: 10_000,
+            }],
+        };
+        let mp_zero = MetricLsaPacket {
+            refresh_hint_2s: 0,
+            ..mp.clone()
+        };
+        let mwire_nz = encode_v3_metric_lsa(&mp, caps, &id1).unwrap();
+        let mwire_z = encode_v3_metric_lsa(&mp_zero, caps, &id1).unwrap();
+        let V3FloodVerifyResult::Accepted { hdr: mh_nz, payload: mp_nz } =
+            verify_v3_flooded_frame(&mwire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        else {
+            panic!("nonzero metric hint failed verify");
+        };
+        let V3FloodVerifyResult::Accepted { hdr: mh_z, payload: mp_z } =
+            verify_v3_flooded_frame(&mwire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        else {
+            panic!("zero metric hint failed verify");
+        };
+        assert_eq!(mp_nz[1], 75);
+        assert_eq!(mp_z[1], 0);
+        // Verbatim v0.6.0 decoder ignores payload[1]: byte 0 and [2..] are identical.
+        assert_eq!(mp_nz[0], mp_z[0]);
+        assert_eq!(&mp_nz[2..], &mp_z[2..]);
+        let mdec_nz = decode_metric_lsa_payload(&mh_nz, mp_nz).unwrap();
+        let mdec_z = decode_metric_lsa_payload(&mh_z, mp_z).unwrap();
+        assert_eq!(mdec_nz.entries, mdec_z.entries);
+        assert_eq!(mdec_nz.refresh_hint_2s, 75);
+
+        let mut tampered_m = mwire_nz.clone();
+        tampered_m[crate::wire_v3::V3_HEADER_LEN + 1] ^= 0x01;
+        assert_eq!(
+            verify_v3_flooded_frame(&tampered_m, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            V3FloodVerifyResult::BadSig
+        );
+    }
+
+    /// Rule E5(b) KAT: zero refresh hint yields a wire frame byte-identical to v0.6.0.
+    #[test]
+    fn refresh_hint_zero_frame_byte_identical_to_v06() {
+        let (id1, _, _, _) = mk_pair();
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let sp = StructureLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 10,
+            seq: 1,
+            caps16: CAP16_V3,
+            attr_gen16: 0x1234,
+            refresh_hint_30s: 0,
+            entries: vec![],
+        };
+        let spay = encode_structure_lsa_payload(&sp).unwrap();
+        assert_eq!(spay, vec![0x12, 0x34, 0x00, 0x00]);
+        let swire = encode_v3_structure_lsa(&sp, &id1).unwrap();
+        let expected_s = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::StructureLsa,
+                ttl_init: 4,
+                node_id: n1,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 1,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            &[0x12, 0x34, 0x00, 0x00],
+            &id1,
+        )
+        .unwrap();
+        assert_eq!(swire, expected_s);
+
+        let mp = MetricLsaPacket {
+            origin: n1,
+            ttl: 4,
+            boot_epoch: 10,
+            seq: 2,
+            caps16: CAP16_V3,
+            frag_idx: 0,
+            frag_cnt: 0,
+            refresh_hint_2s: 0,
+            entries: vec![],
+        };
+        let mpay = encode_metric_lsa_payload(&mp).unwrap();
+        assert_eq!(mpay, vec![0x00, 0x00]);
+        let mwire = encode_v3_metric_lsa(&mp, CAP16_V3, &id1).unwrap();
+        let expected_m = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::MetricLsa,
+                ttl_init: 4,
+                node_id: n1,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 2,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            &[0x00, 0x00],
+            &id1,
+        )
+        .unwrap();
+        assert_eq!(mwire, expected_m);
+        let _ = n2;
+    }
+
+    /// Rule W3 (`W5 #1`): received refresh hints only ever lengthen TTL, never shorten below local.
+    #[test]
+    fn ttl_max_rule_never_shortens() {
+        // MetricLsa lengthen-only TTL
+        assert_eq!(effective_metric_lsa_ttl_s(30, 10, 0), 90);
+        assert_eq!(effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(10)), 90);
+        assert_eq!(effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(120)), 360);
+        assert_eq!(effective_metric_lsa_ttl_s(5, 30, encode_metric_refresh_hint(6)), 30);
+
+        // StructureDb lengthen-only per-entry TTL (local floor = 900 s = 3 * 300 s)
+        let mut db = StructureDb::new(900, 16);
+        let mk = |id: u16, hint: u8| StructureLsaPacket {
+            origin: NodeId::new(id).unwrap(),
+            ttl: 4,
+            boot_epoch: 1,
+            seq: 1,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: hint,
+            entries: vec![],
+        };
+        let t0 = 1_000_000_000i64;
+        // Origin 1: v0.6 unknown (0) -> 900 s
+        db.accept(mk(1, 0), vec![1], t0);
+        // Origin 2: advertised 30 s (< local 300 s) -> MUST NOT shorten below 900 s
+        db.accept(mk(2, encode_structure_refresh_hint(30)), vec![2], t0);
+        // Origin 3: advertised 600 s (> local 300 s) -> lengthens to 1800 s
+        db.accept(mk(3, encode_structure_refresh_hint(600)), vec![3], t0);
+
+        assert_eq!(db.get(NodeId::new(1).unwrap()).unwrap().ttl_ns, 900_000_000_000);
+        assert_eq!(db.get(NodeId::new(2).unwrap()).unwrap().ttl_ns, 900_000_000_000);
+        assert_eq!(db.get(NodeId::new(3).unwrap()).unwrap().ttl_ns, 1_800_000_000_000);
+
+        // At t0 + 500 s: all 3 still live (origin 2 was not shortened to 90 s!).
+        db.expire(t0 + 500_000_000_000);
+        assert_eq!(db.len(), 3);
+        // At t0 + 1000 s: origins 1 & 2 expired (> 900 s), origin 3 still live (<= 1800 s).
+        db.expire(t0 + 1_000_000_000_000);
+        assert!(db.get(NodeId::new(1).unwrap()).is_none());
+        assert!(db.get(NodeId::new(2).unwrap()).is_none());
+        assert!(db.get(NodeId::new(3).unwrap()).is_some());
+        // At t0 + 1900 s: origin 3 expired.
+        db.expire(t0 + 1_900_000_000_000);
+        assert!(db.is_empty());
+    }
+
+    /// W5 #2: targeted ranged CSNP `[o, o]` repairs ONLY the requested origin under the
+    /// unchanged `v0.6.0` `diff_csnp_missing_for_peer` responder code path.
+    #[test]
+    fn targeted_csnp_request_repairs_single_origin() {
+        let mut responder = StructureDb::new(300, 64);
+        let mut requester = StructureDb::new(300, 64);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        for orig in [n1, n2, n3, n4] {
+            let sp = StructureLsaPacket {
+                origin: orig,
+                ttl: 4,
+                boot_epoch: 10,
+                seq: 5,
+                caps16: CAP16_V3,
+                attr_gen16: 0,
+                refresh_hint_30s: 10,
+                entries: vec![],
+            };
+            responder.accept(sp, vec![orig.get() as u8], 1_000_000_000);
+        }
+        // Requester is missing n2 AND n4, and only asks for n2 via targeted CSNP [2, 2].
+        for orig in [n1, n3] {
+            let st = responder.get(orig).unwrap();
+            requester.accept(st.packet.clone(), st.signed_wire.clone(), 1_000_000_000);
+        }
+        let mut seq = 10u32;
+        let req_csnp = requester.build_targeted_csnp_packet(n1, n2, 99, &mut seq, n2);
+        assert_eq!(req_csnp.range_start, 2);
+        assert_eq!(req_csnp.range_end, 2);
+        assert!(req_csnp.entries.is_empty());
+        assert_eq!(seq, 11);
+
+        let repairs = responder.diff_csnp_missing_for_peer(&req_csnp);
+        assert_eq!(repairs, vec![vec![2u8]], "must repair ONLY origin 2, not origin 4");
+
+        // Also test stale version repair: requester holds n4@(10, 2) while responder has (10, 5).
+        let stale_n4 = StructureLsaPacket {
+            origin: n4,
+            ttl: 4,
+            boot_epoch: 10,
+            seq: 2,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: vec![],
+        };
+        requester.accept(stale_n4, vec![40], 1_000_000_000);
+        let req_n4 = requester.build_targeted_csnp_packet(n1, n2, 99, &mut seq, n4);
+        assert_eq!(req_n4.entries.len(), 1);
+        assert_eq!(req_n4.entries[0].seq, 2);
+        assert_eq!(responder.diff_csnp_missing_for_peer(&req_n4), vec![vec![4u8]]);
+    }
+
+    /// W5 #2: `poll_retransmits` enforces max 16 frames per peer per call (oldest deadline first)
+    /// and `acked_hw` suppresses redundant `track_pending_ack` (including from `DuplicateV3` acks).
+    #[test]
+    fn per_peer_retransmit_budget_16() {
+        let mut db = StructureDb::new(300, 128);
+        let p2 = NodeId::new(2).unwrap();
+        let p3 = NodeId::new(3).unwrap();
+        // Enqueue 40 pending acks for peer 2 with distinct staggered deadlines (origins 101..=140).
+        // Reverse insertion order to prove oldest-deadline-first ordering rather than NodeId order!
+        for i in (1u16..=40).rev() {
+            let orig = NodeId::new(100 + i).unwrap();
+            let now_i = (i as i64) * 1_000_000; // earlier i => earlier deadline
+            let wire: std::sync::Arc<[u8]> = std::sync::Arc::from([i as u8].as_slice());
+            db.track_pending_ack(p2, orig, 1, 1, wire, 10.0, now_i);
+        }
+        // Enqueue 20 pending acks for peer 3.
+        for i in 1u16..=20 {
+            let orig = NodeId::new(200 + i).unwrap();
+            let now_i = (i as i64) * 1_000_000;
+            let wire: std::sync::Arc<[u8]> = std::sync::Arc::from([i as u8].as_slice());
+            db.track_pending_ack(p3, orig, 1, 1, wire, 10.0, now_i);
+        }
+
+        // At t = 10 s, all 60 entries are due. First call returns 16 oldest for p2 + 16 oldest for p3.
+        let t_poll = 10_000_000_000i64;
+        let batch1 = db.poll_retransmits(t_poll, |_| 10.0);
+        let b1_p2: Vec<u8> = batch1.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
+        let b1_p3: Vec<u8> = batch1.iter().filter(|(p, _)| *p == p3).map(|(_, w)| w[0]).collect();
+        assert_eq!(b1_p2, (1u8..=16).collect::<Vec<_>>());
+        assert_eq!(b1_p3, (1u8..=16).collect::<Vec<_>>());
+
+        // Second call at same timestamp returns the next 16 oldest for p2 (17..=32) and remaining 4 for p3 (17..=20).
+        let batch2 = db.poll_retransmits(t_poll, |_| 10.0);
+        let b2_p2: Vec<u8> = batch2.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
+        let b2_p3: Vec<u8> = batch2.iter().filter(|(p, _)| *p == p3).map(|(_, w)| w[0]).collect();
+        assert_eq!(b2_p2, (17u8..=32).collect::<Vec<_>>());
+        assert_eq!(b2_p3, (17u8..=20).collect::<Vec<_>>());
+
+        // Third call returns remaining 8 for p2 (33..=40) and 0 for p3.
+        let batch3 = db.poll_retransmits(t_poll, |_| 10.0);
+        let b3_p2: Vec<u8> = batch3.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
+        assert_eq!(b3_p2, (33u8..=40).collect::<Vec<_>>());
+        assert_eq!(batch3.iter().filter(|(p, _)| *p == p3).count(), 0);
+
+        // Ack watermark (including DuplicateV3 ack with no pending entry) suppresses future tracking.
+        let mut db_ack = StructureDb::new(300, 16);
+        let orig_x = NodeId::new(500).unwrap();
+        let dup_ack = StructureAckPacket {
+            src: p2,
+            dst: NodeId::new(1).unwrap(),
+            boot_epoch: 1,
+            seq: 1,
+            acked_origin: orig_x,
+            acked_boot_epoch: 10,
+            acked_seq: 7,
+        };
+        assert!(!db_ack.on_ack(&dup_ack)); // no pending entry yet, still records acked_hw!
+        db_ack.track_pending_ack(p2, orig_x, 10, 7, std::sync::Arc::from([0xAA].as_slice()), 10.0, t_poll);
+        db_ack.track_pending_ack(p2, orig_x, 10, 6, std::sync::Arc::from([0xAB].as_slice()), 10.0, t_poll);
+        assert!(db_ack.poll_retransmits(t_poll + 1_000_000_000, |_| 10.0).is_empty());
+        // Strictly newer version (10, 8) IS tracked and returned when due.
+        db_ack.track_pending_ack(p2, orig_x, 10, 8, std::sync::Arc::from([0xAC].as_slice()), 10.0, t_poll);
+        let batch4 = db_ack.poll_retransmits(t_poll + 5_000_000_000, |_| 10.0);
+        assert_eq!(batch4.len(), 1);
+        assert_eq!(batch4[0].0, p2);
+        assert_eq!(batch4[0].1.as_ref(), &[0xAC]);
     }
 }

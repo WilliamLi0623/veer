@@ -140,6 +140,7 @@ pub(crate) async fn handle_rx_frame(
     ctx: &mut RxFrameCtx<'_>,
 ) {
     let (pkt, is_v3, probe_interval_log2) = match ctx.identity_rt.decode_rx_frame(
+        from_peer,
         &data,
         rx_ns,
         ctx.psk,
@@ -155,6 +156,10 @@ pub(crate) async fn handle_rx_frame(
             probe_interval_log2,
         } => (pkt, is_v3, probe_interval_log2),
         RxDecodeOutcome::StructureLsa(sp) => {
+            // W5 #2: Verified StructureLsa from `from_peer` proves `from_peer` holds this version.
+            ctx.identity_rt
+                .structure_db
+                .record_peer_acked(from_peer, sp.origin, sp.boot_epoch, sp.seq);
             // A3: Always emit per-hop StructureAck back to sender when verified; accept & relay if newer.
             if let Some(adj) = ctx.adj_map.get(&from_peer) {
                 if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
@@ -223,6 +228,33 @@ pub(crate) async fn handle_rx_frame(
         }
         RxDecodeOutcome::MetricLsa(mp) => {
             if mp.origin != ctx.cfg.probe.node_id {
+                // W5 #2: When a MetricLsa arrives for an origin with no StructureLsa, send a
+                // targeted ranged CSNP `[origin, origin]` back to `from_peer` (<= 1/s per origin).
+                if ctx.identity_rt.structure_db.get(mp.origin).is_none() {
+                    if let Some(adj) = ctx.adj_map.get(&from_peer) {
+                        if let Some(csnp_wire) = ctx.identity_rt.maybe_build_targeted_csnp_request(
+                            from_peer,
+                            mp.origin,
+                            ctx.boot_epoch,
+                            ctx.base_lsa_caps,
+                            rx_ns,
+                        ) {
+                            send_control_to_peer(
+                                ctx.cfg.probe.node_id,
+                                adj,
+                                ctx.adj_sockets,
+                                ctx.down_tx_ifaces,
+                                ctx.incoming,
+                                ctx.edge_tx_db,
+                                ctx.active_outbound,
+                                &csnp_wire,
+                                ControlTxPath::Origin,
+                                ctx.ctrl_counters,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 // P1-6: Never fabricate a verified 1420 B MTU or borrow local caps when
                 // StructureLsa is absent; use conservative 1280 B unverified MTU and mp.caps16.
                 let st_opt = ctx.identity_rt.structure_db.get(mp.origin).map(|s| &s.packet);
@@ -290,13 +322,14 @@ pub(crate) async fn handle_rx_frame(
                     prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
                 });
                 let urgent_lsa = is_edge_lsa_urgent(&synth_lsa, ctx.lsa_db, has_delay_jump);
-                // P1-3: Per-fragment V3 TTL independent of global lsa_ttl_s so V3->V2 revert never expires live origins.
-                let v3_ttl_ns = (ctx
-                    .cfg
-                    .metric_refresh_s
-                    .saturating_mul(3)
-                    .max(ctx.cfg.probe.lsa_ttl_s) as i64)
-                    .saturating_mul(1_000_000_000);
+                // P1-3 + W5 #1 (Rule E5 + W3): Lengthen-only per-fragment V3 TTL =
+                // max(3 * max(local, advertised), lsa_ttl_s), never shortening below local.
+                let v3_ttl_s = veer_common::effective_metric_lsa_ttl_s(
+                    ctx.cfg.metric_refresh_s,
+                    ctx.cfg.probe.lsa_ttl_s,
+                    mp.refresh_hint_2s,
+                );
+                let v3_ttl_ns = (v3_ttl_s as i64).saturating_mul(1_000_000_000);
                 // P2-5: Only count Accepted & relay when LsaDb accepts the MetricLsa.
                 match ctx
                     .lsa_db
@@ -384,6 +417,42 @@ pub(crate) async fn handle_rx_frame(
         RxDecodeOutcome::StructureAck(ack) => {
             if ack.src == from_peer && ack.dst == ctx.cfg.probe.node_id {
                 let _ = ctx.identity_rt.structure_db.on_ack(&ack);
+                // W5 #2: If peer's StructureAck reveals a newer version of `acked_origin` than we
+                // hold locally (missing or sequence gap), send a targeted ranged CSNP `[o, o]`.
+                if ack.acked_origin != ctx.cfg.probe.node_id {
+                    let peer_newer = match ctx.identity_rt.structure_db.get(ack.acked_origin) {
+                        None => true,
+                        Some(st) => {
+                            (ack.acked_boot_epoch, ack.acked_seq)
+                                > (st.packet.boot_epoch, st.packet.seq)
+                        }
+                    };
+                    if peer_newer {
+                        if let Some(adj) = ctx.adj_map.get(&from_peer) {
+                            if let Some(csnp_wire) = ctx.identity_rt.maybe_build_targeted_csnp_request(
+                                from_peer,
+                                ack.acked_origin,
+                                ctx.boot_epoch,
+                                ctx.base_lsa_caps,
+                                rx_ns,
+                            ) {
+                                send_control_to_peer(
+                                    ctx.cfg.probe.node_id,
+                                    adj,
+                                    ctx.adj_sockets,
+                                    ctx.down_tx_ifaces,
+                                    ctx.incoming,
+                                    ctx.edge_tx_db,
+                                    ctx.active_outbound,
+                                    &csnp_wire,
+                                    ControlTxPath::Origin,
+                                    ctx.ctrl_counters,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
             }
             return;
         }

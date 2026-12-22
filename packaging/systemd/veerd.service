@@ -9,6 +9,7 @@ StartLimitBurst=10
 [Service]
 Type=simple
 ExecStart=/usr/bin/veerd --config /etc/veer/veerd.toml
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 Nice=-5
