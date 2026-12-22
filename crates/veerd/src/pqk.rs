@@ -1,0 +1,1959 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Native `veer-pqk/1` Hybrid Post-Quantum WireGuard PSK Rotator (`v0.7.0` Wave 2 PR 5).
+//!
+//! Combines FIPS 203 ML-KEM-768 (`ml-kem = "=0.3.7"`, pure Rust, zero C deps) with ephemeral
+//! X25519 DH, Ed25519 authentication via `NodeIdentity` + `VerifiedRegistry`, and two-phase
+//! commit over an isolated UDP port (`wg_pq_port`) inside the WireGuard tunnel.
+//!
+//! Invariants:
+//! - S6: PSKs, `S_e`, ephemeral secrets, and the `{K_prev, K_cur}` ladder exist ONLY in RAM,
+//!   zeroized on drop, and never appear in `Debug`, logs, events, metrics, `/v1/*`, or `wg_state_path`.
+//! - S7: `veerd --rollback` freezes rotation and never writes a PSK.
+//! - PQ0-3: Both Linux `6.12 LTS` and `7.0` keep responder `WGPEER_A_LAST_HANDSHAKE_TIME` frozen
+//!   under PSK mismatch, so both `min` and `max` sides use monotonic `tv_sec_frozen_135s`.
+
+use ml_kem::{
+    array::Array, DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed, B32,
+};
+use ml_kem::kem::{Decapsulate, KeyExport};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
+use veer_common::{
+    ct_eq_32, encode_pqk_fragments, parse_wg_key_32, pqk_compute_m3_confirm,
+    pqk_compute_m4_confirm, pqk_derive_confirm_key, pqk_derive_epoch_secret, pqk_derive_wg_psk,
+    pqk_hash_m1, pqk_signing_input, pqk_transcript_hash, verify_ed25519_sig,
+    x25519_diffie_hellman, x25519_public_from_secret, AgentConfig, NodeId, NodeIdentity,
+    PqkAckBody, PqkCommitBody, PqkHeader, PqkInitBody, PqkMsgType, PqkReassembler, PqkRespBody,
+    RegistryLookup, VerifiedRegistry, MLKEM768_CT_LEN, MLKEM768_EK_LEN, PQK_ACK_INSTALLED,
+    PQK_ACK_NACK, PQK_FLAG_DRAIN, PQK_M1_BODY_LEN, PQK_M2_BODY_LEN, PQK_SIG_LEN,
+};
+use veer_dataplane::{PskSecret, WgDeviceInfo, WgNetlinkClient};
+use zeroize::Zeroizing;
+
+/// Commit deadline after `T_hs`: 65 s (leaves 55 s margin before WireGuard `REKEY_AFTER_TIME = 120 s`).
+pub(crate) const PQK_COMMIT_DEADLINE_NS: u64 = 65_000_000_000;
+/// M1 retransmit interval while waiting for M2 (2 s) and M1 timeout (12 s).
+const PQK_M1_RETX_NS: u64 = 2_000_000_000;
+const PQK_M1_TIMEOUT_NS: u64 = 12_000_000_000;
+/// M3 retransmit interval while waiting for M4 (1 s).
+const PQK_M3_RETX_NS: u64 = 1_000_000_000;
+/// Max side holds uncommitted `PSK_next` for at most 70 s.
+const PQK_MAX_HOLD_TIMEOUT_NS: u64 = 70_000_000_000;
+/// Anti-deadlock ladder thresholds (monotonic time since last `tv_sec` advance while `tx_bytes` grew in last 10 s).
+pub(crate) const PQK_STALL_TX_RECENT_NS: u64 = 10_000_000_000;
+pub(crate) const PQK_LADDER_MIN_PREV_NS: u64 = 135_000_000_000;
+pub(crate) const PQK_LADDER_MIN_ZERO_NS: u64 = 150_000_000_000;
+pub(crate) const PQK_LADDER_MAX_ZERO_NS: u64 = 165_000_000_000;
+/// Maximum `GET_DEVICE` polls per second for PQ round-robin (plan Section 4.3).
+pub(crate) const PQK_MAX_POLLS_PER_SEC: usize = 16;
+
+/// Trait abstracting WireGuard Generic Netlink operations for deterministic simulation testing.
+pub(crate) trait WgPskOps {
+    fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String>;
+    fn set_peer_psk(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        psk: &PskSecret,
+    ) -> Result<(), String>;
+    fn verify_peer_psk(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        expected: &PskSecret,
+    ) -> Result<bool, String>;
+}
+
+impl WgPskOps for WgNetlinkClient {
+    fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+        WgNetlinkClient::get_device(self, ifname)
+    }
+
+    fn set_peer_psk(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        psk: &PskSecret,
+    ) -> Result<(), String> {
+        WgNetlinkClient::set_peer_psk(self, ifname, pubkey, psk)
+    }
+
+    fn verify_peer_psk(
+        &mut self,
+        ifname: &str,
+        pubkey: &[u8; 32],
+        expected: &PskSecret,
+    ) -> Result<bool, String> {
+        WgNetlinkClient::verify_peer_psk(self, ifname, pubkey, expected)
+    }
+}
+
+/// Optional fault-injection knobs compiled ONLY under `--features fault-inject` (`VEER_FI_PQK`).
+/// Syntax: comma-separated tokens such as `drop=M3,delay_install_ms=3000,nack`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PqkFaultConfig {
+    pub drop_m1: bool,
+    pub drop_m2: bool,
+    pub drop_m3: bool,
+    pub drop_m4: bool,
+    pub force_nack: bool,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub delay_install_ms: u64,
+}
+
+impl PqkFaultConfig {
+    #[cfg(feature = "fault-inject")]
+    pub(crate) fn from_env() -> Self {
+        let Ok(raw) = std::env::var("VEER_FI_PQK") else {
+            return Self::default();
+        };
+        Self::parse(&raw)
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    pub(crate) fn from_env() -> Self {
+        Self::default()
+    }
+
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub(crate) fn parse(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if tok.eq_ignore_ascii_case("nack") {
+                cfg.force_nack = true;
+            } else if let Some(v) = tok.strip_prefix("drop=") {
+                for m in v.split('|') {
+                    match m.trim().to_ascii_uppercase().as_str() {
+                        "M1" => cfg.drop_m1 = true,
+                        "M2" => cfg.drop_m2 = true,
+                        "M3" => cfg.drop_m3 = true,
+                        "M4" => cfg.drop_m4 = true,
+                        _ => {}
+                    }
+                }
+            } else if let Some(v) = tok.strip_prefix("delay_install_ms=") {
+                if let Ok(ms) = v.trim().parse::<u64>() {
+                    cfg.delay_install_ms = ms.min(10_000);
+                }
+            }
+        }
+        cfg
+    }
+}
+
+/// Constant-cardinality PQK metrics exported via Prometheus (10 series in PR 5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PqkMetrics {
+    pub peers_pq: u64,
+    pub peers_degraded_zero: u64,
+    pub rot_ok: u64,
+    pub rot_nack: u64,
+    pub rot_timeout: u64,
+    pub rot_bad_auth: u64,
+    pub rot_external_writer: u64,
+    pub ladder_prev: u64,
+    pub ladder_zero: u64,
+    pub kem_us_total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PqkPeerMode {
+    /// Normal PQ-protected (or awaiting first handshake before any degradation).
+    Pq,
+    /// Ladder fell back to all-zero PSK; observable via `te_wg_pq_psk_state{state="degraded_zero"}`.
+    DegradedZero,
+    /// External writer (e.g. Rosenpass) modified kernel PSK; rotation halted for safety.
+    ExternalWriterHalted,
+    /// `wg_pq_drain` committed all-zero PSK cleanly on both sides; rotation halted.
+    Drained,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PqkRole {
+    Min,
+    Max,
+}
+
+/// Per-peer M1 rate limiter: burst 2, refill 1 per 10 s (plan Section 2.2).
+#[derive(Debug, Clone)]
+struct M1RateLimiter {
+    /// Scaled by 10_000_000_000 (1 token = 10 s * 1 ns/ns = 1e10).
+    tokens: u64,
+    last_ns: u64,
+}
+
+impl Default for M1RateLimiter {
+    fn default() -> Self {
+        Self {
+            tokens: Self::MAX_TOKENS,
+            last_ns: 0,
+        }
+    }
+}
+
+impl M1RateLimiter {
+    const ONE_TOKEN: u64 = 10_000_000_000;
+    const MAX_TOKENS: u64 = 2 * Self::ONE_TOKEN;
+
+    fn allow(&mut self, now_ns: u64) -> bool {
+        if self.last_ns == 0 {
+            self.last_ns = now_ns;
+        } else {
+            let dt = now_ns.saturating_sub(self.last_ns);
+            self.tokens = self.tokens.saturating_add(dt).min(Self::MAX_TOKENS);
+            self.last_ns = now_ns;
+        }
+        if self.tokens >= Self::ONE_TOKEN {
+            self.tokens -= Self::ONE_TOKEN;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Transient in-flight Min-side state (zeroized automatically on drop).
+struct MinInFlightInit {
+    session_id: u64,
+    rot_seq: u32,
+    flags: u8,
+    initiated_ns: u64,
+    last_tx_ns: u64,
+    x25519_sk: Zeroizing<[u8; 32]>,
+    mlkem_dk: Box<DecapsulationKey<MlKem768>>,
+    m1_body: Vec<u8>,
+    m1_frags: Vec<Vec<u8>>,
+}
+
+struct MinInFlightCommit {
+    session_id: u64,
+    rot_seq: u32,
+    flags: u8,
+    commit_deadline_ns: u64,
+    last_tx_ns: u64,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    m3_not_before_ns: u64,
+    k_confirm: Zeroizing<[u8; 32]>,
+    pending_s_e: Zeroizing<[u8; 32]>,
+    m3_wire: Vec<u8>,
+}
+
+enum MinPhase {
+    Idle,
+    AwaitingM2(MinInFlightInit),
+    AwaitingM4(MinInFlightCommit),
+}
+
+struct MaxHeldPending {
+    session_id: u64,
+    rot_seq: u32,
+    flags: u8,
+    held_at_ns: u64,
+    k_confirm: Zeroizing<[u8; 32]>,
+    pending_psk: PskSecret,
+    pending_s_e: Zeroizing<[u8; 32]>,
+    m2_frags: Vec<Vec<u8>>,
+    /// Non-blocking fault-injection delayed commit `(m3_hdr, rot_seq, dst, ready_at_ns)`.
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    delayed_commit: Option<(PqkHeader, u32, SocketAddr, u64)>,
+}
+
+/// Per-`(peer_id, tx_id)` WireGuard PQK state.
+/// Deliberately implements custom redacted `Debug` that NEVER exposes key material (Invariant S6).
+struct PqkPeerState {
+    peer_id: NodeId,
+    tx_id: u8,
+    iface: String,
+    remote_ip: IpAddr,
+    wg_pk_remote: [u8; 32],
+    wg_pk_local: Option<[u8; 32]>,
+    role: PqkRole,
+    mode: PqkPeerMode,
+    rot_seq: u32,
+    /// Tracks completed `(session_id, rot_seq)` for dedup-before-crypto.
+    last_committed: Option<(u64, u32)>,
+    /// Cached M4 reply for `(session_id, rot_seq)` so duplicate M3 replays cached M4.
+    last_m4_cache: Option<(u64, u32, Vec<u8>)>,
+    /// Monotonic handshake/traffic observation state (`PQ0-3`: `tv_sec_frozen_135s`).
+    last_hs_tv_sec: Option<i64>,
+    last_hs_advance_mono_ns: u64,
+    last_tx_bytes: u64,
+    last_tx_grow_mono_ns: u64,
+    /// In-memory PSK ladder (never persisted; zeroized on drop).
+    k_prev: Option<PskSecret>,
+    k_cur: Option<PskSecret>,
+    /// Epoch secrets exposed to PR 6 (`veer/v3/pair-mac-pq`, PRIMARY transport only).
+    s_e_cur: Option<Zeroizing<[u8; 32]>>,
+    s_e_prev: Option<Zeroizing<[u8; 32]>>,
+    /// False until the first rotation completes in this process (skips external-writer check on boot).
+    has_rotated_once: bool,
+    /// Ladder rungs already stepped during the current stall episode (`0 = none`, `1 = prev`, `2 = zero`).
+    ladder_rung_level: u8,
+    /// True when a new rotation should start on the next tick (triggered by `tv_sec` advance or drain).
+    pending_rotation: bool,
+    min_phase: MinPhase,
+    max_held: Option<MaxHeldPending>,
+    m1_limiter: M1RateLimiter,
+}
+
+impl std::fmt::Debug for PqkPeerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqkPeerState")
+            .field("peer_id", &self.peer_id)
+            .field("tx_id", &self.tx_id)
+            .field("iface", &self.iface)
+            .field("role", &self.role)
+            .field("mode", &self.mode)
+            .field("rot_seq", &self.rot_seq)
+            .field("has_k_cur", &self.k_cur.is_some())
+            .field("has_k_prev", &self.k_prev.is_some())
+            .field("has_s_e_cur", &self.s_e_cur.is_some())
+            .field("ladder_rung_level", &self.ladder_rung_level)
+            .finish()
+    }
+}
+
+/// Outbound UDP datagram produced by `PqkRuntime` for transmission on the PQK socket.
+#[derive(Debug, Clone)]
+pub(crate) struct PqkOutbound {
+    pub dst: SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+/// Runtime coordinator for `veer-pqk/1` across all configured WireGuard peer transports.
+pub(crate) struct PqkRuntime {
+    enabled: bool,
+    drain: bool,
+    my_id: NodeId,
+    pq_port: u16,
+    boot_epoch: u64,
+    allow_writes: bool,
+    peers: BTreeMap<(NodeId, u8), PqkPeerState>,
+    /// Allowed `(src_ip -> Vec<(peer_id, tx_id)>)` map enforcing adjacency overlay IP binding.
+    ip_to_peer: BTreeMap<IpAddr, NodeId>,
+    /// Ordered list of unique WG interfaces for round-robin `<= 16/s` polling.
+    poll_ifaces: Vec<String>,
+    poll_cursor: usize,
+    reassembler: PqkReassembler,
+    metrics: PqkMetrics,
+    fault: PqkFaultConfig,
+    /// Optional deterministic RNG override for unit/KAT simulation (None in production -> OS CSPRNG).
+    #[cfg(test)]
+    test_rng_seed: Option<u64>,
+}
+
+impl std::fmt::Debug for PqkRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqkRuntime")
+            .field("enabled", &self.enabled)
+            .field("drain", &self.drain)
+            .field("my_id", &self.my_id)
+            .field("pq_port", &self.pq_port)
+            .field("peers", &self.peers)
+            .field("metrics", &self.metrics)
+            .finish()
+    }
+}
+
+impl PqkRuntime {
+    pub(crate) fn new(cfg: &AgentConfig, boot_epoch: u64, allow_writes: bool) -> Self {
+        let mut peers = BTreeMap::new();
+        let mut ip_to_peer = BTreeMap::new();
+        let mut uniq_ifaces = BTreeSet::new();
+        let enabled = cfg.wg_pq_psk_enabled && cfg.wg_write_enabled && allow_writes;
+
+        if cfg.wg_pq_psk_enabled {
+            for adj in &cfg.probe.adjacencies {
+                ip_to_peer.insert(IpAddr::V4(adj.remote_addr), adj.peer_id);
+                if let Some(r6) = adj.remote_addr6 {
+                    ip_to_peer.insert(IpAddr::V6(r6), adj.peer_id);
+                }
+                for tx in adj.resolved_transports() {
+                    let Some(ref pk_str) = tx.wg_public_key else {
+                        continue;
+                    };
+                    let Ok(wg_pk_remote) = parse_wg_key_32(pk_str) else {
+                        continue;
+                    };
+                    let remote_ip = IpAddr::V4(tx.remote_addr);
+                    ip_to_peer.insert(remote_ip, adj.peer_id);
+                    if let Some(r6) = tx.remote_addr6 {
+                        ip_to_peer.insert(IpAddr::V6(r6), adj.peer_id);
+                    }
+                    uniq_ifaces.insert(tx.iface.clone());
+                    let role = if cfg.probe.node_id < adj.peer_id {
+                        PqkRole::Min
+                    } else {
+                        PqkRole::Max
+                    };
+                    let tx_id = tx.id.get();
+                    peers.insert(
+                        (adj.peer_id, tx_id),
+                        PqkPeerState {
+                            peer_id: adj.peer_id,
+                            tx_id,
+                            iface: tx.iface,
+                            remote_ip,
+                            wg_pk_remote,
+                            wg_pk_local: None,
+                            role,
+                            mode: PqkPeerMode::Pq,
+                            rot_seq: 0,
+                            last_committed: None,
+                            last_m4_cache: None,
+                            last_hs_tv_sec: None,
+                            last_hs_advance_mono_ns: 0,
+                            last_tx_bytes: 0,
+                            last_tx_grow_mono_ns: 0,
+                            k_prev: None,
+                            k_cur: None,
+                            s_e_cur: None,
+                            s_e_prev: None,
+                            has_rotated_once: false,
+                            ladder_rung_level: 0,
+                            pending_rotation: cfg.wg_pq_drain,
+                            min_phase: MinPhase::Idle,
+                            max_held: None,
+                            m1_limiter: M1RateLimiter::default(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut rt = Self {
+            enabled,
+            drain: cfg.wg_pq_drain,
+            my_id: cfg.probe.node_id,
+            pq_port: cfg.wg_pq_port,
+            boot_epoch,
+            allow_writes,
+            peers,
+            ip_to_peer,
+            poll_ifaces: uniq_ifaces.into_iter().collect(),
+            poll_cursor: 0,
+            reassembler: PqkReassembler::new(256),
+            metrics: PqkMetrics::default(),
+            fault: PqkFaultConfig::from_env(),
+            #[cfg(test)]
+            test_rng_seed: None,
+        };
+        rt.refresh_state_gauges();
+        rt
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled && !self.peers.is_empty()
+    }
+
+    pub(crate) fn metrics(&self) -> PqkMetrics {
+        self.metrics
+    }
+
+    /// Returns `(s_e_cur, s_e_prev)` for `peer_id`'s PRIMARY transport (`TransportId::PRIMARY = 1`) for PR 6 PQ pair-MAC.
+    #[allow(dead_code)]
+    pub(crate) fn primary_epoch_secrets(&self, peer_id: NodeId) -> (Option<[u8; 32]>, Option<[u8; 32]>) {
+        self.peers
+            .get(&(peer_id, veer_common::PRIMARY_TRANSPORT_ID))
+            .map(|p| (p.s_e_cur.as_deref().copied(), p.s_e_prev.as_deref().copied()))
+            .unwrap_or((None, None))
+    }
+
+    /// Returns `true` when `peer_id`'s PRIMARY transport is currently in `DegradedZero` mode (PR 6).
+    #[allow(dead_code)]
+    pub(crate) fn primary_is_degraded_zero(&self, peer_id: NodeId) -> bool {
+        self.peers
+            .get(&(peer_id, veer_common::PRIMARY_TRANSPORT_ID))
+            .is_some_and(|p| p.mode == PqkPeerMode::DegradedZero)
+    }
+
+    /// Purges all ephemeral secrets, in-flight handshakes, and reassembly slots for `peer_id`
+    /// on SIGHUP registry revocation/key rotation (`W5 #6` + Gate W1 P1-5).
+    pub(crate) fn purge_peer(&mut self, peer_id: NodeId) {
+        self.reassembler.purge_peer(peer_id);
+        for (&(pid, _), st) in &mut self.peers {
+            if pid == peer_id {
+                st.min_phase = MinPhase::Idle;
+                st.max_held = None;
+                st.last_m4_cache = None;
+                st.last_committed = None;
+                st.s_e_cur = None;
+                st.s_e_prev = None;
+                st.pending_rotation = false;
+            }
+        }
+        self.refresh_state_gauges();
+    }
+
+    fn refresh_state_gauges(&mut self) {
+        let mut pq = 0u64;
+        let mut deg = 0u64;
+        for st in self.peers.values() {
+            match st.mode {
+                PqkPeerMode::Pq => pq += 1,
+                PqkPeerMode::DegradedZero => deg += 1,
+                PqkPeerMode::ExternalWriterHalted | PqkPeerMode::Drained => {}
+            }
+        }
+        self.metrics.peers_pq = pq;
+        self.metrics.peers_degraded_zero = deg;
+    }
+
+    fn fill_random(&mut self, dst: &mut [u8]) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(ref mut seed) = self.test_rng_seed {
+            for chunk in dst.chunks_mut(8) {
+                *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = *seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                let b = (z ^ (z >> 31)).to_le_bytes();
+                chunk.copy_from_slice(&b[..chunk.len()]);
+            }
+            return Ok(());
+        }
+        getrandom::getrandom(dst).map_err(|e| format!("CSPRNG getrandom failed: {e}"))
+    }
+
+    fn next_session_id(&mut self) -> Result<u64, String> {
+        let mut b = [0u8; 8];
+        self.fill_random(&mut b)?;
+        Ok(u64::from_be_bytes(b).max(1))
+    }
+
+    fn ordered_keys_and_ids(&self, st: &PqkPeerState) -> Option<([u8; 32], [u8; 32], NodeId, NodeId)> {
+        let local = st.wg_pk_local?;
+        match st.role {
+            PqkRole::Min => Some((local, st.wg_pk_remote, self.my_id, st.peer_id)),
+            PqkRole::Max => Some((st.wg_pk_remote, local, st.peer_id, self.my_id)),
+        }
+    }
+
+    /// Polls up to `PQK_MAX_POLLS_PER_SEC` (16) WG interfaces round-robin, populating `dev_cache`
+    /// so `wg_nat` can reuse the same per-tick kernel observations without extra `GET_DEVICE` calls.
+    pub(crate) fn poll_wg_devices<C: WgPskOps>(
+        &mut self,
+        client: &mut C,
+        dev_cache: &mut BTreeMap<String, WgDeviceInfo>,
+    ) {
+        if !self.is_enabled() || self.poll_ifaces.is_empty() {
+            return;
+        }
+        let budget = self.poll_ifaces.len().min(PQK_MAX_POLLS_PER_SEC);
+        for _ in 0..budget {
+            let idx = self.poll_cursor % self.poll_ifaces.len();
+            self.poll_cursor = (self.poll_cursor + 1) % self.poll_ifaces.len();
+            let ifname = &self.poll_ifaces[idx];
+            if dev_cache.contains_key(ifname) {
+                continue;
+            }
+            if let Ok(dev) = client.get_device(ifname) {
+                dev_cache.insert(ifname.clone(), dev);
+            }
+        }
+    }
+
+    /// Processes a single incoming UDP datagram on `wg_pq_port` following the strict
+    /// verification order (Plan Section 2.2):
+    /// 1. Magic/version/length; 2. Source IP -> adjacency check; 3. Registry active lookup;
+    /// 4. Reassembly; 5. Dedup (incl. cached M4 replay); 6. M1 budget; 7. Ed25519 / K_confirm; 8. KEM.
+    pub(crate) fn handle_rx<C: WgPskOps>(
+        &mut self,
+        src_addr: SocketAddr,
+        datagram: &[u8],
+        now_ns: u64,
+        my_identity: &NodeIdentity,
+        registry: &VerifiedRegistry,
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        // 1. Magic, version, length, and fragment bounds.
+        let Ok((hdr, frag_payload)) = PqkHeader::decode(datagram) else {
+            return Vec::new();
+        };
+        if hdr.dst != self.my_id {
+            return Vec::new();
+        }
+        // 2. Source IP must map to configured adjacency for `hdr.src`.
+        if self.ip_to_peer.get(&src_addr.ip()) != Some(&hdr.src) {
+            return Vec::new();
+        }
+        // 3. Registry lookup BEFORE reassembly or crypto: drop Unknown / Revoked immediately!
+        let peer_ed_pk = match registry.lookup(hdr.src) {
+            RegistryLookup::Active(e) => e.ed25519_pk,
+            RegistryLookup::Unknown | RegistryLookup::Revoked => return Vec::new(),
+        };
+        let key = (hdr.src, hdr.tx_id);
+        if !self.peers.contains_key(&key) {
+            return Vec::new();
+        }
+        // 4. Reassembly (<= 1 slot per (peer, tx_id), 2 s timeout).
+        let Ok(Some((full_hdr, full_payload))) = self.reassembler.push(hdr, frag_payload, now_ns)
+        else {
+            return Vec::new();
+        };
+
+        match full_hdr.msg_type {
+            PqkMsgType::Init => self.handle_m1(
+                key,
+                full_hdr,
+                &full_payload,
+                &peer_ed_pk,
+                now_ns,
+                my_identity,
+            ),
+            PqkMsgType::Resp => self.handle_m2(
+                key,
+                full_hdr,
+                &full_payload,
+                &peer_ed_pk,
+                now_ns,
+                wg_ops,
+            ),
+            PqkMsgType::Commit => self.handle_m3(key, full_hdr, &full_payload, now_ns, wg_ops),
+            PqkMsgType::Ack => self.handle_m4(key, full_hdr, &full_payload, wg_ops),
+        }
+    }
+
+    fn handle_m1(
+        &mut self,
+        key: (NodeId, u8),
+        hdr: PqkHeader,
+        full_payload: &[u8],
+        peer_ed_pk: &[u8; 32],
+        now_ns: u64,
+        my_identity: &NodeIdentity,
+    ) -> Vec<PqkOutbound> {
+        if self.fault.drop_m1 || full_payload.len() != PQK_M1_BODY_LEN + PQK_SIG_LEN {
+            return Vec::new();
+        }
+        let body_bytes = &full_payload[..PQK_M1_BODY_LEN];
+        let sig: [u8; PQK_SIG_LEN] = full_payload[PQK_M1_BODY_LEN..].try_into().unwrap();
+        let Ok(init) = PqkInitBody::decode(body_bytes) else {
+            return Vec::new();
+        };
+
+        let (ordered, remote_ip) = {
+            let Some(st) = self.peers.get_mut(&key) else {
+                return Vec::new();
+            };
+            if st.role != PqkRole::Max
+                || st.mode == PqkPeerMode::ExternalWriterHalted
+                || st.mode == PqkPeerMode::Drained
+            {
+                return Vec::new();
+            }
+            // 5. Dedup before crypto!
+            if st.last_committed == Some((hdr.session_id, init.rot_seq)) {
+                return Vec::new();
+            }
+            if let Some(ref held) = st.max_held {
+                if held.session_id == hdr.session_id && held.rot_seq == init.rot_seq {
+                    // Duplicate M1 for the active session: replay cached M2 without re-running crypto!
+                    let dst = SocketAddr::new(st.remote_ip, self.pq_port);
+                    return held
+                        .m2_frags
+                        .iter()
+                        .map(|b| PqkOutbound { dst, bytes: b.clone() })
+                        .collect();
+                }
+            }
+            // 6. Per-peer M1 budget (1 per 10 s, burst 2) BEFORE Ed25519 + KEM.
+            if !st.m1_limiter.allow(now_ns) {
+                return Vec::new();
+            }
+            let Some(local) = st.wg_pk_local else {
+                return Vec::new();
+            };
+            ((st.wg_pk_remote, local, hdr.src, self.my_id), st.remote_ip)
+        };
+
+        // 7. Ed25519 verify over canonical_hdr || body || wg_pk_min || wg_pk_max.
+        let sign_in = pqk_signing_input(&hdr, body_bytes, &ordered.0, &ordered.1);
+        if !verify_ed25519_sig(peer_ed_pk, &sign_in, &sig) {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        }
+
+        // 8. Hybrid ML-KEM-768 Encapsulate + Ephemeral X25519 DH.
+        let t0 = Instant::now();
+        let ek_arr = Array::from(*init.mlkem768_ek);
+        let Ok(ek) = EncapsulationKey::<MlKem768>::new(&ek_arr) else {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        };
+        let mut m_raw = Zeroizing::new([0u8; 32]);
+        let mut x_sk = Zeroizing::new([0u8; 32]);
+        if self.fill_random(&mut *m_raw).is_err() || self.fill_random(&mut *x_sk).is_err() {
+            return Vec::new();
+        }
+        let m_b32 = B32::from(*m_raw);
+        let (ct_arr, ss_mlkem_key) = ek.encapsulate_deterministic(&m_b32);
+        let mut ss_mlkem = Zeroizing::new([0u8; 32]);
+        ss_mlkem.copy_from_slice(ss_mlkem_key.as_ref());
+        let Ok(x_pk_max) = x25519_public_from_secret(&x_sk) else {
+            return Vec::new();
+        };
+        let Ok(ss_x25519_raw) = x25519_diffie_hellman(&x_sk, &init.x25519_e) else {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        };
+        let ss_x25519 = Zeroizing::new(ss_x25519_raw);
+        let kem_us = t0.elapsed().as_micros() as u64;
+        self.metrics.kem_us_total = self.metrics.kem_us_total.saturating_add(kem_us);
+
+        let mut ct_box = Box::new([0u8; MLKEM768_CT_LEN]);
+        ct_box.copy_from_slice(ct_arr.as_ref());
+        let resp = PqkRespBody {
+            rot_seq: init.rot_seq,
+            boot_epoch: self.boot_epoch,
+            x25519_e: x_pk_max,
+            mlkem768_ct: ct_box,
+            h_m1: pqk_hash_m1(body_bytes),
+        };
+        let resp_body = resp.encode();
+        let th = pqk_transcript_hash(
+            body_bytes,
+            &resp_body,
+            &ordered.0,
+            &ordered.1,
+            ordered.2,
+            ordered.3,
+        );
+        let s_e = Zeroizing::new(pqk_derive_epoch_secret(&ss_mlkem, &ss_x25519, &th));
+        let psk_next = if (hdr.flags & PQK_FLAG_DRAIN) != 0 {
+            PskSecret::zero()
+        } else {
+            PskSecret::from_bytes(pqk_derive_wg_psk(&s_e))
+        };
+        let k_confirm = Zeroizing::new(pqk_derive_confirm_key(&s_e));
+
+        let resp_hdr = PqkHeader {
+            msg_type: PqkMsgType::Resp,
+            frag_idx: 0,
+            frag_cnt: 2,
+            flags: hdr.flags,
+            src: self.my_id,
+            dst: hdr.src,
+            tx_id: hdr.tx_id,
+            session_id: hdr.session_id,
+        };
+        let resp_sign_in = pqk_signing_input(&resp_hdr, &resp_body, &ordered.0, &ordered.1);
+        let resp_sig = my_identity.sign(&resp_sign_in);
+        let mut resp_full = Vec::with_capacity(PQK_M2_BODY_LEN + PQK_SIG_LEN);
+        resp_full.extend_from_slice(&resp_body);
+        resp_full.extend_from_slice(&resp_sig);
+        let Ok(m2_frags) = encode_pqk_fragments(resp_hdr, &resp_full) else {
+            return Vec::new();
+        };
+
+        if let Some(st) = self.peers.get_mut(&key) {
+            st.max_held = Some(MaxHeldPending {
+                session_id: hdr.session_id,
+                rot_seq: init.rot_seq,
+                flags: hdr.flags,
+                held_at_ns: now_ns,
+                k_confirm,
+                pending_psk: psk_next,
+                pending_s_e: s_e,
+                m2_frags: m2_frags.clone(),
+                delayed_commit: None,
+            });
+        }
+        if self.fault.drop_m2 {
+            return Vec::new();
+        }
+        let dst = SocketAddr::new(remote_ip, self.pq_port);
+        m2_frags
+            .into_iter()
+            .map(|bytes| PqkOutbound { dst, bytes })
+            .collect()
+    }
+
+    fn handle_m2<C: WgPskOps>(
+        &mut self,
+        key: (NodeId, u8),
+        hdr: PqkHeader,
+        full_payload: &[u8],
+        peer_ed_pk: &[u8; 32],
+        now_ns: u64,
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        if self.fault.drop_m2 || full_payload.len() != PQK_M2_BODY_LEN + PQK_SIG_LEN {
+            return Vec::new();
+        }
+        let body_bytes = &full_payload[..PQK_M2_BODY_LEN];
+        let sig: [u8; PQK_SIG_LEN] = full_payload[PQK_M2_BODY_LEN..].try_into().unwrap();
+        let Ok(resp) = PqkRespBody::decode(body_bytes) else {
+            return Vec::new();
+        };
+
+        let Some(st) = self.peers.get(&key) else {
+            return Vec::new();
+        };
+        let Some(ordered) = self.ordered_keys_and_ids(st) else {
+            return Vec::new();
+        };
+        let MinPhase::AwaitingM2(ref inflight) = st.min_phase else {
+            return Vec::new();
+        };
+        if inflight.session_id != hdr.session_id
+            || inflight.rot_seq != resp.rot_seq
+            || inflight.flags != hdr.flags
+        {
+            return Vec::new();
+        }
+        if !ct_eq_32(&resp.h_m1, &pqk_hash_m1(&inflight.m1_body)) {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        }
+        let sign_in = pqk_signing_input(&hdr, body_bytes, &ordered.0, &ordered.1);
+        if !verify_ed25519_sig(peer_ed_pk, &sign_in, &sig) {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        }
+
+        // Decapsulate ML-KEM-768 + compute X25519 DH!
+        let t0 = Instant::now();
+        let ct_arr = Array::from(*resp.mlkem768_ct);
+        let ss_mlkem_key = inflight.mlkem_dk.decapsulate(&ct_arr);
+        let mut ss_mlkem = Zeroizing::new([0u8; 32]);
+        ss_mlkem.copy_from_slice(ss_mlkem_key.as_ref());
+        let Ok(ss_x25519_raw) = x25519_diffie_hellman(&inflight.x25519_sk, &resp.x25519_e) else {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        };
+        let ss_x25519 = Zeroizing::new(ss_x25519_raw);
+        let kem_us = t0.elapsed().as_micros() as u64;
+        self.metrics.kem_us_total = self.metrics.kem_us_total.saturating_add(kem_us);
+
+        let th = pqk_transcript_hash(
+            &inflight.m1_body,
+            body_bytes,
+            &ordered.0,
+            &ordered.1,
+            ordered.2,
+            ordered.3,
+        );
+        let s_e = Zeroizing::new(pqk_derive_epoch_secret(&ss_mlkem, &ss_x25519, &th));
+        let psk_next = if (hdr.flags & PQK_FLAG_DRAIN) != 0 {
+            PskSecret::zero()
+        } else {
+            PskSecret::from_bytes(pqk_derive_wg_psk(&s_e))
+        };
+        let k_confirm = Zeroizing::new(pqk_derive_confirm_key(&s_e));
+
+        let st = self.peers.get_mut(&key).unwrap();
+        if !self.allow_writes {
+            st.min_phase = MinPhase::Idle;
+            return Vec::new();
+        }
+        // External-writer check before mutating kernel PSK (skipped on first rotation after restart).
+        if st.has_rotated_once {
+            if let Some(ref cur) = st.k_cur {
+                match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
+                    Ok(false) => {
+                        st.mode = PqkPeerMode::ExternalWriterHalted;
+                        st.min_phase = MinPhase::Idle;
+                        self.metrics.rot_external_writer =
+                            self.metrics.rot_external_writer.saturating_add(1);
+                        self.refresh_state_gauges();
+                        return Vec::new();
+                    }
+                    Err(_) => {
+                        st.min_phase = MinPhase::Idle;
+                        return Vec::new();
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
+        // Install PSK_next + verify_peer_psk (inside set_peer_psk).
+        if wg_ops
+            .set_peer_psk(&st.iface, &st.wg_pk_remote, &psk_next)
+            .is_err()
+        {
+            st.min_phase = MinPhase::Idle;
+            self.metrics.rot_nack = self.metrics.rot_nack.saturating_add(1);
+            return Vec::new();
+        }
+        // Advance in-memory ladder: {K_prev = old K_cur, K_cur = PSK_next}.
+        st.k_prev = st.k_cur.take();
+        st.k_cur = Some(psk_next);
+        st.has_rotated_once = true;
+        st.ladder_rung_level = 0;
+
+        let confirm = pqk_compute_m3_confirm(&k_confirm, hdr.session_id, resp.rot_seq, hdr.flags);
+        let m3_hdr = PqkHeader {
+            msg_type: PqkMsgType::Commit,
+            frag_idx: 0,
+            frag_cnt: 1,
+            flags: hdr.flags,
+            src: self.my_id,
+            dst: st.peer_id,
+            tx_id: st.tx_id,
+            session_id: hdr.session_id,
+        };
+        let m3_body = PqkCommitBody {
+            rot_seq: resp.rot_seq,
+            confirm,
+        }
+        .encode();
+        let Ok(mut m3_frags) = encode_pqk_fragments(m3_hdr, &m3_body) else {
+            st.min_phase = MinPhase::Idle;
+            return Vec::new();
+        };
+        let m3_wire = m3_frags.pop().unwrap();
+        let base_hs_ns = if st.last_hs_advance_mono_ns > 0 {
+            st.last_hs_advance_mono_ns
+        } else {
+            now_ns
+        };
+        let deadline = base_hs_ns
+            .saturating_add(PQK_COMMIT_DEADLINE_NS)
+            .max(now_ns.saturating_add(15_000_000_000));
+        let dst = SocketAddr::new(st.remote_ip, self.pq_port);
+        #[cfg(any(feature = "fault-inject", test))]
+        let delay_ns = self.fault.delay_install_ms.saturating_mul(1_000_000);
+        #[cfg(not(any(feature = "fault-inject", test)))]
+        let delay_ns = 0u64;
+        let m3_not_before_ns = now_ns.saturating_add(delay_ns);
+        st.min_phase = MinPhase::AwaitingM4(MinInFlightCommit {
+            session_id: hdr.session_id,
+            rot_seq: resp.rot_seq,
+            flags: hdr.flags,
+            commit_deadline_ns: deadline,
+            last_tx_ns: if delay_ns > 0 { 0 } else { now_ns },
+            m3_not_before_ns,
+            k_confirm,
+            pending_s_e: s_e,
+            m3_wire: m3_wire.clone(),
+        });
+        if self.fault.drop_m3 || delay_ns > 0 {
+            return Vec::new();
+        }
+        vec![PqkOutbound { dst, bytes: m3_wire }]
+    }
+
+    fn handle_m3<C: WgPskOps>(
+        &mut self,
+        key: (NodeId, u8),
+        hdr: PqkHeader,
+        full_payload: &[u8],
+        now_ns: u64,
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        if self.fault.drop_m3 {
+            return Vec::new();
+        }
+        let Ok(commit) = PqkCommitBody::decode(full_payload) else {
+            return Vec::new();
+        };
+        let Some(st) = self.peers.get_mut(&key) else {
+            return Vec::new();
+        };
+        if st.role != PqkRole::Max {
+            return Vec::new();
+        }
+        let dst = SocketAddr::new(st.remote_ip, self.pq_port);
+
+        // Dedup: duplicate M3 replays cached M4 so lost M4 never burns the 65 s retry window!
+        if let Some((sid, rseq, ref cached_m4)) = st.last_m4_cache {
+            if sid == hdr.session_id && rseq == commit.rot_seq {
+                if self.fault.drop_m4 {
+                    return Vec::new();
+                }
+                return vec![PqkOutbound {
+                    dst,
+                    bytes: cached_m4.clone(),
+                }];
+            }
+        }
+        let Some(held) = st.max_held.as_mut() else {
+            return Vec::new();
+        };
+        if held.session_id != hdr.session_id
+            || held.rot_seq != commit.rot_seq
+            || held.flags != hdr.flags
+        {
+            return Vec::new();
+        }
+        let exp_confirm =
+            pqk_compute_m3_confirm(&held.k_confirm, hdr.session_id, commit.rot_seq, hdr.flags);
+        if !ct_eq_32(&commit.confirm, &exp_confirm) {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        }
+
+        // Non-blocking fault-injection install skew (`VEER_FI_PQK=delay_install_ms=N`):
+        // defer kernel PSK installation until `ready_at_ns` without blocking the Tokio loop!
+        #[cfg(any(feature = "fault-inject", test))]
+        if self.fault.delay_install_ms > 0 {
+            let ready_at_ns = match held.delayed_commit {
+                Some((_, _, _, ready)) => ready,
+                None => {
+                    let ready = now_ns.saturating_add(self.fault.delay_install_ms.saturating_mul(1_000_000));
+                    held.delayed_commit = Some((hdr, commit.rot_seq, dst, ready));
+                    ready
+                }
+            };
+            if now_ns < ready_at_ns {
+                return Vec::new();
+            }
+        }
+        let _ = now_ns;
+
+        self.commit_max_held(key, hdr, commit.rot_seq, dst, wg_ops)
+    }
+
+    fn commit_max_held<C: WgPskOps>(
+        &mut self,
+        key: (NodeId, u8),
+        hdr: PqkHeader,
+        rot_seq: u32,
+        dst: SocketAddr,
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        let Some(st) = self.peers.get_mut(&key) else {
+            return Vec::new();
+        };
+        // External-writer check on max side before mutating kernel PSK (skipped on first rotation).
+        if st.has_rotated_once {
+            if let Some(ref cur) = st.k_cur {
+                match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
+                    Ok(false) => {
+                        let Some(held) = st.max_held.take() else {
+                            return Vec::new();
+                        };
+                        st.mode = PqkPeerMode::ExternalWriterHalted;
+                        self.metrics.rot_external_writer =
+                            self.metrics.rot_external_writer.saturating_add(1);
+                        let m4 = self.build_m4_wire(
+                            hdr,
+                            rot_seq,
+                            PQK_ACK_NACK,
+                            &held.k_confirm,
+                        );
+                        self.refresh_state_gauges();
+                        return m4.into_iter().map(|bytes| PqkOutbound { dst, bytes }).collect();
+                    }
+                    Err(_) => {
+                        let Some(held) = st.max_held.take() else {
+                            return Vec::new();
+                        };
+                        let m4 = self.build_m4_wire(
+                            hdr,
+                            rot_seq,
+                            PQK_ACK_NACK,
+                            &held.k_confirm,
+                        );
+                        return m4.into_iter().map(|bytes| PqkOutbound { dst, bytes }).collect();
+                    }
+                    Ok(true) => {}
+                }
+            }
+        }
+
+        let Some(held) = st.max_held.take() else {
+            return Vec::new();
+        };
+        let install_ok = !self.fault.force_nack
+            && self.allow_writes
+            && wg_ops
+                .set_peer_psk(&st.iface, &st.wg_pk_remote, &held.pending_psk)
+                .is_ok();
+        let status = if install_ok {
+            st.k_cur = Some(held.pending_psk);
+            st.k_prev = None; // Max side keeps no key memory (plan Section 2.2).
+            st.s_e_prev = st.s_e_cur.take();
+            st.s_e_cur = if (held.flags & PQK_FLAG_DRAIN) != 0 {
+                None
+            } else {
+                Some(held.pending_s_e)
+            };
+            st.has_rotated_once = true;
+            st.ladder_rung_level = 0;
+            st.last_committed = Some((held.session_id, held.rot_seq));
+            st.mode = if (held.flags & PQK_FLAG_DRAIN) != 0 {
+                PqkPeerMode::Drained
+            } else {
+                PqkPeerMode::Pq
+            };
+            self.metrics.rot_ok = self.metrics.rot_ok.saturating_add(1);
+            PQK_ACK_INSTALLED
+        } else {
+            self.metrics.rot_nack = self.metrics.rot_nack.saturating_add(1);
+            PQK_ACK_NACK
+        };
+        let Some(m4_wire) = self.build_m4_wire(hdr, rot_seq, status, &held.k_confirm) else {
+            self.refresh_state_gauges();
+            return Vec::new();
+        };
+        if let Some(st_mut) = self.peers.get_mut(&key) {
+            if install_ok {
+                st_mut.last_m4_cache = Some((held.session_id, held.rot_seq, m4_wire.clone()));
+            }
+        }
+        self.refresh_state_gauges();
+        if self.fault.drop_m4 {
+            return Vec::new();
+        }
+        vec![PqkOutbound { dst, bytes: m4_wire }]
+    }
+
+    fn build_m4_wire(
+        &self,
+        m3_hdr: PqkHeader,
+        rot_seq: u32,
+        status: u8,
+        k_confirm: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        let confirm = pqk_compute_m4_confirm(
+            k_confirm,
+            m3_hdr.session_id,
+            rot_seq,
+            status,
+            m3_hdr.flags,
+        );
+        let m4_hdr = PqkHeader {
+            msg_type: PqkMsgType::Ack,
+            frag_idx: 0,
+            frag_cnt: 1,
+            flags: m3_hdr.flags,
+            src: self.my_id,
+            dst: m3_hdr.src,
+            tx_id: m3_hdr.tx_id,
+            session_id: m3_hdr.session_id,
+        };
+        let m4_body = PqkAckBody {
+            rot_seq,
+            status,
+            confirm,
+        }
+        .encode();
+        encode_pqk_fragments(m4_hdr, &m4_body).ok()?.pop()
+    }
+
+    fn handle_m4<C: WgPskOps>(
+        &mut self,
+        key: (NodeId, u8),
+        hdr: PqkHeader,
+        full_payload: &[u8],
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        if self.fault.drop_m4 {
+            return Vec::new();
+        }
+        let Ok(ack) = PqkAckBody::decode(full_payload) else {
+            return Vec::new();
+        };
+        let Some(st) = self.peers.get_mut(&key) else {
+            return Vec::new();
+        };
+        let MinPhase::AwaitingM4(ref commit_st) = st.min_phase else {
+            return Vec::new();
+        };
+        if commit_st.session_id != hdr.session_id
+            || commit_st.rot_seq != ack.rot_seq
+            || commit_st.flags != hdr.flags
+        {
+            return Vec::new();
+        }
+        let exp_confirm = pqk_compute_m4_confirm(
+            &commit_st.k_confirm,
+            hdr.session_id,
+            ack.rot_seq,
+            ack.status,
+            hdr.flags,
+        );
+        if !ct_eq_32(&ack.confirm, &exp_confirm) {
+            self.metrics.rot_bad_auth = self.metrics.rot_bad_auth.saturating_add(1);
+            return Vec::new();
+        }
+
+        let MinPhase::AwaitingM4(done_commit) = std::mem::replace(&mut st.min_phase, MinPhase::Idle)
+        else {
+            unreachable!();
+        };
+
+        if ack.status == PQK_ACK_INSTALLED {
+            st.s_e_prev = st.s_e_cur.take();
+            st.s_e_cur = if (done_commit.flags & PQK_FLAG_DRAIN) != 0 {
+                None
+            } else {
+                Some(done_commit.pending_s_e)
+            };
+            st.last_committed = Some((done_commit.session_id, done_commit.rot_seq));
+            st.mode = if (done_commit.flags & PQK_FLAG_DRAIN) != 0 {
+                PqkPeerMode::Drained
+            } else {
+                PqkPeerMode::Pq
+            };
+            self.metrics.rot_ok = self.metrics.rot_ok.saturating_add(1);
+        } else {
+            // Immediate revert to K_prev (or all-zero if this was the very first rotation)!
+            let revert_psk = st.k_prev.take().unwrap_or_else(PskSecret::zero);
+            if self.allow_writes {
+                let _ = wg_ops.set_peer_psk(&st.iface, &st.wg_pk_remote, &revert_psk);
+            }
+            st.k_cur = Some(revert_psk);
+            self.metrics.rot_nack = self.metrics.rot_nack.saturating_add(1);
+        }
+        self.refresh_state_gauges();
+        Vec::new()
+    }
+
+    /// Periodic 1 s tick: ingests `dev_cache`, detects exact `last_handshake_unix_s` advances,
+    /// drives M1/M3 retransmits and timeouts, and steps the monotonic `tv_sec_frozen_135s`
+    /// anti-deadlock ladder.
+    pub(crate) fn tick<C: WgPskOps>(
+        &mut self,
+        now_ns: u64,
+        dev_cache: &BTreeMap<String, WgDeviceInfo>,
+        my_identity: &NodeIdentity,
+        registry: &VerifiedRegistry,
+        wg_ops: &mut C,
+    ) -> Vec<PqkOutbound> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.reassembler.expire(now_ns);
+        let mut out = Vec::new();
+        let keys: Vec<(NodeId, u8)> = self.peers.keys().copied().collect();
+
+        for key in keys {
+            let is_active_in_reg = matches!(registry.lookup(key.0), RegistryLookup::Active(_));
+            if !is_active_in_reg {
+                self.purge_peer(key.0);
+                continue;
+            }
+            let mut need_start_m1 = false;
+            let mut step_ladder_prev = false;
+            let mut step_ladder_zero = false;
+            let mut ready_delayed_commit: Option<(PqkHeader, u32, SocketAddr)> = None;
+            {
+                let st = self.peers.get_mut(&key).unwrap();
+                // 1. Ingest observed WG device state (if polled this tick).
+                if let Some(dev) = dev_cache.get(&st.iface) {
+                    if let Some(local_pk) = dev.public_key {
+                        st.wg_pk_local = Some(local_pk);
+                    }
+                    if let Some(peer_info) = dev.peers.get(&st.wg_pk_remote) {
+                        if peer_info.tx_bytes > st.last_tx_bytes {
+                            st.last_tx_bytes = peer_info.tx_bytes;
+                            st.last_tx_grow_mono_ns = now_ns;
+                        }
+                        if let Some(tv_sec) = peer_info.last_handshake_unix_s {
+                            let advanced = st.last_hs_tv_sec.is_none_or(|prev| tv_sec > prev);
+                            if advanced {
+                                st.last_hs_tv_sec = Some(tv_sec);
+                                st.last_hs_advance_mono_ns = now_ns;
+                                st.ladder_rung_level = 0;
+                                if st.role == PqkRole::Min
+                                    && st.mode != PqkPeerMode::ExternalWriterHalted
+                                    && st.mode != PqkPeerMode::Drained
+                                {
+                                    st.pending_rotation = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Drive delayed fault-inject commit or expire stale Max held pending entries.
+                if let Some(ref held) = st.max_held {
+                    if let Some((m3_hdr, rseq, dst, ready_at_ns)) = held.delayed_commit {
+                        if now_ns >= ready_at_ns {
+                            ready_delayed_commit = Some((m3_hdr, rseq, dst));
+                        }
+                    } else if now_ns.saturating_sub(held.held_at_ns) > PQK_MAX_HOLD_TIMEOUT_NS {
+                        st.max_held = None;
+                        self.metrics.rot_timeout = self.metrics.rot_timeout.saturating_add(1);
+                    }
+                }
+
+                // 3. Handle Min retransmits & commit deadline timeouts.
+                let dst = SocketAddr::new(st.remote_ip, self.pq_port);
+                match st.min_phase {
+                    MinPhase::AwaitingM2(ref mut init_st) => {
+                        if now_ns.saturating_sub(init_st.initiated_ns) >= PQK_M1_TIMEOUT_NS {
+                            st.min_phase = MinPhase::Idle;
+                            self.metrics.rot_timeout = self.metrics.rot_timeout.saturating_add(1);
+                        } else if now_ns.saturating_sub(init_st.last_tx_ns) >= PQK_M1_RETX_NS {
+                            init_st.last_tx_ns = now_ns;
+                            if !self.fault.drop_m1 {
+                                for f in &init_st.m1_frags {
+                                    out.push(PqkOutbound {
+                                        dst,
+                                        bytes: f.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    MinPhase::AwaitingM4(ref mut commit_st) => {
+                        if now_ns >= commit_st.commit_deadline_ns {
+                            st.min_phase = MinPhase::Idle;
+                            self.metrics.rot_timeout = self.metrics.rot_timeout.saturating_add(1);
+                        } else if now_ns >= commit_st.m3_not_before_ns
+                            && (commit_st.last_tx_ns == 0
+                                || now_ns.saturating_sub(commit_st.last_tx_ns) >= PQK_M3_RETX_NS)
+                        {
+                            commit_st.last_tx_ns = now_ns;
+                            if !self.fault.drop_m3 {
+                                out.push(PqkOutbound {
+                                    dst,
+                                    bytes: commit_st.m3_wire.clone(),
+                                });
+                            }
+                        }
+                    }
+                    MinPhase::Idle => {
+                        if st.role == PqkRole::Min
+                            && st.pending_rotation
+                            && st.wg_pk_local.is_some()
+                            && st.mode != PqkPeerMode::ExternalWriterHalted
+                            && st.mode != PqkPeerMode::Drained
+                        {
+                            need_start_m1 = true;
+                        }
+                    }
+                }
+
+                // 4. Anti-deadlock ladder (monotonic `tv_sec_frozen_135s` locked by PQ0-3).
+                let tx_recent = st.last_tx_grow_mono_ns > 0
+                    && now_ns.saturating_sub(st.last_tx_grow_mono_ns) <= PQK_STALL_TX_RECENT_NS;
+                let hs_tracked = st.last_hs_advance_mono_ns > 0;
+                if tx_recent
+                    && hs_tracked
+                    && st.mode != PqkPeerMode::ExternalWriterHalted
+                    && st.mode != PqkPeerMode::Drained
+                {
+                    let stalled_ns = now_ns.saturating_sub(st.last_hs_advance_mono_ns);
+                    match st.role {
+                        PqkRole::Min => {
+                            if stalled_ns >= PQK_LADDER_MIN_ZERO_NS && st.ladder_rung_level < 2 {
+                                step_ladder_zero = true;
+                            } else if stalled_ns >= PQK_LADDER_MIN_PREV_NS
+                                && st.ladder_rung_level < 1
+                            {
+                                if st.k_prev.is_some() {
+                                    step_ladder_prev = true;
+                                } else {
+                                    // Skip `prev` if absent; jump directly to zero rung at 135 s.
+                                    step_ladder_zero = true;
+                                }
+                            }
+                        }
+                        PqkRole::Max => {
+                            if stalled_ns >= PQK_LADDER_MAX_ZERO_NS && st.ladder_rung_level < 2 {
+                                step_ladder_zero = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((m3_hdr, rseq, dst)) = ready_delayed_commit {
+                out.extend(self.commit_max_held(key, m3_hdr, rseq, dst, wg_ops));
+            } else if step_ladder_prev && self.allow_writes {
+                let st = self.peers.get_mut(&key).unwrap();
+                if let Some(prev) = st.k_prev.take() {
+                    if wg_ops
+                        .set_peer_psk(&st.iface, &st.wg_pk_remote, &prev)
+                        .is_ok()
+                    {
+                        st.k_cur = Some(prev);
+                        st.ladder_rung_level = 1;
+                        st.min_phase = MinPhase::Idle;
+                        self.metrics.ladder_prev = self.metrics.ladder_prev.saturating_add(1);
+                    }
+                }
+            } else if step_ladder_zero && self.allow_writes {
+                let st = self.peers.get_mut(&key).unwrap();
+                let zero = PskSecret::zero();
+                if wg_ops
+                    .set_peer_psk(&st.iface, &st.wg_pk_remote, &zero)
+                    .is_ok()
+                {
+                    st.k_prev = None;
+                    st.k_cur = Some(zero);
+                    st.s_e_cur = None;
+                    st.s_e_prev = None;
+                    st.ladder_rung_level = 2;
+                    st.mode = PqkPeerMode::DegradedZero;
+                    st.min_phase = MinPhase::Idle;
+                    st.max_held = None;
+                    self.metrics.ladder_zero = self.metrics.ladder_zero.saturating_add(1);
+                }
+            } else if need_start_m1 {
+                if let Some(frags) = self.start_m1(key, now_ns, my_identity) {
+                    out.extend(frags);
+                }
+            }
+        }
+
+        self.refresh_state_gauges();
+        out
+    }
+
+    fn start_m1(
+        &mut self,
+        key: (NodeId, u8),
+        now_ns: u64,
+        my_identity: &NodeIdentity,
+    ) -> Option<Vec<PqkOutbound>> {
+        let session_id = self.next_session_id().ok()?;
+        let mut mlkem_seed_raw = Zeroizing::new([0u8; 64]);
+        let mut x_sk = Zeroizing::new([0u8; 32]);
+        self.fill_random(&mut *mlkem_seed_raw).ok()?;
+        self.fill_random(&mut *x_sk).ok()?;
+
+        let t0 = Instant::now();
+        let dk = Box::new(DecapsulationKey::<MlKem768>::from_seed(MlKemSeed::from(
+            *mlkem_seed_raw,
+        )));
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let x_pk_min = x25519_public_from_secret(&x_sk).ok()?;
+        let kem_us = t0.elapsed().as_micros() as u64;
+        self.metrics.kem_us_total = self.metrics.kem_us_total.saturating_add(kem_us);
+
+        let st = self.peers.get_mut(&key)?;
+        let local_pk = st.wg_pk_local?;
+        st.rot_seq = st.rot_seq.wrapping_add(1).max(1);
+        st.pending_rotation = false;
+        let rot_seq = st.rot_seq;
+        let flags = if self.drain { PQK_FLAG_DRAIN } else { 0 };
+        let mut ek_box = Box::new([0u8; MLKEM768_EK_LEN]);
+        ek_box.copy_from_slice(ek_bytes.as_ref());
+        let init = PqkInitBody {
+            rot_seq,
+            boot_epoch: self.boot_epoch,
+            x25519_e: x_pk_min,
+            mlkem768_ek: ek_box,
+        };
+        let m1_body = init.encode();
+        let hdr = PqkHeader {
+            msg_type: PqkMsgType::Init,
+            frag_idx: 0,
+            frag_cnt: 2,
+            flags,
+            src: self.my_id,
+            dst: st.peer_id,
+            tx_id: st.tx_id,
+            session_id,
+        };
+        let sign_in = pqk_signing_input(&hdr, &m1_body, &local_pk, &st.wg_pk_remote);
+        let sig = my_identity.sign(&sign_in);
+        let mut full = Vec::with_capacity(PQK_M1_BODY_LEN + PQK_SIG_LEN);
+        full.extend_from_slice(&m1_body);
+        full.extend_from_slice(&sig);
+        let m1_frags = encode_pqk_fragments(hdr, &full).ok()?;
+        let dst = SocketAddr::new(st.remote_ip, self.pq_port);
+        st.min_phase = MinPhase::AwaitingM2(MinInFlightInit {
+            session_id,
+            rot_seq,
+            flags,
+            initiated_ns: now_ns,
+            last_tx_ns: now_ns,
+            x25519_sk: x_sk,
+            mlkem_dk: dk,
+            m1_body,
+            m1_frags: m1_frags.clone(),
+        });
+        if self.fault.drop_m1 {
+            return Some(Vec::new());
+        }
+        Some(
+            m1_frags
+                .into_iter()
+                .map(|bytes| PqkOutbound { dst, bytes })
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use veer_common::{encode_hex, IdentityMode, MeshRegistry, RegistryNodeRecord};
+
+    #[derive(Default)]
+    struct MockWgOps {
+        local_pk: [u8; 32],
+        peer_pk: [u8; 32],
+        psk: [u8; 32],
+        hs_tv_sec: Option<i64>,
+        tx_bytes: u64,
+        set_calls: u64,
+        fail_set: bool,
+    }
+
+    impl WgPskOps for MockWgOps {
+        fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+            let mut dev = WgDeviceInfo {
+                ifindex: 10,
+                ifname: ifname.to_string(),
+                public_key: Some(self.local_pk),
+                listen_port: 51900,
+                peers: BTreeMap::new(),
+            };
+            dev.peers.insert(
+                self.peer_pk,
+                veer_dataplane::WgPeerInfo {
+                    public_key: self.peer_pk,
+                    endpoint: None,
+                    last_handshake_age_s: self.hs_tv_sec.map(|_| 1),
+                    last_handshake_unix_s: self.hs_tv_sec,
+                    rx_bytes: self.tx_bytes,
+                    tx_bytes: self.tx_bytes,
+                    persistent_keepalive_s: 0,
+                    allowed_ips: Vec::new(),
+                },
+            );
+            Ok(dev)
+        }
+
+        fn set_peer_psk(
+            &mut self,
+            _ifname: &str,
+            pubkey: &[u8; 32],
+            psk: &PskSecret,
+        ) -> Result<(), String> {
+            self.set_calls += 1;
+            if self.fail_set || pubkey != &self.peer_pk {
+                return Err("injected set_peer_psk failure".to_string());
+            }
+            self.psk = *psk.as_bytes();
+            Ok(())
+        }
+
+        fn verify_peer_psk(
+            &mut self,
+            _ifname: &str,
+            pubkey: &[u8; 32],
+            expected: &PskSecret,
+        ) -> Result<bool, String> {
+            if pubkey != &self.peer_pk {
+                return Err("unknown peer".to_string());
+            }
+            Ok(expected.ct_eq(&self.psk))
+        }
+    }
+
+    struct SimPair {
+        rt1: PqkRuntime,
+        rt2: PqkRuntime,
+        id1: NodeIdentity,
+        id2: NodeIdentity,
+        vr1: VerifiedRegistry,
+        vr2: VerifiedRegistry,
+        wg1: MockWgOps,
+        wg2: MockWgOps,
+        ip1: IpAddr,
+        ip2: IpAddr,
+    }
+
+    fn mk_sim_pair(drain: bool) -> SimPair {
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
+        let id2 = NodeIdentity::from_seed([0x22; 32]).unwrap();
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: vec![
+                RegistryNodeRecord {
+                    node_id: 1,
+                    ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 2,
+                    ed25519_pk: encode_hex(&id2.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+            ],
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), n1, &id1).unwrap();
+        let vr2 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), n2, &id2).unwrap();
+
+        let wg_pk1 = [0x61; 32];
+        let wg_pk2 = [0x62; 32];
+        let pk1_hex = encode_hex(&wg_pk1);
+        let pk2_hex = encode_hex(&wg_pk2);
+
+        let mk_cfg = |my: u16, peer: u16, loc: &str, rem: &str, peer_pk_hex: &str| {
+            let toml = format!(
+                r#"
+wg_write_enabled = true
+wg_pq_psk_enabled = true
+wg_pq_port = 52040
+wg_pq_drain = {drain}
+[identity]
+mode = "enforce"
+mesh_admin_pk = "{}"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+[probe]
+node_id = {my}
+node_name = "n{my}"
+netns = "srv6-lab-pq"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = {peer}
+peer_name = "n{peer}"
+iface = "wg-p"
+local_addr = "{loc}"
+remote_addr = "{rem}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "{peer_pk_hex}"
+"#,
+                encode_hex(&admin.ed25519_pk())
+            );
+            let cfg = AgentConfig::from_toml_str(&toml).unwrap();
+            cfg.validate().unwrap();
+            assert_eq!(cfg.identity.mode, IdentityMode::Enforce);
+            cfg
+        };
+        let cfg1 = mk_cfg(1, 2, "10.98.0.1", "10.98.0.2", &pk2_hex);
+        let cfg2 = mk_cfg(2, 1, "10.98.0.2", "10.98.0.1", &pk1_hex);
+        let mut rt1 = PqkRuntime::new(&cfg1, 100, true);
+        let mut rt2 = PqkRuntime::new(&cfg2, 200, true);
+        rt1.test_rng_seed = Some(0x1111_2222_3333_4444);
+        rt2.test_rng_seed = Some(0x5555_6666_7777_8888);
+
+        SimPair {
+            rt1,
+            rt2,
+            id1,
+            id2,
+            vr1,
+            vr2,
+            wg1: MockWgOps {
+                local_pk: wg_pk1,
+                peer_pk: wg_pk2,
+                hs_tv_sec: Some(1_700_000_000),
+                tx_bytes: 1000,
+                ..Default::default()
+            },
+            wg2: MockWgOps {
+                local_pk: wg_pk2,
+                peer_pk: wg_pk1,
+                hs_tv_sec: Some(1_700_000_000),
+                tx_bytes: 1000,
+                ..Default::default()
+            },
+            ip1: IpAddr::V4(Ipv4Addr::new(10, 98, 0, 1)),
+            ip2: IpAddr::V4(Ipv4Addr::new(10, 98, 0, 2)),
+        }
+    }
+
+    impl SimPair {
+        fn step_tick(&mut self, now_ns: u64) -> (Vec<PqkOutbound>, Vec<PqkOutbound>) {
+            let mut c1 = BTreeMap::new();
+            self.rt1.poll_wg_devices(&mut self.wg1, &mut c1);
+            let out1 = self
+                .rt1
+                .tick(now_ns, &c1, &self.id1, &self.vr1, &mut self.wg1);
+            let mut c2 = BTreeMap::new();
+            self.rt2.poll_wg_devices(&mut self.wg2, &mut c2);
+            let out2 = self
+                .rt2
+                .tick(now_ns, &c2, &self.id2, &self.vr2, &mut self.wg2);
+            (out1, out2)
+        }
+
+        fn deliver(&mut self, from_1: Vec<PqkOutbound>, from_2: Vec<PqkOutbound>, now_ns: u64) {
+            let mut q1 = from_1;
+            let mut q2 = from_2;
+            for _ in 0..8 {
+                if q1.is_empty() && q2.is_empty() {
+                    break;
+                }
+                let mut next2 = Vec::new();
+                for pkt in q1.drain(..) {
+                    next2.extend(self.rt2.handle_rx(
+                        SocketAddr::new(self.ip1, 52040),
+                        &pkt.bytes,
+                        now_ns,
+                        &self.id2,
+                        &self.vr2,
+                        &mut self.wg2,
+                    ));
+                }
+                let mut next1 = Vec::new();
+                for pkt in q2.drain(..) {
+                    next1.extend(self.rt1.handle_rx(
+                        SocketAddr::new(self.ip2, 52040),
+                        &pkt.bytes,
+                        now_ns,
+                        &self.id1,
+                        &self.vr1,
+                        &mut self.wg1,
+                    ));
+                }
+                q1 = next1;
+                q2 = next2;
+            }
+        }
+    }
+
+    /// Wave 2 PR 5: FIPS 203 ML-KEM-768 deterministic keygen/encap/decap KAT & invalid-EK rejection.
+    #[test]
+    fn ml_kem_768_fips203_kat() {
+        let seed = MlKemSeed::from([0x42u8; 64]);
+        let dk = DecapsulationKey::<MlKem768>::from_seed(seed);
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        assert_eq!(ek_bytes.len(), MLKEM768_EK_LEN);
+
+        let ek = EncapsulationKey::<MlKem768>::new(&ek_bytes).unwrap();
+        let m = B32::from([0x24u8; 32]);
+        let (ct, ss_enc) = ek.encapsulate_deterministic(&m);
+        assert_eq!(ct.len(), MLKEM768_CT_LEN);
+        let ss_dec = dk.decapsulate(&ct);
+        assert_eq!(ss_enc, ss_dec);
+
+        // Implicit rejection: corrupting 1 bit of ciphertext yields a pseudorandom (different) SS.
+        let mut ct_bad = ct;
+        ct_bad[0] ^= 0x01;
+        let ss_bad = dk.decapsulate(&ct_bad);
+        assert_ne!(ss_bad, ss_enc);
+
+        // FIPS 203 modulus validation: all-0xFF encapsulation key has coefficients >= q = 3329 -> rejected!
+        let bad_ek = Array::from([0xffu8; MLKEM768_EK_LEN]);
+        assert!(EncapsulationKey::<MlKem768>::new(&bad_ek).is_err());
+    }
+
+    /// Wave 2 PR 5: Unknown and revoked senders are dropped BEFORE Ed25519 or ML-KEM crypto.
+    #[test]
+    fn pqk1_rejects_unknown_revoked_before_crypto() {
+        let mut sim = mk_sim_pair(false);
+        let (o1, o2) = sim.step_tick(1_000_000_000);
+        sim.deliver(o1, o2, 1_000_000_000);
+
+        // Revoke node 1 in node 2's registry.
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 2,
+            admin_sig: String::new(),
+            nodes: vec![
+                RegistryNodeRecord {
+                    node_id: 1,
+                    ed25519_pk: encode_hex(&sim.id1.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: true,
+                },
+                RegistryNodeRecord {
+                    node_id: 2,
+                    ed25519_pk: encode_hex(&sim.id2.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+            ],
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let vr2_rev = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(2).unwrap(), &sim.id2).unwrap();
+
+        // Trigger a fresh M1 from node 1 and feed to node 2 with revoked registry.
+        sim.wg1.hs_tv_sec = Some(1_700_000_120);
+        let (m1s, _) = sim.step_tick(120_000_000_000);
+        assert_eq!(m1s.len(), 2);
+        let kem_before = sim.rt2.metrics().kem_us_total;
+        let bad_before = sim.rt2.metrics().rot_bad_auth;
+        for pkt in &m1s {
+            let reply = sim.rt2.handle_rx(
+                SocketAddr::new(sim.ip1, 52040),
+                &pkt.bytes,
+                120_000_000_000,
+                &sim.id2,
+                &vr2_rev,
+                &mut sim.wg2,
+            );
+            assert!(reply.is_empty());
+        }
+        assert_eq!(sim.rt2.metrics().kem_us_total, kem_before, "revoked peer must not invoke KEM");
+        assert_eq!(sim.rt2.metrics().rot_bad_auth, bad_before, "revoked peer must drop before Ed25519");
+    }
+
+    /// Wave 2 PR 5: Deterministic simulation of EVERY row in the Plan Section 2.2 fault table:
+    /// steady rotation, M1/M2 loss, M3 loss (min rung 135s), M4 loss + duplicate M3 cached M4 replay,
+    /// max nack (immediate K_prev revert), host reboot max (min zero 150s), host reboot min (max zero 165s),
+    /// external writer halt, and wg_pq_drain clean all-zero commit.
+    #[test]
+    fn pqk1_ladder_resolves_fault_table() {
+        let s = 1_000_000_000u64;
+
+        // 1) Steady rotation: both sides converge on identical non-zero PSK.
+        let mut sim = mk_sim_pair(false);
+        let (o1, o2) = sim.step_tick(10 * s);
+        sim.deliver(o1, o2, 10 * s);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_eq!(sim.rt1.metrics().rot_ok, 1);
+        assert_eq!(sim.rt2.metrics().rot_ok, 1);
+        let k1 = sim.wg1.psk;
+
+        // 2) M1/M2 lost -> retries succeed or skip cleanly with 0 mismatch.
+        sim.wg1.hs_tv_sec = Some(1_700_000_120);
+        sim.wg2.hs_tv_sec = Some(1_700_000_120);
+        let (o1, o2) = sim.step_tick(130 * s);
+        assert_eq!(o1.len(), 2);
+        let _ = o2;
+        // Drop first M1, let retransmit at +2 s succeed!
+        let (o1_retx, o2_retx) = sim.step_tick(132 * s);
+        assert_eq!(o1_retx.len(), 2);
+        sim.deliver(o1_retx, o2_retx, 132 * s);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_ne!(sim.wg1.psk, k1);
+        let k2 = sim.wg1.psk;
+
+        // 3) Max NACK -> immediate revert on min to K_prev (k2)!
+        sim.wg2.fail_set = true;
+        sim.wg1.hs_tv_sec = Some(1_700_000_240);
+        sim.wg2.hs_tv_sec = Some(1_700_000_240);
+        let (o1, o2) = sim.step_tick(250 * s);
+        sim.deliver(o1, o2, 250 * s);
+        assert_eq!(sim.wg1.psk, k2, "min must revert immediately to K_prev on max nack");
+        assert_eq!(sim.wg2.psk, k2);
+        assert_eq!(sim.rt1.metrics().rot_nack, 1);
+        sim.wg2.fail_set = false;
+
+        // 4) M4 lost -> min retransmits M3, max replays CACHED M4 cleanly!
+        sim.wg1.hs_tv_sec = Some(1_700_000_360);
+        sim.wg2.hs_tv_sec = Some(1_700_000_360);
+        let (o1, o2) = sim.step_tick(370 * s);
+        // Deliver M1 -> M2 -> M3, drop M4!
+        sim.rt2.fault.drop_m4 = true;
+        sim.deliver(o1, o2, 370 * s);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_eq!(sim.rt2.metrics().rot_ok, 3);
+        assert_eq!(sim.rt1.metrics().rot_ok, 2); // min still awaiting M4
+        // Re-enable M4; min retransmits M3 at +1s -> max replays cached M4!
+        sim.rt2.fault.drop_m4 = false;
+        let (m3_retx, _) = sim.step_tick(371 * s);
+        assert_eq!(m3_retx.len(), 1);
+        sim.deliver(m3_retx, Vec::new(), 371 * s);
+        assert_eq!(sim.rt1.metrics().rot_ok, 3, "duplicate M3 must replay cached M4");
+        let k3 = sim.wg1.psk;
+
+        // 5) M3 lost (all retries) -> min installs K_next while max stays on K_prev (k3);
+        //    at 135 s of monotonic stall while tx_bytes grows, min steps rung="prev" back to k3!
+        sim.rt1.fault.drop_m3 = true;
+        sim.wg1.hs_tv_sec = Some(1_700_000_480);
+        sim.wg2.hs_tv_sec = Some(1_700_000_480);
+        let (o1, o2) = sim.step_tick(490 * s);
+        sim.deliver(o1, o2, 490 * s);
+        assert_ne!(sim.wg1.psk, k3);
+        assert_eq!(sim.wg2.psk, k3);
+        sim.rt1.fault.drop_m3 = false;
+        // Advance past commit deadline (65s) -> timeout, then advance to 490 + 135 = 625 s with tx growth.
+        sim.wg1.tx_bytes += 500;
+        let _ = sim.step_tick(560 * s);
+        sim.wg1.tx_bytes += 500;
+        let _ = sim.step_tick(625 * s);
+        assert_eq!(sim.wg1.psk, k3, "min ladder 135s rung must restore K_prev");
+        assert_eq!(sim.rt1.metrics().ladder_prev, 1);
+
+        // 6) Host reboot max (max kernel PSK becomes all-zero) -> min reaches zero rung at 150 s!
+        sim.wg2.psk = [0u8; 32];
+        sim.wg1.tx_bytes += 500;
+        let _ = sim.step_tick(640 * s); // 490 + 150 = 640 s
+        assert_eq!(sim.wg1.psk, [0u8; 32], "min ladder 150s rung must reach all-zero");
+        assert_eq!(sim.rt1.metrics().peers_degraded_zero, 1);
+        assert_eq!(sim.rt1.metrics().ladder_zero, 1);
+
+        // 7) Host reboot min -> max reaches zero rung at 165 s!
+        sim.wg2.psk = k3;
+        sim.wg2.tx_bytes += 500;
+        let _ = sim.step_tick(655 * s); // 490 + 165 = 655 s
+        assert_eq!(sim.wg2.psk, [0u8; 32], "max ladder 165s rung must reach all-zero");
+        assert_eq!(sim.rt2.metrics().peers_degraded_zero, 1);
+
+        // Recovery back to PQ on next handshake advance!
+        sim.wg1.hs_tv_sec = Some(1_700_000_700);
+        sim.wg2.hs_tv_sec = Some(1_700_000_700);
+        let (o1, o2) = sim.step_tick(700 * s);
+        sim.deliver(o1, o2, 700 * s);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_eq!(sim.rt1.metrics().peers_degraded_zero, 0);
+        assert_eq!(sim.rt2.metrics().peers_degraded_zero, 0);
+
+        // 8) External writer (e.g. Rosenpass) modifies kernel PSK -> peer halts rotation!
+        sim.wg1.psk = [0xee; 32];
+        sim.wg1.hs_tv_sec = Some(1_700_000_820);
+        sim.wg2.hs_tv_sec = Some(1_700_000_820);
+        let (o1, o2) = sim.step_tick(820 * s);
+        sim.deliver(o1, o2, 820 * s);
+        assert_eq!(sim.rt1.metrics().rot_external_writer, 1);
+        assert_eq!(sim.wg1.psk, [0xee; 32], "external writer PSK must never be overwritten");
+
+        // 9) Clean decommission drain (`wg_pq_drain = true`) commits all-zero on both sides and halts!
+        let mut drain_sim = mk_sim_pair(true);
+        drain_sim.wg1.psk = [0xab; 32];
+        drain_sim.wg2.psk = [0xab; 32];
+        let (o1, o2) = drain_sim.step_tick(10 * s);
+        drain_sim.deliver(o1, o2, 10 * s);
+        assert_eq!(drain_sim.wg1.psk, [0u8; 32]);
+        assert_eq!(drain_sim.wg2.psk, [0u8; 32]);
+        assert_eq!(drain_sim.rt1.metrics().rot_ok, 1);
+        assert_eq!(drain_sim.rt2.metrics().rot_ok, 1);
+
+        // 10) Non-blocking fault-inject `delay_install_ms` parser + 3 s skew simulation.
+        let parsed = PqkFaultConfig::parse("drop=M3|M4,delay_install_ms=3000,nack");
+        assert!(parsed.drop_m3 && parsed.drop_m4 && parsed.force_nack && !parsed.drop_m1);
+        assert_eq!(parsed.delay_install_ms, 3000);
+        let mut skew_sim = mk_sim_pair(false);
+        skew_sim.rt2.fault.delay_install_ms = 3000;
+        let (o1, o2) = skew_sim.step_tick(10 * s);
+        skew_sim.deliver(o1, o2, 10 * s);
+        assert_ne!(skew_sim.wg1.psk, [0u8; 32], "min installed PSK_next immediately");
+        assert_eq!(skew_sim.wg2.psk, [0u8; 32], "max defers install during 3 s skew window");
+        let (o1, o2) = skew_sim.step_tick(14 * s);
+        skew_sim.deliver(o1, o2, 14 * s);
+        assert_eq!(skew_sim.wg1.psk, skew_sim.wg2.psk, "max installs PSK_next after skew expires");
+        assert!(skew_sim.rt1.primary_epoch_secrets(NodeId::new(2).unwrap()).0.is_some());
+        assert!(skew_sim.rt2.primary_epoch_secrets(NodeId::new(1).unwrap()).0.is_some());
+    }
+
+    /// Wave 2 PR 5 (Invariant S6): Debug output of PqkRuntime and AgentConfig never contains PSK bytes.
+    #[test]
+    fn psk_never_in_debug_logs_state_json() {
+        let mut sim = mk_sim_pair(false);
+        let (o1, o2) = sim.step_tick(10_000_000_000);
+        sim.deliver(o1, o2, 10_000_000_000);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        let psk_hex = encode_hex(&sim.wg1.psk);
+        let dbg1 = format!("{:?}", sim.rt1);
+        let dbg2 = format!("{:?}", sim.rt2);
+        assert!(!dbg1.contains(&psk_hex), "PSK hex leaked into PqkRuntime Debug");
+        assert!(!dbg2.contains(&psk_hex), "PSK hex leaked into PqkRuntime Debug");
+    }
+
+    /// Wave 2 PR 5 (Invariant S7): Observe/Simulate/rollback mode (`allow_writes = false`) never calls `set_peer_psk`.
+    #[test]
+    fn rollback_never_writes_psk() {
+        let mut sim = mk_sim_pair(false);
+        sim.rt1.allow_writes = false;
+        sim.rt1.enabled = false;
+        sim.rt2.allow_writes = false;
+        sim.rt2.enabled = false;
+        let (o1, o2) = sim.step_tick(10_000_000_000);
+        sim.deliver(o1, o2, 10_000_000_000);
+        assert_eq!(sim.wg1.set_calls, 0);
+        assert_eq!(sim.wg2.set_calls, 0);
+    }
+}

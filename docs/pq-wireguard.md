@@ -41,3 +41,20 @@ Before implementing the rotator state machine, [`scripts/lab/stage0-pq.sh`](../s
 | **`PQ0-3`** | **PASS** | Responder `WGPEER_A_LAST_HANDSHAKE_TIME` (`tv_sec`) stays **frozen** under PSK mismatch on both kernels (both fresh and re-initiated) -> selects exact monotonic `tv_sec_frozen_135s` stall detector for both min and max sides |
 | **`PQ0-4`** | **PASS** | `NETLINK_GENERIC` `WG_CMD_GET_DEVICE` returns exact `WGPEER_A_PRESHARED_KEY` under `CAP_NET_ADMIN` -> enables constant-time `verify_peer_psk` 2PC read-back |
 | **`PQ0-5`** | **PASS** | Recreated WireGuard interface yields an all-zero 32 B PSK -> confirms reboot fallback to `all-zero` ladder rung |
+
+### 2.2 Configuration, Doctor #17, Metrics & Operations (`PR 5`)
+
+Enable native `veer-pqk/1` on `veerd` nodes running `identity.mode = "hybrid"` or `"enforce"` with `wg_write_enabled = true`:
+
+```toml
+wg_write_enabled = true    # required for kernel PSK installation (allowed even with nat_role = "disabled")
+wg_pq_psk_enabled = true   # default false; opt-in per node
+wg_pq_port = 52040         # >= 1024, distinct from probe.probe_port and fast_probe_port
+wg_pq_drain = false        # set true for one final M1..M4 commit to all-zero before decommissioning
+```
+
+- **Key schedule & authentication:** Each `WGPEER_A_LAST_HANDSHAKE_TIME` advance triggers an M1..M4 two-phase commit initiated by `min(node_id)`. Messages are fragmented to `<= 1,232 B`, verified in strict order (header -> overlay source IP -> `VerifiedRegistry` active lookup -> reassembly -> `(session_id, rot_seq)` dedup with cached M4 replay -> M1 rate limit 1/10s burst 2 -> Ed25519 / `K_confirm` -> `ML-KEM-768 + X25519`), and bound to both peers' WireGuard public keys.
+- **Anti-deadlock ladder (`tv_sec_frozen_135s`):** If `tx_bytes` grew in the last 10 s while `last_handshake_unix_s` stays frozen for 135 s (monotonic time, immune to wall-clock jumps), `min` steps to `K_prev` at 135 s (or all-zero if absent) and to all-zero at 150 s; `max` steps to all-zero at 165 s. A peer operating on all-zero is reported under `te_wg_pq_psk_state{state="degraded_zero"}` and rotates back to `pq` on the next handshake advance.
+- **Safety & external-writer protection:** PSKs exist only in RAM (`zeroize` on drop, `LimitCORE=0` in systemd units) and are never written to `wg_state_path`, logs, metrics, `/v1/*`, or `Debug`. `veerd --rollback` freezes rotation without writing PSKs. If an external writer (such as Rosenpass) changes a peer's kernel PSK after the first rotation, `veerd` halts rotation for that peer and increments `te_wg_pq_rotations_total{result="external_writer"}`.
+- **Diagnostics & observability:** `veerctl doctor` check #17 (`wg_pq_psk`) validates config gates, transport `wg_public_key` coverage, `wireguard` genl availability, aggregate zero-PSK peer count (constant-time check, no key output), and stalled peers (`age > 135 s`). Ten constant-cardinality Prometheus series are exported: `te_wg_pq_psk_state{state="pq|degraded_zero"}`, `te_wg_pq_rotations_total{result="ok|nack|timeout|bad_auth|external_writer"}`, `te_wg_pq_ladder_steps_total{rung="prev|zero"}`, and `te_wg_pq_kem_us_total`.
+- **Clean decommission (`wg_pq_drain = true`):** Performs one final M1..M4 commit installing the all-zero PSK on both peers, then halts rotation without disrupting active WireGuard sessions.

@@ -7,6 +7,7 @@ mod identity_rt;
 mod netns_io;
 mod planner;
 mod policy_guard;
+mod pqk;
 mod relay;
 mod runtime;
 mod rx;

@@ -381,6 +381,8 @@ pub struct AgentExtraCounters {
     pub sbfd_reply_first_leg_backup: u64,
     /// S-BFD failovers triggered inside the bounded late-arm window (`PR 3b` R2).
     pub sbfd_late_arm_failovers_total: u64,
+    /// `veer-pqk/1` hybrid PQ WireGuard PSK rotation telemetry (`v0.7.0` Wave 2 PR 5, 10 series).
+    pub pqk: crate::pqk::PqkMetrics,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1050,6 +1052,19 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"primary\"}} {}", extra.sbfd_reply_first_leg_primary);
     let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"backup\"}} {}", extra.sbfd_reply_first_leg_backup);
     let _ = writeln!(out, "# HELP te_sbfd_late_arm_failovers_total S-BFD failovers triggered inside the bounded late-arm window.\n# TYPE te_sbfd_late_arm_failovers_total counter\nte_sbfd_late_arm_failovers_total {}", extra.sbfd_late_arm_failovers_total);
+    let _ = writeln!(out, "# HELP te_wg_pq_psk_state Count of PQ-enabled WireGuard peers in each rotation state.\n# TYPE te_wg_pq_psk_state gauge");
+    let _ = writeln!(out, "te_wg_pq_psk_state{{state=\"pq\"}} {}", extra.pqk.peers_pq);
+    let _ = writeln!(out, "te_wg_pq_psk_state{{state=\"degraded_zero\"}} {}", extra.pqk.peers_degraded_zero);
+    let _ = writeln!(out, "# HELP te_wg_pq_rotations_total Total veer-pqk/1 PSK rotation outcomes.\n# TYPE te_wg_pq_rotations_total counter");
+    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"ok\"}} {}", extra.pqk.rot_ok);
+    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"nack\"}} {}", extra.pqk.rot_nack);
+    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"timeout\"}} {}", extra.pqk.rot_timeout);
+    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"bad_auth\"}} {}", extra.pqk.rot_bad_auth);
+    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"external_writer\"}} {}", extra.pqk.rot_external_writer);
+    let _ = writeln!(out, "# HELP te_wg_pq_ladder_steps_total Anti-deadlock PSK ladder fallback steps taken.\n# TYPE te_wg_pq_ladder_steps_total counter");
+    let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"prev\"}} {}", extra.pqk.ladder_prev);
+    let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"zero\"}} {}", extra.pqk.ladder_zero);
+    let _ = writeln!(out, "# HELP te_wg_pq_kem_us_total Cumulative microseconds spent in hybrid ML-KEM-768 + X25519 operations.\n# TYPE te_wg_pq_kem_us_total counter\nte_wg_pq_kem_us_total {}", extra.pqk.kem_us_total);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));

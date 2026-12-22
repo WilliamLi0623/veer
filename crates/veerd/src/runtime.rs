@@ -17,11 +17,13 @@ use crate::dataplane_sync::{
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::identity_rt::IdentityRuntime;
 use crate::netns_io::{
-    check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets, rebind_recreated_iface,
-    send_control_to_peer, wait_shutdown_signal, SighupWatcher,
+    check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
+    open_pqk_sockets_in_netns, rebind_recreated_iface, send_control_to_peer, wait_shutdown_signal,
+    SighupWatcher,
 };
 use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
 use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
+use crate::pqk::{PqkOutbound, PqkRuntime};
 use crate::relay::{RelayPolicy, RelayView};
 use crate::rx::{handle_rx_frame, RxFrameCtx};
 use crate::sbfd::{
@@ -96,6 +98,19 @@ fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync:
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else { break };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
             state.lock().unwrap_or_else(|e| e.into_inner()).on_reply(&pkt, rx_i64.max(0) as u64);
+        }
+    }
+}
+
+async fn send_pqk_batch(
+    pkts: &[PqkOutbound],
+    sock_v4: Option<&UdpSocket>,
+    sock_v6: Option<&UdpSocket>,
+) {
+    for pkt in pkts {
+        let sock = if pkt.dst.is_ipv4() { sock_v4 } else { sock_v6 };
+        if let Some(s) = sock {
+            let _ = s.send_to(&pkt.bytes, pkt.dst).await;
         }
     }
 }
@@ -1608,22 +1623,52 @@ pub(crate) fn run_agent(
         let mut wg_nat = WgNatRuntime::new(&cfg);
         let mut wg_nudge_peers: Vec<NodeId> = Vec::new();
         let mut shadow_planner = ShadowPlanner::new(&cfg);
-        let mut wg_client: Option<veer_dataplane::WgNetlinkClient> = if cfg.nat_role != NatRole::Disabled {
-            match veer_dataplane::WgNetlinkClient::open_with_handle(&ns_handle) {
-                Ok(mut c) => {
-                    if !allow_writes {
-                        c.set_write_mode(WriteMode::Blocked, Arc::clone(&write_blocked_total));
+        let mut pqk_rt = PqkRuntime::new(&cfg, boot_epoch, allow_writes);
+        let mut wg_client: Option<veer_dataplane::WgNetlinkClient> =
+            if cfg.nat_role != NatRole::Disabled || cfg.wg_pq_psk_enabled {
+                match veer_dataplane::WgNetlinkClient::open_with_handle(&ns_handle) {
+                    Ok(mut c) => {
+                        if !allow_writes {
+                            c.set_write_mode(WriteMode::Blocked, Arc::clone(&write_blocked_total));
+                        }
+                        Some(c)
                     }
-                    Some(c)
+                    Err(e) => {
+                        eprintln!("WARN WireGuard genl unavailable (NAT/PQK disabled): {e}");
+                        None
+                    }
                 }
-                Err(e) => {
-                    eprintln!("WARN WireGuard genl unavailable (NAT traversal disabled): {e}");
-                    None
+            } else {
+                None
+            };
+        let (pqk_sock_v4, pqk_sock_v6): (Option<UdpSocket>, Option<UdpSocket>) =
+            if pqk_rt.is_enabled() && wg_client.is_some() {
+                let need_v6 = cfg
+                    .probe
+                    .adjacencies
+                    .iter()
+                    .any(|a| a.remote_addr6.is_some());
+                match open_pqk_sockets_in_netns(
+                    &ns_handle,
+                    cfg.wg_pq_port,
+                    cfg.probe.probe_dscp,
+                    true,
+                    need_v6,
+                ) {
+                    Ok((s4, s6)) => (
+                        s4.and_then(|s| UdpSocket::from_std(s).ok()),
+                        s6.and_then(|s| UdpSocket::from_std(s).ok()),
+                    ),
+                    Err(e) => {
+                        eprintln!("WARN veer-pqk/1 UDP socket bind failed (PQK disabled): {e}");
+                        (None, None)
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                (None, None)
+            };
+        let mut pqk_buf_v4 = [0u8; 1500];
+        let mut pqk_buf_v6 = [0u8; 1500];
         let allow_full_wg_ip = cfg
             .probe
             .metrics_bind
@@ -2021,6 +2066,7 @@ pub(crate) fn run_agent(
                                 flex_rt.edge_attrs.purge_origin(*nid);
                                 edge_tx_db.purge_origin(*nid);
                                 wg_nat.purge_origin(*nid);
+                                pqk_rt.purge_peer(*nid);
                             }
                             if !purged.is_empty() {
                                 relay_view.rebuild_if_changed(cfg.probe.node_id, &last_sent_entries, &lsa_db);
@@ -2039,6 +2085,38 @@ pub(crate) fn run_agent(
                         Err(e) => {
                             eprintln!("WARN SIGHUP registry reload rejected: {e}");
                         }
+                    }
+                }
+                Ok((n, src_addr)) = async {
+                    match pqk_sock_v4.as_ref() {
+                        Some(s) => s.recv_from(&mut pqk_buf_v4).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let (Some(id), Some(reg), Some(client)) = (
+                        identity_rt.node_identity.as_ref(),
+                        identity_rt.registry.as_ref(),
+                        wg_client.as_mut(),
+                    ) {
+                        let now_p = mono_raw_ns().max(0) as u64;
+                        let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v4[..n], now_p, id, reg, client);
+                        send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
+                    }
+                }
+                Ok((n, src_addr)) = async {
+                    match pqk_sock_v6.as_ref() {
+                        Some(s) => s.recv_from(&mut pqk_buf_v6).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let (Some(id), Some(reg), Some(client)) = (
+                        identity_rt.node_identity.as_ref(),
+                        identity_rt.registry.as_ref(),
+                        wg_client.as_mut(),
+                    ) {
+                        let now_p = mono_raw_ns().max(0) as u64;
+                        let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v6[..n], now_p, id, reg, client);
+                        send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
                     }
                 }
                 Some(notice) = sbfd_ev_rx.recv() => {
@@ -4422,6 +4500,22 @@ pub(crate) fn run_agent(
                         last_flex_snaps = flex_snaps;
                     }
 
+                    let mut wg_dev_cache: BTreeMap<String, veer_dataplane::WgDeviceInfo> =
+                        BTreeMap::new();
+                    if pqk_rt.is_enabled() {
+                        if let (Some(id), Some(reg), Some(client)) = (
+                            identity_rt.node_identity.as_ref(),
+                            identity_rt.registry.as_ref(),
+                            wg_client.as_mut(),
+                        ) {
+                            let now_p = mono_raw_ns().max(0) as u64;
+                            pqk_rt.poll_wg_devices(client, &mut wg_dev_cache);
+                            let pq_out = pqk_rt.tick(now_p, &wg_dev_cache, id, reg, client);
+                            send_pqk_batch(&pq_out, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref())
+                                .await;
+                        }
+                    }
+
                     if cfg.nat_role != NatRole::Disabled {
                         let mut wg_out = Vec::new();
                         if cfg.nat_role == NatRole::StaticPublic {
@@ -4435,10 +4529,11 @@ pub(crate) fn run_agent(
                                 ));
                             }
                         }
-                        let (punch_out, nudge_peers) = wg_nat.evaluate_and_act(
+                        let (punch_out, nudge_peers) = wg_nat.evaluate_and_act_with_cache(
                             &cfg,
                             &lsa_db,
                             wg_client.as_mut(),
+                            &mut wg_dev_cache,
                             boot_epoch,
                             &my_auth_key,
                             allow_full_wg_ip,
@@ -4742,6 +4837,7 @@ pub(crate) fn run_agent(
                         sbfd_reply_first_leg_primary: sbfd_leg_primary,
                         sbfd_reply_first_leg_backup: sbfd_leg_backup,
                         sbfd_late_arm_failovers_total: sbfd_late_arm_total,
+                        pqk: pqk_rt.metrics(),
                     };
                     if cached_events_arc.0 != events_gen {
                         let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
