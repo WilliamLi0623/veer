@@ -367,14 +367,8 @@ fn classify_entry_health(e: &EdgeLsaEntry, lsa_db: &LsaDb, down_mask: u16) -> Ed
     }
 }
 
-/// Deterministic zero-clock SplitMix64 mixer for relay ranking.
-#[inline]
-pub(crate) const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
+/// Deterministic zero-clock SplitMix64 mixer (consolidated in `veer_common`).
+pub(crate) use veer_common::splitmix64;
 
 #[inline]
 pub(crate) const fn relay_rank_key(

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic synthetic clock evaluation harness for `veer`'s measurement core.
 //! Exercises `IncomingEdgeStats`, `solve_gauge_warm_at`, and `solve_color10_with_fallback`
-//! across 10 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
-//! recovery, 2-node attribution expiry, 4-node full mesh, 6-node sub-ms intra-region noise)
+//! across 12 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
+//! recovery, 2-node attribution expiry, 4-node full mesh, 6-node sub-ms intra-region noise,
+//! adaptive probe cadence, and 4-node one-way sub-threshold sawtooth + burst congestion)
 //! and compares against RTT/2.
 
 use std::collections::BTreeMap;
@@ -454,6 +455,7 @@ fn main() {
         verify_dual_transport_drift_and_splice();
         verify_s8_subms_intra_region();
         verify_s9_adaptive_cadence();
+        verify_s10_oneway_congest_4n();
         println!("CLOCK_HARNESS_ASSERT_OK");
     }
 }
@@ -1118,5 +1120,289 @@ fn verify_s9_adaptive_cadence() {
     assert!(
         post_flap_savings >= 80.0,
         "S9c post-flap quiet savings {post_flap_savings:.1}% < 80%"
+    );
+}
+
+/// Scenario 12 (`S10_oneway_congest_4n`, v0.7.0 H12 + H19):
+/// 4-node full mesh (`1=A, 2=B, 3=C, 4=D`). `A->B` carries a one-way sawtooth from `0` to `2.8 ms`
+/// (below `QUIET_RTT_EXCESS_NS = 3.0 ms`) for 2 hours, then `0` to `25 ms` one-way bursts for 30 min.
+/// Asserts:
+/// - read error on edges not incident to the `A-B` pair `<= 0.5 ms`;
+/// - `A->B` tracks truth within `1.0 ms`;
+/// - `0` false freezes;
+/// - wrong route-seconds `<= RTT/2 wrong / 10`.
+fn verify_s10_oneway_congest_4n() {
+    let mut rng = Rng(0x5eed_c10c_0000_0010);
+    let mut edges_list = Vec::new();
+    let mut stats: BTreeMap<EdgeKey, IncomingEdgeStats> = BTreeMap::new();
+    let mut seqs: BTreeMap<EdgeKey, u64> = BTreeMap::new();
+    for u in 1u16..=4 {
+        for v in 1u16..=4 {
+            if u == v {
+                continue;
+            }
+            let k = EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap());
+            edges_list.push((u, v, k));
+            stats.insert(k, IncomingEdgeStats::new(0.2, 200));
+            seqs.insert(k, 0);
+        }
+    }
+
+    let mut warm = GaugeWarmState::default();
+    let af_cfg = AntiFlapConfig {
+        abs_hysteresis_ms: 3.0,
+        rtt_pct_hysteresis: 0.05,
+        confirm_ticks: 3,
+        min_hold_s: 15,
+        max_hold_s: 60,
+        decay_s: 300,
+        severe_hold_override: false,
+        use_residual_bw: false,
+    };
+    let mut sm_veer_ab = AntiFlapState::new(af_cfg.clone());
+    let mut sm_veer_ba = AntiFlapState::new(af_cfg.clone());
+    let mut sm_rtt2_ab = AntiFlapState::new(af_cfg.clone());
+    let mut sm_rtt2_ba = AntiFlapState::new(af_cfg);
+
+    let warmup_s = 60u64;
+    let sawtooth_end_s = warmup_s + 7200; // 2 hours
+    let total_s = sawtooth_end_s + 1800; // + 30 min bursts
+    let mut max_non_ab_err_ms = 0.0f64;
+    let mut max_ab_track_err_ms = 0.0f64;
+    let mut freezes = 0u64;
+    let mut downweight_ticks = 0u64;
+    let mut veer_wrong = 0u64;
+    let mut rtt2_wrong = 0u64;
+    let mut route_secs = 0u64;
+
+    let n1 = NodeId::new(1).unwrap();
+    let n2 = NodeId::new(2).unwrap();
+
+    for t_s in 0..total_s {
+        let ab_extra_ms = if t_s < warmup_s {
+            0.0
+        } else if t_s < sawtooth_end_s {
+            // 2 h one-way sawtooth 0 -> 2.8 ms (period 300 s, always below 3.0 ms quiet threshold).
+            let phase = ((t_s - warmup_s) % 300) as f64;
+            2.8 * (phase / 299.0)
+        } else {
+            // 30 min one-way 0 -> 25 ms bursts (period 120 s: 10 s ramp, 70 s hold, 40 s quiet).
+            let phase = (t_s - sawtooth_end_s) % 120;
+            if phase < 10 {
+                25.0 * (phase as f64 / 10.0)
+            } else if phase < 80 {
+                25.0
+            } else {
+                0.0
+            }
+        };
+
+        let mut true_map = BTreeMap::new();
+        for &(u, v, k) in &edges_list {
+            let base = true_delay_ms(ScenarioKind::Control, u, v, t_s, 0);
+            let td = if u == 1 && v == 2 { base + ab_extra_ms } else { base };
+            true_map.insert((u, v), td);
+            let st = stats.get_mut(&k).unwrap();
+            for p in 0..5u64 {
+                let t_tx_s = t_s as f64 + (p as f64) * 0.2;
+                let noise_ms = rng.exp_ms(0.2);
+                let t_rx_s = t_tx_s + (td + noise_ms) / 1000.0;
+                let tx_ns = node_clock_ns(ScenarioKind::Control, u, t_tx_s, 0);
+                let rx_ns = node_clock_ns(ScenarioKind::Control, v, t_rx_s, 0);
+                let s = seqs.entry(k).or_insert(0);
+                *s += 1;
+                st.record_probe(1, *s, tx_ns, rx_ns, 1, 0, 0, 0);
+            }
+            let tick_ns = node_clock_ns(ScenarioKind::Control, v, (t_s + 1) as f64, 0);
+            st.tick_1s(tick_ns);
+        }
+
+        let anchor_now_ns = node_clock_ns(ScenarioKind::Control, 1, (t_s + 1) as f64, 0);
+        let mut obs = BTreeMap::new();
+        for &(_u, v, k) in &edges_list {
+            let v_now_ns = node_clock_ns(ScenarioKind::Control, v, (t_s + 1) as f64, 0);
+            if let Some(sn) = stats[&k].snapshot(v_now_ns) {
+                obs.insert(
+                    k,
+                    DirectedObservation {
+                        raw_offset_ns: sn.raw_offset_ns,
+                        baseline_offset_ns: sn.baseline_offset_ns,
+                        p95_offset_ns: sn.p95_offset_ns,
+                        jitter_ms: sn.jitter_ms,
+                        loss_short: sn.loss_short,
+                        loss_long: sn.loss_long,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: sn.link_down,
+                    },
+                );
+            }
+        }
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns) else {
+            continue;
+        };
+
+        if t_s < warmup_s {
+            continue;
+        }
+        if sol.negative_cycle_detected {
+            freezes += 1;
+        }
+        if sol.robust_downweighted_pairs > 0 {
+            downweight_ticks += 1;
+        }
+
+        // Exclude 20 s EWMA step transients right after sharp sawtooth reset or burst transitions
+        // when measuring steady-state A->B tracking against instantaneous truth.
+        let in_ab_step_transient = if t_s < sawtooth_end_s {
+            (t_s - warmup_s) % 300 < 20
+        } else {
+            let phase = (t_s - sawtooth_end_s) % 120;
+            phase < 25 || (80..100).contains(&phase)
+        };
+
+        let mut g_veer = TopologyGraph::new();
+        let mut g_rtt2 = TopologyGraph::new();
+        for (&k, e) in &sol.edges {
+            let u = k.src.get();
+            let v = k.dst.get();
+            let td = true_map[&(u, v)];
+            let is_ab_pair = (u == 1 && v == 2) || (u == 2 && v == 1);
+            if !is_ab_pair {
+                let err = (e.delay_ms - td).abs();
+                if err > max_non_ab_err_ms {
+                    max_non_ab_err_ms = err;
+                }
+            } else if u == 1 && v == 2 && !in_ab_step_transient {
+                let err = (e.delay_ms - td).abs();
+                if err > max_ab_track_err_ms {
+                    max_ab_track_err_ms = err;
+                }
+            }
+            g_veer.insert_edge(
+                k.src,
+                k.dst,
+                GraphEdge {
+                    delay_ms: e.delay_ms,
+                    jitter_ms: e.jitter_ms,
+                    loss_ratio: e.loss_long,
+                    rtt_ms: e.rtt_ms.unwrap_or(0.0),
+                    capacity_mbps: e.capacity_mbps,
+                    residual_mbps: e.residual_mbps,
+                    effective_mtu: e.effective_mtu,
+                    mtu_verified: e.mtu_verified,
+                    link_down: e.link_down,
+                },
+            );
+            g_rtt2.insert_edge(
+                k.src,
+                k.dst,
+                GraphEdge {
+                    delay_ms: e.rtt_ms.unwrap_or(0.0) / 2.0,
+                    jitter_ms: e.jitter_ms,
+                    loss_ratio: e.loss_long,
+                    rtt_ms: e.rtt_ms.unwrap_or(0.0),
+                    capacity_mbps: e.capacity_mbps,
+                    residual_mbps: e.residual_mbps,
+                    effective_mtu: e.effective_mtu,
+                    mtu_verified: e.mtu_verified,
+                    link_down: e.link_down,
+                },
+            );
+        }
+
+        // Step Color 10 routing on both directions A->B and B->A.
+        let step_dir = |g: &TopologyGraph, sm: &mut AntiFlapState, src: NodeId, dst: NodeId| {
+            let cur_cost = sm
+                .active
+                .as_ref()
+                .and_then(|a| g.summarize_path(&a.hops))
+                .map(|p| p.cost_ms);
+            let cand = solve_color10_with_fallback(g, src, dst, 4, 0.02, cur_cost.is_none()).map(|(p, _)| p);
+            if let Proposal::Install { path, is_failover, .. } = sm.propose(
+                t_s,
+                veer_common::ObjectiveKind::MinLatency,
+                cand,
+                cur_cost.is_some(),
+                cur_cost,
+                None,
+                g.negative_cycle,
+            ) {
+                sm.commit_install(t_s, path, is_failover);
+            }
+        };
+        step_dir(&g_veer, &mut sm_veer_ab, n1, n2);
+        step_dir(&g_veer, &mut sm_veer_ba, n2, n1);
+        step_dir(&g_rtt2, &mut sm_rtt2_ab, n1, n2);
+        step_dir(&g_rtt2, &mut sm_rtt2_ba, n2, n1);
+
+        // Score routing decisions outside burst transition windows (where hysteresis intentionally holds).
+        let score_ab = !in_ab_step_transient && !(t_s >= sawtooth_end_s && (t_s - sawtooth_end_s) % 120 < 35);
+        let true_ab_direct = true_map[&(1, 2)];
+        let true_ab_relay = true_map[&(1, 3)] + true_map[&(3, 2)]; // 30 ms
+        let true_ba_direct = true_map[&(2, 1)]; // always 20 ms
+        let true_ba_relay = true_map[&(2, 3)] + true_map[&(3, 1)]; // 30 ms
+
+        let path_true_cost = |hops: &[NodeId]| -> f64 {
+            hops.windows(2)
+                .map(|w| true_map[&(w[0].get(), w[1].get())])
+                .sum()
+        };
+
+        if score_ab {
+            let best_ab = true_ab_direct.min(true_ab_relay);
+            route_secs += 1;
+            if let Some(ref p) = sm_veer_ab.active {
+                if path_true_cost(&p.hops) > best_ab + 5.0 {
+                    veer_wrong += 1;
+                }
+            }
+            if let Some(ref p) = sm_rtt2_ab.active {
+                if path_true_cost(&p.hops) > best_ab + 5.0 {
+                    rtt2_wrong += 1;
+                }
+            }
+        }
+        // B->A is ALWAYS healthy direct 20 ms vs 30 ms relay; score every second!
+        let best_ba = true_ba_direct.min(true_ba_relay);
+        route_secs += 1;
+        if let Some(ref p) = sm_veer_ba.active {
+            if path_true_cost(&p.hops) > best_ba + 5.0 {
+                veer_wrong += 1;
+            }
+        }
+        if let Some(ref p) = sm_rtt2_ba.active {
+            if path_true_cost(&p.hops) > best_ba + 5.0 {
+                rtt2_wrong += 1;
+            }
+        }
+    }
+
+    println!(
+        "| S10_oneway_congest_4n | {route_secs} | {veer_wrong} | {rtt2_wrong} | non_AB={max_non_ab_err_ms:.2}ms A->B={max_ab_track_err_ms:.2}ms | freezes={freezes} | dw_ticks={downweight_ticks} |"
+    );
+    assert!(
+        max_non_ab_err_ms <= 0.5,
+        "S10 non-AB read error {max_non_ab_err_ms:.3} ms > 0.5 ms"
+    );
+    assert!(
+        max_ab_track_err_ms <= 1.0,
+        "S10 A->B tracking error {max_ab_track_err_ms:.3} ms > 1.0 ms"
+    );
+    assert_eq!(freezes, 0, "S10 had {freezes} false freezes");
+    assert!(
+        rtt2_wrong >= 500,
+        "S10 sanity check: expected RTT/2 wrong >= 500, got {rtt2_wrong}"
+    );
+    assert!(
+        veer_wrong * 10 <= rtt2_wrong,
+        "S10 veer_wrong={veer_wrong} > rtt2_wrong/10 ({})",
+        rtt2_wrong / 10
+    );
+    assert!(
+        downweight_ticks > 1000,
+        "S10 expected H12 robust downweighting to fire across sawtooth ticks, got {downweight_ticks}"
     );
 }

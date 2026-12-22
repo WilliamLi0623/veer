@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use veer_common::{AbstractPath, EdgeKey, EdgeLsaEntry, NodeId, ObjectiveKind};
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu, AntiFlapState,
-    GraphEdge, SingleSourceCache, TopologyGraph,
+    solve_color10_cached_mtu, solve_color10_cached_mtu_pen, solve_color20_cached_mtu,
+    solve_color30_cached_mtu_pen, AntiFlapState, GraphEdge, SingleSourceCache, SoftCapPenalty,
+    TopologyGraph,
 };
 use veer_dataplane::{DesiredRoute, RouteKey};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeSolution, GaugeWarmState};
@@ -93,6 +94,7 @@ pub(crate) type ComputePolicySpec = (
     usize,
     f64,
     Option<f64>,
+    Option<f64>, // H21: low_capacity_penalty_ms
     bool,
     u16,
     Option<Vec<NodeId>>,
@@ -131,6 +133,8 @@ pub(crate) struct ComputeReq {
     pub(crate) observations: BTreeMap<EdgeKey, DirectedObservation>,
     pub(crate) indep_rtts: BTreeMap<EdgeKey, i64>,
     pub(crate) transport_adjustments: BTreeMap<EdgeKey, EdgeTransportAdjustment>,
+    /// H13: Per-first-hop outgoing utilization ratio `u = tx_mbps / capacity_mbps`.
+    pub(crate) local_out_util: BTreeMap<NodeId, f64>,
     pub(crate) policy_specs: Vec<ComputePolicySpec>,
     pub(crate) sbfd_pri_failed: Vec<bool>,
     pub(crate) hyst_abs_ms: f64,
@@ -142,6 +146,9 @@ pub(crate) struct ComputeResp {
     pub(crate) stats_tick_gen: u64,
     pub(crate) solution: Option<GaugeSolution>,
     pub(crate) graph: TopologyGraph,
+    /// H13/H14: Scoped re-optimization graph (self-load clamped & scoped neg-cycle pruned).
+    pub(crate) reopt_graph: TopologyGraph,
+    pub(crate) self_load_compensated_edges: usize,
     pub(crate) local_uplink_congested: bool,
     pub(crate) candidates: Vec<ComputeCandidate>,
     pub(crate) gauge_us: u64,
@@ -390,11 +397,75 @@ pub(crate) fn build_cspf_graph(
     graph
 }
 
+/// Maximum self-load queueing compensation (ms) under H13 (`u >= 0.7`), capped so genuine severe
+/// degradations under load (such as S3 `+80 ms`) are never masked.
+pub(crate) const SELF_LOAD_UTIL_CLAMP_THR: f64 = 0.7;
+pub(crate) const SELF_LOAD_UTIL_JITTER_THR: f64 = 0.5;
+pub(crate) const SELF_LOAD_MAX_COMP_MS: f64 = 20.0;
+
+/// H13 + H14: Builds a scoped copy of `base_graph` for non-failover re-optimization:
+/// - **H14**: when `sol.scoped_negative_cycle_nodes == Some(C)`, prunes all edges incident to `C`
+///   and clears `negative_cycle = false` so unaffected policies optimize on real directed delays
+///   (never unit cost!).
+/// - **H13**: for local outgoing edges `(my_id -> peer)` with utilization `u >= 0.7`, clamps
+///   `delay_ms` down toward `baseline_delay_ms + jitter_ms` (capped by `SELF_LOAD_MAX_COMP_MS`
+///   so genuine severe degradations under load are never hidden).
+///
+/// NEVER used for failover (`emergency == true`) or current-path validity checks.
+pub(crate) fn build_reopt_cspf_graph(
+    base_graph: &TopologyGraph,
+    sol: Option<&GaugeSolution>,
+    my_id: NodeId,
+    local_out_util: &BTreeMap<NodeId, f64>,
+) -> (TopologyGraph, usize) {
+    let mut g = base_graph.clone();
+    if let Some(c_nodes) = sol.and_then(|s| s.scoped_negative_cycle_nodes.as_ref()) {
+        g.edges
+            .retain(|k, _| !c_nodes.contains(&k.src) && !c_nodes.contains(&k.dst));
+        g.negative_cycle = false;
+    }
+    let mut compensated = 0usize;
+    if let Some(s) = sol {
+        for (&k, e) in &mut g.edges {
+            if k.src != my_id {
+                continue;
+            }
+            let u = local_out_util.get(&k.dst).copied().unwrap_or(0.0);
+            if !(u.is_finite() && u >= SELF_LOAD_UTIL_CLAMP_THR) {
+                continue;
+            }
+            if let Some(se) = s.edges.get(&k) {
+                let target = se.baseline_delay_ms + e.jitter_ms.max(0.0);
+                let capped_target = target.max(e.delay_ms - SELF_LOAD_MAX_COMP_MS);
+                if capped_target < e.delay_ms - 1e-6 {
+                    e.delay_ms = capped_target;
+                    compensated += 1;
+                }
+            }
+        }
+    }
+    (g, compensated)
+}
+
+/// H14: Returns whether a policy with active path `active_hops` is frozen by a negative cycle.
+#[inline]
+pub(crate) fn is_policy_neg_frozen(
+    sol: Option<&GaugeSolution>,
+    graph_neg_cycle: bool,
+    active_hops: Option<&[NodeId]>,
+) -> bool {
+    match sol {
+        Some(s) => s.is_path_frozen_by_negative_cycle(active_hops),
+        None => graph_neg_cycle,
+    }
+}
+
 /// PR 3b (R3) + Gate W1 (P1-4, P2-2, P2-3): Stabilizes the Color 30 S-BFD backup slot against
 /// minor WAN jitter. Keeps `prev_bk_hops` while it remains valid in `graph` (within `max_hops`,
 /// meeting `req_mtu` and `max_loss`), is disjoint from `pri_hops` (node-disjoint when
 /// `node_disjoint` is true, always directed-edge-disjoint), and is not beaten by `fresh_bk` by
 /// more than `max(hyst_abs_ms, prev_rtt_ms * hyst_rtt_pct)` using matching `color10_cost()` units.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stabilize_backup_slot_path(
     graph: &TopologyGraph,
@@ -407,6 +478,35 @@ pub(crate) fn stabilize_backup_slot_path(
     max_loss: f64,
     hyst_abs_ms: f64,
     hyst_rtt_pct: f64,
+) -> Option<AbstractPath> {
+    stabilize_backup_slot_path_pen(
+        graph,
+        pri_hops,
+        prev_bk_hops,
+        fresh_bk,
+        max_hops,
+        node_disjoint,
+        req_mtu,
+        max_loss,
+        hyst_abs_ms,
+        hyst_rtt_pct,
+        SoftCapPenalty::NONE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stabilize_backup_slot_path_pen(
+    graph: &TopologyGraph,
+    pri_hops: &[NodeId],
+    prev_bk_hops: Option<&[NodeId]>,
+    fresh_bk: Option<AbstractPath>,
+    max_hops: usize,
+    node_disjoint: bool,
+    req_mtu: u16,
+    max_loss: f64,
+    hyst_abs_ms: f64,
+    hyst_rtt_pct: f64,
+    cap_pen: SoftCapPenalty,
 ) -> Option<AbstractPath> {
     let Some(prev_hops) = prev_bk_hops else {
         return fresh_bk;
@@ -447,9 +547,9 @@ pub(crate) fn stabilize_backup_slot_path(
             return fresh_bk;
         }
     }
-    // Gate W1 P1-4: use `graph.summarize_path()` so `prev_path.cost_ms` uses the exact same
-    // `color10_cost()` units (delay + jitter + loss penalty) as `fresh_bk.cost_ms`.
-    let Some(prev_path) = graph.summarize_path(prev_hops) else {
+    // Gate W1 P1-4 + H21: use `graph.summarize_path_with_penalty()` so `prev_path.cost_ms` uses
+    // the exact same cost units (delay + jitter + loss + soft capacity penalty) as `fresh_bk.cost_ms`.
+    let Some(prev_path) = graph.summarize_path_with_penalty(prev_hops, cap_pen) else {
         return fresh_bk;
     };
     match fresh_bk {
@@ -517,39 +617,65 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         ),
         None => TopologyGraph::new(),
     };
+    let (reopt_graph, self_load_compensated_edges) =
+        build_reopt_cspf_graph(&graph, solution.as_ref(), req.my_id, &req.local_out_util);
     let gauge_us = t_g.elapsed().as_micros() as u64;
 
     let t_c = Instant::now();
-    let dg = graph.to_dense();
-    let mut cache = SingleSourceCache::new();
+    let dg_base = graph.to_dense();
+    let mut cache_base = SingleSourceCache::new();
+    let dg_reopt = reopt_graph.to_dense();
+    let mut cache_reopt = SingleSourceCache::new();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
-    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, req_mtu, active_hops, prev_bk_hops)) in
-        req.policy_specs.iter().enumerate()
+    for (
+        idx,
+        (
+            _pidx,
+            endpoint,
+            obj,
+            max_hops,
+            max_loss,
+            min_cap,
+            low_cap_pen,
+            use_res,
+            req_mtu,
+            active_hops,
+            prev_bk_hops,
+        ),
+    ) in req.policy_specs.iter().enumerate()
     {
         let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
-        let emergency = match active_hops.as_deref() {
-            Some(hops) => !hops_valid_in_graph(hops, &graph, *req_mtu),
-            None => true,
+        let failover_emergency = active_hops
+            .as_deref()
+            .is_some_and(|hops| !hops_valid_in_graph(hops, &graph, *req_mtu));
+        let emergency = failover_emergency || active_hops.is_none();
+        // H13 & H14: Failover ALWAYS uses unmodified `graph`; normal re-optimization uses
+        // `reopt_graph` (self-load clamped & scoped negative-cycle pruned with negative_cycle=false).
+        let (sg, sdg, scache) = if failover_emergency {
+            (&graph, &dg_base, &mut cache_base)
+        } else {
+            (&reopt_graph, &dg_reopt, &mut cache_reopt)
         };
+        let cap_pen = SoftCapPenalty::from_options(*min_cap, *low_cap_pen);
         let (cand, pri_slot, bk, deg) = match obj {
-            ObjectiveKind::MinLatency => match solve_color10_cached_mtu(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu,
+            ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
+                sg, sdg, scache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu, cap_pen,
             ) {
                 Some((path, deg)) => (Some(path), None, None, deg),
                 None => (None, None, None, true),
             },
             ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
+                sg, sdg, scache, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
             ) {
                 Some(w) => (Some(w.path), None, None, w.degraded),
                 None => (None, None, None, true),
             },
-            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, *req_mtu,
+            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
+                sg, sdg, scache, req.my_id, *endpoint, *max_hops, *max_loss, *req_mtu, cap_pen,
             ) {
                 Some(pair) => {
-                    let stable_bk = stabilize_backup_slot_path(
-                        &graph,
+                    let stable_bk = stabilize_backup_slot_path_pen(
+                        sg,
                         &pair.primary.hops,
                         prev_bk_hops.as_deref(),
                         pair.backup,
@@ -559,6 +685,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         *max_loss,
                         req.hyst_abs_ms,
                         req.hyst_rtt_pct,
+                        cap_pen,
                     );
                     let deg = stable_bk.is_none();
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
@@ -585,7 +712,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         let mtu_infeasible_only = *req_mtu > 0
             && cand.is_none()
             && solve_color10_cached_mtu(
-                &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
+                &graph, &dg_base, &mut cache_base, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
             )
             .is_some();
         candidates.push((cand, pri_slot, bk, deg, mtu_infeasible_only));
@@ -596,6 +723,8 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         stats_tick_gen: req.stats_tick_gen,
         solution,
         graph,
+        reopt_graph,
+        self_load_compensated_edges,
         local_uplink_congested,
         candidates,
         gauge_us,
@@ -724,12 +853,31 @@ fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph, required_underlay_mtu
     })
 }
 
+#[cfg(test)]
 pub(crate) fn eval_path_in_graph(
     path: &AbstractPath,
     g: &TopologyGraph,
     down_peers: &BTreeSet<NodeId>,
     use_residual_bw: bool,
     required_underlay_mtu: u16,
+) -> Option<(f64, f64)> {
+    eval_path_in_graph_pen(
+        path,
+        g,
+        down_peers,
+        use_residual_bw,
+        required_underlay_mtu,
+        SoftCapPenalty::NONE,
+    )
+}
+
+pub(crate) fn eval_path_in_graph_pen(
+    path: &AbstractPath,
+    g: &TopologyGraph,
+    down_peers: &BTreeSet<NodeId>,
+    use_residual_bw: bool,
+    required_underlay_mtu: u16,
+    cap_pen: SoftCapPenalty,
 ) -> Option<(f64, f64)> {
     if path.hops.len() < 2 || down_peers.contains(&path.hops[1]) {
         return None;
@@ -747,7 +895,7 @@ pub(crate) fn eval_path_in_graph(
                 return None;
             }
         }
-        cost += e.color10_cost();
+        cost += e.color10_cost() + cap_pen.edge_penalty(e.capacity_mbps);
         let bw = if use_residual_bw {
             e.residual_mbps
         } else {
@@ -805,6 +953,7 @@ mod tests {
                 table_id: 1030,
                 backend: None,
                 min_capacity_mbps: None,
+                low_capacity_penalty_ms: None,
                 max_loss_ratio: 0.02,
                 fast_probe_dst: None,
                 fast_probe_src: None,
@@ -940,6 +1089,8 @@ mod tests {
             negative_cycle_detected: false,
             negative_cycle_raw_detected: false,
             negative_cycles: Vec::new(),
+            scoped_negative_cycle_nodes: None,
+            robust_downweighted_pairs: 0,
             gauge_inconsistency_ms: 0.0,
             gauge_inconsistent: false,
         };
@@ -991,12 +1142,14 @@ mod tests {
             observations: obs,
             indep_rtts: BTreeMap::new(),
             transport_adjustments: BTreeMap::new(),
+            local_out_util: BTreeMap::new(),
             policy_specs: vec![(
                 0,
                 n4,
                 ObjectiveKind::MinLatency,
                 5,
                 0.02,
+                None,
                 None,
                 false,
                 0,
@@ -1065,7 +1218,8 @@ mod tests {
             observations: obs,
             indep_rtts: BTreeMap::new(),
             transport_adjustments: adjs,
-            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None)],
+            local_out_util: BTreeMap::new(),
+            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None)],
             sbfd_pri_failed: vec![false],
             hyst_abs_ms: 3.0,
             hyst_rtt_pct: 0.10,
@@ -1203,9 +1357,10 @@ mod tests {
             observations: obs,
             indep_rtts: indep,
             transport_adjustments: BTreeMap::new(),
+            local_out_util: BTreeMap::new(),
             policy_specs: vec![
-                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None),
-                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None),
+                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None),
+                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None),
             ],
             sbfd_pri_failed: vec![false, false],
             hyst_abs_ms: 3.0,
@@ -1347,7 +1502,8 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
@@ -1524,7 +1680,8 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
@@ -1549,7 +1706,8 @@ mod tests {
                 observations: obs,
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
@@ -1771,5 +1929,317 @@ mod tests {
         let (pri_f, bk_f) = align_color30_sbfd_slots(true, Some(&p1.hops), Some(p2.clone()), Some(p1.clone()));
         assert_eq!(pri_f.unwrap().hops, p2.hops);
         assert_eq!(bk_f.unwrap().hops, p1.hops);
+    }
+
+    #[test]
+    fn self_load_clamp_never_affects_failover() {
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
+        let mk_o = |raw_ms: i64, base_ms: i64, down: bool| DirectedObservation {
+            raw_offset_ns: raw_ms * 1_000_000,
+            baseline_offset_ns: base_ms * 1_000_000,
+            p95_offset_ns: raw_ms * 1_000_000,
+            jitter_ms: 1.0,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: down,
+        };
+        let mut obs = BTreeMap::new();
+        // Direct 1->2 baseline 20 ms, currently bloated to 35 ms (+15 ms self-load bloat).
+        // Alternate 1->3->2 is 14 + 14 = 28 ms.
+        obs.insert(EdgeKey::new(n1, n2), mk_o(35, 20, false));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(20, 20, false));
+        obs.insert(EdgeKey::new(n1, n3), mk_o(14, 14, false));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(14, 14, false));
+        obs.insert(EdgeKey::new(n3, n2), mk_o(14, 14, false));
+        obs.insert(EdgeKey::new(n2, n3), mk_o(14, 14, false));
+
+        let mut util = BTreeMap::new();
+        util.insert(n2, 0.85); // u >= 0.7 on 1->2
+
+        let mut warm = GaugeWarmState::default();
+        // 1) Normal re-optimization (active [1, 2] valid): H13 clamps 1->2 from 35 ms down to ~21 ms,
+        //    so re-opt stays on [1, 2] instead of mis-steering onto [1, 3, 2] (28 ms)!
+        let resp_reopt = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs.clone(),
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: util.clone(),
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert_eq!(resp_reopt.self_load_compensated_edges, 1);
+        assert_eq!(resp_reopt.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
+        assert!(
+            resp_reopt.reopt_graph.edges[&EdgeKey::new(n1, n2)].delay_ms
+                < resp_reopt.graph.edges[&EdgeKey::new(n1, n2)].delay_ms - 5.0
+        );
+
+        // 2) Failover when active [1, 2] goes down (admin_down = {n2}): MUST still fail over to
+        //    [1, 3, 2] immediately using unmodified `graph` (clamping never affects failover!).
+        let resp_fail = run_compute_job(
+            ComputeReq {
+                topology_gen: 2,
+                stats_tick_gen: 2,
+                now_ns: 2_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::from([n2]),
+                silent_down: BTreeSet::new(),
+                observations: obs.clone(),
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: util.clone(),
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert_eq!(resp_fail.candidates[0].0.as_ref().unwrap().hops, vec![n1, n3, n2]);
+
+        // 3) Genuine severe degradation (+80 ms, raw=100 ms) under u=0.85 MUST NOT be hidden:
+        //    max compensation is capped at 20 ms -> effective ~80 ms >> 28 ms alternate -> detours!
+        obs.insert(EdgeKey::new(n1, n2), mk_o(100, 20, false));
+        let resp_sev = run_compute_job(
+            ComputeReq {
+                topology_gen: 3,
+                stats_tick_gen: 3,
+                now_ns: 3_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: util,
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert_eq!(resp_sev.candidates[0].0.as_ref().unwrap().hops, vec![n1, n3, n2]);
+    }
+
+    #[test]
+    fn scoped_freeze_only_touching_policies() {
+        // 5-node mesh: clean triangle 1-2-3 + negative pair 4<->5 (-10 ms sum).
+        let (n1, n2, n3, n4, n5) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+            NodeId::new(5).unwrap(),
+        );
+        let mk_o = |ms: i64| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.5,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        for &(a, b, d) in &[
+            (n1, n2, 20),
+            (n1, n3, 10),
+            (n3, n2, 10),
+            (n2, n4, 15),
+            (n4, n5, -5),
+        ] {
+            obs.insert(EdgeKey::new(a, b), mk_o(d));
+            obs.insert(EdgeKey::new(b, a), mk_o(d));
+        }
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
+        assert!(sol.negative_cycle_detected);
+        let c_nodes = sol.scoped_negative_cycle_nodes.as_ref().expect("expected complete C={4,5}");
+        assert_eq!(c_nodes, &BTreeSet::from([n4, n5]));
+
+        // (a) Per-edge attribution_valid vetoed ONLY on edges incident to {4, 5}.
+        assert!(sol.edges[&EdgeKey::new(n1, n2)].attribution_valid);
+        assert!(sol.edges[&EdgeKey::new(n1, n3)].attribution_valid);
+        assert!(!sol.edges[&EdgeKey::new(n2, n4)].attribution_valid);
+        assert!(!sol.edges[&EdgeKey::new(n4, n5)].attribution_valid);
+
+        // (c) Policy on [1, 2] is NOT frozen; policy on [1, 2, 4] IS frozen!
+        assert!(!is_policy_neg_frozen(Some(&sol), true, Some(&[n1, n2])));
+        assert!(is_policy_neg_frozen(Some(&sol), true, Some(&[n1, n2, n4])));
+    }
+
+    #[test]
+    fn scoped_freeze_global_when_truncated() {
+        // 4 disjoint negative pairs (>= MAX_REPORTED_NEG_CYCLES = 4) -> C is truncated -> global freeze!
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mk_o = |ms: i64| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.5,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        // Clean pair 1<->2
+        obs.insert(EdgeKey::new(n(1), n(2)), mk_o(20));
+        obs.insert(EdgeKey::new(n(2), n(1)), mk_o(20));
+        // 4 negative pairs: 3<->4, 5<->6, 7<->8, 9<->10
+        for &(a, b) in &[(3, 4), (5, 6), (7, 8), (9, 10)] {
+            obs.insert(EdgeKey::new(n(a), n(b)), mk_o(-5));
+            obs.insert(EdgeKey::new(n(b), n(a)), mk_o(-5));
+        }
+        let mut warm = GaugeWarmState::default();
+        let sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
+        assert!(sol.negative_cycle_detected);
+        assert!(sol.scoped_negative_cycle_nodes.is_none(), ">= 4 cycles must fall back to global freeze");
+        assert!(!sol.edges[&EdgeKey::new(n(1), n(2))].attribution_valid);
+        assert!(is_policy_neg_frozen(Some(&sol), true, Some(&[n(1), n(2)])));
+    }
+
+    #[test]
+    fn scoped_graph_never_unit_cost() {
+        // Direct 1->2 = 80 ms (1 hop); relay 1->3->2 = 10 + 10 = 20 ms (2 hops).
+        // Unrelated negative pair 4<->5 = -5 ms each.
+        // Under unit cost, 1->2 (1 hop) would wrongly beat 1->3->2 (2 hops)!
+        // Under H14 scoped reopt_graph, negative_cycle=false and 4,5 are pruned -> picks [1, 3, 2]!
+        let (n1, n2, n3, n4, n5) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+            NodeId::new(5).unwrap(),
+        );
+        let mk_o = |ms: i64| DirectedObservation {
+            raw_offset_ns: ms * 1_000_000,
+            baseline_offset_ns: ms * 1_000_000,
+            p95_offset_ns: ms * 1_000_000,
+            jitter_ms: 0.2,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+        };
+        let mut obs = BTreeMap::new();
+        obs.insert(EdgeKey::new(n1, n2), mk_o(80));
+        obs.insert(EdgeKey::new(n2, n1), mk_o(80));
+        obs.insert(EdgeKey::new(n1, n3), mk_o(10));
+        obs.insert(EdgeKey::new(n3, n1), mk_o(10));
+        obs.insert(EdgeKey::new(n3, n2), mk_o(10));
+        obs.insert(EdgeKey::new(n2, n3), mk_o(10));
+        obs.insert(EdgeKey::new(n2, n4), mk_o(15));
+        obs.insert(EdgeKey::new(n4, n2), mk_o(15));
+        obs.insert(EdgeKey::new(n4, n5), mk_o(-5));
+        obs.insert(EdgeKey::new(n5, n4), mk_o(-5));
+
+        let mut warm = GaugeWarmState::default();
+        let resp = run_compute_job(
+            ComputeReq {
+                topology_gen: 1,
+                stats_tick_gen: 1,
+                now_ns: 1_000_000_000,
+                my_id: n1,
+                reset_nodes: Vec::new(),
+                admin_down: BTreeSet::new(),
+                silent_down: BTreeSet::new(),
+                observations: obs,
+                indep_rtts: BTreeMap::new(),
+                transport_adjustments: BTreeMap::new(),
+                local_out_util: BTreeMap::new(),
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
+                sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
+            },
+            &mut warm,
+        );
+        assert!(resp.graph.negative_cycle);
+        assert!(!resp.reopt_graph.negative_cycle);
+        assert!(!resp.reopt_graph.edges.contains_key(&EdgeKey::new(n4, n5)));
+        let cand = resp.candidates[0].0.as_ref().expect("unaffected policy must compute real path");
+        assert_eq!(cand.hops, vec![n1, n3, n2], "scoped reopt_graph must use real latencies, never unit cost");
     }
 }

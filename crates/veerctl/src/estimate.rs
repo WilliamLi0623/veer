@@ -472,13 +472,7 @@ pub fn skellam_trigger_prob_3step(loss_rate: f64) -> f64 {
     (1.0 - within_2).clamp(0.0, 1.0)
 }
 
-#[inline]
-const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
+use veer_common::splitmix64;
 
 /// Simulates `veer_common::OriginationLimiter` for 3600 1 s ticks using a deterministic PRNG,
 /// returning steady-state origination rate in Hz.

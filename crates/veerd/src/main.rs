@@ -467,6 +467,7 @@ mod tests {
             table_id: 1010,
             backend: Some(DataplaneKind::Srv6Full),
             min_capacity_mbps: None,
+            low_capacity_penalty_ms: None,
             max_loss_ratio: 0.02,
             fast_probe_dst: None,
             fast_probe_src: None,

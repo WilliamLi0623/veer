@@ -387,6 +387,14 @@ pub struct AgentExtraCounters {
     pub identity_pair_mac: veer_common::PairMacCounters,
     /// Active assigned slots in `oif_slot_by_ifindex` (`0..=255`, `v0.7.0` Wave 3 PR 7, 1 series).
     pub ebpf_oif_slots_assigned: u64,
+    /// H12: Quiet pairs downweighted by Cauchy/Huber IRLS in the latest gauge solve (`v0.7.0` PR 8, 1 series).
+    pub gauge_robust_downweighted_pairs: u64,
+    /// H13: Local outgoing edges compensated for self-load (`u >= 0.7`) in re-optimization (`v0.7.0` PR 8, 1 series).
+    pub cspf_self_load_compensated_edges: u64,
+    /// H14: Policies currently frozen by a scoped negative-cycle set `C` (`v0.7.0` PR 8, 1 series).
+    pub gauge_scoped_freeze_policies: u64,
+    /// H20: Cumulative committed installs bridged by confirm-set hysteresis (`v0.7.0` PR 8, 1 series).
+    pub cspf_confirm_set_installs_total: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1074,6 +1082,10 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"zero\"}} {}", extra.pqk.ladder_zero);
     let _ = writeln!(out, "# HELP te_wg_pq_kem_us_total Cumulative microseconds spent in hybrid ML-KEM-768 + X25519 operations.\n# TYPE te_wg_pq_kem_us_total counter\nte_wg_pq_kem_us_total {}", extra.pqk.kem_us_total);
     let _ = writeln!(out, "# HELP te_ebpf_oif_slots_assigned Number of transport interfaces assigned to dedicated slots in eBPF oif_slot_by_ifindex (0..=255).\n# TYPE te_ebpf_oif_slots_assigned gauge\nte_ebpf_oif_slots_assigned {}", extra.ebpf_oif_slots_assigned);
+    let _ = writeln!(out, "# HELP te_gauge_robust_downweighted_pairs Quiet pairs downweighted by Cauchy one-way divergence or Huber IRLS in the latest gauge solve.\n# TYPE te_gauge_robust_downweighted_pairs gauge\nte_gauge_robust_downweighted_pairs {}", extra.gauge_robust_downweighted_pairs);
+    let _ = writeln!(out, "# HELP te_cspf_self_load_compensated_edges Local outgoing edges clamped for self-load compensation (u >= 0.7) during re-optimization.\n# TYPE te_cspf_self_load_compensated_edges gauge\nte_cspf_self_load_compensated_edges {}", extra.cspf_self_load_compensated_edges);
+    let _ = writeln!(out, "# HELP te_gauge_scoped_freeze_policies Policies currently frozen by a scoped negative-cycle node set.\n# TYPE te_gauge_scoped_freeze_policies gauge\nte_gauge_scoped_freeze_policies {}", extra.gauge_scoped_freeze_policies);
+    let _ = writeln!(out, "# HELP te_cspf_confirm_set_installs_total Committed installs bridged by confirm-set hysteresis across alternating better candidates.\n# TYPE te_cspf_confirm_set_installs_total counter\nte_cspf_confirm_set_installs_total {}", extra.cspf_confirm_set_installs_total);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));
@@ -1406,6 +1418,8 @@ mod tests {
                 negative_cycle_detected: false,
                 negative_cycle_raw_detected: false,
                 negative_cycles: Vec::new(),
+                scoped_negative_cycle_nodes: None,
+                robust_downweighted_pairs: 0,
                 gauge_inconsistency_ms: 0.0,
                 gauge_inconsistent: false,
             }),
@@ -1638,6 +1652,8 @@ mod tests {
             negative_cycle_detected: false,
             negative_cycle_raw_detected: false,
             negative_cycles: Vec::new(),
+            scoped_negative_cycle_nodes: None,
+            robust_downweighted_pairs: 0,
         });
         // 5 peers, 1 multi-transport peer (2 transports) -> total_transports=6, multi_adj_transports=2.
         for p in 2..=(n as u16) {

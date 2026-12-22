@@ -1,5 +1,25 @@
 use veer_common::{AbstractPath, NodeId, ObjectiveKind};
 
+/// Maximum number of distinct better candidates tracked simultaneously by H20 confirm-set hysteresis.
+pub const MAX_CONFIRM_SET: usize = 3;
+
+/// H13: Deterministic `splitmix64` confirm-tick jitter bit (`0` or `1`) applied to non-failover
+/// improvements while any local first hop has utilization `>= 0.5`, breaking synchronized
+/// multi-headend herding across identical ticks.
+#[inline]
+pub fn confirm_jitter_bit(
+    node_id: NodeId,
+    policy_idx: usize,
+    stats_tick_gen: u64,
+    any_first_hop_busy: bool,
+) -> u32 {
+    if !any_first_hop_busy {
+        return 0;
+    }
+    let seed = (node_id.get() as u64) ^ (policy_idx as u64) ^ stats_tick_gen;
+    (veer_common::splitmix64(seed) & 1) as u32
+}
+
 #[derive(Debug, Clone)]
 pub struct AntiFlapConfig {
     pub abs_hysteresis_ms: f64,
@@ -49,15 +69,20 @@ pub enum Proposal {
 pub struct AntiFlapState {
     pub active: Option<AbstractPath>,
     prev_active_hops: Option<Vec<NodeId>>,
-    candidate_hops: Option<Vec<NodeId>>,
-    confirm_count: u32,
+    /// H20: Bounded set of up to `MAX_CONFIRM_SET` (3) better candidates with individual seen counts.
+    confirm_set: Vec<(Vec<NodeId>, u32)>,
+    /// H20: Consecutive distinct-generation ticks where ANY better candidate was proposed.
+    persistence_count: u32,
     last_confirm_gen: Option<u64>,
     last_switch_s: u64,
     last_severe_override_s: Option<u64>,
     pending_severe_override: bool,
+    pending_confirm_set_install: bool,
     last_decay_s: u64,
     pub current_hold_s: u64,
     pub switch_count: u64,
+    /// H20: Cumulative committed installs bridged by confirm-set persistence across alternating candidates.
+    pub confirm_set_installs: u64,
     cfg: AntiFlapConfig,
 }
 
@@ -101,17 +126,37 @@ impl AntiFlapState {
         Self {
             active: None,
             prev_active_hops: None,
-            candidate_hops: None,
-            confirm_count: 0,
+            confirm_set: Vec::with_capacity(MAX_CONFIRM_SET),
+            persistence_count: 0,
             last_confirm_gen: None,
             last_switch_s: 0,
             last_severe_override_s: None,
             pending_severe_override: false,
+            pending_confirm_set_install: false,
             last_decay_s: 0,
             current_hold_s: hold,
             switch_count: 0,
+            confirm_set_installs: 0,
             cfg,
         }
+    }
+
+    #[inline]
+    fn clear_confirm_set(&mut self) {
+        self.confirm_set.clear();
+        self.persistence_count = 0;
+        self.last_confirm_gen = None;
+        self.pending_confirm_set_install = false;
+    }
+
+    #[inline]
+    pub fn confirm_set_len(&self) -> usize {
+        self.confirm_set.len()
+    }
+
+    #[inline]
+    pub fn persistence_count(&self) -> u32 {
+        self.persistence_count
     }
 
     pub fn tick_decay(&mut self, now_s: u64) {
@@ -161,8 +206,37 @@ impl AntiFlapState {
         current_path_excursion_ms: Option<f64>,
         confirm_gen: Option<u64>,
     ) -> Proposal {
+        self.propose_with_options(
+            now_s,
+            objective,
+            candidate,
+            current_path_still_valid,
+            current_path_updated_cost,
+            current_path_updated_bw,
+            topology_frozen,
+            current_path_excursion_ms,
+            confirm_gen,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_with_options(
+        &mut self,
+        now_s: u64,
+        objective: ObjectiveKind,
+        candidate: Option<AbstractPath>,
+        current_path_still_valid: bool,
+        current_path_updated_cost: Option<f64>,
+        current_path_updated_bw: Option<f64>,
+        topology_frozen: bool,
+        current_path_excursion_ms: Option<f64>,
+        confirm_gen: Option<u64>,
+        extra_confirm_jitter: u32,
+    ) -> Proposal {
         self.tick_decay(now_s);
         self.pending_severe_override = false;
+        self.pending_confirm_set_install = false;
 
         // 1) Initial installation (requires candidate).
         if self.active.is_none() {
@@ -195,22 +269,19 @@ impl AntiFlapState {
 
         // 3) Freeze re-optimization (while current path is healthy!) on negative cycle.
         if topology_frozen {
-            self.confirm_count = 0;
-            self.candidate_hops = None;
+            self.clear_confirm_set();
             return Proposal::Frozen("negative_cycle_freeze".to_string());
         }
 
         let Some(cand) = candidate else {
-            self.confirm_count = 0;
-            self.candidate_hops = None;
+            self.clear_confirm_set();
             return Proposal::Frozen("no_candidate_path".to_string());
         };
 
         // Same hop sequence: refresh cached metrics without switching.
         if cand.hops == cur.hops {
             self.active = Some(cand);
-            self.candidate_hops = None;
-            self.confirm_count = 0;
+            self.clear_confirm_set();
             return Proposal::NoChange;
         }
 
@@ -225,9 +296,7 @@ impl AntiFlapState {
                     .last_severe_override_s
                     .is_none_or(|t| now_s.saturating_sub(t) >= self.cfg.max_hold_s);
             if !severe {
-                self.confirm_count = 0;
-                self.candidate_hops = None;
-                self.last_confirm_gen = None;
+                self.clear_confirm_set();
                 return Proposal::NoChange;
             }
             self.pending_severe_override = true;
@@ -247,7 +316,7 @@ impl AntiFlapState {
             cand.min_capacity_mbps
         };
         let mut req_confirms = self.cfg.confirm_ticks;
-        let better = match objective {
+        let mut better = match objective {
             ObjectiveKind::WidestPath => {
                 if cand_bw > cur_bw + 1.0 {
                     true
@@ -288,30 +357,69 @@ impl AntiFlapState {
             }
         };
 
+        // H22: Revertive tie-break to pre-failover hops after hold-down expires.
+        // Prevents traffic from remaining permanently stuck on a longer detour whose latency is
+        // within the hysteresis margin of the recovered shorter direct path.
+        if !better && !in_hold {
+            let bw_ok = match objective {
+                ObjectiveKind::WidestPath => cand_bw + 1.0 >= cur_bw,
+                _ => true,
+            };
+            if bw_ok
+                && self.prev_active_hops.as_ref() == Some(&cand.hops)
+                && cand.hops.len() < cur.hops.len()
+                && cand.cost_ms <= cur_cost + 0.5
+            {
+                req_confirms = self.cfg.confirm_ticks;
+                better = true;
+            }
+        }
+
         if !better {
-            self.confirm_count = 0;
-            self.candidate_hops = None;
-            self.last_confirm_gen = None;
+            self.clear_confirm_set();
             self.pending_severe_override = false;
             return Proposal::NoChange;
         }
 
-        if self.candidate_hops.as_ref() == Some(&cand.hops) {
-            let is_new_gen = match (confirm_gen, self.last_confirm_gen) {
-                (Some(g), Some(prev)) => g != prev,
-                _ => true,
-            };
-            if is_new_gen {
-                self.confirm_count = self.confirm_count.saturating_add(1);
-                self.last_confirm_gen = confirm_gen;
+        // H13: Apply deterministic confirm jitter to non-failover improvements under first-hop load.
+        req_confirms = req_confirms.saturating_add(extra_confirm_jitter);
+
+        // H20: Confirm-set hysteresis (at most 3 better candidates + persistence counter).
+        let is_new_gen = match (confirm_gen, self.last_confirm_gen) {
+            (Some(g), Some(prev)) => g != prev,
+            _ => true,
+        };
+        if is_new_gen {
+            self.persistence_count = self.persistence_count.saturating_add(1);
+            if let Some((_, cnt)) = self.confirm_set.iter_mut().find(|(h, _)| *h == cand.hops) {
+                *cnt = cnt.saturating_add(1);
+            } else if self.confirm_set.len() < MAX_CONFIRM_SET {
+                self.confirm_set.push((cand.hops.clone(), 1));
+            } else {
+                // Evict lowest-count entry (tie-break oldest at index 0) to stay bounded to 3.
+                let mut min_idx = 0usize;
+                for i in 1..self.confirm_set.len() {
+                    if self.confirm_set[i].1 < self.confirm_set[min_idx].1 {
+                        min_idx = i;
+                    }
+                }
+                self.confirm_set.remove(min_idx);
+                self.confirm_set.push((cand.hops.clone(), 1));
             }
-        } else {
-            self.candidate_hops = Some(cand.hops.clone());
-            self.confirm_count = 1;
             self.last_confirm_gen = confirm_gen;
         }
 
-        if self.confirm_count >= req_confirms {
+        let cand_seen_count = self
+            .confirm_set
+            .iter()
+            .find(|(h, _)| *h == cand.hops)
+            .map(|(_, c)| *c)
+            .unwrap_or(0);
+
+        if cand_seen_count > 0 && self.persistence_count >= req_confirms {
+            // Confirm-set bridged install: persistence met req_confirms across alternating candidates
+            // even though no single candidate individually reached req_confirms.
+            self.pending_confirm_set_install = cand_seen_count < req_confirms;
             Proposal::Install {
                 path: cand,
                 reason: if self.pending_severe_override {
@@ -324,6 +432,7 @@ impl AntiFlapState {
             }
         } else {
             self.pending_severe_override = false;
+            self.pending_confirm_set_install = false;
             Proposal::NoChange
         }
     }
@@ -335,10 +444,11 @@ impl AntiFlapState {
             self.last_severe_override_s = Some(now_s);
             self.pending_severe_override = false;
         }
+        if !is_failover && self.pending_confirm_set_install {
+            self.confirm_set_installs = self.confirm_set_installs.saturating_add(1);
+        }
         self.active = Some(path);
-        self.candidate_hops = None;
-        self.confirm_count = 0;
-        self.last_confirm_gen = None;
+        self.clear_confirm_set();
         self.last_switch_s = now_s;
         self.last_decay_s = now_s;
         if !is_failover && self.switch_count > 0 {
@@ -553,5 +663,208 @@ mod tests {
             sm.propose(22, ObjectiveKind::WidestPath, Some(cand), true, Some(20.0), Some(5.0), false),
             Proposal::Install { .. }
         ));
+    }
+
+    #[test]
+    fn confirm_set_alternating_candidates_install() {
+        let cfg = AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.0,
+            confirm_ticks: 3,
+            min_hold_s: 10,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        sm.commit_install(0, mk_path(&[1, 2], 50.0, 100.0, 100.0), false);
+        let alt_a = mk_path(&[1, 3, 2], 45.0, 90.0, 100.0); // margin = 5 ms => req_confirms = 2..3 (ceil(3*3/5)=2)
+        // Use margin = 3.5 ms => ceil(3*3/3.5)=3 confirms required.
+        let _ = alt_a;
+        let cand_a = mk_path(&[1, 3, 2], 46.5, 93.0, 100.0);
+        let cand_b = mk_path(&[1, 4, 2], 46.4, 92.8, 100.0);
+
+        // Tick 1: cand_a -> persistence 1 < 3
+        assert!(matches!(
+            sm.propose_with_options(20, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(1), 0),
+            Proposal::NoChange
+        ));
+        // Tick 2: cand_b -> alternating candidate does NOT reset persistence (now 2 < 3)
+        assert!(matches!(
+            sm.propose_with_options(21, ObjectiveKind::MinLatency, Some(cand_b.clone()), true, Some(50.0), None, false, None, Some(2), 0),
+            Proposal::NoChange
+        ));
+        assert_eq!(sm.confirm_set_len(), 2);
+        assert_eq!(sm.persistence_count(), 2);
+        // Tick 3: cand_a -> persistence hits 3 => installs current best (cand_a) and increments confirm_set_installs!
+        let p = sm.propose_with_options(22, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(3), 0);
+        match p {
+            Proposal::Install { path, is_failover, .. } => {
+                assert_eq!(path.hops, cand_a.hops);
+                assert!(!is_failover);
+                sm.commit_install(22, path, is_failover);
+            }
+            other => panic!("expected Install, got {other:?}"),
+        }
+        assert_eq!(sm.confirm_set_installs, 1);
+        assert_eq!(sm.confirm_set_len(), 0);
+        assert_eq!(sm.persistence_count(), 0);
+    }
+
+    #[test]
+    fn confirm_set_bounded_three() {
+        let cfg = AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.0,
+            confirm_ticks: 6,
+            min_hold_s: 10,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        sm.commit_install(0, mk_path(&[1, 2], 50.0, 100.0, 100.0), false);
+        for (gen, mid) in [3u16, 4, 5, 6, 7].into_iter().enumerate() {
+            let cand = mk_path(&[1, mid, 2], 46.8, 93.6, 100.0);
+            let p = sm.propose_with_options(
+                20 + gen as u64,
+                ObjectiveKind::MinLatency,
+                Some(cand),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(gen as u64 + 1),
+                0,
+            );
+            assert!(matches!(p, Proposal::NoChange));
+            assert!(sm.confirm_set_len() <= MAX_CONFIRM_SET);
+        }
+        assert_eq!(sm.confirm_set_len(), MAX_CONFIRM_SET);
+    }
+
+    #[test]
+    fn never_installs_below_threshold() {
+        let cfg = AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.0,
+            confirm_ticks: 4,
+            min_hold_s: 10,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        sm.commit_install(0, mk_path(&[1, 2], 50.0, 100.0, 100.0), false);
+        let cand_a = mk_path(&[1, 3, 2], 46.8, 93.6, 100.0);
+        let cand_b = mk_path(&[1, 4, 2], 46.8, 93.6, 100.0);
+        // Same gen polled repeatedly must NOT advance persistence.
+        for _ in 0..5 {
+            assert!(matches!(
+                sm.propose_with_options(20, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(10), 0),
+                Proposal::NoChange
+            ));
+        }
+        assert_eq!(sm.persistence_count(), 1);
+        // 2nd and 3rd distinct gens stay below req_confirms=4.
+        assert!(matches!(
+            sm.propose_with_options(21, ObjectiveKind::MinLatency, Some(cand_b.clone()), true, Some(50.0), None, false, None, Some(11), 0),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            sm.propose_with_options(22, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(12), 0),
+            Proposal::NoChange
+        ));
+        // Not-better tick clears confirm set completely.
+        let not_better = mk_path(&[1, 3, 2], 49.0, 98.0, 100.0);
+        assert!(matches!(
+            sm.propose_with_options(23, ObjectiveKind::MinLatency, Some(not_better), true, Some(50.0), None, false, None, Some(13), 0),
+            Proposal::NoChange
+        ));
+        assert_eq!(sm.persistence_count(), 0);
+        assert_eq!(sm.confirm_set_len(), 0);
+    }
+
+    #[test]
+    fn confirm_jitter_deterministic() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        // When no first hop is busy (u < 0.5), jitter is strictly 0.
+        for tick in 0..16u64 {
+            assert_eq!(confirm_jitter_bit(n1, 0, tick, false), 0);
+        }
+        // When busy (u >= 0.5), output is deterministic in {0, 1} and varies across nodes/ticks.
+        let mut saw0 = false;
+        let mut saw1 = false;
+        for tick in 0..32u64 {
+            let b1 = confirm_jitter_bit(n1, 0, tick, true);
+            assert_eq!(b1, confirm_jitter_bit(n1, 0, tick, true));
+            assert!(b1 <= 1);
+            saw0 |= b1 == 0;
+            saw1 |= b1 == 1;
+        }
+        assert!(saw0 && saw1, "confirm jitter must produce both 0 and 1 across ticks");
+        // Distinct nodes produce distinct sequences.
+        let seq1: Vec<u32> = (0..16).map(|t| confirm_jitter_bit(n1, 0, t, true)).collect();
+        let seq2: Vec<u32> = (0..16).map(|t| confirm_jitter_bit(n2, 0, t, true)).collect();
+        assert_ne!(seq1, seq2);
+    }
+
+    #[test]
+    fn h22_revertive_tie_break_returns_to_shorter_direct_without_flap() {
+        let cfg = AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.10,
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            ..Default::default()
+        };
+        let mut sm = AntiFlapState::new(cfg);
+        let direct = mk_path(&[1, 2], 100.89, 201.8, 1000.0);
+        let detour = mk_path(&[1, 3, 2], 100.98, 202.0, 1000.0);
+
+        // Start on direct [1, 2], then failover to detour [1, 3, 2].
+        sm.commit_install(0, direct.clone(), false);
+        sm.commit_install(10, detour.clone(), true);
+
+        // During hold-down (t=25 < 10+30), revertive tie-break MUST NOT fire.
+        assert!(matches!(
+            sm.propose_with_options(25, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(1), 0),
+            Proposal::NoChange
+        ));
+
+        // After hold-down expires (t >= 40), direct (100.89 ms) vs detour (100.98 ms) is well inside
+        // the 10% RTT hysteresis (~20 ms), yet H22 reverts after confirm_ticks=3!
+        assert!(matches!(
+            sm.propose_with_options(40, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(2), 0),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            sm.propose_with_options(41, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(3), 0),
+            Proposal::NoChange
+        ));
+        let p = sm.propose_with_options(42, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(4), 0);
+        match p {
+            Proposal::Install { path, is_failover, .. } => {
+                assert_eq!(path.hops, direct.hops);
+                assert!(!is_failover);
+                sm.commit_install(42, path, is_failover);
+            }
+            other => panic!("expected H22 revertive Install, got {other:?}"),
+        }
+
+        // Once back on shorter direct [1, 2], detour [1, 3, 2] has MORE hops -> MUST NOT flap back!
+        for t in 100..110u64 {
+            assert!(matches!(
+                sm.propose_with_options(t, ObjectiveKind::MinLatency, Some(detour.clone()), true, Some(100.89), None, false, None, Some(t), 0),
+                Proposal::NoChange
+            ));
+        }
+
+        // If direct is worse than detour by > 0.5 ms (e.g. 102.0 vs 100.98), H22 does NOT force revert.
+        sm.commit_install(200, detour.clone(), true);
+        let slow_direct = mk_path(&[1, 2], 102.0, 204.0, 1000.0);
+        for t in 260..270u64 {
+            assert!(matches!(
+                sm.propose_with_options(t, ObjectiveKind::MinLatency, Some(slow_direct.clone()), true, Some(100.98), None, false, None, Some(t), 0),
+                Proposal::NoChange
+            ));
+        }
     }
 }
