@@ -18,8 +18,8 @@
 //! - trailer:  64 B Ed25519 signature (flooded types) or 16 B BLAKE3 keyed pair MAC (p2p types)
 
 use crate::identity::{
-    verify_ed25519_sig, IdentityVerifyCounters, NodeIdentity, OriginVerifyLimiter, RegistryLookup,
-    VerifiedRegistry,
+    verify_ed25519_sig, IdentityVerifyCounters, IngressVerifyDamper, NodeIdentity,
+    OriginVerifyLimiter, RegistryLookup, VerifiedRegistry,
 };
 use crate::types::NodeId;
 use crate::wire::{decode_v2_body_unauthenticated, MsgType, Packet, WireError, AUTH_TAG_LEN};
@@ -249,7 +249,7 @@ pub fn encode_v3_p2p_frame(
     Ok(out)
 }
 
-/// Outcome of the 6-step dedup-before-verify pipeline for flooded v3 frames.
+/// Outcome of the dedup-before-verify pipeline for flooded v3 frames.
 #[derive(Debug, PartialEq, Eq)]
 pub enum V3FloodVerifyResult<'a> {
     Accepted { hdr: V3Header, payload: &'a [u8] },
@@ -257,21 +257,69 @@ pub enum V3FloodVerifyResult<'a> {
     UnknownNode,
     Revoked,
     Duplicate,
+    IngressDamped,
     BudgetExceeded,
     BadSig,
 }
 
-/// Runs the strict 6-step dedup-before-verify pipeline for a flooded `veer/v3` frame (`O5`):
-/// 1. Length/version/TTL check (`parse_v3_header`).
-/// 2. Registry lookup (unknown or revoked drops before crypto).
-/// 3. Duplicate/stale check via caller's `is_dup(&hdr)` callback (drops before crypto or budget).
-/// 4. Per-origin verify budget (`OriginVerifyLimiter`: 64/s, burst 128).
-/// 5. Ed25519 signature verification (TTL byte masked to 0), recording `verify_us_total`.
-/// 6. Accept.
+/// Runs the strict dedup-before-verify pipeline for a flooded `veer/v3` frame (`O5`), without
+/// per-ingress-peer damping (retained for direct callers and v0.6 KAT compatibility).
 pub fn verify_v3_flooded_frame<'a, F>(
     buf: &'a [u8],
     registry: &VerifiedRegistry,
     limiter: &mut OriginVerifyLimiter,
+    counters: &mut IdentityVerifyCounters,
+    now_raw_ns: i64,
+    is_dup: F,
+) -> V3FloodVerifyResult<'a>
+where
+    F: FnOnce(&V3Header) -> bool,
+{
+    verify_v3_flooded_frame_inner(buf, None, registry, limiter, None, counters, now_raw_ns, is_dup)
+}
+
+/// Runs the strict dedup-before-verify pipeline for a flooded `veer/v3` frame received from
+/// adjacency `from_peer`, applying `W5 #5` per-ingress-peer verify damping between dedup and
+/// the per-origin verify budget:
+/// 1. Length/version/TTL check (`parse_v3_header`).
+/// 2. Registry lookup (unknown or revoked drops before crypto).
+/// 3. Duplicate/stale check via caller's `is_dup(&hdr)` callback (drops before crypto or budget).
+/// 4. Per-ingress-peer damp check for relayed frames (`hdr.node_id != from_peer`).
+/// 5. Per-origin verify budget (`OriginVerifyLimiter`: 64/s, burst 128).
+/// 6. Ed25519 signature verification (TTL byte masked to 0), recording `verify_us_total`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_v3_flooded_frame_from_peer<'a, F>(
+    buf: &'a [u8],
+    from_peer: NodeId,
+    registry: &VerifiedRegistry,
+    limiter: &mut OriginVerifyLimiter,
+    ingress_damper: &mut IngressVerifyDamper,
+    counters: &mut IdentityVerifyCounters,
+    now_raw_ns: i64,
+    is_dup: F,
+) -> V3FloodVerifyResult<'a>
+where
+    F: FnOnce(&V3Header) -> bool,
+{
+    verify_v3_flooded_frame_inner(
+        buf,
+        Some(from_peer),
+        registry,
+        limiter,
+        Some(ingress_damper),
+        counters,
+        now_raw_ns,
+        is_dup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_v3_flooded_frame_inner<'a, F>(
+    buf: &'a [u8],
+    from_peer: Option<NodeId>,
+    registry: &VerifiedRegistry,
+    limiter: &mut OriginVerifyLimiter,
+    ingress_damper: Option<&mut IngressVerifyDamper>,
     counters: &mut IdentityVerifyCounters,
     now_raw_ns: i64,
     is_dup: F,
@@ -299,6 +347,12 @@ where
     if is_dup(&hdr) {
         return V3FloodVerifyResult::Duplicate;
     }
+    if let (Some(peer), Some(damper)) = (from_peer, ingress_damper.as_deref()) {
+        if hdr.node_id != peer && damper.is_damped(peer, now_raw_ns) {
+            counters.ingress_damped = counters.ingress_damped.saturating_add(1);
+            return V3FloodVerifyResult::IngressDamped;
+        }
+    }
     if !limiter.allow(hdr.node_id, now_raw_ns) {
         counters.budget = counters.budget.saturating_add(1);
         return V3FloodVerifyResult::BudgetExceeded;
@@ -325,6 +379,9 @@ where
         V3FloodVerifyResult::Accepted { hdr, payload }
     } else {
         counters.bad_sig = counters.bad_sig.saturating_add(1);
+        if let (Some(peer), Some(damper)) = (from_peer, ingress_damper) {
+            damper.record_bad_sig(peer, now_raw_ns);
+        }
         V3FloodVerifyResult::BadSig
     }
 }
@@ -762,5 +819,198 @@ mod tests {
             other => panic!("unexpected packet: {other:?}"),
         }
         let _ = id1;
+    }
+
+    /// W5 #5: A rogue neighbor replaying 10,000 forged `seq` frames claiming origin X enters the
+    /// 30 s ingress damp window after burst 8, preserving origin X's genuine verify budget via
+    /// other peers while still letting the rogue neighbor's own-origin frames verify.
+    #[test]
+    fn ingress_damper_preserves_origin_budget() {
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap(); // verifier
+        let id2 = NodeIdentity::from_seed([0x22; 32]).unwrap(); // rogue relay peer
+        let id3 = NodeIdentity::from_seed([0x33; 32]).unwrap(); // victim origin X
+        let id4 = NodeIdentity::from_seed([0x44; 32]).unwrap(); // honest relay peer
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: vec![
+                RegistryNodeRecord {
+                    node_id: 1,
+                    ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 2,
+                    ed25519_pk: encode_hex(&id2.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 3,
+                    ed25519_pk: encode_hex(&id3.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 4,
+                    ed25519_pk: encode_hex(&id4.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+            ],
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let n4 = NodeId::new(4).unwrap();
+        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), n1, &id1).unwrap();
+
+        let mut lim = OriginVerifyLimiter::default();
+        let mut damper = IngressVerifyDamper::default();
+        let mut cnt = IdentityVerifyCounters::default();
+        let t0 = 10_000_000_000i64;
+
+        // Pre-build a base frame claiming origin n3, then mutate seq + corrupt sig 10,000 times.
+        let mut forged = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::EdgeLsa,
+                ttl_init: 4,
+                node_id: n3,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 1,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            b"forged",
+            &id2, // wrong key for n3!
+        )
+        .unwrap();
+
+        for seq in 1u32..=10_000 {
+            forged[16..20].copy_from_slice(&seq.to_be_bytes());
+            let r = verify_v3_flooded_frame_from_peer(
+                &forged,
+                n2,
+                &vr1,
+                &mut lim,
+                &mut damper,
+                &mut cnt,
+                t0,
+                |_| false,
+            );
+            assert!(matches!(
+                r,
+                V3FloodVerifyResult::BadSig | V3FloodVerifyResult::IngressDamped
+            ));
+        }
+        assert!(cnt.bad_sig <= 8, "expected <= 8 bad sigs before damp, got {}", cnt.bad_sig);
+        assert_eq!(cnt.bad_sig + cnt.ingress_damped, 10_000);
+        assert_eq!(cnt.budget, 0, "origin X verify budget must NOT be exhausted by rogue relay");
+
+        // Genuine signed frames from origin X (n3) arriving via honest peer n4 still verify cleanly!
+        for seq in 1u32..=100 {
+            let genuine = encode_v3_flooded_frame(
+                V3Header {
+                    ttl: 4,
+                    msg_type: MsgType::EdgeLsa,
+                    ttl_init: 4,
+                    node_id: n3,
+                    caps16: CAP16_V3,
+                    boot_epoch: 10,
+                    seq,
+                    probe_interval_log2: 0,
+                    frag: 0,
+                    payload_len: 0,
+                },
+                b"genuine",
+                &id3,
+            )
+            .unwrap();
+            assert!(matches!(
+                verify_v3_flooded_frame_from_peer(
+                    &genuine,
+                    n4,
+                    &vr1,
+                    &mut lim,
+                    &mut damper,
+                    &mut cnt,
+                    t0,
+                    |_| false,
+                ),
+                V3FloodVerifyResult::Accepted { .. }
+            ));
+        }
+        assert_eq!(cnt.ok, 100);
+
+        // Even while damped, own-origin genuine frames from n2 (`hdr.node_id == from_peer`) still verify!
+        let own_n2 = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::EdgeLsa,
+                ttl_init: 4,
+                node_id: n2,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 1,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            b"own",
+            &id2,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_v3_flooded_frame_from_peer(
+                &own_n2,
+                n2,
+                &vr1,
+                &mut lim,
+                &mut damper,
+                &mut cnt,
+                t0,
+                |_| false,
+            ),
+            V3FloodVerifyResult::Accepted { .. }
+        ));
+
+        // After 30 s, damping expires and genuine relayed frames via n2 verify again.
+        let genuine_after = encode_v3_flooded_frame(
+            V3Header {
+                ttl: 4,
+                msg_type: MsgType::EdgeLsa,
+                ttl_init: 4,
+                node_id: n3,
+                caps16: CAP16_V3,
+                boot_epoch: 10,
+                seq: 101,
+                probe_interval_log2: 0,
+                frag: 0,
+                payload_len: 0,
+            },
+            b"genuine-after",
+            &id3,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_v3_flooded_frame_from_peer(
+                &genuine_after,
+                n2,
+                &vr1,
+                &mut lim,
+                &mut damper,
+                &mut cnt,
+                t0 + 31_000_000_000,
+                |_| false,
+            ),
+            V3FloodVerifyResult::Accepted { .. }
+        ));
     }
 }

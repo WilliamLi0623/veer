@@ -229,6 +229,40 @@ pub(crate) async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Platform-portable SIGHUP listener for live signed registry reload (`W5 #6`).
+#[cfg(target_os = "linux")]
+pub(crate) struct SighupWatcher(Option<tokio::signal::unix::Signal>);
+
+#[cfg(target_os = "linux")]
+impl SighupWatcher {
+    pub(crate) fn new() -> Self {
+        Self(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok())
+    }
+
+    pub(crate) async fn recv(&mut self) {
+        match self.0 {
+            Some(ref mut s) => {
+                let _ = s.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct SighupWatcher;
+
+#[cfg(not(target_os = "linux"))]
+impl SighupWatcher {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) async fn recv(&mut self) {
+        std::future::pending::<()>().await
+    }
+}
+
 /// Deduplicated socket bind table with bijective `src_ip -> NodeId` demultiplexing per bind spec.
 /// Prevents silent unicast drops when multiple peers share the same `(iface, local_addr, port)`.
 #[cfg_attr(not(test), allow(dead_code))]

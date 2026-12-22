@@ -48,6 +48,12 @@ pub struct ProbeConfig {
     /// are evicted (0 = never evict legacy mode; default 3600; otherwise max(90, 3*lsa_ttl_s)..=86400).
     #[serde(default = "default_flood_evict_after_s")]
     pub flood_evict_after_s: u64,
+    /// Optional H17 adaptive cadence step cap (`0..=3`, default `0`) for quiet non-S-BFD
+    /// active policy first hops. `0` pins them strictly to `k = 0` (`probe_interval_ms`);
+    /// `1` allows quiet active first hops to step down to `2 * probe_interval_ms` while
+    /// preserving `RTMGRP_LINK` fast failover and instant drop to `k = 0` on any trigger.
+    #[serde(default)]
+    pub adaptive_active_max_k: u8,
     #[serde(default)]
     pub adjacencies: Vec<AdjConfig>,
 }
@@ -342,6 +348,12 @@ impl ProbeConfig {
         }
         if self.probe_dscp > 63 {
             return Err(format!("probe_dscp {} out of range 0..=63", self.probe_dscp));
+        }
+        if self.adaptive_active_max_k > 3 {
+            return Err(format!(
+                "adaptive_active_max_k {} out of range 0..=3",
+                self.adaptive_active_max_k
+            ));
         }
         if !self.allow_wildcard_metrics_bind {
             let is_wild = self

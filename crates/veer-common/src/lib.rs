@@ -21,8 +21,9 @@ pub use config::{
 pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
 pub use flood::{FloodAcceptOutcome, FloodDb};
 pub use identity::{
-    encode_hex, parse_hex_32, parse_hex_64, verify_ed25519_sig, ActiveWireEpoch, IdentityConfig,
-    IdentityMode, IdentityVerifyCounters, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
+    encode_hex, parse_hex_32, parse_hex_64, read_persisted_registry_generation, verify_ed25519_sig,
+    write_persisted_registry_generation_atomic, ActiveWireEpoch, IdentityConfig, IdentityMode,
+    IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
     RegistryLookup, RegistryNodeRecord, VerifiedNodeEntry, VerifiedRegistry, WireEpochController,
     WireEpochMode,
 };
@@ -39,15 +40,16 @@ pub use policy::{
 };
 pub use regime_a::{
     decode_csnp_payload, decode_dyn_flood_topo_payload, decode_metric_lsa_payload,
-    decode_structure_ack_payload, decode_structure_lsa_payload, default_ua_sid,
+    decode_metric_refresh_hint_s, decode_structure_ack_payload, decode_structure_lsa_payload,
+    decode_structure_refresh_hint_s, default_ua_sid, effective_metric_lsa_ttl_s,
     encode_csnp_payload, encode_dyn_flood_topo_payload, encode_metric_lsa_payload,
-    encode_structure_ack_payload, encode_structure_lsa_payload, encode_v3_csnp,
-    encode_v3_dyn_flood_topo, encode_v3_metric_lsa, encode_v3_structure_ack,
-    encode_v3_structure_lsa, running_kernel_release, stage0_multi_container_verified_for_kernel,
-    CsnpEntry, CsnpPacket, DynFloodTopoPacket, MetricAdjEntry, MetricLsaPacket, StoredStructureLsa,
-    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
-    StructureTransportEntry, MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES, MAX_METRIC_ADJS,
-    MAX_STRUCTURE_ADJS,
+    encode_metric_refresh_hint, encode_structure_ack_payload, encode_structure_lsa_payload,
+    encode_structure_refresh_hint, encode_v3_csnp, encode_v3_dyn_flood_topo,
+    encode_v3_metric_lsa, encode_v3_structure_ack, encode_v3_structure_lsa,
+    running_kernel_release, stage0_multi_container_verified_for_kernel, CsnpEntry, CsnpPacket,
+    DynFloodTopoPacket, MetricAdjEntry, MetricLsaPacket, StoredStructureLsa, StructureAckPacket,
+    StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry,
+    MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES, MAX_METRIC_ADJS, MAX_STRUCTURE_ADJS,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,
@@ -77,9 +79,9 @@ pub use wire::{
 pub use wire_v3::{
     decode_v3_legacy_payload, decrement_v3_ttl_in_place, encode_v3_flooded_frame,
     encode_v3_p2p_frame, is_v3_flooded_type, parse_v3_header, v3_trailer_len,
-    verify_v3_flooded_frame, verify_v3_p2p_frame, wrap_v2_wire_as_v3_flooded,
-    wrap_v2_wire_as_v3_p2p, V3FloodVerifyResult, V3Header, CAP16_ADAPTIVE_PROBE,
-    CAP16_DYN_FLOOD, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_FLEX_ALGO,
+    verify_v3_flooded_frame, verify_v3_flooded_frame_from_peer, verify_v3_p2p_frame,
+    wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p, V3FloodVerifyResult, V3Header,
+    CAP16_ADAPTIVE_PROBE, CAP16_DYN_FLOOD, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_FLEX_ALGO,
     CAP16_MULTI_CONTAINER, CAP16_MULTI_TRANSPORT, CAP16_UA_ADVERT, CAP16_V3, CAP16_WG_NAT,
     PROTOCOL_VERSION_V3, V3_HEADER_LEN, V3_MAC_LEN, V3_SIG_LEN,
 };

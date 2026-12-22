@@ -188,6 +188,18 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
         }
     }
 
+    /// Removes all live entries and replay-tracking watermarks belonging to `origin`
+    /// (used on registry revocation reload, W5 #6).
+    pub fn purge_origin(&mut self, origin: NodeId) {
+        let before_live = self.by_key.len();
+        let before_ver = self.highest_seen.len();
+        self.by_key.retain(|(o, _), _| *o != origin);
+        self.highest_seen.retain(|(o, _), _| *o != origin);
+        if self.by_key.len() != before_live || self.highest_seen.len() != before_ver {
+            self.gen = self.gen.wrapping_add(1);
+        }
+    }
+
     /// Evicts dead `highest_seen` keys that have no live value and have not received an accepted
     /// update within `evict_after_ns`. Never evicts live keys.
     pub fn evict_silent(&mut self, now_raw_ns: i64) -> usize {

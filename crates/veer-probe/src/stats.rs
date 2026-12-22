@@ -518,8 +518,9 @@ pub struct EdgeSnapshot {
     pub indep_rtt_ns: Option<i64>,
 }
 
-/// H17 (`v0.6.0`): Per-adjacency adaptive probe cadence sender ladder (`k in 0..=3`,
-/// interval = `base * 2^k <= 1000 ms`; promotes after `60 s / 120 s / 600 s` quiet;
+/// H17 (`v0.6.0`) + W5 #3 (`v0.7.0`): Per-adjacency adaptive probe cadence sender ladder
+/// (`k in 0..=3`, interval = `base * 2^k <= 1000 ms`; promotes after `60 s / 120 s / 600 s`
+/// quiet scaled by `2^min(pin_flaps, 3)` when pin-to-unpin transitions occur within 600 s;
 /// immediately returns to `k = 0` on any trigger or pin condition).
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveProbeLadder {
@@ -528,6 +529,10 @@ pub struct AdaptiveProbeLadder {
     quiet_since_ms: u64,
     pin_until_ms: u64,
     last_tx_ms: u64,
+    was_pinned: bool,
+    pin_flaps: u8,
+    last_flap_ms: u64,
+    pin_flaps_total: u64,
 }
 
 impl AdaptiveProbeLadder {
@@ -538,12 +543,26 @@ impl AdaptiveProbeLadder {
             quiet_since_ms: 0,
             pin_until_ms: 0,
             last_tx_ms: 0,
+            was_pinned: false,
+            pin_flaps: 0,
+            last_flap_ms: 0,
+            pin_flaps_total: 0,
         }
     }
 
     #[inline]
     pub fn k(&self) -> u8 {
         self.k
+    }
+
+    #[inline]
+    pub fn pin_flaps(&self) -> u8 {
+        self.pin_flaps
+    }
+
+    #[inline]
+    pub fn pin_flaps_total(&self) -> u64 {
+        self.pin_flaps_total
     }
 
     /// Maximum ladder step `k in 0..=3` such that `base_interval_ms * 2^k <= 1000 ms`.
@@ -574,28 +593,66 @@ impl AdaptiveProbeLadder {
         self.k = 0;
         self.quiet_since_ms = now_ms;
         self.pin_until_ms = now_ms.saturating_add(60_000);
+        self.was_pinned = true;
     }
 
-    /// Advances or resets the ladder at monotonic time `now_ms`.
+    /// Advances or resets the ladder at monotonic time `now_ms` with default `cap_k = 3`.
     pub fn update(&mut self, now_ms: u64, peer_supports_adaptive: bool, pinned: bool) {
+        self.update_with_max_k(now_ms, peer_supports_adaptive, pinned, 3);
+    }
+
+    /// Advances or resets the ladder at monotonic time `now_ms`, capping promotion at `cap_k`
+    /// (`0..=3`, used by `probe.adaptive_active_max_k` for quiet non-S-BFD active first hops)
+    /// and applying `W5 #3` `2^min(pin_flaps, 3)` backoff on pin-to-unpin transitions within 600 s.
+    pub fn update_with_max_k(
+        &mut self,
+        now_ms: u64,
+        peer_supports_adaptive: bool,
+        pinned: bool,
+        cap_k: u8,
+    ) {
         if self.quiet_since_ms == 0 {
             self.quiet_since_ms = now_ms;
         }
-        if !peer_supports_adaptive || pinned || now_ms < self.pin_until_ms {
+        if !peer_supports_adaptive {
             self.k = 0;
+            self.quiet_since_ms = now_ms;
+            self.was_pinned = false;
+            return;
+        }
+        let eff_pinned = pinned || now_ms < self.pin_until_ms;
+        if eff_pinned {
+            self.k = 0;
+            self.quiet_since_ms = now_ms;
+            self.was_pinned = true;
+            return;
+        }
+        if self.pin_flaps > 0 && now_ms.saturating_sub(self.last_flap_ms) >= 600_000 {
+            self.pin_flaps = 0;
+        }
+        if self.was_pinned {
+            self.was_pinned = false;
+            self.pin_flaps = self.pin_flaps.saturating_add(1);
+            self.pin_flaps_total = self.pin_flaps_total.saturating_add(1);
+            self.last_flap_ms = now_ms;
+            self.quiet_since_ms = now_ms;
+        }
+        let max_k = self.max_k().min(cap_k.min(3));
+        if self.k > max_k {
+            self.k = max_k;
             self.quiet_since_ms = now_ms;
             return;
         }
-        let max_k = self.max_k();
         if self.k >= max_k {
             return;
         }
-        let hold_ms = match self.k {
+        let base_hold_ms = match self.k {
             0 => 60_000u64,
             1 => 120_000u64,
             2 => 600_000u64,
             _ => return,
         };
+        let hold_ms = base_hold_ms.saturating_mul(1u64 << self.pin_flaps.min(3));
         if now_ms.saturating_sub(self.quiet_since_ms) >= hold_ms {
             self.k += 1;
             self.quiet_since_ms = now_ms;
@@ -666,15 +723,28 @@ pub struct IncomingEdgeStats {
     recent_attack_head: usize,
     recent_attack_len: usize,
     // H17: Peer adaptive probe cadence log2 step `k in 0..=3`, reverse pin request flag,
-    // and 5-sample trailing min ring.
+    // sticky local pin-request deadline (`W5 #3`), and 5-sample trailing min ring.
     adaptive_k: u8,
     pub peer_pin_requested: bool,
+    local_pin_req_until_ns: i64,
     trailing_rel_samples: [i64; 5],
     trailing_head: u8,
     trailing_len: u8,
 }
 
 impl IncomingEdgeStats {
+    /// W5 #3: Sticky receiver-side `PROBE_FLAG_PIN_REQ` decision.
+    /// Keeps `PROBE_FLAG_PIN_REQ` asserted for at least 30 s after the last local trigger so
+    /// flapping receiver conditions cannot oscillate the peer's sender ladder.
+    pub fn should_request_peer_pin(&mut self, now_ns: i64, trigger_now: bool) -> bool {
+        const STICKY_NS: i64 = 30_000_000_000;
+        if trigger_now {
+            self.local_pin_req_until_ns = now_ns.saturating_add(STICKY_NS);
+            true
+        } else {
+            self.local_pin_req_until_ns > 0 && now_ns < self.local_pin_req_until_ns
+        }
+    }
     #[inline]
     pub fn indep_rtt_ms(&self) -> Option<f64> {
         self.indep_rtt_ewma_ns.map(|ns| ns / 1_000_000.0)
@@ -783,6 +853,7 @@ impl IncomingEdgeStats {
             recent_attack_len: 0,
             adaptive_k: 0,
             peer_pin_requested: false,
+            local_pin_req_until_ns: 0,
             trailing_rel_samples: [0; 5],
             trailing_head: 0,
             trailing_len: 0,
@@ -1316,14 +1387,27 @@ mod tests {
         assert_eq!(l.k(), 0);
         assert_eq!(l.current_interval_ms(), 100);
 
-        // 60s pin after recovery blocks promotion until pin expires + 60s quiet.
+        // 60s pin after recovery triggers 1 pin-to-unpin transition (pin_flaps=1 => 2^1 = 2x hold),
+        // so promotion to k=1 waits 120s quiet after pin expiry (W5 #3), and decays back after 600s.
         l.pin_after_recovery(2_000_000);
         l.update(2_059_000, true, false);
         assert_eq!(l.k(), 0);
         l.update(2_060_000, true, false);
         assert_eq!(l.k(), 0);
+        assert_eq!(l.pin_flaps(), 1);
+        assert_eq!(l.pin_flaps_total(), 1);
         l.update(2_120_000, true, false);
+        assert_eq!(l.k(), 0);
+        l.update(2_180_000, true, false);
         assert_eq!(l.k(), 1);
+
+        // Optional adaptive_active_max_k cap (cap_k=1) stops promotion at k=1 (200ms).
+        let mut lcap = AdaptiveProbeLadder::new(100);
+        lcap.update_with_max_k(1_000, true, false, 1);
+        lcap.update_with_max_k(61_000, true, false, 1);
+        assert_eq!(lcap.k(), 1);
+        lcap.update_with_max_k(900_000, true, false, 1);
+        assert_eq!(lcap.k(), 1);
 
         // 300ms base caps at k=1 (600ms <= 1000ms, since 1200ms > 1000ms).
         let l300 = AdaptiveProbeLadder::new(300);

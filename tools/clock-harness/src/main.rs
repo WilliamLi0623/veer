@@ -1053,4 +1053,70 @@ fn verify_s9_adaptive_cadence() {
     assert_eq!(d250, 0, "S9b 250ms base caused false link_down at k={k250}");
     assert_eq!(k250, 2, "S9b 250ms base did not reach k=2 (1000ms)");
     assert!(q250_adap > 0);
+
+    // S9c_pin_flap (W5 #3): trigger toggling every 20 s for 10 min gives at most 1 promotion
+    // (both via sticky 30 s receiver PROBE_FLAG_PIN_REQ and via sender 2^min(pin_flaps, 3) backoff),
+    // and full S9 savings (>= 80% at k=3) return after the flapping stops.
+    let mut rx_st = IncomingEdgeStats::new(0.2, 100);
+    let mut lad_sticky = AdaptiveProbeLadder::new(100);
+    let mut sticky_promos = 0u64;
+    let mut lad_direct = AdaptiveProbeLadder::new(100);
+    let mut direct_promos = 0u64;
+    let mut post_flap_tx = 0u64;
+    let mut post_flap_base_ticks = 0u64;
+    // Simulate 3200 s: 0..600 s flapping (every 20 s: 10 s ON / 10 s OFF), 600..3200 s quiet.
+    for tick in 0u64..32_000 {
+        let now_ms = tick * 100;
+        let now_ns = (now_ms as i64) * 1_000_000;
+        let t_s = tick / 10;
+        let trigger_on = t_s < 600 && (t_s % 20) < 10;
+
+        let prev_k_s = lad_sticky.k();
+        let sticky_pin = rx_st.should_request_peer_pin(now_ns, trigger_on);
+        lad_sticky.update(now_ms, true, sticky_pin);
+        if t_s < 600 && lad_sticky.k() > prev_k_s {
+            sticky_promos += 1;
+        }
+
+        let prev_k_d = lad_direct.k();
+        lad_direct.update(now_ms, true, trigger_on);
+        if t_s < 600 && lad_direct.k() > prev_k_d {
+            direct_promos += 1;
+        }
+        // Measure quiet probe savings once the post-flap recovery ladder settles (2200..3200 s).
+        if t_s >= 2200 {
+            post_flap_base_ticks += 1;
+            if lad_direct.should_send(now_ms) {
+                post_flap_tx += 1;
+            }
+        }
+    }
+    let post_flap_savings =
+        (1.0 - (post_flap_tx as f64 / post_flap_base_ticks.max(1) as f64)) * 100.0;
+    println!(
+        "| S9c_pin_flap | 3200s | sticky_promos={sticky_promos} | direct_promos={direct_promos} | flaps={} | post_k={}/{} | post_savings={post_flap_savings:.1}% |",
+        lad_direct.pin_flaps_total(),
+        lad_sticky.k(),
+        lad_direct.k(),
+    );
+    assert!(
+        sticky_promos <= 1,
+        "S9c sticky pin allowed {sticky_promos} promotions during 10m flapping"
+    );
+    assert!(
+        direct_promos <= 1,
+        "S9c direct pin backoff allowed {direct_promos} promotions during 10m flapping"
+    );
+    assert!(
+        lad_direct.pin_flaps_total() >= 10,
+        "S9c expected pin_flaps_total >= 10, got {}",
+        lad_direct.pin_flaps_total()
+    );
+    assert_eq!(lad_direct.pin_flaps(), 0, "S9c pin_flaps did not decay after quiet recovery");
+    assert_eq!(lad_sticky.k(), 3, "S9c sticky ladder did not recover to k=3");
+    assert_eq!(lad_direct.k(), 3, "S9c direct ladder did not recover to k=3");
+    assert!(
+        post_flap_savings >= 80.0,
+        "S9c post-flap quiet savings {post_flap_savings:.1}% < 80%"
+    );
 }
