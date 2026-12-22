@@ -106,7 +106,7 @@ flowchart LR
 - [驗證與 A/B 證據清單（`v0.6.0`，英文）](docs/evidence.md) · [長穩 Soak 測試方法（英文）](docs/soak-methodology.md)
 - [量測模型（英文）](docs/measurement.md)
 - [Flex-Algo (RFC 9350) 與非對稱 TI-LFA（英文）](docs/flex-algo-tilfa.md) · [基準與倒換拆解（英文）](docs/benchmarks.md)
-- [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md)
+- [系統架構](docs/i18n/zh-TW/architecture.md) · [快速上手](docs/i18n/zh-TW/quickstart.md) · [維運手冊](docs/i18n/zh-TW/runbook.md) · [後量子 WireGuard（英文）](docs/pq-wireguard.md)
 - 可選元件（預設關閉）：[唯讀 RCA 輔助工具 `veerctl` / `te-rca`（英文）](docs/optional/te-rca.md)
 - [參與貢獻](CONTRIBUTING.md) · [安全政策](SECURITY.md)
 

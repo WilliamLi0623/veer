@@ -17,12 +17,27 @@ Operators who need post-quantum WireGuard PSKs immediately on `v0.6.x` can run e
   - **No `VerifiedRegistry` revocation coupling**: Revoking a node in `veer`'s admin-signed `registry.toml` does not automatically stop Rosenpass PSK exchange.
   - **Mutual exclusion with `v0.7.0` native PQ**: Never run external Rosenpass on the same WireGuard interface once `v0.7.0` `wg_pq_psk_enabled = true` is enabled (`veerctl doctor` check #17 and runtime `external_writer` detection guard against dual writers).
 
-## 2. Native `veer-pqk/1` in `v0.7.0` (Planned, Default Off)
+## 2. Native `veer-pqk/1` in `v0.7.0` (Default Off)
 
 Starting in `v0.7.0` (see [`docs/plans/v0.7.0.md`](plans/v0.7.0.md) Section 2.2), `veerd` integrates a clean-room, pure-Rust hybrid **`ML-KEM-768 + X25519`** PSK rotator (`ml-kem = "=0.3.7"`, `Apache-2.0 OR MIT`, zero C dependencies, zero `dalek`) directly inside `veerd` behind `wg_pq_psk_enabled = false`:
 
 - Runs over an isolated UDP port (`wg_pq_port = 52040`, magic `"VPQK"`) inside the WireGuard tunnel (immune to outer NAT/roaming) with `<= 1,232 B` fragments.
 - Authenticates via existing `NodeIdentity::sign` + `VerifiedRegistry` (automatic revocation coupling, zero `registry.toml` schema changes, zero `veer/v3` wire changes) and binds both peers' WireGuard public keys into the KEM transcript.
-- Uses M1-M4 two-phase commit triggered on `WGPEER_A_LAST_HANDSHAKE_TIME` advance plus an in-memory `{K_prev, K_cur, all-zero}` anti-deadlock ladder and immediate `zeroize` of Netlink buffers.
+- Uses M1-M4 two-phase commit triggered on `WGPEER_A_LAST_HANDSHAKE_TIME` advance plus an in-memory `{K_prev, K_cur, all-zero}` anti-deadlock ladder and immediate `zeroize` of Netlink buffers (`encode_wg_set_psk_body`, `set_peer_psk`, `verify_peer_psk`).
 - Never persists PSKs to `wg_state_path`, logs, metrics, or `Debug`; `veerd --rollback` freezes rotation without single-sided PSK rollback.
 - Upgrades `veer/v3` point-to-point `pair-MAC` keys to forward-secret hybrid PQ authentication (`veer/v3/pair-mac-pq`) with 0 extra wire bytes.
+
+### 2.1 PQ Stage 0 Real-Kernel Verification (`PQ0-1` .. `PQ0-5`)
+
+Before implementing the rotator state machine, [`scripts/lab/stage0-pq.sh`](../scripts/lab/stage0-pq.sh) verified all 5 WireGuard kernel PSK invariants inside ephemeral `srv6-lab-pq-*` namespaces on both target kernels (`root_netns_byte_identical = true`):
+
+- Linux `7.0.14-34-pve` (`x86_64`): [`bench/stage0/results/v0.7.0/dual-xeon-k7.0/summary.md`](../bench/stage0/results/v0.7.0/dual-xeon-k7.0/summary.md) (**5/5 PASS**)
+- Linux `6.12.117+deb13-cloud-amd64` (`x86_64`): [`bench/stage0/results/v0.7.0/cloud-x86-k6.12/summary.md`](../bench/stage0/results/v0.7.0/cloud-x86-k6.12/summary.md) (**5/5 PASS**)
+
+| Case | Linux `6.12 LTS` & `7.0` | Verified Result & Binding Decision |
+| :--- | :--- | :--- |
+| **`PQ0-1`** | **PASS** | Mid-session PSK update with 800 ms install skew delivered **200/200** UDP packets (0 loss; active keypairs unaffected) |
+| **`PQ0-2`** | **PASS** | Mismatched PSK prevents new handshakes (`hs_a = 0`) while active session keypairs keep carrying **50/50** packets until `REJECT_AFTER_TIME` |
+| **`PQ0-3`** | **PASS** | Responder `WGPEER_A_LAST_HANDSHAKE_TIME` (`tv_sec`) stays **frozen** under PSK mismatch on both kernels (both fresh and re-initiated) -> selects exact monotonic `tv_sec_frozen_135s` stall detector for both min and max sides |
+| **`PQ0-4`** | **PASS** | `NETLINK_GENERIC` `WG_CMD_GET_DEVICE` returns exact `WGPEER_A_PRESHARED_KEY` under `CAP_NET_ADMIN` -> enables constant-time `verify_peer_psk` 2PC read-back |
+| **`PQ0-5`** | **PASS** | Recreated WireGuard interface yields an all-zero 32 B PSK -> confirms reboot fallback to `all-zero` ladder rung |

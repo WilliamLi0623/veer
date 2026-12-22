@@ -93,7 +93,7 @@ flowchart LR
 - **실제 커널 T1/T2 CI 및 A/B 비교 스위트(`v0.3.0+`)**: Linux `6.12 LTS`(`virtme-ng` KVM) 및 `7.0`에서 eBPF verifier, Flex-Algo TI-LFA, WireGuard NAT, 멀티 트랜스포트 듀얼스택/블랙홀 테스트, 6종 장애 주입, 혼합 에포크 `MX-N4`, 규모 스모크(`t2-scale-smoke`) 및 `veer` vs `babeld` vs 정적 라우팅 A/B 스모크 테스트를 자동 검증.
 - **초경량 리소스**: 정적 `musl` `veerd ~2.54 MiB`(`x86_64`) / `~2.02 MiB`(`aarch64`), `veerctl ~1.58 MiB`(`x86_64`) / `~1.30 MiB`(`aarch64`), `veerd --rollback` 범위 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 및 **[docs/evidence.md](docs/evidence.md)** 참조.
-- **문서**: [변경 이력(`v0.6.0`)](CHANGELOG.md) · [검증 및 A/B 근거(`v0.6.0`)](docs/evidence.md) · [장기 Soak 테스트 방법론](docs/soak-methodology.md) · [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **문서**: [변경 이력(`v0.6.0`)](CHANGELOG.md) · [검증 및 A/B 근거(`v0.6.0`)](docs/evidence.md) · [장기 Soak 테스트 방법론](docs/soak-methodology.md) · [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [양자내성 WireGuard(영문)](docs/pq-wireguard.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## 라이선스
 
