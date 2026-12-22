@@ -1169,6 +1169,19 @@ impl AgentConfig {
                         svc.name, svc.local_dx2_func
                     ));
                 }
+                // Gate W4 P2-14: Hard-reject DX2 function colliding with any L3 service_func
+                // (prevents metric-128 End.DX2 overwriting an L3 End.DT4/End.DT6 decap /64).
+                if svc.local_dx2_func == self.service_func
+                    || self
+                        .policies
+                        .iter()
+                        .any(|p| p.service_func == Some(svc.local_dx2_func))
+                {
+                    return Err(format!(
+                        "l2_services '{}' local_dx2_func 0x{:04x} collides with L3 service_func",
+                        svc.name, svc.local_dx2_func
+                    ));
+                }
                 if is_l3_color {
                     let parent = self.policies.iter().find(|p| {
                         p.endpoint == svc.egress
@@ -1763,6 +1776,13 @@ name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF802
         // 11. Bad l2_pw_pin_dir
         let bad_pin = format!("l2_pw_pin_dir = \"/tmp/evil\"\n{base}");
         assert!(AgentConfig::from_toml_str(&bad_pin).is_err());
+        // 11b. Gate W4 P2-14: DX2 colliding with legacy L3 service_func is a hard validation error
+        let mut l3_coll = cfg.clone();
+        l3_coll.service_func = 0xF801;
+        assert!(l3_coll.validate().is_err());
+        let mut pol_coll = cfg.clone();
+        pol_coll.policies[0].service_func = Some(0xF801);
+        assert!(pol_coll.validate().is_err());
         // 12. Exceeding 1,792 services rejected
         let mut over = cfg.clone();
         over.l2_services.clear();

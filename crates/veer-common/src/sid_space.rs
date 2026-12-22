@@ -266,7 +266,8 @@ service_func = 0xD200
         let cfg_clean = AgentConfig::from_toml_str(&clean).unwrap();
         assert!(audit_config_sid_partition(&cfg_clean).is_empty());
 
-        // DX2 collision with legacy service_func = 0xF800 must be flagged explicitly.
+        // Gate W4 P2-14: DX2 collision with legacy service_func = 0xF800 is a hard validation error
+        // in AgentConfig::validate(), while audit_config_sid_partition also flags it explicitly.
         let dx2_collide = format!(
             "{legacy_no_flex}
 [[l2_services]]
@@ -278,8 +279,23 @@ local_dx2_func = 0xF800
 remote_dx2_func = 0xF801
 "
         );
-        let cfg_col = AgentConfig::from_toml_str(&dx2_collide).unwrap();
-        let f_col = audit_config_sid_partition(&cfg_col);
+        let err = AgentConfig::from_toml_str(&dx2_collide).unwrap_err();
+        assert!(
+            err.contains("collides with L3 service_func"),
+            "expected hard DX2 collision error, got: {err}"
+        );
+        let mut manual_col = cfg.clone();
+        manual_col.l2_services.push(crate::L2ServiceConfig {
+            name: "pw1".to_string(),
+            egress: crate::NodeId::new(2).unwrap(),
+            color: 10,
+            ac_iface: "ac0".to_string(),
+            vlan: 0,
+            vlan_strip: false,
+            local_dx2_func: 0xF800,
+            remote_dx2_func: 0xF801,
+        });
+        let f_col = audit_config_sid_partition(&manual_col);
         assert!(
             f_col.iter().any(|s| s.contains("collides with L3 service_func")),
             "expected DX2 collision finding, got {f_col:?}"

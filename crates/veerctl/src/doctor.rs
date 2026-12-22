@@ -2768,6 +2768,7 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
 
         // Group services by unique AC interface for link/TCX/IP/MTU checks.
         let mut checked_acs: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut min_tagged_ce_mtu: Option<u16> = None;
         for svc in &cfg.l2_services {
             let Some(ac_link) = link_by_name.get(svc.ac_iface.as_str()) else {
                 if checked_acs.insert(svc.ac_iface.as_str()) {
@@ -2793,10 +2794,28 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
             let max_frame = svc_u.saturating_sub(svc_s);
             let vlan_extra: u32 = if svc.vlan > 0 && !svc.vlan_strip { 4 } else { 0 };
             let ac_frame_len = ac_link.mtu.saturating_add(14).saturating_add(vlan_extra);
+            // Gate W4 P1-6: End.DX2 checks `skb->len - 14 > odev->mtu`, which for an unstripped
+            // 802.1Q tagged frame of IP MTU M is `M + 4 > AC_MTU`. Report safe tagged CE MTU.
+            let safe_tagged_ce_mtu = (ac_link.mtu as u16)
+                .saturating_sub(4)
+                .min(max_frame.saturating_sub(18));
+            if !svc.vlan_strip {
+                min_tagged_ce_mtu = Some(match min_tagged_ce_mtu {
+                    Some(cur) => cur.min(safe_tagged_ce_mtu),
+                    None => safe_tagged_ce_mtu,
+                });
+            }
+            if svc.vlan_strip {
+                // Gate W4 P2-15: Document/warn that vlan_strip is ingress-only in v0.7.0.
+                warns.push(format!(
+                    "service '{}' sets vlan_strip=true (ingress-only 802.1Q strip; egress does not push a VLAN tag in v0.7.0)",
+                    svc.name
+                ));
+            }
             if ac_frame_len > max_frame as u32 {
                 let rec_mtu = max_frame.saturating_sub(14 + vlan_extra as u16);
                 let msg = format!(
-                    "service '{}' AC '{}' frame={} B (mtu={}+14{}) exceeds max_frame={} B (U={}, S={}); lower AC/CE MTU to <= {rec_mtu}",
+                    "service '{}' AC '{}' frame={} B (mtu={}+14{}) exceeds max_frame={} B (U={}, S={}); lower AC MTU to <= {rec_mtu} (tagged CE IP MTU <= {safe_tagged_ce_mtu})",
                     svc.name,
                     svc.ac_iface,
                     ac_frame_len,
@@ -2811,6 +2830,11 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
                 } else {
                     warns.push(msg);
                 }
+            } else if !svc.vlan_strip && safe_tagged_ce_mtu < 1280 {
+                warns.push(format!(
+                    "service '{}' AC '{}' mtu={} leaves safe tagged CE IP MTU={} B (< 1280 IPv6 minimum; raise AC MTU or use untagged)",
+                    svc.name, svc.ac_iface, ac_link.mtu, safe_tagged_ce_mtu
+                ));
             }
 
             if !checked_acs.insert(svc.ac_iface.as_str()) {
@@ -2879,6 +2903,9 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
                     ));
                 }
             }
+        }
+        if let Some(tmtu) = min_tagged_ce_mtu {
+            infos.push(format!("tagged_ce_mtu<={tmtu}"));
         }
     }
 

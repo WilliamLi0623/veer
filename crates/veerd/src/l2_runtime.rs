@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Wave 4 PR 10: Route C L2 E-Line dataplane installation, follower 2PC, egress `End.DX2`,
-//! `CAP16_END_DX2` gating, and `--rollback` cleanup (`docs/plans/v0.7.0.md` §2.4).
+//! Wave 4 PR 10 + Gate W4 Hardening: Route C L2 E-Line dataplane installation, follower 2PC,
+//! hitless restart hold, stale-key pruning, per-AC `End.DX2` sync, `CAP16_END_DX2` gating,
+//! and `--rollback` cleanup (`docs/plans/v0.7.0.md` §2.4).
 
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::StartupDesiredSpec;
 use crate::flex_runtime::FlexAlgoStatusSnapshot;
 use crate::identity_rt::IdentityRuntime;
-use crate::planner::{
-    format_local_dx2_sid, plan_l2_service_carrier, L2ServiceStatusSnapshot, PlannedL2Carrier,
-};
-use std::collections::BTreeMap;
+use crate::planner::{plan_l2_service_carrier, L2ServiceCompactStatus, PlannedL2Carrier};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 use veer_common::{
     AgentConfig, ExecutionMode, IdentityMode, L2ServiceConfig, NodeId, ObjectiveKind,
-    CAP16_END_DX2,
+    CAP16_END_DX2, CAP16_MULTI_CONTAINER,
 };
 use veer_dataplane::{
     flex_sid_64, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, RouteActionV6, RouteKeyV6,
@@ -22,6 +22,13 @@ use veer_dataplane::{
 use veer_ebpf::l2_abi::{
     TeL2PwKeyV1, TeL2PwV1, TE_L2_ABI_VERSION, TE_L2_FLAG_COUNTERS, TE_L2_FLAG_DROP,
 };
+
+/// Bounded hitless restart hold window (seconds) preserving a pre-existing valid forwarding
+/// entry in `te_l2_pw_map` while v3 state and parent policies converge after restart (`P1-1`).
+pub(crate) const L2_RESTART_HOLD_S: u64 = 15;
+
+/// Consecutive DX2 verification failures required before clearing `CAP16_END_DX2` once verified (`P1-4`).
+pub(crate) const DX2_CLEAR_DEBOUNCE_TICKS: u8 = 3;
 
 /// Constant-cardinality Prometheus counters for Route C L2 E-Line (7 series total).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,6 +101,22 @@ pub(crate) fn l2_writes_authorized(
         && stage0_end_dx2_verified
 }
 
+/// Returns `true` iff `veerd` is authorized to prune leftover keys from `te_l2_pw_map` when
+/// `l2_services` was emptied to `[]` while `l2_write_enabled = true` in Apply mode (`P1-2`).
+#[inline]
+pub(crate) fn l2_empty_prune_authorized(
+    cfg: &AgentConfig,
+    effective_mode: ExecutionMode,
+    stage0_end_dx2_verified: bool,
+) -> bool {
+    cfg.l2_services.is_empty()
+        && cfg.l2_write_enabled
+        && cfg.l2_pw_pin_dir.is_some()
+        && effective_mode == ExecutionMode::Apply
+        && cfg.identity.mode != IdentityMode::Off
+        && stage0_end_dx2_verified
+}
+
 /// Registers every desired local `End.DX2` `/64` SID route (main table 254, plus Flex table for
 /// Flex-Algo L2 services) into `StartupDesiredSpec.v6_local_sids` so `reconcile_startup_orphans`
 /// never reaps active L2 decap routes on restart.
@@ -133,23 +156,22 @@ pub(crate) fn register_dx2_in_startup_spec(cfg: &AgentConfig, spec: &mut Startup
     }
 }
 
-/// Builds all desired local egress `End.DX2` `/64` IPv6 routes for configured `[[l2_services]]`.
-///
-/// Main-table (`table_id = 254`) routes are always generated under `<usid_prefix>:<me>:<func>::/64`.
-/// Flex services (`color >= 128`) additionally install an `End.DX2` route in `fa.table_id` under
-/// `<flex_ula>:<me>:<func>::/64` (`S0-8`) using `cfg.route_proto` so `apply_flex_plans` never
-/// reaps them while `--rollback` cleanly deletes them.
-pub(crate) fn build_local_dx2_routes<F>(
+/// Builds desired local egress `End.DX2` `/64` IPv6 routes for all services whose `ac_iface`
+/// resolves, isolating missing ACs in `missing_acs` instead of aborting the whole PE (`P1-4`).
+pub(crate) fn build_local_dx2_routes_partial<F>(
     cfg: &AgentConfig,
     resolve_ifindex: F,
-) -> Result<Vec<DesiredV6Route>, String>
+) -> Result<(Vec<DesiredV6Route>, BTreeSet<String>), String>
 where
     F: Fn(&str) -> Result<u32, String>,
 {
     let mut routes = Vec::with_capacity(cfg.l2_services.len() * 2);
+    let mut missing_acs = BTreeSet::new();
     for svc in &cfg.l2_services {
-        let ac_oif = resolve_ifindex(&svc.ac_iface)
-            .map_err(|e| format!("l2 service '{}' AC '{}': {e}", svc.name, svc.ac_iface))?;
+        let Ok(ac_oif) = resolve_ifindex(&svc.ac_iface) else {
+            missing_acs.insert(svc.ac_iface.clone());
+            continue;
+        };
         let (dst, prefix_len) =
             flex_sid_64(&cfg.usid_prefix, cfg.probe.node_id, svc.local_dx2_func)?;
         routes.push(DesiredV6Route {
@@ -185,25 +207,112 @@ where
             }
         }
     }
-    Ok(routes)
+    Ok((routes, missing_acs))
 }
 
-/// Installs and batch-verifies every local `End.DX2` route via `verify_v6_routes_batch`.
-/// Returns `Ok(count)` only when every route installed and read-back verified cleanly.
+/// Outcome of per-AC verify-first `End.DX2` synchronization (`P1-4` + `P2-1`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Dx2SyncOutcome {
+    pub(crate) verified_routes: usize,
+    pub(crate) installed_routes: usize,
+    pub(crate) failed_routes: usize,
+    pub(crate) missing_acs: BTreeSet<String>,
+}
+
+impl Dx2SyncOutcome {
+    /// True iff all present ACs have verified `End.DX2` routes (with at least one verified route).
+    #[inline]
+    pub(crate) fn present_acs_ready(&self) -> bool {
+        self.verified_routes > 0 && self.failed_routes == 0
+    }
+}
+
+/// Verify-first per-AC `End.DX2` route synchronization (`P1-4`, `P2-1`, `P2-8`):
+/// 1. Refreshes netns ifindices and skips missing ACs individually (never fails unaffected PWs).
+/// 2. Batch-verifies all desired routes in a single netlink dump FIRST; installs ONLY mismatched
+///    or missing routes (0 netlink writes on steady 10 s audits).
+/// 3. Honors `nf_frozen` by skipping writes while frozen.
 pub(crate) fn sync_local_dx2_routes(
     programmer: &mut NetnsRouteProgrammer,
     cfg: &AgentConfig,
-) -> Result<usize, String> {
+    nf_frozen: bool,
+) -> Dx2SyncOutcome {
     let _ = programmer.refresh_if_indices();
-    let routes = build_local_dx2_routes(cfg, |name| programmer.ifindex(name))?;
-    for r in &routes {
-        programmer.install_v6_route(r)?;
+    let (routes, missing_acs) =
+        match build_local_dx2_routes_partial(cfg, |name| programmer.ifindex(name)) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("WARN L2 End.DX2 build failed: {e}");
+                return Dx2SyncOutcome {
+                    verified_routes: 0,
+                    installed_routes: 0,
+                    failed_routes: cfg.l2_services.len().max(1),
+                    missing_acs: BTreeSet::new(),
+                };
+            }
+        };
+    if routes.is_empty() {
+        return Dx2SyncOutcome {
+            verified_routes: 0,
+            installed_routes: 0,
+            failed_routes: 0,
+            missing_acs,
+        };
     }
-    let checks = programmer.verify_v6_routes_batch(&routes);
-    for (r, res) in routes.iter().zip(checks) {
-        res.map_err(|e| format!("End.DX2 verify failed for {}/{}: {e}", r.dst, r.prefix_len))?;
+
+    // Step 1 (P2-1): Verify first in a single netlink dump so steady audits do 0 writes.
+    let initial_checks = programmer.verify_v6_routes_batch(&routes);
+    let mut verified = 0usize;
+    let mut to_install: Vec<&DesiredV6Route> = Vec::new();
+    for (r, res) in routes.iter().zip(initial_checks) {
+        if res.is_ok() {
+            verified += 1;
+        } else {
+            to_install.push(r);
+        }
     }
-    Ok(routes.len())
+    if to_install.is_empty() || nf_frozen {
+        return Dx2SyncOutcome {
+            verified_routes: verified,
+            installed_routes: 0,
+            failed_routes: to_install.len(),
+            missing_acs,
+        };
+    }
+
+    // Step 2: Install ONLY mismatched/missing routes, then batch-verify ONLY that subset.
+    let mut installed_subset: Vec<DesiredV6Route> = Vec::with_capacity(to_install.len());
+    let mut failed = 0usize;
+    for r in to_install {
+        if let Err(e) = programmer.install_v6_route(r) {
+            eprintln!("WARN L2 End.DX2 install {}/{}: {e}", r.dst, r.prefix_len);
+            failed += 1;
+        } else {
+            installed_subset.push(r.clone());
+        }
+    }
+    let mut installed_ok = 0usize;
+    if !installed_subset.is_empty() {
+        let rechecks = programmer.verify_v6_routes_batch(&installed_subset);
+        for (r, res) in installed_subset.iter().zip(rechecks) {
+            match res {
+                Ok(()) => {
+                    verified += 1;
+                    installed_ok += 1;
+                }
+                Err(e) => {
+                    eprintln!("WARN L2 End.DX2 verify {}/{}: {e}", r.dst, r.prefix_len);
+                    failed += 1;
+                }
+            }
+        }
+    }
+    Dx2SyncOutcome {
+        verified_routes: verified,
+        installed_routes: installed_ok,
+        failed_routes: failed,
+        missing_acs,
+    }
 }
 
 /// Computes the outer IPv6 tunnel source address (`<prefix>:<node_id>::1`) for `svc`.
@@ -253,12 +362,12 @@ pub(crate) fn compile_headend_value(
 
 /// Compiles a fail-closed drop entry (`TE_L2_FLAG_DROP`) so customer frames on a configured PW
 /// are never passed up to the local host stack while the PW is down or degraded.
-pub(crate) fn compile_drop_value(svc: &L2ServiceConfig, sr_oif: u32) -> TeL2PwV1 {
+pub(crate) fn compile_drop_value(color: u8, sr_oif: u32) -> TeL2PwV1 {
     TeL2PwV1 {
         abi_version: TE_L2_ABI_VERSION,
         flags: TE_L2_FLAG_DROP | TE_L2_FLAG_COUNTERS,
         n_segs: 1,
-        color: svc.color,
+        color,
         hdr_len: 54,
         max_frame: 0,
         oif_ifindex: sr_oif,
@@ -280,9 +389,65 @@ pub(crate) fn rollback_l2_map_entries(map: &mut dyn L2PwMapOps) -> Result<usize,
     Ok(removed)
 }
 
+/// Computes the exact expected key set and VLAN-only AC set (`P1-2` + `P2-16`).
+/// Every VLAN-only AC (has `vlan > 0` services, no port-mode `vlan == 0` service) receives a
+/// fail-closed `(ac_ifidx, 0)` DROP sentinel so untagged/unknown-VLAN frames never enter the host stack.
+fn expected_keys_and_vlan_only_acs<G>(
+    cfg: &AgentConfig,
+    resolve_ifindex: &G,
+) -> (BTreeSet<TeL2PwKeyV1>, BTreeSet<u32>)
+where
+    G: Fn(&str) -> Option<u32>,
+{
+    let mut expected = BTreeSet::new();
+    let mut has_port = BTreeSet::new();
+    let mut has_vlan = BTreeSet::new();
+    for svc in &cfg.l2_services {
+        if let Some(ifidx) = resolve_ifindex(&svc.ac_iface) {
+            expected.insert(TeL2PwKeyV1 {
+                ifindex: ifidx,
+                vlan: svc.vlan,
+                pad: 0,
+            });
+            if svc.vlan == 0 {
+                has_port.insert(ifidx);
+            } else {
+                has_vlan.insert(ifidx);
+            }
+        }
+    }
+    let mut vlan_only = BTreeSet::new();
+    for ifidx in has_vlan {
+        if !has_port.contains(&ifidx) {
+            vlan_only.insert(ifidx);
+            expected.insert(TeL2PwKeyV1 {
+                ifindex: ifidx,
+                vlan: 0,
+                pad: 0,
+            });
+        }
+    }
+    (expected, vlan_only)
+}
+
+/// Context passed into `L2Runtime::sync_services` (avoids wide positional parameter lists).
+pub(crate) struct L2SyncCtx<'a> {
+    pub(crate) cfg: &'a AgentConfig,
+    pub(crate) policies: &'a [PolicyRuntime],
+    pub(crate) flex_snaps: &'a [FlexAlgoStatusSnapshot],
+    pub(crate) flex_min_mtu_by_algo: &'a BTreeMap<u8, u16>,
+    pub(crate) flex_ok_algos: &'a BTreeSet<u8>,
+    pub(crate) mc_enabled_now: bool,
+    pub(crate) nf_frozen: bool,
+    pub(crate) mono_s: u64,
+    pub(crate) filter_parent: Option<(NodeId, u8)>,
+    pub(crate) force_audit: bool,
+}
+
 #[derive(Debug, Clone)]
 struct L2ServiceRuntimeState {
     committed: Option<(TeL2PwKeyV1, TeL2PwV1)>,
+    restart_hold_until_s: u64,
     state: L2PwState,
     reason: &'static str,
     n_segs: u8,
@@ -290,13 +455,14 @@ struct L2ServiceRuntimeState {
     max_frame: u16,
 }
 
-// 1,792 PWs * <= 128 B = <= 224 KiB total (zero per-PW heap Strings; < 50% of 512 KiB budget).
+// 1,792 PWs * <= 128 B = <= 224 KiB total (zero per-PW heap Strings).
 const _: () = assert!(std::mem::size_of::<L2ServiceRuntimeState>() <= 128);
 
 impl Default for L2ServiceRuntimeState {
     fn default() -> Self {
         Self {
             committed: None,
+            restart_hold_until_s: 0,
             state: L2PwState::Down,
             reason: "initializing",
             n_segs: 0,
@@ -306,16 +472,22 @@ impl Default for L2ServiceRuntimeState {
     }
 }
 
-/// Stateful Route C L2 E-Line follower controller maintaining per-PW 2PC state and
-/// constant-cardinality Prometheus counters.
+/// Stateful Route C L2 E-Line follower controller maintaining per-PW 2PC state, hitless restart
+/// hold (`P1-1`), stale-key pruning (`P1-2`), VLAN-only AC DROP sentinels (`P2-16`), compact
+/// cached `/v1/l2` status snapshots (`P2-2`), and constant-cardinality Prometheus counters.
 pub(crate) struct L2Runtime {
     authorized: bool,
     local_dx2_verified: bool,
+    dx2_consecutive_fail_ticks: u8,
     services: Vec<L2ServiceRuntimeState>,
+    vlan_drop_committed: BTreeMap<u32, TeL2PwV1>,
     installs_ok: u64,
     installs_verify_fail: u64,
     installs_reverted: u64,
     dropped_max_frame_total: u64,
+    status_gen: u64,
+    cached_statuses_gen: u64,
+    cached_statuses: Arc<[L2ServiceCompactStatus]>,
 }
 
 impl L2Runtime {
@@ -351,11 +523,16 @@ impl L2Runtime {
         Self {
             authorized,
             local_dx2_verified: false,
+            dx2_consecutive_fail_ticks: 0,
             services,
+            vlan_drop_committed: BTreeMap::new(),
             installs_ok: 0,
             installs_verify_fail: 0,
             installs_reverted: 0,
             dropped_max_frame_total: 0,
+            status_gen: 1,
+            cached_statuses_gen: 0,
+            cached_statuses: Arc::from([]),
         }
     }
 
@@ -365,12 +542,24 @@ impl L2Runtime {
     }
 
     #[inline]
-    pub(crate) fn set_local_dx2_verified(&mut self, verified: bool) {
-        self.local_dx2_verified = verified;
+    pub(crate) fn local_dx2_verified(&self) -> bool {
+        self.local_dx2_verified
     }
 
-    #[inline]
-    pub(crate) fn local_dx2_verified(&self) -> bool {
+    /// Applies a per-AC `End.DX2` sync outcome with debounce (`P1-4`):
+    /// - Keeps `CAP16_END_DX2` active while all present ACs verify (`verified_routes > 0 && failed_routes == 0`).
+    /// - Requires `DX2_CLEAR_DEBOUNCE_TICKS` (3) consecutive failed ticks before clearing once active,
+    ///   preventing a single transient netlink dump error from taking down all PWs.
+    pub(crate) fn record_dx2_sync_outcome(&mut self, outcome: &Dx2SyncOutcome) -> bool {
+        if outcome.present_acs_ready() {
+            self.dx2_consecutive_fail_ticks = 0;
+            self.local_dx2_verified = true;
+        } else if self.local_dx2_verified {
+            self.dx2_consecutive_fail_ticks = self.dx2_consecutive_fail_ticks.saturating_add(1);
+            if self.dx2_consecutive_fail_ticks >= DX2_CLEAR_DEBOUNCE_TICKS {
+                self.local_dx2_verified = false;
+            }
+        }
         self.local_dx2_verified
     }
 
@@ -379,55 +568,163 @@ impl L2Runtime {
         self.dropped_max_frame_total = total;
     }
 
-    /// Runs follower 2PC for all services (or only those matching `filter_parent = Some((egress, color))`,
-    /// used on the S-BFD fast-failover hot path).
-    ///
-    /// Strict ordering: only considers a parent policy path when `p.in_sync && p.sm.active.is_some()`
-    /// and `p.last_desired.is_some()`, guaranteeing follower updates never precede parent commit.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sync_services<F, G>(
+    /// Seeds `committed` from an already-populated pinned `te_l2_pw_map` at startup so `veerd`
+    /// restarts in Apply mode are hitless (`P1-1`), and prunes stale keys belonging to removed or
+    /// reconfigured services (`P1-2`).
+    pub(crate) fn seed_from_pinned_map<G>(
         &mut self,
         cfg: &AgentConfig,
-        policies: &[PolicyRuntime],
-        flex_snaps: &[FlexAlgoStatusSnapshot],
-        flex_min_mtu_by_algo: &BTreeMap<u8, u16>,
-        mc_enabled_now: bool,
-        egress_has_dx2: F,
         resolve_ifindex: G,
+        map: &mut dyn L2PwMapOps,
+        mono_s: u64,
+    ) -> usize
+    where
+        G: Fn(&str) -> Option<u32>,
+    {
+        if !self.authorized {
+            return 0;
+        }
+        let mut seeded = 0usize;
+        for (idx, svc) in cfg.l2_services.iter().enumerate() {
+            let Some(ac_ifidx) = resolve_ifindex(&svc.ac_iface) else {
+                continue;
+            };
+            let key = TeL2PwKeyV1 {
+                ifindex: ac_ifidx,
+                vlan: svc.vlan,
+                pad: 0,
+            };
+            if let Ok(Some(val)) = map.lookup(&key) {
+                if val.abi_version == TE_L2_ABI_VERSION
+                    && (val.flags & TE_L2_FLAG_DROP) == 0
+                    && val.n_segs >= 1
+                    && val.n_segs <= 2
+                {
+                    let st = &mut self.services[idx];
+                    st.committed = Some((key, val));
+                    st.restart_hold_until_s = mono_s.saturating_add(L2_RESTART_HOLD_S);
+                    st.state = L2PwState::Degraded;
+                    st.reason = "restart_hold";
+                    st.n_segs = val.n_segs;
+                    st.hdr_len = val.hdr_len;
+                    st.max_frame = val.max_frame;
+                    seeded += 1;
+                }
+            }
+        }
+        if seeded > 0 {
+            self.status_gen = self.status_gen.wrapping_add(1);
+        }
+        self.prune_stale_map_keys(cfg, &resolve_ifindex, map);
+        seeded
+    }
+
+    /// Invalidates all cached committed entries when the pinned `te_l2_pw_map` inode changes
+    /// (`attach-l2pw.sh` reload) so the next sync immediately repopulates the fresh map (`P1-3`).
+    pub(crate) fn on_map_reloaded(&mut self) {
+        for st in &mut self.services {
+            st.committed = None;
+            st.restart_hold_until_s = 0;
+        }
+        self.vlan_drop_committed.clear();
+        self.status_gen = self.status_gen.wrapping_add(1);
+    }
+
+    /// Deletes any key in `te_l2_pw_map` that does not match a currently configured service
+    /// (or an expected VLAN-only AC `(ifindex, 0)` DROP sentinel) (`P1-2`).
+    pub(crate) fn prune_stale_map_keys<G>(
+        &mut self,
+        cfg: &AgentConfig,
+        resolve_ifindex: &G,
+        map: &mut dyn L2PwMapOps,
+    ) -> usize
+    where
+        G: Fn(&str) -> Option<u32>,
+    {
+        let (expected, _) = expected_keys_and_vlan_only_acs(cfg, resolve_ifindex);
+        let Ok(keys) = map.list_keys() else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for k in keys {
+            if !expected.contains(&k) && map.delete(&k).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Runs follower 2PC for all services (or only those matching `filter_parent`, used on the
+    /// S-BFD fast-failover hot path).
+    ///
+    /// Invariants enforced:
+    /// - Consumes ONLY committed, verified parent paths (`p.in_sync && p.sm.active.is_some()`).
+    /// - Preserves seeded pre-restart carriers during `L2_RESTART_HOLD_S` (`P1-1`).
+    /// - On `force_audit`, reads back FIRST and skips redundant `update` + counter bumps (`P2-1`),
+    ///   prunes stale keys (`P1-2`), and detects detached TCX programs (`P2-3`).
+    /// - Never fails open on DROP verification error (`P2-5`), restores state/sizes on skip (`P2-6`),
+    ///   gates `c=2` on committed path nodes (`P2-7`), respects `nf_frozen` (`P2-8`), requires
+    ///   verified Flex install + route (`P2-9`), and installs VLAN-only `(ac, 0)` DROP sentinels (`P2-16`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_services<F, M, R, G, H>(
+        &mut self,
+        ctx: &L2SyncCtx<'_>,
+        egress_has_dx2: F,
+        node_supports_mc: M,
+        flex_has_route: R,
+        resolve_ifindex: G,
+        ac_has_tcx: H,
         map: Option<&mut dyn L2PwMapOps>,
-        filter_parent: Option<(NodeId, u8)>,
-        force_audit: bool,
     ) where
         F: Fn(NodeId) -> bool,
+        M: Fn(NodeId) -> bool,
+        R: Fn(u8, NodeId) -> bool,
         G: Fn(&str) -> Option<u32>,
+        H: Fn(u32) -> Option<bool>,
     {
         if !self.authorized {
             return;
         }
         let Some(map) = map else {
+            let mut changed = false;
             for st in &mut self.services {
-                st.state = L2PwState::Degraded;
-                st.reason = "l2_pw_map_unavailable";
+                if st.state != L2PwState::Degraded || st.reason != "l2_pw_map_unavailable" {
+                    st.state = L2PwState::Degraded;
+                    st.reason = "l2_pw_map_unavailable";
+                    changed = true;
+                }
+            }
+            if changed {
+                self.status_gen = self.status_gen.wrapping_add(1);
             }
             return;
         };
 
+        let cfg = ctx.cfg;
         let sr_oif = resolve_ifindex(&cfg.sr_dev).unwrap_or(0);
-        let max_containers = if mc_enabled_now { 2u8 } else { 1u8 };
+        let mut any_status_changed = false;
+
+        // P2-3: Cache TCX ingress attachment check once per unique AC during periodic audits.
+        let mut tcx_cache: BTreeMap<u32, bool> = BTreeMap::new();
 
         for (idx, svc) in cfg.l2_services.iter().enumerate() {
-            if let Some((f_eg, f_col)) = filter_parent {
+            if let Some((f_eg, f_col)) = ctx.filter_parent {
                 if svc.egress != f_eg || svc.color != f_col {
                     continue;
                 }
             }
             let st = &mut self.services[idx];
+            let prev_vis = (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed);
+
             let Some(ac_ifidx) = resolve_ifindex(&svc.ac_iface) else {
                 st.state = L2PwState::Down;
                 st.reason = "ac_iface_missing";
                 st.n_segs = 0;
                 st.hdr_len = 0;
                 st.max_frame = 0;
+                if prev_vis != (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed) {
+                    any_status_changed = true;
+                }
                 continue;
             };
             let key = TeL2PwKeyV1 {
@@ -436,13 +733,27 @@ impl L2Runtime {
                 pad: 0,
             };
 
+            let tcx_detached = if ctx.force_audit {
+                let attached = *tcx_cache
+                    .entry(ac_ifidx)
+                    .or_insert_with(|| ac_has_tcx(ac_ifidx).unwrap_or(true));
+                !attached
+            } else {
+                st.state == L2PwState::Degraded && st.reason == "tcx_detached"
+            };
+
             let target: Result<(TeL2PwV1, u8, u16, u16), &'static str> = if sr_oif == 0 {
                 Err("sr_dev_missing")
             } else if !egress_has_dx2(svc.egress) {
                 Err("egress_no_end_dx2")
+            } else if svc.color >= 128
+                && (!ctx.flex_ok_algos.contains(&svc.color)
+                    || !flex_has_route(svc.color, svc.egress))
+            {
+                Err("flex_route_unverified")
             } else {
                 let parent_pair = if svc.color < 128 {
-                    policies
+                    ctx.policies
                         .iter()
                         .find(|p| {
                             p.rule.endpoint == svc.egress
@@ -461,14 +772,21 @@ impl L2Runtime {
                 } else {
                     None
                 };
-                // Distinguish 2-container mesh gate failure from general encode failure.
+                // P2-7: Allow c=2 if either mesh-wide mc_enabled_now holds OR every node on the
+                // committed parent path advertises CAP16_MULTI_CONTAINER (prevents dead unrelated
+                // neighbors from downing a live c=2 PW while the L3 parent keeps forwarding).
+                let path_mc_ok = ctx.mc_enabled_now
+                    || parent_pair.is_some_and(|(path, _)| {
+                        path.hops.iter().all(|&h| node_supports_mc(h))
+                    });
+                let max_containers = if path_mc_ok { 2u8 } else { 1u8 };
                 match plan_l2_service_carrier(
                     cfg,
                     svc,
                     2,
                     parent_pair,
-                    flex_snaps,
-                    flex_min_mtu_by_algo,
+                    ctx.flex_snaps,
+                    ctx.flex_min_mtu_by_algo,
                 ) {
                     Ok(planned) if planned.n_segs > max_containers => Err("mc_not_enabled"),
                     Ok(planned) => compile_headend_value(cfg, svc, &planned, sr_oif).map(|val| {
@@ -478,16 +796,76 @@ impl L2Runtime {
                 }
             };
 
+            // P1-1: Hitless restart hold preserves a valid pre-restart forwarding carrier while
+            // v3 state and parent policies converge, within `L2_RESTART_HOLD_S`.
+            if target.is_err() && st.restart_hold_until_s > 0 && ctx.mono_s < st.restart_hold_until_s
+            {
+                if let Some((ckey, cval)) = st.committed {
+                    if ckey == key && (cval.flags & TE_L2_FLAG_DROP) == 0 {
+                        st.state = L2PwState::Degraded;
+                        st.reason = if tcx_detached { "tcx_detached" } else { "restart_hold" };
+                        st.n_segs = cval.n_segs;
+                        st.hdr_len = cval.hdr_len;
+                        st.max_frame = cval.max_frame;
+                        if prev_vis
+                            != (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed)
+                        {
+                            any_status_changed = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if target.is_ok() || ctx.mono_s >= st.restart_hold_until_s {
+                st.restart_hold_until_s = 0;
+            }
+
             let (desired, is_drop, ok_reason, n_segs, hdr_len, max_frame) = match target {
                 Ok((val, ns, hl, mf)) => (val, false, "active", ns, hl, mf),
-                Err(why) => (compile_drop_value(svc, sr_oif), true, why, 0, 0, 0),
+                Err(why) => (compile_drop_value(svc.color, sr_oif), true, why, 0, 0, 0),
             };
 
-            if !force_audit
-                && st.committed == Some((key, desired))
-                && st.state != L2PwState::Degraded
-            {
-                st.reason = ok_reason;
+            let target_state = if is_drop {
+                L2PwState::Down
+            } else if tcx_detached {
+                L2PwState::Degraded
+            } else {
+                L2PwState::Up
+            };
+            let target_reason = if !is_drop && tcx_detached {
+                "tcx_detached"
+            } else {
+                ok_reason
+            };
+
+            // P2-1 + P2-6: Skip steady-state writes when committed matches desired (on force_audit,
+            // verify-first via lookup and write ONLY on real drift; always restore state/sizes).
+            let already_in_sync = st.committed == Some((key, desired))
+                && (st.state != L2PwState::Degraded
+                    || st.reason == "tcx_detached"
+                    || st.reason == "restart_hold"
+                    || st.reason == "nf_frozen")
+                && (!ctx.force_audit || map.lookup(&key).is_ok_and(|got| got == Some(desired)));
+            if already_in_sync {
+                st.state = target_state;
+                st.reason = target_reason;
+                st.n_segs = n_segs;
+                st.hdr_len = hdr_len;
+                st.max_frame = max_frame;
+                if prev_vis != (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed) {
+                    any_status_changed = true;
+                }
+                continue;
+            }
+
+            // P2-8: While nf_hooks_lwtunnel freezes dataplane writes, skip non-DROP forwarding
+            // mutations while still allowing fail-closed DROP installation.
+            if ctx.nf_frozen && !is_drop {
+                st.state = L2PwState::Degraded;
+                st.reason = "nf_frozen";
+                if prev_vis != (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed) {
+                    any_status_changed = true;
+                }
                 continue;
             }
 
@@ -505,20 +883,28 @@ impl L2Runtime {
                     }
                 }
                 st.committed = Some((key, desired));
-                st.state = if is_drop { L2PwState::Down } else { L2PwState::Up };
-                st.reason = ok_reason;
+                st.state = target_state;
+                st.reason = target_reason;
                 st.n_segs = n_segs;
                 st.hdr_len = hdr_len;
                 st.max_frame = max_frame;
                 self.installs_ok = self.installs_ok.saturating_add(1);
             } else {
-                // Follower 2PC failure: restore previous committed value (same key) or fail-closed DROP.
+                // Follower 2PC failure:
+                // P2-5: When desired IS DROP, fallback MUST also be DROP (never fail open!).
+                // Otherwise restore previous committed valid carrier (same key) or fail-closed DROP.
                 self.installs_verify_fail = self.installs_verify_fail.saturating_add(1);
-                let fallback = match st.committed {
-                    Some((prev_key, prev_val)) if prev_key == key && (prev_val.flags & TE_L2_FLAG_DROP) == 0 => {
-                        prev_val
+                let fallback = if is_drop {
+                    compile_drop_value(svc.color, sr_oif)
+                } else {
+                    match st.committed {
+                        Some((prev_key, prev_val))
+                            if prev_key == key && (prev_val.flags & TE_L2_FLAG_DROP) == 0 =>
+                        {
+                            prev_val
+                        }
+                        _ => compile_drop_value(svc.color, sr_oif),
                     }
-                    _ => compile_drop_value(svc, sr_oif),
                 };
                 let reverted = map
                     .update(&key, &fallback)
@@ -535,6 +921,49 @@ impl L2Runtime {
                     "verify_fail"
                 };
             }
+            if prev_vis != (st.state, st.reason, st.n_segs, st.hdr_len, st.max_frame, st.committed) {
+                any_status_changed = true;
+            }
+        }
+
+        // P2-16 + P1-2: On full syncs (not parent-filtered fast paths), maintain fail-closed
+        // `(ac, 0)` DROP sentinels on VLAN-only ACs and prune stale keys during audits.
+        if ctx.filter_parent.is_none() {
+            let (expected, vlan_only_acs) = expected_keys_and_vlan_only_acs(cfg, &resolve_ifindex);
+            self.vlan_drop_committed
+                .retain(|ac, _| vlan_only_acs.contains(ac));
+            for ac_ifidx in vlan_only_acs {
+                let key = TeL2PwKeyV1 {
+                    ifindex: ac_ifidx,
+                    vlan: 0,
+                    pad: 0,
+                };
+                let drop_val = compile_drop_value(0, sr_oif);
+                let ok_cached = self.vlan_drop_committed.get(&ac_ifidx) == Some(&drop_val)
+                    && (!ctx.force_audit
+                        || map.lookup(&key).is_ok_and(|got| got == Some(drop_val)));
+                if !ok_cached
+                    && map
+                        .update(&key, &drop_val)
+                        .and_then(|()| map.lookup(&key))
+                        .is_ok_and(|got| got == Some(drop_val))
+                {
+                    self.vlan_drop_committed.insert(ac_ifidx, drop_val);
+                }
+            }
+            if ctx.force_audit {
+                if let Ok(keys) = map.list_keys() {
+                    for k in keys {
+                        if !expected.contains(&k) {
+                            let _ = map.delete(&k);
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_status_changed {
+            self.status_gen = self.status_gen.wrapping_add(1);
         }
     }
 
@@ -549,6 +978,8 @@ impl L2Runtime {
         base_caps: u8,
         programmer: &NetnsRouteProgrammer,
         mc_enabled_now: bool,
+        nf_frozen: bool,
+        mono_s: u64,
         map: Option<&mut dyn L2PwMapOps>,
     ) {
         if !self.authorized || committed_pidxs.is_empty() {
@@ -559,6 +990,7 @@ impl L2Runtime {
         };
         let empty_flex: [FlexAlgoStatusSnapshot; 0] = [];
         let empty_mtus: BTreeMap<u8, u16> = BTreeMap::new();
+        let empty_ok_algos: BTreeSet<u8> = BTreeSet::new();
         for &pidx in committed_pidxs {
             let Some(p) = policies.get(pidx) else {
                 continue;
@@ -566,17 +998,26 @@ impl L2Runtime {
             if p.rule.objective == ObjectiveKind::FlexAlgo {
                 continue;
             }
-            self.sync_services(
+            let ctx = L2SyncCtx {
                 cfg,
                 policies,
-                &empty_flex,
-                &empty_mtus,
+                flex_snaps: &empty_flex,
+                flex_min_mtu_by_algo: &empty_mtus,
+                flex_ok_algos: &empty_ok_algos,
                 mc_enabled_now,
+                nf_frozen,
+                mono_s,
+                filter_parent: Some((p.rule.endpoint, p.rule.color.0)),
+                force_audit: false,
+            };
+            self.sync_services(
+                &ctx,
                 |eg| identity_rt.node_supports_caps16(eg, base_caps, CAP16_END_DX2),
+                |n| identity_rt.node_supports_caps16(n, base_caps, CAP16_MULTI_CONTAINER),
+                |_, _| false,
                 |name| programmer.ifindex(name).ok(),
+                |_| None,
                 Some(&mut *map),
-                Some((p.rule.endpoint, p.rule.color.0)),
-                false,
             );
         }
     }
@@ -603,37 +1044,41 @@ impl L2Runtime {
         }
     }
 
-    pub(crate) fn status_snapshots(&self, cfg: &AgentConfig) -> Vec<L2ServiceStatusSnapshot> {
-        cfg.l2_services
+    /// Returns a cached compact `Arc<[L2ServiceCompactStatus]>` rebuilt ONLY when `status_gen`
+    /// changed (zero per-tick allocations; total L2 control-plane heap stays < 512 KiB at 1,792 PWs, `P2-2`).
+    pub(crate) fn compact_statuses(&mut self) -> Arc<[L2ServiceCompactStatus]> {
+        if self.cached_statuses_gen == self.status_gen && self.cached_statuses.len() == self.services.len() {
+            return Arc::clone(&self.cached_statuses);
+        }
+        let rebuilt: Arc<[L2ServiceCompactStatus]> = self
+            .services
             .iter()
-            .zip(self.services.iter())
-            .map(|(svc, st)| {
-                let segs = match st.committed {
-                    Some((_, v)) if (v.flags & TE_L2_FLAG_DROP) == 0 => {
-                        let n = (v.n_segs as usize).min(v.segs.len());
-                        (0..n).map(|i| Ipv6Addr::from(v.segs[i]).to_string()).collect()
+            .map(|st| {
+                let mut segs = [Ipv6Addr::UNSPECIFIED; 2];
+                let mut n_segs = 0u8;
+                if let Some((_, v)) = st.committed {
+                    if (v.flags & TE_L2_FLAG_DROP) == 0 {
+                        let n = (v.n_segs as usize).min(2);
+                        n_segs = n as u8;
+                        for (i, dst) in segs.iter_mut().enumerate().take(n) {
+                            *dst = Ipv6Addr::from(v.segs[i]);
+                        }
                     }
-                    _ => Vec::new(),
-                };
-                L2ServiceStatusSnapshot {
-                    name: svc.name.clone(),
-                    egress: svc.egress.get(),
-                    color: svc.color,
-                    ac_iface: svc.ac_iface.clone(),
-                    vlan: svc.vlan,
-                    vlan_strip: svc.vlan_strip,
-                    local_dx2_func: format!("0x{:04x}", svc.local_dx2_func),
-                    remote_dx2_func: format!("0x{:04x}", svc.remote_dx2_func),
-                    state: st.state.as_str().to_string(),
-                    reason: st.reason.to_string(),
-                    n_segs: st.n_segs,
+                }
+                L2ServiceCompactStatus {
+                    state: st.state.as_str(),
+                    reason: st.reason,
+                    n_segs,
                     hdr_len: st.hdr_len,
                     max_frame: st.max_frame,
                     segs,
-                    dx2_sid: format_local_dx2_sid(cfg, svc),
                 }
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .into();
+        self.cached_statuses = Arc::clone(&rebuilt);
+        self.cached_statuses_gen = self.status_gen;
+        rebuilt
     }
 }
 
@@ -641,7 +1086,7 @@ impl L2Runtime {
 mod tests {
     use super::*;
     use crate::dataplane_sync::{compile_policy_route, compute_orphan_plan, BootDataplaneSnapshot};
-    use std::collections::BTreeSet;
+    use crate::planner::{build_l2_static_meta, L2ServiceStaticMeta};
     use veer_common::{parse_ipv4_cidr, AbstractPath};
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
     use veer_dataplane::{create_backend, BackendContext, ObservedV6Route, RouteKey};
@@ -652,6 +1097,7 @@ mod tests {
         entries: BTreeMap<TeL2PwKeyV1, TeL2PwV1>,
         corrupt_next_lookup: bool,
         fail_next_update: bool,
+        update_calls: usize,
     }
 
     impl L2PwMapOps for MockL2Map {
@@ -666,6 +1112,7 @@ mod tests {
         }
 
         fn update(&mut self, key: &TeL2PwKeyV1, val: &TeL2PwV1) -> Result<(), String> {
+            self.update_calls += 1;
             if self.fail_next_update {
                 self.fail_next_update = false;
                 return Err("injected ENOSPC".to_string());
@@ -854,6 +1301,21 @@ remote_dx2_func = 0xF803
         }]
     }
 
+    fn ok_flex_128() -> BTreeSet<u8> {
+        let mut s = BTreeSet::new();
+        s.insert(128);
+        s
+    }
+
+    fn std_resolve(n: &str) -> Option<u32> {
+        match n {
+            "sr0" => Some(5u32),
+            "ac0" => Some(10u32),
+            "ac1" => Some(11u32),
+            _ => None,
+        }
+    }
+
     #[test]
     fn l2_pw_value_matches_policy_carriers() {
         let cfg = mk_l2_cfg();
@@ -861,27 +1323,24 @@ remote_dx2_func = 0xF803
         let mut map = MockL2Map::default();
         let mut flex_mtus = BTreeMap::new();
         flex_mtus.insert(128u8, 1400u16);
-        let resolve = |n: &str| match n {
-            "sr0" => Some(5u32),
-            "ac0" => Some(10u32),
-            "ac1" => Some(11u32),
-            _ => None,
-        };
+        let ok_flex = ok_flex_128();
+        let flex_snaps = mk_flex_snap(true);
 
         // 1. Single-container path [1, 2, 7] (2 hops -> c=1, hdr_len=54, max_frame=1420-40=1380)
         let pols_c1 = vec![mk_policy_rt(&cfg, &[1, 2, 7], 1420, true)];
-        rt.sync_services(
-            &cfg,
-            &pols_c1,
-            &mk_flex_snap(true),
-            &flex_mtus,
-            true,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx1 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &pols_c1,
+            flex_snaps: &flex_snaps,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: true,
+            nf_frozen: false,
+            mono_s: 100,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx1, |_| true, |_| true, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
         let v_a = map.entries[&TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 }];
         assert_eq!(v_a.abi_version, TE_L2_ABI_VERSION);
         assert_eq!(v_a.n_segs, 1);
@@ -905,19 +1364,22 @@ remote_dx2_func = 0xF803
         assert_eq!(Ipv6Addr::from(v_flex.segs[0]), "fd7e:7e80:7:f803::".parse::<Ipv6Addr>().unwrap());
 
         // 2. Two-container 6-hop path [1, 2, 3, 4, 5, 6, 7] (c=2, hdr_len=78, max_frame=1420-64=1356)
+        // Gate W4 P2-7: Even with mc_enabled_now=false (unrelated neighbor expired), path-level MC
+        // capability on hops [1..7] keeps the c=2 PW forwarding alongside its committed L3 parent!
         let pols_c2 = vec![mk_policy_rt(&cfg, &[1, 2, 3, 4, 5, 6, 7], 1420, true)];
-        rt.sync_services(
-            &cfg,
-            &pols_c2,
-            &mk_flex_snap(true),
-            &flex_mtus,
-            true,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx2 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &pols_c2,
+            flex_snaps: &flex_snaps,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 101,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx2, |_| true, |_| true, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
         let v_c2 = map.entries[&TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 }];
         assert_eq!(v_c2.n_segs, 2);
         assert_eq!(v_c2.hdr_len, 78);
@@ -932,27 +1394,26 @@ remote_dx2_func = 0xF803
         let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
         let mut map = MockL2Map::default();
         let flex_mtus = BTreeMap::new();
-        let resolve = |n: &str| match n {
-            "sr0" => Some(5u32),
-            "ac0" => Some(10u32),
-            "ac1" => Some(11u32),
-            _ => None,
-        };
+        let empty_ok = BTreeSet::new();
+        let ok_flex = ok_flex_128();
+        let flex_down = mk_flex_snap(false);
+        let flex_up = mk_flex_snap(true);
 
-        // Parent policy is NOT in_sync yet (parent 2PC uncommitted) -> follower MUST install DROP, never forward!
+        // Parent policy is NOT in_sync yet (parent 2PC uncommitted) -> follower MUST install DROP!
         let uncommitted = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
-        rt.sync_services(
-            &cfg,
-            &uncommitted,
-            &mk_flex_snap(false),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx0 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &uncommitted,
+            flex_snaps: &flex_down,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &empty_ok,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 10,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx0, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
         let k0 = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
         assert_ne!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
         assert_eq!(rt.metrics().state_up, 0);
@@ -960,38 +1421,40 @@ remote_dx2_func = 0xF803
 
         // Once parent commits (in_sync = true), follower installs forwarding carrier.
         let committed = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
-        rt.sync_services(
-            &cfg,
-            &committed,
-            &mk_flex_snap(false),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx1 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &committed,
+            flex_snaps: &flex_down,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &empty_ok,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 11,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx1, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
         assert_eq!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
         assert_eq!(Ipv6Addr::from(map.entries[&k0].segs[0]), "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(rt.metrics().state_up, 2); // eline-a + eline-vlan
-        assert_eq!(rt.metrics().state_down, 1); // eline-flex still not ready
+        assert_eq!(rt.metrics().state_up, 2);
+        assert_eq!(rt.metrics().state_down, 1);
 
         // If egress drops CAP16_END_DX2 bit 6 -> state becomes down with egress_no_end_dx2 and DROP installed!
-        rt.sync_services(
-            &cfg,
-            &committed,
-            &mk_flex_snap(true),
-            &flex_mtus,
-            false,
-            |_| false,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx2 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &committed,
+            flex_snaps: &flex_up,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 12,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx2, |_| false, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
         assert_ne!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
-        let snaps = rt.status_snapshots(&cfg);
+        let snaps = rt.compact_statuses();
         assert_eq!(snaps[0].state, "down");
         assert_eq!(snaps[0].reason, "egress_no_end_dx2");
     }
@@ -1002,70 +1465,311 @@ remote_dx2_func = 0xF803
         let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
         let mut map = MockL2Map::default();
         let flex_mtus = BTreeMap::new();
-        let resolve = |n: &str| match n {
-            "sr0" => Some(5u32),
-            "ac0" => Some(10u32),
-            "ac1" => Some(11u32),
-            _ => None,
-        };
+        let empty_ok = BTreeSet::new();
+        let flex_down = mk_flex_snap(false);
+
         // Initial clean commit on path [1, 7].
         let p1 = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
-        rt.sync_services(
-            &cfg,
-            &p1,
-            &mk_flex_snap(false),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            Some((NodeId::new(7).unwrap(), 10)),
-            false,
-        );
+        let ctx1 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &p1,
+            flex_snaps: &flex_down,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &empty_ok,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 10,
+            filter_parent: Some((NodeId::new(7).unwrap(), 10)),
+            force_audit: false,
+        };
+        rt.sync_services(&ctx1, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
         let k0 = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
         let prev_val = map.entries[&k0];
         assert_eq!(rt.metrics().installs_ok, 2);
 
-        // Switch parent to [1, 2, 7] while injecting a read-back corruption on the map ->
-        // first verify fails, then revert restores prev_val cleanly (turn off corruption for revert verify).
+        // Update failure on forwarding change -> restores prev_val cleanly.
         let p2 = vec![mk_policy_rt(&cfg, &[1, 2, 7], 1420, true)];
-        // Inject an update failure on the first write so revert path executes and verifies cleanly.
+        let ctx2 = L2SyncCtx {
+            cfg: &cfg,
+            policies: &p2,
+            flex_snaps: &flex_down,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &empty_ok,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 11,
+            filter_parent: Some((NodeId::new(7).unwrap(), 10)),
+            force_audit: false,
+        };
         map.fail_next_update = true;
-        rt.sync_services(
-            &cfg,
-            &p2,
-            &mk_flex_snap(false),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            Some((NodeId::new(7).unwrap(), 10)),
-            false,
-        );
+        rt.sync_services(&ctx2, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
         assert_eq!(map.entries[&k0], prev_val, "previous valid carrier must be restored");
         let m = rt.metrics();
         assert_eq!(m.installs_verify_fail, 1);
         assert_eq!(m.installs_reverted, 1);
-        assert_eq!(rt.status_snapshots(&cfg)[0].state, "degraded");
-        assert_eq!(rt.status_snapshots(&cfg)[0].reason, "verify_fail_reverted");
+        assert_eq!(rt.compact_statuses()[0].state, "degraded");
+        assert_eq!(rt.compact_statuses()[0].reason, "verify_fail_reverted");
 
-        // Also test readback mismatch (lookup returns corrupted value) -> fails verify & marks degraded.
-        map.corrupt_next_lookup = true;
-        rt.sync_services(
-            &cfg,
-            &p2,
-            &mk_flex_snap(false),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            Some((NodeId::new(7).unwrap(), 10)),
-            false,
+        // Gate W4 P2-5: When desired IS DROP and first update fails, fallback MUST install DROP (never fail open!).
+        map.fail_next_update = true;
+        rt.sync_services(&ctx2, |_| false, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        assert_ne!(
+            map.entries[&k0].flags & TE_L2_FLAG_DROP,
+            0,
+            "DROP verify failure must never fail open to previous carrier"
         );
-        assert!(rt.metrics().installs_verify_fail >= 2);
-        assert_eq!(rt.status_snapshots(&cfg)[0].state, "degraded");
+
+        // Readback mismatch -> fails verify & marks degraded.
+        map.corrupt_next_lookup = true;
+        rt.sync_services(&ctx2, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        assert!(rt.metrics().installs_verify_fail >= 3);
+        assert_eq!(rt.compact_statuses()[0].state, "degraded");
+    }
+
+    #[test]
+    fn gate_w4_restart_hold_stale_prune_reload_audit_and_vlan_only_drop() {
+        // Test P1-1 (hitless restart hold), P1-2 (stale key prune), P1-3 (map reload),
+        // P2-1 (verify-first audit zero writes), P2-6 (AC bounce state restore),
+        // P2-8 (nf_frozen), P2-9 (Flex route verification), P2-16 (VLAN-only (ac, 0) DROP).
+        let raw = r#"
+execution_mode = "apply"
+l2_write_enabled = true
+default_backend = "srv6-usid"
+route_proto = 199
+sr_dev = "sr0"
+usid_prefix = "fd7e:7e00"
+usid_max_containers = 2
+
+[identity]
+mode = "enforce"
+mesh_admin_pk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+
+[probe]
+node_id = 1
+node_name = "pe1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 7
+peer_name = "pe7"
+iface = "wg-pe7"
+local_addr = "10.98.17.1"
+remote_addr = "10.98.17.2"
+remote_addr6 = "fd7e:7e01:17::2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1601
+route_proto = 201
+min_link_mtu = 1400
+
+[[policies]]
+name = "to-pe7-c10"
+endpoint = 7
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.7.0/24"
+table_id = 1010
+
+[[l2_services]]
+name = "eline-vlan-only"
+egress = 7
+color = 10
+ac_iface = "ac0"
+vlan = 100
+vlan_strip = false
+local_dx2_func = 0xF801
+remote_dx2_func = 0xF801
+
+[[l2_services]]
+name = "eline-flex"
+egress = 7
+color = 128
+ac_iface = "ac1"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xF802
+remote_dx2_func = 0xF802
+"#;
+        let cfg = AgentConfig::from_toml_str(raw).unwrap();
+        let mut map = MockL2Map::default();
+        let k_v100 = TeL2PwKeyV1 { ifindex: 10, vlan: 100, pad: 0 };
+        let k_stale = TeL2PwKeyV1 { ifindex: 99, vlan: 42, pad: 0 };
+        let existing_fwd = TeL2PwV1 {
+            abi_version: TE_L2_ABI_VERSION,
+            flags: TE_L2_FLAG_COUNTERS,
+            n_segs: 1,
+            color: 10,
+            hdr_len: 54,
+            max_frame: 1380,
+            oif_ifindex: 5,
+            src6: "fd7e:7e00:1::1".parse::<Ipv6Addr>().unwrap().octets(),
+            segs: ["fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
+        };
+        map.entries.insert(k_v100, existing_fwd);
+        map.entries.insert(k_stale, existing_fwd);
+
+        // P1-1 + P1-2: Startup seed preserves k_v100 under restart_hold and deletes k_stale.
+        let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+        assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 1);
+        assert!(!map.entries.contains_key(&k_stale), "stale key must be pruned at startup");
+
+        let uncommitted = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
+        let flex_up = mk_flex_snap(true);
+        let mut flex_mtus = BTreeMap::new();
+        flex_mtus.insert(128, 1400);
+        let empty_ok = BTreeSet::new();
+        let ok_flex = ok_flex_128();
+
+        // Within restart hold window (t=105 < 115): k_v100 MUST stay forwarding, NOT overwritten with DROP!
+        let ctx_hold = L2SyncCtx {
+            cfg: &cfg,
+            policies: &uncommitted,
+            flex_snaps: &flex_up,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &empty_ok,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 105,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx_hold, |_| false, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(map.entries[&k_v100], existing_fwd, "restart_hold must preserve live forwarding entry");
+        assert_eq!(rt.compact_statuses()[0].reason, "restart_hold");
+        // P2-16: VLAN-only AC ac0 (ifindex 10) must have fail-closed DROP sentinel at (10, 0).
+        let k_ac0_untagged = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        assert_ne!(map.entries[&k_ac0_untagged].flags & TE_L2_FLAG_DROP, 0);
+
+        // P2-9: Even with egress CAP16_END_DX2=true, Flex PW must stay down when flex_ok_algos
+        // lacks 128 or flex_has_route is false!
+        rt.sync_services(&ctx_hold, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(rt.compact_statuses()[1].reason, "flex_route_unverified");
+
+        // Parent converges + Flex verifies -> both UP; P2-1 steady force_audit does ZERO updates!
+        let committed = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
+        let ctx_up = L2SyncCtx {
+            cfg: &cfg,
+            policies: &committed,
+            flex_snaps: &flex_up,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 106,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx_up, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(rt.metrics().state_up, 2);
+        let calls_before_audit = map.update_calls;
+        let ok_before_audit = rt.metrics().installs_ok;
+        let ctx_audit = L2SyncCtx { force_audit: true, mono_s: 116, ..ctx_up };
+        rt.sync_services(&ctx_audit, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(map.update_calls, calls_before_audit, "verify-first audit must do 0 BPF writes when clean");
+        assert_eq!(rt.metrics().installs_ok, ok_before_audit, "steady audit must not inflate installs_ok");
+
+        // P2-3: Detached TCX on ac0 during audit marks service degraded/tcx_detached.
+        rt.sync_services(&ctx_audit, |_| true, |_| false, |_, _| true, std_resolve, |ifidx| Some(ifidx != 10), Some(&mut map));
+        assert_eq!(rt.compact_statuses()[0].state, "degraded");
+        assert_eq!(rt.compact_statuses()[0].reason, "tcx_detached");
+        assert_eq!(rt.compact_statuses()[1].state, "up");
+
+        // P2-6: Brief AC disappearance + return with same ifindex restores Up and max_frame immediately.
+        let ctx_miss = L2SyncCtx { force_audit: false, mono_s: 117, ..ctx_up };
+        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, |n| if n == "ac0" { None } else { std_resolve(n) }, |_| Some(true), Some(&mut map));
+        assert_eq!(rt.compact_statuses()[0].state, "down");
+        assert_eq!(rt.compact_statuses()[0].max_frame, 0);
+        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(rt.compact_statuses()[0].state, "up");
+        assert_eq!(rt.compact_statuses()[0].max_frame, 1380);
+
+        // P1-3: Reloading the map clears committed and repopulates the empty map on the very next sync!
+        map.entries.clear();
+        rt.on_map_reloaded();
+        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert!(map.entries.contains_key(&k_v100));
+        assert!(map.entries.contains_key(&k_ac0_untagged));
+
+        // P2-8: nf_frozen blocks forwarding updates (path change), while still allowing DROP!
+        let p_new = vec![mk_policy_rt(&cfg, &[1, 2, 7], 1420, true)];
+        let ctx_frozen = L2SyncCtx {
+            cfg: &cfg,
+            policies: &p_new,
+            flex_snaps: &flex_up,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: false,
+            nf_frozen: true,
+            mono_s: 120,
+            filter_parent: None,
+            force_audit: false,
+        };
+        let before_frozen = map.entries[&k_v100];
+        rt.sync_services(&ctx_frozen, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert_eq!(map.entries[&k_v100], before_frozen, "nf_frozen must block forwarding change");
+        assert_eq!(rt.compact_statuses()[0].reason, "nf_frozen");
+        rt.sync_services(&ctx_frozen, |_| false, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        assert_ne!(map.entries[&k_v100].flags & TE_L2_FLAG_DROP, 0, "nf_frozen must still allow fail-closed DROP");
+    }
+
+    #[test]
+    fn gate_w4_p1_4_dx2_per_ac_isolation_and_debounce() {
+        let cfg = mk_l2_cfg();
+        // ac1 missing does NOT abort ac0 DX2 routes!
+        let (routes, missing) = build_local_dx2_routes_partial(&cfg, |name| match name {
+            "ac0" => Ok(10),
+            other => Err(format!("missing {other}")),
+        })
+        .unwrap();
+        assert_eq!(routes.len(), 2); // eline-a + eline-vlan on ac0
+        assert!(missing.contains("ac1"));
+
+        let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+        let ok = Dx2SyncOutcome {
+            verified_routes: 2,
+            installed_routes: 2,
+            failed_routes: 0,
+            missing_acs: missing,
+        };
+        assert!(rt.record_dx2_sync_outcome(&ok), "present ACs verified -> CAP16_END_DX2 ready");
+
+        let glitch = Dx2SyncOutcome {
+            verified_routes: 1,
+            installed_routes: 0,
+            failed_routes: 1,
+            missing_acs: BTreeSet::new(),
+        };
+        // Debounce: 1 or 2 transient failures keep CAP16_END_DX2 up; 3rd clears it.
+        assert!(rt.record_dx2_sync_outcome(&glitch));
+        assert!(rt.record_dx2_sync_outcome(&glitch));
+        assert!(!rt.record_dx2_sync_outcome(&glitch));
+    }
+
+    #[test]
+    fn gate_w4_p2_2_l2_1792_pw_total_heap_under_512kib() {
+        let n = 1_792usize;
+        let rt_bytes = n * std::mem::size_of::<L2ServiceRuntimeState>();
+        let compact_bytes = n * std::mem::size_of::<L2ServiceCompactStatus>();
+        // Typical static meta: struct + ~16 B service name + ~8 B AC iface name.
+        let static_bytes = n * (std::mem::size_of::<L2ServiceStaticMeta>() + 24);
+        let total = rt_bytes + compact_bytes + static_bytes;
+        assert!(
+            total <= 512 * 1024,
+            "1,792 PW total L2 control-plane heap {total} B exceeds 512 KiB budget (rt={rt_bytes}, compact={compact_bytes}, static={static_bytes})"
+        );
+        // Verify build_l2_static_meta works cleanly and matches expected fields.
+        let cfg = mk_l2_cfg();
+        let meta = build_l2_static_meta(&cfg);
+        assert_eq!(meta.len(), 3);
+        assert_eq!(&*meta[0].name, "eline-a");
     }
 
     #[test]
@@ -1079,15 +1783,15 @@ remote_dx2_func = 0xF803
         // 3 services in main table 254 + 1 Flex service in table 1601 = 4 local DX2 keys.
         assert_eq!(spec.v6_local_sids.len(), 4);
 
-        let routes = build_local_dx2_routes(&cfg, |name| match name {
+        let (routes, missing) = build_local_dx2_routes_partial(&cfg, |name| match name {
             "ac0" => Ok(10),
             "ac1" => Ok(11),
             other => Err(format!("missing {other}")),
         })
         .unwrap();
+        assert!(missing.is_empty());
         assert_eq!(routes.len(), 4);
 
-        // Simulate boot snapshot containing all 4 DX2 routes plus 1 stale orphan route.
         let mut v6_main_routes = BTreeMap::new();
         for r in &routes {
             let k = RouteKeyV6 {
@@ -1147,7 +1851,6 @@ remote_dx2_func = 0xF803
             nexthops: Vec::new(),
         };
         let orphan = compute_orphan_plan(&snap, &spec);
-        // None of the 4 registered DX2 routes may be reaped; only the stale 0xF8FF route is reaped.
         assert_eq!(orphan.v6_routes.len(), 1);
         assert_eq!(orphan.v6_routes[0].1, stale_key);
     }
@@ -1158,32 +1861,29 @@ remote_dx2_func = 0xF803
         let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
         let mut map = MockL2Map::default();
         let flex_mtus = BTreeMap::new();
-        let resolve = |n: &str| match n {
-            "sr0" => Some(5u32),
-            "ac0" => Some(10u32),
-            "ac1" => Some(11u32),
-            _ => None,
-        };
+        let ok_flex = ok_flex_128();
+        let flex_up = mk_flex_snap(true);
         let pols = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
-        rt.sync_services(
-            &cfg,
-            &pols,
-            &mk_flex_snap(true),
-            &flex_mtus,
-            false,
-            |_| true,
-            resolve,
-            Some(&mut map),
-            None,
-            false,
-        );
+        let ctx = L2SyncCtx {
+            cfg: &cfg,
+            policies: &pols,
+            flex_snaps: &flex_up,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_flex,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 10,
+            filter_parent: None,
+            force_audit: false,
+        };
+        rt.sync_services(&ctx, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
         assert_eq!(map.entries.len(), 3);
         let removed = rollback_l2_map_entries(&mut map).unwrap();
         assert_eq!(removed, 3);
         assert!(map.entries.is_empty());
 
-        // Verify all DX2 routes use cfg.route_proto so rollback_protos(&[cfg.route_proto, ...]) removes them all.
-        let routes = build_local_dx2_routes(&cfg, |_| Ok(10)).unwrap();
+        let (routes, missing) = build_local_dx2_routes_partial(&cfg, |_| Ok(10)).unwrap();
+        assert!(missing.is_empty());
         assert!(!routes.is_empty());
         assert!(routes.iter().all(|r| r.proto == cfg.route_proto));
         let mut desired_tables = BTreeSet::new();

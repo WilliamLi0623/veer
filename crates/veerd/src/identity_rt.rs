@@ -577,15 +577,25 @@ impl IdentityRuntime {
         c
     }
 
-    /// Returns `true` iff active wire epoch is `V3` and `node` advertises all bits in `cap_mask`
-    /// in live `StructureDb` (or locally if `node == self.my_id`).
+    /// Returns `true` iff active wire epoch is `V3` and `node` ITSELF advertises all bits in
+    /// `cap_mask` in live `StructureDb` (or locally if `node == self.my_id`).
+    /// Does NOT require the local node to advertise `cap_mask` when querying a remote peer
+    /// (Gate W4 P1-4 / P2-13: Simulate mode and local DX2 loss never mask remote `CAP16_END_DX2`).
     pub(crate) fn node_supports_caps16(
         &self,
         node: NodeId,
         base_caps: u8,
         cap_mask: u16,
     ) -> bool {
-        self.all_nodes_support_caps16(&[node], base_caps, cap_mask)
+        if self.active_epoch() != ActiveWireEpoch::V3 {
+            return false;
+        }
+        if node == self.my_id {
+            return (self.local_caps16(base_caps) & cap_mask) == cap_mask;
+        }
+        self.structure_db
+            .get(node)
+            .is_some_and(|st| (st.packet.caps16 & cap_mask) == cap_mask)
     }
 
     /// Returns `true` iff active wire epoch is `V3` and every node in `nodes` (including local)
@@ -2945,5 +2955,33 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         // 2c. All gates hold (v3 ready + verified kernel + local DX2 verified) -> bit 6 SET!
         rt.set_local_end_dx2_ready(true);
         assert_ne!(rt.local_caps16(0) & CAP16_END_DX2, 0);
+
+        // 2d. Gate W4 P1-4 / P2-13: Querying remote peer's CAP16_END_DX2 does NOT require local bit 6
+        // (e.g. Simulate mode or local AC outage still accurately sees remote egress readiness).
+        rt.epoch_ctl = WireEpochController::new(1);
+        let _ = rt.epoch_ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, 1);
+        let _ = rt.epoch_ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, 2);
+        assert_eq!(rt.active_epoch(), ActiveWireEpoch::V3);
+        let n7 = NodeId::new(7).unwrap();
+        rt.set_local_end_dx2_ready(false);
+        rt.structure_db.accept(
+            StructureLsaPacket {
+                origin: n7,
+                ttl: 8,
+                boot_epoch: 100,
+                seq: 1,
+                caps16: CAP16_V3 | CAP16_END_DX2,
+                attr_gen16: 1,
+                refresh_hint_30s: 0,
+                entries: Vec::new(),
+            },
+            Vec::new(),
+            1_000_000_000,
+        );
+        assert!(
+            rt.node_supports_caps16(n7, 0, CAP16_END_DX2),
+            "remote CAP16_END_DX2 must not depend on local node's own bit 6"
+        );
+        assert!(!rt.node_supports_caps16(n1, 0, CAP16_END_DX2));
     }
 }

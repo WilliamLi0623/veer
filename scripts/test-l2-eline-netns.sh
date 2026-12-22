@@ -499,6 +499,9 @@ wait_ce_ping() {
 }
 wait_ce_ping 198.51.100.2 "c=1 port-mode"
 wait_ce_ping 198.51.101.2 "Flex-Algo 128 VLAN 100"
+# Gate W4 P1-6: Full-size 802.1Q VLAN 100 DF ping at CE1.100 IP MTU 1400 (1372 + 28 IP/ICMP = 1400 B;
+# tagged Eth frame = 1418 B -> End.DX2 checks 1418 - 14 = 1404 <= AC MTU 1420).
+ip netns exec srv6-lab-l2-ce1 ping -c 3 -i 0.2 -M do -s 1372 -W 2 198.51.101.2 >/dev/null
 ip netns exec srv6-lab-l2-ce2 python3 - <<'PY' &
 import socket
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -519,7 +522,29 @@ c = socket.socket(); c.settimeout(8); c.connect(("198.51.100.2", 18090))
 c.sendall(b"L" * 131072); c.shutdown(socket.SHUT_WR); c.close()
 PY
 wait "$TCP_PID"
-echo "  PASS [L2-1]: c=1 port-mode E-Line (ARP+ICMP+128KiB TCP) and Flex-Algo 128 VLAN 100 E-Line forwarding cleanly"
+echo "  PASS [L2-1]: c=1 port-mode E-Line (ARP+ICMP+128KiB TCP) and Flex-Algo 128 VLAN 100 (incl. full-size 1400 B DF VLAN ping) forwarding cleanly"
+
+# 7b. Gate W4 P1-1: Verify Apply-mode veerd restart on PE1 is hitless (seed_from_pinned_map + restart_hold)
+echo "=== [L2-1b] Verifying hitless Apply-mode veerd restart on PE1 ==="
+ip netns exec srv6-lab-l2-ce1 ping -c 15 -i 0.2 -W 1 198.51.100.2 > "${WORK_DIR}/restart-ping.txt" 2>&1 &
+RPING_PID=$!
+sleep 0.5
+kill "${PIDS[0]}" 2>/dev/null || true
+wait "${PIDS[0]}" 2>/dev/null || true
+"$VEERD_BIN" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1-restart.log" 2>&1 &
+PIDS[0]="$!"
+wait "$RPING_PID"
+python3 - "${WORK_DIR}/restart-ping.txt" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r"(\d+)\s+packets transmitted,\s+(\d+)\s+received", txt)
+assert m, f"unexpected ping output:\n{txt}"
+tx, rx = int(m.group(1)), int(m.group(2))
+assert rx == tx, f"Apply-mode veerd restart dropped L2 frames ({rx}/{tx}):\n{txt}"
+print(f"  PASS [L2-1b]: Apply-mode veerd restart hitless ({rx}/{tx} ICMP frames received, 0 dropped)")
+PY
+wait_l2_up 19681 2 25
+wait_sbfd_armed 19681 25
 
 # 8. Test max_frame drop counter (`te_l2_pw_dropped_max_frame_total`)
 echo "=== [L2-2] Verifying in-program max_frame drop counter ==="
