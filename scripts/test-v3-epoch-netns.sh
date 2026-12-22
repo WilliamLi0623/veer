@@ -7,6 +7,7 @@
 #   2. Phase 1: With all 4 nodes running for 12 s (> 9 s hold), asserts n1 & n2 remain on v2.
 #   3. Phase 2: Stops n3 & n4; asserts n1 & n2 upgrade to veer/v3 after expiry + 9 s hold,
 #               and exchange Ed25519/X25519 verified frames (ok > 0, bad_sig = 0).
+#      Phase 2c: restarts n1; asserts it rejoins on v3 at once and n2 never leaves v3.
 #   4. Phase 3: Restarts v0.5-compatible n3; asserts n1 & n2 revert TX to v2 within 1 refresh.
 #   5. Cleans up all netns and verifies byte-for-byte zero root-netns contamination.
 set -euo pipefail
@@ -234,7 +235,7 @@ PIDS=("$PID1" "$PID2" "$PID3" "$PID4")
 
 metric_val() {
   local port="$1" pat="$2"
-  curl -sf "http://127.0.0.1:${port}/metrics" | awk -v p="$pat" '$1 == p {print $2; exit}'
+  curl -sf "http://127.0.0.1:${port}/metrics" | awk -v p="$pat" '$1 == p && !n++ {print $2}'
 }
 
 echo "=== [Phase 1] Mixed fleet (2 x v0.6 + 2 x v0.5): waiting 12 s (> 9 s hold) ==="
@@ -287,6 +288,7 @@ for port in 19301 19302; do
   echo "  Phase 2b upgrade port=${port}: reg_gen=${rgen} reloads_ok=${rok}"
   [[ "${rgen:-0}" == "2" && "${rok:-0}" == "1" ]] || { echo "FAIL Phase 2b SIGHUP upgrade on port ${port}" >&2; exit 1; }
 done
+cp "${TMP_DIR}/registry.toml" "${TMP_DIR}/registry.gen2.toml"
 cp "${TMP_DIR}/registry.gen1.toml" "${TMP_DIR}/registry.toml"
 kill -HUP "$PID1" "$PID2"
 sleep 2
@@ -296,6 +298,35 @@ for port in 19301 19302; do
   echo "  Phase 2b rollback port=${port}: reg_gen=${rgen} rollback_rejected=${rrb}"
   [[ "${rgen:-0}" == "2" && "${rrb:-0}" == "1" ]] || { echo "FAIL Phase 2b rollback guard on port ${port}" >&2; exit 1; }
 done
+
+echo "=== [Phase 2c] Restarting n1 inside the v3 fleet: it must join v3 without the 9 s hold ==="
+cp "${TMP_DIR}/registry.gen2.toml" "${TMP_DIR}/registry.toml"
+kill "$PID1"
+# start_node runs in a subshell, so `wait` cannot see the process; the old one must be gone before
+# its metrics port is polled again.
+for _ in $(seq 1 50); do
+  kill -0 "$PID1" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$PID1" 2>/dev/null; then echo "FAIL Phase 2c: old n1 did not stop" >&2; exit 1; fi
+PID1="$(start_node 1)"
+PIDS=("$PID1" "$PID2")
+rejoined=0
+for _ in $(seq 1 12); do
+  if [[ "$(metric_val 19301 'te_wire_epoch{epoch="v3"}' 2>/dev/null || echo 0)" == "1" ]]; then
+    rejoined=1
+    break
+  fi
+  sleep 0.5
+done
+[[ "$rejoined" == "1" ]] || { echo "FAIL Phase 2c: restarted n1 not on v3 within 6 s" >&2; cat "${TMP_DIR}/n1.log" >&2; exit 1; }
+for _ in 1 2 3 4; do
+  for port in 19301 19302; do
+    [[ "$(metric_val "$port" 'te_wire_epoch{epoch="v3"}')" == "1" ]] || { echo "FAIL Phase 2c: port ${port} left v3 after n1 restarted" >&2; exit 1; }
+  done
+  sleep 0.5
+done
+echo "  Phase 2c: n1 rejoined on v3 while n2 stayed on v3"
 
 echo "=== [Phase 3] Rejoining legacy-v2 node n3: expecting immediate revert to v2 without losing live topology ==="
 PID3="$(start_node 3)"

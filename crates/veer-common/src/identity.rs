@@ -553,6 +553,11 @@ impl VerifiedRegistry {
         self.nodes.is_empty()
     }
 
+    /// Returns `true` iff any non-revoked node holds `role`.
+    pub fn any_active_with_role(&self, role: &str) -> bool {
+        self.nodes.values().any(|e| !e.revoked && e.roles.iter().any(|r| r == role))
+    }
+
     pub fn iter_nodes(&self) -> impl Iterator<Item = (&NodeId, &VerifiedNodeEntry)> {
         self.nodes.iter()
     }
@@ -721,10 +726,11 @@ impl IngressVerifyDamper {
 
 /// E3 single-epoch negotiation state machine (`v2 <-> v3`).
 ///
-/// - Starts in `V2`.
+/// - Starts in `V2`, or in `V3` via [`Self::starting_in_v3`] when no origin may use `veer/v2`.
 /// - Upgrades `V2 -> V3` only when `mode != Off && wire_epoch == Auto`, at least one remote
 ///   live origin exists, and EVERY live origin advertises `LSA_CAP_V3_READY` and is active in
-///   `VerifiedRegistry` continuously for `upgrade_hold_s` seconds.
+///   `VerifiedRegistry` continuously for `upgrade_hold_s` seconds. The first upgrade after a start
+///   skips the hold once [`Self::note_v3_frame`] has seen authenticated `veer/v3` traffic.
 /// - Reverts `V3 -> V2` IMMEDIATELY (zero hold delay) on the first tick where any live origin
 ///   lacks `LSA_CAP_V3_READY` (e.g. a v0.5.0 node joins/rejoins).
 #[derive(Debug, Clone)]
@@ -732,6 +738,7 @@ pub struct WireEpochController {
     active: ActiveWireEpoch,
     upgrade_hold_s: u64,
     ready_since_mono_s: Option<u64>,
+    v3_frame_seen: bool,
     pub transitions_to_v3: u64,
     pub transitions_to_v2: u64,
 }
@@ -748,9 +755,27 @@ impl WireEpochController {
             active: ActiveWireEpoch::V2,
             upgrade_hold_s,
             ready_since_mono_s: None,
+            v3_frame_seen: false,
             transitions_to_v3: 0,
             transitions_to_v2: 0,
         }
+    }
+
+    /// Controller that is on `V3` from the first frame, for nodes that ignore flooded `veer/v2`.
+    pub fn starting_in_v3(upgrade_hold_s: u64) -> Self {
+        Self {
+            active: ActiveWireEpoch::V3,
+            ..Self::new(upgrade_hold_s)
+        }
+    }
+
+    /// Records an authenticated `veer/v3` frame from a peer: that peer has either held the whole fleet
+    /// ready itself or its registry allows no `veer/v2` origin. A node that has just started then need
+    /// not wait while Enforce peers ignore its `veer/v2` floods. If a `veer/v2` origin shows up after
+    /// all, the usual immediate downgrade applies, and so does the full hold from then on.
+    #[inline]
+    pub fn note_v3_frame(&mut self) {
+        self.v3_frame_seen = true;
     }
 
     #[inline]
@@ -790,7 +815,9 @@ impl WireEpochController {
             return None;
         }
         let since = *self.ready_since_mono_s.get_or_insert(mono_s);
-        if mono_s.saturating_sub(since) >= self.upgrade_hold_s {
+        let first_upgrade = self.transitions_to_v3 == 0 && self.transitions_to_v2 == 0;
+        let hold_s = if first_upgrade && self.v3_frame_seen { 0 } else { self.upgrade_hold_s };
+        if mono_s.saturating_sub(since) >= hold_s {
             self.active = ActiveWireEpoch::V3;
             self.transitions_to_v3 += 1;
             return Some(ActiveWireEpoch::V3);
@@ -975,6 +1002,24 @@ mod tests {
         assert_eq!(ctl.active(), ActiveWireEpoch::V2);
         assert_eq!(ctl.transitions_to_v3, 1);
         assert_eq!(ctl.transitions_to_v2, 1);
+    }
+
+    #[test]
+    fn e3_restart_joins_v3_fleet_without_hold_but_later_upgrades_wait() {
+        let step = |ctl: &mut WireEpochController, ready: bool, t: u64| {
+            ctl.evaluate(IdentityMode::Observe, WireEpochMode::Auto, true, true, ready, t)
+        };
+        let mut ctl = WireEpochController::new(30);
+        ctl.note_v3_frame();
+        // A live origin that is not ready still wins over the hint.
+        assert_eq!(step(&mut ctl, false, 1), None);
+        assert_eq!(step(&mut ctl, true, 2), Some(ActiveWireEpoch::V3));
+        assert_eq!(step(&mut ctl, false, 3), Some(ActiveWireEpoch::V2));
+        // After a downgrade the full hold applies again.
+        ctl.note_v3_frame();
+        assert_eq!(step(&mut ctl, true, 4), None);
+        assert_eq!(step(&mut ctl, true, 33), None);
+        assert_eq!(step(&mut ctl, true, 34), Some(ActiveWireEpoch::V3));
     }
 
     /// W5 #6: Atomic persistence of registry generation floor (tmp + fsync + rename) leaves no

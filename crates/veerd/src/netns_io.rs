@@ -32,6 +32,65 @@ pub(crate) fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String
     Ok(())
 }
 
+/// Binds `sock` to `ifname` with `SO_BINDTODEVICE`.
+#[cfg(target_os = "linux")]
+fn bind_to_device(fd: std::os::unix::io::RawFd, ifname: &str) -> std::io::Result<()> {
+    let ifb = ifname.as_bytes();
+    let rc = unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Moves `sock` to the current interface called `ifname` when that interface was deleted and
+/// re-created. `SO_BINDTODEVICE` stores an ifindex, so without this the socket keeps pointing at the
+/// dead one: sends fail with `ENODEV` and nothing is received until the daemon restarts.
+/// Returns `true` when the socket was moved.
+#[cfg(target_os = "linux")]
+pub(crate) fn rebind_recreated_iface(sock: &UdpSocket, ifname: &str) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const SO_BINDTOIFINDEX: libc::c_int = 62;
+    let fd = sock.as_raw_fd();
+    let mut bound: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, SO_BINDTOIFINDEX, &mut bound as *mut _ as *mut _, &mut len)
+    };
+    if rc != 0 || bound == 0 {
+        return false;
+    }
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, src) in req.ifr_name.iter_mut().take(libc::IFNAMSIZ - 1).zip(ifname.bytes()) {
+        *dst = src as libc::c_char;
+    }
+    // Resolved through the socket, hence in its own netns; fails while the interface does not exist.
+    if unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX as _, &mut req) } != 0 {
+        return false;
+    }
+    let current = unsafe { req.ifr_ifru.ifru_ifindex };
+    if current == bound {
+        return false;
+    }
+    match bind_to_device(fd, ifname) {
+        Ok(()) => {
+            eprintln!("LINK_RECREATED: {ifname} ifindex {bound} -> {current}, probe socket bound to the new interface");
+            true
+        }
+        Err(e) => {
+            eprintln!("WARN re-binding probe socket to re-created {ifname} failed: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn rebind_recreated_iface(_sock: &UdpSocket, _ifname: &str) -> bool {
+    false
+}
+
 /// Checks local interface UP/RUNNING via SIOCGIFFLAGS inside netns.
 /// Returns `None` on transient ioctl error (never falsely triggers failover — Mythos M3!).
 #[cfg(target_os = "linux")]
@@ -88,13 +147,8 @@ pub(crate) fn open_agent_netns_sockets(
                     .map_err(|e| format!("socket({}) failed: {e}", tx.iface))?;
                 s.set_reuse_address(true).map_err(|e| e.to_string())?;
                 s.set_nonblocking(true).map_err(|e| e.to_string())?;
-                let ifb = tx.iface.as_bytes();
-                if unsafe {
-                    libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
-                } != 0
-                {
-                    return Err(format!("SO_BINDTODEVICE({}) failed: {}", tx.iface, std::io::Error::last_os_error()));
-                }
+                bind_to_device(s.as_raw_fd(), &tx.iface)
+                    .map_err(|e| format!("SO_BINDTODEVICE({}) failed: {e}", tx.iface))?;
                 let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
                 let _ = unsafe {
                     libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &pmtu_do as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
@@ -135,11 +189,13 @@ pub(crate) fn open_agent_netns_sockets(
 }
 
 /// Selects the live control-plane transport(s) for `adj`:
-/// - Picks the lowest-ID transport that is admin-UP, locally non-silent, and not reported
-///   remote-down by the peer (`EdgeTransportDb`).
+/// - Picks the lowest-ID transport that is admin-UP, has delivered at least one probe from the peer,
+///   is locally non-silent, and is not reported remote-down by the peer (`EdgeTransportDb`).
+///   A transport that was never heard is not live: on a cold start behind a black-holed primary it
+///   would otherwise swallow every LSA, including the reports that could reveal the black hole.
 /// - If `active_outbound[peer]` is a different live transport, ALSO sends on `active_outbound`
 ///   so unidirectional primary blackholes cannot drop LSAs or MsgType 9 feedback.
-/// - If all transports appear down/silent, tries all admin-UP transports (fallback: primary).
+/// - If all transports appear down, silent or not heard yet, tries all admin-UP transports (fallback: primary).
 pub(crate) fn select_control_transports(
     my_id: NodeId,
     adj: &AdjConfig,
@@ -155,7 +211,7 @@ pub(crate) fn select_control_transports(
     let is_live = |t: &veer_common::ResolvedTransport| {
         let key = (adj.peer_id, t.id);
         !down_txs.contains(&key)
-            && !incoming.get(&key).is_some_and(|s| s.link_down)
+            && incoming.get(&key).is_some_and(|s| s.rx_count > 0 && !s.link_down)
             && !edge_tx_db.is_outgoing_tx_remote_down(my_id, adj.peer_id, t.id)
     };
     let mut chosen = Vec::with_capacity(2);
@@ -403,6 +459,8 @@ mod tests {
         s1.link_down = true; // ISP blackhole on primary (iface still UP!)
         let mut s2 = veer_probe::stats::IncomingEdgeStats::new(0.2, 50);
         s2.link_down = false;
+        s1.rx_count = 5;
+        s2.rx_count = 5;
         incoming.insert((peer, t1), s1);
         incoming.insert((peer, t2), s2);
         let db = crate::transport_runtime::EdgeTransportDb::new(10);
@@ -421,5 +479,19 @@ mod tests {
         assert_eq!(picked2.len(), 2);
         assert_eq!(picked2[0].id, t1);
         assert_eq!(picked2[1].id, t2);
+
+        // Cold start: the TX path creates stats entries before anything is received.
+        for t in [t1, t2] {
+            incoming.insert((peer, t), veer_probe::stats::IncomingEdgeStats::new(0.2, 50));
+        }
+        active.insert(peer, t1);
+        let ids = |inc: &BTreeMap<_, _>| {
+            select_control_transports(me, &adj, &down, inc, &db, &active).iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        // Nothing heard yet -> every admin-UP transport is tried.
+        assert_eq!(ids(&incoming), [t1, t2]);
+        // Only the secondary delivers -> LSAs must not go into the never-heard primary.
+        incoming.get_mut(&(peer, t2)).unwrap().rx_count = 1;
+        assert_eq!(ids(&incoming), [t2]);
     }
 }

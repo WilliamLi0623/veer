@@ -100,11 +100,14 @@ jobs:
           echo "=== [T2-8] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
-          echo "=== [T2-9] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S7) ==="
+          echo "=== [T2-9] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
                bash ./scripts/test-sbfd-bidir-cut-netns.sh
+
+          echo "=== [T2-11] Recovery: re-created interface, clock set back, black-holed primary (RC-1..RC-3) ==="
+          sudo VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
 
       - name: Run A/B benchmark smoke test (Hosted Latest)
         if: matrix.suite == 'ab-smoke'
@@ -358,11 +361,14 @@ jobs:
             echo "=== [6.12 T2-6] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
-            echo "=== [6.12 T2-8] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S7) ==="
+            echo "=== [6.12 T2-8] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
+
+            echo "=== [6.12 T2-10] Recovery: re-created interface, clock set back, black-holed primary ==="
+            VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
             ;;
           scale)
             echo "=== [6.12 T2-7] Control-plane scale smoke (S-N4 blind vs demand, G1-G11) ==="

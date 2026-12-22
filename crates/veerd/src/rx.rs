@@ -6,7 +6,7 @@ use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::apply_failovers_batch_2pc;
 use crate::flex_runtime::FlexAlgoRuntime;
 use crate::identity_rt::{decrement_frame_ttl_in_place, IdentityRuntime, RxDecodeOutcome};
-use crate::netns_io::send_control_to_peer;
+use crate::netns_io::{now_unix_ms, send_control_to_peer};
 use crate::relay::{
     is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers, RelayClass, RelayPolicy,
     RelayView,
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use veer_common::{
     decrement_edge_attr_ttl_in_place, decrement_edge_transport_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
-    decrement_punch_coord_ttl_in_place, encode_mtu_probe, AdjConfig, AgentConfig, EdgeKey,
+    decrement_punch_coord_ttl_in_place, encode_mtu_probe, ActiveWireEpoch, AdjConfig, AgentConfig, EdgeKey,
     MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, TransportId,
     LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
@@ -31,6 +31,7 @@ use veer_cspf::{
     SingleSourceCache, TopologyGraph,
 };
 use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
+use veer_probe::clock::epoch_above_echo;
 use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::Counters;
 use veer_probe::mtu::MtuState;
@@ -40,7 +41,7 @@ use tokio::net::UdpSocket;
 pub(crate) struct RxFrameCtx<'a> {
     pub(crate) cfg: &'a AgentConfig,
     pub(crate) psk: &'a [u8; 32],
-    pub(crate) boot_epoch: u64,
+    pub(crate) boot_epoch: &'a mut u64,
     pub(crate) base_lsa_caps: u8,
     pub(crate) key_cache: &'a mut NodeKeyCache,
     pub(crate) identity_rt: &'a mut IdentityRuntime,
@@ -164,7 +165,7 @@ pub(crate) async fn handle_rx_frame(
             if let Some(adj) = ctx.adj_map.get(&from_peer) {
                 if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
                     from_peer,
-                    ctx.boot_epoch,
+                    *ctx.boot_epoch,
                     sp.origin,
                     sp.boot_epoch,
                     sp.seq,
@@ -235,7 +236,7 @@ pub(crate) async fn handle_rx_frame(
                         if let Some(csnp_wire) = ctx.identity_rt.maybe_build_targeted_csnp_request(
                             from_peer,
                             mp.origin,
-                            ctx.boot_epoch,
+                            *ctx.boot_epoch,
                             ctx.base_lsa_caps,
                             rx_ns,
                         ) {
@@ -432,7 +433,7 @@ pub(crate) async fn handle_rx_frame(
                             if let Some(csnp_wire) = ctx.identity_rt.maybe_build_targeted_csnp_request(
                                 from_peer,
                                 ack.acked_origin,
-                                ctx.boot_epoch,
+                                *ctx.boot_epoch,
                                 ctx.base_lsa_caps,
                                 rx_ns,
                             ) {
@@ -471,7 +472,7 @@ pub(crate) async fn handle_rx_frame(
                             if let Some(adj) = ctx.adj_map.get(&from_peer) {
                                 if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
                                     from_peer,
-                                    ctx.boot_epoch,
+                                    *ctx.boot_epoch,
                                     ack_orig,
                                     ack_ep,
                                     ack_seq,
@@ -538,7 +539,7 @@ pub(crate) async fn handle_rx_frame(
                 p.seq,
                 p.tx_mono_raw_ns,
                 rx_ns,
-                ctx.boot_epoch,
+                *ctx.boot_epoch,
                 p.echo_peer_epoch,
                 p.echo_seq,
                 p.echo_dwell_ns,
@@ -552,6 +553,20 @@ pub(crate) async fn handle_rx_frame(
                 // Record active_tx_id and clean mismatch recovery only AFTER replay/epoch check succeeds.
                 ctx.tx_tracker.record_probe_active_tx(from_peer, p.active_tx_id);
                 ctx.tx_tracker.record_clean_probe(from_peer);
+                // On v3 only a pair-MAC probe may move our epoch: any PSK holder can sign a v2 one.
+                let echo = if is_v3 || ctx.identity_rt.active_epoch() == ActiveWireEpoch::V2 {
+                    p.echo_peer_epoch
+                } else {
+                    0
+                };
+                if let Some(ep) = epoch_above_echo(*ctx.boot_epoch, echo, now_unix_ms() / 1000) {
+                    eprintln!(
+                        "WARN peer {from_peer} remembers boot epoch {} above ours ({}); wall clock was set back, continuing at {ep}",
+                        p.echo_peer_epoch, *ctx.boot_epoch
+                    );
+                    *ctx.boot_epoch = ep;
+                    ctx.identity_rt.reoriginate_on_next_tick();
+                }
                 if was_down && !st.link_down {
                     st.reset_ewma_for_recovery();
                     if let Some(mst) = ctx.mtu_states.get_mut(&(p.src, from_tx)) {
@@ -565,6 +580,10 @@ pub(crate) async fn handle_rx_frame(
                 if from_tx == ref_tx && st.check_fast_attack() {
                     *ctx.fast_attack_triggered = true;
                 }
+            }
+            if st.epoch_resets > pr {
+                // The peer restarted and lost our LSAs; on v3 the next refresh may be 30 s away.
+                ctx.identity_rt.reoriginate_on_next_tick();
             }
             let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
             if from_tx == ref_tx && st.epoch_resets > pr {
@@ -580,7 +599,7 @@ pub(crate) async fn handle_rx_frame(
             }
             if mp.is_ack {
                 if let Some(st) = ctx.mtu_states.get_mut(&(mp.src, from_tx)) {
-                    if st.on_ack(ctx.boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
+                    if st.on_ack(*ctx.boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
                         if let Some(tx) = ctx.adj_map.get(&mp.src).and_then(|a| a.transport_by_id(from_tx)) {
                             ctx.counters
                                 .adj_effective_mtu
@@ -596,7 +615,7 @@ pub(crate) async fn handle_rx_frame(
                     is_ack: true,
                     src: ctx.cfg.probe.node_id,
                     dst: mp.src,
-                    boot_epoch: ctx.boot_epoch,
+                    boot_epoch: *ctx.boot_epoch,
                     seq: mp.seq,
                     probe_size: mp.probe_size,
                     echo_epoch: mp.boot_epoch,
