@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "release": "v0.7.0",
+  "suite": "stage0-pq",
+  "host_tag": "dual-xeon-k7.0",
+  "kernel_release": "7.0.14-34-pve",
+  "arch": "x86_64",
+  "root_netns_byte_identical": true,
+  "all_pass": true,
+  "passed": 5,
+  "total": 5,
+  "cases": [
+    {
+      "id": "PQ0-1",
+      "status": "PASS",
+      "metrics": {
+        "sent": 200,
+        "received": 200,
+        "lost": 0,
+        "install_skew_ms": 800
+      }
+    },
+    {
+      "id": "PQ0-4",
+      "status": "PASS",
+      "metrics": {
+        "netlink_readback_match": true,
+        "wg_cli_present": true
+      }
+    },
+    {
+      "id": "PQ0-2",
+      "status": "PASS",
+      "metrics": {
+        "old_session_rx_during_mismatch": 50,
+        "fresh_mismatch_hs_a": 0,
+        "reinit_mismatch_hs_a": 0
+      }
+    },
+    {
+      "id": "PQ0-3",
+      "status": "PASS",
+      "metrics": {
+        "responder_fresh_tv_sec": 0,
+        "responder_before_reinit": 1797914152,
+        "responder_after_reinit": 1797914152,
+        "responder_advances_under_mismatch": false,
+        "selected_max_stall_detector": "tv_sec_frozen_135s"
+      }
+    },
+    {
+      "id": "PQ0-5",
+      "status": "PASS",
+      "metrics": {
+        "netlink_all_zero": true,
+        "wg_cli_none": true
+      }
+    }
+  ]
+}

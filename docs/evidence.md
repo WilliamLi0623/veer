@@ -87,6 +87,14 @@ Both archived runs passed **9/9** (`root_netns_byte_identical = true`):
 | **`S0-8`** | **PASS** | Nested TI-LFA outer SRv6 (`nh=41`) decapsulates via `End.DT6` into Flex table `1601` and hits `End.DX2` |
 | **`S0-9`** | **PASS** | Measured exact `seg6_lwt_headroom(n=1,2,3) = 64 / 80 / 96 B` (`40 + 8 + 16*n`, correcting an earlier `88/104 B` arithmetic prose typo in the pre-run plan) and wire `real_overhead(n=1,2,3) = 40 / 64 / 80 B` on both kernels |
 
+### 5.1 PQ Stage 0 Kernel Verification (`PQ0-1..PQ0-5`, `v0.7.0`)
+
+Before building `veer-pqk/1`, [`scripts/lab/stage0-pq.sh`](../scripts/lab/stage0-pq.sh) verified all 5 kernel `wireguard` PSK behaviors (`PQ0-1..PQ0-5`) inside ephemeral `srv6-lab-pq-*` namespaces on both Linux `6.12 LTS` and `7.0` (`5/5 PASS`, `root_netns_byte_identical = true`):
+
+- Linux `7.0.14-34-pve` (`x86_64`): [`bench/stage0/results/v0.7.0/dual-xeon-k7.0/summary.md`](../bench/stage0/results/v0.7.0/dual-xeon-k7.0/summary.md)
+- Linux `6.12.117+deb13-cloud-amd64` (`x86_64`): [`bench/stage0/results/v0.7.0/cloud-x86-k6.12/summary.md`](../bench/stage0/results/v0.7.0/cloud-x86-k6.12/summary.md)
+- Binding outcome (`PQ0-3`): responder `WGPEER_A_LAST_HANDSHAKE_TIME` (`tv_sec`) stays frozen under PSK mismatch on both kernels, selecting the monotonic `tv_sec_frozen_135s` stall detector for PR 5 (details in [`docs/pq-wireguard.md`](pq-wireguard.md#21-pq-stage-0-real-kernel-verification-pq0-1--pq0-5)).
+
 ## 6. Disclosed Methodological Limitations
 
 1. **Shared host clock & CPU in single-host netns tests**: Single-host namespaces share one `CLOCK_MONOTONIC_RAW` and compete for host CPU cores. Both `bench/ab/run.sh` and `scripts/bench-control-plane-scale.sh` test protocol behavior, flooding overhead, and kernel interaction under zero oscillator drift; independent crystal skew, step jumps, and anchor exit are evaluated separately by `veer-clock-harness`, and multi-host WAN soak runs remain necessary for long-duration production validation.

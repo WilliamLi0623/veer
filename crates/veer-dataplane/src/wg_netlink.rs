@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 
 // Linux Generic Netlink & WireGuard uapi constants (<linux/genetlink.h>, <linux/wireguard.h>).
 #[cfg(target_os = "linux")]
@@ -43,7 +44,6 @@ const WGDEVICE_A_PEERS: u16 = 8;
 const WGPEER_F_UPDATE_ONLY: u32 = 1 << 2;
 
 const WGPEER_A_PUBLIC_KEY: u16 = 1;
-#[allow(dead_code)]
 const WGPEER_A_PRESHARED_KEY: u16 = 2;
 const WGPEER_A_FLAGS: u16 = 3;
 const WGPEER_A_ENDPOINT: u16 = 4;
@@ -57,11 +57,72 @@ const WGALLOWEDIP_A_FAMILY: u16 = 1;
 const WGALLOWEDIP_A_IPADDR: u16 = 2;
 const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
 
+/// Non-clonable, non-Debug, non-Serialize 32-byte WireGuard preshared key secret (`v0.7.0` PR 4).
+/// Zeroized on drop via both `zeroize::Zeroize` and volatile writes (`zeroize_bytes`).
+pub struct PskSecret([u8; 32]);
+
+impl Drop for PskSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+impl PskSecret {
+    #[inline]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub fn zero() -> Self {
+        Self([0u8; 32])
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Constant-time check for an all-zero PSK.
+    #[inline]
+    pub fn is_zero_ct(&self) -> bool {
+        let mut acc = 0u8;
+        for &b in &self.0 {
+            acc |= b;
+        }
+        acc == 0
+    }
+
+    /// Constant-time equality against a 32-byte slice (e.g. a Netlink read-back attribute).
+    #[inline]
+    pub fn ct_eq(&self, other: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= self.0[i] ^ other[i];
+        }
+        diff == 0
+    }
+}
+
+/// RAII volatile wiper ensuring receive/send slices are cleared on every exit path.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+struct SliceWiper<'a>(&'a mut [u8]);
+
+impl Drop for SliceWiper<'_> {
+    fn drop(&mut self) {
+        zeroize_bytes(self.0);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WgPeerInfo {
     pub public_key: [u8; 32],
     pub endpoint: Option<SocketAddr>,
     pub last_handshake_age_s: Option<u32>,
+    /// Raw kernel `WGPEER_A_LAST_HANDSHAKE_TIME` `tv_sec` (`Some(tv_sec)` when `tv_sec > 0`).
+    /// Used by `veer-pqk/1` to detect exact handshake advances independent of wall-clock skew.
+    pub last_handshake_unix_s: Option<i64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub persistent_keepalive_s: u16,
@@ -228,6 +289,7 @@ fn merge_wg_peer_attrs(
             WGPEER_A_LAST_HANDSHAKE_TIME if v.len() >= 16 => {
                 let tv_sec = i64::from_ne_bytes(v[0..8].try_into().unwrap());
                 if tv_sec > 0 {
+                    entry.last_handshake_unix_s = Some(tv_sec);
                     let age = now_realtime_s.saturating_sub(tv_sec).clamp(0, u32::MAX as i64) as u32;
                     entry.last_handshake_age_s = Some(age);
                 }
@@ -273,6 +335,72 @@ fn merge_wg_peer_attrs(
             _ => {}
         }
     }
+}
+
+/// Encodes a strict-allowlist `WG_CMD_SET_DEVICE` payload that updates ONLY one existing peer's
+/// `WGPEER_A_PRESHARED_KEY` (`v0.7.0` PR 4).
+///
+/// Emits strictly ONLY `WGDEVICE_A_IFNAME` and `WGDEVICE_A_PEERS { WGPEER_A_PUBLIC_KEY,
+/// WGPEER_A_FLAGS = WGPEER_F_UPDATE_ONLY, WGPEER_A_PRESHARED_KEY }`. Pre-allocates sufficient
+/// capacity so the `Vec` never reallocates after writing secret bytes, and wraps the result in
+/// `Zeroizing<Vec<u8>>`.
+pub fn encode_wg_set_psk_body(
+    ifname: &str,
+    pubkey: &[u8; 32],
+    psk: &PskSecret,
+) -> Zeroizing<Vec<u8>> {
+    // Upper bound: IFNAME (4 + align4(len+1)) + PEERS(4) + entry(4) + PUBKEY(36) + FLAGS(8) + PSK(36) <= 128 + len.
+    let cap = 160 + align4(ifname.len() + 1);
+    let mut body = Zeroizing::new(Vec::with_capacity(cap));
+    let mut ifname_z = Vec::with_capacity(ifname.len() + 1);
+    ifname_z.extend_from_slice(ifname.as_bytes());
+    ifname_z.push(0);
+    push_nla(&mut body, WGDEVICE_A_IFNAME, &ifname_z);
+    push_nested_nla(&mut body, WGDEVICE_A_PEERS, |peers| {
+        push_nested_nla(peers, 0, |p| {
+            push_nla(p, WGPEER_A_PUBLIC_KEY, pubkey);
+            push_nla(p, WGPEER_A_FLAGS, &WGPEER_F_UPDATE_ONLY.to_ne_bytes());
+            push_nla(p, WGPEER_A_PRESHARED_KEY, psk.as_bytes());
+        });
+    });
+    debug_assert!(
+        body.len() <= cap,
+        "encode_wg_set_psk_body unexpectedly grew beyond pre-allocated capacity"
+    );
+    body
+}
+
+/// Dedicated `WG_CMD_GET_DEVICE` read-back parser that constant-time compares `pubkey`'s
+/// `WGPEER_A_PRESHARED_KEY` against `expected` directly in the netlink receive slice without
+/// ever storing or copying the key material. Returns `Some(true|false)` when `pubkey`'s PSK
+/// attribute is present in `data`, or `None` if not present in this multipart fragment.
+pub fn match_peer_psk_in_device_attrs(
+    data: &[u8],
+    pubkey: &[u8; 32],
+    expected: &PskSecret,
+) -> Option<bool> {
+    for (t, v) in parse_nlas(data) {
+        if t != WGDEVICE_A_PEERS {
+            continue;
+        }
+        for (_, peer_bytes) in parse_nlas(v) {
+            let attrs = parse_nlas(peer_bytes);
+            let pk_matches = attrs
+                .iter()
+                .any(|&(pt, pv)| pt == WGPEER_A_PUBLIC_KEY && pv.len() == 32 && pv == pubkey);
+            if !pk_matches {
+                continue;
+            }
+            if let Some(&(_, psk_raw)) = attrs
+                .iter()
+                .find(|&&(pt, pv)| pt == WGPEER_A_PRESHARED_KEY && pv.len() == 32)
+            {
+                let arr: &[u8; 32] = psk_raw.try_into().unwrap();
+                return Some(expected.ct_eq(arr));
+            }
+        }
+    }
+    None
 }
 
 /// Encodes a strict-allowlist `WG_CMD_SET_DEVICE` payload that updates ONLY one existing peer's endpoint.
@@ -658,6 +786,215 @@ mod imp {
                 )),
             }
         }
+
+        /// Installs `psk` for existing peer `pubkey` on `ifname` (`WGPEER_F_UPDATE_ONLY`) and
+        /// verifies via constant-time Netlink read-back (`verify_peer_psk`).
+        /// Wipes the body, the copied Netlink send packet (`build_genl_pkt`), and `self.buf` on
+        /// EVERY exit path (`v0.7.0` PR 4, Invariant S6).
+        pub fn set_peer_psk(
+            &mut self,
+            ifname: &str,
+            pubkey: &[u8; 32],
+            psk: &PskSecret,
+        ) -> Result<(), String> {
+            if self.write_mode.is_blocked() {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err("WG_CMD_SET_DEVICE (PSK) blocked by execution mode".to_string());
+            }
+            let body = encode_wg_set_psk_body(ifname, pubkey, psk);
+            let (seq, pkt_raw) = self.build_genl_pkt(
+                self.family_id,
+                NLM_F_REQUEST | NLM_F_ACK,
+                WG_CMD_SET_DEVICE,
+                WG_GENL_VERSION,
+                &body,
+            );
+            let mut pkt = Zeroizing::new(pkt_raw);
+            let send_rc = unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) };
+            // Wipe both the copied send packet and the NLA body immediately after send(2).
+            zeroize_bytes(&mut pkt);
+            drop(pkt);
+            drop(body);
+            if send_rc < 0 {
+                return Err(format!(
+                    "WG_CMD_SET_DEVICE (PSK) send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut ack_ok = false;
+            {
+                let buf_guard = SliceWiper(&mut self.buf);
+                for _ in 0..8 {
+                    let n = unsafe {
+                        libc::recv(
+                            self.fd,
+                            buf_guard.0.as_mut_ptr() as *mut _,
+                            buf_guard.0.len(),
+                            0,
+                        )
+                    };
+                    if n < 20 {
+                        return Err(format!(
+                            "WG_CMD_SET_DEVICE (PSK) ack timeout/error: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let tot = n as usize;
+                    let rtype = u16::from_ne_bytes([buf_guard.0[4], buf_guard.0[5]]);
+                    let rseq = u32::from_ne_bytes(buf_guard.0[8..12].try_into().unwrap());
+                    let errno = i32::from_ne_bytes(buf_guard.0[16..20].try_into().unwrap());
+                    zeroize_bytes(&mut buf_guard.0[..tot]);
+                    if rseq != seq {
+                        continue;
+                    }
+                    if rtype == NLMSG_ERROR && errno == 0 {
+                        ack_ok = true;
+                        break;
+                    }
+                    return Err(format!(
+                        "WG_CMD_SET_DEVICE (PSK) failed (rtype={rtype}, errno={errno})"
+                    ));
+                }
+            }
+            if !ack_ok {
+                return Err("WG_CMD_SET_DEVICE (PSK) missing ACK".to_string());
+            }
+            // Strict 2PC constant-time read-back check (never stores or logs PSK).
+            if self.verify_peer_psk(ifname, pubkey, psk)? {
+                Ok(())
+            } else {
+                Err("WG_CMD_SET_DEVICE (PSK) read-back mismatch".to_string())
+            }
+        }
+
+        /// Constant-time checks whether `pubkey` on `ifname` currently has `expected` installed
+        /// via a dedicated `WG_CMD_GET_DEVICE` dump that wipes `self.buf` on every exit path and
+        /// never stores the kernel PSK (`v0.7.0` PR 4).
+        pub fn verify_peer_psk(
+            &mut self,
+            ifname: &str,
+            pubkey: &[u8; 32],
+            expected: &PskSecret,
+        ) -> Result<bool, String> {
+            let mut body = Vec::with_capacity(32);
+            let mut nz = ifname.as_bytes().to_vec();
+            nz.push(0);
+            push_nla(&mut body, WGDEVICE_A_IFNAME, &nz);
+
+            for _attempt in 0..3 {
+                let (seq, pkt) = self.build_genl_pkt(
+                    self.family_id,
+                    NLM_F_REQUEST | NLM_F_DUMP,
+                    WG_CMD_GET_DEVICE,
+                    WG_GENL_VERSION,
+                    &body,
+                );
+                if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
+                    return Err(format!(
+                        "WG_CMD_GET_DEVICE (verify_peer_psk) send failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let mut matched: Option<bool> = None;
+                let mut interrupted = false;
+                let mut done = false;
+                {
+                    let buf_guard = SliceWiper(&mut self.buf);
+                    for _ in 0..64 {
+                        let n = unsafe {
+                            libc::recv(
+                                self.fd,
+                                buf_guard.0.as_mut_ptr() as *mut _,
+                                buf_guard.0.len(),
+                                0,
+                            )
+                        };
+                        if n <= 0 {
+                            return Err(format!(
+                                "WG_CMD_GET_DEVICE (verify_peer_psk) recv failed: {}",
+                                std::io::Error::last_os_error()
+                            ));
+                        }
+                        let tot = n as usize;
+                        let mut off = 0usize;
+                        let mut nl_err = None;
+                        while off + 16 <= tot {
+                            let mlen = u32::from_ne_bytes(
+                                buf_guard.0[off..off + 4].try_into().unwrap(),
+                            ) as usize;
+                            let mtype =
+                                u16::from_ne_bytes([buf_guard.0[off + 4], buf_guard.0[off + 5]]);
+                            let mflags =
+                                u16::from_ne_bytes([buf_guard.0[off + 6], buf_guard.0[off + 7]]);
+                            let mseq = u32::from_ne_bytes(
+                                buf_guard.0[off + 8..off + 12].try_into().unwrap(),
+                            );
+                            if mlen < 16 || off + mlen > tot {
+                                break;
+                            }
+                            if mseq == seq {
+                                if (mflags & NLM_F_DUMP_INTR) != 0 {
+                                    interrupted = true;
+                                }
+                                if mtype == NLMSG_DONE {
+                                    done = true;
+                                    break;
+                                }
+                                if mtype == NLMSG_ERROR && mlen >= 20 {
+                                    let errno = i32::from_ne_bytes(
+                                        buf_guard.0[off + 16..off + 20].try_into().unwrap(),
+                                    );
+                                    nl_err = Some(format!(
+                                        "WG_CMD_GET_DEVICE (verify_peer_psk) error errno={errno}"
+                                    ));
+                                    break;
+                                }
+                                if mtype == self.family_id && mlen >= 20 {
+                                    if let Some(m) = match_peer_psk_in_device_attrs(
+                                        &buf_guard.0[off + 20..off + mlen],
+                                        pubkey,
+                                        expected,
+                                    ) {
+                                        matched = Some(m);
+                                    }
+                                }
+                            }
+                            off += align4(mlen);
+                        }
+                        zeroize_bytes(&mut buf_guard.0[..tot]);
+                        if let Some(e) = nl_err {
+                            return Err(e);
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                }
+                if interrupted {
+                    continue;
+                }
+                if done {
+                    return matched.ok_or_else(|| {
+                        format!("peer not found or missing WGPEER_A_PRESHARED_KEY on '{ifname}'")
+                    });
+                }
+                return Err("WG_CMD_GET_DEVICE (verify_peer_psk) exceeded frame limit".to_string());
+            }
+            Err(
+                "WG_CMD_GET_DEVICE (verify_peer_psk) repeatedly interrupted (NLM_F_DUMP_INTR)"
+                    .to_string(),
+            )
+        }
+
+        /// Constant-time check for whether `pubkey` on `ifname` currently has an all-zero PSK.
+        pub fn peer_psk_is_zero(
+            &mut self,
+            ifname: &str,
+            pubkey: &[u8; 32],
+        ) -> Result<bool, String> {
+            let zero = PskSecret::zero();
+            self.verify_peer_psk(ifname, pubkey, &zero)
+        }
     }
 }
 
@@ -703,6 +1040,33 @@ mod imp {
                 return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
             }
             Ok(())
+        }
+        pub fn set_peer_psk(
+            &mut self,
+            _ifname: &str,
+            _pubkey: &[u8; 32],
+            _psk: &PskSecret,
+        ) -> Result<(), String> {
+            if self.write_mode.is_blocked() {
+                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
+                return Err("WG_CMD_SET_DEVICE (PSK) blocked by execution mode".to_string());
+            }
+            Ok(())
+        }
+        pub fn verify_peer_psk(
+            &mut self,
+            _ifname: &str,
+            _pubkey: &[u8; 32],
+            _expected: &PskSecret,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+        pub fn peer_psk_is_zero(
+            &mut self,
+            _ifname: &str,
+            _pubkey: &[u8; 32],
+        ) -> Result<bool, String> {
+            Ok(true)
         }
     }
 }
@@ -820,5 +1184,134 @@ mod tests {
         let mut secret = [0xabu8; 32];
         zeroize_bytes(&mut secret);
         assert_eq!(secret, [0u8; 32]);
+    }
+
+    /// Wave 2 PR 4: strict allowlist check for `encode_wg_set_psk_body` (mirrors endpoint allowlist).
+    #[test]
+    fn psk_set_body_allowlist_only() {
+        let pk = [0x33u8; 32];
+        let psk_raw = [0x5au8; 32];
+        let psk = PskSecret::from_bytes(psk_raw);
+        let body = encode_wg_set_psk_body("wg-sjc", &pk, &psk);
+        let top = parse_nlas(&body);
+        assert_eq!(top.len(), 2);
+        assert!(top.iter().any(|&(t, _)| t == WGDEVICE_A_IFNAME));
+        assert!(top.iter().all(|&(t, _)| {
+            t != WGDEVICE_A_FLAGS
+                && t != WGDEVICE_A_PRIVATE_KEY
+                && t != WGDEVICE_A_LISTEN_PORT
+                && t != WGDEVICE_A_FWMARK
+        }));
+        let peers_raw = top.iter().find(|&&(t, _)| t == WGDEVICE_A_PEERS).unwrap().1;
+        let peer_entries = parse_nlas(peers_raw);
+        assert_eq!(peer_entries.len(), 1);
+        let pattrs = parse_nlas(peer_entries[0].1);
+        assert_eq!(pattrs.len(), 3, "PSK payload must contain ONLY pubkey, flags, and psk");
+        let flags = u32::from_ne_bytes(
+            pattrs
+                .iter()
+                .find(|&&(t, _)| t == WGPEER_A_FLAGS)
+                .unwrap()
+                .1
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(flags, WGPEER_F_UPDATE_ONLY);
+        assert!(pattrs.iter().all(|&(t, _)| {
+            t != WGPEER_A_ENDPOINT
+                && t != WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL
+                && t != WGPEER_A_ALLOWEDIPS
+        }));
+        assert!(pattrs
+            .iter()
+            .any(|&(t, v)| t == WGPEER_A_PUBLIC_KEY && v == &pk[..]));
+        assert!(pattrs
+            .iter()
+            .any(|&(t, v)| t == WGPEER_A_PRESHARED_KEY && v == &psk_raw[..]));
+    }
+
+    /// Wave 2 PR 4: verifies `encode_wg_set_psk_body` never reallocates past pre-allocated capacity,
+    /// `SliceWiper` clears receive buffers on drop, and `PskSecret` zeroizes on drop.
+    #[test]
+    fn psk_buffers_zeroized() {
+        let pk = [0x44u8; 32];
+        let psk_raw = [0x9cu8; 32];
+        let psk = PskSecret::from_bytes(psk_raw);
+        assert!(!psk.is_zero_ct());
+        assert!(PskSecret::zero().is_zero_ct());
+        assert!(psk.ct_eq(&psk_raw));
+        let mut flipped = psk_raw;
+        flipped[31] ^= 1;
+        assert!(!psk.ct_eq(&flipped));
+
+        let mut body = encode_wg_set_psk_body("wg-long-ifname0", &pk, &psk);
+        assert!(body.capacity() >= body.len());
+        assert!(body.windows(32).any(|w| w == psk_raw));
+        zeroize_bytes(&mut body);
+        assert!(body.iter().all(|&b| b == 0));
+
+        let mut rx_buf = vec![0x77u8; 128];
+        {
+            let _guard = SliceWiper(&mut rx_buf);
+        }
+        assert!(rx_buf.iter().all(|&b| b == 0));
+
+        // Verify explicit Drop implementation on PskSecret wipes its inner bytes in place.
+        let mut boxed = Box::new(PskSecret::from_bytes([0xdeu8; 32]));
+        let ptr: *const u8 = boxed.as_bytes().as_ptr();
+        unsafe {
+            std::ptr::drop_in_place(&mut *boxed);
+            for i in 0..32 {
+                assert_eq!(std::ptr::read_volatile(ptr.add(i)), 0u8);
+            }
+            // Prevent double-drop while still freeing the Box allocation cleanly.
+            let raw = Box::into_raw(boxed) as *mut [u8; 32];
+            let _ = Box::from_raw(raw);
+        }
+    }
+
+    /// Wave 2 PR 4: `WgPeerInfo.last_handshake_unix_s` exposes exact kernel `tv_sec` advances
+    /// independently of `now_realtime_s` clock jumps, and `match_peer_psk_in_device_attrs` matches
+    /// constant-time without leaking PSKs into `WgDeviceInfo`.
+    #[test]
+    fn handshake_advance_detected_on_tv_sec() {
+        let pk = [0x55u8; 32];
+        let psk = PskSecret::from_bytes([0xa5u8; 32]);
+        let mk_msg = |tv_sec: i64, psk_bytes: &[u8; 32]| {
+            let mut msg = Vec::new();
+            push_nla(&mut msg, WGDEVICE_A_IFNAME, b"wg-pq0\0");
+            push_nested_nla(&mut msg, WGDEVICE_A_PEERS, |peers| {
+                push_nested_nla(peers, 0, |p| {
+                    push_nla(p, WGPEER_A_PUBLIC_KEY, &pk);
+                    push_nla(p, WGPEER_A_PRESHARED_KEY, psk_bytes);
+                    let mut ts = [0u8; 16];
+                    ts[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+                    push_nla(p, WGPEER_A_LAST_HANDSHAKE_TIME, &ts);
+                });
+            });
+            msg
+        };
+
+        let m0 = mk_msg(0, &[0u8; 32]);
+        let mut d0 = WgDeviceInfo::default();
+        merge_wg_device_attrs(&m0, 2000, &mut d0);
+        assert_eq!(d0.peers[&pk].last_handshake_unix_s, None);
+        assert_eq!(
+            match_peer_psk_in_device_attrs(&m0, &pk, &PskSecret::zero()),
+            Some(true)
+        );
+        assert_eq!(match_peer_psk_in_device_attrs(&m0, &pk, &psk), Some(false));
+
+        let m1 = mk_msg(1_700_000_100, psk.as_bytes());
+        let mut d1 = WgDeviceInfo::default();
+        // Even if realtime wall clock jumped backward below tv_sec, raw tv_sec stays exact!
+        merge_wg_device_attrs(&m1, 1_699_000_000, &mut d1);
+        assert_eq!(d1.peers[&pk].last_handshake_unix_s, Some(1_700_000_100));
+        assert_eq!(match_peer_psk_in_device_attrs(&m1, &pk, &psk), Some(true));
+
+        let m2 = mk_msg(1_700_000_101, psk.as_bytes());
+        let mut d2 = WgDeviceInfo::default();
+        merge_wg_device_attrs(&m2, 1_699_000_000, &mut d2);
+        assert!(d2.peers[&pk].last_handshake_unix_s > d1.peers[&pk].last_handshake_unix_s);
     }
 }

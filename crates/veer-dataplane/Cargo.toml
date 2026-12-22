@@ -17,6 +17,7 @@ fault-inject = []
 
 [dependencies]
 veer-common.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

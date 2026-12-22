@@ -16,8 +16,9 @@ pub use netlink::{
     WriteScope, AF_INET6_NL, AF_INET_NL,
 };
 pub use wg_netlink::{
-    encode_sockaddr, encode_wg_set_endpoint_body, merge_wg_device_attrs, parse_sockaddr,
-    zeroize_bytes, WgDeviceInfo, WgNetlinkClient, WgPeerInfo,
+    encode_sockaddr, encode_wg_set_endpoint_body, encode_wg_set_psk_body,
+    match_peer_psk_in_device_attrs, merge_wg_device_attrs, parse_sockaddr, zeroize_bytes,
+    PskSecret, WgDeviceInfo, WgNetlinkClient, WgPeerInfo,
 };
 
 use std::net::{Ipv4Addr, Ipv6Addr};

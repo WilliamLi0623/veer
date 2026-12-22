@@ -93,7 +93,7 @@ flowchart LR
 - **実カーネル T1/T2 CI と A/B 比較基盤（`v0.3.0+`）**：Linux `6.12 LTS`（`virtme-ng` KVM）および `7.0` 上で eBPF verifier、Flex-Algo TI-LFA、WireGuard NAT、マルチトランスポート切替・ブラックホール試験、6 種の障害注入、混在エポック `MX-N4`、規模スモーク（`t2-scale-smoke`）、`veer` vs `babeld` vs 静的経路の A/B スモーク試験を自動実行。
 - **極小フットプリント**：静的 `musl` `veerd ~2.54 MiB`（`x86_64`）/ `~2.02 MiB`（`aarch64`）、`veerctl ~1.58 MiB`（`x86_64`）/ `~1.30 MiB`（`aarch64`）、`veerd --rollback` によるスコープ付きロールバック。
 - **ベンチマークの限界**：物理 10GbE NIC を持たないため、数値はすべて単機 `veth`／単核マイクロベンチマークです（RFC 2544 ラインレートではありません）。詳細は **[docs/benchmarks.md](docs/benchmarks.md)** と **[docs/evidence.md](docs/evidence.md)**。
-- **ドキュメント**：[変更履歴（`v0.6.0`）](CHANGELOG.md) · [検証・A/B 根拠（`v0.6.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
+- **ドキュメント**：[変更履歴（`v0.6.0`）](CHANGELOG.md) · [検証・A/B 根拠（`v0.6.0`）](docs/evidence.md) · [長期 Soak 試験手順](docs/soak-methodology.md) · [計測モデル](docs/measurement.md) · [ベンチマーク](docs/benchmarks.md) · [耐量子 WireGuard（英語）](docs/pq-wireguard.md) · [アーキテクチャ](docs/i18n/ja/architecture.md) · [クイックスタート](docs/i18n/ja/quickstart.md) · [運用ランブック](docs/i18n/ja/runbook.md) · オプション（デフォルト無効）：[`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 
 ## ライセンス
 
