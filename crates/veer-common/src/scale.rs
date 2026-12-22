@@ -178,6 +178,11 @@ pub fn estimate_prometheus_series_with_cycles(
     /// W3 PR 8b (`v0.7.0` H15 relay memo + H16 reflector recvmmsg/sendmmsg, 3 constant-cardinality series):
     /// `te_relay_memo_total{result="hit|miss"}` (2), `te_sbfd_reflector_batches_total` (1).
     const S_NEW_V07_W3_PR8B: usize = 3;
+    /// W4 PR 10 (`v0.7.0` Track B Route C L2 E-Line, 7 constant-cardinality series; 40/40 budget total):
+    /// `te_l2_pw_state{state="up|degraded|down"}` (3),
+    /// `te_l2_pw_installs_total{result="ok|verify_fail|reverted"}` (3),
+    /// `te_l2_pw_dropped_max_frame_total` (1).
+    const S_NEW_V07_W4_PR10: usize = 7;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;
@@ -208,6 +213,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V07_W3_PR7
         + S_NEW_V07_W3_PR8
         + S_NEW_V07_W3_PR8B
+        + S_NEW_V07_W4_PR10
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).

@@ -40,6 +40,13 @@ pub fn stage0_multi_container_verified_for_kernel(kernel_release: &str) -> bool 
     matches!((major, minor), (6, 12) | (7, 0))
 }
 
+/// Returns `true` iff Route C L2 `End.DX2` + `te_l2_pw` TCX encapsulation have archived
+/// Stage 0 PASS evidence for the running kernel major.minor (Linux `6.12` LTS and `7.0`).
+#[inline]
+pub fn stage0_end_dx2_verified_for_kernel(kernel_release: &str) -> bool {
+    stage0_multi_container_verified_for_kernel(kernel_release)
+}
+
 /// Returns the local Linux kernel release string (from `/proc/sys/kernel/osrelease`) or empty on non-Linux.
 pub fn running_kernel_release() -> String {
     #[cfg(target_os = "linux")]

@@ -13,7 +13,7 @@ use veer_common::{
     decrement_v3_ttl_in_place, default_ua_sid, derive_pair_mac_pq_key, encode_metric_refresh_hint,
     encode_structure_refresh_hint, encode_v3_csnp, encode_v3_metric_lsa,
     encode_v3_structure_ack, encode_v3_structure_lsa, parse_hex_32,
-    read_persisted_registry_state, running_kernel_release,
+    read_persisted_registry_state, running_kernel_release, stage0_end_dx2_verified_for_kernel,
     stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame_from_peer,
     verify_v3_p2p_frame_keys, wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p,
     write_persisted_registry_state_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
@@ -22,8 +22,8 @@ use veer_common::{
     OriginVerifyLimiter, Packet, PairMacCounters, PairMacKeyKind, StructureAckPacket,
     StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry,
     V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode, WireError,
-    CAP16_ADAPTIVE_PROBE, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT, CAP16_V3,
-    LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
+    CAP16_ADAPTIVE_PROBE, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
+    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
 use veer_probe::lsa::LsaDb;
 use zeroize::Zeroizing;
@@ -102,6 +102,8 @@ pub(crate) struct IdentityRuntime {
     pub(crate) epoch_ctl: WireEpochController,
     pub(crate) structure_db: StructureDb,
     pub(crate) stage0_mc_verified: bool,
+    pub(crate) stage0_end_dx2_verified: bool,
+    pub(crate) local_end_dx2_ready: bool,
     pub(crate) usid_max_containers: u8,
     admin_pk: Option<[u8; 32]>,
     registry_path: String,
@@ -222,6 +224,8 @@ impl IdentityRuntime {
             epoch_ctl: WireEpochController::default(),
             structure_db: StructureDb::new(300, 256),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
+            stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
+            local_end_dx2_ready: false,
             usid_max_containers: 1,
             admin_pk: None,
             registry_path: String::new(),
@@ -318,6 +322,8 @@ impl IdentityRuntime {
             },
             structure_db: StructureDb::new(struct_ttl, max_orig),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
+            stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
+            local_end_dx2_ready: false,
             usid_max_containers: cfg.usid_max_containers,
             admin_pk: Some(admin_pk),
             registry_path: ic.registry_path.clone(),
@@ -548,7 +554,14 @@ impl IdentityRuntime {
         }
     }
 
-    /// Returns the frozen 16-bit `caps16` for v3 frames (`A4`, `A6`, `A7`; DX2 & DYN_FLOOD stay 0).
+    /// Updates whether local egress `End.DX2` routes are installed, verified, and authorized
+    /// for `CAP16_END_DX2` (bit 6) advertisement.
+    #[inline]
+    pub(crate) fn set_local_end_dx2_ready(&mut self, ready: bool) {
+        self.local_end_dx2_ready = ready;
+    }
+
+    /// Returns the frozen 16-bit `caps16` for v3 frames (`A4`, `A6`, `A7`, Wave 4 PR 10 `CAP16_END_DX2`).
     #[inline]
     pub(crate) fn local_caps16(&self, base_caps: u8) -> u16 {
         let mut c = base_caps as u16;
@@ -557,8 +570,22 @@ impl IdentityRuntime {
             if self.usid_max_containers >= 2 && self.stage0_mc_verified {
                 c |= CAP16_MULTI_CONTAINER;
             }
+            if self.local_end_dx2_ready && self.stage0_end_dx2_verified {
+                c |= CAP16_END_DX2;
+            }
         }
         c
+    }
+
+    /// Returns `true` iff active wire epoch is `V3` and `node` advertises all bits in `cap_mask`
+    /// in live `StructureDb` (or locally if `node == self.my_id`).
+    pub(crate) fn node_supports_caps16(
+        &self,
+        node: NodeId,
+        base_caps: u8,
+        cap_mask: u16,
+    ) -> bool {
+        self.all_nodes_support_caps16(&[node], base_caps, cap_mask)
     }
 
     /// Returns `true` iff active wire epoch is `V3` and every node in `nodes` (including local)
@@ -1620,6 +1647,8 @@ mod tests {
             epoch_ctl: WireEpochController::new(5),
             structure_db: StructureDb::new(300, 64),
             stage0_mc_verified: true,
+            stage0_end_dx2_verified: true,
+            local_end_dx2_ready: false,
             usid_max_containers: 1,
             admin_pk: Some(admin.ed25519_pk()),
             registry_path: String::new(),
@@ -2885,5 +2914,36 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             RxDecodeOutcome::StructureAck(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap16_end_dx2_only_when_verified() {
+        let n1 = NodeId::new(1).unwrap();
+        let mut rt_off = IdentityRuntime::disabled(n1);
+        // 1. Not v3 ready -> bit 6 must stay 0 even if local_end_dx2_ready and kernel verified.
+        rt_off.stage0_end_dx2_verified = true;
+        rt_off.set_local_end_dx2_ready(true);
+        assert_eq!(rt_off.local_caps16(0) & CAP16_END_DX2, 0);
+
+        // 2. Active v3-ready runtime (Enforce + Auto + identity & registry loaded).
+        let mut rt = mk_id_rt(1, &[(1, [0x11; 32])], IdentityMode::Enforce, WireEpochMode::Auto);
+        assert!(rt.is_v3_ready());
+
+        // 2a. Unverified kernel -> bit 6 MUST stay 0.
+        rt.stage0_end_dx2_verified = false;
+        rt.set_local_end_dx2_ready(true);
+        assert_eq!(rt.local_caps16(0) & CAP16_END_DX2, 0);
+
+        // 2b. Verified kernel (6.12 / 7.0) but local DX2 routes NOT verified -> bit 6 MUST stay 0.
+        rt.stage0_end_dx2_verified = stage0_end_dx2_verified_for_kernel("6.12.117+deb13-amd64");
+        assert!(rt.stage0_end_dx2_verified);
+        assert!(stage0_end_dx2_verified_for_kernel("7.0.14-34-pve"));
+        assert!(!stage0_end_dx2_verified_for_kernel("6.8.0-49-generic"));
+        rt.set_local_end_dx2_ready(false);
+        assert_eq!(rt.local_caps16(0) & CAP16_END_DX2, 0);
+
+        // 2c. All gates hold (v3 ready + verified kernel + local DX2 verified) -> bit 6 SET!
+        rt.set_local_end_dx2_ready(true);
+        assert_ne!(rt.local_caps16(0) & CAP16_END_DX2, 0);
     }
 }

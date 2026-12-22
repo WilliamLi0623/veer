@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::collections::BTreeMap;
-use veer_common::{EdgeLsaPacket, FloodAcceptOutcome, NodeId};
+use veer_common::{
+    EdgeLsaPacket, FloodAcceptOutcome, NodeId, StructureLsaPacket, LSA_CAP_V3_READY,
+    LSA_FLAG_MTU_VERIFIED,
+};
 
 pub const MAX_LSA_ORIGINS: usize = 256;
 
@@ -386,6 +389,72 @@ impl LsaDb {
             .next()
             .map(|(_, s)| s.packet.caps)
             .unwrap_or(0)
+    }
+
+    /// Returns the maximum live per-fragment TTL (ns) currently stored for `origin`, or `0`.
+    /// Used when an exempt v3-wrapped `EdgeLsa` updates a `veer/v3` origin so it never shortens
+    /// a longer `MetricLsa` TTL advertised via `refresh_hint_2s`.
+    pub fn origin_max_ttl_ns(&self, origin: NodeId) -> i64 {
+        self.by_origin_frag
+            .range((origin, 0)..=(origin, u8::MAX))
+            .map(|(_, s)| s.ttl_ns)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Synchronizes structural metadata (`effective_mtu`, `LSA_FLAG_MTU_VERIFIED`,
+    /// `capacity_mbps_x10`, `attr_gen16`, and `caps`) from a newly accepted `veer/v3`
+    /// `StructureLsa` into any already-stored fragments for `sp.origin`.
+    ///
+    /// Prevents `MetricLsa`-before-`StructureLsa` or post-PMTU `StructureLsa` races from
+    /// leaving `LsaDb` pinned at conservative `1280 B` / unverified MTU or stale `attr_gen16`
+    /// until the next `metric_refresh_s` cycle.
+    pub fn apply_structure_metadata(&mut self, sp: &StructureLsaPacket) -> bool {
+        let new_caps = ((sp.caps16 & 0x000f) as u8) | LSA_CAP_V3_READY;
+        let mut any_changed = false;
+        let mut meta_changed = false;
+        for (_, stored) in self
+            .by_origin_frag
+            .range_mut((sp.origin, 0)..=(sp.origin, u8::MAX))
+        {
+            if stored.packet.boot_epoch > sp.boot_epoch {
+                continue;
+            }
+            if stored.packet.caps != new_caps {
+                stored.packet.caps = new_caps;
+                meta_changed = true;
+                any_changed = true;
+            }
+            for entry in &mut stored.packet.entries {
+                if entry.attr_gen16 != sp.attr_gen16 {
+                    entry.attr_gen16 = sp.attr_gen16;
+                    meta_changed = true;
+                    any_changed = true;
+                }
+                if let Some(se) = sp.entries.iter().find(|e| e.peer_id == entry.peer_id) {
+                    let new_mtu = se.effective_mtu;
+                    let new_cap = se.capacity_mbps_x10.min(u16::MAX as u32) as u16;
+                    let new_flags = (entry.flags & !LSA_FLAG_MTU_VERIFIED)
+                        | (u16::from(se.flags) & LSA_FLAG_MTU_VERIFIED);
+                    if entry.effective_mtu != new_mtu
+                        || entry.capacity_mbps_x10 != new_cap
+                        || entry.flags != new_flags
+                    {
+                        entry.effective_mtu = new_mtu;
+                        entry.capacity_mbps_x10 = new_cap;
+                        entry.flags = new_flags;
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+        if any_changed {
+            self.gen = self.gen.wrapping_add(1);
+        }
+        if meta_changed {
+            self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+        }
+        any_changed
     }
 
     /// Returns the non-zero `attr_gen16` advertised by active LSA fragments of `origin`, or `0`.
@@ -846,5 +915,113 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(db.origin_caps(nid), linear);
         }
+    }
+
+    #[test]
+    fn apply_structure_metadata_patches_out_of_order_metric_lsa() {
+        let mut db = LsaDb::new(30);
+        let n4 = NodeId::new(4).unwrap();
+        let n5 = NodeId::new(5).unwrap();
+        let mut e = mk_entry(5);
+        e.effective_mtu = 1280;
+        e.capacity_mbps_x10 = 0;
+        e.attr_gen16 = 0;
+        e.flags = 0; // unverified MTU
+        let pkt = EdgeLsaPacket {
+            origin: n4,
+            ttl: 8,
+            boot_epoch: 100,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: LSA_CAP_V3_READY,
+            entries: vec![e],
+        };
+        assert!(db.accept(pkt, 1_000_000_000));
+        let gen0 = db.gen();
+        let fgen0 = db.flex_meta_gen();
+
+        let sp = StructureLsaPacket {
+            origin: n4,
+            ttl: 8,
+            boot_epoch: 100,
+            seq: 2,
+            caps16: 0x0003,
+            attr_gen16: 4,
+            refresh_hint_30s: 0,
+            entries: vec![veer_common::StructureAdjEntry {
+                peer_id: n5,
+                ua_sid: 0xE005,
+                flags: LSA_FLAG_MTU_VERIFIED as u8,
+                effective_mtu: 1520,
+                capacity_mbps_x10: 5000,
+                transports: Vec::new(),
+            }],
+        };
+        assert!(db.apply_structure_metadata(&sp));
+        assert!(db.gen() > gen0);
+        assert!(db.flex_meta_gen() > fgen0);
+        let patched = db.latest_entry(n4, n5).unwrap();
+        assert_eq!(patched.effective_mtu, 1520);
+        assert_eq!(patched.capacity_mbps_x10, 5000);
+        assert_eq!(patched.attr_gen16, 4);
+        assert_ne!(patched.flags & LSA_FLAG_MTU_VERIFIED, 0);
+        assert_eq!(db.origin_caps(n4), 0x03 | LSA_CAP_V3_READY);
+
+        // Idempotent repeat does not churn generations.
+        let gen1 = db.gen();
+        let fgen1 = db.flex_meta_gen();
+        assert!(!db.apply_structure_metadata(&sp));
+        assert_eq!(db.gen(), gen1);
+        assert_eq!(db.flex_meta_gen(), fgen1);
+
+        // Older boot_epoch StructureLsa cannot overwrite newer stored fragments.
+        let mut stale_sp = sp;
+        stale_sp.boot_epoch = 50;
+        stale_sp.entries[0].effective_mtu = 1280;
+        assert!(!db.apply_structure_metadata(&stale_sp));
+        assert_eq!(db.latest_entry(n4, n5).unwrap().effective_mtu, 1520);
+    }
+
+    #[test]
+    fn v3_wrapped_edge_lsa_preserves_long_ttl() {
+        let mut db = LsaDb::new(10);
+        let n4 = NodeId::new(4).unwrap();
+        let pkt1 = EdgeLsaPacket {
+            origin: n4,
+            ttl: 8,
+            boot_epoch: 100,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: LSA_CAP_V3_READY,
+            entries: vec![mk_entry(5)],
+        };
+        let ttl_180 = 180_000_000_000i64;
+        assert_eq!(
+            db.accept_detailed_with_meta(pkt1, 1_000_000_000, ttl_180, Vec::new()),
+            FloodAcceptOutcome::Accepted
+        );
+        assert_eq!(db.origin_max_ttl_ns(n4), ttl_180);
+
+        // Exempt v3-wrapped EdgeLsa arrives with local_v3_ttl = 90s: preserves max(90s, 180s) = 180s.
+        let pkt2 = EdgeLsaPacket {
+            origin: n4,
+            ttl: 8,
+            boot_epoch: 100,
+            lsa_seq: 2,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: LSA_CAP_V3_READY,
+            entries: vec![mk_entry(5)],
+        };
+        let eff_ttl = 90_000_000_000i64.max(db.origin_max_ttl_ns(n4));
+        assert_eq!(
+            db.accept_detailed_with_meta(pkt2, 2_000_000_000, eff_ttl, Vec::new()),
+            FloodAcceptOutcome::Accepted
+        );
+        // Must stay live well past the 10s v2 lsa_ttl_s and past 90s.
+        db.expire(150_000_000_000);
+        assert!(db.latest_entry(n4, NodeId::new(5).unwrap()).is_some());
     }
 }

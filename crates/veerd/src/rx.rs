@@ -30,7 +30,7 @@ use veer_cspf::{
     solve_color10_cached_mtu_pen, solve_color20_cached_mtu, solve_color30_cached_mtu_pen,
     SingleSourceCache, TopologyGraph,
 };
-use veer_dataplane::{create_backend, BackendContext, NetnsRouteProgrammer};
+use veer_dataplane::{BackendContext, NetnsRouteProgrammer};
 use veer_probe::clock::epoch_above_echo;
 use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::Counters;
@@ -194,6 +194,7 @@ pub(crate) async fn handle_rx_frame(
             {
                 ctx.ctrl_counters
                     .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
+                ctx.lsa_db.apply_structure_metadata(&sp);
                 let mut fwd = data;
                 if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
                     relay_frame_to_peers(
@@ -277,7 +278,8 @@ pub(crate) async fn handle_rx_frame(
                             Some(e) => (
                                 e.effective_mtu,
                                 e.capacity_mbps_x10.min(u16::MAX as u32) as u16,
-                                u16::from(m.flags),
+                                (u16::from(m.flags) & !veer_common::LSA_FLAG_MTU_VERIFIED)
+                                    | (u16::from(e.flags) & veer_common::LSA_FLAG_MTU_VERIFIED),
                             ),
                             None => (
                                 1280,
@@ -669,7 +671,23 @@ pub(crate) async fn handle_rx_frame(
                 prev_exc < 20_000_000 || (new_exc - prev_exc) >= 20_000_000
             });
             let urgent_lsa = is_edge_lsa_urgent(&lsa, ctx.lsa_db, has_delay_jump);
-            match ctx.lsa_db.accept_detailed(lsa.clone(), rx_ns) {
+            // Exempt v3-wrapped EdgeLsas must NOT shorten a veer/v3 origin's TTL back to the
+            // 10 s v2 `lsa_ttl_s`, because v3 origins refresh steady state on `metric_refresh_s`.
+            let frag_ttl_ns = if is_v3 {
+                let local_v3_s = veer_common::effective_metric_lsa_ttl_s(
+                    ctx.cfg.metric_refresh_s,
+                    ctx.cfg.probe.lsa_ttl_s,
+                    0,
+                );
+                let local_v3_ns = (local_v3_s as i64).saturating_mul(1_000_000_000);
+                local_v3_ns.max(ctx.lsa_db.origin_max_ttl_ns(lsa.origin))
+            } else {
+                (ctx.cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000)
+            };
+            match ctx
+                .lsa_db
+                .accept_detailed_with_meta(lsa.clone(), rx_ns, frag_ttl_ns, Vec::new())
+            {
                 veer_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
@@ -798,8 +816,10 @@ pub(crate) async fn handle_rx_frame(
                                 })
                                 .cloned();
                             let cand = bk_ok.or_else(|| {
-                                let max_h = create_backend(p.rule.backend.unwrap_or(ctx.cfg.default_backend))
-                                    .max_hops();
+                                let max_h = veer_dataplane::effective_max_hops(
+                                    p.rule.backend.unwrap_or(ctx.cfg.default_backend),
+                                    ctx.backend_ctx.max_usid_containers >= 2,
+                                );
                                 let cap_pen = crate::compute::soft_cap_penalty_for_objective(
                                     p.rule.objective,
                                     p.rule.min_capacity_mbps,
