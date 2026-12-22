@@ -4,13 +4,12 @@ use crate::planner::PlanSnapshot;
 use crate::policy_guard::{PolicyGuard, TuneCommand};
 use crate::wg_nat::WgPeerStatusSnapshot;
 use serde::Serialize;
-use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veer_common::TeEvent;
 use veer_ebpf::{ColorStatsSnapshot, EndBpfStats};
 use veer_probe::metrics::{
-    render_graph_json, render_prometheus_scoped_with_capacity, TelemetrySnapshot,
+    render_graph_json, render_prometheus_scoped_to, TelemetrySnapshot,
 };
 
 /// P0-8: Per-phase `sec_tick` duration observability (microseconds).
@@ -297,11 +296,13 @@ pub struct OriginationCounters {
     pub interval_ms_attr: u64,
 }
 
-/// Fixed-cardinality relay decision counters (`te_flood_relay_frames_total{kind,decision}`).
-/// 6 flooded kinds x 5 decisions = 30 Prometheus series independent of N.
+/// Fixed-cardinality relay decision counters (`te_flood_relay_frames_total{kind,decision}`,
+/// plus H15 `te_relay_memo_total{result="hit|miss"}`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelayCounters {
     pub frames: [[u64; 5]; ControlFrameKind::COUNT],
+    pub memo_hits: u64,
+    pub memo_misses: u64,
 }
 
 impl RelayCounters {
@@ -310,6 +311,15 @@ impl RelayCounters {
         let k = kind as usize;
         if decision_idx < 5 {
             self.frames[k][decision_idx] = self.frames[k][decision_idx].saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn record_memo(&mut self, hit: bool) {
+        if hit {
+            self.memo_hits = self.memo_hits.saturating_add(1);
+        } else {
+            self.memo_misses = self.memo_misses.saturating_add(1);
         }
     }
 }
@@ -375,6 +385,8 @@ pub struct AgentExtraCounters {
     pub structure_csnp_requests_total: u64,
     /// Multi-path slot-1 S-BFD reflector replies transmitted (`PR 3b` R1).
     pub sbfd_reflector_multi_replies_total: u64,
+    /// Non-empty `recvmmsg` batches processed by the S-BFD reflector (`H16` PR 8b, 1 series).
+    pub sbfd_reflector_batches_total: u64,
     /// First-arriving S-BFD reply leg counts across all sessions (`PR 3b` R1).
     pub sbfd_reply_first_leg_legacy: u64,
     pub sbfd_reply_first_leg_primary: u64,
@@ -455,12 +467,81 @@ impl Default for ApiSnapshot {
     }
 }
 
-/// P1-6 / O3: Generation-keyed lazy response cache storing `Arc<String>` directly (zero
-/// `Arc::from(String)` copy) and dropping stale buffers before allocating the next render.
+/// O3 Step 2: Chunk size (64 KiB) for chunked `/metrics` rope rendering so huge N=100+ scrapes
+/// never allocate a single multi-megabyte contiguous `String`.
+pub const METRICS_CHUNK_SIZE: usize = 64 * 1024;
+
+/// O3 Step 2: Immutable 64 KiB chunk rope cached by `LazyApiCache` for `/metrics`.
+#[derive(Debug, Clone, Default)]
+pub struct RenderedBody {
+    pub chunks: Vec<Box<[u8]>>,
+    pub len: usize,
+}
+
+impl RenderedBody {
+    #[cfg(test)]
+    pub fn to_string_concat(&self) -> String {
+        let mut out = Vec::with_capacity(self.len);
+        for c in &self.chunks {
+            out.extend_from_slice(c);
+        }
+        String::from_utf8(out).expect("rendered metrics body must be valid UTF-8")
+    }
+}
+
+struct ChunkRopeWriter {
+    chunks: Vec<Box<[u8]>>,
+    cur: Vec<u8>,
+    len: usize,
+}
+
+impl ChunkRopeWriter {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            cur: Vec::with_capacity(METRICS_CHUNK_SIZE),
+            len: 0,
+        }
+    }
+
+    fn finish(mut self) -> RenderedBody {
+        if !self.cur.is_empty() {
+            self.chunks.push(self.cur.into_boxed_slice());
+        }
+        RenderedBody {
+            chunks: self.chunks,
+            len: self.len,
+        }
+    }
+}
+
+impl std::fmt::Write for ChunkRopeWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut rem = s.as_bytes();
+        self.len += rem.len();
+        while !rem.is_empty() {
+            let space = METRICS_CHUNK_SIZE - self.cur.len();
+            if rem.len() < space {
+                self.cur.extend_from_slice(rem);
+                break;
+            }
+            let (head, tail) = rem.split_at(space);
+            self.cur.extend_from_slice(head);
+            let full = std::mem::replace(&mut self.cur, Vec::with_capacity(METRICS_CHUNK_SIZE));
+            self.chunks.push(full.into_boxed_slice());
+            rem = tail;
+        }
+        Ok(())
+    }
+}
+
+/// P1-6 / O3 Step 2: Generation-keyed lazy response cache storing `/metrics` as a 64 KiB chunk
+/// rope (`Arc<RenderedBody>`) and JSON endpoints as `Arc<String>`, dropping stale buffers before
+/// allocating the next render.
 #[derive(Default)]
 pub struct LazyApiCache {
     snapshot: Arc<ApiSnapshot>,
-    metrics: Option<(u64, Arc<String>)>,
+    metrics: Option<(u64, Arc<RenderedBody>)>,
     graph: Option<(u64, Arc<String>)>,
     geomap: Option<(u64, Arc<String>)>,
     paths: Option<(u64, Arc<String>)>,
@@ -468,7 +549,6 @@ pub struct LazyApiCache {
     flex: Option<(u64, Arc<String>)>,
     wg: Option<(u64, Arc<String>)>,
     plan: Option<(u64, Arc<String>)>,
-    prev_metrics_len: usize,
     pub render_count: u64,
 }
 
@@ -492,7 +572,15 @@ impl LazyApiCache {
 
     #[cfg(test)]
     pub fn get_metrics(&mut self) -> Arc<String> {
-        self.get_sync(ApiEndpoint::Metrics)
+        let rope = match self.take_stale_metrics_for_render() {
+            Ok(hit) => hit,
+            Err((gen_id, snap)) => {
+                let r = Arc::new(render_metrics_rope(&snap));
+                self.store_rendered_metrics(gen_id, Arc::clone(&r));
+                r
+            }
+        };
+        Arc::new(rope.to_string_concat())
     }
 
     #[cfg(test)]
@@ -510,14 +598,45 @@ impl LazyApiCache {
         self.get_sync(ApiEndpoint::Plan)
     }
 
-    /// Lock-free read-side cache lookup (fast path on cache hit).
+    /// Lock-free read-side cache lookup for chunked `/metrics`.
+    pub fn try_get_cached_metrics(&self) -> Option<Arc<RenderedBody>> {
+        if let Some((cg, ref body)) = self.metrics {
+            if cg == self.snapshot.generation {
+                return Some(Arc::clone(body));
+            }
+        }
+        None
+    }
+
+    /// O3 Step 2: Drops stale cached `/metrics` rope before off-thread render.
+    pub fn take_stale_metrics_for_render(
+        &mut self,
+    ) -> Result<Arc<RenderedBody>, (u64, Arc<ApiSnapshot>)> {
+        let target_gen = self.snapshot.generation;
+        if let Some((cg, ref body)) = self.metrics {
+            if cg == target_gen {
+                return Ok(Arc::clone(body));
+            }
+        }
+        let _ = self.metrics.take();
+        Err((target_gen, Arc::clone(&self.snapshot)))
+    }
+
+    pub fn store_rendered_metrics(&mut self, gen_id: u64, rendered: Arc<RenderedBody>) {
+        if self.snapshot.generation != gen_id {
+            return;
+        }
+        self.metrics = Some((gen_id, rendered));
+        self.render_count += 1;
+    }
+
+    /// Lock-free read-side cache lookup (fast path on cache hit) for JSON/NDJSON endpoints.
     pub fn try_get_cached(&self, ep: ApiEndpoint) -> Option<Arc<String>> {
         let target_gen = match ep {
             ApiEndpoint::Events => self.snapshot.events_gen,
             _ => self.snapshot.generation,
         };
         let slot = match ep {
-            ApiEndpoint::Metrics => &self.metrics,
             ApiEndpoint::Graph => &self.graph,
             ApiEndpoint::Geomap => &self.geomap,
             ApiEndpoint::Paths => &self.paths,
@@ -545,7 +664,6 @@ impl LazyApiCache {
             _ => self.snapshot.generation,
         };
         let slot = match ep {
-            ApiEndpoint::Metrics => &mut self.metrics,
             ApiEndpoint::Graph => &mut self.graph,
             ApiEndpoint::Geomap => &mut self.geomap,
             ApiEndpoint::Paths => &mut self.paths,
@@ -559,10 +677,7 @@ impl LazyApiCache {
                 return Ok(Arc::clone(s));
             }
         }
-        let prev_len = slot
-            .take()
-            .map(|(_, old)| old.len())
-            .unwrap_or(if ep == ApiEndpoint::Metrics { self.prev_metrics_len } else { 0 });
+        let prev_len = slot.take().map(|(_, old)| old.len()).unwrap_or(0);
         let cap_hint = prev_len.saturating_add(prev_len / 8).max(4096);
         Err((target_gen, Arc::clone(&self.snapshot), cap_hint))
     }
@@ -576,9 +691,6 @@ impl LazyApiCache {
         if cur_gen != gen_id {
             return;
         }
-        if ep == ApiEndpoint::Metrics {
-            self.prev_metrics_len = rendered.len();
-        }
         // Avoid pinning multi-hundred-KiB /v1/graph or /v1/geomap JSON strings in memory at N >= 50
         // so transient VmHWM stays tight after the HTTP response finishes writing.
         if matches!(ep, ApiEndpoint::Graph | ApiEndpoint::Geomap) && rendered.len() > 262_144 {
@@ -586,7 +698,6 @@ impl LazyApiCache {
             return;
         }
         let slot = match ep {
-            ApiEndpoint::Metrics => &mut self.metrics,
             ApiEndpoint::Graph => &mut self.graph,
             ApiEndpoint::Geomap => &mut self.geomap,
             ApiEndpoint::Paths => &mut self.paths,
@@ -602,7 +713,6 @@ impl LazyApiCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiEndpoint {
-    Metrics,
     Graph,
     Geomap,
     Paths,
@@ -614,7 +724,6 @@ pub enum ApiEndpoint {
 
 fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) -> Arc<String> {
     let s = match ep {
-        ApiEndpoint::Metrics => render_metrics_with_capacity(snap, cap_hint),
         ApiEndpoint::Graph => render_graph_json(&snap.telemetry),
         ApiEndpoint::Geomap => build_geomap_json(&snap.telemetry, &snap.paths, &snap.coords),
         ApiEndpoint::Paths => serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
@@ -639,6 +748,73 @@ fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) ->
         }
     };
     Arc::new(s)
+}
+
+/// O3 Step 2: Renders `/metrics` into a 64 KiB chunk rope off the reactor thread.
+async fn get_metrics_offthread(
+    cache: &Arc<RwLock<LazyApiCache>>,
+) -> Result<Arc<RenderedBody>, &'static str> {
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_get_cached_metrics()
+    {
+        return Ok(hit);
+    }
+    let (gen_id, snap) = match cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_stale_metrics_for_render()
+    {
+        Ok(hit) => return Ok(hit),
+        Err(miss) => miss,
+    };
+    let rendered = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || Arc::new(render_metrics_rope(&snap))),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return Err("render_join_error"),
+        Err(_) => return Err("render_timeout"),
+    };
+    cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .store_rendered_metrics(gen_id, Arc::clone(&rendered));
+    Ok(rendered)
+}
+
+/// O3 Step 2: Runs untrusted `POST /v1/policies?dry_run=1` JSON parsing & rendering off the
+/// `current_thread` reactor via `spawn_blocking` (bounded by `max_blocking_threads(2)`).
+async fn run_dry_run_offthread(
+    guard: Arc<PolicyGuard>,
+    auth_header: Option<String>,
+    req_body: String,
+    now_mono_s: u64,
+) -> (&'static str, String) {
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            match guard.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
+                Ok(j) => ("200 OK", j),
+                Err(e) => (e.status, e.to_json()),
+            }
+        }),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => (
+            "503 Service Unavailable",
+            "{\"error\":\"dry_run_join_error\"}".to_string(),
+        ),
+        Err(_) => (
+            "503 Service Unavailable",
+            "{\"error\":\"dry_run_timeout\"}".to_string(),
+        ),
+    }
 }
 
 /// Renders an API/Prometheus endpoint off the `current_thread` reactor and outside the `RwLock`
@@ -849,11 +1025,24 @@ fn render_metrics_only(snap: &ApiSnapshot) -> String {
     render_metrics_with_capacity(snap, 4096)
 }
 
+#[cfg(test)]
 fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
-    let mut out = render_prometheus_scoped_with_capacity(
+    let mut out = String::with_capacity(cap_hint.max(4096));
+    render_metrics_to(snap, &mut out);
+    out
+}
+
+pub fn render_metrics_rope(snap: &ApiSnapshot) -> RenderedBody {
+    let mut w = ChunkRopeWriter::new();
+    render_metrics_to(snap, &mut w);
+    w.finish()
+}
+
+fn render_metrics_to<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
+    render_prometheus_scoped_to(
         &snap.telemetry,
         snap.extra.prometheus_local_edges_only,
-        cap_hint,
+        out,
     );
     let extra = &snap.extra;
     let paths = &snap.paths;
@@ -1031,6 +1220,9 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
             );
         }
     }
+    let _ = writeln!(out, "# HELP te_relay_memo_total Demand-relay LRU memoization lookup outcomes (H15).\n# TYPE te_relay_memo_total counter");
+    let _ = writeln!(out, "te_relay_memo_total{{result=\"hit\"}} {}", extra.relay.memo_hits);
+    let _ = writeln!(out, "te_relay_memo_total{{result=\"miss\"}} {}", extra.relay.memo_misses);
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
@@ -1063,6 +1255,7 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "# HELP te_probe_adaptive_pin_flaps_total Total H17 adaptive probe pin-to-unpin transitions across adjacencies.\n# TYPE te_probe_adaptive_pin_flaps_total counter\nte_probe_adaptive_pin_flaps_total {}", extra.probe_adaptive_pin_flaps_total);
     let _ = writeln!(out, "# HELP te_structure_csnp_requests_total Targeted single-origin ranged CSNP repair requests transmitted.\n# TYPE te_structure_csnp_requests_total counter\nte_structure_csnp_requests_total {}", extra.structure_csnp_requests_total);
     let _ = writeln!(out, "# HELP te_sbfd_reflector_multi_replies_total Slot-1 S-BFD probes answered with multi-path reflector replies.\n# TYPE te_sbfd_reflector_multi_replies_total counter\nte_sbfd_reflector_multi_replies_total {}", extra.sbfd_reflector_multi_replies_total);
+    let _ = writeln!(out, "# HELP te_sbfd_reflector_batches_total Non-empty recvmmsg batches processed by the S-BFD reflector (H16).\n# TYPE te_sbfd_reflector_batches_total counter\nte_sbfd_reflector_batches_total {}", extra.sbfd_reflector_batches_total);
     let _ = writeln!(out, "# HELP te_sbfd_reply_first_leg_total Accepted S-BFD replies by first-arriving return leg.\n# TYPE te_sbfd_reply_first_leg_total counter");
     let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"legacy\"}} {}", extra.sbfd_reply_first_leg_legacy);
     let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"primary\"}} {}", extra.sbfd_reply_first_leg_primary);
@@ -1167,7 +1360,6 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
             let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"err\"}} {}", end_st.err.packets);
         }
     }
-    out
 }
 
 pub async fn serve_agent_http(
@@ -1287,54 +1479,65 @@ pub async fn serve_agent_http(
             };
             let now_mono_s = mono_secs_since_boot();
 
+            enum ResponseBody<'a> {
+                Slice(&'a [u8]),
+                Rope(Arc<RenderedBody>),
+            }
+            impl<'a> ResponseBody<'a> {
+                fn len(&self) -> usize {
+                    match self {
+                        Self::Slice(b) => b.len(),
+                        Self::Rope(r) => r.len,
+                    }
+                }
+            }
             let owned_body: String;
             let lazy_arc: Arc<String>;
             let (status, ctype, body) = if let Some((st, code)) = framing_err {
                 owned_body = format!("{{\"error\":\"{code}\"}}");
-                (st, "application/json", owned_body.as_str())
+                (st, "application/json", ResponseBody::Slice(owned_body.as_bytes()))
             } else {
                 match (method.as_str(), path.as_str()) {
-                    ("GET" | "HEAD", "/metrics") => match get_rendered_offthread(&c, ApiEndpoint::Metrics).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "text/plain; version=0.0.4; charset=utf-8", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                    ("GET" | "HEAD", "/metrics") => match get_metrics_offthread(&c).await {
+                        Ok(rope) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", ResponseBody::Rope(rope)),
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_rendered_offthread(&c, ApiEndpoint::Graph).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rendered_offthread(&c, ApiEndpoint::Geomap).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/events") => match get_rendered_offthread(&c, ApiEndpoint::Events).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/flex") => match get_rendered_offthread(&c, ApiEndpoint::Flex).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/wg") => match get_rendered_offthread(&c, ApiEndpoint::Wg).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/plan") => match get_rendered_offthread(&c, ApiEndpoint::Plan).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", lazy_arc.as_str()) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", owned_body.as_str()) }
+                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
-                        match g.dry_run(auth_header.as_deref(), &req_body, now_mono_s) {
-                            Ok(j) => { owned_body = j; ("200 OK", "application/json", owned_body.as_str()) }
-                            Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
-                        }
+                        let (st, j) = run_dry_run_offthread(Arc::clone(&g), auth_header, req_body, now_mono_s).await;
+                        owned_body = j;
+                        (st, "application/json", ResponseBody::Slice(owned_body.as_bytes()))
                     }
                     ("POST", "/v1/policies/tune") if query.split('&').any(|kv| kv == "dry_run=1") => {
                         owned_body = "{\"error\":\"invalid_query\",\"message\":\"dry_run=1 is only valid on POST /v1/policies\"}".to_string();
-                        ("400 Bad Request", "application/json", owned_body.as_str())
+                        ("400 Bad Request", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
                     }
                     ("POST", "/v1/policies/tune") => {
                         match tx.try_reserve() {
@@ -1342,18 +1545,18 @@ pub async fn serve_agent_http(
                                 Ok((cmd, j)) => {
                                     permit.send(cmd);
                                     owned_body = j;
-                                    ("200 OK", "application/json", owned_body.as_str())
+                                    ("200 OK", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
                                 }
-                                Err(e) => { owned_body = e.to_json(); (e.status, "application/json", owned_body.as_str()) }
+                                Err(e) => { owned_body = e.to_json(); (e.status, "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                             },
                             Err(_) => {
                                 owned_body = "{\"error\":\"queue_full\",\"message\":\"agent tune queue full; token not consumed\"}".to_string();
-                                ("503 Service Unavailable", "application/json", owned_body.as_str())
+                                ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
                             }
                         }
                     }
-                    ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", "ok\n"),
-                    _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n"),
+                    ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", ResponseBody::Slice(b"ok\n")),
+                    _ => ("404 Not Found", "text/plain; charset=utf-8", ResponseBody::Slice(b"not found\n")),
                 }
             };
             let hdr = format!(
@@ -1361,9 +1564,22 @@ pub async fn serve_agent_http(
                 body.len()
             );
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = stream.write_all(hdr.as_bytes()).await;
+                if stream.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
                 if method != "HEAD" {
-                    let _ = stream.write_all(body.as_bytes()).await;
+                    match body {
+                        ResponseBody::Slice(bytes) => {
+                            let _ = stream.write_all(bytes).await;
+                        }
+                        ResponseBody::Rope(rope) => {
+                            for chunk in &rope.chunks {
+                                if stream.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             })
             .await;
@@ -1754,27 +1970,162 @@ mod tests {
         cache.publish(s1);
 
         // First lookup misses and returns generation 1 + cloned Arc<ApiSnapshot>.
-        let (gen1, _snap1, _) = cache.take_stale_for_render(ApiEndpoint::Metrics).unwrap_err();
+        let (gen1, _snap1) = cache.take_stale_metrics_for_render().unwrap_err();
         assert_eq!(gen1, 1);
 
         // Storing matching generation populates cache and increments render_count.
-        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::new("m_v1".to_string()));
+        let r1 = Arc::new(RenderedBody {
+            chunks: vec![b"m_v1".to_vec().into_boxed_slice()],
+            len: 4,
+        });
+        cache.store_rendered_metrics(gen1, r1);
         assert_eq!(cache.render_count, 1);
-        assert_eq!(cache.try_get_cached(ApiEndpoint::Metrics).unwrap().as_str(), "m_v1");
+        assert_eq!(cache.try_get_cached_metrics().unwrap().to_string_concat(), "m_v1");
 
-        // Publish generation 2; old gen1 payload must be rejected by store_rendered.
+        // Publish generation 2; old gen1 payload must be rejected by store_rendered_metrics.
         let s2 = ApiSnapshot { events_gen: 7, ..Default::default() };
         cache.publish(s2);
-        let (gen2, _snap2, _) = cache.take_stale_for_render(ApiEndpoint::Metrics).unwrap_err();
+        let (gen2, _snap2) = cache.take_stale_metrics_for_render().unwrap_err();
         assert_eq!(gen2, 2);
-        cache.store_rendered(ApiEndpoint::Metrics, gen1, Arc::new("stale_v1".to_string()));
+        let stale = Arc::new(RenderedBody {
+            chunks: vec![b"stale_v1".to_vec().into_boxed_slice()],
+            len: 8,
+        });
+        cache.store_rendered_metrics(gen1, stale);
         assert_eq!(cache.render_count, 1);
-        assert!(cache.try_get_cached(ApiEndpoint::Metrics).is_none());
+        assert!(cache.try_get_cached_metrics().is_none());
 
         // Events endpoint tracks events_gen independently from generation.
         let (eg, _, _) = cache.take_stale_for_render(ApiEndpoint::Events).unwrap_err();
         assert_eq!(eg, 7);
         cache.store_rendered(ApiEndpoint::Events, eg, Arc::new("ev_7".to_string()));
         assert_eq!(cache.try_get_cached(ApiEndpoint::Events).unwrap().as_str(), "ev_7");
+    }
+
+    #[test]
+    fn metrics_chunk_rope_byte_identical() {
+        let mut snap = ApiSnapshot::default();
+        snap.telemetry.node_id = 1;
+        let mut node_potentials_ms = BTreeMap::new();
+        let mut edges = BTreeMap::new();
+        // N = 22 full mesh -> ~462 directed edges -> ~240+ KiB rendered metrics (>= 4 x 64 KiB chunks).
+        for u in 1u16..=22 {
+            let nu = NodeId::new(u).unwrap();
+            node_potentials_ms.insert(nu, (u as f64) * 0.1);
+            for v in 1u16..=22 {
+                if u == v {
+                    continue;
+                }
+                edges.insert(
+                    EdgeKey::new(nu, NodeId::new(v).unwrap()),
+                    SolvedEdge {
+                        delay_ms: 12.5,
+                        baseline_delay_ms: 12.0,
+                        p95_delay_ms: 13.5,
+                        raw_offset_ms: 12.5,
+                        rtt_ms: Some(25.0),
+                        indep_rtt_ms: Some(25.0),
+                        loss_long: 0.0,
+                        loss_short: 0.0,
+                        jitter_ms: 0.25,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                        attribution_valid: true,
+                        attribution_age_s: 0,
+                    },
+                );
+            }
+        }
+        snap.telemetry.solution = Some(GaugeSolution {
+            anchor_node: NodeId::new(1).unwrap(),
+            node_potentials_ms,
+            edges,
+            cycles: Vec::new(),
+            negative_cycle_detected: false,
+            negative_cycle_raw_detected: false,
+            negative_cycles: Vec::new(),
+            scoped_negative_cycle_nodes: None,
+            robust_downweighted_pairs: 0,
+            gauge_inconsistency_ms: 0.05,
+            gauge_inconsistent: false,
+        });
+        snap.extra.relay.memo_hits = 42;
+        snap.extra.relay.memo_misses = 7;
+        snap.extra.sbfd_reflector_batches_total = 13;
+
+        let flat = render_metrics_with_capacity(&snap, 4096);
+        let rope = render_metrics_rope(&snap);
+        assert_eq!(rope.len, flat.len());
+        assert!(rope.chunks.len() >= 3, "expected >= 3 64 KiB chunks, got {}", rope.chunks.len());
+        for (i, ch) in rope.chunks.iter().enumerate() {
+            assert!(ch.len() <= METRICS_CHUNK_SIZE, "chunk {i} exceeded 64 KiB: {}", ch.len());
+            if i + 1 < rope.chunks.len() {
+                assert_eq!(ch.len(), METRICS_CHUNK_SIZE, "non-final chunk {i} must be full 64 KiB");
+            }
+        }
+        assert_eq!(rope.to_string_concat(), flat);
+        assert!(flat.contains("te_relay_memo_total{result=\"hit\"} 42"));
+        assert!(flat.contains("te_relay_memo_total{result=\"miss\"} 7"));
+        assert!(flat.contains("te_sbfd_reflector_batches_total 13"));
+    }
+
+    #[test]
+    fn dry_run_offthread_same_json() {
+        use crate::policy_guard::PolicyTuneSnapshot;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        let mut pols = BTreeMap::new();
+        pols.insert(
+            "to-n2-c10".to_string(),
+            PolicyTuneSnapshot {
+                hysteresis_abs_ms: 3.0,
+                hysteresis_rtt_pct: 0.10,
+                confirm_ticks: 3,
+                min_hold_s: 30,
+                max_hold_s: 600,
+                max_loss_ratio: 0.02,
+            },
+        );
+        let guard_sync = Arc::new(PolicyGuard::new(
+            true,
+            Some("super-secret-test-token-1234567890".to_string()),
+            10,
+            pols.clone(),
+        ));
+        let guard_async = Arc::new(PolicyGuard::new(
+            true,
+            Some("super-secret-test-token-1234567890".to_string()),
+            10,
+            pols,
+        ));
+        let auth = Some("Bearer super-secret-test-token-1234567890".to_string());
+        let valid_body = r#"{"policy":"to-n2-c10","confirm_ticks":4,"reason":"test offthread"}"#;
+        let invalid_body = r#"{"policy":"to-n2-c10","unknown_field":true,"reason":"bad"}"#;
+
+        let sync_ok = guard_sync.dry_run(auth.as_deref(), valid_body, 100).unwrap();
+        let (st_ok, async_ok) = rt.block_on(run_dry_run_offthread(
+            Arc::clone(&guard_async),
+            auth.clone(),
+            valid_body.to_string(),
+            100,
+        ));
+        assert_eq!(st_ok, "200 OK");
+        assert_eq!(async_ok, sync_ok);
+
+        let sync_err = guard_sync.dry_run(auth.as_deref(), invalid_body, 101).unwrap_err();
+        let (st_err, async_err) = rt.block_on(run_dry_run_offthread(
+            guard_async,
+            auth,
+            invalid_body.to_string(),
+            101,
+        ));
+        assert_eq!(st_err, sync_err.status);
+        assert_eq!(async_err, sync_err.to_json());
     }
 }

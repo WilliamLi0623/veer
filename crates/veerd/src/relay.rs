@@ -7,7 +7,8 @@
 //! - Urgent failure/delay-jump frames and NAT hole-punching frames are always relayed blind.
 //! - Flex-Algo consistency frames (`FlexAlgo`, `EdgeAttr`) use `min(rho + 1, 8)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use veer_common::limits::RELAY_LOSSY_PPM;
 use veer_common::{
     AdjConfig, EdgeLsaEntry, EdgeLsaPacket, EdgeTransportPacket, NodeId, RelayMode,
@@ -77,6 +78,108 @@ impl EdgeHealth {
 
 /// Compact 2-bit directed-edge health matrix maintained from `LsaDb` + local `last_sent_entries` (H9).
 /// At `N = 256` nodes, the matrix uses at most `256 * 256 / 4 = 16 KiB`.
+/// Maximum entries retained in the H15 demand-relay LRU memoization table.
+pub(crate) const RELAY_MEMO_CAPACITY: usize = 512;
+
+type RelayMemoKey = (u64, NodeId, NodeId, u64, u8);
+
+#[derive(Debug, Clone)]
+struct RelayMemoNode {
+    key: RelayMemoKey,
+    val: Arc<[(usize, RelayDecision)]>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// H15: Compact bounded O(1) LRU cache for demand-relay `select_relay_peers` decisions.
+/// Keyed by `(RelayView generation, origin, from_peer, origin_epoch, class)`.
+/// Cleared in O(1) whenever `RelayView` mutates (`rebuild` or `apply_origin`).
+#[derive(Debug, Clone, Default)]
+struct RelayMemo {
+    index: HashMap<RelayMemoKey, usize>,
+    nodes: Vec<RelayMemoNode>,
+    head: Option<usize>, // MRU
+    tail: Option<usize>, // LRU
+}
+
+impl RelayMemo {
+    fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        match self.head {
+            Some(h) => self.nodes[h].prev = Some(idx),
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn get(&mut self, key: &RelayMemoKey) -> Option<Arc<[(usize, RelayDecision)]>> {
+        let &idx = self.index.get(key)?;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.push_front(idx);
+        }
+        Some(Arc::clone(&self.nodes[idx].val))
+    }
+
+    fn insert(&mut self, key: RelayMemoKey, val: Arc<[(usize, RelayDecision)]>) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].val = val;
+            if self.head != Some(idx) {
+                self.detach(idx);
+                self.push_front(idx);
+            }
+            return;
+        }
+        if self.nodes.len() < RELAY_MEMO_CAPACITY {
+            let idx = self.nodes.len();
+            self.nodes.push(RelayMemoNode {
+                key,
+                val,
+                prev: None,
+                next: None,
+            });
+            self.index.insert(key, idx);
+            self.push_front(idx);
+        } else if let Some(evict_idx) = self.tail {
+            self.detach(evict_idx);
+            let old_key = self.nodes[evict_idx].key;
+            self.index.remove(&old_key);
+            self.nodes[evict_idx].key = key;
+            self.nodes[evict_idx].val = val;
+            self.index.insert(key, evict_idx);
+            self.push_front(evict_idx);
+        }
+    }
+}
+
 /// Supports incremental per-origin updates (`apply_origin`) and generation-guarded `rebuild_if_changed`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RelayView {
@@ -88,10 +191,12 @@ pub(crate) struct RelayView {
     origin_epochs: BTreeMap<NodeId, u64>,
     /// Per-origin list of peers toward which that origin currently advertises `LSA_FLAG_IFACE_DOWN`.
     iface_down_by_origin: BTreeMap<NodeId, Vec<NodeId>>,
-    /// Generation tracking for skipping redundant `sec_tick` rebuilds (H9).
+    /// Generation tracking for skipping redundant `sec_tick` rebuilds (H9) and H15 memo invalidation.
     initialized: bool,
+    generation: u64,
     last_lsa_gen: u64,
     last_local_hash: [u8; 32],
+    memo: RelayMemo,
 }
 
 fn hash_local_entries(entries: &[EdgeLsaEntry]) -> [u8; 32] {
@@ -139,6 +244,8 @@ impl RelayView {
         self.matrix.clear();
         self.origin_epochs.clear();
         self.iface_down_by_origin.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.memo.clear();
         self.last_lsa_gen = lsa_db.gen();
         self.last_local_hash = hash_local_entries(last_sent_entries);
         self.initialized = true;
@@ -304,6 +411,8 @@ impl RelayView {
             self.iface_down_by_origin.insert(origin, new_down);
         }
 
+        self.generation = self.generation.wrapping_add(1);
+        self.memo.clear();
         self.last_lsa_gen = lsa_db.gen();
     }
 
@@ -422,6 +531,35 @@ pub(crate) fn is_edge_transport_urgent(
             (prev & EDGE_TX_FLAG_DOWN) == 0
         })
     })
+}
+
+/// H15: Memoized demand-relay lookup keyed by `(view.generation, origin, from_peer, origin_epoch, class)`.
+/// `Urgent` and `NatSignal` classes always bypass the memo (S2).
+/// Returns `(decisions, Some(is_hit))` for memoized classes or `(decisions, None)` on bypass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_relay_peers_memo(
+    policy: RelayPolicy,
+    view: &mut RelayView,
+    me: NodeId,
+    origin: NodeId,
+    from_peer: NodeId,
+    origin_epoch: u64,
+    class: RelayClass,
+    adjs: &[AdjConfig],
+) -> (Arc<[(usize, RelayDecision)]>, Option<bool>) {
+    if matches!(class, RelayClass::Urgent | RelayClass::NatSignal) {
+        let computed = select_relay_peers(policy, view, me, origin, from_peer, origin_epoch, class, adjs);
+        return (Arc::from(computed), None);
+    }
+    let key: RelayMemoKey = (view.generation, origin, from_peer, origin_epoch, class as u8);
+    if let Some(hit) = view.memo.get(&key) {
+        return (hit, Some(true));
+    }
+    let computed: Arc<[(usize, RelayDecision)]> = Arc::from(select_relay_peers(
+        policy, view, me, origin, from_peer, origin_epoch, class, adjs,
+    ));
+    view.memo.insert(key, Arc::clone(&computed));
+    (computed, Some(false))
 }
 
 /// Decides relay actions for all eligible neighbor adjacencies (`Y != from_peer && Y != origin`).
@@ -1148,5 +1286,127 @@ mod tests {
             );
             assert_eq!(d_inc, d_ref, "step {step}: select_relay_peers diverged");
         }
+    }
+
+    #[test]
+    fn relay_memo_equals_recompute() {
+        let n_nodes = 16usize;
+        let me = NodeId::new(1).unwrap();
+        let all_nodes: Vec<NodeId> = (1..=n_nodes as u16)
+            .map(|id| NodeId::new(id).unwrap())
+            .collect();
+        let adjs: Vec<AdjConfig> = (2..=n_nodes as u16).map(mk_adj).collect();
+        let policy = RelayPolicy {
+            mode: RelayMode::Demand,
+            rho: 2,
+        };
+        let mut lsa_db = LsaDb::new(30);
+        let mut local_entries: Vec<EdgeLsaEntry> = (2..=n_nodes as u16)
+            .map(|id| mk_lsa_entry(id, 0, 0))
+            .collect();
+        let mut view = RelayView::default();
+        let mut rng = 0xfeed_face_0512_u64;
+        let mut next = || {
+            rng = splitmix64(rng);
+            rng
+        };
+
+        let mut seqs = vec![0u64; n_nodes + 1];
+        let mut epochs = vec![100u64; n_nodes + 1];
+        let mut now_ns = 1_000_000_000i64;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut bypasses = 0u64;
+
+        view.rebuild(me, &local_entries, &lsa_db);
+
+        for step in 0..10_000u64 {
+            now_ns += 500_000_000;
+            // Mutate ~2% of steps so each RelayView generation serves many steady-state lookups
+            // (and hold steady across steps 1000..2200 to exercise 512-entry LRU saturation + eviction).
+            let in_lru_burst = (1_000..2_200).contains(&step);
+            let op = if in_lru_burst { 99 } else { next() % 150 };
+            if op < 2 {
+                // Accept a fresh LSA and apply incrementally.
+                let origin_id = 2 + (next() as usize % (n_nodes - 1));
+                let origin = NodeId::new(origin_id as u16).unwrap();
+                seqs[origin_id] += 1;
+                if next() % 40 == 0 {
+                    epochs[origin_id] += 1;
+                    seqs[origin_id] = 1;
+                }
+                let mut entries = Vec::new();
+                for &peer in &all_nodes {
+                    if peer == origin {
+                        continue;
+                    }
+                    let roll = next() % 10;
+                    let flags = if roll == 0 {
+                        LSA_FLAG_LINK_DOWN
+                    } else if roll == 1 {
+                        LSA_FLAG_IFACE_DOWN
+                    } else {
+                        0
+                    };
+                    let loss = if roll == 2 { 150_000 } else { 0 };
+                    let mut ent = mk_lsa_entry(peer.get(), flags, loss);
+                    ent.peer_epoch = epochs[peer.get() as usize];
+                    entries.push(ent);
+                }
+                let lsa = EdgeLsaPacket {
+                    origin,
+                    ttl: 4,
+                    boot_epoch: epochs[origin_id],
+                    lsa_seq: seqs[origin_id],
+                    frag_idx: 0,
+                    frag_cnt: 0,
+                    caps: 0,
+                    entries,
+                };
+                if lsa_db.accept(lsa, now_ns) {
+                    view.apply_origin(me, origin, &local_entries, &lsa_db);
+                }
+            } else if op == 2 {
+                // Expire + generation-guarded rebuild_if_changed.
+                lsa_db.expire(now_ns);
+                let _ = view.rebuild_if_changed(me, &local_entries, &lsa_db);
+            } else if op == 3 {
+                // Mutate local entries and rebuild_if_changed.
+                let idx = (next() as usize) % local_entries.len();
+                local_entries[idx].flags ^= LSA_FLAG_IFACE_DOWN;
+                let _ = view.rebuild_if_changed(me, &local_entries, &lsa_db);
+            }
+
+            let orig = NodeId::new(2 + (next() as usize % (n_nodes - 1)) as u16).unwrap();
+            let from = NodeId::new(2 + (next() as usize % (n_nodes - 1)) as u16).unwrap();
+            let ep = if in_lru_burst { 100 + (next() % 8) } else { 100 };
+            let class = match next() % 8 {
+                0 => RelayClass::Urgent,
+                1 => RelayClass::NatSignal,
+                2 | 3 => RelayClass::FlexConsistency,
+                _ => RelayClass::Telemetry,
+            };
+
+            let (memo_res, hit_opt) =
+                select_relay_peers_memo(policy, &mut view, me, orig, from, ep, class, &adjs);
+            let ref_res = select_relay_peers(policy, &view, me, orig, from, ep, class, &adjs);
+            assert_eq!(memo_res.as_ref(), ref_res.as_slice(), "step {step} memo mismatch");
+            assert!(view.memo.len() <= RELAY_MEMO_CAPACITY);
+
+            match class {
+                RelayClass::Urgent | RelayClass::NatSignal => {
+                    assert_eq!(hit_opt, None, "Urgent/NatSignal must bypass memo");
+                    bypasses += 1;
+                }
+                _ => match hit_opt {
+                    Some(true) => hits += 1,
+                    Some(false) => misses += 1,
+                    None => panic!("expected memo lookup for non-bypass class"),
+                },
+            }
+        }
+        assert!(hits > 500, "expected substantial memo hits, got {hits}");
+        assert!(misses > 100, "expected misses across invalidations, got {misses}");
+        assert!(bypasses > 500, "expected Urgent/NatSignal bypasses, got {bypasses}");
     }
 }

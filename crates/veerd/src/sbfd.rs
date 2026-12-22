@@ -660,6 +660,7 @@ pub fn enable_so_timestampns(fd: std::os::unix::io::RawFd) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 #[repr(C, align(8))]
 struct AlignedCmsg([u8; 256]);
 
@@ -885,6 +886,7 @@ pub fn send_sbfd_batch_marked(
 /// PR 3b (R1): Receives a single S-BFD probe on the reflector socket, capturing the probed local
 /// destination IP via `IP_PKTINFO` (even when bound to `0.0.0.0`).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn recv_sbfd_with_pktinfo(
     sock: &std::net::UdpSocket,
     buf: &mut [u8],
@@ -942,6 +944,7 @@ pub fn recv_sbfd_with_pktinfo(
 /// aligned cmsg buffers (`IP_PKTINFO` + optional `SO_MARK`). Index 0 MUST be the legacy unmarked
 /// copy (Invariant SB1). Returns `(sent_count, saw_eperm)`.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 pub fn send_sbfd_reflector_replies(
     sock: &std::net::UdpSocket,
     dst: SocketAddrV4,
@@ -1049,6 +1052,262 @@ pub fn send_sbfd_reflector_replies(
         }
     }
     (total_sent, saw_eperm)
+}
+
+/// H16 (`v0.7.0` PR 8b): Maximum S-BFD probes drained per `recvmmsg(MSG_WAITFORONE)` call.
+#[cfg(target_os = "linux")]
+pub const SBFD_REFL_BATCH: usize = 32;
+/// H16: Maximum reply datagrams queued per batch (`32` probes x up to `3` multi-copy replies).
+#[cfg(target_os = "linux")]
+pub const SBFD_REFL_MAX_TX: usize = SBFD_REFL_BATCH * 3;
+
+/// H16: Heap-allocated `recvmmsg`/`sendmmsg` batching state for the 64 KiB-stack
+/// `veer-sbfd-refl` thread. Allocates all packet, sockaddr, iovec, and cmsg buffers ONCE on the
+/// heap via `Vec::into_boxed_slice` (never on the thread stack) and resets value-result
+/// `msg_namelen` / `msg_controllen` before every `recvmmsg`.
+#[cfg(target_os = "linux")]
+pub struct SbfdReflectorBatcher {
+    rx_bufs: Box<[[u8; 128]]>,
+    rx_addrs: Box<[libc::sockaddr_in]>,
+    rx_iovs: Box<[libc::iovec]>,
+    rx_cmsgs: Box<[AlignedCmsg]>,
+    rx_msgs: Box<[libc::mmsghdr]>,
+    tx_wires: Box<[[u8; SBFD_WIRE_LEN]]>,
+    tx_addrs: Box<[libc::sockaddr_in]>,
+    tx_iovs: Box<[libc::iovec]>,
+    tx_cmsgs: Box<[AlignedCmsg]>,
+    tx_msgs: Box<[libc::mmsghdr]>,
+    tx_is_marked: Box<[bool]>,
+    tx_probe_idx: Box<[u16]>,
+    tx_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SbfdReflectorBatcher {
+    pub fn new() -> Self {
+        let zero_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let zero_iov: libc::iovec = unsafe { std::mem::zeroed() };
+        let zero_mmsg: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        Self {
+            rx_bufs: vec![[0u8; 128]; SBFD_REFL_BATCH].into_boxed_slice(),
+            rx_addrs: vec![zero_sa; SBFD_REFL_BATCH].into_boxed_slice(),
+            rx_iovs: vec![zero_iov; SBFD_REFL_BATCH].into_boxed_slice(),
+            rx_cmsgs: vec![AlignedCmsg([0u8; 256]); SBFD_REFL_BATCH].into_boxed_slice(),
+            rx_msgs: vec![zero_mmsg; SBFD_REFL_BATCH].into_boxed_slice(),
+            tx_wires: vec![[0u8; SBFD_WIRE_LEN]; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_addrs: vec![zero_sa; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_iovs: vec![zero_iov; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_cmsgs: vec![AlignedCmsg([0u8; 256]); SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_msgs: vec![zero_mmsg; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_is_marked: vec![false; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_probe_idx: vec![0u16; SBFD_REFL_MAX_TX].into_boxed_slice(),
+            tx_len: 0,
+        }
+    }
+
+    /// Blocks for the first datagram (bounded by socket `SO_RCVTIMEO = 250 ms`) and drains up to
+    /// `SBFD_REFL_BATCH` (32) queued datagrams in a single `SYS_recvmmsg(..., MSG_WAITFORONE)` call.
+    pub fn recv_batch(&mut self, sock: &std::net::UdpSocket) -> std::io::Result<usize> {
+        use std::os::unix::io::AsRawFd;
+        let fd = sock.as_raw_fd();
+        for i in 0..SBFD_REFL_BATCH {
+            self.rx_iovs[i] = libc::iovec {
+                iov_base: self.rx_bufs[i].as_mut_ptr() as *mut _,
+                iov_len: self.rx_bufs[i].len(),
+            };
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            m.msg_hdr.msg_name = &mut self.rx_addrs[i] as *mut _ as *mut _;
+            m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+            m.msg_hdr.msg_iov = &mut self.rx_iovs[i];
+            m.msg_hdr.msg_iovlen = 1;
+            m.msg_hdr.msg_control = self.rx_cmsgs[i].0.as_mut_ptr() as *mut _;
+            m.msg_hdr.msg_controllen = self.rx_cmsgs[i].0.len() as _;
+            self.rx_msgs[i] = m;
+        }
+        // Invoke SYS_recvmmsg directly so 64-bit musl issues a true single syscall.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_recvmmsg,
+                fd,
+                self.rx_msgs.as_mut_ptr(),
+                SBFD_REFL_BATCH as libc::c_uint,
+                libc::MSG_WAITFORONE as libc::c_int,
+                std::ptr::null_mut::<libc::timespec>(),
+            )
+        };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok((rc as usize).min(SBFD_REFL_BATCH))
+        }
+    }
+
+    /// Extracts `(payload_slice, peer_addr, local_pktinfo_ip)` for received batch index `i`.
+    pub fn rx_item(&self, i: usize) -> (&[u8], SocketAddrV4, Option<Ipv4Addr>) {
+        let len = (self.rx_msgs[i].msg_len as usize).min(self.rx_bufs[i].len());
+        let mut local_ip: Option<Ipv4Addr> = None;
+        unsafe {
+            let hdr = &self.rx_msgs[i].msg_hdr;
+            let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
+                    let min_len =
+                        libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
+                    if (*cmsg).cmsg_len as usize >= min_len {
+                        let pi: libc::in_pktinfo = std::ptr::read_unaligned(
+                            libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo,
+                        );
+                        let spec = Ipv4Addr::from(u32::from_be(pi.ipi_spec_dst.s_addr));
+                        let dst = Ipv4Addr::from(u32::from_be(pi.ipi_addr.s_addr));
+                        local_ip = if !spec.is_unspecified() {
+                            Some(spec)
+                        } else if !dst.is_unspecified() {
+                            Some(dst)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
+            }
+        }
+        let sa = self.rx_addrs[i];
+        let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        let port = u16::from_be(sa.sin_port);
+        (&self.rx_bufs[i][..len], SocketAddrV4::new(ip, port), local_ip)
+    }
+
+    pub fn clear_tx(&mut self) {
+        self.tx_len = 0;
+    }
+
+    /// Appends 1..=3 reply copies for `probe_idx` into the batch TX queue (index 0 of each probe
+    /// MUST be the unmarked legacy reply per Invariant SB1).
+    pub fn push_tx_replies(
+        &mut self,
+        probe_idx: u16,
+        dst: SocketAddrV4,
+        local_ip: Option<Ipv4Addr>,
+        replies: &[([u8; SBFD_WIRE_LEN], Option<u32>)],
+    ) {
+        let pktinfo_space =
+            unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize };
+        let mark_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u32>() as u32) as usize };
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as _;
+        sa.sin_port = dst.port().to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes(dst.ip().octets());
+
+        for &(wire, mark_opt) in replies {
+            if self.tx_len >= SBFD_REFL_MAX_TX {
+                break;
+            }
+            let idx = self.tx_len;
+            self.tx_len += 1;
+            self.tx_wires[idx] = wire;
+            self.tx_addrs[idx] = sa;
+            self.tx_is_marked[idx] = mark_opt.is_some();
+            self.tx_probe_idx[idx] = probe_idx;
+            self.tx_iovs[idx] = libc::iovec {
+                iov_base: self.tx_wires[idx].as_ptr() as *mut _,
+                iov_len: SBFD_WIRE_LEN,
+            };
+            let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
+            m.msg_hdr.msg_name = &mut self.tx_addrs[idx] as *mut _ as *mut _;
+            m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
+            m.msg_hdr.msg_iov = &mut self.tx_iovs[idx];
+            m.msg_hdr.msg_iovlen = 1;
+
+            let mut total_cmsg = 0usize;
+            if local_ip.is_some() {
+                total_cmsg += pktinfo_space;
+            }
+            if mark_opt.is_some() {
+                total_cmsg += mark_space;
+            }
+            if total_cmsg > 0 {
+                self.tx_cmsgs[idx].0[..total_cmsg].fill(0);
+                m.msg_hdr.msg_control = self.tx_cmsgs[idx].0.as_mut_ptr() as *mut _;
+                m.msg_hdr.msg_controllen = total_cmsg as _;
+                unsafe {
+                    let mut cm = libc::CMSG_FIRSTHDR(&m.msg_hdr);
+                    if let Some(lip) = local_ip {
+                        if !cm.is_null() {
+                            (*cm).cmsg_level = libc::IPPROTO_IP;
+                            (*cm).cmsg_type = libc::IP_PKTINFO;
+                            (*cm).cmsg_len =
+                                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32)
+                                    as _;
+                            let mut pi: libc::in_pktinfo = std::mem::zeroed();
+                            pi.ipi_ifindex = 0;
+                            pi.ipi_spec_dst.s_addr = u32::from_ne_bytes(lip.octets());
+                            std::ptr::write_unaligned(
+                                libc::CMSG_DATA(cm) as *mut libc::in_pktinfo,
+                                pi,
+                            );
+                            cm = libc::CMSG_NXTHDR(&m.msg_hdr, cm);
+                        }
+                    }
+                    if let Some(mark) = mark_opt {
+                        if !cm.is_null() {
+                            (*cm).cmsg_level = libc::SOL_SOCKET;
+                            (*cm).cmsg_type = libc::SO_MARK;
+                            (*cm).cmsg_len =
+                                libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
+                            std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, mark);
+                        }
+                    }
+                }
+            }
+            self.tx_msgs[idx] = m;
+        }
+    }
+
+    /// Flushes all queued replies via `SYS_sendmmsg(2)` (one syscall in the common case).
+    /// Returns `(total_sent, multi_probes_sent, saw_eperm)`.
+    pub fn flush_tx(&mut self, sock: &std::net::UdpSocket) -> (usize, usize, bool) {
+        use std::os::unix::io::AsRawFd;
+        let n = self.tx_len;
+        if n == 0 {
+            return (0, 0, false);
+        }
+        let fd = sock.as_raw_fd();
+        let mut total_sent = 0usize;
+        let mut saw_eperm = false;
+        let mut per_probe_sent = [0u8; SBFD_REFL_BATCH];
+        let mut off = 0usize;
+        while off < n {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_sendmmsg,
+                    fd,
+                    self.tx_msgs.as_mut_ptr().add(off),
+                    (n - off) as libc::c_uint,
+                    0 as libc::c_int,
+                )
+            };
+            if rc > 0 {
+                let sent = (rc as usize).min(n - off);
+                for i in off..(off + sent) {
+                    let pidx = self.tx_probe_idx[i] as usize;
+                    if pidx < SBFD_REFL_BATCH {
+                        per_probe_sent[pidx] = per_probe_sent[pidx].saturating_add(1);
+                    }
+                }
+                total_sent += sent;
+                off += sent;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if self.tx_is_marked[off] && err.raw_os_error() == Some(libc::EPERM) {
+                    saw_eperm = true;
+                }
+                off += 1;
+            }
+        }
+        let multi_probes_sent = per_probe_sent.iter().filter(|&&c| c > 1).count();
+        self.tx_len = 0;
+        (total_sent, multi_probes_sent, saw_eperm)
+    }
 }
 
 /// Opens the VRF-bound S-BFD reflector socket inside `netns` with `IP_PKTINFO` enabled (`PR 3b` R1).
@@ -1697,5 +1956,101 @@ mod tests {
         assert!(!sm2.on_reply(&slow196, 2360 * ms));
         assert!(!sm2.on_reply(&slow197, 2380 * ms));
         assert_eq!(sm2.bk.replay_drops, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reflector_mmsg_replies_full_batch() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::Duration;
+
+        let refl = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind reflector");
+        let refl_addr = refl.local_addr().unwrap();
+        let one: libc::c_int = 1;
+        unsafe {
+            assert_eq!(
+                libc::setsockopt(
+                    refl.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_PKTINFO,
+                    &one as *const _ as *const _,
+                    std::mem::size_of::<libc::c_int>() as _,
+                ),
+                0
+            );
+        }
+        refl.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+        let key = SbfdKey([0x5au8; 32]);
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+
+        // Send a full batch of 32 probes in a burst before reflector drains.
+        for seq in 1..=(SBFD_REFL_BATCH as u64) {
+            let wire = encode_sbfd(
+                &SbfdPacket {
+                    is_reply: false,
+                    multi_ok: false,
+                    path_slot: 0,
+                    return_leg: SBFD_LEG_LEGACY,
+                    src: n1,
+                    dst: n2,
+                    seq,
+                    tx_mono_raw_ns: (seq as i64) * 1_000_000,
+                },
+                &key,
+            );
+            client.send_to(&wire, refl_addr).unwrap();
+        }
+
+        let mut batcher = SbfdReflectorBatcher::new();
+        let mut received = 0usize;
+        let mut batches = 0usize;
+        while received < SBFD_REFL_BATCH && batches < 4 {
+            let n = batcher.recv_batch(&refl).expect("recv_batch");
+            assert!(n > 0);
+            batches += 1;
+            batcher.clear_tx();
+            for i in 0..n {
+                let (bytes, src, local_ip) = batcher.rx_item(i);
+                assert_eq!(local_ip, Some(Ipv4Addr::LOCALHOST));
+                let pkt = decode_sbfd(bytes, &key).expect("decode probe");
+                assert!(!pkt.is_reply && pkt.dst == n2);
+                let reply = encode_sbfd(
+                    &SbfdPacket {
+                        is_reply: true,
+                        multi_ok: false,
+                        path_slot: pkt.path_slot,
+                        return_leg: SBFD_LEG_LEGACY,
+                        src: n2,
+                        dst: pkt.src,
+                        seq: pkt.seq,
+                        tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                    },
+                    &key,
+                );
+                batcher.push_tx_replies(i as u16, src, local_ip, &[(reply, None)]);
+            }
+            let (sent, multi_sent, saw_eperm) = batcher.flush_tx(&refl);
+            assert_eq!(sent, n);
+            assert_eq!(multi_sent, 0);
+            assert!(!saw_eperm);
+            received += n;
+        }
+        assert_eq!(received, SBFD_REFL_BATCH);
+        assert!(batches <= 2, "expected full 32-probe batch in <= 2 recvmmsg calls, got {batches}");
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rbuf = [0u8; 128];
+        for _ in 0..SBFD_REFL_BATCH {
+            let (rn, _) = client.recv_from(&mut rbuf).expect("recv reply");
+            let rp = decode_sbfd(&rbuf[..rn], &key).expect("decode reply");
+            assert!(rp.is_reply && rp.src == n2 && rp.dst == n1);
+            seen.insert(rp.seq);
+        }
+        assert_eq!(seen.len(), SBFD_REFL_BATCH);
     }
 }

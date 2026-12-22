@@ -8,7 +8,7 @@ use crate::flex_runtime::FlexAlgoRuntime;
 use crate::identity_rt::{decrement_frame_ttl_in_place, IdentityRuntime, RxDecodeOutcome};
 use crate::netns_io::{now_unix_ms, send_control_to_peer};
 use crate::relay::{
-    is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers, RelayClass, RelayPolicy,
+    is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers_memo, RelayClass, RelayPolicy,
     RelayView,
 };
 use crate::shipper::EventShipperHandle;
@@ -97,7 +97,7 @@ async fn relay_frame_to_peers(
     fwd: &[u8],
     require_multi_tx_cap: bool,
 ) {
-    let decisions = select_relay_peers(
+    let (decisions, memo_hit) = select_relay_peers_memo(
         ctx.relay_policy,
         ctx.relay_view,
         ctx.cfg.probe.node_id,
@@ -107,7 +107,10 @@ async fn relay_frame_to_peers(
         class,
         &ctx.cfg.probe.adjacencies,
     );
-    for (idx, decision) in decisions {
+    if let Some(hit) = memo_hit {
+        ctx.relay_counters.record_memo(hit);
+    }
+    for &(idx, decision) in decisions.iter() {
         let adj = &ctx.cfg.probe.adjacencies[idx];
         if require_multi_tx_cap && !peer_supports_multi_transport(ctx.lsa_db, adj.peer_id) {
             continue;
