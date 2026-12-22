@@ -10,8 +10,9 @@ on:
 permissions:
   contents: read
 
+# A new push cancels the older run of the same PR; each commit on main gets its own group and finishes.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
