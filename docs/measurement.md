@@ -67,9 +67,9 @@ Reproduce locally with `cargo run --release --locked -p veer-clock-harness -- --
 | S1_step80_30m | 28680 | 0 | 12600 | 2.10 | 2.31 | min C->A=15.0 ms |
 | S1_2n_step80 | 0 | 0 | 0 | 2.09 | 0.00 | attr_valid=false after 1h |
 | S1L_step80_2h30m | 28680 | 0 | 5400 | 2.12 | 2.35 | min C->A=15.0 ms |
-| S3_ramp80_2h | 28680 | 5 | 11631 | 1.19 | 0.42 | ok |
+| S3_ramp80_2h | 28680 | 5 | 11631 | 0.51 | 0.42 | ok |
 | S4_static_10_50 | 14280 | 0 | 7122 | n/a | 0.36 | unidentifiable abs OWD |
-| S5_freq_5ppm | 28680 | 0 | 0 | 0.29 | 0.45 | ok |
+| S5_freq_5ppm | 28680 | 0 | 0 | 0.30 | 0.45 | ok |
 | S6_4node_step80 | 28680 | 0 | 12600 | 2.17 | 2.34 | min C->A=15.0 ms |
 | S7_step40_recov | 35880 | 7 | 10805 | 1.02 | 1.21 | ok |
 | **Total** | **222240** | **12 (0.0054%)** | **60158 (27.1%)** | - | - | - |

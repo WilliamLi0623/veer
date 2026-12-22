@@ -393,3 +393,18 @@ local_edges_only = true
 identity_mode = "enforce"
 wire_epoch = "auto"
 usid_max_containers = 2
+
+[[cells]]
+id = "S-N10-wg-v3-pq"
+suite = ["standalone", "v07-scale"]
+topology = "wireguard"
+nodes = 10
+transports = 1
+relay_mode = "demand"
+loss_pct = 0.0
+warm_s = 35
+measure_s = 135
+local_edges_only = false
+identity_mode = "enforce"
+wire_epoch = "auto"
+wg_pq_psk_enabled = true

@@ -1,6 +1,6 @@
 # Frozen L2 Carrier Map ABI v1 (`te_l2_abi_v1.h`)
 
-This document freezes the BPF map key and value ABI shared between `veerd` (userspace control plane, [`crates/veer-ebpf/src/l2_abi.rs`](../crates/veer-ebpf/src/l2_abi.rs)) and the upcoming `v0.7.0` TCX ingress L2 pseudowire encapsulator (`ebpf/te_l2_pw.bpf.c`, [`ebpf/include/te_l2_abi_v1.h`](../ebpf/include/te_l2_abi_v1.h)).
+This document freezes the BPF map key and value ABI shared between `veerd` (userspace control plane, [`crates/veer-ebpf/src/l2_abi.rs`](../crates/veer-ebpf/src/l2_abi.rs)) and the `v0.7.0` TCX ingress L2 pseudowire encapsulator (`ebpf/te_l2_pw.bpf.c`, [`ebpf/include/te_l2_abi_v1.h`](../ebpf/include/te_l2_abi_v1.h)).
 
 > **Status in `v0.7.0`:** `ebpf/te_l2_pw.bpf.c` (`SEC("tcx/ingress")`, `SEC("license") = "MIT"`, zero GPL-only helpers) is built, packaged (`/usr/lib/veer/te_l2_pw.bpf.o`), attached via `scripts/ebpf/attach-l2pw.sh`, and verifier-checked in CI alongside `L2PwMap` and `read_l2_pw_stats` in `crates/veer-ebpf`. The key (`8 B`) and value (`80 B`) layouts below remain frozen and byte-compatible with `v0.6.0`; additive flag bits (`TE_L2_FLAG_DROP`, `TE_L2_FLAG_REDIRECT_EGRESS`) and per-CPU `struct te_l2_pw_stats_v1` (`32 B`) were added without changing existing offsets.
 
@@ -43,7 +43,7 @@ This document freezes the BPF map key and value ABI shared between `veerd` (user
 
 ## 3. Kernel Verification Provenance
 
-All 3 constant-length `bpf_skb_change_head` + `bpf_skb_store_bytes` branches (`54 / 78 / 94 B`), in-program `max_frame` drops, QinQ rejection (both strip and transparent modes), 2-container `End` next-csid SRH shift into `End.DX2` (`SL = 0`), nested TI-LFA decap into Flex `End.DX2`, and `seg6_lwt_headroom` (`64 / 80 / 96 B`) + wire `real_overhead` (`40 / 64 / 80 B`) were verified end-to-end on real Linux `6.12.117 LTS` and `7.0.14` kernels in Joint Stage 0 (`bench/stage0/results/v0.6.0/`) and `v0.7.0` Gate W3 live kernel verification.
+All 3 constant-length `bpf_skb_change_head` + `bpf_skb_store_bytes` branches (`54 / 78 / 94 B`), in-program `max_frame` drops, QinQ rejection (both strip and transparent modes), 2-container `End` next-csid SRH shift into `End.DX2` (`SL = 0`), nested TI-LFA decap into Flex `End.DX2`, and `seg6_lwt_headroom` (`64 / 80 / 96 B`) + wire `real_overhead` (`40 / 64 / 80 B`) were verified end-to-end on real Linux `6.12.117 LTS` and `7.0.14` kernels in Joint Stage 0 (`bench/stage0/results/v0.7.0/`), same-veth L2 TCX vs L3 `End.DT4` throughput (`bench/l2/results/v0.7.0/dual-xeon-k7.0/summary.md`, `98.44%` of L3 pps), and dual-kernel `scripts/test-l2-eline-netns.sh` CI.
 
 Operational notes verified on both Linux `6.12.117 LTS` and `7.0.14`:
 - **`sr0` MAC alignment (`TE_L2_OUTER_DST_MAC`):** `bpf_redirect(sr0, BPF_F_INGRESS)` runs `eth_type_trans()`, which marks frames `PACKET_OTHERHOST` (dropped by `ip6_rcv()`) unless `sr0` carries `02:56:45:45:52:01`. `scripts/ebpf/attach-l2pw.sh` sets this MAC automatically.

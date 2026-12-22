@@ -729,7 +729,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
 
                     let mut snap = shared_state.write().unwrap();
                     snap.boot_epoch = boot_epoch;
-                    snap.solution = solution;
+                    snap.solution = solution.map(Arc::new);
                     snap.counters = counters.clone();
                 }
             }

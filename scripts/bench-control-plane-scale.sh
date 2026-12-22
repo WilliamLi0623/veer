@@ -158,9 +158,9 @@ print(f"Selected {len(selected)} scale cell(s): " + ", ".join(c["id"] for c in s
 PY
 
 # Write manifest.json (generic anonymized host metadata only, zero real hostnames/IPs).
-python3 - "$OUT_DIR" "$VEERD_BIN" "$VEERCTL_BIN" "$MATRIX_PATH" "$HOST_TAG" "$REPO_ROOT" <<'PY'
+python3 - "$OUT_DIR" "$VEERD_BIN" "$VEERCTL_BIN" "$MATRIX_PATH" "$HOST_TAG" "$REPO_ROOT" "$VEERD_V06_BIN" <<'PY'
 import hashlib, json, os, platform, subprocess, sys, time
-out_dir, veerd, veerctl, matrix_path, host_tag, repo_root = sys.argv[1:7]
+out_dir, veerd, veerctl, matrix_path, host_tag, repo_root, veerd_v06 = sys.argv[1:8]
 def sha256(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -197,6 +197,9 @@ manifest = {
     "matrix_sha256": sha256(matrix_path),
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
+if veerd_v06:
+    manifest["veerd_v06_version"] = subprocess.check_output([veerd_v06, "--version"], text=True).strip()
+    manifest["veerd_v06_sha256"] = sha256(veerd_v06)
 open(os.path.join(out_dir, "manifest.json"), "w").write(json.dumps(manifest, indent=2) + "\n")
 PY
 
@@ -230,7 +233,7 @@ print(tb, tp, rb, rp, sep=",")
 
 run_cell() {
   local cell_json="$1"
-  local cid topo n degree transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms id_mode wire_ep v05_n v06_n usid_mc
+  local cid topo n degree transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms id_mode wire_ep v05_n v06_n usid_mc wg_pq
   eval "$(python3 - "$cell_json" <<'PY'
 import json, shlex, sys
 c = json.loads(sys.argv[1])
@@ -243,6 +246,7 @@ keys = [
     ("lsa_ttl", "lsa_ttl_s", 10), ("probe_ms", "probe_interval_ms", 100), ("mtu_s", "mtu_interval_s", 60),
     ("delay_ms", "netem_delay_ms", 5), ("id_mode", "identity_mode", "off"), ("wire_ep", "wire_epoch", "v2"),
     ("v05_n", "v05_nodes", 0), ("v06_n", "v06_nodes", 0), ("usid_mc", "usid_max_containers", 0),
+    ("wg_pq", "wg_pq_psk_enabled", False),
 ]
 for var, k, default in keys:
     v = c.get(k, default)
@@ -562,6 +566,10 @@ PY
       ip -n srv6-lab-sc-hub link set "vh${i}" master br0 mtu 1500 up
       ip -n "$ns" link set lo up
       ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.u0.disable_ipv6=1
+      if [[ "$wg_pq" == "true" ]]; then
+        ip -n "$ns" link add sr0 type dummy
+        ip -n "$ns" link set sr0 up
+      fi
       ip -n "$ns" link set u0 address "$mac" mtu 1500 up
       ip -n "$ns" addr add "172.30.0.${i}/24" dev u0
       tc -n srv6-lab-sc-hub qdisc replace dev "vh${i}" root netem delay "${delay_ms}ms"
@@ -573,8 +581,8 @@ PY
         ip -n "$ns" neigh replace "172.30.0.${j}" lladdr "$(printf '02:56:00:00:01:%02x' "$j")" dev u0 nud permanent
         local lo hi loc_h rem_h port_i port_j
         if (( i < j )); then lo=$i; hi=$j; loc_h=1; rem_h=2; else lo=$j; hi=$i; loc_h=2; rem_h=1; fi
-        port_i=$((51900 + i * 10 + j))
-        port_j=$((51900 + j * 10 + i))
+        port_i=$((53000 + i * 100 + j))
+        port_j=$((53000 + j * 100 + i))
         # Create wireguard device INSIDE $ns so its underlay UDP socket binds inside $ns!
         ip netns exec "$ns" ip link add "wgn${j}" type wireguard
         ip netns exec "$ns" sysctl -qw "net.ipv6.conf.wgn${j}.disable_ipv6=1"
@@ -586,19 +594,29 @@ PY
       done
     done
     # Deterministically warm all N*(N-1)/2 WireGuard handshakes from i < j before veerd starts
-    # to avoid simultaneous-initiation handshake races at t=0.
+    # to avoid simultaneous-initiation handshake races at t=0. `veer-pqk/1` sees `last_hs_tv_sec`
+    # advance from None -> Some(tv_sec) on its first tick and immediately commits rotation #1.
     for i in $(seq 1 "$n"); do
       for j in $(seq $((i + 1)) "$n"); do
-        ip netns exec "srv6-lab-sc-n${i}" ping -c 1 -W 2 "10.${i}.${j}.2" >/dev/null 2>&1 || true
+        for _try in 1 2 3; do
+          ip netns exec "srv6-lab-sc-n${i}" ping -c 1 -W 1 "10.${i}.${j}.2" >/dev/null 2>&1 && break || true
+        done
       done
     done
-    python3 - "$cfg_dir" "$n" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" <<'PY'
+    local wg_pubs_csv=""
+    for i in $(seq 1 "$n"); do
+      wg_pubs_csv="${wg_pubs_csv:+${wg_pubs_csv},}${WG_PUB[$i]}"
+    done
+    python3 - "$cfg_dir" "$n" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" "$id_mode" "$wire_ep" "$admin_pk" "$wg_pq" "$wg_pubs_csv" <<'PY'
 import os, sys
-cfg_dir, n, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s = sys.argv[1:11]
+cfg_dir, n, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s, id_mode, wire_ep, admin_pk, wg_pq, wg_pubs_csv = sys.argv[1:16]
 n = int(n)
+pq_on = (wg_pq == "true")
+wg_pubs = wg_pubs_csv.split(",") if wg_pubs_csv else []
 for i in range(1, n + 1):
+    exec_mode = "apply" if pq_on else "observe"
     lines = [
-        'execution_mode = "observe"',
+        f'execution_mode = "{exec_mode}"',
         'default_backend = "srv6-usid"',
         'manage_fwmark_rules = false',
         'manage_locator_routes = false',
@@ -606,7 +624,26 @@ for i in range(1, n + 1):
         f'lsa_min_interval_ms = {lsa_min}',
         f'relay_mode = "{relay_mode}"',
         f'relay_rho = {rho}',
-        '',
+    ]
+    if pq_on:
+        lines += [
+            'wg_write_enabled = true',
+            'wg_pq_psk_enabled = true',
+            'wg_pq_port = 52040',
+        ]
+    lines.append('')
+    if id_mode != "off":
+        lines += [
+            '[identity]',
+            f'mode = "{id_mode}"',
+            f'node_key_path = "{cfg_dir}/n{i}.key"',
+            f'registry_path = "{cfg_dir}/registry.toml"',
+            f'registry_state_path = "{cfg_dir}/n{i}.reg.gen"',
+            f'mesh_admin_pk = "{admin_pk}"',
+            f'wire_epoch = "{wire_ep}"',
+            '',
+        ]
+    lines += [
         '[probe]',
         f'node_id = {i}',
         f'node_name = "n{i}"',
@@ -637,8 +674,10 @@ for i in range(1, n + 1):
             'configured_mtu = 1420',
             'capacity_mbps = 1000.0',
             'underlay = "ipv4"',
-            '',
         ]
+        if pq_on and j - 1 < len(wg_pubs):
+            lines.append(f'wg_public_key = "{wg_pubs[j - 1]}"')
+        lines.append('')
     p = os.path.join(cfg_dir, f"n{i}.toml")
     with open(p, "w") as f:
         f.write("\n".join(lines))
@@ -654,11 +693,15 @@ PY
   # artificial synchronized t=0 thundering herd on single-host bridge).
   # -------------------------------------------------------------------------
     local v07_count=$((n - v06_n))
+    if (( v06_n > 0 )) && [[ -z "$VEERD_V06_BIN" ]]; then
+      echo "ERROR: cell ${cid} requires --veerd-v06 <path> (v06_nodes=${v06_n})" >&2
+      exit 1
+    fi
     for i in $(seq 1 "$n"); do
       local bin_i="$VEERD_BIN"
       if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" && -n "$VEERD_V05_BIN" ]]; then
         bin_i="$VEERD_V05_BIN"
-      elif (( v06_n > 0 && i > v07_count )) && [[ -n "$VEERD_V06_BIN" ]]; then
+      elif (( v06_n > 0 && i > v07_count )); then
         bin_i="$VEERD_V06_BIN"
       fi
       prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >"${cfg_dir}/n${i}.log" 2>&1 &

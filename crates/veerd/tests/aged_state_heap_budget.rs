@@ -148,7 +148,7 @@ fn aged_n50_t1_heap_footprint_matches_model() {
         node_name: "n1".to_string(),
         boot_epoch: 1,
         node_names,
-        solution: last_sol,
+        solution: last_sol.map(std::sync::Arc::new),
         counters: Counters::default(),
         transports: Vec::new(),
     };

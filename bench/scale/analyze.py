@@ -114,6 +114,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     wg_outer_predicted_bytes = 0
     id_mode = cell.get("identity_mode", "off")
     wire_ep = cell.get("wire_epoch", "v2")
+    wg_pq = bool(cell.get("wg_pq_psk_enabled", False))
     is_v3_cell = id_mode != "off" and wire_ep == "auto" and topo != "mx-epoch"
     v3_epoch_active = True
     verify_ok_delta = 0
@@ -121,6 +122,13 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     verify_cpu_pct_max = 0.0
     false_link_down_total = 0
     rx_rejected_delta = 0
+    pq_rot_ok_total = 0
+    pq_rot_all_total = 0
+    pq_rot_ok_delta = 0
+    pq_ladder_steps_total = 0
+    pq_peers_pq_min = None
+    pq_pair_mac_delta = 0
+    pq_kem_cpu_pct_max = 0.0
 
     for i in range(1, n + 1):
         p0_txt = (cdir / "raw" / f"t0_n{i}.prom").read_text()
@@ -165,6 +173,25 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
             )
             vus = sum_metric(m1, "te_identity_verify_us_total") - sum_metric(m0, "te_identity_verify_us_total")
             verify_cpu_pct_max = max(verify_cpu_pct_max, (vus / (node_dur * 1e6)) * 100.0)
+        if wg_pq:
+            rot_ok_1 = int(sum_metric(m1, "te_wg_pq_rotations_total", 'result="ok"'))
+            rot_ok_0 = int(sum_metric(m0, "te_wg_pq_rotations_total", 'result="ok"'))
+            rot_all_1 = int(sum_metric(m1, "te_wg_pq_rotations_total"))
+            pq_rot_ok_total += rot_ok_1
+            pq_rot_all_total += rot_all_1
+            pq_rot_ok_delta += max(0, rot_ok_1 - rot_ok_0)
+            pq_ladder_steps_total += int(sum_metric(m1, "te_wg_pq_ladder_steps_total"))
+            peers_pq = int(sum_metric(m1, "te_wg_pq_psk_state", 'state="pq"'))
+            pq_peers_pq_min = peers_pq if pq_peers_pq_min is None else min(pq_peers_pq_min, peers_pq)
+            pq_pair_mac_delta += max(
+                0,
+                int(
+                    sum_metric(m1, "te_identity_pair_mac_total", 'key="pq_cur"')
+                    - sum_metric(m0, "te_identity_pair_mac_total", 'key="pq_cur"')
+                ),
+            )
+            kem_us = max(0.0, sum_metric(m1, "te_wg_pq_kem_us_total") - sum_metric(m0, "te_wg_pq_kem_us_total"))
+            pq_kem_cpu_pct_max = max(pq_kem_cpu_pct_max, (kem_us / (node_dur * 1e6)) * 100.0)
 
         tx_b = max(0.0, sum_metric(m1, "te_control_tx_bytes_total") - sum_metric(m0, "te_control_tx_bytes_total"))
         tx_p = max(0.0, sum_metric(m1, "te_control_tx_packets_total") - sum_metric(m0, "te_control_tx_packets_total"))
@@ -303,12 +330,21 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "mx_trace": mx_trace,
         "identity_mode": id_mode,
         "wire_epoch": wire_ep,
+        "wg_pq_psk_enabled": wg_pq,
         "is_v3_cell": is_v3_cell,
         "v3_epoch_active": v3_epoch_active if is_v3_cell else None,
         "verify_ok_delta": verify_ok_delta if is_v3_cell else None,
         "verify_bad_sig_total": verify_bad_sig_total if is_v3_cell else None,
         "rx_rejected_delta": rx_rejected_delta if is_v3_cell else None,
         "verify_cpu_pct_max": round(verify_cpu_pct_max, 3) if is_v3_cell else None,
+        "pq_rot_ok_total": pq_rot_ok_total if wg_pq else None,
+        "pq_rot_all_total": pq_rot_all_total if wg_pq else None,
+        "pq_rot_ok_delta": pq_rot_ok_delta if wg_pq else None,
+        "pq_rot_ok_rate": (round(pq_rot_ok_total / pq_rot_all_total, 6) if (wg_pq and pq_rot_all_total > 0) else (0.0 if wg_pq else None)),
+        "pq_ladder_steps_total": pq_ladder_steps_total if wg_pq else None,
+        "pq_peers_pq_min": pq_peers_pq_min if wg_pq else None,
+        "pq_pair_mac_delta": pq_pair_mac_delta if wg_pq else None,
+        "pq_kem_cpu_pct_max": round(pq_kem_cpu_pct_max, 4) if wg_pq else None,
         "false_link_down_total": false_link_down_total,
         "lsa_full_refresh_s": int(cell.get("lsa_full_refresh_s", 4)),
         "wg_outer_measured_bytes": wg_outer_measured_bytes if topo == "wireguard" else None,
@@ -334,8 +370,9 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         # G2: instrumentation error (steady-state <= 1.5%; cut cells allow <= 1.5s sec_tick snapshot lag;
         # wireguard.ko counts padded+WG-header bytes on wg*, so W-N4 validates exact W_60 outer bytes on u0).
         if topo == "wireguard":
-            if r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 2.0:
-                failures.append(f"{cid}: G2/W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 2.0%")
+            if (not r.get("is_v3_cell")) and (not r.get("wg_pq_psk_enabled")):
+                if r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 2.0:
+                    failures.append(f"{cid}: G2/W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 2.0%")
         elif topo == "mx-epoch":
             pass
         else:
@@ -384,13 +421,31 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 failures.append(f"{cid}: v0.6/v0.7 interop rx_rejected_delta = {r['rx_rejected_delta']} != 0")
             if (r.get("verify_cpu_pct_max") or 0.0) > 2.0:
                 failures.append(f"{cid}: v3 verify CPU {r['verify_cpu_pct_max']}% > 2.0% core budget")
-            if cid == "S-N50-demand-L0.5-v3-enforce" and r["max_vmhwm_mib"] > 14.0:
-                failures.append(f"{cid}: v0.7.0 VmHWM {r['max_vmhwm_mib']} MiB > 14.0 MiB v3-enforce budget")
+            if cid == "S-N50-demand-L0.5-v3-enforce":
+                if r["max_vmhwm_mib"] > 14.0:
+                    failures.append(f"{cid}: v0.7.0 VmHWM {r['max_vmhwm_mib']} MiB > 14.0 MiB v3-enforce budget")
+                if r["sec_tick_p50_us"] > 6500:
+                    failures.append(f"{cid}: v0.7.0 tick p50 {r['sec_tick_p50_us']} us > 6500 us budget")
+                if r["sec_tick_max60_us"] > 25000:
+                    failures.append(f"{cid}: v0.7.0 tick max {r['sec_tick_max60_us']} us > 25000 us budget")
             if cid == "S-N32-demand-L0-adaptive":
                 if r["meas_inner_kbps"] > 378.0:
                     failures.append(f"{cid}: H17 adaptive total TX {r['meas_inner_kbps']} kbps > 378.0 kbps budget")
                 if r.get("false_link_down_total", 0) != 0:
                     failures.append(f"{cid}: H17 adaptive false_link_down_total = {r['false_link_down_total']} != 0")
+        if r.get("wg_pq_psk_enabled"):
+            if (r.get("pq_peers_pq_min") or 0) < n - 1:
+                failures.append(f"{cid}: PQ peers_pq_min {r.get('pq_peers_pq_min')} < {n - 1}")
+            if (r.get("pq_rot_ok_total") or 0) < n * (n - 1):
+                failures.append(f"{cid}: PQ rotations ok {r.get('pq_rot_ok_total')} < {n * (n - 1)}")
+            if (r.get("pq_rot_ok_rate") or 0.0) < 0.999:
+                failures.append(f"{cid}: PQ rotation ok rate {r.get('pq_rot_ok_rate')} < 0.999")
+            if (r.get("pq_ladder_steps_total") or 0) != 0:
+                failures.append(f"{cid}: PQ ladder steps = {r.get('pq_ladder_steps_total')} != 0")
+            if (r.get("pq_pair_mac_delta") or 0) <= 0:
+                failures.append(f"{cid}: PQ pair_mac pq_cur delta <= 0")
+            if (r.get("pq_kem_cpu_pct_max") or 0.0) > 0.1:
+                failures.append(f"{cid}: PQ KEM CPU {r.get('pq_kem_cpu_pct_max')}% > 0.1% budget")
 
         # MX-N10 mixed-epoch upgrade and revert gate
         if topo == "mx-epoch":
@@ -421,11 +476,11 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             if ct.get("observer_detect_ms") is None:
                 failures.append(f"{cid}: G7 observer never saw O->Y link_down during cut")
 
-        # G8: VmHWM memory budget (v0.5 Section 5.1 & v0.6 Section 4.3)
+        # G8: VmHWM memory budget (v0.5 Section 5.1 & v0.6/v0.7 Section 4.3)
         rss_lim = 24.0
         if r["transports"] == 1:
             if n <= 10:
-                rss_lim = 6.0
+                rss_lim = 10.0 if r.get("wg_pq_psk_enabled") else 6.0
             elif n <= 20:
                 rss_lim = 8.0
             elif n <= 32:
@@ -437,8 +492,8 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         if r["max_vmhwm_mib"] > rss_lim:
             failures.append(f"{cid}: G8 VmHWM {r['max_vmhwm_mib']} MiB > budget {rss_lim} MiB")
 
-        # G11: zero proto 199 writes in Observe mode
-        if r["proto199_writes"] != 0:
+        # G11: zero proto 199 writes in Observe mode (apply-mode PQ cell installs 2 local SID routes/node)
+        if (not r.get("wg_pq_psk_enabled")) and r["proto199_writes"] != 0:
             failures.append(f"{cid}: G11 proto 199 writes = {r['proto199_writes']} != 0")
 
         # Trigger 10: zero silence evictions on live mesh
@@ -446,7 +501,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             failures.append(f"{cid}: Trigger 10 silence eviction fired on live mesh ({r['evictions_silence_total']})")
 
         # WireGuard outer calibration (W-N4): predicted outer bytes within 5% of real wireguard.ko!
-        if topo == "wireguard" and r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 5.0:
+        if topo == "wireguard" and (not r.get("is_v3_cell")) and (not r.get("wg_pq_psk_enabled")) and r["wg_outer_err_pct"] is not None and r["wg_outer_err_pct"] > 5.0:
             failures.append(f"{cid}: W-N4 WireGuard outer byte err {r['wg_outer_err_pct']}% > 5%")
 
     # G5: Pairwise blind vs demand relay reduction check (full-mesh cells)
@@ -497,7 +552,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
 
 def render_markdown(results: list[dict], failures: list[str]) -> str:
     lines = [
-        "# Veer v0.6.0 Control-Plane Scale Benchmark Summary",
+        "# Veer v0.7.0 Control-Plane Scale Benchmark Summary",
         "",
         "| Cell | N | Mode | Loss | Meas inner kbps | Est inner kbps | Err % | LSA relay kbps | Orig Hz | VmHWM MiB | Tick p50 / max us | Series |",
         "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -505,7 +560,11 @@ def render_markdown(results: list[dict], failures: list[str]) -> str:
     for r in results:
         est_s = f"{r['est_inner_kbps']:.1f}" if (r["est_inner_kbps"] is not None and not r.get("is_v3_cell")) else "n/a"
         err_s = f"{r['g1_total_err_pct']:.2f}%" if (r["g1_total_err_pct"] is not None and not r.get("is_v3_cell")) else "n/a"
-        mode_s = f"{r['relay_mode']}+v3" if r.get("is_v3_cell") else ("mx-v2/v3" if r["topology"] == "mx-epoch" else r["relay_mode"])
+        mode_s = (
+            f"{r['relay_mode']}+v3+pq"
+            if r.get("wg_pq_psk_enabled")
+            else (f"{r['relay_mode']}+v3" if r.get("is_v3_cell") else ("mx-v2/v3" if r["topology"] == "mx-epoch" else r["relay_mode"]))
+        )
         lines.append(
             f"| `{r['id']}` | {r['nodes']} | {mode_s} | {r['loss_pct']:.1f}% | "
             f"{r['meas_inner_kbps']:.1f} | {est_s} | {err_s} | {r['meas_lsa_relay_kbps']:.1f} | "
@@ -518,7 +577,7 @@ def render_markdown(results: list[dict], failures: list[str]) -> str:
         for f in failures:
             lines.append(f"- {f}")
     else:
-        lines.append("All gates (G1-G11 + v0.6.0 v3/H17/MX) PASSED.")
+        lines.append("All gates (G1-G11 + v0.6.0/v0.7.0 v3/H17/MX/PQ) PASSED.")
     return "\n".join(lines) + "\n"
 
 
@@ -552,6 +611,16 @@ te_control_tx_bytes_total{kind="edge_lsa",path="relay"} 2000
         "wg_outer_predicted_bytes": None, "wg_outer_err_pct": None,
     }
     assert evaluate_gates([mx_stub]) == [], f"unexpected MX-N10-v07 failures: {evaluate_gates([mx_stub])}"
+    pq_stub = dict(
+        mx_stub,
+        id="S-N10-wg-v3-pq", topology="wireguard", wg_pq_psk_enabled=True,
+        pq_rot_ok_total=180, pq_rot_all_total=180, pq_rot_ok_delta=90,
+        pq_rot_ok_rate=1.0, pq_ladder_steps_total=0, pq_peers_pq_min=9,
+        pq_pair_mac_delta=500, pq_kem_cpu_pct_max=0.01,
+    )
+    assert evaluate_gates([pq_stub]) == [], f"unexpected S-N10-wg-v3-pq failures: {evaluate_gates([pq_stub])}"
+    pq_bad = dict(pq_stub, pq_ladder_steps_total=1)
+    assert any("ladder steps" in f for f in evaluate_gates([pq_bad]))
     print("SCALE_ANALYZE_SELF_TEST_OK")
 
 

@@ -5,11 +5,11 @@ use crate::api::{
     OriginationCounters, PolicyPathSnapshot, RelayCounters, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
-    build_reopt_cspf_graph, classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph_pen,
-    is_policy_neg_frozen, run_compute_job, should_use_base_graph_for_policy,
-    soft_cap_penalty_for_objective, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
-    SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, UrgentLsaDamp,
-    SELF_LOAD_UTIL_JITTER_THR,
+    build_reopt_cspf_graph_opt, classify_lsa_change, eval_path_excursion_ms,
+    eval_path_in_graph_pen, is_policy_neg_frozen, run_compute_job,
+    should_use_base_graph_for_policy, soft_cap_penalty_for_objective, ComputeReq, ComputeResp,
+    LsaChangeClass, PolicyRuntime, SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle,
+    SbfdSessionPlan, UrgentLsaDamp, SELF_LOAD_UTIL_JITTER_THR,
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
@@ -1132,7 +1132,13 @@ pub(crate) fn run_agent(
     cli_mode: Option<ExecutionMode>,
 ) -> Result<(), String> {
     let mut cfg = AgentConfig::from_file(&cfg_path)?;
-    check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks)?;
+    match check_nf_hooks_guardrail(cfg.probe.allow_nonzero_nf_hooks) {
+        Ok(()) => {}
+        Err(e) if rollback_mode => {
+            eprintln!("WARN proceeding with --rollback despite guardrail: {e}");
+        }
+        Err(e) => return Err(e),
+    }
     let mut identity_rt = if rollback_mode {
         IdentityRuntime::disabled(cfg.probe.node_id)
     } else {
@@ -1946,7 +1952,7 @@ pub(crate) fn run_agent(
         let mut compute_rx_opt: Option<tokio::sync::mpsc::Receiver<ComputeResp>> = None;
         if cfg.offload_compute_thread {
             let (creq_tx, creq_rx) = std::sync::mpsc::sync_channel::<ComputeReq>(1);
-            let (cresp_tx, cresp_rx) = tokio::sync::mpsc::channel::<ComputeResp>(2);
+            let (cresp_tx, cresp_rx) = tokio::sync::mpsc::channel::<ComputeResp>(1);
             match std::thread::Builder::new()
                 .name("veer-compute".to_string())
                 .spawn(move || {
@@ -2342,7 +2348,7 @@ pub(crate) fn run_agent(
         let mut last_sent_tx_entries: Vec<veer_common::EdgeTransportEntry> = Vec::new();
         let mut last_edge_tx_sec: u64 = 0;
         let mut last_graph = TopologyGraph::new();
-        let mut last_solution: Option<GaugeSolution> = None;
+        let mut last_solution: Option<Arc<GaugeSolution>> = None;
         // P0-2: Demote ioctl polling to 1000 ms safety net (RTMGRP_LINK drives sub-5ms detection).
         let mut link_watch_tick = tokio::time::interval(Duration::from_millis(1000));
         link_watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2675,7 +2681,7 @@ pub(crate) fn run_agent(
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_ref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -2829,8 +2835,9 @@ pub(crate) fn run_agent(
                         if sol.negative_cycle_detected { counters.cycle_inconsistencies += 1; }
                         if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
                     }
+                    let resp_reopt_graph = resp.reopt_graph;
                     last_graph = resp.graph;
-                    let last_reopt_graph = resp.reopt_graph;
+                    let last_reopt_graph = resp_reopt_graph.as_ref().unwrap_or(&last_graph);
                     last_self_load_compensated_edges = resp.self_load_compensated_edges as u64;
                     last_solution = resp.solution;
                     let any_first_hop_busy = last_local_out_util
@@ -2883,8 +2890,8 @@ pub(crate) fn run_agent(
                                 mono_s,
                                 resp.stats_tick_gen,
                                 &last_graph,
-                                &last_reopt_graph,
-                                last_solution.as_ref(),
+                                last_reopt_graph,
+                                last_solution.as_deref(),
                                 &effective_down,
                                 cand,
                                 degraded,
@@ -2976,7 +2983,7 @@ pub(crate) fn run_agent(
                                 Some((base_c, base_bw)) => {
                                     let (c, bw) = eval_path_in_graph_pen(
                                         cur,
-                                        &last_reopt_graph,
+                                        last_reopt_graph,
                                         &effective_down,
                                         p.rule.use_residual_bw,
                                         req_mtu,
@@ -2989,10 +2996,10 @@ pub(crate) fn run_agent(
                             },
                             None => (true, None, None),
                         };
-                        let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_ref()));
+                        let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_deref()));
                         let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !effective_down.contains(&c.hops[1]));
                         let neg_frozen = is_policy_neg_frozen(
-                            last_solution.as_ref(),
+                            last_solution.as_deref(),
                             last_graph.negative_cycle,
                             p.sm.active.as_ref().map(|a| a.hops.as_slice()),
                         );
@@ -3356,7 +3363,7 @@ pub(crate) fn run_agent(
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_ref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -3467,7 +3474,7 @@ pub(crate) fn run_agent(
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_ref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -4295,8 +4302,6 @@ pub(crate) fn run_agent(
                             }
                         }
                     }
-                    let mut solution = last_solution.clone();
-                    let mut graph = last_graph.clone();
                     let offload_active = compute_tx_opt.is_some();
                     // Regime A (A4/A6): Evaluate mesh-wide caps16 across observed live nodes.
                     let mut live_nodes_set = BTreeSet::new();
@@ -4407,7 +4412,7 @@ pub(crate) fn run_agent(
                                 &hard_down_now,
                                 &silent_down_peers,
                             );
-                        solution = if local_uplink_congested_now {
+                        let inline_solution = if local_uplink_congested_now {
                             let masked_obs = crate::compute::mask_local_congestion_down_obs(
                                 &observations,
                                 cfg.probe.node_id,
@@ -4417,7 +4422,7 @@ pub(crate) fn run_agent(
                         } else {
                             solve_gauge_warm_at(&observations, &indep_rtts, &mut inline_warm, now_ns)
                         };
-                        graph = if let Some(ref sol) = solution {
+                        last_graph = if let Some(ref sol) = inline_solution {
                             if sol.negative_cycle_detected { counters.cycle_inconsistencies += 1; }
                             if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
                             crate::compute::build_cspf_graph(
@@ -4431,8 +4436,7 @@ pub(crate) fn run_agent(
                         } else {
                             TopologyGraph::new()
                         };
-                        last_graph = graph.clone();
-                        last_solution = solution.clone();
+                        last_solution = inline_solution.map(Arc::new);
                         timings_us.gauge = t_gauge_start.elapsed().as_micros() as u64;
                     }
                     let t_nl_start = Instant::now();
@@ -4463,17 +4467,19 @@ pub(crate) fn run_agent(
                     };
 
                     let mut path_snaps = Vec::with_capacity(policies.len());
-                    let (reopt_graph_inline, self_load_comp_inline) = if !offload_active {
-                        build_reopt_cspf_graph(
-                            &graph,
-                            solution.as_ref(),
+                    let (reopt_graph_inline_opt, self_load_comp_inline) = if !offload_active {
+                        build_reopt_cspf_graph_opt(
+                            &last_graph,
+                            last_solution.as_deref(),
                             &transport_adjustments,
                             cfg.probe.node_id,
                             &last_local_out_util,
+                            !policies.is_empty(),
                         )
                     } else {
-                        (TopologyGraph::new(), 0)
+                        (None, 0)
                     };
+                    let reopt_graph_inline_ref = reopt_graph_inline_opt.as_ref().unwrap_or(&last_graph);
                     if !offload_active {
                         last_self_load_compensated_edges = self_load_comp_inline as u64;
                     }
@@ -4542,14 +4548,14 @@ pub(crate) fn run_agent(
                                 let sim_active_hops = shadow_planner.active_hops(pidx);
                                 let failover_emergency = sim_active_hops.as_deref().is_some_and(|h| {
                                     h.windows(2).any(|w| {
-                                        graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| {
+                                        last_graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| {
                                             e.link_down || (req_mtu > 0 && (if e.mtu_verified { e.effective_mtu } else { 1280 }) < req_mtu)
                                         })
                                     })
                                 });
                                 let neg_frozen = is_policy_neg_frozen(
-                                    solution.as_ref(),
-                                    graph.negative_cycle,
+                                    last_solution.as_deref(),
+                                    last_graph.negative_cycle,
                                     sim_active_hops.as_deref(),
                                 );
                                 let emergency = failover_emergency || sim_active_hops.is_none();
@@ -4559,22 +4565,21 @@ pub(crate) fn run_agent(
                                     sim_active_hops.as_deref(),
                                     cfg.probe.node_id,
                                     p.rule.endpoint,
-                                    solution.as_ref(),
+                                    last_solution.as_deref(),
                                 );
-                                let (sg, (dg_sim, cc_sim)) = if use_base {
-                                    (
-                                        &graph,
-                                        inline_dense_base.get_or_insert_with(|| {
-                                            (graph.to_dense(), SingleSourceCache::new())
-                                        }),
-                                    )
-                                } else {
-                                    (
-                                        &reopt_graph_inline,
+                                let (sg, (dg_sim, cc_sim)) = match reopt_graph_inline_opt.as_ref() {
+                                    Some(rg) if !use_base => (
+                                        rg,
                                         inline_dense_reopt.get_or_insert_with(|| {
-                                            (reopt_graph_inline.to_dense(), SingleSourceCache::new())
+                                            (rg.to_dense(), SingleSourceCache::new())
                                         }),
-                                    )
+                                    ),
+                                    _ => (
+                                        &last_graph,
+                                        inline_dense_base.get_or_insert_with(|| {
+                                            (last_graph.to_dense(), SingleSourceCache::new())
+                                        }),
+                                    ),
                                 };
                                 let (cand, degraded) = match p.rule.objective {
                                     ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
@@ -4617,9 +4622,9 @@ pub(crate) fn run_agent(
                                     &backend_ctx,
                                     mono_s,
                                     stats_tick_gen,
-                                    &graph,
-                                    &reopt_graph_inline,
-                                    solution.as_ref(),
+                                    &last_graph,
+                                    reopt_graph_inline_ref,
+                                    last_solution.as_deref(),
                                     effective_down_now,
                                     cand,
                                     degraded,
@@ -4765,7 +4770,19 @@ pub(crate) fn run_agent(
                                     active.min_verified_mtu = fresh.min_verified_mtu;
                                     active.all_mtu_verified = fresh.all_mtu_verified;
                                 }
-                                if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
+                                let desired_res = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active);
+                                let desired_opt = match desired_res {
+                                    Ok(d) => Some(d),
+                                    Err(e) => {
+                                        // Gate W5 P2-1: hitless hold when active hops temporarily exceed lowered
+                                        // max_hops (e.g. c=2 -> c=1); audit last_desired and surface degraded state.
+                                        p.degraded = true;
+                                        apply_errors += 1;
+                                        eprintln!("WARN policy '{}' active path cannot recompile under current caps (holding last_desired): {e}", p.rule.name);
+                                        p.last_desired.clone()
+                                    }
+                                };
+                                if let Some(desired) = desired_opt {
                                     let audit_mismatch = kernel_snapshot
                                         .as_ref()
                                         .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
@@ -4851,11 +4868,11 @@ pub(crate) fn run_agent(
                             p.rule.low_capacity_penalty_ms,
                         );
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph_pen(cur, &graph, effective_down_now, p.rule.use_residual_bw, req_mtu, cap_pen) {
+                            Some(cur) => match eval_path_in_graph_pen(cur, &last_graph, effective_down_now, p.rule.use_residual_bw, req_mtu, cap_pen) {
                                 Some((base_c, base_bw)) => {
                                     let (c, bw) = eval_path_in_graph_pen(
                                         cur,
-                                        &reopt_graph_inline,
+                                        reopt_graph_inline_ref,
                                         effective_down_now,
                                         p.rule.use_residual_bw,
                                         req_mtu,
@@ -4871,8 +4888,8 @@ pub(crate) fn run_agent(
 
                         let failover_emergency = !cur_valid;
                         let neg_frozen_inline = is_policy_neg_frozen(
-                            solution.as_ref(),
-                            graph.negative_cycle,
+                            last_solution.as_deref(),
+                            last_graph.negative_cycle,
                             p.sm.active.as_ref().map(|a| a.hops.as_slice()),
                         );
                         let emergency = failover_emergency || p.sm.active.is_none();
@@ -4882,22 +4899,21 @@ pub(crate) fn run_agent(
                             p.sm.active.as_ref().map(|a| a.hops.as_slice()),
                             cfg.probe.node_id,
                             p.rule.endpoint,
-                            solution.as_ref(),
+                            last_solution.as_deref(),
                         );
-                        let (sg, (dg_inline, cc_inline)) = if use_base {
-                            (
-                                &graph,
-                                inline_dense_base.get_or_insert_with(|| {
-                                    (graph.to_dense(), SingleSourceCache::new())
-                                }),
-                            )
-                        } else {
-                            (
-                                &reopt_graph_inline,
+                        let (sg, (dg_inline, cc_inline)) = match reopt_graph_inline_opt.as_ref() {
+                            Some(rg) if !use_base => (
+                                rg,
                                 inline_dense_reopt.get_or_insert_with(|| {
-                                    (reopt_graph_inline.to_dense(), SingleSourceCache::new())
+                                    (rg.to_dense(), SingleSourceCache::new())
                                 }),
-                            )
+                            ),
+                            _ => (
+                                &last_graph,
+                                inline_dense_base.get_or_insert_with(|| {
+                                    (last_graph.to_dense(), SingleSourceCache::new())
+                                }),
+                            ),
                         };
                         let (cand, new_pri_slot, new_backup, degraded) = match p.rule.objective {
                             ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
@@ -4920,7 +4936,7 @@ pub(crate) fn run_agent(
                             ) {
                                 Some(pair) => {
                                     let stable_bk = crate::compute::stabilize_backup_slot_path_pen(
-                                        &graph,
+                                        &last_graph,
                                         sg,
                                         &pair.primary.hops,
                                         p.backup.as_ref().map(|b| b.hops.as_slice()),
@@ -4953,9 +4969,9 @@ pub(crate) fn run_agent(
                         };
                         let mtu_infeasible_only = req_mtu > 0 && cand.is_none() && {
                             let (dg_b, cc_b) = inline_dense_base
-                                .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
+                                .get_or_insert_with(|| (last_graph.to_dense(), SingleSourceCache::new()));
                             solve_color10_cached_mtu(
-                                &graph, dg_b, cc_b, cfg.probe.node_id, p.rule.endpoint,
+                                &last_graph, dg_b, cc_b, cfg.probe.node_id, p.rule.endpoint,
                                 max_hops, 1.0, true, 0,
                             )
                             .is_some()
@@ -5007,10 +5023,10 @@ pub(crate) fn run_agent(
 
                         // Two-phase commit: propose does NOT mutate `p.sm.active`!
                         let old_hops: Vec<u16> = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
-                        let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, solution.as_ref()));
+                        let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_deref()));
                         let neg_frozen = is_policy_neg_frozen(
-                            solution.as_ref(),
-                            graph.negative_cycle,
+                            last_solution.as_deref(),
+                            last_graph.negative_cycle,
                             p.sm.active.as_ref().map(|a| a.hops.as_slice()),
                         );
                         let jitter_bit = confirm_jitter_bit(
@@ -5100,11 +5116,21 @@ pub(crate) fn run_agent(
                                 p.frozen = false;
                                 // Refresh active path MTU from latest graph without disturbing hysteresis baseline RTT (Opus W4 P1-1).
                                 if let Some(ref mut active) = p.sm.active {
-                                    if let Some(fresh) = graph.summarize_path(&active.hops) {
+                                    if let Some(fresh) = last_graph.summarize_path(&active.hops) {
                                         active.min_verified_mtu = fresh.min_verified_mtu;
                                         active.all_mtu_verified = fresh.all_mtu_verified;
                                     }
-                                    if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
+                                    let desired_opt = match compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
+                                        Ok(d) => Some(d),
+                                        Err(e) => {
+                                            // Gate W5 P2-1: hitless hold + audit last_desired on cap-drop compile failure.
+                                            p.degraded = true;
+                                            apply_errors += 1;
+                                            eprintln!("WARN policy '{}' active path cannot recompile under current caps (holding last_desired): {e}", p.rule.name);
+                                            p.last_desired.clone()
+                                        }
+                                    };
+                                    if let Some(desired) = desired_opt {
                                         let audit_mismatch = kernel_snapshot
                                             .as_ref()
                                             .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
@@ -5198,7 +5224,7 @@ pub(crate) fn run_agent(
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_ref(), &plr_held_peers, audit_now, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held_peers, audit_now, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -5456,7 +5482,7 @@ pub(crate) fn run_agent(
                         node_name: cfg.probe.node_name.clone(),
                         boot_epoch,
                         node_names: node_names.clone(),
-                        solution,
+                        solution: last_solution.clone(),
                         counters: counters.clone(),
                         transports: transport_snaps,
                     };
