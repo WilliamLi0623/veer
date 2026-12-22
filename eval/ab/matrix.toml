@@ -245,3 +245,15 @@ degraded_direction = "ab"
 oracle_ab_ms = 40.0
 oracle_ba_ms = 10.0
 expect_veer_advantage = "veer"
+
+# Executed via scripts/test-mixed-transport-relay-netns.sh
+[[cells]]
+id = "F13"
+name = "mixed_protocol_relay_path"
+category = "multi_transport_relay"
+description = "3-node path A-B-C with a 25 ms IPv4-only direct link A-C. Segment A-B has an IPv6 primary (30 ms) and faster IPv4 (5 ms); segment B->C has an IPv4 primary (40 ms) and IPv6 that improves from 50 ms to 5 ms. Verifies that A keeps the direct link before the change and then uses A->B on IPv4 plus B->C on IPv6 (10 ms) with the return path all on IPv4, inner_mtu=1360 from the remote segment, fallback to the direct link when B loses IPv6, and restoration afterwards."
+fault_kind = "remote_segment_transport_improves_then_fails"
+degraded_direction = "ab"
+oracle_ab_ms = 10.0
+oracle_ba_ms = 10.0
+expect_veer_advantage = "veer"
