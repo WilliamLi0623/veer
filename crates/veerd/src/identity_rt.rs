@@ -69,12 +69,18 @@ impl RegistryReloadResult {
     }
 }
 
-/// Per-peer 0-byte PQ `veer/v3/pair-mac-pq` key window and classic-latch state (`v0.7.0` PR 6).
+/// Per-peer 0-byte PQ `veer/v3/pair-mac-pq` key window and classic-latch state (`v0.7.0` PR 6 + Gate W2).
 /// Keys exist strictly in RAM and are zeroized on drop.
 #[derive(Default)]
 struct PeerPqMacState {
     k_pq_cur: Option<Zeroizing<[u8; 32]>>,
+    k_pq_cur_peer_epoch: u64,
     k_pq_prev: Option<Zeroizing<[u8; 32]>>,
+    k_pq_prev_peer_epoch: u64,
+    /// Receive-only candidate key held by `min` while `AwaitingM4` (and retained until next commit or
+    /// peer epoch bump so late/lost M4 never drops max's new-key p2p frames, P1-5).
+    k_pq_rx_pending: Option<Zeroizing<[u8; 32]>>,
+    k_pq_rx_pending_peer_epoch: u64,
     applied_gen: u64,
     last_seen_gen: u64,
     fallback_until_gen: u64,
@@ -92,6 +98,7 @@ pub(crate) struct IdentityRuntime {
     pub(crate) counters: IdentityVerifyCounters,
     pub(crate) pair_mac_counters: PairMacCounters,
     pq_pair_mac: BTreeMap<NodeId, PeerPqMacState>,
+    last_pq_sync_version: u64,
     pub(crate) epoch_ctl: WireEpochController,
     pub(crate) structure_db: StructureDb,
     pub(crate) stage0_mc_verified: bool,
@@ -211,6 +218,7 @@ impl IdentityRuntime {
             counters: IdentityVerifyCounters::default(),
             pair_mac_counters: PairMacCounters::default(),
             pq_pair_mac: BTreeMap::new(),
+            last_pq_sync_version: u64::MAX,
             epoch_ctl: WireEpochController::default(),
             structure_db: StructureDb::new(300, 256),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
@@ -302,6 +310,7 @@ impl IdentityRuntime {
             counters: IdentityVerifyCounters::default(),
             pair_mac_counters: PairMacCounters::default(),
             pq_pair_mac: BTreeMap::new(),
+            last_pq_sync_version: u64::MAX,
             epoch_ctl: if v3_only {
                 WireEpochController::starting_in_v3(hold_s)
             } else {
@@ -801,23 +810,34 @@ impl IdentityRuntime {
     }
 
     /// Synchronizes per-peer `veer/v3/pair-mac-pq` keys from `PqkRuntime` PRIMARY transport state
-    /// (`v0.7.0` Wave 2 PR 6). Call immediately after `PqkRuntime::handle_rx` and `PqkRuntime::tick`.
-    pub(crate) fn sync_pq_pair_mac(&mut self, pqk: &crate::pqk::PqkRuntime) {
+    /// (`v0.7.0` Wave 2 PR 6 + Gate W2 P1-4/P1-5/P2-19). O(1) no-copy fast path when unchanged.
+    pub(crate) fn sync_pq_pair_mac(&mut self, pqk: &crate::pqk::PqkRuntime, now_raw_ns: i64) {
         if self.registry.is_none() {
             return;
         }
+        let ver = pqk.pair_mac_sync_version();
+        if ver == self.last_pq_sync_version {
+            return;
+        }
+        self.last_pq_sync_version = ver;
         for snap in pqk.primary_pair_mac_states() {
-            self.sync_pq_peer(
+            self.sync_pq_peer_full(
                 snap.peer_id,
                 snap.commit_gen,
                 snap.s_e_cur.as_deref(),
+                snap.s_e_cur_peer_epoch,
                 snap.s_e_prev.as_deref(),
+                snap.s_e_prev_peer_epoch,
+                snap.s_e_rx_pending.as_deref(),
+                snap.s_e_rx_pending_peer_epoch,
                 snap.degraded_zero,
+                now_raw_ns,
             );
         }
     }
 
     /// Updates a single peer's `veer/v3/pair-mac-pq` key window from PRIMARY `veer-pqk/1` state.
+    #[cfg(test)]
     pub(crate) fn sync_pq_peer(
         &mut self,
         peer_id: NodeId,
@@ -826,16 +846,72 @@ impl IdentityRuntime {
         s_e_prev: Option<&[u8; 32]>,
         degraded_zero: bool,
     ) {
+        let ep = self.v3_seen.get(&peer_id).copied().unwrap_or(0);
+        self.sync_pq_peer_full(
+            peer_id,
+            commit_gen,
+            s_e_cur,
+            ep,
+            s_e_prev,
+            ep,
+            None,
+            0,
+            degraded_zero,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_pq_peer_full(
+        &mut self,
+        peer_id: NodeId,
+        commit_gen: u64,
+        s_e_cur: Option<&[u8; 32]>,
+        s_e_cur_peer_epoch: u64,
+        s_e_prev: Option<&[u8; 32]>,
+        s_e_prev_peer_epoch: u64,
+        s_e_rx_pending: Option<&[u8; 32]>,
+        s_e_rx_pending_peer_epoch: u64,
+        degraded_zero: bool,
+        _now_raw_ns: i64,
+    ) {
         let Some(classic_key) = self.registry.as_ref().and_then(|r| r.pair_mac_key(peer_id)) else {
             self.pq_pair_mac.remove(&peer_id);
             return;
         };
         let st = self.pq_pair_mac.entry(peer_id).or_default();
         st.last_seen_gen = commit_gen;
-        if degraded_zero || s_e_cur.is_none() {
-            st.k_pq_cur = None;
-            st.k_pq_prev = None;
+
+        // Update receive-only pending key for min's M3..M4 window (P1-5).
+        // When `s_e_rx_pending` becomes `None` after commit-deadline timeout, keep the previous
+        // receive-only pending key intact until a newer commit or peer boot_epoch replaces it!
+        if let Some(pend) = s_e_rx_pending {
+            st.k_pq_rx_pending = Some(Zeroizing::new(derive_pair_mac_pq_key(
+                &classic_key,
+                pend,
+                self.my_id,
+                peer_id,
+            )));
+            st.k_pq_rx_pending_peer_epoch = s_e_rx_pending_peer_epoch;
+        }
+
+        if degraded_zero {
+            // Gate W2 Re-Audit P1-5 & N1: `S_e` remains valid when the WireGuard PSK falls to zero
+            // (or on live wg interface re-creation). Keep `k_pq_cur`/`k_pq_prev` for BOTH TX and RX
+            // so healthy transports 2..4 never break in either direction, and ONLY unlatch `k_classic`
+            // for RX so a rebooted peer's classic frames are accepted immediately!
             st.classic_latched_off = false;
+            return;
+        }
+        if s_e_cur.is_none() {
+            st.k_pq_cur = None;
+            st.k_pq_cur_peer_epoch = 0;
+            st.k_pq_prev = None;
+            st.k_pq_prev_peer_epoch = 0;
+            // Preserve `k_pq_rx_pending` when rotation #1 is in-flight (`AwaitingM4`, P1-5)!
+            if s_e_rx_pending.is_none() {
+                st.classic_latched_off = false;
+            }
             return;
         }
         if commit_gen > st.fallback_until_gen
@@ -848,6 +924,7 @@ impl IdentityRuntime {
                 self.my_id,
                 peer_id,
             )));
+            st.k_pq_cur_peer_epoch = s_e_cur_peer_epoch;
             st.k_pq_prev = s_e_prev.map(|prev| {
                 Zeroizing::new(derive_pair_mac_pq_key(
                     &classic_key,
@@ -856,33 +933,72 @@ impl IdentityRuntime {
                     peer_id,
                 ))
             });
+            st.k_pq_prev_peer_epoch = s_e_prev_peer_epoch;
+            if s_e_rx_pending.is_none() {
+                st.k_pq_rx_pending = None;
+                st.k_pq_rx_pending_peer_epoch = 0;
+            }
             st.applied_gen = commit_gen;
         }
     }
 
-    /// Re-enables `k_classic` for both TX and RX when a peer's authenticated `v3` `boot_epoch`
-    /// advances (single-side `veerd` restart) until the next `veer-pqk/1` rotation commits.
-    fn on_peer_boot_epoch_change(&mut self, peer_id: NodeId) {
+    /// Re-enables `k_classic` ONLY for PQ keys negotiated under an older peer `boot_epoch`
+    /// (`key_peer_epoch < new_boot_epoch`, Gate W2 P1-4). Never discards keys already negotiated
+    /// under `>= new_boot_epoch`.
+    fn on_peer_boot_epoch_change(&mut self, peer_id: NodeId, new_boot_epoch: u64) {
         if let Some(st) = self.pq_pair_mac.get_mut(&peer_id) {
+            let mut dropped_cur = false;
+            if st.k_pq_cur.is_some() && st.k_pq_cur_peer_epoch < new_boot_epoch {
+                st.k_pq_cur = None;
+                st.k_pq_cur_peer_epoch = 0;
+                dropped_cur = true;
+            }
+            if st.k_pq_prev.is_some() && st.k_pq_prev_peer_epoch < new_boot_epoch {
+                st.k_pq_prev = None;
+                st.k_pq_prev_peer_epoch = 0;
+            }
+            if st.k_pq_rx_pending.is_some() && st.k_pq_rx_pending_peer_epoch < new_boot_epoch {
+                st.k_pq_rx_pending = None;
+                st.k_pq_rx_pending_peer_epoch = 0;
+            }
+            if dropped_cur {
+                st.fallback_until_gen = st.applied_gen.max(st.last_seen_gen);
+                st.classic_latched_off = false;
+            }
+        }
+    }
+
+    /// Clears local PQ pair-MAC keys and unlatches classic across all peers when our OWN
+    /// `boot_epoch` bumps without a process restart (clock-step or epoch-echo heal, Gate W2 P1-4).
+    pub(crate) fn on_local_boot_epoch_bump(&mut self) {
+        for st in self.pq_pair_mac.values_mut() {
             st.fallback_until_gen = st.applied_gen.max(st.last_seen_gen);
             st.k_pq_cur = None;
+            st.k_pq_cur_peer_epoch = 0;
             st.k_pq_prev = None;
+            st.k_pq_prev_peer_epoch = 0;
+            st.k_pq_rx_pending = None;
+            st.k_pq_rx_pending_peer_epoch = 0;
             st.classic_latched_off = false;
         }
     }
 
-    /// Active transmit `veer/v3` pair-MAC key for `peer_id`: prefers `k_pq_cur` when committed,
-    /// falling back to `k_classic` before first rotation, on peer `boot_epoch` change, or `degraded_zero`.
+    /// Active transmit `veer/v3` pair-MAC key for `peer_id`: prefers `k_pq_cur` when committed
+    /// (retained across `degraded_zero` so healthy transports 2..4 keep PQ authentication),
+    /// falling back to `k_classic` before first rotation or on peer/local `boot_epoch` advance.
     #[inline]
-    fn tx_pair_mac_key(&self, peer_id: NodeId) -> Option<[u8; 32]> {
+    fn tx_pair_mac_key(&self, peer_id: NodeId) -> Option<Zeroizing<[u8; 32]>> {
         if let Some(k_pq) = self
             .pq_pair_mac
             .get(&peer_id)
             .and_then(|s| s.k_pq_cur.as_deref())
         {
-            return Some(*k_pq);
+            return Some(Zeroizing::new(*k_pq));
         }
-        self.registry.as_ref()?.pair_mac_key(peer_id)
+        self.registry
+            .as_ref()?
+            .pair_mac_key(peer_id)
+            .map(Zeroizing::new)
     }
 
     /// Encodes a per-hop pair-MAC `StructureAck` (`MsgType 13`, `A3`) to `peer_id`.
@@ -1224,7 +1340,7 @@ impl IdentityRuntime {
                         self.epoch_ctl.note_v3_frame();
                         let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
                         if prev_ep > 0 && hdr.boot_epoch > prev_ep {
-                            self.on_peer_boot_epoch_change(hdr.node_id);
+                            self.on_peer_boot_epoch_change(hdr.node_id, hdr.boot_epoch);
                         }
                         if hdr.boot_epoch > prev_ep {
                             self.v3_seen.insert(hdr.node_id, hdr.boot_epoch);
@@ -1277,21 +1393,23 @@ impl IdentityRuntime {
                 let hinted_peer = data
                     .get(4..6)
                     .and_then(|b| NodeId::new(u16::from_be_bytes([b[0], b[1]])).ok());
-                let (pq_cur, pq_prev, allow_classic) = hinted_peer
+                let (pq_cur, pq_prev, pq_pending, allow_classic) = hinted_peer
                     .and_then(|pid| self.pq_pair_mac.get(&pid))
                     .map(|st| {
                         (
                             st.k_pq_cur.as_deref(),
                             st.k_pq_prev.as_deref(),
+                            st.k_pq_rx_pending.as_deref(),
                             !st.classic_latched_off,
                         )
                     })
-                    .unwrap_or((None, None, true));
+                    .unwrap_or((None, None, None, true));
                 match verify_v3_p2p_frame_keys(
                     data,
                     reg,
                     pq_cur,
                     pq_prev,
+                    pq_pending,
                     allow_classic,
                     &mut self.counters,
                 ) {
@@ -1306,8 +1424,11 @@ impl IdentityRuntime {
                             PairMacKeyKind::PqPrev => {
                                 self.pair_mac_counters.pq_prev =
                                     self.pair_mac_counters.pq_prev.saturating_add(1);
-                                self.pq_pair_mac.entry(hdr.node_id).or_default().classic_latched_off =
-                                    true;
+                                if let Some(st) = self.pq_pair_mac.get_mut(&hdr.node_id) {
+                                    if st.k_pq_cur.is_some() {
+                                        st.classic_latched_off = true;
+                                    }
+                                }
                             }
                             PairMacKeyKind::Classic => {
                                 self.pair_mac_counters.classic =
@@ -1317,8 +1438,12 @@ impl IdentityRuntime {
                         self.v2_probe_peers.remove(&hdr.node_id);
                         self.epoch_ctl.note_v3_frame();
                         let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
-                        if prev_ep > 0 && hdr.boot_epoch > prev_ep {
-                            self.on_peer_boot_epoch_change(hdr.node_id);
+                        // Gate W2 P1-4: NEVER fall back on a frame just verified under PqCur!
+                        if key_kind != PairMacKeyKind::PqCur
+                            && prev_ep > 0
+                            && hdr.boot_epoch > prev_ep
+                        {
+                            self.on_peer_boot_epoch_change(hdr.node_id, hdr.boot_epoch);
                         }
                         if hdr.boot_epoch > prev_ep {
                             self.v3_seen.insert(hdr.node_id, hdr.boot_epoch);
@@ -1491,6 +1616,7 @@ mod tests {
             counters: IdentityVerifyCounters::default(),
             pair_mac_counters: PairMacCounters::default(),
             pq_pair_mac: BTreeMap::new(),
+            last_pq_sync_version: u64::MAX,
             epoch_ctl: WireEpochController::new(5),
             structure_db: StructureDb::new(300, 64),
             stage0_mc_verified: true,
@@ -2679,13 +2805,85 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             RxDecodeOutcome::Rejected
         ));
 
-        // 5) `degraded_zero` also re-enables `k_classic` cleanly!
-        rt1.sync_pq_peer(n2, 2, None, None, true);
+        // 5) Gate W2 Re-Audit P1-5 & N1: `degraded_zero` (150s split or live wg ifindex reset)
+        //    unlatches `k_classic` for RX while KEEPING `k_pq_cur` for BOTH TX and RX so healthy
+        //    transports 2..4 keep communicating in BOTH directions with a peer still latched to PQ!
+        rt1.sync_pq_peer_full(n2, 2, Some(&s_e_2), 200, Some(&s_e_1), 100, None, 0, true, 8_000_000_000);
+        // Classic frame from a rebooted peer is accepted immediately on degraded rt1:
         assert!(matches!(
             rt1.decode_rx_frame(n2, &classic_post, 8_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
             RxDecodeOutcome::StructureAck(_)
         ));
         assert_eq!(rt1.pair_mac_counters.classic, 3);
+        // Untouched peer (rt2_restarted, still latched on PQ!) <-> degraded rt1 works in BOTH directions!
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &pq_after, 10_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        let from_degraded_min = rt1.build_structure_ack_wire(n2, 100, n2, 200, 9, 0).unwrap();
+        assert!(matches!(
+            rt2_restarted.decode_rx_frame(n1, &from_degraded_min, 10_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        assert_eq!(rt2_restarted.pair_mac_counters.pq_cur, 1);
+
+        // 6) Gate W2 P1-4: key negotiated under peer epoch=300 MUST NOT be dropped when epoch=300 flood arrives!
+        let s_e_3 = [0x55; 32];
+        rt1.sync_pq_peer_full(n2, 3, Some(&s_e_3), 300, None, 0, None, 0, false, 11_000_000_000);
+        rt2_restarted.sync_pq_peer_full(n1, 2, Some(&s_e_3), 100, None, 0, None, 0, false, 11_000_000_000);
+        let flood_ep300 = StructureLsaPacket {
+            origin: n2,
+            ttl: 4,
+            boot_epoch: 300,
+            seq: 1,
+            caps16: CAP16_V3,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: vec![],
+        };
+        let wire_flood_300 = encode_v3_structure_lsa(&flood_ep300, &id2).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &wire_flood_300, 12_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureLsa(_)
+        ));
+        let pq_ep300 = rt2_restarted.build_structure_ack_wire(n1, 300, n1, 100, 10, 0).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &pq_ep300, 13_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        assert_eq!(rt1.pair_mac_counters.pq_cur, 4);
+
+        // 7) Gate W2 P1-5: M4 lost -> min exposes pending S_e as receive-only key -> zero bad_sig!
+        let s_e_4 = [0x66; 32];
+        rt1.sync_pq_peer_full(n2, 3, Some(&s_e_3), 300, None, 0, Some(&s_e_4), 300, false, 14_000_000_000);
+        rt2_restarted.sync_pq_peer_full(n1, 3, Some(&s_e_4), 100, Some(&s_e_3), 100, None, 0, false, 14_000_000_000);
+        let max_new_before_m4 = rt2_restarted.build_structure_ack_wire(n1, 300, n1, 100, 11, 0).unwrap();
+        let bad_before = rt1.counters.bad_sig;
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &max_new_before_m4, 15_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        assert_eq!(rt1.counters.bad_sig, bad_before, "lost M4 must cause 0 bad_sig via rx_pending");
+
+        // 8) Gate W2 P1-4: local boot_epoch bump resets local PQ keys cleanly to classic!
+        rt1.on_local_boot_epoch_bump();
+        let classic_after_local_bump = rt2_restarted.registry.as_ref().unwrap().pair_mac_key(n1).unwrap();
+        let mut raw_classic_pkt = StructureAckPacket {
+            src: n2,
+            dst: n1,
+            boot_epoch: 300,
+            seq: 99,
+            acked_origin: n1,
+            acked_boot_epoch: 101,
+            acked_seq: 1,
+        };
+        let wire_classic = encode_v3_structure_ack(&raw_classic_pkt, CAP16_V3, &classic_after_local_bump).unwrap();
+        raw_classic_pkt.seq = 100;
+        let _ = raw_classic_pkt;
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &wire_classic, 16_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

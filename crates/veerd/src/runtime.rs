@@ -1655,16 +1655,25 @@ pub(crate) fn run_agent(
                     true,
                     need_v6,
                 ) {
-                    Ok((s4, s6)) => (
-                        s4.and_then(|s| UdpSocket::from_std(s).ok()),
-                        s6.and_then(|s| UdpSocket::from_std(s).ok()),
-                    ),
+                    Ok((s4, s6)) => {
+                        let u4 = s4.and_then(|s| UdpSocket::from_std(s).ok());
+                        let u6 = s6.and_then(|s| UdpSocket::from_std(s).ok());
+                        if u4.is_none() && u6.is_none() {
+                            eprintln!("WARN veer-pqk/1 Tokio UDP wrap failed (PQK disabled)");
+                            pqk_rt.disable();
+                        }
+                        (u4, u6)
+                    }
                     Err(e) => {
                         eprintln!("WARN veer-pqk/1 UDP socket bind failed (PQK disabled): {e}");
+                        pqk_rt.disable();
                         (None, None)
                     }
                 }
             } else {
+                if pqk_rt.is_enabled() {
+                    pqk_rt.disable();
+                }
                 (None, None)
             };
         let mut pqk_buf_v4 = [0u8; 1500];
@@ -2099,10 +2108,11 @@ pub(crate) fn run_agent(
                         wg_client.as_mut(),
                     ) {
                         let now_p = mono_raw_ns().max(0) as u64;
+                        pqk_rt.set_boot_epoch(boot_epoch);
                         let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v4[..n], now_p, id, reg, client);
                         send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
                     }
-                    identity_rt.sync_pq_pair_mac(&pqk_rt);
+                    identity_rt.sync_pq_pair_mac(&pqk_rt, mono_raw_ns());
                 }
                 Ok((n, src_addr)) = async {
                     match pqk_sock_v6.as_ref() {
@@ -2116,10 +2126,11 @@ pub(crate) fn run_agent(
                         wg_client.as_mut(),
                     ) {
                         let now_p = mono_raw_ns().max(0) as u64;
+                        pqk_rt.set_boot_epoch(boot_epoch);
                         let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v6[..n], now_p, id, reg, client);
                         send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
                     }
-                    identity_rt.sync_pq_pair_mac(&pqk_rt);
+                    identity_rt.sync_pq_pair_mac(&pqk_rt, mono_raw_ns());
                 }
                 Some(notice) = sbfd_ev_rx.recv() => {
                     apply_errors += notice.apply_errors;
@@ -3363,6 +3374,9 @@ pub(crate) fn run_agent(
                     if detect_clock_step_on_node(cfg.probe.node_id, &tick_deltas) {
                         if let Ok(new_ep) = generate_boot_epoch() {
                             boot_epoch = new_ep.max(boot_epoch + 1);
+                            pqk_rt.set_boot_epoch(boot_epoch);
+                            identity_rt.on_local_boot_epoch_bump();
+                            identity_rt.reoriginate_on_next_tick();
                             for st in incoming.values_mut() { st.reset_filters(); }
                             if !pending_reset_nodes.contains(&cfg.probe.node_id) {
                                 pending_reset_nodes.push(cfg.probe.node_id);
@@ -4511,12 +4525,13 @@ pub(crate) fn run_agent(
                             wg_client.as_mut(),
                         ) {
                             let now_p = mono_raw_ns().max(0) as u64;
+                            pqk_rt.set_boot_epoch(boot_epoch);
                             pqk_rt.poll_wg_devices(client, &mut wg_dev_cache);
                             let pq_out = pqk_rt.tick(now_p, &wg_dev_cache, id, reg, client);
                             send_pqk_batch(&pq_out, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref())
                                 .await;
                         }
-                        identity_rt.sync_pq_pair_mac(&pqk_rt);
+                        identity_rt.sync_pq_pair_mac(&pqk_rt, mono_raw_ns());
                     }
 
                     if cfg.nat_role != NatRole::Disabled {

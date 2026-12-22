@@ -2494,40 +2494,73 @@ fn check_wg_pq_psk(
             if !pq_targets.is_empty() {
                 match veer_dataplane::WgNetlinkClient::open_with_handle(ns) {
                     Ok(mut client) => {
+                        let mut audited_ok_count = 0usize;
                         let mut zero_psk_count = 0usize;
+                        let mut nonzero_no_hs_count = 0usize;
                         let mut stalled_count = 0usize;
+                        let mut audit_errors = 0usize;
                         let mut dev_cache: std::collections::BTreeMap<
                             String,
-                            veer_dataplane::WgDeviceInfo,
+                            Result<veer_dataplane::WgDeviceInfo, String>,
                         > = std::collections::BTreeMap::new();
                         for (ifname, pk) in &pq_targets {
                             if !dev_cache.contains_key(ifname) {
-                                if let Ok(dev) = client.get_device(ifname) {
-                                    dev_cache.insert(ifname.clone(), dev);
-                                }
+                                dev_cache.insert(ifname.clone(), client.get_device(ifname));
                             }
-                            if let Ok(is_zero) = client.peer_psk_is_zero(ifname, pk) {
-                                if is_zero {
-                                    zero_psk_count += 1;
+                            let dev_ok = match dev_cache.get(ifname) {
+                                Some(Ok(d)) => Some(d),
+                                Some(Err(e)) => {
+                                    audit_errors += 1;
+                                    warns.push(format!("WG_CMD_GET_DEVICE({ifname}) failed: {e}"));
+                                    None
                                 }
-                            }
-                            if let Some(peer) =
-                                dev_cache.get(ifname).and_then(|d| d.peers.get(pk))
-                            {
+                                None => None,
+                            };
+                            let is_zero_opt = match client.peer_psk_is_zero(ifname, pk) {
+                                Ok(z) => {
+                                    audited_ok_count += 1;
+                                    if z {
+                                        zero_psk_count += 1;
+                                    }
+                                    Some(z)
+                                }
+                                Err(e) => {
+                                    audit_errors += 1;
+                                    warns.push(format!("PQ peer PSK audit failed on '{ifname}': {e}"));
+                                    None
+                                }
+                            };
+                            if let Some(peer) = dev_ok.and_then(|d| d.peers.get(pk)) {
                                 if peer.last_handshake_age_s.is_some_and(|age| age > 135) {
                                     stalled_count += 1;
                                 }
+                                if peer.last_handshake_unix_s.is_none()
+                                    && is_zero_opt == Some(false)
+                                {
+                                    nonzero_no_hs_count += 1;
+                                }
+                            } else if dev_ok.is_some() {
+                                audit_errors += 1;
+                                warns.push(format!(
+                                    "configured wg_public_key not found on WireGuard device '{ifname}'"
+                                ));
                             }
                         }
                         infos.push(format!(
-                            "audited {} PQ peer(s): zero_psk={} stalled_gt_135s={}",
+                            "audited {audited_ok_count}/{} PQ peer(s): zero_psk={} stalled_gt_135s={} errors={}",
                             pq_targets.len(),
                             zero_psk_count,
-                            stalled_count
+                            stalled_count,
+                            audit_errors
                         ));
                         if zero_psk_count > 0 && !cfg.wg_pq_drain {
                             warns.push(format!(
                                 "{zero_psk_count} PQ peer(s) currently have an all-zero PSK (not yet rotated or degraded_zero)"
+                            ));
+                        }
+                        if nonzero_no_hs_count > 0 {
+                            warns.push(format!(
+                                "{nonzero_no_hs_count} PQ peer(s) have a non-zero PSK with no handshake (leave static PresharedKey unset in WireGuard config for native veer-pqk/1)"
                             ));
                         }
                         if stalled_count > 0 {

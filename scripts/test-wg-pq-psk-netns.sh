@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Real-kernel T2 integration & fault-injection suite for native `veer-pqk/1` hybrid
-# ML-KEM-768 + X25519 WireGuard PSK rotation and 0-byte PQ `veer/v3` pair-MAC (`v0.7.0` PR 6).
+# ML-KEM-768 + X25519 WireGuard PSK rotation and 0-byte PQ `veer/v3` pair-MAC
+# (`v0.7.0` Wave 2 PR 6 + Gate W2 hardening).
 #
 # Runs strictly inside ephemeral `srv6-lab-pq-*` network namespaces with ground-truth
-# `veer-ab-probe` UDP loss measurement and root-netns zero-contamination snapshot checks.
+# `veer-ab-probe` UDP loss measurement, real Noise_IKpsk2 re-handshake proofs under
+# veerd-installed non-zero PSKs, and root-netns zero-contamination snapshot checks.
 #
-# Scenarios (Plan Section 2.2):
-#   (1) 10 steady rotations with 0 packet loss + 0-byte PQ pair-MAC + doctor #17 PASS
-#   (2) Install skew 3 s (`VEER_FI_PQK=delay_install_ms=3000`) with 0 packet loss
-#   (3) M4 drop (`VEER_FI_PQK=drop_once=M4` -> cached M4 replay) with 0 packet loss
-#   (4) M3 drop (netfilter M3 drop -> anti-deadlock ladder rung `prev`) with 0 packet loss
-#   (5) Single-side `veerd` restart (pair-MAC `k_classic` fallback -> PQ recovery, 0 loss)
-#   (6) Interface re-creation reboot model (zero fallback, `degraded_zero` observed, recovery to `pq`)
+# Scenarios (Plan Section 2.2 + Gate W2 P1-1..P1-7):
+#   (1) 10 steady rotations (0 loss) + PQ pair-MAC + doctor #17 + Noise_IKpsk2 re-handshake proof
+#   (2) Install skew 3 s (`delay_install_ms=3000`) with 0 loss + re-handshake proof
+#   (3) M4 drop (`drop_once=M4` -> cached M4 replay) with 0 loss AND 0 pair-MAC `bad_sig` (P1-5)
+#   (4) M3 drop (netfilter M3 drop -> anti-deadlock ladder rung `prev`) with 0 loss
+#   (5) Single-side `veerd` restart (both max and min restart -> classic fallback -> PQ recovery, 0 loss)
+#   (6a) Reboot model (stopped veerd + recreated wg0 on max -> zero fallback -> `pq`)
+#   (6b) Live interface re-creation (`wg-quick down/up` under RUNNING daemons, P1-1 -> 0 external_writer -> `pq`)
+#   (6c) Min reboot / max zero rung (`rung="zero"` on max side -> recovers to `pq`, P1-7)
 #   (7) `--rollback` freeze (Invariant S7: kernel PSK byte-identical before and after)
+#   (8) Non-fault-inject production `VEERD_BIN` rotation + re-handshake proof (+ optional real 120 s rekey when `PQ_TEST_REAL_120S=1`)
+#   (9) Two-transport PQ resilience: primary blackhole (min 150s zero split while max stays PQ) + live primary wg0 re-creation -> 0 bad_sig & transport 2 stays UP (Gate W2 P1-5 & N1)
 #
 # Never prints raw PSK or private key bytes. Never modifies host root netns.
 set -Eeuo pipefail
@@ -33,6 +39,7 @@ VEERD_BIN="${VEERD_BIN:-./target/ci-fast/veerd}"
 VEERD_FI_BIN="${VEERD_FI_BIN:-./target-fi/ci-fast/veerd}"
 VEERCTL_BIN="${VEERCTL_BIN:-./target/ci-fast/veerctl}"
 AB_PROBE_BIN="${AB_PROBE_BIN:-./target/ci-fast/veer-ab-probe}"
+PQ_TEST_REAL_120S="${PQ_TEST_REAL_120S:-0}"
 
 for b in "$VEERD_BIN" "$VEERD_FI_BIN" "$VEERCTL_BIN" "$AB_PROBE_BIN"; do
   if [[ ! -x "$b" ]]; then
@@ -181,6 +188,11 @@ else:
 PY
 }
 
+wg_latest_hs() {
+  local ns="$1"
+  ip netns exec "$ns" wg show wg0 latest-handshakes | awk '{print $2; exit}'
+}
+
 # Fetch a single Prometheus metric line value from http://127.0.0.1:<port>/metrics (exact prefix match).
 # Uses Python urllib directly to avoid pipe SIGPIPE (rc=141) under set -o pipefail.
 prom_val() {
@@ -204,6 +216,21 @@ print(-1)
 PY
 }
 
+wait_metrics_ready() {
+  local port="$1" timeout_s="${2:-10}"
+  local deadline=$(( $(date +%s) + timeout_s ))
+  while (( $(date +%s) <= deadline )); do
+    local cur
+    cur="$(prom_val "$port" 'te_wg_pq_psk_state{state="pq"}')"
+    if [[ "$cur" =~ ^[0-9]+$ ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: timeout waiting for /metrics on port ${port}" >&2
+  return 1
+}
+
 wait_metric_ge() {
   local port="$1" metric="$2" want="$3" timeout_s="$4"
   local deadline=$(( $(date +%s) + timeout_s ))
@@ -222,6 +249,66 @@ wait_metric_ge() {
     tail -n 30 "$f" >&2 || true
   done
   return 1
+}
+
+wait_psk_equal() {
+  local expect_not="${1:-}"
+  local deadline=$(( $(date +%s) + 8 ))
+  local p1="" p2=""
+  while (( $(date +%s) <= deadline )); do
+    p1="$(nl_psk_tag "$NS1" wg0)"
+    p2="$(nl_psk_tag "$NS2" wg0)"
+    if [[ "$p1" != "ZERO" && "$p1" == "$p2" ]]; then
+      if [[ -z "$expect_not" || "$p1" != "$expect_not" ]]; then
+        printf '%s\n' "$p1"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: PSK did not converge to matching non-zero value (n1=${p1}, n2=${p2}, expect_not=${expect_not})" >&2
+  return 1
+}
+
+wait_wg_ping() {
+  local ns="$1" dst="$2"
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if ip netns exec "$ns" ping -c 1 -W 2 "$dst" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: wg ping from ${ns} to ${dst} failed after 10 attempts" >&2
+  ip netns exec "$NS1" wg show wg0 >&2 || true
+  ip netns exec "$NS2" wg show wg0 >&2 || true
+  return 1
+}
+
+# Gate W2 P1-7: Prove a brand-new Noise_IKpsk2 handshake completes under the exact veerd-installed
+# non-zero PSK (bouncing link down/up clears active session keypairs while preserving kernel PSK).
+verify_rehandshake_under_installed_psk() {
+  local tag="$1"
+  local psk_before hs1_before hs2_before psk_after hs1_after hs2_after
+  psk_before="$(wait_psk_equal)"
+  hs1_before="$(wg_latest_hs "$NS1")"
+  hs2_before="$(wg_latest_hs "$NS2")"
+  sleep 1.1
+  ip -n "$NS2" link set wg0 down
+  ip -n "$NS2" link set wg0 up
+  psk_after="$(nl_psk_tag "$NS2" wg0)"
+  [[ "$psk_after" == "$psk_before" ]] || {
+    echo "FAIL [${tag}]: link bounce altered kernel PSK (${psk_before} -> ${psk_after})" >&2
+    exit 1
+  }
+  wait_wg_ping "$NS2" 10.219.1.1
+  hs1_after="$(wg_latest_hs "$NS1")"
+  hs2_after="$(wg_latest_hs "$NS2")"
+  (( hs1_after > hs1_before && hs2_after > hs2_before )) || {
+    echo "FAIL [${tag}]: Noise_IKpsk2 re-handshake did not advance under installed PSK (hs1:${hs1_before}->${hs1_after}, hs2:${hs2_before}->${hs2_after})" >&2
+    exit 1
+  }
+  echo "  [rehandshake:${tag}] Noise_IKpsk2 succeeded under veerd-installed PSK ${psk_before} (hs1:${hs1_before}->${hs1_after}, hs2:${hs2_before}->${hs2_after})"
 }
 
 # Start veer-ab-probe across wg0 (n1 -> n2) in background; call finish_ab_probe to verify loss.
@@ -282,7 +369,7 @@ ip netns del "$NS1" 2>/dev/null || true
 ip netns del "$NS2" 2>/dev/null || true
 snapshot_root_netns "${WORK_DIR}/root-before.txt"
 
-echo "=== T2 PQ Suite (kernel $(uname -r)) ==="
+echo "=== T2 PQ Suite (kernel $(uname -r), real_120s=${PQ_TEST_REAL_120S}) ==="
 
 # 1. Generate ephemeral WireGuard + Ed25519 mesh identity keys (strictly inside WORK_DIR).
 wg genkey > "${WORK_DIR}/wg1.key"
@@ -347,39 +434,6 @@ create_wg_iface() {
   ip -n "$ns" link set wg0 up
 }
 
-wait_psk_equal() {
-  local expect_not="${1:-}"
-  local deadline=$(( $(date +%s) + 8 ))
-  local p1="" p2=""
-  while (( $(date +%s) <= deadline )); do
-    p1="$(nl_psk_tag "$NS1" wg0)"
-    p2="$(nl_psk_tag "$NS2" wg0)"
-    if [[ "$p1" != "ZERO" && "$p1" == "$p2" ]]; then
-      if [[ -z "$expect_not" || "$p1" != "$expect_not" ]]; then
-        printf '%s\n' "$p1"
-        return 0
-      fi
-    fi
-    sleep 0.2
-  done
-  echo "ERROR: PSK did not converge to matching non-zero value (n1=${p1}, n2=${p2}, expect_not=${expect_not})" >&2
-  return 1
-}
-wait_wg_ping() {
-  local ns="$1" dst="$2"
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    if ip netns exec "$ns" ping -c 1 -W 2 "$dst" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "ERROR: wg ping from ${ns} to ${dst} failed after 10 attempts" >&2
-  ip netns exec "$NS1" wg show wg0 >&2 || true
-  ip netns exec "$NS2" wg show wg0 >&2 || true
-  return 1
-}
-
 create_wg_iface "$NS1" "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30"
 create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
 
@@ -425,24 +479,34 @@ write_node_cfg 2 1 "$NS2" 19482 "10.219.1.2" "10.219.1.1" "$WG1_PUB"
 start_pair() {
   local fi1="$1" fi2="$2" bin="${3:-$VEERD_FI_BIN}"
   stop_daemons
-  VEER_FI_PQK="$fi1" "$bin" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1.log" 2>&1 &
+  if [[ -n "$fi1" ]]; then
+    VEER_FI_PQK="$fi1" "$bin" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1.log" 2>&1 &
+  else
+    "$bin" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1.log" 2>&1 &
+  fi
   PID1="$!"
-  VEER_FI_PQK="$fi2" "$bin" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2.log" 2>&1 &
+  if [[ -n "$fi2" ]]; then
+    VEER_FI_PQK="$fi2" "$bin" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2.log" 2>&1 &
+  else
+    "$bin" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2.log" 2>&1 &
+  fi
   PID2="$!"
-  wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 10
-  wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 10
+  wait_metrics_ready 19481 10
+  wait_metrics_ready 19482 10
 }
 
 # ==============================================================================
-# Scenario (1): 10 steady rotations with 0 loss + 0-byte PQ pair-MAC + doctor #17
+# Scenario (1): 10 steady rotations (0 loss) + PQ pair-MAC + doctor #17 + re-handshake
 # ==============================================================================
-echo "=== [PQ-1] 10 steady rotations (0 loss) + 0-byte PQ pair-MAC + doctor #17 ==="
+echo "=== [PQ-1] 10 steady rotations (0 loss) + 0-byte PQ pair-MAC + doctor #17 + re-handshake ==="
 wait_wg_ping "$NS1" 10.219.1.2
 start_pair "rotate_interval_s=2" "bypass_m1_ratelimit"
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 5
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 5
 
-psk_s1_start="$(nl_psk_tag "$NS1" wg0)"
+psk_s1_start="$(wait_psk_equal)"
 start_ab_probe "pq1" 22 25
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 11 30
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 11 30
@@ -463,10 +527,12 @@ assert "wg_pq_psk" in by_id, f"missing wg_pq_psk check: {list(by_id)}"
 assert by_id["wg_pq_psk"]["status"] == "pass", by_id["wg_pq_psk"]
 print("  [doctor #17] PASS:", by_id["wg_pq_psk"]["detail"])
 PY
-echo "  PASS [PQ-1]: >= 10 rotations, 0 loss, PQ pair-MAC active, matching non-zero PSK (${psk_s1_n1})"
+stop_daemons
+verify_rehandshake_under_installed_psk "PQ-1"
+echo "  PASS [PQ-1]: >= 10 rotations, 0 loss, PQ pair-MAC active, Noise_IKpsk2 re-handshake verified (${psk_s1_n1})"
 
 # ==============================================================================
-# Scenario (2): Install skew 3 s (`delay_install_ms=3000`) with 0 loss
+# Scenario (2): Install skew 3 s (`delay_install_ms=3000`) with 0 loss + re-handshake
 # ==============================================================================
 echo "=== [PQ-2] Install skew 3 s (delay_install_ms=3000, 0 loss) ==="
 psk_s2_before="$(nl_psk_tag "$NS1" wg0)"
@@ -476,12 +542,14 @@ wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 finish_ab_probe 1
 psk_s2_n1="$(wait_psk_equal "$psk_s2_before")"
+stop_daemons
+verify_rehandshake_under_installed_psk "PQ-2"
 echo "  PASS [PQ-2]: 3 s install skew committed cleanly with 0 loss (${psk_s2_n1})"
 
 # ==============================================================================
-# Scenario (3): M4 drop (`drop_once=M4` -> cached M4 replay) with 0 loss
+# Scenario (3): M4 drop (`drop_once=M4` -> cached M4 replay) with 0 loss AND 0 bad_sig (P1-5)
 # ==============================================================================
-echo "=== [PQ-3] M4 drop (cached M4 replay on M3 retransmit, 0 loss) ==="
+echo "=== [PQ-3] M4 drop (cached M4 replay, 0 loss, 0 pair-MAC bad_sig) ==="
 psk_s3_before="$(nl_psk_tag "$NS1" wg0)"
 start_pair "" "drop_once=M4,bypass_m1_ratelimit"
 start_ab_probe "pq3" 6 25
@@ -489,24 +557,24 @@ wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 finish_ab_probe 1
 psk_s3_n1="$(wait_psk_equal "$psk_s3_before")"
-echo "  PASS [PQ-3]: dropped M4 recovered via cached M4 replay with 0 loss (${psk_s3_n1})"
+bad1="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1" == "0" && "$bad2" == "0" ]] || {
+  echo "FAIL [PQ-3]: lost M4 caused pair-MAC bad_sig (n1=${bad1}, n2=${bad2})" >&2
+  exit 1
+}
+echo "  PASS [PQ-3]: dropped M4 recovered via cached M4 replay with 0 loss & 0 bad_sig (${psk_s3_n1})"
 
 # ==============================================================================
 # Scenario (4): M3 drop (netfilter drops M3 -> ladder rung `prev`, 0 loss)
 # ==============================================================================
 echo "=== [PQ-4] M3 drop (anti-deadlock ladder rung prev, 0 loss) ==="
 start_pair "rotate_interval_s=6,commit_deadline_s=3,ladder_prev_s=11,ladder_zero_s=35" "bypass_m1_ratelimit"
-# Wait for rotation #1 so min holds K_cur = PSK_1 and max holds PSK_1.
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
-psk_s4_r1="$(nl_psk_tag "$NS1" wg0)"
-[[ "$psk_s4_r1" != "ZERO" && "$psk_s4_r1" == "$(nl_psk_tag "$NS2" wg0)" ]] || {
-  echo "FAIL [PQ-4]: baseline rotation #1 PSK mismatch" >&2
-  exit 1
-}
+psk_s4_r1="$(wait_psk_equal)"
 
 # Drop ONLY M3 frames (60 B UDP payload => IPv4 total length 88 B <= 120 B) on n2!
-# M1 fragments are 1232 B and 178 B (> 120 B), so M1/M2 succeed and n1 installs PSK_2 while n2 keeps PSK_1.
 ip netns exec "$NS2" nft -f - <<'EOF'
 table ip pq_drop_m3 {
   chain input {
@@ -530,86 +598,125 @@ psk_s4_after_n2="$(nl_psk_tag "$NS2" wg0)"
 echo "  PASS [PQ-4]: M3 drop resolved by ladder rung prev back to ${psk_s4_r1} with 0 loss"
 
 # ==============================================================================
-# Scenario (5): Single-side veerd restart (pair-MAC classic fallback -> PQ recovery, 0 loss)
+# Scenario (5): Single-side veerd restart (BOTH max restart and min restart, 0 loss)
 # ==============================================================================
-echo "=== [PQ-5] Single-side veerd restart (pair-MAC classic fallback -> PQ recovery, 0 loss) ==="
+echo "=== [PQ-5] Single-side veerd restart (max restart + min restart -> classic fallback -> PQ, 0 loss) ==="
 start_pair "rotate_interval_s=7" "bypass_m1_ratelimit"
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 2 8
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 2 8
 
+# 5a: Restart max (n2)
 classic_n1_before="$(prom_val 19481 'te_identity_pair_mac_total{key="classic"}')"
 rot_n1_before="$(prom_val 19481 'te_wg_pq_rotations_total{result="ok"}')"
-
-start_ab_probe "pq5" 12 25
-# Restart ONLY n2's veerd (kernel wg0 untouched with rotated PSK!).
+start_ab_probe "pq5a_max" 11 25
 kill "$PID2" 2>/dev/null || true
 wait "$PID2" 2>/dev/null || true
 sleep 0.5
 VEER_FI_PQK="bypass_m1_ratelimit" "$VEERD_FI_BIN" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2-restart.log" 2>&1 &
 PID2="$!"
-wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 10
-# n1 must detect n2's new boot_epoch and accept classic pair-MAC frames without stalling!
+wait_metrics_ready 19482 10
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="classic"}' "$((classic_n1_before + 1))" 8
-# Next rotation upgrades BOTH sides back to fresh PQ PSK and PQ pair-MAC!
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' "$((rot_n1_before + 1))" 15
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 1 8
 finish_ab_probe 1
 
+# 5b: Restart min (n1) while max (n2) stays running!
+classic_n2_before="$(prom_val 19482 'te_identity_pair_mac_total{key="classic"}')"
+rot_n2_before="$(prom_val 19482 'te_wg_pq_rotations_total{result="ok"}')"
+start_ab_probe "pq5b_min" 8 25
+kill "$PID1" 2>/dev/null || true
+wait "$PID1" 2>/dev/null || true
+sleep 0.5
+VEER_FI_PQK="rotate_interval_s=7" "$VEERD_FI_BIN" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1-restart.log" 2>&1 &
+PID1="$!"
+wait_metrics_ready 19481 10
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' "$((rot_n2_before + 1))" 15
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 1 8
+finish_ab_probe 1
 psk_s5_n1="$(wait_psk_equal)"
-echo "  PASS [PQ-5]: single-side veerd restart fell back to classic pair-MAC and recovered to PQ (${psk_s5_n1}) with 0 loss"
+echo "  PASS [PQ-5]: both max-side and min-side veerd restarts recovered to PQ (${psk_s5_n1}, classic_n2_pre=${classic_n2_before}) with 0 loss"
 
 # ==============================================================================
-# Scenario (6): Interface re-creation reboot model (zero fallback, degraded_zero -> pq)
+# Scenario (6a): Stopped-daemon reboot model on max (zero fallback, degraded_zero -> pq)
 # ==============================================================================
-echo "=== [PQ-6] Interface re-creation reboot model (zero fallback, degraded_zero -> pq) ==="
-start_pair "ladder_prev_s=6,ladder_zero_s=10,ladder_max_zero_s=15" "bypass_m1_ratelimit"
+echo "=== [PQ-6a] Reboot model on max (zero fallback, degraded_zero -> pq) ==="
+start_pair "ladder_prev_s=5,ladder_zero_s=8,ladder_max_zero_s=12" "bypass_m1_ratelimit"
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
-psk_s6_before="$(nl_psk_tag "$NS1" wg0)"
-[[ "$psk_s6_before" != "ZERO" ]] || { echo "FAIL [PQ-6]: expected non-zero PSK before reboot" >&2; exit 1; }
 
-# Simulate host reboot on n2: stop veerd and delete + recreate wg0 (all-zero PSK in kernel).
 kill "$PID2" 2>/dev/null || true
 wait "$PID2" 2>/dev/null || true
 PID2=""
 create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
-[[ "$(nl_psk_tag "$NS2" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6]: recreated wg0 not zero" >&2; exit 1; }
+[[ "$(nl_psk_tag "$NS2" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6a]: recreated wg0 not zero" >&2; exit 1; }
 
-# Wait deterministically for n1 to step its anti-deadlock ladder to zero and expose degraded_zero!
-wait_metric_ge 19481 'te_wg_pq_ladder_steps_total{rung="zero"}' 1 18
+wait_metric_ge 19481 'te_wg_pq_ladder_steps_total{rung="zero"}' 1 15
 wait_metric_ge 19481 'te_wg_pq_psk_state{state="degraded_zero"}' 1 5
-[[ "$(nl_psk_tag "$NS1" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6]: n1 did not install all-zero PSK on rung zero" >&2; exit 1; }
+[[ "$(nl_psk_tag "$NS1" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6a]: n1 did not install all-zero PSK" >&2; exit 1; }
 
-# Bring rebooted n2's veerd online and trigger WireGuard handshake under all-zero PSK -> rotates back to pq!
 VEER_FI_PQK="bypass_m1_ratelimit" "$VEERD_FI_BIN" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2-reboot.log" 2>&1 &
 PID2="$!"
 wait_wg_ping "$NS2" 10.219.1.1
-
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 15
-lz_final="$(prom_val 19481 'te_wg_pq_ladder_steps_total{rung="zero"}')"
-pq1_final="$(prom_val 19481 'te_wg_pq_psk_state{state="pq"}')"
-deg1_final="$(prom_val 19481 'te_wg_pq_psk_state{state="degraded_zero"}')"
-r2_final="$(prom_val 19482 'te_wg_pq_rotations_total{result="ok"}')"
-psk_s6_n1="$(nl_psk_tag "$NS1" wg0)"
-psk_s6_n2="$(nl_psk_tag "$NS2" wg0)"
+psk_s6a="$(wait_psk_equal)"
+echo "  PASS [PQ-6a]: max reboot zero fallback observed and recovered to pq (${psk_s6a})"
 
-(( lz_final >= 1 )) || { echo "FAIL [PQ-6]: ladder rung zero never fired (lz=${lz_final})" >&2; exit 1; }
-[[ "$pq1_final" == "1" && "$deg1_final" == "0" ]] || {
-  echo "FAIL [PQ-6]: did not recover to pq state (pq=${pq1_final} deg=${deg1_final})" >&2
-  exit 1
-}
-(( r2_final >= 1 )) || { echo "FAIL [PQ-6]: rebooted n2 did not complete post-recovery rotation (r2=${r2_final})" >&2; exit 1; }
-[[ "$psk_s6_n1" != "ZERO" && "$psk_s6_n1" == "$psk_s6_n2" ]] || {
-  echo "FAIL [PQ-6]: PSK mismatch after reboot recovery ($psk_s6_n1 / $psk_s6_n2)" >&2
-  exit 1
-}
-start_ab_probe "pq6_post" 3 25
-finish_ab_probe 1
-echo "  PASS [PQ-6]: reboot zero fallback observed (degraded_zero=1, rung_zero=${lz_final}) and recovered to pq (${psk_s6_n1})"
+# ==============================================================================
+# Scenario (6b): Gate W2 P1-1: live wg0 re-creation under RUNNING veerd daemons!
+# ==============================================================================
+echo "=== [PQ-6b] Live wg0 re-creation under RUNNING veerd daemons (Gate W2 P1-1) ==="
+start_pair "ladder_prev_s=5,ladder_zero_s=8,ladder_max_zero_s=12" "bypass_m1_ratelimit,ladder_max_zero_s=12"
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
+psk_s6b_before="$(wait_psk_equal)"
+
+# Delete and recreate wg0 on max (n2) WITHOUT restarting n2's veerd!
+create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="degraded_zero"}' 1 8
+wait_metric_ge 19481 'te_wg_pq_ladder_steps_total{rung="zero"}' 1 16
+wait_wg_ping "$NS2" 10.219.1.1
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 2 15
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 2 15
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 10
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 10
+ext2="$(prom_val 19482 'te_wg_pq_rotations_total{result="external_writer"}')"
+[[ "$ext2" == "0" ]] || { echo "FAIL [PQ-6b]: live interface re-creation tripped external_writer=${ext2}" >&2; exit 1; }
+psk_s6b_after="$(wait_psk_equal "$psk_s6b_before")"
+# Confirm pair-MAC still works cleanly after live interface re-creation!
+pq_cur_n1_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq_cur_n1_pre + 2))" 6
+echo "  PASS [PQ-6b]: live wg0 re-creation under running veerd recovered to pq (${psk_s6b_after}, external_writer=0)"
+
+# ==============================================================================
+# Scenario (6c): Min reboot -> max-side zero rung (`ladder_max_zero_s`, Gate W2 P1-7)
+# ==============================================================================
+echo "=== [PQ-6c] Min reboot -> max-side zero rung -> recovery to pq ==="
+start_pair "ladder_prev_s=5,ladder_zero_s=8,ladder_max_zero_s=12" "bypass_m1_ratelimit,ladder_max_zero_s=9"
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
+
+kill "$PID1" 2>/dev/null || true
+wait "$PID1" 2>/dev/null || true
+PID1=""
+create_wg_iface "$NS1" "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30"
+[[ "$(nl_psk_tag "$NS1" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6c]: recreated n1 wg0 not zero" >&2; exit 1; }
+
+wait_metric_ge 19482 'te_wg_pq_ladder_steps_total{rung="zero"}' 1 16
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="degraded_zero"}' 1 5
+[[ "$(nl_psk_tag "$NS2" wg0)" == "ZERO" ]] || { echo "FAIL [PQ-6c]: max did not install all-zero PSK" >&2; exit 1; }
+
+VEER_FI_PQK="ladder_prev_s=5,ladder_zero_s=8" "$VEERD_FI_BIN" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1-reboot.log" 2>&1 &
+PID1="$!"
+wait_wg_ping "$NS1" 10.219.1.2
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 15
+psk_s6c="$(wait_psk_equal)"
+echo "  PASS [PQ-6c]: min reboot triggered max zero rung and recovered to pq (${psk_s6c})"
 
 # ==============================================================================
 # Scenario (7): `--rollback` freeze (Invariant S7: never writes PSK)
@@ -627,14 +734,222 @@ psk_s7_n2_before="$(nl_psk_tag "$NS2" wg0)"
 psk_s7_n1_after="$(nl_psk_tag "$NS1" wg0)"
 psk_s7_n2_after="$(nl_psk_tag "$NS2" wg0)"
 [[ "$psk_s7_n1_after" == "$psk_s7_n1_before" && "$psk_s7_n2_after" == "$psk_s7_n2_before" ]] || {
-  echo "FAIL [PQ-7]: --rollback mutated kernel PSK ($psk_s7_n1_before -> $psk_s7_n1_after, $psk_s7_n2_before -> $psk_s7_n2_after)" >&2
+  echo "FAIL [PQ-7]: --rollback mutated kernel PSK" >&2
   exit 1
 }
 echo "  PASS [PQ-7]: --rollback preserved kernel PSKs byte-for-byte (${psk_s7_n1_after})"
 
 # ==============================================================================
+# Scenario (8): Production non-fault-inject VEERD_BIN (+ real 120 s rekey when PQ_TEST_REAL_120S=1)
+# ==============================================================================
+echo "=== [PQ-8] Production non-fault-inject VEERD_BIN rotation + Noise_IKpsk2 re-handshake (real_120s=${PQ_TEST_REAL_120S}) ==="
+create_wg_iface "$NS1" "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30"
+create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
+# Gate W2 P1-7: Observe mode must report peers_pq == 0 (never overstate protection).
+"$VEERD_BIN" --config "${WORK_DIR}/n1.toml" --mode observe >"${WORK_DIR}/n1-obs.log" 2>&1 &
+PID1="$!"
+wait_metrics_ready 19481 10
+obs_pq="$(prom_val 19481 'te_wg_pq_psk_state{state="pq"}')"
+[[ "$obs_pq" == "0" ]] || { echo "FAIL [PQ-8]: observe mode reported peers_pq=${obs_pq}" >&2; exit 1; }
+stop_daemons
+# Start production VEERD_BIN in apply mode -> initial handshake triggers rotation #1!
+start_pair "" "" "$VEERD_BIN"
+wait_wg_ping "$NS1" 10.219.1.2
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 12
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 12
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 5
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 5
+psk_prod_1="$(wait_psk_equal)"
+verify_rehandshake_under_installed_psk "PQ-8-prod"
+# Re-handshake advanced latest-handshakes -> production VEERD_BIN automatically commits rotation #2!
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 2 12
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 2 12
+psk_prod_2="$(wait_psk_equal "$psk_prod_1")"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 2 8
+
+if [[ "$PQ_TEST_REAL_120S" == "1" ]]; then
+  echo "  [PQ-8] Waiting for natural kernel WireGuard REKEY_AFTER_TIME=120s with live veer-ab-probe traffic..."
+  hs_pre_120="$(wg_latest_hs "$NS1")"
+  start_ab_probe "pq8_rekey120" 132 10
+  wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 3 145
+  wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 3 145
+  finish_ab_probe 1
+  hs_post_120="$(wg_latest_hs "$NS1")"
+  psk_prod_3="$(wait_psk_equal "$psk_prod_2")"
+  (( hs_post_120 > hs_pre_120 )) || {
+    echo "FAIL [PQ-8]: natural 120s rekey did not advance latest-handshakes (${hs_pre_120} -> ${hs_post_120})" >&2
+    exit 1
+  }
+  echo "  PASS [PQ-8]: production VEERD_BIN completed natural 120 s WireGuard rekey with 0 loss (${psk_prod_2} -> ${psk_prod_3})"
+else
+  echo "  PASS [PQ-8]: production VEERD_BIN verified rotation + Noise_IKpsk2 re-handshake (${psk_prod_1} -> ${psk_prod_2})"
+fi
+
+# ==============================================================================
+# Scenario (9): Two-transport PQ resilience (primary blackhole split + live wg0 re-creation)
+# Gate W2 Re-Audit P1-5 & N1: healthy transport 2 keeps 0 bad_sig and 0 neighbor-down!
+# ==============================================================================
+echo "=== [PQ-9] Two-transport PQ resilience: primary blackhole + live primary wg0 re-creation ==="
+stop_daemons
+# Add second underlay veth-u2 + secondary WireGuard transport wg1 (tx_id=2).
+ip -n "$NS1" link del veth-u2 2>/dev/null || true
+ip -n "$NS1" link add veth-u2 type veth peer name veth-u2 netns "$NS2"
+ip -n "$NS1" addr add 198.51.100.5/30 dev veth-u2
+ip -n "$NS2" addr add 198.51.100.6/30 dev veth-u2
+ip -n "$NS1" link set veth-u2 up
+ip -n "$NS2" link set veth-u2 up
+
+wg genkey > "${WORK_DIR}/wg1b.key"
+wg pubkey < "${WORK_DIR}/wg1b.key" > "${WORK_DIR}/wg1b.pub"
+wg genkey > "${WORK_DIR}/wg2b.key"
+wg pubkey < "${WORK_DIR}/wg2b.key" > "${WORK_DIR}/wg2b.pub"
+chmod 600 "${WORK_DIR}/wg1b.key" "${WORK_DIR}/wg2b.key"
+WG1B_PUB="$(cat "${WORK_DIR}/wg1b.pub")"
+WG2B_PUB="$(cat "${WORK_DIR}/wg2b.pub")"
+
+create_wg_dev() {
+  local ns="$1" dev="$2" keyf="$3" lport="$4" peer_pub="$5" peer_ep="$6" local_cidr="$7" allowed="$8"
+  local priv_key
+  priv_key="$(cat "$keyf")"
+  ip -n "$ns" link del "$dev" 2>/dev/null || true
+  ip -n "$ns" link add "$dev" type wireguard
+  ip -n "$ns" addr add "$local_cidr" dev "$dev"
+  printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s\n' \
+    "$priv_key" "$lport" "$peer_pub" "$peer_ep" "$allowed" \
+    | ip netns exec "$ns" wg setconf "$dev" /dev/stdin
+  ip -n "$ns" link set "$dev" up
+}
+
+create_wg_dev "$NS1" wg0 "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30" "10.219.1.0/30"
+create_wg_dev "$NS2" wg0 "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30" "10.219.1.0/30"
+create_wg_dev "$NS1" wg1 "${WORK_DIR}/wg1b.key" 51943 "$WG2B_PUB" "198.51.100.6:51944" "10.219.2.1/30" "10.219.2.0/30"
+create_wg_dev "$NS2" wg1 "${WORK_DIR}/wg2b.key" 51944 "$WG1B_PUB" "198.51.100.5:51943" "10.219.2.2/30" "10.219.2.0/30"
+wait_wg_ping "$NS1" 10.219.1.2
+wait_wg_ping "$NS1" 10.219.2.2
+
+write_dual_tx_cfg() {
+  local idx="$1" peer_idx="$2" ns="$3" mport="$4" l1="$5" r1="$6" p1="$7" l2="$8" r2="$9" p2="${10}"
+  cat > "${WORK_DIR}/n${idx}-2tx.toml" <<EOF
+manage_locator_routes = false
+manage_fwmark_rules = false
+wg_write_enabled = true
+wg_pq_psk_enabled = true
+wg_pq_port = 52040
+[identity]
+mode = "enforce"
+wire_epoch = "auto"
+mesh_admin_pk = "${ADMIN_PK}"
+node_key_path = "${WORK_DIR}/n${idx}.key"
+registry_path = "${WORK_DIR}/registry.toml"
+registry_state_path = "${WORK_DIR}/n${idx}.reg.state"
+[probe]
+node_id = ${idx}
+node_name = "pq-n${idx}"
+netns = "${ns}"
+metrics_bind = "127.0.0.1:${mport}"
+probe_interval_ms = 500
+psk_hex = "${PSK_HEX}"
+[[probe.adjacencies]]
+peer_id = ${peer_idx}
+peer_name = "pq-n${peer_idx}"
+iface = "wg0"
+local_addr = "${l1}"
+remote_addr = "${r1}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "${p1}"
+transport_mode = "failover"
+[[probe.adjacencies.transports]]
+id = 2
+name = "tx2"
+iface = "wg1"
+local_addr = "${l2}"
+remote_addr = "${r2}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "${p2}"
+EOF
+}
+
+write_dual_tx_cfg 1 2 "$NS1" 19481 "10.219.1.1" "10.219.1.2" "$WG2_PUB" "10.219.2.1" "10.219.2.2" "$WG2B_PUB"
+write_dual_tx_cfg 2 1 "$NS2" 19482 "10.219.1.2" "10.219.1.1" "$WG1_PUB" "10.219.2.2" "10.219.2.1" "$WG1B_PUB"
+
+# Run with staggered zero rungs: min steps at 11 s while max stays PQ until 35 s -> 24 s split window!
+VEER_FI_PQK="ladder_prev_s=8,ladder_zero_s=11,ladder_max_zero_s=35" \
+  "$VEERD_FI_BIN" --config "${WORK_DIR}/n1-2tx.toml" >"${WORK_DIR}/n1-2tx.log" 2>&1 &
+PID1="$!"
+VEER_FI_PQK="bypass_m1_ratelimit,ladder_max_zero_s=35" \
+  "$VEERD_FI_BIN" --config "${WORK_DIR}/n2-2tx.toml" >"${WORK_DIR}/n2-2tx.log" 2>&1 &
+PID2="$!"
+wait_metrics_ready 19481 10
+wait_metrics_ready 19482 10
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 2 12
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 2 12
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
+
+# Step A: Blackhole primary underlay veth-u while transport 2 (wg1) stays healthy!
+ip netns exec "$NS2" nft -f - <<'EOF'
+table ip pq9_blackhole_pri {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    iifname "veth-u" drop
+  }
+}
+EOF
+# Wait for min (n1) to step wg0 to zero while max (n2) is STILL on PQ!
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="degraded_zero"}' 1 14
+n2_deg_during_split="$(prom_val 19482 'te_wg_pq_psk_state{state="degraded_zero"}')"
+[[ "$n2_deg_during_split" == "0" ]] || {
+  echo "FAIL [PQ-9]: expected n2 still PQ during split window, got degraded_zero=${n2_deg_during_split}" >&2
+  exit 1
+}
+# Confirm BOTH directions keep verifying under PqCur over transport 2 with 0 bad_sig and wg1 UP!
+pq1_split_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
+pq2_split_pre="$(prom_val 19482 'te_identity_pair_mac_total{key="pq_cur"}')"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_split_pre + 4))" 6
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_split_pre + 4))" 6
+bad1_split="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2_split="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1_split" == "0" && "$bad2_split" == "0" ]] || {
+  echo "FAIL [PQ-9]: degraded_zero split caused bad_sig (n1=${bad1_split}, n2=${bad2_split})" >&2
+  exit 1
+}
+
+# Step B: Remove blackhole, then live-recreate primary wg0 on n2 under running daemons (N1)!
+ip netns exec "$NS2" nft delete table ip pq9_blackhole_pri 2>/dev/null || true
+create_wg_dev "$NS2" wg0 "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30" "10.219.1.0/30"
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="degraded_zero"}' 1 8
+pq1_re_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
+pq2_re_pre="$(prom_val 19482 'te_identity_pair_mac_total{key="pq_cur"}')"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_re_pre + 4))" 6
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_re_pre + 4))" 6
+bad1_re="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2_re="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1_re" == "0" && "$bad2_re" == "0" ]] || {
+  echo "FAIL [PQ-9]: live primary wg0 re-creation caused bad_sig (n1=${bad1_re}, n2=${bad2_re})" >&2
+  exit 1
+}
+# Verify transport 2 link is NOT down on either node (te_transport_link_down == 0)!
+tx2_down_1="$(prom_val 19481 'te_transport_link_down{peer="2",transport="2",iface="wg1",underlay="unknown"}')"
+tx2_down_2="$(prom_val 19482 'te_transport_link_down{peer="1",transport="2",iface="wg1",underlay="unknown"}')"
+[[ "$tx2_down_1" == "0" && "$tx2_down_2" == "0" ]] || {
+  echo "FAIL [PQ-9]: transport 2 went down during primary fault/re-creation (n1=${tx2_down_1}, n2=${tx2_down_2})" >&2
+  exit 1
+}
+# Primary wg0 recovers cleanly back to pq with external_writer == 0!
+wait_wg_ping "$NS2" 10.219.1.1
+psk_pq9_wg0="$(wait_psk_equal)"
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 15
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 15
+ext_pq9="$(prom_val 19482 'te_wg_pq_rotations_total{result="external_writer"}')"
+[[ "$ext_pq9" == "0" ]] || { echo "FAIL [PQ-9]: external_writer=${ext_pq9}" >&2; exit 1; }
+echo "  PASS [PQ-9]: two-transport PQ survived primary blackhole split & live wg0 re-creation with 0 bad_sig, tx2 UP, and full recovery (${psk_pq9_wg0})"
+
+# ==============================================================================
 # Root-netns zero-contamination verification
 # ==============================================================================
+stop_daemons
 ip netns del "$NS1" 2>/dev/null || true
 ip netns del "$NS2" 2>/dev/null || true
 snapshot_root_netns "${WORK_DIR}/root-after.txt"
@@ -642,4 +957,4 @@ if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"; then
   echo "FAIL: host root netns state changed during PQ T2 suite!" >&2
   exit 1
 fi
-echo "PASS: all 7 T2 PQ scenarios + root-netns zero-contamination passed on $(uname -r)."
+echo "PASS: all Gate W2 T2 PQ scenarios (PQ-1..PQ-9) + root-netns zero-contamination passed on $(uname -r)."

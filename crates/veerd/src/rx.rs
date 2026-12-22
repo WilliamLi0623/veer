@@ -577,6 +577,7 @@ pub(crate) async fn handle_rx_frame(
                     );
                     *ctx.boot_epoch = ep;
                     ctx.identity_rt.reoriginate_on_next_tick();
+                    ctx.identity_rt.on_local_boot_epoch_bump();
                 }
                 if was_down && !st.link_down {
                     st.reset_ewma_for_recovery();
@@ -1033,7 +1034,7 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             if pc.dst_node == ctx.cfg.probe.node_id {
-                if !ctx.allow_writes {
+                if ctx.cfg.nat_role == veer_common::NatRole::Disabled || !ctx.allow_writes {
                     return;
                 }
                 let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;

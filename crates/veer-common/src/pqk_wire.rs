@@ -722,13 +722,33 @@ mod tests {
         ss_x_flip[31] ^= 1;
         assert_ne!(pqk_derive_epoch_secret(&ss_mlkem, &ss_x_flip, &th), s_e);
 
-        // Deterministic KAT pinning: same inputs always produce the exact same bytes.
-        assert_eq!(
-            pqk_derive_epoch_secret(&ss_mlkem, &ss_x25519, &th),
-            s_e
-        );
+        // Deterministic KAT pinning: same inputs always produce the exact pinned golden hex bytes (Gate W2 P2-20).
+        let th_hex = crate::identity::encode_hex(&th);
+        let se_hex = crate::identity::encode_hex(&s_e);
+        let psk_hex = crate::identity::encode_hex(&psk);
+        let kc_hex = crate::identity::encode_hex(&k_c);
         let c3 = pqk_compute_m3_confirm(&k_c, 42, 1, 0);
         let c4 = pqk_compute_m4_confirm(&k_c, 42, 1, PQK_ACK_INSTALLED, 0);
+        let c3_hex = crate::identity::encode_hex(&c3);
+        let c4_hex = crate::identity::encode_hex(&c4);
+        assert_eq!(
+            (
+                th_hex.as_str(),
+                se_hex.as_str(),
+                psk_hex.as_str(),
+                kc_hex.as_str(),
+                c3_hex.as_str(),
+                c4_hex.as_str(),
+            ),
+            (
+                "125b68e9f4f5aa8cfbac113b8f1b9eff3c532b785f679c346e2690e015d40b0e",
+                "73c1ac9b51134993371bd42c0c14435e7b62bc28d1497c5496ca263e89ca1d42",
+                "da99363de006f8d44f15b22bfef86b4709a4172b5c3a86a196707c689fdf711f",
+                "473921aac211250a1feee5131e1f84c2f11cce59e8a7136a6e639691431e2c01",
+                "bdd08726593ecdf730f53948313530f3874127399159fd47b46243c193edcb07",
+                "5c03f2d17c75f4dd4021e6bf1aaf7b7295f5295ed7fec75458e1f439789e4b0a",
+            )
+        );
         assert_ne!(c3, c4);
         assert!(ct_eq_32(&c3, &pqk_compute_m3_confirm(&k_c, 42, 1, 0)));
     }
