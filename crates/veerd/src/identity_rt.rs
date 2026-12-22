@@ -77,11 +77,10 @@ struct PeerPqMacState {
     k_pq_cur_peer_epoch: u64,
     k_pq_prev: Option<Zeroizing<[u8; 32]>>,
     k_pq_prev_peer_epoch: u64,
-    /// Receive-only candidate key held by `min` while `AwaitingM4` so lost M4 drops 0 p2p frames (P1-5).
+    /// Receive-only candidate key held by `min` while `AwaitingM4` (and retained until next commit or
+    /// peer epoch bump so late/lost M4 never drops max's new-key p2p frames, P1-5).
     k_pq_rx_pending: Option<Zeroizing<[u8; 32]>>,
     k_pq_rx_pending_peer_epoch: u64,
-    /// Monotonic expiry (`rx_ns`) for keeping old PQ keys receive-valid during `degraded_zero` split (P1-5).
-    degraded_rx_grace_until_ns: i64,
     applied_gen: u64,
     last_seen_gen: u64,
     fallback_until_gen: u64,
@@ -874,9 +873,8 @@ impl IdentityRuntime {
         s_e_rx_pending: Option<&[u8; 32]>,
         s_e_rx_pending_peer_epoch: u64,
         degraded_zero: bool,
-        now_raw_ns: i64,
+        _now_raw_ns: i64,
     ) {
-        const DEGRADED_RX_GRACE_NS: i64 = 30_000_000_000;
         let Some(classic_key) = self.registry.as_ref().and_then(|r| r.pair_mac_key(peer_id)) else {
             self.pq_pair_mac.remove(&peer_id);
             return;
@@ -884,29 +882,24 @@ impl IdentityRuntime {
         let st = self.pq_pair_mac.entry(peer_id).or_default();
         st.last_seen_gen = commit_gen;
 
-        // Always update receive-only pending key for min's M3..M4 window (P1-5).
-        st.k_pq_rx_pending = s_e_rx_pending.map(|pend| {
-            Zeroizing::new(derive_pair_mac_pq_key(
+        // Update receive-only pending key for min's M3..M4 window (P1-5).
+        // When `s_e_rx_pending` becomes `None` after commit-deadline timeout, keep the previous
+        // receive-only pending key intact until a newer commit or peer boot_epoch replaces it!
+        if let Some(pend) = s_e_rx_pending {
+            st.k_pq_rx_pending = Some(Zeroizing::new(derive_pair_mac_pq_key(
                 &classic_key,
                 pend,
                 self.my_id,
                 peer_id,
-            ))
-        });
-        st.k_pq_rx_pending_peer_epoch = s_e_rx_pending_peer_epoch;
+            )));
+            st.k_pq_rx_pending_peer_epoch = s_e_rx_pending_peer_epoch;
+        }
 
         if degraded_zero {
-            // Gate W2 P1-5: switch TX to `k_classic` & unlatch `k_classic`, while preserving
-            // old PQ key in `k_pq_prev` for a bounded 30 s RX grace window so healthy transports
-            // 2..4 keep receiving peer frames during the 15 s min-150s vs max-165s ladder split!
-            if let Some(cur) = st.k_pq_cur.take() {
-                st.k_pq_prev = Some(cur);
-                st.k_pq_prev_peer_epoch = st.k_pq_cur_peer_epoch;
-                st.k_pq_cur_peer_epoch = 0;
-                if now_raw_ns > 0 {
-                    st.degraded_rx_grace_until_ns = now_raw_ns.saturating_add(DEGRADED_RX_GRACE_NS);
-                }
-            }
+            // Gate W2 Re-Audit P1-5 & N1: `S_e` remains valid when the WireGuard PSK falls to zero
+            // (or on live wg interface re-creation). Keep `k_pq_cur`/`k_pq_prev` for BOTH TX and RX
+            // so healthy transports 2..4 never break in either direction, and ONLY unlatch `k_classic`
+            // for RX so a rebooted peer's classic frames are accepted immediately!
             st.classic_latched_off = false;
             return;
         }
@@ -915,8 +908,10 @@ impl IdentityRuntime {
             st.k_pq_cur_peer_epoch = 0;
             st.k_pq_prev = None;
             st.k_pq_prev_peer_epoch = 0;
-            st.degraded_rx_grace_until_ns = 0;
-            st.classic_latched_off = false;
+            // Preserve `k_pq_rx_pending` when rotation #1 is in-flight (`AwaitingM4`, P1-5)!
+            if s_e_rx_pending.is_none() {
+                st.classic_latched_off = false;
+            }
             return;
         }
         if commit_gen > st.fallback_until_gen
@@ -939,7 +934,10 @@ impl IdentityRuntime {
                 ))
             });
             st.k_pq_prev_peer_epoch = s_e_prev_peer_epoch;
-            st.degraded_rx_grace_until_ns = 0;
+            if s_e_rx_pending.is_none() {
+                st.k_pq_rx_pending = None;
+                st.k_pq_rx_pending_peer_epoch = 0;
+            }
             st.applied_gen = commit_gen;
         }
     }
@@ -981,7 +979,6 @@ impl IdentityRuntime {
             st.k_pq_prev_peer_epoch = 0;
             st.k_pq_rx_pending = None;
             st.k_pq_rx_pending_peer_epoch = 0;
-            st.degraded_rx_grace_until_ns = 0;
             st.classic_latched_off = false;
         }
     }
@@ -1398,11 +1395,9 @@ impl IdentityRuntime {
                 let (pq_cur, pq_prev, pq_pending, allow_classic) = hinted_peer
                     .and_then(|pid| self.pq_pair_mac.get(&pid))
                     .map(|st| {
-                        let prev_valid = st.degraded_rx_grace_until_ns == 0
-                            || rx_ns <= st.degraded_rx_grace_until_ns;
                         (
                             st.k_pq_cur.as_deref(),
-                            if prev_valid { st.k_pq_prev.as_deref() } else { None },
+                            st.k_pq_prev.as_deref(),
                             st.k_pq_rx_pending.as_deref(),
                             !st.classic_latched_off,
                         )
@@ -2809,19 +2804,27 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             RxDecodeOutcome::Rejected
         ));
 
-        // 5) `degraded_zero` also re-enables `k_classic` cleanly (and preserves old PQ RX grace)!
-        rt1.sync_pq_peer_full(n2, 2, None, 0, None, 0, None, 0, true, 8_000_000_000);
+        // 5) Gate W2 Re-Audit P1-5 & N1: `degraded_zero` (150s split or live wg ifindex reset)
+        //    unlatches `k_classic` for RX while KEEPING `k_pq_cur` for BOTH TX and RX so healthy
+        //    transports 2..4 keep communicating in BOTH directions with a peer still latched to PQ!
+        rt1.sync_pq_peer_full(n2, 2, Some(&s_e_2), 200, Some(&s_e_1), 100, None, 0, true, 8_000_000_000);
+        // Classic frame from a rebooted peer is accepted immediately on degraded rt1:
         assert!(matches!(
             rt1.decode_rx_frame(n2, &classic_post, 8_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
             RxDecodeOutcome::StructureAck(_)
         ));
         assert_eq!(rt1.pair_mac_counters.classic, 3);
-        // Gate W2 P1-5: during the 30 s degraded_zero grace window, peer's still-PQ frame ALSO verifies!
+        // Untouched peer (rt2_restarted, still latched on PQ!) <-> degraded rt1 works in BOTH directions!
         assert!(matches!(
             rt1.decode_rx_frame(n2, &pq_after, 10_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
             RxDecodeOutcome::StructureAck(_)
         ));
-        assert_eq!(rt1.pair_mac_counters.pq_prev, 1);
+        let from_degraded_min = rt1.build_structure_ack_wire(n2, 100, n2, 200, 9, 0).unwrap();
+        assert!(matches!(
+            rt2_restarted.decode_rx_frame(n1, &from_degraded_min, 10_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        assert_eq!(rt2_restarted.pair_mac_counters.pq_cur, 1);
 
         // 6) Gate W2 P1-4: key negotiated under peer epoch=300 MUST NOT be dropped when epoch=300 flood arrives!
         let s_e_3 = [0x55; 32];
@@ -2847,7 +2850,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             rt1.decode_rx_frame(n2, &pq_ep300, 13_000_000_000, &psk, &mut kc, &lsa_db, &flex_rt, &edge_tx_db, &wg_nat),
             RxDecodeOutcome::StructureAck(_)
         ));
-        assert_eq!(rt1.pair_mac_counters.pq_cur, 3);
+        assert_eq!(rt1.pair_mac_counters.pq_cur, 4);
 
         // 7) Gate W2 P1-5: M4 lost -> min exposes pending S_e as receive-only key -> zero bad_sig!
         let s_e_4 = [0x66; 32];

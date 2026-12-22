@@ -92,7 +92,7 @@ pub(crate) fn rebind_recreated_iface(_sock: &UdpSocket, _ifname: &str) -> bool {
 }
 
 /// Checks local interface UP/RUNNING via SIOCGIFFLAGS inside netns.
-/// Returns `None` on transient ioctl error (never falsely triggers failover — Mythos M3!).
+/// Returns `None` on transient ioctl error (never falsely triggers failover - Mythos M3!).
 #[cfg(target_os = "linux")]
 pub(crate) fn check_iface_up(sock: &UdpSocket, ifname: &str) -> Option<bool> {
     use std::os::unix::io::AsRawFd;

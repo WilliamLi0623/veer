@@ -1008,12 +1008,13 @@ impl PqkRuntime {
         if st.has_rotated_once {
             if let Some(ref cur) = st.k_cur {
                 match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
-                    Ok(false) => {
-                        if matches!(wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote), Ok(true)) {
+                    Ok(false) => match wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote) {
+                        Ok(true) => {
                             st.k_cur = None;
                             st.k_prev = None;
                             st.has_rotated_once = false;
-                        } else {
+                        }
+                        Ok(false) => {
                             st.mode = PqkPeerMode::ExternalWriterHalted;
                             st.min_phase = MinPhase::Idle;
                             self.metrics.rot_external_writer =
@@ -1021,7 +1022,12 @@ impl PqkRuntime {
                             self.refresh_state_gauges();
                             return Vec::new();
                         }
-                    }
+                        Err(_) => {
+                            // Transient Netlink error: abort attempt without halting as external_writer.
+                            st.min_phase = MinPhase::Idle;
+                            return Vec::new();
+                        }
+                    },
                     Err(_) => {
                         st.min_phase = MinPhase::Idle;
                         return Vec::new();
@@ -1203,12 +1209,13 @@ impl PqkRuntime {
         if st.has_rotated_once {
             if let Some(ref cur) = st.k_cur {
                 match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
-                    Ok(false) => {
-                        if matches!(wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote), Ok(true)) {
+                    Ok(false) => match wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote) {
+                        Ok(true) => {
                             st.k_cur = None;
                             st.k_prev = None;
                             st.has_rotated_once = false;
-                        } else {
+                        }
+                        Ok(false) => {
                             let Some(held) = st.max_held.take() else {
                                 return Vec::new();
                             };
@@ -1230,7 +1237,25 @@ impl PqkRuntime {
                             self.refresh_state_gauges();
                             return m4.into_iter().map(|bytes| PqkOutbound { dst, bytes }).collect();
                         }
-                    }
+                        Err(_) => {
+                            let Some(held) = st.max_held.take() else {
+                                return Vec::new();
+                            };
+                            let m4 = self.build_m4_wire(
+                                hdr,
+                                rot_seq,
+                                PQK_ACK_NACK,
+                                &held.k_confirm,
+                            );
+                            if let Some(ref m4_w) = m4 {
+                                if let Some(st_mut) = self.peers.get_mut(&key) {
+                                    st_mut.last_m4_cache =
+                                        Some((held.session_id, held.rot_seq, m4_w.clone()));
+                                }
+                            }
+                            return m4.into_iter().map(|bytes| PqkOutbound { dst, bytes }).collect();
+                        }
+                    },
                     Err(_) => {
                         let Some(held) = st.max_held.take() else {
                             return Vec::new();
@@ -1475,15 +1500,13 @@ impl PqkRuntime {
                 let st = self.peers.get_mut(&key).unwrap();
                 // 1. Ingest observed WG device state (if polled this tick).
                 if let Some(dev) = dev_cache.get(&st.iface) {
-                    // Gate W2 P1-1: detect interface re-creation (`ifindex` changed) under running `veerd`.
+                    // Gate W2 P1-1 & Re-Audit N1: detect interface re-creation (`ifindex` changed)
+                    // under running `veerd`. Preserve `s_e_cur`/`s_e_prev` because both daemons still
+                    // hold the valid PQ pair-MAC secret across transports 2..4!
                     if dev.ifindex != 0 {
                         if st.last_ifindex.is_some_and(|prev| prev != dev.ifindex) {
                             st.k_cur = None;
                             st.k_prev = None;
-                            st.s_e_cur = None;
-                            st.s_e_cur_peer_epoch = 0;
-                            st.s_e_prev = None;
-                            st.s_e_prev_peer_epoch = 0;
                             st.has_rotated_once = false;
                             st.last_tx_bytes = 0;
                             st.last_hs_tv_sec = None;
@@ -1667,25 +1690,35 @@ impl PqkRuntime {
             if let Some((m3_hdr, rseq, dst)) = ready_delayed_commit {
                 out.extend(self.commit_max_held(key, m3_hdr, rseq, dst, now_ns, wg_ops));
             } else if step_ladder_prev && self.allow_writes {
-                // Gate W2 P2-5 & P2-6: check external writer before stepping ladder, and keep `k_prev`
-                // intact if `set_peer_psk` fails transiently.
-                let mut ext_writer = false;
+                // Gate W2 P2-5 & P2-6: check external writer before stepping ladder, distinguish
+                // transient Netlink error from confirmed external writer, and keep `k_prev` on error.
+                let mut skip_step = false;
                 {
                     let st = self.peers.get_mut(&key).unwrap();
                     if st.has_rotated_once {
                         if let Some(ref cur) = st.k_cur {
-                            if matches!(wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur), Ok(false))
-                                && !matches!(wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote), Ok(true))
-                            {
-                                st.mode = PqkPeerMode::ExternalWriterHalted;
-                                st.min_phase = MinPhase::Idle;
-                                self.metrics.rot_external_writer =
-                                    self.metrics.rot_external_writer.saturating_add(1);
-                                ext_writer = true;
+                            match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
+                                Ok(false) => match wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote) {
+                                    Ok(false) => {
+                                        st.mode = PqkPeerMode::ExternalWriterHalted;
+                                        st.min_phase = MinPhase::Idle;
+                                        self.metrics.rot_external_writer =
+                                            self.metrics.rot_external_writer.saturating_add(1);
+                                        skip_step = true;
+                                    }
+                                    Err(_) => {
+                                        skip_step = true;
+                                    }
+                                    Ok(true) => {}
+                                },
+                                Err(_) => {
+                                    skip_step = true;
+                                }
+                                Ok(true) => {}
                             }
                         }
                     }
-                    if !ext_writer {
+                    if !skip_step {
                         if let Some(ref prev) = st.k_prev {
                             if wg_ops
                                 .set_peer_psk(&st.iface, &st.wg_pk_remote, prev)
@@ -1699,40 +1732,49 @@ impl PqkRuntime {
                         }
                     }
                 }
-                if !ext_writer {
+                if !skip_step {
                     self.bump_pair_mac_sync();
                 }
             } else if step_ladder_zero && self.allow_writes {
-                let mut ext_writer = false;
+                let mut skip_step = false;
                 let mut stepped = false;
                 {
                     let st = self.peers.get_mut(&key).unwrap();
                     if st.has_rotated_once {
                         if let Some(ref cur) = st.k_cur {
-                            if matches!(wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur), Ok(false))
-                                && !matches!(wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote), Ok(true))
-                            {
-                                st.mode = PqkPeerMode::ExternalWriterHalted;
-                                st.min_phase = MinPhase::Idle;
-                                st.max_held = None;
-                                self.metrics.rot_external_writer =
-                                    self.metrics.rot_external_writer.saturating_add(1);
-                                ext_writer = true;
+                            match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
+                                Ok(false) => match wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote) {
+                                    Ok(false) => {
+                                        st.mode = PqkPeerMode::ExternalWriterHalted;
+                                        st.min_phase = MinPhase::Idle;
+                                        st.max_held = None;
+                                        self.metrics.rot_external_writer =
+                                            self.metrics.rot_external_writer.saturating_add(1);
+                                        skip_step = true;
+                                    }
+                                    Err(_) => {
+                                        skip_step = true;
+                                    }
+                                    Ok(true) => {}
+                                },
+                                Err(_) => {
+                                    skip_step = true;
+                                }
+                                Ok(true) => {}
                             }
                         }
                     }
-                    if !ext_writer {
+                    if !skip_step {
                         let zero = PskSecret::zero();
                         if wg_ops
                             .set_peer_psk(&st.iface, &st.wg_pk_remote, &zero)
                             .is_ok()
                         {
+                            // Gate W2 Re-Audit P1-5/N1: keep `s_e_cur`/`s_e_prev` intact when WG PSK
+                            // steps to zero so pair-MAC stays PQ across all transports; peer reboot
+                            // is already handled by authenticated `boot_epoch` advance + unlatched RX.
                             st.k_prev = None;
                             st.k_cur = Some(Box::new(zero));
-                            st.s_e_cur = None;
-                            st.s_e_cur_peer_epoch = 0;
-                            st.s_e_prev = None;
-                            st.s_e_prev_peer_epoch = 0;
                             st.ladder_rung_level = 2;
                             st.mode = PqkPeerMode::DegradedZero;
                             st.min_phase = MinPhase::Idle;
@@ -2326,6 +2368,9 @@ wg_public_key = "{peer_pk_hex}"
         recre_sim.wg2.hs_tv_sec = None;
         let _ = recre_sim.step_tick(15 * s);
         assert_eq!(recre_sim.rt2.metrics().peers_degraded_zero, 1);
+        // Gate W2 Re-Audit N1: S_e must remain intact on live interface re-creation so pair-MAC
+        // keeps working seamlessly on healthy transports 2..4!
+        assert!(recre_sim.rt2.primary_epoch_secrets(NodeId::new(1).unwrap()).0.is_some());
         // Min hits 150 s zero rung (skips absent prev at 135 s per P2-1!).
         recre_sim.wg1.tx_bytes += 500;
         let _ = recre_sim.step_tick(146 * s); // 10 + 136 -> prev absent, must NOT jump to zero early!
@@ -2334,6 +2379,7 @@ wg_public_key = "{peer_pk_hex}"
         let _ = recre_sim.step_tick(161 * s); // 10 + 151 >= 150 -> zero rung fires!
         assert_eq!(recre_sim.wg1.psk, [0u8; 32]);
         assert_eq!(recre_sim.rt1.metrics().ladder_zero, 1);
+        assert!(recre_sim.rt1.primary_epoch_secrets(NodeId::new(2).unwrap()).0.is_some());
         // Handshake succeeds under zero -> both rotate cleanly back to PQ (0 external_writer!).
         recre_sim.wg1.hs_tv_sec = Some(1_700_000_200);
         recre_sim.wg2.hs_tv_sec = Some(1_700_000_200);

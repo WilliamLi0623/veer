@@ -3376,6 +3376,7 @@ pub(crate) fn run_agent(
                             boot_epoch = new_ep.max(boot_epoch + 1);
                             pqk_rt.set_boot_epoch(boot_epoch);
                             identity_rt.on_local_boot_epoch_bump();
+                            identity_rt.reoriginate_on_next_tick();
                             for st in incoming.values_mut() { st.reset_filters(); }
                             if !pending_reset_nodes.contains(&cfg.probe.node_id) {
                                 pending_reset_nodes.push(cfg.probe.node_id);

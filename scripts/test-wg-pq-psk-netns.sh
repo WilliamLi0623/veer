@@ -19,6 +19,7 @@
 #   (6c) Min reboot / max zero rung (`rung="zero"` on max side -> recovers to `pq`, P1-7)
 #   (7) `--rollback` freeze (Invariant S7: kernel PSK byte-identical before and after)
 #   (8) Non-fault-inject production `VEERD_BIN` rotation + re-handshake proof (+ optional real 120 s rekey when `PQ_TEST_REAL_120S=1`)
+#   (9) Two-transport PQ resilience: primary blackhole (min 150s zero split while max stays PQ) + live primary wg0 re-creation -> 0 bad_sig & transport 2 stays UP (Gate W2 P1-5 & N1)
 #
 # Never prints raw PSK or private key bytes. Never modifies host root netns.
 set -Eeuo pipefail
@@ -785,6 +786,167 @@ else
 fi
 
 # ==============================================================================
+# Scenario (9): Two-transport PQ resilience (primary blackhole split + live wg0 re-creation)
+# Gate W2 Re-Audit P1-5 & N1: healthy transport 2 keeps 0 bad_sig and 0 neighbor-down!
+# ==============================================================================
+echo "=== [PQ-9] Two-transport PQ resilience: primary blackhole + live primary wg0 re-creation ==="
+stop_daemons
+# Add second underlay veth-u2 + secondary WireGuard transport wg1 (tx_id=2).
+ip -n "$NS1" link del veth-u2 2>/dev/null || true
+ip -n "$NS1" link add veth-u2 type veth peer name veth-u2 netns "$NS2"
+ip -n "$NS1" addr add 198.51.100.5/30 dev veth-u2
+ip -n "$NS2" addr add 198.51.100.6/30 dev veth-u2
+ip -n "$NS1" link set veth-u2 up
+ip -n "$NS2" link set veth-u2 up
+
+wg genkey > "${WORK_DIR}/wg1b.key"
+wg pubkey < "${WORK_DIR}/wg1b.key" > "${WORK_DIR}/wg1b.pub"
+wg genkey > "${WORK_DIR}/wg2b.key"
+wg pubkey < "${WORK_DIR}/wg2b.key" > "${WORK_DIR}/wg2b.pub"
+chmod 600 "${WORK_DIR}/wg1b.key" "${WORK_DIR}/wg2b.key"
+WG1B_PUB="$(cat "${WORK_DIR}/wg1b.pub")"
+WG2B_PUB="$(cat "${WORK_DIR}/wg2b.pub")"
+
+create_wg_dev() {
+  local ns="$1" dev="$2" keyf="$3" lport="$4" peer_pub="$5" peer_ep="$6" local_cidr="$7" allowed="$8"
+  local priv_key
+  priv_key="$(cat "$keyf")"
+  ip -n "$ns" link del "$dev" 2>/dev/null || true
+  ip -n "$ns" link add "$dev" type wireguard
+  ip -n "$ns" addr add "$local_cidr" dev "$dev"
+  printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s\n' \
+    "$priv_key" "$lport" "$peer_pub" "$peer_ep" "$allowed" \
+    | ip netns exec "$ns" wg setconf "$dev" /dev/stdin
+  ip -n "$ns" link set "$dev" up
+}
+
+create_wg_dev "$NS1" wg0 "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30" "10.219.1.0/30"
+create_wg_dev "$NS2" wg0 "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30" "10.219.1.0/30"
+create_wg_dev "$NS1" wg1 "${WORK_DIR}/wg1b.key" 51943 "$WG2B_PUB" "198.51.100.6:51944" "10.219.2.1/30" "10.219.2.0/30"
+create_wg_dev "$NS2" wg1 "${WORK_DIR}/wg2b.key" 51944 "$WG1B_PUB" "198.51.100.5:51943" "10.219.2.2/30" "10.219.2.0/30"
+wait_wg_ping "$NS1" 10.219.1.2
+wait_wg_ping "$NS1" 10.219.2.2
+
+write_dual_tx_cfg() {
+  local idx="$1" peer_idx="$2" ns="$3" mport="$4" l1="$5" r1="$6" p1="$7" l2="$8" r2="$9" p2="${10}"
+  cat > "${WORK_DIR}/n${idx}-2tx.toml" <<EOF
+manage_locator_routes = false
+manage_fwmark_rules = false
+wg_write_enabled = true
+wg_pq_psk_enabled = true
+wg_pq_port = 52040
+[identity]
+mode = "enforce"
+wire_epoch = "auto"
+mesh_admin_pk = "${ADMIN_PK}"
+node_key_path = "${WORK_DIR}/n${idx}.key"
+registry_path = "${WORK_DIR}/registry.toml"
+registry_state_path = "${WORK_DIR}/n${idx}.reg.state"
+[probe]
+node_id = ${idx}
+node_name = "pq-n${idx}"
+netns = "${ns}"
+metrics_bind = "127.0.0.1:${mport}"
+probe_interval_ms = 500
+psk_hex = "${PSK_HEX}"
+[[probe.adjacencies]]
+peer_id = ${peer_idx}
+peer_name = "pq-n${peer_idx}"
+iface = "wg0"
+local_addr = "${l1}"
+remote_addr = "${r1}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "${p1}"
+transport_mode = "failover"
+[[probe.adjacencies.transports]]
+id = 2
+name = "tx2"
+iface = "wg1"
+local_addr = "${l2}"
+remote_addr = "${r2}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "${p2}"
+EOF
+}
+
+write_dual_tx_cfg 1 2 "$NS1" 19481 "10.219.1.1" "10.219.1.2" "$WG2_PUB" "10.219.2.1" "10.219.2.2" "$WG2B_PUB"
+write_dual_tx_cfg 2 1 "$NS2" 19482 "10.219.1.2" "10.219.1.1" "$WG1_PUB" "10.219.2.2" "10.219.2.1" "$WG1B_PUB"
+
+# Run with staggered zero rungs: min steps at 11 s while max stays PQ until 35 s -> 24 s split window!
+VEER_FI_PQK="ladder_prev_s=8,ladder_zero_s=11,ladder_max_zero_s=35" \
+  "$VEERD_FI_BIN" --config "${WORK_DIR}/n1-2tx.toml" >"${WORK_DIR}/n1-2tx.log" 2>&1 &
+PID1="$!"
+VEER_FI_PQK="bypass_m1_ratelimit,ladder_max_zero_s=35" \
+  "$VEERD_FI_BIN" --config "${WORK_DIR}/n2-2tx.toml" >"${WORK_DIR}/n2-2tx.log" 2>&1 &
+PID2="$!"
+wait_metrics_ready 19481 10
+wait_metrics_ready 19482 10
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 2 12
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 2 12
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
+
+# Step A: Blackhole primary underlay veth-u while transport 2 (wg1) stays healthy!
+ip netns exec "$NS2" nft -f - <<'EOF'
+table ip pq9_blackhole_pri {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    iifname "veth-u" drop
+  }
+}
+EOF
+# Wait for min (n1) to step wg0 to zero while max (n2) is STILL on PQ!
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="degraded_zero"}' 1 14
+n2_deg_during_split="$(prom_val 19482 'te_wg_pq_psk_state{state="degraded_zero"}')"
+[[ "$n2_deg_during_split" == "0" ]] || {
+  echo "FAIL [PQ-9]: expected n2 still PQ during split window, got degraded_zero=${n2_deg_during_split}" >&2
+  exit 1
+}
+# Confirm BOTH directions keep verifying under PqCur over transport 2 with 0 bad_sig and wg1 UP!
+pq1_split_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
+pq2_split_pre="$(prom_val 19482 'te_identity_pair_mac_total{key="pq_cur"}')"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_split_pre + 4))" 6
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_split_pre + 4))" 6
+bad1_split="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2_split="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1_split" == "0" && "$bad2_split" == "0" ]] || {
+  echo "FAIL [PQ-9]: degraded_zero split caused bad_sig (n1=${bad1_split}, n2=${bad2_split})" >&2
+  exit 1
+}
+
+# Step B: Remove blackhole, then live-recreate primary wg0 on n2 under running daemons (N1)!
+ip netns exec "$NS2" nft delete table ip pq9_blackhole_pri 2>/dev/null || true
+create_wg_dev "$NS2" wg0 "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30" "10.219.1.0/30"
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="degraded_zero"}' 1 8
+pq1_re_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
+pq2_re_pre="$(prom_val 19482 'te_identity_pair_mac_total{key="pq_cur"}')"
+wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_re_pre + 4))" 6
+wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_re_pre + 4))" 6
+bad1_re="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2_re="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1_re" == "0" && "$bad2_re" == "0" ]] || {
+  echo "FAIL [PQ-9]: live primary wg0 re-creation caused bad_sig (n1=${bad1_re}, n2=${bad2_re})" >&2
+  exit 1
+}
+# Verify transport 2 link is NOT down on either node (te_transport_link_down == 0)!
+tx2_down_1="$(prom_val 19481 'te_transport_link_down{peer="2",transport="2",iface="wg1",underlay="unknown"}')"
+tx2_down_2="$(prom_val 19482 'te_transport_link_down{peer="1",transport="2",iface="wg1",underlay="unknown"}')"
+[[ "$tx2_down_1" == "0" && "$tx2_down_2" == "0" ]] || {
+  echo "FAIL [PQ-9]: transport 2 went down during primary fault/re-creation (n1=${tx2_down_1}, n2=${tx2_down_2})" >&2
+  exit 1
+}
+# Primary wg0 recovers cleanly back to pq with external_writer == 0!
+wait_wg_ping "$NS2" 10.219.1.1
+psk_pq9_wg0="$(wait_psk_equal)"
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 15
+wait_metric_ge 19482 'te_wg_pq_psk_state{state="pq"}' 1 15
+ext_pq9="$(prom_val 19482 'te_wg_pq_rotations_total{result="external_writer"}')"
+[[ "$ext_pq9" == "0" ]] || { echo "FAIL [PQ-9]: external_writer=${ext_pq9}" >&2; exit 1; }
+echo "  PASS [PQ-9]: two-transport PQ survived primary blackhole split & live wg0 re-creation with 0 bad_sig, tx2 UP, and full recovery (${psk_pq9_wg0})"
+
+# ==============================================================================
 # Root-netns zero-contamination verification
 # ==============================================================================
 stop_daemons
@@ -795,4 +957,4 @@ if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"; then
   echo "FAIL: host root netns state changed during PQ T2 suite!" >&2
   exit 1
 fi
-echo "PASS: all Gate W2 T2 PQ scenarios (PQ-1..PQ-8) + root-netns zero-contamination passed on $(uname -r)."
+echo "PASS: all Gate W2 T2 PQ scenarios (PQ-1..PQ-9) + root-netns zero-contamination passed on $(uname -r)."
