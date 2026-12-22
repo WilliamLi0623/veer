@@ -11,6 +11,8 @@ use veer_ebpf::{ColorStatsSnapshot, EndBpfStats};
 use veer_probe::metrics::{
     render_graph_json, render_prometheus_scoped_to, TelemetrySnapshot,
 };
+#[cfg(test)]
+use veer_probe::metrics::render_prometheus_scoped_to_with_rss;
 
 /// P0-8: Per-phase `sec_tick` duration observability (microseconds).
 #[derive(Debug, Clone, Copy, Default)]
@@ -1044,6 +1046,21 @@ fn render_metrics_to<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
         snap.extra.prometheus_local_edges_only,
         out,
     );
+    render_metrics_tail(snap, out);
+}
+
+#[cfg(test)]
+fn render_metrics_to_with_rss<W: std::fmt::Write>(snap: &ApiSnapshot, rss: u64, out: &mut W) {
+    render_prometheus_scoped_to_with_rss(
+        &snap.telemetry,
+        snap.extra.prometheus_local_edges_only,
+        rss,
+        out,
+    );
+    render_metrics_tail(snap, out);
+}
+
+fn render_metrics_tail<W: std::fmt::Write>(snap: &ApiSnapshot, out: &mut W) {
     let extra = &snap.extra;
     let paths = &snap.paths;
     let telemetry = &snap.telemetry;
@@ -2056,8 +2073,15 @@ mod tests {
         snap.extra.relay.memo_misses = 7;
         snap.extra.sbfd_reflector_batches_total = 13;
 
-        let flat = render_metrics_with_capacity(&snap, 4096);
-        let rope = render_metrics_rope(&snap);
+        let mut flat = String::with_capacity(4096);
+        render_metrics_to_with_rss(&snap, 12_345_678, &mut flat);
+        let mut rope_w = ChunkRopeWriter::new();
+        render_metrics_to_with_rss(&snap, 12_345_678, &mut rope_w);
+        let rope = rope_w.finish();
+        // Also exercise the production `render_metrics_rope` + `render_metrics_with_capacity` entry points.
+        let prod_rope = render_metrics_rope(&snap);
+        let prod_flat = render_metrics_with_capacity(&snap, 4096);
+        assert!(prod_rope.len > 0 && !prod_flat.is_empty());
         assert_eq!(rope.len, flat.len());
         assert!(rope.chunks.len() >= 3, "expected >= 3 64 KiB chunks, got {}", rope.chunks.len());
         for (i, ch) in rope.chunks.iter().enumerate() {

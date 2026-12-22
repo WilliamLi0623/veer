@@ -147,7 +147,17 @@ pub fn render_prometheus_scoped_to<W: std::fmt::Write>(
     local_edges_only: bool,
     out: &mut W,
 ) {
-    let rss = process_rss_bytes();
+    render_prometheus_scoped_to_with_rss(snap, local_edges_only, process_rss_bytes(), out);
+}
+
+/// Same as [`render_prometheus_scoped_to`] with an explicit RSS reading (avoids `/proc/self/statm`
+/// drift across back-to-back renders in byte-identity tests).
+pub fn render_prometheus_scoped_to_with_rss<W: std::fmt::Write>(
+    snap: &TelemetrySnapshot,
+    local_edges_only: bool,
+    rss: u64,
+    out: &mut W,
+) {
     let _ = writeln!(
         out,
         "# HELP te_process_rss_bytes Current resident set size in bytes.\n# TYPE te_process_rss_bytes gauge\nte_process_rss_bytes {rss}"
