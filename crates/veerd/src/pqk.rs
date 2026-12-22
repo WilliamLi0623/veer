@@ -1504,7 +1504,19 @@ impl PqkRuntime {
                     // under running `veerd`. Preserve `s_e_cur`/`s_e_prev` because both daemons still
                     // hold the valid PQ pair-MAC secret across transports 2..4!
                     if dev.ifindex != 0 {
-                        if st.last_ifindex.is_some_and(|prev| prev != dev.ifindex) {
+                        // A rotation can finish on the new interface before this 1 s poll sees it. The
+                        // kernel then already holds `k_cur`, so there is nothing to reset.
+                        let rotated_on_new_iface = st.last_ifindex.is_some_and(|prev| prev != dev.ifindex)
+                            && st.k_cur.as_ref().is_some_and(|cur| {
+                                !cur.is_zero_ct()
+                                    && matches!(
+                                        wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur),
+                                        Ok(true)
+                                    )
+                            });
+                        if !rotated_on_new_iface
+                            && st.last_ifindex.is_some_and(|prev| prev != dev.ifindex)
+                        {
                             st.k_cur = None;
                             st.k_prev = None;
                             st.has_rotated_once = false;
@@ -1513,7 +1525,12 @@ impl PqkRuntime {
                             st.last_hs_advance_mono_ns = now_ns;
                             st.ladder_rung_level = 0;
                             st.min_phase = MinPhase::Idle;
-                            st.max_held = None;
+                            // Keep `max_held`: `min` may already have installed that PSK, and dropping
+                            // the session would leave its M3 unanswered until the ladder reaches zero.
+                            // The session depends on the WireGuard keys, not on the interface.
+                            if dev.public_key.is_some_and(|pk| st.wg_pk_local != Some(pk)) {
+                                st.max_held = None;
+                            }
                             st.last_m4_cache = None;
                             if st.mode != PqkPeerMode::Drained {
                                 st.mode = PqkPeerMode::DegradedZero;
@@ -2112,6 +2129,75 @@ wg_public_key = "{peer_pk_hex}"
                 }
                 q1 = next1;
                 q2 = next2;
+            }
+        }
+    }
+
+    /// `max` re-creates its WireGuard interface and `min` starts a rotation over the new one before the
+    /// next 1 s poll of `max` notices. Whatever part of the exchange lands before that poll, both sides
+    /// must end on the same non-zero PSK without waiting for the next handshake (up to 120 s).
+    #[test]
+    fn rotation_racing_interface_recreation_commits() {
+        let s = 1_000_000_000u64;
+        // Messages that reach their peer before `max` polls: M1; M1..M2; M1..M4.
+        for before_poll in 1..=3 {
+            let mut sim = mk_sim_pair(false);
+            let (o1, o2) = sim.step_tick(10 * s);
+            sim.deliver(o1, o2, 10 * s);
+            assert_eq!(sim.rt2.metrics().rot_ok, 1);
+
+            sim.wg2.ifindex = 77;
+            sim.wg2.psk = [0u8; 32];
+            sim.wg2.tx_bytes = 0;
+            sim.wg2.hs_tv_sec = Some(1_700_000_050);
+            sim.wg1.hs_tv_sec = Some(1_700_000_050);
+
+            let mut c1 = BTreeMap::new();
+            sim.rt1.poll_wg_devices(&mut sim.wg1, &mut c1);
+            let m1 = sim.rt1.tick(20 * s, &c1, &sim.id1, &sim.vr1, &mut sim.wg1);
+            assert!(!m1.is_empty(), "the new handshake must start a rotation");
+            let (a1, a2) = (SocketAddr::new(sim.ip1, 52040), SocketAddr::new(sim.ip2, 52040));
+            let to_max = |sim: &mut SimPair, pkts: Vec<PqkOutbound>, now: u64| -> Vec<PqkOutbound> {
+                let mut out = Vec::new();
+                for p in pkts {
+                    out.extend(sim.rt2.handle_rx(a1, &p.bytes, now, &sim.id2, &sim.vr2, &mut sim.wg2));
+                }
+                out
+            };
+            let to_min = |sim: &mut SimPair, pkts: Vec<PqkOutbound>, now: u64| -> Vec<PqkOutbound> {
+                let mut out = Vec::new();
+                for p in pkts {
+                    out.extend(sim.rt1.handle_rx(a2, &p.bytes, now, &sim.id1, &sim.vr1, &mut sim.wg1));
+                }
+                out
+            };
+            let poll_max = |sim: &mut SimPair| {
+                let mut c2 = BTreeMap::new();
+                sim.rt2.poll_wg_devices(&mut sim.wg2, &mut c2);
+                let out = sim.rt2.tick(20 * s + s / 2, &c2, &sim.id2, &sim.vr2, &mut sim.wg2);
+                assert!(out.is_empty());
+            };
+
+            let m2 = to_max(&mut sim, m1, 20 * s);
+            if before_poll == 1 {
+                poll_max(&mut sim);
+            }
+            let m3 = to_min(&mut sim, m2, 20 * s);
+            if before_poll == 2 {
+                poll_max(&mut sim);
+            }
+            let m4 = to_max(&mut sim, m3, 20 * s);
+            if before_poll == 3 {
+                poll_max(&mut sim);
+            }
+            to_min(&mut sim, m4, 20 * s);
+
+            assert_ne!(sim.wg2.psk, [0u8; 32], "case {before_poll}: max never installed the PSK");
+            assert_eq!(sim.wg1.psk, sim.wg2.psk, "case {before_poll}");
+            for m in [sim.rt1.metrics(), sim.rt2.metrics()] {
+                assert_eq!(m.rot_ok, 2, "case {before_poll}");
+                assert_eq!(m.peers_pq, 1, "case {before_poll}");
+                assert_eq!(m.rot_external_writer, 0, "case {before_poll}");
             }
         }
     }
