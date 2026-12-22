@@ -2,7 +2,6 @@ use crate::clock::process_rss_bytes;
 use crate::gauge::GaugeSolution;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veer_common::NodeId;
@@ -136,7 +135,29 @@ pub fn render_prometheus_scoped_with_capacity(
     cap_hint: usize,
 ) -> String {
     let mut out = String::with_capacity(cap_hint.max(4096));
-    let rss = process_rss_bytes();
+    render_prometheus_scoped_to(snap, local_edges_only, &mut out);
+    out
+}
+
+/// O3 Step 2: Streams Prometheus telemetry exposition directly into any `fmt::Write` sink
+/// (such as a 64 KiB chunk rope), guaranteeing byte-identical output with
+/// [`render_prometheus_scoped_with_capacity`].
+pub fn render_prometheus_scoped_to<W: std::fmt::Write>(
+    snap: &TelemetrySnapshot,
+    local_edges_only: bool,
+    out: &mut W,
+) {
+    render_prometheus_scoped_to_with_rss(snap, local_edges_only, process_rss_bytes(), out);
+}
+
+/// Same as [`render_prometheus_scoped_to`] with an explicit RSS reading (avoids `/proc/self/statm`
+/// drift across back-to-back renders in byte-identity tests).
+pub fn render_prometheus_scoped_to_with_rss<W: std::fmt::Write>(
+    snap: &TelemetrySnapshot,
+    local_edges_only: bool,
+    rss: u64,
+    out: &mut W,
+) {
     let _ = writeln!(
         out,
         "# HELP te_process_rss_bytes Current resident set size in bytes.\n# TYPE te_process_rss_bytes gauge\nte_process_rss_bytes {rss}"
@@ -400,8 +421,6 @@ pub fn render_prometheus_scoped_with_capacity(
             );
         }
     }
-
-    out
 }
 
 pub fn render_graph_json(snap: &TelemetrySnapshot) -> String {

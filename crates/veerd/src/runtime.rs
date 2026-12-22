@@ -27,10 +27,14 @@ use crate::policy_guard::{PolicyGuard, PolicyTuneSnapshot, TuneCommand};
 use crate::pqk::{PqkOutbound, PqkRuntime};
 use crate::relay::{RelayPolicy, RelayView};
 use crate::rx::{handle_rx_frame, RxFrameCtx};
+#[cfg(target_os = "linux")]
+use crate::sbfd::SbfdReflectorBatcher;
+#[cfg(not(target_os = "linux"))]
+use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
 use crate::sbfd::{
     decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
-    open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns, recv_sbfd_with_pktinfo,
-    recv_udp_with_kernel_ts, send_sbfd_reflector_replies, try_recv_udp_with_kernel_ts,
+    open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
+    recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
     ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP,
     SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY, SBFD_MIN_ARM_REPLIES, SBFD_RECOVERY_HOLD_NS,
 };
@@ -1836,6 +1840,7 @@ pub(crate) fn run_agent(
         probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let sbfd_refl_multi_replies = Arc::new(AtomicU64::new(0));
+        let sbfd_refl_batches = Arc::new(AtomicU64::new(0));
         if let Some(refl_std) = sbfd_refl_std {
             let _ = refl_std.set_nonblocking(false);
             let _ = refl_std.set_read_timeout(Some(Duration::from_millis(250)));
@@ -1843,13 +1848,13 @@ pub(crate) fn run_agent(
             let my_id = cfg.probe.node_id;
             let stop_r = Arc::clone(&shutdown_flag);
             let multi_cnt = Arc::clone(&sbfd_refl_multi_replies);
+            let batches_cnt = Arc::clone(&sbfd_refl_batches);
             let refl_returns = sbfd_refl_returns;
             let refl_iv_ms = cfg.fast_probe_interval_ms;
             let _ = std::thread::Builder::new()
                 .name("veer-sbfd-refl".to_string())
                 .stack_size(64 * 1024)
                 .spawn(move || {
-                    let mut buf = [0u8; 128];
                     let mut limiter = ReflMultiLimiter::new(refl_returns.len(), refl_iv_ms);
                     // Gate W1 P2-1: latch SO_MARK off for 60 s on marked-copy EPERM, log on transition only.
                     let mut marks_latched_until_ns: u64 = 0;
@@ -1865,97 +1870,212 @@ pub(crate) fn run_agent(
                             == Some("1");
                     #[cfg(not(feature = "fault-inject"))]
                     let fi_legacy_only = false;
-                    while !stop_r.load(Ordering::Relaxed) {
-                        match recv_sbfd_with_pktinfo(&refl_std, &mut buf) {
-                            Ok((n, src, local_ip)) => {
-                                if let Some(pkt) = decode_sbfd(&buf[..n], &key_r) {
-                                    if !pkt.is_reply && pkt.dst == my_id {
-                                        // Invariant SB1: index 0 is ALWAYS the legacy unmarked reply.
-                                        let legacy_wire = encode_sbfd(
-                                            &SbfdPacket {
-                                                is_reply: true,
-                                                multi_ok: false,
-                                                path_slot: pkt.path_slot,
-                                                return_leg: SBFD_LEG_LEGACY,
-                                                src: my_id,
-                                                dst: pkt.src,
-                                                seq: pkt.seq,
-                                                tx_mono_raw_ns: pkt.tx_mono_raw_ns,
-                                            },
-                                            &key_r,
-                                        );
-                                        let mut copies = [([0u8; 48], None); 3];
-                                        copies[0] = (legacy_wire, None);
-                                        let mut count = 1usize;
-                                        let now_r = mono_raw_ns().max(0) as u64;
-                                        if marks_warned && now_r >= marks_latched_until_ns {
-                                            marks_warned = false;
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        // H16: Heap-allocated `recvmmsg(MSG_WAITFORONE)` / `sendmmsg` batcher (32 probes).
+                        let mut batcher = SbfdReflectorBatcher::new();
+                        while !stop_r.load(Ordering::Relaxed) {
+                            match batcher.recv_batch(&refl_std) {
+                                Ok(0) => {}
+                                Ok(n_rx) => {
+                                    batches_cnt.fetch_add(1, Ordering::Relaxed);
+                                    batcher.clear_tx();
+                                    let now_r = mono_raw_ns().max(0) as u64;
+                                    if marks_warned && now_r >= marks_latched_until_ns {
+                                        marks_warned = false;
+                                    }
+                                    for i in 0..n_rx {
+                                        let (payload, src, local_ip) = batcher.rx_item(i);
+                                        if let Some(pkt) = decode_sbfd(payload, &key_r) {
+                                            if !pkt.is_reply && pkt.dst == my_id {
+                                                // Invariant SB1: index 0 is ALWAYS the legacy unmarked reply.
+                                                let legacy_wire = encode_sbfd(
+                                                    &SbfdPacket {
+                                                        is_reply: true,
+                                                        multi_ok: false,
+                                                        path_slot: pkt.path_slot,
+                                                        return_leg: SBFD_LEG_LEGACY,
+                                                        src: my_id,
+                                                        dst: pkt.src,
+                                                        seq: pkt.seq,
+                                                        tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                    },
+                                                    &key_r,
+                                                );
+                                                let mut copies = [([0u8; 48], None); 3];
+                                                copies[0] = (legacy_wire, None);
+                                                let mut count = 1usize;
+                                                if pkt.path_slot == 1
+                                                    && pkt.multi_ok
+                                                    && now_r >= marks_latched_until_ns
+                                                    && !fi_legacy_only
+                                                {
+                                                    if let Some((eidx, rr)) = match_refl_return(
+                                                        &refl_returns,
+                                                        pkt.src,
+                                                        *src.ip(),
+                                                    ) {
+                                                        if limiter.allow(eidx, now_r) {
+                                                            let pri_wire = encode_sbfd(
+                                                                &SbfdPacket {
+                                                                    is_reply: true,
+                                                                    multi_ok: false,
+                                                                    path_slot: pkt.path_slot,
+                                                                    return_leg: SBFD_LEG_PRIMARY,
+                                                                    src: my_id,
+                                                                    dst: pkt.src,
+                                                                    seq: pkt.seq,
+                                                                    tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                                },
+                                                                &key_r,
+                                                            );
+                                                            let bk_wire = encode_sbfd(
+                                                                &SbfdPacket {
+                                                                    is_reply: true,
+                                                                    multi_ok: false,
+                                                                    path_slot: pkt.path_slot,
+                                                                    return_leg: SBFD_LEG_BACKUP,
+                                                                    src: my_id,
+                                                                    dst: pkt.src,
+                                                                    seq: pkt.seq,
+                                                                    tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                                },
+                                                                &key_r,
+                                                            );
+                                                            copies[1] = (pri_wire, Some(rr.pri_mark));
+                                                            copies[2] = (bk_wire, Some(rr.bk_mark));
+                                                            count = 3;
+                                                        }
+                                                    }
+                                                }
+                                                batcher.push_tx_replies(
+                                                    i as u16,
+                                                    src,
+                                                    local_ip,
+                                                    &copies[..count],
+                                                );
+                                            }
                                         }
-                                        if pkt.path_slot == 1
-                                            && pkt.multi_ok
-                                            && now_r >= marks_latched_until_ns
-                                            && !fi_legacy_only
-                                        {
-                                            if let Some((eidx, rr)) =
-                                                match_refl_return(&refl_returns, pkt.src, *src.ip())
+                                    }
+                                    let (_sent, multi_sent, saw_eperm) = batcher.flush_tx(&refl_std);
+                                    if saw_eperm {
+                                        marks_latched_until_ns =
+                                            now_r.saturating_add(60_000_000_000);
+                                        if !marks_warned {
+                                            marks_warned = true;
+                                            eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies for 60 s");
+                                        }
+                                    }
+                                    if multi_sent > 0 {
+                                        multi_cnt.fetch_add(multi_sent as u64, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut
+                                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                            }
+                        }
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut buf = [0u8; 128];
+                        while !stop_r.load(Ordering::Relaxed) {
+                            match recv_sbfd_with_pktinfo(&refl_std, &mut buf) {
+                                Ok((n, src, local_ip)) => {
+                                    batches_cnt.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(pkt) = decode_sbfd(&buf[..n], &key_r) {
+                                        if !pkt.is_reply && pkt.dst == my_id {
+                                            let legacy_wire = encode_sbfd(
+                                                &SbfdPacket {
+                                                    is_reply: true,
+                                                    multi_ok: false,
+                                                    path_slot: pkt.path_slot,
+                                                    return_leg: SBFD_LEG_LEGACY,
+                                                    src: my_id,
+                                                    dst: pkt.src,
+                                                    seq: pkt.seq,
+                                                    tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                },
+                                                &key_r,
+                                            );
+                                            let mut copies = [([0u8; 48], None); 3];
+                                            copies[0] = (legacy_wire, None);
+                                            let mut count = 1usize;
+                                            let now_r = mono_raw_ns().max(0) as u64;
+                                            if marks_warned && now_r >= marks_latched_until_ns {
+                                                marks_warned = false;
+                                            }
+                                            if pkt.path_slot == 1
+                                                && pkt.multi_ok
+                                                && now_r >= marks_latched_until_ns
+                                                && !fi_legacy_only
                                             {
-                                                if limiter.allow(eidx, now_r) {
-                                                    let pri_wire = encode_sbfd(
-                                                        &SbfdPacket {
-                                                            is_reply: true,
-                                                            multi_ok: false,
-                                                            path_slot: pkt.path_slot,
-                                                            return_leg: SBFD_LEG_PRIMARY,
-                                                            src: my_id,
-                                                            dst: pkt.src,
-                                                            seq: pkt.seq,
-                                                            tx_mono_raw_ns: pkt.tx_mono_raw_ns,
-                                                        },
-                                                        &key_r,
-                                                    );
-                                                    let bk_wire = encode_sbfd(
-                                                        &SbfdPacket {
-                                                            is_reply: true,
-                                                            multi_ok: false,
-                                                            path_slot: pkt.path_slot,
-                                                            return_leg: SBFD_LEG_BACKUP,
-                                                            src: my_id,
-                                                            dst: pkt.src,
-                                                            seq: pkt.seq,
-                                                            tx_mono_raw_ns: pkt.tx_mono_raw_ns,
-                                                        },
-                                                        &key_r,
-                                                    );
-                                                    copies[1] = (pri_wire, Some(rr.pri_mark));
-                                                    copies[2] = (bk_wire, Some(rr.bk_mark));
-                                                    count = 3;
+                                                if let Some((eidx, rr)) =
+                                                    match_refl_return(&refl_returns, pkt.src, *src.ip())
+                                                {
+                                                    if limiter.allow(eidx, now_r) {
+                                                        let pri_wire = encode_sbfd(
+                                                            &SbfdPacket {
+                                                                is_reply: true,
+                                                                multi_ok: false,
+                                                                path_slot: pkt.path_slot,
+                                                                return_leg: SBFD_LEG_PRIMARY,
+                                                                src: my_id,
+                                                                dst: pkt.src,
+                                                                seq: pkt.seq,
+                                                                tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                            },
+                                                            &key_r,
+                                                        );
+                                                        let bk_wire = encode_sbfd(
+                                                            &SbfdPacket {
+                                                                is_reply: true,
+                                                                multi_ok: false,
+                                                                path_slot: pkt.path_slot,
+                                                                return_leg: SBFD_LEG_BACKUP,
+                                                                src: my_id,
+                                                                dst: pkt.src,
+                                                                seq: pkt.seq,
+                                                                tx_mono_raw_ns: pkt.tx_mono_raw_ns,
+                                                            },
+                                                            &key_r,
+                                                        );
+                                                        copies[1] = (pri_wire, Some(rr.pri_mark));
+                                                        copies[2] = (bk_wire, Some(rr.bk_mark));
+                                                        count = 3;
+                                                    }
                                                 }
                                             }
-                                        }
-                                        let (sent, saw_eperm) = send_sbfd_reflector_replies(
-                                            &refl_std,
-                                            src,
-                                            local_ip,
-                                            &copies[..count],
-                                        );
-                                        if saw_eperm {
-                                            marks_latched_until_ns = now_r.saturating_add(60_000_000_000);
-                                            if !marks_warned {
-                                                marks_warned = true;
-                                                eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies for 60 s");
+                                            let (sent, saw_eperm) = send_sbfd_reflector_replies(
+                                                &refl_std,
+                                                src,
+                                                local_ip,
+                                                &copies[..count],
+                                            );
+                                            if saw_eperm {
+                                                marks_latched_until_ns =
+                                                    now_r.saturating_add(60_000_000_000);
+                                                if !marks_warned {
+                                                    marks_warned = true;
+                                                    eprintln!("WARN S-BFD reflector SO_MARK EPERM; latching legacy-only replies for 60 s");
+                                                }
                                             }
-                                        }
-                                        if count > 1 && sent > 1 {
-                                            multi_cnt.fetch_add(1, Ordering::Relaxed);
+                                            if count > 1 && sent > 1 {
+                                                multi_cnt.fetch_add(1, Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                 }
+                                Err(ref e)
+                                    if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut
+                                        || e.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(_) => std::thread::sleep(Duration::from_millis(10)),
                             }
-                            Err(ref e)
-                                if e.kind() == std::io::ErrorKind::WouldBlock
-                                    || e.kind() == std::io::ErrorKind::TimedOut
-                                    || e.kind() == std::io::ErrorKind::Interrupted => {}
-                            Err(_) => std::thread::sleep(Duration::from_millis(10)),
                         }
                     }
                 });
@@ -5118,6 +5238,7 @@ pub(crate) fn run_agent(
                         structure_csnp_requests_total: identity_rt.structure_csnp_requests_total,
                         sbfd_reflector_multi_replies_total: sbfd_refl_multi_replies
                             .load(Ordering::Relaxed),
+                        sbfd_reflector_batches_total: sbfd_refl_batches.load(Ordering::Relaxed),
                         sbfd_reply_first_leg_legacy: sbfd_leg_legacy,
                         sbfd_reply_first_leg_primary: sbfd_leg_primary,
                         sbfd_reply_first_leg_backup: sbfd_leg_backup,
