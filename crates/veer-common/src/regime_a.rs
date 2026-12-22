@@ -22,6 +22,211 @@ pub const fn default_ua_sid(peer_id: NodeId) -> u16 {
     crate::sid_space::UA_MIN | (peer_id.get() & 0x0FFF)
 }
 
+/// Default hold window (seconds) before a withdrawn local-index `uA` slot may be reassigned to a
+/// different peer, preventing in-flight TI-LFA repair packets from mis-forwarding across churn.
+pub const UA_WITHDRAW_HOLD_S: u64 = 60;
+
+/// Sticky first-fit local-index `uA` adjacency SID allocator (`0xE000..=0xEFFF`, Wave 5 PR 11).
+///
+/// Allocates slots deterministically over adjacencies sorted by `peer_id`:
+/// - Existing peer-to-slot bindings stay sticky across adjacency churn.
+/// - Withdrawn slots enter a bounded hold (`withdraw_hold_s`) before reuse by another peer, while
+///   the same peer returning during hold immediately reclaims its own slot.
+/// - Preferred slot is `default_ua_sid(peer)` (`0xE000 | (peer & 0x0FFF)`), yielding exact parity
+///   with legacy `default_ua_sid` whenever low 12 bits do not collide; colliding peers receive the
+///   lowest free slot in `0xE000..=0xEFFF`.
+#[derive(Debug, Clone)]
+pub struct UaAllocator {
+    active: BTreeMap<NodeId, u16>,
+    held: BTreeMap<u16, (NodeId, u64)>,
+    withdraw_hold_s: u64,
+}
+
+impl Default for UaAllocator {
+    fn default() -> Self {
+        Self::new(UA_WITHDRAW_HOLD_S)
+    }
+}
+
+impl UaAllocator {
+    pub fn new(withdraw_hold_s: u64) -> Self {
+        Self {
+            active: BTreeMap::new(),
+            held: BTreeMap::new(),
+            withdraw_hold_s,
+        }
+    }
+
+    /// Synchronizes sticky local-index `uA` allocations against the current live peer list.
+    pub fn sync_peers(&mut self, peers: &[NodeId], mono_s: u64) -> &BTreeMap<NodeId, u16> {
+        // 1. Expire completed withdrawal holds.
+        self.held.retain(|_, &mut (_, until_s)| mono_s < until_s);
+
+        // 2. Canonicalize live peer set in ascending NodeId order.
+        let mut live = std::collections::BTreeSet::new();
+        for &p in peers {
+            live.insert(p);
+        }
+
+        // 3. Move withdrawn peers into bounded hold.
+        let removed: Vec<(NodeId, u16)> = self
+            .active
+            .iter()
+            .filter(|(p, _)| !live.contains(p))
+            .map(|(&p, &s)| (p, s))
+            .collect();
+        for (p, s) in removed {
+            self.active.remove(&p);
+            if self.withdraw_hold_s > 0 {
+                self.held
+                    .insert(s, (p, mono_s.saturating_add(self.withdraw_hold_s)));
+            }
+        }
+
+        // 4. Track occupied slots (active + held by other peers).
+        let mut occupied = std::collections::BTreeSet::new();
+        for &s in self.active.values() {
+            occupied.insert(s);
+        }
+        for &s in self.held.keys() {
+            occupied.insert(s);
+        }
+
+        // 5. Assign slots for newly present peers in sorted peer_id order.
+        for peer in live {
+            if self.active.contains_key(&peer) {
+                continue;
+            }
+            // Fast reclaim if this exact peer returns during its own withdrawal hold.
+            let reclaim = self
+                .held
+                .iter()
+                .find(|(_, &(prev, _))| prev == peer)
+                .map(|(&s, _)| s);
+            if let Some(slot) = reclaim {
+                self.held.remove(&slot);
+                self.active.insert(peer, slot);
+                occupied.insert(slot);
+                continue;
+            }
+            let pref = default_ua_sid(peer);
+            let chosen = if !occupied.contains(&pref) {
+                Some(pref)
+            } else {
+                (crate::sid_space::UA_MIN..=crate::sid_space::UA_MAX)
+                    .find(|s| !occupied.contains(s))
+            };
+            if let Some(slot) = chosen {
+                self.active.insert(peer, slot);
+                occupied.insert(slot);
+            }
+        }
+
+        &self.active
+    }
+
+    #[inline]
+    pub fn slot_for(&self, peer: NodeId) -> Option<u16> {
+        self.active.get(&peer).copied()
+    }
+
+    #[inline]
+    pub fn active_map(&self) -> &BTreeMap<NodeId, u16> {
+        &self.active
+    }
+}
+
+/// Verified `(origin, peer) -> uA` adjacency SID table built from `StructureDb` plus local
+/// `UaAllocator` bindings (Wave 5 PR 11). Missing or colliding entries are omitted (fail-closed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UaTable {
+    entries: BTreeMap<(NodeId, NodeId), u16>,
+    digest: [u8; 32],
+}
+
+impl UaTable {
+    pub fn from_entries(entries: BTreeMap<(NodeId, NodeId), u16>) -> Self {
+        let mut clean = BTreeMap::new();
+        let mut used_per_origin: BTreeMap<NodeId, std::collections::BTreeSet<u16>> =
+            BTreeMap::new();
+        let mut h = blake3::Hasher::new_derive_key("veer/v07/ua-table/v1");
+        for ((u, v), sid) in entries {
+            if !(crate::sid_space::UA_MIN..=crate::sid_space::UA_MAX).contains(&sid) {
+                continue;
+            }
+            if !used_per_origin.entry(u).or_default().insert(sid) {
+                // Fail closed on duplicate uA advertised by the same origin.
+                continue;
+            }
+            clean.insert((u, v), sid);
+            h.update(&u.get().to_be_bytes());
+            h.update(&v.get().to_be_bytes());
+            h.update(&sid.to_be_bytes());
+        }
+        Self {
+            entries: clean,
+            digest: *h.finalize().as_bytes(),
+        }
+    }
+
+    /// Builds a `UaTable` from all live `StructureLsa`s in `db`, overriding `local_origin` with
+    /// authoritative `local_slots` so local installs never lag behind `StructureLsa` origination.
+    pub fn from_structure_db(
+        db: &StructureDb,
+        local_origin: NodeId,
+        local_slots: &BTreeMap<NodeId, u16>,
+    ) -> Self {
+        let mut entries = BTreeMap::new();
+        for (&origin, stored) in db.entries.iter() {
+            if origin == local_origin {
+                continue;
+            }
+            let mut seen_slots = std::collections::BTreeSet::new();
+            let mut valid = true;
+            for adj in &stored.packet.entries {
+                if !(crate::sid_space::UA_MIN..=crate::sid_space::UA_MAX).contains(&adj.ua_sid)
+                    || !seen_slots.insert(adj.ua_sid)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            for adj in &stored.packet.entries {
+                entries.insert((origin, adj.peer_id), adj.ua_sid);
+            }
+        }
+        for (&peer, &sid) in local_slots {
+            entries.insert((local_origin, peer), sid);
+        }
+        Self::from_entries(entries)
+    }
+
+    /// Resolves the verified advertised `uA` slot for directed adjacency `(u -> v)`.
+    #[inline]
+    pub fn resolve(&self, u: NodeId, v: NodeId) -> Option<u16> {
+        self.entries.get(&(u, v)).copied()
+    }
+
+    /// Stable BLAKE3 digest of all verified `(u, v) -> uA` bindings (for Flex memoization).
+    #[inline]
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Returns `true` iff Joint Stage 0 cases `S0-6` (2-container `encap.red` + `End` shift) and
 /// `S0-9` (`seg6_lwt_headroom` = 64/80/96 B) have archived PASS evidence for the running kernel
 /// major.minor (`bench/stage0/results/v0.6.0/`: Linux `6.12` LTS and `7.0`).
@@ -1750,5 +1955,43 @@ mod tests {
         assert_eq!(batch4.len(), 1);
         assert_eq!(batch4[0].0, p2);
         assert_eq!(batch4[0].1.as_ref(), &[0xAC]);
+    }
+
+    #[test]
+    fn ua_first_fit_equals_default_without_collision() {
+        let mut alloc = UaAllocator::new(60);
+        let p1 = NodeId::new(1).unwrap();
+        let p7 = NodeId::new(7).unwrap();
+        let p4095 = NodeId::new(0x0FFF).unwrap();
+
+        // 1. Without low-12-bit collisions, every slot equals legacy default_ua_sid(peer).
+        alloc.sync_peers(&[p4095, p7, p1], 10);
+        assert_eq!(alloc.slot_for(p1), Some(default_ua_sid(p1)));
+        assert_eq!(alloc.slot_for(p7), Some(default_ua_sid(p7)));
+        assert_eq!(alloc.slot_for(p4095), Some(default_ua_sid(p4095)));
+
+        // 2. Adding a colliding high NodeId (0x1001 & 0x0FFF == 1 == p1) gets next free slot in 0xE000..=0xEFFF
+        //    while keeping p1's existing sticky binding intact!
+        let p_hi = NodeId::new(0x1001).unwrap();
+        alloc.sync_peers(&[p1, p7, p4095, p_hi], 20);
+        assert_eq!(alloc.slot_for(p1), Some(0xE001));
+        assert_eq!(alloc.slot_for(p_hi), Some(0xE000)); // lowest free slot in 0xE000..=0xEFFF
+
+        // 3. Removing p1 puts 0xE001 into 60 s withdrawal hold; a new colliding peer 0x2001 MUST NOT
+        //    steal 0xE001 during hold (gets 0xE002 instead), and p1 returning during hold reclaims 0xE001!
+        let p_hi2 = NodeId::new(0x2001).unwrap();
+        alloc.sync_peers(&[p7, p4095, p_hi, p_hi2], 30);
+        assert_eq!(alloc.slot_for(p1), None);
+        assert_eq!(alloc.slot_for(p_hi), Some(0xE000)); // sticky across churn!
+        assert_eq!(alloc.slot_for(p_hi2), Some(0xE002)); // 0xE001 still held!
+
+        alloc.sync_peers(&[p1, p7, p4095, p_hi, p_hi2], 40);
+        assert_eq!(alloc.slot_for(p1), Some(0xE001)); // reclaimed own held slot!
+
+        // 4. After withdrawal hold expires (t = 100 >= 40 + 60), freed slot becomes reusable.
+        alloc.sync_peers(&[p7, p4095, p_hi, p_hi2], 45); // p1 withdrawn until 105
+        let p_hi3 = NodeId::new(0x3001).unwrap();
+        alloc.sync_peers(&[p7, p4095, p_hi, p_hi2, p_hi3], 106);
+        assert_eq!(alloc.slot_for(p_hi3), Some(0xE001)); // now free after hold expired
     }
 }

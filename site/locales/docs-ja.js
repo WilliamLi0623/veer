@@ -113,7 +113,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
   "cfg.a.identity": "任意の Ed25519/X25519 ノードアイデンティティと署名済みレジストリ（<code>off</code> / <code>observe</code> / <code>enforce</code>）。<code>veer/v3</code> ワイヤエポックへの自動ネゴシエーション移行に対応（<code>veerctl mesh keygen</code>）。",
-  "cfg.a.regime_a": "Regime A <code>veer/v3</code> 設定：Stage 0 検証済みカーネルで 2 コンテナ 11 ホップ uSID を有効にする <code>2</code>、共有 PIC seg6 nexthop 探査の <code>pic_nexthops</code>、および <code>metric_refresh_s</code>（<code>30</code>）・<code>structure_refresh_s</code>（<code>300</code>）。",
+  "cfg.a.regime_a": "Regime A <code>veer/v3</code> 設定：<code>usid_max_containers</code> はデフォルト <code>2</code>（Stage 0 検証済みかつ全ノードが bit 5 を広告時に 2 コンテナ 11 ホップ uSID を有効化）、Flex-Algo の <code>ua_alloc = \"local-index\"</code> で NodeId を <code>0xCFFF</code> まで拡張、共有 PIC seg6 nexthop 探査の <code>pic_nexthops</code>、および <code>metric_refresh_s</code>（<code>30</code>）・<code>structure_refresh_s</code>（<code>300</code>）。",
 
   "cfg.p.id": "一意なノード ID と表示名。",
   "cfg.p.netns": "プローブと経路制御に使う隔離 Linux ネットワーク名前空間。",

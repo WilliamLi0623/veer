@@ -256,7 +256,8 @@ min_hold_s = 2
 hysteresis_abs_ms = 2.0
 fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 160
-usid_max_containers = 2
+# Wave 5 PR 11: usid_max_containers now defaults to 2 (11-hop c=2 activates automatically once
+# all live mesh nodes advertise CAP16_MULTI_CONTAINER on Stage-0-verified Linux 6.12 / 7.0).
 manage_locator_routes = false
 EOF
   if [[ "$is_pe" == "1" ]]; then

@@ -20,8 +20,9 @@ use veer_common::{
     EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry,
     MetricAdjEntry, MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache,
     OriginVerifyLimiter, Packet, PairMacCounters, PairMacKeyKind, StructureAckPacket,
-    StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry,
-    V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode, WireError,
+    StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry, UaAllocator,
+    UaTable, V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode,
+    WireError,
     CAP16_ADAPTIVE_PROBE, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
     CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
@@ -101,6 +102,7 @@ pub(crate) struct IdentityRuntime {
     last_pq_sync_version: u64,
     pub(crate) epoch_ctl: WireEpochController,
     pub(crate) structure_db: StructureDb,
+    pub(crate) ua_alloc: UaAllocator,
     pub(crate) stage0_mc_verified: bool,
     pub(crate) stage0_end_dx2_verified: bool,
     pub(crate) local_end_dx2_ready: bool,
@@ -124,11 +126,24 @@ pub(crate) struct IdentityRuntime {
     /// `(baseline_ns, sample_mono_s, last_slope_ns_per_s)` updated only when `dt >= 5 s` (`P1-4`).
     last_baseline_sample: BTreeMap<NodeId, (i64, u64, i32)>,
     last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
-    /// Per-origin `v3` epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
+    /// Per-origin `v3` TX-epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
     /// whose `boot_epoch <= v3_seen[origin]` in `Enforce` mode while local epoch is `V3`.
+    /// Updated only on frames the peer emits while its own TX epoch is `V3` (never reactive `v0.6`
+    /// `StructureAck`).
     v3_seen: BTreeMap<NodeId, u64>,
-    /// Monotonic `rx_ns` timestamp when local TX epoch last entered `V3` (5 s upgrade grace).
+    /// Highest verified `v3` `boot_epoch` seen from each active peer across ALL verified `v3`
+    /// frames (including `StructureAck`), used to trigger `on_peer_boot_epoch_change` for PQ
+    /// pair-MAC unlatching on peer restart.
+    peer_verified_epoch: BTreeMap<NodeId, u64>,
+    /// Monotonic `rx_ns` timestamp when local TX epoch last entered `V3` (10 s upgrade grace).
     v3_entered_at_ns: Option<i64>,
+    /// Per-origin first-seen timestamp of unlatched `v2` `EdgeLsa` frames carrying
+    /// `LSA_CAP_V3_READY` from active non-legacy peers (e.g. `v0.6.0` peers counting down their
+    /// `3 * lsa_ttl_s` E3 hold while this `v0.7.0` Enforce node started on `V3`). Bounded by the
+    /// active registry node count and cleared only when a verified `v3` frame advances `v3_seen`.
+    v06_hold_grace: BTreeMap<NodeId, i64>,
+    /// Maximum silent-reject duration (`hold_s + 10 s`) for unlatched `v0.6.0` `v2` `EdgeLsa`s.
+    v06_hold_grace_ns: i64,
     /// Peers currently speaking `veer/v2` probes while local TX epoch is `V3`; receive `v2` p2p
     /// probes until they send a verified `v3` frame so rejoining `v0.5` nodes never deadlock on
     /// `v3` probes before originating their `v2` `EdgeLsa`.
@@ -223,10 +238,11 @@ impl IdentityRuntime {
             last_pq_sync_version: u64::MAX,
             epoch_ctl: WireEpochController::default(),
             structure_db: StructureDb::new(300, 256),
+            ua_alloc: UaAllocator::default(),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
             local_end_dx2_ready: false,
-            usid_max_containers: 1,
+            usid_max_containers: 2,
             admin_pk: None,
             registry_path: String::new(),
             registry_state_path: String::new(),
@@ -246,7 +262,10 @@ impl IdentityRuntime {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            peer_verified_epoch: BTreeMap::new(),
             v3_entered_at_ns: None,
+            v06_hold_grace: BTreeMap::new(),
+            v06_hold_grace_ns: 40_000_000_000,
             v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
@@ -321,6 +340,7 @@ impl IdentityRuntime {
                 WireEpochController::new(hold_s)
             },
             structure_db: StructureDb::new(struct_ttl, max_orig),
+            ua_alloc: UaAllocator::default(),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
             local_end_dx2_ready: false,
@@ -344,8 +364,11 @@ impl IdentityRuntime {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            peer_verified_epoch: BTreeMap::new(),
             // The upgrade grace exists for peers that upgrade a moment later; a v3 start has none.
             v3_entered_at_ns: v3_only.then_some(i64::MIN),
+            v06_hold_grace: BTreeMap::new(),
+            v06_hold_grace_ns: (hold_s.saturating_add(10) as i64).saturating_mul(1_000_000_000),
             v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
@@ -482,6 +505,8 @@ impl IdentityRuntime {
             self.verify_limiter.purge_origin(*nid);
             self.ingress_damper.purge_peer(*nid);
             self.v3_seen.remove(nid);
+            self.peer_verified_epoch.remove(nid);
+            self.v06_hold_grace.remove(nid);
             self.v2_probe_peers.remove(nid);
             self.csnp_hw.remove(nid);
             self.last_targeted_csnp_ns.remove(nid);
@@ -617,6 +642,20 @@ impl IdentityRuntime {
         )
     }
 
+    /// Builds the verified `(origin, peer) -> uA` lookup table from `structure_db` plus local
+    /// sticky `UaAllocator` bindings (Wave 5 PR 11).
+    pub(crate) fn build_ua_table(&mut self, cfg: &AgentConfig, mono_s: u64) -> UaTable {
+        let peers: Vec<NodeId> = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .take(64)
+            .map(|a| a.peer_id)
+            .collect();
+        self.ua_alloc.sync_peers(&peers, mono_s);
+        UaTable::from_structure_db(&self.structure_db, self.my_id, self.ua_alloc.active_map())
+    }
+
     /// Builds a signed `veer/v3` `StructureLsa` (`MsgType 10`, `A3`/`A7`) when structural state
     /// (adjacencies, uA slots, transports, caps16, attr_gen16, verified MTU) changed or
     /// `cfg.structure_refresh_s` elapsed. Stores local copy in `structure_db` for CSNP repair.
@@ -637,6 +676,14 @@ impl IdentityRuntime {
         if self.active_epoch() != ActiveWireEpoch::V3 {
             return None;
         }
+        let peers: Vec<NodeId> = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .take(64)
+            .map(|a| a.peer_id)
+            .collect();
+        self.ua_alloc.sync_peers(&peers, mono_s);
         let id = self.node_identity.as_ref()?;
         let caps16 = self.local_caps16(base_caps);
         let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(64));
@@ -667,9 +714,13 @@ impl IdentityRuntime {
                     }
                 })
                 .collect();
+            let ua_sid = self
+                .ua_alloc
+                .slot_for(adj.peer_id)
+                .unwrap_or_else(|| default_ua_sid(adj.peer_id));
             entries.push(StructureAdjEntry {
                 peer_id: adj.peer_id,
-                ua_sid: default_ua_sid(adj.peer_id),
+                ua_sid,
                 flags,
                 effective_mtu: eff_mtu,
                 capacity_mbps_x10: cap_x10,
@@ -1375,12 +1426,18 @@ impl IdentityRuntime {
                     V3FloodVerifyResult::Accepted { hdr, payload } => {
                         self.v2_probe_peers.remove(&hdr.node_id);
                         self.epoch_ctl.note_v3_frame();
-                        let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
-                        if prev_ep > 0 && hdr.boot_epoch > prev_ep {
+                        let prev_verified_ep =
+                            self.peer_verified_epoch.get(&hdr.node_id).copied().unwrap_or(0);
+                        if prev_verified_ep > 0 && hdr.boot_epoch > prev_verified_ep {
                             self.on_peer_boot_epoch_change(hdr.node_id, hdr.boot_epoch);
                         }
+                        if hdr.boot_epoch > prev_verified_ep {
+                            self.peer_verified_epoch.insert(hdr.node_id, hdr.boot_epoch);
+                        }
+                        let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
                         if hdr.boot_epoch > prev_ep {
                             self.v3_seen.insert(hdr.node_id, hdr.boot_epoch);
+                            self.v06_hold_grace.remove(&hdr.node_id);
                         }
                         match hdr.msg_type {
                             MsgType::StructureLsa => match decode_structure_lsa_payload(&hdr, payload) {
@@ -1472,18 +1529,31 @@ impl IdentityRuntime {
                                     self.pair_mac_counters.classic.saturating_add(1);
                             }
                         }
-                        self.v2_probe_peers.remove(&hdr.node_id);
-                        self.epoch_ctl.note_v3_frame();
-                        let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
+                        let prev_verified_ep =
+                            self.peer_verified_epoch.get(&hdr.node_id).copied().unwrap_or(0);
                         // Gate W2 P1-4: NEVER fall back on a frame just verified under PqCur!
                         if key_kind != PairMacKeyKind::PqCur
-                            && prev_ep > 0
-                            && hdr.boot_epoch > prev_ep
+                            && prev_verified_ep > 0
+                            && hdr.boot_epoch > prev_verified_ep
                         {
                             self.on_peer_boot_epoch_change(hdr.node_id, hdr.boot_epoch);
                         }
-                        if hdr.boot_epoch > prev_ep {
-                            self.v3_seen.insert(hdr.node_id, hdr.boot_epoch);
+                        if hdr.boot_epoch > prev_verified_ep {
+                            self.peer_verified_epoch.insert(hdr.node_id, hdr.boot_epoch);
+                        }
+                        // v0.6.0 peers in V2 reply reactively with v3 StructureAck when receiving
+                        // our v3 StructureLsa even while still in their 3 * lsa_ttl_s V2 hold.
+                        // Only originated V3 p2p frames (Probe/MtuProbe/Csnp) prove the peer's TX
+                        // epoch is V3; latching v3_seen on StructureAck would drop v0.6.0 v2
+                        // probes for the entire 30 s startup hold.
+                        if hdr.msg_type != MsgType::StructureAck {
+                            self.v2_probe_peers.remove(&hdr.node_id);
+                            self.epoch_ctl.note_v3_frame();
+                            let prev_ep = self.v3_seen.get(&hdr.node_id).copied().unwrap_or(0);
+                            if hdr.boot_epoch > prev_ep {
+                                self.v3_seen.insert(hdr.node_id, hdr.boot_epoch);
+                                self.v06_hold_grace.remove(&hdr.node_id);
+                            }
                         }
                         match hdr.msg_type {
                             MsgType::Csnp => match decode_csnp_payload(&hdr, payload) {
@@ -1560,7 +1630,28 @@ impl IdentityRuntime {
                                         // on v2 must still be able to reach us with them.
                                         let is_p2p = matches!(pkt, Packet::Probe(_) | Packet::MtuProbe(_));
                                         if latched || !(is_p2p || in_upgrade_grace) {
-                                            if !in_upgrade_grace {
+                                            // A genuine v0.6.0 peer starts in V2 and emits v2 EdgeLsa
+                                            // carrying LSA_CAP_V3_READY during its `3 * lsa_ttl_s` E3
+                                            // hold before upgrading to V3. Keep rejecting the frame
+                                            // (never populate LsaDb or downgrade V3), but suppress
+                                            // `bad_sig` for at most one `(hold_s + 10 s)` startup
+                                            // window per unlatched active origin so rolling v0.6/v0.7
+                                            // upgrades do not trip false bad_sig alarms.
+                                            let in_v06_hold_grace = !latched
+                                                && matches!(
+                                                    pkt,
+                                                    Packet::EdgeLsa(ref e)
+                                                        if (e.caps & LSA_CAP_V3_READY) != 0
+                                                )
+                                                && {
+                                                    let first_ns = *self
+                                                        .v06_hold_grace
+                                                        .entry(origin)
+                                                        .or_insert(rx_ns);
+                                                    rx_ns.saturating_sub(first_ns)
+                                                        <= self.v06_hold_grace_ns
+                                                };
+                                            if !in_upgrade_grace && !in_v06_hold_grace {
                                                 self.counters.bad_sig =
                                                     self.counters.bad_sig.saturating_add(1);
                                             }
@@ -1656,10 +1747,11 @@ mod tests {
             last_pq_sync_version: u64::MAX,
             epoch_ctl: WireEpochController::new(5),
             structure_db: StructureDb::new(300, 64),
+            ua_alloc: UaAllocator::default(),
             stage0_mc_verified: true,
             stage0_end_dx2_verified: true,
             local_end_dx2_ready: false,
-            usid_max_containers: 1,
+            usid_max_containers: 2,
             admin_pk: Some(admin.ed25519_pk()),
             registry_path: String::new(),
             registry_state_path: String::new(),
@@ -1679,7 +1771,10 @@ mod tests {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
+            peer_verified_epoch: BTreeMap::new(),
             v3_entered_at_ns: None,
+            v06_hold_grace: BTreeMap::new(),
+            v06_hold_grace_ns: 15_000_000_000,
             v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
@@ -2983,5 +3078,246 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             "remote CAP16_END_DX2 must not depend on local node's own bit 6"
         );
         assert!(!rt.node_supports_caps16(n1, 0, CAP16_END_DX2));
+    }
+
+    #[test]
+    fn usid_max_containers_default_2_mesh_gate() {
+        // Default AgentConfig now sets usid_max_containers = 2 (Wave 5 PR 11).
+        let raw = r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let cfg = AgentConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.usid_max_containers, 2, "v0.7 default usid_max_containers must be 2");
+
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let mut rt = mk_id_rt(1, &[(1, [0x11; 32]), (2, [0x22; 32])], IdentityMode::Enforce, WireEpochMode::Auto);
+        rt.epoch_ctl = WireEpochController::starting_in_v3(5);
+        rt.usid_max_containers = cfg.usid_max_containers;
+        rt.stage0_mc_verified = true;
+        // Bit 5 defaults ON when stage0_mc_verified holds.
+        assert_ne!(rt.local_caps16(0) & CAP16_MULTI_CONTAINER, 0);
+
+        // Unverified kernel keeps bit 5 OFF even with default usid_max_containers = 2.
+        rt.stage0_mc_verified = false;
+        assert_eq!(rt.local_caps16(0) & CAP16_MULTI_CONTAINER, 0);
+
+        // Re-verify kernel and accept v0.7 peer StructureLsa with bit 5 -> mesh gate activates c=2!
+        rt.stage0_mc_verified = true;
+        rt.structure_db.accept(
+            StructureLsaPacket {
+                origin: n2,
+                ttl: 8,
+                boot_epoch: 100,
+                seq: 1,
+                caps16: CAP16_V3 | CAP16_MULTI_CONTAINER,
+                attr_gen16: 1,
+                refresh_hint_30s: 0,
+                entries: Vec::new(),
+            },
+            Vec::new(),
+            1_000_000_000,
+        );
+        assert!(rt.all_nodes_support_caps16(&[n1, n2], 0, CAP16_MULTI_CONTAINER));
+    }
+
+    #[test]
+    fn v06_peer_keeps_single_container() {
+        let n1 = NodeId::new(1).unwrap();
+        let n2_v06 = NodeId::new(2).unwrap();
+        let n3_v07 = NodeId::new(3).unwrap();
+        let mut rt = mk_id_rt(
+            1,
+            &[(1, [0x11; 32]), (2, [0x22; 32]), (3, [0x33; 32])],
+            IdentityMode::Enforce,
+            WireEpochMode::Auto,
+        );
+        rt.epoch_ctl = WireEpochController::starting_in_v3(5);
+        rt.usid_max_containers = 2;
+        rt.stage0_mc_verified = true;
+
+        // Node 3 is v0.7 (advertises CAP16_MULTI_CONTAINER); Node 2 is v0.6 (default c=1, bit 5 = 0).
+        rt.structure_db.accept(
+            StructureLsaPacket {
+                origin: n3_v07,
+                ttl: 8,
+                boot_epoch: 100,
+                seq: 1,
+                caps16: CAP16_V3 | CAP16_MULTI_CONTAINER | CAP16_FAD_SEMANTICS_2,
+                attr_gen16: 1,
+                refresh_hint_30s: 0,
+                entries: Vec::new(),
+            },
+            Vec::new(),
+            1_000_000_000,
+        );
+        rt.structure_db.accept(
+            StructureLsaPacket {
+                origin: n2_v06,
+                ttl: 8,
+                boot_epoch: 100,
+                seq: 1,
+                caps16: CAP16_V3 | CAP16_FAD_SEMANTICS_2, // bit 5 (CAP16_MULTI_CONTAINER) is 0!
+                attr_gen16: 1,
+                refresh_hint_30s: 0,
+                entries: Vec::new(),
+            },
+            Vec::new(),
+            1_000_000_000,
+        );
+        // Any single v0.6 peer keeps the entire mesh at c = 1!
+        assert!(
+            !rt.all_nodes_support_caps16(&[n1, n2_v06, n3_v07], 0, CAP16_MULTI_CONTAINER),
+            "v0.6 peer lacking CAP16_MULTI_CONTAINER must keep whole mesh at c = 1"
+        );
+        // Once node 2 upgrades and advertises bit 5, the mesh activates c = 2.
+        rt.structure_db.accept(
+            StructureLsaPacket {
+                origin: n2_v06,
+                ttl: 8,
+                boot_epoch: 100,
+                seq: 2,
+                caps16: CAP16_V3 | CAP16_MULTI_CONTAINER | CAP16_FAD_SEMANTICS_2,
+                attr_gen16: 1,
+                refresh_hint_30s: 0,
+                entries: Vec::new(),
+            },
+            Vec::new(),
+            2_000_000_000,
+        );
+        assert!(rt.all_nodes_support_caps16(&[n1, n2_v06, n3_v07], 0, CAP16_MULTI_CONTAINER));
+    }
+
+    #[test]
+    fn v06_startup_hold_interop_no_false_bad_sig_or_probe_blackout() {
+        // Real MX-N10-v07 regression: v0.7 Enforce starts on V3 (v3_entered_at_ns = i64::MIN),
+        // while v0.6 starts on V2 for 3 * lsa_ttl_s and replies reactively with v3 StructureAck
+        // to v0.7's StructureLsa while still sending v2 Probes and v2 EdgeLsas (with V3_READY).
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let mut rt1 = mk_id_rt(1, &[(1, [0x11; 32]), (2, [0x22; 32])], IdentityMode::Enforce, WireEpochMode::Auto);
+        let mut rt2_v06 = mk_id_rt(2, &[(1, [0x11; 32]), (2, [0x22; 32])], IdentityMode::Enforce, WireEpochMode::Auto);
+        rt1.epoch_ctl = WireEpochController::starting_in_v3(5);
+        rt1.v3_entered_at_ns = Some(i64::MIN);
+        rt1.v06_hold_grace_ns = 15_000_000_000; // hold_s (5) + 10 s
+
+        let raw_cfg = r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#;
+        let cfg1 = AgentConfig::from_toml_str(raw_cfg).unwrap();
+        let psk = [0x5Au8; 32];
+        let k2 = veer_common::derive_node_key(&psk, n2);
+        let mut kc1 = NodeKeyCache::default();
+        let lsa_db1 = LsaDb::new(10);
+        let flex_rt1 = FlexAlgoRuntime::new(&cfg1);
+        let edge_tx_db1 = EdgeTransportDb::new(10);
+        let wg_nat1 = WgNatRuntime::new(&cfg1);
+
+        // 1) v0.6 peer in V2 sends reactive v3 StructureAck in response to rt1's StructureLsa.
+        let ack = rt2_v06.build_structure_ack_wire(n1, 500, n1, 100, 1, 0).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &ack, 1_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::StructureAck(_)
+        ));
+        assert_eq!(rt1.counters.bad_sig, 0);
+
+        // 2) v0.6 peer in V2 sends a v2 Probe at boot_epoch 500: MUST be accepted (StructureAck
+        //    did NOT prematurely latch v3_seen!) and n2 enters v2_probe_peers.
+        let v2_probe = veer_common::encode_probe_with_key(
+            &veer_common::ProbePacket {
+                src: n2,
+                dst: n1,
+                flags: 0,
+                boot_epoch: 500,
+                seq: 1,
+                tx_mono_raw_ns: 1000,
+                active_tx_id: 0,
+                probe_tx_id: 0,
+                echo_peer_epoch: 0,
+                echo_seq: 0,
+                echo_dwell_ns: 0,
+            },
+            &k2,
+        )
+        .unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v2_probe, 2_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Ok { is_v3: false, .. }
+        ));
+        assert!(rt1.v2_probe_peers.contains(&n2));
+        assert_eq!(rt1.counters.bad_sig, 0);
+
+        // 3) v0.6 peer in V2 sends v2 EdgeLsa WITH LSA_CAP_V3_READY during its startup hold:
+        //    MUST be rejected (never poisons LsaDb), WITHOUT incrementing bad_sig.
+        let entry = EdgeLsaEntry {
+            peer_id: n1,
+            flags: 2,
+            peer_epoch: 100,
+            raw_offset_ns: 5_000_000,
+            baseline_offset_ns: 5_000_000,
+            p95_offset_ns: 5_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 10_000,
+        };
+        let v2_lsa_v3ready = encode_edge_lsa_fragments_with_caps(
+            n2, 4, 500, 1, LSA_CAP_V3_READY, std::slice::from_ref(&entry), &k2,
+        ).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v2_lsa_v3ready[0], 3_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt1.counters.bad_sig, 0, "unlatched v0.6 V3_READY EdgeLsa within hold must not increment bad_sig");
+
+        // 4) Forged v2 EdgeLsa WITHOUT LSA_CAP_V3_READY immediately increments bad_sig.
+        let v2_lsa_downgrade = encode_edge_lsa_fragments_with_caps(
+            n2, 4, 500, 2, 0, std::slice::from_ref(&entry), &k2,
+        ).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v2_lsa_downgrade[0], 4_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt1.counters.bad_sig, 1);
+
+        // 5) After v06_hold_grace_ns expires (t=20s > 3s + 15s), even V3_READY v2 EdgeLsa increments bad_sig,
+        //    and bumping boot_epoch cannot reset the grace window.
+        let v2_lsa_late = encode_edge_lsa_fragments_with_caps(
+            n2, 4, 501, 3, LSA_CAP_V3_READY, std::slice::from_ref(&entry), &k2,
+        ).unwrap();
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v2_lsa_late[0], 20_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt1.counters.bad_sig, 2);
+
+        // 6) Once v0.6 upgrades to V3 and sends a v3 Probe, v3_seen latches and v2_probe_peers clears.
+        rt2_v06.epoch_ctl = WireEpochController::starting_in_v3(5);
+        let v3_probe = rt2_v06.wrap_origin_p2p_v2(n1, v2_probe.to_vec(), 0, 0);
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v3_probe, 21_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Ok { is_v3: true, .. }
+        ));
+        assert!(!rt1.v2_probe_peers.contains(&n2));
+        // Now latched v2 probe at boot_epoch 500 is rejected and increments bad_sig.
+        assert!(matches!(
+            rt1.decode_rx_frame(n2, &v2_probe, 22_000_000_000, &psk, &mut kc1, &lsa_db1, &flex_rt1, &edge_tx_db1, &wg_nat1),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt1.counters.bad_sig, 3);
     }
 }

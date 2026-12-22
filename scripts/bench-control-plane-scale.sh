@@ -12,6 +12,7 @@ CELLS_CSV=""
 OUT_DIR=""
 VEERD_BIN="${VEERD_BIN:-${REPO_ROOT}/target/release/veerd}"
 VEERD_V05_BIN="${VEERD_V05_BIN:-}"
+VEERD_V06_BIN="${VEERD_V06_BIN:-}"
 VEERCTL_BIN="${VEERCTL_BIN:-${REPO_ROOT}/target/release/veerctl}"
 MATRIX_PATH="${REPO_ROOT}/bench/scale/matrix.toml"
 HOST_TAG="linux-generic"
@@ -27,6 +28,7 @@ Usage: sudo $0 [OPTIONS]
   --out <dir>                             Output directory (required)
   --veerd <path>                          Path to veerd binary (default: \$VEERD_BIN)
   --veerd-v05 <path>                      Optional real v0.5.0 veerd binary for MX-* mixed-epoch cells
+  --veerd-v06 <path>                      Optional real v0.6.0 veerd binary for MX-N10-v07 interop cell
   --veerctl <path>                        Path to veerctl binary (default: \$VEERCTL_BIN)
   --host-tag <tag>                        Generic host label stored in manifest.json
   --warm-s <sec>                          Override warm-up duration
@@ -42,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --out) OUT_DIR="$2"; shift 2 ;;
     --veerd) VEERD_BIN="$2"; shift 2 ;;
     --veerd-v05) VEERD_V05_BIN="$2"; shift 2 ;;
+    --veerd-v06) VEERD_V06_BIN="$2"; shift 2 ;;
     --veerctl) VEERCTL_BIN="$2"; shift 2 ;;
     --host-tag) HOST_TAG="$2"; shift 2 ;;
     --warm-s) WARM_OVERRIDE="$2"; shift 2 ;;
@@ -68,6 +71,10 @@ for b in "$VEERD_BIN" "$VEERCTL_BIN"; do
 done
 if [[ -n "$VEERD_V05_BIN" && ! -x "$VEERD_V05_BIN" ]]; then
   echo "ERROR: --veerd-v05 binary not executable: $VEERD_V05_BIN" >&2
+  exit 1
+fi
+if [[ -n "$VEERD_V06_BIN" && ! -x "$VEERD_V06_BIN" ]]; then
+  echo "ERROR: --veerd-v06 binary not executable: $VEERD_V06_BIN" >&2
   exit 1
 fi
 for cmd in ip tc python3 curl prlimit; do
@@ -223,7 +230,7 @@ print(tb, tp, rb, rp, sep=",")
 
 run_cell() {
   local cell_json="$1"
-  local cid topo n degree transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms id_mode wire_ep v05_n
+  local cid topo n degree transports relay_mode loss_pct warm_s measure_s cut_s local_only rho lsa_min refresh_s lsa_ttl probe_ms mtu_s delay_ms id_mode wire_ep v05_n v06_n usid_mc
   eval "$(python3 - "$cell_json" <<'PY'
 import json, shlex, sys
 c = json.loads(sys.argv[1])
@@ -235,7 +242,7 @@ keys = [
     ("rho", "relay_rho", 2), ("lsa_min", "lsa_min_interval_ms", 2000), ("refresh_s", "lsa_full_refresh_s", 4),
     ("lsa_ttl", "lsa_ttl_s", 10), ("probe_ms", "probe_interval_ms", 100), ("mtu_s", "mtu_interval_s", 60),
     ("delay_ms", "netem_delay_ms", 5), ("id_mode", "identity_mode", "off"), ("wire_ep", "wire_epoch", "v2"),
-    ("v05_n", "v05_nodes", 0),
+    ("v05_n", "v05_nodes", 0), ("v06_n", "v06_nodes", 0), ("usid_mc", "usid_max_containers", 0),
 ]
 for var, k, default in keys:
     v = c.get(k, default)
@@ -343,12 +350,15 @@ PY
       fi
     done
 
-    python3 - "$cfg_dir" "$n" "$degree" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" "$local_only" "$id_mode" "$wire_ep" "$admin_pk" "$v06_count" <<'PY'
+    python3 - "$cfg_dir" "$n" "$degree" "$psk" "$relay_mode" "$rho" "$lsa_min" "$refresh_s" "$lsa_ttl" "$probe_ms" "$mtu_s" "$local_only" "$id_mode" "$wire_ep" "$admin_pk" "$v06_count" "$v06_n" "$usid_mc" <<'PY'
 import os, sys
-cfg_dir, n, deg, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s, local_only, id_mode, wire_ep, admin_pk, v06_count = sys.argv[1:17]
+cfg_dir, n, deg, psk, relay_mode, rho, lsa_min, refresh_s, lsa_ttl, probe_ms, mtu_s, local_only, id_mode, wire_ep, admin_pk, v06_count, v06_n, usid_mc = sys.argv[1:19]
 n = int(n)
 deg = int(deg)
 v06_count = int(v06_count)
+v06_n = int(v06_n)
+usid_mc = int(usid_mc)
+v07_count = n - v06_n
 def peers_for(i):
     if deg <= 0 or deg >= n - 1:
         return [j for j in range(1, n + 1) if j != i]
@@ -363,6 +373,7 @@ def peers_for(i):
     pset.discard(i)
     return sorted(pset)
 for i in range(1, n + 1):
+    is_v06_node = (v06_n > 0 and i > v07_count)
     lines = [
         'execution_mode = "observe"',
         'default_backend = "srv6-usid"',
@@ -373,15 +384,20 @@ for i in range(1, n + 1):
         f'lsa_min_interval_ms = {lsa_min}',
         f'relay_mode = "{relay_mode}"',
         f'relay_rho = {rho}',
-        '',
     ]
+    if usid_mc > 0 and not is_v06_node:
+        lines.append(f'usid_max_containers = {usid_mc}')
+    lines.append('')
     if id_mode != "off" and i <= v06_count:
         lines += [
             '[identity]',
             f'mode = "{id_mode}"',
             f'node_key_path = "{cfg_dir}/n{i}.key"',
             f'registry_path = "{cfg_dir}/registry.toml"',
-            f'registry_state_path = "{cfg_dir}/n{i}.reg.gen"',
+        ]
+        if not is_v06_node:
+            lines.append(f'registry_state_path = "{cfg_dir}/n{i}.reg.gen"')
+        lines += [
             f'mesh_admin_pk = "{admin_pk}"',
             f'wire_epoch = "{wire_ep}"',
             '',
@@ -637,17 +653,20 @@ PY
   # Launch N veerd daemons under prlimit --nofile=256 (stagger N >= 50 to avoid
   # artificial synchronized t=0 thundering herd on single-host bridge).
   # -------------------------------------------------------------------------
-  for i in $(seq 1 "$n"); do
-    local bin_i="$VEERD_BIN"
-    if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" && -n "$VEERD_V05_BIN" ]]; then
-      bin_i="$VEERD_V05_BIN"
-    fi
-    prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >"${cfg_dir}/n${i}.log" 2>&1 &
-    PIDS+=("$!")
-    if (( n >= 50 )); then
-      sleep 0.05
-    fi
-  done
+    local v07_count=$((n - v06_n))
+    for i in $(seq 1 "$n"); do
+      local bin_i="$VEERD_BIN"
+      if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" && -n "$VEERD_V05_BIN" ]]; then
+        bin_i="$VEERD_V05_BIN"
+      elif (( v06_n > 0 && i > v07_count )) && [[ -n "$VEERD_V06_BIN" ]]; then
+        bin_i="$VEERD_V06_BIN"
+      fi
+      prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >"${cfg_dir}/n${i}.log" 2>&1 &
+      PIDS+=("$!")
+      if (( n >= 50 )); then
+        sleep 0.05
+      fi
+    done
 
   local ready=0
   for _ in $(seq 1 60); do
@@ -663,7 +682,13 @@ PY
   done
   if [[ "$ready" -ne 1 ]]; then
     echo "FAIL: not all ${n} veerd nodes became HTTP-ready in cell ${cid}" >&2
-    tail -n 20 "${cfg_dir}/n1.log" >&2 || true
+    for i in $(seq 1 "$n"); do
+      if ! curl -sf --max-time 1 "http://127.0.0.1:$((19300 + i))/metrics" >/dev/null 2>&1; then
+        echo "--- failed node n${i}.log ---" >&2
+        tail -n 20 "${cfg_dir}/n${i}.log" >&2 || true
+        break
+      fi
+    done
     exit 1
   fi
 

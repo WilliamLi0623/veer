@@ -19,7 +19,9 @@ pub use config::{
     parse_wg_key_32, wg_pubkey_hash16, AdjConfig, NatRole, ProbeConfig, ResolvedTransport,
     TransportConfig, TransportMode, UnderlayFamily,
 };
-pub use flex_algo::{compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind};
+pub use flex_algo::{
+    compute_shadow_risk_score, EdgeFlexMeta, FlexAlgoAdvert, FlexAlgoDef, FlexMetricKind, UaAlloc,
+};
 pub use flood::{FloodAcceptOutcome, FloodDb};
 pub use identity::{
     derive_pair_mac_pq_key, encode_hex, parse_hex_32, parse_hex_64,
@@ -64,8 +66,9 @@ pub use regime_a::{
     running_kernel_release, stage0_end_dx2_verified_for_kernel,
     stage0_multi_container_verified_for_kernel, CsnpEntry, CsnpPacket,
     DynFloodTopoPacket, MetricAdjEntry, MetricLsaPacket, StoredStructureLsa, StructureAckPacket,
-    StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry,
-    MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES, MAX_METRIC_ADJS, MAX_STRUCTURE_ADJS,
+    StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry, UaAllocator,
+    UaTable, MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES, MAX_METRIC_ADJS, MAX_STRUCTURE_ADJS,
+    UA_WITHDRAW_HOLD_S,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,

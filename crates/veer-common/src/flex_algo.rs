@@ -14,6 +14,17 @@ pub enum FlexMetricKind {
     LogLoss,
 }
 
+/// Opt-in Flex-Algo `uA` adjacency SID allocation strategy (Wave 5 PR 11).
+/// Excluded from `FlexAlgoDef::digest()` when `None` so `v0.6.0` digests stay bit-identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UaAlloc {
+    /// Sticky first-fit local-index allocation (`0xE000..=0xEFFF`) advertised in
+    /// `StructureAdjEntry.ua_sid`; relaxes Flex-Algo participant `NodeId` up to `0xCFFF`
+    /// and requires `CAP16_FAD_SEMANTICS_2` from all participants.
+    LocalIndex,
+}
+
 /// Static Flexible Algorithm Definition (FAD) configuration (RFC 9350 semantics).
 /// Flooded over the wire as a compact 16-byte BLAKE3 digest in `MsgType::FlexAlgo (5)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,6 +50,11 @@ pub struct FlexAlgoDef {
     /// Enters `digest()` ONLY when `Some`; `None` preserves bit-identical v0.5.0 FAD digests.
     #[serde(default)]
     pub min_link_mtu: Option<u16>,
+    /// Optional local-index `uA` adjacency SID allocator (`"local-index"`, Wave 5 PR 11).
+    /// Enters `digest()` ONLY when `Some`; `None` preserves bit-identical v0.6.0 FAD digests
+    /// and `v0.6.0` nodes fail closed on digest mismatch when `Some`.
+    #[serde(default)]
+    pub ua_alloc: Option<UaAlloc>,
     /// Minimum strictly positive directed cycle weight (ms or log-loss units) required for loop freedom.
     #[serde(default = "default_cycle_epsilon_ms")]
     pub cycle_epsilon_ms: f64,
@@ -108,6 +124,14 @@ impl FlexAlgoDef {
         if let Some(min_mtu) = self.min_link_mtu {
             h.update(b"min_link_mtu");
             h.update(&min_mtu.to_be_bytes());
+        }
+        // Wave 5 PR 11: Include ua_alloc ONLY when Some so v0.6.0 None digests stay bit-identical
+        // and v0.6.0 nodes see a digest mismatch (fail closed) on local-index algos.
+        if let Some(alloc) = self.ua_alloc {
+            h.update(b"ua_alloc");
+            h.update(&[match alloc {
+                UaAlloc::LocalIndex => 1,
+            }]);
         }
         let mut out = [0u8; 16];
         out.copy_from_slice(&h.finalize().as_bytes()[..16]);
@@ -256,6 +280,7 @@ mod tests {
             exclude_any_affinity: 0x2,
             exclude_srlg: vec![20, 10, 20],
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -284,6 +309,7 @@ mod tests {
             exclude_any_affinity: 0,
             exclude_srlg: Vec::new(),
             min_link_mtu: None,
+            ua_alloc: None,
             cycle_epsilon_ms: 0.1,
             usid_slot_budget: 5,
             plr_hold_s: 3,
@@ -326,5 +352,44 @@ mod tests {
         };
         assert!(edge_1420.passes_constraints(&base));
         assert!(!edge_1420.passes_constraints(&with_mtu));
+    }
+
+    #[test]
+    fn fad_digest_unchanged_without_ua_alloc() {
+        let base = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            ua_alloc: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let mut h = blake3::Hasher::new_derive_key("veer/stage6a/flex-algo-fad/v1");
+        h.update(&[128u8, 0u8]);
+        h.update(&0u32.to_be_bytes());
+        h.update(&0u32.to_be_bytes());
+        h.update(&0u32.to_be_bytes());
+        h.update(&0.1f64.to_bits().to_be_bytes());
+        let expected_v06: [u8; 16] = h.finalize().as_bytes()[..16].try_into().unwrap();
+        assert_eq!(base.digest(), expected_v06, "ua_alloc=None MUST match v0.6.0 FAD digest");
+
+        let local_idx = FlexAlgoDef {
+            ua_alloc: Some(UaAlloc::LocalIndex),
+            ..base.clone()
+        };
+        assert_ne!(
+            base.digest(),
+            local_idx.digest(),
+            "ua_alloc=local-index MUST change FAD digest so v0.6.0 fails closed"
+        );
     }
 }

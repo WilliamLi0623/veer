@@ -120,6 +120,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     verify_bad_sig_total = 0
     verify_cpu_pct_max = 0.0
     false_link_down_total = 0
+    rx_rejected_delta = 0
 
     for i in range(1, n + 1):
         p0_txt = (cdir / "raw" / f"t0_n{i}.prom").read_text()
@@ -154,6 +155,13 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
             )
             verify_bad_sig_total += int(
                 sum_metric(m1, "te_identity_verify_total", 'result="bad_sig"')
+            )
+            rx_rejected_delta += max(
+                0,
+                int(
+                    sum_metric(m1, "te_control_rx_frames_total", 'result="rejected"')
+                    - sum_metric(m0, "te_control_rx_frames_total", 'result="rejected"')
+                ),
             )
             vus = sum_metric(m1, "te_identity_verify_us_total") - sum_metric(m0, "te_identity_verify_us_total")
             verify_cpu_pct_max = max(verify_cpu_pct_max, (vus / (node_dur * 1e6)) * 100.0)
@@ -299,6 +307,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "v3_epoch_active": v3_epoch_active if is_v3_cell else None,
         "verify_ok_delta": verify_ok_delta if is_v3_cell else None,
         "verify_bad_sig_total": verify_bad_sig_total if is_v3_cell else None,
+        "rx_rejected_delta": rx_rejected_delta if is_v3_cell else None,
         "verify_cpu_pct_max": round(verify_cpu_pct_max, 3) if is_v3_cell else None,
         "false_link_down_total": false_link_down_total,
         "lsa_full_refresh_s": int(cell.get("lsa_full_refresh_s", 4)),
@@ -371,10 +380,12 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 failures.append(f"{cid}: v3 verify_ok_delta <= 0")
             if (r.get("verify_bad_sig_total") or 0) != 0:
                 failures.append(f"{cid}: v3 verify_bad_sig_total = {r['verify_bad_sig_total']} != 0")
+            if cid == "MX-N10-v07" and (r.get("rx_rejected_delta") or 0) != 0:
+                failures.append(f"{cid}: v0.6/v0.7 interop rx_rejected_delta = {r['rx_rejected_delta']} != 0")
             if (r.get("verify_cpu_pct_max") or 0.0) > 2.0:
                 failures.append(f"{cid}: v3 verify CPU {r['verify_cpu_pct_max']}% > 2.0% core budget")
-            if cid == "S-N50-demand-L0.5-v3-enforce" and r["max_vmhwm_mib"] > 13.5:
-                failures.append(f"{cid}: v0.6.0 VmHWM {r['max_vmhwm_mib']} MiB > 13.5 MiB v3-enforce budget")
+            if cid == "S-N50-demand-L0.5-v3-enforce" and r["max_vmhwm_mib"] > 14.0:
+                failures.append(f"{cid}: v0.7.0 VmHWM {r['max_vmhwm_mib']} MiB > 14.0 MiB v3-enforce budget")
             if cid == "S-N32-demand-L0-adaptive":
                 if r["meas_inner_kbps"] > 378.0:
                     failures.append(f"{cid}: H17 adaptive total TX {r['meas_inner_kbps']} kbps > 378.0 kbps budget")
@@ -443,7 +454,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         if r["relay_mode"] != "demand" or r["topology"] not in ("hub", "per-pair") or r["degree"] != r["nodes"] - 1:
             continue
         blind_id = r["id"].replace("-demand-", "-blind-")
-        if blind_id not in by_id:
+        if blind_id == r["id"] or blind_id not in by_id:
             continue
         b = by_id[blind_id]
         n = r["nodes"]
@@ -473,7 +484,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
     for r in results:
         if r["topology"] == "cut" and r["relay_mode"] == "demand":
             blind_id = r["id"].replace("-demand", "-blind")
-            if blind_id in by_id and r["cut_trace"] and by_id[blind_id]["cut_trace"]:
+            if blind_id != r["id"] and blind_id in by_id and r["cut_trace"] and by_id[blind_id]["cut_trace"]:
                 d_ms = r["cut_trace"].get("observer_detect_ms")
                 b_ms = by_id[blind_id]["cut_trace"].get("observer_detect_ms")
                 if d_ms is not None and b_ms is not None:
@@ -522,6 +533,25 @@ te_control_tx_bytes_total{kind="edge_lsa",path="relay"} 2000
     assert sum_metric(m, "te_control_tx_bytes_total") == 10200.0
     assert sum_metric(m, "te_control_tx_bytes_total", 'kind="edge_lsa"') == 3000.0
     assert sum_metric(m, "te_control_tx_bytes_total", 'kind="edge_lsa",path="relay"') == 2000.0
+    # Verify non-paired demand hub cell (e.g. MX-N10-v07) does not self-compare in G5.
+    mx_stub = {
+        "id": "MX-N10-v07", "topology": "hub", "nodes": 10, "degree": 9, "transports": 1,
+        "relay_mode": "demand", "relay_rho": 2, "loss_pct": 0.0, "local_edges_only": False,
+        "duration_s": 45.0, "meas_inner_kbps": 100.0, "netdev_inner_kbps": 100.0,
+        "est_inner_kbps": None, "g1_total_err_pct": None, "g1_probe_err_pct": None,
+        "g1_lsa_err_pct": None, "g2_instr_err_pct": 0.1, "meas_probe_inner_kbps": 80.0,
+        "meas_lsa_inner_kbps": 20.0, "meas_lsa_relay_kbps": 5.0, "lsa_orig_hz": 0.1,
+        "max_vmrss_mib": 3.0, "max_vmhwm_mib": 3.5, "max_open_fds": 20, "sec_tick_p50_us": 200,
+        "sec_tick_max60_us": 1000, "prom_series_n1": 225, "graph_complete": True,
+        "edge_tx_entries_min": 0, "rx_drops_total": 0, "host_saturated": False,
+        "cap_rejects_total": 0, "evictions_silence_total": 0, "proto199_writes": 0,
+        "cut_trace": None, "mx_trace": None, "identity_mode": "enforce", "wire_epoch": "auto",
+        "is_v3_cell": True, "v3_epoch_active": True, "verify_ok_delta": 1000,
+        "verify_bad_sig_total": 0, "rx_rejected_delta": 0, "verify_cpu_pct_max": 0.2,
+        "false_link_down_total": 0, "lsa_full_refresh_s": 4, "wg_outer_measured_bytes": None,
+        "wg_outer_predicted_bytes": None, "wg_outer_err_pct": None,
+    }
+    assert evaluate_gates([mx_stub]) == [], f"unexpected MX-N10-v07 failures: {evaluate_gates([mx_stub])}"
     print("SCALE_ANALYZE_SELF_TEST_OK")
 
 

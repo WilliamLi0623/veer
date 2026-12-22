@@ -139,6 +139,9 @@ pub struct MeshSpec {
     pub identity_mode: IdentityMode,
     #[serde(default)]
     pub has_flex_algos: bool,
+    /// Optional mesh-level default for `usid_max_containers` (`1` for v0.6 fleets, `2` for v0.7+).
+    #[serde(default)]
+    pub usid_max_containers: Option<u8>,
     #[serde(default)]
     pub nodes: Vec<MeshNodeSpec>,
     #[serde(default)]
@@ -155,6 +158,9 @@ pub struct MeshNodeSpec {
     pub metrics_bind: String,
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Optional per-node `usid_max_containers` override (`1` for v0.6 / unverified-kernel nodes).
+    #[serde(default)]
+    pub usid_max_containers: Option<u8>,
     #[serde(default)]
     pub revoked: bool,
 }
@@ -513,9 +519,11 @@ pub struct MeshPlanReport {
     pub added_links: Vec<(u16, u16)>,
     pub removed_links: Vec<(u16, u16)>,
     pub predicted_epoch_transition: String,
+    pub predicted_mc_transition: String,
     pub old_est_monthly_tx_gb: f64,
     pub new_est_monthly_tx_gb: f64,
     pub delta_monthly_tx_gb: f64,
+    pub warnings: Vec<String>,
     pub rollout_steps: Vec<String>,
 }
 
@@ -577,6 +585,42 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
         (e, _) => format!("steady {e}"),
     };
 
+    // Wave 5 PR 11: Detect when upgrading the last single-container (v0.6 / c=1) node flips the
+    // mesh-wide CAP16_MULTI_CONTAINER gate from c=1 (max_hops=5) to c=2 (max_hops=11).
+    let mesh_supports_c2 = |m: &MeshSpec| -> bool {
+        if epoch_of(m) != "v3" {
+            return false;
+        }
+        let active: Vec<&MeshNodeSpec> = m.nodes.iter().filter(|n| !n.revoked).collect();
+        if active.is_empty() {
+            return false;
+        }
+        let mesh_default = m.usid_max_containers.unwrap_or(2);
+        active.iter().all(|n| {
+            let is_legacy = n
+                .roles
+                .iter()
+                .any(|r| r == "legacy-v2" || r == "v0.6" || r == "single-container");
+            let eff = n
+                .usid_max_containers
+                .unwrap_or(if is_legacy { 1 } else { mesh_default });
+            eff >= 2
+        })
+    };
+    let old_c2 = mesh_supports_c2(old);
+    let new_c2 = mesh_supports_c2(new);
+    let mut warnings = Vec::new();
+    let predicted_mc_transition = match (old_c2, new_c2) {
+        (false, true) => {
+            let warn = "WARNING: upgrading the last single-container node flips mesh-wide CAP16_MULTI_CONTAINER from c=1 (max_hops=5) to c=2 (max_hops=11, +24 B SRH on 6..11-hop paths); verify underlay MTU headroom before final node rollout".to_string();
+            warnings.push(warn);
+            "c=1 -> c=2 (max_hops 5 -> 11; mesh-wide CAP16_MULTI_CONTAINER activates)".to_string()
+        }
+        (true, false) => "c=2 -> c=1 (max_hops 11 -> 5; mesh-wide CAP16_MULTI_CONTAINER disarms)".to_string(),
+        (true, true) => "steady c=2 (max_hops=11)".to_string(),
+        (false, false) => "steady c=1 (max_hops=5)".to_string(),
+    };
+
     let est_gb = |m: &MeshSpec| -> Result<f64, String> {
         let n = m.nodes.iter().filter(|x| !x.revoked).count().max(2);
         let deg = (m.links.len() * 2)
@@ -630,6 +674,10 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
         ));
     }
 
+    for w in &warnings {
+        rollout_steps.push(w.clone());
+    }
+
     Ok(MeshPlanReport {
         old_generation: old.generation,
         new_generation: new.generation,
@@ -640,9 +688,11 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
         added_links,
         removed_links,
         predicted_epoch_transition,
+        predicted_mc_transition,
         old_est_monthly_tx_gb: old_gb,
         new_est_monthly_tx_gb: new_gb,
         delta_monthly_tx_gb: new_gb - old_gb,
+        warnings,
         rollout_steps,
     })
 }
@@ -826,9 +876,15 @@ pub fn run_mesh_cli(args: &[String]) -> Result<i32, String> {
                 println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
             } else {
                 println!(
-                    "Mesh plan gen {} -> {} | epoch: {}",
-                    rep.old_generation, rep.new_generation, rep.predicted_epoch_transition
+                    "Mesh plan gen {} -> {} | epoch: {} | containers: {}",
+                    rep.old_generation,
+                    rep.new_generation,
+                    rep.predicted_epoch_transition,
+                    rep.predicted_mc_transition
                 );
+                for w in &rep.warnings {
+                    println!("  {w}");
+                }
                 println!(
                     "  nodes: +{:?} -{:?} revoked={:?} rotated={:?}",
                     rep.added_nodes, rep.removed_nodes, rep.revoked_nodes, rep.rotated_keys
@@ -903,6 +959,7 @@ mod tests {
             wire_epoch: WireEpochMode::Auto,
             identity_mode: IdentityMode::Enforce,
             has_flex_algos: false,
+            usid_max_containers: None,
             nodes: vec![
                 MeshNodeSpec {
                     node_id: 1,
@@ -910,6 +967,7 @@ mod tests {
                     ed25519_pk: pk1.into(),
                     metrics_bind: "127.0.0.1:19186".into(),
                     roles: vec!["core".into()],
+                    usid_max_containers: None,
                     revoked: false,
                 },
                 MeshNodeSpec {
@@ -918,6 +976,7 @@ mod tests {
                     ed25519_pk: pk2.into(),
                     metrics_bind: "127.0.0.1:19187".into(),
                     roles: vec!["node".into()],
+                    usid_max_containers: None,
                     revoked: false,
                 },
             ],
@@ -1043,6 +1102,7 @@ mod tests {
             ed25519_pk: pk3,
             metrics_bind: "127.0.0.1:19188".into(),
             roles: vec!["node".into()],
+            usid_max_containers: None,
             revoked: false,
         });
         new_mesh.links.push(MeshLinkSpec {
@@ -1074,6 +1134,25 @@ mod tests {
                 .any(|s| s.contains("rotation with node 2 halts; remove its WG peer on neighbors")),
             "missing PQ PSK revocation step: {:?}",
             rev_plan.rollout_steps
+        );
+
+        // Wave 5 PR 11: Upgrading the last single-container (v0.6) node flips the mesh to c=2
+        // and emits an explicit operator warning in `veerctl mesh plan`.
+        let mut old_mixed = new_mesh.clone();
+        old_mixed.generation = 2;
+        old_mixed.nodes[0].usid_max_containers = Some(1);
+        let mut new_all_v07 = new_mesh.clone();
+        new_all_v07.generation = 3;
+        new_all_v07.nodes[0].usid_max_containers = Some(2);
+        let mc_plan = plan_mesh_change(&old_mixed, &new_all_v07).unwrap();
+        assert!(mc_plan.predicted_mc_transition.contains("c=1 -> c=2"));
+        assert!(
+            mc_plan
+                .warnings
+                .iter()
+                .any(|w| w.contains("CAP16_MULTI_CONTAINER") && w.contains("c=2")),
+            "expected c=1 -> c=2 flip warning, got {:?}",
+            mc_plan.warnings
         );
 
         // 4) Render: writes ONLY to out_dir, bumps generation + 1, valid admin sig, ZERO private key material!
