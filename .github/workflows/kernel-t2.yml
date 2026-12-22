@@ -4,6 +4,12 @@ name: T2 Real Kernel Integration & Fault Injection
 on:
   push:
     branches: [main]
+    # Skip only pushes in which every file is documentation; anything else, including a path nobody
+    # listed, still runs. Do not turn this into an allow-list: a forgotten path would go untested.
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "site/**"
   pull_request:
     paths:
       - "crates/**"
