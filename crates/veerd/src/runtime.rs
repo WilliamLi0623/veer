@@ -18,6 +18,10 @@ use crate::dataplane_sync::{
 };
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::identity_rt::IdentityRuntime;
+use crate::l2_runtime::{
+    register_dx2_in_startup_spec, rollback_l2_map_entries, sync_local_dx2_routes, L2PwMapOps,
+    L2Runtime,
+};
 use crate::netns_io::{
     check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
     open_pqk_sockets_in_netns, rebind_recreated_iface, send_control_to_peer, wait_shutdown_signal,
@@ -173,13 +177,17 @@ fn collect_link_down_plans(
     policies: &[PolicyRuntime],
     pruned_graph: &TopologyGraph,
     all_down: &BTreeSet<NodeId>,
+    mc_enabled: bool,
 ) -> Vec<(usize, AbstractPath, AbstractPath)> {
     let mut plans = Vec::new();
     let mut cached_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
     for (pidx, p) in policies.iter().enumerate() {
         if let Some(cur) = p.sm.active.clone() {
             if cur.hops.len() >= 2 && all_down.contains(&cur.hops[1]) {
-                let max_h = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                let max_h = veer_dataplane::effective_max_hops(
+                    p.rule.backend.unwrap_or(cfg.default_backend),
+                    mc_enabled,
+                );
                 let req_mtu = crate::compute::required_underlay_mtu_for_policy(
                     &p.rule,
                     cfg.default_backend,
@@ -212,6 +220,19 @@ fn collect_link_down_plans(
                         req_mtu,
                     )
                     .map(|w| w.path)
+                } else if p.rule.objective == ObjectiveKind::DisjointPair {
+                    let (dg, cc) = cached_dense
+                        .get_or_insert_with(|| (pruned_graph.to_dense(), SingleSourceCache::new()));
+                    let cap_pen = soft_cap_penalty_for_objective(
+                        p.rule.objective,
+                        p.rule.min_capacity_mbps,
+                        p.rule.low_capacity_penalty_ms,
+                    );
+                    solve_color30_cached_mtu_pen(
+                        pruned_graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
+                        p.rule.max_loss_ratio, req_mtu, cap_pen,
+                    )
+                    .map(|pair| pair.primary)
                 } else {
                     None
                 };
@@ -528,6 +549,7 @@ async fn handle_fast_delay_triggers(
     ctrl_counters: &mut ControlPlaneCounters,
     lsa_limiter: &mut veer_common::OriginationLimiter,
     orig_counters: &mut OriginationCounters,
+    mc_enabled: bool,
 ) {
     if !fast_attack_triggered && !urgent_delay_lsa_rx {
         return;
@@ -594,7 +616,10 @@ async fn handle_fast_delay_triggers(
                 Vec::new()
             } else {
                 policies.iter().enumerate().map(|(pidx, p)| {
-                    let mh = create_backend(p.rule.backend.unwrap_or(cfg.default_backend)).max_hops();
+                    let mh = veer_dataplane::effective_max_hops(
+                        p.rule.backend.unwrap_or(cfg.default_backend),
+                        mc_enabled,
+                    );
                     let req_mtu = crate::compute::required_underlay_mtu_for_policy(
                         &p.rule,
                         cfg.default_backend,
@@ -1140,6 +1165,11 @@ pub(crate) fn run_agent(
             nl_ifaces.push(m.iface.clone());
         }
     }
+    for svc in &cfg.l2_services {
+        if !nl_ifaces.contains(&svc.ac_iface) {
+            nl_ifaces.push(svc.ac_iface.clone());
+        }
+    }
     let mut allowed_write_protos = vec![cfg.route_proto];
     for fa in &cfg.flex_algos {
         if !allowed_write_protos.contains(&fa.route_proto) {
@@ -1184,10 +1214,28 @@ pub(crate) fn run_agent(
             }
         }
         let removed = programmer.rollback_protos(&protos)?;
-        println!(
-            "rollback complete: removed {removed} proto {protos:?} routes/rules/nexthops from netns {}",
-            cfg.probe.netns
-        );
+        let l2_pin_dir = cfg.effective_l2_pw_pin_dir();
+        let l2_removed = match veer_ebpf::L2PwMap::open_checked(l2_pin_dir, false) {
+            Ok(mut m) => match rollback_l2_map_entries(&mut m) {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    eprintln!("WARN L2 te_l2_pw_map rollback failed: {e}");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        if let Some(n) = l2_removed {
+            println!(
+                "rollback complete: removed {removed} proto {protos:?} routes/rules/nexthops and {n} te_l2_pw_map entries from netns {}",
+                cfg.probe.netns
+            );
+        } else {
+            println!(
+                "rollback complete: removed {removed} proto {protos:?} routes/rules/nexthops from netns {}",
+                cfg.probe.netns
+            );
+        }
         return Ok(());
     }
 
@@ -1349,6 +1397,26 @@ pub(crate) fn run_agent(
         v6_local_sids: BTreeSet::new(),
     };
     populate_multi_transport_desired_spec(&cfg, &mut startup_desired);
+    register_dx2_in_startup_spec(&cfg, &mut startup_desired);
+    let mut l2_rt = L2Runtime::new(&cfg, effective_mode, identity_rt.stage0_end_dx2_verified);
+    let mut l2_pw_map: Option<veer_ebpf::L2PwMap> = None;
+    let mut l2_pw_map_ino: u64 = 0;
+    let mut l2_mc_enabled: bool = false;
+    if l2_rt.is_authorized() {
+        match sync_local_dx2_routes(&mut programmer, &cfg) {
+            Ok(n) => {
+                l2_rt.set_local_dx2_verified(true);
+                identity_rt.set_local_end_dx2_ready(true);
+                eprintln!("L2 E-Line: installed and verified {n} local End.DX2 route(s)");
+            }
+            Err(e) => {
+                l2_rt.set_local_dx2_verified(false);
+                identity_rt.set_local_end_dx2_ready(false);
+                eprintln!("WARN L2 E-Line initial End.DX2 install/verify failed (CAP16_END_DX2 withheld): {e}");
+            }
+        }
+        refresh_l2_pw_map_handle(cfg.effective_l2_pw_pin_dir(), &mut l2_pw_map, &mut l2_pw_map_ino);
+    }
     eprintln!(
         "veerd startup reconciliation: {} existing proto {} v4 routes, {} configured route keys",
         boot_snap.v4_routes.len(), cfg.route_proto, startup_desired.v4_routes.len()
@@ -2306,6 +2374,7 @@ pub(crate) fn run_agent(
                     apply_errors += notice.apply_errors;
                     verify_errors += notice.verify_errors;
                     let mut any_committed = false;
+                    let mut sbfd_committed_pidxs: Vec<usize> = Vec::new();
                     for (pidx, old_hops, old_cost_ms, bk_path, desired, new_summary) in notice.committed {
                         let p = &mut policies[pidx];
                         if p.sm.active.as_ref().is_none_or(|a| a.hops != old_hops) {
@@ -2315,6 +2384,7 @@ pub(crate) fn run_agent(
                             continue;
                         }
                         any_committed = true;
+                        sbfd_committed_pidxs.push(pidx);
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let old_summary = p.last_summary.clone();
                         p.sm.commit_install(notice.mono_s, bk_path.clone(), true);
@@ -2347,6 +2417,16 @@ pub(crate) fn run_agent(
                     }
                     if any_committed {
                         topology_gen = topology_gen.wrapping_add(1);
+                        l2_rt.sync_after_parent_commits(
+                            &cfg,
+                            &policies,
+                            &sbfd_committed_pidxs,
+                            &identity_rt,
+                            base_lsa_caps,
+                            &programmer,
+                            l2_mc_enabled,
+                            l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                        );
                     }
                     sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                 }
@@ -2415,6 +2495,19 @@ pub(crate) fn run_agent(
                         handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
                     }
                     if events_gen != prev_ev_gen {
+                        if l2_rt.is_authorized() {
+                            let all_pidxs: Vec<usize> = (0..policies.len()).collect();
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &all_pidxs,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                            );
+                        }
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
                     handle_fast_delay_triggers(
@@ -2428,7 +2521,7 @@ pub(crate) fn run_agent(
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
-                        &mut lsa_limiter, &mut orig_counters,
+                        &mut lsa_limiter, &mut orig_counters, l2_mc_enabled,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
@@ -2532,11 +2625,21 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
-                            let _ = apply_failovers_batch_2pc(
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_silent_probe_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &committed,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                             );
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
@@ -2826,6 +2929,7 @@ pub(crate) fn run_agent(
                             Vec::new()
                         };
                         let mut deferred_logs: Vec<(String, String, String, String, TeEvent)> = Vec::new();
+                        let mut batch_committed_pidxs: Vec<usize> = Vec::new();
                         for (vi, &si) in verify_indices.iter().enumerate() {
                             let s = &staged[si];
                             if verify_res.get(vi).is_some_and(Result::is_ok) {
@@ -2842,6 +2946,7 @@ pub(crate) fn run_agent(
                                 p.refresh_using_backup();
                                 p.frozen = false;
                                 p.in_sync = true;
+                                batch_committed_pidxs.push(s.pidx);
                                 if s.reason != "initial" {
                                     p.runtime_switches += 1;
                                 }
@@ -2864,6 +2969,18 @@ pub(crate) fn run_agent(
                                 verify_errors += 1;
                                 policies[s.pidx].in_sync = false;
                             }
+                        }
+                        if !batch_committed_pidxs.is_empty() {
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &batch_committed_pidxs,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                            );
                         }
                         for (pname, bkind, reason, summary, ev) in deferred_logs {
                             eprintln!("POLICY '{pname}' ({bkind}) [{reason}]: {summary}");
@@ -2983,6 +3100,19 @@ pub(crate) fn run_agent(
                         handle_rx_frame(fp, ft, d, rn, &mut rctx).await;
                     }
                     if events_gen != prev_ev_gen {
+                        if l2_rt.is_authorized() {
+                            let all_pidxs: Vec<usize> = (0..policies.len()).collect();
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &all_pidxs,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                            );
+                        }
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
                     handle_fast_delay_triggers(
@@ -2996,7 +3126,7 @@ pub(crate) fn run_agent(
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
-                        &mut lsa_limiter, &mut orig_counters,
+                        &mut lsa_limiter, &mut orig_counters, l2_mc_enabled,
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
@@ -3065,11 +3195,21 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
-                            let _ = apply_failovers_batch_2pc(
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &committed,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                             );
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
@@ -3156,11 +3296,21 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down);
-                            let _ = apply_failovers_batch_2pc(
+                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
+                            );
+                            l2_rt.sync_after_parent_commits(
+                                &cfg,
+                                &policies,
+                                &committed,
+                                &identity_rt,
+                                base_lsa_caps,
+                                &programmer,
+                                l2_mc_enabled,
+                                l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                             );
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
@@ -3355,10 +3505,11 @@ pub(crate) fn run_agent(
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
                             let key = (adj.peer_id, tx_cfg.id);
-                            // Opus re-audit P1: never run DF MTU binary search on a down/silent
-                            // transport, or prolonged outages shrink high_mtu down to 1280 B.
+                            // Opus re-audit P1 + PR 10 live-kernel catch: never run DF MTU binary
+                            // search on a down/silent or not-yet-heard-from transport, or startup
+                            // boot-order misses shrink high_mtu below configured_mtu for minutes.
                             if down_tx_ifaces.contains(&key)
-                                || incoming.get(&key).is_some_and(|s| s.link_down)
+                                || incoming.get(&key).is_none_or(|s| s.link_down)
                             {
                                 continue;
                             }
@@ -3412,17 +3563,20 @@ pub(crate) fn run_agent(
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
                     }
-                    if startup_ticks <= 12 && startup_ticks.is_multiple_of(2) {
+                    if startup_ticks <= 16 && startup_ticks.is_multiple_of(2) {
                         for adj in &cfg.probe.adjacencies {
                             for tx_cfg in adj.resolved_transports() {
                                 let key = (adj.peer_id, tx_cfg.id);
                                 if down_tx_ifaces.contains(&key)
-                                    || incoming.get(&key).is_some_and(|s| s.link_down)
+                                    || incoming.get(&key).is_none_or(|s| s.link_down)
                                 {
                                     continue;
                                 }
                                 let st = mtu_states.get_mut(&key).unwrap();
-                                if !st.verified {
+                                if !st.verified
+                                    || (st.effective_mtu < st.configured_mtu
+                                        && st.consecutive_misses == 0)
+                                {
                                     if let Some(sent) = run_mtu_probe_for_transport_counted_with(
                                         &adj_sockets[&key],
                                         cfg.probe.node_id,
@@ -3951,6 +4105,7 @@ pub(crate) fn run_agent(
                             veer_common::CAP16_MULTI_CONTAINER,
                         );
                     backend_ctx.max_usid_containers = if mc_enabled_now { 2 } else { 1 };
+                    l2_mc_enabled = mc_enabled_now;
                     let use_flex_spt_dag = identity_rt.all_nodes_support_caps16(
                         &live_nodes,
                         base_lsa_caps,
@@ -5169,6 +5324,30 @@ pub(crate) fn run_agent(
                     } else {
                         None
                     };
+                    l2_rt.set_dropped_max_frame_total(
+                        l2_stats.map(|s| s.dropped_max_frame).unwrap_or(0),
+                    );
+                    if l2_rt.is_authorized() {
+                        let need_dx2_sync = !l2_rt.local_dx2_verified() || kernel_snapshot.is_some();
+                        if need_dx2_sync {
+                            let ok = sync_local_dx2_routes(&mut programmer, &cfg).is_ok();
+                            l2_rt.set_local_dx2_verified(ok);
+                            identity_rt.set_local_end_dx2_ready(ok);
+                        }
+                        refresh_l2_pw_map_handle(l2_pin_dir, &mut l2_pw_map, &mut l2_pw_map_ino);
+                        l2_rt.sync_services(
+                            &cfg,
+                            &policies,
+                            &last_flex_snaps,
+                            &flex_min_mtu_by_algo,
+                            l2_mc_enabled,
+                            |eg| identity_rt.node_supports_caps16(eg, base_lsa_caps, veer_common::CAP16_END_DX2),
+                            |name| programmer.ifindex(name).ok(),
+                            l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                            None,
+                            kernel_snapshot.is_some(),
+                        );
+                    }
                     let (plan_snap, l2_services_status) = if effective_mode == ExecutionMode::Simulate {
                         let kv4 = kernel_snapshot.unwrap_or_default();
                         let mut kv6_by_algo = BTreeMap::new();
@@ -5230,6 +5409,8 @@ pub(crate) fn run_agent(
                         );
                         let l2_status = if cfg.l2_services.is_empty() {
                             Vec::new()
+                        } else if l2_rt.is_authorized() {
+                            l2_rt.status_snapshots(&cfg)
                         } else {
                             build_non_simulate_l2_status(
                                 effective_mode,
@@ -5370,6 +5551,7 @@ pub(crate) fn run_agent(
                         sbfd_reply_first_leg_backup: sbfd_leg_backup,
                         sbfd_late_arm_failovers_total: sbfd_late_arm_total,
                         pqk: pqk_rt.metrics(),
+                        l2: l2_rt.metrics(),
                     };
                     if cached_events_arc.0 != events_gen {
                         let ev_vec: Vec<TeEvent> = events.iter().cloned().collect();
@@ -5510,6 +5692,41 @@ fn sync_route_mtu_below_v6_min(
         }
     } else {
         p.route_mtu_below_v6_min = false;
+    }
+}
+
+fn refresh_l2_pw_map_handle(
+    pin_dir: &str,
+    slot: &mut Option<veer_ebpf::L2PwMap>,
+    last_ino: &mut u64,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let p = std::path::Path::new(pin_dir).join("te_l2_pw_map");
+        let ino = std::fs::metadata(&p).map(|m| m.ino()).unwrap_or(0);
+        if ino == 0 {
+            *slot = None;
+            *last_ino = 0;
+            return;
+        }
+        if slot.is_none() || ino != *last_ino {
+            match veer_ebpf::L2PwMap::open_checked(pin_dir, false) {
+                Ok(m) => {
+                    *slot = Some(m);
+                    *last_ino = ino;
+                }
+                Err(e) => {
+                    *slot = None;
+                    *last_ino = 0;
+                    eprintln!("WARN L2 te_l2_pw_map open_checked({pin_dir}) failed: {e}");
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pin_dir, slot, last_ino);
     }
 }
 

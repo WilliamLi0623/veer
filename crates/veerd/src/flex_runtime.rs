@@ -127,7 +127,7 @@ pub(crate) struct FlexAlgoRuntime {
 
 impl FlexAlgoRuntime {
     pub(crate) fn new(cfg: &AgentConfig) -> Self {
-        let ttl_s = cfg.probe.lsa_ttl_s.max(30);
+        let ttl_s = cfg.probe.lsa_ttl_s.max(EDGE_ATTR_REFRESH_S * 3);
         let caps = veer_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
         let evict_s = cfg.probe.flood_evict_after_s;
         let max_attr_ms = EDGE_ATTR_REFRESH_S * 1000;

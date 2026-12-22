@@ -409,6 +409,8 @@ pub struct AgentExtraCounters {
     pub gauge_scoped_freeze_policies: u64,
     /// H20: Cumulative committed installs bridged by confirm-set hysteresis (`v0.7.0` PR 8, 1 series).
     pub cspf_confirm_set_installs_total: u64,
+    /// Wave 4 PR 10: Route C L2 E-Line constant-cardinality telemetry (7 series total).
+    pub l2: crate::l2_runtime::L2MetricsCounters,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1311,6 +1313,15 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     let _ = writeln!(out, "# HELP te_cspf_self_load_compensated_edges Local outgoing edges clamped for self-load compensation (u >= 0.7) during re-optimization.\n# TYPE te_cspf_self_load_compensated_edges gauge\nte_cspf_self_load_compensated_edges {}", extra.cspf_self_load_compensated_edges);
     let _ = writeln!(out, "# HELP te_gauge_scoped_freeze_policies Policies currently frozen by a scoped negative-cycle node set.\n# TYPE te_gauge_scoped_freeze_policies gauge\nte_gauge_scoped_freeze_policies {}", extra.gauge_scoped_freeze_policies);
     let _ = writeln!(out, "# HELP te_cspf_confirm_set_installs_total Committed installs bridged by confirm-set hysteresis across alternating better candidates.\n# TYPE te_cspf_confirm_set_installs_total counter\nte_cspf_confirm_set_installs_total {}", extra.cspf_confirm_set_installs_total);
+    let _ = writeln!(out, "# HELP te_l2_pw_state Count of configured Route C L2 E-Line pseudowires by operational state.\n# TYPE te_l2_pw_state gauge");
+    let _ = writeln!(out, "te_l2_pw_state{{state=\"up\"}} {}", extra.l2.state_up);
+    let _ = writeln!(out, "te_l2_pw_state{{state=\"degraded\"}} {}", extra.l2.state_degraded);
+    let _ = writeln!(out, "te_l2_pw_state{{state=\"down\"}} {}", extra.l2.state_down);
+    let _ = writeln!(out, "# HELP te_l2_pw_installs_total Route C L2 E-Line follower 2PC map update outcomes.\n# TYPE te_l2_pw_installs_total counter");
+    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"ok\"}} {}", extra.l2.installs_ok);
+    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"verify_fail\"}} {}", extra.l2.installs_verify_fail);
+    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"reverted\"}} {}", extra.l2.installs_reverted);
+    let _ = writeln!(out, "# HELP te_l2_pw_dropped_max_frame_total Customer Ethernet frames dropped in te_l2_pw because frame length exceeded max_frame.\n# TYPE te_l2_pw_dropped_max_frame_total counter\nte_l2_pw_dropped_max_frame_total {}", extra.l2.dropped_max_frame_total);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));

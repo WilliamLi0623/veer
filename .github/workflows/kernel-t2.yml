@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         # `functional` and `pq` are split in two because the slowest shard sets the length of the run.
-        suite: [functional-core, functional-failover, pq-1-7, pq-8-9, ab-smoke, ab-restore]
+        suite: [functional-core, functional-failover, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore]
     steps:
       - uses: actions/checkout@v4
 
@@ -65,6 +65,13 @@ jobs:
       - name: Install networking test dependencies
         run: |
           bash ./scripts/ci/apt-install.sh iproute2 iputils-ping nftables wireguard-tools ethtool babeld
+
+      - name: Install eBPF tools for L2 E-Line suite
+        if: matrix.suite == 'l2-eline'
+        run: |
+          bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
+          sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          make -C ebpf te_l2_pw.bpf.o
 
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-')) && '--fault-inject' || '' }}
@@ -125,6 +132,16 @@ jobs:
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
                bash ./scripts/test-sbfd-bidir-cut-netns.sh
+
+      - name: Run Route C L2 E-Line suite (Hosted Latest)
+        if: matrix.suite == 'l2-eline'
+        run: |
+          set -euo pipefail
+          echo "=== [T2-13] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback) ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
+               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+               BPF_DIR="$PWD/ebpf" \
+               bash ./scripts/test-l2-eline-netns.sh
 
       - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
         if: startsWith(matrix.suite, 'pq-')
@@ -241,7 +258,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional-core, functional-failover, pq-1-7, pq-8-9, scale]
+        suite: [functional-core, functional-failover, l2-eline, pq-1-7, pq-8-9, scale]
     steps:
       - uses: actions/checkout@v4
 
@@ -257,7 +274,14 @@ jobs:
         run: |
           bash ./scripts/ci/apt-install.sh \
             virtme-ng virtiofsd qemu-system-x86 kmod zstd cpio \
-            iproute2 iputils-ping nftables wireguard-tools
+            iproute2 iputils-ping nftables wireguard-tools ethtool
+
+      - name: Install eBPF tools for Linux 6.12 L2 E-Line suite
+        if: matrix.suite == 'l2-eline'
+        run: |
+          bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
+          sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
+          make -C ebpf te_l2_pw.bpf.o
 
       - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
@@ -348,7 +372,7 @@ jobs:
             6.12.*) ;;
             *) echo "ERROR: expected Linux 6.12.y guest kernel, got $(uname -r)" >&2; exit 1 ;;
           esac
-          for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq; do
+          for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq 8021q; do
             modprobe "$m" 2>/dev/null || true
           done
           mkdir -p /run/netns
@@ -402,6 +426,13 @@ jobs:
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
+            ;;
+          l2-eline)
+            echo "=== [6.12 T2-12] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback) ==="
+            VEERD_BIN="$PWD/target/ci-fast/veerd" \
+              VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+              BPF_DIR="$PWD/ebpf" \
+              bash ./scripts/test-l2-eline-netns.sh
             ;;
           pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="

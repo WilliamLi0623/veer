@@ -4,6 +4,7 @@ mod compute;
 mod dataplane_sync;
 mod flex_runtime;
 mod identity_rt;
+mod l2_runtime;
 mod netns_io;
 mod planner;
 mod policy_guard;
