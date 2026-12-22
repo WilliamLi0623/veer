@@ -74,6 +74,13 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== T2 Route C L2 E-Line Suite (kernel $(uname -r)) ==="
+for m in vrf dummy veth 8021q sch_netem nf_tables; do
+  modprobe "$m" 2>/dev/null || true
+done
+if ! mountpoint -q /sys/fs/bpf; then
+  echo "ERROR: /sys/fs/bpf is not mounted as bpffs (run: mount -t bpf bpf /sys/fs/bpf)" >&2
+  exit 1
+fi
 snapshot_root_netns "${WORK_DIR}/root-before.txt"
 
 # 1. Create isolated namespaces: PE1(1), P2..P6(2..6), PE2(7), CE1, CE2

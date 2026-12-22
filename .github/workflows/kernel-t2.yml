@@ -138,6 +138,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== [T2-13] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback) ==="
+          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+          bpftool --version
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                BPF_DIR="$PWD/ebpf" \
@@ -375,7 +377,8 @@ jobs:
           for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq 8021q; do
             modprobe "$m" 2>/dev/null || true
           done
-          mkdir -p /run/netns
+          mkdir -p /run/netns /sys/fs/bpf
+          mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
           set +e
           ./target/ci-fast/veerctl doctor --json > /tmp/doctor-612.json
           doc_rc=$?
