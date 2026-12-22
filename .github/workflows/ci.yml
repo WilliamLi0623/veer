@@ -81,6 +81,7 @@ jobs:
         with:
           key: rust-test
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run unit tests
         run: |
@@ -106,8 +107,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: rust-clock-harness
+          # Saved by kernel-t2.yml (t2-hosted-latest, functional) on main.
+          shared-key: host-ci-fast
           cache-all-crates: true
+          save-if: false
 
       - name: Run synthetic clock & gauge harness
         run: cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert
@@ -128,6 +131,7 @@ jobs:
         with:
           key: musl-x86_64
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build static musl binaries (x86_64)
         run: |
@@ -160,10 +164,6 @@ jobs:
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
-          # Gate W5 P2-21 + W5 #7: enforce release-profile N=1000 Flex (<= 50 ms), adversarial ring/grid repair (<= 50 ms), and Ed25519 verify CPU (<= 2%).
-          cargo test --release --locked -p veer-cspf spt_dag_n1000 -- --nocapture
-          cargo test --release --locked -p veer-cspf spt_dag_adversarial_ring_grid_repair_latency -- --nocapture
-          cargo test --release --locked -p veerd identity_verify_100_per_sec_cpu_budget -- --nocapture
 
       - name: Upload x86_64 release-bloat per-crate size report
         if: always() && success()
@@ -255,6 +255,30 @@ jobs:
             bloat-report/bloat-summary.json
           retention-days: 14
 
+  rust-release-gates:
+    name: Release CPU & Latency Gates
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-gates
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run release-profile latency & CPU budget tests
+        run: |
+          set -euo pipefail
+          # Gate W5 P2-21 + W5 #7: enforce release-profile N=1000 Flex (<= 50 ms), adversarial ring/grid repair (<= 50 ms), and Ed25519 verify CPU (<= 2%).
+          cargo test --release --locked -p veer-cspf --lib spt_dag_n1000 -- --nocapture
+          cargo test --release --locked -p veer-cspf --lib spt_dag_adversarial_ring_grid_repair_latency -- --nocapture
+          cargo test --release --locked -p veerd --bin veerd identity_verify_100_per_sec_cpu_budget -- --nocapture
+
   rust-musl-aarch64:
     name: Static Musl (aarch64)
     needs: [changes]
@@ -269,22 +293,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: musl-aarch64-${{ github.event_name == 'pull_request' && 'pr' || 'release' }}
+          key: musl-aarch64
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build static musl binaries (aarch64)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" && "${GITHUB_HEAD_REF:-}" != release/* ]]; then
-            profile_args=(--profile ci-fast)
-            out_dir="target/aarch64-unknown-linux-musl/ci-fast"
-          else
-            profile_args=(--release)
-            out_dir="target/aarch64-unknown-linux-musl/release"
-          fi
-          cargo build "${profile_args[@]}" --locked --target aarch64-unknown-linux-musl \
+          out_dir="target/aarch64-unknown-linux-musl/release"
+          cargo build --release --locked --target aarch64-unknown-linux-musl \
             -p veerd -p veerctl
           for b in veerd veerctl; do
             f="${out_dir}/${b}"
@@ -299,22 +316,20 @@ jobs:
             sz="$(stat -c%s "$f")"
             echo "SIZE_AARCH64 ${b}=${sz} bytes"
           done
-          if [[ "$EVENT_NAME" != "pull_request" || "${GITHUB_HEAD_REF:-}" == release/* ]]; then
-            veerd_a64="$(stat -c%s "${out_dir}/veerd")"
-            veerctl_a64="$(stat -c%s "${out_dir}/veerctl")"
-            test "$veerd_a64" -le 3670016
-            test "$veerctl_a64" -le 2621440
-            if [[ "$veerd_a64" -gt 3303014 ]]; then
-              echo "::warning::veerd aarch64 (${veerd_a64} B) crossed 90% trend alarm (3,303,014 B / 3.50 MiB gate)"
-            fi
-            if [[ "$veerctl_a64" -gt 2359296 ]]; then
-              echo "::warning::veerctl aarch64 (${veerctl_a64} B) crossed 90% trend alarm (2,359,296 B / 2.50 MiB gate)"
-            fi
+          veerd_a64="$(stat -c%s "${out_dir}/veerd")"
+          veerctl_a64="$(stat -c%s "${out_dir}/veerctl")"
+          test "$veerd_a64" -le 3670016
+          test "$veerctl_a64" -le 2621440
+          if [[ "$veerd_a64" -gt 3303014 ]]; then
+            echo "::warning::veerd aarch64 (${veerd_a64} B) crossed 90% trend alarm (3,303,014 B / 3.50 MiB gate)"
+          fi
+          if [[ "$veerctl_a64" -gt 2359296 ]]; then
+            echo "::warning::veerctl aarch64 (${veerctl_a64} B) crossed 90% trend alarm (2,359,296 B / 2.50 MiB gate)"
           fi
 
   rust-check:
     name: Rust Test, Clippy & Static Musl
-    needs: [changes, rust-test, rust-clock-harness, rust-musl-x86_64, rust-musl-aarch64]
+    needs: [changes, rust-test, rust-clock-harness, rust-release-gates, rust-musl-x86_64, rust-musl-aarch64]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -324,11 +339,12 @@ jobs:
           RUST_CHANGED: ${{ needs.changes.outputs.rust }}
           TEST_RESULT: ${{ needs.rust-test.result }}
           HARNESS_RESULT: ${{ needs.rust-clock-harness.result }}
+          GATES_RESULT: ${{ needs.rust-release-gates.result }}
           X86_RESULT: ${{ needs.rust-musl-x86_64.result }}
           ARM_RESULT: ${{ needs.rust-musl-aarch64.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES_RESULT rust=$RUST_CHANGED test=$TEST_RESULT harness=$HARNESS_RESULT x86_64=$X86_RESULT aarch64=$ARM_RESULT"
+          echo "changes=$CHANGES_RESULT rust=$RUST_CHANGED test=$TEST_RESULT harness=$HARNESS_RESULT gates=$GATES_RESULT x86_64=$X86_RESULT aarch64=$ARM_RESULT"
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "ERROR: changes job did not succeed ($CHANGES_RESULT)" >&2
             exit 1
@@ -337,7 +353,7 @@ jobs:
             echo "Docs/site-only PR: skipping heavy Rust compilation."
             exit 0
           fi
-          if [[ "$TEST_RESULT" != "success" || "$HARNESS_RESULT" != "success" || "$X86_RESULT" != "success" || "$ARM_RESULT" != "success" ]]; then
+          if [[ "$TEST_RESULT" != "success" || "$HARNESS_RESULT" != "success" || "$GATES_RESULT" != "success" || "$X86_RESULT" != "success" || "$ARM_RESULT" != "success" ]]; then
             echo "ERROR: one or more Rust CI jobs failed" >&2
             exit 1
           fi
@@ -487,8 +503,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: kernel-t1
+          # Saved by kernel-t2.yml (t2-hosted-latest, functional) on main.
+          shared-key: host-ci-fast
           cache-all-crates: true
+          save-if: false
 
       - name: Install eBPF & bpftool dependencies
         run: |
