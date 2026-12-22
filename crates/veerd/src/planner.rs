@@ -6,7 +6,7 @@
 //! desired state against read-only kernel dumps (`dump_managed_v4_routes` / `dump_v6_routes`)
 //! to expose `missing` / `extra` / `mismatch` / `in_sync` / `planned_switches` via `/v1/plan`.
 
-use crate::compute::{eval_path_excursion_ms, eval_path_in_graph, PolicyRuntime};
+use crate::compute::{eval_path_excursion_ms, PolicyRuntime};
 use crate::dataplane_sync::compile_policy_route;
 use crate::flex_runtime::{compute_stale_v6_keys, FlexDataplanePlan};
 use crate::transport_runtime::{
@@ -179,6 +179,11 @@ impl ShadowPlanner {
             .and_then(|p| p.sm.active.as_ref().map(|a| a.hops.clone()))
     }
 
+    pub(crate) fn total_confirm_set_installs(&self) -> u64 {
+        self.policies.iter().map(|p| p.sm.confirm_set_installs).sum()
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_policy(
         &mut self,
@@ -194,14 +199,70 @@ impl ShadowPlanner {
         degraded: bool,
         nf_frozen: bool,
     ) {
+        self.step_policy_scoped(
+            pidx,
+            cfg,
+            backend_ctx,
+            mono_s,
+            stats_tick_gen,
+            graph,
+            graph,
+            sol,
+            all_down,
+            cand,
+            degraded,
+            nf_frozen,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_policy_scoped(
+        &mut self,
+        pidx: usize,
+        cfg: &AgentConfig,
+        backend_ctx: &BackendContext,
+        mono_s: u64,
+        stats_tick_gen: u64,
+        graph: &TopologyGraph,
+        reopt_graph: &TopologyGraph,
+        sol: Option<&GaugeSolution>,
+        all_down: &BTreeSet<NodeId>,
+        cand: Option<AbstractPath>,
+        degraded: bool,
+        nf_frozen: bool,
+        extra_confirm_jitter: u32,
+    ) {
         let Some(sp) = self.policies.get_mut(pidx) else {
             return;
         };
         sp.degraded = degraded;
         let req_mtu = crate::compute::required_underlay_mtu_for_policy(&sp.rule, cfg.default_backend);
+        let cap_pen = veer_cspf::SoftCapPenalty::from_options(
+            sp.rule.min_capacity_mbps,
+            sp.rule.low_capacity_penalty_ms,
+        );
         let (cur_valid, cur_cost, cur_bw) = match &sp.sm.active {
-            Some(cur) => match eval_path_in_graph(cur, graph, all_down, sp.rule.use_residual_bw, req_mtu) {
-                Some((c, bw)) => (true, Some(c), Some(bw)),
+            Some(cur) => match crate::compute::eval_path_in_graph_pen(
+                cur,
+                graph,
+                all_down,
+                sp.rule.use_residual_bw,
+                req_mtu,
+                cap_pen,
+            ) {
+                Some((base_c, base_bw)) => {
+                    let (c, bw) = crate::compute::eval_path_in_graph_pen(
+                        cur,
+                        reopt_graph,
+                        all_down,
+                        sp.rule.use_residual_bw,
+                        req_mtu,
+                        cap_pen,
+                    )
+                    .unwrap_or((base_c, base_bw));
+                    (true, Some(c), Some(bw))
+                }
                 None => (false, None, None),
             },
             None => (true, None, None),
@@ -212,16 +273,22 @@ impl ShadowPlanner {
             .as_ref()
             .and_then(|cur| eval_path_excursion_ms(cur, sol));
         let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !all_down.contains(&c.hops[1]));
-        match sp.sm.propose_with_excursion(
+        let neg_frozen = crate::compute::is_policy_neg_frozen(
+            sol,
+            graph.negative_cycle,
+            sp.sm.active.as_ref().map(|a| a.hops.as_slice()),
+        );
+        match sp.sm.propose_with_options(
             mono_s,
             sp.rule.objective,
             safe_cand,
             cur_valid,
             cur_cost,
             cur_bw,
-            graph.negative_cycle || nf_frozen,
+            neg_frozen || nf_frozen,
             cur_exc_ms,
             Some(stats_tick_gen),
+            extra_confirm_jitter,
         ) {
             Proposal::Install {
                 path: chosen,

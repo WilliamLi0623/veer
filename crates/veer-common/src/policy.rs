@@ -139,9 +139,15 @@ pub struct PolicyRule {
     /// Optional per-policy backend override.
     #[serde(default)]
     pub backend: Option<DataplaneKind>,
-    /// Minimum capacity threshold (Mbps) for Color 20 pruning (soft fallback if unreachable).
+    /// Minimum capacity threshold (Mbps) for Color 20 pruning (soft fallback if unreachable),
+    /// and capacity threshold for H21 `low_capacity_penalty_ms` on Color 10/30.
     #[serde(default)]
     pub min_capacity_mbps: Option<f64>,
+    /// Optional headend-local soft latency penalty (ms, finite > 0.0; requires `min_capacity_mbps > 0.0`)
+    /// added in Color 10 (`MinLatency`) and Color 30 (`DisjointPair`) to edges with
+    /// `capacity_mbps < min_capacity_mbps` (`H21`).
+    #[serde(default)]
+    pub low_capacity_penalty_ms: Option<f64>,
     /// Maximum allowed one-way loss ratio (e.g., 0.02 = 2%) for Color 10/20 pruning.
     #[serde(default = "default_max_loss")]
     pub max_loss_ratio: f64,
@@ -728,6 +734,23 @@ impl AgentConfig {
                     ));
                 }
             }
+            if let Some(pen) = p.low_capacity_penalty_ms {
+                if !(pen.is_finite() && pen > 0.0) {
+                    return Err(format!(
+                        "policy '{}' low_capacity_penalty_ms {} must be finite and > 0.0",
+                        p.name, pen
+                    ));
+                }
+                let has_min_cap = p
+                    .min_capacity_mbps
+                    .is_some_and(|c| c.is_finite() && c > 0.0);
+                if !has_min_cap {
+                    return Err(format!(
+                        "policy '{}' low_capacity_penalty_ms requires min_capacity_mbps > 0.0",
+                        p.name
+                    ));
+                }
+            }
             if flex_tables_seen.contains(&p.table_id) {
                 return Err(format!(
                     "policy '{}' table_id {} conflicts with flex_algo table_id",
@@ -1248,5 +1271,55 @@ underlay = "ipv6"
             base.replace("fd7e:7e01:212::2", "fe80::2")
         );
         assert!(AgentConfig::from_toml_str(&flex_ll).is_err());
+    }
+
+    #[test]
+    fn v06_configs_without_penalty_unchanged() {
+        let v06 = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+probe_port = 52010
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 1000.0
+
+[[policies]]
+name = "to-n2-c10"
+endpoint = 2
+color = 10
+objective = "min-latency"
+dst_prefix = "10.97.2.0/24"
+table_id = 1010
+"#;
+        let cfg = AgentConfig::from_toml_str(v06).expect("v0.6 config must remain valid");
+        assert_eq!(cfg.policies[0].low_capacity_penalty_ms, None);
+
+        // Valid H21 config with both min_capacity_mbps > 0 and low_capacity_penalty_ms > 0.
+        let valid_h21 = format!(
+            "{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = 50.0\n"
+        );
+        let cfg_h21 = AgentConfig::from_toml_str(&valid_h21).expect("valid H21 config");
+        assert_eq!(cfg_h21.policies[0].low_capacity_penalty_ms, Some(50.0));
+
+        // Penalty without min_capacity_mbps must fail validation.
+        let missing_cap = format!("{v06}low_capacity_penalty_ms = 50.0\n");
+        assert!(AgentConfig::from_toml_str(&missing_cap).is_err());
+
+        // Non-positive or non-finite penalty must fail validation.
+        let zero_pen = format!("{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = 0.0\n");
+        assert!(AgentConfig::from_toml_str(&zero_pen).is_err());
+        let neg_pen = format!("{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = -5.0\n");
+        assert!(AgentConfig::from_toml_str(&neg_pen).is_err());
     }
 }

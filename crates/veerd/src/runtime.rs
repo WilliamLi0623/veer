@@ -5,9 +5,10 @@ use crate::api::{
     OriginationCounters, PolicyPathSnapshot, RelayCounters, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
-    classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph, run_compute_job, ComputeReq,
-    ComputeResp, LsaChangeClass, PolicyRuntime, SbfdFailoverNotice, SbfdPolicyBackupPlan,
-    SbfdSessionHandle, SbfdSessionPlan, UrgentLsaDamp,
+    build_reopt_cspf_graph, classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph_pen,
+    is_policy_neg_frozen, run_compute_job, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
+    SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, UrgentLsaDamp,
+    SELF_LOAD_UTIL_JITTER_THR,
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
@@ -54,8 +55,9 @@ use veer_common::{
     LSA_FLAG_MTU_VERIFIED,
 };
 use veer_cspf::{
-    solve_color10_cached_mtu, solve_color20_cached_mtu, solve_color30_cached_mtu, AntiFlapConfig,
-    AntiFlapState, Proposal, SingleSourceCache, TopologyGraph,
+    confirm_jitter_bit, solve_color10_cached_mtu, solve_color10_cached_mtu_pen,
+    solve_color20_cached_mtu, solve_color30_cached_mtu_pen, AntiFlapConfig, AntiFlapState,
+    Proposal, SingleSourceCache, SoftCapPenalty, TopologyGraph,
 };
 use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
@@ -596,6 +598,7 @@ async fn handle_fast_delay_triggers(
                         mh,
                         p.rule.max_loss_ratio,
                         p.rule.min_capacity_mbps,
+                        p.rule.low_capacity_penalty_ms,
                         p.rule.use_residual_bw,
                         req_mtu,
                         active_h,
@@ -628,6 +631,7 @@ async fn handle_fast_delay_triggers(
                 observations: fobs,
                 indep_rtts: frtts,
                 transport_adjustments,
+                local_out_util: BTreeMap::new(),
                 policy_specs,
                 sbfd_pri_failed: pf_v,
                 hyst_abs_ms: cfg.hysteresis_abs_ms,
@@ -1604,6 +1608,11 @@ pub(crate) fn run_agent(
             }
         }
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
+        let mut tx_rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
+        let mut prev_ebpf_oif_bytes: BTreeMap<String, (u64, i64)> = BTreeMap::new();
+        let mut ebpf_oif_tx_mbps: BTreeMap<String, f64> = BTreeMap::new();
+        let mut last_local_out_util: BTreeMap<NodeId, f64> = BTreeMap::new();
+        let mut last_self_load_compensated_edges: u64 = 0;
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
         let flood_caps = veer_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
         let mut lsa_db = LsaDb::with_limits(
@@ -2453,7 +2462,12 @@ pub(crate) fn run_agent(
                         if sol.negative_cycle_raw_detected { counters.cycle_inconsistencies_raw += 1; }
                     }
                     last_graph = resp.graph;
+                    let last_reopt_graph = resp.reopt_graph;
+                    last_self_load_compensated_edges = resp.self_load_compensated_edges as u64;
                     last_solution = resp.solution;
+                    let any_first_hop_busy = last_local_out_util
+                        .values()
+                        .any(|&u| u >= SELF_LOAD_UTIL_JITTER_THR);
                     let now_resp_ns = mono_raw_ns();
                     let long_silent_thr_ns = probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
                     let hard_down_resp = crate::compute::collect_hard_down_peers(
@@ -2488,10 +2502,26 @@ pub(crate) fn run_agent(
                             if policies[pidx].rule.objective == ObjectiveKind::FlexAlgo {
                                 continue;
                             }
-                            shadow_planner.step_policy(
-                                pidx, &cfg, &backend_ctx, mono_s, resp.stats_tick_gen,
-                                &last_graph, last_solution.as_ref(), &effective_down, cand, degraded,
+                            let jitter_bit = confirm_jitter_bit(
+                                cfg.probe.node_id,
+                                pidx,
+                                resp.stats_tick_gen,
+                                any_first_hop_busy,
+                            );
+                            shadow_planner.step_policy_scoped(
+                                pidx,
+                                &cfg,
+                                &backend_ctx,
+                                mono_s,
+                                resp.stats_tick_gen,
+                                &last_graph,
+                                &last_reopt_graph,
+                                last_solution.as_ref(),
+                                &effective_down,
+                                cand,
+                                degraded,
                                 nf_frozen || resp.local_uplink_congested,
+                                jitter_bit,
                             );
                         }
                         continue;
@@ -2568,20 +2598,47 @@ pub(crate) fn run_agent(
                             &mut events,
                             &mut events_gen,
                         );
+                        let cap_pen = SoftCapPenalty::from_options(
+                            p.rule.min_capacity_mbps,
+                            p.rule.low_capacity_penalty_ms,
+                        );
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &last_graph, &effective_down, p.rule.use_residual_bw, req_mtu) {
-                                Some((c, bw)) => (true, Some(c), Some(bw)),
+                            Some(cur) => match eval_path_in_graph_pen(cur, &last_graph, &effective_down, p.rule.use_residual_bw, req_mtu, cap_pen) {
+                                Some((base_c, base_bw)) => {
+                                    let (c, bw) = eval_path_in_graph_pen(
+                                        cur,
+                                        &last_reopt_graph,
+                                        &effective_down,
+                                        p.rule.use_residual_bw,
+                                        req_mtu,
+                                        cap_pen,
+                                    )
+                                    .unwrap_or((base_c, base_bw));
+                                    (true, Some(c), Some(bw))
+                                }
                                 None => (false, None, None),
                             },
                             None => (true, None, None),
                         };
                         let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_ref()));
                         let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !effective_down.contains(&c.hops[1]));
-                        match p.sm.propose_with_excursion(
+                        let neg_frozen = is_policy_neg_frozen(
+                            last_solution.as_ref(),
+                            last_graph.negative_cycle,
+                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                        );
+                        let jitter_bit = confirm_jitter_bit(
+                            cfg.probe.node_id,
+                            pidx,
+                            resp.stats_tick_gen,
+                            any_first_hop_busy,
+                        );
+                        match p.sm.propose_with_options(
                             mono_s, p.rule.objective, safe_cand, cur_valid, cur_cost, cur_bw,
-                            last_graph.negative_cycle || nf_frozen || resp.local_uplink_congested,
+                            neg_frozen || nf_frozen || resp.local_uplink_congested,
                             cur_exc_ms,
                             Some(resp.stats_tick_gen),
+                            jitter_bit,
                         ) {
                             Proposal::Install { path: chosen, reason, is_failover, live_old_cost_ms } => {
                                 if nf_frozen {
@@ -3255,15 +3312,39 @@ pub(crate) fn run_agent(
                     async_nl_stats.trigger();
                     let rate_ts_ns = if stats_ts_ns > 0 { stats_ts_ns } else { now_ns };
                     let mut iface_rx_mbps = BTreeMap::new();
+                    let mut iface_tx_mbps = BTreeMap::new();
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
-                            if let Some(&(rx_b, _)) = link_bytes.get(&tx_cfg.iface) {
+                            if let Some(&(rx_b, tx_b)) = link_bytes.get(&tx_cfg.iface) {
                                 let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(rx_b, rate_ts_ns);
-                                iface_rx_mbps.insert(tx_cfg.iface, r);
+                                let t = tx_rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(tx_b, rate_ts_ns);
+                                iface_rx_mbps.insert(tx_cfg.iface.clone(), r);
+                                iface_tx_mbps.insert(tx_cfg.iface, t);
                             }
                         }
                     }
                     last_iface_rx_mbps = iface_rx_mbps.clone();
+                    // H13: First-hop outgoing utilization `u` from 5 s eBPF OIF buckets 1..=4,
+                    // falling back to `IfaceRateTracker` TX rate when eBPF is absent.
+                    let mut local_out_util_now = BTreeMap::new();
+                    for adj in &cfg.probe.adjacencies {
+                        let cap_mbps = adj.capacity_mbps.max(1.0);
+                        let mut ebpf_present = false;
+                        let mut ebpf_sum = 0.0f64;
+                        let mut nl_sum = 0.0f64;
+                        for tx_cfg in adj.resolved_transports() {
+                            if let Some(&m) = ebpf_oif_tx_mbps.get(&tx_cfg.iface) {
+                                ebpf_present = true;
+                                ebpf_sum += m;
+                            }
+                            if let Some(&m) = iface_tx_mbps.get(&tx_cfg.iface) {
+                                nl_sum += m;
+                            }
+                        }
+                        let mbps = if ebpf_present { ebpf_sum } else { nl_sum };
+                        local_out_util_now.insert(adj.peer_id, (mbps / cap_mbps).max(0.0));
+                    }
+                    last_local_out_util = local_out_util_now;
 
                     let mut local_entries = Vec::new();
                     let mut observations = BTreeMap::new();
@@ -3771,6 +3852,7 @@ pub(crate) fn run_agent(
                                         mh,
                                         p.rule.max_loss_ratio,
                                         p.rule.min_capacity_mbps,
+                                        p.rule.low_capacity_penalty_ms,
                                         p.rule.use_residual_bw,
                                         req_mtu,
                                         active_h,
@@ -3790,6 +3872,7 @@ pub(crate) fn run_agent(
                             observations: obs_for_req,
                             indep_rtts: rtts_for_req,
                             transport_adjustments: transport_adjustments.clone(),
+                            local_out_util: last_local_out_util.clone(),
                             policy_specs,
                             sbfd_pri_failed: sbfd_pri_failed_vec.clone(),
                             hyst_abs_ms: cfg.hysteresis_abs_ms,
@@ -3875,8 +3958,25 @@ pub(crate) fn run_agent(
                     };
 
                     let mut path_snaps = Vec::with_capacity(policies.len());
+                    let (reopt_graph_inline, self_load_comp_inline) = if !offload_active {
+                        build_reopt_cspf_graph(
+                            &graph,
+                            solution.as_ref(),
+                            cfg.probe.node_id,
+                            &last_local_out_util,
+                        )
+                    } else {
+                        (TopologyGraph::new(), 0)
+                    };
+                    if !offload_active {
+                        last_self_load_compensated_edges = self_load_comp_inline as u64;
+                    }
+                    let any_first_hop_busy_inline = last_local_out_util
+                        .values()
+                        .any(|&u| u >= SELF_LOAD_UTIL_JITTER_THR);
                     // Opus W4 P2-20: Build DenseGraph + SingleSourceCache ONCE per tick for inline/Simulate paths.
-                    let mut inline_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
+                    let mut inline_dense_base: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
+                    let mut inline_dense_reopt: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
                     for (pidx, p) in policies.iter_mut().enumerate() {
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let backend = create_backend(kind);
@@ -3924,39 +4024,56 @@ pub(crate) fn run_agent(
                                     }
                                 }
                             } else if !offload_active {
-                                let (dg_sim, cc_sim) = inline_dense
-                                    .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
                                 let req_mtu = crate::compute::required_underlay_mtu_for_policy(
                                     &p.rule,
                                     cfg.default_backend,
                                 );
+                                let cap_pen = SoftCapPenalty::from_options(
+                                    p.rule.min_capacity_mbps,
+                                    p.rule.low_capacity_penalty_ms,
+                                );
+                                let sim_active_hops = shadow_planner.active_hops(pidx);
+                                let failover_emergency = sim_active_hops.as_deref().is_some_and(|h| {
+                                    h.windows(2).any(|w| {
+                                        graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| {
+                                            e.link_down || (req_mtu > 0 && (if e.mtu_verified { e.effective_mtu } else { 1280 }) < req_mtu)
+                                        })
+                                    })
+                                });
+                                let emergency = failover_emergency || sim_active_hops.is_none();
+                                let (sg, (dg_sim, cc_sim)) = if failover_emergency {
+                                    (
+                                        &graph,
+                                        inline_dense_base.get_or_insert_with(|| {
+                                            (graph.to_dense(), SingleSourceCache::new())
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        &reopt_graph_inline,
+                                        inline_dense_reopt.get_or_insert_with(|| {
+                                            (reopt_graph_inline.to_dense(), SingleSourceCache::new())
+                                        }),
+                                    )
+                                };
                                 let (cand, degraded) = match p.rule.objective {
-                                    ObjectiveKind::MinLatency => {
-                                        let emergency = shadow_planner.active_hops(pidx).is_none_or(|h| {
-                                            h.windows(2).any(|w| {
-                                                graph.edges.get(&EdgeKey::new(w[0], w[1])).is_none_or(|e| {
-                                                    e.link_down || (req_mtu > 0 && (if e.mtu_verified { e.effective_mtu } else { 1280 }) < req_mtu)
-                                                })
-                                            })
-                                        });
-                                        match solve_color10_cached_mtu(
-                                            &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
-                                            max_hops, p.rule.max_loss_ratio, emergency, req_mtu,
-                                        ) {
-                                            Some((path, deg)) => (Some(path), deg),
-                                            None => (None, true),
-                                        }
-                                    }
+                                    ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
+                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
+                                        max_hops, p.rule.max_loss_ratio, emergency, req_mtu, cap_pen,
+                                    ) {
+                                        Some((path, deg)) => (Some(path), deg),
+                                        None => (None, true),
+                                    },
                                     ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                                        &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint, max_hops,
+                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint, max_hops,
                                         p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
                                     ) {
                                         Some(w) => (Some(w.path), w.degraded),
                                         None => (None, true),
                                     },
-                                    ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
-                                        &graph, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
-                                        max_hops, p.rule.max_loss_ratio, req_mtu,
+                                    ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
+                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
+                                        max_hops, p.rule.max_loss_ratio, req_mtu, cap_pen,
                                     ) {
                                         Some(pair) => (Some(pair.primary), pair.backup.is_none()),
                                         None => (None, true),
@@ -3968,10 +4085,26 @@ pub(crate) fn run_agent(
                                 } else {
                                     &all_down_now
                                 };
-                                shadow_planner.step_policy(
-                                    pidx, &cfg, &backend_ctx, mono_s, stats_tick_gen,
-                                    &graph, solution.as_ref(), effective_down_now, cand, degraded,
+                                let jitter_bit = confirm_jitter_bit(
+                                    cfg.probe.node_id,
+                                    pidx,
+                                    stats_tick_gen,
+                                    any_first_hop_busy_inline,
+                                );
+                                shadow_planner.step_policy_scoped(
+                                    pidx,
+                                    &cfg,
+                                    &backend_ctx,
+                                    mono_s,
+                                    stats_tick_gen,
+                                    &graph,
+                                    &reopt_graph_inline,
+                                    solution.as_ref(),
+                                    effective_down_now,
+                                    cand,
+                                    degraded,
                                     nf_frozen || local_uplink_congested_now,
+                                    jitter_bit,
                                 );
                             }
                             path_snaps.push(PolicyPathSnapshot {
@@ -4192,38 +4325,68 @@ pub(crate) fn run_agent(
                             &p.rule,
                             cfg.default_backend,
                         );
+                        let cap_pen = SoftCapPenalty::from_options(
+                            p.rule.min_capacity_mbps,
+                            p.rule.low_capacity_penalty_ms,
+                        );
                         let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph(cur, &graph, effective_down_now, p.rule.use_residual_bw, req_mtu) {
-                                Some((c, bw)) => (true, Some(c), Some(bw)),
+                            Some(cur) => match eval_path_in_graph_pen(cur, &graph, effective_down_now, p.rule.use_residual_bw, req_mtu, cap_pen) {
+                                Some((base_c, base_bw)) => {
+                                    let (c, bw) = eval_path_in_graph_pen(
+                                        cur,
+                                        &reopt_graph_inline,
+                                        effective_down_now,
+                                        p.rule.use_residual_bw,
+                                        req_mtu,
+                                        cap_pen,
+                                    )
+                                    .unwrap_or((base_c, base_bw));
+                                    (true, Some(c), Some(bw))
+                                }
                                 None => (false, None, None),
                             },
                             None => (true, None, None),
                         };
 
-                        let (dg_inline, cc_inline) = inline_dense
-                            .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
+                        let failover_emergency = !cur_valid;
+                        let emergency = failover_emergency || p.sm.active.is_none();
+                        let (sg, (dg_inline, cc_inline)) = if failover_emergency {
+                            (
+                                &graph,
+                                inline_dense_base.get_or_insert_with(|| {
+                                    (graph.to_dense(), SingleSourceCache::new())
+                                }),
+                            )
+                        } else {
+                            (
+                                &reopt_graph_inline,
+                                inline_dense_reopt.get_or_insert_with(|| {
+                                    (reopt_graph_inline.to_dense(), SingleSourceCache::new())
+                                }),
+                            )
+                        };
                         let (cand, new_pri_slot, new_backup, degraded) = match p.rule.objective {
-                            ObjectiveKind::MinLatency => match solve_color10_cached_mtu(
-                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
-                                max_hops, p.rule.max_loss_ratio, !cur_valid, req_mtu,
+                            ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
+                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                                max_hops, p.rule.max_loss_ratio, emergency, req_mtu, cap_pen,
                             ) {
                                 Some((path, deg)) => (Some(path), None, None, deg),
                                 None => (None, None, None, true),
                             },
                             ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint, max_hops,
+                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint, max_hops,
                                 p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
                             ) {
                                 Some(w) => (Some(w.path), None, None, w.degraded),
                                 None => (None, None, None, true),
                             },
-                            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu(
-                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
-                                max_hops, p.rule.max_loss_ratio, req_mtu,
+                            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
+                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                                max_hops, p.rule.max_loss_ratio, req_mtu, cap_pen,
                             ) {
                                 Some(pair) => {
-                                    let stable_bk = crate::compute::stabilize_backup_slot_path(
-                                        &graph,
+                                    let stable_bk = crate::compute::stabilize_backup_slot_path_pen(
+                                        sg,
                                         &pair.primary.hops,
                                         p.backup.as_ref().map(|b| b.hops.as_slice()),
                                         pair.backup,
@@ -4233,6 +4396,7 @@ pub(crate) fn run_agent(
                                         p.rule.max_loss_ratio,
                                         cfg.hysteresis_abs_ms,
                                         cfg.hysteresis_rtt_pct,
+                                        cap_pen,
                                     );
                                     let deg = stable_bk.is_none();
                                     let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
@@ -4252,13 +4416,15 @@ pub(crate) fn run_agent(
                             },
                             ObjectiveKind::FlexAlgo => (None, None, None, false),
                         };
-                        let mtu_infeasible_only = req_mtu > 0
-                            && cand.is_none()
-                            && solve_color10_cached_mtu(
-                                &graph, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
+                        let mtu_infeasible_only = req_mtu > 0 && cand.is_none() && {
+                            let (dg_b, cc_b) = inline_dense_base
+                                .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
+                            solve_color10_cached_mtu(
+                                &graph, dg_b, cc_b, cfg.probe.node_id, p.rule.endpoint,
                                 max_hops, 1.0, true, 0,
                             )
-                            .is_some();
+                            .is_some()
+                        };
                         // P1-6 + Gate W1 P1-2: Compare ONLY `.hops` and sync probe tables BEFORE
                         // publishing path_gen so S-BFD never probes stale tables or arms on old routes.
                         let pri_changed =
@@ -4307,11 +4473,23 @@ pub(crate) fn run_agent(
                         // Two-phase commit: propose does NOT mutate `p.sm.active`!
                         let old_hops: Vec<u16> = p.sm.active.as_ref().map(|a| a.hops.iter().map(|h| h.get()).collect()).unwrap_or_default();
                         let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, solution.as_ref()));
-                        let proposal = p.sm.propose_with_excursion(
+                        let neg_frozen = is_policy_neg_frozen(
+                            solution.as_ref(),
+                            graph.negative_cycle,
+                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                        );
+                        let jitter_bit = confirm_jitter_bit(
+                            cfg.probe.node_id,
+                            pidx,
+                            stats_tick_gen,
+                            any_first_hop_busy_inline,
+                        );
+                        let proposal = p.sm.propose_with_options(
                             mono_s, p.rule.objective, cand, cur_valid, cur_cost, cur_bw,
-                            graph.negative_cycle || nf_frozen || local_uplink_congested_now,
+                            neg_frozen || nf_frozen || local_uplink_congested_now,
                             cur_exc_ms,
                             Some(stats_tick_gen),
+                            jitter_bit,
                         );
 
                         match proposal {
@@ -4628,7 +4806,7 @@ pub(crate) fn run_agent(
                                     } else {
                                         ebpf_oif_slots_assigned = reader.oif_slots_assigned() as u64;
                                     }
-                                    let oif_named = oif_raw
+                                    let oif_named: Vec<(String, u32, u64, u64)> = oif_raw
                                         .into_iter()
                                         .map(|e| {
                                             let name = if e.ifindex == veer_ebpf::OIF_OVERFLOW_IFINDEX {
@@ -4641,6 +4819,26 @@ pub(crate) fn run_agent(
                                             (name, e.bucket, e.packets, e.bytes)
                                         })
                                         .collect();
+                                    // H13: Compute 5 s non-control-plane TX Mbps (buckets 1..=4) per iface.
+                                    let mut cur_oif_bytes: BTreeMap<String, u64> = BTreeMap::new();
+                                    for (iface, bucket, _, bytes) in &oif_named {
+                                        if *bucket != 0 && iface != "other" {
+                                            let ent = cur_oif_bytes.entry(iface.clone()).or_insert(0);
+                                            *ent = ent.saturating_add(*bytes);
+                                        }
+                                    }
+                                    ebpf_oif_tx_mbps.clear();
+                                    for (iface, total_b) in cur_oif_bytes {
+                                        if let Some(&(prev_b, prev_ts)) = prev_ebpf_oif_bytes.get(&iface) {
+                                            let dt_ns = now_ns.saturating_sub(prev_ts);
+                                            if dt_ns > 0 && total_b >= prev_b {
+                                                let db = total_b - prev_b;
+                                                let mbps = (db as f64 * 8.0) / (dt_ns as f64 / 1000.0);
+                                                ebpf_oif_tx_mbps.insert(iface.clone(), mbps);
+                                            }
+                                        }
+                                        prev_ebpf_oif_bytes.insert(iface, (total_b, now_ns));
+                                    }
                                     cached_ebpf_snap = Some(EbpfMetricsSnapshot {
                                         color_stats,
                                         oif_named,
@@ -4882,6 +5080,31 @@ pub(crate) fn run_agent(
                         identity_verify: identity_rt.counters,
                         identity_pair_mac: identity_rt.pair_mac_counters,
                         ebpf_oif_slots_assigned,
+                        gauge_robust_downweighted_pairs: last_solution
+                            .as_ref()
+                            .map(|s| s.robust_downweighted_pairs as u64)
+                            .unwrap_or(0),
+                        cspf_self_load_compensated_edges: last_self_load_compensated_edges,
+                        gauge_scoped_freeze_policies: match last_solution.as_ref() {
+                            Some(sol) if sol.scoped_negative_cycle_nodes.is_some() => policies
+                                .iter()
+                                .enumerate()
+                                .filter(|(pidx, p)| {
+                                    let active = if effective_mode == ExecutionMode::Simulate {
+                                        shadow_planner.active_hops(*pidx)
+                                    } else {
+                                        p.sm.active.as_ref().map(|a| a.hops.clone())
+                                    };
+                                    sol.is_path_frozen_by_negative_cycle(active.as_deref())
+                                })
+                                .count() as u64,
+                            _ => 0,
+                        },
+                        cspf_confirm_set_installs_total: if effective_mode == ExecutionMode::Simulate {
+                            shadow_planner.total_confirm_set_installs()
+                        } else {
+                            policies.iter().map(|p| p.sm.confirm_set_installs).sum()
+                        },
                         active_wire_epoch: identity_rt.active_epoch(),
                         identity_registry_generation: identity_rt.registry_generation(),
                         identity_registry_reloads_ok: identity_rt.registry_reloads_ok,
@@ -5072,6 +5295,7 @@ mod tests {
                 table_id: 1010,
                 backend: None,
                 min_capacity_mbps: None,
+                low_capacity_penalty_ms: None,
                 max_loss_ratio: 0.02,
                 fast_probe_src: None,
                 fast_probe_dst: None,

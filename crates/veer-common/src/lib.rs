@@ -100,3 +100,13 @@ pub use wire_v3::{
     CAP16_MULTI_CONTAINER, CAP16_MULTI_TRANSPORT, CAP16_UA_ADVERT, CAP16_V3, CAP16_WG_NAT,
     PROTOCOL_VERSION_V3, V3_HEADER_LEN, V3_MAC_LEN, V3_SIG_LEN,
 };
+
+/// Deterministic zero-clock SplitMix64 mixer shared across relay ranking, confirm jitter (H13),
+/// and pre-flight origination simulation.
+#[inline]
+pub const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}

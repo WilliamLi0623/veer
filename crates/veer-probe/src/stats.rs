@@ -223,47 +223,56 @@ impl BaselineWindow {
         }
         let t0 = self.anchor_t_ns?;
         let v0 = self.anchor_val;
-        let pts: Vec<(f64, f64)> = self
-            .buckets
-            .iter()
-            .map(|b| ((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64))
-            .collect();
-        let mean_x = pts.iter().map(|(x, _)| *x).sum::<f64>() / pts.len() as f64;
-        let mean_y = pts.iter().map(|(_, y)| *y).sum::<f64>() / pts.len() as f64;
-        let var_x = pts.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>();
-        let slope = if var_x > 1e-6 {
-            let cov = pts
+        std::thread_local! {
+            static FIT_SCRATCH: std::cell::RefCell<Vec<(f64, f64, f64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        FIT_SCRATCH.with(|cell| {
+            let mut resids = cell.borrow_mut();
+            resids.clear();
+            let n = self.buckets.len();
+            if resids.capacity() < n {
+                resids.reserve_exact(n);
+            }
+            for b in &self.buckets {
+                resids.push(((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64, 0.0));
+            }
+            let mean_x = resids.iter().map(|(x, _, _)| *x).sum::<f64>() / n as f64;
+            let mean_y = resids.iter().map(|(_, y, _)| *y).sum::<f64>() / n as f64;
+            let var_x = resids.iter().map(|(x, _, _)| (x - mean_x).powi(2)).sum::<f64>();
+            let slope = if var_x > 1e-6 {
+                let cov = resids
+                    .iter()
+                    .map(|(x, y, _)| (x - mean_x) * (y - mean_y))
+                    .sum::<f64>();
+                cov / var_x
+            } else {
+                0.0
+            };
+            for (x, y, r) in resids.iter_mut() {
+                *r = *y - (mean_y + slope * (*x - mean_x));
+            }
+            resids.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+            let keep = (resids.len() / 2).max(2);
+            let lower = &resids[..keep];
+            let lx = lower.iter().map(|(x, _, _)| *x).sum::<f64>() / lower.len() as f64;
+            let ly = lower.iter().map(|(_, y, _)| *y).sum::<f64>() / lower.len() as f64;
+            let lvar = lower.iter().map(|(x, _, _)| (x - lx).powi(2)).sum::<f64>();
+            let lslope = if lvar > 1e-6 {
+                let lcov = lower
+                    .iter()
+                    .map(|(x, y, _)| (x - lx) * (y - ly))
+                    .sum::<f64>();
+                (lcov / lvar).clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
+            } else {
+                0.0
+            };
+            let min_intercept = lower
                 .iter()
-                .map(|(x, y)| (x - mean_x) * (y - mean_y))
-                .sum::<f64>();
-            cov / var_x
-        } else {
-            0.0
-        };
-        let mut resids: Vec<(f64, f64, f64)> = pts
-            .into_iter()
-            .map(|(x, y)| (x, y, y - (mean_y + slope * (x - mean_x))))
-            .collect();
-        resids.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        let keep = (resids.len() / 2).max(2);
-        let lower = &resids[..keep];
-        let lx = lower.iter().map(|(x, _, _)| *x).sum::<f64>() / lower.len() as f64;
-        let ly = lower.iter().map(|(_, y, _)| *y).sum::<f64>() / lower.len() as f64;
-        let lvar = lower.iter().map(|(x, _, _)| (x - lx).powi(2)).sum::<f64>();
-        let lslope = if lvar > 1e-6 {
-            let lcov = lower
-                .iter()
-                .map(|(x, y, _)| (x - lx) * (y - ly))
-                .sum::<f64>();
-            (lcov / lvar).clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
-        } else {
-            0.0
-        };
-        let min_intercept = lower
-            .iter()
-            .map(|(x, y, _)| y - lslope * x)
-            .fold(f64::INFINITY, f64::min);
-        Some((t0, v0, lslope, min_intercept))
+                .map(|(x, y, _)| y - lslope * x)
+                .fold(f64::INFINITY, f64::min);
+            Some((t0, v0, lslope, min_intercept))
+        })
     }
 
     fn eval_fit(fit: (i64, i64, f64, f64), now_ns: i64) -> i64 {
@@ -694,6 +703,8 @@ pub struct IncomingEdgeStats {
     tx_history: TxHistory,
     anchor_ns: Option<i64>,
     ewma_delta_ns: Option<f64>,
+    /// H19: Slow EWMA (`alpha_slow = alpha / 8`) of per-second minimum (`divergence_ns = ewma_fast - ewma_slow`).
+    ewma_slow_delta_ns: Option<f64>,
     alpha: f64,
     sec_samples: Vec<i64>,
     last_raw_offset_ns: Option<i64>,
@@ -794,15 +805,28 @@ impl IncomingEdgeStats {
         (raw as i128 - base as i128).unsigned_abs().min(i64::MAX as u128) as i64
     }
 
+    /// H19: Min-EWMA divergence (`ewma_fast - ewma_slow`) in nanoseconds.
+    #[inline]
+    pub fn divergence_ns(&self) -> f64 {
+        match (self.ewma_delta_ns, self.ewma_slow_delta_ns) {
+            (Some(fast), Some(slow)) => fast - slow,
+            _ => 0.0,
+        }
+    }
+
     /// Returns `true` when H17 adaptive cadence should pin to `k = 0` due to delay excursion:
-    /// either sustained smoothed excursion (`|ewma - baseline| > 3 ms`) or an immediate severe
-    /// single-sample jump (`|raw - baseline| > 10 ms`), preventing isolated 3-9 ms host scheduler
-    /// blips on quiet meshes from wiping multi-minute quiet hold timers.
+    /// sustained smoothed excursion (`|ewma - baseline| > 3 ms`), H19 min-EWMA divergence
+    /// (`|ewma_fast - ewma_slow| > 3 ms`), or an immediate severe single-sample jump
+    /// (`|raw - baseline| > 10 ms`), preventing isolated 3-9 ms host scheduler blips on quiet
+    /// meshes from wiping multi-minute quiet hold timers.
     #[inline]
     pub fn is_h17_excursion_pinned(&mut self, now_ns: i64) -> bool {
         let Some(raw) = self.last_raw_offset_ns else {
             return false;
         };
+        if self.divergence_ns().abs() > 3_000_000.0 {
+            return true;
+        }
         let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
         let raw_exc = (raw as i128 - base as i128).unsigned_abs();
         if raw_exc > 10_000_000 {
@@ -826,6 +850,7 @@ impl IncomingEdgeStats {
             tx_history: TxHistory::new(),
             anchor_ns: None,
             ewma_delta_ns: None,
+            ewma_slow_delta_ns: None,
             alpha,
             sec_samples: Vec::with_capacity(32),
             last_raw_offset_ns: None,
@@ -869,6 +894,7 @@ impl IncomingEdgeStats {
         self.baseline.reset();
         self.anchor_ns = None;
         self.ewma_delta_ns = None;
+        self.ewma_slow_delta_ns = None;
         self.sec_samples.clear();
         self.last_raw_offset_ns = None;
         self.prev_raw_offset_ns = None;
@@ -1109,11 +1135,18 @@ impl IncomingEdgeStats {
             None => min_f,
             Some(prev) => self.alpha * min_f + (1.0 - self.alpha) * prev,
         };
+        // H19: Additive slow EWMA (`alpha_slow = alpha / 8`); leaves `ewma_delta_ns` bit-identical.
+        let alpha_slow = self.alpha * 0.125;
+        let new_ewma_slow = match self.ewma_slow_delta_ns {
+            None => min_f,
+            Some(prev) => alpha_slow * min_f + (1.0 - alpha_slow) * prev,
+        };
         if let Some(prev_tick) = self.prev_tick_ewma_ns {
             self.last_tick_delta_ns = Some((new_ewma - prev_tick).round() as i64);
         }
         self.prev_tick_ewma_ns = Some(new_ewma);
         self.ewma_delta_ns = Some(new_ewma);
+        self.ewma_slow_delta_ns = Some(new_ewma_slow);
         let _ = self.check_fast_attack();
         self.sec_samples.clear();
         let _ = now_ns;
@@ -1155,6 +1188,7 @@ impl IncomingEdgeStats {
     /// epoch/replay/baseline state intact.
     pub fn reset_ewma_for_recovery(&mut self) {
         self.ewma_delta_ns = None;
+        self.ewma_slow_delta_ns = None;
         self.prev_tick_ewma_ns = None;
         self.last_tick_delta_ns = None;
     }
@@ -1427,5 +1461,74 @@ mod tests {
         assert!(lj.should_send(781_000));
         assert!(!lj.should_send(781_699));
         assert!(lj.should_send(781_799));
+    }
+
+    #[test]
+    fn recompute_fit_scratch_bit_identical() {
+        fn ref_recompute_fit(bw: &BaselineWindow) -> Option<(i64, i64, f64, f64)> {
+            if bw.buckets.len() < 4 {
+                return None;
+            }
+            let t0 = bw.anchor_t_ns?;
+            let v0 = bw.anchor_val;
+            let pts: Vec<(f64, f64)> = bw
+                .buckets
+                .iter()
+                .map(|b| ((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64))
+                .collect();
+            let mean_x = pts.iter().map(|(x, _)| *x).sum::<f64>() / pts.len() as f64;
+            let mean_y = pts.iter().map(|(_, y)| *y).sum::<f64>() / pts.len() as f64;
+            let var_x = pts.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>();
+            let slope = if var_x > 1e-6 {
+                let cov = pts
+                    .iter()
+                    .map(|(x, y)| (x - mean_x) * (y - mean_y))
+                    .sum::<f64>();
+                cov / var_x
+            } else {
+                0.0
+            };
+            let mut resids: Vec<(f64, f64, f64)> = pts
+                .into_iter()
+                .map(|(x, y)| (x, y, y - (mean_y + slope * (x - mean_x))))
+                .collect();
+            resids.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+            let keep = (resids.len() / 2).max(2);
+            let lower = &resids[..keep];
+            let lx = lower.iter().map(|(x, _, _)| *x).sum::<f64>() / lower.len() as f64;
+            let ly = lower.iter().map(|(_, y, _)| *y).sum::<f64>() / lower.len() as f64;
+            let lvar = lower.iter().map(|(x, _, _)| (x - lx).powi(2)).sum::<f64>();
+            let lslope = if lvar > 1e-6 {
+                let lcov = lower
+                    .iter()
+                    .map(|(x, y, _)| (x - lx) * (y - ly))
+                    .sum::<f64>();
+                (lcov / lvar).clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
+            } else {
+                0.0
+            };
+            let min_intercept = lower
+                .iter()
+                .map(|(x, y, _)| y - lslope * x)
+                .fold(f64::INFINITY, f64::min);
+            Some((t0, v0, lslope, min_intercept))
+        }
+
+        let mut bw = BaselineWindow::new();
+        let base = 9_000_000_000_000i64;
+        for min in 0..1450i64 {
+            let t = min * 60_000_000_000;
+            let noise = (min.wrapping_mul(37) % 19) * 50_000;
+            let sample = base + min * 12_500 + noise;
+            bw.record(t, sample);
+            if min == 3 || min == 15 || min == 120 || min == 1445 {
+                let got = bw.recompute_fit().unwrap();
+                let exp = ref_recompute_fit(&bw).unwrap();
+                assert_eq!(got.0, exp.0);
+                assert_eq!(got.1, exp.1);
+                assert_eq!(got.2.to_bits(), exp.2.to_bits(), "slope mismatch at min={min}");
+                assert_eq!(got.3.to_bits(), exp.3.to_bits(), "intercept mismatch at min={min}");
+            }
+        }
     }
 }

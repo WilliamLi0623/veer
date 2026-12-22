@@ -70,21 +70,50 @@ pub struct GaugeSolution {
     /// Up to 4 canonicalized directed negative cycles (`< -1.0 ms`) discovered by the O(E)
     /// pair pass and delta-shifted reduced-weight Bellman-Ford (H4).
     pub negative_cycles: Vec<Vec<NodeId>>,
+    /// H14: Complete node set `C` of discovered negative cycles when `< 4` cycles were found
+    /// without truncation and the display-DFS-only path did not fire. `None` triggers global
+    /// freeze when `negative_cycle_detected` is true.
+    pub scoped_negative_cycle_nodes: Option<BTreeSet<NodeId>>,
+    /// H12: Number of quiet pairs downweighted by Cauchy one-way divergence/RTT-excess or
+    /// Huber IRLS residual clipping during this gauge solve.
+    pub robust_downweighted_pairs: usize,
     pub gauge_inconsistency_ms: f64,
     pub gauge_inconsistent: bool,
 }
 
-/// O4: Zero-heap-allocation 24-hour rolling RTT floor ring buffer (`[u32; 24]` in microseconds,
-/// covering up to 4,294 s at 1 us precision -> 136 B total struct size vs ~890 B VecDeque).
+impl GaugeSolution {
+    /// H14: Returns `true` if re-optimization for a policy whose active path is `active_hops`
+    /// must be frozen due to a negative cycle (scoped to `C` when `scoped_negative_cycle_nodes`
+    /// is complete; global otherwise).
+    pub fn is_path_frozen_by_negative_cycle(&self, active_hops: Option<&[NodeId]>) -> bool {
+        if !self.negative_cycle_detected {
+            return false;
+        }
+        match &self.scoped_negative_cycle_nodes {
+            Some(c_nodes) => active_hops.is_some_and(|hs| hs.iter().any(|h| c_nodes.contains(h))),
+            None => true,
+        }
+    }
+}
+
+/// O4 + H12: Zero-heap-allocation 24-hour rolling RTT floor ring buffer (`[u32; 24]` in
+/// microseconds) plus anchored per-direction slow EWMAs (`alpha_slow = 0.025`) in exactly `136 B`
+/// inline (zero size growth vs v0.6.0 O4).
 #[derive(Debug, Clone)]
 struct PairClockState {
     rtt_ring_us: [u32; RTT_WINDOW_HOURS],
-    last_hour: i64,
+    last_hour: i32,
     valid_mask: u32,
-    smooth_jitter_ms: f64,
-    quiet_ticks: u64,
-    last_quiet_ns: i64,
+    smooth_jitter_ms: f32,
+    // H19/H12: Anchored per-direction slow EWMA (`alpha_slow = 0.025`) of `raw_offset_ns`
+    // so both local and remote LSA edges compute `(div_f, div_r)` with zero wire overhead.
+    slow_f_ns: f32,
+    slow_r_ns: f32,
+    anchor_f_ns: i64,
+    anchor_r_ns: i64,
 }
+
+const _: () = assert!(std::mem::size_of::<PairClockState>() == 136);
 
 impl PairClockState {
     #[inline]
@@ -92,36 +121,77 @@ impl PairClockState {
         (rtt_ns.max(0) / 1_000).min(u32::MAX as i128) as u32
     }
 
-    fn new(now_ns: i64, seed_rtt_ns: i128, inst_j: f64) -> Self {
-        let hour = now_ns.div_euclid(HOUR_NS);
-        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+    fn new(now_ns: i64, seed_rtt_ns: i128, inst_j: f64, raw_f_ns: i64, raw_r_ns: i64) -> Self {
+        let hour = now_ns.div_euclid(HOUR_NS).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i32) as usize;
         let mut rtt_ring_us = [0u32; RTT_WINDOW_HOURS];
         rtt_ring_us[slot] = Self::ns_to_us_sat(seed_rtt_ns);
         Self {
             rtt_ring_us,
             last_hour: hour,
             valid_mask: 1u32 << slot,
-            smooth_jitter_ms: inst_j,
-            quiet_ticks: 0,
-            last_quiet_ns: now_ns,
+            smooth_jitter_ms: inst_j as f32,
+            slow_f_ns: 0.0,
+            slow_r_ns: 0.0,
+            anchor_f_ns: raw_f_ns,
+            anchor_r_ns: raw_r_ns,
         }
     }
 
+    /// Updates anchored slow EWMAs (`alpha_slow = 0.2 / 8 = 0.025`) and returns `(div_f_ns, div_r_ns)`.
+    /// Re-anchors smoothly at `10 s` to preserve sub-microsecond `f32` precision with zero
+    /// discontinuity across multi-year uptimes, and hard-resets past `1000 s` (clock reset).
+    fn update_divergence(&mut self, raw_f_ns: i64, raw_r_ns: i64) -> (f64, f64) {
+        const ALPHA_SLOW: f64 = 0.025;
+        const SMOOTH_REANCHOR_NS: i128 = 10_000_000_000; // 10 s (sub-us f32 precision)
+        const HARD_RESET_NS: i128 = 1_000_000_000_000; // 1000 s (clock reset / epoch jump)
+        let mut rel_f = raw_f_ns as i128 - self.anchor_f_ns as i128;
+        let mut rel_r = raw_r_ns as i128 - self.anchor_r_ns as i128;
+        if rel_f.abs() > HARD_RESET_NS || rel_r.abs() > HARD_RESET_NS {
+            self.anchor_f_ns = raw_f_ns;
+            self.anchor_r_ns = raw_r_ns;
+            self.slow_f_ns = 0.0;
+            self.slow_r_ns = 0.0;
+            return (0.0, 0.0);
+        }
+        let mut slow_f = self.slow_f_ns as f64;
+        let mut slow_r = self.slow_r_ns as f64;
+        if rel_f.abs() > SMOOTH_REANCHOR_NS {
+            let shift = slow_f.round() as i64;
+            self.anchor_f_ns = self.anchor_f_ns.saturating_add(shift);
+            slow_f -= shift as f64;
+            rel_f = raw_f_ns as i128 - self.anchor_f_ns as i128;
+        }
+        if rel_r.abs() > SMOOTH_REANCHOR_NS {
+            let shift = slow_r.round() as i64;
+            self.anchor_r_ns = self.anchor_r_ns.saturating_add(shift);
+            slow_r -= shift as f64;
+            rel_r = raw_r_ns as i128 - self.anchor_r_ns as i128;
+        }
+        let rf = rel_f as f64;
+        let rr = rel_r as f64;
+        slow_f = ALPHA_SLOW * rf + (1.0 - ALPHA_SLOW) * slow_f;
+        slow_r = ALPHA_SLOW * rr + (1.0 - ALPHA_SLOW) * slow_r;
+        self.slow_f_ns = slow_f as f32;
+        self.slow_r_ns = slow_r as f32;
+        (rf - slow_f, rr - slow_r)
+    }
+
     fn update_rtt(&mut self, now_ns: i64, rtt_ns: i128) -> i128 {
-        let hour = now_ns.div_euclid(HOUR_NS);
+        let hour = now_ns.div_euclid(HOUR_NS).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let rtt_us = Self::ns_to_us_sat(rtt_ns);
-        let gap = hour - self.last_hour;
+        let gap = hour as i64 - self.last_hour as i64;
         if gap >= RTT_WINDOW_HOURS as i64 || gap < 0 {
             self.valid_mask = 0;
             self.last_hour = hour;
         } else if gap > 0 {
             for step in 1..=gap {
-                let s = (self.last_hour + step).rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+                let s = (self.last_hour as i64 + step).rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
                 self.valid_mask &= !(1u32 << s);
             }
             self.last_hour = hour;
         }
-        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i64) as usize;
+        let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i32) as usize;
         if (self.valid_mask & (1u32 << slot)) != 0 {
             if rtt_us < self.rtt_ring_us[slot] {
                 self.rtt_ring_us[slot] = rtt_us;
@@ -367,9 +437,12 @@ pub fn solve_gauge_warm_at(
     }
     let _ = prev_node_models_len;
 
-    // Update per-pair 24h RTT floor & minute-level robust jitter weights; classify quiet pairs.
-    let mut quiet_constraints: Vec<(usize, usize, i128, f64)> = Vec::with_capacity(warm.cached_pairs.len());
-    let mut all_constraints: Vec<(usize, usize, i128, f64)> = Vec::with_capacity(warm.cached_pairs.len());
+    // Update per-pair 24h RTT floor & H12/H19 robust Cauchy jitter weights; classify quiet pairs.
+    // Tuple: (ai, bi, target_i128, weight, cauchy_downweighted)
+    let mut quiet_constraints: Vec<(usize, usize, i128, f64, bool)> =
+        Vec::with_capacity(warm.cached_pairs.len());
+    let mut all_constraints: Vec<(usize, usize, i128, f64, bool)> =
+        Vec::with_capacity(warm.cached_pairs.len());
     let mut quiet_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for &(ai, bi, a, b) in &warm.cached_pairs {
         let f = bidir_obs[&EdgeKey::new(a, b)];
@@ -378,12 +451,18 @@ pub fn solve_gauge_warm_at(
         let base_rtt_ns = f.baseline_offset_ns as i128 + r.baseline_offset_ns as i128;
         let inst_j = (f.jitter_ms + r.jitter_ms).max(0.2);
         let is_new_pair = !warm.pair_states.contains_key(&(a, b));
-        let pst = warm
-            .pair_states
-            .entry((a, b))
-            .or_insert_with(|| PairClockState::new(now_ns, rtt_ns.min(base_rtt_ns), inst_j));
+        let pst = warm.pair_states.entry((a, b)).or_insert_with(|| {
+            PairClockState::new(
+                now_ns,
+                rtt_ns.min(base_rtt_ns),
+                inst_j,
+                f.raw_offset_ns,
+                r.raw_offset_ns,
+            )
+        });
         let rtt_floor_ns = pst.update_rtt(now_ns, rtt_ns);
-        pst.smooth_jitter_ms = pst.smooth_jitter_ms * (59.0 / 60.0) + inst_j * (1.0 / 60.0);
+        let (div_f_ns, div_r_ns) = pst.update_divergence(f.raw_offset_ns, r.raw_offset_ns);
+        pst.smooth_jitter_ms = (pst.smooth_jitter_ms as f64 * (59.0 / 60.0) + inst_j * (1.0 / 60.0)) as f32;
         let rtt_excess_ns = rtt_ns - rtt_floor_ns;
         let pair_cold_quiet = is_brand_new_graph || is_new_pair;
         let is_quiet = pair_cold_quiet
@@ -393,13 +472,28 @@ pub fn solve_gauge_warm_at(
         } else {
             (f.raw_offset_ns as i128 - r.raw_offset_ns as i128) / 2
         };
-        let j_w = pst.smooth_jitter_ms.max(0.5);
-        let weight = 1.0 / (j_w * j_w);
-        all_constraints.push((ai, bi, target_i128, weight));
+        let j_w = (pst.smooth_jitter_ms as f64).max(0.5);
+        // H12: Cauchy downweight `w = 1 / (j_w^2 * (1 + (x / 1 ms)^2))` where
+        // `x = max(rtt_excess, |div_f - div_r|)` gated by a frequency-step sub-check:
+        // pure symmetric clock-rate shifts yield `div_f + div_r ~= 0` while one-way congestion
+        // yields `|div_f + div_r| ~= |div_f - div_r|`.
+        let (weight, cauchy_downweighted) = if pair_cold_quiet {
+            (1.0 / (j_w * j_w), false)
+        } else {
+            let div_diff_ns = (div_f_ns - div_r_ns).abs();
+            let div_sum_ns = (div_f_ns + div_r_ns).abs();
+            let eff_div_ns = if div_sum_ns >= 0.35 * div_diff_ns {
+                div_diff_ns.min(2.5 * div_sum_ns)
+            } else {
+                0.0
+            };
+            let x_ms = ((rtt_excess_ns.max(0) as f64) / 1_000_000.0).max(eff_div_ns / 1_000_000.0);
+            let denom = 1.0 + x_ms * x_ms;
+            (1.0 / (j_w * j_w * denom), x_ms > 1.0)
+        };
+        all_constraints.push((ai, bi, target_i128, weight, cauchy_downweighted));
         if is_quiet {
-            pst.quiet_ticks = pst.quiet_ticks.saturating_add(1);
-            pst.last_quiet_ns = now_ns;
-            quiet_constraints.push((ai, bi, target_i128, weight));
+            quiet_constraints.push((ai, bi, target_i128, weight, cauchy_downweighted));
             quiet_adj[ai].push(bi);
             quiet_adj[bi].push(ai);
         }
@@ -507,119 +601,75 @@ pub fn solve_gauge_warm_at(
         out
     };
 
-    // T1-5 + T2-3: Delta-form i128-anchored Jacobi-Preconditioned Conjugate Gradient (PCG)
-    // solving across ALL quiet components (size >= 2) with 1 us stopping tolerance.
-    // Anchoring to integer `base_pot` prevents f64 ULP stall past 2^52 ns (~52 days uptime).
-    let active_constraints: Vec<(usize, usize, i128, f64)> = if is_brand_new_graph {
+    // T1-5 + T2-3 + H12: Delta-form i128-anchored Jacobi-Preconditioned Conjugate Gradient (PCG)
+    // solving across ALL quiet components (size >= 2) with 1 us stopping tolerance, followed by
+    // one Huber IRLS residual pass (`c = max(1.0 ms, 3 * MAD)`) when >= 3 constraints exist.
+    let active_constraints: Vec<(usize, usize, i128, f64, bool)> = if is_brand_new_graph {
         all_constraints
     } else {
         quiet_constraints
             .into_iter()
-            .filter(|&(ai, bi, _, _)| comp_id[ai] == comp_id[bi] && comp_sizes[comp_id[ai]] >= 2)
+            .filter(|&(ai, bi, _, _, _)| comp_id[ai] == comp_id[bi] && comp_sizes[comp_id[ai]] >= 2)
             .collect()
     };
 
     let base_pot: Vec<i128> = pot_f.iter().map(|&v| v.round() as i128).collect();
     let mut delta_constraints: Vec<(usize, usize, f64, f64)> =
         Vec::with_capacity(active_constraints.len());
-    let mut wsum = vec![0.0f64; n];
-    let mut b_rhs = vec![0.0f64; n];
-    for &(ai, bi, target_i128, w) in &active_constraints {
+    let mut downweighted_flags: Vec<bool> = Vec::with_capacity(active_constraints.len());
+    for &(ai, bi, target_i128, w, dw) in &active_constraints {
         let dt = (target_i128 - (base_pot[bi] - base_pot[ai])) as f64;
         delta_constraints.push((ai, bi, dt, w));
-        wsum[ai] += w;
-        wsum[bi] += w;
-        b_rhs[bi] += w * dt;
-        b_rhs[ai] -= w * dt;
+        downweighted_flags.push(dw);
     }
 
-    let mut dx = vec![0.0f64; n];
-    let mut iters = 0usize;
-    if !delta_constraints.is_empty() {
-        let mut r = b_rhs;
-        let mut z = vec![0.0f64; n];
-        let mut max_precond_r = 0.0f64;
-        let mut rz = 0.0f64;
-        for i in 0..n {
-            if wsum[i] > 0.0 {
-                let zi = r[i] / wsum[i];
-                z[i] = zi;
-                let az = zi.abs();
-                if az > max_precond_r {
-                    max_precond_r = az;
-                }
-                rz += r[i] * zi;
-            }
-        }
-        if max_precond_r >= 1_000.0 && rz > 1e-18 {
-            let mut p = z.clone();
-            let mut ap = vec![0.0f64; n];
-            let max_iters = n.clamp(32, 128);
-            for iter in 1..=max_iters {
-                iters = iter;
-                ap.fill(0.0);
-                for &(ai, bi, _, w) in &delta_constraints {
-                    let diff = w * (p[bi] - p[ai]);
-                    ap[bi] += diff;
-                    ap[ai] -= diff;
-                }
-                let mut pap = 0.0f64;
-                for i in 0..n {
-                    pap += p[i] * ap[i];
-                }
-                if pap <= 1e-18 {
-                    break;
-                }
-                let alpha = rz / pap;
-                max_precond_r = 0.0;
-                let mut rz_new = 0.0f64;
-                for i in 0..n {
-                    if wsum[i] > 0.0 {
-                        dx[i] += alpha * p[i];
-                        r[i] -= alpha * ap[i];
-                        let zi = r[i] / wsum[i];
-                        z[i] = zi;
-                        let az = zi.abs();
-                        if az > max_precond_r {
-                            max_precond_r = az;
-                        }
-                        rz_new += r[i] * zi;
-                    }
-                }
-                if max_precond_r < 1_000.0 || rz_new <= 1e-18 {
-                    break;
-                }
-                let beta = rz_new / rz;
-                rz = rz_new;
-                for i in 0..n {
-                    if wsum[i] > 0.0 {
-                        p[i] = z[i] + beta * p[i];
-                    }
-                }
-            }
-        }
+    let (mut dx, mut iters) = solve_pcg_delta(
+        n,
+        &delta_constraints,
+        &comp_id,
+        &comp_sizes,
+        anchor_comp,
+        is_brand_new_graph,
+    );
 
-        // Shift anchor component so node 0 == 0; center each other quiet component around zero mean dx.
-        let anchor_shift = dx[0];
-        let mut comp_wsum = vec![0.0f64; comp_sizes.len()];
-        let mut comp_dx_sum = vec![0.0f64; comp_sizes.len()];
-        for i in 0..n {
-            let cid = comp_id[i];
-            if cid != anchor_comp && comp_sizes[cid] >= 2 && wsum[i] > 0.0 {
-                comp_wsum[cid] += wsum[i];
-                comp_dx_sum[cid] += wsum[i] * dx[i];
+    // H12: One Huber IRLS pass on residuals with `c = max(1.0 ms, 3 * MAD)`.
+    // Two-node meshes (1 constraint) and clean meshes (all residuals <= 1.0 ms) skip pass #2.
+    if !is_brand_new_graph && delta_constraints.len() >= 3 {
+        let mut resids: Vec<f64> = delta_constraints
+            .iter()
+            .map(|&(ai, bi, dt, _)| ((dx[bi] - dx[ai]) - dt).abs())
+            .collect();
+        let mut sorted = resids.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mid = sorted.len() / 2;
+        let mad_ns = if sorted.len().is_multiple_of(2) {
+            0.5 * (sorted[mid - 1] + sorted[mid])
+        } else {
+            sorted[mid]
+        };
+        let c_ns = 1_000_000.0_f64.max(3.0 * mad_ns);
+        let mut any_clipped = false;
+        for (idx, r_ns) in resids.drain(..).enumerate() {
+            if r_ns > c_ns {
+                delta_constraints[idx].3 *= c_ns / r_ns;
+                downweighted_flags[idx] = true;
+                any_clipped = true;
             }
         }
-        for i in 0..n {
-            let cid = comp_id[i];
-            if is_brand_new_graph || cid == anchor_comp {
-                dx[i] -= anchor_shift;
-            } else if comp_sizes[cid] >= 2 && comp_wsum[cid] > 0.0 {
-                dx[i] -= comp_dx_sum[cid] / comp_wsum[cid];
-            }
+        if any_clipped {
+            let (dx2, iters2) = solve_pcg_delta(
+                n,
+                &delta_constraints,
+                &comp_id,
+                &comp_sizes,
+                anchor_comp,
+                is_brand_new_graph,
+            );
+            dx = dx2;
+            iters = iters.saturating_add(iters2);
         }
-        dx[0] = 0.0;
     }
+    let robust_downweighted_pairs = downweighted_flags.iter().filter(|&&b| b).count();
 
     let mut potentials_ns = vec![0i128; n];
     for i in 0..n {
@@ -652,7 +702,7 @@ pub fn solve_gauge_warm_at(
     // Compute quiet cycle inconsistency (max exact residual across active constraints).
     let mut max_resid_ns = 0.0f64;
     if active_constraints.len() >= 2 {
-        for &(ai, bi, target_i128, _) in &active_constraints {
+        for &(ai, bi, target_i128, _, _) in &active_constraints {
             let resid = ((potentials_ns[bi] - potentials_ns[ai]) - target_i128).abs() as f64;
             if resid > max_resid_ns {
                 max_resid_ns = resid;
@@ -676,6 +726,7 @@ pub fn solve_gauge_warm_at(
     // freeze immediately, record `[a, b]` (up to 4), and mask both directions before shifted BF.
     let mut pair_neg_raw = false;
     let mut pair_neg_1ms = false;
+    let mut cycles_truncated = false;
     let mut negative_cycles: Vec<Vec<NodeId>> = Vec::new();
     let mut masked_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &(ai, bi, a, b) in &warm.cached_pairs {
@@ -688,6 +739,8 @@ pub fn solve_gauge_warm_at(
                 masked_pairs.insert((ai.min(bi), ai.max(bi)));
                 if negative_cycles.len() < MAX_REPORTED_NEG_CYCLES {
                     negative_cycles.push(vec![a, b]);
+                } else {
+                    cycles_truncated = true;
                 }
             }
         }
@@ -717,11 +770,14 @@ pub fn solve_gauge_warm_at(
         }
         bf_edges.push((si, di, w_raw, w_shifted));
     }
-    let (bf_found_1ms, bf_passes) = if min_shifted_w >= 0 || negative_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
-        (false, 0)
+    let (bf_found_1ms, bf_passes, bf_truncated) = if min_shifted_w >= 0 {
+        (false, 0, false)
+    } else if negative_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
+        (false, 0, true)
     } else {
         find_negative_cycles_shifted_bf(n, &nodes, &bf_edges, &mut negative_cycles)
     };
+    cycles_truncated |= bf_truncated;
     warm.last_bf_passes = bf_passes;
 
     // Opus W3 P2-3: Exact 3-cycle check covering `(-1.5, -1.0] ms` across ALL nodes (not capped by
@@ -745,15 +801,17 @@ pub fn solve_gauge_warm_at(
                 if let Some(&(_, w_xu)) = out_adj[x].iter().find(|&&(dst, _)| dst == u) {
                     if w_uv.saturating_add(w_vx).saturating_add(w_xu) < -1_000_000 {
                         exact_3cyc_1ms = true;
-                        if negative_cycles.len() < MAX_REPORTED_NEG_CYCLES {
-                            let mut cyc = vec![nodes[u], nodes[v], nodes[x]];
-                            if let Some((min_pos, _)) =
-                                cyc.iter().enumerate().min_by_key(|&(_, nid)| nid)
-                            {
-                                cyc.rotate_left(min_pos);
-                            }
-                            if !negative_cycles.contains(&cyc) {
+                        let mut cyc = vec![nodes[u], nodes[v], nodes[x]];
+                        if let Some((min_pos, _)) =
+                            cyc.iter().enumerate().min_by_key(|&(_, nid)| nid)
+                        {
+                            cyc.rotate_left(min_pos);
+                        }
+                        if !negative_cycles.contains(&cyc) {
+                            if negative_cycles.len() < MAX_REPORTED_NEG_CYCLES {
                                 negative_cycles.push(cyc);
+                            } else {
+                                cycles_truncated = true;
                             }
                         }
                     }
@@ -776,8 +834,28 @@ pub fn solve_gauge_warm_at(
     }
     let cycles = warm.cached_cycles.clone();
     let cycle_neg_1ms = cycles.iter().any(|c| c.forward_sum_ms < -1.0);
+    let display_only_neg = cycle_neg_1ms && !neg_bf_1ms;
     let negative_cycle_detected = neg_bf_1ms || cycle_neg_1ms;
     let neg_raw_detected = neg_raw_detected || cycle_neg_1ms;
+
+    // H14: Scoped negative-cycle freeze applies ONLY when `C` is complete:
+    // fewer than 4 cycles discovered, no cap truncation, and the display-DFS-only path did not fire.
+    let scoped_negative_cycle_nodes: Option<BTreeSet<NodeId>> = if negative_cycle_detected
+        && !cycles_truncated
+        && !display_only_neg
+        && !negative_cycles.is_empty()
+        && negative_cycles.len() < MAX_REPORTED_NEG_CYCLES
+    {
+        let mut c_nodes = BTreeSet::new();
+        for cyc in &negative_cycles {
+            for &nid in cyc {
+                c_nodes.insert(nid);
+            }
+        }
+        Some(c_nodes)
+    } else {
+        None
+    };
 
     let mut edges = BTreeMap::new();
     for (&k, &obs) in &bidir_obs {
@@ -794,8 +872,12 @@ pub fn solve_gauge_warm_at(
             .or_else(|| indep_rtts_ns.get(&EdgeKey::new(k.dst, k.src)))
             .map(|&v| v as f64 / 1_000_000.0);
         let edge_age_s = node_age_s[si].max(node_age_s[di]);
+        let edge_neg_veto = match &scoped_negative_cycle_nodes {
+            Some(c_nodes) => c_nodes.contains(&k.src) || c_nodes.contains(&k.dst),
+            None => negative_cycle_detected,
+        };
         let attribution_valid =
-            edge_age_s <= ATTRIBUTION_VALIDITY_S && !gauge_inconsistent && !negative_cycle_detected;
+            edge_age_s <= ATTRIBUTION_VALIDITY_S && !gauge_inconsistent && !edge_neg_veto;
         edges.insert(
             k,
             SolvedEdge {
@@ -827,24 +909,137 @@ pub fn solve_gauge_warm_at(
         negative_cycle_detected,
         negative_cycle_raw_detected: neg_raw_detected,
         negative_cycles,
+        scoped_negative_cycle_nodes,
+        robust_downweighted_pairs,
         gauge_inconsistency_ms,
         gauge_inconsistent,
     })
+}
+
+/// Jacobi-Preconditioned Conjugate Gradient (PCG) delta-form solver shared by the initial
+/// Cauchy-weighted pass and the H12 Huber IRLS residual-refinement pass.
+fn solve_pcg_delta(
+    n: usize,
+    delta_constraints: &[(usize, usize, f64, f64)],
+    comp_id: &[usize],
+    comp_sizes: &[usize],
+    anchor_comp: usize,
+    is_brand_new_graph: bool,
+) -> (Vec<f64>, usize) {
+    let mut dx = vec![0.0f64; n];
+    if delta_constraints.is_empty() {
+        return (dx, 0);
+    }
+    let mut wsum = vec![0.0f64; n];
+    let mut r = vec![0.0f64; n];
+    for &(ai, bi, dt, w) in delta_constraints {
+        wsum[ai] += w;
+        wsum[bi] += w;
+        r[bi] += w * dt;
+        r[ai] -= w * dt;
+    }
+    let mut iters = 0usize;
+    let mut z = vec![0.0f64; n];
+    let mut max_precond_r = 0.0f64;
+    let mut rz = 0.0f64;
+    for i in 0..n {
+        if wsum[i] > 0.0 {
+            let zi = r[i] / wsum[i];
+            z[i] = zi;
+            let az = zi.abs();
+            if az > max_precond_r {
+                max_precond_r = az;
+            }
+            rz += r[i] * zi;
+        }
+    }
+    if max_precond_r >= 1_000.0 && rz > 1e-18 {
+        let mut p = z.clone();
+        let mut ap = vec![0.0f64; n];
+        let max_iters = n.clamp(32, 128);
+        for iter in 1..=max_iters {
+            iters = iter;
+            ap.fill(0.0);
+            for &(ai, bi, _, w) in delta_constraints {
+                let diff = w * (p[bi] - p[ai]);
+                ap[bi] += diff;
+                ap[ai] -= diff;
+            }
+            let mut pap = 0.0f64;
+            for i in 0..n {
+                pap += p[i] * ap[i];
+            }
+            if pap <= 1e-18 {
+                break;
+            }
+            let alpha = rz / pap;
+            max_precond_r = 0.0;
+            let mut rz_new = 0.0f64;
+            for i in 0..n {
+                if wsum[i] > 0.0 {
+                    dx[i] += alpha * p[i];
+                    r[i] -= alpha * ap[i];
+                    let zi = r[i] / wsum[i];
+                    z[i] = zi;
+                    let az = zi.abs();
+                    if az > max_precond_r {
+                        max_precond_r = az;
+                    }
+                    rz_new += r[i] * zi;
+                }
+            }
+            if max_precond_r < 1_000.0 || rz_new <= 1e-18 {
+                break;
+            }
+            let beta = rz_new / rz;
+            rz = rz_new;
+            for i in 0..n {
+                if wsum[i] > 0.0 {
+                    p[i] = z[i] + beta * p[i];
+                }
+            }
+        }
+    }
+
+    // Shift anchor component so node 0 == 0; center each other quiet component around zero mean dx.
+    let anchor_shift = dx[0];
+    let mut comp_wsum = vec![0.0f64; comp_sizes.len()];
+    let mut comp_dx_sum = vec![0.0f64; comp_sizes.len()];
+    for i in 0..n {
+        let cid = comp_id[i];
+        if cid != anchor_comp && comp_sizes[cid] >= 2 && wsum[i] > 0.0 {
+            comp_wsum[cid] += wsum[i];
+            comp_dx_sum[cid] += wsum[i] * dx[i];
+        }
+    }
+    for i in 0..n {
+        let cid = comp_id[i];
+        if is_brand_new_graph || cid == anchor_comp {
+            dx[i] -= anchor_shift;
+        } else if comp_sizes[cid] >= 2 && comp_wsum[cid] > 0.0 {
+            dx[i] -= comp_dx_sum[cid] / comp_wsum[cid];
+        }
+    }
+    dx[0] = 0.0;
+    (dx, iters)
 }
 
 /// H4: Delta-shifted reduced-weight Bellman-Ford with O(N) per-pass parent-walk early exit and
 /// multi-cycle extraction (masking found cycle edges between rounds, up to `MAX_REPORTED_NEG_CYCLES`).
 ///
 /// Each edge tuple is `(u, v, w_raw_ns, w_shifted_ns)` where `w_shifted_ns = w_raw - (pi_v - pi_u) + 500_000`.
-/// Returns `(found_any_cycle_below_1ms, total_bf_passes)`.
+/// Returns `(found_any_cycle_below_1ms, total_bf_passes, truncated)`.
 fn find_negative_cycles_shifted_bf(
     n: usize,
     nodes: &[NodeId],
     edges: &[(usize, usize, i128, i128)],
     out_cycles: &mut Vec<Vec<NodeId>>,
-) -> (bool, usize) {
-    if n < 2 || edges.is_empty() || out_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
-        return (false, 0);
+) -> (bool, usize, bool) {
+    if n < 2 || edges.is_empty() {
+        return (false, 0, false);
+    }
+    if out_cycles.len() >= MAX_REPORTED_NEG_CYCLES {
+        return (false, 0, true);
     }
     let mut masked = vec![false; edges.len()];
     let mut dist = vec![0i128; n];
@@ -989,7 +1184,8 @@ fn find_negative_cycles_shifted_bf(
         }
     }
 
-    (found_any, total_passes)
+    let truncated = out_cycles.len() >= MAX_REPORTED_NEG_CYCLES;
+    (found_any, total_passes, truncated)
 }
 
 /// Exact virtual-source Bellman-Ford kept in tests to cross-check reduced-weight prechecks.

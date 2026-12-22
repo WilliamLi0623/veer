@@ -166,7 +166,9 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     let render_peak_total = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     let render_delta = render_peak_total.saturating_sub(live_before_render);
 
-    // Measure warm-only live heap after dropping snap/cached/rx_bufs/incoming.
+    // Measure exact heap owned by `incoming`, `warm`, and the 1-time thread-local `FIT_SCRATCH`
+    // separately via drop deltas so thread-local scratch reuse (34 KiB once) is not misattributed
+    // per-edge or per-pair.
     let pairs = N as usize * (N as usize - 1) / 2;
     let prom_bytes = cached.len();
     assert_eq!(rx_bufs.len(), D);
@@ -174,19 +176,24 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     drop(cached);
     drop(snap);
     drop(rx_bufs);
+    let live_before_incoming_drop = LIVE_BYTES.load(Ordering::Relaxed);
     drop(incoming);
-    let warm_only_live = LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
+    let incoming_owned = live_before_incoming_drop.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
+    let live_before_warm_drop = LIVE_BYTES.load(Ordering::Relaxed);
     drop(warm);
+    let warm_only_live = live_before_warm_drop.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
+    let thread_local_retained = LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
 
     let model = estimate_state_bytes_aged(N as usize, D, D, 0, false, false, true);
-    let per_edge_kib = after_incoming as f64 / (D as f64 * 1024.0);
+    let per_edge_kib = incoming_owned as f64 / (D as f64 * 1024.0);
     let warm_per_pair_b = warm_only_live as f64 / (pairs as f64);
     eprintln!(
-        "AGED_N50_HEAP_O3O4 incoming={:.1}KiB ({:.1}KiB/edge) warm_only={:.1}KiB ({:.0}B/pair) gauge_plus_sol={:.1}KiB rx_bufs={:.1}KiB render_peak_delta={:.1}KiB total_peak={:.2}MiB model_steady={:.2}MiB model_render_peak={:.2}MiB prom_bytes={}",
-        after_incoming as f64 / 1024.0,
+        "AGED_N50_HEAP_O3O4 incoming={:.1}KiB ({:.1}KiB/edge) warm_only={:.1}KiB ({:.0}B/pair) tls_scratch={:.1}KiB gauge_plus_sol={:.1}KiB rx_bufs={:.1}KiB render_peak_delta={:.1}KiB total_peak={:.2}MiB model_steady={:.2}MiB model_render_peak={:.2}MiB prom_bytes={}",
+        incoming_owned as f64 / 1024.0,
         per_edge_kib,
         warm_only_live as f64 / 1024.0,
         warm_per_pair_b,
+        thread_local_retained as f64 / 1024.0,
         gauge_plus_sol as f64 / 1024.0,
         after_rx as f64 / 1024.0,
         render_delta as f64 / 1024.0,
@@ -203,10 +210,15 @@ fn aged_n50_t1_heap_footprint_matches_model() {
         "O4 aged BaselineWindow exceeded 28 KiB/edge: {per_edge_kib:.2} KiB"
     );
     // Whole GaugeWarmState (PairClockState BTreeMap + NodeClockModel + cached_pairs) <= 384 B/pair
-    // (individual PairClockState is 136 B inline, zero heap allocs vs ~890 B pre-O4).
+    // (individual PairClockState stays 136 B inline even with H12/H19 slow EWMAs).
     assert!(
         warm_per_pair_b <= 384.0,
         "O4 aged GaugeWarmState exceeded 384 B/pair: {warm_per_pair_b:.1} B"
+    );
+    // PR 8 `recompute_fit` thread-local scratch cap: at most 1,440 x 24 B = 34,560 B (~33.75 KiB) once.
+    assert!(
+        thread_local_retained <= 36 * 1024,
+        "recompute_fit thread-local scratch exceeded 36 KiB: {thread_local_retained} B"
     );
     // O3 Gate: render transient must stay <= 1.25x rendered payload (no doubling, no Arc::from copy).
     assert!(

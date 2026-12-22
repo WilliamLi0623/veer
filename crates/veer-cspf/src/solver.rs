@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::graph::{DenseGraph, MtuTiers, TopologyGraph};
+use crate::graph::{DenseGraph, MtuTiers, SoftCapPenalty, TopologyGraph};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -247,6 +247,7 @@ impl SuurballeSpt {
         node_disjoint: bool,
         min_mtu: u16,
         unit_cost: bool,
+        cap_pen: SoftCapPenalty,
     ) -> Option<Self> {
         let n = dg.len();
         let s_idx = dg.idx(src)?;
@@ -279,7 +280,11 @@ impl SuurballeSpt {
             }
             let u_out = node_to_out[e.src as usize];
             let v_in = node_to_in[e.dst as usize];
-            let w = if unit_cost { 1.0 } else { e.cost };
+            let w = if unit_cost {
+                1.0
+            } else {
+                e.cost + cap_pen.edge_penalty(e.capacity_mbps)
+            };
             if w < 0.0 {
                 has_neg = true;
             }
@@ -494,6 +499,7 @@ impl SuurballeSpt {
         d_idx: usize,
         max_hops: usize,
         node_disjoint: bool,
+        cap_pen: SoftCapPenalty,
     ) -> SuurballeOutcome {
         let Some(&t_v) = self.node_to_in.get(d_idx) else {
             return SuurballeOutcome::NoPairExists;
@@ -632,6 +638,7 @@ impl SuurballeSpt {
             &p2_arcs,
             max_hops,
             node_disjoint,
+            cap_pen,
         ) {
             Some((a, b)) => SuurballeOutcome::Pair(a, b),
             None => SuurballeOutcome::NeedsHopBoundedFallback,
@@ -651,6 +658,7 @@ impl SuurballeSpt {
         max_loss_ratio: f64,
         node_disjoint: bool,
         min_mtu: u16,
+        cap_pen: SoftCapPenalty,
     ) -> Option<(AbstractPath, AbstractPath)> {
         let t_v = *self.node_to_in.get(d_idx)?;
         let n_verts = self.vert_to_node.len();
@@ -772,6 +780,7 @@ impl SuurballeSpt {
                         &p2_unb,
                         max_hops,
                         node_disjoint,
+                        cap_pen,
                     ) {
                         return Some(pair);
                     }
@@ -869,6 +878,7 @@ impl SuurballeSpt {
                     &p2_arcs,
                     max_hops,
                     node_disjoint,
+                    cap_pen,
                 ) {
                     return Some(pair);
                 }
@@ -876,7 +886,7 @@ impl SuurballeSpt {
         }
 
         // Step 2: Fast dense hop-bounded secondary search excluding P1's intermediate nodes/edges.
-        let p1 = graph.summarize_path(p1_hops)?;
+        let p1 = graph.summarize_path_with_penalty(p1_hops, cap_pen)?;
         let n = dg.len();
         let s_idx = dg.idx(p1_hops[0])?;
         let mut ex_node = vec![false; n];
@@ -930,13 +940,17 @@ impl SuurballeSpt {
                     let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst) else {
                         continue;
                     };
-                    let w = if unit_cost { 1.0 } else { e.cost };
+                    let w = if unit_cost {
+                        1.0
+                    } else {
+                        e.cost + cap_pen.edge_penalty(e.capacity_mbps)
+                    };
                     insert_dp_label(&mut labels[cur_row + v], pd + w, u32_u, src_lbl);
                 }
             }
         }
         let p2_hops = extract_best_simple_hops(&dg.nodes, n, max_hops, d_idx, &labels)?;
-        let p2 = graph.summarize_path(&p2_hops)?;
+        let p2 = graph.summarize_path_with_penalty(&p2_hops, cap_pen)?;
         if p1.cost_ms <= p2.cost_ms {
             Some((p1, p2))
         } else {
@@ -945,13 +959,16 @@ impl SuurballeSpt {
     }
 }
 
+type SsTableKey = (NodeId, usize, u64, bool, u8, (u64, u64));
+type SuurballeKey = (NodeId, u64, bool, u8, bool, (u64, u64));
+
 #[derive(Debug, Default)]
 pub struct SingleSourceCache {
     mtu_tiers: Option<MtuTiers>,
-    /// Key: `(src, max_hops, max_loss_bits, unit_cost, mtu_tier)` (`F3`).
-    tables: BTreeMap<(NodeId, usize, u64, bool, u8), Option<SsTable>>,
-    /// Key: `(src, max_loss_bits, node_disjoint, mtu_tier, unit_cost)` (`H10`).
-    suurballe: BTreeMap<(NodeId, u64, bool, u8, bool), Option<SuurballeSpt>>,
+    /// Key: `(src, max_hops, max_loss_bits, unit_cost, mtu_tier, cap_pen_key)` (`F3`, `H21`).
+    tables: BTreeMap<SsTableKey, Option<SsTable>>,
+    /// Key: `(src, max_loss_bits, node_disjoint, mtu_tier, unit_cost, cap_pen_key)` (`H10`, `H21`).
+    suurballe: BTreeMap<SuurballeKey, Option<SuurballeSpt>>,
 }
 
 impl SingleSourceCache {
@@ -992,12 +1009,42 @@ impl SingleSourceCache {
         unit_cost: bool,
         required_underlay_mtu: u16,
     ) -> Option<Vec<NodeId>> {
+        self.get_color10_hops_mtu_pen(
+            dg,
+            src,
+            dst,
+            max_hops,
+            max_loss_ratio,
+            unit_cost,
+            required_underlay_mtu,
+            SoftCapPenalty::NONE,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_color10_hops_mtu_pen(
+        &mut self,
+        dg: &DenseGraph,
+        src: NodeId,
+        dst: NodeId,
+        max_hops: usize,
+        max_loss_ratio: f64,
+        unit_cost: bool,
+        required_underlay_mtu: u16,
+        cap_pen: SoftCapPenalty,
+    ) -> Option<Vec<NodeId>> {
         let (mtu_tier, eff_min_mtu) = self.resolve_mtu_tier(dg, required_underlay_mtu)?;
-        let key = (src, max_hops, max_loss_ratio.to_bits(), unit_cost, mtu_tier);
-        let entry = self
-            .tables
-            .entry(key)
-            .or_insert_with(|| compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost, eff_min_mtu));
+        let key = (
+            src,
+            max_hops,
+            max_loss_ratio.to_bits(),
+            unit_cost,
+            mtu_tier,
+            cap_pen.cache_key(),
+        );
+        let entry = self.tables.entry(key).or_insert_with(|| {
+            compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost, eff_min_mtu, cap_pen)
+        });
         entry.as_ref()?.extract_hops(dg, dst)
     }
 
@@ -1017,11 +1064,30 @@ impl SingleSourceCache {
     ) -> Option<(AbstractPath, AbstractPath)> {
         let d_idx = dg.idx(dst)?;
         let unit_cost = dg.negative_cycle;
-        let key = (src, max_loss_ratio.to_bits(), node_disjoint, mtu_tier, unit_cost);
+        let cap_pen = SoftCapPenalty::NONE;
+        let key = (
+            src,
+            max_loss_ratio.to_bits(),
+            node_disjoint,
+            mtu_tier,
+            unit_cost,
+            cap_pen.cache_key(),
+        );
         let entry = self.suurballe.entry(key).or_insert_with(|| {
-            SuurballeSpt::build(dg, src, max_loss_ratio, node_disjoint, eff_min_mtu, unit_cost)
+            SuurballeSpt::build(
+                dg,
+                src,
+                max_loss_ratio,
+                node_disjoint,
+                eff_min_mtu,
+                unit_cost,
+                cap_pen,
+            )
         });
-        match entry.as_mut()?.solve_for_dst(graph, d_idx, max_hops, node_disjoint) {
+        match entry
+            .as_mut()?
+            .solve_for_dst(graph, d_idx, max_hops, node_disjoint, cap_pen)
+        {
             SuurballeOutcome::Pair(a, b) => Some((a, b)),
             _ => None,
         }
@@ -1039,20 +1105,44 @@ impl SingleSourceCache {
         node_disjoint: bool,
         mtu_tier: u8,
         eff_min_mtu: u16,
+        cap_pen: SoftCapPenalty,
     ) -> Option<(AbstractPath, AbstractPath)> {
         let d_idx = dg.idx(dst)?;
         let unit_cost = dg.negative_cycle;
-        let key = (src, max_loss_ratio.to_bits(), node_disjoint, mtu_tier, unit_cost);
+        let key = (
+            src,
+            max_loss_ratio.to_bits(),
+            node_disjoint,
+            mtu_tier,
+            unit_cost,
+            cap_pen.cache_key(),
+        );
         let has_spt = self
             .suurballe
             .entry(key)
             .or_insert_with(|| {
-                SuurballeSpt::build(dg, src, max_loss_ratio, node_disjoint, eff_min_mtu, unit_cost)
+                SuurballeSpt::build(
+                    dg,
+                    src,
+                    max_loss_ratio,
+                    node_disjoint,
+                    eff_min_mtu,
+                    unit_cost,
+                    cap_pen,
+                )
             })
             .is_some();
         if !has_spt {
             return bhandari_disjoint(
-                graph, dg, src, dst, max_hops, max_loss_ratio, node_disjoint, eff_min_mtu,
+                graph,
+                dg,
+                src,
+                dst,
+                max_hops,
+                max_loss_ratio,
+                node_disjoint,
+                eff_min_mtu,
+                cap_pen,
             );
         }
         let outcome = self
@@ -1060,12 +1150,12 @@ impl SingleSourceCache {
             .get_mut(&key)
             .and_then(|o| o.as_mut())
             .expect("spt checked present")
-            .solve_for_dst(graph, d_idx, max_hops, node_disjoint);
+            .solve_for_dst(graph, d_idx, max_hops, node_disjoint, cap_pen);
         match outcome {
             SuurballeOutcome::Pair(a, b) => Some((a, b)),
             SuurballeOutcome::NoPairExists => None,
             SuurballeOutcome::NeedsHopBoundedFallback => {
-                let p1_hops = self.get_color10_hops_mtu(
+                let p1_hops = self.get_color10_hops_mtu_pen(
                     dg,
                     src,
                     dst,
@@ -1073,6 +1163,7 @@ impl SingleSourceCache {
                     max_loss_ratio,
                     unit_cost,
                     eff_min_mtu,
+                    cap_pen,
                 )?;
                 let spt = self
                     .suurballe
@@ -1088,6 +1179,7 @@ impl SingleSourceCache {
                     max_loss_ratio,
                     node_disjoint,
                     eff_min_mtu,
+                    cap_pen,
                 )
             }
         }
@@ -1101,6 +1193,7 @@ fn compute_ss_table(
     max_loss_ratio: f64,
     unit_cost: bool,
     min_mtu: u16,
+    cap_pen: SoftCapPenalty,
 ) -> Option<SsTable> {
     let n = dg.len();
     if n == 0 || max_hops == 0 {
@@ -1131,7 +1224,11 @@ fn compute_ss_table(
                 let Some((pd, src_lbl)) = best_nonbacktracking(&prev_slot, e.dst) else {
                     continue;
                 };
-                let w = if unit_cost { 1.0 } else { e.cost };
+                let w = if unit_cost {
+                    1.0
+                } else {
+                    e.cost + cap_pen.edge_penalty(e.capacity_mbps)
+                };
                 insert_dp_label(&mut labels[cur_row + e.dst as usize], pd + w, u32_u, src_lbl);
             }
         }
@@ -1168,6 +1265,7 @@ pub fn solve_color10_bellman_ford(
         excluded_edges,
         false,
         0,
+        SoftCapPenalty::NONE,
     )
 }
 
@@ -1212,32 +1310,81 @@ pub fn solve_color10_cached_mtu(
     emergency: bool,
     required_underlay_mtu: u16,
 ) -> Option<(AbstractPath, bool)> {
+    solve_color10_cached_mtu_pen(
+        graph,
+        dg,
+        cache,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        emergency,
+        required_underlay_mtu,
+        SoftCapPenalty::NONE,
+    )
+}
+
+/// Color 10 with hard bucketed underlay MTU pruning (`F3`) and optional H21 soft capacity penalty.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color10_cached_mtu_pen(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    emergency: bool,
+    required_underlay_mtu: u16,
+    cap_pen: SoftCapPenalty,
+) -> Option<(AbstractPath, bool)> {
     if src == dst || max_hops == 0 {
         return None;
     }
     // Fail fast if no edge tier satisfies required_underlay_mtu (hard constraint, no fallback!).
     let _ = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
     if !graph.negative_cycle {
-        if let Some(hops) = cache.get_color10_hops_mtu(
-            dg, src, dst, max_hops, max_loss_ratio, false, required_underlay_mtu,
+        if let Some(hops) = cache.get_color10_hops_mtu_pen(
+            dg,
+            src,
+            dst,
+            max_hops,
+            max_loss_ratio,
+            false,
+            required_underlay_mtu,
+            cap_pen,
         ) {
-            if let Some(p) = graph.summarize_path(&hops) {
+            if let Some(p) = graph.summarize_path_with_penalty(&hops, cap_pen) {
                 return Some((p, false));
             }
         }
-        if let Some(hops) = cache.get_color10_hops_mtu(
-            dg, src, dst, max_hops, 1.0, false, required_underlay_mtu,
+        if let Some(hops) = cache.get_color10_hops_mtu_pen(
+            dg,
+            src,
+            dst,
+            max_hops,
+            1.0,
+            false,
+            required_underlay_mtu,
+            cap_pen,
         ) {
-            if let Some(p) = graph.summarize_path(&hops) {
+            if let Some(p) = graph.summarize_path_with_penalty(&hops, cap_pen) {
                 return Some((p, true));
             }
         }
     }
     if emergency {
-        if let Some(hops) = cache.get_color10_hops_mtu(
-            dg, src, dst, max_hops, 1.0, true, required_underlay_mtu,
+        if let Some(hops) = cache.get_color10_hops_mtu_pen(
+            dg,
+            src,
+            dst,
+            max_hops,
+            1.0,
+            true,
+            required_underlay_mtu,
+            SoftCapPenalty::NONE,
         ) {
-            if let Some(p) = graph.summarize_path(&hops) {
+            if let Some(p) = graph.summarize_path_with_penalty(&hops, cap_pen) {
                 return Some((p, true));
             }
         }
@@ -1256,6 +1403,7 @@ fn bellman_ford_cost_mtu(
     excluded_edges: &BTreeSet<EdgeKey>,
     unit_cost: bool,
     min_mtu: u16,
+    cap_pen: SoftCapPenalty,
 ) -> Option<AbstractPath> {
     let nodes = graph.nodes();
     let n = nodes.len();
@@ -1281,7 +1429,11 @@ fn bellman_ford_cost_mtu(
         {
             continue;
         }
-        let w = if unit_cost { 1.0 } else { e.color10_cost() };
+        let w = if unit_cost {
+            1.0
+        } else {
+            e.color10_cost() + cap_pen.edge_penalty(e.capacity_mbps)
+        };
         active.push((node_idx[&k.src], node_idx[&k.dst], w));
     }
     if active.is_empty() {
@@ -1308,7 +1460,7 @@ fn bellman_ford_cost_mtu(
     }
 
     let hops = extract_best_simple_hops(&nodes, n, max_hops, d_i, &labels)?;
-    graph.summarize_path(&hops)
+    graph.summarize_path_with_penalty(&hops, cap_pen)
 }
 
 /// Color 20: Exact two-phase Widest-Path using dense flat DP (P2-1).
@@ -1545,6 +1697,32 @@ pub fn solve_color30_cached_mtu(
     max_loss_ratio: f64,
     required_underlay_mtu: u16,
 ) -> Option<DisjointPaths> {
+    solve_color30_cached_mtu_pen(
+        graph,
+        dg,
+        cache,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        required_underlay_mtu,
+        SoftCapPenalty::NONE,
+    )
+}
+
+/// Color 30 with hard bucketed underlay MTU pruning (`F3`), Suurballe-Tarjan (`H10`), and H21 soft capacity penalty.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_color30_cached_mtu_pen(
+    graph: &TopologyGraph,
+    dg: &DenseGraph,
+    cache: &mut SingleSourceCache,
+    src: NodeId,
+    dst: NodeId,
+    max_hops: usize,
+    max_loss_ratio: f64,
+    required_underlay_mtu: u16,
+    cap_pen: SoftCapPenalty,
+) -> Option<DisjointPaths> {
     if src == dst || max_hops == 0 {
         return None;
     }
@@ -1552,7 +1730,16 @@ pub fn solve_color30_cached_mtu(
 
     let mut try_disjoint = |loss_lim: f64, node_disjoint: bool| -> Option<(AbstractPath, AbstractPath)> {
         cache.solve_color30_pair_fast(
-            graph, dg, src, dst, max_hops, loss_lim, node_disjoint, mtu_tier, eff_min_mtu,
+            graph,
+            dg,
+            src,
+            dst,
+            max_hops,
+            loss_lim,
+            node_disjoint,
+            mtu_tier,
+            eff_min_mtu,
+            cap_pen,
         )
     };
 
@@ -1590,8 +1777,17 @@ pub fn solve_color30_cached_mtu(
             });
         }
     }
-    let (primary, _) = solve_color10_cached_mtu(
-        graph, dg, cache, src, dst, max_hops, max_loss_ratio, true, required_underlay_mtu,
+    let (primary, _) = solve_color10_cached_mtu_pen(
+        graph,
+        dg,
+        cache,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        true,
+        required_underlay_mtu,
+        cap_pen,
     )?;
     Some(DisjointPaths {
         primary,
@@ -1613,6 +1809,7 @@ fn bhandari_disjoint(
     max_loss_ratio: f64,
     node_disjoint: bool,
     min_mtu: u16,
+    cap_pen: SoftCapPenalty,
 ) -> Option<(AbstractPath, AbstractPath)> {
     let n = dg.len();
     let s_idx = dg.idx(src)?;
@@ -1646,7 +1843,11 @@ fn bhandari_disjoint(
         }
         let u_out = node_to_out[e.src as usize];
         let v_in = node_to_in[e.dst as usize];
-        let cost = if dg.negative_cycle { 1.0 } else { e.cost };
+        let cost = if dg.negative_cycle {
+            1.0
+        } else {
+            e.cost + cap_pen.edge_penalty(e.capacity_mbps)
+        };
         arcs.push((u_out, v_in, cost, 1));
     }
 
@@ -1683,6 +1884,7 @@ fn bhandari_disjoint(
                 &p2,
                 max_hops,
                 node_disjoint,
+                cap_pen,
             ) {
                 return Some(pair);
             }
@@ -1697,6 +1899,7 @@ fn bhandari_disjoint(
                 &p2b,
                 max_hops,
                 node_disjoint,
+                cap_pen,
             ) {
                 return Some(pair);
             }
@@ -1718,6 +1921,7 @@ fn bhandari_disjoint(
         &empty_edges,
         dg.negative_cycle,
         min_mtu,
+        cap_pen,
     )?;
     let mut ex_nodes = BTreeSet::new();
     let mut ex_edges = BTreeSet::new();
@@ -1746,6 +1950,7 @@ fn bhandari_disjoint(
         &ex_edges,
         dg.negative_cycle,
         min_mtu,
+        cap_pen,
     )?;
     if p1.cost_ms <= p2.cost_ms {
         Some((p1, p2))
@@ -1764,6 +1969,7 @@ fn trace_pair_from_arcs(
     p2_arcs: &[(usize, usize, f64)],
     max_hops: usize,
     node_disjoint: bool,
+    cap_pen: SoftCapPenalty,
 ) -> Option<(AbstractPath, AbstractPath)> {
     // Symmetric-difference arc cancellation on a compact flat Vec (zero BTreeMap/BTreeSet allocs).
     let mut edges: Vec<(usize, usize)> = Vec::with_capacity(p1_arcs.len() + p2_arcs.len());
@@ -1847,8 +2053,8 @@ fn trace_pair_from_arcs(
             return None;
         }
     }
-    let pa = graph.summarize_path(&na)?;
-    let pb = graph.summarize_path(&nb)?;
+    let pa = graph.summarize_path_with_penalty(&na, cap_pen)?;
+    let pb = graph.summarize_path_with_penalty(&nb, cap_pen)?;
     if pa.cost_ms <= pb.cost_ms {
         Some((pa, pb))
     } else {
@@ -2486,9 +2692,11 @@ mod tests {
                     &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
                 );
                 let fast_res = cache.solve_color30_pair_fast(
-                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
+                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0, SoftCapPenalty::NONE,
                 );
-                let bh_res = bhandari_disjoint(&g, &dg, src, dst, 5, 0.02, node_disjoint, 0);
+                let bh_res = bhandari_disjoint(
+                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, SoftCapPenalty::NONE,
+                );
                 if let Some((sa, sb)) = st_res {
                     accepted += 1;
                     let (ba, bb) = bh_res.as_ref().expect("if Suurballe finds pair, Bhandari must also find pair");
@@ -2541,8 +2749,12 @@ mod tests {
             let src = NodeId::new(1).unwrap();
             let dst = NodeId::new((n_nodes / 2 + 1) as u16).unwrap();
             for node_disjoint in [true, false] {
-                let fast_res = cache.solve_color30_pair_fast(&g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, 0);
-                let bh_res = bhandari_disjoint(&g, &dg, src, dst, max_h, 0.02, node_disjoint, 0);
+                let fast_res = cache.solve_color30_pair_fast(
+                    &g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, 0, SoftCapPenalty::NONE,
+                );
+                let bh_res = bhandari_disjoint(
+                    &g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, SoftCapPenalty::NONE,
+                );
                 if let Some((ba, bb)) = bh_res {
                     hop_bounded_checked += 1;
                     let (fa, fb) = fast_res.unwrap_or_else(|| {
@@ -2589,5 +2801,62 @@ mod tests {
         let elapsed_us = t0.elapsed().as_micros();
         eprintln!("BENCH color30_suurballe_n200_p100: {elapsed_us}us pairs={pairs_found}/100");
         assert!(pairs_found >= 95);
+    }
+
+    #[test]
+    fn low_capacity_penalty_avoids_micro_nominally_and_detours_on_asymmetric_fault() {
+        // Reproduces the 11-node WAN S3 finding:
+        // SJC(1) <-> TYO(2): 2500 Mbps direct (100 ms nominal)
+        // SJC(1) <-> KIX(3) <-> TYO(2): 50 Mbps Micro relay (55 + 55 = 110 ms, or faster 40+40=80 ms!)
+        // Even if the Micro relay is slightly faster (90 ms vs 100 ms), +50 ms penalty per sub-cap
+        // edge (or +50 ms on the Micro relay) avoids Micro nominally (90+100 = 190 ms > 100 ms),
+        // while an asymmetric +80 ms fault ONLY on 1->2 (180 ms) detours 1->2 via 1->3->2 if
+        // total penalty < 80 ms (e.g. 25 ms per edge => 110 + 50 = 160 ms < 180 ms), while the
+        // healthy return direction 2->1 stays on the direct 2500 Mbps link (100 ms < 160 ms)!
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let cap_pen = SoftCapPenalty::from_options(Some(100.0), Some(25.0));
+
+        // 1) Nominal: direct 1<->2 = 100 ms (2500 Mbps); Micro relay 1<->3<->2 = 45+45 = 90 ms (50 Mbps).
+        //    With +25 ms per sub-100 Mbps edge, relay costs 90 + 50 = 140 ms > 100 ms -> avoids Micro!
+        let mut g_nom = TopologyGraph::new();
+        g_nom.insert_edge(n(1), n(2), mk(100.0, 2500.0, 0.0));
+        g_nom.insert_edge(n(2), n(1), mk(100.0, 2500.0, 0.0));
+        g_nom.insert_edge(n(1), n(3), mk(45.0, 50.0, 0.0));
+        g_nom.insert_edge(n(3), n(1), mk(45.0, 50.0, 0.0));
+        g_nom.insert_edge(n(3), n(2), mk(45.0, 50.0, 0.0));
+        g_nom.insert_edge(n(2), n(3), mk(45.0, 50.0, 0.0));
+        let dg_nom = g_nom.to_dense();
+        let mut c_nom = SingleSourceCache::new();
+        let (fwd_nom, _) =
+            solve_color10_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(1), n(2), 4, 0.02, false, 0, cap_pen)
+                .unwrap();
+        let (rev_nom, _) =
+            solve_color10_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(2), n(1), 4, 0.02, false, 0, cap_pen)
+                .unwrap();
+        assert_eq!(fwd_nom.hops, vec![n(1), n(2)], "nominal fwd must avoid Micro relay");
+        assert_eq!(rev_nom.hops, vec![n(2), n(1)], "nominal rev must avoid Micro relay");
+        let c30_nom =
+            solve_color30_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(1), n(2), 4, 0.02, 0, cap_pen)
+                .unwrap();
+        assert_eq!(c30_nom.primary.hops, vec![n(1), n(2)], "Color 30 nominal primary avoids Micro");
+        assert_eq!(c30_nom.backup.as_ref().unwrap().hops, vec![n(1), n(3), n(2)]);
+
+        // 2) Asymmetric +80 ms fault on 1->2 ONLY (180 ms > 140 ms penalized relay); 2->1 stays 100 ms.
+        let mut g_fault = g_nom.clone();
+        g_fault.insert_edge(n(1), n(2), mk(180.0, 2500.0, 0.0));
+        let dg_f = g_fault.to_dense();
+        let mut c_f = SingleSourceCache::new();
+        let (fwd_f, _) =
+            solve_color10_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(1), n(2), 4, 0.02, false, 0, cap_pen)
+                .unwrap();
+        let (rev_f, _) =
+            solve_color10_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(2), n(1), 4, 0.02, false, 0, cap_pen)
+                .unwrap();
+        assert_eq!(fwd_f.hops, vec![n(1), n(3), n(2)], "degraded fwd must detour via Micro");
+        assert_eq!(rev_f.hops, vec![n(2), n(1)], "healthy rev must stay on direct 2500 Mbps");
+        let c30_f =
+            solve_color30_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(1), n(2), 4, 0.02, 0, cap_pen)
+                .unwrap();
+        assert_eq!(c30_f.primary.hops, vec![n(1), n(3), n(2)], "Color 30 degraded primary detours via Micro");
     }
 }

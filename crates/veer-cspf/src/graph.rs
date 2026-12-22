@@ -1,6 +1,56 @@
 use std::collections::{BTreeMap, BTreeSet};
 use veer_common::{EdgeKey, NodeId};
 
+/// H21: Optional headend-local soft capacity penalty for Color 10 / Color 30 CSPF.
+/// Edges with `capacity_mbps < min_capacity_mbps` incur `+penalty_ms` on their effective directed
+/// delay weight (zero wire bytes; disabled when either value is `<= 0.0` or non-finite).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SoftCapPenalty {
+    pub min_capacity_mbps: f64,
+    pub penalty_ms: f64,
+}
+
+impl SoftCapPenalty {
+    pub const NONE: Self = Self {
+        min_capacity_mbps: 0.0,
+        penalty_ms: 0.0,
+    };
+
+    #[inline]
+    pub fn from_options(min_capacity_mbps: Option<f64>, penalty_ms: Option<f64>) -> Self {
+        match (min_capacity_mbps, penalty_ms) {
+            (Some(c), Some(p)) if c.is_finite() && c > 0.0 && p.is_finite() && p > 0.0 => Self {
+                min_capacity_mbps: c,
+                penalty_ms: p,
+            },
+            _ => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.min_capacity_mbps > 0.0 && self.penalty_ms > 0.0
+    }
+
+    #[inline]
+    pub fn edge_penalty(&self, capacity_mbps: f64) -> f64 {
+        if self.is_active() && capacity_mbps < self.min_capacity_mbps {
+            self.penalty_ms
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn cache_key(&self) -> (u64, u64) {
+        if self.is_active() {
+            (self.min_capacity_mbps.to_bits(), self.penalty_ms.to_bits())
+        } else {
+            (0, 0)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GraphEdge {
     pub delay_ms: f64,
@@ -53,6 +103,14 @@ impl TopologyGraph {
     }
 
     pub fn summarize_path(&self, hops: &[NodeId]) -> Option<veer_common::AbstractPath> {
+        self.summarize_path_with_penalty(hops, SoftCapPenalty::NONE)
+    }
+
+    pub fn summarize_path_with_penalty(
+        &self,
+        hops: &[NodeId],
+        cap_pen: SoftCapPenalty,
+    ) -> Option<veer_common::AbstractPath> {
         if hops.len() < 2 {
             return None;
         }
@@ -68,7 +126,7 @@ impl TopologyGraph {
             if e.link_down {
                 return None;
             }
-            cost_ms += e.color10_cost();
+            cost_ms += e.color10_cost() + cap_pen.edge_penalty(e.capacity_mbps);
             path_rtt_ms += e.rtt_ms.max(0.0);
             if e.capacity_mbps < min_cap {
                 min_cap = e.capacity_mbps;

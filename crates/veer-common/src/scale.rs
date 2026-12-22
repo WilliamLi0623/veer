@@ -171,6 +171,10 @@ pub fn estimate_prometheus_series_with_cycles(
     /// W3 PR 7 (`v0.7.0` H18 256-slot OIF stats, 1 constant-cardinality series):
     /// `te_ebpf_oif_slots_assigned` (1).
     const S_NEW_V07_W3_PR7: usize = 1;
+    /// W3 PR 8 (`v0.7.0` H12/H13/H14/H20 gauge & CSPF hardening, 4 constant-cardinality series):
+    /// `te_gauge_robust_downweighted_pairs` (1), `te_cspf_self_load_compensated_edges` (1),
+    /// `te_gauge_scoped_freeze_policies` (1), `te_cspf_confirm_set_installs_total` (1).
+    const S_NEW_V07_W3_PR8: usize = 4;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;
@@ -199,6 +203,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V07_W2_PR5
         + S_NEW_V07_W2_PR6
         + S_NEW_V07_W3_PR7
+        + S_NEW_V07_W3_PR8
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).
