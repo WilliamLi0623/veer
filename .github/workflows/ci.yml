@@ -397,7 +397,7 @@ jobs:
         run: |
           make -C ebpf
           make -C ebpf experimental
-          for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
+          for obj in te_tc_classifier.bpf.o te_l2_pw.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
             f="ebpf/${obj}"
             test -s "$f"
             info="$(file "$f")"
@@ -660,12 +660,12 @@ jobs:
           echo "Using bpftool: $BPFTOOL ($("$BPFTOOL" version | head -n 1))"
           mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpffs /sys/fs/bpf
           sudo rm -rf /sys/fs/bpf/veer_ci_t1_* /sys/fs/bpf/end_bpf_stats
-          for obj in te_tc_classifier.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
+          for obj in te_tc_classifier.bpf.o te_l2_pw.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
             tag="$(basename "$obj" .bpf.o)"
             pin="/sys/fs/bpf/veer_ci_t1_${tag}"
             sudo mkdir -p "$pin"
             echo "Verifying ebpf/${obj}..."
-            if [[ "$tag" == "te_tc_classifier" ]]; then
+            if [[ "$tag" == "te_tc_classifier" || "$tag" == "te_l2_pw" ]]; then
               sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin" pinmaps "${pin}/maps"
             else
               sudo "$BPFTOOL" prog loadall "ebpf/${obj}" "$pin"

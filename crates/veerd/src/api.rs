@@ -385,6 +385,8 @@ pub struct AgentExtraCounters {
     pub pqk: crate::pqk::PqkMetrics,
     /// `veer/v3` point-to-point pair-MAC verification key counters (`v0.7.0` Wave 2 PR 6, 3 series).
     pub identity_pair_mac: veer_common::PairMacCounters,
+    /// Active assigned slots in `oif_slot_by_ifindex` (`0..=255`, `v0.7.0` Wave 3 PR 7, 1 series).
+    pub ebpf_oif_slots_assigned: u64,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1071,6 +1073,7 @@ fn render_metrics_with_capacity(snap: &ApiSnapshot, cap_hint: usize) -> String {
     let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"prev\"}} {}", extra.pqk.ladder_prev);
     let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"zero\"}} {}", extra.pqk.ladder_zero);
     let _ = writeln!(out, "# HELP te_wg_pq_kem_us_total Cumulative microseconds spent in hybrid ML-KEM-768 + X25519 operations.\n# TYPE te_wg_pq_kem_us_total counter\nte_wg_pq_kem_us_total {}", extra.pqk.kem_us_total);
+    let _ = writeln!(out, "# HELP te_ebpf_oif_slots_assigned Number of transport interfaces assigned to dedicated slots in eBPF oif_slot_by_ifindex (0..=255).\n# TYPE te_ebpf_oif_slots_assigned gauge\nte_ebpf_oif_slots_assigned {}", extra.ebpf_oif_slots_assigned);
     let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
     let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));

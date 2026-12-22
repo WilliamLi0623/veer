@@ -29,9 +29,11 @@
 #define TE_L2_ABI_VERSION      1u
 #define TE_L2_MAP_MAX_ENTRIES  2048u
 
-#define TE_L2_FLAG_VLAN_STRIP   (1u << 0)
-#define TE_L2_FLAG_COUNTERS     (1u << 1)
-#define TE_L2_FLAG_FLEX_CARRIER (1u << 2)
+#define TE_L2_FLAG_VLAN_STRIP      (1u << 0)
+#define TE_L2_FLAG_COUNTERS        (1u << 1)
+#define TE_L2_FLAG_FLEX_CARRIER    (1u << 2)
+#define TE_L2_FLAG_DROP            (1u << 3) /* Configured PW down -> TC_ACT_SHOT */
+#define TE_L2_FLAG_REDIRECT_EGRESS (1u << 4) /* Redirect flags=0 (egress) instead of BPF_F_INGRESS */
 
 /* Lookup key: customer AC interface index + optional 802.1Q VLAN ID (0 = port mode). */
 struct te_l2_pw_key_v1 {
@@ -68,5 +70,19 @@ _Static_assert(offsetof(struct te_l2_pw_v1, max_frame) == 10, "val.max_frame off
 _Static_assert(offsetof(struct te_l2_pw_v1, oif_ifindex) == 12, "val.oif_ifindex offset");
 _Static_assert(offsetof(struct te_l2_pw_v1, src6) == 16, "val.src6 offset");
 _Static_assert(offsetof(struct te_l2_pw_v1, segs) == 32, "val.segs offset");
+
+/* Per-CPU L2 pseudowire TCX counters (`te_l2_pw_stats`, BPF_MAP_TYPE_PERCPU_ARRAY[1], 32 B). */
+struct te_l2_pw_stats_v1 {
+    __u64 passed;
+    __u64 dropped_max_frame;
+    __u64 encap_err;
+    __u64 gso_pkts;
+}; /* 32 B */
+
+_Static_assert(sizeof(struct te_l2_pw_stats_v1) == 32, "te_l2_pw_stats_v1 must be 32 B");
+_Static_assert(offsetof(struct te_l2_pw_stats_v1, passed) == 0, "stats.passed offset");
+_Static_assert(offsetof(struct te_l2_pw_stats_v1, dropped_max_frame) == 8, "stats.dropped_max_frame offset");
+_Static_assert(offsetof(struct te_l2_pw_stats_v1, encap_err) == 16, "stats.encap_err offset");
+_Static_assert(offsetof(struct te_l2_pw_stats_v1, gso_pkts) == 24, "stats.gso_pkts offset");
 
 #endif /* VEER_TE_L2_ABI_V1_H */

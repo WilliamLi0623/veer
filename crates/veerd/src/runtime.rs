@@ -1723,11 +1723,37 @@ pub(crate) fn run_agent(
             let _ = key_cache.get_or_derive(&psk, adj.peer_id);
         }
 
-        // P0-7: Cached eBPF map reader (refreshed every 5 s instead of every 1 s).
+        // P0-7 + H18: Cached eBPF map reader + deterministic `oif_slot_by_ifindex` writer (Apply mode).
         let mut ebpf_reader: Option<veer_ebpf::EbpfReader> = cfg
             .ebpf_pin_dir
             .as_ref()
             .map(|dir| veer_ebpf::EbpfReader::new(dir.clone(), cfg.end_bpf_pin_path.clone()));
+        let mut ebpf_oif_slots_assigned: u64 = 0;
+        let sync_oif_slots = |programmer: &mut NetnsRouteProgrammer,
+                              cfg: &AgentConfig,
+                              allow_writes: bool,
+                              assigned_out: &mut u64| {
+            if !allow_writes {
+                return;
+            }
+            let Some(ref pin_dir) = cfg.ebpf_pin_dir else {
+                return;
+            };
+            let mut live_tx: Vec<(String, u32)> = Vec::new();
+            for adj in &cfg.probe.adjacencies {
+                for tx in adj.resolved_transports() {
+                    if let Ok(idx) = programmer.ifindex(&tx.iface) {
+                        live_tx.push((tx.iface, idx));
+                    }
+                }
+            }
+            match veer_ebpf::OifSlotWriter::sync_slots(pin_dir, &live_tx) {
+                Ok(Some(n)) => *assigned_out = n as u64,
+                Ok(None) => {} // Legacy 160-entry pinned layout (no oif_slot_by_ifindex map)
+                Err(e) => eprintln!("WARN eBPF oif_slot_by_ifindex sync failed: {e}"),
+            }
+        };
+        sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
         let mut cached_ebpf_snap: Option<EbpfMetricsSnapshot> = None;
 
         // P0-8: Per-phase timings & sliding 60 s max stall tracking.
@@ -2802,6 +2828,8 @@ pub(crate) fn run_agent(
                     std::future::pending::<()>().await;
                 } => {
                     // P0-2 & P1-2: Immediate RTMGRP_LINK event -> failover + restore proto 4 on primary down->up!
+                    // H18: re-sync `oif_slot_by_ifindex` on link/ifindex changes in Apply mode.
+                    sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
                     let newly_up_primary = down_tx_ifaces
                         .iter()
@@ -4590,12 +4618,26 @@ pub(crate) fn run_agent(
                         if startup_ticks == 1 || startup_ticks.is_multiple_of(5) {
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
+                                    if reader.take_oif_map_reloaded() {
+                                        sync_oif_slots(
+                                            &mut programmer,
+                                            &cfg,
+                                            allow_writes,
+                                            &mut ebpf_oif_slots_assigned,
+                                        );
+                                    } else {
+                                        ebpf_oif_slots_assigned = reader.oif_slots_assigned() as u64;
+                                    }
                                     let oif_named = oif_raw
                                         .into_iter()
                                         .map(|e| {
-                                            let name = programmer
-                                                .ifname_by_index(e.ifindex)
-                                                .unwrap_or_else(|| format!("if{}", e.ifindex));
+                                            let name = if e.ifindex == veer_ebpf::OIF_OVERFLOW_IFINDEX {
+                                                "other".to_string()
+                                            } else {
+                                                programmer
+                                                    .ifname_by_index(e.ifindex)
+                                                    .unwrap_or_else(|| format!("if{}", e.ifindex))
+                                            };
                                             (name, e.bucket, e.packets, e.bytes)
                                         })
                                         .collect();
@@ -4839,6 +4881,7 @@ pub(crate) fn run_agent(
                         relay: relay_counters,
                         identity_verify: identity_rt.counters,
                         identity_pair_mac: identity_rt.pair_mac_counters,
+                        ebpf_oif_slots_assigned,
                         active_wire_epoch: identity_rt.active_epoch(),
                         identity_registry_generation: identity_rt.registry_generation(),
                         identity_registry_reloads_ok: identity_rt.registry_reloads_ok,

@@ -9,6 +9,8 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "ebpf/**"
+      - "scripts/ebpf/**"
       - "demo/**"
       - "scripts/ci/**"
       - "scripts/test-*.sh"

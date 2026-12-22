@@ -168,6 +168,9 @@ pub fn estimate_prometheus_series_with_cycles(
     /// W2 PR 6 (`v0.7.0` 0-byte PQ pair-MAC, 3 constant-cardinality series):
     /// `te_identity_pair_mac_total{key="pq_cur|pq_prev|classic"}` (3).
     const S_NEW_V07_W2_PR6: usize = 3;
+    /// W3 PR 7 (`v0.7.0` H18 256-slot OIF stats, 1 constant-cardinality series):
+    /// `te_ebpf_oif_slots_assigned` (1).
+    const S_NEW_V07_W3_PR7: usize = 1;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;
@@ -195,6 +198,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V07_W1
         + S_NEW_V07_W2_PR5
         + S_NEW_V07_W2_PR6
+        + S_NEW_V07_W3_PR7
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).
