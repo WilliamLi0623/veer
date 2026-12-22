@@ -335,12 +335,49 @@ ip -n "$NS2" link set veth-u up
 
 create_wg_iface() {
   local ns="$1" keyf="$2" lport="$3" peer_pub="$4" peer_ep="$5" local_cidr="$6"
+  local priv_key
+  priv_key="$(cat "$keyf")"
   ip -n "$ns" link del wg0 2>/dev/null || true
   ip -n "$ns" link add wg0 type wireguard
   ip -n "$ns" addr add "$local_cidr" dev wg0
-  ip netns exec "$ns" wg set wg0 listen-port "$lport" private-key "$keyf" \
-    peer "$peer_pub" endpoint "$peer_ep" allowed-ips 10.219.1.0/30
+  # Pipe via /dev/stdin so `wg` never calls fopen() on /tmp (avoids Ubuntu AppArmor denial).
+  printf '[Interface]\nPrivateKey = %s\nListenPort = %s\n\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = 10.219.1.0/30\n' \
+    "$priv_key" "$lport" "$peer_pub" "$peer_ep" \
+    | ip netns exec "$ns" wg setconf wg0 /dev/stdin
   ip -n "$ns" link set wg0 up
+}
+
+wait_psk_equal() {
+  local expect_not="${1:-}"
+  local deadline=$(( $(date +%s) + 8 ))
+  local p1="" p2=""
+  while (( $(date +%s) <= deadline )); do
+    p1="$(nl_psk_tag "$NS1" wg0)"
+    p2="$(nl_psk_tag "$NS2" wg0)"
+    if [[ "$p1" != "ZERO" && "$p1" == "$p2" ]]; then
+      if [[ -z "$expect_not" || "$p1" != "$expect_not" ]]; then
+        printf '%s\n' "$p1"
+        return 0
+      fi
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: PSK did not converge to matching non-zero value (n1=${p1}, n2=${p2}, expect_not=${expect_not})" >&2
+  return 1
+}
+wait_wg_ping() {
+  local ns="$1" dst="$2"
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if ip netns exec "$ns" ping -c 1 -W 2 "$dst" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: wg ping from ${ns} to ${dst} failed after 10 attempts" >&2
+  ip netns exec "$NS1" wg show wg0 >&2 || true
+  ip netns exec "$NS2" wg show wg0 >&2 || true
+  return 1
 }
 
 create_wg_iface "$NS1" "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30"
@@ -400,8 +437,8 @@ start_pair() {
 # Scenario (1): 10 steady rotations with 0 loss + 0-byte PQ pair-MAC + doctor #17
 # ==============================================================================
 echo "=== [PQ-1] 10 steady rotations (0 loss) + 0-byte PQ pair-MAC + doctor #17 ==="
+wait_wg_ping "$NS1" 10.219.1.2
 start_pair "rotate_interval_s=2" "bypass_m1_ratelimit"
-ip netns exec "$NS1" ping -c 2 -i 0.2 -W 1 10.219.1.2 >/dev/null
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
 
@@ -411,12 +448,7 @@ wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 11 30
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 11 30
 finish_ab_probe 1
 
-psk_s1_n1="$(nl_psk_tag "$NS1" wg0)"
-psk_s1_n2="$(nl_psk_tag "$NS2" wg0)"
-[[ "$psk_s1_n1" != "ZERO" && "$psk_s1_n1" == "$psk_s1_n2" && "$psk_s1_n1" != "$psk_s1_start" ]] || {
-  echo "FAIL [PQ-1]: PSK mismatch or unchanged ($psk_s1_start -> $psk_s1_n1 / $psk_s1_n2)" >&2
-  exit 1
-}
+psk_s1_n1="$(wait_psk_equal "$psk_s1_start")"
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 1 5
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 1 5
 wait_metric_ge 19481 'te_wg_pq_kem_us_total' 1 5
@@ -438,17 +470,12 @@ echo "  PASS [PQ-1]: >= 10 rotations, 0 loss, PQ pair-MAC active, matching non-z
 # ==============================================================================
 echo "=== [PQ-2] Install skew 3 s (delay_install_ms=3000, 0 loss) ==="
 psk_s2_before="$(nl_psk_tag "$NS1" wg0)"
-start_pair "rotate_interval_s=2" "delay_install_ms=3000,bypass_m1_ratelimit"
-start_ab_probe "pq2" 9 25
+start_pair "" "delay_install_ms=3000,bypass_m1_ratelimit"
+start_ab_probe "pq2" 7 25
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 finish_ab_probe 1
-psk_s2_n1="$(nl_psk_tag "$NS1" wg0)"
-psk_s2_n2="$(nl_psk_tag "$NS2" wg0)"
-[[ "$psk_s2_n1" != "ZERO" && "$psk_s2_n1" == "$psk_s2_n2" && "$psk_s2_n1" != "$psk_s2_before" ]] || {
-  echo "FAIL [PQ-2]: PSK mismatch after 3 s skew ($psk_s2_before -> $psk_s2_n1 / $psk_s2_n2)" >&2
-  exit 1
-}
+psk_s2_n1="$(wait_psk_equal "$psk_s2_before")"
 echo "  PASS [PQ-2]: 3 s install skew committed cleanly with 0 loss (${psk_s2_n1})"
 
 # ==============================================================================
@@ -456,24 +483,19 @@ echo "  PASS [PQ-2]: 3 s install skew committed cleanly with 0 loss (${psk_s2_n1
 # ==============================================================================
 echo "=== [PQ-3] M4 drop (cached M4 replay on M3 retransmit, 0 loss) ==="
 psk_s3_before="$(nl_psk_tag "$NS1" wg0)"
-start_pair "rotate_interval_s=2" "drop_once=M4,bypass_m1_ratelimit"
-start_ab_probe "pq3" 7 25
+start_pair "" "drop_once=M4,bypass_m1_ratelimit"
+start_ab_probe "pq3" 6 25
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 finish_ab_probe 1
-psk_s3_n1="$(nl_psk_tag "$NS1" wg0)"
-psk_s3_n2="$(nl_psk_tag "$NS2" wg0)"
-[[ "$psk_s3_n1" != "ZERO" && "$psk_s3_n1" == "$psk_s3_n2" && "$psk_s3_n1" != "$psk_s3_before" ]] || {
-  echo "FAIL [PQ-3]: PSK mismatch after M4 drop ($psk_s3_before -> $psk_s3_n1 / $psk_s3_n2)" >&2
-  exit 1
-}
+psk_s3_n1="$(wait_psk_equal "$psk_s3_before")"
 echo "  PASS [PQ-3]: dropped M4 recovered via cached M4 replay with 0 loss (${psk_s3_n1})"
 
 # ==============================================================================
 # Scenario (4): M3 drop (netfilter drops M3 -> ladder rung `prev`, 0 loss)
 # ==============================================================================
 echo "=== [PQ-4] M3 drop (anti-deadlock ladder rung prev, 0 loss) ==="
-start_pair "rotate_interval_s=6,commit_deadline_s=4,ladder_prev_s=11,ladder_zero_s=35" "bypass_m1_ratelimit"
+start_pair "rotate_interval_s=6,commit_deadline_s=3,ladder_prev_s=11,ladder_zero_s=35" "bypass_m1_ratelimit"
 # Wait for rotation #1 so min holds K_cur = PSK_1 and max holds PSK_1.
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
@@ -536,12 +558,7 @@ wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 1 8
 finish_ab_probe 1
 
-psk_s5_n1="$(nl_psk_tag "$NS1" wg0)"
-psk_s5_n2="$(nl_psk_tag "$NS2" wg0)"
-[[ "$psk_s5_n1" != "ZERO" && "$psk_s5_n1" == "$psk_s5_n2" ]] || {
-  echo "FAIL [PQ-5]: PSK mismatch after single-side restart ($psk_s5_n1 / $psk_s5_n2)" >&2
-  exit 1
-}
+psk_s5_n1="$(wait_psk_equal)"
 echo "  PASS [PQ-5]: single-side veerd restart fell back to classic pair-MAC and recovered to PQ (${psk_s5_n1}) with 0 loss"
 
 # ==============================================================================
@@ -569,7 +586,7 @@ wait_metric_ge 19481 'te_wg_pq_psk_state{state="degraded_zero"}' 1 5
 # Bring rebooted n2's veerd online and trigger WireGuard handshake under all-zero PSK -> rotates back to pq!
 VEER_FI_PQK="bypass_m1_ratelimit" "$VEERD_FI_BIN" --config "${WORK_DIR}/n2.toml" >"${WORK_DIR}/n2-reboot.log" 2>&1 &
 PID2="$!"
-ip netns exec "$NS2" ping -c 2 -i 0.2 -W 2 10.219.1.1 >/dev/null
+wait_wg_ping "$NS2" 10.219.1.1
 
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 15
 wait_metric_ge 19481 'te_wg_pq_psk_state{state="pq"}' 1 15
