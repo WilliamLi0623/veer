@@ -39,8 +39,9 @@ pub use netns::{
     validate_netns_name, NetnsHandle, NetnsIdentity, NetnsMode, NSFS_MAGIC,
 };
 pub use policy::{
-    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
-    ObjectiveKind, PolicyRule, RelayMode, TeEvent,
+    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, L2ServiceConfig,
+    MplsNeighborCfg, ObjectiveKind, PolicyRule, RelayMode, TeEvent, DEFAULT_L2_PW_PIN_DIR,
+    L2_MAX_SERVICES,
 };
 pub use pqk_wire::{
     ct_eq_32, encode_pqk_fragments, pqk_compute_m3_confirm, pqk_compute_m4_confirm,

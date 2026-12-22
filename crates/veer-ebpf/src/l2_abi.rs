@@ -33,7 +33,7 @@ pub const fn l2_encap_hdr_len(n_segs: u8) -> Option<u16> {
 
 /// Lookup key (`struct te_l2_pw_key_v1`, 8 B).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TeL2PwKeyV1 {
     pub ifindex: u32,
     pub vlan: u16,

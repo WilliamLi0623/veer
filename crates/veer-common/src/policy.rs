@@ -195,6 +195,35 @@ pub struct AbstractPath {
     pub all_mtu_verified: bool,
 }
 
+/// Maximum number of configured Route C L2 E-Line services per node (`0xF800..=0xFEFF`, 1,792 slots).
+pub const L2_MAX_SERVICES: usize = 1_792;
+
+/// Default pinned map directory created by `scripts/ebpf/attach-l2pw.sh`.
+pub const DEFAULT_L2_PW_PIN_DIR: &str = "/sys/fs/bpf/te_l2pw/maps";
+
+/// A single Route C L2 E-Line pseudowire service definition (`[[l2_services]]`, v0.7.0 Wave 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L2ServiceConfig {
+    pub name: String,
+    /// Remote PE `NodeId`; must match a `[[policies]]` endpoint with the same color, or a configured Flex algo.
+    pub egress: NodeId,
+    /// Steering Color (`10`, `20`, `30`) or Flex-Algo ID (`128..=255`, 40 B carrier).
+    pub color: u8,
+    /// Customer Attachment Circuit (AC) interface inside the isolated target `netns`.
+    pub ac_iface: String,
+    /// `0` = port mode; `1..=4094` = 12-bit 802.1Q VLAN ID.
+    #[serde(default)]
+    pub vlan: u16,
+    /// Strip outer 802.1Q VLAN tag on ingress (only valid when `vlan` is `1..=4094`).
+    #[serde(default)]
+    pub vlan_strip: bool,
+    /// Local node's `End.DX2` function slot (`0xF800..=0xFEFF`).
+    pub local_dx2_func: u16,
+    /// Remote egress PE's `End.DX2` function slot (`0xF800..=0xFEFF`).
+    pub remote_dx2_func: u16,
+}
+
 /// Complete `veerd` configuration file schema.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -359,6 +388,17 @@ pub struct AgentConfig {
     pub usid_max_containers: u8,
     #[serde(default)]
     pub policies: Vec<PolicyRule>,
+    /// Wave 4 (`v0.7.0` Track B Route C): opt-in L2 E-Line dataplane programming gate (`false` by default;
+    /// requires Apply mode and `identity.mode != "off"` at runtime).
+    #[serde(default)]
+    pub l2_write_enabled: bool,
+    /// Optional pinned BPF map directory for `te_l2_pw_map` and `te_l2_pw_stats`
+    /// (defaults to `/sys/fs/bpf/te_l2pw/maps` matching `scripts/ebpf/attach-l2pw.sh`).
+    #[serde(default)]
+    pub l2_pw_pin_dir: Option<String>,
+    /// Route C L2 E-Line pseudowire services multiplexed onto `(egress, color)` policies or Flex-Algos.
+    #[serde(default)]
+    pub l2_services: Vec<L2ServiceConfig>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -381,6 +421,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("wg_pq_drain", &self.wg_pq_drain)
             .field("policies_len", &self.policies.len())
             .field("flex_algos_len", &self.flex_algos.len())
+            .field("l2_write_enabled", &self.l2_write_enabled)
+            .field("l2_services_len", &self.l2_services.len())
             .finish()
     }
 }
@@ -459,6 +501,14 @@ fn default_relay_rho() -> u8 {
 }
 
 impl AgentConfig {
+    /// Returns the configured pinned BPF map directory for Route C L2 pseudowires,
+    /// defaulting to `/sys/fs/bpf/te_l2pw/maps`.
+    pub fn effective_l2_pw_pin_dir(&self) -> &str {
+        self.l2_pw_pin_dir
+            .as_deref()
+            .unwrap_or(DEFAULT_L2_PW_PIN_DIR)
+    }
+
     /// Effective LSA origination damping floor in ms.
     /// Defaults to `2000` clamped to `min(lsa_full_refresh_s, max(lsa_ttl_s/2, 1)) * 1000`
     /// when `lsa_min_interval_ms` is omitted.
@@ -993,6 +1043,161 @@ impl AgentConfig {
                 }
             }
         }
+        if let Some(ref pdir) = self.l2_pw_pin_dir {
+            if !pdir.starts_with("/sys/fs/bpf/")
+                || pdir.contains("..")
+                || pdir.contains('\0')
+                || pdir.len() > 256
+            {
+                return Err(format!(
+                    "invalid l2_pw_pin_dir '{pdir}': must stay under /sys/fs/bpf/ without '..'"
+                ));
+            }
+        }
+        if self.l2_services.len() > L2_MAX_SERVICES {
+            return Err(format!(
+                "l2_services count {} exceeds maximum {L2_MAX_SERVICES}",
+                self.l2_services.len()
+            ));
+        }
+        if !self.l2_services.is_empty() {
+            let mut underlay_ifaces: BTreeSet<&str> = BTreeSet::new();
+            underlay_ifaces.insert("lo");
+            underlay_ifaces.insert(self.sr_dev.as_str());
+            underlay_ifaces.insert(self.vrf_name.as_str());
+            for adj in &self.probe.adjacencies {
+                underlay_ifaces.insert(adj.iface.as_str());
+                for t in &adj.transports {
+                    underlay_ifaces.insert(t.iface.as_str());
+                }
+            }
+            for mn in self.mpls_neighbors.values() {
+                underlay_ifaces.insert(mn.iface.as_str());
+            }
+
+            let mut l2_names: BTreeSet<&str> = BTreeSet::new();
+            let mut l2_dx2_funcs: BTreeSet<u16> = BTreeSet::new();
+            let mut l2_ac_vlans: BTreeSet<(&str, u16)> = BTreeSet::new();
+            for svc in &self.l2_services {
+                if svc.name.is_empty()
+                    || svc.name.len() > 64
+                    || !svc.name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+                    })
+                {
+                    return Err(format!("invalid l2_services name '{}'", svc.name));
+                }
+                if !l2_names.insert(svc.name.as_str()) {
+                    return Err(format!("duplicate l2_services name '{}'", svc.name));
+                }
+                if svc.egress == self.probe.node_id {
+                    return Err(format!(
+                        "l2_services '{}' egress {} cannot equal local node_id",
+                        svc.name, svc.egress
+                    ));
+                }
+                let is_l3_color = matches!(svc.color, 10 | 20 | 30);
+                let is_flex_color = svc.color >= 128;
+                if !is_l3_color && !is_flex_color {
+                    return Err(format!(
+                        "l2_services '{}' invalid color {} (expected 10, 20, 30, or 128..=255)",
+                        svc.name, svc.color
+                    ));
+                }
+                if svc.ac_iface.is_empty()
+                    || svc.ac_iface.len() > 15
+                    || svc.ac_iface == "."
+                    || svc.ac_iface == ".."
+                    || !svc.ac_iface.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+                    })
+                {
+                    return Err(format!(
+                        "l2_services '{}' invalid ac_iface '{}'",
+                        svc.name, svc.ac_iface
+                    ));
+                }
+                if underlay_ifaces.contains(svc.ac_iface.as_str()) {
+                    return Err(format!(
+                        "l2_services '{}' ac_iface '{}' conflicts with loopback/sr_dev/vrf/underlay interface",
+                        svc.name, svc.ac_iface
+                    ));
+                }
+                if svc.vlan > 4094 {
+                    return Err(format!(
+                        "l2_services '{}' vlan {} out of range 0..=4094",
+                        svc.name, svc.vlan
+                    ));
+                }
+                if svc.vlan == 0 && svc.vlan_strip {
+                    return Err(format!(
+                        "l2_services '{}' vlan_strip=true requires 802.1Q vlan in 1..=4094 (not port mode vlan=0)",
+                        svc.name
+                    ));
+                }
+                if !l2_ac_vlans.insert((svc.ac_iface.as_str(), svc.vlan)) {
+                    return Err(format!(
+                        "l2_services '{}' duplicate (ac_iface='{}', vlan={})",
+                        svc.name, svc.ac_iface, svc.vlan
+                    ));
+                }
+                if !(crate::sid_space::L2_DX2_MIN..=crate::sid_space::L2_DX2_MAX)
+                    .contains(&svc.local_dx2_func)
+                {
+                    return Err(format!(
+                        "l2_services '{}' local_dx2_func 0x{:04x} out of End.DX2 range 0x{:04x}..=0x{:04x}",
+                        svc.name,
+                        svc.local_dx2_func,
+                        crate::sid_space::L2_DX2_MIN,
+                        crate::sid_space::L2_DX2_MAX
+                    ));
+                }
+                if !(crate::sid_space::L2_DX2_MIN..=crate::sid_space::L2_DX2_MAX)
+                    .contains(&svc.remote_dx2_func)
+                {
+                    return Err(format!(
+                        "l2_services '{}' remote_dx2_func 0x{:04x} out of End.DX2 range 0x{:04x}..=0x{:04x}",
+                        svc.name,
+                        svc.remote_dx2_func,
+                        crate::sid_space::L2_DX2_MIN,
+                        crate::sid_space::L2_DX2_MAX
+                    ));
+                }
+                if !l2_dx2_funcs.insert(svc.local_dx2_func) {
+                    return Err(format!(
+                        "l2_services '{}' duplicate local_dx2_func 0x{:04x}",
+                        svc.name, svc.local_dx2_func
+                    ));
+                }
+                if is_l3_color {
+                    let parent = self.policies.iter().find(|p| {
+                        p.endpoint == svc.egress
+                            && p.color.0 == svc.color
+                            && p.objective != ObjectiveKind::FlexAlgo
+                    });
+                    let Some(parent) = parent else {
+                        return Err(format!(
+                            "l2_services '{}' has no matching [[policies]] for (egress={}, color={})",
+                            svc.name, svc.egress, svc.color
+                        ));
+                    };
+                    let eff_backend = parent.backend.unwrap_or(self.default_backend);
+                    if eff_backend != DataplaneKind::Srv6Usid {
+                        return Err(format!(
+                            "l2_services '{}' parent policy '{}' uses backend '{}' (Route C L2 requires srv6-usid)",
+                            svc.name,
+                            parent.name,
+                            eff_backend.as_str()
+                        ));
+                    }
+                } else if !flex_algos_seen.contains(&svc.color) {
+                    return Err(format!(
+                        "l2_services '{}' references unconfigured flex_algo {}",
+                        svc.name, svc.color
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1336,5 +1541,243 @@ table_id = 1010
             v06.replace("min-latency", "widest-path")
         );
         assert!(AgentConfig::from_toml_str(&widest_pen).is_err());
+    }
+
+    #[test]
+    fn v06_configs_still_validate() {
+        // Representative v0.6.0 config with Regime A + Flex-Algo + multi-transport + policies
+        // and zero v0.7.0 L2/PQ keys must continue to parse and validate with default l2_write_enabled=false.
+        let v06 = r#"
+execution_mode = "apply"
+default_backend = "srv6-usid"
+route_proto = 199
+usid_prefix = "fd7e:7e00"
+service_func = 0xD010
+metric_refresh_s = 30
+structure_refresh_s = 300
+usid_max_containers = 1
+
+[probe]
+node_id = 1
+node_name = "pe1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "pe2"
+iface = "wg-pe2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+remote_addr6 = "fd7e:7e01:12::2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1601
+route_proto = 201
+
+[[policies]]
+name = "to-pe2-c10"
+endpoint = 2
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.2.0/24"
+table_id = 1010
+"#;
+        let cfg = AgentConfig::from_toml_str(v06).expect("v0.6 config must remain valid");
+        assert!(!cfg.l2_write_enabled);
+        assert!(cfg.l2_services.is_empty());
+        assert_eq!(cfg.effective_l2_pw_pin_dir(), DEFAULT_L2_PW_PIN_DIR);
+        assert!(crate::sid_space::audit_config_sid_partition(&cfg).is_empty());
+    }
+
+    #[test]
+    fn l2_services_validation_matrix() {
+        let base = r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "pe1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 7
+peer_name = "pe7"
+iface = "wg-pe7"
+local_addr = "10.98.17.1"
+remote_addr = "10.98.17.2"
+remote_addr6 = "fd7e:7e01:17::2"
+configured_mtu = 1420
+capacity_mbps = 500.0
+
+[[flex_algos]]
+algo = 128
+ula_prefix = "fd7e:7e80"
+table_id = 1601
+route_proto = 201
+
+[[policies]]
+name = "to-pe7-c10"
+endpoint = 7
+color = 10
+objective = "min-latency"
+dst_prefix = "10.99.7.0/24"
+table_id = 1010
+
+[[policies]]
+name = "to-pe7-c20-full"
+endpoint = 7
+color = 20
+objective = "widest-path"
+dst_prefix = "10.99.7.128/25"
+table_id = 1020
+backend = "srv6-full"
+"#;
+        // Valid: two PWs multiplexing on the same (egress=7, color=10) policy + one Flex-Algo PW.
+        let valid = format!(
+            "{base}
+[[l2_services]]
+name = \"eline-a\"
+egress = 7
+color = 10
+ac_iface = \"veth-ac1\"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xF801
+remote_dx2_func = 0xF801
+
+[[l2_services]]
+name = \"eline-b\"
+egress = 7
+color = 10
+ac_iface = \"veth-ac1\"
+vlan = 100
+vlan_strip = true
+local_dx2_func = 0xF802
+remote_dx2_func = 0xF802
+
+[[l2_services]]
+name = \"eline-flex\"
+egress = 7
+color = 128
+ac_iface = \"veth-ac2\"
+vlan = 0
+vlan_strip = false
+local_dx2_func = 0xFEFF
+remote_dx2_func = 0xF800
+"
+        );
+        let cfg = AgentConfig::from_toml_str(&valid).expect("valid L2 services config");
+        assert!(!cfg.l2_write_enabled);
+        assert_eq!(cfg.l2_services.len(), 3);
+        assert!(crate::sid_space::audit_config_sid_partition(&cfg).is_empty());
+
+        let mk_one = |extra: &str| {
+            format!(
+                "{base}
+[[l2_services]]
+{extra}
+"
+            )
+        };
+
+        // 1. Out-of-range local_dx2_func (< 0xF800 and > 0xFEFF)
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nlocal_dx2_func=0xF7FF\nremote_dx2_func=0xF801"
+        )).is_err());
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nlocal_dx2_func=0xFF00\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 2. Out-of-range remote_dx2_func
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xD010"
+        )).is_err());
+        // 3. Invalid color (neither 10/20/30 nor 128..=255)
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=40\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 4. Missing matching policy (egress=7, color=30 not configured)
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=30\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 5. Parent policy uses srv6-full instead of srv6-usid
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=20\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 6. Unconfigured Flex-Algo 129
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=129\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 7. Self egress
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=1\ncolor=128\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 8. AC collides with underlay/sr_dev/lo
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"wg-pe7\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"sr0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 9. VLAN out of range and vlan_strip in port mode
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=4095\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        assert!(AgentConfig::from_toml_str(&mk_one(
+            "name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=0\nvlan_strip=true\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801"
+        )).is_err());
+        // 10. Duplicate name, duplicate local_dx2_func, duplicate (ac_iface, vlan)
+        let dup_name = format!(
+            "{base}
+[[l2_services]]
+name=\"dup\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801
+[[l2_services]]
+name=\"dup\"\negress=7\ncolor=10\nac_iface=\"ac1\"\nlocal_dx2_func=0xF802\nremote_dx2_func=0xF802
+"
+        );
+        assert!(AgentConfig::from_toml_str(&dup_name).is_err());
+        let dup_dx2 = format!(
+            "{base}
+[[l2_services]]
+name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801
+[[l2_services]]
+name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac1\"\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF802
+"
+        );
+        assert!(AgentConfig::from_toml_str(&dup_dx2).is_err());
+        let dup_ac_vlan = format!(
+            "{base}
+[[l2_services]]
+name=\"a\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF801\nremote_dx2_func=0xF801
+[[l2_services]]
+name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF802\nremote_dx2_func=0xF802
+"
+        );
+        assert!(AgentConfig::from_toml_str(&dup_ac_vlan).is_err());
+        // 11. Bad l2_pw_pin_dir
+        let bad_pin = format!("l2_pw_pin_dir = \"/tmp/evil\"\n{base}");
+        assert!(AgentConfig::from_toml_str(&bad_pin).is_err());
+        // 12. Exceeding 1,792 services rejected
+        let mut over = cfg.clone();
+        over.l2_services.clear();
+        for i in 0..=(L2_MAX_SERVICES as u16) {
+            over.l2_services.push(L2ServiceConfig {
+                name: format!("pw-{i}"),
+                egress: NodeId::new(7).unwrap(),
+                color: 10,
+                ac_iface: format!("ac{}", i / 4000),
+                vlan: (i % 4000) + 1,
+                vlan_strip: false,
+                local_dx2_func: 0xF800 + (i % 1792),
+                remote_dx2_func: 0xF800,
+            });
+        }
+        assert!(over.validate().is_err());
     }
 }

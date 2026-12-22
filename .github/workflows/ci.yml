@@ -448,6 +448,7 @@ jobs:
           #include <linux/bpf.h>
           #include <linux/if_addr.h>
           #include <linux/if_link.h>
+          #include <linux/rtnetlink.h>
           #include <linux/lwtunnel.h>
           #include <linux/seg6_iptunnel.h>
           #include <linux/seg6_local.h>
@@ -474,15 +475,18 @@ jobs:
               printf("WGDEVICE_A_FLAGS=%d\n", WGDEVICE_A_FLAGS);
               printf("WGDEVICE_A_LISTEN_PORT=%d\n", WGDEVICE_A_LISTEN_PORT);
               printf("WGDEVICE_A_FWMARK=%d\n", WGDEVICE_A_FWMARK);
+              printf("IFLA_ADDRESS=%d\n", IFLA_ADDRESS);
               printf("IFLA_IFNAME=%d\n", IFLA_IFNAME);
               printf("IFLA_MTU=%d\n", IFLA_MTU);
               printf("IFLA_LINKINFO=%d\n", IFLA_LINKINFO);
               printf("IFLA_INFO_KIND=%d\n", IFLA_INFO_KIND);
               printf("IFLA_INFO_DATA=%d\n", IFLA_INFO_DATA);
               printf("IFLA_VRF_TABLE=%d\n", IFLA_VRF_TABLE);
+              printf("RTM_GETADDR=%d\n", RTM_GETADDR);
               printf("IFA_ADDRESS=%d\n", IFA_ADDRESS);
               printf("IFA_LOCAL=%d\n", IFA_LOCAL);
               printf("BPF_PROG_LOAD=%d\n", BPF_PROG_LOAD);
+              printf("BPF_PROG_QUERY=%d\n", BPF_PROG_QUERY);
               printf("BPF_LINK_CREATE=%d\n", BPF_LINK_CREATE);
               printf("BPF_PROG_TYPE_SCHED_CLS=%d\n", BPF_PROG_TYPE_SCHED_CLS);
               printf("BPF_TCX_INGRESS=%d\n", BPF_TCX_INGRESS);
@@ -563,12 +567,13 @@ jobs:
           d = json.load(open(sys.argv[1]))
           rc = int(sys.argv[2])
           assert d["summary"]["exit_code"] == rc, (d["summary"], rc)
-          assert len(d["checks"]) >= 17, len(d["checks"])
+          assert len(d["checks"]) >= 18, len(d["checks"])
           assert "multi_transport_config" in {c["id"] for c in d["checks"]}
           assert "scale_headroom" in {c["id"] for c in d["checks"]}
           assert "sid_partition" in {c["id"] for c in d["checks"]}
           assert "l2_mtu" in {c["id"] for c in d["checks"]}
           assert "wg_pq_psk" in {c["id"] for c in d["checks"]}
+          assert "l2_services" in {c["id"] for c in d["checks"]}
           print("UNPRIV_DOCTOR_OK:", d["summary"])
           PY
 

@@ -537,10 +537,34 @@ mod imp {
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
     const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+    const BPF_PROG_QUERY: libc::c_long = 16;
     const BPF_LINK_CREATE: libc::c_long = 28;
     const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
     const BPF_TCX_INGRESS: u32 = 46;
     const BPF_F_TEST_XDP_LIVE_FRAMES: u32 = 1 << 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BpfAttrProgQuery {
+        target_ifindex: u32,
+        attach_type: u32,
+        query_flags: u32,
+        attach_flags: u32,
+        prog_ids: u64,
+        prog_cnt: u32,
+        pad0: u32,
+        prog_attach_flags: u64,
+        link_ids: u64,
+        link_attach_flags: u64,
+        revision: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BpfProgInfoHead {
+        prog_type: u32,
+        id: u32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -653,6 +677,7 @@ mod imp {
         test: BpfAttrTestRun,
         batch: BpfAttrBatch,
         prog_load: BpfAttrProgLoad,
+        prog_query: BpfAttrProgQuery,
         link_create: BpfAttrLinkCreate,
         pad: [u8; 128],
     }
@@ -1252,6 +1277,55 @@ mod imp {
             }
         }
         Ok(sum)
+    }
+
+    /// Reads the kernel program ID of a pinned BPF program via read-only `BPF_OBJ_GET` + `BPF_OBJ_GET_INFO_BY_FD`.
+    pub fn read_pinned_prog_id(prog_pin_path: &str) -> Result<u32, String> {
+        let cpath = CString::new(prog_pin_path)
+            .map_err(|e| format!("invalid pin path '{prog_pin_path}': {e}"))?;
+        let mut attr = BpfAttr { pad: [0u8; 128] };
+        attr.obj = BpfAttrObjGet {
+            pathname: cpath.as_ptr() as usize as u64,
+            bpf_fd: 0,
+            file_flags: BPF_F_RDONLY,
+        };
+        let fd = sys_bpf(BPF_OBJ_GET, &mut attr, std::mem::size_of::<BpfAttrObjGet>())
+            .map_err(|e| format!("BPF_OBJ_GET({prog_pin_path}) failed: {e}"))?;
+        let pfd = BpfFd(fd as RawFd);
+        let mut info = BpfProgInfoHead::default();
+        let mut iattr = BpfAttr { pad: [0u8; 128] };
+        iattr.info = BpfAttrObjInfo {
+            bpf_fd: pfd.0 as u32,
+            info_len: std::mem::size_of::<BpfProgInfoHead>() as u32,
+            info: &mut info as *mut BpfProgInfoHead as usize as u64,
+        };
+        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut iattr, std::mem::size_of::<BpfAttrObjInfo>())
+            .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({prog_pin_path}) failed: {e}"))?;
+        Ok(info.id)
+    }
+
+    /// Queries attached `BPF_TCX_INGRESS` program IDs on `ifindex` inside the caller's current netns
+    /// via read-only `BPF_PROG_QUERY`. Call inside `NetnsHandle::run(...)` for isolated namespaces.
+    pub fn query_tcx_ingress_progs(ifindex: u32) -> Result<Vec<u32>, String> {
+        let mut ids = [0u32; 16];
+        let mut qattr = BpfAttr { pad: [0u8; 128] };
+        qattr.prog_query = BpfAttrProgQuery {
+            target_ifindex: ifindex,
+            attach_type: BPF_TCX_INGRESS,
+            query_flags: 0,
+            attach_flags: 0,
+            prog_ids: ids.as_mut_ptr() as usize as u64,
+            prog_cnt: ids.len() as u32,
+            pad0: 0,
+            prog_attach_flags: 0,
+            link_ids: 0,
+            link_attach_flags: 0,
+            revision: 0,
+        };
+        sys_bpf(BPF_PROG_QUERY, &mut qattr, std::mem::size_of::<BpfAttrProgQuery>())
+            .map_err(|e| format!("BPF_PROG_QUERY(TCX_INGRESS, ifindex={ifindex}) failed: {e}"))?;
+        let cnt = (unsafe { qattr.prog_query.prog_cnt } as usize).min(ids.len());
+        Ok(ids[..cnt].to_vec())
     }
 
     fn read_oif_stats_from_fd(
@@ -1959,6 +2033,12 @@ mod imp {
         }
     }
     pub fn read_l2_pw_stats(_pin_dir: &str) -> Result<crate::l2_abi::TeL2PwStatsV1, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn read_pinned_prog_id(_prog_pin_path: &str) -> Result<u32, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn query_tcx_ingress_progs(_ifindex: u32) -> Result<Vec<u32>, String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn run_xdp_test_run(

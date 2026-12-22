@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.tune": "보호된 쓰기 2단계: Bearer 인증, 토큰 검증, 속도 제한 후 diff 커밋.",
   "api.curl.label": "에이전트 시작 및 엔드포인트 확인",
   "api.rca.title": "읽기 전용 RCA 및 가드레일 검증 CLI (<code>veerctl</code>)",
-  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 17개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>) 및 가드레일 검증 도구를 제공합니다.",
+  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다.",
 
   "ops.title": "운영, 롤링 업그레이드 및 알림 대응",
   "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요.",
