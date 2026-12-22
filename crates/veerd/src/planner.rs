@@ -1575,6 +1575,7 @@ remote_dx2_func = 0xF803
             min_cycle_weight: 0.0,
             repairs_direct_lfa: 0,
             repairs_protected: 0,
+            repairs_unencodable: 0,
             repairs_budget_exceeded: 0,
             repairs_unreachable: 0,
             plr_hold_active: false,

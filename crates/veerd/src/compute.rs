@@ -974,6 +974,19 @@ fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph, required_underlay_mtu
     })
 }
 
+/// A precomputed backup may replace a downed active path only if every hop is usable in `g`.
+/// `all_down` is checked separately because not every down peer has its edge marked in `g`.
+pub(crate) fn backup_usable_on_link_down(
+    bk: &AbstractPath,
+    g: &TopologyGraph,
+    required_underlay_mtu: u16,
+    all_down: &BTreeSet<NodeId>,
+) -> bool {
+    hops_valid_in_graph(&bk.hops, g, required_underlay_mtu)
+        && (required_underlay_mtu == 0 || bk.min_verified_mtu >= required_underlay_mtu)
+        && !all_down.contains(&bk.hops[1])
+}
+
 #[cfg(test)]
 pub(crate) fn eval_path_in_graph(
     path: &AbstractPath,

@@ -23,13 +23,10 @@ use veer_common::{
     decrement_edge_attr_ttl_in_place, decrement_edge_transport_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
     decrement_punch_coord_ttl_in_place, encode_mtu_probe, ActiveWireEpoch, AdjConfig, AgentConfig, EdgeKey,
-    MtuProbePacket, NodeId, NodeKeyCache, ObjectiveKind, Packet, TeEvent, TransportId,
+    MtuProbePacket, NodeId, NodeKeyCache, Packet, TeEvent, TransportId,
     LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
-use veer_cspf::{
-    solve_color10_cached_mtu_pen, solve_color20_cached_mtu, solve_color30_cached_mtu_pen,
-    SingleSourceCache, TopologyGraph,
-};
+use veer_cspf::TopologyGraph;
 use veer_dataplane::{BackendContext, NetnsRouteProgrammer};
 use veer_probe::clock::epoch_above_echo;
 use veer_probe::lsa::LsaDb;
@@ -806,108 +803,14 @@ pub(crate) async fn handle_rx_frame(
                         all_down.insert(*pid);
                     }
                     let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
-                    let mut plans = Vec::new();
-                    let mut cached_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
-                    for (pidx, p) in ctx.policies.iter().enumerate() {
-                        if let Some(cur) = p.sm.active.clone() {
-                            let hit = cur
-                                .hops
-                                .windows(2)
-                                .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])));
-                            if !hit {
-                                continue;
-                            }
-                            let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                                &p.rule,
-                                ctx.cfg.default_backend,
-                            );
-                            let bk_ok = p
-                                .backup
-                                .as_ref()
-                                .filter(|bk| {
-                                    bk.hops.len() >= 2
-                                        && (req_mtu == 0 || bk.min_verified_mtu >= req_mtu)
-                                        && !all_down.contains(&bk.hops[1])
-                                        && !bk
-                                            .hops
-                                            .windows(2)
-                                            .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])))
-                                })
-                                .cloned();
-                            let cand = bk_ok.or_else(|| {
-                                let max_h = veer_dataplane::effective_max_hops(
-                                    p.rule.backend.unwrap_or(ctx.cfg.default_backend),
-                                    ctx.backend_ctx.max_usid_containers >= 2,
-                                );
-                                let cap_pen = crate::compute::soft_cap_penalty_for_objective(
-                                    p.rule.objective,
-                                    p.rule.min_capacity_mbps,
-                                    p.rule.low_capacity_penalty_ms,
-                                );
-                                match p.rule.objective {
-                                    ObjectiveKind::MinLatency => {
-                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
-                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
-                                        });
-                                        solve_color10_cached_mtu_pen(
-                                            ctx.last_graph,
-                                            dg,
-                                            cc,
-                                            ctx.cfg.probe.node_id,
-                                            p.rule.endpoint,
-                                            max_h,
-                                            p.rule.max_loss_ratio,
-                                            true,
-                                            req_mtu,
-                                            cap_pen,
-                                        )
-                                        .map(|(pa, _)| pa)
-                                    }
-                                    ObjectiveKind::WidestPath => {
-                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
-                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
-                                        });
-                                        solve_color20_cached_mtu(
-                                            ctx.last_graph,
-                                            dg,
-                                            cc,
-                                            ctx.cfg.probe.node_id,
-                                            p.rule.endpoint,
-                                            max_h,
-                                            p.rule.min_capacity_mbps,
-                                            p.rule.max_loss_ratio,
-                                            p.rule.use_residual_bw,
-                                            req_mtu,
-                                        )
-                                        .map(|w| w.path)
-                                    }
-                                    ObjectiveKind::DisjointPair => {
-                                        let (dg, cc) = cached_dense.get_or_insert_with(|| {
-                                            (ctx.last_graph.to_dense(), SingleSourceCache::new())
-                                        });
-                                        solve_color30_cached_mtu_pen(
-                                            ctx.last_graph,
-                                            dg,
-                                            cc,
-                                            ctx.cfg.probe.node_id,
-                                            p.rule.endpoint,
-                                            max_h,
-                                            p.rule.max_loss_ratio,
-                                            req_mtu,
-                                            cap_pen,
-                                        )
-                                        .map(|pair| pair.primary)
-                                    }
-                                    ObjectiveKind::FlexAlgo => None,
-                                }
-                            });
-                            if let Some(chosen) = cand {
-                                if chosen.hops != cur.hops {
-                                    plans.push((pidx, cur, chosen));
-                                }
-                            }
-                        }
-                    }
+                    let plans = crate::runtime::collect_urgent_lsa_plans(
+                        ctx.cfg,
+                        ctx.policies,
+                        ctx.last_graph,
+                        &down_edges,
+                        &all_down,
+                        ctx.backend_ctx.max_usid_containers >= 2,
+                    );
                     if ctx.allow_writes {
                         eprintln!(
                             "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",

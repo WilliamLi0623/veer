@@ -296,6 +296,12 @@ pub struct SbfdSessionState {
     pub pri_healthy_since_ns: Option<u64>,
     pub pri_dead_since_ns: Option<u64>,
     pri_dead_bk_was_unarmed: bool,
+    /// At most one late-arm window re-opens per primary-death episode.
+    late_reopen_used: bool,
+    /// Baseline for the replies that re-open the window: `bk.rx_count` when the backup was last
+    /// seen silent with the primary dead, or 0 if it was only still arming. Cleared once a failover
+    /// verdict is returned, so install failures alone never earn a re-open.
+    bk_down_rx_mark: Option<u64>,
     pub failover_count: u64,
     pub late_arm_failover_count: u64,
     pub both_slots_dead_count: u64,
@@ -317,6 +323,8 @@ impl SbfdSessionState {
             pri_healthy_since_ns: None,
             pri_dead_since_ns: None,
             pri_dead_bk_was_unarmed: false,
+            late_reopen_used: false,
+            bk_down_rx_mark: None,
             failover_count: 0,
             late_arm_failover_count: 0,
             both_slots_dead_count: 0,
@@ -339,15 +347,23 @@ impl SbfdSessionState {
         self.pri.reset_at(now_ns, prev_sent_seq);
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
+        self.clear_pri_dead_episode();
+        self.both_dead_active = false;
+    }
+
+    fn clear_pri_dead_episode(&mut self) {
         self.pri_dead_since_ns = None;
         self.pri_dead_bk_was_unarmed = false;
-        self.both_dead_active = false;
+        self.late_reopen_used = false;
+        self.bk_down_rx_mark = None;
     }
 
     /// Clears stale timestamps and sets a monotonic sequence floor `prev_sent_seq` so in-flight
     /// probes from the old backup path cannot falsely arm the new path or trigger false replays.
     pub fn on_backup_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
         self.bk.reset_at(now_ns, prev_sent_seq);
+        // `reset_at` zeroed `rx_count`, so rebase the mark with it.
+        self.bk_down_rx_mark = self.bk_down_rx_mark.map(|_| 0);
         self.both_dead_active = false;
     }
 
@@ -462,8 +478,7 @@ impl SbfdSessionState {
         // Guard against backward clamp underflow (Mythos 6.2 P2-2).
         slot.rtt_ms = now_ns.saturating_sub(tx) as f64 / 1_000_000.0;
         if pkt.path_slot == 0 {
-            self.pri_dead_since_ns = None;
-            self.pri_dead_bk_was_unarmed = false;
+            self.clear_pri_dead_episode();
         } else {
             // Gate W1 P2-13: track first-arriving return leg on backup slot (slot 1) only so
             // 5x-higher slot-0 legacy traffic does not skew the multi-path leg ratio.
@@ -489,6 +504,8 @@ impl SbfdSessionState {
     /// While primary is dead-armed and `!primary_failed`, evaluates `should_failover` across
     /// `[pri_dead_since_ns, pri_dead_since_ns + bk_timeout_ns]`. Returns `Some(is_late_arm)` when
     /// failover should trigger (`is_late_arm == true` when backup finished arming after primary died).
+    /// After that window closes, a backup that went down and then collects `SBFD_MIN_ARM_REPLIES`
+    /// further replies re-opens one more window of the same length.
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
@@ -499,8 +516,7 @@ impl SbfdSessionState {
             return None;
         }
         if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
-            self.pri_dead_since_ns = None;
-            self.pri_dead_bk_was_unarmed = false;
+            self.clear_pri_dead_episode();
             return None;
         }
         let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
@@ -512,14 +528,32 @@ impl SbfdSessionState {
                 now_ns
             }
         };
+        if !bk_alive {
+            // A mark that followed `rx_count` while arming would demand extra replies.
+            if self.bk.last_rx_ns == 0 || now_ns.saturating_sub(self.bk.last_rx_ns) > bk_timeout_ns {
+                self.bk_down_rx_mark = Some(self.bk.rx_count);
+            } else {
+                self.bk_down_rx_mark.get_or_insert(0);
+            }
+        }
         if now_ns.saturating_sub(dead_since) > bk_timeout_ns {
+            let rearmed = bk_alive
+                && !self.late_reopen_used
+                && self
+                    .bk_down_rx_mark
+                    .is_some_and(|m| self.bk.rx_count >= m.saturating_add(SBFD_MIN_ARM_REPLIES));
+            if !rearmed {
+                return None;
+            }
+            self.late_reopen_used = true;
+            self.pri_dead_since_ns = Some(now_ns);
+            self.pri_dead_bk_was_unarmed = true;
+        }
+        if !bk_alive {
             return None;
         }
-        if bk_alive {
-            Some(self.pri_dead_bk_was_unarmed)
-        } else {
-            None
-        }
+        self.bk_down_rx_mark = None;
+        Some(self.pri_dead_bk_was_unarmed)
     }
 
     /// Returns true when primary is dead and we are still within the bounded late-arm window.
@@ -617,8 +651,7 @@ impl SbfdSessionState {
     pub fn mark_failed_over_with_late(&mut self, is_late_arm: bool) {
         self.primary_failed = true;
         self.pri_healthy_since_ns = None;
-        self.pri_dead_since_ns = None;
-        self.pri_dead_bk_was_unarmed = false;
+        self.clear_pri_dead_episode();
         self.failover_count += 1;
         if is_late_arm {
             self.late_arm_failover_count += 1;
@@ -1812,7 +1845,140 @@ mod tests {
             assert!(sm.on_reply(&mk_reply(2, 1, 1, seq, (1940 + seq * 10) as i64 * ms as i64), (1970 + seq * 10) * ms));
         }
         assert!(!sm.in_late_arm_window(2000 * ms, bk_to));
-        assert_eq!(sm.eval_failover_window(2000 * ms, pri_to, bk_to), None);
+        // The backup arming after the window closed re-opens exactly one more bounded window.
+        assert_eq!(sm.eval_failover_window(2000 * ms, pri_to, bk_to), Some(true));
+        assert!(sm.in_late_arm_window(2600 * ms, bk_to));
+        assert_eq!(sm.eval_failover_window(2600 * ms, pri_to, bk_to), Some(true));
+        assert!(!sm.in_late_arm_window(2601 * ms, bk_to));
+        assert_eq!(sm.eval_failover_window(2601 * ms, pri_to, bk_to), None);
+    }
+
+    const MS: u64 = 1_000_000;
+    const PRI_TO: u64 = 200 * MS;
+    const BK_TO: u64 = 600 * MS;
+
+    /// Feeds one in-order reply per `seq` on `slot`, 10 ms apart, the first received at `rx_ms`.
+    fn feed(sm: &mut SbfdSessionState, slot: u8, seqs: std::ops::RangeInclusive<u64>, rx_ms: u64) {
+        for (i, seq) in seqs.enumerate() {
+            let rx = (rx_ms + i as u64 * 10) * MS;
+            assert!(sm.on_reply(&mk_reply(2, 1, slot, seq, (rx - 5 * MS) as i64), rx));
+        }
+    }
+
+    /// Feeds replies one at a time and evaluates after each, as the worker does after every drain.
+    fn feed_eval(sm: &mut SbfdSessionState, seqs: std::ops::RangeInclusive<u64>, rx_ms: u64) -> Vec<Option<bool>> {
+        seqs.enumerate()
+            .map(|(i, seq)| {
+                let rx = rx_ms + i as u64 * 10;
+                feed(sm, 1, seq..=seq, rx);
+                sm.eval_failover_window((rx + 1) * MS, PRI_TO, BK_TO)
+            })
+            .collect()
+    }
+
+    /// Backup arms (last reply 1030 ms) and then goes silent; primary dies after 1920 ms. Returns
+    /// the session with the first late-arm window (1945..2545 ms) already closed.
+    fn closed_window_with_dead_backup() -> SbfdSessionState {
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        feed(&mut sm, 1, 1..=3, 1010);
+        feed(&mut sm, 0, 1..=3, 1700);
+        assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(2600 * MS, PRI_TO, BK_TO), None);
+        sm
+    }
+
+    #[test]
+    fn sbfd_late_reopen_after_backup_revives() {
+        let mut sm = closed_window_with_dead_backup();
+        // A single stray reply already makes a previously armed slot `is_alive`; it must not count.
+        assert_eq!(feed_eval(&mut sm, 4..=6, 2700), [None, None, Some(true)]);
+        sm.mark_failed_over_with_late(true);
+        assert_eq!(sm.late_arm_failover_count, 1);
+    }
+
+    #[test]
+    fn sbfd_late_reopen_once_per_episode() {
+        let mut sm = closed_window_with_dead_backup();
+        feed(&mut sm, 1, 4..=6, 2700);
+        assert_eq!(sm.eval_failover_window(2721 * MS, PRI_TO, BK_TO), Some(true));
+        // Backup dies and revives again in the same episode: no third window.
+        assert_eq!(sm.eval_failover_window(3400 * MS, PRI_TO, BK_TO), None);
+        feed(&mut sm, 1, 7..=9, 3500);
+        assert_eq!(sm.eval_failover_window(3521 * MS, PRI_TO, BK_TO), None);
+        // A primary reply ends the episode, so the next death gets its own re-open.
+        feed(&mut sm, 0, 4..=4, 3600);
+        assert_eq!(sm.eval_failover_window(3601 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(4200 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(4900 * MS, PRI_TO, BK_TO), None);
+        feed(&mut sm, 1, 10..=12, 5000);
+        assert_eq!(sm.eval_failover_window(5021 * MS, PRI_TO, BK_TO), Some(true));
+    }
+
+    /// The caller keeps receiving `Some` without marking failover (install failure): a backup that
+    /// never goes down again must not earn a second window.
+    #[test]
+    fn sbfd_late_reopen_not_granted_if_backup_never_down() {
+        for unarmed_at_death in [false, true] {
+            let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+            feed(&mut sm, 0, 1..=3, 1060);
+            feed(&mut sm, 1, 1..=if unarmed_at_death { 1 } else { 3 }, 1100);
+            let first = sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO);
+            assert_eq!(first, if unarmed_at_death { None } else { Some(false) });
+            feed(&mut sm, 1, 4..=9, 1330);
+            assert_eq!(
+                sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO),
+                Some(unarmed_at_death)
+            );
+            feed(&mut sm, 1, 10..=12, 1900);
+            assert_eq!(sm.eval_failover_window(1921 * MS, PRI_TO, BK_TO), None, "{unarmed_at_death}");
+        }
+    }
+
+    #[test]
+    fn sbfd_late_reopen_survives_backup_path_change() {
+        let mut sm = closed_window_with_dead_backup();
+        sm.on_backup_path_changed_at(2650 * MS, 3);
+        assert_eq!(feed_eval(&mut sm, 4..=6, 2700), [None, None, Some(true)]);
+    }
+
+    #[test]
+    fn sbfd_late_reopen_never_armed_backup_needs_three_replies() {
+        for path_changed in [false, true] {
+            let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+            feed(&mut sm, 0, 1..=3, 1700);
+            assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
+            assert_eq!(sm.eval_failover_window(2600 * MS, PRI_TO, BK_TO), None);
+            if path_changed {
+                sm.on_backup_path_changed_at(2650 * MS, 3);
+            }
+            assert_eq!(feed_eval(&mut sm, 4..=6, 2700), [None, None, Some(true)], "{path_changed}");
+        }
+    }
+
+    /// A loss gap longer than the backup timeout while arming restarts the count.
+    #[test]
+    fn sbfd_late_reopen_gap_while_arming_restarts_count() {
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        feed(&mut sm, 0, 1..=3, 1700);
+        assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(feed_eval(&mut sm, 1..=2, 2700), [None, None]);
+        assert_eq!(sm.eval_failover_window(3400 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(feed_eval(&mut sm, 3..=5, 3500), [None, None, Some(true)]);
+    }
+
+    #[test]
+    fn sbfd_worker_does_not_spin_after_reopened_window_closes() {
+        let mut sm = closed_window_with_dead_backup();
+        feed(&mut sm, 1, 4..=6, 2700);
+        let mut last_eval = 0u64;
+        assert_eq!(sm.eval_failover_and_latch(2721 * MS, PRI_TO, BK_TO, &mut last_eval), Some(true));
+        let loops = count_worker_wakeups(
+            &mut sm,
+            &mut last_eval,
+            (3400 * MS, 8400 * MS, 20 * MS),
+            (PRI_TO, BK_TO),
+        );
+        assert!(loops <= 260, "expected about one wake-up per tick, got {loops}");
     }
 
     /// PR 3b R1: `match_refl_return` selects the longest-prefix match for `(peer, src_ip)`.

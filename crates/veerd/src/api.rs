@@ -1234,6 +1234,7 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
             let _ = writeln!(out, "te_flex_used_rtt_fallback{{algo=\"{a}\"}} {}", u8::from(fa.used_rtt_fallback));
             let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"direct_lfa\"}} {}", fa.repairs_direct_lfa);
             let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"protected\"}} {}", fa.repairs_protected);
+            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unencodable\"}} {}", fa.repairs_unencodable);
             let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"budget_exceeded\"}} {}", fa.repairs_budget_exceeded);
             let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unreachable\"}} {}", fa.repairs_unreachable);
             let _ = writeln!(out, "te_flex_plr_hold_active{{algo=\"{a}\"}} {}", u8::from(fa.plr_hold_active));
@@ -1861,6 +1862,7 @@ mod tests {
             min_cycle_weight: 5.0,
             repairs_direct_lfa: 2,
             repairs_protected: 1,
+            repairs_unencodable: 4,
             repairs_budget_exceeded: 0,
             repairs_unreachable: 0,
             plr_hold_active: true,
@@ -1878,6 +1880,7 @@ mod tests {
         assert!(prom.contains("te_flex_participants{algo=\"128\"} 3"));
         assert!(prom.contains("te_flex_plr_hold_active{algo=\"128\"} 1"));
         assert!(prom.contains("te_flex_tilfa_repairs{algo=\"128\",status=\"protected\"} 1"));
+        assert!(prom.contains("te_flex_tilfa_repairs{algo=\"128\",status=\"unencodable\"} 4"));
         assert!(prom.contains("te_flex_dataplane_errors_total 3"));
         assert!(prom.contains("te_execution_mode 0"));
         assert!(prom.contains("te_write_blocked_total 0"));
@@ -2110,6 +2113,7 @@ mod tests {
             min_cycle_weight: 5.0,
             repairs_direct_lfa: 1,
             repairs_protected: 1,
+            repairs_unencodable: 0,
             repairs_budget_exceeded: 0,
             repairs_unreachable: 0,
             plr_hold_active: false,

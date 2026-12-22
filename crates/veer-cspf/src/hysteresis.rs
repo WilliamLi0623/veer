@@ -69,6 +69,8 @@ pub enum Proposal {
 pub struct AntiFlapState {
     pub active: Option<AbstractPath>,
     prev_active_hops: Option<Vec<NodeId>>,
+    /// H22: path first departed from, kept across later switches until it or a shorter path installs.
+    revert_anchor: Option<Vec<NodeId>>,
     /// H20: Bounded set of up to `MAX_CONFIRM_SET` (3) better candidates with individual seen counts.
     confirm_set: Vec<(Vec<NodeId>, u32)>,
     /// H20: Consecutive distinct-generation ticks where ANY better candidate was proposed.
@@ -126,6 +128,7 @@ impl AntiFlapState {
         Self {
             active: None,
             prev_active_hops: None,
+            revert_anchor: None,
             confirm_set: Vec::with_capacity(MAX_CONFIRM_SET),
             persistence_count: 0,
             last_confirm_gen: None,
@@ -359,7 +362,8 @@ impl AntiFlapState {
             }
         };
 
-        // H22: Revertive tie-break to pre-failover hops after hold-down expires.
+        // H22: Revertive tie-break to the previous or anchor hops after hold-down expires.
+        // The strictly-fewer-hops gate is what prevents ping-pong between the two.
         // Prevents traffic from remaining permanently stuck on a longer detour whose latency is
         // within the hysteresis margin of the recovered shorter direct path.
         if !better && !in_hold {
@@ -368,7 +372,8 @@ impl AntiFlapState {
                 _ => true,
             };
             if bw_ok
-                && self.prev_active_hops.as_ref() == Some(&cand.hops)
+                && (self.prev_active_hops.as_ref() == Some(&cand.hops)
+                    || self.revert_anchor.as_ref() == Some(&cand.hops))
                 && cand.hops.len() < cur.hops.len()
                 && cand.cost_ms <= cur_cost + 0.5
             {
@@ -442,6 +447,17 @@ impl AntiFlapState {
     /// Commits a previously proposed installation AFTER netlink apply + verify succeeded (2PC!).
     pub fn commit_install(&mut self, now_s: u64, path: AbstractPath, is_failover: bool) {
         self.prev_active_hops = self.active.as_ref().map(|a| a.hops.clone());
+        // Not keyed on `is_failover`: a latency-driven detour must not displace the direct path.
+        if self.revert_anchor.is_none() {
+            self.revert_anchor.clone_from(&self.prev_active_hops);
+        }
+        if self
+            .revert_anchor
+            .as_ref()
+            .is_some_and(|a| path.hops == *a || path.hops.len() < a.len())
+        {
+            self.revert_anchor = None;
+        }
         if self.pending_severe_override {
             self.last_severe_override_s = Some(now_s);
             self.pending_severe_override = false;
@@ -868,5 +884,70 @@ mod tests {
                 Proposal::NoChange
             ));
         }
+    }
+
+    /// Commits `chain` in order (bool = is_failover), then offers `cand` after hold-down at a cost
+    /// inside the hysteresis margin. Returns the 1-based confirm tick that installed it, if any.
+    fn h22_install_tick(chain: &[(&[u16], bool)], cand: &[u16]) -> Option<u64> {
+        let mut sm = AntiFlapState::new(AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.10,
+            confirm_ticks: 3,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            ..Default::default()
+        });
+        for (i, (hops, is_failover)) in chain.iter().enumerate() {
+            sm.commit_install(i as u64, mk_path(hops, 100.98, 202.0, 1000.0), *is_failover);
+        }
+        let cand = mk_path(cand, 100.89, 201.8, 1000.0);
+        (1..=5u64).find(|&tick| {
+            matches!(
+                sm.propose_with_options(1000 + tick, ObjectiveKind::MinLatency, Some(cand.clone()), true, Some(100.98), None, false, None, Some(tick), 0),
+                Proposal::Install { .. }
+            )
+        })
+    }
+
+    #[test]
+    fn h22_anchor_survives_chained_failovers() {
+        let chain: &[(&[u16], bool)] = &[(&[1, 2], false), (&[1, 3, 2], true), (&[1, 4, 2], true)];
+        assert_eq!(h22_install_tick(chain, &[1, 2]), Some(3));
+    }
+
+    #[test]
+    fn h22_anchor_survives_non_failover_hop() {
+        let then_optimised: &[(&[u16], bool)] =
+            &[(&[1, 2], false), (&[1, 3, 2], true), (&[1, 4, 5, 2], false)];
+        assert_eq!(h22_install_tick(then_optimised, &[1, 2]), Some(3));
+        let latency_detour_first: &[(&[u16], bool)] =
+            &[(&[1, 2], false), (&[1, 3, 2], false), (&[1, 4, 2], true)];
+        assert_eq!(h22_install_tick(latency_detour_first, &[1, 2]), Some(3));
+    }
+
+    #[test]
+    fn h22_anchor_survives_equal_length_relay_swap() {
+        let chain: &[(&[u16], bool)] = &[
+            (&[1, 2], false),
+            (&[1, 3, 2], true),
+            (&[1, 4, 2], false),
+            (&[1, 4, 5, 2], true),
+        ];
+        assert_eq!(h22_install_tick(chain, &[1, 2]), Some(3));
+    }
+
+    #[test]
+    fn h22_still_reverts_to_immediately_previous_path() {
+        let chain: &[(&[u16], bool)] =
+            &[(&[1, 2], false), (&[1, 3, 2], false), (&[1, 3, 4, 2], true)];
+        assert_eq!(h22_install_tick(chain, &[1, 3, 2]), Some(3));
+    }
+
+    #[test]
+    fn h22_anchor_dropped_once_a_shorter_path_installs() {
+        let chain: &[(&[u16], bool)] =
+            &[(&[1, 3, 4, 2], false), (&[1, 2], false), (&[1, 5, 6, 7, 2], true)];
+        assert_eq!(h22_install_tick(chain, &[1, 3, 4, 2]), None);
+        assert_eq!(h22_install_tick(chain, &[1, 2]), Some(3));
     }
 }

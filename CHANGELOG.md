@@ -2,6 +2,15 @@
 
 All notable changes to `veer` are documented in this file. The project follows Semantic Versioning (`0.x` minor releases may include documented library API adjustments listed under **Public Crate API Changes**).
 
+## [Unreleased]
+
+- **Backup path validation on link down**: a precomputed backup is used only if every hop is present, up and meets the required MTU, including remote edges downed by earlier urgent LSAs; previously only the first hop (or the current LSA's edges) was checked. An invalid backup falls back to CSPF on the pruned graph.
+- **Revert across chained switches (H22)**: the revertive tie-break now also returns to the shorter path first departed from (for example the direct path after two successive detours), in addition to the immediately previous one.
+- **S-BFD late-arm re-open**: if the backup was dead or unarmed when the primary died and revives only after the late-arm window closed, 3 new replies now open one more bounded window (once per primary-death episode). Previously no failover could happen until the primary replied or its path changed.
+- **S-BFD reroutes only the path it probes**: a failover is applied only while slot 0 probes the installed active path and both probe tables are current. Previously the death of a different slot-0 path could move traffic off a healthy path held by hysteresis. In that case the primary is still marked failed (and counted), with no route change.
+- **TI-LFA protection counts**: `te_flex_tilfa_repairs{status="protected"}` and `/v1/flex` `repairs_protected` now count only repairs whose carrier encodes. The rest (for example a missing `local-index` uA) are reported as the new `status="unencodable"` / `repairs_unencodable`, so the protected gauge can drop after upgrade; installed routes are unchanged (the route to a failed neighbor itself is still a plain first-hop route during a PLR hold, whatever its count). The cardinality estimate is now 8 series per Flex-Algo.
+- **`doctor` L16 checks the whole-mesh diameter**: the live `/v1/graph` check now runs BFS from every node (`N <= 1024`; above that it falls back to local eccentricity) instead of only from the local node, so `scale_headroom` can newly `FAIL` on an existing mesh whose diameter exceeds `lsa_flood_ttl`. An unreachable graph endpoint is now reported as `live graph unavailable` rather than skipped silently. The live figures appear in the check detail on `PASS`, `WARN` and `FAIL`; when the view may be truncated by `lsa_flood_ttl`, its diameter is not quoted as the TTL to set.
+
 ## [0.7.0] - 2026-12-22
 
 ### Highlights
