@@ -192,7 +192,7 @@ pub fn estimate_prometheus_series_with_cycles(
         n_est.saturating_mul(n_est.saturating_sub(1))
     };
     let flex_series = if flex_algos > 0 {
-        1 + 7usize.saturating_mul(flex_algos)
+        1 + 8usize.saturating_mul(flex_algos)
     } else {
         0
     };

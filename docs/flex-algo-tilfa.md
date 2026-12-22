@@ -22,6 +22,7 @@ This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric
   - Excludes both directions of failed links.
   - Computes post-convergence paths in `G \ F` using exact Dijkstra on Johnson-reduced non-negative weights `w'`.
   - Uses greedy `NodeSid` (1 slot) / `AdjSid` (2 slots) encoding validated against pre-failure `avoids_failure_all_ecmp` strict-inequality ECMP checks (`is_extended_p_node` and `is_q_node` are also exported as library helpers). Flags `UnprotectedSlotBudgetExceeded` instead of truncating.
+  - In `veerd` status (`te_flex_tilfa_repairs`, `/v1/flex`), `protected` means a carrier can be encoded for the repair (or none is needed). `unencodable` counts CSPF-protected repairs whose carrier cannot be encoded, such as a missing `local-index` uA. Neither count says what is installed: during a PLR hold, the route to the failed neighbor itself (`dst == primary_nh`) is currently a plain route via the repair's first hop, without a carrier.
 - **Independent Oracle & Out-of-Process Verifier (`crates/veer-cspf/src/verifier.rs`, `veerctl verify-k1`):**
   - Shares **zero** SPF/Dijkstra/Johnson code with `flex_algo.rs` or `tilfa.rs`: standalone Floyd-Warshall + recursive brute-force `(node, remaining_segments)` SID packet simulator under adversarial ECMP.
   - Reports `steady_state_ok`, `sim_failures`, `microloop_pairs` (union of pre/post next-hop graphs), and `partial_participation_leaks`.

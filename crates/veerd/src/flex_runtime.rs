@@ -2,6 +2,7 @@
 use crate::dataplane_sync::peer_nexthop_id;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 use std::rc::Rc;
 use std::sync::Arc;
 use veer_common::{
@@ -27,6 +28,86 @@ const DELAY_QUANT_HYST_US: i32 = 250; // 0.25 ms
 const FLEX_ADVERT_REFRESH_S: u64 = 15;
 const EDGE_ATTR_REFRESH_S: u64 = 30;
 const EXTRA_TILFA_HEADROOM_B: u32 = 64; // Matches Linux seg6 encap.red single-SID headroom
+
+/// Carrier encoder shared by the repair counts and Step B: returns the neighbor to steer to
+/// and the carrier, `None` when a plain route suffices. Step A does not use it.
+fn encode_protected_repair(
+    fa: &FlexAlgoDef,
+    service_func: u16,
+    me: NodeId,
+    first_hop: NodeId,
+    dst: NodeId,
+    rep: &TiLfaRepair,
+    ua_table: Option<&UaTable>,
+) -> Result<(NodeId, Option<Ipv6Addr>), String> {
+    // A leading local AdjSid is steered directly via adj(next), never encapsulated to our own uN.
+    let (steer_nh, segments) = match rep.segments.first() {
+        Some(RepairSegment::AdjSid(u, next)) if *u == me => (*next, &rep.segments[1..]),
+        _ => (first_hop, rep.segments.as_slice()),
+    };
+    if segments.is_empty() || matches!(segments, [RepairSegment::NodeSid(n)] if *n == dst) {
+        return Ok((steer_nh, None));
+    }
+    let hops: Vec<RepairHop> = segments
+        .iter()
+        .map(|s| match *s {
+            RepairSegment::NodeSid(n) => RepairHop::Node(n),
+            RepairSegment::AdjSid(u, v) => RepairHop::Adj(u, v),
+        })
+        .collect();
+    let encode_ua = if fa.ua_alloc == Some(UaAlloc::LocalIndex) {
+        // Without a table the encoder would alias through `flex_adj_func`.
+        Some(ua_table.ok_or("local-index uA algo has no UaTable")?)
+    } else {
+        None
+    };
+    encode_tilfa_repair_carrier_with_ua(
+        &fa.ula_prefix,
+        &hops,
+        dst,
+        Some(service_func),
+        encode_ua,
+    )
+    .map(|carrier| (steer_nh, Some(carrier)))
+}
+
+#[derive(Debug, Default)]
+struct RepairCounts {
+    direct_lfa: usize,
+    protected: usize,
+    unencodable: usize,
+    budget_exceeded: usize,
+    unreachable: usize,
+}
+
+impl RepairCounts {
+    fn add(
+        &mut self,
+        fa: &FlexAlgoDef,
+        service_func: u16,
+        me: NodeId,
+        dst: NodeId,
+        rep: &TiLfaRepair,
+        ua_table: Option<&UaTable>,
+    ) {
+        let bucket = match rep.status {
+            RepairStatus::DirectLfa => &mut self.direct_lfa,
+            RepairStatus::Protected => {
+                let encodable = rep.first_hop.is_some_and(|nh| {
+                    encode_protected_repair(fa, service_func, me, nh, dst, rep, ua_table).is_ok()
+                });
+                if encodable {
+                    &mut self.protected
+                } else {
+                    &mut self.unencodable
+                }
+            }
+            RepairStatus::UnprotectedSlotBudgetExceeded { .. } => &mut self.budget_exceeded,
+            RepairStatus::Unreachable => &mut self.unreachable,
+        };
+        *bucket += 1;
+    }
+}
 
 /// Tracks owner-quantized baseline one-way delay (microseconds) with hysteresis per peer.
 #[derive(Debug, Default)]
@@ -83,6 +164,9 @@ pub struct FlexAlgoStatusSnapshot {
     pub min_cycle_weight: f64,
     pub repairs_direct_lfa: usize,
     pub repairs_protected: usize,
+    /// `Protected` by CSPF but no carrier can be encoded. Says nothing about installed routes:
+    /// Step A uses a plain first-hop route for `dst == failed neighbor`.
+    pub repairs_unencodable: usize,
     pub repairs_budget_exceeded: usize,
     pub repairs_unreachable: usize,
     pub plr_hold_active: bool,
@@ -804,6 +888,7 @@ impl FlexAlgoRuntime {
                     min_cycle_weight: 0.0,
                     repairs_direct_lfa: 0,
                     repairs_protected: 0,
+                    repairs_unencodable: 0,
                     repairs_budget_exceeded: 0,
                     repairs_unreachable: 0,
                     plr_hold_active: false,
@@ -839,21 +924,13 @@ impl FlexAlgoRuntime {
             };
 
             let participating = table.is_participating(me);
-            let mut direct_lfa = 0usize;
-            let mut protected = 0usize;
-            let mut budget_exceeded = 0usize;
-            let mut unreachable = 0usize;
+            let mut counts = RepairCounts::default();
 
             // Prune stale repairs from previous topologies before inserting current ones (Opus P0-3).
             // H6-X3: Batch failure SPTs per distinct `primary_nh` instead of 2N per-destination Dijkstras.
             self.repairs.retain(|&(a, _, _), _| a != fa.algo);
             for (primary_nh, dst, rep) in compute_tilfa_repairs_for_plr(&table, me) {
-                match rep.status {
-                    RepairStatus::DirectLfa => direct_lfa += 1,
-                    RepairStatus::Protected => protected += 1,
-                    RepairStatus::UnprotectedSlotBudgetExceeded { .. } => budget_exceeded += 1,
-                    RepairStatus::Unreachable => unreachable += 1,
-                }
+                counts.add(fa, cfg.service_func, me, dst, &rep, algo_ua_table);
                 self.repairs.insert((fa.algo, primary_nh, dst), rep);
             }
 
@@ -873,10 +950,11 @@ impl FlexAlgoRuntime {
                 participants: table.participants.iter().map(|n| n.get()).collect(),
                 used_rtt_fallback: table.used_rtt_fallback,
                 min_cycle_weight: table.min_cycle_weight,
-                repairs_direct_lfa: direct_lfa,
-                repairs_protected: protected,
-                repairs_budget_exceeded: budget_exceeded,
-                repairs_unreachable: unreachable,
+                repairs_direct_lfa: counts.direct_lfa,
+                repairs_protected: counts.protected,
+                repairs_unencodable: counts.unencodable,
+                repairs_budget_exceeded: counts.budget_exceeded,
+                repairs_unreachable: counts.unreachable,
                 plr_hold_active: !active_holds.is_empty(),
                 plr_failed_neighbors: active_holds.iter().map(|h| h.failed_nh.get()).collect(),
             };
@@ -1141,76 +1219,55 @@ fn build_flex_plan(
                                     continue;
                                 }
                                 RepairStatus::Protected => {
-                                    // Opus P0-5: strip leading local AdjSid(PLR, next) and steer directly via adj(next)
-                                    // instead of encapsulating PLR's own uN to dummy sr0.
-                                    let (steer_nh, seg_slice) = match rep.segments.first() {
-                                        Some(RepairSegment::AdjSid(u, next)) if *u == me => {
-                                            (*next, &rep.segments[1..])
-                                        }
-                                        _ => (r_nh, rep.segments.as_slice()),
-                                    };
-                                    let steer_adj = adj_map.get(&steer_nh).copied().unwrap_or(*adj);
-                                    let (steer_iface, steer_gw, steer_mtu) =
-                                        active_tx_route_endpoint(steer_adj, active_outbound);
-                                    if seg_slice.is_empty()
-                                        || (seg_slice.len() == 1
-                                            && matches!(seg_slice[0], RepairSegment::NodeSid(n) if n == dst))
-                                    {
-                                        if steer_adj.has_extra_transports()
-                                            && steer_adj.transport_mode != TransportMode::PrimaryOnly
-                                        {
-                                            dest_routes.push(DesiredV6Route {
-                                                table_id: fa.table_id,
-                                                dst: dst48,
-                                                prefix_len: plen,
-                                                proto: fa.route_proto,
-                                                action: RouteActionV6::Unicast,
-                                                oif_name: None,
-                                                gateway: None,
-                                                mtu: None,
-                                                metric: Some(256),
-                                                nexthop_id: Some(peer_nexthop_id(
-                                                    fa.route_proto,
-                                                    steer_adj.peer_id,
-                                                )),
-                                                encap: EncapSpecV6::None,
-                                            });
-                                        } else {
-                                            dest_routes.push(DesiredV6Route {
-                                                table_id: fa.table_id,
-                                                dst: dst48,
-                                                prefix_len: plen,
-                                                proto: fa.route_proto,
-                                                action: RouteActionV6::Unicast,
-                                                oif_name: Some(steer_iface),
-                                                gateway: steer_gw,
-                                                mtu: None,
-                                                metric: Some(256),
-                                                nexthop_id: None,
-                                                encap: EncapSpecV6::None,
-                                            });
-                                        }
-                                        continue;
-                                    }
-                                    let rhops: Vec<RepairHop> = seg_slice
-                                        .iter()
-                                        .map(|s| match *s {
-                                            RepairSegment::NodeSid(n) => RepairHop::Node(n),
-                                            RepairSegment::AdjSid(u, v) => RepairHop::Adj(u, v),
-                                        })
-                                        .collect();
-                                    let encode_ua = if fa.ua_alloc == Some(UaAlloc::LocalIndex) {
-                                        ua_table
-                                    } else {
-                                        None
-                                    };
-                                    if let Ok(carrier) = encode_tilfa_repair_carrier_with_ua(
-                                        &fa.ula_prefix,
-                                        &rhops,
+                                    if let Ok((steer_nh, carrier)) = encode_protected_repair(
+                                        fa,
+                                        cfg.service_func,
+                                        me,
+                                        r_nh,
                                         dst,
-                                        Some(cfg.service_func),
-                                        encode_ua,
+                                        rep,
+                                        ua_table,
                                     ) {
+                                        let steer_adj = adj_map.get(&steer_nh).copied().unwrap_or(*adj);
+                                        let (steer_iface, steer_gw, steer_mtu) =
+                                            active_tx_route_endpoint(steer_adj, active_outbound);
+                                        let Some(carrier) = carrier else {
+                                            if steer_adj.has_extra_transports()
+                                                && steer_adj.transport_mode != TransportMode::PrimaryOnly
+                                            {
+                                                dest_routes.push(DesiredV6Route {
+                                                    table_id: fa.table_id,
+                                                    dst: dst48,
+                                                    prefix_len: plen,
+                                                    proto: fa.route_proto,
+                                                    action: RouteActionV6::Unicast,
+                                                    oif_name: None,
+                                                    gateway: None,
+                                                    mtu: None,
+                                                    metric: Some(256),
+                                                    nexthop_id: Some(peer_nexthop_id(
+                                                        fa.route_proto,
+                                                        steer_adj.peer_id,
+                                                    )),
+                                                    encap: EncapSpecV6::None,
+                                                });
+                                            } else {
+                                                dest_routes.push(DesiredV6Route {
+                                                    table_id: fa.table_id,
+                                                    dst: dst48,
+                                                    prefix_len: plen,
+                                                    proto: fa.route_proto,
+                                                    action: RouteActionV6::Unicast,
+                                                    oif_name: Some(steer_iface),
+                                                    gateway: steer_gw,
+                                                    mtu: None,
+                                                    metric: Some(256),
+                                                    nexthop_id: None,
+                                                    encap: EncapSpecV6::None,
+                                                });
+                                            }
+                                            continue;
+                                        };
                                         let base = steer_mtu as u32;
                                         let compensated =
                                             base.saturating_sub(rep.extra_overhead_bytes as u32)
@@ -2764,5 +2821,76 @@ route_proto = 200
             sid_addrs.contains(&"fd7e:7e80:e000::".parse().unwrap()),
             "missing non-aliased local-index uA 0xE000 for 0x1002: {sid_addrs:?}"
         );
+    }
+
+    fn mk_protected(segments: Vec<RepairSegment>) -> TiLfaRepair {
+        let n = |v| NodeId::new(v).unwrap();
+        TiLfaRepair {
+            plr: n(1),
+            dst: n(5),
+            failure: veer_cspf::FailureTarget::Node {
+                failed: n(6),
+                plr: n(1),
+            },
+            protection_mode: "node",
+            first_hop: Some(n(2)),
+            segments,
+            post_conv_path: Vec::new(),
+            post_conv_cost: 1.0,
+            slots_used: 3,
+            extra_overhead_bytes: 40,
+            status: RepairStatus::Protected,
+        }
+    }
+
+    #[test]
+    fn protected_repair_with_missing_local_index_ua_is_not_encodable() {
+        let n = |v| NodeId::new(v).unwrap();
+        let rep = mk_protected(vec![
+            RepairSegment::NodeSid(n(3)),
+            RepairSegment::AdjSid(n(3), n(4)),
+        ]);
+        let mut fa = mk_fad();
+        let encode = |fa: &FlexAlgoDef, tbl: Option<&UaTable>| {
+            encode_protected_repair(fa, 0xD001, n(1), n(2), n(5), &rep, tbl)
+        };
+        assert!(matches!(encode(&fa, None), Ok((nh, Some(_))) if nh == n(2)));
+        fa.ua_alloc = Some(UaAlloc::LocalIndex);
+        assert!(encode(&fa, None).is_err());
+        assert!(encode(&fa, Some(&UaTable::default())).is_err());
+        let tbl = UaTable::from_entries(BTreeMap::from([((n(3), n(4)), 0xE000)]));
+        assert!(matches!(encode(&fa, Some(&tbl)), Ok((_, Some(_)))));
+    }
+
+    #[test]
+    fn protected_repair_stripped_to_plain_route_needs_no_ua() {
+        let n = |v| NodeId::new(v).unwrap();
+        let mut fa = mk_fad();
+        fa.ua_alloc = Some(UaAlloc::LocalIndex);
+        for (segments, steer) in [
+            (vec![RepairSegment::AdjSid(n(1), n(3))], n(3)),
+            (vec![RepairSegment::NodeSid(n(5))], n(2)),
+        ] {
+            let rep = mk_protected(segments);
+            let got = encode_protected_repair(&fa, 0xD001, n(1), n(2), n(5), &rep, None);
+            assert_eq!(got, Ok((steer, None)));
+        }
+    }
+
+    #[test]
+    fn repair_counts_separate_unencodable_from_protected() {
+        let n = |v| NodeId::new(v).unwrap();
+        let mut fa = mk_fad();
+        fa.ua_alloc = Some(UaAlloc::LocalIndex);
+        let tbl = UaTable::from_entries(BTreeMap::from([((n(3), n(4)), 0xE000)]));
+        let mut counts = RepairCounts::default();
+        for adj in [(3, 4), (4, 3)] {
+            let rep = mk_protected(vec![
+                RepairSegment::NodeSid(n(adj.0)),
+                RepairSegment::AdjSid(n(adj.0), n(adj.1)),
+            ]);
+            counts.add(&fa, 0xD001, n(1), n(5), &rep, Some(&tbl));
+        }
+        assert_eq!((counts.protected, counts.unencodable), (1, 1));
     }
 }

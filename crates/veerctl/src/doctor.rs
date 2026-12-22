@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use veer_common::{AgentConfig, DataplaneKind};
 #[cfg(target_os = "linux")]
@@ -1815,11 +1815,57 @@ fn http_get_loopback_fast(bind: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Pure BFS over directed non-down graph edges returning `(policy_warnings, max_eccentricity)`.
-fn check_live_graph_diameter_bfs(
-    cfg: &AgentConfig,
-    graph_json: &str,
-) -> Option<(Vec<String>, usize)> {
+/// Largest mesh for which `L16` runs BFS from every node.
+const L16_APSP_MAX_NODES: usize = 1024;
+
+struct LiveGraphCheck {
+    /// `L9` policy warnings, judged from the local headend.
+    warns: Vec<String>,
+    local_ecc: usize,
+    /// `None` above `L16_APSP_MAX_NODES`.
+    diameter: Option<usize>,
+}
+
+/// Longest shortest path over all reachable ordered pairs of a directed graph.
+fn all_pairs_diameter(adj: &BTreeMap<u16, Vec<u16>>) -> Option<usize> {
+    let ids: BTreeSet<u16> = adj
+        .iter()
+        .flat_map(|(src, dsts)| std::iter::once(*src).chain(dsts.iter().copied()))
+        .collect();
+    if ids.len() > L16_APSP_MAX_NODES {
+        return None;
+    }
+    let index: BTreeMap<u16, u16> = ids.iter().copied().zip(0u16..).collect();
+    let mut dense: Vec<Vec<u16>> = vec![Vec::new(); ids.len()];
+    for (src, dsts) in adj {
+        dense[usize::from(index[src])] = dsts.iter().map(|d| index[d]).collect();
+    }
+    let mut dist = vec![u16::MAX; ids.len()];
+    let mut queue: Vec<u16> = Vec::with_capacity(ids.len());
+    let mut max = 0u16;
+    for start in 0..ids.len() as u16 {
+        dist.fill(u16::MAX);
+        queue.clear();
+        dist[usize::from(start)] = 0;
+        queue.push(start);
+        let mut head = 0;
+        while let Some(&u) = queue.get(head) {
+            head += 1;
+            let next = dist[usize::from(u)] + 1;
+            for &v in &dense[usize::from(u)] {
+                if dist[usize::from(v)] == u16::MAX {
+                    dist[usize::from(v)] = next;
+                    max = max.max(next);
+                    queue.push(v);
+                }
+            }
+        }
+    }
+    Some(usize::from(max))
+}
+
+/// Pure BFS over directed non-down graph edges of a `/v1/graph` body.
+fn check_live_graph_diameter_bfs(cfg: &AgentConfig, graph_json: &str) -> Option<LiveGraphCheck> {
     let val: serde_json::Value = serde_json::from_str(graph_json).ok()?;
     let edges = val.get("edges")?.as_array()?;
     let mut adj: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
@@ -1877,7 +1923,72 @@ fn check_live_graph_diameter_bfs(
             "[L9] live graph eccentricity is {max_ecc} hops with DisjointPair policy (backup paths may hit 5-hop uSID cap)"
         ));
     }
-    Some((warns, max_ecc))
+    Some(LiveGraphCheck {
+        warns,
+        local_ecc: max_ecc,
+        diameter: all_pairs_diameter(&adj),
+    })
+}
+
+#[derive(Default)]
+struct ScaleLines {
+    fails: Vec<String>,
+    warns: Vec<String>,
+    infos: Vec<String>,
+    remediations: Vec<String>,
+    /// Live-graph status, shown whatever the verdict.
+    live: Option<String>,
+}
+
+/// `L9` + `L16` live checks. The daemon's view is the subgraph within `lsa_flood_ttl`
+/// hops, whose diameter can exceed the real one, so it is not quoted as the required
+/// TTL once the view may be truncated.
+fn apply_live_graph_check(cfg: &AgentConfig, body: Option<&str>, out: &mut ScaleLines) {
+    let Some(live) = body.and_then(|b| check_live_graph_diameter_bfs(cfg, b)) else {
+        out.live = Some("[L9/L16] live graph unavailable; hop checks not run".to_string());
+        return;
+    };
+    let ecc = live.local_ecc;
+    let ttl = usize::from(cfg.lsa_flood_ttl);
+    // Below the TTL no node can lie beyond the flood horizon.
+    let truncated = ecc >= ttl;
+    let diameter_label = if truncated { "view diameter" } else { "mesh diameter" };
+    let (hops, what) = match live.diameter {
+        Some(d) => (d, diameter_label),
+        None => (ecc, "local eccentricity"),
+    };
+    let note = if truncated {
+        " (view may be truncated by lsa_flood_ttl)"
+    } else {
+        ""
+    };
+    if hops > ttl {
+        out.fails.push(format!(
+            "[L16] live graph {what} {hops} hops exceeds configured lsa_flood_ttl = {ttl}{note}"
+        ));
+        out.remediations.push(if truncated && ttl < 16 {
+            "Raise lsa_flood_ttl stepwise on every node and re-run doctor; the truncated view cannot tell the required value".to_string()
+        } else if hops > 16 {
+            "Shorten the topology: lsa_flood_ttl cannot exceed 16, so flooded LSAs cannot reach every node".to_string()
+        } else {
+            format!("Raise lsa_flood_ttl >= {hops} on every node so flooded LSAs reach every node")
+        });
+    }
+    out.live = Some(match live.diameter {
+        Some(d) => format!(
+            "[L9] live graph eccentricity={ecc} hops, [L16] {diameter_label}={d} hops{note}"
+        ),
+        None => format!(
+            "[L9] live graph eccentricity={ecc} hops, [L16] N > {L16_APSP_MAX_NODES}: all-pairs BFS skipped, local eccentricity is a lower bound"
+        ),
+    });
+    if !live.warns.is_empty() {
+        out.warns.extend(live.warns);
+        out.remediations.push(
+            "Keep mesh diameter <= 5 hops for srv6-usid/srv6-full (<= 4 for DisjointPair backups)"
+                .to_string(),
+        );
+    }
 }
 
 fn check_sid_partition(cfg: Option<&AgentConfig>) -> DoctorCheck {
@@ -2316,52 +2427,29 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
         .unwrap_or(veer_common::scale::DEFAULT_SYSTEMD_NOFILE);
     let rep = veer_common::scale::assess_with_fd_limit(cfg, fd_limit);
 
-    let mut fails = Vec::new();
-    let mut warns = Vec::new();
-    let mut infos: Vec<String> = Vec::new();
-    let mut remediations = Vec::new();
+    let mut out = ScaleLines::default();
 
     for f in &rep.findings {
         let msg = format!("[{}] {}", f.id, f.detail);
         match f.severity {
-            veer_common::scale::ScaleSeverity::Fail => fails.push(msg),
-            veer_common::scale::ScaleSeverity::Warn => warns.push(msg),
-            veer_common::scale::ScaleSeverity::Info => infos.push(msg),
+            veer_common::scale::ScaleSeverity::Fail => out.fails.push(msg),
+            veer_common::scale::ScaleSeverity::Warn => out.warns.push(msg),
+            veer_common::scale::ScaleSeverity::Info => out.infos.push(msg),
         }
         if let Some(ref r) = f.remediation {
-            if !remediations.contains(r) {
-                remediations.push(r.clone());
+            if !out.remediations.contains(r) {
+                out.remediations.push(r.clone());
             }
         }
     }
 
-    // L9 + L16: Live hop-diameter check via loopback /v1/graph when daemon is reachable.
-    if let Some(body) = http_get_loopback_fast(&cfg.probe.metrics_bind, "/v1/graph") {
-        if let Some((l9_warns, max_ecc)) = check_live_graph_diameter_bfs(cfg, &body) {
-            if max_ecc > cfg.lsa_flood_ttl as usize {
-                fails.push(format!(
-                    "[L16] live graph BFS diameter {max_ecc} hops exceeds configured lsa_flood_ttl = {}",
-                    cfg.lsa_flood_ttl
-                ));
-                remediations.push(format!(
-                    "Raise lsa_flood_ttl >= {max_ecc} (up to 16) so flooded LSAs reach every node"
-                ));
-            }
-            if l9_warns.is_empty() {
-                infos.push(format!("[L9] live graph eccentricity={max_ecc} hops within backend limits"));
-            } else {
-                warns.extend(l9_warns);
-                remediations.push(
-                    "Keep mesh diameter <= 5 hops for srv6-usid/srv6-full (<= 4 for DisjointPair backups)".to_string(),
-                );
-            }
-        }
-    }
-
+    // L9 + L16: Live hop-count checks via loopback /v1/graph.
+    let graph = http_get_loopback_fast(&cfg.probe.metrics_bind, "/v1/graph");
+    apply_live_graph_check(cfg, graph.as_deref(), &mut out);
     // 11-node WAN S1 finding + Gate W1 P2-10: warn if any root-netns underlay NIC runs `fq` with
     // `flow_limit <= 256`, tailoring remediation for single-queue root vs multi-queue (`mq`) child qdiscs.
     for (iface, flow_limit, is_root) in detect_low_fq_flow_limit_underlays() {
-        warns.push(format!(
+        out.warns.push(format!(
             "[FQ_BDP] underlay NIC '{iface}' runs fq with flow_limit {flow_limit} <= 256 (below trans-continental single-WG-5-tuple BDP)"
         ));
         let rem = if is_root {
@@ -2373,14 +2461,36 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
                 "Underlay NIC '{iface}' uses a multi-queue parent qdisc (e.g. mq); update per-queue child qdiscs (`tc qdisc replace dev {iface} parent <major>:<minor> fq limit 20000 flow_limit 4096`) or set `sysctl -w net.core.default_qdisc=fq_codel` without replacing root mq (see docs/runbook.md)"
             )
         };
-        if !remediations.contains(&rem) {
-            remediations.push(rem);
+        if !out.remediations.contains(&rem) {
+            out.remediations.push(rem);
         }
     }
+
+    let summary = format!(
+        "N_est={} (caps: lsa={}, edge_keys={}), fds={}/{}, prom~{} series",
+        rep.summary.estimated_nodes,
+        rep.summary.capacities.lsa_origins,
+        rep.summary.capacities.edge_keys,
+        rep.summary.estimated_fds,
+        rep.summary.fd_limit,
+        rep.summary.estimated_prometheus_series,
+    );
+    assemble_scale_check(&summary, out)
+}
+
+fn assemble_scale_check(summary: &str, out: ScaleLines) -> DoctorCheck {
+    let ScaleLines {
+        fails,
+        warns,
+        infos,
+        remediations,
+        live,
+    } = out;
 
     if !fails.is_empty() {
         let mut all = fails;
         all.extend(warns);
+        all.extend(live);
         DoctorCheck {
             id: "scale_headroom",
             name: "Control-plane scale headroom & limits",
@@ -2393,7 +2503,7 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
             id: "scale_headroom",
             name: "Control-plane scale headroom & limits",
             status: CheckStatus::Warn,
-            detail: warns.join("; "),
+            detail: warns.into_iter().chain(live).collect::<Vec<_>>().join("; "),
             remediation: (!remediations.is_empty()).then(|| remediations.join("; ")),
         }
     } else {
@@ -2401,16 +2511,11 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
             id: "scale_headroom",
             name: "Control-plane scale headroom & limits",
             status: CheckStatus::Pass,
-            detail: format!(
-                "N_est={} (caps: lsa={}, edge_keys={}), fds={}/{}, prom~{} series; {}",
-                rep.summary.estimated_nodes,
-                rep.summary.capacities.lsa_origins,
-                rep.summary.capacities.edge_keys,
-                rep.summary.estimated_fds,
-                rep.summary.fd_limit,
-                rep.summary.estimated_prometheus_series,
-                infos.join("; ")
-            ),
+            detail: std::iter::once(summary.to_string())
+                .chain(infos)
+                .chain(live)
+                .collect::<Vec<_>>()
+                .join("; "),
             remediation: None,
         }
     }
@@ -3267,12 +3372,185 @@ objective = "min-latency"
             {"src":5,"dst":6,"link_down":false},
             {"src":6,"dst":7,"link_down":false}
         ]}"#;
-        let (warns, ecc) = check_live_graph_diameter_bfs(&cfg, chain_json).unwrap();
-        assert_eq!(ecc, 6);
-        assert_eq!(warns.len(), 1);
-        assert!(warns[0].contains("[L9]"));
-        // L16 live escalation condition: max_ecc (6) > default lsa_flood_ttl (4).
-        assert!(ecc > cfg.lsa_flood_ttl as usize);
+        let live = check_live_graph_diameter_bfs(&cfg, chain_json).unwrap();
+        assert_eq!(live.local_ecc, 6);
+        assert_eq!(live.diameter, Some(6));
+        assert_eq!(live.warns.len(), 1);
+        assert!(live.warns[0].contains("[L9]"));
+    }
+
+    fn graph_json(edges: &[(u16, u16, bool)]) -> String {
+        let edges: Vec<String> = edges
+            .iter()
+            .map(|(s, d, down)| format!(r#"{{"src":{s},"dst":{d},"link_down":{down}}}"#))
+            .collect();
+        format!(r#"{{"edges":[{}]}}"#, edges.join(","))
+    }
+
+    fn bidir_chain(ids: &[u16]) -> Vec<(u16, u16, bool)> {
+        ids.windows(2)
+            .flat_map(|w| [(w[0], w[1], false), (w[1], w[0], false)])
+            .collect()
+    }
+
+    fn l16_cfg() -> AgentConfig {
+        AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19999"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 300.0
+"#,
+        )
+        .unwrap()
+    }
+
+    fn graph_of(edges: &[(u16, u16, bool)]) -> LiveGraphCheck {
+        check_live_graph_diameter_bfs(&l16_cfg(), &graph_json(edges)).unwrap()
+    }
+
+    #[test]
+    fn l16_all_pairs_diameter_exceeds_local_eccentricity() {
+        // Local node 1 sits in the middle of a 9-node chain.
+        let mut cfg = l16_cfg();
+        cfg.lsa_flood_ttl = 5;
+        let json = graph_json(&bidir_chain(&[5, 4, 3, 2, 1, 6, 7, 8, 9]));
+        let live = check_live_graph_diameter_bfs(&cfg, &json).unwrap();
+        assert_eq!(live.local_ecc, 4);
+        assert_eq!(live.diameter, Some(8));
+
+        let mut out = ScaleLines::default();
+        apply_live_graph_check(&cfg, Some(&json), &mut out);
+        assert_eq!(out.fails.len(), 1, "{:?}", out.fails);
+        assert!(out.fails[0].contains("[L16]") && out.fails[0].contains("diameter 8"));
+        assert!(out.remediations[0].contains("lsa_flood_ttl >= 8"));
+        let detail = assemble_scale_check("s", out).detail;
+        assert!(detail.contains("eccentricity=4") && detail.contains("diameter=8"));
+    }
+
+    #[test]
+    fn l16_diameter_above_ttl_limit_asks_to_shorten_topology() {
+        // Local node 1 mid-chain: eccentricity 9 < ttl 16, so the view is complete.
+        let ids: Vec<u16> = (2..=9).rev().chain([1]).chain(10..=18).collect();
+        let mut cfg = l16_cfg();
+        cfg.lsa_flood_ttl = 16;
+        let mut out = ScaleLines::default();
+        apply_live_graph_check(&cfg, Some(&graph_json(&bidir_chain(&ids))), &mut out);
+        assert!(out.remediations.iter().any(|r| r.contains("Shorten")));
+        assert!(!out.remediations.iter().any(|r| r.contains(">= 17")));
+    }
+
+    #[test]
+    fn l16_truncated_view_does_not_quote_its_diameter_as_required_ttl() {
+        // 22-node ring (diameter 11) seen with ttl 10: a 21-node chain of diameter 20.
+        let ids: Vec<u16> = (2..=11).rev().chain([1]).chain(12..=21).collect();
+        let mut cfg = l16_cfg();
+        cfg.lsa_flood_ttl = 10;
+        let mut out = ScaleLines::default();
+        apply_live_graph_check(&cfg, Some(&graph_json(&bidir_chain(&ids))), &mut out);
+        assert_eq!(out.fails.len(), 1, "{:?}", out.fails);
+        let chk = assemble_scale_check("s", out);
+        assert_eq!(chk.status, CheckStatus::Fail);
+        assert!(chk.detail.contains("may be truncated"), "{}", chk.detail);
+        assert!(!chk.detail.contains("mesh diameter"), "{}", chk.detail);
+        let rem = chk.remediation.unwrap();
+        assert!(!rem.contains("Shorten") && !rem.contains(">= 20"), "{rem}");
+        assert!(rem.contains("re-run"), "{rem}");
+    }
+
+    #[test]
+    fn l16_truncated_view_at_max_ttl_asks_to_shorten_topology() {
+        let ids: Vec<u16> = (2..=17).rev().chain([1]).chain(18..=33).collect();
+        let mut cfg = l16_cfg();
+        cfg.lsa_flood_ttl = 16;
+        let mut out = ScaleLines::default();
+        apply_live_graph_check(&cfg, Some(&graph_json(&bidir_chain(&ids))), &mut out);
+        assert!(out.remediations.iter().any(|r| r.contains("Shorten")));
+    }
+
+    #[test]
+    fn l16_live_status_is_shown_when_scale_headroom_warns_or_fails() {
+        for fail in [false, true] {
+            let mut out = ScaleLines::default();
+            apply_live_graph_check(&l16_cfg(), None, &mut out);
+            out.warns.push("[FQ_BDP] w".to_string());
+            if fail {
+                out.fails.push("[X] f".to_string());
+            }
+            let detail = assemble_scale_check("s", out).detail;
+            assert!(detail.contains("live graph unavailable"), "{detail}");
+        }
+
+        let mut out = ScaleLines::default();
+        let json = graph_json(&bidir_chain(&[1, 2, 3]));
+        apply_live_graph_check(&l16_cfg(), Some(&json), &mut out);
+        out.warns.push("[L9] w".to_string());
+        let detail = assemble_scale_check("s", out).detail;
+        assert!(detail.contains("mesh diameter=2"), "{detail}");
+    }
+
+    #[test]
+    fn l16_diameter_ignores_link_down_and_respects_direction() {
+        let mut ring = bidir_chain(&[1, 2, 3, 4, 5, 6, 1]);
+        assert_eq!(graph_of(&ring).diameter, Some(3));
+        ring[0].2 = true; // 1->2 down: 1 reaches 2 the long way round.
+        assert_eq!(graph_of(&ring).diameter, Some(5));
+
+        // One-way edges are not traversed backwards.
+        let one_way = [(2, 1, false), (3, 2, false)];
+        let live = graph_of(&one_way);
+        assert_eq!(live.local_ecc, 0);
+        assert_eq!(live.diameter, Some(2));
+    }
+
+    #[test]
+    fn l16_diameter_disconnected_and_empty() {
+        let mut edges = bidir_chain(&[10, 11, 12, 13]);
+        edges.extend(bidir_chain(&[1, 2]));
+        let live = graph_of(&edges);
+        assert_eq!(live.local_ecc, 1);
+        assert_eq!(live.diameter, Some(3));
+
+        let live = graph_of(&[]);
+        assert_eq!(live.local_ecc, 0);
+        assert_eq!(live.diameter, Some(0));
+    }
+
+    #[test]
+    fn l16_diameter_skips_above_1024_nodes() {
+        // A star around node 1; sink-only leaves still count as nodes.
+        let star: Vec<(u16, u16, bool)> = (2..=1024).map(|n| (1, n, false)).collect();
+        assert_eq!(graph_of(&star).diameter, Some(1));
+
+        let mut over = star;
+        over.push((1, 1025, false));
+        assert_eq!(graph_of(&over).diameter, None);
+
+        let mut out = ScaleLines::default();
+        apply_live_graph_check(&l16_cfg(), Some(&graph_json(&over)), &mut out);
+        assert!(out.fails.is_empty());
+        assert!(out.live.unwrap().contains("all-pairs BFS skipped"));
+    }
+
+    #[test]
+    fn l16_unavailable_live_graph_is_reported() {
+        for body in [None, Some("not json")] {
+            let mut out = ScaleLines::default();
+            apply_live_graph_check(&l16_cfg(), body, &mut out);
+            assert!(out.fails.is_empty() && out.warns.is_empty());
+            assert!(out.live.unwrap().contains("live graph unavailable"));
+        }
     }
 
     /// 11-node WAN S1 finding: both `RTM_GETQDISC` netlink and `tc qdisc show` parsers warn
