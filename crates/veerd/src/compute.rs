@@ -92,6 +92,7 @@ pub(crate) type ComputePolicySpec = (
     bool,
     u16,
     Option<Vec<NodeId>>,
+    Option<Vec<NodeId>>, // previous Color 30 backup slot hops for R3 backup-slot hysteresis
 );
 pub(crate) type ComputeCandidate = (
     Option<AbstractPath>,
@@ -128,6 +129,8 @@ pub(crate) struct ComputeReq {
     pub(crate) transport_adjustments: BTreeMap<EdgeKey, EdgeTransportAdjustment>,
     pub(crate) policy_specs: Vec<ComputePolicySpec>,
     pub(crate) sbfd_pri_failed: Vec<bool>,
+    pub(crate) hyst_abs_ms: f64,
+    pub(crate) hyst_rtt_pct: f64,
 }
 
 pub(crate) struct ComputeResp {
@@ -383,6 +386,96 @@ pub(crate) fn build_cspf_graph(
     graph
 }
 
+/// PR 3b (R3): Stabilizes the Color 30 S-BFD backup slot against minor WAN jitter.
+/// Keeps `prev_bk_hops` while it remains valid in `graph` (meeting `req_mtu` and `max_loss`),
+/// is node- and link-disjoint from `pri_hops`, and is not beaten by `fresh_bk` by more than
+/// `max(hyst_abs_ms, prev_rtt_ms * hyst_rtt_pct)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stabilize_backup_slot_path(
+    graph: &TopologyGraph,
+    pri_hops: &[NodeId],
+    prev_bk_hops: Option<&[NodeId]>,
+    fresh_bk: Option<AbstractPath>,
+    req_mtu: u16,
+    max_loss: f64,
+    hyst_abs_ms: f64,
+    hyst_rtt_pct: f64,
+) -> Option<AbstractPath> {
+    let Some(prev_hops) = prev_bk_hops else {
+        return fresh_bk;
+    };
+    if prev_hops.len() < 2
+        || pri_hops.len() < 2
+        || prev_hops.first() != pri_hops.first()
+        || prev_hops.last() != pri_hops.last()
+    {
+        return fresh_bk;
+    }
+    // Disjointness check: no shared intermediate nodes and no shared directed edges.
+    let pri_inner = &pri_hops[1..pri_hops.len() - 1];
+    if prev_hops[1..prev_hops.len() - 1]
+        .iter()
+        .any(|h| pri_inner.contains(h))
+    {
+        return fresh_bk;
+    }
+    for bw in prev_hops.windows(2) {
+        if pri_hops.windows(2).any(|pw| pw[0] == bw[0] && pw[1] == bw[1]) {
+            return fresh_bk;
+        }
+    }
+    // Validate every edge of `prev_hops` on the current graph (liveness, loss, MTU).
+    let mut cost_ms = 0.0f64;
+    let mut rtt_ms = 0.0f64;
+    let mut min_cap = f64::INFINITY;
+    let mut min_res = f64::INFINITY;
+    let mut min_mtu = u16::MAX;
+    let mut all_ver = true;
+    for w in prev_hops.windows(2) {
+        let Some(e) = graph.edges.get(&EdgeKey::new(w[0], w[1])) else {
+            return fresh_bk;
+        };
+        if e.link_down || e.loss_ratio > max_loss {
+            return fresh_bk;
+        }
+        let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+        if req_mtu > 0 && eff_mtu < req_mtu {
+            return fresh_bk;
+        }
+        cost_ms += e.delay_ms;
+        rtt_ms += e.rtt_ms;
+        min_cap = min_cap.min(e.capacity_mbps);
+        min_res = min_res.min(e.residual_mbps);
+        min_mtu = min_mtu.min(eff_mtu);
+        if !e.mtu_verified {
+            all_ver = false;
+        }
+    }
+    let prev_path = AbstractPath {
+        hops: prev_hops.to_vec(),
+        cost_ms,
+        path_rtt_ms: rtt_ms,
+        min_capacity_mbps: if min_cap.is_finite() { min_cap } else { 0.0 },
+        min_residual_mbps: if min_res.is_finite() { min_res } else { 0.0 },
+        min_verified_mtu: if min_mtu == u16::MAX { 1280 } else { min_mtu },
+        all_mtu_verified: all_ver,
+    };
+    match fresh_bk {
+        None => Some(prev_path),
+        Some(fb) => {
+            if fb.hops == prev_path.hops {
+                return Some(fb);
+            }
+            let margin = hyst_abs_ms.max(prev_path.path_rtt_ms * hyst_rtt_pct);
+            if fb.cost_ms + margin < prev_path.cost_ms {
+                Some(fb)
+            } else {
+                Some(prev_path)
+            }
+        }
+    }
+}
+
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
     let t_g = Instant::now();
     for nid in &req.reset_nodes {
@@ -418,7 +511,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     let dg = graph.to_dense();
     let mut cache = SingleSourceCache::new();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
-    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, req_mtu, active_hops)) in
+    for (idx, (_pidx, endpoint, obj, max_hops, max_loss, min_cap, use_res, req_mtu, active_hops, prev_bk_hops)) in
         req.policy_specs.iter().enumerate()
     {
         let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
@@ -443,17 +536,27 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                 &graph, &dg, &mut cache, req.my_id, *endpoint, *max_hops, *max_loss, *req_mtu,
             ) {
                 Some(pair) => {
-                    let deg = pair.backup.is_none();
+                    let stable_bk = stabilize_backup_slot_path(
+                        &graph,
+                        &pair.primary.hops,
+                        prev_bk_hops.as_deref(),
+                        pair.backup,
+                        *req_mtu,
+                        *max_loss,
+                        req.hyst_abs_ms,
+                        req.hyst_rtt_pct,
+                    );
+                    let deg = stable_bk.is_none();
                     let pri_slot = Some(pair.primary.clone());
                     if pri_failed {
                         (
-                            pair.backup.clone().or_else(|| Some(pair.primary.clone())),
+                            stable_bk.clone().or_else(|| Some(pair.primary.clone())),
                             pri_slot,
-                            pair.backup,
+                            stable_bk,
                             deg,
                         )
                     } else {
-                        (Some(pair.primary), pri_slot, pair.backup, deg)
+                        (Some(pair.primary), pri_slot, stable_bk, deg)
                     }
                 }
                 None => (None, None, None, true),
@@ -877,8 +980,11 @@ mod tests {
                 false,
                 0,
                 Some(vec![n1, n2, n4]),
+                None,
             )],
             sbfd_pri_failed: vec![false],
+            hyst_abs_ms: 3.0,
+            hyst_rtt_pct: 0.10,
         };
         let mut warm = GaugeWarmState::default();
         let resp = run_compute_job(req, &mut warm);
@@ -938,8 +1044,10 @@ mod tests {
             observations: obs,
             indep_rtts: BTreeMap::new(),
             transport_adjustments: adjs,
-            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None)],
+            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None)],
             sbfd_pri_failed: vec![false],
+            hyst_abs_ms: 3.0,
+            hyst_rtt_pct: 0.10,
         };
         let mut warm = GaugeWarmState::default();
         let resp = run_compute_job(req, &mut warm);
@@ -1075,10 +1183,12 @@ mod tests {
             indep_rtts: indep,
             transport_adjustments: BTreeMap::new(),
             policy_specs: vec![
-                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None),
-                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None),
+                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None),
+                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, false, 0, None, None),
             ],
             sbfd_pri_failed: vec![false, false],
+            hyst_abs_ms: 3.0,
+            hyst_rtt_pct: 0.10,
         };
         let mut warm = GaugeWarmState::default();
         let resp = run_compute_job(req, &mut warm);
@@ -1216,8 +1326,10 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
@@ -1391,8 +1503,10 @@ mod tests {
                 observations: obs.clone(),
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
@@ -1414,13 +1528,116 @@ mod tests {
                 observations: obs,
                 indep_rtts: BTreeMap::new(),
                 transport_adjustments: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]))],
+                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, false, 0, Some(vec![n1, n2]), None)],
                 sbfd_pri_failed: vec![false],
+                hyst_abs_ms: 3.0,
+                hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
         assert!(!resp_single.local_uplink_congested);
         assert!(!resp_single.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "single-link silent failure MUST still prune 1->2");
         assert_eq!(resp_single.candidates[0].0.as_ref().unwrap().hops, vec![n1, n5, n2]);
+    }
+
+    /// PR 3b R3: `stabilize_backup_slot_path` keeps previous disjoint backup hops within
+    /// hysteresis thresholds (preventing S-BFD backup re-arm churn) and switches once the new
+    /// backup beats it by more than `max(hyst_abs_ms, prev_rtt * hyst_rtt_pct)` or when invalid.
+    #[test]
+    fn backup_slot_hysteresis_keeps_hops() {
+        let (n1, n2, n3, n4) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+            NodeId::new(4).unwrap(),
+        );
+        let mk_e = |d: f64, down: bool| veer_cspf::GraphEdge {
+            delay_ms: d,
+            jitter_ms: 0.2,
+            loss_ratio: 0.0,
+            rtt_ms: d * 2.0,
+            capacity_mbps: 1000.0,
+            residual_mbps: 1000.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: down,
+        };
+        let mut g = TopologyGraph::new();
+        g.insert_edge(n1, n2, mk_e(20.0, false));
+        // Previous backup [1, 3, 2]: cost = 31.0 ms (RTT = 62 ms; 10% = 6.2 ms > 3.0 ms).
+        g.insert_edge(n1, n3, mk_e(15.5, false));
+        g.insert_edge(n3, n2, mk_e(15.5, false));
+        // Fresh candidate [1, 4, 2]: cost = 29.0 ms (only 2.0 ms faster -> inside 6.2 ms margin).
+        g.insert_edge(n1, n4, mk_e(14.5, false));
+        g.insert_edge(n4, n2, mk_e(14.5, false));
+
+        let pri = vec![n1, n2];
+        let prev_bk = vec![n1, n3, n2];
+        let fresh_small = AbstractPath {
+            hops: vec![n1, n4, n2],
+            cost_ms: 29.0,
+            path_rtt_ms: 58.0,
+            min_capacity_mbps: 1000.0,
+            min_residual_mbps: 1000.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        };
+        let kept = stabilize_backup_slot_path(
+            &g,
+            &pri,
+            Some(&prev_bk),
+            Some(fresh_small),
+            0,
+            0.02,
+            3.0,
+            0.10,
+        )
+        .unwrap();
+        assert_eq!(kept.hops, prev_bk, "backup within hysteresis must NOT churn");
+
+        // Fresh candidate beats prev by 10 ms (> 6.2 ms margin) -> switches!
+        let fresh_big = AbstractPath {
+            hops: vec![n1, n4, n2],
+            cost_ms: 20.5,
+            path_rtt_ms: 41.0,
+            min_capacity_mbps: 1000.0,
+            min_residual_mbps: 1000.0,
+            min_verified_mtu: 1420,
+            all_mtu_verified: true,
+        };
+        let switched = stabilize_backup_slot_path(
+            &g,
+            &pri,
+            Some(&prev_bk),
+            Some(fresh_big),
+            0,
+            0.02,
+            3.0,
+            0.10,
+        )
+        .unwrap();
+        assert_eq!(switched.hops, vec![n1, n4, n2]);
+
+        // If prev backup becomes non-disjoint from pri (pri switched to [1, 3, 2]), MUST replace!
+        let replaced = stabilize_backup_slot_path(
+            &g,
+            &[n1, n3, n2],
+            Some(&prev_bk),
+            Some(AbstractPath {
+                hops: vec![n1, n4, n2],
+                cost_ms: 29.0,
+                path_rtt_ms: 58.0,
+                min_capacity_mbps: 1000.0,
+                min_residual_mbps: 1000.0,
+                min_verified_mtu: 1420,
+                all_mtu_verified: true,
+            }),
+            0,
+            0.02,
+            3.0,
+            0.10,
+        )
+        .unwrap();
+        assert_eq!(replaced.hops, vec![n1, n4, n2]);
     }
 }
