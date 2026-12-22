@@ -583,9 +583,15 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
             .checked_div(n)
             .map(|d| d.max(1).min(n.saturating_sub(1).max(1)))
             .unwrap_or(1);
+        let we = if m.identity_mode != IdentityMode::Off && m.wire_epoch == WireEpochMode::Auto {
+            crate::estimate::WireEpochArg::V3
+        } else {
+            crate::estimate::WireEpochArg::V2
+        };
         let rep = compute_estimate(&EstimateOptions {
             nodes: Some(n),
             degree: Some(deg),
+            wire_epoch: Some(we),
             ..Default::default()
         })?;
         Ok(rep.totals.monthly_tx_gb)

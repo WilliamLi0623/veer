@@ -4,12 +4,13 @@
 
 use serde::Serialize;
 use std::path::PathBuf;
+use veer_common::identity::{IdentityMode, WireEpochMode};
 use veer_common::origination::{OriginationLimiter, OriginationTrigger};
 use veer_common::policy::{AgentConfig, DataplaneKind, ObjectiveKind, RelayMode};
 use veer_common::scale::{
-    count_sbfd_rule_tables, estimate_prometheus_series, estimate_state_bytes_aged, FloodCapacities,
-    ScaleFinding, ScaleSeverity, DEFAULT_FIXED_FDS, DEFAULT_MAX_LSA_ORIGINS,
-    DEFAULT_SYSTEMD_NOFILE, MAX_FLOOD_EDGE_KEYS, MAX_SBFD_RULE_SLOTS,
+    count_sbfd_rule_tables, estimate_prometheus_series, estimate_state_bytes_aged,
+    estimated_mesh_diameter, FloodCapacities, ScaleFinding, ScaleSeverity, DEFAULT_FIXED_FDS,
+    DEFAULT_MAX_LSA_ORIGINS, DEFAULT_SYSTEMD_NOFILE, MAX_FLOOD_EDGE_KEYS, MAX_SBFD_RULE_SLOTS,
 };
 use veer_common::wire::{
     ENDPOINT_OBSERVE_PACKET_LEN, FLEX_ALGO_PACKET_LEN, MAX_LSA_ENTRIES, PROBE_PACKET_LEN,
@@ -21,8 +22,20 @@ use veer_common::wire_size::{
     edge_transport_packet_count, flex_algo_wire_bytes, inner_l3_bytes, lsa_fragment_count,
     lsa_origination_inner_bytes, lsa_origination_wire_bytes, mtu_ack_wire_bytes,
     mtu_probe_wire_bytes, probe_wire_bytes, sbfd_inner_bytes, sbfd_wire_bytes,
-    MTU_ACK_PAYLOAD_LEN, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
+    v3_edge_attr_origination_inner_bytes, v3_edge_attr_origination_wire_bytes,
+    v3_edge_transport_origination_inner_bytes, v3_edge_transport_origination_wire_bytes,
+    v3_flex_algo_wire_bytes, v3_metric_lsa_fragment_count, v3_metric_lsa_origination_inner_bytes,
+    v3_metric_lsa_origination_wire_bytes, v3_mtu_ack_wire_bytes, v3_probe_wire_bytes,
+    MTU_ACK_PAYLOAD_LEN, V3_FLOOD_WRAP_DELTA_BYTES, V3_MTU_ACK_PAYLOAD_LEN, V3_PROBE_PACKET_LEN,
+    WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireEpochArg {
+    V2,
+    V3,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +108,8 @@ pub struct EstimateOptions {
     pub monthly_quota_gb: Option<f64>,
     /// H17: Fraction of transports operating in steady quiet state (`0.0..=1.0`, default `0.0`).
     pub adaptive_quiet_frac: f64,
+    /// W5 #9: Wire epoch framing model (`v2` default unless config enables v3 auto; `--wire-epoch v2|v3`).
+    pub wire_epoch: Option<WireEpochArg>,
     pub json: bool,
 }
 
@@ -129,6 +144,7 @@ impl Default for EstimateOptions {
             month_days: 30.0,
             monthly_quota_gb: None,
             adaptive_quiet_frac: 0.0,
+            wire_epoch: None,
             json: false,
         }
     }
@@ -160,6 +176,7 @@ pub struct EstimateInputs {
     pub local_edges_only: bool,
     pub month_days: f64,
     pub monthly_quota_gb: Option<f64>,
+    pub wire_epoch: WireEpochArg,
     pub backend: &'static str,
 }
 
@@ -393,6 +410,16 @@ pub fn parse_estimate_args(args: &[String]) -> Result<EstimateOptions, String> {
                 o.adaptive_quiet_frac = q;
                 i += 2;
             }
+            "--wire-epoch" => {
+                o.wire_epoch = Some(match next(i, flag)? {
+                    "v2" => WireEpochArg::V2,
+                    "v3" => WireEpochArg::V3,
+                    other => {
+                        return Err(format!("invalid --wire-epoch '{other}' (use v2|v3)"));
+                    }
+                });
+                i += 2;
+            }
             "--json" => {
                 o.json = true;
                 i += 1;
@@ -417,7 +444,7 @@ fn print_estimate_help() {
     println!("                   [--mtu-interval-s 60] [--loss-rate p] [--unhealthy-frac u]");
     println!("                   [--flex-algos K] [--srlg-per-edge s] [--sbfd-policies P]");
     println!("                   [--avg-hops H] [--reply-hops Hr] [--dual-send worst|none|<frac>]");
-    println!("                   [--local-edges-only] [--adaptive-quiet-frac 0..1] [--month-days 30] [--monthly-quota-gb Q] [--json]");
+    println!("                   [--local-edges-only] [--adaptive-quiet-frac 0..1] [--wire-epoch v2|v3] [--month-days 30] [--monthly-quota-gb Q] [--json]");
 }
 
 /// Exact Skellam tail `q(p) = P(|K1 - K2| >= 3)` for independent `K1, K2 ~ Poisson(100 * p)`.
@@ -681,12 +708,33 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         .lsa_min_interval_ms
         .or_else(|| cfg_ref.map(|c| c.effective_lsa_min_interval_ms()))
         .unwrap_or(2000);
+    let wire_epoch = opts
+        .wire_epoch
+        .or_else(|| {
+            cfg_ref.map(|c| {
+                if c.identity.mode != IdentityMode::Off
+                    && c.identity.wire_epoch == WireEpochMode::Auto
+                {
+                    WireEpochArg::V3
+                } else {
+                    WireEpochArg::V2
+                }
+            })
+        })
+        .unwrap_or(WireEpochArg::V2);
+    let is_v3 = wire_epoch == WireEpochArg::V3;
     let lsa_refresh_s = opts
         .lsa_refresh_s
         .or_else(|| {
-            cfg_ref.map(|c| c.lsa_full_refresh_s.min((c.probe.lsa_ttl_s / 2).max(1)))
+            cfg_ref.map(|c| {
+                if is_v3 {
+                    c.metric_refresh_s
+                } else {
+                    c.lsa_full_refresh_s.min((c.probe.lsa_ttl_s / 2).max(1))
+                }
+            })
         })
-        .unwrap_or(4)
+        .unwrap_or(if is_v3 { 30 } else { 4 })
         .max(1);
     let probe_interval_ms = opts
         .probe_interval_ms
@@ -801,7 +849,7 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
 
     let mut per_kind = Vec::new();
 
-    // 1. Probe (H17: optional steady quiet fraction `q` scaled by max ladder interval <= 1000 ms)
+    // 1. Probe (H17 + W5 #9: v2 = 72 B, v3 = 104 B UDP payload)
     let mut max_adap_ms = probe_interval_ms;
     for cand in 1u32..=3 {
         let step_ms = probe_interval_ms.saturating_mul(1u64 << cand);
@@ -812,8 +860,18 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
     let q_adap = opts.adaptive_quiet_frac.clamp(0.0, 1.0);
     let adap_factor = (1.0 - q_adap) + q_adap * (probe_interval_ms as f64 / max_adap_ms as f64);
     let probe_pps = (total_tx_count as f64) * (1000.0 / (probe_interval_ms as f64)) * adap_factor;
-    let probe_inner_bps = probe_pps * (inner_l3_bytes(PROBE_PACKET_LEN) as f64) * 8.0;
-    let probe_wire_bps = probe_pps * (probe_wire_bytes(u_ov) as f64) * 8.0;
+    let probe_inner_len = if is_v3 {
+        inner_l3_bytes(V3_PROBE_PACKET_LEN)
+    } else {
+        inner_l3_bytes(PROBE_PACKET_LEN)
+    };
+    let probe_wire_len = if is_v3 {
+        v3_probe_wire_bytes(u_ov)
+    } else {
+        probe_wire_bytes(u_ov)
+    };
+    let probe_inner_bps = probe_pps * (probe_inner_len as f64) * 8.0;
+    let probe_wire_bps = probe_pps * (probe_wire_len as f64) * 8.0;
     per_kind.push(PerKindEstimate {
         kind: "probe",
         pps: probe_pps,
@@ -823,13 +881,23 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
     });
 
     // 2. MTU (1 probe + 1 ack per transport per mtu_interval_s)
+    let mtu_ack_inner = if is_v3 {
+        inner_l3_bytes(V3_MTU_ACK_PAYLOAD_LEN)
+    } else {
+        inner_l3_bytes(MTU_ACK_PAYLOAD_LEN)
+    };
+    let mtu_ack_wire = if is_v3 {
+        v3_mtu_ack_wire_bytes(u_ov)
+    } else {
+        mtu_ack_wire_bytes(u_ov)
+    };
     let mtu_pps = (total_tx_count as f64) * 2.0 / (mtu_interval_s as f64);
     let mtu_inner_bps = (total_tx_count as f64)
-        * ((avg_mtu + inner_l3_bytes(MTU_ACK_PAYLOAD_LEN)) as f64)
+        * ((avg_mtu + mtu_ack_inner) as f64)
         * 8.0
         / (mtu_interval_s as f64);
     let mtu_wire_bps = (total_tx_count as f64)
-        * ((mtu_probe_wire_bytes(avg_mtu, u_ov) + mtu_ack_wire_bytes(u_ov)) as f64)
+        * ((mtu_probe_wire_bytes(avg_mtu, u_ov) + mtu_ack_wire) as f64)
         * 8.0
         / (mtu_interval_s as f64);
     per_kind.push(PerKindEstimate {
@@ -840,14 +908,26 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         monthly_gb: mtu_wire_bps * month_factor,
     });
 
-    // 3. EdgeLSA
-    let lsa_frags = lsa_fragment_count(degree) as f64;
+    // 3. EdgeLSA (v2) / MetricLsa (v3 Regime A: 59 B entries + 98 B v3/sig framing)
+    let lsa_frags = if is_v3 {
+        v3_metric_lsa_fragment_count(degree) as f64
+    } else {
+        lsa_fragment_count(degree) as f64
+    };
+    let lsa_orig_inner = if is_v3 {
+        v3_metric_lsa_origination_inner_bytes(degree)
+    } else {
+        lsa_origination_inner_bytes(degree)
+    };
+    let lsa_orig_wire = if is_v3 {
+        v3_metric_lsa_origination_wire_bytes(degree, u_ov)
+    } else {
+        lsa_origination_wire_bytes(degree, u_ov)
+    };
     let lsa_pps = kappa * c_mode * lsa_frags * r_lsa;
-    let lsa_inner_bps = kappa * c_mode * (lsa_origination_inner_bytes(degree) as f64) * r_lsa * 8.0;
-    let lsa_wire_bps =
-        kappa * c_mode * (lsa_origination_wire_bytes(degree, u_ov) as f64) * r_lsa * 8.0;
-    let lsa_blind_wire_bps =
-        kappa * c_blind * (lsa_origination_wire_bytes(degree, u_ov) as f64) * r_lsa * 8.0;
+    let lsa_inner_bps = kappa * c_mode * (lsa_orig_inner as f64) * r_lsa * 8.0;
+    let lsa_wire_bps = kappa * c_mode * (lsa_orig_wire as f64) * r_lsa * 8.0;
+    let lsa_blind_wire_bps = kappa * c_blind * (lsa_orig_wire as f64) * r_lsa * 8.0;
     per_kind.push(PerKindEstimate {
         kind: "edge_lsa",
         pps: lsa_pps,
@@ -856,26 +936,24 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         monthly_gb: lsa_wire_bps * month_factor,
     });
 
-    // 4. EdgeTransport (MsgType 9)
+    // 4. EdgeTransport (MsgType 9; +80 B per flooded frame in veer/v3)
     let mut tx_blind_wire_bps = 0.0;
     if multi_adj_count > 0 {
         let tx_pkts = edge_transport_packet_count(multi_adj_count, t_multi) as f64;
+        let tx_orig_inner = if is_v3 {
+            v3_edge_transport_origination_inner_bytes(multi_adj_count, t_multi)
+        } else {
+            edge_transport_origination_inner_bytes(multi_adj_count, t_multi)
+        };
+        let tx_orig_wire = if is_v3 {
+            v3_edge_transport_origination_wire_bytes(multi_adj_count, t_multi, u_ov)
+        } else {
+            edge_transport_origination_wire_bytes(multi_adj_count, t_multi, u_ov)
+        };
         let tx_pps = kappa * c_mode * tx_pkts * r_tx;
-        let tx_inner_bps = kappa
-            * c_mode
-            * (edge_transport_origination_inner_bytes(multi_adj_count, t_multi) as f64)
-            * r_tx
-            * 8.0;
-        let tx_wire_bps = kappa
-            * c_mode
-            * (edge_transport_origination_wire_bytes(multi_adj_count, t_multi, u_ov) as f64)
-            * r_tx
-            * 8.0;
-        tx_blind_wire_bps = kappa
-            * c_blind
-            * (edge_transport_origination_wire_bytes(multi_adj_count, t_multi, u_ov) as f64)
-            * r_tx
-            * 8.0;
+        let tx_inner_bps = kappa * c_mode * (tx_orig_inner as f64) * r_tx * 8.0;
+        let tx_wire_bps = kappa * c_mode * (tx_orig_wire as f64) * r_tx * 8.0;
+        tx_blind_wire_bps = kappa * c_blind * (tx_orig_wire as f64) * r_tx * 8.0;
         per_kind.push(PerKindEstimate {
             kind: "edge_transport",
             pps: tx_pps,
@@ -885,17 +963,23 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         });
     }
 
-    // 5. FlexAlgo + EdgeAttr
+    // 5. FlexAlgo + EdgeAttr (+80 B per flooded frame in veer/v3)
     let mut flex_blind_wire_bps = 0.0;
     if flex_algos > 0 {
         let attr_frags = edge_attr_fragment_count(degree) as f64;
+        let attr_orig_inner = if is_v3 {
+            v3_edge_attr_origination_inner_bytes(degree, srlg_per_edge)
+        } else {
+            edge_attr_origination_inner_bytes(degree, srlg_per_edge)
+        };
+        let attr_orig_wire = if is_v3 {
+            v3_edge_attr_origination_wire_bytes(degree, srlg_per_edge, u_ov)
+        } else {
+            edge_attr_origination_wire_bytes(degree, srlg_per_edge, u_ov)
+        };
         let attr_pps = c_flex * attr_frags * r_attr;
-        let attr_inner_bps =
-            c_flex * (edge_attr_origination_inner_bytes(degree, srlg_per_edge) as f64) * r_attr * 8.0;
-        let attr_wire_bps = c_flex
-            * (edge_attr_origination_wire_bytes(degree, srlg_per_edge, u_ov) as f64)
-            * r_attr
-            * 8.0;
+        let attr_inner_bps = c_flex * (attr_orig_inner as f64) * r_attr * 8.0;
+        let attr_wire_bps = c_flex * (attr_orig_wire as f64) * r_attr * 8.0;
         per_kind.push(PerKindEstimate {
             kind: "edge_attr",
             pps: attr_pps,
@@ -905,8 +989,18 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         });
 
         let fa_pps = (flex_algos as f64) * c_flex / 15.0;
-        let fa_inner_bps = fa_pps * (inner_l3_bytes(FLEX_ALGO_PACKET_LEN) as f64) * 8.0;
-        let fa_wire_bps = fa_pps * (flex_algo_wire_bytes(u_ov) as f64) * 8.0;
+        let fa_inner_len = if is_v3 {
+            inner_l3_bytes(FLEX_ALGO_PACKET_LEN + V3_FLOOD_WRAP_DELTA_BYTES)
+        } else {
+            inner_l3_bytes(FLEX_ALGO_PACKET_LEN)
+        };
+        let fa_wire_len = if is_v3 {
+            v3_flex_algo_wire_bytes(u_ov)
+        } else {
+            flex_algo_wire_bytes(u_ov)
+        };
+        let fa_inner_bps = fa_pps * (fa_inner_len as f64) * 8.0;
+        let fa_wire_bps = fa_pps * (fa_wire_len as f64) * 8.0;
         per_kind.push(PerKindEstimate {
             kind: "flex_algo",
             pps: fa_pps,
@@ -915,11 +1009,8 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
             monthly_gb: fa_wire_bps * month_factor,
         });
 
-        flex_blind_wire_bps = c_flex_blind
-            * (edge_attr_origination_wire_bytes(degree, srlg_per_edge, u_ov) as f64)
-            * r_attr
-            * 8.0
-            + (flex_algos as f64) * c_flex_blind * (flex_algo_wire_bytes(u_ov) as f64) * 8.0 / 15.0;
+        flex_blind_wire_bps = c_flex_blind * (attr_orig_wire as f64) * r_attr * 8.0
+            + (flex_algos as f64) * c_flex_blind * (fa_wire_len as f64) * 8.0 / 15.0;
     }
 
     // 6. S-BFD
@@ -1116,6 +1207,21 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         });
     }
 
+    if nodes > DEFAULT_MAX_LSA_ORIGINS {
+        let ttl = cfg_ref.map_or(4, |c| c.lsa_flood_ttl);
+        let d_est = estimated_mesh_diameter(nodes, degree);
+        if ttl < d_est {
+            headroom.push(ScaleFinding {
+                id: "L16",
+                severity: ScaleSeverity::Warn,
+                detail: format!(
+                    "lsa_flood_ttl = {ttl} < estimated mesh diameter D_est = {d_est} (N={nodes}, degree={degree})"
+                ),
+                remediation: Some(format!("Raise lsa_flood_ttl >= {d_est}")),
+            });
+        }
+    }
+
     if let (Some(q), Some(pct)) = (opts.monthly_quota_gb, quota_pct) {
         if pct > 100.0 {
             headroom.push(ScaleFinding {
@@ -1167,6 +1273,7 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
             local_edges_only,
             month_days: opts.month_days,
             monthly_quota_gb: opts.monthly_quota_gb,
+            wire_epoch,
             backend: backend_kind.as_str(),
         },
         assumptions,
@@ -1402,5 +1509,68 @@ mod tests {
             "S-N32-demand-L0-adaptive model {:.1} kbps > 378 kbps",
             adap_v3.totals.inner_bps / 1000.0
         );
+    }
+
+    /// W5 #9: `veerctl estimate --wire-epoch v3` models 104 B probes, +80 B flooded frames,
+    /// and 59 B `MetricLsa` entries accurately vs `v2`.
+    #[test]
+    fn estimate_v3_probe_104b_flood_plus80b() {
+        let base_opts = EstimateOptions {
+            nodes: Some(20),
+            degree: Some(10),
+            transports: Some(2),
+            multi_transport_frac: Some(1.0),
+            flex_algos: Some(1),
+            lsa_refresh_s: Some(4),
+            loss_rate: 0.0,
+            wire_epoch: Some(WireEpochArg::V2),
+            ..Default::default()
+        };
+        let v2 = compute_estimate(&base_opts).unwrap();
+        let v3 = compute_estimate(&EstimateOptions {
+            wire_epoch: Some(WireEpochArg::V3),
+            ..base_opts
+        })
+        .unwrap();
+
+        let p_v2 = v2.per_kind.iter().find(|k| k.kind == "probe").unwrap();
+        let p_v3 = v3.per_kind.iter().find(|k| k.kind == "probe").unwrap();
+        assert!((p_v2.pps - p_v3.pps).abs() < 1e-9);
+        // Probe inner L3 bytes: v2 = 72 + 28 = 100 B, v3 = 104 + 28 = 132 B.
+        let bytes_per_pkt_v2 = p_v2.inner_bps / (8.0 * p_v2.pps);
+        let bytes_per_pkt_v3 = p_v3.inner_bps / (8.0 * p_v3.pps);
+        assert!((bytes_per_pkt_v2 - 100.0).abs() < 1e-9);
+        assert!((bytes_per_pkt_v3 - 132.0).abs() < 1e-9);
+
+        // Flooded frames (edge_transport, edge_attr, flex_algo): exactly +80 B per frame.
+        for kind in ["edge_transport", "edge_attr", "flex_algo"] {
+            let kv2 = v2.per_kind.iter().find(|k| k.kind == kind).unwrap();
+            let kv3 = v3.per_kind.iter().find(|k| k.kind == kind).unwrap();
+            let b2 = kv2.inner_bps / (8.0 * kv2.pps);
+            let b3 = kv3.inner_bps / (8.0 * kv3.pps);
+            assert!(
+                ((b3 - b2) - 80.0).abs() < 1e-6,
+                "{kind} v3 inner bytes delta {:.2} != +80 B",
+                b3 - b2
+            );
+        }
+
+        // MetricLsa (degree=10 -> 1 fragment): 98 + 10 * 59 + 28 = 716 B inner L3 vs v2 EdgeLsa 24 + 10*60 + 16 + 28 = 668 B.
+        let l2 = v2.per_kind.iter().find(|k| k.kind == "edge_lsa").unwrap();
+        let l3 = v3.per_kind.iter().find(|k| k.kind == "edge_lsa").unwrap();
+        let lb2 = l2.inner_bps / (8.0 * l2.pps);
+        let lb3 = l3.inner_bps / (8.0 * l3.pps);
+        assert!((lb2 - 668.0).abs() < 1e-6);
+        assert!((lb3 - 716.0).abs() < 1e-6);
+
+        // CLI flag parsing works for --wire-epoch v3.
+        let parsed = parse_estimate_args(&[
+            "--nodes".into(),
+            "10".into(),
+            "--wire-epoch".into(),
+            "v3".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.wire_epoch, Some(WireEpochArg::V3));
     }
 }

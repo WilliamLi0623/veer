@@ -4,7 +4,10 @@
 //! uses standalone Floyd-Warshall + brute-force `(node, remaining_segments)` SID packet walks
 //! under adversarial ECMP next-hop choices.
 
-use crate::flex_algo::{compute_flex_algo_table_full, FlexAlgoTable, FlexGraphInput};
+use crate::flex_algo::{
+    compute_flex_algo_table_for_node_with_mode, compute_flex_algo_table_full, FlexAlgoTable,
+    FlexGraphInput,
+};
 use crate::tilfa::{compute_tilfa_repair, FailureTarget, RepairSegment, RepairStatus, TiLfaRepair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -395,9 +398,28 @@ fn has_cycle(n: usize, adj: &[Vec<usize>]) -> bool {
     false
 }
 
-/// Runs Checks 1–3 out-of-process (`te-rca` or property tests).
+/// Runs Checks 1-3 out-of-process (`veerctl verify-k1` or property tests) in APSP mode.
 pub fn verify_flex_algo_k1(fad: &FlexAlgoDef, input: &FlexGraphInput) -> K1VerifyReport {
-    let Some(table) = compute_flex_algo_table_full(fad, input) else {
+    verify_flex_algo_k1_with_mode(fad, input, false)
+}
+
+/// Runs Checks 1-3 out-of-process against the `veer/v3` SPT-DAG (`RefCell<RowLru>`) engine,
+/// cross-checking every distance, ECMP next-hop, and TI-LFA repair against Floyd-Warshall (`W5 #7`).
+pub fn verify_flex_algo_k1_spt_dag(fad: &FlexAlgoDef, input: &FlexGraphInput) -> K1VerifyReport {
+    verify_flex_algo_k1_with_mode(fad, input, true)
+}
+
+fn verify_flex_algo_k1_with_mode(
+    fad: &FlexAlgoDef,
+    input: &FlexGraphInput,
+    use_spt_dag: bool,
+) -> K1VerifyReport {
+    let table_opt = if use_spt_dag {
+        compute_flex_algo_table_for_node_with_mode(fad, input, None, true)
+    } else {
+        compute_flex_algo_table_full(fad, input)
+    };
+    let Some(table) = table_opt else {
         return K1VerifyReport {
             algo: fad.algo,
             participants: 0,
@@ -765,5 +787,29 @@ mod tests {
             ..fad_local.clone()
         };
         assert!(compute_flex_algo_table_full(&fad_diff, &input).is_none());
+    }
+
+    /// W5 #7: Independent Floyd-Warshall oracle verifies `verify_flex_algo_k1_spt_dag`
+    /// (`RefCell<RowLru>` SPT-DAG engine) matches APSP across random asymmetric topologies.
+    #[test]
+    fn verify_flex_algo_k1_spt_dag_matches_apsp() {
+        let fad = mk_fad();
+        for &(seed, n) in &[(101u64, 12usize), (202, 20), (303, 30)] {
+            let (input, _) = build_random_asymmetric_flex_input(seed, n, &fad);
+            let r_apsp = verify_flex_algo_k1(&fad, &input);
+            let r_spt = verify_flex_algo_k1_spt_dag(&fad, &input);
+            assert!(r_apsp.passed(), "APSP failed on seed={seed}: {:?}", r_apsp.sim_failures);
+            assert!(r_spt.passed(), "SPT-DAG failed on seed={seed}: {:?}", r_spt.sim_failures);
+            assert_eq!(r_spt.participants, r_apsp.participants);
+            assert_eq!(r_spt.used_rtt_fallback, r_apsp.used_rtt_fallback);
+            assert_eq!(r_spt.repairs_checked, r_apsp.repairs_checked);
+            assert_eq!(r_spt.repairs_direct_lfa, r_apsp.repairs_direct_lfa);
+            assert_eq!(r_spt.repairs_protected, r_apsp.repairs_protected);
+            assert_eq!(
+                r_spt.repairs_slot_budget_exceeded,
+                r_apsp.repairs_slot_budget_exceeded
+            );
+            assert_eq!(r_spt.repairs_unreachable, r_apsp.repairs_unreachable);
+        }
     }
 }

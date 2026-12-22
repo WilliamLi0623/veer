@@ -558,10 +558,15 @@ fn main() -> Result<(), String> {
                     flex_vrf_table: None,
                 };
                 let (input, _) = veer_cspf::build_random_asymmetric_flex_input(20261220, 12, &fad);
-                let report = veer_cspf::verify_flex_algo_k1(&fad, &input);
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                if !report.passed() {
-                    return Err("verify-k1 self-test FAILED".to_string());
+                let report_apsp = veer_cspf::verify_flex_algo_k1(&fad, &input);
+                let report_spt = veer_cspf::verify_flex_algo_k1_spt_dag(&fad, &input);
+                let combined = serde_json::json!({
+                    "apsp": report_apsp,
+                    "spt_dag": report_spt,
+                });
+                println!("{}", serde_json::to_string_pretty(&combined).unwrap());
+                if !report_apsp.passed() || !report_spt.passed() {
+                    return Err("verify-k1 self-test FAILED (APSP or SPT-DAG)".to_string());
                 }
             } else {
                 let path = take_opt(rest, "--input")?.ok_or("missing --input <path> (or pass --self-test)")?;

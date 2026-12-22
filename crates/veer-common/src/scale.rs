@@ -359,6 +359,17 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     total_bps / 8.0 * 86_400.0 * 30.0 / 1e9
 }
 
+/// Estimates mesh hop diameter for `N_est > 256` (`W5 #9`, `L16`):
+/// `D_est = ceil(ln N / ln max(d - 1, 2)) + 1`.
+pub fn estimated_mesh_diameter(n_est: usize, degree: usize) -> u8 {
+    if n_est <= 1 {
+        return 0;
+    }
+    let eff_d = degree.saturating_sub(1).max(2) as f64;
+    let d_est = ((n_est as f64).ln() / eff_d.ln()).ceil().max(1.0) as u64 + 1;
+    d_est.min(u8::MAX as u64) as u8
+}
+
 /// Runs pure static scale-headroom assessment using the default packaged `LimitNOFILE=256`.
 pub fn assess(cfg: &AgentConfig) -> ScaleReport {
     assess_with_fd_limit(cfg, DEFAULT_SYSTEMD_NOFILE)
@@ -681,6 +692,25 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
         });
     }
 
+    // L16 (W5 #9): For N > 256, estimate hop diameter D_est = ceil(ln N / ln max(d - 1, 2)) + 1
+    // and warn if lsa_flood_ttl < D_est (doctor escalates to FAIL when live BFS diameter > lsa_flood_ttl).
+    if n_est > DEFAULT_MAX_LSA_ORIGINS {
+        let d_est = estimated_mesh_diameter(n_est, d);
+        if cfg.lsa_flood_ttl < d_est {
+            findings.push(ScaleFinding {
+                id: "L16",
+                severity: ScaleSeverity::Warn,
+                detail: format!(
+                    "lsa_flood_ttl = {} < estimated mesh diameter D_est = {} (N_est={}, degree={})",
+                    cfg.lsa_flood_ttl, d_est, n_est, d
+                ),
+                remediation: Some(format!(
+                    "Raise lsa_flood_ttl >= {d_est} (up to 16) so flooded LSAs reach all nodes"
+                )),
+            });
+        }
+    }
+
     ScaleReport {
         summary: ScaleSummary {
             estimated_nodes: n_est,
@@ -900,5 +930,59 @@ bias_ms = 1.5
             let rb = toml08::from_str::<AgentConfig>(bad);
             assert!(ra.is_err() && rb.is_err(), "negative case {idx} parity failed: a={ra:?} b={rb:?}");
         }
+    }
+
+    /// W5 #9: `L16` warns when `N > 256` and `lsa_flood_ttl < ceil(ln N / ln max(d - 1, 2)) + 1`.
+    #[test]
+    fn l16_ttl_vs_diameter() {
+        // N=512, d=4 -> eff_d=3, ln(512)/ln(3) = 5.68 -> ceil=6 + 1 = 7.
+        assert_eq!(estimated_mesh_diameter(512, 4), 7);
+        // N=1000, d=10 -> eff_d=9, ln(1000)/ln(9) = 3.14 -> ceil=4 + 1 = 5.
+        assert_eq!(estimated_mesh_diameter(1000, 10), 5);
+
+        let raw = r#"
+lsa_flood_ttl = 4
+[identity]
+mode = "enforce"
+node_key_path = "/etc/veer/node.key"
+registry_path = "/etc/veer/registry.toml"
+mesh_admin_pk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+wire_epoch = "auto"
+
+[probe]
+node_id = 10
+node_name = "n10"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+max_nodes = 1000
+
+[[probe.adjacencies]]
+peer_id = 11
+peer_name = "n11"
+iface = "wg-11"
+local_addr = "10.98.10.1"
+remote_addr = "10.98.10.2"
+configured_mtu = 1420
+capacity_mbps = 1000.0
+"#;
+        let cfg = AgentConfig::from_toml_str(raw).unwrap();
+        let rep = assess(&cfg);
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.id == "L16" && f.severity == ScaleSeverity::Warn),
+            "expected L16 warn for N=1000 d=1 ttl=4: {:?}",
+            rep.findings
+        );
+
+        let ok_raw = raw.replace("lsa_flood_ttl = 4", "lsa_flood_ttl = 12");
+        let ok_cfg = AgentConfig::from_toml_str(&ok_raw).unwrap();
+        let ok_rep = assess(&ok_cfg);
+        assert!(
+            ok_rep.findings.iter().all(|f| f.id != "L16"),
+            "unexpected L16 finding when ttl=12: {:?}",
+            ok_rep.findings
+        );
     }
 }

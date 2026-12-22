@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::{Arc, Mutex};
 use veer_common::{EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, NodeId};
 
 pub const FLEX_EPS_TIE: f64 = 1e-7;
@@ -15,7 +15,140 @@ pub struct FlexGraphInput {
     pub adverts: BTreeMap<NodeId, FlexAlgoAdvert>,
 }
 
-/// Output of Flex-Algo election, strict positive-cycle check, Johnson potentials, and APSP.
+/// Bounded true-LRU row cache with pinned rows (`me` + direct neighbors) and reused Dijkstra
+/// scratch buffers (`W5 #7`). Keeps `FlexAlgoTable` `!Sync` (single-threaded reactor/verifier)
+/// with zero lock overhead and zero per-row scratch heap allocations.
+#[derive(Debug)]
+struct RowLru {
+    rows: BTreeMap<usize, (u64, Vec<f64>)>,
+    clock: u64,
+    cap: usize,
+    /// Sorted, deduplicated participant indices that are never evicted (`me` + direct neighbors).
+    pinned: Vec<usize>,
+    d_red: Vec<f64>,
+    heap: BinaryHeap<HeapItem>,
+}
+
+impl Clone for RowLru {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            clock: self.clock,
+            cap: self.cap,
+            pinned: self.pinned.clone(),
+            d_red: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+}
+
+impl RowLru {
+    const DEFAULT_CAP: usize = 256;
+
+    fn empty() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            clock: 0,
+            cap: Self::DEFAULT_CAP,
+            pinned: Vec::new(),
+            d_red: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn with_pinned(
+        mut pinned: Vec<usize>,
+        rows: BTreeMap<usize, Vec<f64>>,
+        d_red: Vec<f64>,
+        heap: BinaryHeap<HeapItem>,
+    ) -> Self {
+        pinned.sort_unstable();
+        pinned.dedup();
+        let mut clock = 0u64;
+        let mut lru_rows = BTreeMap::new();
+        for (k, v) in rows {
+            clock = clock.wrapping_add(1);
+            lru_rows.insert(k, (clock, v));
+        }
+        Self {
+            rows: lru_rows,
+            clock,
+            cap: Self::DEFAULT_CAP,
+            pinned,
+            d_red,
+            heap,
+        }
+    }
+
+    #[inline]
+    fn is_pinned(&self, idx: usize) -> bool {
+        self.pinned.binary_search(&idx).is_ok()
+    }
+
+    fn get_or_compute(
+        &mut self,
+        u: usize,
+        n: usize,
+        red_offsets: &[usize],
+        red_edges: &[(usize, f64)],
+        potentials: &[f64],
+    ) -> &Vec<f64> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((last_used, _)) = self.rows.get_mut(&u) {
+            *last_used = tick;
+            return &self.rows[&u].1;
+        }
+        let mut row = if self.rows.len() >= self.cap {
+            // True LRU eviction among unpinned rows; reuse the evicted Vec allocation.
+            let victim = self
+                .rows
+                .iter()
+                .filter(|(&k, _)| !self.is_pinned(k))
+                .min_by_key(|(_, &(ts, _))| ts)
+                .map(|(&k, _)| k);
+            if let Some(vk) = victim {
+                let (_, mut recycled) = self.rows.remove(&vk).unwrap();
+                recycled.resize(n, f64::INFINITY);
+                recycled.fill(f64::INFINITY);
+                recycled
+            } else {
+                vec![f64::INFINITY; n]
+            }
+        } else {
+            vec![f64::INFINITY; n]
+        };
+        if self.d_red.len() < n {
+            self.d_red.resize(n, f64::INFINITY);
+        }
+        dijkstra_csr_into(
+            red_offsets,
+            red_edges,
+            potentials,
+            u,
+            &mut row,
+            &mut self.d_red[..n],
+            &mut self.heap,
+        );
+        self.rows.insert(u, (tick, row));
+        &self.rows[&u].1
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let rows_b: usize = self
+            .rows
+            .values()
+            .map(|(_, r)| r.capacity() * size_of::<f64>() + 40)
+            .sum();
+        let pin_b = self.pinned.capacity() * size_of::<usize>();
+        let scratch_b = self.d_red.capacity() * size_of::<f64>()
+            + self.heap.capacity() * size_of::<HeapItem>();
+        rows_b + pin_b + scratch_b
+    }
+}
+
+/// Output of Flex-Algo election, strict positive-cycle check, Johnson potentials, and APSP/SPT-DAG.
 #[derive(Debug, Clone)]
 pub struct FlexAlgoTable {
     pub algo: u8,
@@ -38,15 +171,15 @@ pub struct FlexAlgoTable {
     /// Exact unshifted all-pairs shortest distances stored contiguously in row-major order
     /// (`dist[u * n + v]`, `f64::INFINITY` if unreachable) (H6-X5).
     /// Empty in `veer/v3` SPT-DAG mode (`used_spt_dag == true`), where rows are computed on
-    /// demand from `red_offsets`/`red_edges` and memoized in `on_demand_rows` (`A4`).
+    /// demand from `red_offsets`/`red_edges` and memoized in `on_demand_rows` (`A4`/`W5 #7`).
     pub dist: Vec<f64>,
     /// True when computed via `veer/v3` SPT-DAG (`CAP16_FAD_SEMANTICS_2`, `A4`); false for `v2` APSP.
     pub used_spt_dag: bool,
     /// Precomputed CSR of Johnson-reduced non-negative edge weights for O(N + E) on-demand SPTs (`A4`).
     red_offsets: Vec<usize>,
     red_edges: Vec<(usize, f64)>,
-    /// Memoized on-demand SPT rows in `SPT-DAG` mode (pinned: `me` + direct neighbors of `me`).
-    on_demand_rows: Arc<Mutex<BTreeMap<usize, Vec<f64>>>>,
+    /// Memoized on-demand SPT rows in `SPT-DAG` mode (`RefCell<RowLru>`, cap 256, pinned `me` + neighbors, `W5 #7`).
+    on_demand_rows: RefCell<RowLru>,
     /// Exact ECMP next-hop sets (`indices` into `participants`).
     /// When `next_hops_owner == None` (full table, e.g. `verify-k1`), holds all `n` rows
     /// (`next_hops[u][d]`). When `next_hops_owner == Some(me_idx)` (daemon mode), holds only
@@ -60,7 +193,7 @@ pub struct FlexAlgoTable {
     pub plr_hold_s: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct HeapItem {
     cost: f64,
     node: usize,
@@ -534,7 +667,7 @@ pub fn compute_flex_algo_table_for_node_with_mode(
     let (mut adj, mut ew) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, false);
     let mut used_rtt_fallback = false;
 
-    if let Some(my_nid) = me.filter(|_| use_spt_dag) {
+    if use_spt_dag {
         type CheckedCsr = (Vec<usize>, Vec<(usize, f64)>, f64);
         let mut potentials_opt = compute_johnson_potentials(n, &adj);
         let mut csr_opt: Option<CheckedCsr> = None;
@@ -562,60 +695,66 @@ pub fn compute_flex_algo_table_for_node_with_mode(
         };
 
         let mut rows: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        let mut pinned: Vec<usize> = Vec::new();
         let mut d_red = vec![f64::INFINITY; n];
         let mut heap = BinaryHeap::with_capacity(n);
-        let (next_hops, next_hops_owner) = match node_idx.get(&my_nid).copied() {
-            Some(me_idx) => {
-                // Precompute forward SPT from `me` and from every direct neighbor of `me`
-                // (1 + d Dijkstras total -> bit-identical ECMP next-hops & warmed TI-LFA failed-nh rows).
-                let mut row_me = vec![f64::INFINITY; n];
-                dijkstra_csr_into(
-                    &red_offsets,
-                    &red_edges,
-                    &potentials,
-                    me_idx,
-                    &mut row_me,
-                    &mut d_red,
-                    &mut heap,
-                );
-                let mut nbr_rows: Vec<(usize, f64)> = Vec::with_capacity(adj[me_idx].len());
-                for &(v, w) in &adj[me_idx] {
-                    nbr_rows.push((v, w));
-                    rows.entry(v).or_insert_with(|| {
-                        let mut rv = vec![f64::INFINITY; n];
-                        dijkstra_csr_into(
-                            &red_offsets,
-                            &red_edges,
-                            &potentials,
-                            v,
-                            &mut rv,
-                            &mut d_red,
-                            &mut heap,
-                        );
-                        rv
-                    });
-                }
-                let mut nh_row = vec![Vec::new(); n];
-                for d in 0..n {
-                    let dud = row_me[d];
-                    if me_idx == d || !dud.is_finite() {
-                        continue;
+        let (next_hops, next_hops_owner) = match me {
+            Some(my_nid) => match node_idx.get(&my_nid).copied() {
+                Some(me_idx) => {
+                    // Precompute forward SPT from `me` and from every direct neighbor of `me`
+                    // (1 + d Dijkstras total -> bit-identical ECMP next-hops & warmed TI-LFA failed-nh rows).
+                    pinned.push(me_idx);
+                    let mut row_me = vec![f64::INFINITY; n];
+                    dijkstra_csr_into(
+                        &red_offsets,
+                        &red_edges,
+                        &potentials,
+                        me_idx,
+                        &mut row_me,
+                        &mut d_red,
+                        &mut heap,
+                    );
+                    let mut nbr_rows: Vec<(usize, f64)> = Vec::with_capacity(adj[me_idx].len());
+                    for &(v, w) in &adj[me_idx] {
+                        pinned.push(v);
+                        nbr_rows.push((v, w));
+                        rows.entry(v).or_insert_with(|| {
+                            let mut rv = vec![f64::INFINITY; n];
+                            dijkstra_csr_into(
+                                &red_offsets,
+                                &red_edges,
+                                &potentials,
+                                v,
+                                &mut rv,
+                                &mut d_red,
+                                &mut heap,
+                            );
+                            rv
+                        });
                     }
-                    for &(v, w) in &nbr_rows {
-                        let dvd = rows[&v][d];
-                        if dvd.is_finite() && (w + dvd - dud).abs() <= FLEX_EPS_TIE {
-                            nh_row[d].push(v);
+                    let mut nh_row = vec![Vec::new(); n];
+                    for d in 0..n {
+                        let dud = row_me[d];
+                        if me_idx == d || !dud.is_finite() {
+                            continue;
                         }
+                        for &(v, w) in &nbr_rows {
+                            let dvd = rows[&v][d];
+                            if dvd.is_finite() && (w + dvd - dud).abs() <= FLEX_EPS_TIE {
+                                nh_row[d].push(v);
+                            }
+                        }
+                        nh_row[d].sort_unstable();
                     }
-                    nh_row[d].sort_unstable();
+                    rows.insert(me_idx, row_me);
+                    (vec![nh_row], Some(me_idx))
                 }
-                rows.insert(me_idx, row_me);
-                (vec![nh_row], Some(me_idx))
-            }
-            None => (Vec::new(), Some(usize::MAX)),
+                None => (Vec::new(), Some(usize::MAX)),
+            },
+            None => (Vec::new(), None),
         };
 
-        return Some(FlexAlgoTable {
+        let mut table = FlexAlgoTable {
             algo: fad.algo,
             winning_origin: winner.origin,
             winning_priority: winner.priority,
@@ -631,13 +770,34 @@ pub fn compute_flex_algo_table_for_node_with_mode(
             used_spt_dag: true,
             red_offsets,
             red_edges,
-            on_demand_rows: Arc::new(Mutex::new(rows)),
+            on_demand_rows: RefCell::new(RowLru::with_pinned(pinned, rows, d_red, heap)),
             next_hops,
             next_hops_owner,
             unreachable_block: format!("{}::/32", fad.ula_prefix.trim_end_matches(':')),
             usid_slot_budget: fad.usid_slot_budget,
             plr_hold_s: fad.plr_hold_s,
-        });
+        };
+        if table.next_hops_owner.is_none() {
+            // Full verifier mode (`me == None`): materialize all `next_hops[u][d]` via `RowLru`.
+            let mut full_nh = vec![vec![Vec::new(); n]; n];
+            for (u, row_nh) in full_nh.iter_mut().enumerate() {
+                for (d, slot) in row_nh.iter_mut().enumerate() {
+                    let dud = table.dist_idx(u, d);
+                    if u == d || !dud.is_finite() {
+                        continue;
+                    }
+                    for &(v, w) in &table.adj[u] {
+                        let dvd = table.dist_idx(v, d);
+                        if dvd.is_finite() && (w + dvd - dud).abs() <= FLEX_EPS_TIE {
+                            slot.push(v);
+                        }
+                    }
+                    slot.sort_unstable();
+                }
+            }
+            table.next_hops = full_nh;
+        }
+        return Some(table);
     }
 
     let mut cached_dist_mc: Option<(Vec<f64>, f64)> = None;
@@ -718,7 +878,7 @@ pub fn compute_flex_algo_table_for_node_with_mode(
         used_spt_dag: false,
         red_offsets: Vec::new(),
         red_edges: Vec::new(),
-        on_demand_rows: Arc::new(Mutex::new(BTreeMap::new())),
+        on_demand_rows: RefCell::new(RowLru::empty()),
         next_hops,
         next_hops_owner,
         unreachable_block: format!("{}::/32", fad.ula_prefix.trim_end_matches(':')),
@@ -733,43 +893,15 @@ impl FlexAlgoTable {
     }
 
     /// Exact distance accessor `dist(u, v)` supporting both `v2` flat APSP matrix and `veer/v3`
-    /// memoized on-demand CSR SPT rows (`A4`).
+    /// memoized on-demand CSR SPT rows (`A4` + `W5 #7` `RefCell<RowLru>`).
     #[inline]
     pub fn dist_idx(&self, u: usize, v: usize) -> f64 {
         let n = self.participants.len();
         if !self.dist.is_empty() {
             return self.dist[u * n + v];
         }
-        let mut cache = self.on_demand_rows.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(row) = cache.get(&u) {
-            return row[v];
-        }
-        let mut row = vec![f64::INFINITY; n];
-        let mut d_red = vec![f64::INFINITY; n];
-        let mut heap = BinaryHeap::with_capacity(n);
-        dijkstra_csr_into(
-            &self.red_offsets,
-            &self.red_edges,
-            &self.potentials,
-            u,
-            &mut row,
-            &mut d_red,
-            &mut heap,
-        );
-        let ans = row[v];
-        // Bound memoized repair-node rows to <= 256 so heap stays strictly <= 4 MiB at N=1000.
-        if cache.len() >= 256 {
-            let owner = self.next_hops_owner.filter(|&o| o < self.adj.len());
-            let evict_key = cache
-                .keys()
-                .copied()
-                .find(|&k| Some(k) != owner && owner.is_none_or(|o| !self.adj[o].iter().any(|&(nb, _)| nb == k)));
-            if let Some(k) = evict_key {
-                cache.remove(&k);
-            }
-        }
-        cache.insert(u, row);
-        ans
+        let mut cache = self.on_demand_rows.borrow_mut();
+        cache.get_or_compute(u, n, &self.red_offsets, &self.red_edges, &self.potentials)[v]
     }
 
     /// Estimates heap allocation footprint of this `FlexAlgoTable` (bytes) for scale regression gates (`A4`).
@@ -784,13 +916,7 @@ impl FlexAlgoTable {
         let dist_b = self.dist.capacity() * size_of::<f64>();
         let csr_b = self.red_offsets.capacity() * size_of::<usize>()
             + self.red_edges.capacity() * size_of::<(usize, f64)>();
-        let od_b: usize = self
-            .on_demand_rows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|r| r.capacity() * size_of::<f64>() + 32)
-            .sum();
+        let od_b = self.on_demand_rows.borrow().heap_bytes();
         let nh_b: usize = self
             .next_hops
             .iter()
@@ -1050,5 +1176,260 @@ mod tests {
             elapsed_ms <= 50.0,
             "N=1000 d=10 Flex change took {elapsed_ms:.2} ms > 50 ms budget"
         );
+    }
+
+    /// W5 #7: 10,000-seed bit-identical check (`f64::to_bits`) for `RefCell<RowLru>` + explicit
+    /// cap-256 LRU eviction coverage (`N = 300`, pinned `me` + neighbors never evicted).
+    #[test]
+    fn spt_dag_rows_refcell_lru_bit_identical() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: None,
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let me = NodeId::new(1).unwrap();
+        for seed in 1u64..=10_000u64 {
+            let n_nodes = 5 + (seed % 7) as usize;
+            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), false)
+                .expect("apsp");
+            let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true)
+                .expect("spt");
+            let n = apsp.participants.len();
+            for u in 0..n {
+                for v in 0..n {
+                    assert_eq!(
+                        spt.dist_idx(u, v).to_bits(),
+                        apsp.dist_idx(u, v).to_bits(),
+                        "seed {seed} ({u},{v}) bit mismatch"
+                    );
+                }
+            }
+        }
+
+        // Explicit cap-256 LRU eviction check on N = 300 chorded ring.
+        let n = 300usize;
+        let digest = fad.digest();
+        let nodes: Vec<NodeId> = (1..=n).map(|i| NodeId::new(i as u16).unwrap()).collect();
+        let mut adverts = BTreeMap::new();
+        for &nid in &nodes {
+            adverts.insert(
+                nid,
+                FlexAlgoAdvert {
+                    origin: nid,
+                    algo: 128,
+                    participating: true,
+                    priority: 128,
+                    fad_digest: digest,
+                },
+            );
+        }
+        let mut edges = BTreeMap::new();
+        let mut rng = 0x5EED_0300_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for i in 0..n {
+            let u = nodes[i];
+            for step in [1usize, 7, 31] {
+                let v = nodes[(i + step) % n];
+                let d1 = 2.0 + (next_u64() % 30) as f64;
+                let d2 = 2.0 + (next_u64() % 30) as f64;
+                let rtt = d1 + d2;
+                edges.insert(
+                    EdgeKey::new(u, v),
+                    EdgeFlexMeta {
+                        owner: u,
+                        quantized_delay_ms: d1,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+                edges.insert(
+                    EdgeKey::new(v, u),
+                    EdgeFlexMeta {
+                        owner: v,
+                        quantized_delay_ms: d2,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+            }
+        }
+        let input = FlexGraphInput { nodes, edges, adverts };
+        let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), false).unwrap();
+        let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true).unwrap();
+        for u in 0..n {
+            for v in (0..n).step_by(17) {
+                assert_eq!(
+                    spt.dist_idx(u, v).to_bits(),
+                    apsp.dist_idx(u, v).to_bits(),
+                    "N=300 LRU eviction mismatch at ({u},{v})"
+                );
+            }
+            let cache = spt.on_demand_rows.borrow();
+            assert!(
+                cache.rows.len() <= RowLru::DEFAULT_CAP,
+                "RowLru exceeded cap 256: {}",
+                cache.rows.len()
+            );
+            for &p in &cache.pinned {
+                assert!(cache.rows.contains_key(&p), "pinned row {p} was evicted");
+            }
+        }
+    }
+
+    /// W5 #7 release-CI latency gate: adversarial N=1000 ring and 32x32 (N=1024) grid worst-case
+    /// per-failure TI-LFA repair computation stays <= 50 ms in release builds.
+    #[test]
+    fn spt_dag_adversarial_ring_grid_repair_latency() {
+        let fad = FlexAlgoDef {
+            algo: 128,
+            priority: 128,
+            metric: veer_common::FlexMetricKind::QuantizedBaselineDelay,
+            include_any_affinity: 0,
+            exclude_any_affinity: 0,
+            exclude_srlg: Vec::new(),
+            min_link_mtu: Some(1400),
+            cycle_epsilon_ms: 0.1,
+            usid_slot_budget: 5,
+            plr_hold_s: 3,
+            ula_prefix: "fd7e:7e80".to_string(),
+            route_proto: 201,
+            table_id: 1601,
+            flex_vrf_table: None,
+        };
+        let digest = fad.digest();
+        let mk_input = |n: usize, pairs: Vec<(usize, usize)>| -> FlexGraphInput {
+            let nodes: Vec<NodeId> = (1..=n).map(|i| NodeId::new(i as u16).unwrap()).collect();
+            let mut adverts = BTreeMap::new();
+            for &nid in &nodes {
+                adverts.insert(
+                    nid,
+                    FlexAlgoAdvert {
+                        origin: nid,
+                        algo: 128,
+                        participating: true,
+                        priority: 128,
+                        fad_digest: digest,
+                    },
+                );
+            }
+            let mut edges = BTreeMap::new();
+            let mut rng = 0xAD7E_5A21_u64 ^ (n as u64);
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            for (a, b) in pairs {
+                let u = nodes[a];
+                let v = nodes[b];
+                let d1 = 2.0 + (next_u64() % 25) as f64;
+                let d2 = 2.0 + (next_u64() % 25) as f64;
+                let rtt = d1 + d2;
+                edges.insert(
+                    EdgeKey::new(u, v),
+                    EdgeFlexMeta {
+                        owner: u,
+                        quantized_delay_ms: d1,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+                edges.insert(
+                    EdgeKey::new(v, u),
+                    EdgeFlexMeta {
+                        owner: v,
+                        quantized_delay_ms: d2,
+                        rtt_ms: rtt,
+                        affinity_bits: 0,
+                        srlg_ids: Vec::new(),
+                        loss_ratio: 0.0,
+                        effective_mtu: 1420,
+                    },
+                );
+            }
+            FlexGraphInput { nodes, edges, adverts }
+        };
+
+        // 1) Adversarial N = 1000 ring (diameter 500, worst-case P/Q space walks).
+        let ring_pairs: Vec<(usize, usize)> = (0..1000).map(|i| (i, (i + 1) % 1000)).collect();
+        let ring_in = mk_input(1000, ring_pairs);
+        let me = NodeId::new(1).unwrap();
+        let t_ring = std::time::Instant::now();
+        let ring_tbl = compute_flex_algo_table_for_node_with_mode(&fad, &ring_in, Some(me), true)
+            .expect("ring table");
+        let ring_repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&ring_tbl, me);
+        let ring_total_ms = t_ring.elapsed().as_secs_f64() * 1000.0;
+        let ring_deg = ring_tbl.adj[ring_tbl.node_idx[&me]].len().max(1) as f64;
+        let ring_per_fail_ms = ring_total_ms / ring_deg;
+        assert_eq!(ring_repairs.len(), 999);
+
+        // 2) Adversarial 32x32 grid (N = 1024, high ECMP + multi-hop P/Q intersection).
+        let mut grid_pairs = Vec::new();
+        for r in 0..32usize {
+            for c in 0..32usize {
+                let id = r * 32 + c;
+                if c + 1 < 32 {
+                    grid_pairs.push((id, id + 1));
+                }
+                if r + 1 < 32 {
+                    grid_pairs.push((id, id + 32));
+                }
+            }
+        }
+        let grid_in = mk_input(1024, grid_pairs);
+        // Center node (16, 16) has degree 4 -> 4 link/node failures.
+        let center = NodeId::new((16 * 32 + 16 + 1) as u16).unwrap();
+        let t_grid = std::time::Instant::now();
+        let grid_tbl = compute_flex_algo_table_for_node_with_mode(&fad, &grid_in, Some(center), true)
+            .expect("grid table");
+        let grid_repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&grid_tbl, center);
+        let grid_total_ms = t_grid.elapsed().as_secs_f64() * 1000.0;
+        let grid_deg = grid_tbl.adj[grid_tbl.node_idx[&center]].len().max(1) as f64;
+        let grid_per_fail_ms = grid_total_ms / grid_deg;
+        assert_eq!(grid_repairs.len(), 1023);
+
+        eprintln!(
+            "BENCH spt_dag_adversarial_ring_grid: ring={ring_total_ms:.2} ms ({ring_per_fail_ms:.2} ms/fail, heap={} B), grid={grid_total_ms:.2} ms ({grid_per_fail_ms:.2} ms/fail, heap={} B)",
+            ring_tbl.heap_bytes_estimate(),
+            grid_tbl.heap_bytes_estimate(),
+        );
+        #[cfg(not(debug_assertions))]
+        {
+            assert!(
+                ring_per_fail_ms <= 50.0,
+                "N=1000 ring per-failure repair took {ring_per_fail_ms:.2} ms > 50 ms budget"
+            );
+            assert!(
+                grid_per_fail_ms <= 50.0,
+                "32x32 grid per-failure repair took {grid_per_fail_ms:.2} ms > 50 ms budget"
+            );
+        }
     }
 }

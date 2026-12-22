@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.tune": "受控寫入第 2 步：經 Bearer 驗證、權杖核對與限流後提交確切 dry-run 差異。",
   "api.curl.label": "啟動代理程式並驗證端點",
   "api.rca.title": "唯讀 RCA 與護欄測試 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、16 項預檢診斷（<code>veerctl doctor</code>，含 <code>sid_partition</code> 與 Route B <code>l2_mtu</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
+  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、16 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code> 與 Route B <code>l2_mtu</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
 
   "ops.title": "維運、滾動升級與告警處置",
   "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。",

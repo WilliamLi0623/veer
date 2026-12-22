@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "api.tune": "受控写入第 2 步：经 Bearer 鉴权、令牌核对与限流后提交精确 dry-run 差异。",
   "api.curl.label": "启动代理并核验接口",
   "api.rca.title": "只读 RCA 与护栏自测 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、16 项预检诊断（<code>veerctl doctor</code>，含 <code>sid_partition</code> 与 Route B <code>l2_mtu</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>）以及有界写入护栏回环自测。",
+  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、16 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code> 与 Route B <code>l2_mtu</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>）以及有界写入护栏回环自测。",
 
   "ops.title": "运维、滚动升级与告警处置",
   "ops.upgrade.intro": "滚动升级请严格遵循<b>出口 / 中继 &rarr; 头端</b>顺序，并保留 <code>veerd.prev</code> 以便随时快速回退。",

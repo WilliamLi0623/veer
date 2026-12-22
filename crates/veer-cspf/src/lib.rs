@@ -24,5 +24,6 @@ pub use tilfa::{
     RepairStatus, TiLfaRepair,
 };
 pub use verifier::{
-    build_random_asymmetric_flex_input, oracle_floyd_warshall, verify_flex_algo_k1, K1VerifyReport,
+    build_random_asymmetric_flex_input, oracle_floyd_warshall, verify_flex_algo_k1,
+    verify_flex_algo_k1_spt_dag, K1VerifyReport,
 };

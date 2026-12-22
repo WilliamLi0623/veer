@@ -2062,6 +2062,195 @@ fn check_l2_mtu(
     }
 }
 
+/// Pure-Rust parser for a single Linux rtnetlink `RTM_NEWQDISC` payload (`struct tcmsg` + TLVs).
+/// Returns `Some((ifindex, flow_plimit))` when the qdisc kind is `"fq"` and `TCA_FQ_FLOW_PLIMIT` is present.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_netlink_fq_qdisc_msg(payload: &[u8]) -> Option<(i32, u32)> {
+    const TCMSG_LEN: usize = 20; // sizeof(struct tcmsg)
+    const TCA_KIND: u16 = 1;
+    const TCA_OPTIONS: u16 = 2;
+    const TCA_FQ_FLOW_PLIMIT: u16 = 2;
+    if payload.len() < TCMSG_LEN {
+        return None;
+    }
+    let ifindex = i32::from_ne_bytes(payload[4..8].try_into().ok()?);
+    let mut is_fq = false;
+    let mut flow_plimit: Option<u32> = None;
+    let mut off = TCMSG_LEN;
+    while off + 4 <= payload.len() {
+        let nla_len = u16::from_ne_bytes(payload[off..off + 2].try_into().ok()?) as usize;
+        let nla_type = u16::from_ne_bytes(payload[off + 2..off + 4].try_into().ok()?) & 0x3fff;
+        if nla_len < 4 || off + nla_len > payload.len() {
+            break;
+        }
+        let val = &payload[off + 4..off + nla_len];
+        if nla_type == TCA_KIND {
+            let trimmed = val.split(|&b| b == 0).next().unwrap_or(val);
+            if trimmed == b"fq" {
+                is_fq = true;
+            }
+        } else if nla_type == TCA_OPTIONS {
+            let mut sub = 0usize;
+            while sub + 4 <= val.len() {
+                let slen = u16::from_ne_bytes(val[sub..sub + 2].try_into().ok()?) as usize;
+                let stype = u16::from_ne_bytes(val[sub + 2..sub + 4].try_into().ok()?) & 0x3fff;
+                if slen < 4 || sub + slen > val.len() {
+                    break;
+                }
+                if stype == TCA_FQ_FLOW_PLIMIT && slen >= 8 {
+                    flow_plimit = Some(u32::from_ne_bytes(val[sub + 4..sub + 8].try_into().ok()?));
+                }
+                sub += (slen + 3) & !3;
+            }
+        }
+        off += (nla_len + 3) & !3;
+    }
+    if is_fq {
+        flow_plimit.map(|lim| (ifindex, lim))
+    } else {
+        None
+    }
+}
+
+/// Parses `tc qdisc show` text output and returns `(iface, flow_limit)` for non-loopback
+/// interfaces running `qdisc fq` with `flow_limit <= 256` (11-node WAN S1 BDP check).
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_tc_qdisc_fq_flow_limits(raw: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 4 || toks[0] != "qdisc" || toks[1] != "fq" {
+            continue;
+        }
+        let mut iface: Option<&str> = None;
+        let mut flow_limit: Option<u32> = None;
+        let mut i = 2;
+        while i + 1 < toks.len() {
+            match toks[i] {
+                "dev" => {
+                    iface = Some(toks[i + 1]);
+                    i += 2;
+                }
+                "flow_limit" => {
+                    let v = toks[i + 1].trim_end_matches('p');
+                    flow_limit = v.parse::<u32>().ok();
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if let (Some(dev), Some(lim)) = (iface, flow_limit) {
+            if dev != "lo" && lim <= 256 {
+                out.push((dev.to_string(), lim));
+            }
+        }
+    }
+    out
+}
+
+/// Inspects root-netns underlay qdiscs via read-only `RTM_GETQDISC` netlink dump (zero subprocesses)
+/// and returns non-loopback interfaces running `fq` with `flow_limit <= 256`.
+#[cfg(target_os = "linux")]
+fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
+    const RTM_NEWQDISC: u16 = 36;
+    const RTM_GETQDISC: u16 = 38;
+    const NLMSG_DONE: u16 = 3;
+    const NLMSG_ERROR: u16 = 2;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLM_F_DUMP: u16 = 0x300;
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Vec::new();
+    }
+    let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as u16;
+    if unsafe {
+        libc::bind(
+            fd,
+            (&sa as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        unsafe { libc::close(fd) };
+        return Vec::new();
+    }
+    let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    // 16 B nlmsghdr + 20 B struct tcmsg (all zero = dump all qdiscs).
+    let mut req = [0u8; 36];
+    req[0..4].copy_from_slice(&(36u32).to_ne_bytes());
+    req[4..6].copy_from_slice(&RTM_GETQDISC.to_ne_bytes());
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    let sent = unsafe { libc::send(fd, req.as_ptr().cast(), req.len(), 0) };
+    if sent != req.len() as isize {
+        unsafe { libc::close(fd) };
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut buf = vec![0u8; 32768];
+    'recv_loop: loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 16 <= n {
+            let msg_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let msg_type = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+            if msg_len < 16 || off + msg_len > n {
+                break;
+            }
+            if msg_type == NLMSG_DONE || msg_type == NLMSG_ERROR {
+                break 'recv_loop;
+            }
+            if msg_type == RTM_NEWQDISC {
+                if let Some((ifidx, lim)) = parse_netlink_fq_qdisc_msg(&buf[off + 16..off + msg_len])
+                {
+                    if lim <= 256 && seen.insert(ifidx) {
+                        let mut name_buf = [0u8; libc::IF_NAMESIZE];
+                        let ptr = unsafe {
+                            libc::if_indextoname(ifidx as u32, name_buf.as_mut_ptr().cast())
+                        };
+                        let name = if !ptr.is_null() {
+                            let nul = name_buf
+                                .iter()
+                                .position(|&b| b == 0)
+                                .unwrap_or(name_buf.len());
+                            String::from_utf8_lossy(&name_buf[..nul]).into_owned()
+                        } else {
+                            format!("if{ifidx}")
+                        };
+                        if name != "lo" {
+                            out.push((name, lim));
+                        }
+                    }
+                }
+            }
+            off += (msg_len + 3) & !3;
+        }
+    }
+    unsafe { libc::close(fd) };
+    out.sort();
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32)> {
+    Vec::new()
+}
+
 fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
     let Some(cfg) = cfg else {
         return DoctorCheck {
@@ -2096,9 +2285,18 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
         }
     }
 
-    // L9: Live hop-diameter check via loopback /v1/graph when daemon is reachable.
+    // L9 + L16: Live hop-diameter check via loopback /v1/graph when daemon is reachable.
     if let Some(body) = http_get_loopback_fast(&cfg.probe.metrics_bind, "/v1/graph") {
         if let Some((l9_warns, max_ecc)) = check_live_graph_diameter_bfs(cfg, &body) {
+            if max_ecc > cfg.lsa_flood_ttl as usize {
+                fails.push(format!(
+                    "[L16] live graph BFS diameter {max_ecc} hops exceeds configured lsa_flood_ttl = {}",
+                    cfg.lsa_flood_ttl
+                ));
+                remediations.push(format!(
+                    "Raise lsa_flood_ttl >= {max_ecc} (up to 16) so flooded LSAs reach every node"
+                ));
+            }
             if l9_warns.is_empty() {
                 infos.push(format!("[L9] live graph eccentricity={max_ecc} hops within backend limits"));
             } else {
@@ -2107,6 +2305,20 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
                     "Keep mesh diameter <= 5 hops for srv6-usid/srv6-full (<= 4 for DisjointPair backups)".to_string(),
                 );
             }
+        }
+    }
+
+    // 11-node WAN S1 finding: warn if any root-netns underlay NIC runs `fq` with `flow_limit <= 256`
+    // (Linux default 100p is below trans-continental single-WG-5-tuple BDP and caused 12.4% tail drops).
+    for (iface, flow_limit) in detect_low_fq_flow_limit_underlays() {
+        warns.push(format!(
+            "[FQ_BDP] underlay NIC '{iface}' runs fq with flow_limit {flow_limit} <= 256 (below trans-continental single-WG-5-tuple BDP)"
+        ));
+        let rem = format!(
+            "Raise fq flow_limit (e.g. `tc qdisc replace dev {iface} root fq limit 20000 flow_limit 4096`) or use fq_codel + Track B multi-Color isolation (see docs/runbook.md)"
+        );
+        if !remediations.contains(&rem) {
+            remediations.push(rem);
         }
     }
 
@@ -2380,6 +2592,50 @@ objective = "min-latency"
         assert_eq!(ecc, 6);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("[L9]"));
+        // L16 live escalation condition: max_ecc (6) > default lsa_flood_ttl (4).
+        assert!(ecc > cfg.lsa_flood_ttl as usize);
+    }
+
+    /// 11-node WAN S1 finding: both `RTM_GETQDISC` netlink and `tc qdisc show` parsers warn
+    /// on non-loopback `fq` interfaces with `flow_limit <= 256` and pass on `4096` / `fq_codel`.
+    #[test]
+    fn doctor_fq_flow_limit_parser_warns_below_256() {
+        let sample = "\
+qdisc noqueue 0: dev lo root refcnt 2
+qdisc fq 8001: dev enp0s6 root refcnt 2 limit 10000p flow_limit 100p buckets 1024 orphan_mask 1023
+qdisc fq 8002: dev eth1 root refcnt 2 limit 20000p flow_limit 256p buckets 1024
+qdisc fq 8003: dev eth2 root refcnt 2 limit 20000p flow_limit 4096p buckets 1024
+qdisc fq_codel 0: dev wg0 root refcnt 2 limit 10240p flows 1024
+qdisc fq 8004: dev lo root refcnt 2 limit 10000p flow_limit 100p
+";
+        let got = parse_tc_qdisc_fq_flow_limits(sample);
+        assert_eq!(
+            got,
+            vec![("enp0s6".to_string(), 100), ("eth1".to_string(), 256)]
+        );
+
+        // Synthetic RTM_NEWQDISC binary payload: tcmsg (ifindex=5) + TCA_KIND("fq\0") + TCA_OPTIONS(TCA_FQ_FLOW_PLIMIT=100).
+        let mut msg = vec![0u8; 20];
+        msg[4..8].copy_from_slice(&5i32.to_ne_bytes());
+        // TCA_KIND (type=1, len=7 -> padded 8): "fq\0"
+        msg.extend_from_slice(&7u16.to_ne_bytes());
+        msg.extend_from_slice(&1u16.to_ne_bytes());
+        msg.extend_from_slice(b"fq\0\0");
+        // TCA_OPTIONS (type=2, len=12): nested TCA_FQ_FLOW_PLIMIT (type=2, len=8, val=100)
+        msg.extend_from_slice(&12u16.to_ne_bytes());
+        msg.extend_from_slice(&2u16.to_ne_bytes());
+        msg.extend_from_slice(&8u16.to_ne_bytes());
+        msg.extend_from_slice(&2u16.to_ne_bytes());
+        msg.extend_from_slice(&100u32.to_ne_bytes());
+        assert_eq!(parse_netlink_fq_qdisc_msg(&msg), Some((5, 100)));
+
+        // Non-fq qdisc ("fq_codel\0") returns None.
+        let mut codel = vec![0u8; 20];
+        codel[4..8].copy_from_slice(&6i32.to_ne_bytes());
+        codel.extend_from_slice(&13u16.to_ne_bytes());
+        codel.extend_from_slice(&1u16.to_ne_bytes());
+        codel.extend_from_slice(b"fq_codel\0\0\0\0");
+        assert_eq!(parse_netlink_fq_qdisc_msg(&codel), None);
     }
 
     #[test]
