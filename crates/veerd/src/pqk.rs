@@ -97,9 +97,23 @@ pub(crate) struct PqkFaultConfig {
     pub drop_m2: bool,
     pub drop_m3: bool,
     pub drop_m4: bool,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub drop_once_m4: bool,
     pub force_nack: bool,
     #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
     pub delay_install_ms: u64,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub rotate_interval_s: u64,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub bypass_m1_ratelimit: bool,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub commit_deadline_s: Option<u64>,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub ladder_prev_s: Option<u64>,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub ladder_zero_s: Option<u64>,
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    pub ladder_max_zero_s: Option<u64>,
 }
 
 impl PqkFaultConfig {
@@ -135,6 +149,32 @@ impl PqkFaultConfig {
             } else if let Some(v) = tok.strip_prefix("delay_install_ms=") {
                 if let Ok(ms) = v.trim().parse::<u64>() {
                     cfg.delay_install_ms = ms.min(10_000);
+                }
+            } else if let Some(v) = tok.strip_prefix("drop_once=") {
+                if v.trim().eq_ignore_ascii_case("M4") {
+                    cfg.drop_once_m4 = true;
+                }
+            } else if tok.eq_ignore_ascii_case("bypass_m1_ratelimit") {
+                cfg.bypass_m1_ratelimit = true;
+            } else if let Some(v) = tok.strip_prefix("rotate_interval_s=") {
+                if let Ok(s) = v.trim().parse::<u64>() {
+                    cfg.rotate_interval_s = s.clamp(1, 3600);
+                }
+            } else if let Some(v) = tok.strip_prefix("commit_deadline_s=") {
+                if let Ok(s) = v.trim().parse::<u64>() {
+                    cfg.commit_deadline_s = Some(s.clamp(2, 120));
+                }
+            } else if let Some(v) = tok.strip_prefix("ladder_prev_s=") {
+                if let Ok(s) = v.trim().parse::<u64>() {
+                    cfg.ladder_prev_s = Some(s.clamp(2, 600));
+                }
+            } else if let Some(v) = tok.strip_prefix("ladder_zero_s=") {
+                if let Ok(s) = v.trim().parse::<u64>() {
+                    cfg.ladder_zero_s = Some(s.clamp(3, 600));
+                }
+            } else if let Some(v) = tok.strip_prefix("ladder_max_zero_s=") {
+                if let Ok(s) = v.trim().parse::<u64>() {
+                    cfg.ladder_max_zero_s = Some(s.clamp(4, 600));
                 }
             }
         }
@@ -286,6 +326,11 @@ struct PqkPeerState {
     /// Epoch secrets exposed to PR 6 (`veer/v3/pair-mac-pq`, PRIMARY transport only).
     s_e_cur: Option<Zeroizing<[u8; 32]>>,
     s_e_prev: Option<Zeroizing<[u8; 32]>>,
+    /// Monotonic counter incremented on every non-drain PQ `S_e` commit (drives PR 6 pair-MAC sync).
+    s_e_commit_gen: u64,
+    /// Last forced rotation timestamp under `--features fault-inject` (`rotate_interval_s`).
+    #[cfg_attr(not(any(feature = "fault-inject", test)), allow(dead_code))]
+    last_forced_rot_ns: u64,
     /// False until the first rotation completes in this process (skips external-writer check on boot).
     has_rotated_once: bool,
     /// Ladder rungs already stepped during the current stall episode (`0 = none`, `1 = prev`, `2 = zero`).
@@ -312,6 +357,15 @@ impl std::fmt::Debug for PqkPeerState {
             .field("ladder_rung_level", &self.ladder_rung_level)
             .finish()
     }
+}
+
+/// Snapshot of a peer's PRIMARY transport (`TransportId::PRIMARY`) PQ pair-MAC material (`v0.7.0` PR 6).
+pub(crate) struct PrimaryPairMacState {
+    pub peer_id: NodeId,
+    pub commit_gen: u64,
+    pub s_e_cur: Option<Zeroizing<[u8; 32]>>,
+    pub s_e_prev: Option<Zeroizing<[u8; 32]>>,
+    pub degraded_zero: bool,
 }
 
 /// Outbound UDP datagram produced by `PqkRuntime` for transmission on the PQK socket.
@@ -410,6 +464,8 @@ impl PqkRuntime {
                             k_cur: None,
                             s_e_cur: None,
                             s_e_prev: None,
+                            s_e_commit_gen: 0,
+                            last_forced_rot_ns: 0,
                             has_rotated_once: false,
                             ladder_rung_level: 0,
                             pending_rotation: cfg.wg_pq_drain,
@@ -460,12 +516,20 @@ impl PqkRuntime {
             .unwrap_or((None, None))
     }
 
-    /// Returns `true` when `peer_id`'s PRIMARY transport is currently in `DegradedZero` mode (PR 6).
-    #[allow(dead_code)]
-    pub(crate) fn primary_is_degraded_zero(&self, peer_id: NodeId) -> bool {
+    /// Returns PRIMARY transport (`TransportId::PRIMARY = 1`) PQ pair-MAC sync snapshots for all
+    /// configured peers (`v0.7.0` PR 6).
+    pub(crate) fn primary_pair_mac_states(&self) -> Vec<PrimaryPairMacState> {
         self.peers
-            .get(&(peer_id, veer_common::PRIMARY_TRANSPORT_ID))
-            .is_some_and(|p| p.mode == PqkPeerMode::DegradedZero)
+            .iter()
+            .filter(|(&(_, tx_id), _)| tx_id == veer_common::PRIMARY_TRANSPORT_ID)
+            .map(|(&(peer_id, _), p)| PrimaryPairMacState {
+                peer_id,
+                commit_gen: p.s_e_commit_gen,
+                s_e_cur: p.s_e_cur.as_deref().copied().map(Zeroizing::new),
+                s_e_prev: p.s_e_prev.as_deref().copied().map(Zeroizing::new),
+                degraded_zero: p.mode == PqkPeerMode::DegradedZero,
+            })
+            .collect()
     }
 
     /// Purges all ephemeral secrets, in-flight handshakes, and reassembly slots for `peer_id`
@@ -662,7 +726,11 @@ impl PqkRuntime {
                 }
             }
             // 6. Per-peer M1 budget (1 per 10 s, burst 2) BEFORE Ed25519 + KEM.
-            if !st.m1_limiter.allow(now_ns) {
+            #[cfg(any(feature = "fault-inject", test))]
+            let bypass_rl = self.fault.bypass_m1_ratelimit;
+            #[cfg(not(any(feature = "fault-inject", test)))]
+            let bypass_rl = false;
+            if !bypass_rl && !st.m1_limiter.allow(now_ns) {
                 return Vec::new();
             }
             let Some(local) = st.wg_pk_local else {
@@ -912,9 +980,21 @@ impl PqkRuntime {
         } else {
             now_ns
         };
-        let deadline = base_hs_ns
-            .saturating_add(PQK_COMMIT_DEADLINE_NS)
-            .max(now_ns.saturating_add(15_000_000_000));
+        #[cfg(any(feature = "fault-inject", test))]
+        let commit_window_ns = self
+            .fault
+            .commit_deadline_s
+            .map(|s| s.saturating_mul(1_000_000_000))
+            .unwrap_or(PQK_COMMIT_DEADLINE_NS);
+        #[cfg(not(any(feature = "fault-inject", test)))]
+        let commit_window_ns = PQK_COMMIT_DEADLINE_NS;
+        let deadline = if commit_window_ns < PQK_COMMIT_DEADLINE_NS {
+            now_ns.saturating_add(commit_window_ns)
+        } else {
+            base_hs_ns
+                .saturating_add(commit_window_ns)
+                .max(now_ns.saturating_add(15_000_000_000))
+        };
         let dst = SocketAddr::new(st.remote_ip, self.pq_port);
         #[cfg(any(feature = "fault-inject", test))]
         let delay_ns = self.fault.delay_install_ms.saturating_mul(1_000_000);
@@ -1072,6 +1152,7 @@ impl PqkRuntime {
             st.s_e_cur = if (held.flags & PQK_FLAG_DRAIN) != 0 {
                 None
             } else {
+                st.s_e_commit_gen = st.s_e_commit_gen.saturating_add(1);
                 Some(held.pending_s_e)
             };
             st.has_rotated_once = true;
@@ -1098,6 +1179,11 @@ impl PqkRuntime {
             }
         }
         self.refresh_state_gauges();
+        #[cfg(any(feature = "fault-inject", test))]
+        if self.fault.drop_once_m4 {
+            self.fault.drop_once_m4 = false;
+            return Vec::new();
+        }
         if self.fault.drop_m4 {
             return Vec::new();
         }
@@ -1184,6 +1270,7 @@ impl PqkRuntime {
             st.s_e_cur = if (done_commit.flags & PQK_FLAG_DRAIN) != 0 {
                 None
             } else {
+                st.s_e_commit_gen = st.s_e_commit_gen.saturating_add(1);
                 Some(done_commit.pending_s_e)
             };
             st.last_committed = Some((done_commit.session_id, done_commit.rot_seq));
@@ -1251,6 +1338,7 @@ impl PqkRuntime {
                             if advanced {
                                 st.last_hs_tv_sec = Some(tv_sec);
                                 st.last_hs_advance_mono_ns = now_ns;
+                                st.last_forced_rot_ns = now_ns;
                                 st.ladder_rung_level = 0;
                                 if st.role == PqkRole::Min
                                     && st.mode != PqkPeerMode::ExternalWriterHalted
@@ -1312,6 +1400,19 @@ impl PqkRuntime {
                         }
                     }
                     MinPhase::Idle => {
+                        #[cfg(any(feature = "fault-inject", test))]
+                        if st.role == PqkRole::Min
+                            && self.fault.rotate_interval_s > 0
+                            && st.last_hs_advance_mono_ns > 0
+                            && st.ladder_rung_level == 0
+                            && st.mode == PqkPeerMode::Pq
+                        {
+                            let iv_ns = self.fault.rotate_interval_s.saturating_mul(1_000_000_000);
+                            if now_ns.saturating_sub(st.last_forced_rot_ns) >= iv_ns {
+                                st.last_forced_rot_ns = now_ns;
+                                st.pending_rotation = true;
+                            }
+                        }
                         if st.role == PqkRole::Min
                             && st.pending_rotation
                             && st.wg_pk_local.is_some()
@@ -1324,6 +1425,27 @@ impl PqkRuntime {
                 }
 
                 // 4. Anti-deadlock ladder (monotonic `tv_sec_frozen_135s` locked by PQ0-3).
+                #[cfg(any(feature = "fault-inject", test))]
+                let (min_prev_ns, min_zero_ns, max_zero_ns) = (
+                    self.fault
+                        .ladder_prev_s
+                        .map(|s| s.saturating_mul(1_000_000_000))
+                        .unwrap_or(PQK_LADDER_MIN_PREV_NS),
+                    self.fault
+                        .ladder_zero_s
+                        .map(|s| s.saturating_mul(1_000_000_000))
+                        .unwrap_or(PQK_LADDER_MIN_ZERO_NS),
+                    self.fault
+                        .ladder_max_zero_s
+                        .map(|s| s.saturating_mul(1_000_000_000))
+                        .unwrap_or(PQK_LADDER_MAX_ZERO_NS),
+                );
+                #[cfg(not(any(feature = "fault-inject", test)))]
+                let (min_prev_ns, min_zero_ns, max_zero_ns) = (
+                    PQK_LADDER_MIN_PREV_NS,
+                    PQK_LADDER_MIN_ZERO_NS,
+                    PQK_LADDER_MAX_ZERO_NS,
+                );
                 let tx_recent = st.last_tx_grow_mono_ns > 0
                     && now_ns.saturating_sub(st.last_tx_grow_mono_ns) <= PQK_STALL_TX_RECENT_NS;
                 let hs_tracked = st.last_hs_advance_mono_ns > 0;
@@ -1335,11 +1457,9 @@ impl PqkRuntime {
                     let stalled_ns = now_ns.saturating_sub(st.last_hs_advance_mono_ns);
                     match st.role {
                         PqkRole::Min => {
-                            if stalled_ns >= PQK_LADDER_MIN_ZERO_NS && st.ladder_rung_level < 2 {
+                            if stalled_ns >= min_zero_ns && st.ladder_rung_level < 2 {
                                 step_ladder_zero = true;
-                            } else if stalled_ns >= PQK_LADDER_MIN_PREV_NS
-                                && st.ladder_rung_level < 1
-                            {
+                            } else if stalled_ns >= min_prev_ns && st.ladder_rung_level < 1 {
                                 if st.k_prev.is_some() {
                                     step_ladder_prev = true;
                                 } else {
@@ -1349,7 +1469,7 @@ impl PqkRuntime {
                             }
                         }
                         PqkRole::Max => {
-                            if stalled_ns >= PQK_LADDER_MAX_ZERO_NS && st.ladder_rung_level < 2 {
+                            if stalled_ns >= max_zero_ns && st.ladder_rung_level < 2 {
                                 step_ladder_zero = true;
                             }
                         }

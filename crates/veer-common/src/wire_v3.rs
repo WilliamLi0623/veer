@@ -386,18 +386,54 @@ where
     }
 }
 
-/// Verifies a point-to-point `veer/v3` frame (Probe, MtuProbe, Csnp, StructureAck) using the
-/// pre-derived symmetric `veer/v3/pair-mac` BLAKE3 key from `VerifiedRegistry`.
-pub fn verify_v3_p2p_frame<'a>(
+/// Which symmetric key verified a `veer/v3` point-to-point frame (`v0.7.0` Wave 2 PR 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairMacKeyKind {
+    PqCur,
+    PqPrev,
+    Classic,
+}
+
+/// Constant-cardinality counters for `te_identity_pair_mac_total{key="pq_cur|pq_prev|classic"}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PairMacCounters {
+    pub pq_cur: u64,
+    pub pq_prev: u64,
+    pub classic: u64,
+}
+
+#[inline]
+fn verify_p2p_mac_with_key(buf: &[u8], body_len: usize, trailer: &[u8], key: &[u8; 32]) -> bool {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(&buf[..1]);
+    hasher.update(&[0u8]);
+    hasher.update(&buf[2..body_len]);
+    let expected = hasher.finalize();
+    let exp = &expected.as_bytes()[..V3_MAC_LEN];
+    let mut diff = 0u8;
+    for i in 0..V3_MAC_LEN {
+        diff |= exp[i] ^ trailer[i];
+    }
+    diff == 0
+}
+
+/// Verifies a point-to-point `veer/v3` frame trying `{pq_cur, pq_prev, classic}` in strict order
+/// (`v0.7.0` Wave 2 PR 6). When `allow_classic` is `false` (latched off after the first PQ-verified
+/// frame from that peer), classical MACs are rejected until the latch resets on peer `boot_epoch`
+/// change or `degraded_zero`.
+pub fn verify_v3_p2p_frame_keys<'a>(
     buf: &'a [u8],
     registry: &VerifiedRegistry,
+    pq_cur: Option<&[u8; 32]>,
+    pq_prev: Option<&[u8; 32]>,
+    allow_classic: bool,
     counters: &mut IdentityVerifyCounters,
-) -> Result<(V3Header, &'a [u8]), WireError> {
+) -> Result<(V3Header, &'a [u8], PairMacKeyKind), WireError> {
     let (hdr, payload, trailer) = parse_v3_header(buf)?;
     if is_v3_flooded_type(hdr.msg_type) || trailer.len() != V3_MAC_LEN {
         return Err(WireError::BadLength);
     }
-    let pair_key = match registry.lookup(hdr.node_id) {
+    let classic_key = match registry.lookup(hdr.node_id) {
         RegistryLookup::Active(e) => match e.pair_mac_key {
             Some(k) => k,
             None => return Err(WireError::BadAuth),
@@ -412,23 +448,34 @@ pub fn verify_v3_p2p_frame<'a>(
         }
     };
     let body_len = V3_HEADER_LEN + payload.len();
-    let mut hasher = blake3::Hasher::new_keyed(&pair_key);
-    hasher.update(&buf[..1]);
-    hasher.update(&[0u8]);
-    hasher.update(&buf[2..body_len]);
-    let expected = hasher.finalize();
-    let exp = &expected.as_bytes()[..V3_MAC_LEN];
-    let mut diff = 0u8;
-    for i in 0..V3_MAC_LEN {
-        diff |= exp[i] ^ trailer[i];
+    if let Some(k) = pq_cur {
+        if verify_p2p_mac_with_key(buf, body_len, trailer, k) {
+            counters.ok = counters.ok.saturating_add(1);
+            return Ok((hdr, payload, PairMacKeyKind::PqCur));
+        }
     }
-    if diff == 0 {
+    if let Some(k) = pq_prev {
+        if verify_p2p_mac_with_key(buf, body_len, trailer, k) {
+            counters.ok = counters.ok.saturating_add(1);
+            return Ok((hdr, payload, PairMacKeyKind::PqPrev));
+        }
+    }
+    if allow_classic && verify_p2p_mac_with_key(buf, body_len, trailer, &classic_key) {
         counters.ok = counters.ok.saturating_add(1);
-        Ok((hdr, payload))
-    } else {
-        counters.bad_sig = counters.bad_sig.saturating_add(1);
-        Err(WireError::BadAuth)
+        return Ok((hdr, payload, PairMacKeyKind::Classic));
     }
+    counters.bad_sig = counters.bad_sig.saturating_add(1);
+    Err(WireError::BadAuth)
+}
+
+/// Verifies a point-to-point `veer/v3` frame (Probe, MtuProbe, Csnp, StructureAck) using the
+/// pre-derived symmetric `veer/v3/pair-mac` BLAKE3 key from `VerifiedRegistry`.
+pub fn verify_v3_p2p_frame<'a>(
+    buf: &'a [u8],
+    registry: &VerifiedRegistry,
+    counters: &mut IdentityVerifyCounters,
+) -> Result<(V3Header, &'a [u8]), WireError> {
+    verify_v3_p2p_frame_keys(buf, registry, None, None, true, counters).map(|(h, p, _)| (h, p))
 }
 
 /// Wraps an already-encoded v2 wire frame (types `1, 3..=9`) into a frozen `veer/v3` frame by

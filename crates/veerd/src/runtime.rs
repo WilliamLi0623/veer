@@ -2102,6 +2102,7 @@ pub(crate) fn run_agent(
                         let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v4[..n], now_p, id, reg, client);
                         send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
                     }
+                    identity_rt.sync_pq_pair_mac(&pqk_rt);
                 }
                 Ok((n, src_addr)) = async {
                     match pqk_sock_v6.as_ref() {
@@ -2118,6 +2119,7 @@ pub(crate) fn run_agent(
                         let out_pkts = pqk_rt.handle_rx(src_addr, &pqk_buf_v6[..n], now_p, id, reg, client);
                         send_pqk_batch(&out_pkts, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref()).await;
                     }
+                    identity_rt.sync_pq_pair_mac(&pqk_rt);
                 }
                 Some(notice) = sbfd_ev_rx.recv() => {
                     apply_errors += notice.apply_errors;
@@ -4514,6 +4516,7 @@ pub(crate) fn run_agent(
                             send_pqk_batch(&pq_out, pqk_sock_v4.as_ref(), pqk_sock_v6.as_ref())
                                 .await;
                         }
+                        identity_rt.sync_pq_pair_mac(&pqk_rt);
                     }
 
                     if cfg.nat_role != NatRole::Disabled {
@@ -4820,6 +4823,7 @@ pub(crate) fn run_agent(
                         origination: orig_counters,
                         relay: relay_counters,
                         identity_verify: identity_rt.counters,
+                        identity_pair_mac: identity_rt.pair_mac_counters,
                         active_wire_epoch: identity_rt.active_epoch(),
                         identity_registry_generation: identity_rt.registry_generation(),
                         identity_registry_reloads_ok: identity_rt.registry_reloads_ok,

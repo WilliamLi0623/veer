@@ -420,6 +420,38 @@ pub fn x25519_diffie_hellman(
     Ok(out)
 }
 
+/// Derives the 0-byte post-quantum hybrid `veer/v3/pair-mac-pq` key from the static classical
+/// `veer/v3/pair-mac` key (`classic_pair_key`) and the latest `veer-pqk/1` PRIMARY epoch secret
+/// `s_e` (`v0.7.0` Wave 2 PR 6):
+/// `blake3::derive_key("veer/v3/pair-mac-pq", classic_pair_key || s_e || min_id || max_id)`.
+///
+/// Hybrid security: strictly combines classical X25519+BLAKE3 with ML-KEM-768+ephemeral-X25519,
+/// never weaker than `classic_pair_key`.
+pub fn derive_pair_mac_pq_key(
+    classic_pair_key: &[u8; 32],
+    s_e: &[u8; 32],
+    my_id: NodeId,
+    peer_id: NodeId,
+) -> [u8; 32] {
+    let (min_id, max_id) = if my_id <= peer_id {
+        (my_id.get(), peer_id.get())
+    } else {
+        (peer_id.get(), my_id.get())
+    };
+    let mut kdf_in = [0u8; 68];
+    kdf_in[..32].copy_from_slice(classic_pair_key);
+    kdf_in[32..64].copy_from_slice(s_e);
+    kdf_in[64..66].copy_from_slice(&min_id.to_be_bytes());
+    kdf_in[66..68].copy_from_slice(&max_id.to_be_bytes());
+    let derived = blake3::derive_key("veer/v3/pair-mac-pq", &kdf_in);
+    for b in &mut kdf_in {
+        // SAFETY: `b` points to valid owned stack memory.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    derived
+}
+
 /// Verifies an Ed25519 signature over `msg` against a 32-byte public key.
 pub fn verify_ed25519_sig(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Ok(pubk) = PublicKey::from_slice(pk) else {
