@@ -118,7 +118,7 @@ jobs:
         if: matrix.suite == 'pq'
         run: |
           set -euo pipefail
-          echo "=== [T2-12] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-8 + 120s rekey) ==="
+          echo "=== [T2-12] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
           sudo PQ_TEST_REAL_120S=1 \
                VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
@@ -391,7 +391,7 @@ jobs:
             VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
             ;;
           pq)
-            echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-8 + 120s rekey) ==="
+            echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
             PQ_TEST_REAL_120S=1 \
               VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \

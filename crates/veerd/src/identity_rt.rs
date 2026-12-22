@@ -983,8 +983,9 @@ impl IdentityRuntime {
         }
     }
 
-    /// Active transmit `veer/v3` pair-MAC key for `peer_id`: prefers `k_pq_cur` when committed,
-    /// falling back to `k_classic` before first rotation, on peer `boot_epoch` change, or `degraded_zero`.
+    /// Active transmit `veer/v3` pair-MAC key for `peer_id`: prefers `k_pq_cur` when committed
+    /// (retained across `degraded_zero` so healthy transports 2..4 keep PQ authentication),
+    /// falling back to `k_classic` before first rotation or on peer/local `boot_epoch` advance.
     #[inline]
     fn tx_pair_mac_key(&self, peer_id: NodeId) -> Option<Zeroizing<[u8; 32]>> {
         if let Some(k_pq) = self
