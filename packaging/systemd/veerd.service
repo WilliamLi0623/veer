@@ -19,6 +19,7 @@ MemoryMax=30M
 MemorySwapMax=0
 TasksMax=16
 LimitNOFILE=256
+LimitCORE=0
 NoNewPrivileges=true
 ProtectSystem=strict
 StateDirectory=veer srv6-lab

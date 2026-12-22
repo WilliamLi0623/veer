@@ -6,6 +6,7 @@ pub mod limits;
 pub mod netns;
 pub mod origination;
 pub mod policy;
+pub mod pqk_wire;
 pub mod regime_a;
 pub mod scale;
 pub mod sid_space;
@@ -24,6 +25,7 @@ pub use identity::{
     encode_hex, parse_hex_32, parse_hex_64, read_persisted_registry_generation,
     read_persisted_registry_state, verify_ed25519_sig,
     write_persisted_registry_generation_atomic, write_persisted_registry_state_atomic,
+    x25519_diffie_hellman, x25519_public_from_secret,
     ActiveWireEpoch, IdentityConfig, IdentityMode, PersistedRegistryState,
     IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
     RegistryLookup, RegistryNodeRecord, VerifiedNodeEntry, VerifiedRegistry, WireEpochController,
@@ -39,6 +41,16 @@ pub use netns::{
 pub use policy::{
     parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, MplsNeighborCfg,
     ObjectiveKind, PolicyRule, RelayMode, TeEvent,
+};
+pub use pqk_wire::{
+    ct_eq_32, encode_pqk_fragments, pqk_compute_m3_confirm, pqk_compute_m4_confirm,
+    pqk_derive_confirm_key, pqk_derive_epoch_secret, pqk_derive_wg_psk, pqk_hash_m1,
+    pqk_signing_input, pqk_transcript_hash, PqkAckBody, PqkCommitBody, PqkHeader, PqkInitBody,
+    PqkMsgType, PqkReassembler, PqkRespBody, PqkWireError, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    PQK_ACK_INSTALLED, PQK_ACK_NACK, PQK_FLAG_DRAIN, PQK_HEADER_LEN, PQK_M1_BODY_LEN,
+    PQK_M1_FULL_LEN, PQK_M2_BODY_LEN, PQK_M2_FULL_LEN, PQK_M3_BODY_LEN, PQK_M4_BODY_LEN,
+    PQK_MAGIC, PQK_MAX_FRAG_PAYLOAD, PQK_MAX_FRAGS, PQK_MAX_UDP_PAYLOAD, PQK_REASSEMBLY_TIMEOUT_NS,
+    PQK_SIG_LEN, PQK_VERSION,
 };
 pub use regime_a::{
     decode_csnp_payload, decode_dyn_flood_topo_payload, decode_metric_lsa_payload,

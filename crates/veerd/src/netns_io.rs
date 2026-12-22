@@ -169,6 +169,62 @@ pub(crate) fn open_agent_netns_sockets(
     })
 }
 
+/// Opens up to 2 non-blocking UDP sockets (IPv4 and optional IPv6) inside `netns` bound to
+/// `wg_pq_port` for `veer-pqk/1` (`v0.7.0` Wave 2 PR 5, Invariants W4 & S5).
+#[cfg(target_os = "linux")]
+pub(crate) fn open_pqk_sockets_in_netns(
+    ns: &veer_common::NetnsHandle,
+    pq_port: u16,
+    probe_dscp: u8,
+    need_v4: bool,
+    need_v6: bool,
+) -> Result<(Option<std::net::UdpSocket>, Option<std::net::UdpSocket>), String> {
+    ns.run(
+        move || -> Result<(Option<std::net::UdpSocket>, Option<std::net::UdpSocket>), String> {
+            use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
+            use std::os::unix::io::AsRawFd;
+            let v4 = if need_v4 {
+                let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                    .map_err(|e| format!("pqk v4 socket failed: {e}"))?;
+                s.set_reuse_address(true).map_err(|e| e.to_string())?;
+                s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
+                s.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, pq_port)).into())
+                    .map_err(|e| format!("pqk v4 bind(:{pq_port}) failed: {e}"))?;
+                Some(s.into())
+            } else {
+                None
+            };
+            let v6 = if need_v6 {
+                let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
+                    .map_err(|e| format!("pqk v6 socket failed: {e}"))?;
+                s.set_only_v6(true).map_err(|e| e.to_string())?;
+                s.set_reuse_address(true).map_err(|e| e.to_string())?;
+                s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                s.bind(
+                    &SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, pq_port, 0, 0)).into(),
+                )
+                .map_err(|e| format!("pqk v6 bind(:{pq_port}) failed: {e}"))?;
+                Some(s.into())
+            } else {
+                None
+            };
+            Ok((v4, v6))
+        },
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_pqk_sockets_in_netns(
+    _ns: &veer_common::NetnsHandle,
+    _pq_port: u16,
+    _probe_dscp: u8,
+    _need_v4: bool,
+    _need_v6: bool,
+) -> Result<(Option<std::net::UdpSocket>, Option<std::net::UdpSocket>), String> {
+    Ok((None, None))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn open_agent_netns_sockets(
     _ns: &veer_common::NetnsHandle,

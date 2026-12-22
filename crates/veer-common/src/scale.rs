@@ -159,6 +159,12 @@ pub fn estimate_prometheus_series_with_cycles(
     /// `te_sbfd_reply_first_leg_total{legacy|primary|backup}` (3),
     /// `te_sbfd_late_arm_failovers_total` (1).
     const S_NEW_V07_W1: usize = 12;
+    /// W2 PR 5 (`v0.7.0` Track A `veer-pqk/1`, 10 constant-cardinality series):
+    /// `te_wg_pq_psk_state{pq|degraded_zero}` (2),
+    /// `te_wg_pq_rotations_total{ok|nack|timeout|bad_auth|external_writer}` (5),
+    /// `te_wg_pq_ladder_steps_total{prev|zero}` (2),
+    /// `te_wg_pq_kem_us_total` (1).
+    const S_NEW_V07_W2_PR5: usize = 10;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 10;
@@ -184,6 +190,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V05
         + S_NEW_V06_IDENTITY
         + S_NEW_V07_W1
+        + S_NEW_V07_W2_PR5
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).

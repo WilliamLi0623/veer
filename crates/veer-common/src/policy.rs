@@ -321,6 +321,16 @@ pub struct AgentConfig {
     /// Optional JSON state path inside `StateDirectory` persisting original peer endpoints for `--rollback`.
     #[serde(default)]
     pub wg_state_path: Option<String>,
+    /// Wave 2 (`v0.7.0` Track A): opt-in native `veer-pqk/1` hybrid ML-KEM-768 + X25519 WireGuard
+    /// PSK rotation (`false` by default; requires `identity.mode != "off"` and `wg_write_enabled = true`).
+    #[serde(default)]
+    pub wg_pq_psk_enabled: bool,
+    /// Dedicated UDP port inside the WireGuard overlay for `veer-pqk/1` (`>= 1024`, default `52040`).
+    #[serde(default = "default_wg_pq_port")]
+    pub wg_pq_port: u16,
+    /// Decommission flag: run one final M1..M4 commit installing an all-zero PSK on both peers, then halt.
+    #[serde(default)]
+    pub wg_pq_drain: bool,
     /// Optional explicit allowlist for custom isolated netns names outside `srv6-lab*` / `te<digits>`.
     /// Reserved names (`default`, `host`, `root`, `init`, `prod*`) remain rejected unconditionally.
     #[serde(default)]
@@ -360,6 +370,9 @@ impl std::fmt::Debug for AgentConfig {
                 &self.api_write_token.as_ref().map(|_| "<redacted>"),
             )
             .field("wg_write_enabled", &self.wg_write_enabled)
+            .field("wg_pq_psk_enabled", &self.wg_pq_psk_enabled)
+            .field("wg_pq_port", &self.wg_pq_port)
+            .field("wg_pq_drain", &self.wg_pq_drain)
             .field("policies_len", &self.policies.len())
             .field("flex_algos_len", &self.flex_algos.len())
             .finish()
@@ -386,6 +399,9 @@ fn default_service_func() -> u16 {
 }
 fn default_fast_probe_port() -> u16 {
     52030
+}
+fn default_wg_pq_port() -> u16 {
+    52040
 }
 fn default_hyst_abs_ms() -> f64 {
     3.0
@@ -872,11 +888,47 @@ impl AgentConfig {
                 return Err(format!("invalid node_coords for '{k}': [{lat}, {lon}]"));
             }
         }
-        if self.wg_write_enabled && self.nat_role == crate::config::NatRole::Disabled {
-            return Err("wg_write_enabled=true requires nat_role != disabled".to_string());
+        if self.wg_write_enabled
+            && self.nat_role == crate::config::NatRole::Disabled
+            && !self.wg_pq_psk_enabled
+        {
+            return Err(
+                "wg_write_enabled=true requires nat_role != disabled or wg_pq_psk_enabled=true"
+                    .to_string(),
+            );
         }
-        if self.wg_write_enabled && self.wg_state_path.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            return Err("wg_write_enabled=true requires wg_state_path for rollback safety".to_string());
+        if self.wg_write_enabled
+            && self.nat_role != crate::config::NatRole::Disabled
+            && self.wg_state_path.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(
+                "wg_write_enabled=true with nat_role != disabled requires wg_state_path for rollback safety"
+                    .to_string(),
+            );
+        }
+        if self.wg_pq_drain && !self.wg_pq_psk_enabled {
+            return Err("wg_pq_drain=true requires wg_pq_psk_enabled=true".to_string());
+        }
+        if self.wg_pq_psk_enabled {
+            if self.identity.mode == crate::identity::IdentityMode::Off {
+                return Err(
+                    "wg_pq_psk_enabled=true requires identity.mode != off".to_string(),
+                );
+            }
+            if !self.wg_write_enabled {
+                return Err(
+                    "wg_pq_psk_enabled=true requires wg_write_enabled=true".to_string(),
+                );
+            }
+            if self.wg_pq_port < 1024
+                || self.wg_pq_port == self.probe.probe_port
+                || self.wg_pq_port == self.fast_probe_port
+            {
+                return Err(format!(
+                    "wg_pq_port {} must be >= 1024 and distinct from probe_port ({}) and fast_probe_port ({})",
+                    self.wg_pq_port, self.probe.probe_port, self.fast_probe_port
+                ));
+            }
         }
         for ifname in &self.wg_reflector_ifaces {
             if ifname.is_empty()

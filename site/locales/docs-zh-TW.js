@@ -172,7 +172,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.col.path": "路徑",
   "api.col.purpose": "用途",
   "api.healthz": "存活檢查（<code>ok</code>），亦支援 <code>HEAD</code>。",
-  "api.metrics": "Prometheus 指標輸出（<code>text/plain; version=0.0.4</code>），含 <code>te_edge_*</code>、<code>te_policy_*</code>、多傳輸 <code>te_transport_*</code> 及 161 條恆定基數控制平面/泛洪/中繼/身分/S-BFD 指標（<code>te_control_*</code>、<code>te_flood_db_*</code>、<code>te_lsa_origination*</code>、<code>te_flood_relay_frames_total</code>、<code>te_cspf_pair_rejected_total</code>、<code>te_identity_verify_*</code>、<code>te_identity_registry_*</code>、<code>te_probe_adaptive_pin_flaps_total</code>、<code>te_structure_csnp_requests_total</code>、<code>te_sbfd_reflector_multi_replies_total</code>、<code>te_sbfd_reply_first_leg_total</code>、<code>te_sbfd_late_arm_failovers_total</code>、<code>te_wire_epoch</code>）。",
+  "api.metrics": "Prometheus 指標輸出（<code>text/plain; version=0.0.4</code>），含 <code>te_edge_*</code>、<code>te_policy_*</code>、多傳輸 <code>te_transport_*</code> 及 171 條恆定基數控制平面/泛洪/中繼/身分/S-BFD/PQ 指標（<code>te_control_*</code>、<code>te_flood_db_*</code>、<code>te_lsa_origination*</code>、<code>te_flood_relay_frames_total</code>、<code>te_cspf_pair_rejected_total</code>、<code>te_identity_verify_*</code>、<code>te_identity_registry_*</code>、<code>te_probe_adaptive_pin_flaps_total</code>、<code>te_structure_csnp_requests_total</code>、<code>te_sbfd_reflector_multi_replies_total</code>、<code>te_sbfd_reply_first_leg_total</code>、<code>te_sbfd_late_arm_failovers_total</code>、<code>te_wg_pq_*</code>、<code>te_wire_epoch</code>）。",
   "api.graph": "規範固定後的有向拓撲快照與多傳輸 <code>transports</code> 陣列（別名：<code>/v1/graph.json</code>）。",
   "api.geomap": "城市座標、有向邊與活躍 SID 堆疊，供 Grafana Geomap 使用。",
   "api.paths": "目前策略路徑、MTU、同步旗標與切換計數（別名：<code>/v1/policies</code>）。",
@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.tune": "受控寫入第 2 步：經 Bearer 驗證、權杖核對與限流後提交確切 dry-run 差異。",
   "api.curl.label": "啟動代理程式並驗證端點",
   "api.rca.title": "唯讀 RCA 與護欄測試 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、16 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code> 與 Route B <code>l2_mtu</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
+  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、17 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code>、Route B <code>l2_mtu</code> 與 <code>wg_pq_psk</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>）與有界寫入護欄測試。",
 
   "ops.title": "維運、滾動升級與告警處置",
   "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。",

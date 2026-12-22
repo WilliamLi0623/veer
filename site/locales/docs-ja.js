@@ -172,7 +172,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.col.path": "エンドポイント",
   "api.col.purpose": "用途",
   "api.healthz": "死活監視（<code>ok</code>）。<code>HEAD</code> も受理。",
-  "api.metrics": "Prometheus 形式出力（<code>text/plain; version=0.0.4</code>）。<code>te_edge_*</code>・<code>te_policy_*</code>・<code>te_transport_*</code> と 161 本の定数カーディナリティ制御面/Flood/中継/ID/S-BFD 系列（<code>te_control_*</code>・<code>te_flood_db_*</code>・<code>te_lsa_origination*</code>・<code>te_flood_relay_frames_total</code>・<code>te_cspf_pair_rejected_total</code>・<code>te_identity_verify_*</code>・<code>te_identity_registry_*</code>・<code>te_probe_adaptive_pin_flaps_total</code>・<code>te_structure_csnp_requests_total</code>・<code>te_sbfd_reflector_multi_replies_total</code>・<code>te_sbfd_reply_first_leg_total</code>・<code>te_sbfd_late_arm_failovers_total</code>・<code>te_wire_epoch</code>）を含む。",
+  "api.metrics": "Prometheus 形式出力（<code>text/plain; version=0.0.4</code>）。<code>te_edge_*</code>・<code>te_policy_*</code>・<code>te_transport_*</code> と 171 本の定数カーディナリティ制御面/Flood/中継/ID/S-BFD/PQ 系列（<code>te_control_*</code>・<code>te_flood_db_*</code>・<code>te_lsa_origination*</code>・<code>te_flood_relay_frames_total</code>・<code>te_cspf_pair_rejected_total</code>・<code>te_identity_verify_*</code>・<code>te_identity_registry_*</code>・<code>te_probe_adaptive_pin_flaps_total</code>・<code>te_structure_csnp_requests_total</code>・<code>te_sbfd_reflector_multi_replies_total</code>・<code>te_sbfd_reply_first_leg_total</code>・<code>te_sbfd_late_arm_failovers_total</code>・<code>te_wg_pq_*</code>・<code>te_wire_epoch</code>）を含む。",
   "api.graph": "ゲージ固定後の有向トポロジスナップショットとマルチトランスポート <code>transports</code> 配列（別名：<code>/v1/graph.json</code>）。",
   "api.geomap": "Grafana Geomap 用の都市座標・有向辺・アクティブ SID スタック。",
   "api.paths": "現在のポリシー経路・MTU・同期フラグ・切替回数（別名：<code>/v1/policies</code>）。",
@@ -181,7 +181,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.tune": "制限付き書き込み 2 段階目：Bearer 認証・トークン一致・レート制限後に差分をコミット。",
   "api.curl.label": "エージェント起動と疎通確認",
   "api.rca.title": "読み取り専用 RCA・護欄検証 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、16 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>）、護欄検証ツールを提供します。",
+  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、17 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>）、護欄検証ツールを提供します。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
   "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",

@@ -522,6 +522,7 @@ impl WgNatRuntime {
     /// Evaluates NAT classifications, applies safe endpoint updates (strict Opus P0-5 guards),
     /// initiates `PunchCoord` when `my_id < peer_id`, and returns `(outbound_frames, nudge_peers)`.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub(crate) fn evaluate_and_act(
         &mut self,
         cfg: &AgentConfig,
@@ -533,10 +534,39 @@ impl WgNatRuntime {
         allow_writes: bool,
         mono_s: u64,
     ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
-        self.evaluate_and_act_with_ops(
+        let mut dev_cache = BTreeMap::new();
+        self.evaluate_and_act_with_cache(
             cfg,
             lsa_db,
             wg_client,
+            &mut dev_cache,
+            boot_epoch,
+            my_auth_key,
+            allow_full_ip,
+            allow_writes,
+            mono_s,
+        )
+    }
+
+    /// Variant sharing a per-tick `GET_DEVICE` `dev_cache` with `PqkRuntime` (`v0.7.0` PR 5).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_and_act_with_cache(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        wg_client: Option<&mut WgNetlinkClient>,
+        dev_cache: &mut BTreeMap<String, WgDeviceInfo>,
+        boot_epoch: u64,
+        my_auth_key: &[u8; 32],
+        allow_full_ip: bool,
+        allow_writes: bool,
+        mono_s: u64,
+    ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
+        self.evaluate_and_act_with_ops_and_cache(
+            cfg,
+            lsa_db,
+            wg_client,
+            dev_cache,
             boot_epoch,
             my_auth_key,
             allow_full_ip,
@@ -546,11 +576,39 @@ impl WgNatRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evaluate_and_act_with_ops<C: WgDeviceOps>(
         &mut self,
         cfg: &AgentConfig,
         lsa_db: &LsaDb,
         wg_client: Option<&mut C>,
+        boot_epoch: u64,
+        my_auth_key: &[u8; 32],
+        allow_full_ip: bool,
+        allow_writes: bool,
+        mono_s: u64,
+    ) -> (Vec<Vec<u8>>, Vec<NodeId>) {
+        let mut dev_cache = BTreeMap::new();
+        self.evaluate_and_act_with_ops_and_cache(
+            cfg,
+            lsa_db,
+            wg_client,
+            &mut dev_cache,
+            boot_epoch,
+            my_auth_key,
+            allow_full_ip,
+            allow_writes,
+            mono_s,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_and_act_with_ops_and_cache<C: WgDeviceOps>(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        wg_client: Option<&mut C>,
+        dev_cache: &mut BTreeMap<String, WgDeviceInfo>,
         boot_epoch: u64,
         my_auth_key: &[u8; 32],
         allow_full_ip: bool,
@@ -565,7 +623,6 @@ impl WgNatRuntime {
             .any(|(origin, _)| origin != cfg.probe.node_id);
         let cap_ready = !has_remote_origins || lsa_db.all_origins_support(LSA_CAP_WG_NAT);
 
-        let mut dev_cache: BTreeMap<String, WgDeviceInfo> = BTreeMap::new();
         let mut client_opt = wg_client;
         if let Some(ref mut client) = client_opt {
             let mut uniq = BTreeSet::new();
@@ -577,6 +634,9 @@ impl WgNatRuntime {
                 }
             }
             for ifname in uniq {
+                if dev_cache.contains_key(&ifname) {
+                    continue;
+                }
                 match client.get_device(&ifname) {
                     Ok(dev) => {
                         dev_cache.insert(ifname, dev);

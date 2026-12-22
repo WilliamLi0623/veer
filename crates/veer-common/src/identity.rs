@@ -394,6 +394,32 @@ impl NodeIdentity {
     }
 }
 
+/// Computes the ephemeral X25519 public key from a 32-byte secret scalar (`veer-pqk/1`).
+pub fn x25519_public_from_secret(sk_bytes: &[u8; 32]) -> Result<[u8; 32], String> {
+    let sk = x25519::SecretKey::new(*sk_bytes);
+    let pk = sk
+        .recover_public_key()
+        .map_err(|e| format!("X25519 recover_public_key failed: {e:?}"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(pk.as_ref());
+    Ok(out)
+}
+
+/// Computes an ephemeral X25519 Diffie-Hellman shared secret, rejecting low-order public keys (`veer-pqk/1`).
+pub fn x25519_diffie_hellman(
+    sk_bytes: &[u8; 32],
+    peer_pk_bytes: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let sk = x25519::SecretKey::new(*sk_bytes);
+    let pk = x25519::PublicKey::new(*peer_pk_bytes);
+    let shared = pk
+        .dh(&sk)
+        .map_err(|e| format!("X25519 DH failed (low-order peer key): {e:?}"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(shared.as_ref());
+    Ok(out)
+}
+
 /// Verifies an Ed25519 signature over `msg` against a 32-byte public key.
 pub fn verify_ed25519_sig(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     let Ok(pubk) = PublicKey::from_slice(pk) else {

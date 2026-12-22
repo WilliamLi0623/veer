@@ -192,7 +192,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> Result<i32, String> {
 }
 
 pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
-    let mut checks = Vec::with_capacity(16);
+    let mut checks = Vec::with_capacity(17);
 
     // 1. Kernel version
     checks.push(check_kernel_version());
@@ -269,6 +269,9 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
 
     // 16. Route B L2 overlay MTU accounting (F6, v0.6.0)
     checks.push(check_l2_mtu(ns_handle.as_ref(), loaded_cfg.as_ref()));
+
+    // 17. Native veer-pqk/1 hybrid post-quantum WireGuard PSK rotation readiness (v0.7.0 PR 5)
+    checks.push(check_wg_pq_psk(ns_handle.as_ref(), loaded_cfg.as_ref()));
 
     let summary = summarize_checks(&checks);
     DoctorReport {
@@ -2312,7 +2315,7 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
 
     let mut fails = Vec::new();
     let mut warns = Vec::new();
-    let mut infos = Vec::new();
+    let mut infos: Vec<String> = Vec::new();
     let mut remediations = Vec::new();
 
     for f in &rep.findings {
@@ -2404,6 +2407,181 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
                 rep.summary.fd_limit,
                 rep.summary.estimated_prometheus_series,
                 infos.join("; ")
+            ),
+            remediation: None,
+        }
+    }
+}
+
+/// Check #17 (`v0.7.0` Wave 2 PR 5): `wg_pq_psk` native `veer-pqk/1` hybrid PQ PSK rotation checks.
+/// Inspects config gates, `wg_public_key` coverage, WireGuard genl presence, and (when netns is
+/// accessible) aggregate zero-PSK and stalled-handshake counts without ever printing PSK bytes.
+fn check_wg_pq_psk(
+    ns_handle: Option<&veer_common::NetnsHandle>,
+    cfg: Option<&AgentConfig>,
+) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            id: "wg_pq_psk",
+            name: "Post-quantum WireGuard PSK rotation (veer-pqk/1)",
+            status: CheckStatus::Skip,
+            detail: "no --config provided; pass --config to audit veer-pqk/1 settings".to_string(),
+            remediation: None,
+        };
+    };
+    if !cfg.wg_pq_psk_enabled {
+        return DoctorCheck {
+            id: "wg_pq_psk",
+            name: "Post-quantum WireGuard PSK rotation (veer-pqk/1)",
+            status: CheckStatus::Skip,
+            detail: "wg_pq_psk_enabled is false (native veer-pqk/1 disabled; external Rosenpass coexistence allowed)".to_string(),
+            remediation: None,
+        };
+    }
+
+    let mut fails = Vec::new();
+    let mut warns = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut infos: Vec<String> = Vec::new();
+
+    if cfg.identity.mode == veer_common::IdentityMode::Off {
+        fails.push("identity.mode is off (required for veer-pqk/1 authentication)".to_string());
+    }
+    if !cfg.wg_write_enabled {
+        fails.push("wg_write_enabled is false (required for kernel PSK installation)".to_string());
+    }
+    if cfg.wg_pq_port < 1024
+        || cfg.wg_pq_port == cfg.probe.probe_port
+        || cfg.wg_pq_port == cfg.fast_probe_port
+    {
+        fails.push(format!(
+            "wg_pq_port {} collides with reserved/probe/S-BFD ports",
+            cfg.wg_pq_port
+        ));
+    }
+
+    let mut pq_targets: Vec<(String, [u8; 32])> = Vec::new();
+    let mut missing_pk_ifaces: Vec<String> = Vec::new();
+    for adj in &cfg.probe.adjacencies {
+        for tx in adj.resolved_transports() {
+            match tx.wg_public_key.as_deref() {
+                Some(pk_s) => match veer_common::parse_wg_key_32(pk_s) {
+                    Ok(pk) => pq_targets.push((tx.iface, pk)),
+                    Err(_) => fails.push(format!("invalid wg_public_key on '{}'", tx.iface)),
+                },
+                None => missing_pk_ifaces.push(tx.iface),
+            }
+        }
+    }
+    if !missing_pk_ifaces.is_empty() {
+        warns.push(format!(
+            "{} transport(s) missing wg_public_key ({})",
+            missing_pk_ifaces.len(),
+            missing_pk_ifaces.join(", ")
+        ));
+    }
+    if pq_targets.is_empty() {
+        warns.push("no adjacency transport has wg_public_key configured for PQ rotation".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match veer_dataplane::WgNetlinkClient::probe_family() {
+            Ok(fam_id) => infos.push(format!("wireguard genl family_id={fam_id}")),
+            Err(e) => fails.push(format!("wireguard genl unavailable: {e}")),
+        }
+        if let Some(ns) = ns_handle {
+            if !pq_targets.is_empty() {
+                match veer_dataplane::WgNetlinkClient::open_with_handle(ns) {
+                    Ok(mut client) => {
+                        let mut zero_psk_count = 0usize;
+                        let mut stalled_count = 0usize;
+                        let mut dev_cache: std::collections::BTreeMap<
+                            String,
+                            veer_dataplane::WgDeviceInfo,
+                        > = std::collections::BTreeMap::new();
+                        for (ifname, pk) in &pq_targets {
+                            if !dev_cache.contains_key(ifname) {
+                                if let Ok(dev) = client.get_device(ifname) {
+                                    dev_cache.insert(ifname.clone(), dev);
+                                }
+                            }
+                            if let Ok(is_zero) = client.peer_psk_is_zero(ifname, pk) {
+                                if is_zero {
+                                    zero_psk_count += 1;
+                                }
+                            }
+                            if let Some(peer) =
+                                dev_cache.get(ifname).and_then(|d| d.peers.get(pk))
+                            {
+                                if peer.last_handshake_age_s.is_some_and(|age| age > 135) {
+                                    stalled_count += 1;
+                                }
+                            }
+                        }
+                        infos.push(format!(
+                            "audited {} PQ peer(s): zero_psk={} stalled_gt_135s={}",
+                            pq_targets.len(),
+                            zero_psk_count,
+                            stalled_count
+                        ));
+                        if zero_psk_count > 0 && !cfg.wg_pq_drain {
+                            warns.push(format!(
+                                "{zero_psk_count} PQ peer(s) currently have an all-zero PSK (not yet rotated or degraded_zero)"
+                            ));
+                        }
+                        if stalled_count > 0 {
+                            warns.push(format!(
+                                "{stalled_count} PQ peer(s) have handshake age > 135 s (ladder threshold)"
+                            ));
+                        }
+                    }
+                    Err(e) => warns.push(format!("cannot open WG netlink in netns: {e}")),
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ns_handle;
+
+    warns.push(
+        "ensure no external PSK writer (e.g. Rosenpass) runs concurrently on the same WireGuard interfaces"
+            .to_string(),
+    );
+
+    if !fails.is_empty() {
+        DoctorCheck {
+            id: "wg_pq_psk",
+            name: "Post-quantum WireGuard PSK rotation (veer-pqk/1)",
+            status: CheckStatus::Fail,
+            detail: fails.join("; "),
+            remediation: Some(
+                "Enable identity.mode != off, wg_write_enabled = true, set a non-colliding wg_pq_port >= 1024, and configure wg_public_key on PQ transports (see docs/pq-wireguard.md)"
+                    .to_string(),
+            ),
+        }
+    } else if warns.len() > 1 {
+        DoctorCheck {
+            id: "wg_pq_psk",
+            name: "Post-quantum WireGuard PSK rotation (veer-pqk/1)",
+            status: CheckStatus::Warn,
+            detail: format!("{}; {}", infos.join("; "), warns.join("; ")),
+            remediation: Some(
+                "Check missing wg_public_key entries, zero-PSK/stalled peers, and verify no external Rosenpass process writes PSKs on these interfaces"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DoctorCheck {
+            id: "wg_pq_psk",
+            name: "Post-quantum WireGuard PSK rotation (veer-pqk/1)",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "wg_pq_port={} drain={} ({}; note: {})",
+                cfg.wg_pq_port,
+                cfg.wg_pq_drain,
+                infos.join("; "),
+                warns[0]
             ),
             remediation: None,
         }
@@ -2833,5 +3011,40 @@ capacity_mbps = 300.0
         let fail_chk = evaluate_l2_mtu_links(&cfg, &blackhole_links);
         assert_eq!(fail_chk.status, CheckStatus::Fail);
         assert!(fail_chk.detail.contains("silent blackhole"));
+    }
+
+    #[test]
+    fn wg_pq_psk_doctor_check_gates_and_skip() {
+        assert_eq!(check_wg_pq_psk(None, None).status, CheckStatus::Skip);
+
+        let base = r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19996"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-n2"
+local_addr = "10.98.12.1"
+remote_addr = "10.98.12.2"
+configured_mtu = 1420
+capacity_mbps = 100.0
+"#;
+        let off_cfg = AgentConfig::from_toml_str(base).unwrap();
+        assert_eq!(check_wg_pq_psk(None, Some(&off_cfg)).status, CheckStatus::Skip);
+
+        let pq_toml = format!(
+            "wg_write_enabled = true\nwg_pq_psk_enabled = true\nwg_pq_port = 52040\n[identity]\nmode = \"enforce\"\nmesh_admin_pk = \"{}\"\nnode_key_path = \"/tmp/k\"\nregistry_path = \"/tmp/r\"\n{base}wg_public_key = \"{}\"\n",
+            "aa".repeat(32),
+            "bb".repeat(32)
+        );
+        let pq_cfg = AgentConfig::from_toml_str(&pq_toml).unwrap();
+        pq_cfg.validate().unwrap();
+        let chk = check_wg_pq_psk(None, Some(&pq_cfg));
+        assert_eq!(chk.id, "wg_pq_psk");
+        assert!(matches!(chk.status, CheckStatus::Pass | CheckStatus::Warn | CheckStatus::Fail));
     }
 }
