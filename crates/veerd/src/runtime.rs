@@ -17,7 +17,7 @@ use crate::dataplane_sync::{
 use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
 use crate::identity_rt::IdentityRuntime;
 use crate::netns_io::{
-    check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets,
+    check_iface_up, check_nf_hooks_guardrail, now_unix_ms, open_agent_netns_sockets, rebind_recreated_iface,
     send_control_to_peer, wait_shutdown_signal, SighupWatcher,
 };
 use crate::planner::{build_non_simulate_plan_snapshot, ShadowPlanner};
@@ -364,9 +364,14 @@ fn compute_silent_down_peers(
     out
 }
 
+/// Scans every transport interface. A socket whose interface was deleted and re-created is bound to
+/// the new one here; that transport is reported down for this one scan unless it already was, so the
+/// regular down -> up handling (locator routes, filters, LSAs) also runs when the outage was too
+/// short to be seen.
 fn scan_down_interfaces(
     adjs: &[AdjConfig],
     adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+    prev_down_txs: &BTreeSet<(NodeId, TransportId)>,
 ) -> (BTreeSet<NodeId>, BTreeSet<(NodeId, TransportId)>) {
     let mut down_peers = BTreeSet::new();
     let mut down_txs = BTreeSet::new();
@@ -375,8 +380,10 @@ fn scan_down_interfaces(
         let mut down_cnt = 0usize;
         for tx in &resolved {
             if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
-                if check_iface_up(sock, &tx.iface) == Some(false) {
-                    down_txs.insert((adj.peer_id, tx.id));
+                let key = (adj.peer_id, tx.id);
+                let missed_outage = rebind_recreated_iface(sock, &tx.iface) && !prev_down_txs.contains(&key);
+                if missed_outage || check_iface_up(sock, &tx.iface) == Some(false) {
+                    down_txs.insert(key);
                     down_cnt += 1;
                 }
             }
@@ -742,6 +749,9 @@ fn run_sbfd_worker(
     let fi_legacy_mode = std::env::var("VEER_FI_SBFD_LEGACY_MODE").ok().as_deref() == Some("1");
     #[cfg(not(feature = "fault-inject"))]
     let fi_legacy_mode = false;
+    // Restores the busy poll of PR 3b, as the red half of test case S8.
+    #[cfg(feature = "fault-inject")]
+    let fi_no_latch = std::env::var("VEER_FI_SBFD_NO_LATCH").ok().as_deref() == Some("1");
 
     #[cfg(target_os = "linux")]
     let (mut poll_fds, poll_slots): (Vec<libc::pollfd>, Vec<(usize, u8)>) = {
@@ -769,13 +779,15 @@ fn run_sbfd_worker(
                 continue;
             }
             let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.in_late_arm_window(now_u, bk_timeout_ns) {
-                // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
-                wake_ns = wake_ns.min(now_u.saturating_add(5_000_000).max(s.backoff_until_ns));
-            } else if let Some(d) = st.next_failover_deadline_ns(pri_timeout_ns) {
-                if d > s.last_eval_deadline_ns {
-                    wake_ns = wake_ns.min(d.max(stall_grace_until_ns).max(s.backoff_until_ns));
-                }
+            if let Some(w) = st.next_eval_wake_ns(
+                now_u,
+                pri_timeout_ns,
+                bk_timeout_ns,
+                s.last_eval_deadline_ns,
+                stall_grace_until_ns,
+                s.backoff_until_ns,
+            ) {
+                wake_ns = wake_ns.min(w);
             }
         }
         let wait_ms = wake_ns.saturating_sub(now_u).div_ceil(1_000_000).min(250) as i32;
@@ -979,8 +991,17 @@ fn run_sbfd_worker(
                         None
                     }
                 } else {
-                    st.eval_failover_window(now_u, pri_timeout_ns, bk_timeout_ns)
+                    st.eval_failover_and_latch(
+                        now_u,
+                        pri_timeout_ns,
+                        bk_timeout_ns,
+                        &mut s.last_eval_deadline_ns,
+                    )
                 };
+                #[cfg(feature = "fault-inject")]
+                if fi_no_latch {
+                    s.last_eval_deadline_ns = 0;
+                }
                 (dl, fo)
             };
             if let Some(is_late_arm) = failover_late_opt {
@@ -1141,6 +1162,11 @@ pub(crate) fn run_agent(
     let start_time_unix_s = now_unix_ms() / 1000;
     let psk = cfg.probe.psk_bytes()?;
     let mut boot_epoch = generate_boot_epoch()?;
+    // Simulates a restart with the wall clock set back (dead RTC battery, no NTP yet).
+    #[cfg(feature = "fault-inject")]
+    if let Some(back_s) = std::env::var("VEER_FI_BOOT_EPOCH_BACK_S").ok().and_then(|v| v.parse::<u64>().ok()) {
+        boot_epoch = boot_epoch.saturating_sub(back_s << 20).max(1);
+    }
     let (std_sockets, nl_stats) = open_agent_netns_sockets(
         &ns_handle,
         &cfg.probe.adjacencies,
@@ -2069,7 +2095,7 @@ pub(crate) fn run_agent(
                         let mut rctx = RxFrameCtx {
                             cfg: &cfg,
                             psk: &psk,
-                            boot_epoch,
+                            boot_epoch: &mut boot_epoch,
                             base_lsa_caps,
                             key_cache: &mut key_cache,
                             identity_rt: &mut identity_rt,
@@ -2555,7 +2581,7 @@ pub(crate) fn run_agent(
                     let mut rctx = RxFrameCtx {
                         cfg: &cfg,
                         psk: &psk,
-                        boot_epoch,
+                        boot_epoch: &mut boot_epoch,
                         base_lsa_caps,
                         key_cache: &mut key_cache,
                         identity_rt: &mut identity_rt,
@@ -2648,7 +2674,7 @@ pub(crate) fn run_agent(
                     std::future::pending::<()>().await;
                 } => {
                     // P0-2 & P1-2: Immediate RTMGRP_LINK event -> failover + restore proto 4 on primary down->up!
-                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
                     let newly_up_primary = down_tx_ifaces
                         .iter()
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));
@@ -2738,7 +2764,7 @@ pub(crate) fn run_agent(
                     }
                 }
                 _ = link_watch_tick.tick() => {
-                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets);
+                    let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
                     let newly_up_primary = down_tx_ifaces
                         .iter()
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));

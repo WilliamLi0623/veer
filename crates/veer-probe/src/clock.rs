@@ -96,3 +96,48 @@ pub fn generate_boot_epoch() -> Result<u64, String> {
     let epoch = (secs << 20) | rand20;
     Ok(if epoch == 0 { 1 } else { epoch })
 }
+
+/// How far above the local wall clock a learned epoch may lie (10 years).
+const MAX_EPOCH_LEAD_S: u64 = 10 * 366 * 86_400;
+/// 2026-01-01. A wall clock below this is known to be wrong and is not used as the reference.
+const MIN_PLAUSIBLE_UNIX_S: u64 = 1_767_225_600;
+
+/// Returns the epoch this node must adopt after an authenticated peer echoed `echoed_epoch` as the
+/// newest epoch it accepted from us, or `None` when the current epoch is already new enough.
+///
+/// Peers drop every frame below the newest epoch they have seen. A node that restarts with its wall
+/// clock set back would therefore stay excluded until its clock passes the old value; the echo tells
+/// it which value to exceed. The receiver's anti-replay rule is unchanged.
+///
+/// The limit on `echoed_epoch` moves forward with the wall clock (`now_unix_s`), so whatever a faulty
+/// peer made us adopt can be exceeded again after a later restart. A fixed limit could not offer that.
+pub fn epoch_above_echo(current_epoch: u64, echoed_epoch: u64, now_unix_s: u64) -> Option<u64> {
+    let max_s = now_unix_s.max(MIN_PLAUSIBLE_UNIX_S).saturating_add(MAX_EPOCH_LEAD_S);
+    (echoed_epoch > current_epoch && (echoed_epoch >> 20) < max_s).then(|| echoed_epoch + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_moves_above_echo_only_when_peer_remembers_a_newer_one() {
+        let now_s = 1_800_000_000u64;
+        let now = now_s << 20;
+        let hour_back = (now_s - 3600) << 20;
+        assert_eq!(epoch_above_echo(hour_back, now, now_s - 3600), Some(now + 1));
+        // Clock reset to 1970 by a dead RTC battery.
+        assert_eq!(epoch_above_echo(5 << 20, now, 5), Some(now + 1));
+        // Normal echo, no echo yet, and an echo of an older incarnation change nothing.
+        assert_eq!(epoch_above_echo(now, now, now_s), None);
+        assert_eq!(epoch_above_echo(now, 0, now_s), None);
+        assert_eq!(epoch_above_echo(now, hour_back, now_s), None);
+        assert_eq!(epoch_above_echo(now, u64::MAX, now_s), None);
+
+        // The highest epoch a faulty peer can impose is exceeded again after a restart 1 s later.
+        let worst = ((now_s + MAX_EPOCH_LEAD_S) << 20) - 1;
+        let imposed = epoch_above_echo(now, worst, now_s).unwrap();
+        assert_eq!(epoch_above_echo(now, imposed, now_s), None);
+        assert_eq!(epoch_above_echo((now_s + 1) << 20, imposed, now_s + 1), Some(imposed + 1));
+    }
+}

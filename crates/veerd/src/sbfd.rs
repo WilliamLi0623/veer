@@ -506,6 +506,48 @@ impl SbfdSessionState {
         Some(d_rx.max(d_arm).saturating_add(1))
     }
 
+    /// Earliest time the worker must wake to evaluate this session, or `None` when nothing is
+    /// pending beyond the regular probe tick.
+    ///
+    /// `last_eval_deadline_ns` is the newest primary deadline already evaluated to a final verdict;
+    /// a deadline at or before it must not wake the worker again, because it stays in the past until
+    /// the primary replies and would turn the worker's `poll()` timeout into a permanent 0 ms.
+    pub fn next_eval_wake_ns(
+        &self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        last_eval_deadline_ns: u64,
+        not_before_ns: u64,
+        backoff_until_ns: u64,
+    ) -> Option<u64> {
+        if self.in_late_arm_window(now_ns, bk_timeout_ns) {
+            // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
+            return Some(now_ns.saturating_add(5_000_000).max(backoff_until_ns));
+        }
+        self.next_failover_deadline_ns(pri_timeout_ns)
+            .filter(|&d| d > last_eval_deadline_ns)
+            .map(|d| d.max(not_before_ns).max(backoff_until_ns))
+    }
+
+    /// Runs [`Self::eval_failover_window`] for the worker and records in `last_eval_deadline_ns`
+    /// when the current primary deadline has reached its final "no failover" verdict.
+    pub fn eval_failover_and_latch(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        last_eval_deadline_ns: &mut u64,
+    ) -> Option<bool> {
+        let fo = self.eval_failover_window(now_ns, pri_timeout_ns, bk_timeout_ns);
+        if fo.is_none() && !self.in_late_arm_window(now_ns, bk_timeout_ns) {
+            if let Some(d) = self.next_failover_deadline_ns(pri_timeout_ns).filter(|&d| d <= now_ns) {
+                *last_eval_deadline_ns = d;
+            }
+        }
+        fo
+    }
+
     /// Marks primary as failed (suppresses CSPF oscillation back to silent blackhole).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_failed_over(&mut self) {
@@ -1460,5 +1502,60 @@ mod tests {
         // Replaying old seq 5 a second time on slot 0 MUST count as a replay drop.
         assert!(!sm.on_reply(&mk_reply(2, 1, 0, 5, 1100 * ms as i64), 1175 * ms));
         assert_eq!(sm.pri.replay_drops, 1);
+    }
+
+    /// Drives the worker's own wake/evaluate pair on a virtual clock and returns how many times the
+    /// loop runs in `[from_ns, to_ns)` with a `tick_ns` probe interval.
+    fn count_worker_wakeups(
+        sm: &mut SbfdSessionState,
+        last_eval: &mut u64,
+        (from_ns, to_ns, tick_ns): (u64, u64, u64),
+        (pri_to, bk_to): (u64, u64),
+    ) -> u64 {
+        let (mut now, mut next_tx, mut loops) = (from_ns, from_ns + tick_ns, 0u64);
+        while now < to_ns {
+            loops += 1;
+            assert!(loops < 100_000, "worker spins: {loops} wake-ups by t={now}");
+            let wake = sm
+                .next_eval_wake_ns(now, pri_to, bk_to, *last_eval, 0, 0)
+                .map_or(next_tx, |w| w.min(next_tx));
+            // Same millisecond rounding as the worker's poll() timeout; a 0 ms wait costs 1 us here.
+            now += (wake.saturating_sub(now).div_ceil(1_000_000) * 1_000_000).max(1_000);
+            if now >= next_tx {
+                next_tx = now + tick_ns;
+            }
+            assert_eq!(sm.eval_failover_and_latch(now, pri_to, bk_to, last_eval), None);
+        }
+        loops
+    }
+
+    /// Audit regression: when the primary dies while the backup is already dead, so that no failover
+    /// is possible, the worker must fall back to its probe tick once the late-arm window closes instead of polling with a 0 ms timeout.
+    #[test]
+    fn sbfd_worker_does_not_spin_after_both_paths_die() {
+        let ms = 1_000_000u64;
+        let (pri_to, bk_to, tick) = (60 * ms, 300 * ms, 20 * ms);
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1010 + seq * 20) * ms));
+            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1010 + seq * 20) * ms));
+        }
+        // Backup expires first so the primary deadline is reached with no usable backup.
+        sm.bk.last_rx_ns = 1;
+        let mut last_eval = 0u64;
+        let loops = count_worker_wakeups(&mut sm, &mut last_eval, (1070 * ms, 6070 * ms, tick), (pri_to, bk_to));
+        // 5 s at 20 ms = 250 ticks, plus at most one extra wake-up per 5 ms of the 300 ms window.
+        assert!(loops <= 330, "expected about one wake-up per tick, got {loops}");
+
+        // Latching must not disarm detection: a revived pair that dies again still fails over.
+        for seq in 10..=12 {
+            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (6900 + seq * 20) as i64 * ms as i64), (6910 + seq * 20) * ms));
+            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (6900 + seq * 20) as i64 * ms as i64), (6910 + seq * 20) * ms));
+        }
+        let t = 7150 * ms;
+        assert_eq!(sm.eval_failover_and_latch(t, pri_to, bk_to, &mut last_eval), None);
+        let wake = sm.next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0).expect("deadline re-armed");
+        assert_eq!(wake, 7210 * ms + 1);
+        assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), Some(false));
     }
 }

@@ -11,6 +11,7 @@
 #     S4: Asymmetric where B's backup slot IS the direct link -> B's primary-table reply survives cut, A fails over via S-BFD.
 #     S5: One-sided Color 30 (only A has policy) -> B multi_replies=0, zero replay_drops.
 #     S7: Deleted B backup probe table -> A backup stays UP via SB1 legacy copy, zero replay_drops.
+#     S8: Primary of A dies while its backup is already dead -> the S-BFD worker thread stays below 20% of one CPU.
 #     S6 (optional when VEERD_V06_BIN is set): mixed v0.7.0 headend <-> v0.6.0 reflector zero replay/stale drops.
 set -euo pipefail
 
@@ -79,7 +80,7 @@ snapshot_root "${TMP_DIR}/root-before.txt"
 
 metric_val() {
   local port="$1" pat="$2"
-  curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" | awk -v p="$pat" '$1 == p {print $2; exit}'
+  curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" | awk -v p="$pat" '$1 == p && !n++ {print $2}'
 }
 
 wait_sbfd_both_up() {
@@ -434,6 +435,60 @@ bu_s7="$(metric_val 19401 'te_sbfd_backup_up{policy="c30"}')"
 rep_s7="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S7 result: A backup_up=${bu_s7} replay_drops=${rep_s7}"
 [[ "${bu_s7:-0}" == "1" && "${rep_s7:-1}" == "0" ]] || { echo "FAIL S7" >&2; exit 1; }
+
+# CPU time (utime + stime, 10 ms ticks) of the S-BFD worker thread of node A.
+sbfd_cpu_ticks() {
+  local t
+  for t in /proc/"${PIDS[0]}"/task/*; do
+    if [[ "$(cat "$t/comm")" == "veer-sbfd" ]]; then
+      awk '{print $14 + $15}' "$t/stat"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Kills A's backup and then its primary with black-holed SIDs, which adjacency probes do not notice.
+# The order matters: with a live backup A would fail over and have no deadline left to wait for.
+# Sets S8_TICKS to the worker's CPU use over 4 s.
+run_s8() { # <label> <veerd for A> <env for A>
+  local n cpu0 cpu1 bu pu
+  build_topology 30 30 25 25 25 25 35 35 35 35
+  write_all_cfgs 20 200 1
+  start_all "$2" "$VEERD_BIN" "$3" ""
+  wait_sbfd_both_up 19401 "$1-A"
+  for n in 3 4; do
+    ip -n "${NSS[$((n - 1))]}" -6 route del "fd7e:7e00:${n}::/48" dev sr0
+    ip -n "${NSS[$((n - 1))]}" -6 route add blackhole "fd7e:7e00:${n}::/48"
+  done
+  for _ in $(seq 1 30); do
+    bu="$(metric_val 19401 'te_sbfd_backup_up{policy="c30"}')"
+    [[ "$bu" == "0" ]] && break
+    sleep 0.2
+  done
+  pu="$(metric_val 19401 'te_sbfd_primary_up{policy="c30"}')"
+  [[ "$bu" == "0" && "$pu" == "1" ]] || { echo "FAIL $1: expected only the backup down (primary_up=${pu} backup_up=${bu})" >&2; exit 1; }
+  ip -n "${NSS[1]}" -6 route del "fd7e:7e00:2:d010::/64" dev vrf-c10
+  ip -n "${NSS[1]}" -6 route add blackhole "fd7e:7e00:2:d010::/64"
+  sleep 2
+  cpu0="$(sbfd_cpu_ticks)" || { echo "FAIL $1: veer-sbfd thread not found" >&2; exit 1; }
+  sleep 4
+  cpu1="$(sbfd_cpu_ticks)"
+  S8_TICKS=$((cpu1 - cpu0))
+  pu="$(metric_val 19401 'te_sbfd_primary_up{policy="c30"}')"
+  fo="$(metric_val 19401 'te_sbfd_failover_total{policy="c30"}')"
+  echo "  $1 result: worker used ${S8_TICKS} of 400 CPU ticks in 4 s, primary_up=${pu} failovers=${fo}"
+  [[ "$pu" == "0" && "$fo" == "0" ]] || { echo "FAIL $1: precondition not met (primary dead, no failover)" >&2; exit 1; }
+}
+
+if [[ -x "$VEERD_FI_BIN" ]]; then
+  echo "=== [S8-red] Discriminator: without the deadline latch the S-BFD worker busy-polls ==="
+  run_s8 "S8-red" "$VEERD_FI_BIN" "VEER_FI_SBFD_NO_LATCH=1"
+  (( S8_TICKS >= 200 )) || { echo "FAIL S8-red: the scenario does not provoke the busy poll" >&2; exit 1; }
+fi
+echo "=== [S8] Primary dies after the backup: the S-BFD worker must stay on its probe tick ==="
+run_s8 "S8" "$VEERD_BIN" ""
+(( S8_TICKS <= 80 )) || { echo "FAIL S8: S-BFD worker busy-polls with both paths dead" >&2; exit 1; }
 
 if [[ -n "$VEERD_V06_BIN" && -x "$VEERD_V06_BIN" ]]; then
   echo "=== [S6] Mixed v0.7.0 headend <-> v0.6.0 reflector ==="

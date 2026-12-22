@@ -24,6 +24,8 @@
 #        VEERCTL_BIN=./target/ci-fast/veerctl \
 #        ./scripts/ci/test-fault-injection.sh
 set -euo pipefail
+# Pipe `ip ... show` into `grep PATTERN >/dev/null`, not `grep -q`: -q exits on the first match, and if `ip`
+# is still writing it dies of SIGPIPE, which pipefail + errexit turn into a random exit 141.
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "ERROR: must run as root." >&2
@@ -488,7 +490,7 @@ wait "$PID_A" 2>/dev/null || true
 PID_A=""
 
 # Data plane must remain live while daemon is dead!
-ip -n "$NS_A" route show table 1010 proto 199 | grep -q "10.99.2.0/24"
+ip -n "$NS_A" route show table 1010 proto 199 | grep "10.99.2.0/24" >/dev/null
 vrf_ping_a_to_b || { echo "FAIL: VRF ping broke while veerd was dead after SIGKILL" >&2; exit 1; }
 
 # Inject 4 proto-199 orphans while A is down (v4 route, v6 route, v4 rule, nexthop).
@@ -497,10 +499,10 @@ ip -n "$NS_A" -6 route replace blackhole fd7e:7e00:99::/48 table main proto 199
 ip -n "$NS_A" rule add pref 888 fwmark 0x999 lookup 1010 protocol 199
 ip -n "$NS_A" nexthop add id 9999 dev sr0 proto 199
 
-ip -n "$NS_A" route show table 1010 proto 199 | grep -q "10.250.99.0/24"
-ip -n "$NS_A" -6 route show table main proto 199 | grep -q "fd7e:7e00:99::/48"
-ip -d -n "$NS_A" rule show | grep -q "888:"
-ip -n "$NS_A" nexthop show proto 199 | grep -q "id 9999"
+ip -n "$NS_A" route show table 1010 proto 199 | grep "10.250.99.0/24" >/dev/null
+ip -n "$NS_A" -6 route show table main proto 199 | grep "fd7e:7e00:99::/48" >/dev/null
+ip -d -n "$NS_A" rule show | grep "888:" >/dev/null
+ip -n "$NS_A" nexthop show proto 199 | grep "id 9999" >/dev/null
 
 # Restart A and wait for startup orphan reconciliation after convergence.
 start_agent a
@@ -522,7 +524,7 @@ if [[ "$cleaned" -ne 1 ]]; then
   cat "${WORK_DIR}/a.log" >&2
   exit 1
 fi
-ip -n "$NS_A" route show table 1010 proto 199 | grep -q "10.99.2.0/24"
+ip -n "$NS_A" route show table 1010 proto 199 | grep "10.99.2.0/24" >/dev/null
 vrf_ping_a_to_b || { echo "FAIL: VRF ping failed after restart/orphan cleanup" >&2; exit 1; }
 echo "PASS [1/6]: SIGKILL data-plane survival + v4/v6/rule/nexthop orphan cleanup verified."
 
@@ -592,7 +594,7 @@ test "$old_sr_idx" != "$new_sr_idx"
 # refresh ifindex cache, and reinstall route on new sr0.
 enodev_healed=0
 for _ in $(seq 1 40); do
-  if ip -n "$NS_A" route show table 1010 proto 199 | grep -q "10.99.2.0/24" && vrf_ping_a_to_b; then
+  if ip -n "$NS_A" route show table 1010 proto 199 | grep "10.99.2.0/24" >/dev/null && vrf_ping_a_to_b; then
     enodev_healed=1
     break
   fi
@@ -685,8 +687,8 @@ if [[ "$r4" -ne 0 || "$r6" -ne 0 || "$ru4" -ne 0 || "$ru6" -ne 0 || "$nh" -ne 0 
   exit 1
 fi
 # Static proto 4 neighbor locators MUST remain intact!
-ip -n "$NS_A" -6 route show proto 4 | grep -q "fd7e:7e00:2::/48"
-ip -n "$NS_A" -6 route show proto 4 | grep -q "fd7e:7e00:3::/48"
+ip -n "$NS_A" -6 route show proto 4 | grep "fd7e:7e00:2::/48" >/dev/null
+ip -n "$NS_A" -6 route show proto 4 | grep "fd7e:7e00:3::/48" >/dev/null
 echo "PASS [4/6]: --rollback cleared all proto 199 state while preserving proto 4 static locators."
 
 # Restart A so B has both A and C peers live for Test 6.

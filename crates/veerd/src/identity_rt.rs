@@ -238,6 +238,17 @@ impl IdentityRuntime {
         let hold_s = cfg.probe.lsa_ttl_s.saturating_mul(3).max(1);
         let max_orig = cfg.probe.max_nodes.map(usize::from).unwrap_or(256).clamp(2, 1024);
         let struct_ttl = cfg.structure_refresh_s.saturating_mul(3).max(90);
+        // Without a `legacy-v2` node no origin may flood on veer/v2, so an Enforce node has nothing to
+        // negotiate. Starting on v2 would leave a window after every restart in which any PSK holder
+        // could forge v2 LSAs and keep this node there.
+        let v3_only = ic.mode == IdentityMode::Enforce
+            && ic.wire_epoch == WireEpochMode::Auto
+            && !verified.any_active_with_role("legacy-v2");
+        if v3_only {
+            eprintln!(
+                "IDENTITY enforce: registry has no legacy-v2 node, starting on veer/v3; veer/v2 floods are ignored"
+            );
+        }
         Ok(Self {
             mode: ic.mode,
             wire_epoch_cfg: ic.wire_epoch,
@@ -247,7 +258,11 @@ impl IdentityRuntime {
             verify_limiter: OriginVerifyLimiter::default(),
             ingress_damper: IngressVerifyDamper::default(),
             counters: IdentityVerifyCounters::default(),
-            epoch_ctl: WireEpochController::new(hold_s),
+            epoch_ctl: if v3_only {
+                WireEpochController::starting_in_v3(hold_s)
+            } else {
+                WireEpochController::new(hold_s)
+            },
             structure_db: StructureDb::new(struct_ttl, max_orig),
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             usid_max_containers: cfg.usid_max_containers,
@@ -270,7 +285,8 @@ impl IdentityRuntime {
             last_baseline_sample: BTreeMap::new(),
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
-            v3_entered_at_ns: None,
+            // The upgrade grace exists for peers that upgrade a moment later; a v3 start has none.
+            v3_entered_at_ns: v3_only.then_some(i64::MIN),
             v2_probe_peers: std::collections::BTreeSet::new(),
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
@@ -450,6 +466,13 @@ impl IdentityRuntime {
     #[inline]
     pub(crate) fn active_epoch(&self) -> ActiveWireEpoch {
         self.epoch_ctl.active()
+    }
+
+    /// Makes the next tick re-originate StructureLsa and MetricLsa instead of waiting for the refresh:
+    /// a peer restarted without them, or dropped them because our boot epoch was too low.
+    pub(crate) fn reoriginate_on_next_tick(&mut self) {
+        self.last_structure_tx_s = 0;
+        self.last_metric_tx_s = 0;
     }
 
     /// Returns the v2 `EdgeLsa` capability byte (`buf[7]`) augmented with `LSA_CAP_V3_READY`
@@ -841,7 +864,8 @@ impl IdentityRuntime {
         let has_remote = lsa_db.has_remote_origins(self.my_id);
         let all_v3_ready = if let Some(ref reg) = self.registry {
             let enforce = self.mode == IdentityMode::Enforce;
-            lsa_db.all_origins_satisfy(LSA_CAP_V3_READY, |orig| {
+            // An Enforce node on v3 that hears nobody stays there: silence is not a v2-only origin.
+            (enforce && !has_remote && self.active_epoch() == ActiveWireEpoch::V3) || lsa_db.all_origins_satisfy(LSA_CAP_V3_READY, |orig| {
                 if orig == self.my_id {
                     return true;
                 }
@@ -1059,6 +1083,7 @@ impl IdentityRuntime {
                 match res {
                     V3FloodVerifyResult::Accepted { hdr, payload } => {
                         self.v2_probe_peers.remove(&hdr.node_id);
+                        self.epoch_ctl.note_v3_frame();
                         let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
                         if hdr.boot_epoch > *e_slot {
                             *e_slot = hdr.boot_epoch;
@@ -1111,6 +1136,7 @@ impl IdentityRuntime {
                 match verify_v3_p2p_frame(data, reg, &mut self.counters) {
                     Ok((hdr, payload)) => {
                         self.v2_probe_peers.remove(&hdr.node_id);
+                        self.epoch_ctl.note_v3_frame();
                         let e_slot = self.v3_seen.entry(hdr.node_id).or_insert(0);
                         if hdr.boot_epoch > *e_slot {
                             *e_slot = hdr.boot_epoch;
@@ -1144,8 +1170,9 @@ impl IdentityRuntime {
             //   1. Revoked origins are rejected (`counters.revoked += 1`).
             //   2. Unknown origins (not in admin-signed registry) are rejected (`counters.unknown_node += 1`),
             //      preventing unknown-ID forced downgrade attacks.
-            //   3. Active origins without the signed `legacy-v2` role are rejected on v2 once
-            //      authenticated v3 traffic from them has been seen at >= boot_epoch (`v3_seen` latch).
+            //   3. While this node is on v3, active origins without the signed `legacy-v2` role are
+            //      rejected on v2: flooded frames always (10 s grace after a v2 -> v3 upgrade), probes
+            //      once v3 traffic from them has been seen at >= boot_epoch (`v3_seen` latch).
             match decode_packet_with_cache(data, psk, key_cache) {
                 Ok(pkt) => {
                     if self.mode == IdentityMode::Enforce {
@@ -1172,24 +1199,29 @@ impl IdentityRuntime {
                                 }
                                 veer_common::RegistryLookup::Active(_) => {
                                     let allow_legacy = reg.has_role(origin, "legacy-v2");
-                                    if !allow_legacy
-                                        && self.active_epoch() == ActiveWireEpoch::V3
-                                        && self
-                                            .v3_seen
-                                            .get(&origin)
-                                            .is_some_and(|&v3_ep| pkt_epoch <= v3_ep)
-                                    {
+                                    if !allow_legacy && self.active_epoch() == ActiveWireEpoch::V3 {
                                         // Allow 10 s silent drop during V2->V3 cluster upgrade so
                                         // in-flight relayed v2 frames across staggered multi-hop
                                         // fleets do not pollute bad_sig.
                                         let in_upgrade_grace = self
                                             .v3_entered_at_ns
                                             .is_some_and(|t0| rx_ns.saturating_sub(t0) <= 10_000_000_000);
-                                        if !in_upgrade_grace {
-                                            self.counters.bad_sig =
-                                                self.counters.bad_sig.saturating_add(1);
+                                        let latched = self
+                                            .v3_seen
+                                            .get(&origin)
+                                            .is_some_and(|&v3_ep| pkt_epoch <= v3_ep);
+                                        // Every PSK holder can sign a v2 flood for any origin with any
+                                        // boot_epoch, so the latch alone cannot stop a forgery. Probes
+                                        // come from the peer's own tunnel address; a peer that restarts
+                                        // on v2 must still be able to reach us with them.
+                                        let is_p2p = matches!(pkt, Packet::Probe(_) | Packet::MtuProbe(_));
+                                        if latched || !(is_p2p || in_upgrade_grace) {
+                                            if !in_upgrade_grace {
+                                                self.counters.bad_sig =
+                                                    self.counters.bad_sig.saturating_add(1);
+                                            }
+                                            return RxDecodeOutcome::Rejected;
                                         }
-                                        return RxDecodeOutcome::Rejected;
                                     }
                                 }
                             }
@@ -1626,6 +1658,31 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         ));
         assert_eq!(rt2.counters.bad_sig, 1);
 
+        // 2b) Any PSK holder can also pick a boot_epoch ABOVE the latch and leave out V3_READY. Such a
+        // frame must neither be accepted nor pull this node back to v2.
+        let entry = EdgeLsaEntry {
+            peer_id: NodeId::new(2).unwrap(),
+            flags: 2,
+            peer_epoch: 100,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 10_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 20_000,
+        };
+        for epoch in [101, u64::MAX] {
+            let forged = encode_edge_lsa_fragments_with_caps(NodeId::new(1).unwrap(), 4, epoch, 1, base_caps, std::slice::from_ref(&entry), &k1).unwrap();
+            let out = rt2.decode_rx_frame(NodeId::new(1).unwrap(), &forged[0], 15_000_000_000, &psk, &mut kc2, &lsa_db2, &flex_rt2, &edge_tx_db2, &wg_nat2);
+            assert!(matches!(out, RxDecodeOutcome::Rejected), "forged v2 LSA at epoch {epoch} accepted");
+        }
+        assert_eq!(rt2.counters.bad_sig, 3);
+
         // 3) P1-8: 64-bit seen-window accepts reordered seq 10 then seq 9, rejects duplicate seq 9.
         let mut win = BTreeMap::new();
         let key = (9u8, NodeId::new(1).unwrap(), 0u16);
@@ -1918,6 +1975,10 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
         assert_eq!(rt.registry_generation(), 2);
         assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(2));
+        // Enforce without any legacy-v2 node is on v3 from the first frame and stays there while alone.
+        assert_eq!(rt.active_epoch(), ActiveWireEpoch::V3);
+        assert_eq!(rt.tick_e3_negotiation(&LsaDb::new(10), 1), None);
+        assert_eq!(rt.active_epoch(), ActiveWireEpoch::V3);
 
         // 1) Identical generation=2 reload is an idempotent no-op.
         let r_noop = rt.reload_registry().unwrap();
@@ -1953,6 +2014,10 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert!(rt.reload_registry().is_err());
         assert_eq!(rt.registry_reloads_invalid, 1);
         assert_eq!(rt.registry_generation(), 3);
+
+        // 7) With a legacy-v2 node in the registry the epoch is negotiated, starting on v2.
+        write_reg(4, "legacy-v2");
+        assert_eq!(IdentityRuntime::load_from_config(&cfg).unwrap().active_epoch(), ActiveWireEpoch::V2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
