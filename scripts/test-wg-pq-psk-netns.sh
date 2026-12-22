@@ -40,6 +40,13 @@ VEERD_FI_BIN="${VEERD_FI_BIN:-./target-fi/ci-fast/veerd}"
 VEERCTL_BIN="${VEERCTL_BIN:-./target/ci-fast/veerctl}"
 AB_PROBE_BIN="${AB_PROBE_BIN:-./target/ci-fast/veer-ab-probe}"
 PQ_TEST_REAL_120S="${PQ_TEST_REAL_120S:-0}"
+# CI runs the two halves on separate runners. PQ-1..PQ-7 build on each other's kernel state and must stay
+# together; PQ-8 re-creates both interfaces, so PQ-8 and PQ-9 can start from a fresh lab.
+PQ_GROUP="${PQ_GROUP:-all}"
+case "$PQ_GROUP" in
+  all | 1-7 | 8-9) ;;
+  *) echo "ERROR: PQ_GROUP must be all, 1-7 or 8-9, got '${PQ_GROUP}'" >&2; exit 1 ;;
+esac
 
 for b in "$VEERD_BIN" "$VEERD_FI_BIN" "$VEERCTL_BIN" "$AB_PROBE_BIN"; do
   if [[ ! -x "$b" ]]; then
@@ -495,6 +502,7 @@ start_pair() {
   wait_metrics_ready 19482 10
 }
 
+if [[ "$PQ_GROUP" != "8-9" ]]; then
 # ==============================================================================
 # Scenario (1): 10 steady rotations (0 loss) + PQ pair-MAC + doctor #17 + re-handshake
 # ==============================================================================
@@ -569,7 +577,9 @@ echo "  PASS [PQ-3]: dropped M4 recovered via cached M4 replay with 0 loss & 0 b
 # Scenario (4): M3 drop (netfilter drops M3 -> ladder rung `prev`, 0 loss)
 # ==============================================================================
 echo "=== [PQ-4] M3 drop (anti-deadlock ladder rung prev, 0 loss) ==="
-start_pair "rotate_interval_s=6,commit_deadline_s=3,ladder_prev_s=11,ladder_zero_s=35" "bypass_m1_ratelimit"
+# Exactly one forced rotation may fall between the baseline and the `prev` rung (11 s after the commit).
+# With a 6 s interval, a first rotation delayed by one lost M1 let a second one in and changed the PSK.
+start_pair "rotate_interval_s=8,commit_deadline_s=2,ladder_prev_s=11,ladder_zero_s=35" "bypass_m1_ratelimit"
 wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
 psk_s4_r1="$(wait_psk_equal)"
@@ -739,6 +749,9 @@ psk_s7_n2_after="$(nl_psk_tag "$NS2" wg0)"
 }
 echo "  PASS [PQ-7]: --rollback preserved kernel PSKs byte-for-byte (${psk_s7_n1_after})"
 
+fi # PQ_GROUP 1-7
+
+if [[ "$PQ_GROUP" != "1-7" ]]; then
 # ==============================================================================
 # Scenario (8): Production non-fault-inject VEERD_BIN (+ real 120 s rekey when PQ_TEST_REAL_120S=1)
 # ==============================================================================
@@ -946,6 +959,8 @@ ext_pq9="$(prom_val 19482 'te_wg_pq_rotations_total{result="external_writer"}')"
 [[ "$ext_pq9" == "0" ]] || { echo "FAIL [PQ-9]: external_writer=${ext_pq9}" >&2; exit 1; }
 echo "  PASS [PQ-9]: two-transport PQ survived primary blackhole split & live wg0 re-creation with 0 bad_sig, tx2 UP, and full recovery (${psk_pq9_wg0})"
 
+fi # PQ_GROUP 8-9
+
 # ==============================================================================
 # Root-netns zero-contamination verification
 # ==============================================================================
@@ -957,4 +972,4 @@ if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"; then
   echo "FAIL: host root netns state changed during PQ T2 suite!" >&2
   exit 1
 fi
-echo "PASS: all Gate W2 T2 PQ scenarios (PQ-1..PQ-9) + root-netns zero-contamination passed on $(uname -r)."
+echo "PASS: all Gate W2 T2 PQ scenarios (group=${PQ_GROUP}, of PQ-1..PQ-9) + root-netns zero-contamination passed on $(uname -r)."

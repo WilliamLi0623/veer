@@ -108,7 +108,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Saved by kernel-t2.yml (t2-hosted-latest, functional) on main.
+          # Saved by kernel-t2.yml (t2-hosted-latest, functional-core) on main.
           shared-key: host-ci-fast
           cache-all-crates: true
           save-if: false
@@ -519,7 +519,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Saved by kernel-t2.yml (t2-hosted-latest, functional) on main.
+          # Saved by kernel-t2.yml (t2-hosted-latest, functional-core) on main.
           shared-key: host-ci-fast
           cache-all-crates: true
           save-if: false
