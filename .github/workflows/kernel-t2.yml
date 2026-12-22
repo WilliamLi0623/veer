@@ -48,7 +48,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional, pq, ab-smoke, ab-restore]
+        # `functional` and `pq` are split in two because the slowest shard sets the length of the run.
+        suite: [functional-core, functional-failover, pq-1-7, pq-8-9, ab-smoke, ab-restore]
     steps:
       - uses: actions/checkout@v4
 
@@ -59,18 +60,17 @@ jobs:
           # Shared by every ci-fast host build (T1, T2, clock harness); only this shard saves it.
           shared-key: host-ci-fast
           cache-all-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'functional' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'functional-core' }}
 
       - name: Install networking test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping nftables wireguard-tools ethtool babeld
+          bash ./scripts/ci/apt-install.sh iproute2 iputils-ping nftables wireguard-tools ethtool babeld
 
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
-        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (matrix.suite == 'functional' || matrix.suite == 'pq') && '--fault-inject' || '' }}
+        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-')) && '--fault-inject' || '' }}
 
       - name: Run real-kernel integration & 6 fault-injection tests (Hosted Latest)
-        if: matrix.suite == 'functional'
+        if: matrix.suite == 'functional-core'
         run: |
           set -euo pipefail
           echo "=== Kernel: $(uname -r) ==="
@@ -110,6 +110,13 @@ jobs:
           echo "=== [T2-8] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
+          echo "=== [T2-11] Recovery: re-created interface, clock set back, black-holed primary (RC-1..RC-3) ==="
+          sudo VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
+
+      - name: Run mixed-transport relay & S-BFD failover tests (Hosted Latest)
+        if: matrix.suite == 'functional-failover'
+        run: |
+          set -euo pipefail
           echo "=== [T2-10] 3-node relay path mixing IPv4 and IPv6 segments (F13) ==="
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-mixed-transport-relay-netns.sh
 
@@ -119,15 +126,14 @@ jobs:
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
                bash ./scripts/test-sbfd-bidir-cut-netns.sh
 
-          echo "=== [T2-11] Recovery: re-created interface, clock set back, black-holed primary (RC-1..RC-3) ==="
-          sudo VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
-
       - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
-        if: matrix.suite == 'pq'
+        if: startsWith(matrix.suite, 'pq-')
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           set -euo pipefail
           echo "=== [T2-12] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
-          sudo PQ_TEST_REAL_120S=1 \
+          sudo PQ_GROUP="${SUITE#pq-}" PQ_TEST_REAL_120S=1 \
                VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
@@ -203,8 +209,7 @@ jobs:
 
       - name: Install networking test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 nftables musl-tools
+          bash ./scripts/ci/apt-install.sh iproute2 nftables musl-tools
 
       - name: Build static musl veerd and veerctl
         run: |
@@ -236,7 +241,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional, pq, scale]
+        suite: [functional-core, functional-failover, pq-1-7, pq-8-9, scale]
     steps:
       - uses: actions/checkout@v4
 
@@ -250,8 +255,7 @@ jobs:
 
       - name: Install virtme-ng, QEMU, and networking test tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash ./scripts/ci/apt-install.sh \
             virtme-ng virtiofsd qemu-system-x86 kmod zstd cpio \
             iproute2 iputils-ping nftables wireguard-tools
 
@@ -322,7 +326,7 @@ jobs:
           ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
 
       - name: Build veerd, veerctl (and fault-inject veerd)
-        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (matrix.suite == 'functional' || matrix.suite == 'pq') && '--fault-inject' || '' }}
+        run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-')) && '--fault-inject' || '' }}
 
       - name: Boot Linux 6.12 LTS in virtme-ng and run T2 suite
         env:
@@ -364,7 +368,7 @@ jobs:
           PY
 
           case "${1:?suite required}" in
-          functional)
+          functional-core)
             echo "=== [6.12 T2-1] 3-node asymmetric SRv6 uSID demo ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./demo/run.sh
 
@@ -386,6 +390,10 @@ jobs:
             echo "=== [6.12 T2-6] End-to-end dual-stack IPv4+IPv6 WireGuard multi-transport veerd test ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-multi-transport-netns.sh
 
+            echo "=== [6.12 T2-10] Recovery: re-created interface, clock set back, black-holed primary ==="
+            VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
+            ;;
+          functional-failover)
             echo "=== [6.12 T2-9] 3-node relay path mixing IPv4 and IPv6 segments (F13) ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-mixed-transport-relay-netns.sh
 
@@ -394,13 +402,10 @@ jobs:
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
-
-            echo "=== [6.12 T2-10] Recovery: re-created interface, clock set back, black-holed primary ==="
-            VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" bash ./scripts/test-recovery-netns.sh
             ;;
-          pq)
+          pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
-            PQ_TEST_REAL_120S=1 \
+            PQ_GROUP="${1#pq-}" PQ_TEST_REAL_120S=1 \
               VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
