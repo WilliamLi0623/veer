@@ -160,8 +160,9 @@ jobs:
           target/x86_64-unknown-linux-musl/release/veerd --version
           target/x86_64-unknown-linux-musl/release/veerctl --version
           target/x86_64-unknown-linux-musl/release/veerctl verify-k1 --self-test
-          # Gate W5 P2-21: enforce release-profile N=1000 Flex (<= 50 ms) and Ed25519 verify CPU (<= 2%) assertions.
+          # Gate W5 P2-21 + W5 #7: enforce release-profile N=1000 Flex (<= 50 ms), adversarial ring/grid repair (<= 50 ms), and Ed25519 verify CPU (<= 2%).
           cargo test --release --locked -p veer-cspf spt_dag_n1000 -- --nocapture
+          cargo test --release --locked -p veer-cspf spt_dag_adversarial_ring_grid_repair_latency -- --nocapture
           cargo test --release --locked -p veerd identity_verify_100_per_sec_cpu_budget -- --nocapture
 
       - name: Upload x86_64 release-bloat per-crate size report

@@ -2,6 +2,7 @@
 use crate::dataplane_sync::peer_nexthop_id;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use veer_common::{
     encode_edge_attr_with_key, encode_flex_algo_with_key, AgentConfig, EdgeAttrEntry,
@@ -55,8 +56,8 @@ pub(crate) struct PlrHoldState {
     pub(crate) failed_nh: NodeId,
     pub(crate) entered_mono_s: u64,
     pub(crate) hold_s: u64,
-    /// Pre-failure frozen table & repairs snapshot so hold period actually uses TI-LFA (Opus P0-3, H6-X5 Arc).
-    pub(crate) frozen_table: Arc<FlexAlgoTable>,
+    /// Pre-failure frozen table & repairs snapshot so hold period actually uses TI-LFA (Opus P0-3, W5 #7 Rc).
+    pub(crate) frozen_table: Rc<FlexAlgoTable>,
     pub(crate) frozen_repairs: BTreeMap<(NodeId, NodeId), TiLfaRepair>,
 }
 
@@ -112,7 +113,7 @@ pub(crate) struct FlexAlgoRuntime {
     pub(crate) attr_limiter: veer_common::OriginationLimiter,
     pub(crate) attr_orig_refresh: u64,
     pub(crate) attr_orig_quant: u64,
-    pub(crate) tables: BTreeMap<u8, Arc<FlexAlgoTable>>,
+    pub(crate) tables: BTreeMap<u8, Rc<FlexAlgoTable>>,
     pub(crate) repairs: BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
     pub(crate) plr_holds: BTreeMap<(u8, NodeId), PlrHoldState>,
     memo: BTreeMap<u8, FlexMemoEntry>,
@@ -374,7 +375,7 @@ impl FlexAlgoRuntime {
                     failed_nh,
                     entered_mono_s: mono_s,
                     hold_s: fa.plr_hold_s,
-                    frozen_table: Arc::clone(table),
+                    frozen_table: Rc::clone(table),
                     frozen_repairs,
                 });
             }
@@ -864,7 +865,7 @@ impl FlexAlgoRuntime {
             if let Some(plan) = plan_opt {
                 plans.push(plan);
             }
-            self.tables.insert(fa.algo, Arc::new(table));
+            self.tables.insert(fa.algo, Rc::new(table));
         }
 
         (plans, snaps)
