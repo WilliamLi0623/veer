@@ -6,6 +6,8 @@
 # Safe to run on Linux 6.12+/7.0+: all netns are temporary (srv6-lab-fa1..fa6) and cleaned up on EXIT.
 
 set -euo pipefail
+# Pipe `ip ... show` into `grep PATTERN >/dev/null`, not `grep -q`: -q exits on the first match, and if `ip`
+# is still writing it dies of SIGPIPE, which pipefail + errexit turn into a random exit 141.
 
 AGENT_BIN="${AGENT_BIN:-./target/x86_64-unknown-linux-musl/release/veerd}"
 WORK_DIR="$(mktemp -d /tmp/veer-flex-tilfa.XXXXXX)"
@@ -181,7 +183,7 @@ fi
 echo "PASS: converged to 5 participants with precomputed TI-LFA repairs"
 
 echo "[2/5] Verifying ip -6 rule and RTN_UNREACHABLE drop for non-participating node 6..."
-ip -n srv6-lab-fa1 -6 rule show | grep -q "1601"
+ip -n srv6-lab-fa1 -6 rule show | grep "1601" >/dev/null
 if ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd7e:7e80:6::1 >/dev/null 2>&1; then
   echo "FAIL: traffic to non-participating node 6 leaked!" >&2
   exit 1
