@@ -29,8 +29,8 @@ const FLEX_ADVERT_REFRESH_S: u64 = 15;
 const EDGE_ATTR_REFRESH_S: u64 = 30;
 const EXTRA_TILFA_HEADROOM_B: u32 = 64; // Matches Linux seg6 encap.red single-SID headroom
 
-/// Carrier encoder shared by the repair counts and Step B: returns the neighbor to steer to
-/// and the carrier, `None` when a plain route suffices. Step A does not use it.
+/// Carrier encoder shared by the repair counts and the PLR routes: returns the neighbor to steer
+/// to and the carrier, `None` when a plain route suffices.
 fn encode_protected_repair(
     fa: &FlexAlgoDef,
     service_func: u16,
@@ -1025,6 +1025,35 @@ fn active_tx_route_endpoint(
     (adj.iface.clone(), adj.remote_addr6, adj.configured_mtu)
 }
 
+/// The seg6 `encap.red` route that carries a TI-LFA repair, MTU-compensated for the carrier.
+fn repair_encap_route(
+    fa: &FlexAlgoDef,
+    (dst, prefix_len): (Ipv6Addr, u8),
+    (oif, gateway): (String, Option<Ipv6Addr>),
+    link_mtu: u16,
+    rep: &TiLfaRepair,
+    carrier: Ipv6Addr,
+) -> DesiredV6Route {
+    let mtu = u32::from(link_mtu).saturating_sub(rep.extra_overhead_bytes as u32)
+        + EXTRA_TILFA_HEADROOM_B;
+    DesiredV6Route {
+        table_id: fa.table_id,
+        dst,
+        prefix_len,
+        proto: fa.route_proto,
+        action: RouteActionV6::Unicast,
+        oif_name: Some(oif),
+        gateway,
+        mtu: Some(mtu),
+        metric: Some(256),
+        nexthop_id: None,
+        encap: EncapSpecV6::Seg6 {
+            reduced: true,
+            segs: vec![carrier],
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flex_plan(
     cfg: &AgentConfig,
@@ -1134,6 +1163,9 @@ fn build_flex_plan(
         });
 
         let held_set: BTreeSet<NodeId> = active_holds.iter().map(|h| h.failed_nh).collect();
+        // Held neighbors that got a Step A route, and their native-locator carrier routes.
+        let mut step_a_done = BTreeSet::new();
+        let mut native_carrier_routes = Vec::new();
 
         // Step A (strictly first): rewrite held failed_nh /48 inside fa.table_id ONLY (never main / proto 4!).
         for hold in active_holds {
@@ -1145,8 +1177,9 @@ fn build_flex_plan(
             let Some(rep) = rep else { continue };
             let Some(r_nh) = rep.first_hop else { continue };
             let Some(adj) = adj_map.get(&r_nh) else { continue };
-            let (act_iface, act_gw, _) = active_tx_route_endpoint(adj, active_outbound);
+            let (act_iface, act_gw, act_mtu) = active_tx_route_endpoint(adj, active_outbound);
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, failed_nh)?;
+            step_a_done.insert(failed_nh);
             plr_first_hop_routes.push(DesiredV6Route {
                 table_id: fa.table_id,
                 dst: dst48,
@@ -1160,12 +1193,53 @@ fn build_flex_plan(
                 nexthop_id: None,
                 encap: EncapSpecV6::None,
             });
+
+            // The /48 also matches SID-addressed traffic, so it stays plain (a second encap would
+            // be dropped at the egress). The carrier goes on <locator>::/64, which no SID matches.
+            // Not in VRF mode: its tail SID decapsulates into the VRF, not the local table.
+            if fa.flex_vrf_table.is_some() || rep.status != RepairStatus::Protected {
+                continue;
+            }
+            // seg6 routes the new outer DA on our own table and ignores the route's nexthop, so
+            // the first segment must be a node whose route here does not cross a held neighbor. A
+            // stripped local AdjSid gives no such guarantee.
+            let first_node = match rep.segments.first() {
+                Some(&RepairSegment::NodeSid(n)) => n,
+                Some(&RepairSegment::AdjSid(u, _)) if u != me => u,
+                _ => continue,
+            };
+            let via_held = plan_table
+                .ecmp_next_hops(me, first_node)
+                .first()
+                .is_some_and(|h| held_set.contains(h));
+            if held_set.contains(&first_node) || via_held {
+                continue;
+            }
+            if let Ok((_, Some(carrier))) = encode_protected_repair(
+                fa,
+                cfg.service_func,
+                me,
+                r_nh,
+                failed_nh,
+                rep,
+                ua_table,
+            ) {
+                native_carrier_routes.push(repair_encap_route(
+                    fa,
+                    (dst48, 64),
+                    (cfg.sr_dev.clone(), None),
+                    act_mtu,
+                    rep,
+                    carrier,
+                ));
+            }
         }
 
         // Step B (strictly second): install destination /48 routes (PLR repair or steady-state).
-        // Skip dst already programmed by Step A so Step A is never overwritten (Opus P0-3).
+        // Skip dst already programmed by Step A so Step A is never overwritten (Opus P0-3). A held
+        // neighbor without a Step A route (e.g. ECMP tie with a detour) is handled here.
         for &dst in &plan_table.participants {
-            if dst == me || held_set.contains(&dst) {
+            if dst == me || step_a_done.contains(&dst) {
                 continue;
             }
             let Some(&primary_nh) = plan_table.ecmp_next_hops(me, dst).first() else {
@@ -1173,11 +1247,14 @@ fn build_flex_plan(
             };
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, dst)?;
             if held_set.contains(&primary_nh) {
+                // A repair for another held node may cross a held dst's own dead link, so a
+                // held dst only takes the converged fallback below.
                 let rep = active_holds
                     .iter()
                     .find(|h| h.failed_nh == primary_nh)
                     .and_then(|h| h.frozen_repairs.get(&(primary_nh, dst)))
-                    .or_else(|| repairs.get(&(fa.algo, primary_nh, dst)));
+                    .or_else(|| repairs.get(&(fa.algo, primary_nh, dst)))
+                    .filter(|_| !held_set.contains(&dst));
                 if let Some(rep) = rep {
                     if let Some(r_nh) = rep.first_hop {
                         if let Some(adj) = adj_map.get(&r_nh) {
@@ -1268,36 +1345,21 @@ fn build_flex_plan(
                                             }
                                             continue;
                                         };
-                                        let base = steer_mtu as u32;
-                                        let compensated =
-                                            base.saturating_sub(rep.extra_overhead_bytes as u32)
-                                                + EXTRA_TILFA_HEADROOM_B;
                                         let uses_local_adj = steer_nh != r_nh
                                             || matches!(rep.segments.first(), Some(RepairSegment::AdjSid(u, _)) if *u == me);
-                                        dest_routes.push(DesiredV6Route {
-                                            table_id: fa.table_id,
-                                            dst: dst48,
-                                            prefix_len: plen,
-                                            proto: fa.route_proto,
-                                            action: RouteActionV6::Unicast,
-                                            oif_name: Some(if uses_local_adj {
-                                                steer_iface
-                                            } else {
-                                                cfg.sr_dev.clone()
-                                            }),
-                                            gateway: if uses_local_adj {
-                                                steer_gw
-                                            } else {
-                                                None
-                                            },
-                                            mtu: Some(compensated),
-                                            metric: Some(256),
-                                            nexthop_id: None,
-                                            encap: EncapSpecV6::Seg6 {
-                                                reduced: true,
-                                                segs: vec![carrier],
-                                            },
-                                        });
+                                        let via = if uses_local_adj {
+                                            (steer_iface, steer_gw)
+                                        } else {
+                                            (cfg.sr_dev.clone(), None)
+                                        };
+                                        dest_routes.push(repair_encap_route(
+                                            fa,
+                                            (dst48, plen),
+                                            via,
+                                            steer_mtu,
+                                            rep,
+                                            carrier,
+                                        ));
                                         continue;
                                     }
                                 }
@@ -1395,6 +1457,8 @@ fn build_flex_plan(
                 }
             }
         }
+        // Encap routes follow every plain route, and a failure here never blocks the others.
+        dest_routes.append(&mut native_carrier_routes);
     }
 
     Ok(FlexDataplanePlan {
@@ -1817,6 +1881,258 @@ mod tests {
             plans[0].plr_first_hop_routes[0].dst,
             "fd7e:7e80:2::".parse::<std::net::Ipv6Addr>().unwrap()
         );
+        assert_eq!(plans[0].plr_first_hop_routes[0].encap, EncapSpecV6::None);
+    }
+
+    /// The netns lab graph seen from node 1: (a, b, delay_us), symmetric.
+    const LAB_LINKS: &[(u16, u16, i32)] = &[
+        (1, 2, 2_000),
+        (1, 3, 2_000),
+        (2, 3, 40_000),
+        (2, 4, 2_000),
+        (3, 5, 15_000),
+        (4, 5, 15_000),
+    ];
+
+    struct Plr {
+        cfg: AgentConfig,
+        rt: FlexAlgoRuntime,
+        obs: BTreeMap<EdgeKey, DirectedObservation>,
+        rtts: BTreeMap<EdgeKey, i64>,
+        down: BTreeSet<NodeId>,
+    }
+
+    impl Plr {
+        fn new(fad: FlexAlgoDef, links: &[(u16, u16, i32)]) -> Self {
+            let n = |v| NodeId::new(v).unwrap();
+            let cfg = mk_cfg(vec![fad.clone()]);
+            let mut rt = FlexAlgoRuntime::new(&cfg);
+            let mut attrs: BTreeMap<NodeId, Vec<(NodeId, i32)>> = BTreeMap::new();
+            let mut obs = BTreeMap::new();
+            let mut rtts = BTreeMap::new();
+            for &(a, b, d) in links {
+                for (x, y) in [(n(a), n(b)), (n(b), n(a))] {
+                    obs.insert(EdgeKey::new(x, y), mk_obs(0.0));
+                    rtts.insert(EdgeKey::new(x, y), i64::from(d) * 2_000);
+                    if x == n(1) {
+                        rt.quantizer.update(y, d);
+                    } else {
+                        attrs.entry(x).or_default().push((y, d));
+                    }
+                }
+            }
+            for (origin, edges) in attrs {
+                rt.adverts.accept(
+                    origin,
+                    fad.algo,
+                    1,
+                    1,
+                    FlexAlgoAdvert {
+                        origin,
+                        algo: fad.algo,
+                        participating: true,
+                        priority: 128,
+                        fad_digest: fad.digest(),
+                    },
+                    0,
+                );
+                for (peer_id, d) in edges {
+                    rt.edge_attrs.accept(
+                        origin,
+                        peer_id,
+                        1,
+                        1,
+                        EdgeAttrEntry {
+                            peer_id,
+                            attr_gen16: 1,
+                            affinity_bits: 0,
+                            quantized_delay_us: d,
+                            srlg_ids: Vec::new(),
+                        },
+                        0,
+                    );
+                }
+            }
+            Self { cfg, rt, obs, rtts, down: BTreeSet::new() }
+        }
+
+        fn plan(&mut self, mono_s: u64) -> Arc<FlexDataplanePlan> {
+            let lsa_db = LsaDb::new(10);
+            let (mut plans, _) = self.rt.recompute_and_plan(
+                &self.cfg,
+                &lsa_db,
+                &self.obs,
+                &self.rtts,
+                &self.down,
+                &BTreeMap::new(),
+                mono_s,
+            );
+            plans.remove(0)
+        }
+
+        /// Converge, lose the adjacency to `peer`, and return the in-hold plan.
+        fn fail(&mut self, peer: u16) -> Arc<FlexDataplanePlan> {
+            let peer = NodeId::new(peer).unwrap();
+            self.plan(1);
+            self.rt.on_neighbor_down(&self.cfg, peer, 2);
+            self.down.insert(peer);
+            self.plan(2)
+        }
+
+        /// Plan `fa` from a hand-built hold on node 2 whose `(2, 2)` repair uses `segments`.
+        fn plan_with_repair(
+            &mut self,
+            fa: &FlexAlgoDef,
+            segments: Vec<RepairSegment>,
+        ) -> FlexDataplanePlan {
+            let n = |v| NodeId::new(v).unwrap();
+            self.plan(1);
+            let table = Rc::clone(&self.rt.tables[&fa.algo]);
+            let mut rep = mk_protected(segments);
+            rep.dst = n(2);
+            rep.first_hop = Some(n(3));
+            let hold = PlrHoldState {
+                failed_nh: n(2),
+                entered_mono_s: 2,
+                hold_s: 3,
+                frozen_table: Rc::clone(&table),
+                frozen_repairs: BTreeMap::from([((n(2), n(2)), rep)]),
+            };
+            let adj_map = self.cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect();
+            build_flex_plan(
+                &self.cfg,
+                fa,
+                &table,
+                &BTreeMap::new(),
+                &[&hold],
+                &adj_map,
+                &BTreeMap::new(),
+                Some(&UaTable::default()),
+            )
+            .unwrap()
+        }
+    }
+
+    fn route<'a>(routes: &'a [DesiredV6Route], dst: &str, len: u8) -> Option<&'a DesiredV6Route> {
+        let dst: std::net::Ipv6Addr = dst.parse().unwrap();
+        routes.iter().find(|r| r.dst == dst && r.prefix_len == len)
+    }
+
+    fn assert_plain_48_only(plan: &FlexDataplanePlan) {
+        let r48 = route(&plan.plr_first_hop_routes, "fd7e:7e80:2::", 48).expect("plain /48");
+        assert_eq!(r48.encap, EncapSpecV6::None);
+        assert!(route(&plan.plr_first_hop_routes, "fd7e:7e80:2::", 64).is_none());
+        assert!(route(&plan.dest_routes, "fd7e:7e80:2::", 64).is_none());
+    }
+
+    #[test]
+    fn plr_step_a_protected_repair_adds_native_locator_carrier() {
+        let mut t = Plr::new(mk_fad(), LAB_LINKS);
+        let plan = t.fail(2);
+        // SID-addressed traffic keeps the plain /48 (no double encap).
+        assert_eq!(plan.plr_first_hop_routes.len(), 1);
+        let r48 = &plan.plr_first_hop_routes[0];
+        assert_eq!((r48.prefix_len, &r48.encap), (48, &EncapSpecV6::None));
+        assert_eq!(r48.oif_name.as_deref(), Some("veth-n3"));
+        assert!(route(&plan.dest_routes, "fd7e:7e80:2::", 48).is_none());
+        // Native locator traffic gets the carrier, in the encap (Step B) phase.
+        let r64 = route(&plan.dest_routes, "fd7e:7e80:2::", 64).expect("native /64 carrier");
+        assert_eq!(
+            r64.encap,
+            EncapSpecV6::Seg6 {
+                reduced: true,
+                segs: vec!["fd7e:7e80:5:2:d010::".parse().unwrap()],
+            }
+        );
+        assert_eq!(r64.oif_name.as_deref(), Some(t.cfg.sr_dev.as_str()));
+        assert_eq!(r64.gateway, None);
+        assert_eq!(r64.mtu, Some(1500 - 40 + 64));
+        assert_eq!((r64.table_id, r64.proto, r64.metric), (1601, 201, Some(256)));
+    }
+
+    #[test]
+    fn plr_hold_expiry_withdraws_native_carrier() {
+        let mut t = Plr::new(mk_fad(), LAB_LINKS);
+        let held = t.fail(2);
+        let existing: BTreeMap<RouteKeyV6, ObservedV6Route> = held
+            .plr_first_hop_routes
+            .iter()
+            .chain(held.dest_routes.iter())
+            .map(|r| {
+                let key = RouteKeyV6 { table_id: r.table_id, dst: r.dst, prefix_len: r.prefix_len };
+                let obs = ObservedV6Route {
+                    key: key.clone(),
+                    proto: r.proto,
+                    rtm_type: 1,
+                    scope: 0,
+                    oif_index: 0,
+                    gateway: None,
+                    mtu: None,
+                    metric: None,
+                    nexthop_id: None,
+                    encap_type: None,
+                    seg6_mode: None,
+                    seg6_segs: Vec::new(),
+                    seg6_local: None,
+                };
+                (key, obs)
+            })
+            .collect();
+        let after = t.plan(10);
+        let stale = compute_stale_v6_keys(&after, &existing);
+        let dst: std::net::Ipv6Addr = "fd7e:7e80:2::".parse().unwrap();
+        assert!(stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 64));
+        assert!(!stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 48));
+    }
+
+    #[test]
+    fn plr_native_carrier_not_emitted_in_vrf_mode() {
+        let mut fad = mk_fad();
+        fad.flex_vrf_table = Some(100);
+        assert_plain_48_only(&Plr::new(fad, LAB_LINKS).fail(2));
+    }
+
+    #[test]
+    fn plr_native_carrier_requires_encodable_repair() {
+        let n = |v| NodeId::new(v).unwrap();
+        let mut fa = mk_fad();
+        let segments = vec![RepairSegment::NodeSid(n(5)), RepairSegment::AdjSid(n(5), n(4))];
+        let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&fa, segments.clone());
+        assert!(route(&plan.dest_routes, "fd7e:7e80:2::", 64).is_some());
+        // Local-index uA with an empty table: the AdjSid cannot be encoded.
+        fa.ua_alloc = Some(UaAlloc::LocalIndex);
+        assert_plain_48_only(&Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&fa, segments));
+    }
+
+    #[test]
+    fn plr_native_carrier_skipped_for_stripped_local_adj_sid() {
+        // The kernel re-routes the remaining carrier on our own table, not via the adjacency.
+        let n = |v| NodeId::new(v).unwrap();
+        let segments = vec![RepairSegment::AdjSid(n(1), n(3)), RepairSegment::NodeSid(n(5))];
+        let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&mk_fad(), segments);
+        assert_plain_48_only(&plan);
+    }
+
+    #[test]
+    fn plr_native_carrier_skipped_when_first_segment_routes_via_held_neighbor() {
+        // Node 1 reaches 4 through held node 2.
+        let n = |v| NodeId::new(v).unwrap();
+        for first in [4, 2] {
+            let segments = vec![RepairSegment::NodeSid(n(first)), RepairSegment::NodeSid(n(5))];
+            let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&mk_fad(), segments);
+            assert_plain_48_only(&plan);
+        }
+    }
+
+    #[test]
+    fn plr_ecmp_tie_failed_neighbor_keeps_a_route() {
+        // Direct 1-3 ties with 1-2-3, so no (3, 3) repair exists.
+        let mut t = Plr::new(mk_fad(), &[(1, 2, 5_000), (2, 3, 5_000), (1, 3, 10_000)]);
+        let plan = t.fail(3);
+        assert!(plan.plr_first_hop_routes.is_empty());
+        let r = route(&plan.dest_routes, "fd7e:7e80:3::", 48).expect("held neighbor keeps a route");
+        assert_eq!(r.oif_name.as_deref(), Some("veth-n2"));
+        assert_eq!(r.action, RouteActionV6::Unicast);
     }
 
     #[test]

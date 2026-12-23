@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # T2 real-kernel integration test for Wave 4 PR 10 Route C L2 E-Line (`docs/plans/v0.7.0.md` §2.4):
 # 7-node ring PE1(1)-PE2(7) direct + PE1(1)-P2-P3-P4-P5-P6-PE2(7) 6-hop backup with CE1/CE2:
-#   1. c = 1 port-mode E-Line (Color 30 S-BFD) + Flex-Algo 128 40 B VLAN 100 carrier + doctor #18
+#   1. c = 1 port-mode E-Line (Color 30 S-BFD) + Flex-Algo 128 40 B VLAN 100 carrier + doctor #18,
+#      hitless veerd restart, and TCX detach/reattach status on an AC
 #   2. In-program max_frame drop counter (`te_l2_pw_dropped_max_frame_total`)
 #   3. Hard direct cut -> parent S-BFD failover -> follower 2PC switches to c = 2 (6-hop, hdr_len=78)
 #      with measured failover outage <= S-BFD timeout + 1 tick
@@ -493,7 +494,7 @@ wait_ce_ping() {
     fi
     sleep 0.5
   done
-  echo "FAIL [L2-1]: CE1 -> CE2 ping ${dst} (${label}) failed after retries" >&2
+  echo "FAIL: CE1 -> CE2 ping ${dst} (${label}) failed after retries" >&2
   ip netns exec srv6-lab-l2-ce1 ping -c 3 -W 2 "$@" "$dst" >&2 || true
   http_get "http://127.0.0.1:19681/v1/l2" >&2 || true
   http_get "http://127.0.0.1:19687/v1/l2" >&2 || true
@@ -549,6 +550,37 @@ print(f"  PASS [L2-1b]: Apply-mode veerd restart hitless ({rx}/{tx} ICMP frames 
 PY
 wait_l2_up 19681 2 25
 wait_sbfd_armed 19681 25
+
+# 7c. TCX audit runs in the AC's netns: a detach on ac1 is reported and clears on reattach.
+echo "=== [L2-1c] Verifying TCX detach/reattach on PE1 ac1 is reflected in /v1/l2 ==="
+wait_l2_state() {
+  local port="$1" state="$2" reason="$3" timeout_s="$4" out=""
+  local deadline=$((SECONDS + timeout_s))
+  while (( SECONDS < deadline )); do
+    out="$(http_get "http://127.0.0.1:${port}/v1/l2" 2>/dev/null)" || out=""
+    if python3 - "$out" "$state" "$reason" <<'PY' 2>/dev/null
+import json, sys
+svcs = json.loads(sys.argv[1])["services"]
+ok = len(svcs) == 2 and all(s["state"] == sys.argv[2] and s["reason"] == sys.argv[3] for s in svcs)
+sys.exit(0 if ok else 1)
+PY
+    then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "FAIL [L2-1c]: port ${port} services did not reach ${state}/${reason}: ${out}" >&2
+  nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net show >&2 || true
+  tail -n 30 "${WORK_DIR}/n1-restart.log" >&2 || true
+  return 1
+}
+nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net detach tcx_ingress dev ac1
+wait_l2_state 19681 degraded tcx_detached 30
+nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net attach tcx_ingress \
+  pinned "${PIN1}/progs/te_l2_pw_encap" dev ac1
+wait_l2_state 19681 up active 30
+wait_ce_ping 198.51.100.2 "after TCX reattach"
+echo "  PASS [L2-1c]: tcx_detached reported on detach and cleared on reattach"
 
 # 8. Test max_frame drop counter (`te_l2_pw_dropped_max_frame_total`)
 echo "=== [L2-2] Verifying in-program max_frame drop counter ==="

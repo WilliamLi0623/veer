@@ -472,6 +472,25 @@ impl Default for L2ServiceRuntimeState {
     }
 }
 
+/// Unique ifindices of the configured ACs that currently resolve.
+fn ac_ifindices(cfg: &AgentConfig, resolve_ifindex: impl Fn(&str) -> Option<u32>) -> BTreeSet<u32> {
+    cfg.l2_services
+        .iter()
+        .filter_map(|svc| resolve_ifindex(&svc.ac_iface))
+        .collect()
+}
+
+/// Maps each ifindex to "has a TCX ingress program". A failed query is omitted (unknown).
+fn collect_tcx_attached(
+    ifindices: &BTreeSet<u32>,
+    query: impl Fn(u32) -> Result<Vec<u32>, String>,
+) -> BTreeMap<u32, bool> {
+    ifindices
+        .iter()
+        .filter_map(|&i| query(i).ok().map(|progs| (i, !progs.is_empty())))
+        .collect()
+}
+
 /// Stateful Route C L2 E-Line follower controller maintaining per-PW 2PC state, hitless restart
 /// hold (`P1-1`), stale-key pruning (`P1-2`), VLAN-only AC DROP sentinels (`P2-16`), compact
 /// cached `/v1/l2` status snapshots (`P2-2`), and constant-cardinality Prometheus counters.
@@ -481,6 +500,10 @@ pub(crate) struct L2Runtime {
     dx2_consecutive_fail_ticks: u8,
     services: Vec<L2ServiceRuntimeState>,
     vlan_drop_committed: BTreeMap<u32, TeL2PwV1>,
+    /// Last known TCX verdict per AC ifindex. Kept apart from `state`/`reason`, which a DROP,
+    /// freeze or verify failure overwrites.
+    tcx_attached: BTreeMap<u32, bool>,
+    tcx_query_failing: bool,
     installs_ok: u64,
     installs_verify_fail: u64,
     installs_reverted: u64,
@@ -526,6 +549,8 @@ impl L2Runtime {
             dx2_consecutive_fail_ticks: 0,
             services,
             vlan_drop_committed: BTreeMap::new(),
+            tcx_attached: BTreeMap::new(),
+            tcx_query_failing: false,
             installs_ok: 0,
             installs_verify_fail: 0,
             installs_reverted: 0,
@@ -566,6 +591,44 @@ impl L2Runtime {
     #[inline]
     pub(crate) fn set_dropped_max_frame_total(&mut self, total: u64) {
         self.dropped_max_frame_total = total;
+    }
+
+    /// Queries TCX ingress attachment for every configured AC from inside the target netns
+    /// (ifindices are netns-local). One short-lived thread per call; audit paths only.
+    pub(crate) fn query_ac_tcx(
+        &mut self,
+        cfg: &AgentConfig,
+        ns: &veer_common::NetnsHandle,
+        resolve_ifindex: impl Fn(&str) -> Option<u32>,
+    ) -> BTreeMap<u32, bool> {
+        let ifindices = ac_ifindices(cfg, resolve_ifindex);
+        if ifindices.is_empty() {
+            return BTreeMap::new();
+        }
+        let res = ns.run(move || {
+            Ok(collect_tcx_attached(&ifindices, veer_ebpf::query_tcx_ingress_progs))
+        });
+        self.record_tcx_query(res)
+    }
+
+    /// A failed netns query reads as unknown for every AC and warns once per failure streak.
+    fn record_tcx_query(
+        &mut self,
+        res: Result<BTreeMap<u32, bool>, String>,
+    ) -> BTreeMap<u32, bool> {
+        match res {
+            Ok(attached) => {
+                self.tcx_query_failing = false;
+                attached
+            }
+            Err(e) => {
+                if !self.tcx_query_failing {
+                    eprintln!("WARN L2 E-Line: TCX attach audit failed: {e}");
+                    self.tcx_query_failing = true;
+                }
+                BTreeMap::new()
+            }
+        }
     }
 
     /// Seeds `committed` from an already-populated pinned `te_l2_pw_map` at startup so `veerd`
@@ -704,9 +767,6 @@ impl L2Runtime {
         let sr_oif = resolve_ifindex(&cfg.sr_dev).unwrap_or(0);
         let mut any_status_changed = false;
 
-        // P2-3: Cache TCX ingress attachment check once per unique AC during periodic audits.
-        let mut tcx_cache: BTreeMap<u32, bool> = BTreeMap::new();
-
         for (idx, svc) in cfg.l2_services.iter().enumerate() {
             if let Some((f_eg, f_col)) = ctx.filter_parent {
                 if svc.egress != f_eg || svc.color != f_col {
@@ -733,14 +793,13 @@ impl L2Runtime {
                 pad: 0,
             };
 
-            let tcx_detached = if ctx.force_audit {
-                let attached = *tcx_cache
-                    .entry(ac_ifidx)
-                    .or_insert_with(|| ac_has_tcx(ac_ifidx).unwrap_or(true));
-                !attached
-            } else {
-                st.state == L2PwState::Degraded && st.reason == "tcx_detached"
-            };
+            // P2-3: only an audit refreshes the verdict, and an unknown result keeps it.
+            if ctx.force_audit {
+                if let Some(attached) = ac_has_tcx(ac_ifidx) {
+                    self.tcx_attached.insert(ac_ifidx, attached);
+                }
+            }
+            let tcx_detached = self.tcx_attached.get(&ac_ifidx) == Some(&false);
 
             let target: Result<(TeL2PwV1, u8, u16, u16), &'static str> = if sr_oif == 0 {
                 Err("sr_dev_missing")
@@ -929,6 +988,9 @@ impl L2Runtime {
         // P2-16 + P1-2: On full syncs (not parent-filtered fast paths), maintain fail-closed
         // `(ac, 0)` DROP sentinels on VLAN-only ACs and prune stale keys during audits.
         if ctx.filter_parent.is_none() {
+            // A recreated AC gets a new ifindex and starts as unknown.
+            let live_acs = ac_ifindices(cfg, &resolve_ifindex);
+            self.tcx_attached.retain(|ac, _| live_acs.contains(ac));
             let (expected, vlan_only_acs) = expected_keys_and_vlan_only_acs(cfg, &resolve_ifindex);
             self.vlan_drop_committed
                 .retain(|ac, _| vlan_only_acs.contains(ac));
@@ -1387,6 +1449,91 @@ remote_dx2_func = 0xF803
         assert_eq!(v_c2.max_frame, 1356);
         assert_eq!(Ipv6Addr::from(v_c2.segs[0]), "fd7e:7e00:2:3:4:5:6::".parse::<Ipv6Addr>().unwrap());
         assert_eq!(Ipv6Addr::from(v_c2.segs[1]), "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap());
+    }
+
+    /// Full (unfiltered) sync of `mk_l2_cfg` with a committed parent; returns `eline-a` state/reason.
+    fn tcx_sync(
+        rt: &mut L2Runtime,
+        map: &mut MockL2Map,
+        egress_ok: bool,
+        force_audit: bool,
+        tcx: Option<bool>,
+    ) -> (String, String) {
+        let cfg = mk_l2_cfg();
+        let committed = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
+        let flex_snaps = mk_flex_snap(false);
+        let flex_mtus = BTreeMap::new();
+        let ok_algos = BTreeSet::new();
+        let ctx = L2SyncCtx {
+            cfg: &cfg,
+            policies: &committed,
+            flex_snaps: &flex_snaps,
+            flex_min_mtu_by_algo: &flex_mtus,
+            flex_ok_algos: &ok_algos,
+            mc_enabled_now: false,
+            nf_frozen: false,
+            mono_s: 100,
+            filter_parent: None,
+            force_audit,
+        };
+        rt.sync_services(&ctx, |_| egress_ok, |_| false, |_, _| false, std_resolve, |_| tcx, Some(map));
+        let s = rt.compact_statuses();
+        (s[0].state.to_string(), s[0].reason.to_string())
+    }
+
+    fn st(state: &str, reason: &str) -> (String, String) {
+        (state.to_string(), reason.to_string())
+    }
+
+    #[test]
+    fn l2_tcx_unknown_keeps_previous_verdict() {
+        let mut rt = L2Runtime::new(&mk_l2_cfg(), ExecutionMode::Apply, true);
+        let mut map = MockL2Map::default();
+        let detached = st("degraded", "tcx_detached");
+        let up = st("up", "active");
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), up, "never queried");
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(false)), detached);
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), detached);
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(true)), up);
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), up);
+    }
+
+    #[test]
+    fn l2_tcx_detached_survives_down_transition() {
+        let mut rt = L2Runtime::new(&mk_l2_cfg(), ExecutionMode::Apply, true);
+        let mut map = MockL2Map::default();
+        let detached = st("degraded", "tcx_detached");
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(false)), detached);
+        assert_eq!(tcx_sync(&mut rt, &mut map, false, false, None), st("down", "egress_no_end_dx2"));
+        assert_eq!(tcx_sync(&mut rt, &mut map, true, false, None), detached);
+    }
+
+    #[test]
+    fn l2_tcx_collect_maps_presence_and_omits_errors() {
+        let got = collect_tcx_attached(&BTreeSet::from([10, 11, 12]), |i| match i {
+            10 => Ok(vec![7]),
+            11 => Ok(Vec::new()),
+            _ => Err("ENODEV".to_string()),
+        });
+        assert_eq!(got, BTreeMap::from([(10, true), (11, false)]));
+    }
+
+    #[test]
+    fn l2_tcx_ac_ifindices_dedups_and_omits_unresolved() {
+        // eline-a and eline-vlan share ac0.
+        let cfg = mk_l2_cfg();
+        assert_eq!(ac_ifindices(&cfg, std_resolve), BTreeSet::from([10, 11]));
+        let only_ac0 = ac_ifindices(&cfg, |n| if n == "ac1" { None } else { std_resolve(n) });
+        assert_eq!(only_ac0, BTreeSet::from([10]));
+    }
+
+    #[test]
+    fn l2_tcx_query_failure_is_unknown_and_latched() {
+        let mut rt = L2Runtime::new(&mk_l2_cfg(), ExecutionMode::Apply, true);
+        assert!(rt.record_tcx_query(Err("setns".to_string())).is_empty());
+        assert!(rt.tcx_query_failing);
+        assert_eq!(rt.record_tcx_query(Ok(BTreeMap::from([(10, false)]))).len(), 1);
+        assert!(!rt.tcx_query_failing);
     }
 
     #[test]
