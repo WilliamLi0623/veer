@@ -22,6 +22,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       ebpf: ${{ steps.filter.outputs.ebpf }}
+      pqk: ${{ steps.filter.outputs.pqk }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,9 +61,15 @@ jobs:
             else
               echo "ebpf=false" >> "$GITHUB_OUTPUT"
             fi
+            if echo "$changed" | grep -qE '^(crates/(veerd|veer-common)/src/pqk[^/]*\.rs$|\.github/workflows/ci\.yml$)'; then
+              echo "pqk=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "pqk=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "ebpf=true" >> "$GITHUB_OUTPUT"
+            echo "pqk=true" >> "$GITHUB_OUTPUT"
           fi
 
   rust-test:
@@ -89,12 +96,20 @@ jobs:
           cargo test --workspace --locked
           cargo test -p veer-dataplane --features fault-inject --locked
 
+      # About 3 minutes on one core (F = 2, H = 14, some 820 000 states).
+      - name: Run the deep tier of the veer-pqk/1 bounded model check
+        if: needs.changes.outputs.pqk == 'true'
+        run: cargo test -p veerd --bin veerd --locked pqk1_model_check_deep -- --ignored --nocapture
+
       - name: Run clippy & non-Linux target compile checks
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p veerd --features fault-inject --all-targets --locked -- -D warnings
           cargo check --workspace --locked --target x86_64-pc-windows-gnu
           cargo check --workspace --locked --target aarch64-apple-darwin
+          # Test code of veer-ebpf is split by target; the checks above do not compile it.
+          cargo check -p veer-ebpf --tests --locked --target x86_64-pc-windows-gnu
+          cargo check -p veer-ebpf --tests --locked --target aarch64-apple-darwin
 
   rust-clock-harness:
     name: Synthetic Clock & Gauge Harness
@@ -397,7 +412,8 @@ jobs:
         run: |
           make -C ebpf
           make -C ebpf experimental
-          for obj in te_tc_classifier.bpf.o te_l2_pw.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o; do
+          make -C ebpf test-objs
+          for obj in te_tc_classifier.bpf.o te_l2_pw.bpf.o te_end_bpf.bpf.o te_xdp_bench.bpf.o experimental/te_wg_obfs_proto.bpf.o test/te_l2_hwaccel_shim.bpf.o; do
             f="ebpf/${obj}"
             test -s "$f"
             info="$(file "$f")"
@@ -444,6 +460,7 @@ jobs:
           import re, pathlib, subprocess
 
           code = r"""
+          #include <stddef.h>
           #include <stdio.h>
           #include <linux/bpf.h>
           #include <linux/if_addr.h>
@@ -490,6 +507,11 @@ jobs:
               printf("BPF_LINK_CREATE=%d\n", BPF_LINK_CREATE);
               printf("BPF_PROG_TYPE_SCHED_CLS=%d\n", BPF_PROG_TYPE_SCHED_CLS);
               printf("BPF_TCX_INGRESS=%d\n", BPF_TCX_INGRESS);
+              printf("BPF_PROG_TEST_RUN=%d\n", BPF_PROG_TEST_RUN);
+              printf("SK_BUFF_SIZE=%d\n", (int)sizeof(struct __sk_buff));
+              printf("SK_BUFF_CB_OFFSET=%d\n", (int)offsetof(struct __sk_buff, cb));
+              printf("SK_BUFF_GSO_SEGS_OFFSET=%d\n", (int)offsetof(struct __sk_buff, gso_segs));
+              printf("SK_BUFF_GSO_SIZE_OFFSET=%d\n", (int)offsetof(struct __sk_buff, gso_size));
               return 0;
           }
           """
@@ -807,6 +829,19 @@ jobs:
           echo "VEERCTL_INIT_ALL_CHECKS_OK"
           echo "--- 7) Live MX-N4 veer/v3 mixed-epoch upgrade and v0.5 rejoin revert ---"
           sudo VEERD_BIN="$VEERD" VEERCTL_BIN="$VEERCTL" bash scripts/test-v3-epoch-netns.sh
+
+      - name: Run BPF_PROG_TEST_RUN cases for the production te_l2_pw.bpf.o
+        run: |
+          set -euo pipefail
+          make -C ebpf test-objs
+          BPFTOOL="$(ls /usr/lib/linux-tools-*/bpftool /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -n 1 || true)"
+          BPFTOOL="${BPFTOOL:-$(command -v bpftool)}"
+          "$BPFTOOL" version
+          mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpffs /sys/fs/bpf
+          trap 'sudo rm -rf /sys/fs/bpf/veer_ci_l2_*' EXIT
+          # The runner makes cargo build as the runner user and only execute the test binary as root.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env VEER_BPF_DIR=$PWD/ebpf BPFTOOL=$BPFTOOL" \
+            cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run -- --ignored --test-threads=1
 
   signature-guard:
     name: Commit Signature Guard

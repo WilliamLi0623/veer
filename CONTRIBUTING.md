@@ -52,6 +52,7 @@ Core repository constraints:
    ```sh
    cargo test --workspace
    ```
+   Changes to `crates/veerd/src/pqk.rs` should also run the deep tier of the `veer-pqk/1` bounded model check (about 3 minutes; CI also runs it when a `pqk*.rs` file changes): `cargo test -p veerd pqk1_model_check_deep -- --ignored --nocapture` ([docs/pq-wireguard.md](docs/pq-wireguard.md)).
 2. **Clippy (zero warnings):**
    ```sh
    cargo clippy --workspace --all-targets -- -D warnings
@@ -61,6 +62,12 @@ Core repository constraints:
    cargo build --release --target x86_64-unknown-linux-musl -p veerd -p veerctl
    cargo build --release --target aarch64-unknown-linux-musl -p veerd -p veerctl
    make -C ebpf   # on Linux host with clang
+   ```
+   Changes to `ebpf/te_l2_pw.bpf.c` or `crates/veer-ebpf` should also run the privileged `BPF_PROG_TEST_RUN` cases (Linux, root, bpffs, `bpftool`; set `BPFTOOL` if the one on `PATH` is a kernel-version wrapper). They load and pin under `/sys/fs/bpf/veer_ci_l2_*` only and attach nothing:
+   ```sh
+   make -C ebpf te_l2_pw.bpf.o test-objs
+   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env VEER_BPF_DIR=$PWD/ebpf" \
+     cargo test -p veer-ebpf --test l2_pw_test_run -- --ignored --test-threads=1
    ```
 4. **RCA evaluation** (when `crates/veerctl` or `eval/` changes):
    ```sh

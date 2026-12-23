@@ -283,7 +283,7 @@ jobs:
         run: |
           bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
-          make -C ebpf te_l2_pw.bpf.o
+          make -C ebpf te_l2_pw.bpf.o test-objs
 
       - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
@@ -353,6 +353,22 @@ jobs:
 
       - name: Build veerd, veerctl (and fault-inject veerd)
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-')) && '--fault-inject' || '' }}
+
+      - name: Build the te_l2_pw BPF_PROG_TEST_RUN test binary for the 6.12 guest
+        if: matrix.suite == 'l2-eline'
+        run: |
+          set -euo pipefail
+          cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run --no-run \
+            --message-format=json > /tmp/l2-test-build.json
+          exe="$(python3 - /tmp/l2-test-build.json <<'PY'
+          import json, sys
+          for line in open(sys.argv[1]):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "l2_pw_test_run" and m.get("executable"):
+                  print(m["executable"])
+          PY
+          )"
+          install -D -m 0755 "$exe" target/ci-fast/l2_pw_test_run
 
       - name: Boot Linux 6.12 LTS in virtme-ng and run T2 suite
         env:
@@ -436,6 +452,12 @@ jobs:
               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
               BPF_DIR="$PWD/ebpf" \
               bash ./scripts/test-l2-eline-netns.sh
+
+            echo "=== [6.12] BPF_PROG_TEST_RUN cases for the production te_l2_pw.bpf.o ==="
+            BPFTOOL="$(ls /usr/lib/linux-tools-*/bpftool /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -n 1 || true)"
+            BPFTOOL="${BPFTOOL:-$(command -v bpftool)}"
+            "$BPFTOOL" version
+            VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/l2_pw_test_run --ignored --test-threads=1
             ;;
           pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
