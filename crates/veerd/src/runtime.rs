@@ -16,7 +16,10 @@ use crate::dataplane_sync::{
     compile_policy_route, ensure_neighbor_locators, populate_multi_transport_desired_spec,
     reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot, StartupDesiredSpec,
 };
-use crate::flex_runtime::{apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot};
+use crate::flex_runtime::{
+    apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, RetainInputs,
+    FLEX_RESTART_GRACE_S,
+};
 use crate::identity_rt::IdentityRuntime;
 use crate::l2_runtime::{
     l2_empty_prune_authorized, register_dx2_in_startup_spec, rollback_l2_map_entries,
@@ -2436,8 +2439,7 @@ pub(crate) fn run_agent(
                             let purged = res.purged_nodes();
                             for nid in &purged {
                                 lsa_db.purge_origin(*nid);
-                                flex_rt.adverts.purge_origin(*nid);
-                                flex_rt.edge_attrs.purge_origin(*nid);
+                                flex_rt.purge_origin(*nid);
                                 edge_tx_db.purge_origin(*nid);
                                 wg_nat.purge_origin(*nid);
                                 pqk_rt.purge_peer(*nid);
@@ -3809,6 +3811,11 @@ pub(crate) fn run_agent(
                     if let Some(new_ep) = identity_rt.tick_e3_negotiation(&lsa_db, mono_s) {
                         eprintln!("WIRE_EPOCH_TRANSITION epoch={}", new_ep.as_str());
                     }
+                    // A peer lost (or never had) our state: decide before this tick builds frames.
+                    // StructureLsa and MetricLsa go too, for multi-hop paths through this node.
+                    if !cfg.flex_algos.is_empty() && flex_rt.begin_tick_reorigination(mono_s) {
+                        identity_rt.reoriginate_on_next_tick();
+                    }
                     if startup_ticks.is_multiple_of(10) {
                         let _ = lsa_db.evict_silent(now_ns);
                         let _ = edge_tx_db.evict_silent(now_ns);
@@ -4043,6 +4050,7 @@ pub(crate) fn run_agent(
                             pqk_rt.set_boot_epoch(boot_epoch);
                             identity_rt.on_local_boot_epoch_bump();
                             identity_rt.reoriginate_on_next_tick();
+                            flex_rt.request_reorigination(cfg.probe.node_id, boot_epoch);
                             for st in incoming.values_mut() { st.reset_filters(); }
                             if !pending_reset_nodes.contains(&cfg.probe.node_id) {
                                 pending_reset_nodes.push(cfg.probe.node_id);
@@ -5264,7 +5272,26 @@ pub(crate) fn run_agent(
                             ua_table_opt.as_ref(),
                         );
                         if allow_writes && !nf_frozen && !flex_plans.is_empty() {
-                            let (errs, ok_algos) = apply_flex_plans(&mut programmer, &flex_plans);
+                            let restart_grace =
+                                mono_s < startup_mono_s.saturating_add(FLEX_RESTART_GRACE_S);
+                            let retain = restart_grace.then(|| {
+                                // Counted from the first tick: a neighbor silent since then for
+                                // the long-silent timeout is down.
+                                let listen_ticks = long_silent_thr_ns as u64 / 1_000_000_000 + 1;
+                                let known = RetainInputs {
+                                    lsa_db: &lsa_db,
+                                    down_peers: &all_down_now,
+                                    down_tx: &down_tx_ifaces,
+                                    incoming: &incoming,
+                                    listening: startup_ticks <= listen_ticks,
+                                    members: identity_rt.active_registry_nodes(),
+                                };
+                                flex_rt.restart_retain_hops(&cfg, &known, |name| {
+                                    programmer.ifindex(name).ok()
+                                })
+                            });
+                            let (errs, ok_algos) =
+                                apply_flex_plans(&mut programmer, &flex_plans, retain.as_ref());
                             flex_rt.dataplane_errors += errs;
                             flex_ok_algos = ok_algos;
                         } else if flex_plans.is_empty() {

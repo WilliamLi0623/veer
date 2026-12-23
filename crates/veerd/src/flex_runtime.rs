@@ -9,7 +9,7 @@ use veer_common::{
     encode_edge_attr_with_key, encode_flex_algo_with_key, AgentConfig, EdgeAttrEntry,
     EdgeAttrPacket, EdgeFlexMeta, EdgeKey, FlexAlgoAdvert, FlexAlgoDef, FlexAlgoPacket,
     FlexMetricKind, FloodDb, NodeId, TransportId, TransportMode, UaAlloc, UaTable,
-    LSA_CAP_FLEX_ALGO,
+    LSA_CAP_FLEX_ALGO, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::{
     compute_flex_algo_table_for_node_with_mode, compute_tilfa_repairs_for_plr, FlexAlgoTable,
@@ -22,11 +22,23 @@ use veer_dataplane::{
 };
 use veer_probe::gauge::DirectedObservation;
 use veer_probe::lsa::LsaDb;
+use veer_probe::stats::IncomingEdgeStats;
 
 const DELAY_QUANT_STEP_US: i32 = 500; // 0.5 ms
 const DELAY_QUANT_HYST_US: i32 = 250; // 0.25 ms
 const FLEX_ADVERT_REFRESH_S: u64 = 15;
 const EDGE_ATTR_REFRESH_S: u64 = 30;
+/// Floor between early re-originations. Each one doubles the gap, up to `EDGE_ATTR_REFRESH_S`.
+const FLEX_REORIGINATE_MIN_S: u64 = 5;
+/// The gap falls back to the floor only after this long without an early re-origination, so no
+/// request period sustains more than one per `EDGE_ATTR_REFRESH_S` once a burst of four is spent.
+const FLEX_REORIGINATE_QUIET_S: u64 = 3 * EDGE_ATTR_REFRESH_S;
+/// One repeat of each early re-origination, covering a lost frame.
+const FLEX_REORIGINATE_FOLLOWUP_S: u64 = 3;
+/// How long after startup installed Flex state is kept while it is re-learned. Peers on older
+/// releases re-send `EdgeAttr` only on their refresh, so it must cover one full period.
+pub(crate) const FLEX_RESTART_GRACE_S: u64 = EDGE_ATTR_REFRESH_S + 5;
+const RTN_UNICAST: u8 = 1;
 const EXTRA_TILFA_HEADROOM_B: u32 = 64; // Matches Linux seg6 encap.red single-SID headroom
 
 /// Carrier encoder shared by the repair counts and the PLR routes: returns the neighbor to steer
@@ -201,6 +213,14 @@ pub(crate) struct FlexAlgoRuntime {
     pub(crate) attr_limiter: veer_common::OriginationLimiter,
     pub(crate) attr_orig_refresh: u64,
     pub(crate) attr_orig_quant: u64,
+    /// Highest boot epoch per node that already requested a re-origination.
+    reorig_epochs: BTreeMap<NodeId, u64>,
+    reorig_requested: bool,
+    /// Not an `OriginationLimiter`: that one resets its backoff after twice the current gap, so
+    /// requests 10 s apart would never back off.
+    reorig_last_s: Option<u64>,
+    reorig_gap_s: u64,
+    followup_s: Option<u64>,
     pub(crate) tables: BTreeMap<u8, Rc<FlexAlgoTable>>,
     pub(crate) repairs: BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
     pub(crate) plr_holds: BTreeMap<(u8, NodeId), PlrHoldState>,
@@ -236,6 +256,11 @@ impl FlexAlgoRuntime {
             ),
             attr_orig_refresh: 0,
             attr_orig_quant: 0,
+            reorig_epochs: BTreeMap::new(),
+            reorig_requested: false,
+            reorig_last_s: None,
+            reorig_gap_s: FLEX_REORIGINATE_MIN_S,
+            followup_s: None,
             tables: BTreeMap::new(),
             repairs: BTreeMap::new(),
             plr_holds: BTreeMap::new(),
@@ -273,8 +298,14 @@ impl FlexAlgoRuntime {
             priority: pkt.priority,
             fad_digest: pkt.fad_digest,
         };
-        self.adverts
-            .accept_detailed(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns)
+        let outcome = self
+            .adverts
+            .accept_detailed(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns);
+        // A new origin or boot epoch holds none of our Flex state, neighbor or not.
+        if outcome.is_accepted() {
+            self.request_reorigination(pkt.origin, pkt.boot_epoch);
+        }
+        outcome
     }
 
     #[allow(dead_code)]
@@ -314,6 +345,59 @@ impl FlexAlgoRuntime {
         } else {
             veer_common::FloodAcceptOutcome::Duplicate
         }
+    }
+
+    /// Asks for an early FlexAlgo advert and EdgeAttr because `node` started `boot_epoch` without
+    /// them. One request per `(node, boot_epoch)`: a probe reset and the advert of the same restart
+    /// coalesce. `node` is the local node when our own epoch moved and peers must hear from it.
+    pub(crate) fn request_reorigination(&mut self, node: NodeId, boot_epoch: u64) {
+        let seen = self.reorig_epochs.entry(node).or_insert(0);
+        if boot_epoch > *seen {
+            *seen = boot_epoch;
+            self.reorig_requested = true;
+        }
+    }
+
+    /// Runs before the tick builds any frame. Makes both Flex originations due when a request passes
+    /// the rate limit, or its follow-up is due. Returns `true` only for the former, when the caller
+    /// must re-originate its LSAs too. A rate-limited request stays pending.
+    pub(crate) fn begin_tick_reorigination(&mut self, mono_s: u64) -> bool {
+        let fire = self.reorig_requested && self.take_reorigination_slot(mono_s);
+        if fire {
+            self.reorig_requested = false;
+            self.followup_s = Some(mono_s + FLEX_REORIGINATE_FOLLOWUP_S);
+        } else if self.followup_s.is_some_and(|due| mono_s >= due) {
+            self.followup_s = None;
+        } else {
+            return false;
+        }
+        self.last_flex_tx_s = None;
+        self.last_attr_tx_s = None;
+        fire
+    }
+
+    fn take_reorigination_slot(&mut self, mono_s: u64) -> bool {
+        if let Some(last) = self.reorig_last_s {
+            let elapsed = mono_s.saturating_sub(last);
+            if elapsed < self.reorig_gap_s {
+                return false;
+            }
+            self.reorig_gap_s = if elapsed >= FLEX_REORIGINATE_QUIET_S {
+                FLEX_REORIGINATE_MIN_S
+            } else {
+                (self.reorig_gap_s * 2).min(EDGE_ATTR_REFRESH_S)
+            };
+        }
+        self.reorig_last_s = Some(mono_s);
+        true
+    }
+
+    /// Registry revocation or key rotation. Forgets the epoch watermark too, which a compromised
+    /// key may have pushed to `u64::MAX`.
+    pub(crate) fn purge_origin(&mut self, origin: NodeId) {
+        self.adverts.purge_origin(origin);
+        self.edge_attrs.purge_origin(origin);
+        self.reorig_epochs.remove(&origin);
     }
 
     pub(crate) fn expire(&mut self, now_ns: i64) {
@@ -365,11 +449,16 @@ impl FlexAlgoRuntime {
 
         let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len());
         for adj in &cfg.probe.adjacencies {
-            // Do not advertise fabricated 0 delay when no gauge measurement exists yet (Opus P1-4).
-            let Some(&raw_us) = outgoing_delay_us.get(&adj.peer_id) else {
-                continue;
+            // Without a current measurement (a restarting peer resets the gauge) repeat the last
+            // value quantized from one, so a send never drops a known edge. Never fabricate a
+            // delay for an adjacency that was never measured (Opus P1-4).
+            let (q_us, changed) = match outgoing_delay_us.get(&adj.peer_id) {
+                Some(&raw_us) => self.quantizer.update(adj.peer_id, raw_us),
+                None => match self.quantizer.last_us.get(&adj.peer_id) {
+                    Some(&last_us) => (last_us, false),
+                    None => continue,
+                },
             };
-            let (q_us, changed) = self.quantizer.update(adj.peer_id, raw_us);
             if changed {
                 self.pending_quant_change = true;
             }
@@ -419,6 +508,32 @@ impl FlexAlgoRuntime {
             }
         }
         out
+    }
+
+    /// Whether a received advert already shows this node's FAD losing the election, as
+    /// `compute_flex_algo_table_for_node` would find it.
+    fn lost_election(&self, me: NodeId, fa: &FlexAlgoDef) -> bool {
+        self.adverts
+            .iter()
+            .filter(|&(&(origin, algo), adv)| algo == fa.algo && origin != me && adv.participating)
+            .map(|(_, adv)| adv)
+            .max_by_key(|adv| (adv.priority, adv.origin))
+            .is_some_and(|w| (w.priority, w.origin) > (fa.priority, me) && w.fad_digest != fa.digest())
+    }
+
+    /// Per-algo next hops that may keep a pre-restart route. An algo this node is known to have
+    /// lost has no entry, so it fails closed.
+    pub(crate) fn restart_retain_hops(
+        &self,
+        cfg: &AgentConfig,
+        known: &RetainInputs<'_>,
+        resolve_ifindex: impl Fn(&str) -> Option<u32>,
+    ) -> BTreeMap<u8, FlexRetainHops> {
+        cfg.flex_algos
+            .iter()
+            .filter(|fa| !self.lost_election(cfg.probe.node_id, fa))
+            .map(|fa| (fa.algo, FlexRetainHops::new(cfg, fa, known, &resolve_ifindex)))
+            .collect()
     }
 
     /// Returns `true` iff `peer` is either currently held in PLR state or used as a primary ECMP
@@ -483,7 +598,7 @@ impl FlexAlgoRuntime {
     }
 
     /// Builds a deterministic `FlexGraphInput` using ONLY flooded `EdgeAttr` owner values.
-    /// Fails closed (excludes edges lacking owner attributes or mismatched `attr_gen16`) for constrained/delay algos.
+    /// Fails closed (excludes edges lacking owner attributes or holding a stale `attr_gen16`) for constrained/delay algos.
     pub(crate) fn build_flex_graph_input(
         &self,
         cfg: &AgentConfig,
@@ -532,7 +647,7 @@ impl FlexAlgoRuntime {
             .collect();
 
         let mut edges = BTreeMap::new();
-        let mut last_src_gen: Option<(NodeId, u16)> = None;
+        let mut last_src_gen: Option<(NodeId, u16, Option<u64>)> = None;
         for (&ek, obs) in observations {
             nodes_set.insert(ek.src);
             nodes_set.insert(ek.dst);
@@ -562,18 +677,25 @@ impl FlexAlgoRuntime {
                     effective_mtu: edge_mtu,
                 })
             } else {
-                let expected_gen = match last_src_gen {
-                    Some((prev, g)) if prev == ek.src => g,
+                let (expected_gen, lsa_epoch) = match last_src_gen {
+                    Some((prev, g, ep)) if prev == ek.src => (g, ep),
                     _ => {
                         let g = lsa_db.origin_attr_gen16(ek.src);
-                        last_src_gen = Some((ek.src, g));
-                        g
+                        let ep = lsa_db.current_epoch(ek.src);
+                        last_src_gen = Some((ek.src, g, ep));
+                        (g, ep)
                     }
                 };
                 self.edge_attrs.get(ek.src, &ek.dst).and_then(|ea| {
-                    // Reject stale EdgeAttr whose attr_gen16 does not match ek.src's own LSA (Opus P1-3).
+                    // Reject stale EdgeAttr (Opus P1-3): ek.src's own LSA names its generation. One
+                    // ahead of it (serial arithmetic) in the same boot epoch is the newer value,
+                    // sent before the LSA that announces it.
                     if expected_gen != 0 && ea.attr_gen16 != expected_gen {
-                        return None;
+                        let ahead = (ea.attr_gen16.wrapping_sub(expected_gen) as i16) > 0;
+                        let attr_epoch = self.edge_attrs.version(ek.src, &ek.dst).map(|v| v.0);
+                        if !ahead || attr_epoch != lsa_epoch {
+                            return None;
+                        }
                     }
                     Some(EdgeFlexMeta {
                         owner: ek.src,
@@ -678,7 +800,8 @@ impl FlexAlgoRuntime {
             push(&mut h, &mut buf, &mut pos, &[0u8]);
         }
 
-        // O(1) generation stamps for `adverts`, `edge_attrs`, and `LsaDb` origin `attr_gen16`/caps.
+        // O(1) generation stamps for `adverts`, `edge_attrs`, and `LsaDb` origin
+        // `attr_gen16`/caps/boot epoch.
         push(&mut h, &mut buf, &mut pos, &self.adverts.gen().to_le_bytes());
         push(&mut h, &mut buf, &mut pos, &self.edge_attrs.gen().to_le_bytes());
         push(&mut h, &mut buf, &mut pos, &lsa_db.flex_meta_gen().to_le_bytes());
@@ -1511,6 +1634,128 @@ pub(crate) fn compute_stale_v6_keys(
         .collect()
 }
 
+/// What a restarted node knows about its neighbors and the mesh, for [`FlexRetainHops`].
+pub(crate) struct RetainInputs<'a> {
+    pub(crate) lsa_db: &'a LsaDb,
+    pub(crate) down_peers: &'a BTreeSet<NodeId>,
+    pub(crate) down_tx: &'a BTreeSet<(NodeId, TransportId)>,
+    pub(crate) incoming: &'a BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    /// Covers the first long-silent timeout after startup, when a neighbor not yet heard, or
+    /// whose LSA still says it cannot hear us, is not yet known to be down.
+    pub(crate) listening: bool,
+    /// Active nodes of the signed registry; `None` with identity off.
+    pub(crate) members: Option<BTreeSet<NodeId>>,
+}
+
+/// Next hops a Flex route installed before a restart may keep while state is re-learned. Built
+/// per algo from the configured adjacencies that are up and pass its FAD, in the two shapes
+/// `plain_peer_route` writes, so a removed, re-addressed, excluded or down neighbor never
+/// qualifies. Neither does a destination outside the registry.
+#[derive(Debug, Default)]
+pub(crate) struct FlexRetainHops {
+    /// `(oif ifindex, gateway)`
+    direct: BTreeSet<(u32, Option<Ipv6Addr>)>,
+    /// Peers routed through their per-peer nexthop object.
+    via_nexthop: BTreeSet<NodeId>,
+    members: Option<BTreeSet<NodeId>>,
+}
+
+impl FlexRetainHops {
+    fn new(
+        cfg: &AgentConfig,
+        fad: &FlexAlgoDef,
+        known: &RetainInputs<'_>,
+        resolve_ifindex: impl Fn(&str) -> Option<u32>,
+    ) -> Self {
+        let mut hops = Self {
+            members: known.members.clone(),
+            ..Self::default()
+        };
+        for adj in &cfg.probe.adjacencies {
+            let peer = adj.peer_id;
+            let multi =
+                adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly;
+            // The configured MTU is the best the link can do: the verified one is not known yet.
+            let link = EdgeFlexMeta {
+                owner: cfg.probe.node_id,
+                affinity_bits: adj.affinity_bits,
+                srlg_ids: adj.srlg_ids.clone(),
+                quantized_delay_ms: 0.0,
+                loss_ratio: 0.0,
+                rtt_ms: 0.0,
+                effective_mtu: if multi {
+                    adj.resolved_transports()
+                        .iter()
+                        .map(|t| t.configured_mtu)
+                        .min()
+                        .unwrap_or(adj.configured_mtu)
+                } else {
+                    adj.configured_mtu
+                },
+            };
+            // A peer reporting IFACE_DOWN is already in `down_peers`.
+            let cannot_hear_us = !known.listening
+                && known
+                    .lsa_db
+                    .latest_entry(peer, cfg.probe.node_id)
+                    .is_some_and(|e| (e.flags & LSA_FLAG_LINK_DOWN) != 0);
+            if known.down_peers.contains(&peer) || cannot_hear_us || !link.passes_constraints(fad) {
+                continue;
+            }
+            let up = |tid: TransportId| {
+                !known.down_tx.contains(&(peer, tid))
+                    && match known.incoming.get(&(peer, tid)) {
+                        Some(st) if st.rx_count > 0 => !st.link_down,
+                        _ => known.listening,
+                    }
+            };
+            if multi {
+                if adj.resolved_transports().iter().any(|t| up(t.id)) {
+                    hops.via_nexthop.insert(peer);
+                }
+            } else if up(TransportId::PRIMARY) {
+                if let Some(oif) = resolve_ifindex(&adj.iface) {
+                    hops.direct.insert((oif, adj.remote_addr6));
+                }
+            }
+        }
+        hops
+    }
+
+    /// Only a plain unicast `/48` of a registry member through a live hop: carriers, encapsulated
+    /// routes and SIDs are never retained.
+    fn retains(&self, obs: &ObservedV6Route) -> bool {
+        // `flex_node_locator_48` puts the node id right after the /32 block.
+        let member = self.members.as_ref().is_none_or(|m| {
+            NodeId::new(obs.key.dst.segments()[2]).is_ok_and(|n| m.contains(&n))
+        });
+        member
+            && obs.key.prefix_len == 48
+            && obs.rtm_type == RTN_UNICAST
+            && obs.encap_type.is_none()
+            && match obs.nexthop_id {
+                Some(id) => self
+                    .via_nexthop
+                    .iter()
+                    .any(|&peer| peer_nexthop_id(obs.proto, peer) == id),
+                None => self.direct.contains(&(obs.oif_index, obs.gateway)),
+            }
+    }
+}
+
+/// The stale routes to withdraw now. `retain` is set during the restart grace.
+fn stale_v6_to_withdraw(
+    plan: &FlexDataplanePlan,
+    existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
+    retain: Option<&FlexRetainHops>,
+) -> Vec<(RouteKeyV6, u8, Option<u32>)> {
+    let mut stale = compute_stale_v6_keys(plan, existing);
+    if let Some(hops) = retain {
+        stale.retain(|(key, _, _)| !existing.get(key).is_some_and(|obs| hops.retains(obs)));
+    }
+    stale
+}
+
 fn matches_existing_v6_with_oif<F>(
     route: &DesiredV6Route,
     existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
@@ -1531,12 +1776,14 @@ where
 
 /// Applies ordered Flex-Algo plans using strict 2PC (`install_v6_route` + `verify_v6_route`),
 /// then withdraws stale routes no longer present in the plan while keeping `unreachable_guard`.
+/// An algo with a `retain` entry does not withdraw its live plain `/48`s yet (restart grace).
 /// Dumps each table once to skip unchanged routes (avoids fib6 sernum churn, Opus P1-5).
 /// Fails closed: if ANY `plr_first_hop_routes` entry fails, skips `dest_routes` and withdrawal (Opus P0-3).
 /// Returns `(total_errors, algos_installed_cleanly)` so Flex L2 services require verified algo install (`P2-9`).
 pub(crate) fn apply_flex_plans(
     programmer: &mut NetnsRouteProgrammer,
     plans: &[Arc<FlexDataplanePlan>],
+    retain: Option<&BTreeMap<u8, FlexRetainHops>>,
 ) -> (u64, BTreeSet<u8>) {
     let mut errs = 0u64;
     let mut ok_algos = BTreeSet::new();
@@ -1611,7 +1858,8 @@ pub(crate) fn apply_flex_plans(
             }
         }
         if existing_ok {
-            for (stale_key, scope, metric) in compute_stale_v6_keys(plan, &existing) {
+            let retain = retain.and_then(|r| r.get(&plan.algo));
+            for (stale_key, scope, metric) in stale_v6_to_withdraw(plan, &existing, retain) {
                 if let Err(e) = programmer.delete_v6_route_with_metric(&stale_key, proto, scope, metric) {
                     errs += 1;
                     plan_errs += 1;
@@ -3595,5 +3843,662 @@ route_proto = 200
             counts.add(&fa, 0xD001, n(1), n(5), &rep, Some(&tbl));
         }
         assert_eq!((counts.protected, counts.unencodable), (1, 1));
+    }
+
+    fn nid(v: u16) -> NodeId {
+        NodeId::new(v).unwrap()
+    }
+
+    /// One node of a two-node mesh: `me` with a single adjacency to `peer`.
+    fn mk_pair_cfg(me: u16, peer: u16) -> AgentConfig {
+        let mut cfg = mk_cfg(vec![mk_fad()]);
+        cfg.probe.node_id = nid(me);
+        cfg.probe.adjacencies.truncate(1);
+        cfg.probe.adjacencies[0].peer_id = nid(peer);
+        cfg
+    }
+
+    fn originate(
+        rt: &mut FlexAlgoRuntime,
+        cfg: &AgentConfig,
+        epoch: u64,
+        delays: &[(u16, i32)],
+        mono_s: u64,
+    ) -> (Vec<FlexAlgoPacket>, Vec<EdgeAttrPacket>) {
+        let psk = cfg.probe.psk_bytes().unwrap();
+        let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
+        let delays = delays.iter().map(|&(p, us)| (nid(p), us)).collect();
+        let mut kc = veer_common::NodeKeyCache::new();
+        let (mut adverts, mut attrs) = (Vec::new(), Vec::new());
+        for wire in rt.maybe_build_outbound_packets(cfg, epoch, &key, &delays, mono_s) {
+            match veer_common::decode_packet_with_cache(&wire, &psk, &mut kc) {
+                Ok(veer_common::Packet::FlexAlgo(p)) => adverts.push(p),
+                Ok(veer_common::Packet::EdgeAttr(p)) => attrs.push(p),
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+        (adverts, attrs)
+    }
+
+    fn peer_advert(origin: u16, boot_epoch: u64, seq: u64) -> FlexAlgoPacket {
+        FlexAlgoPacket {
+            origin: nid(origin),
+            ttl: 4,
+            boot_epoch,
+            seq,
+            algo: 128,
+            participating: true,
+            priority: 128,
+            fad_digest: mk_fad().digest(),
+        }
+    }
+
+    #[test]
+    fn peer_restart_reoriginates_rate_limited_with_one_follow_up() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        // (adverts, EdgeAttr frames) emitted on the tick at `t`, and whether it fired.
+        let tick = |rt: &mut FlexAlgoRuntime, t: u64| {
+            let fired = rt.begin_tick_reorigination(t);
+            let (a, e) = originate(rt, &cfg, 1, &[(2, 10_000), (3, 10_000)], t);
+            (fired, a.len(), e.len())
+        };
+        assert_eq!(tick(&mut rt, 100), (false, 1, 1), "initial origination");
+        assert_eq!(tick(&mut rt, 101), (false, 0, 0));
+
+        // A new origin.
+        rt.accept_advert(&peer_advert(2, 1, 1), 0);
+        assert_eq!(tick(&mut rt, 102), (true, 1, 1));
+        // A newer seq in the same boot epoch is an ordinary refresh.
+        rt.accept_advert(&peer_advert(2, 1, 2), 0);
+        assert_eq!(tick(&mut rt, 103), (false, 0, 0));
+        assert_eq!(tick(&mut rt, 104), (false, 0, 0));
+        assert_eq!(tick(&mut rt, 105), (false, 1, 1), "one follow-up at +3 s");
+
+        // A second restart within 5 s of the last re-origination is deferred, not lost.
+        rt.accept_advert(&peer_advert(2, 2, 1), 0);
+        assert_eq!(tick(&mut rt, 106), (false, 0, 0));
+        assert_eq!(tick(&mut rt, 107), (true, 1, 1));
+        assert_eq!(tick(&mut rt, 108), (false, 0, 0));
+        assert_eq!(tick(&mut rt, 109), (false, 0, 0));
+        assert_eq!(tick(&mut rt, 110), (false, 1, 1));
+        assert_eq!(tick(&mut rt, 111), (false, 0, 0));
+    }
+
+    #[test]
+    fn probe_reset_and_advert_of_one_restart_reoriginate_once() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        rt.request_reorigination(nid(2), 5);
+        assert!(rt.begin_tick_reorigination(10));
+        rt.accept_advert(&peer_advert(2, 5, 1), 0);
+        rt.request_reorigination(nid(2), 4);
+        assert!(!rt.begin_tick_reorigination(100));
+        // Revocation or key rotation forgets the watermark: a compromised key may have maxed it.
+        rt.request_reorigination(nid(3), u64::MAX);
+        assert!(rt.begin_tick_reorigination(200));
+        rt.purge_origin(nid(3));
+        rt.request_reorigination(nid(3), 7);
+        assert!(rt.begin_tick_reorigination(300));
+    }
+
+    #[test]
+    fn reorigination_stays_bounded_under_boot_epoch_churn() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut fired = Vec::new();
+        // Five peers present a new boot epoch on every tick for ten minutes.
+        for t in 0..600u64 {
+            for peer in 2..=6 {
+                rt.request_reorigination(nid(peer), t + 1);
+            }
+            if rt.begin_tick_reorigination(t) {
+                fired.push(t);
+            }
+        }
+        assert_eq!(&fired[..2], &[0, 5], "simultaneous restarts coalesce into one send");
+        assert!(
+            fired.windows(2).skip(3).all(|w| w[1] - w[0] >= EDGE_ATTR_REFRESH_S),
+            "sustained churn must back off to the refresh period: {fired:?}"
+        );
+        assert!(fired.len() >= 20, "requests must not be dropped: {fired:?}");
+    }
+
+    #[test]
+    fn reorigination_stays_bounded_at_any_request_period() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        // A crash loop (~10 s), and periods around the refresh and the backoff reset.
+        for period in [1u64, 10, 12, 31, 61, 89, 91, 120] {
+            let mut rt = FlexAlgoRuntime::new(&cfg);
+            let mut fired = 0u64;
+            for t in 0..3600u64 {
+                if t % period == 0 {
+                    rt.request_reorigination(nid(2), t + 1);
+                }
+                fired += u64::from(rt.begin_tick_reorigination(t));
+            }
+            // One per refresh period once a burst of four is spent.
+            assert!(fired <= 4 + 3600 / EDGE_ATTR_REFRESH_S, "period {period}: {fired} early sends");
+        }
+    }
+
+    #[test]
+    fn restart_grace_never_keeps_a_route_over_an_adjacency_the_fad_excludes() {
+        let mut cfg = mk_cfg(vec![mk_fad()]);
+        cfg.flex_algos[0].exclude_any_affinity = 0x2;
+        cfg.probe.adjacencies[0].affinity_bits = 0x2;
+        let existing = dump(&[
+            mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2"),
+            mk_installed("fd7e:7e80:3::", 48, 3, "fd7e:7e8f::3"),
+        ]);
+        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), kept(&["fd7e:7e80:3::"]));
+    }
+
+    #[test]
+    fn restart_grace_applies_srlg_and_mtu_constraints_and_registry_membership() {
+        let base = mk_cfg(vec![mk_fad()]);
+        let existing = dump(&[
+            mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2"),
+            mk_installed("fd7e:7e80:3::", 48, 3, "fd7e:7e8f::3"),
+        ]);
+        let only_n3 = kept(&["fd7e:7e80:3::"]);
+
+        let mut cfg = base.clone();
+        cfg.flex_algos[0].exclude_srlg = vec![7];
+        cfg.probe.adjacencies[0].srlg_ids = vec![7];
+        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), only_n3);
+
+        let mut cfg = base.clone();
+        cfg.flex_algos[0].min_link_mtu = Some(1500);
+        cfg.probe.adjacencies[0].configured_mtu = 1420;
+        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), only_n3);
+
+        // Destination 2 was revoked or removed while we were down, though its next hop is up.
+        let revoked = hops_with(&base, &[], Some(&[1, 3]));
+        assert_eq!(survivors(&existing, Some(&revoked)), only_n3);
+    }
+
+    #[test]
+    fn restart_grace_ends_for_an_algo_whose_election_this_node_lost() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let lsa_db = LsaDb::new(30);
+        let none = BTreeSet::new();
+        let no_tx = BTreeSet::new();
+        let incoming = BTreeMap::new();
+        let known = RetainInputs {
+            lsa_db: &lsa_db,
+            down_peers: &none,
+            down_tx: &no_tx,
+            incoming: &incoming,
+            listening: true,
+            members: None,
+        };
+        // (advertised priority, same FAD digest, still retains)
+        for case @ (priority, same_fad, retains) in
+            [(200, false, false), (200, true, true), (100, false, true), (128, false, false)]
+        {
+            let mut rt = FlexAlgoRuntime::new(&cfg);
+            assert!(rt.restart_retain_hops(&cfg, &known, veth_ifindex).contains_key(&128));
+            let mut advert = peer_advert(7, 1, 1);
+            advert.priority = priority;
+            if !same_fad {
+                advert.fad_digest = [0xEE; 16];
+            }
+            rt.accept_advert(&advert, 0);
+            let hops = rt.restart_retain_hops(&cfg, &known, veth_ifindex);
+            assert_eq!(hops.contains_key(&128), retains, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn unmeasured_adjacency_keeps_last_advertised_delay() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let entries = |pkts: Vec<EdgeAttrPacket>| -> Vec<(u16, i32, u16)> {
+            pkts.iter()
+                .flat_map(|p| &p.entries)
+                .map(|e| (e.peer_id.get(), e.quantized_delay_us, e.attr_gen16))
+                .collect()
+        };
+        let (_, first) = originate(&mut rt, &cfg, 1, &[(2, 10_000)], 1);
+        assert_eq!(entries(first), vec![(2, 10_000, 2)], "never measured n3 is omitted");
+        let (_, refresh) = originate(&mut rt, &cfg, 1, &[], 40);
+        assert_eq!(entries(refresh), vec![(2, 10_000, 2)]);
+        assert_eq!((rt.attr_orig_refresh, rt.attr_orig_quant), (1, 1));
+    }
+
+    #[test]
+    fn restarted_node_gets_flex_route_without_waiting_for_peer_refresh() {
+        let (cfg1, cfg7) = (mk_pair_cfg(1, 7), mk_pair_cfg(7, 1));
+        let (n1, n7) = (nid(1), nid(7));
+        let mut node7 = FlexAlgoRuntime::new(&cfg7);
+
+        // Node 7 has run for a while against the first PE1.
+        let mut pe1_old = FlexAlgoRuntime::new(&cfg1);
+        for a in originate(&mut pe1_old, &cfg1, 1, &[], 100).0 {
+            node7.accept_advert(&a, 0);
+        }
+        for t in 100..=110 {
+            node7.begin_tick_reorigination(t);
+            originate(&mut node7, &cfg7, 1, &[(1, 5_000)], t);
+        }
+
+        // PE1 restarts and sends its first advert.
+        let mut pe1 = FlexAlgoRuntime::new(&cfg1);
+        for a in originate(&mut pe1, &cfg1, 2, &[], 120).0 {
+            node7.accept_advert(&a, 0);
+        }
+        node7.begin_tick_reorigination(121);
+        // Node 7's gauge to PE1 was reset by the restart, so it has no current measurement.
+        let (adverts, attrs) = originate(&mut node7, &cfg7, 1, &[], 121);
+
+        let mut lsa_db = LsaDb::new(30);
+        lsa_db.accept(
+            EdgeLsaPacket {
+                origin: n7,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_FLEX_ALGO,
+                entries: vec![EdgeLsaEntry {
+                    peer_id: n1,
+                    flags: 0,
+                    peer_epoch: 2,
+                    raw_offset_ns: 0,
+                    baseline_offset_ns: 0,
+                    p95_offset_ns: 0,
+                    jitter_us: 100,
+                    loss_long_ppm: 0,
+                    loss_short_ppm: 0,
+                    capacity_mbps_x10: 1000,
+                    residual_mbps_x10: 1000,
+                    effective_mtu: 1420,
+                    attr_gen16: node7.local_attr_gen16(&cfg7),
+                    indep_rtt_us: 10_000,
+                }],
+            },
+            0,
+        );
+        let obs: BTreeMap<EdgeKey, DirectedObservation> = [(n1, n7), (n7, n1)]
+            .map(|(a, b)| (EdgeKey::new(a, b), mk_obs(0.0)))
+            .into();
+        let route = |pe1: &mut FlexAlgoRuntime| {
+            pe1.recompute_and_plan(
+                &cfg1,
+                &lsa_db,
+                &obs,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                122,
+            );
+            pe1.has_route_to(128, n1, n7)
+        };
+
+        for a in &adverts {
+            pe1.accept_advert(a, 0);
+        }
+        assert!(!route(&mut pe1), "node 7's EdgeAttr is still missing");
+        for e in &attrs {
+            pe1.accept_edge_attr(e, 0);
+        }
+        assert!(route(&mut pe1), "node 7 must re-originate without waiting for its refresh");
+    }
+
+    /// An LSA from `origin` in `boot_epoch`, naming `attr_gen16` as its current EdgeAttr generation.
+    fn mk_gen_lsa(origin: u16, peer: u16, boot_epoch: u64, attr_gen16: u16) -> EdgeLsaPacket {
+        EdgeLsaPacket {
+            origin: nid(origin),
+            ttl: 4,
+            boot_epoch,
+            lsa_seq: 1,
+            frag_idx: 0,
+            frag_cnt: 0,
+            caps: LSA_CAP_FLEX_ALGO,
+            entries: vec![EdgeLsaEntry {
+                peer_id: nid(peer),
+                flags: 0,
+                peer_epoch: 1,
+                raw_offset_ns: 0,
+                baseline_offset_ns: 0,
+                p95_offset_ns: 0,
+                jitter_us: 100,
+                loss_long_ppm: 0,
+                loss_short_ppm: 0,
+                capacity_mbps_x10: 1000,
+                residual_mbps_x10: 1000,
+                effective_mtu: 1420,
+                attr_gen16,
+                indep_rtt_us: 10_000,
+            }],
+        }
+    }
+
+    fn mk_gen_attr(origin: u16, peer: u16, boot_epoch: u64, attr_gen16: u16) -> EdgeAttrPacket {
+        EdgeAttrPacket {
+            origin: nid(origin),
+            ttl: 4,
+            boot_epoch,
+            seq: 1,
+            entries: vec![EdgeAttrEntry {
+                peer_id: nid(peer),
+                attr_gen16,
+                affinity_bits: 0,
+                quantized_delay_us: 10_000,
+                srlg_ids: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn edge_attr_generation_ahead_of_its_lsa_is_accepted_only_within_one_boot_epoch() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let obs: BTreeMap<EdgeKey, DirectedObservation> =
+            [(EdgeKey::new(nid(2), nid(3)), mk_obs(0.0))].into();
+        // (LSA epoch, LSA generation, EdgeAttr epoch, EdgeAttr generation, edge usable)
+        let cases = [
+            (2, 3, 2, 3, true),
+            (2, 3, 2, 4, true),
+            (2, 3, 2, 2, false),
+            // The generation wraps from 65535 to 1.
+            (2, 65535, 2, 1, true),
+            (2, 1, 2, 65535, false),
+            (2, 3, 1, 4, false),
+            (1, 3, 2, 4, false),
+            (2, 3, 1, 2, false),
+        ];
+        for case @ (lsa_epoch, lsa_gen, attr_epoch, attr_gen, usable) in cases {
+            let mut rt = FlexAlgoRuntime::new(&cfg);
+            let mut lsa_db = LsaDb::new(30);
+            lsa_db.accept(mk_gen_lsa(2, 3, lsa_epoch, lsa_gen), 0);
+            rt.accept_edge_attr(&mk_gen_attr(2, 3, attr_epoch, attr_gen), 0);
+            let input = rt.build_flex_graph_input(
+                &cfg,
+                &lsa_db,
+                &obs,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &mk_fad(),
+            );
+            assert_eq!(input.edges.contains_key(&EdgeKey::new(nid(2), nid(3))), usable, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn restarted_peers_lsa_arriving_after_its_edge_attr_is_not_hidden_by_the_memo() {
+        let cfg = mk_pair_cfg(1, 7);
+        let (n1, n7) = (nid(1), nid(7));
+        let obs: BTreeMap<EdgeKey, DirectedObservation> = [(n1, n7), (n7, n1)]
+            .map(|(a, b)| (EdgeKey::new(a, b), mk_obs(0.0)))
+            .into();
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        let mut lsa_db = LsaDb::new(30);
+        let mut route = |rt: &mut FlexAlgoRuntime, lsa: EdgeLsaPacket| {
+            lsa_db.accept(lsa, 0);
+            rt.recompute_and_plan(
+                &cfg,
+                &lsa_db,
+                &obs,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                100,
+            );
+            rt.has_route_to(128, n1, n7)
+        };
+        rt.accept_advert(&peer_advert(7, 2, 1), 0);
+        rt.accept_edge_attr(&mk_gen_attr(7, 1, 2, 2), 0);
+
+        assert!(!route(&mut rt, mk_gen_lsa(7, 1, 1, 1)), "the LSA is from the old boot epoch");
+        // Same generation and capabilities as before: only the boot epoch moved.
+        assert!(route(&mut rt, mk_gen_lsa(7, 1, 2, 1)));
+    }
+
+    fn mk_installed(dst: &str, prefix_len: u8, oif_index: u32, gateway: &str) -> ObservedV6Route {
+        ObservedV6Route {
+            key: RouteKeyV6 {
+                table_id: mk_fad().table_id,
+                dst: dst.parse().unwrap(),
+                prefix_len,
+            },
+            proto: mk_fad().route_proto,
+            rtm_type: 1,
+            scope: 0,
+            oif_index,
+            gateway: Some(gateway.parse().unwrap()),
+            mtu: None,
+            metric: Some(256),
+            nexthop_id: None,
+            encap_type: None,
+            seg6_mode: None,
+            seg6_segs: Vec::new(),
+            seg6_local: None,
+        }
+    }
+
+    fn dump(routes: &[ObservedV6Route]) -> BTreeMap<RouteKeyV6, ObservedV6Route> {
+        routes.iter().map(|r| (r.key.clone(), r.clone())).collect()
+    }
+
+    fn veth_ifindex(name: &str) -> Option<u32> {
+        match name {
+            "veth-n2" => Some(2),
+            "veth-n3" => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Destinations of `existing` that a tick during the restart grace leaves installed.
+    fn survivors(
+        existing: &BTreeMap<RouteKeyV6, ObservedV6Route>,
+        hops: Option<&FlexRetainHops>,
+    ) -> Vec<(String, u8)> {
+        let plan = build_withdraw_only_flex_plan(&mk_fad()).unwrap();
+        let gone: BTreeSet<RouteKeyV6> = stale_v6_to_withdraw(&plan, existing, hops)
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
+        existing
+            .keys()
+            .filter(|k| !gone.contains(k))
+            .map(|k| (k.dst.to_string(), k.prefix_len))
+            .collect()
+    }
+
+    fn kept(dsts: &[&str]) -> Vec<(String, u8)> {
+        dsts.iter().map(|d| (d.to_string(), 48)).collect()
+    }
+
+    /// Retention hops as built by a tick with no LSA yet and both adjacencies heard or listening.
+    fn hops_of(cfg: &AgentConfig) -> FlexRetainHops {
+        hops_with(cfg, &[], None)
+    }
+
+    fn hops_with(
+        cfg: &AgentConfig,
+        down_tx: &[(NodeId, TransportId)],
+        members: Option<&[u16]>,
+    ) -> FlexRetainHops {
+        let known = RetainInputs {
+            lsa_db: &LsaDb::new(30),
+            down_peers: &BTreeSet::new(),
+            down_tx: &down_tx.iter().copied().collect(),
+            incoming: &BTreeMap::new(),
+            listening: true,
+            members: members.map(|m| m.iter().map(|&n| nid(n)).collect()),
+        };
+        FlexRetainHops::new(cfg, &cfg.flex_algos[0], &known, veth_ifindex)
+    }
+
+    #[test]
+    fn restarted_node_keeps_installed_flex_route_while_relearning() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let mut rt = FlexAlgoRuntime::new(&cfg);
+        // First tick after a restart: nothing learned yet, so the plan has no remote route.
+        let (plans, _) = rt.recompute_and_plan(
+            &cfg,
+            &LsaDb::new(30),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+        );
+        assert!(!rt.has_route_to(128, nid(1), nid(2)));
+        let existing = dump(&[mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2")]);
+        let key = existing.keys().next().unwrap().clone();
+        assert_eq!(
+            stale_v6_to_withdraw(&plans[0], &existing, None),
+            vec![(key, 0, Some(256))],
+            "after the grace the route is stale"
+        );
+        let hops = hops_of(&cfg);
+        assert!(stale_v6_to_withdraw(&plans[0], &existing, Some(&hops)).is_empty());
+    }
+
+    #[test]
+    fn restart_grace_keeps_only_plain_unicast_48s_through_a_configured_hop() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let plain = |dst: &str| mk_installed(dst, 48, 2, "fd7e:7e8f::2");
+        let mut carrier = mk_installed("fd7e:7e80:4::", 64, 2, "fd7e:7e8f::2");
+        carrier.encap_type = Some(5);
+        let mut encap = plain("fd7e:7e80:5::");
+        encap.encap_type = Some(5);
+        let mut sid = plain("fd7e:7e80:e002::");
+        sid.encap_type = Some(7);
+        sid.seg6_local = Some(Seg6LocalSpec::EndNextCsid);
+        let mut unreachable = plain("fd7e:7e80:6::");
+        unreachable.rtm_type = 7;
+        let existing = dump(&[
+            plain("fd7e:7e80:2::"),
+            mk_installed("fd7e:7e80:3::", 48, 3, "fd7e:7e8f::3"),
+            carrier,
+            mk_installed("fd7e:7e80:8::", 64, 2, "fd7e:7e8f::2"),
+            encap,
+            sid,
+            unreachable,
+            // The adjacency was re-addressed, or its interface is no longer configured.
+            mk_installed("fd7e:7e80:9::", 48, 2, "fd7e:7e8f::9"),
+            mk_installed("fd7e:7e80:a::", 48, 9, "fd7e:7e8f::2"),
+        ]);
+        assert_eq!(survivors(&existing, None), Vec::new());
+        assert_eq!(
+            survivors(&existing, Some(&hops_of(&cfg))),
+            kept(&["fd7e:7e80:2::", "fd7e:7e80:3::"])
+        );
+    }
+
+    #[test]
+    fn restart_grace_never_keeps_a_route_via_a_down_neighbor() {
+        let cfg = mk_cfg(vec![mk_fad()]);
+        let n2 = nid(2);
+        let primary = (n2, TransportId::PRIMARY);
+        let existing = dump(&[
+            mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2"),
+            mk_installed("fd7e:7e80:3::", 48, 3, "fd7e:7e8f::3"),
+        ]);
+        let both = kept(&["fd7e:7e80:2::", "fd7e:7e80:3::"]);
+        let only_n3 = kept(&["fd7e:7e80:3::"]);
+        let heard = || {
+            let mut st = IncomingEdgeStats::new(0.2, 100);
+            assert!(st.record_probe(1, 1, 1_000, 2_000, 1, 0, 0, 0));
+            st
+        };
+        let mut silent = heard();
+        assert!(silent.check_silent_timeout(1_000_000_000, 1));
+        // n2's LSA says it cannot hear us.
+        let mut deaf = LsaDb::new(30);
+        deaf.accept(
+            EdgeLsaPacket {
+                origin: n2,
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_FLEX_ALGO,
+                entries: vec![EdgeLsaEntry {
+                    peer_id: nid(1),
+                    flags: veer_common::LSA_FLAG_LINK_DOWN,
+                    peer_epoch: 1,
+                    raw_offset_ns: 0,
+                    baseline_offset_ns: 0,
+                    p95_offset_ns: 0,
+                    jitter_us: 0,
+                    loss_long_ppm: 0,
+                    loss_short_ppm: 0,
+                    capacity_mbps_x10: 1000,
+                    residual_mbps_x10: 1000,
+                    effective_mtu: 1420,
+                    attr_gen16: 1,
+                    indep_rtt_us: 0,
+                }],
+            },
+            0,
+        );
+        let clean = LsaDb::new(30);
+        let none = BTreeSet::new();
+        let no_tx = BTreeSet::new();
+        let after = |lsa: &LsaDb,
+                     down: &BTreeSet<NodeId>,
+                     down_tx: &BTreeSet<(NodeId, TransportId)>,
+                     n2_stats: Option<&IncomingEdgeStats>,
+                     listening: bool| {
+            let mut incoming: BTreeMap<_, _> = [((nid(3), TransportId::PRIMARY), heard())].into();
+            if let Some(st) = n2_stats {
+                incoming.insert(primary, st.clone());
+            }
+            let known = RetainInputs {
+                lsa_db: lsa,
+                down_peers: down,
+                down_tx,
+                incoming: &incoming,
+                listening,
+                members: None,
+            };
+            let hops = FlexRetainHops::new(&cfg, &cfg.flex_algos[0], &known, veth_ifindex);
+            survivors(&existing, Some(&hops))
+        };
+        let up = heard();
+        // Sending our own probes creates the entry without hearing anything.
+        let unheard = IncomingEdgeStats::new(0.2, 100);
+
+        assert_eq!(after(&clean, &none, &no_tx, Some(&up), false), both);
+        assert_eq!(after(&clean, &[n2].into(), &no_tx, Some(&up), true), only_n3);
+        assert_eq!(after(&clean, &none, &[primary].into(), Some(&up), true), only_n3);
+        assert_eq!(after(&clean, &none, &no_tx, Some(&silent), true), only_n3);
+        // A neighbor that died while we were down: tolerated only for the first probe timeout.
+        assert_eq!(after(&clean, &none, &no_tx, None, true), both);
+        assert_eq!(after(&clean, &none, &no_tx, None, false), only_n3);
+        assert_eq!(after(&clean, &none, &no_tx, Some(&unheard), false), only_n3);
+        // Its LSA may still describe our downtime during that window, not after it.
+        assert_eq!(after(&deaf, &none, &no_tx, Some(&up), true), both);
+        assert_eq!(after(&deaf, &none, &no_tx, Some(&up), false), only_n3);
+    }
+
+    #[test]
+    fn restart_grace_follows_a_multi_transport_nexthop() {
+        let mut cfg = mk_cfg(vec![mk_fad()]);
+        cfg.probe.adjacencies[0].transport_mode = TransportMode::Failover;
+        cfg.probe.adjacencies[0].transports = vec![serde_json::from_str(
+            r#"{"id":2,"name":"backup","iface":"veth-n2b","local_addr":"10.98.22.1",
+                "remote_addr":"10.98.22.2","configured_mtu":1420}"#,
+        )
+        .unwrap()];
+        let mut via_nh = mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2");
+        via_nh.nexthop_id = Some(peer_nexthop_id(mk_fad().route_proto, nid(2)));
+        let mut removed_peer = mk_installed("fd7e:7e80:9::", 48, 2, "fd7e:7e8f::2");
+        removed_peer.nexthop_id = Some(peer_nexthop_id(mk_fad().route_proto, nid(9)));
+        let existing = dump(&[via_nh, removed_peer]);
+        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), kept(&["fd7e:7e80:2::"]));
+
+        let down_tx = [TransportId::PRIMARY, cfg.probe.adjacencies[0].transports[0].id]
+            .map(|t| (nid(2), t));
+        let one = hops_with(&cfg, &down_tx[..1], None);
+        assert_eq!(survivors(&existing, Some(&one)), kept(&["fd7e:7e80:2::"]));
+        let both = hops_with(&cfg, &down_tx, None);
+        assert_eq!(survivors(&existing, Some(&both)), Vec::new());
     }
 }

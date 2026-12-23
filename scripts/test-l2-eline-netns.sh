@@ -471,6 +471,17 @@ wait_sbfd_armed 19687 25
 
 # Verify /v1/l2 reports c=1 (n_segs=1, hdr_len=54) on eline-c30 and Flex 40 B carrier on eline-flex
 http_get "http://127.0.0.1:19681/v1/l2" > "${WORK_DIR}/l2-c1.json"
+l2_1_dump() {
+  echo "=== DEBUG L2-1: PE1 /v1/l2, /v1/flex, table 1601, n1.log (flex/link/failover lines, then tail) ===" >&2
+  cat "${WORK_DIR}/l2-c1.json" >&2 || true
+  echo >&2
+  http_get "http://127.0.0.1:19681/v1/flex" >&2 || true
+  echo >&2
+  ip -n srv6-lab-l2-n1 -6 route show table 1601 >&2 || true
+  grep -nE "flex|Flex|LINK_|failover|silent|WARN|ERROR" "${WORK_DIR}/n1.log" | tail -n 120 >&2 || true
+  tail -n 60 "${WORK_DIR}/n1.log" >&2 || true
+}
+trap 'l2_1_dump' ERR
 python3 - "${WORK_DIR}/l2-c1.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -483,6 +494,7 @@ assert flx["state"] == "up" and flx["n_segs"] == 1 and flx["hdr_len"] == 54, flx
 assert flx["segs"] == ["fd7e:7e80:7:f802::"], flx
 print("  [L2-1] /v1/l2 c=1 + Flex verified:", c30["segs"], flx["segs"])
 PY
+trap - ERR
 
 # Real CE1 <-> CE2 data-plane traffic: ARP + ping + 128 KiB TCP (c=1) + VLAN 100 ping (Flex 128)
 wait_ce_ping() {
@@ -530,26 +542,120 @@ PY
 wait "$TCP_PID"
 echo "  PASS [L2-1]: c=1 port-mode E-Line (ARP+ICMP+128KiB TCP) and Flex-Algo 128 VLAN 100 (incl. full-size 1400 B DF VLAN ping) forwarding cleanly"
 
-# 7b. Gate W4 P1-1: Verify Apply-mode veerd restart on PE1 is hitless (seed_from_pinned_map + restart_hold)
+# 7b. Gate W4 P1-1: Apply-mode veerd restart on PE1 (seed_from_pinned_map + restart_hold): hitless for
+# color 30, bounded loss for the Flex-Algo service.
 echo "=== [L2-1b] Verifying hitless Apply-mode veerd restart on PE1 ==="
+# A restarted PE1 has to re-learn PE2's EdgeAttr, which PE2 re-originates only every 30 s (or on a
+# quantized-delay change). Restart right after PE2 sent one, so that every run takes the worst case.
+# Both reasons are summed: a `quant` send restarts PE2's 30 s refresh period too.
+edge_attr_sent() { # <metrics port>
+  local out
+  out="$(http_get "http://127.0.0.1:$1/metrics" 2>/dev/null)" || return 1
+  awk '/^te_lsa_originations_total\{kind="edge_attr",reason="(refresh|quant)"\} / {n += $2; found = 1}
+       END {if (!found) exit 1; print n}' <<<"$out"
+}
+attr_before="$(edge_attr_sent 19687)" || {
+  echo "FAIL [L2-1b]: PE2 metrics lack te_lsa_originations_total{kind=\"edge_attr\"}" >&2
+  exit 1
+}
+align_deadline=$((SECONDS + 35))
+while true; do
+  attr_now="$(edge_attr_sent 19687)" || attr_now="$attr_before"
+  (( attr_now > attr_before )) && break
+  if (( SECONDS >= align_deadline )); then
+    echo "FAIL [L2-1b]: PE2 sent no EdgeAttr within 35 s (te_lsa_originations_total{kind=\"edge_attr\"} stayed at ${attr_before})" >&2
+    http_get "http://127.0.0.1:19687/metrics" | grep '^te_lsa_' >&2 || true
+    exit 1
+  fi
+  sleep 0.2
+done
+
 ip netns exec srv6-lab-l2-ce1 ping -c 15 -i 0.2 -W 1 198.51.100.2 > "${WORK_DIR}/restart-ping.txt" 2>&1 &
 RPING_PID=$!
+ip netns exec srv6-lab-l2-ce1 ping -c 40 -i 0.2 -W 1 198.51.101.2 > "${WORK_DIR}/restart-ping-flex.txt" 2>&1 &
+RPING_FLEX_PID=$!
 sleep 0.5
 kill "${PIDS[0]}" 2>/dev/null || true
 wait "${PIDS[0]}" 2>/dev/null || true
+restart_ms="$(date +%s%3N)"
 "$VEERD_BIN" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1-restart.log" 2>&1 &
 PIDS[0]="$!"
-wait "$RPING_PID"
-python3 - "${WORK_DIR}/restart-ping.txt" <<'PY'
+restart_failed=0
+
+# Restart grace: the previously installed Flex-Algo 128 route to PE2 must never leave the table.
+# Sampled every 0.1 s for 3 s; without the grace the first tick withdraws it until PE1 re-learns it.
+# Runs in the background so that the polling below starts at the restart too.
+(
+  for _ in $(seq 1 30); do
+    table_1601="$(ip -n srv6-lab-l2-n1 -6 route show table 1601 2>/dev/null)" || table_1601=""
+    grep -q '^fd7e:7e80:7::/48 ' <<<"$table_1601" ||
+      echo "  missing $(( $(date +%s%3N) - restart_ms )) ms after the restart"
+    sleep 0.1
+  done
+) >"${WORK_DIR}/restart-route-gaps.txt" &
+ROUTE_PID=$!
+
+# Polled while the pings are still running, so that the 12 s budget counts from the restart itself.
+reconverged=0
+while (( $(date +%s%3N) - restart_ms < 12000 )); do
+  if out="$(http_get "http://127.0.0.1:19681/metrics" 2>/dev/null)"; then
+    val="$(awk '/^te_l2_pw_state\{state="up"\}/ {print $2; exit}' <<<"$out")"
+    if [[ -n "$val" && "$val" -ge 2 ]]; then
+      reconverged=1
+      break
+    fi
+  fi
+  sleep 0.4
+done
+elapsed_ms=$(( $(date +%s%3N) - restart_ms ))
+if [[ "$reconverged" == "1" ]]; then
+  echo "  PASS [L2-1b-flex-reconverge]: both services up on PE1 ${elapsed_ms} ms after the restart"
+else
+  restart_failed=1
+  echo "FAIL [L2-1b-flex-reconverge]: PE1 did not have both services up ${elapsed_ms} ms after the restart (limit 12 s)" >&2
+  echo "--- PE1 /v1/l2" >&2
+  http_get "http://127.0.0.1:19681/v1/l2" >&2 || true
+  echo "--- PE1 table 1601" >&2
+  ip -n srv6-lab-l2-n1 -6 route show table 1601 >&2 || true
+  echo "--- n1-restart.log (flex/WARN/ERROR lines, then tail)" >&2
+  grep -nE "flex|Flex|WARN|ERROR" "${WORK_DIR}/n1-restart.log" | tail -n 120 >&2 || true
+  tail -n 40 "${WORK_DIR}/n1-restart.log" >&2 || true
+fi
+
+if ! wait "$ROUTE_PID" || [[ -s "${WORK_DIR}/restart-route-gaps.txt" ]]; then
+  restart_failed=1
+  echo "FAIL [L2-1b-flex-route]: fd7e:7e80:7::/48 left PE1 table 1601 during the restart" >&2
+  cat "${WORK_DIR}/restart-route-gaps.txt" >&2
+else
+  echo "  PASS [L2-1b-flex-route]: fd7e:7e80:7::/48 stayed in PE1 table 1601 across the restart"
+fi
+
+# ping exits non-zero when nothing comes back; the loss checks below report that.
+wait "$RPING_PID" || true
+wait "$RPING_FLEX_PID" || true
+restart_ping_check() { # <ping output> <tag> <description> <max lost>
+  python3 - "$@" <<'PY'
 import re, sys
-txt = open(sys.argv[1]).read()
+path, tag, desc, max_lost = sys.argv[1:]
+txt = open(path).read()
 m = re.search(r"(\d+)\s+packets transmitted,\s+(\d+)\s+received", txt)
-assert m, f"unexpected ping output:\n{txt}"
+if not m:
+    sys.exit(f"FAIL [{tag}]: unexpected ping output:\n{txt}")
 tx, rx = int(m.group(1)), int(m.group(2))
-assert rx == tx, f"Apply-mode veerd restart dropped L2 frames ({rx}/{tx}):\n{txt}"
-print(f"  PASS [L2-1b]: Apply-mode veerd restart hitless ({rx}/{tx} ICMP frames received, 0 dropped)")
+if tx - rx > int(max_lost):
+    sys.exit(f"FAIL [{tag}]: Apply-mode veerd restart dropped {desc} L2 frames ({rx}/{tx}, at most {max_lost} may be lost):\n{txt}")
+print(f"  PASS [{tag}]: Apply-mode veerd restart, {desc}: {rx}/{tx} ICMP frames received ({tx - rx} lost, at most {max_lost})")
 PY
-wait_l2_up 19681 2 25
+}
+restart_ping_check "${WORK_DIR}/restart-ping.txt" L2-1b "color-30" 0 || restart_failed=1
+# VLAN 100 is not hitless: PE2, which did not restart, has no hold and encapsulates the replies. It
+# loses its Flex route to node 1 from PE1's first new-epoch LSA, whose MTU is not verified yet
+# (min_link_mtu 1480), until PE1 has verified it. PE1 probes MTU on every second tick: 1 s, or 3 s
+# if the first probe is lost. At one ping per 0.2 s that is at most 15 of 40.
+restart_ping_check "${WORK_DIR}/restart-ping-flex.txt" L2-1b-flex-bounded "Flex-Algo 128 VLAN 100" 15 || restart_failed=1
+# A `quant` increment on PE2 during the window re-sends EdgeAttr early and can shorten the outage.
+echo "  [L2-1b] PE2 EdgeAttr sends: ${attr_now} at the restart, $(edge_attr_sent 19687 || echo unknown) now"
+[[ "$restart_failed" == "0" ]] || exit 1
 wait_sbfd_armed 19681 25
 
 # 7c. TCX audit runs in the AC's netns: a detach on ac1 is reported and clears on reattach.
