@@ -3384,6 +3384,11 @@ pub(crate) fn run_agent(
                             l2_rt.on_map_reloaded();
                         }
                         let link_mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        let ac_tcx = if l2_pw_map.is_some() {
+                            l2_rt.query_ac_tcx(&cfg, &ns_handle, |n| programmer.ifindex(n).ok())
+                        } else {
+                            BTreeMap::new()
+                        };
                         let l2_ctx = L2SyncCtx {
                             cfg: &cfg,
                             policies: &policies,
@@ -3402,7 +3407,7 @@ pub(crate) fn run_agent(
                             |n| identity_rt.node_supports_caps16(n, base_lsa_caps, veer_common::CAP16_MULTI_CONTAINER),
                             |algo, eg| flex_rt.has_route_to(algo, cfg.probe.node_id, eg),
                             |name| programmer.ifindex(name).ok(),
-                            |ifidx| veer_ebpf::query_tcx_ingress_progs(ifidx).ok().map(|v| !v.is_empty()),
+                            |ifidx| ac_tcx.get(&ifidx).copied(),
                             l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                         );
                     }
@@ -5666,6 +5671,12 @@ pub(crate) fn run_agent(
                         if reloaded {
                             l2_rt.on_map_reloaded();
                         }
+                        let l2_audit = kernel_snapshot.is_some() || reloaded;
+                        let ac_tcx = if l2_audit && l2_pw_map.is_some() {
+                            l2_rt.query_ac_tcx(&cfg, &ns_handle, |n| programmer.ifindex(n).ok())
+                        } else {
+                            BTreeMap::new()
+                        };
                         let l2_ctx = L2SyncCtx {
                             cfg: &cfg,
                             policies: &policies,
@@ -5676,7 +5687,7 @@ pub(crate) fn run_agent(
                             nf_frozen,
                             mono_s,
                             filter_parent: None,
-                            force_audit: kernel_snapshot.is_some() || reloaded,
+                            force_audit: l2_audit,
                         };
                         l2_rt.sync_services(
                             &l2_ctx,
@@ -5684,7 +5695,7 @@ pub(crate) fn run_agent(
                             |n| identity_rt.node_supports_caps16(n, base_lsa_caps, veer_common::CAP16_MULTI_CONTAINER),
                             |algo, eg| flex_rt.has_route_to(algo, cfg.probe.node_id, eg),
                             |name| programmer.ifindex(name).ok(),
-                            |ifidx| veer_ebpf::query_tcx_ingress_progs(ifidx).ok().map(|v| !v.is_empty()),
+                            |ifidx| ac_tcx.get(&ifidx).copied(),
                             l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                         );
                     }

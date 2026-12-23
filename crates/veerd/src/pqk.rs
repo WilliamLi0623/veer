@@ -309,6 +309,13 @@ struct MaxHeldPending {
     delayed_commit: Option<(PqkHeader, u32, SocketAddr, u64)>,
 }
 
+/// A PSK write that returned `Err` and could not be read back: the kernel may hold either value.
+enum UnconfirmedPsk {
+    Forward(Box<PskSecret>),
+    /// The candidate is the retained `k_prev`.
+    Revert,
+}
+
 /// Per-`(peer_id, tx_id)` WireGuard PQK state.
 /// Deliberately implements custom redacted `Debug` that NEVER exposes key material (Invariant S6).
 struct PqkPeerState {
@@ -335,6 +342,8 @@ struct PqkPeerState {
     /// In-memory PSK ladder (never persisted; boxed to avoid move copies; zeroized on drop).
     k_prev: Option<Box<PskSecret>>,
     k_cur: Option<Box<PskSecret>>,
+    /// Must be settled before any external-writer check or ladder write.
+    unconfirmed: Option<UnconfirmedPsk>,
     /// Epoch secrets exposed to PR 6 (`veer/v3/pair-mac-pq`, PRIMARY transport only) with signed peer boot_epoch.
     s_e_cur: Option<Zeroizing<[u8; 32]>>,
     s_e_cur_peer_epoch: u64,
@@ -392,6 +401,49 @@ pub(crate) struct PrimaryPairMacState {
 pub(crate) struct PqkOutbound {
     pub dst: SocketAddr,
     pub bytes: Vec<u8>,
+}
+
+/// Writes `psk`; an `Err` counts as success if the kernel is read back holding it, because the
+/// post-ACK verification can fail after the write was applied.
+fn write_psk<C: WgPskOps>(
+    wg_ops: &mut C,
+    iface: &str,
+    pubkey: &[u8; 32],
+    psk: &PskSecret,
+) -> bool {
+    wg_ops.set_peer_psk(iface, pubkey, psk).is_ok()
+        || matches!(wg_ops.verify_peer_psk(iface, pubkey, psk), Ok(true))
+}
+
+/// Resolves an unconfirmed write against the kernel. Only a value this process tried to write is
+/// adopted. Returns `false` while the kernel state is still unknown.
+fn settle_unconfirmed<C: WgPskOps>(st: &mut PqkPeerState, wg_ops: &mut C) -> bool {
+    let candidate = match &st.unconfirmed {
+        None => return true,
+        Some(UnconfirmedPsk::Forward(psk)) => Some(&**psk),
+        Some(UnconfirmedPsk::Revert) => st.k_prev.as_deref(),
+    };
+    let applied = match candidate.map(|psk| wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, psk))
+    {
+        Some(Err(_)) => return false,
+        Some(Ok(applied)) => applied,
+        None => false,
+    };
+    match st.unconfirmed.take() {
+        Some(UnconfirmedPsk::Forward(psk)) if applied => {
+            let old = st.k_cur.take();
+            st.k_prev = old.filter(|_| st.role == PqkRole::Min); // Max keeps no key memory.
+            st.k_cur = Some(psk);
+            st.has_rotated_once = true;
+            st.ladder_rung_level = 0;
+        }
+        Some(UnconfirmedPsk::Revert) if applied => {
+            st.k_cur = st.k_prev.take();
+            st.ladder_rung_level = 1;
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Runtime coordinator for `veer-pqk/1` across all configured WireGuard peer transports.
@@ -484,6 +536,7 @@ impl PqkRuntime {
                             last_tx_grow_mono_ns: 0,
                             k_prev: None,
                             k_cur: None,
+                            unconfirmed: None,
                             s_e_cur: None,
                             s_e_cur_peer_epoch: 0,
                             s_e_prev: None,
@@ -998,7 +1051,7 @@ impl PqkRuntime {
         let k_confirm = Zeroizing::new(pqk_derive_confirm_key(&s_e));
 
         let st = self.peers.get_mut(&key).unwrap();
-        if !self.allow_writes {
+        if !self.allow_writes || !settle_unconfirmed(st, wg_ops) {
             st.min_phase = MinPhase::Idle;
             return Vec::new();
         }
@@ -1037,10 +1090,8 @@ impl PqkRuntime {
             }
         }
         // Install PSK_next + verify_peer_psk (inside set_peer_psk).
-        if wg_ops
-            .set_peer_psk(&st.iface, &st.wg_pk_remote, &psk_next)
-            .is_err()
-        {
+        if !write_psk(wg_ops, &st.iface, &st.wg_pk_remote, &psk_next) {
+            st.unconfirmed = Some(UnconfirmedPsk::Forward(Box::new(psk_next)));
             st.min_phase = MinPhase::Idle;
             self.metrics.rot_nack = self.metrics.rot_nack.saturating_add(1);
             return Vec::new();
@@ -1206,7 +1257,8 @@ impl PqkRuntime {
         // External-writer check on max side before mutating kernel PSK (skipped on first rotation).
         // Gate W2 P1-1: all-zero kernel PSK indicates interface re-creation (not external writer);
         // clear stale in-memory state and proceed to install the new PQ PSK cleanly!
-        if st.has_rotated_once {
+        let settled = settle_unconfirmed(st, wg_ops);
+        if settled && st.has_rotated_once {
             if let Some(ref cur) = st.k_cur {
                 match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
                     Ok(false) => match wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote) {
@@ -1282,11 +1334,10 @@ impl PqkRuntime {
         let Some(held) = st.max_held.take() else {
             return Vec::new();
         };
-        let install_ok = !self.fault.force_nack
-            && self.allow_writes
-            && wg_ops
-                .set_peer_psk(&st.iface, &st.wg_pk_remote, &held.pending_psk)
-                .is_ok();
+        // An unsettled peer is NACKed without a write, which keeps the existing marker intact.
+        let attempt = settled && !self.fault.force_nack && self.allow_writes;
+        let install_ok =
+            attempt && write_psk(wg_ops, &st.iface, &st.wg_pk_remote, &held.pending_psk);
         let mut sync_changed = false;
         let status = if install_ok {
             st.k_cur = Some(Box::new(held.pending_psk));
@@ -1317,6 +1368,9 @@ impl PqkRuntime {
             self.metrics.rot_ok = self.metrics.rot_ok.saturating_add(1);
             PQK_ACK_INSTALLED
         } else {
+            if attempt {
+                st.unconfirmed = Some(UnconfirmedPsk::Forward(Box::new(held.pending_psk)));
+            }
             self.metrics.rot_nack = self.metrics.rot_nack.saturating_add(1);
             PQK_ACK_NACK
         };
@@ -1452,11 +1506,10 @@ impl PqkRuntime {
             // an unknown pre-existing PSK on first-rotation nack) and only advance state on Ok.
             if self.allow_writes {
                 if let Some(ref prev) = st.k_prev {
-                    if wg_ops
-                        .set_peer_psk(&st.iface, &st.wg_pk_remote, prev)
-                        .is_ok()
-                    {
+                    if write_psk(wg_ops, &st.iface, &st.wg_pk_remote, prev) {
                         st.k_cur = st.k_prev.take();
+                    } else {
+                        st.unconfirmed = Some(UnconfirmedPsk::Revert);
                     }
                 }
             }
@@ -1498,6 +1551,8 @@ impl PqkRuntime {
             let mut sync_changed = false;
             {
                 let st = self.peers.get_mut(&key).unwrap();
+                // Before the ifindex comparison, which recognises `k_cur` on a re-created interface.
+                let settled = settle_unconfirmed(st, wg_ops);
                 // 1. Ingest observed WG device state (if polled this tick).
                 if let Some(dev) = dev_cache.get(&st.iface) {
                     // Gate W2 P1-1 & Re-Audit N1: detect interface re-creation (`ifindex` changed)
@@ -1519,6 +1574,7 @@ impl PqkRuntime {
                         {
                             st.k_cur = None;
                             st.k_prev = None;
+                            st.unconfirmed = None;
                             st.has_rotated_once = false;
                             st.last_tx_bytes = 0;
                             st.last_hs_tv_sec = None;
@@ -1672,7 +1728,8 @@ impl PqkRuntime {
                 // Gate W2 P1-3: also arm ladder when no handshake has ever completed since startup
                 // (e.g. rebooted host with a static PSK vs surviving peer on zero).
                 let stall_eligible = tx_recent || st.last_hs_tv_sec.is_none();
-                if stall_eligible
+                if settled
+                    && stall_eligible
                     && hs_tracked
                     && st.mode != PqkPeerMode::ExternalWriterHalted
                     && st.mode != PqkPeerMode::Drained
@@ -1737,15 +1794,15 @@ impl PqkRuntime {
                     }
                     if !skip_step {
                         if let Some(ref prev) = st.k_prev {
-                            if wg_ops
-                                .set_peer_psk(&st.iface, &st.wg_pk_remote, prev)
-                                .is_ok()
-                            {
+                            if write_psk(wg_ops, &st.iface, &st.wg_pk_remote, prev) {
                                 st.k_cur = st.k_prev.take();
                                 st.ladder_rung_level = 1;
-                                st.min_phase = MinPhase::Idle;
                                 self.metrics.ladder_prev = self.metrics.ladder_prev.saturating_add(1);
+                            } else {
+                                st.unconfirmed = Some(UnconfirmedPsk::Revert);
                             }
+                            // A late M4 must not clear the `k_prev` this revert depends on.
+                            st.min_phase = MinPhase::Idle;
                         }
                     }
                 }
@@ -1783,10 +1840,8 @@ impl PqkRuntime {
                     }
                     if !skip_step {
                         let zero = PskSecret::zero();
-                        if wg_ops
-                            .set_peer_psk(&st.iface, &st.wg_pk_remote, &zero)
-                            .is_ok()
-                        {
+                        // No marker on failure: the all-zero branches above accept a zero PSK.
+                        if write_psk(wg_ops, &st.iface, &st.wg_pk_remote, &zero) {
                             // Gate W2 Re-Audit P1-5/N1: keep `s_e_cur`/`s_e_prev` intact when WG PSK
                             // steps to zero so pair-MAC stays PQ across all transports; peer reboot
                             // is already handled by authenticated `boot_epoch` advance + unlatched RX.
@@ -1907,6 +1962,11 @@ mod tests {
         tx_bytes: u64,
         set_calls: u64,
         fail_set: bool,
+        /// The `set_peer_psk` call with this ordinal stores the PSK and still returns `Err`.
+        applied_err_at_set: Option<u64>,
+        /// Number of `verify_peer_psk` calls that fail after that injected write.
+        verify_err_after: u32,
+        verify_err_left: u32,
     }
 
     impl WgPskOps for MockWgOps {
@@ -1945,6 +2005,10 @@ mod tests {
                 return Err("injected set_peer_psk failure".to_string());
             }
             self.psk = *psk.as_bytes();
+            if self.applied_err_at_set == Some(self.set_calls) {
+                self.verify_err_left = self.verify_err_after;
+                return Err("injected post-ACK read-back failure".to_string());
+            }
             Ok(())
         }
 
@@ -1956,6 +2020,10 @@ mod tests {
         ) -> Result<bool, String> {
             if pubkey != &self.peer_pk {
                 return Err("unknown peer".to_string());
+            }
+            if self.verify_err_left > 0 {
+                self.verify_err_left -= 1;
+                return Err("injected GET_DEVICE failure".to_string());
             }
             Ok(expected.ct_eq(&self.psk))
         }
@@ -2526,6 +2594,206 @@ wg_public_key = "{peer_pk_hex}"
         assert!(!vr_dbg.contains(&pk_hex), "pair_mac_key hex leaked into VerifiedRegistry Debug");
         assert!(!vr_dbg.contains(&pk_dec), "pair_mac_key decimal leaked into VerifiedRegistry Debug");
         assert!(vr_dbg.contains("<redacted>"));
+    }
+
+    const PQK_S: u64 = 1_000_000_000;
+
+    /// One clean rotation at 10 s; returns the pair and `K1`.
+    fn mk_rotated_pair() -> (SimPair, [u8; 32]) {
+        let mut sim = mk_sim_pair(false);
+        let (o1, o2) = sim.step_tick(10 * PQK_S);
+        sim.deliver(o1, o2, 10 * PQK_S);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        let k1 = sim.wg1.psk;
+        (sim, k1)
+    }
+
+    impl SimPair {
+        /// A new handshake on both sides followed by a full message exchange.
+        fn rotate_at(&mut self, t_s: u64) {
+            self.wg1.hs_tv_sec = Some(1_700_000_000 + t_s as i64);
+            self.wg2.hs_tv_sec = Some(1_700_000_000 + t_s as i64);
+            let (o1, o2) = self.step_tick(t_s * PQK_S);
+            self.deliver(o1, o2, t_s * PQK_S);
+        }
+
+        /// A tick with traffic still flowing and no new handshake.
+        fn stall_tick_at(&mut self, t_s: u64) {
+            self.wg1.tx_bytes += 500;
+            self.wg2.tx_bytes += 500;
+            let (o1, o2) = self.step_tick(t_s * PQK_S);
+            self.deliver(o1, o2, t_s * PQK_S);
+        }
+
+        fn assert_no_external_writer(&self) {
+            for rt in [&self.rt1, &self.rt2] {
+                assert_eq!(rt.metrics().rot_external_writer, 0);
+                assert!(rt.peers.values().all(|p| p.mode != PqkPeerMode::ExternalWriterHalted));
+            }
+        }
+    }
+
+    #[test]
+    fn pqk1_applied_but_err_write_is_confirmed_by_readback() {
+        for max_side in [false, true] {
+            let (mut sim, k1) = mk_rotated_pair();
+            let wg = if max_side { &mut sim.wg2 } else { &mut sim.wg1 };
+            wg.applied_err_at_set = Some(2);
+            sim.rotate_at(130);
+            assert_eq!(sim.wg1.psk, sim.wg2.psk, "max_side={max_side}");
+            assert_ne!(sim.wg1.psk, k1, "max_side={max_side}");
+            assert_ne!(sim.wg1.psk, [0u8; 32]);
+            for m in [sim.rt1.metrics(), sim.rt2.metrics()] {
+                assert_eq!(m.rot_ok, 2, "max_side={max_side}");
+                assert_eq!(m.rot_nack, 0, "max_side={max_side}");
+            }
+            sim.assert_no_external_writer();
+        }
+    }
+
+    #[test]
+    fn pqk1_unverified_min_write_recovers_via_prev_rung() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.wg1.applied_err_at_set = Some(2);
+        sim.wg1.verify_err_after = 1;
+        sim.rotate_at(130);
+        sim.wg1.verify_err_left = 0;
+        assert_ne!(sim.wg1.psk, k1);
+        assert_eq!(sim.wg2.psk, k1);
+        sim.stall_tick_at(131);
+        sim.stall_tick_at(265);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, k1, "135 s prev rung must restore K_prev");
+        assert_eq!(sim.wg2.psk, k1);
+        assert_eq!(sim.rt1.metrics().ladder_prev, 1);
+    }
+
+    #[test]
+    fn pqk1_unverified_max_write_recovers_via_zero_rungs() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.wg2.applied_err_at_set = Some(2);
+        sim.wg2.verify_err_after = 1;
+        sim.rotate_at(130);
+        sim.wg2.verify_err_left = 0;
+        assert_eq!(sim.wg1.psk, k1, "min reverts on NACK");
+        assert_ne!(sim.wg2.psk, k1);
+        sim.stall_tick_at(131);
+        sim.stall_tick_at(281);
+        sim.stall_tick_at(296);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, [0u8; 32]);
+        assert_eq!(sim.wg2.psk, [0u8; 32]);
+        sim.rotate_at(300);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        assert_eq!(sim.rt1.metrics().peers_pq, 1);
+        assert_eq!(sim.rt2.metrics().peers_pq, 1);
+    }
+
+    #[test]
+    fn pqk1_unconfirmed_m4_revert_does_not_latch() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.wg2.fail_set = true;
+        // min: set #2 installs K2, set #3 is the NACK revert.
+        sim.wg1.applied_err_at_set = Some(3);
+        sim.wg1.verify_err_after = 1;
+        sim.rotate_at(130);
+        sim.wg1.verify_err_left = 0;
+        assert_eq!(sim.wg1.set_calls, 3);
+        assert_eq!(sim.wg1.psk, k1);
+        sim.wg2.fail_set = false;
+        sim.stall_tick_at(131);
+        sim.assert_no_external_writer();
+        sim.rotate_at(250);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_ne!(sim.wg1.psk, k1);
+    }
+
+    #[test]
+    fn pqk1_unconfirmed_prev_rung_write_does_not_latch() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.rt1.fault.drop_m3 = true;
+        // Keeps `min` in AwaitingM4 across the 135 s rung, as a forced rotation can.
+        sim.rt1.fault.commit_deadline_s = Some(300);
+        sim.rotate_at(130);
+        assert_ne!(sim.wg1.psk, k1);
+        sim.wg1.applied_err_at_set = Some(3);
+        sim.wg1.verify_err_after = 1;
+        sim.stall_tick_at(265);
+        assert_eq!(sim.wg1.set_calls, 3);
+        let idle = sim.rt1.peers.values().all(|p| matches!(p.min_phase, MinPhase::Idle));
+        sim.wg1.verify_err_left = 0;
+        sim.stall_tick_at(266);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, k1);
+        assert_eq!(sim.wg2.psk, k1);
+        assert!(idle, "a late M4 must not act on an exchange the ladder is reverting");
+    }
+
+    #[test]
+    fn pqk1_unapplied_write_error_keeps_old_key() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.wg1.fail_set = true;
+        sim.rotate_at(130);
+        assert_eq!(sim.wg1.psk, k1);
+        sim.wg1.fail_set = false;
+        sim.stall_tick_at(131);
+        sim.rotate_at(250);
+        sim.assert_no_external_writer();
+        assert_eq!(sim.wg1.psk, sim.wg2.psk);
+        assert_ne!(sim.wg1.psk, k1);
+    }
+
+    #[test]
+    fn pqk1_unconfirmed_write_still_halts_on_foreign_key() {
+        let (mut sim, _) = mk_rotated_pair();
+        sim.wg1.applied_err_at_set = Some(2);
+        sim.wg1.verify_err_after = 1;
+        sim.rotate_at(130);
+        sim.wg1.verify_err_left = 0;
+        sim.wg1.psk = [0xee; 32];
+        sim.stall_tick_at(131);
+        sim.stall_tick_at(281);
+        assert_eq!(sim.rt1.metrics().rot_external_writer, 1);
+        assert_eq!(sim.wg1.psk, [0xee; 32], "a foreign key is never overwritten");
+    }
+
+    /// First rotation: without an explicit gate the ladder writes zero without reading anything.
+    #[test]
+    fn pqk1_unsettled_write_blocks_ladder() {
+        let mut sim = mk_sim_pair(false);
+        sim.wg1.applied_err_at_set = Some(1);
+        sim.wg1.verify_err_after = u32::MAX;
+        let (o1, o2) = sim.step_tick(10 * PQK_S);
+        sim.deliver(o1, o2, 10 * PQK_S);
+        assert_eq!(sim.wg1.set_calls, 1);
+        sim.stall_tick_at(161);
+        assert_eq!(sim.wg1.set_calls, 1, "no write while the kernel PSK is unknown");
+        sim.assert_no_external_writer();
+        sim.wg1.verify_err_left = 0;
+        sim.stall_tick_at(162);
+        assert_eq!(sim.wg1.psk, [0u8; 32], "the ladder resumes once the state is known");
+    }
+
+    /// The write lands on a re-created interface before the 1 s poll has seen the new ifindex.
+    #[test]
+    fn pqk1_unconfirmed_write_on_new_ifindex_is_not_reset() {
+        let (mut sim, k1) = mk_rotated_pair();
+        sim.wg1.applied_err_at_set = Some(2);
+        sim.wg1.verify_err_after = 1;
+        sim.wg1.hs_tv_sec = Some(1_700_000_130);
+        sim.wg2.hs_tv_sec = Some(1_700_000_130);
+        let (o1, o2) = sim.step_tick(130 * PQK_S);
+        sim.wg1.ifindex = 77;
+        sim.deliver(o1, o2, 130 * PQK_S);
+        assert_ne!(sim.wg1.psk, k1);
+        // Not delivered: a follow-up rotation would hide a reset.
+        let _ = sim.step_tick(131 * PQK_S);
+        assert_eq!(sim.rt1.metrics().peers_degraded_zero, 0);
+        sim.assert_no_external_writer();
     }
 
     /// Wave 2 PR 5 (Invariant S7): Observe/Simulate/rollback mode (`allow_writes = false`) never calls `set_peer_psk`.
