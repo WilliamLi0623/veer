@@ -5,16 +5,18 @@ use crate::api::{
     OriginationCounters, PolicyPathSnapshot, RelayCounters, SbfdMetricsSnapshot, SecTickTimingsUs,
 };
 use crate::compute::{
-    backup_usable_on_link_down, build_reopt_cspf_graph_opt, classify_lsa_change, eval_path_excursion_ms,
-    eval_path_in_graph_pen, is_policy_neg_frozen, run_compute_job, soft_cap_penalty_for_objective,
-    solve_failover, solve_policy, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
+    apply_path_memory, backup_is_clean, backup_usable_on_link_down, build_reopt_cspf_graph_opt,
+    classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph_pen, is_policy_neg_frozen,
+    propose_steered, run_compute_job, soft_cap_penalty_for_objective, solve_failover, solve_policy,
+    steer_color30, ComputeReq, ComputeResp, LsaChangeClass, PathChoice, PathView, PolicyRuntime,
     SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, SolveCaches,
     SolveParams, UrgentLsaDamp, SELF_LOAD_UTIL_JITTER_THR,
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
     compile_policy_route, ensure_neighbor_locators, populate_multi_transport_desired_spec,
-    reconcile_startup_orphans, sync_probe_tables, BootDataplaneSnapshot, StartupDesiredSpec,
+    reconcile_startup_orphans, sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables,
+    BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
     apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, RetainInputs,
@@ -47,7 +49,7 @@ use crate::sbfd::{
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
     recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
     ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP,
-    SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY, SBFD_MIN_ARM_REPLIES, SBFD_RECOVERY_HOLD_NS,
+    SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
@@ -176,7 +178,115 @@ fn sync_sbfd_session_plans(
         pl.bk_path_gen = rep.bk_path_gen;
         pl.nf_frozen = nf_frozen;
         pl.probe_dirty = probe_dirty;
+        pl.nothing_installed = h.policy_indices.iter().all(|&i| policies[i].sm.active.is_none());
+        // A dirty table still holds the previous path, which the published generation stands for.
+        let hops_of = |p: &Option<AbstractPath>| p.as_ref().map(|p| p.hops.clone()).unwrap_or_default();
+        if !rep.pri_probe_dirty {
+            pl.pri_hops = hops_of(&rep.primary_slot_path);
+        }
+        if !rep.bk_probe_dirty {
+            pl.bk_hops = hops_of(&rep.backup);
+        }
         pl.failover_targets = targets;
+    }
+}
+
+/// Resets each slot whose published path generation moved, both when the session has just become
+/// ready, and binds it to that generation's hop list. Returns `false` while the plan is not ready.
+fn sync_sbfd_slots(
+    plan: &std::sync::Mutex<SbfdSessionPlan>,
+    state: &std::sync::Mutex<SbfdSessionState>,
+    was_ready: &mut bool,
+    last_pri_gen: &mut u64,
+    last_bk_gen: &mut u64,
+    now_ns: u64,
+    prev_sent_seq: u64,
+) -> bool {
+    // Each generation is read under one lock with the hops it stands for.
+    let (pri, bk) = {
+        let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
+        if !pl.ready {
+            *was_ready = false;
+            drop(pl);
+            // Nothing is being probed, so silence proves nothing.
+            state.lock().unwrap_or_else(|e| e.into_inner()).observe(0);
+            return false;
+        }
+        let became_ready = !*was_ready;
+        (
+            (became_ready || pl.pri_path_gen != *last_pri_gen)
+                .then(|| (pl.pri_path_gen, pl.pri_hops.clone())),
+            (became_ready || pl.bk_path_gen != *last_bk_gen)
+                .then(|| (pl.bk_path_gen, pl.bk_hops.clone())),
+        )
+    };
+    if pri.is_some() || bk.is_some() {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((gen, hops)) = pri {
+            st.on_primary_path_changed_at(now_ns, prev_sent_seq);
+            st.pri_hops = hops;
+            *last_pri_gen = gen;
+        }
+        if let Some((gen, hops)) = bk {
+            st.on_backup_path_changed_at(now_ns, prev_sent_seq);
+            st.bk_hops = hops;
+            *last_bk_gen = gen;
+        }
+    }
+    *was_ready = true;
+    true
+}
+
+/// Probe-tick bookkeeping of the S-BFD worker: a tick more than two intervals late is a scheduler
+/// stall, whose grace of two primary timeouts holds every verdict.
+struct SbfdTicker {
+    expected_ns: u64,
+    last_tick_ns: u64,
+    next_tx_ns: u64,
+    stall_grace_until_ns: u64,
+    consecutive_stall_skips: u32,
+    tick_count: u64,
+}
+
+impl SbfdTicker {
+    fn new(now_ns: u64, interval_ms: u64) -> Self {
+        let expected_ns = interval_ms.max(1).saturating_mul(1_000_000);
+        Self {
+            expected_ns,
+            last_tick_ns: now_ns,
+            next_tx_ns: now_ns.saturating_add(expected_ns),
+            stall_grace_until_ns: 0,
+            consecutive_stall_skips: 0,
+            tick_count: 0,
+        }
+    }
+
+    /// `None` while no probe tick is due at `now_ns`, else `(slot 1's periodic turn, stalled)`. A
+    /// stall also tells every session that what went unheard is no evidence.
+    fn tick<'a>(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        states: impl Iterator<Item = &'a std::sync::Mutex<SbfdSessionState>>,
+    ) -> Option<(bool, bool)> {
+        if now_ns < self.next_tx_ns {
+            return None;
+        }
+        let gap_ns = now_ns.saturating_sub(self.last_tick_ns);
+        self.last_tick_ns = now_ns;
+        self.next_tx_ns = now_ns.saturating_add(self.expected_ns);
+        let stalled = gap_ns > self.expected_ns.saturating_mul(2) && self.consecutive_stall_skips < 5;
+        if stalled {
+            self.consecutive_stall_skips += 1;
+            self.stall_grace_until_ns = now_ns.saturating_add(pri_timeout_ns.saturating_mul(2));
+            for state in states {
+                state.lock().unwrap_or_else(|e| e.into_inner()).on_stall(now_ns);
+            }
+        } else {
+            self.consecutive_stall_skips = 0;
+        }
+        self.tick_count = self.tick_count.wrapping_add(1);
+        Some((self.tick_count.is_multiple_of(5), stalled))
     }
 }
 
@@ -184,47 +294,78 @@ fn sync_sbfd_session_plans(
 enum SbfdVerdict {
     /// Cannot be acted on yet: back off and evaluate again.
     Retry,
-    /// No route to move: the primary is marked failed and nothing is installed.
+    /// No route to move: the primary is remembered as failed and nothing is installed.
     Latched,
     Install(Vec<(usize, Vec<NodeId>, f64, AbstractPath, DesiredRoute, String)>),
 }
 
 /// Checks a failover verdict against the published plan, settling here what moves no route.
 /// `slot_gens` are the primary and backup path generations the slot state was last reset for.
+/// A `never_armed` verdict is acted on only for the path traffic is on, or while nothing is
+/// installed yet; its window starts over whenever it cannot be.
 fn gate_sbfd_verdict(
     plan: &std::sync::Mutex<SbfdSessionPlan>,
     state: &std::sync::Mutex<SbfdSessionState>,
     slot_gens: (u64, u64),
     now_ns: u64,
     is_late_arm: bool,
+    never_armed: bool,
 ) -> SbfdVerdict {
-    let (stale, nf_frozen, probe_dirty, targets) = {
+    let (stale, nf_frozen, probe_dirty, nothing_installed, targets) = {
         let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
         (
             // Published since the slots were reset: the verdict is about an older path.
             slot_gens != (pl.pri_path_gen, pl.bk_path_gen),
             pl.nf_frozen,
             pl.probe_dirty,
+            pl.nothing_installed,
             pl.failover_targets
                 .iter()
                 .map(|t| (t.pidx, t.active_hops.clone(), t.active_cost_ms, t.backup_path.clone(), t.backup_route.clone(), t.backup_summary.clone()))
                 .collect::<Vec<_>>(),
         )
     };
-    if stale || probe_dirty {
-        // Retrying alone could lose the verdict: the late-arm window can close before the table is
-        // repaired or a new backup path arms. Restart it; a retry after the primary timeout always
-        // lands inside it.
-        state.lock().unwrap_or_else(|e| e.into_inner()).hold_verdict(now_ns);
-    }
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
     if stale || nf_frozen || probe_dirty {
+        if never_armed {
+            lock().reset_never_armed();
+        } else if stale || probe_dirty {
+            // Retrying alone could lose the verdict: the late-arm window can close before the table
+            // is repaired or a new backup path arms. Restart it; a retry after the primary timeout
+            // always lands inside it.
+            lock().hold_verdict(now_ns);
+        }
         return SbfdVerdict::Retry;
     }
     if targets.is_empty() {
-        state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
+        let mut st = lock();
+        if !never_armed {
+            st.mark_failed_over_with_late(is_late_arm);
+        } else if nothing_installed {
+            st.remember();
+        } else {
+            // Slot 0 carries no traffic. Remembering its path would pin the slot there and leave
+            // the held path unprotected.
+            st.reset_never_armed();
+            return SbfdVerdict::Retry;
+        }
         return SbfdVerdict::Latched;
     }
     SbfdVerdict::Install(targets)
+}
+
+/// The one line a never-armed verdict logs.
+fn log_never_armed(state: &std::sync::Mutex<SbfdSessionState>) {
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let hops: Vec<u16> = st.pri_hops.iter().map(|h| h.get()).collect();
+    eprintln!("WARN S-BFD to node {} never armed on {hops:?} while slot 1 answers: path recorded as failed", st.peer_id.get());
+}
+
+/// Silence after which S-BFD slot 1 counts as down.
+fn sbfd_bk_timeout_ns(cfg: &AgentConfig) -> u64 {
+    (cfg.fast_probe_interval_ms.saturating_mul(5).saturating_mul(3))
+        .max(cfg.fast_probe_timeout_ms.saturating_mul(3))
+        .saturating_mul(1_000_000)
 }
 
 /// H14 negative-cycle node set of the solution `last_graph` was built from.
@@ -234,6 +375,7 @@ fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
 }
 
 /// Replacement for a downed active path: the precomputed backup if usable, else CSPF on `graph`.
+/// While S-BFD remembers a failed path, only a clean backup is taken as is.
 fn select_link_down_fallback(
     cfg: &AgentConfig,
     p: &PolicyRuntime,
@@ -251,15 +393,36 @@ fn select_link_down_fallback(
         &p.rule,
         cfg.default_backend,
     );
-    if p.backup.as_ref().is_some_and(|bk| {
-        backup_usable_on_link_down(bk, graph, req_mtu, all_down)
-    }) {
-        p.backup.clone()
-    } else {
-        let params = SolveParams::for_rule(cfg.probe.node_id, &p.rule, max_h, req_mtu, true);
-        solve_failover(graph, c_nodes, caches, &params)
+    let params = SolveParams::for_rule(cfg.probe.node_id, &p.rule, max_h, req_mtu, true);
+    let usable_bk = p
+        .backup
+        .as_ref()
+        .filter(|bk| backup_usable_on_link_down(bk, graph, req_mtu, all_down));
+    let now_ns = mono_raw_ns().max(0) as u64;
+    if let Some(memory) = p.path_memory(now_ns, sbfd_bk_timeout_ns(cfg)) {
+        let view = PathView {
+            graph,
+            reopt_graph: graph,
+            c_nodes,
+            params: &params,
+            down: all_down,
+            active: p.sm.active.as_ref(),
+            cur_valid: false,
+            cur_cost: None,
+            hyst_abs_ms: cfg.hysteresis_abs_ms,
+            hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+            congested: false,
+        };
+        return match usable_bk.filter(|bk| backup_is_clean(&memory, &view, &bk.hops)) {
+            Some(bk) => Some(bk.clone()),
+            None => apply_path_memory(Some(&memory), &view, None, None, p.backup.clone()).cand,
+        };
+    }
+    match usable_bk {
+        Some(bk) => Some(bk.clone()),
+        None => solve_failover(graph, c_nodes, caches, &params)
             .1
-            .map(|s| s.primary)
+            .map(|s| s.primary),
     }
 }
 
@@ -630,7 +793,6 @@ async fn handle_fast_delay_triggers(
     policies: &[PolicyRuntime],
     shadow_planner: &ShadowPlanner,
     effective_mode: ExecutionMode,
-    sbfd_handles: &[SbfdSessionHandle],
     topology_gen: u64,
     stats_tick_gen: u64,
     pending_reset_nodes: &mut Vec<NodeId>,
@@ -703,13 +865,6 @@ async fn handle_fast_delay_triggers(
     if send_cmp {
         let mut disconnect = false;
         if let Some(ref ctx_tx) = *compute_tx_opt {
-            let mut pf_v = vec![false; policies.len()];
-            for sess in sbfd_handles {
-                let pf = sess.state.lock().unwrap_or_else(|e| e.into_inner()).primary_failed;
-                for &pidx in &sess.policy_indices {
-                    if pidx < pf_v.len() { pf_v[pidx] = pf; }
-                }
-            }
             let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
                 Vec::new()
             } else {
@@ -769,7 +924,6 @@ async fn handle_fast_delay_triggers(
                 transport_adjustments,
                 local_out_util: last_local_out_util.clone(),
                 policy_specs,
-                sbfd_pri_failed: pf_v,
                 hyst_abs_ms: cfg.hysteresis_abs_ms,
                 hyst_rtt_pct: cfg.hysteresis_rtt_pct,
             };
@@ -895,12 +1049,7 @@ fn run_sbfd_worker(
     stop: Arc<AtomicBool>,
     ev_tx: tokio::sync::mpsc::UnboundedSender<SbfdFailoverNotice>,
 ) {
-    let expected_ns = interval_ms.max(1).saturating_mul(1_000_000);
-    let mut last_tick_ns = mono_raw_ns().max(0) as u64;
-    let mut next_tx_ns = last_tick_ns.saturating_add(expected_ns);
-    let mut stall_grace_until_ns = 0u64;
-    let mut consecutive_stall_skips = 0u32;
-    let mut tick_count = 0u64;
+    let mut ticker = SbfdTicker::new(mono_raw_ns().max(0) as u64, interval_ms);
     let mut dbuf = [0u8; 128];
     #[cfg(feature = "fault-inject")]
     let fi_legacy_mode = std::env::var("VEER_FI_SBFD_LEGACY_MODE").ok().as_deref() == Some("1");
@@ -909,6 +1058,11 @@ fn run_sbfd_worker(
     // Restores the busy poll of PR 3b, as the red half of test case S8.
     #[cfg(feature = "fault-inject")]
     let fi_no_latch = std::env::var("VEER_FI_SBFD_NO_LATCH").ok().as_deref() == Some("1");
+    // Drops the legacy-leg proof of the never-armed verdict, as the red half of test case N1.
+    #[cfg(feature = "fault-inject")]
+    let need_return_proof = std::env::var("VEER_FI_SBFD_NEVER_ARM_NO_PROOF").ok().as_deref() != Some("1");
+    #[cfg(not(feature = "fault-inject"))]
+    let need_return_proof = true;
 
     #[cfg(target_os = "linux")]
     let (mut poll_fds, poll_slots): (Vec<libc::pollfd>, Vec<(usize, u8)>) = {
@@ -930,7 +1084,7 @@ fn run_sbfd_worker(
 
     while !stop.load(Ordering::Relaxed) {
         let now_u = mono_raw_ns().max(0) as u64;
-        let mut wake_ns = next_tx_ns;
+        let mut wake_ns = ticker.next_tx_ns;
         for s in &sessions {
             if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
                 continue;
@@ -941,7 +1095,7 @@ fn run_sbfd_worker(
                 pri_timeout_ns,
                 bk_timeout_ns,
                 s.last_eval_deadline_ns,
-                stall_grace_until_ns,
+                ticker.stall_grace_until_ns,
                 s.backoff_until_ns,
             ) {
                 wake_ns = wake_ns.min(w);
@@ -969,27 +1123,10 @@ fn run_sbfd_worker(
         // Sync path-change generation resets BEFORE draining RX replies so in-flight probes
         // from a slower previous path cannot falsely arm the new path or increment replay_drops.
         for s in &mut sessions {
-            let (ready, pri_gen, bk_gen) = {
-                let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
-                (pl.ready, pl.pri_path_gen, pl.bk_path_gen)
-            };
-            if !ready {
-                s.was_ready = false;
-                continue;
-            }
-            let became_ready = !s.was_ready;
-            if became_ready || pri_gen != s.last_pri_gen || bk_gen != s.last_bk_gen {
-                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                if became_ready || pri_gen != s.last_pri_gen {
-                    st.on_primary_path_changed_at(now_u, s.seq);
-                    s.last_pri_gen = pri_gen;
-                }
-                if became_ready || bk_gen != s.last_bk_gen {
-                    st.on_backup_path_changed_at(now_u, s.seq);
-                    s.last_bk_gen = bk_gen;
-                }
-                s.was_ready = true;
-            }
+            sync_sbfd_slots(
+                &s.plan, &s.state, &mut s.was_ready, &mut s.last_pri_gen, &mut s.last_bk_gen,
+                now_u, s.seq,
+            );
         }
         #[cfg(target_os = "linux")]
         if poll_rc > 0 {
@@ -1019,20 +1156,12 @@ fn run_sbfd_worker(
         }
 
         let mut stalled = false;
-        if now_u >= next_tx_ns {
-            let gap_ns = now_u.saturating_sub(last_tick_ns);
-            last_tick_ns = now_u;
-            next_tx_ns = now_u.saturating_add(expected_ns);
-            if gap_ns > expected_ns.saturating_mul(2) && consecutive_stall_skips < 5 {
-                consecutive_stall_skips += 1;
+        let tick = ticker.tick(now_u, pri_timeout_ns, sessions.iter().map(|s| &*s.state));
+        if let Some((periodic, is_stall)) = tick {
+            stalled = is_stall;
+            if stalled {
                 stall_skips.fetch_add(1, Ordering::Relaxed);
-                stall_grace_until_ns = now_u.saturating_add(pri_timeout_ns.saturating_mul(2));
-                stalled = true;
-            } else {
-                consecutive_stall_skips = 0;
             }
-            tick_count = tick_count.wrapping_add(1);
-            let send_backup = tick_count.is_multiple_of(5);
             #[cfg(feature = "fault-inject")]
             let fi_reset_bk = std::env::var("VEER_FI_SBFD_RESET_BACKUP_FILE")
                 .ok()
@@ -1043,32 +1172,23 @@ fn run_sbfd_worker(
                 })
                 .unwrap_or(false);
             for s in &mut sessions {
-                let (ready, pri_gen, bk_gen) = {
-                    let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
-                    (pl.ready, pl.pri_path_gen, pl.bk_path_gen)
-                };
-                if !ready {
-                    s.was_ready = false;
+                if !sync_sbfd_slots(
+                    &s.plan, &s.state, &mut s.was_ready, &mut s.last_pri_gen, &mut s.last_bk_gen,
+                    now_u, s.seq,
+                ) {
                     continue;
                 }
-                let became_ready = !s.was_ready;
-                s.was_ready = true;
-                let bk_rearming = {
+                let send_backup = {
+                    #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
                     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if became_ready || pri_gen != s.last_pri_gen {
-                        st.on_primary_path_changed_at(now_u, s.seq);
-                        s.last_pri_gen = pri_gen;
-                    }
-                    if became_ready || bk_gen != s.last_bk_gen {
-                        st.on_backup_path_changed_at(now_u, s.seq);
-                        s.last_bk_gen = bk_gen;
-                    }
                     #[cfg(feature = "fault-inject")]
                     if fi_reset_bk {
                         st.on_backup_path_changed_at(now_u, s.seq);
                     }
-                    // PR 3b R3 fast re-arm: probe slot 1 every tick until 3 replies arm it.
-                    !fi_legacy_mode && st.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                    st.backup_due(
+                        periodic, now_u, ticker.expected_ns, pri_timeout_ns, bk_timeout_ns,
+                        fi_legacy_mode,
+                    )
                 };
                 s.seq += 1;
                 let target_addr = SocketAddrV4::new(s.dst_ip, fast_probe_port);
@@ -1085,7 +1205,7 @@ fn run_sbfd_worker(
                     },
                     &key,
                 );
-                if send_backup || bk_rearming {
+                let pri_sent = if send_backup {
                     let b_wire = encode_sbfd(
                         &SbfdPacket {
                             is_reply: false,
@@ -1099,27 +1219,30 @@ fn run_sbfd_worker(
                         },
                         &key,
                     );
+                    let send_apart = || {
+                        let pri = s.tx_pri_std.send_to(&p_wire, target_addr);
+                        let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
+                        pri.map(drop)
+                    };
                     #[cfg(target_os = "linux")]
-                    if let Some(ref sh) = s.shared_tx_std {
+                    let sent = if let Some(ref sh) = s.shared_tx_std {
                         use std::os::unix::io::AsRawFd;
                         let batch = [(p_wire, target_addr, s.pri_mark), (b_wire, target_addr, s.bk_mark)];
-                        let _ = crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch);
+                        crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
                     } else {
-                        let _ = s.tx_pri_std.send_to(&p_wire, target_addr);
-                        let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
-                    }
+                        send_apart()
+                    };
                     #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = s.tx_pri_std.send_to(&p_wire, target_addr);
-                        let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
-                    }
+                    let sent = send_apart();
+                    sent
                 } else {
-                    let _ = s.tx_pri_std.send_to(&p_wire, target_addr);
-                }
+                    s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
+                };
+                s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
             }
         }
 
-        if stalled || now_u < stall_grace_until_ns {
+        if stalled || now_u < ticker.stall_grace_until_ns {
             continue;
         }
         for s in &mut sessions {
@@ -1130,51 +1253,36 @@ fn run_sbfd_worker(
             if now_u < s.backoff_until_ns {
                 continue;
             }
-            let (eval_dl, failover_late_opt) = {
+            let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = st.check_recovery(now_u, pri_timeout_ns, SBFD_RECOVERY_HOLD_NS);
-                let _ = st.check_both_slots_dead(now_u, pri_timeout_ns, bk_timeout_ns);
-                let dl = st.next_failover_deadline_ns(pri_timeout_ns).unwrap_or(0);
-                // PR 3b R2: Bounded late-arm window replaces single-shot deadline latch.
-                let fo = if fi_legacy_mode {
-                    if dl == 0 || dl <= s.last_eval_deadline_ns {
-                        None
-                    } else if st.should_failover(now_u, pri_timeout_ns, bk_timeout_ns) {
-                        Some(false)
-                    } else {
-                        if dl <= now_u {
-                            s.last_eval_deadline_ns = dl;
-                        }
-                        None
-                    }
-                } else {
-                    st.eval_failover_and_latch(
-                        now_u,
-                        pri_timeout_ns,
-                        bk_timeout_ns,
-                        &mut s.last_eval_deadline_ns,
-                    )
-                };
+                let evaluated = st.evaluate(
+                    now_u, pri_timeout_ns, bk_timeout_ns, &mut s.last_eval_deadline_ns,
+                    fi_legacy_mode, need_return_proof,
+                );
                 #[cfg(feature = "fault-inject")]
                 if fi_no_latch {
                     s.last_eval_deadline_ns = 0;
                 }
-                (dl, fo)
+                evaluated
             };
-            if let Some(is_late_arm) = failover_late_opt {
+            if let Some((is_late_arm, never_armed)) = due {
                 let slot_gens = (s.last_pri_gen, s.last_bk_gen);
-                let targets = match gate_sbfd_verdict(&s.plan, &s.state, slot_gens, now_u, is_late_arm) {
+                let targets = match gate_sbfd_verdict(&s.plan, &s.state, slot_gens, now_u, is_late_arm, never_armed) {
                     SbfdVerdict::Retry => {
                         s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns);
                         continue;
                     }
                     SbfdVerdict::Latched => {
+                        if never_armed {
+                            log_never_armed(&s.state);
+                        }
                         s.last_eval_deadline_ns = eval_dl;
                         continue;
                     }
                     SbfdVerdict::Install(targets) => targets,
                 };
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
+                s.state.lock().unwrap_or_else(|e| e.into_inner()).begin_install();
                 let install_res = programmer.install_routes_batch(&routes);
                 let mut v_idx = Vec::new();
                 let mut v_routes = Vec::new();
@@ -1203,12 +1311,17 @@ fn run_sbfd_worker(
                 }
                 if !committed.is_empty() {
                     s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
+                    if never_armed {
+                        log_never_armed(&s.state);
+                    }
                     s.last_eval_deadline_ns = eval_dl;
                 } else {
                     s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns.saturating_mul(2));
                 }
                 let _ = ev_tx.send(SbfdFailoverNotice {
+                    session: Arc::clone(&s.state),
                     mono_s: now_u / 1_000_000_000,
+                    reason: if never_armed { "sbfd_never_armed_failover" } else { "fast_e2e_sbfd_failover" },
                     committed,
                     apply_errors: apply_err,
                     verify_errors: verify_err,
@@ -1852,6 +1965,7 @@ pub(crate) fn run_agent(
                     in_sync: false,
                     mtu_infeasible: false,
                     route_mtu_below_v6_min: false,
+                    sbfd: None,
                 }
             })
             .collect();
@@ -2060,9 +2174,13 @@ pub(crate) fn run_agent(
         let mut stall_max_window: VecDeque<(u64, u64)> = VecDeque::with_capacity(64);
         let mut last_probe_tick_ns: u64 = mono_raw_ns().max(0) as u64;
         let pri_timeout_ns = cfg.fast_probe_timeout_ms.saturating_mul(1_000_000);
-        let bk_timeout_ns = (cfg.fast_probe_interval_ms.saturating_mul(5).saturating_mul(3))
-            .max(cfg.fast_probe_timeout_ms.saturating_mul(3))
-            .saturating_mul(1_000_000);
+        let bk_timeout_ns = sbfd_bk_timeout_ns(&cfg);
+        let restart_hold_end_ns = sbfd_restart_hold_end_ns(startup_mono_s);
+        // Disables the restart hold, as the red half of test case S15.
+        #[cfg(feature = "fault-inject")]
+        let fi_no_restart_hold = std::env::var("VEER_FI_SBFD_NO_RESTART_HOLD").ok().as_deref() == Some("1");
+        #[cfg(not(feature = "fault-inject"))]
+        let fi_no_restart_hold = false;
         let probe_silent_thr_ns = compute_probe_silent_thr_ns(cfg.probe.probe_interval_ms);
         let lsa_ttl_cfg = cfg.lsa_flood_ttl.clamp(1, 16);
 
@@ -2460,6 +2578,13 @@ pub(crate) fn run_agent(
             }
         }
 
+        // Only sessions whose worker runs remain: a policy reads its failed-path memory live.
+        for h in &sbfd_handles {
+            for &pidx in &h.policy_indices {
+                policies[pidx].sbfd = Some(Arc::clone(&h.state));
+            }
+        }
+
         let mut ebpf_read_errors: u64 = 0;
         let mut urgent_lsa_damp: BTreeMap<NodeId, UrgentLsaDamp> = BTreeMap::new();
 
@@ -2600,14 +2725,14 @@ pub(crate) fn run_agent(
                         p.last_inner_mtu = desired.inner_mtu;
                         p.last_desired = Some(desired);
                         p.runtime_switches += 1;
-                        eprintln!("POLICY '{}' ({}) [fast_e2e_sbfd_failover]: {}", p.rule.name, kind.as_str(), p.last_summary);
+                        eprintln!("POLICY '{}' ({}) [{}]: {}", p.rule.name, kind.as_str(), notice.reason, p.last_summary);
                         let ev = TeEvent {
                             ts_unix_ms: now_unix_ms(),
                             node: cfg.probe.node_name.clone(),
                             policy: p.rule.name.clone(),
                             color: p.rule.color.0,
                             backend: kind.as_str().to_string(),
-                            reason: "fast_e2e_sbfd_failover".to_string(),
+                            reason: notice.reason.to_string(),
                             old_hops: old_hops.iter().map(|h| h.get()).collect(),
                             new_hops: bk_path.hops.iter().map(|h| h.get()).collect(),
                             old_summary,
@@ -2665,6 +2790,7 @@ pub(crate) fn run_agent(
                             );
                         }
                     }
+                    notice.session.lock().unwrap_or_else(|e| e.into_inner()).ack_install();
                     sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                 }
                 _ = async {
@@ -2766,7 +2892,7 @@ pub(crate) fn run_agent(
                         &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
-                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
+                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -3067,6 +3193,60 @@ pub(crate) fn run_agent(
                             p.frozen = true;
                             continue;
                         }
+                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
+                            &p.rule,
+                            cfg.default_backend,
+                        );
+                        let cap_pen = soft_cap_penalty_for_objective(
+                            p.rule.objective,
+                            p.rule.min_capacity_mbps,
+                            p.rule.low_capacity_penalty_ms,
+                        );
+                        let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
+                            Some(cur) => match eval_path_in_graph_pen(cur, &last_graph, &effective_down, p.rule.use_residual_bw, req_mtu, cap_pen) {
+                                Some((base_c, base_bw)) => {
+                                    let (c, bw) = eval_path_in_graph_pen(
+                                        cur,
+                                        last_reopt_graph,
+                                        &effective_down,
+                                        p.rule.use_residual_bw,
+                                        req_mtu,
+                                        cap_pen,
+                                    )
+                                    .unwrap_or((base_c, base_bw));
+                                    (true, Some(c), Some(bw))
+                                }
+                                None => (false, None, None),
+                            },
+                            None => (true, None, None),
+                        };
+                        let cand_found = cand.is_some();
+                        let max_h = veer_dataplane::effective_max_hops(
+                            p.rule.backend.unwrap_or(cfg.default_backend),
+                            l2_mc_enabled,
+                        );
+                        let params = SolveParams::for_rule(cfg.probe.node_id, &p.rule, max_h, req_mtu, true);
+                        let PathChoice { cand, pri_slot: new_pri_slot, bk_slot: new_backup, leave } = steer_color30(
+                            p,
+                            &PathView {
+                                graph: &last_graph,
+                                reopt_graph: last_reopt_graph,
+                                c_nodes: scoped_nodes(&last_solution),
+                                params: &params,
+                                down: &effective_down,
+                                active: p.sm.active.as_ref(),
+                                cur_valid,
+                                cur_cost,
+                                hyst_abs_ms: cfg.hysteresis_abs_ms,
+                                hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+                                congested: resp.local_uplink_congested,
+                            },
+                            now_resp_ns.max(0) as u64,
+                            sbfd_bk_timeout_ns(&cfg),
+                            cand,
+                            new_pri_slot,
+                            new_backup,
+                        );
                         // P1-6 + Gate W1 P1-2: Compare ONLY `.hops` so cost/RTT jitter never churns
                         // S-BFD path_gen, and install probe tables BEFORE publishing path_gen!
                         let pri_changed =
@@ -3102,44 +3282,17 @@ pub(crate) fn run_agent(
                         }
                         p.degraded = degraded;
                         p.refresh_using_backup();
-                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                            &p.rule,
-                            cfg.default_backend,
-                        );
                         sync_policy_mtu_infeasible(
                             p,
                             &cfg.probe.node_name,
                             p.rule.backend.unwrap_or(cfg.default_backend),
                             req_mtu,
                             mtu_infeasible_only,
-                            cand.is_some(),
+                            cand_found,
                             &shipper,
                             &mut events,
                             &mut events_gen,
                         );
-                        let cap_pen = soft_cap_penalty_for_objective(
-                            p.rule.objective,
-                            p.rule.min_capacity_mbps,
-                            p.rule.low_capacity_penalty_ms,
-                        );
-                        let (cur_valid, cur_cost, cur_bw) = match &p.sm.active {
-                            Some(cur) => match eval_path_in_graph_pen(cur, &last_graph, &effective_down, p.rule.use_residual_bw, req_mtu, cap_pen) {
-                                Some((base_c, base_bw)) => {
-                                    let (c, bw) = eval_path_in_graph_pen(
-                                        cur,
-                                        last_reopt_graph,
-                                        &effective_down,
-                                        p.rule.use_residual_bw,
-                                        req_mtu,
-                                        cap_pen,
-                                    )
-                                    .unwrap_or((base_c, base_bw));
-                                    (true, Some(c), Some(bw))
-                                }
-                                None => (false, None, None),
-                            },
-                            None => (true, None, None),
-                        };
                         let cur_exc_ms = p.sm.active.as_ref().and_then(|cur| eval_path_excursion_ms(cur, last_solution.as_deref()));
                         let safe_cand = cand.filter(|c| c.hops.len() >= 2 && !effective_down.contains(&c.hops[1]));
                         let neg_frozen = is_policy_neg_frozen(
@@ -3153,13 +3306,20 @@ pub(crate) fn run_agent(
                             resp.stats_tick_gen,
                             any_first_hop_busy,
                         );
-                        match p.sm.propose_with_options(
-                            mono_s, p.rule.objective, safe_cand, cur_valid, cur_cost, cur_bw,
+                        let held = !fi_no_restart_hold
+                            && sbfd_restart_hold(
+                                p, safe_cand.as_ref(), &boot_snap.v4_routes, &backend_ctx,
+                                cfg.default_backend, |dev| programmer.ifindex(dev).ok(),
+                                now_resp_ns.max(0) as u64, pri_timeout_ns, sbfd_bk_timeout_ns(&cfg),
+                                restart_hold_end_ns,
+                            );
+                        let proposal = propose_steered(
+                            &mut p.sm, held, leave, mono_s, p.rule.objective, safe_cand, cur_valid,
+                            cur_cost, cur_bw,
                             neg_frozen || nf_frozen || resp.local_uplink_congested,
-                            cur_exc_ms,
-                            Some(resp.stats_tick_gen),
-                            jitter_bit,
-                        ) {
+                            cur_exc_ms, Some(resp.stats_tick_gen), jitter_bit,
+                        );
+                        match proposal {
                             Proposal::Install { path: chosen, reason, is_failover, live_old_cost_ms } => {
                                 if nf_frozen {
                                     p.frozen = true;
@@ -3423,7 +3583,7 @@ pub(crate) fn run_agent(
                         &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
-                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
+                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -4484,15 +4644,6 @@ pub(crate) fn run_agent(
                     let mut all_down_now = hard_down_now.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
                     let mut local_uplink_congested_now = false;
-                    let mut sbfd_pri_failed_vec = vec![false; policies.len()];
-                    for sess in &sbfd_handles {
-                        let pf = sess.state.lock().unwrap_or_else(|e| e.into_inner()).primary_failed;
-                        for &pidx in &sess.policy_indices {
-                            if pidx < sbfd_pri_failed_vec.len() {
-                                sbfd_pri_failed_vec[pidx] = pf;
-                            }
-                        }
-                    }
                     let offload_active = compute_tx_opt.is_some();
                     // Regime A (A4/A6): Evaluate mesh-wide caps16 across observed live nodes.
                     let mut live_nodes_set = BTreeSet::new();
@@ -4574,7 +4725,6 @@ pub(crate) fn run_agent(
                             transport_adjustments: transport_adjustments.clone(),
                             local_out_util: last_local_out_util.clone(),
                             policy_specs,
-                            sbfd_pri_failed: sbfd_pri_failed_vec.clone(),
                             hyst_abs_ms: cfg.hysteresis_abs_ms,
                             hyst_rtt_pct: cfg.hysteresis_rtt_pct,
                         };
@@ -4795,8 +4945,6 @@ pub(crate) fn run_agent(
                             });
                             continue;
                         }
-
-                        let sbfd_pri_failed = sbfd_pri_failed_vec.get(pidx).copied().unwrap_or(false);
 
                         // If pre-existing route exists during cold start, hold off rewriting until converged.
                         if !converged && p.sm.active.is_none() && boot_snap.v4_routes.contains_key(&p.route_key) {
@@ -5075,17 +5223,11 @@ pub(crate) fn run_agent(
                                 );
                                 let deg = stable_bk.is_none();
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                    sbfd_pri_failed,
                                     p.sm.active.as_ref().map(|a| a.hops.as_slice()),
                                     Some(pair.primary.clone()),
                                     stable_bk,
                                 );
-                                if sbfd_pri_failed {
-                                    // Suppress oscillation back to silent-blackholed primary until 10 s recovery hold passes (Mythos M2).
-                                    (bk_slot.clone().or_else(|| Some(pair.primary.clone())), pri_slot, bk_slot, deg)
-                                } else {
-                                    (Some(pair.primary), pri_slot, bk_slot, deg)
-                                }
+                                (Some(pair.primary), pri_slot, bk_slot, deg)
                             }
                             Some(s) => (Some(s.primary), None, None, s.degraded),
                             None => (None, None, None, true),
@@ -5098,6 +5240,28 @@ pub(crate) fn run_agent(
                             )
                             .is_some()
                         };
+                        let cand_found = cand.is_some();
+                        let PathChoice { cand, pri_slot: new_pri_slot, bk_slot: new_backup, leave } = steer_color30(
+                            p,
+                            &PathView {
+                                graph: &last_graph,
+                                reopt_graph: reopt_graph_inline_ref,
+                                c_nodes: scoped_nodes(&last_solution),
+                                params: &SolveParams { emergency: true, ..params },
+                                down: effective_down_now,
+                                active: p.sm.active.as_ref(),
+                                cur_valid,
+                                cur_cost,
+                                hyst_abs_ms: cfg.hysteresis_abs_ms,
+                                hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+                                congested: local_uplink_congested_now,
+                            },
+                            now_ns.max(0) as u64,
+                            sbfd_bk_timeout_ns(&cfg),
+                            cand,
+                            new_pri_slot,
+                            new_backup,
+                        );
                         // P1-6 + Gate W1 P1-2: Compare ONLY `.hops` and sync probe tables BEFORE
                         // publishing path_gen so S-BFD never probes stale tables or arms on old routes.
                         let pri_changed =
@@ -5137,7 +5301,7 @@ pub(crate) fn run_agent(
                             kind,
                             req_mtu,
                             mtu_infeasible_only,
-                            cand.is_some(),
+                            cand_found,
                             &shipper,
                             &mut events,
                             &mut events_gen,
@@ -5157,12 +5321,18 @@ pub(crate) fn run_agent(
                             stats_tick_gen,
                             any_first_hop_busy_inline,
                         );
-                        let proposal = p.sm.propose_with_options(
-                            mono_s, p.rule.objective, cand, cur_valid, cur_cost, cur_bw,
+                        let held = !fi_no_restart_hold
+                            && sbfd_restart_hold(
+                                p, cand.as_ref(), &boot_snap.v4_routes, &backend_ctx,
+                                cfg.default_backend, |dev| programmer.ifindex(dev).ok(),
+                                now_ns.max(0) as u64, pri_timeout_ns, sbfd_bk_timeout_ns(&cfg),
+                                restart_hold_end_ns,
+                            );
+                        let proposal = propose_steered(
+                            &mut p.sm, held, leave, mono_s, p.rule.objective, cand, cur_valid,
+                            cur_cost, cur_bw,
                             neg_frozen || nf_frozen || local_uplink_congested_now,
-                            cur_exc_ms,
-                            Some(stats_tick_gen),
-                            jitter_bit,
+                            cur_exc_ms, Some(stats_tick_gen), jitter_bit,
                         );
 
                         match proposal {
@@ -5591,7 +5761,7 @@ pub(crate) fn run_agent(
                                 policy: policies[pidx].rule.name.clone(),
                                 primary_up: st.pri.is_alive(now_u_m, pri_timeout_ns),
                                 backup_up: st.bk.is_alive(now_u_m, bk_timeout_ns),
-                                primary_failed: st.primary_failed,
+                                primary_failed: st.primary_failed(),
                                 failover_total: st.failover_count,
                                 both_slots_dead_total: st.both_slots_dead_count,
                                 primary_rtt_ms: st.pri.rtt_ms,
@@ -6171,17 +6341,24 @@ mod tests {
     use super::{
         collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
         flood_cap_reject_hint, gate_sbfd_verdict, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, SbfdVerdict,
+        sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
-    use crate::compute::{PolicyRuntime, SbfdSessionHandle};
+    use crate::compute::{apply_path_memory, PathView, PolicyRuntime, SbfdSessionHandle, SolveParams};
+    use crate::dataplane_sync::{
+        compile_policy_route, sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables,
+        ProbeRouteWriter,
+    };
+    use crate::l2_runtime::L2_RESTART_HOLD_S;
     use crate::sbfd::{SbfdPacket, SbfdSessionState, SBFD_LEG_LEGACY};
     use crate::shipper::spawn_event_shipper;
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::net::Ipv4Addr;
-    use veer_common::{Color, DataplaneKind, NodeId, ObjectiveKind, PolicyRule, TeEvent};
+    use veer_common::{
+        AbstractPath, Color, DataplaneKind, NodeId, ObjectiveKind, PolicyRule, TeEvent,
+    };
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
-    use veer_dataplane::RouteKey;
+    use veer_dataplane::{create_backend, ObservedRoute, RouteKey};
 
     #[test]
     fn full_lsa_db_at_the_hard_cap_does_not_advise_raising_max_nodes() {
@@ -6258,6 +6435,7 @@ mod tests {
             in_sync: true,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
+            sbfd: None,
         };
         let shipper = spawn_event_shipper(None, None);
         let mut events: VecDeque<TeEvent> = VecDeque::new();
@@ -6384,6 +6562,7 @@ mod tests {
             in_sync: true,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
+            sbfd: None,
         }
     }
 
@@ -6416,13 +6595,15 @@ mod tests {
         assert!(st.on_reply(&reply, rx_ns));
     }
 
-    /// A session towards node 4 with both probe slots armed, last reply at 50 ms.
+    /// A session towards node 4 with both probe slots armed: slot 0's last reply at 50 ms, slot 1
+    /// still answering at 135 ms, after the primary timeout.
     fn armed_sbfd_handle() -> SbfdSessionHandle {
         let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
         for seq in 1..=3 {
             sbfd_reply(&mut st, 0, seq, (20 + seq * 10) * MS);
             sbfd_reply(&mut st, 1, seq, (20 + seq * 10) * MS);
         }
+        sbfd_reply(&mut st, 1, 4, 135 * MS);
         SbfdSessionHandle {
             policy_indices: vec![0],
             state: std::sync::Arc::new(std::sync::Mutex::new(st)),
@@ -6436,7 +6617,11 @@ mod tests {
         let mut p = link_down_policy(&cfg, &g);
         p.primary_slot_path = p.sm.active.clone();
         edit(&mut p);
-        let ctx = veer_dataplane::BackendContext {
+        sync_sbfd_session_plans(std::slice::from_ref(handle), &[p], &test_backend_ctx(), &cfg, false);
+    }
+
+    fn test_backend_ctx() -> veer_dataplane::BackendContext {
+        veer_dataplane::BackendContext {
             route_proto: 199,
             sr_dev: "sr0".into(),
             usid_prefix: "fc00:0000".into(),
@@ -6446,8 +6631,43 @@ mod tests {
             mpls_adj_labels: Default::default(),
             mpls_node_labels: Default::default(),
             max_usid_containers: 1,
+        }
+    }
+
+    /// Records the tables `sync_probe_tables` writes.
+    #[derive(Default)]
+    struct ProbeWrites(Vec<u32>);
+
+    impl ProbeRouteWriter for ProbeWrites {
+        fn install_route(&mut self, route: &veer_dataplane::DesiredRoute) -> Result<(), String> {
+            self.0.push(route.table_id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frozen_probe_sync_writes_nothing_and_reports_unsynced() {
+        let (cfg, g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        p.primary_slot_path = p.sm.active.clone();
+        p.rule.fast_probe_dst = Some(Ipv4Addr::new(10, 99, 4, 1));
+        p.rule.primary_probe_table = Some(1031);
+        p.rule.backup_probe_table = Some(1032);
+        let backend = create_backend(DataplaneKind::Srv6Usid);
+        let ctx = test_backend_ctx();
+        let sync = |p: &PolicyRuntime, nf_frozen| {
+            let mut writes = ProbeWrites::default();
+            let ok = sync_probe_tables(&mut writes, backend.as_ref(), &ctx, p, nf_frozen);
+            (ok, writes.0)
         };
-        sync_sbfd_session_plans(std::slice::from_ref(handle), &[p], &ctx, &cfg, false);
+        assert_eq!(sync(&p, true), ((false, false), vec![]));
+        assert_eq!(sync(&p, false), ((true, true), vec![1031, 1032]));
+        // Without probe tables there is nothing to sync, so a freeze leaves nothing dirty.
+        p.rule.objective = ObjectiveKind::MinLatency;
+        assert_eq!(sync(&p, true), ((true, true), vec![]));
+        p.rule.objective = ObjectiveKind::DisjointPair;
+        p.rule.fast_probe_dst = None;
+        assert_eq!(sync(&p, true), ((true, true), vec![]));
     }
 
     fn sbfd_plan_targets(edit: impl FnOnce(&mut PolicyRuntime)) -> usize {
@@ -6460,7 +6680,7 @@ mod tests {
     /// One worker evaluation at the default 80 ms primary and 300 ms backup timeouts.
     fn sbfd_step(handle: &SbfdSessionHandle, now_ns: u64) -> Option<SbfdVerdict> {
         let late = handle.state.lock().unwrap().eval_failover_and_latch(now_ns, 80 * MS, 300 * MS, &mut 0);
-        late.map(|late| gate_sbfd_verdict(&handle.plan, &handle.state, (0, 0), now_ns, late))
+        late.map(|late| gate_sbfd_verdict(&handle.plan, &handle.state, (0, 0), now_ns, late, false))
     }
 
     #[test]
@@ -6469,13 +6689,13 @@ mod tests {
         sbfd_sync(&handle, |p| p.bk_probe_dirty = true);
         // Slot 0 stays silent and slot 1 keeps answering while the verdict is retried every 80 ms,
         // past both the ~1 s table retry and several 300 ms late-arm windows.
-        let (mut seq, mut now) = (3, 140 * MS);
+        let (mut seq, mut now) = (4, 140 * MS);
         while now <= 1_500 * MS {
             seq += 1;
             sbfd_reply(&mut handle.state.lock().unwrap(), 1, seq, now - MS);
             assert!(matches!(sbfd_step(&handle, now), Some(SbfdVerdict::Retry)), "at {} ms", now / MS);
             let st = handle.state.lock().unwrap();
-            assert!(!st.primary_failed);
+            assert!(!st.primary_failed());
             assert_eq!(st.failover_count, 0);
             assert_eq!(st.next_eval_wake_ns(now, 80 * MS, 300 * MS, 0, 0, now + 80 * MS), Some(now + 80 * MS));
             now += 80 * MS;
@@ -6529,14 +6749,14 @@ mod tests {
             handle.state.lock().unwrap().eval_failover_window(140 * MS, 80 * MS, 300 * MS);
             assert!(matches!(sbfd_step(&handle, 240 * MS), Some(SbfdVerdict::Retry)));
             let st = handle.state.lock().unwrap();
-            assert!(!st.primary_failed);
+            assert!(!st.primary_failed());
             assert_eq!(st.failover_count, 0);
             assert_eq!(st.pri_dead_since_ns, Some(240 * MS));
         }
         // A verdict from the published generations still acts.
         let handle = armed_sbfd_handle();
         sbfd_sync(&handle, |p| (p.pri_path_gen, p.bk_path_gen) = (1, 2));
-        let v = gate_sbfd_verdict(&handle.plan, &handle.state, (1, 2), 140 * MS, false);
+        let v = gate_sbfd_verdict(&handle.plan, &handle.state, (1, 2), 140 * MS, false, false);
         assert!(matches!(v, SbfdVerdict::Install(_)));
     }
 
@@ -6550,7 +6770,7 @@ mod tests {
         });
         assert!(matches!(sbfd_step(&handle, 140 * MS), Some(SbfdVerdict::Latched)));
         let st = handle.state.lock().unwrap();
-        assert!(st.primary_failed);
+        assert!(st.primary_failed());
         assert_eq!(st.failover_count, 1);
     }
 
@@ -6573,6 +6793,562 @@ mod tests {
         assert_eq!(sbfd_plan_targets(|p| p.primary_slot_path = None), 0);
         assert_eq!(sbfd_plan_targets(|p| p.pri_probe_dirty = true), 0);
         assert_eq!(sbfd_plan_targets(|p| p.bk_probe_dirty = true), 0);
+    }
+
+    fn path_hops(path: &[u16]) -> Vec<NodeId> {
+        path.iter().map(|&n| nid(n)).collect()
+    }
+
+    /// Binds a fresh session to the published plan as the worker does, then runs a silent slot 0
+    /// against a slot 1 answered on the legacy leg until the never-armed verdict is due.
+    fn never_armed_session(
+        edit: impl FnOnce(&mut PolicyRuntime),
+    ) -> (SbfdSessionHandle, (u64, u64), u64) {
+        let handle = SbfdSessionHandle {
+            policy_indices: vec![0],
+            state: std::sync::Arc::new(std::sync::Mutex::new(SbfdSessionState::new(nid(1), nid(4), 0))),
+            plan: Default::default(),
+        };
+        sbfd_sync(&handle, edit);
+        let (mut was_ready, mut pri_gen, mut bk_gen) = (false, 0, 0);
+        assert!(sync_sbfd_slots(&handle.plan, &handle.state, &mut was_ready, &mut pri_gen, &mut bk_gen, 0, 0));
+        let due = (1..1_000u64).map(|tick| tick * 20 * MS).find(|&now| {
+            let mut st = handle.state.lock().unwrap();
+            if now.is_multiple_of(100 * MS) {
+                sbfd_reply(&mut st, 1, now / (20 * MS), now);
+            }
+            st.note_probe_sent(&Ok(()));
+            st.never_armed_due(now, 80 * MS, 300 * MS, true)
+        });
+        (handle, (pri_gen, bk_gen), due.expect("never armed"))
+    }
+
+    fn never_armed_gate(handle: &SbfdSessionHandle, gens: (u64, u64), now: u64) -> SbfdVerdict {
+        gate_sbfd_verdict(&handle.plan, &handle.state, gens, now, false, true)
+    }
+
+    /// Whether the window survived the gate: a restarted one is not due at once.
+    fn still_due(handle: &SbfdSessionHandle, now: u64) -> bool {
+        let mut st = handle.state.lock().unwrap();
+        (0..20).for_each(|_| st.note_probe_sent(&Ok(())));
+        st.never_armed_due(now, 80 * MS, 300 * MS, true)
+    }
+
+    fn assert_nothing_recorded(handle: &SbfdSessionHandle) {
+        let st = handle.state.lock().unwrap();
+        assert!(!st.primary_failed());
+        assert_eq!(st.failover_count, 0);
+    }
+
+    fn nothing_installed(p: &mut PolicyRuntime) {
+        p.sm = AntiFlapState::new(AntiFlapConfig::default());
+    }
+
+    #[test]
+    fn sbfd_never_armed_installs_the_backup_of_the_path_traffic_is_on() {
+        let (handle, gens, now) = never_armed_session(|_| {});
+        let SbfdVerdict::Install(targets) = never_armed_gate(&handle, gens, now) else {
+            panic!("no install");
+        };
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].3.hops, path_hops(&[1, 3, 4]));
+        // Recorded and counted only once the install is verified; until then it stays due.
+        assert_nothing_recorded(&handle);
+        assert!(still_due(&handle, now));
+        // After the commit slot 0 is on a remembered path: the verdict cannot repeat.
+        handle.state.lock().unwrap().mark_failed_over_with_late(false);
+        assert!((1..500u64).all(|tick| !still_due(&handle, now + tick * 20 * MS)));
+        assert_eq!(handle.state.lock().unwrap().failover_count, 1);
+    }
+
+    #[test]
+    fn sbfd_never_armed_with_nothing_installed_remembers_without_counting() {
+        let (handle, gens, now) = never_armed_session(nothing_installed);
+        assert!(matches!(never_armed_gate(&handle, gens, now), SbfdVerdict::Latched));
+        let st = handle.state.lock().unwrap();
+        assert_eq!(st.failed, vec![path_hops(&[1, 2, 4])]);
+        assert_eq!(st.failover_count, 0);
+    }
+
+    /// Recording it would pin slot 0 to a challenger and leave the held path unprotected.
+    #[test]
+    fn sbfd_never_armed_leaves_a_slot0_that_carries_no_traffic_alone() {
+        let (handle, gens, now) =
+            never_armed_session(|p| p.sm.active.as_mut().unwrap().hops = path_hops(&[1, 5, 4]));
+        assert!(matches!(never_armed_gate(&handle, gens, now), SbfdVerdict::Retry));
+        assert_nothing_recorded(&handle);
+        assert!(!still_due(&handle, now));
+    }
+
+    #[test]
+    fn sbfd_never_armed_starts_over_while_the_plan_cannot_be_acted_on() {
+        type Hold = fn(&SbfdSessionHandle, &mut (u64, u64));
+        let holds: [Hold; 3] = [
+            |_, gens| gens.0 += 1,
+            |h, _| sbfd_sync(h, |p| p.bk_probe_dirty = true),
+            |h, _| h.plan.lock().unwrap().nf_frozen = true,
+        ];
+        for idle in [false, true] {
+            for hold in holds {
+                let (handle, mut gens, now) = never_armed_session(|p| {
+                    if idle {
+                        nothing_installed(p);
+                    }
+                });
+                hold(&handle, &mut gens);
+                assert!(matches!(never_armed_gate(&handle, gens, now), SbfdVerdict::Retry));
+                assert_nothing_recorded(&handle);
+                // No late-arm episode is opened for a path that never armed.
+                assert_eq!(handle.state.lock().unwrap().pri_dead_since_ns, None);
+                assert!(!still_due(&handle, now));
+            }
+        }
+    }
+
+    #[test]
+    fn sbfd_plan_publishes_whether_anything_is_installed() {
+        let handle = armed_sbfd_handle();
+        sbfd_sync(&handle, |_| {});
+        assert!(!handle.plan.lock().unwrap().nothing_installed);
+        sbfd_sync(&handle, nothing_installed);
+        assert!(handle.plan.lock().unwrap().nothing_installed);
+    }
+
+    fn published_hops(handle: &SbfdSessionHandle) -> (Vec<NodeId>, Vec<NodeId>) {
+        let pl = handle.plan.lock().unwrap();
+        (pl.pri_hops.clone(), pl.bk_hops.clone())
+    }
+
+    #[test]
+    fn sbfd_plan_hops_are_frozen_while_their_probe_table_is_dirty() {
+        let handle = armed_sbfd_handle();
+        sbfd_sync(&handle, |_| {});
+        assert_eq!(published_hops(&handle), (path_hops(&[1, 2, 4]), path_hops(&[1, 3, 4])));
+        let move_both = |p: &mut PolicyRuntime| {
+            p.primary_slot_path.as_mut().unwrap().hops = path_hops(&[1, 5, 4]);
+            p.backup.as_mut().unwrap().hops = path_hops(&[1, 6, 4]);
+        };
+        // The table still holds the previous path, so the slot is still bound to it.
+        sbfd_sync(&handle, |p| {
+            move_both(p);
+            p.pri_probe_dirty = true;
+        });
+        assert_eq!(published_hops(&handle), (path_hops(&[1, 2, 4]), path_hops(&[1, 6, 4])));
+        sbfd_sync(&handle, |_| {});
+        sbfd_sync(&handle, |p| {
+            move_both(p);
+            p.bk_probe_dirty = true;
+        });
+        assert_eq!(published_hops(&handle), (path_hops(&[1, 5, 4]), path_hops(&[1, 3, 4])));
+    }
+
+    #[test]
+    fn sbfd_worker_binds_each_slot_to_the_hops_of_its_generation() {
+        let handle = armed_sbfd_handle();
+        let (mut was_ready, mut pri_gen, mut bk_gen) = (false, 0, 0);
+        let mut bind = |seq| {
+            sync_sbfd_slots(&handle.plan, &handle.state, &mut was_ready, &mut pri_gen, &mut bk_gen, 60 * MS, seq)
+        };
+        let bound = || {
+            let st = handle.state.lock().unwrap();
+            (st.pri_hops.clone(), st.bk_hops.clone(), st.pri.rx_count, st.bk.rx_count)
+        };
+        assert!(!bind(10), "nothing published yet");
+        sbfd_sync(&handle, |_| {});
+        assert!(bind(10));
+        assert_eq!(bound(), (path_hops(&[1, 2, 4]), path_hops(&[1, 3, 4]), 0, 0));
+        for seq in 11..=13 {
+            let mut st = handle.state.lock().unwrap();
+            sbfd_reply(&mut st, 0, seq, (60 + seq * 10) * MS);
+            sbfd_reply(&mut st, 1, seq, (60 + seq * 10) * MS);
+        }
+        assert!(bind(14), "same generations");
+        assert_eq!(bound().2, 3);
+        sbfd_sync(&handle, |p| {
+            p.bk_path_gen = 1;
+            p.backup.as_mut().unwrap().hops = path_hops(&[1, 5, 4]);
+        });
+        assert!(bind(14));
+        assert_eq!(bound(), (path_hops(&[1, 2, 4]), path_hops(&[1, 5, 4]), 3, 0));
+        // A latched verdict remembers the path slot 0 is bound to.
+        sbfd_sync(&handle, |p| {
+            p.bk_path_gen = 1;
+            p.sm.active.as_mut().unwrap().hops = path_hops(&[1, 5, 4]);
+        });
+        for seq in 15..=17 {
+            sbfd_reply(&mut handle.state.lock().unwrap(), 1, seq, (200 + seq * 10) * MS);
+        }
+        let late = handle.state.lock().unwrap().eval_failover_window(380 * MS, 80 * MS, 300 * MS);
+        let verdict = gate_sbfd_verdict(&handle.plan, &handle.state, (0, 1), 380 * MS, late.expect("verdict"), false);
+        assert!(matches!(verdict, SbfdVerdict::Latched));
+        assert_eq!(handle.state.lock().unwrap().failed, vec![path_hops(&[1, 2, 4])]);
+    }
+
+    /// Attaches a session remembering `failed`, with slot 1 bound to `bk` and alive or long silent.
+    fn remember_failed(p: &mut PolicyRuntime, failed: &[u16], bk: &[u16], bk_alive: bool) {
+        let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
+        st.failed = vec![path_hops(failed)];
+        st.pri_hops = path_hops(failed);
+        st.bk_hops = path_hops(bk);
+        if bk_alive {
+            // Far enough ahead that the slot is still alive whenever the test reads it.
+            let later = veer_probe::clock::mono_raw_ns() as u64 + 60_000 * MS;
+            for seq in 1..=3 {
+                sbfd_reply(&mut st, 1, seq, later + seq * MS);
+            }
+        } else {
+            // Off Linux the clock starts with the process, and silence counts after 2 s bound.
+            let short = (2_000 * MS).saturating_sub(veer_probe::clock::mono_raw_ns() as u64);
+            std::thread::sleep(std::time::Duration::from_nanos(short));
+        }
+        p.sbfd = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+    }
+
+    #[test]
+    fn link_down_with_memory_takes_only_a_clean_backup() {
+        let via3: &[u16] = &[1, 3, 4];
+        let via5: &[u16] = &[1, 5, 4];
+        // `(remembered, slot 1 alive, expected)`; active 1-2-4 goes down, backup 1-3-4.
+        for (failed, alive, want) in [
+            (&[1, 7, 4][..], true, via3),
+            (&[1, 7, 4][..], false, via5),
+            (via3, true, via5),
+        ] {
+            let (cfg, mut g) = link_down_fixture();
+            let mut p = link_down_policy(&cfg, &g);
+            remember_failed(&mut p, failed, via3, alive);
+            mark_down(&mut g, 1, 2);
+            assert_eq!(link_down_targets(&cfg, p, &g, &[2]), vec![path_hops(want)], "{failed:?} {alive}");
+        }
+    }
+
+    #[test]
+    fn link_down_with_memory_ends_on_the_remembered_path_when_nothing_else_is_left() {
+        let via3: &[u16] = &[1, 3, 4];
+        let via5: &[u16] = &[1, 5, 4];
+        for (via5_down, want) in [(false, via5), (true, via3)] {
+            let (cfg, mut g) = link_down_fixture();
+            let mut p = link_down_policy(&cfg, &g);
+            // Via 3 failed; slot 1 has been probing via 5 without an answer.
+            p.backup = g.summarize_path(&path_hops(via5));
+            remember_failed(&mut p, via3, via5, false);
+            mark_down(&mut g, 1, 2);
+            if via5_down {
+                mark_down(&mut g, 5, 4);
+            }
+            assert_eq!(link_down_targets(&cfg, p, &g, &[2]), vec![path_hops(want)], "{via5_down}");
+        }
+    }
+
+    #[test]
+    fn urgent_lsa_fallback_avoids_a_remembered_backup() {
+        let (cfg, mut g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        remember_failed(&mut p, &[1, 3, 4], &[1, 3, 4], false);
+        mark_down(&mut g, 2, 4);
+        let down_edges = BTreeSet::from([veer_common::EdgeKey::new(nid(2), nid(4))]);
+        let plans = collect_urgent_lsa_plans(&cfg, &[p], &g, &down_edges, None, &BTreeSet::new(), false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].2.hops, path_hops(&[1, 5, 4]));
+    }
+
+    const BOOT_OIF: u32 = 7;
+
+    /// The kernel route the previous daemon left over `hops`, carrying its own MTU.
+    fn boot_routes(
+        p: &PolicyRuntime,
+        g: &veer_cspf::TopologyGraph,
+        hops: &[u16],
+    ) -> BTreeMap<RouteKey, ObservedRoute> {
+        let path = g.summarize_path(&path_hops(hops)).unwrap();
+        let desired = compile_policy_route(
+            create_backend(DataplaneKind::Srv6Usid).as_ref(), &test_backend_ctx(), &p.rule,
+            p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &path,
+        )
+        .unwrap();
+        let veer_dataplane::EncapSpec::Seg6 { segs, .. } = desired.encap else {
+            panic!("seg6");
+        };
+        let observed = ObservedRoute {
+            key: p.route_key.clone(),
+            proto: 199,
+            rtm_type: 1, // RTN_UNICAST
+            scope: 0,    // RT_SCOPE_UNIVERSE
+            oif_index: BOOT_OIF,
+            gateway: None,
+            // Not what `path` compiles to: path MTUs are still being re-learned after a restart.
+            mtu: Some(1300),
+            encap_type: Some(5), // LWTUNNEL_ENCAP_SEG6
+            seg6_mode: Some(3),  // SEG6_IPTUN_MODE_ENCAP_RED
+            seg6_segs: segs,
+            mpls_labels: Vec::new(),
+        };
+        BTreeMap::from([(p.route_key.clone(), observed)])
+    }
+
+    /// A policy just after a restart: nothing installed, slot 0 on the pair's primary 1-2-4 and
+    /// slot 1 on 1-3-4, with a fresh session bound to them at `bound_ns`.
+    fn restarted_policy(
+        cfg: &veer_common::AgentConfig,
+        g: &veer_cspf::TopologyGraph,
+        bound_ns: u64,
+    ) -> PolicyRuntime {
+        let mut p = link_down_policy(cfg, g);
+        p.sm = AntiFlapState::new(AntiFlapConfig::default());
+        p.primary_slot_path = g.summarize_path(&path_hops(&[1, 2, 4]));
+        let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
+        st.on_primary_path_changed_at(bound_ns, 0);
+        st.pri_hops = path_hops(&[1, 2, 4]);
+        st.on_backup_path_changed_at(bound_ns, 0);
+        st.bk_hops = path_hops(&[1, 3, 4]);
+        p.sbfd = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+        p
+    }
+
+    fn holds(
+        p: &PolicyRuntime,
+        cand: Option<&AbstractPath>,
+        boot: &BTreeMap<RouteKey, ObservedRoute>,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+    ) -> bool {
+        sbfd_restart_hold(
+            p, cand, boot, &test_backend_ctx(), DataplaneKind::Srv6Usid,
+            |dev| (dev == "sr0").then_some(BOOT_OIF), now_ns, pri_timeout_ns, 300 * MS,
+            sbfd_restart_hold_end_ns(100),
+        )
+    }
+
+    #[test]
+    fn sbfd_restart_hold_vetoes_only_leaving_a_kernel_route_slot_1_probes() {
+        let (cfg, g) = link_down_fixture();
+        let start = 101_000 * MS;
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        let fresh = || restarted_policy(&cfg, &g, start);
+        let boot = boot_routes(&fresh(), &g, &[1, 3, 4]);
+        let held = |p: &PolicyRuntime, boot: &BTreeMap<RouteKey, ObservedRoute>| {
+            holds(p, Some(&primary), boot, start + 20 * MS, 80 * MS)
+        };
+        assert!(held(&fresh(), &boot));
+        // Only the first install is held.
+        let mut p = fresh();
+        p.sm.seed_existing(0, primary.clone());
+        assert!(!held(&p, &boot));
+        let mut p = fresh();
+        p.sbfd = None;
+        assert!(!held(&p, &boot), "no S-BFD session");
+        let mut p = fresh();
+        p.backup = None;
+        assert!(!held(&p, &boot), "no slot 1");
+        assert!(!held(&fresh(), &BTreeMap::new()), "no kernel route");
+        assert!(!held(&fresh(), &boot_routes(&fresh(), &g, &[1, 2, 4])), "a healthy restart");
+        assert!(!held(&fresh(), &boot_routes(&fresh(), &g, &[1, 5, 4])), "neither slot's route");
+        let mut other_dev = boot.clone();
+        other_dev.values_mut().for_each(|r| r.oif_index += 1);
+        assert!(!held(&fresh(), &other_dev));
+        assert!(!holds(&fresh(), None, &boot, start + 20 * MS, 80 * MS), "nothing to install");
+    }
+
+    #[test]
+    fn sbfd_restart_hold_ends_when_slot0_arms_on_the_candidate() {
+        let (cfg, g) = link_down_fixture();
+        let start = 101_000 * MS;
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        for probed in [&[1u16, 2, 4][..], &[1, 5, 4]] {
+            let p = restarted_policy(&cfg, &g, start);
+            let boot = boot_routes(&p, &g, &[1, 3, 4]);
+            let state = p.sbfd.clone().unwrap();
+            state.lock().unwrap().pri_hops = path_hops(probed);
+            for seq in 1..=3 {
+                assert!(holds(&p, Some(&primary), &boot, start + 100 * MS, 80 * MS), "seq {seq}");
+                sbfd_reply(&mut state.lock().unwrap(), 0, seq, start + seq * 20 * MS);
+            }
+            // Armed on the path it probed before the pair changed: no proof for the candidate.
+            let held = holds(&p, Some(&primary), &boot, start + 100 * MS, 80 * MS);
+            assert_eq!(held, probed != [1, 2, 4], "{probed:?}");
+        }
+    }
+
+    #[test]
+    fn sbfd_restart_hold_outlasts_the_never_armed_verdict_and_ends_before_the_l2_hold() {
+        let (cfg, g) = link_down_fixture();
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        // Slot 1 keeps answering, so the kept route stays proven.
+        let held_at = |p: &PolicyRuntime, now: u64, pri_timeout: u64| {
+            let session = p.sbfd.as_ref().unwrap();
+            for i in 0..3 {
+                let mut st = session.lock().unwrap();
+                sbfd_reply(&mut st, 1, now / MS * 10 + i, now - (3 - i) * MS);
+            }
+            holds(p, Some(&primary), &boot_routes(p, &g, &[1, 3, 4]), now, pri_timeout)
+        };
+        let end = sbfd_restart_hold_end_ns(100);
+        assert!(end < (100 + L2_RESTART_HOLD_S) * 1_000 * MS);
+        let bound = 101_000 * MS;
+        // The verdict is due two never-armed windows after the binding: 4 s at an 80 ms primary
+        // timeout, 8 s at 400 ms.
+        for (pri_timeout, hold) in [(80 * MS, 6_000 * MS), (400 * MS, 10_000 * MS)] {
+            let p = restarted_policy(&cfg, &g, bound);
+            assert!(held_at(&p, bound + hold - MS, pri_timeout));
+            assert!(!held_at(&p, bound + hold, pri_timeout));
+        }
+        // A late binding is cut off by the process-wide end.
+        let p = restarted_policy(&cfg, &g, end - 1_000 * MS);
+        assert!(held_at(&p, end - MS, 80 * MS));
+        assert!(!held_at(&p, end, 80 * MS));
+        // Rebinding slot 0 does not start the hold over.
+        let p = restarted_policy(&cfg, &g, bound);
+        p.sbfd.as_ref().unwrap().lock().unwrap().on_primary_path_changed_at(105_000 * MS, 10);
+        assert!(held_at(&p, bound + 6_000 * MS - MS, 80 * MS));
+        assert!(!held_at(&p, bound + 6_000 * MS, 80 * MS));
+        // Before the worker has bound the slots only the process-wide end applies.
+        let mut p = restarted_policy(&cfg, &g, bound);
+        let unbound = SbfdSessionState::new(nid(1), nid(4), 0);
+        p.sbfd = Some(std::sync::Arc::new(std::sync::Mutex::new(unbound)));
+        assert!(held_at(&p, end - MS, 80 * MS));
+    }
+
+    /// The kernel route is slot 1's path but that path is dead too: nothing is worth waiting for.
+    #[test]
+    fn sbfd_restart_hold_ends_when_slot1_never_answers_on_the_kernel_route() {
+        let (cfg, g) = link_down_fixture();
+        let start = 101_000 * MS;
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        let p = restarted_policy(&cfg, &g, start);
+        let boot = boot_routes(&p, &g, &[1, 3, 4]);
+        assert!(holds(&p, Some(&primary), &boot, start + 1_999 * MS, 80 * MS));
+        assert!(!holds(&p, Some(&primary), &boot, start + 2_000 * MS, 80 * MS));
+        // Answered on slot 1, the route is proven and the hold stays.
+        for seq in 1..=3 {
+            sbfd_reply(&mut p.sbfd.as_ref().unwrap().lock().unwrap(), 1, seq, start + (1_900 + seq) * MS);
+        }
+        assert!(holds(&p, Some(&primary), &boot, start + 2_000 * MS, 80 * MS));
+    }
+
+    /// The worker's probe tick: a late one is a stall, which restarts the never-armed window of
+    /// every session.
+    #[test]
+    fn sbfd_ticker_restarts_the_never_armed_window_after_a_stall() {
+        let session = || {
+            let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
+            st.on_primary_path_changed_at(0, 0);
+            st.pri_hops = path_hops(&[1, 2, 4]);
+            st.on_backup_path_changed_at(0, 0);
+            st.bk_hops = path_hops(&[1, 3, 4]);
+            std::sync::Mutex::new(st)
+        };
+        // Virtual ticks every 20 ms; `gap` skips that long at 3 s. Returns when the verdict is due.
+        let due = |gap: u64| {
+            let state = session();
+            let mut ticker = SbfdTicker::new(0, 20);
+            let (mut now, mut stalls) = (0, 0);
+            loop {
+                now += if now == 3_000 * MS { 20 * MS + gap } else { 20 * MS };
+                let (_, stalled) = ticker.tick(now, 80 * MS, std::iter::once(&state)).expect("due");
+                let mut st = state.lock().unwrap();
+                if now.is_multiple_of(100 * MS) {
+                    sbfd_reply(&mut st, 1, now / (20 * MS), now);
+                }
+                st.note_probe_sent(&Ok(()));
+                stalls += u32::from(stalled);
+                if stalled || now < ticker.stall_grace_until_ns {
+                    continue;
+                }
+                if st.never_armed_due(now, 80 * MS, 300 * MS, true) {
+                    return (now / MS, stalls);
+                }
+                assert!(now < 30_000 * MS);
+            }
+        };
+        // Held from 2 s, due a window later.
+        assert_eq!(due(0), (4_000, 0));
+        // A 100 ms stall at 3 s: the window starts over once its grace of 160 ms has passed.
+        assert_eq!(due(100 * MS), (5_280, 1));
+    }
+
+    /// At a 400 ms primary timeout the verdict is due 8 s after the binding, inside the hold.
+    #[test]
+    fn sbfd_restart_hold_is_still_on_when_the_never_armed_verdict_falls_due() {
+        let (cfg, g) = link_down_fixture();
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        let start = 101_000 * MS;
+        for pri_timeout in [80 * MS, 400 * MS] {
+            let p = restarted_policy(&cfg, &g, start);
+            let boot = boot_routes(&p, &g, &[1, 3, 4]);
+            let state = p.sbfd.clone().unwrap();
+            let due = (1..2_000u64).map(|tick| start + tick * 20 * MS).find(|&now| {
+                let mut st = state.lock().unwrap();
+                if now.is_multiple_of(100 * MS) {
+                    sbfd_reply(&mut st, 1, now / (20 * MS), now);
+                }
+                st.note_probe_sent(&Ok(()));
+                st.never_armed_due(now, pri_timeout, 3 * pri_timeout, true)
+            });
+            let due = due.expect("never armed");
+            assert!(holds(&p, Some(&primary), &boot, due, pri_timeout), "{} ms", (due - start) / MS);
+        }
+    }
+
+    /// Netns cases S13 and S15 in virtual time: the pair's primary is dead, the kernel still
+    /// forwards over the backup, and nothing is remembered.
+    #[test]
+    fn sbfd_restart_hold_gives_way_to_the_never_armed_verdict_and_installs_the_kernel_path() {
+        let (cfg, mut g) = link_down_fixture();
+        g.edges.retain(|k, _| k.src != nid(5) && k.dst != nid(5));
+        let primary = g.summarize_path(&path_hops(&[1, 2, 4])).unwrap();
+        let start = 101_000 * MS;
+        let handle = SbfdSessionHandle {
+            policy_indices: vec![0],
+            state: std::sync::Arc::new(std::sync::Mutex::new(SbfdSessionState::new(nid(1), nid(4), 0))),
+            plan: Default::default(),
+        };
+        let mut p = restarted_policy(&cfg, &g, start);
+        p.sbfd = Some(std::sync::Arc::clone(&handle.state));
+        let boot = boot_routes(&p, &g, &[1, 3, 4]);
+        sync_sbfd_session_plans(
+            std::slice::from_ref(&handle), std::slice::from_ref(&p), &test_backend_ctx(), &cfg, false,
+        );
+        let (mut was_ready, mut pri_gen, mut bk_gen) = (false, 0, 0);
+        assert!(sync_sbfd_slots(&handle.plan, &handle.state, &mut was_ready, &mut pri_gen, &mut bk_gen, start, 0));
+        let due = (1..1_000u64).map(|tick| start + tick * 20 * MS).find(|&now| {
+            if now.is_multiple_of(1_000 * MS) {
+                assert!(holds(&p, Some(&primary), &boot, now, 80 * MS), "at {} ms", now / MS);
+            }
+            let mut st = handle.state.lock().unwrap();
+            if now.is_multiple_of(100 * MS) {
+                sbfd_reply(&mut st, 1, now / (20 * MS), now);
+            }
+            st.note_probe_sent(&Ok(()));
+            st.never_armed_due(now, 80 * MS, 300 * MS, true)
+        });
+        let now = due.expect("never armed");
+        let verdict = gate_sbfd_verdict(&handle.plan, &handle.state, (pri_gen, bk_gen), now, false, true);
+        assert!(matches!(verdict, SbfdVerdict::Latched));
+
+        let memory = p.path_memory(now, 300 * MS);
+        let params = SolveParams::for_rule(cfg.probe.node_id, &p.rule, 5, 0, true);
+        let down = BTreeSet::new();
+        let view = PathView {
+            graph: &g,
+            reopt_graph: &g,
+            c_nodes: None,
+            params: &params,
+            down: &down,
+            active: None,
+            cur_valid: true,
+            cur_cost: None,
+            hyst_abs_ms: cfg.hysteresis_abs_ms,
+            hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+            congested: false,
+        };
+        let choice = apply_path_memory(
+            memory.as_ref(), &view, Some(primary.clone()), p.primary_slot_path.clone(), p.backup.clone(),
+        );
+        p.primary_slot_path = choice.pri_slot;
+        p.backup = choice.bk_slot;
+        let cand = choice.cand.expect("candidate");
+        assert_eq!(cand.hops, path_hops(&[1, 3, 4]));
+        assert!(!holds(&p, Some(&cand), &boot, now, 80 * MS));
     }
 
     #[test]

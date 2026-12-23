@@ -1360,6 +1360,7 @@ mod tests {
             degraded: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
+            sbfd: None,
             in_sync: false,
         };
         let path = mk_path(&[2, 1], 20.0);

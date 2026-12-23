@@ -1539,6 +1539,7 @@ remote_dx2_func = 0xF803
             degraded: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
+            sbfd: None,
             in_sync: false,
         };
         if !hops.is_empty() {

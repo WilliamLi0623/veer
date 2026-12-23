@@ -13,6 +13,12 @@
 #     S7: Deleted B backup probe table -> A backup stays UP via SB1 legacy copy, zero replay_drops.
 #     S8: Primary of A dies while its backup is already dead -> the S-BFD worker thread stays below 20% of one CPU.
 #     S6 (optional when VEERD_V06_BIN is set): mixed v0.7.0 headend <-> v0.6.0 reflector zero replay/stale drops.
+#     S9..S16: reproductions of three P1 defects (failed-path memory, never-armed primary, restart).
+#     S9i: S9 with offload_compute_thread = false. S17: a remembered active path goes gray again.
+#     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
+#     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
+#     *-v07 (need VEERD_V07_BIN): B runs the v0.7.0 release.
+#   SBFD_CASES selects what runs: all (default), base (S1..S8), repro (S*) or guards (N*, G*).
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -24,7 +30,16 @@ VEERD_BIN="${VEERD_BIN:-./target/ci-fast/veerd}"
 VEERD_FI_BIN="${VEERD_FI_BIN:-./target-fi/ci-fast/veerd}"
 AB_PROBE_BIN="${AB_PROBE_BIN:-./target/ci-fast/veer-ab-probe}"
 VEERD_V06_BIN="${VEERD_V06_BIN:-}"
+VEERD_V07_BIN="${VEERD_V07_BIN:-}"
 REQUIRE_FI="${REQUIRE_FI:-0}"
+SBFD_CASES="${SBFD_CASES:-all}"
+case "$SBFD_CASES" in
+  all | base | repro | guards) ;;
+  *)
+    echo "ERROR: SBFD_CASES must be all, base, repro or guards, got '${SBFD_CASES}'" >&2
+    exit 1
+    ;;
+esac
 
 for b in "$VEERD_BIN" "$AB_PROBE_BIN"; do
   if [[ ! -x "$b" ]]; then
@@ -311,6 +326,9 @@ print(f"{max_run * 5} {rx_after} {len(sent_rows)}")
 PY
 }
 
+# S1..S8 (and S6) stop at their first failure.
+if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "base" ]]; then
+
 echo "=== [S1] Reciprocal Color 30 (20/200 ms) bidirectional A-B cut ==="
 build_topology 30 30 25 25 25 25 35 35 35 35
 write_all_cfgs 20 200 1
@@ -540,7 +558,1144 @@ if [[ -n "$VEERD_V06_BIN" && -x "$VEERD_V06_BIN" ]]; then
   }
 fi
 
+fi # SBFD_CASES: S1..S8
+
+# ---------------------------------------------------------------------------------------------
+# S9..S17 reproduce three P1 defects of Color 30 S-BFD (present since v0.7.0) and assert the CORRECT
+# behaviour. N* and G* are guards against false failover and must pass with and without a fix.
+# Every case runs in its own subshell so that one failure does not hide the others; the script
+# prints a summary table and exits non-zero at the end.
+# ---------------------------------------------------------------------------------------------
+NS_A="${NSS[0]}"
+NS_B="${NSS[1]}"
+NS_C="${NSS[2]}"
+NS_D="${NSS[3]}"
+# Substrings of the SID list of the Color 30 route in table 1030. A_* is on node A towards B.
+A_DIRECT='fd7e:7e00:2:d010::'
+A_VIA_C='fd7e:7e00:3:2:d010::'
+A_VIA_D='fd7e:7e00:4:2:d010::'
+B_DIRECT='fd7e:7e00:1:d010::'
+B_VIA_C='fd7e:7e00:3:1:d010::'
+FO='te_sbfd_failover_total{policy="c30"}'
+PF='te_sbfd_primary_failed{policy="c30"}'
+PU='te_sbfd_primary_up{policy="c30"}'
+BU='te_sbfd_backup_up{policy="c30"}'
+EN='te_sbfd_enabled{policy="c30"}'
+NPID=()
+
+now_ms() { date +%s%3N; }
+
+sleep_until() { # <epoch ms>
+  local d=$(($1 - $(now_ms)))
+  if ((d > 0)); then
+    sleep "$((d / 1000)).$(printf '%03d' $((d % 1000)))"
+  fi
+}
+
+m() { # <port> <metric>: the value, or NA; never fails
+  local v
+  v="$(metric_val "$1" "$2" 2>/dev/null)" || true
+  echo "${v:-NA}"
+}
+
+fail() {
+  echo "FAIL [${CASE}] $*" >&2
+  FAILS=$((FAILS + 1))
+}
+
+vacuous() { # the fault or precondition was not in effect, so the case proves nothing
+  echo "VACUOUS [${CASE}] $*" >&2
+  VAC=$((VAC + 1))
+}
+
+expect_eq() { # <what> <actual> <expected>
+  if [[ "$2" != "$3" ]]; then
+    fail "$1 = $2, expected $3"
+  fi
+}
+
+# --- faults ---------------------------------------------------------------------------------
+# SRv6-only blackhole of one locator: IPv4 hop probes, LSAs and carrier are unaffected.
+gray() { # <netns> <locator id> <dev of the route being replaced>
+  ip -n "$1" -6 route del "fd7e:7e00:$2::/48" dev "$3"
+  ip -n "$1" -6 route add blackhole "fd7e:7e00:$2::/48"
+}
+
+heal() { # <netns> <locator id> <via> <dev>
+  ip -n "$1" -6 route del blackhole "fd7e:7e00:$2::/48"
+  ip -n "$1" -6 route add "fd7e:7e00:$2::/48" via "$3" dev "$4" metric 1024 proto 4
+}
+
+restore_end() { # <netns> <own node id>: undo a gray of the node's own locator
+  ip -n "$1" -6 route del blackhole "fd7e:7e00:$2::/48"
+  ip -n "$1" -6 route replace "fd7e:7e00:$2::/48" encap seg6local action End flavors next-csid lblen 32 nflen 16 dev sr0
+}
+
+is_gray() { # <netns> <locator id>
+  local r
+  r="$(ip -n "$1" -6 route show "fd7e:7e00:$2::/48")"
+  [[ "$r" == *blackhole* ]]
+}
+
+cut_link() { # <netns> <dev> <delay ms>
+  tc -n "$1" qdisc replace dev "$2" root netem delay "$3ms" loss 100%
+}
+
+netem_drops() { # <netns> <dev>
+  tc -s -n "$1" qdisc show dev "$2" | awk 'match($0, /dropped [0-9]+/) && !n++ {print substr($0, RSTART + 8, RLENGTH - 8)}'
+}
+
+expect_netem_drops() { # <netns> <dev>
+  local d
+  d="$(netem_drops "$1" "$2")"
+  if ((${d:-0} <= 0)); then
+    vacuous "netem on $2 dropped nothing"
+  fi
+}
+
+# Drops only B's unmarked S-BFD reflector copy (the legacy return); SO_MARK copies still leave.
+nft_drop_legacy_reply_b() {
+  ip netns exec "$NS_B" nft add table ip veerfi
+  ip netns exec "$NS_B" nft 'add chain ip veerfi out { type filter hook output priority 0; policy accept; }'
+  ip netns exec "$NS_B" nft add rule ip veerfi out udp sport 52020 meta mark 0x0 counter drop
+}
+
+nft_drop_count_b() {
+  ip netns exec "$NS_B" nft list table ip veerfi \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "packets" && !n++) print $(i + 1)}'
+}
+
+# --- configuration and daemons --------------------------------------------------------------
+# The first computation can run before every link is in the graph, and hold-down then keeps what it
+# installed for min_hold_s: 30 s by default, longer than a case's sample window (seen in CI: both
+# ends installed via-C, 50 ms one-way against 30 ms direct). A case that relies on the direct path
+# waits for it before its fault or its window, with min_hold_2s so that the move takes seconds.
+wait_direct() { # <A|B> [timeout s]
+  local sid="$A_DIRECT"
+  if [[ "$1" == "B" ]]; then
+    sid="$B_DIRECT"
+  fi
+  wait_route "$1" "$sid" "${2:-15}"
+}
+
+min_hold_2s() { # <node id>...
+  local n
+  for n in "$@"; do
+    sed -i '1i min_hold_s = 2' "${TMP_DIR}/n${n}.toml"
+  done
+}
+
+static_b_return() {
+  ip -n "$NS_B" route replace 10.99.1.0/24 encap seg6 mode encap.red segs "$B_DIRECT" dev sr0 table 1030
+}
+
+s1_topology() { build_topology 30 30 25 25 25 25 35 35 35 35; }
+# Direct 30 ms one-way, via-C 10 ms, via-D 70 ms.
+cheap_c_topology() { build_topology 30 30 5 5 5 5 35 35 35 35; }
+
+one_sided_cfgs() { # Color 30 on A only; B has a static return route
+  write_all_cfgs 20 200 0
+  static_b_return
+}
+
+start_node() { # <node id> [log file name]
+  "$VEERD_BIN" --config "${TMP_DIR}/n$1.toml" > "${TMP_DIR}/${2:-n$1.log}" 2>&1 &
+  NPID[$1]=$!
+  PIDS+=("$!")
+}
+
+start_nodes() {
+  local n
+  for n in "$@"; do
+    start_node "$n"
+  done
+}
+
+start_fi_node() { # <node id> <log file name> <VAR=value>
+  env "$3" "$VEERD_FI_BIN" --config "${TMP_DIR}/n$1.toml" > "${TMP_DIR}/$2" 2>&1 &
+  NPID[$1]=$!
+  PIDS+=("$!")
+}
+
+# B's binary for start_four.
+B_BIN="$VEERD_BIN"
+
+start_four() {
+  start_all "$VEERD_BIN" "$B_BIN" "" ""
+  NPID[1]="${PIDS[0]}"
+  NPID[2]="${PIDS[1]}"
+}
+
+kill_node() { # <node id>
+  kill "${NPID[$1]}"
+  wait "${NPID[$1]}" 2>/dev/null || true
+}
+
+# --- route history --------------------------------------------------------------------------
+route_of() { # <A|B>: the SID of the Color 30 route towards the other headend, or "-"
+  local ns="$NS_A" pfx="10.99.2.0/24" r
+  if [[ "$1" == "B" ]]; then
+    ns="$NS_B"
+    pfx="10.99.1.0/24"
+  fi
+  r="$(ip -n "$ns" route show table 1030 "$pfx" 2>/dev/null)" || true
+  if [[ -z "$r" ]]; then
+    echo "-"
+  elif [[ "$r" =~ (fd7e:7e00:[0-9a-f:]+) ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "no-segs"
+  fi
+}
+
+# Records every change of both headend routes (sampled every 0.2 s) for assertions and diagnostics.
+start_recorder() {
+  : > "$HIST"
+  (
+    set +e
+    trap - EXIT
+    last_a=""
+    last_b=""
+    while :; do
+      t="$(now_ms)"
+      a="$(route_of A)"
+      b="$(route_of B)"
+      if [[ "$a" != "$last_a" ]]; then
+        printf '%s\tA\t%s\n' "$t" "$a"
+        last_a="$a"
+      fi
+      if [[ "$b" != "$last_b" ]]; then
+        printf '%s\tB\t%s\n' "$t" "$b"
+        last_b="$b"
+      fi
+      sleep 0.2
+    done
+  ) >> "$HIST" &
+  REC_PID=$!
+}
+
+hist_window() { # <A|B> <from ms> <to ms>: every route value in effect during the window
+  awk -F'\t' -v e="$1" -v a="$2" -v b="$3" '
+    $2 == e {
+      if ($1 <= a) cur = $3
+      else if ($1 <= b) {
+        if (!p) { print (cur == "" ? "-" : cur); p = 1 }
+        print $3
+      }
+    }
+    END { if (!p) print (cur == "" ? "-" : cur) }' "$HIST"
+}
+
+recorder_alive() {
+  if ! kill -0 "$REC_PID" 2>/dev/null || [[ ! -s "$HIST" ]]; then
+    vacuous "route recorder is not running"
+  fi
+}
+
+expect_never() { # <A|B> <from ms> <to ms> <substring> <what>
+  local w
+  recorder_alive
+  w="$(hist_window "$1" "$2" "$3")"
+  if grep -qF -- "$4" <<< "$w"; then
+    fail "route_$1 contained $5 ($4)"
+  fi
+}
+
+expect_only() { # <A|B> <from ms> <to ms> <substring> <what>
+  local w
+  recorder_alive
+  w="$(hist_window "$1" "$2" "$3")"
+  if grep -qvF -- "$4" <<< "$w"; then
+    fail "route_$1 was not always $5 ($4)"
+  fi
+}
+
+wait_route() { # <A|B> <substring> <timeout s>
+  local end r
+  end=$(($(now_ms) + $3 * 1000))
+  while :; do
+    r="$(route_of "$1")"
+    if [[ "$r" == *"$2"* ]]; then
+      return 0
+    fi
+    if (($(now_ms) >= end)); then
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
+wait_any_route() { # <A|B> <timeout s>
+  wait_route "$1" 'fd7e:7e00:' "$2"
+}
+
+wait_metric() { # <port> <metric> <value> <timeout s>
+  local end
+  end=$(($(now_ms) + $4 * 1000))
+  while :; do
+    if [[ "$(m "$1" "$2")" == "$3" ]]; then
+      return 0
+    fi
+    if (($(now_ms) >= end)); then
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+# A (or B) has failed over exactly once and installed the given route.
+wait_failover() { # <A|B> <substring> <timeout s>
+  local port=19401
+  if [[ "$1" == "B" ]]; then
+    port=19402
+  fi
+  wait_metric "$port" "$FO" 1 "$3" && wait_route "$1" "$2" "$3"
+}
+
+# --- delivery -------------------------------------------------------------------------------
+expect_delivery() { # <sending end A|B>: 2 s at 200 pps to the other headend must arrive >= 99%
+  local src="$NS_A" dst="$NS_B" sip="10.99.1.1" dip="10.99.2.1" rp pct
+  local sent="${TMP_DIR}/${CASE}_$1_sent.csv" recv="${TMP_DIR}/${CASE}_$1_recv.csv"
+  if [[ "$1" == "B" ]]; then
+    src="$NS_B" dst="$NS_A" sip="10.99.2.1" dip="10.99.1.1"
+  fi
+  rm -f "$sent" "$recv"
+  ip netns exec "$dst" ip vrf exec vrf-c10 \
+    "$AB_PROBE_BIN" recv --bind "${dip}:52099" --out "$recv" --duration-s 8 \
+    > "${TMP_DIR}/ab-srv.log" 2>&1 &
+  rp=$!
+  sleep 0.3
+  ip netns exec "$src" ip vrf exec vrf-c10 \
+    "$AB_PROBE_BIN" send --bind "${sip}:0" --target "${dip}:52099" \
+    --pps 200 --duration-s 2 --sent-out "$sent" --dir-tag 1 \
+    > "${TMP_DIR}/ab-cli.log" 2>&1 || true
+  sleep 0.5
+  kill -TERM "$rp" 2>/dev/null || true
+  wait "$rp" 2>/dev/null || true
+  pct="$(python3 - "$sent" "$recv" <<'PY'
+import csv, sys
+sent = {r["seq"] for r in csv.DictReader(open(sys.argv[1]))}
+recv = {r["seq"] for r in csv.DictReader(open(sys.argv[2]))}
+assert len(sent) >= 300, f"sender only sent {len(sent)} packets"
+print(f"{100.0 * len(sent & recv) / len(sent):.1f}")
+PY
+)"
+  echo "  [${CASE}] delivery from $1: ${pct}%"
+  if ! awk -v p="$pct" 'BEGIN { exit !(p >= 99.0) }'; then
+    fail "delivery from $1 = ${pct}%, expected >= 99%"
+  fi
+}
+
+# --- case runner ----------------------------------------------------------------------------
+case_diag() {
+  local f port ns
+  echo "---- [${CASE}] diagnostics ----"
+  echo "route history (changes only; seconds since case start):"
+  if [[ -f "$HIST" ]]; then
+    awk -F'\t' -v t0="$CASE_T0" '{printf "  +%8.2f %s %s\n", ($1 - t0) / 1000, $2, $3}' "$HIST" | tail -n 60
+  fi
+  for port in 19401 19402; do
+    echo "S-BFD metrics on port ${port}:"
+    curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" \
+      | grep -E '^te_sbfd_(enabled|primary_up|backup_up|primary_failed|failover_total|both_slots_dead_total|late_arm_failovers_total|reply_first_leg_total|replay_drops_total)' \
+      | sed 's/^/  /' || echo "  (none)"
+  done
+  for ns in "${NSS[@]}"; do
+    ip -n "$ns" -6 route show type blackhole 2>/dev/null | sed "s/^/  ${ns}: /" || true
+  done
+  for f in n1.log n1.restart.log n2.log n2.restart.log n3.log; do
+    if [[ -f "${TMP_DIR}/${f}" ]]; then
+      echo "tail of ${f}:"
+      tail -n 25 "${TMP_DIR}/${f}" | sed 's/^/  /'
+    fi
+  done
+  echo "---- [${CASE}] end of diagnostics ----"
+}
+
+case_exit() {
+  local rc=$?
+  set +e
+  if [[ "$FINISHED" != "1" ]]; then
+    echo "FAIL [${CASE}] aborted by a setup or command error (exit ${rc})" >&2
+    case_diag >&2
+  fi
+  if [[ -n "$REC_PID" ]]; then
+    kill "$REC_PID" 2>/dev/null
+    wait "$REC_PID" 2>/dev/null
+  fi
+  stop_daemons
+}
+
+finish_case() {
+  FINISHED=1
+  if ((FAILS == 0 && VAC == 0)); then
+    echo "PASS [${CASE}]"
+    exit 0
+  fi
+  case_diag >&2
+  if ((FAILS > 0)); then
+    exit 10
+  fi
+  exit 11
+}
+
+RESULTS=()
+NEW_FAILED=0
+run_case() { # <tag> <repro|guard> <function>
+  local rc status t0=$SECONDS
+  echo "=== [$1] $3 ==="
+  # Not inside `if`/`||`: that would disable errexit within the case.
+  set +e
+  (
+    set -e
+    CASE="$1"
+    CASE_T0="$(now_ms)"
+    FAILS=0
+    VAC=0
+    FINISHED=0
+    REC_PID=""
+    HIST="${TMP_DIR}/${CASE}_hist.tsv"
+    trap case_exit EXIT
+    rm -f "${TMP_DIR}"/n*.log
+    "$3"
+    finish_case
+  )
+  rc=$?
+  set -e
+  case "$2:$rc" in
+    repro:0) status="GREEN" ;;
+    repro:10) status="RED" ;;
+    repro:11) status="RED (VACUOUS)" ;;
+    repro:*) status="RED (ERROR)" ;;
+    guard:0) status="PASS" ;;
+    guard:10) status="FAIL" ;;
+    guard:11) status="VACUOUS" ;;
+    *) status="ERROR" ;;
+  esac
+  if ((rc != 0)); then
+    NEW_FAILED=$((NEW_FAILED + 1))
+  fi
+  RESULTS+=("[$1] ${status} ($((SECONDS - t0)) s)")
+}
+
+# --- reproduction cases ---------------------------------------------------------------------
+
+# A path S-BFD declared dead must not be offered and installed again.
+case_s9() {
+  local t_fo t_end
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  if [[ "$CASE" == "S9i" ]]; then
+    sed -i '1i offload_compute_thread = false' "${TMP_DIR}/n1.toml"
+  fi
+  start_recorder
+  start_nodes 1 2 4
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_D" 5 || { fail "no failover to via-D after the gray fault"; return 0; }
+  sleep 0.5 # let the recorder log the new route before a window starts here
+  t_fo="$(now_ms)"
+  sleep 3
+  start_nodes 3
+  sleep 25
+  t_end="$(now_ms)"
+  is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  expect_never A "$t_fo" "$t_end" "$A_DIRECT" "the dead direct path"
+  expect_delivery A
+  expect_eq "failover_total" "$(m 19401 "$FO")" 1
+}
+
+# The latch belongs to the failed path: another path answering is not recovery.
+case_s10() {
+  local t0 t_c v samples=0 cleared=0 t_cut
+  cheap_c_topology
+  one_sided_cfgs
+  start_recorder
+  start_nodes 1 2 4
+  # min_hold_s stays at 30 here, so an initial via-D (70 ms) takes that long to give way to direct.
+  wait_direct A 40 || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  t0="$(now_ms)"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_D" 5 || { fail "no failover to via-D after the gray fault"; return 0; }
+  sleep_until $((t0 + 1000))
+  start_nodes 3
+  t_c="$(now_ms)"
+  sleep_until $((t0 + 2000))
+  while :; do
+    v="$(m 19401 "$PF")"
+    if [[ "$v" != "NA" ]]; then
+      samples=$((samples + 1))
+      if [[ "$v" != "1" ]]; then
+        cleared=$((cleared + 1))
+      fi
+    fi
+    if [[ "$(route_of A)" == *"$A_VIA_C"* ]] || (($(now_ms) >= t0 + 45000)); then
+      break
+    fi
+    sleep 0.5
+  done
+  echo "  [${CASE}] cut A-C $(($(now_ms) - t_c)) ms after C started; route_a=$(route_of A)"
+  is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  ((samples > 0)) || vacuous "no primary_failed sample before the cut"
+  ((cleared == 0)) || fail "primary_failed was not 1 in ${cleared} of ${samples} samples while direct stayed dead"
+  sleep 0.5
+  t_cut="$(now_ms)"
+  cut_link "$NS_A" vac 5
+  cut_link "$NS_C" vca 5
+  sleep 15
+  expect_netem_drops "$NS_A" vac
+  recorder_alive
+  v="$(hist_window A "$t_cut" $((t_cut + 5000)))"
+  grep -qF -- "$A_VIA_D" <<< "$v" || fail "route_a did not reach via-D within 5 s of the A-C cut"
+  expect_never A "$t_cut" "$(now_ms)" "$A_DIRECT" "the dead direct path after the A-C cut"
+  expect_delivery A
+}
+
+# No slot-0 reply ever: the primary was dead when it was installed.
+case_s11() {
+  local ti
+  s1_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  gray "$NS_A" 2 vab
+  start_recorder
+  start_four
+  wait_any_route A 20 || { fail "no route installed within 20 s"; return 0; }
+  ti="$(now_ms)"
+  sleep_until $((ti + 30000))
+  is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  echo "  [${CASE}] primary_up=$(m 19401 "$PU") backup_up=$(m 19401 "$BU") failover_total=$(m 19401 "$FO")"
+  expect_never A $((ti + 15000)) $((ti + 30000)) "$A_DIRECT" "the dead direct path"
+  expect_delivery A
+  v="$(m 19401 "$FO")"
+  [[ "$v" == "0" || "$v" == "1" ]] || fail "failover_total = ${v}, expected <= 1"
+}
+
+# As S11 with reciprocal policies and a one-way fault: A must leave, B must not.
+case_s12() {
+  local ti t_end
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  gray "$NS_A" 2 vab
+  start_recorder
+  start_four
+  wait_any_route A 20 || { fail "A installed no route within 20 s"; return 0; }
+  wait_any_route B 20 || { fail "B installed no route within 20 s"; return 0; }
+  wait_direct B || fail "B never installed direct (failover_total=$(m 19402 "$FO"))"
+  sleep 0.5
+  ti="$(now_ms)"
+  sleep_until $((ti + 35000))
+  t_end="$(now_ms)"
+  is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  expect_never A $((ti + 15000)) "$t_end" "$A_DIRECT" "the dead direct path"
+  expect_only B "$ti" "$t_end" "$B_DIRECT" "direct (healthy side)"
+  expect_eq "B failover_total" "$(m 19402 "$FO")" 0
+  expect_eq "B primary_up" "$(m 19402 "$PU")" 1
+  expect_delivery A
+  expect_delivery B
+}
+
+# Arm both headends, blackhole A-B in both directions (SRv6 only), expect both on via-C.
+restart_setup() {
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_four
+  wait_direct A || vacuous "A is not on direct before the fault"
+  wait_direct B || vacuous "B is not on direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  gray "$NS_A" 2 vab
+  gray "$NS_B" 1 vba
+  SETUP_OK=0
+  if wait_failover A "$A_VIA_C" 5 && wait_failover B "$B_VIA_C" 5; then
+    SETUP_OK=1
+  fi
+}
+
+case_s13() {
+  local t_r t_end
+  restart_setup
+  ((SETUP_OK)) || { fail "no failover to via-C on both ends"; return 0; }
+  kill_node 1
+  [[ "$(route_of A)" == *"$A_VIA_C"* ]] || vacuous "route_a did not survive the SIGTERM of A"
+  t_r="$(now_ms)"
+  start_node 1 n1.restart.log
+  sleep_until $((t_r + 35000))
+  t_end="$(now_ms)"
+  is_gray "$NS_A" 2 && is_gray "$NS_B" 1 || vacuous "a blackhole route is gone"
+  expect_never A $((t_r + 20000)) "$t_end" "$A_DIRECT" "the dead direct path"
+  expect_never B $((t_r + 20000)) "$t_end" "$B_DIRECT" "the dead direct path"
+  expect_eq "B failover_total" "$(m 19402 "$FO")" 1
+  expect_delivery A
+}
+
+# Switching onto an already dead path without a restart.
+case_s14() {
+  local t_c t_end
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 4
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_C" 3 sr0
+  t_c="$(now_ms)"
+  start_nodes 3
+  sleep_until $((t_c + 35000))
+  t_end="$(now_ms)"
+  is_gray "$NS_C" 3 || vacuous "blackhole of C's uSID did not survive C's startup"
+  expect_never A $((t_c + 20000)) "$t_end" "$A_VIA_C" "the dead via-C path"
+  expect_delivery A
+}
+
+# Both headends restart during a bidirectional failover.
+case_s15() {
+  local t_r t_end
+  restart_setup
+  ((SETUP_OK)) || { fail "no failover to via-C on both ends"; return 0; }
+  kill_node 1
+  kill_node 2
+  [[ "$(route_of A)" == *"$A_VIA_C"* && "$(route_of B)" == *"$B_VIA_C"* ]] \
+    || vacuous "a route did not survive the SIGTERM"
+  t_r="$(now_ms)"
+  start_node 1 n1.restart.log
+  start_node 2 n2.restart.log
+  sleep_until $((t_r + 35000))
+  t_end="$(now_ms)"
+  is_gray "$NS_A" 2 && is_gray "$NS_B" 1 || vacuous "a blackhole route is gone"
+  expect_never A $((t_r + 20000)) "$t_end" "$A_DIRECT" "the dead direct path"
+  expect_never B $((t_r + 20000)) "$t_end" "$B_DIRECT" "the dead direct path"
+  expect_delivery A
+  expect_delivery B
+}
+
+# While S-BFD is suspended on a remembered path, an unproven (and dead) path must not be installed.
+case_s16() {
+  local t_c t_end
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 4
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_D" 5 || { fail "no failover to via-D after the gray fault"; return 0; }
+  sleep 0.5
+  gray "$NS_C" 3 sr0
+  t_c="$(now_ms)"
+  start_nodes 3
+  sleep_until $((t_c + 25000))
+  t_end="$(now_ms)"
+  is_gray "$NS_C" 3 || vacuous "blackhole of C's uSID did not survive C's startup"
+  is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  expect_only A "$t_c" "$t_end" "$A_VIA_D" "via-D"
+  expect_delivery A
+  expect_eq "failover_total" "$(m 19401 "$FO")" 1
+  restore_end "$NS_C" 3
+  wait_route A "$A_VIA_C" 15 || fail "route_a did not reach via-C within 15 s of restoring C"
+}
+
+restore_link() { # <netns> <dev> <delay ms>: undo cut_link
+  tc -n "$1" qdisc replace dev "$2" root netem delay "$3ms"
+}
+
+# Traffic left on the remembered path as the last resort, which heals and dies again while a clean
+# path is back: it is left at once, hold-down (30 s here) notwithstanding.
+case_s17() {
+  s1_topology
+  one_sided_cfgs
+  start_recorder
+  start_nodes 1 2 3
+  wait_direct A 40 || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_C" 5 || { fail "no failover to via-C after the gray fault"; return 0; }
+  cut_link "$NS_A" vac 25
+  cut_link "$NS_C" vca 25
+  wait_route A "$A_DIRECT" 10 || { vacuous "no last-resort return to direct"; return 0; }
+  # Healed for less than the 10 s recovery hold, so direct is still remembered when it dies again.
+  heal "$NS_A" 2 fd7e:98:12::2 vab
+  sleep 2
+  restore_link "$NS_A" vac 25
+  restore_link "$NS_C" vca 25
+  sleep 4
+  [[ "$(m 19401 "$PF")" == "1" ]] || vacuous "direct was forgotten before the second fault"
+  [[ "$(route_of A)" == *"$A_DIRECT"* ]] || vacuous "route_a left direct before the second fault"
+  gray "$NS_A" 2 vab
+  wait_route A "$A_VIA_C" 8 || fail "route_a still on the dead remembered path after 8 s: $(route_of A)"
+  sleep 1
+  expect_delivery A
+}
+
+# S16 with the proof-before-switch rule removed: the unproven, dead via-C must get installed.
+case_s16_red() {
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_fi_node 1 n1.log VEER_FI_SBFD_SWITCH_NO_PROOF=1
+  start_nodes 2 4
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_D" 5 || { vacuous "no failover to via-D"; return 0; }
+  gray "$NS_C" 3 sr0
+  start_nodes 3
+  wait_route A "$A_VIA_C" 25 || fail "the unproven path was not installed: S16 cannot see the rule removed"
+}
+
+# S15 with the restart hold removed on both ends: the dead direct path must come back.
+case_s15_red() {
+  local t_r a b
+  restart_setup
+  ((SETUP_OK)) || { vacuous "no failover to via-C on both ends"; return 0; }
+  kill_node 1
+  kill_node 2
+  t_r="$(now_ms)"
+  start_fi_node 1 n1.restart.log VEER_FI_SBFD_NO_RESTART_HOLD=1
+  start_fi_node 2 n2.restart.log VEER_FI_SBFD_NO_RESTART_HOLD=1
+  sleep_until $((t_r + 35000))
+  recorder_alive
+  a="$(hist_window A $((t_r + 20000)) "$(now_ms)")"
+  b="$(hist_window B $((t_r + 20000)) "$(now_ms)")"
+  grep -qF -- "$A_DIRECT" <<< "$a" || grep -qF -- "$B_DIRECT" <<< "$b" \
+    || fail "neither end returned to direct: S15 cannot see the hold removed"
+}
+
+# --- false-failover guards ------------------------------------------------------------------
+
+# Broken legacy return with a healthy forward path, reciprocal policies.
+case_n1() {
+  local t0 t_end legacy other dropped
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  nft_drop_legacy_reply_b
+  start_recorder
+  start_four
+  wait_metric 19401 "$BU" 1 20 || { vacuous "A's backup slot never armed"; return 0; }
+  wait_direct A || { fail "A never installed direct (failover_total=$(m 19401 "$FO"))"; return 0; }
+  wait_metric 19401 "$BU" 1 10 || vacuous "A's backup slot did not arm again"
+  sleep 0.5
+  t0="$(now_ms)"
+  sleep 20
+  t_end="$(now_ms)"
+  dropped="$(nft_drop_count_b)"
+  ((${dropped:-0} > 0)) || vacuous "the nft rule dropped nothing"
+  [[ "$(m 19401 "$PU")" == "0" ]] || vacuous "A primary_up is not 0, the legacy return still works"
+  legacy="$(m 19401 'te_sbfd_reply_first_leg_total{leg="legacy"}')"
+  [[ "$legacy" == "0" ]] || vacuous "A accepted ${legacy} legacy-leg replies"
+  other=$(($(m 19401 'te_sbfd_reply_first_leg_total{leg="primary"}') + $(m 19401 'te_sbfd_reply_first_leg_total{leg="backup"}')))
+  ((other > 0)) || vacuous "A got no reply on a marked leg"
+  expect_eq "A failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "B failover_total" "$(m 19402 "$FO")" 0
+  expect_eq "A primary_failed" "$(m 19401 "$PF")" 0
+  expect_only A "$t0" "$t_end" "$A_DIRECT" "direct"
+  expect_delivery A
+}
+
+# The same drop with a one-sided policy: both of A's slots are silent, so no verdict is possible.
+case_n1b() {
+  local t0 t_end dropped
+  s1_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  nft_drop_legacy_reply_b
+  start_recorder
+  start_four
+  wait_direct A 20 || { fail "A did not install direct within 20 s"; return 0; }
+  sleep 0.5
+  t0="$(now_ms)"
+  sleep 20
+  t_end="$(now_ms)"
+  dropped="$(nft_drop_count_b)"
+  ((${dropped:-0} > 0)) || vacuous "the nft rule dropped nothing"
+  [[ "$(m 19401 "$EN")" == "1" ]] || vacuous "S-BFD session not enabled on A"
+  [[ "$(m 19401 "$PU")" == "0" && "$(m 19401 "$BU")" == "0" ]] || vacuous "a slot of A is up, the return still works"
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+  expect_only A "$t0" "$t_end" "$A_DIRECT" "direct"
+  expect_delivery A
+}
+
+# Peer not started. Weak by itself: without B there is no route and nothing to probe.
+case_n2() {
+  local v
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_nodes 1 3 4
+  sleep 12
+  [[ "$(route_of A)" == "-" ]] || fail "A installed a route to an absent peer: $(route_of A)"
+  v="$(m 19401 "$FO")"
+  [[ "$v" == "0" || "$v" == "NA" ]] || fail "failover_total = ${v} without a peer"
+  [[ "$(m 19401 'te_sbfd_late_arm_failovers_total')" != "NA" ]] || vacuous "veerd on A is not serving metrics"
+  start_nodes 2
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  expect_eq "A failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "B failover_total" "$(m 19402 "$FO")" 0
+  wait_direct A || fail "route_a is not direct: $(route_of A)"
+}
+
+# Both slots silent from the start (only B's return is broken), healed later.
+case_n3() {
+  local t0 t_end
+  s1_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  gray "$NS_B" 1 vba
+  start_recorder
+  start_four
+  wait_direct A 20 || { fail "A did not install direct within 20 s"; return 0; }
+  sleep 0.5
+  t0="$(now_ms)"
+  sleep 15
+  t_end="$(now_ms)"
+  is_gray "$NS_B" 1 || vacuous "blackhole route on B is gone"
+  [[ "$(m 19401 "$EN")" == "1" ]] || vacuous "S-BFD session not enabled on A"
+  [[ "$(m 19401 "$PU")" == "0" && "$(m 19401 "$BU")" == "0" ]] || vacuous "a slot of A is up, the return still works"
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+  expect_eq "both_slots_dead_total" "$(m 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')" 0
+  expect_only A "$t0" "$t_end" "$A_DIRECT" "direct"
+  expect_delivery A
+  heal "$NS_B" 1 fd7e:98:12::1 vba
+  wait_sbfd_both_up 19401 "${CASE}-A-healed"
+  expect_eq "failover_total after heal" "$(m 19401 "$FO")" 0
+}
+
+# Healthy restart (one-sided on purpose: a reciprocal restart silences A's reflector).
+case_n4() {
+  local t0 old
+  s1_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_four
+  wait_direct A || vacuous "primary is not direct"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  old="${NPID[1]}"
+  sleep 0.5
+  t0="$(now_ms)"
+  kill_node 1
+  start_node 1 n1.restart.log
+  [[ "${NPID[1]}" != "$old" ]] || vacuous "A was not restarted"
+  sleep 30
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+  expect_only A "$t0" "$(now_ms)" "$A_DIRECT" "direct"
+  expect_eq "primary_up" "$(m 19401 "$PU")" 1
+  expect_eq "backup_up" "$(m 19401 "$BU")" 1
+}
+
+# Healthy switch onto a cheaper path.
+case_n5() {
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 4
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  [[ "$(route_of A)" != *"$A_VIA_C"* ]] || vacuous "route_a was via-C before C started"
+  start_nodes 3
+  wait_route A "$A_VIA_C" 20 || { fail "route_a did not reach via-C within 20 s"; return 0; }
+  sleep 10
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+  expect_eq "primary_up" "$(m 19401 "$PU")" 1
+  expect_eq "backup_up" "$(m 19401 "$BU")" 1
+}
+
+# Soak: 90 ms one-way and 3% loss on every link, 30/240 ms timers, 120 s.
+case_n6() {
+  local i port end bad=0 samples=0
+  build_topology 90 90 90 90 90 90 90 90 90 90
+  write_all_cfgs 30 240 1
+  local ends=("$NS_A vab" "$NS_B vba" "$NS_A vac" "$NS_C vca" "$NS_C vcb" "$NS_B vbc" "$NS_A vad" "$NS_D vda" "$NS_D vdb" "$NS_B vbd")
+  for i in "${ends[@]}"; do
+    tc -n "${i% *}" qdisc replace dev "${i#* }" root netem delay 90ms loss 3%
+  done
+  start_recorder
+  start_four
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  end=$((SECONDS + 120))
+  while ((SECONDS < end)); do
+    for port in 19401 19402; do
+      samples=$((samples + 1))
+      if [[ "$(m "$port" "$FO")" != "0" || "$(m "$port" "$PF")" != "0" ]]; then
+        bad=$((bad + 1))
+      fi
+    done
+    sleep 2
+  done
+  expect_netem_drops "$NS_A" vab
+  expect_netem_drops "$NS_B" vba
+  for port in 19401 19402; do
+    expect_eq "failover_total on ${port}" "$(m "$port" "$FO")" 0
+    expect_eq "primary_failed on ${port}" "$(m "$port" "$PF")" 0
+  done
+  ((bad == 0)) || fail "${bad} of ${samples} samples had a failover, a latched primary or no metrics"
+}
+
+# As S14, but C's End route comes back within 1 s of the switch: no failover is warranted.
+case_n7() {
+  cheap_c_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 4
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_C" 3 sr0
+  start_nodes 3
+  wait_route A "$A_VIA_C" 20 || { fail "route_a did not reach via-C within 20 s"; return 0; }
+  is_gray "$NS_C" 3 || vacuous "blackhole of C's uSID was gone before the switch"
+  restore_end "$NS_C" 3
+  sleep 10
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+  expect_eq "primary_up" "$(m 19401 "$PU")" 1
+  [[ "$(route_of A)" == *"$A_VIA_C"* ]] || fail "route_a left via-C: $(route_of A)"
+}
+
+# Failover, heal, restart A inside the 10 s recovery hold.
+case_n8() {
+  local t_r
+  s1_topology
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_four
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  gray "$NS_A" 2 vab
+  wait_failover A "$A_VIA_C" 5 || { vacuous "no failover to restart out of"; return 0; }
+  [[ "$(m 19401 "$PF")" == "1" ]] || vacuous "primary_failed is not 1 before the restart"
+  heal "$NS_A" 2 fd7e:98:12::2 vab
+  kill_node 1
+  [[ "$(route_of A)" == *"$A_VIA_C"* ]] || vacuous "route_a did not survive the SIGTERM of A"
+  t_r="$(now_ms)"
+  start_node 1 n1.restart.log
+  wait_route A "$A_DIRECT" 8 || fail "route_a not direct within 8 s of the restart: $(route_of A)"
+  sleep_until $((t_r + 18000))
+  [[ "$(route_of A)" == *"$A_DIRECT"* ]] || fail "route_a left direct: $(route_of A)"
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+}
+
+# Exactly two paths (no D): the active backup goes link-down while a path is remembered.
+g1_setup() {
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_nodes 1 2 3
+  wait_direct A || vacuous "A is not on direct before the fault"
+  wait_direct B || vacuous "B is not on direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  gray "$NS_A" 2 vab
+  gray "$NS_B" 1 vba
+  SETUP_OK=0
+  if wait_failover A "$A_VIA_C" 5 && wait_failover B "$B_VIA_C" 5; then
+    SETUP_OK=1
+  fi
+}
+
+heal_ab() {
+  heal "$NS_A" 2 fd7e:98:12::2 vab
+  heal "$NS_B" 1 fd7e:98:12::1 vba
+}
+
+cut_cb() {
+  cut_link "$NS_C" vcb 25
+  cut_link "$NS_B" vbc 25
+}
+
+case_g1() {
+  local end a b
+  g1_setup
+  ((SETUP_OK)) || { vacuous "no failover to via-C on both ends"; return 0; }
+  heal_ab
+  cut_cb
+  end=$(($(now_ms) + 5000))
+  while :; do
+    a="$(route_of A)"
+    b="$(route_of B)"
+    if [[ "$a" == *"$A_DIRECT"* && "$b" == *"$B_DIRECT"* ]] || (($(now_ms) >= end)); then
+      break
+    fi
+    sleep 0.1
+  done
+  [[ "$a" == *"$A_DIRECT"* && "$b" == *"$B_DIRECT"* ]] \
+    || fail "routes not both direct within 5 s of the C-B cut: a=${a} b=${b}"
+  expect_delivery A
+  expect_delivery B
+  expect_netem_drops "$NS_C" vcb
+}
+
+case_g1b() {
+  g1_setup
+  ((SETUP_OK)) || { vacuous "no failover to via-C on both ends"; return 0; }
+  cut_cb
+  sleep 3
+  expect_netem_drops "$NS_C" vcb
+  is_gray "$NS_A" 2 && is_gray "$NS_B" 1 || vacuous "a blackhole route is gone"
+  heal_ab
+  sleep 5
+  expect_delivery A
+  expect_delivery B
+}
+
+# A new CSPF primary (A-D-C-B) that still crosses the gray C-to-B hop must not be installed.
+case_g2() {
+  local t_cut
+  build_topology 30 30 5 5 5 5 5 5 35 35
+  add_link "$NS_D" "$NS_C" 4 3 vdc vcd 34 5 5
+  one_sided_cfgs
+  append_adj 4 3 "node-c" vdc 10.98.34.1 10.98.34.2
+  append_adj 3 4 "node-d" vcd 10.98.34.2 10.98.34.1
+  min_hold_2s 1
+  start_recorder
+  start_four
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_route A "$A_VIA_C" 10 || { vacuous "primary is not via-C before the fault"; return 0; }
+  gray "$NS_C" 2 vcb
+  wait_failover A "$A_DIRECT" 5 || { fail "no failover to direct"; return 0; }
+  sleep 0.5
+  t_cut="$(now_ms)"
+  cut_link "$NS_A" vac 5
+  cut_link "$NS_C" vca 5
+  sleep 30
+  is_gray "$NS_C" 2 || vacuous "blackhole route on C is gone"
+  expect_netem_drops "$NS_A" vac
+  # ':3:2:d010::' matches both A-C-B and A-D-C-B.
+  expect_never A "$t_cut" "$(now_ms)" ':3:2:d010::' "a path across the gray C-to-B hop"
+  expect_delivery A
+  expect_eq "failover_total" "$(m 19401 "$FO")" 1
+}
+
+# The peer's veerd stops while its kernel keeps forwarding: both slots stop answering together,
+# which says nothing about the forward path. (A's hop probes then move it off the link: not asserted.)
+case_n9() {
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_four
+  wait_direct A || vacuous "A is not on direct"
+  wait_direct B || vacuous "B is not on direct"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  kill_node 2
+  sleep 10
+  [[ "$(m 19401 "$PU")" == "0" ]] || vacuous "A's primary is still answered"
+  expect_eq "failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+}
+
+# Red control of N1: without the legacy-leg proof of the never-armed verdict the same fault fails over.
+case_n1_red() {
+  local dropped
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  nft_drop_legacy_reply_b
+  start_recorder
+  start_fi_node 1 n1.log VEER_FI_SBFD_NEVER_ARM_NO_PROOF=1
+  start_nodes 2 3 4
+  wait_metric 19401 "$FO" 1 30 || fail "no verdict without the proof: N1 cannot see it removed"
+  dropped="$(nft_drop_count_b)"
+  ((${dropped:-0} > 0)) || vacuous "the nft rule dropped nothing"
+}
+
+# S1 with B on v0.7.0: both ends still fail over once, and A takes no harm from the old replies.
+case_s1_v07() {
+  B_BIN="$VEERD_V07_BIN"
+  s1_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_four
+  wait_direct A || vacuous "A is not on direct before the cut"
+  wait_direct B || vacuous "B is not on direct before the cut"
+  wait_sbfd_both_up 19401 "${CASE}-A"
+  wait_sbfd_both_up 19402 "${CASE}-B"
+  cut_link "$NS_A" vab 30
+  cut_link "$NS_B" vba 30
+  wait_failover A "$A_VIA_C" 5 || fail "A did not fail over once to via-C"
+  wait_failover B "$B_VIA_C" 5 || fail "B (v0.7.0) did not fail over once to via-C"
+  expect_netem_drops "$NS_A" vab
+  expect_delivery A
+  expect_eq "A replay_drops" "$(m 19401 'te_sbfd_replay_drops_total{policy="c30"}')" 0
+}
+
+case_s11_v07() {
+  B_BIN="$VEERD_V07_BIN"
+  case_s11
+}
+
+case_n1_v07() {
+  B_BIN="$VEERD_V07_BIN"
+  case_n1
+}
+
+skip_case() { # <tag> <reason>
+  echo "SKIP [$1] $2"
+  RESULTS+=("[$1] SKIP ($2)")
+}
+
+# A case that needs the fault-inject or the v0.7.0 binary.
+run_if() { # <binary> <variable name> <tag> <repro|guard> <function>
+  if [[ -n "$1" && -x "$1" ]]; then
+    run_case "$3" "$4" "$5"
+  else
+    skip_case "$3" "$2 not set or not executable"
+  fi
+}
+
+if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
+  cleanup_netns
+  for c in s9 s10 s11 s12 s13 s14 s15 s16 s17; do
+    run_case "${c^^}" repro "case_${c}"
+  done
+  run_case "S9i" repro case_s9
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red
+fi
+if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
+  cleanup_netns
+  run_case "N1" guard case_n1
+  run_case "N1b" guard case_n1b
+  for c in n2 n3 n4 n5 n6 n7 n8 n9 g1; do
+    run_case "${c^^}" guard "case_${c}"
+  done
+  run_case "G1b" guard case_g1b
+  run_case "G2" guard case_g2
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "N1-red" guard case_n1_red
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "S1-v07" guard case_s1_v07
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "S11-v07" guard case_s11_v07
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "N1-v07" guard case_n1_v07
+fi
+
 cleanup_netns
 snapshot_root "${TMP_DIR}/root-after.txt"
+if ((${#RESULTS[@]} > 0)); then
+  echo "=== S-BFD path memory and false-failover guard summary ==="
+  printf '%s\n' "${RESULTS[@]}"
+fi
 diff -u "${TMP_DIR}/root-before.txt" "${TMP_DIR}/root-after.txt"
+if ((NEW_FAILED > 0)); then
+  echo "SBFD_BIDIR_CUT_NETNS = FAIL (${NEW_FAILED} of ${#RESULTS[@]} cases)" >&2
+  exit 1
+fi
 echo "SBFD_BIDIR_CUT_NETNS = PASS"
