@@ -42,14 +42,15 @@ jobs:
   t2-hosted-latest:
     name: T2 Real Kernel (Hosted Latest, ${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The sbfd-* suites run for up to 13 minutes on top of the build.
+    timeout-minutes: ${{ startsWith(matrix.suite, 'sbfd-') && 30 || 20 }}
     # One runner per suite: the lab scripts snapshot the root netns and A/B is CPU sensitive, so they
     # must never share a host.
     strategy:
       fail-fast: false
       matrix:
         # `functional` and `pq` are split in two because the slowest shard sets the length of the run.
-        suite: [functional-core, functional-failover, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore]
+        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore]
     steps:
       - uses: actions/checkout@v4
 
@@ -128,8 +129,20 @@ jobs:
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-mixed-transport-relay-netns.sh
 
           echo "=== [T2-9] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
-          sudo REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
+          sudo SBFD_CASES=base REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
+               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
+               bash ./scripts/test-sbfd-bidir-cut-netns.sh
+
+      # Their own suites: together these cases take about 15 minutes (23 worst case).
+      - name: Run S-BFD path memory reproductions and false-failover guards (Hosted Latest)
+        if: startsWith(matrix.suite, 'sbfd-')
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          echo "=== [T2-14] S-BFD ${SUITE#sbfd-} cases (repro: S9-S16; guards: N1-N8, G1-G2) ==="
+          sudo SBFD_CASES="${SUITE#sbfd-}" VEERD_BIN="$PWD/target/ci-fast/veerd" \
                AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
                bash ./scripts/test-sbfd-bidir-cut-netns.sh
 
@@ -256,11 +269,11 @@ jobs:
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng, ${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ startsWith(matrix.suite, 'sbfd-') && 35 || 25 }}
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional-core, functional-failover, l2-eline, pq-1-7, pq-8-9, scale]
+        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, scale]
     steps:
       - uses: actions/checkout@v4
 
@@ -441,8 +454,14 @@ jobs:
             VEERD_BIN="$PWD/target/ci-fast/veerd" bash ./scripts/test-mixed-transport-relay-netns.sh
 
             echo "=== [6.12 T2-8] S-BFD bidirectional direct-link cut & multi-path reflection (S1-S8) ==="
-            REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
+            SBFD_CASES=base REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
+              AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
+              bash ./scripts/test-sbfd-bidir-cut-netns.sh
+            ;;
+          sbfd-repro | sbfd-guards)
+            echo "=== [6.12 T2-13] S-BFD ${1#sbfd-} cases (repro: S9-S16; guards: N1-N8, G1-G2) ==="
+            SBFD_CASES="${1#sbfd-}" VEERD_BIN="$PWD/target/ci-fast/veerd" \
               AB_PROBE_BIN="$PWD/target/ci-fast/veer-ab-probe" \
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
             ;;
@@ -486,7 +505,11 @@ jobs:
           EOF
           chmod +x "$PWD/.t2-guest.sh"
           trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
-          timeout -k 15 600 vng --verbose \
+          case "$SUITE" in
+          sbfd-*) vm_timeout=1200 ;;
+          *) vm_timeout=600 ;;
+          esac
+          timeout -k 15 "$vm_timeout" vng --verbose \
             --run "/boot/vmlinuz-${KVER}" \
             --user root \
             --memory 2G \
