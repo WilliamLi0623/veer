@@ -72,7 +72,7 @@ The solver consumes only the directed graph and outputs backend-agnostic `Abstra
 ### Switching time contract and 2PC anti-flapping
 
 - **Non-failure optimization:** EWMA smoothing (`alpha = 0.2`), `confirm_ticks = 3`, hysteresis thresholds (`hysteresis_abs_ms`, `hysteresis_rtt_pct`), and step-wise exponential hold-down decay target `<= 25 s` after a sustained latency shift to prevent jitter-induced flapping.
-- **Failure failover:** Local link-down events, urgent LSAs reporting `LINK_DOWN`, and Color 30 S-BFD timeouts bypass hold-down, hysteresis, and negative-cycle freeze immediately. Color 30 S-BFD achieved `p95 = 280.51 ms` failover on silent end-to-end blackholes with a `10 s` recovery hold.
+- **Failure failover:** Local link-down events, urgent LSAs reporting `LINK_DOWN`, and Color 30 S-BFD timeouts bypass hold-down, hysteresis, and negative-cycle freeze immediately. Color 30 S-BFD achieved `p95 = 280.51 ms` failover on silent end-to-end blackholes with a `10 s` recovery hold. When a negative cycle elsewhere is scoped to a known node set, recomputed failover paths use real one-way delays with those nodes removed, and fall back to unit-cost hops only if that finds no path or a weaker protection, loss or bandwidth result.
 - **Two-phase commit:** `propose()` never mutates active state. `commit_install()` runs only after `install_route()` and `verify_route()` both succeed. A periodic `10 s` kernel audit self-heals drifted `proto 199` routes.
 
 ## Pluggable data-plane backends (`veer-dataplane`)

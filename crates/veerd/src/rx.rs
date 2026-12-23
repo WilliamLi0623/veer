@@ -68,6 +68,8 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) wg_nudge_peers: &'a mut Vec<NodeId>,
     pub(crate) topology_gen: &'a mut u64,
     pub(crate) last_graph: &'a mut TopologyGraph,
+    /// H14 negative-cycle nodes of the solution behind `last_graph`.
+    pub(crate) c_nodes: Option<&'a BTreeSet<NodeId>>,
     pub(crate) policies: &'a mut [PolicyRuntime],
     pub(crate) programmer: &'a mut NetnsRouteProgrammer,
     pub(crate) backend_ctx: &'a BackendContext,
@@ -808,6 +810,7 @@ pub(crate) async fn handle_rx_frame(
                         ctx.policies,
                         ctx.last_graph,
                         &down_edges,
+                        ctx.c_nodes,
                         &all_down,
                         ctx.backend_ctx.max_usid_containers >= 2,
                     );

@@ -19,6 +19,7 @@ HOST_TAG="linux-generic"
 WARM_OVERRIDE=""
 MEASURE_OVERRIDE=""
 RUN_ASSERT=1
+GIT_COMMIT="${BENCH_GIT_COMMIT:-}"
 
 usage() {
   cat <<EOF
@@ -27,13 +28,14 @@ Usage: sudo $0 [OPTIONS]
   --cells <id1,id2,...>                   Explicit comma-separated cell IDs
   --out <dir>                             Output directory (required)
   --veerd <path>                          Path to veerd binary (default: \$VEERD_BIN)
-  --veerd-v05 <path>                      Optional real v0.5.0 veerd binary for MX-* mixed-epoch cells
-  --veerd-v06 <path>                      Optional real v0.6.0 veerd binary for MX-N10-v07 interop cell
+  --veerd-v05 <path>                      Real v0.5.0 veerd binary; required by MX-N10 (standalone, v06-scale)
+  --veerd-v06 <path>                      Real v0.6.0 veerd binary; required by MX-N10-v07 (standalone, v07-scale)
   --veerctl <path>                        Path to veerctl binary (default: \$VEERCTL_BIN)
   --host-tag <tag>                        Generic host label stored in manifest.json
   --warm-s <sec>                          Override warm-up duration
   --measure-s <sec>                       Override measurement duration
   --no-assert                             Skip analyze.py --assert gate verification
+  --git-commit <40 hex>                   Source commit for a tree without .git (or \$BENCH_GIT_COMMIT)
 EOF
 }
 
@@ -50,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --warm-s) WARM_OVERRIDE="$2"; shift 2 ;;
     --measure-s) MEASURE_OVERRIDE="$2"; shift 2 ;;
     --no-assert) RUN_ASSERT=0; shift ;;
+    --git-commit) GIT_COMMIT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -77,10 +80,25 @@ if [[ -n "$VEERD_V06_BIN" && ! -x "$VEERD_V06_BIN" ]]; then
   echo "ERROR: --veerd-v06 binary not executable: $VEERD_V06_BIN" >&2
   exit 1
 fi
+# Absolute: a bare name passes -x as ./name but would execute from PATH.
+canonicalize_bins() {
+  local var
+  for var in VEERD_BIN VEERD_V05_BIN VEERD_V06_BIN VEERCTL_BIN; do
+    if [[ -n "${!var}" ]]; then
+      printf -v "$var" '%s' "$(realpath -- "${!var}")"
+    fi
+  done
+}
+canonicalize_bins
 for cmd in ip tc python3 curl prlimit; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: missing required command '$cmd'" >&2; exit 1; }
 done
 
+# analyze.py aggregates every cell directory, so old ones would inherit the new manifest.
+if [[ -e "${OUT_DIR}/cells" ]]; then
+  echo "ERROR: ${OUT_DIR}/cells already exists; use a fresh --out directory" >&2
+  exit 1
+fi
 mkdir -p "$OUT_DIR"
 WORK_TMP="$(mktemp -d /tmp/veer-scale-work.XXXXXX)"
 PIDS=()
@@ -157,16 +175,18 @@ open(out_path, "w").write(json.dumps(selected, indent=2))
 print(f"Selected {len(selected)} scale cell(s): " + ", ".join(c["id"] for c in selected))
 PY
 
+# Identify every input before creating any namespace; fails if a selected cell lacks a binary.
+PROVENANCE_BINARIES=(--binary "veerd=${VEERD_BIN}" --binary "veerctl=${VEERCTL_BIN}")
+if [[ -n "$VEERD_V05_BIN" ]]; then PROVENANCE_BINARIES+=(--binary "veerd_v05=${VEERD_V05_BIN}"); fi
+if [[ -n "$VEERD_V06_BIN" ]]; then PROVENANCE_BINARIES+=(--binary "veerd_v06=${VEERD_V06_BIN}"); fi
+python3 "${REPO_ROOT}/bench/manifest.py" capture --repo-root "$REPO_ROOT" --git-commit "$GIT_COMMIT" \
+  --cells "${WORK_TMP}/cells.json" --matrix "$MATRIX_PATH" "${PROVENANCE_BINARIES[@]}" \
+  --out "${WORK_TMP}/provenance.json"
+
 # Write manifest.json (generic anonymized host metadata only, zero real hostnames/IPs).
-python3 - "$OUT_DIR" "$VEERD_BIN" "$VEERCTL_BIN" "$MATRIX_PATH" "$HOST_TAG" "$REPO_ROOT" "$VEERD_V06_BIN" <<'PY'
-import hashlib, json, os, platform, subprocess, sys, time
-out_dir, veerd, veerctl, matrix_path, host_tag, repo_root, veerd_v06 = sys.argv[1:8]
-def sha256(p):
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+python3 - "$OUT_DIR" "$HOST_TAG" "${WORK_TMP}/provenance.json" <<'PY'
+import json, os, platform, sys, time
+out_dir, host_tag, provenance_path = sys.argv[1:4]
 cpu_model = "unknown"
 try:
     for line in open("/proc/cpuinfo"):
@@ -175,31 +195,15 @@ try:
             break
 except Exception:
     pass
-try:
-    git_sha = subprocess.check_output(
-        ["git", "-C", repo_root, "rev-parse", "--short", "HEAD"],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    ).strip()
-except Exception:
-    git_sha = "unknown"
-veerd_ver = subprocess.check_output([veerd, "--version"], text=True).strip()
 manifest = {
     "host_tag": host_tag,
     "kernel": platform.release(),
     "arch": platform.machine(),
     "cpus": os.cpu_count(),
     "cpu_model": cpu_model,
-    "git_commit": git_sha,
-    "veerd_version": veerd_ver,
-    "veerd_sha256": sha256(veerd),
-    "veerctl_sha256": sha256(veerctl),
-    "matrix_sha256": sha256(matrix_path),
     "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }
-if veerd_v06:
-    manifest["veerd_v06_version"] = subprocess.check_output([veerd_v06, "--version"], text=True).strip()
-    manifest["veerd_v06_sha256"] = sha256(veerd_v06)
+manifest.update(json.load(open(provenance_path)))
 open(os.path.join(out_dir, "manifest.json"), "w").write(json.dumps(manifest, indent=2) + "\n")
 PY
 
@@ -693,13 +697,9 @@ PY
   # artificial synchronized t=0 thundering herd on single-host bridge).
   # -------------------------------------------------------------------------
     local v07_count=$((n - v06_n))
-    if (( v06_n > 0 )) && [[ -z "$VEERD_V06_BIN" ]]; then
-      echo "ERROR: cell ${cid} requires --veerd-v06 <path> (v06_nodes=${v06_n})" >&2
-      exit 1
-    fi
     for i in $(seq 1 "$n"); do
       local bin_i="$VEERD_BIN"
-      if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" && -n "$VEERD_V05_BIN" ]]; then
+      if [[ "$topo" == "mx-epoch" && "$i" -gt "$v06_count" ]]; then
         bin_i="$VEERD_V05_BIN"
       elif (( v06_n > 0 && i > v07_count )); then
         bin_i="$VEERD_V06_BIN"
@@ -950,20 +950,13 @@ PY
     local rejoin_start_ms
     rejoin_start_ms="$(python3 -c 'import time; print(int(time.monotonic() * 1000))')"
     for i in $(seq $((v06_count + 1)) "$n"); do
-      local bin_i="$VEERD_BIN"
-      if [[ -n "$VEERD_V05_BIN" ]]; then
-        bin_i="$VEERD_V05_BIN"
-      fi
-      prlimit --nofile=256 "$bin_i" --config "${cfg_dir}/n${i}.toml" >>"${cfg_dir}/n${i}.log" 2>&1 &
+      prlimit --nofile=256 "$VEERD_V05_BIN" --config "${cfg_dir}/n${i}.toml" >>"${cfg_dir}/n${i}.log" 2>&1 &
       PIDS[$((i - 1))]="$!"
     done
 
-    local used_real_v05="false"
-    local v05_ver="compat-identity-off"
-    if [[ -n "$VEERD_V05_BIN" ]]; then
-      used_real_v05="true"
-      v05_ver="$("$VEERD_V05_BIN" --version 2>/dev/null || echo unknown)"
-    fi
+    local used_real_v05="true"
+    local v05_ver
+    v05_ver="$("$VEERD_V05_BIN" --version)"
 
     python3 - "$n" "$v06_count" "$rejoin_start_ms" "$p1_json" "$p2_json" "$used_real_v05" "$v05_ver" "${cdir}/mx_trace.json" <<'PY'
 import json, re, sys, time, urllib.request
@@ -1101,6 +1094,7 @@ if ! diff -u "${WORK_TMP}/root-before.txt" "${WORK_TMP}/root-after.txt" > "${OUT
 fi
 rm -f "${OUT_DIR}/root-netns.diff"
 echo "PASS (G10): host root netns byte-for-byte unchanged"
+python3 "${REPO_ROOT}/bench/manifest.py" verify --manifest "${OUT_DIR}/manifest.json" "${PROVENANCE_BINARIES[@]}"
 
 # Run analyzer & gates G1-G11.
 if [[ "$RUN_ASSERT" -eq 1 ]]; then

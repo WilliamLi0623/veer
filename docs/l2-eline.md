@@ -95,10 +95,10 @@ curl -s http://127.0.0.1:9186/v1/l2 | jq .
 
 ### Follower 2PC Ordering
 `veerd` updates `te_l2_pw_map` strictly **after** the parent L3 policy commits (including S-BFD fast failover, `RTMGRP_LINK` down, silent probe failover, urgent LSA failover, and offloaded/inline compute commits):
-1. `BPF_MAP_UPDATE_ELEM` writes the new `TeL2PwV1`.
-2. `BPF_MAP_LOOKUP_ELEM` reads back and checks byte-for-byte equality.
+1. `BPF_MAP_UPDATE_ELEM` writes the new `TeL2PwV1`. Several changed entries (including VLAN-only `DROP` sentinels) are written with `BPF_MAP_UPDATE_BATCH`, up to 256 per call; if that call fails, each entry is written again with `BPF_MAP_UPDATE_ELEM`.
+2. `BPF_MAP_LOOKUP_ELEM` reads each entry back and checks byte-for-byte equality.
 3. On mismatch or error, `veerd` restores the previously committed valid value (or installs `TE_L2_FLAG_DROP` if none exists, or always `TE_L2_FLAG_DROP` when the desired state itself is `DROP`), increments `te_l2_pw_installs_total{result="verify_fail|reverted"}`, and marks the service `degraded`.
-4. **Hitless Apply restart & stale-key pruning:** On Apply startup, `veerd` seeds `committed` from the existing pinned `te_l2_pw_map`, preserves valid pre-restart carriers under a bounded 15 s `restart_hold` (`state = "degraded"`, `reason = "restart_hold"`) until v3 state and parent policies reconverge, and prunes stale keys belonging to removed or reconfigured services. Reloading the map inode via `attach-l2pw.sh` invalidates cached entries and repopulates the fresh map immediately.
+4. **Hitless Apply restart & stale-key pruning:** On Apply startup, `veerd` seeds `committed` from the existing pinned `te_l2_pw_map`, preserves valid pre-restart carriers under a bounded 15 s `restart_hold` (`state = "degraded"`, `reason = "restart_hold"`) until v3 state and parent policies reconverge, and prunes stale keys belonging to removed or reconfigured services. Reloading the map inode via `attach-l2pw.sh` invalidates cached entries and repopulates the fresh map immediately. The reload itself is not hitless: while the program is detached or the new map is still empty, AC frames are passed to the PE host stack instead of being encapsulated (not dropped by `veer`), until `veerd` rewrites the entries on its next pass (at most about one tick).
 
 ### Observability (Zero Per-PW Prometheus Cardinality)
 - **Per-PW state:** read-only `GET /v1/l2` JSON (never exported as Prometheus labels).

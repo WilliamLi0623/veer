@@ -13,6 +13,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import manifest as bench_manifest  # noqa: E402
+
 PROM_LINE_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+eE0-9.]+)$')
 
 
@@ -550,10 +554,17 @@ def evaluate_gates(results: list[dict]) -> list[str]:
     return failures
 
 
-def render_markdown(results: list[dict], failures: list[str]) -> str:
+def veerd_release(manifest: dict) -> str:
+    entry = (manifest.get("binaries") or {}).get("veerd") or {}
+    version = entry.get("version") or manifest.get("veerd_version") or ""
+    return f" v{version.split()[-1]}" if version else ""
+
+
+def render_markdown(results: list[dict], failures: list[str], manifest: dict, problems: list[str]) -> str:
     lines = [
-        "# Veer v0.7.0 Control-Plane Scale Benchmark Summary",
+        f"# Veer{veerd_release(manifest)} Control-Plane Scale Benchmark Summary",
         "",
+        *bench_manifest.provenance_lines(manifest, problems),
         "| Cell | N | Mode | Loss | Meas inner kbps | Est inner kbps | Err % | LSA relay kbps | Orig Hz | VmHWM MiB | Tick p50 / max us | Series |",
         "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -630,7 +641,16 @@ def main() -> int:
     ap.add_argument("--veerctl", help="Path to veerctl binary for estimate calibration")
     ap.add_argument("--assert", dest="do_assert", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument(
+        bench_manifest.LEGACY_FLAG,
+        dest="legacy",
+        action="store_true",
+        help="Read-only: report results with incomplete provenance as UNVERIFIED and write nothing",
+    )
     args = ap.parse_args()
+    if args.veerctl:
+        # A bare name would be hashed as ./name but executed from PATH.
+        args.veerctl = os.path.abspath(args.veerctl)
 
     if args.self_test:
         self_test()
@@ -640,14 +660,58 @@ def main() -> int:
 
     root = Path(args.dir)
     cells_root = root / "cells"
-    cell_dirs = sorted(p for p in cells_root.iterdir() if p.is_dir() and (p / "cell.json").exists())
-    results = [analyze_cell(cd, args.veerctl) for cd in cell_dirs]
-    failures = evaluate_gates(results)
+    cell_dirs = (
+        sorted(p for p in cells_root.iterdir() if p.is_dir() and (p / "cell.json").exists())
+        if cells_root.is_dir()
+        else []
+    )
+    try:
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
 
-    summary = {"cells": results, "gate_failures": failures, "passed": len(failures) == 0}
-    (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    md = render_markdown(results, failures)
-    (root / "summary.md").write_text(md)
+    # Archives keep summary.json but not the per-cell inputs.
+    stored = None
+    if not cell_dirs and args.legacy and (root / "summary.json").exists():
+        stored = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+    cells = stored["cells"] if stored else [json.loads((p / "cell.json").read_text()) for p in cell_dirs]
+
+    problems = bench_manifest.validate(
+        manifest,
+        bench_manifest.scale_required_roles(cells),
+        require_matrix=True,
+        require_verified=True,
+    )
+    if args.veerctl and cell_dirs and isinstance(manifest, dict):
+        recorded = ((manifest.get("binaries") or {}).get("veerctl") or {}).get("sha256")
+        if recorded and bench_manifest.sha256_file(args.veerctl) != recorded:
+            problems.append("--veerctl is not the recorded veerctl (sha256 differs)")
+    if problems and not args.legacy:
+        print(f"ERROR: bench provenance ({root / 'manifest.json'}):", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        print(f"Results that predate these fields: {bench_manifest.LEGACY_FLAG}", file=sys.stderr)
+        return 1
+    if not cells:
+        print(f"ERROR: nothing to analyze under {root}", file=sys.stderr)
+        return 1
+
+    if stored:
+        results, failures = cells, stored["gate_failures"]
+    else:
+        results = [analyze_cell(cd, args.veerctl) for cd in cell_dirs]
+        failures = evaluate_gates(results)
+
+    md = render_markdown(results, failures, manifest or {}, problems)
+    if not args.legacy:
+        summary = {
+            "manifest": manifest,
+            "cells": results,
+            "gate_failures": failures,
+            "passed": len(failures) == 0,
+        }
+        (root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        (root / "summary.md").write_text(md)
     print(md)
 
     if args.do_assert and failures:

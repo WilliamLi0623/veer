@@ -292,6 +292,48 @@ mod linux {
         frame(&[], ETH_P_IP, &ipv4(5, UDP, &udp(data)))
     }
 
+    /// The control plane batches its PW writes; the kernel must store what element writes would.
+    /// Fails, rather than falling back, on a kernel without `BPF_MAP_UPDATE_BATCH`.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn batched_update_reads_back_like_per_element_updates() {
+        const N: u16 = 300;
+        let fx = Fixture::new("batch");
+        let keys: Vec<TeL2PwKeyV1> = (0..N)
+            .map(|i| TeL2PwKeyV1 { ifindex: 2 + u32::from(i % 3), vlan: i + 1, pad: 0 })
+            .collect();
+        // Every value differs, so a wrong stride or a shifted element cannot compare equal.
+        let vals = |base: u16| -> Vec<TeL2PwV1> {
+            (0..N)
+                .map(|i| TeL2PwV1 { max_frame: base + i, ..pw(1 + (i % 2) as u8) })
+                .collect()
+        };
+        let read = || -> Vec<Option<TeL2PwV1>> {
+            keys.iter().map(|k| fx.map.lookup(k).unwrap()).collect()
+        };
+        let (first, second) = (vals(1000), vals(2000));
+
+        for (k, v) in keys.iter().zip(&first) {
+            fx.map.update(k, v).unwrap();
+        }
+        let per_element = read();
+        for k in &keys {
+            fx.map.delete(k).unwrap();
+        }
+        fx.map.update_batch(&keys, &first).unwrap();
+        assert_eq!(read(), per_element);
+        assert_eq!(per_element, first.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(fx.map.list_keys().unwrap().len(), usize::from(N));
+
+        // Existing entries are overwritten, as with a `BPF_ANY` element update.
+        fx.map.update_batch(&keys, &second).unwrap();
+        assert_eq!(read(), second.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(fx.map.list_keys().unwrap().len(), usize::from(N));
+
+        fx.map.update_batch(&[], &[]).unwrap();
+        assert!(fx.map.update_batch(&keys, &first[1..]).is_err());
+    }
+
     #[test]
     #[ignore = "needs root, bpffs, bpftool, built .o"]
     fn lookup_miss_passes_the_frame_untouched() {

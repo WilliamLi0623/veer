@@ -37,7 +37,8 @@ find_bin() {
     "${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/${name}" \
     "$(command -v "$name" 2>/dev/null || true)"; do
     if [[ -n "$cand" && -x "$cand" ]]; then
-      echo "$cand"
+      # Absolute: a bare name would pass -x as ./name but execute from PATH.
+      realpath -- "$cand"
       return 0
     fi
   done
@@ -54,6 +55,7 @@ PROBE_PPS=50
 WARMUP_S=12
 FAULT_S=30
 RECOVERY_S=15
+GIT_COMMIT="${BENCH_GIT_COMMIT:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,8 +66,9 @@ while [[ $# -gt 0 ]]; do
     --repeats) REPEATS="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --pps) PROBE_PPS="$2"; shift 2 ;;
+    --git-commit) GIT_COMMIT="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: sudo ./bench/ab/run.sh [--smoke] [--out <dir>] [--systems static,veer,babel-rtt-default,babel-rtt-matched] [--cells F0,F1,...] [--repeats N] [--seed N]"
+      echo "Usage: sudo ./bench/ab/run.sh [--smoke] [--out <dir>] [--systems static,veer,babel-rtt-default,babel-rtt-matched] [--cells F0,F1,...] [--repeats N] [--seed N] [--git-commit <40 hex>]"
       exit 0
       ;;
     *) echo "ERROR: unknown arg '$1'" >&2; exit 1 ;;
@@ -100,6 +103,11 @@ else
 fi
 
 OUT_DIR="${OUT_DIR:-/tmp/veer-ab-$(date -u +%Y%m%dT%H%M%SZ)}"
+# The analyzer aggregates every trial directory, so old ones would inherit the new manifest.
+if [[ -e "${OUT_DIR}/trials" ]]; then
+  echo "ERROR: ${OUT_DIR}/trials already exists; use a fresh --out directory" >&2
+  exit 1
+fi
 mkdir -p "${OUT_DIR}/trials"
 
 VEERD_BIN="$(find_bin veerd "$VEERD_BIN")" || { echo "ERROR: veerd binary not found" >&2; exit 1; }
@@ -143,6 +151,15 @@ cleanup() {
   rm -rf "$WORK_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+# Identify every input before touching the network.
+PROVENANCE_BINARIES=(--binary "veerd=${VEERD_BIN}" --binary "veerctl=${VEERCTL_BIN}" --binary "veer_ab_probe=${AB_PROBE_BIN}")
+if [[ ",${SYSTEMS_CSV}" == *",babel"* ]]; then
+  BABELD_BIN="$(command -v babeld)" || { echo "ERROR: --systems selects babel but babeld is not installed" >&2; exit 1; }
+  PROVENANCE_BINARIES+=(--binary "babeld=${BABELD_BIN}")
+fi
+python3 "${REPO_ROOT}/bench/manifest.py" capture --repo-root "$REPO_ROOT" --git-commit "$GIT_COMMIT" \
+  --systems "$SYSTEMS_CSV" "${PROVENANCE_BINARIES[@]}" --out "${WORK_DIR}/provenance.json"
 
 # Pre-run environment diagnostics & manifest capture.
 modprobe vrf 2>/dev/null || true
@@ -732,11 +749,9 @@ with open(out, "w", encoding="utf-8") as f:
 PY
 
 # Record reproducible manifest.json.
-python3 - "$OUT_DIR" "$VEERD_BIN" "$VEERCTL_BIN" "$AB_PROBE_BIN" "$SEED" "$SMOKE" "$DOCTOR_RC" "$SCHEDULE_JSON" <<'PY'
-import hashlib, json, pathlib, subprocess, sys, time
-out_dir, veerd, veerctl, abp, seed, smoke, doc_rc, sched_p = sys.argv[1:9]
-def sha256(p):
-    return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+python3 - "$OUT_DIR" "${WORK_DIR}/provenance.json" "$SEED" "$SMOKE" "$DOCTOR_RC" "$SCHEDULE_JSON" <<'PY'
+import json, pathlib, subprocess, sys, time
+out_dir, provenance_p, seed, smoke, doc_rc, sched_p = sys.argv[1:7]
 def cmd_out(args):
     try:
         return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True).strip()
@@ -747,22 +762,17 @@ manifest = {
     "mode": "smoke" if int(smoke) == 1 else "full",
     "seed": int(seed),
     "uname": cmd_out(["uname", "-a"]),
-    "git_sha": cmd_out(["git", "rev-parse", "HEAD"]),
     "ip_version": cmd_out(["ip", "-V"]),
     "tc_version": cmd_out(["tc", "-V"]),
     "babeld_version": cmd_out(["babeld", "-V"]),
     "doctor_exit_code": int(doc_rc),
-    "binaries": {
-        "veerd": {"path": veerd, "sha256": sha256(veerd)},
-        "veerctl": {"path": veerctl, "sha256": sha256(veerctl)},
-        "veer_ab_probe": {"path": abp, "sha256": sha256(abp)},
-    },
     "sysctls": {
         "nf_hooks_lwtunnel": cmd_out(["sysctl", "-n", "net.netfilter.nf_hooks_lwtunnel"]),
     },
     "qdisc_baseline_a": cmd_out(["tc", "-n", "srv6-lab-ab-a", "-s", "qdisc", "show"]),
     "schedule": json.loads(pathlib.Path(sched_p).read_text(encoding="utf-8")),
 }
+manifest.update(json.loads(pathlib.Path(provenance_p).read_text(encoding="utf-8")))
 (pathlib.Path(out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -869,6 +879,8 @@ done < <(python3 -c 'import json,sys
 for x in json.load(open(sys.argv[1])):
     print(x["idx"], x["cell"], x["system"], x["repeat"], sep="|")
 ' "$SCHEDULE_JSON")
+
+python3 "${REPO_ROOT}/bench/manifest.py" verify --manifest "${OUT_DIR}/manifest.json" "${PROVENANCE_BINARIES[@]}"
 
 echo "=== Running statistical analyzer (bench/ab/analyze.py) ==="
 python3 "${SCRIPT_DIR}/analyze.py" --dir "$OUT_DIR"

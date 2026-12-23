@@ -574,6 +574,7 @@ mod imp {
     const BPF_PROG_TEST_RUN: libc::c_long = 10;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
     const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+    const BPF_MAP_UPDATE_BATCH: libc::c_long = 26;
     const BPF_PROG_QUERY: libc::c_long = 16;
     const BPF_LINK_CREATE: libc::c_long = 28;
     const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
@@ -1265,6 +1266,36 @@ mod imp {
             val: &crate::l2_abi::TeL2PwV1,
         ) -> Result<(), String> {
             map_update(self.fd.0, key, val)
+        }
+
+        /// `BPF_MAP_UPDATE_BATCH` (5.6+) with `BPF_ANY` semantics. On `Err` any prefix may have
+        /// been applied (`count` is not trusted): rewrite every element with [`Self::update`].
+        pub fn update_batch(
+            &self,
+            keys: &[crate::l2_abi::TeL2PwKeyV1],
+            vals: &[crate::l2_abi::TeL2PwV1],
+        ) -> Result<(), String> {
+            if keys.len() != vals.len() {
+                return Err(format!("batch of {} keys and {} values", keys.len(), vals.len()));
+            }
+            if keys.is_empty() {
+                return Ok(());
+            }
+            let count = u32::try_from(keys.len()).map_err(|_| "batch too large".to_string())?;
+            let mut attr = BpfAttr { pad: [0u8; 128] };
+            attr.batch = BpfAttrBatch {
+                in_batch: 0,
+                out_batch: 0,
+                keys: keys.as_ptr() as usize as u64,
+                values: vals.as_ptr() as usize as u64,
+                count,
+                map_fd: self.fd.0 as u32,
+                elem_flags: 0,
+                flags: 0,
+            };
+            sys_bpf(BPF_MAP_UPDATE_BATCH, &mut attr, std::mem::size_of::<BpfAttrBatch>())
+                .map_err(|e| format!("BPF_MAP_UPDATE_BATCH failed: {e}"))?;
+            Ok(())
         }
 
         pub fn delete(&self, key: &crate::l2_abi::TeL2PwKeyV1) -> Result<(), String> {
@@ -2112,6 +2143,13 @@ mod imp {
             &self,
             _key: &crate::l2_abi::TeL2PwKeyV1,
             _val: &crate::l2_abi::TeL2PwV1,
+        ) -> Result<(), String> {
+            Err("BPF syscall requires Linux".to_string())
+        }
+        pub fn update_batch(
+            &self,
+            _keys: &[crate::l2_abi::TeL2PwKeyV1],
+            _vals: &[crate::l2_abi::TeL2PwV1],
         ) -> Result<(), String> {
             Err("BPF syscall requires Linux".to_string())
         }

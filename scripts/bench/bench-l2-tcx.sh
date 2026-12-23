@@ -5,11 +5,15 @@
 #
 # Runs strictly inside ephemeral `srv6-lab-b64-{tx,dut,rx}` namespaces on NUMA-0 cores
 # (default TX=8, DUT=10, RX=12), verifies zero host root-netns contamination before/after,
-# and writes `summary.json` + `summary.md` to `--out`.
+# and writes `summary.json` + `summary.md` to `--out`. Both record the source commit and the
+# hashes of the BPF object and bpftool (--git-commit or BENCH_GIT_COMMIT for a tree without .git).
 #
 # Usage:
 #   sudo ./scripts/bench/bench-l2-tcx.sh --bpf-obj ebpf/te_l2_pw.bpf.o --out /tmp/bench-l2 --host-tag dual-xeon-k7.0
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BPF_OBJ="${BPF_OBJ:-ebpf/te_l2_pw.bpf.o}"
 OUT_DIR=""
@@ -19,6 +23,7 @@ DUR_S="${DUR_S:-4}"
 CPU_TX="${CPU_TX:-8}"
 CPU_DUT="${CPU_DUT:-10}"
 CPU_RX="${CPU_RX:-12}"
+GIT_COMMIT="${BENCH_GIT_COMMIT:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --host-tag) HOST_TAG="$2"; shift 2 ;;
     --trials) TRIALS="$2"; shift 2 ;;
     --dur) DUR_S="$2"; shift 2 ;;
+    --git-commit) GIT_COMMIT="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -74,6 +80,11 @@ cleanup() {
   rm -rf "$PIN_DIR" "$WORK_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+BPFTOOL_BIN="$(command -v bpftool)" || { echo "ERROR: bpftool not found" >&2; exit 1; }
+PROVENANCE_BINARIES=(--binary "te_l2_pw_obj=${BPF_OBJ}" --binary "bpftool=${BPFTOOL_BIN}")
+python3 "${REPO_ROOT}/bench/manifest.py" capture --repo-root "$REPO_ROOT" --git-commit "$GIT_COMMIT" \
+  --require te_l2_pw_obj --require bpftool "${PROVENANCE_BINARIES[@]}" --out "${WORK_DIR}/provenance.json"
 
 snapshot_root_netns "${WORK_DIR}/root-before.txt"
 
@@ -261,6 +272,7 @@ done
 rm -rf "$PIN_DIR"
 snapshot_root_netns "${WORK_DIR}/root-after.txt"
 diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"
+python3 "${REPO_ROOT}/bench/manifest.py" verify --manifest "${WORK_DIR}/provenance.json" "${PROVENANCE_BINARIES[@]}"
 
 python3 - "$WORK_DIR" "$OUT_DIR" "$HOST_TAG" "$(uname -r)" "$(uname -m)" "$CPU_TX" "$CPU_DUT" "$CPU_RX" "$TRIALS" "$DUR_S" <<'PY'
 import json, os, statistics, sys, time
@@ -270,7 +282,15 @@ l2 = [float(x) for x in open(f"{wdir}/l2_tcx_end_dx2.vals").read().strip().split
 l3_med, l2_med = statistics.median(l3), statistics.median(l2)
 ratio = l2_med / l3_med if l3_med > 0 else 0.0
 passed = ratio >= 0.90
+prov = json.load(open(f"{wdir}/provenance.json"))
+commit = prov["git_commit"] + (" (dirty tree)" if prov["git_dirty"] else "")
+if prov["git_commit_source"] == "override":
+    commit += " (from --git-commit; tree not checked)"
+obj_sha = prov["binaries"]["te_l2_pw_obj"]["sha256"]
+bpftool = prov["binaries"]["bpftool"]
+bpftool_ver = bpftool["version"].splitlines()[0]
 summary = {
+    **prov,
     "host_tag": host_tag,
     "kernel": kernel,
     "arch": arch,
@@ -296,6 +316,9 @@ open(os.path.join(out_dir, "summary.json"), "w").write(json.dumps(summary, inden
 md = f"""# Route C L2 TCX vs L3 `End.DT4` Same-Veth Benchmark (`{host_tag}`)
 
 - Kernel: `{kernel}` (`{arch}`)
+- Git commit: `{commit}`
+- `te_l2_pw` object sha256: `{obj_sha}`
+- `{bpftool_ver}` sha256: `{bpftool['sha256']}`
 - Isolated topology: `srv6-lab-b64-{{tx,dut,rx}}` (`pktgen.ko` 60 B IPv4 frames, CPUs TX={c_tx} / DUT={c_dut} / RX={c_rx}, {trials} trials x {dur} s after 2 s warmup)
 - Root netns byte-identical before/after: `True`
 - Gate (`L2 TCX >= 90% of L3 End.DT4`): **{"PASS" if passed else "FAIL"}** (**{summary['l2_vs_l3_ratio_pct']:.2f}%**)
