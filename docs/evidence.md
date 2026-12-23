@@ -84,7 +84,7 @@ Both `v0.6.0` and `v0.7.0` re-runs passed **9/9** (`root_netns_byte_identical = 
 | **`S0-5`** | **PASS** | Route B over SRv6 uSID (`U=1420, S=40 -> L3=1380`): `DF=1` max payload matches `GRETAP = 1342 B` (`L=38`), `VXLAN = 1330 B` (`L=50`), `L2TPv3-IP (l2spec none) = 1342 B` (`L=38`) |
 | **`S0-6`** | **PASS** | 2-container `encap.red` + `End` next-csid SRH container shift succeeds for both L3 (`End.DT4`) and L2 (`End.DX2` with SRH `segments_left == 0`), unlocking PR 12 `A6` |
 | **`S0-7`** | **PASS** | `End.B6.Encaps` rejects plain IPv6 without inbound SRH and adds `64 B` (`40 B` IPv6 + `24 B` full SRH; `128 B` combined L2 encap + B6 overhead), confirming L2 rejection |
-| **`S0-8`** | **PASS** | Nested TI-LFA outer SRv6 (`nh=41`) decapsulates via `End.DT6` into Flex table `1601` and hits `End.DX2` |
+| **`S0-8`** | **PASS** | Nested TI-LFA outer SRv6 (`nh=41`) decapsulates via `End.DT6` into Flex table `1601` and hits `End.DX2`. This is a kernel capability probe: `veerd` ends repair carriers in `End.DT6 table 255` outside VRF mode, where the nested lookup finds no SID, so it keeps SID-addressed traffic out of repair carriers instead (`docs/flex-algo-tilfa.md`) |
 | **`S0-9`** | **PASS** | Measured exact `seg6_lwt_headroom(n=1,2,3) = 64 / 80 / 96 B` (`40 + 8 + 16*n`, correcting an earlier `88/104 B` arithmetic prose typo in the pre-run plan) and wire `real_overhead(n=1,2,3) = 40 / 64 / 80 B` on both kernels |
 
 ### 5.1 PQ Stage 0 Kernel Verification (`PQ0-1..PQ0-5`, `v0.7.0`)
