@@ -821,7 +821,13 @@ pub fn check_observed_v6_route(
         }
     }
     match &desired.encap {
-        EncapSpecV6::None => {}
+        // A plain route must not pass for a same-key route that still encapsulates. Routes through
+        // a nexthop object are identified by its id.
+        EncapSpecV6::None => {
+            if desired.nexthop_id.is_none() && obs.encap_type.is_some() {
+                return Err(format!("v6 encap_type mismatch: expected none, got {:?}", obs.encap_type));
+            }
+        }
         EncapSpecV6::Seg6 { reduced, segs } => {
             let exp_mode = if *reduced {
                 SEG6_IPTUN_MODE_ENCAP_RED
@@ -3567,6 +3573,44 @@ mod tests {
         assert!(batch[0].is_ok());
         assert!(batch[1].is_err());
         assert!(batch[2].is_ok());
+    }
+
+    #[test]
+    fn check_observed_v6_route_rejects_leftover_encap_on_a_plain_route() {
+        let dst: Ipv6Addr = "fd7e:7e80:4::".parse().unwrap();
+        let gw: Ipv6Addr = "fd7e:7e8f::3".parse().unwrap();
+        let key = RouteKeyV6 { table_id: 1601, dst, prefix_len: 48 };
+        let mut desired = DesiredV6Route {
+            table_id: 1601,
+            dst,
+            prefix_len: 48,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("wg3".to_string()),
+            gateway: Some(gw),
+            mtu: None,
+            metric: Some(256),
+            nexthop_id: None,
+            encap: EncapSpecV6::None,
+        };
+        let mut obs = ObservedV6Route {
+            key: key.clone(), proto: 201, rtm_type: RTN_UNICAST, scope: 0, oif_index: 13,
+            gateway: Some(gw), mtu: Some(1524), metric: Some(256), nexthop_id: None,
+            encap_type: Some(LWTUNNEL_ENCAP_SEG6), seg6_mode: Some(SEG6_IPTUN_MODE_ENCAP_RED),
+            seg6_segs: vec!["fd7e:7e80:5:4:d010::".parse().unwrap()], seg6_local: None,
+        };
+        let check = |d: &DesiredV6Route, o: &ObservedV6Route| {
+            check_observed_v6_route(d, Some(13), &BTreeMap::from([(key.clone(), o.clone())]))
+        };
+        // Same oif and gateway, but the kernel route still encapsulates.
+        assert!(check(&desired, &obs).is_err());
+        obs.encap_type = None;
+        assert!(check(&desired, &obs).is_ok());
+        // A nexthop object reports its own attributes.
+        desired.nexthop_id = Some(7004);
+        obs.nexthop_id = Some(7004);
+        obs.encap_type = Some(LWTUNNEL_ENCAP_SEG6);
+        assert!(check(&desired, &obs).is_ok());
     }
 
     #[test]

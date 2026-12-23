@@ -312,8 +312,8 @@ if [[ "$after_ttl" != "$before_ttl" ]]; then
   echo "FAIL: Icmp6InTimeExcds increased (${before_ttl} -> ${after_ttl})" >&2
   exit 1
 fi
-# SID-addressed traffic to node 4 must survive the hold too. The probes must cross an encapsulated Step B
-# repair, with fa3 (first hop) already converged.
+# SID-addressed traffic to node 4 must survive the hold too. The probes must run beside an encapsulated
+# Step B repair, with fa3 (first hop) already converged.
 ready=0
 for _ in $(seq 1 15); do
   if ip -n srv6-lab-fa1 -6 route show table 1601 | grep -E "^fd7e:7e80:4::/(48|64) .*encap seg6 mode encap.red" >/dev/null &&
@@ -327,6 +327,14 @@ if [[ "$ready" -ne 1 ]]; then
   echo "FAIL: no encapsulated repair for node 4, or fa3 not converged" >&2
   ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
   ip -n srv6-lab-fa3 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+# The carrier is on the native /64 only: a SID-addressed packet on an encapsulated /48 is dropped.
+r64="$(ip -n srv6-lab-fa1 -6 route show table 1601 | grep "^fd7e:7e80:4::/64 " || true)"
+r48="$(ip -n srv6-lab-fa1 -6 route show table 1601 | grep "^fd7e:7e80:4::/48 " || true)"
+if [[ "$r64" != *"encap seg6 mode encap.red"* || "$r64" != *"fd7e:7e80:5:4:d010::"* ||
+  -z "$r48" || "$r48" == *encap* ]]; then
+  echo "FAIL: expected plain /48 and carrier /64 to node 4 (/48='${r48}', /64='${r64}')" >&2
   exit 1
 fi
 noroutes() { ip netns exec srv6-lab-fa4 nstat -az Ip6InNoRoutes | awk '/Ip6InNoRoutes/{print $2}'; }
