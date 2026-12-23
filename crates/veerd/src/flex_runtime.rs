@@ -138,6 +138,8 @@ pub(crate) struct PlrHoldState {
     pub(crate) failed_nh: NodeId,
     pub(crate) entered_mono_s: u64,
     pub(crate) hold_s: u64,
+    /// Insertion order across holds; `entered_mono_s` is too coarse to order two of them.
+    pub(crate) seq: u64,
     /// Pre-failure frozen table & repairs snapshot so hold period actually uses TI-LFA (Opus P0-3, W5 #7 Rc).
     pub(crate) frozen_table: Rc<FlexAlgoTable>,
     pub(crate) frozen_repairs: BTreeMap<(NodeId, NodeId), TiLfaRepair>,
@@ -202,6 +204,7 @@ pub(crate) struct FlexAlgoRuntime {
     pub(crate) tables: BTreeMap<u8, Rc<FlexAlgoTable>>,
     pub(crate) repairs: BTreeMap<(u8, NodeId, NodeId), TiLfaRepair>,
     pub(crate) plr_holds: BTreeMap<(u8, NodeId), PlrHoldState>,
+    plr_hold_seq: u64,
     memo: BTreeMap<u8, FlexMemoEntry>,
     cached_cap_ready: Option<(u64, bool)>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -236,6 +239,7 @@ impl FlexAlgoRuntime {
             tables: BTreeMap::new(),
             repairs: BTreeMap::new(),
             plr_holds: BTreeMap::new(),
+            plr_hold_seq: 0,
             memo: BTreeMap::new(),
             cached_cap_ready: None,
             memo_hits: 0,
@@ -465,10 +469,12 @@ impl FlexAlgoRuntime {
                     .filter(|&(&(a, pnh, _), _)| a == fa.algo && pnh == failed_nh)
                     .map(|(&(_, pnh, dst), rep)| ((pnh, dst), rep.clone()))
                     .collect();
+                self.plr_hold_seq += 1;
                 self.plr_holds.entry((fa.algo, failed_nh)).or_insert(PlrHoldState {
                     failed_nh,
                     entered_mono_s: mono_s,
                     hold_s: fa.plr_hold_s,
+                    seq: self.plr_hold_seq,
                     frozen_table: Rc::clone(table),
                     frozen_repairs,
                 });
@@ -1066,6 +1072,21 @@ fn carrier_start_clear_of_holds(
         && !table.ecmp_next_hops(me, node).first().is_some_and(|h| held.contains(h))
 }
 
+/// The table that drives our route to `dst`: that of the newest hold whose failure hit the path
+/// we had then, else `oldest`. `holds` is in node-id order.
+fn plan_table_for<'a>(
+    holds: &[&'a PlrHoldState],
+    oldest: &'a FlexAlgoTable,
+    me: NodeId,
+    dst: NodeId,
+) -> &'a FlexAlgoTable {
+    holds
+        .iter()
+        .filter(|h| h.frozen_table.ecmp_next_hops(me, dst).first() == Some(&h.failed_nh))
+        .max_by_key(|h| h.seq)
+        .map_or(oldest, |h| h.frozen_table.as_ref())
+}
+
 /// An unencapsulated route to `adj`, through its per-peer nexthop when it has extra transports.
 fn plain_peer_route(
     fa: &FlexAlgoDef,
@@ -1110,11 +1131,12 @@ fn build_flex_plan(
     let (block_addr, block_len) = format_v6_block_32(&fa.ula_prefix)?;
     // Deterministic rule priority keyed by algo ID (not config array index, Opus P2-13).
     let pref = 110u32.saturating_add((fa.algo.saturating_sub(128)) as u32);
-    // During PLR hold, drive Step A and Step B from the frozen pre-failure table snapshot (Opus P0-3).
-    let plan_table: &FlexAlgoTable = active_holds
-        .first()
-        .map(|h| h.frozen_table.as_ref())
-        .unwrap_or(table);
+    // During PLR hold, drive Step A and Step B from frozen pre-failure snapshots (Opus P0-3),
+    // chosen per destination by `plan_table_for`; this is the fallback when no failure hit it.
+    let oldest_table: &FlexAlgoTable = active_holds
+        .iter()
+        .min_by_key(|h| h.seq)
+        .map_or(table, |h| h.frozen_table.as_ref());
     let unreachable_guard = DesiredV6Route {
         table_id: fa.table_id,
         dst: block_addr,
@@ -1254,7 +1276,8 @@ fn build_flex_plan(
                 Some(&RepairSegment::AdjSid(u, _)) if u != me => u,
                 _ => continue,
             };
-            if !carrier_start_clear_of_holds(plan_table, me, first_node, &held_set) {
+            // Judged in this hold's own table: a failure from before it has already converged.
+            if !carrier_start_clear_of_holds(&hold.frozen_table, me, first_node, &held_set) {
                 continue;
             }
             if let Ok((_, Some(carrier))) = encode_protected_repair(
@@ -1280,20 +1303,20 @@ fn build_flex_plan(
         // Step B (strictly second): install destination /48 routes (PLR repair or steady-state).
         // Skip dst already programmed by Step A so Step A is never overwritten (Opus P0-3). A held
         // neighbor without a Step A route (e.g. ECMP tie with a detour) is handled here.
-        for &dst in &plan_table.participants {
+        for &dst in &oldest_table.participants {
             if dst == me || step_a_done.contains(&dst) {
                 continue;
             }
-            let Some(&primary_nh) = plan_table.ecmp_next_hops(me, dst).first() else {
+            let dst_table = plan_table_for(active_holds, oldest_table, me, dst);
+            let Some(&primary_nh) = dst_table.ecmp_next_hops(me, dst).first() else {
                 continue;
             };
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, dst)?;
             if held_set.contains(&primary_nh) {
                 // A repair for another held node may cross a held dst's own dead link, so a
                 // held dst only takes the converged fallback below.
-                let rep = active_holds
-                    .iter()
-                    .find(|h| h.failed_nh == primary_nh)
+                let hold = active_holds.iter().find(|h| h.failed_nh == primary_nh);
+                let rep = hold
                     .and_then(|h| h.frozen_repairs.get(&(primary_nh, dst)))
                     .or_else(|| repairs.get(&(fa.algo, primary_nh, dst)))
                     .filter(|_| !held_set.contains(&dst));
@@ -1364,8 +1387,8 @@ fn build_flex_plan(
                                             RepairSegment::NodeSid(n) => Some(n),
                                             RepairSegment::AdjSid(u, _) => (u != me).then_some(u),
                                         });
-                                        if first_node.is_some_and(|n| {
-                                            carrier_start_clear_of_holds(plan_table, me, n, &held_set)
+                                        if first_node.zip(hold).is_some_and(|(n, h)| {
+                                            carrier_start_clear_of_holds(&h.frozen_table, me, n, &held_set)
                                         }) {
                                             native_carrier_routes.push(repair_encap_route(
                                                 fa,
@@ -1979,6 +2002,7 @@ mod tests {
                 failed_nh: n(2),
                 entered_mono_s: 2,
                 hold_s: 3,
+                seq: 0,
                 frozen_table: Rc::clone(&table),
                 frozen_repairs: BTreeMap::from([((n(2), n(2)), rep)]),
             };
@@ -2019,6 +2043,7 @@ mod tests {
                     failed_nh: n(h),
                     entered_mono_s: 2,
                     hold_s: 3,
+                    seq: 0,
                     frozen_table: Rc::clone(&table),
                     frozen_repairs: BTreeMap::new(),
                 })
@@ -2359,6 +2384,113 @@ mod tests {
         assert_no_route_via_n2_or_n3(&plan);
         assert_plain_48_via_adj(&plan, "fd7e:7e80:4::", "veth-n6");
         assert!(route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none());
+    }
+
+    #[test]
+    fn plr_later_lower_id_hold_keeps_the_first_pre_failure_table() {
+        // LAB_LINKS with nodes 2..5 renumbered 3..6, plus stub neighbor 2 so that the
+        // second failure has the lower id.
+        let links = [
+            (1, 2, 2_000),
+            (1, 3, 2_000),
+            (1, 4, 2_000),
+            (3, 4, 40_000),
+            (3, 5, 2_000),
+            (4, 6, 15_000),
+            (5, 6, 15_000),
+        ];
+        let n2 = NodeId::new(2).unwrap();
+        // Second failure in the same second as the first, and one second later.
+        for second_at in [2, 3] {
+            let mut t = Plr::new(mk_fad(), &links);
+            t.add_adj(4);
+            let one = t.fail(3);
+            let carrier = route(&one.dest_routes, "fd7e:7e80:5::", 64).expect("carrier").clone();
+            t.rt.on_neighbor_down(&t.cfg, n2, second_at);
+            t.down.insert(n2);
+            let two = t.plan(second_at);
+            assert_eq!(route(&two.dest_routes, "fd7e:7e80:5::", 64), Some(&carrier));
+            let r48 = route(&two.dest_routes, "fd7e:7e80:5::", 48).expect("plain /48");
+            assert_eq!(r48.oif_name.as_deref(), Some("veth-n4"));
+            if second_at == 3 {
+                // The first hold expires at 5; the survivor plans from its own, newer table.
+                let after = t.plan(5);
+                assert!(route(&after.dest_routes, "fd7e:7e80:5::", 64).is_none());
+            }
+        }
+    }
+
+    /// Node 5 is reached via `first` and, once that is gone, via `second`, whose own repair
+    /// goes through node 4 and 6. Loses `first`, recomputes, then loses `second`.
+    fn fail_primary_then_its_successor(
+        fad: FlexAlgoDef,
+        first: u16,
+        second: u16,
+    ) -> Arc<FlexDataplanePlan> {
+        let links = [
+            (1, first, 2_000),
+            (first, 5, 2_000),
+            (1, second, 3_000),
+            (second, 5, 3_000),
+            (1, 4, 2_000),
+            (4, 6, 15_000),
+            (5, 6, 15_000),
+        ];
+        let mut t = Plr::new(fad, &links);
+        t.add_adj(4);
+        t.fail(first);
+        let second = NodeId::new(second).unwrap();
+        t.rt.on_neighbor_down(&t.cfg, second, 3);
+        t.down.insert(second);
+        t.plan(3)
+    }
+
+    #[test]
+    fn plr_second_hold_repairs_a_destination_that_moved_to_it() {
+        // Both id orders: the result must not depend on node numbering.
+        for (first, second) in [(3, 2), (2, 3)] {
+            let plan = fail_primary_then_its_successor(mk_fad(), first, second);
+            let r48 = route(&plan.dest_routes, "fd7e:7e80:5::", 48).expect("plain /48");
+            assert_eq!((r48.oif_name.as_deref(), &r48.encap), (Some("veth-n4"), &EncapSpecV6::None));
+            let r64 = route(&plan.dest_routes, "fd7e:7e80:5::", 64)
+                .unwrap_or_else(|| panic!("no carrier, failing {first} then {second}"));
+            assert_eq!(r64.encap, seg6("fd7e:7e80:6:5:d010::"));
+
+            let plan = fail_primary_then_its_successor(vrf_fad(), first, second);
+            let r48 = route(&plan.dest_routes, "fd7e:7e80:5::", 48).expect("carrier /48");
+            assert_eq!(r48.encap, seg6("fd7e:7e80:6:5:d010::"), "failing {first} then {second}");
+            let dead = format!("veth-n{second}");
+            assert!(route(&plan.dest_routes, "fd7e:7e80:5::", 64).is_none());
+            assert_ne!(r48.oif_name.as_deref(), Some(dead.as_str()));
+        }
+    }
+
+    #[test]
+    fn plr_carrier_first_node_is_judged_in_the_repairing_holds_table() {
+        // LAB_LINKS plus stub neighbor 6, the first hop to 5. Node 4's repair around 2 starts at
+        // 5, which by then has converged around the earlier loss of 6.
+        let links = [LAB_LINKS, &[(1, 6, 2_000), (6, 5, 2_000)]].concat();
+        // Both id orders.
+        for (first, second) in [(6u16, 2u16), (2, 6)] {
+            let id = |v: u16| match v {
+                6 => first,
+                2 => second,
+                v => v,
+            };
+            let links: Vec<_> = links.iter().map(|&(a, b, d)| (id(a), id(b), d)).collect();
+            let mut t = Plr::new(mk_fad(), &links);
+            t.add_adj(6);
+            t.fail(first);
+            let second = NodeId::new(second).unwrap();
+            t.rt.on_neighbor_down(&t.cfg, second, 3);
+            t.down.insert(second);
+            let plan = t.plan(3);
+            assert_plain_48_via_adj(&plan, "fd7e:7e80:5::", "veth-n3");
+            assert_plain_48_via_adj(&plan, "fd7e:7e80:4::", "veth-n3");
+            let r64 = route(&plan.dest_routes, "fd7e:7e80:4::", 64)
+                .unwrap_or_else(|| panic!("no carrier, failing {first} first"));
+            assert_eq!(r64.encap, seg6("fd7e:7e80:5:4:d010::"));
+        }
     }
 
     #[test]

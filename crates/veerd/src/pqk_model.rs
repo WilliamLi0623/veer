@@ -24,8 +24,8 @@
 //!
 //! **Scope of the invariants**: a foreign key is only required to latch (and to survive) when it
 //! is written while `veerd` holds a key of its own; drain hands the PSK back, so drain roots have
-//! no foreign writer. Two open defects are excluded from the search; a `pqk1_model_known_gap_*`
-//! test pins the present failure of each, so a change in either fails CI.
+//! no foreign writer. One open defect is excluded from the search; a `pqk1_model_known_gap_*`
+//! test pins its present failure, so a change to it fails CI.
 //!
 //! **A counterexample** prints the root and the deviating action list; replay it with
 //! [`World::apply`] in a named regression test.
@@ -741,14 +741,8 @@ impl World {
                 Act::SetUnconfirmed(n),
                 Act::GetFails(n),
             ]);
-            // KNOWN GAP, excluded here and pinned by the test
-            // `pqk1_model_known_gap_foreign_key_after_zero_rung`: after the zero rung nothing
-            // reads the kernel again until the next handshake.
             // Drain hands the PSK back to the operator, so no foreign-key property covers it.
-            if !self.drain
-                && self.wg[n].psk != FOREIGN_PSK
-                && peer(&self.rt[n]).ladder_rung_level < 2
-            {
+            if !self.drain && self.wg[n].psk != FOREIGN_PSK {
                 v.push(Act::Foreign(n));
             }
         }
@@ -1213,13 +1207,10 @@ fn pqk1_model_check_deep() {
     );
 }
 
-/// Open defect, awaiting a design decision. A foreign key written after the all-zero rung and
-/// before the next handshake keeps the peers mismatched for good: the ladder is exhausted and no
-/// rotation starts without a handshake, so `external_writer` never latches and the peer keeps
-/// reporting `degraded_zero`. Closing it means re-reading the kernel PSK of a degraded peer on
-/// some cadence, which changes what a silent peer costs.
+/// A foreign key written after the all-zero rung blocks the handshake that would start a rotation,
+/// so the 1 s poll itself has to latch it.
 #[test]
-fn pqk1_model_known_gap_foreign_key_after_zero_rung() {
+fn pqk1_model_foreign_key_after_zero_rung_latches() {
     let (_, _, prefix) = roots()
         .into_iter()
         .find(|(name, _, _)| *name == "degraded")
@@ -1229,13 +1220,11 @@ fn pqk1_model_known_gap_foreign_key_after_zero_rung() {
         w.apply(act).unwrap();
     }
     assert_eq!(peer(&w.rt[0]).ladder_rung_level, 2);
-    // Today's failure, pinned. Once the gap is closed: assert recovery and drop the exclusion.
-    assert_eq!(
-        Search::default().recover(&w),
-        Err("R1 no recovery after 180 s: psk_equal=false \
-             modes=DegradedZero/DegradedZero"
-            .to_string())
-    );
+    assert_eq!(Search::default().recover(&w), Ok(()));
+    w.apply(Act::TickOne(0)).unwrap();
+    assert!(w.halted(0));
+    assert_eq!(w.rt[0].metrics.rot_external_writer, 1);
+    assert_eq!(w.wg[0].psk, FOREIGN_PSK);
 }
 
 /// Open defect, awaiting a design decision. `min` installs a key that `max` never takes (here an

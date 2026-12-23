@@ -1685,6 +1685,26 @@ impl PqkRuntime {
                                 }
                             }
                         }
+
+                        // A foreign key over `veerd`'s zero blocks the handshake that would start a
+                        // rotation, and an exhausted ladder reads nothing. The flag is current only
+                        // because `dev_cache` is polled right before `tick` with no await between;
+                        // `settled` rules out an unconfirmed write of our own.
+                        if settled
+                            && peer_info.preshared_key_set
+                            && st.k_cur.as_ref().is_some_and(|k| k.is_zero_ct())
+                            && !matches!(
+                                st.mode,
+                                PqkPeerMode::ExternalWriterHalted | PqkPeerMode::Drained
+                            )
+                        {
+                            st.mode = PqkPeerMode::ExternalWriterHalted;
+                            st.min_phase = MinPhase::Idle;
+                            // A held M3 must not overwrite the foreign key.
+                            st.max_held = None;
+                            self.metrics.rot_external_writer =
+                                self.metrics.rot_external_writer.saturating_add(1);
+                        }
                     }
                 }
 
@@ -2065,6 +2085,7 @@ mod tests {
                     tx_bytes: self.tx_bytes,
                     persistent_keepalive_s: 0,
                     allowed_ips: Vec::new(),
+                    preshared_key_set: self.psk != [0u8; 32],
                 },
             );
             Ok(dev)
@@ -2958,6 +2979,137 @@ wg_public_key = "{peer_pk_hex}"
         sim.assert_no_external_writer();
     }
 
+    /// Both sides on the all-zero rung after one rotation, or with none at all.
+    fn mk_zero_rung_pair(rotated: bool) -> SimPair {
+        let mut sim = if rotated {
+            mk_rotated_pair().0
+        } else {
+            let mut sim = mk_sim_pair(false);
+            // No handshake yet, so no rotation starts.
+            sim.wg1.hs_tv_sec = None;
+            sim.wg2.hs_tv_sec = None;
+            sim.stall_tick_at(10);
+            sim
+        };
+        sim.stall_tick_at(161);
+        sim.stall_tick_at(176);
+        for (rt, wg) in [(&sim.rt1, &sim.wg1), (&sim.rt2, &sim.wg2)] {
+            assert_eq!(wg.psk, [0u8; 32]);
+            assert_eq!(rt.metrics().peers_degraded_zero, 1);
+            assert!(rt.peers.values().all(|p| p.has_rotated_once == rotated));
+        }
+        sim
+    }
+
+    #[test]
+    fn pqk1_foreign_key_after_zero_rung_latches() {
+        for (rotated, max_side) in [(true, false), (true, true), (false, false), (false, true)] {
+            let ctx = format!("rotated={rotated} max_side={max_side}");
+            let mut sim = mk_zero_rung_pair(rotated);
+            let wg = if max_side { &mut sim.wg2 } else { &mut sim.wg1 };
+            wg.psk = [0xee; 32];
+            let sets = (sim.wg1.set_calls, sim.wg2.set_calls);
+            for t in [177, 178] {
+                sim.stall_tick_at(t);
+                let (hit, wg) = if max_side {
+                    (&sim.rt2, &sim.wg2)
+                } else {
+                    (&sim.rt1, &sim.wg1)
+                };
+                assert_eq!(hit.metrics().rot_external_writer, 1, "{ctx} t={t}");
+                assert_eq!(hit.metrics().peers_degraded_zero, 0, "{ctx} t={t}");
+                assert_eq!(wg.psk, [0xee; 32], "{ctx} t={t}");
+                assert_eq!((sim.wg1.set_calls, sim.wg2.set_calls), sets, "{ctx} t={t}");
+            }
+        }
+    }
+
+    /// The latch must cancel an exchange already in flight: before a first rotation neither
+    /// `handle_m2` nor `commit_max_held` reads the kernel, so nothing else protects the key.
+    #[test]
+    fn pqk1_zero_rung_latch_cancels_inflight_exchange() {
+        for max_side in [false, true] {
+            let mut sim = mk_zero_rung_pair(false);
+            sim.wg1.hs_tv_sec = Some(1_700_000_200);
+            sim.wg2.hs_tv_sec = Some(1_700_000_200);
+            let now = 200 * PQK_S;
+            let (m1, _) = sim.step_tick(now);
+            let (a1, a2) = (SocketAddr::new(sim.ip1, 52040), SocketAddr::new(sim.ip2, 52040));
+            let mut m2 = Vec::new();
+            for p in m1 {
+                m2.extend(sim.rt2.handle_rx(a1, &p.bytes, now, &sim.id2, &sim.vr2, &mut sim.wg2));
+            }
+            assert!(!m2.is_empty(), "max_side={max_side}");
+            // The packets still on the wire when the foreign key is written: M2, or M3 after it.
+            let mut outstanding = Vec::new();
+            if max_side {
+                for p in m2 {
+                    outstanding.extend(
+                        sim.rt1.handle_rx(a2, &p.bytes, now, &sim.id1, &sim.vr1, &mut sim.wg1),
+                    );
+                }
+                sim.wg2.psk = [0xee; 32];
+            } else {
+                outstanding = m2;
+                sim.wg1.psk = [0xee; 32];
+            }
+            assert!(!outstanding.is_empty(), "max_side={max_side}");
+            let sets = (sim.wg1.set_calls, sim.wg2.set_calls);
+            let _ = sim.step_tick(201 * PQK_S);
+            for p in outstanding {
+                let _ = if max_side {
+                    sim.rt2.handle_rx(a1, &p.bytes, 201 * PQK_S, &sim.id2, &sim.vr2, &mut sim.wg2)
+                } else {
+                    sim.rt1.handle_rx(a2, &p.bytes, 201 * PQK_S, &sim.id1, &sim.vr1, &mut sim.wg1)
+                };
+            }
+            let (hit, wg) = if max_side {
+                (&sim.rt2, &sim.wg2)
+            } else {
+                (&sim.rt1, &sim.wg1)
+            };
+            assert_eq!(wg.psk, [0xee; 32], "max_side={max_side}");
+            assert_eq!((sim.wg1.set_calls, sim.wg2.set_calls), sets, "max_side={max_side}");
+            assert!(
+                hit.peers.values().all(|p| p.mode == PqkPeerMode::ExternalWriterHalted),
+                "max_side={max_side}"
+            );
+        }
+    }
+
+    /// An interface re-created with a static PSK is a reset, not a foreign write over `veerd`'s key.
+    #[test]
+    fn pqk1_recreated_interface_with_psk_does_not_latch() {
+        let mut sim = mk_zero_rung_pair(true);
+        sim.wg1.ifindex = 77;
+        sim.wg1.psk = [0xee; 32];
+        sim.stall_tick_at(177);
+        sim.stall_tick_at(178);
+        sim.assert_no_external_writer();
+    }
+
+    /// `k_cur` is still zero while the kernel may already hold `veerd`'s own new key.
+    #[test]
+    fn pqk1_unsettled_rotation_from_zero_does_not_latch() {
+        let mut sim = mk_zero_rung_pair(true);
+        sim.wg1.applied_err_at_set = Some(sim.wg1.set_calls + 1);
+        sim.wg1.verify_err_after = u32::MAX;
+        sim.rotate_at(300);
+        assert_ne!(sim.wg1.psk, [0u8; 32]);
+        sim.stall_tick_at(301);
+        assert!(sim.rt1.peers.values().all(|p| p.unconfirmed.is_some()));
+        sim.assert_no_external_writer();
+        sim.wg1.verify_err_left = 0;
+        sim.stall_tick_at(302);
+        sim.assert_no_external_writer();
+        let psk = sim.wg1.psk;
+        assert!(sim
+            .rt1
+            .peers
+            .values()
+            .all(|p| p.k_cur.as_ref().is_some_and(|k| *k.as_bytes() == psk)));
+    }
+
     fn gate_cfg() -> AgentConfig {
         AgentConfig::from_toml_str(
             r#"
@@ -3081,6 +3233,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
                     tx_bytes: 0,
                     persistent_keepalive_s: 0,
                     allowed_ips: Vec::new(),
+                    preshared_key_set: false,
                 },
             );
         }

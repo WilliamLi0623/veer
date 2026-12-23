@@ -559,8 +559,9 @@ pub(crate) fn is_policy_neg_frozen(
 /// PR 3b (R3) + Gate W1 (P1-4, P2-2, P2-3): Stabilizes the Color 30 S-BFD backup slot against
 /// minor WAN jitter. Keeps `prev_bk_hops` while it remains valid in `graph` (within `max_hops`,
 /// meeting `req_mtu` and `max_loss`), is disjoint from `pri_hops` (node-disjoint when
-/// `node_disjoint` is true, always directed-edge-disjoint), and is not beaten by `fresh_bk` by
+/// `node_disjoint` is true, always link-disjoint in both directions), and is not beaten by `fresh_bk` by
 /// more than `max(hyst_abs_ms, prev_rtt_ms * hyst_rtt_pct)` using matching `color10_cost()` units.
+/// A `fresh_bk` filled from the unpruned graph (`backup_from_base`) never displaces it on cost.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stabilize_backup_slot_path(
@@ -588,6 +589,7 @@ pub(crate) fn stabilize_backup_slot_path(
         hyst_abs_ms,
         hyst_rtt_pct,
         SoftCapPenalty::NONE,
+        false,
     )
 }
 
@@ -605,6 +607,7 @@ pub(crate) fn stabilize_backup_slot_path_pen(
     hyst_abs_ms: f64,
     hyst_rtt_pct: f64,
     cap_pen: SoftCapPenalty,
+    backup_from_base: bool,
 ) -> Option<AbstractPath> {
     let Some(prev_hops) = prev_bk_hops else {
         return fresh_bk;
@@ -628,7 +631,9 @@ pub(crate) fn stabilize_backup_slot_path_pen(
         }
     }
     for bw in prev_hops.windows(2) {
-        if pri_hops.windows(2).any(|pw| pw[0] == bw[0] && pw[1] == bw[1]) {
+        if pri_hops.windows(2).any(|pw| {
+            (pw[0] == bw[0] && pw[1] == bw[1]) || (pw[0] == bw[1] && pw[1] == bw[0])
+        }) {
             return fresh_bk;
         }
     }
@@ -648,17 +653,24 @@ pub(crate) fn stabilize_backup_slot_path_pen(
             return fresh_bk;
         }
     }
-    let Some(prev_path) = cost_graph
-        .summarize_path_with_penalty(prev_hops, cap_pen)
-        .or_else(|| liveness_graph.summarize_path_with_penalty(prev_hops, cap_pen))
-    else {
-        return fresh_bk;
+    let prev_path = match cost_graph.summarize_path_with_penalty(prev_hops, cap_pen) {
+        Some(p) => p,
+        // A previous backup crossing `C` does not outlast a fresh one that needed no fill.
+        None if fresh_bk.is_some() && !backup_from_base => return fresh_bk,
+        None => match liveness_graph.summarize_path_with_penalty(prev_hops, cap_pen) {
+            Some(p) => p,
+            None => return fresh_bk,
+        },
     };
     match fresh_bk {
         None => Some(prev_path),
         Some(fb) => {
             if fb.hops == prev_path.hops {
                 return Some(fb);
+            }
+            // A filled backup was picked by hop count, so it never wins on cost.
+            if backup_from_base {
+                return Some(prev_path);
             }
             let margin = hyst_abs_ms.max(prev_path.path_rtt_ms * hyst_rtt_pct);
             if fb.cost_ms + margin < prev_path.cost_ms {
@@ -758,6 +770,8 @@ pub(crate) struct Solved {
     pub(crate) backup: Option<AbstractPath>,
     pub(crate) node_disjoint: bool,
     pub(crate) degraded: bool,
+    /// Color 30: `backup` was filled from the unpruned graph.
+    pub(crate) backup_from_base: bool,
 }
 
 /// Dense forms of the graphs one tick or event solves on, each built on first use.
@@ -790,6 +804,7 @@ fn solve_objective(
         backup: None,
         node_disjoint: false,
         degraded,
+        backup_from_base: false,
     };
     match p.objective {
         ObjectiveKind::MinLatency => solve_color10_cached_mtu_pen(
@@ -809,9 +824,80 @@ fn solve_objective(
             primary: pair.primary,
             backup: pair.backup,
             node_disjoint: pair.node_disjoint,
+            backup_from_base: false,
         }),
         ObjectiveKind::FlexAlgo => None,
     }
+}
+
+fn path_within_loss(graph: &TopologyGraph, path: &AbstractPath, max_loss: f64) -> bool {
+    path.hops.windows(2).all(|w| {
+        graph
+            .edges
+            .get(&EdgeKey::new(w[0], w[1]))
+            .is_some_and(|e| e.loss_ratio <= max_loss)
+    })
+}
+
+/// Rank of a Color 30 backup leg alone, in the solver's ladder order:
+/// `(protected, within max_loss, node-disjoint)`.
+fn backup_rank(
+    graph: &TopologyGraph,
+    max_loss: f64,
+    backup: Option<&AbstractPath>,
+    node_disjoint: bool,
+) -> (bool, bool, bool) {
+    match backup {
+        Some(bk) => (true, path_within_loss(graph, bk, max_loss), node_disjoint),
+        None => (false, false, false),
+    }
+}
+
+/// Best backup for a fixed `primary` on the unpruned `base` graph, with its node-disjointness.
+/// Links of the primary are excluded in both directions.
+fn disjoint_backup(
+    base: &TopologyGraph,
+    primary: &[NodeId],
+    p: &SolveParams,
+) -> Option<(AbstractPath, bool)> {
+    let mut edge_g = base.clone();
+    for w in primary.windows(2) {
+        edge_g.edges.remove(&EdgeKey::new(w[0], w[1]));
+        edge_g.edges.remove(&EdgeKey::new(w[1], w[0]));
+    }
+    let inner = primary.get(1..primary.len().saturating_sub(1))?;
+    let mut node_g = edge_g.clone();
+    node_g
+        .edges
+        .retain(|k, _| !inner.contains(&k.src) && !inner.contains(&k.dst));
+
+    // A cache is only valid for the graph it was built on.
+    let mut node = (node_g.to_dense(), SingleSourceCache::new());
+    let mut edge = None;
+    let losses = [Some(p.max_loss), (p.max_loss < 1.0).then_some(1.0)];
+    for loss in losses.into_iter().flatten() {
+        for node_disjoint in [true, false] {
+            let (dg, cc) = if node_disjoint {
+                &mut node
+            } else {
+                edge.get_or_insert_with(|| (edge_g.to_dense(), SingleSourceCache::new()))
+            };
+            let hops = cc.get_color10_hops_mtu_pen(
+                dg,
+                p.src,
+                p.dst,
+                p.max_hops,
+                loss,
+                base.negative_cycle,
+                p.req_mtu,
+                SoftCapPenalty::NONE,
+            );
+            if let Some(bk) = hops.and_then(|h| base.summarize_path_with_penalty(&h, p.cap_pen)) {
+                return Some((bk, node_disjoint));
+            }
+        }
+    }
+    None
 }
 
 /// What a solve result guarantees; a scoped result must not give up any of it.
@@ -826,14 +912,7 @@ struct Tier {
 
 impl Tier {
     fn of(graph: &TopologyGraph, p: &SolveParams, s: &Solved) -> Self {
-        let within = |path: &AbstractPath| {
-            path.hops.windows(2).all(|w| {
-                graph
-                    .edges
-                    .get(&EdgeKey::new(w[0], w[1]))
-                    .is_some_and(|e| e.loss_ratio <= p.max_loss)
-            })
-        };
+        let within = |path: &AbstractPath| path_within_loss(graph, path, p.max_loss);
         let widest = p.objective == ObjectiveKind::WidestPath;
         Self {
             protected: s.backup.is_some(),
@@ -901,7 +980,9 @@ pub(crate) fn solve_failover<'a>(
 
 /// Per-tick candidate solve. Failover goes through [`solve_failover`]; otherwise H13/H14 and
 /// Gate W3 P1-2 pick `reopt_graph` or `graph`, and an initial install that finds nothing on
-/// `reopt_graph` retries on `graph`.
+/// `reopt_graph` retries on `graph`. Under a scoped negative cycle a Color 30 result from
+/// `reopt_graph` keeps its primary and fills a missing or lossy backup from `graph`. The returned graph
+/// is the one the primary was costed on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_policy<'a>(
     graph: &'a TopologyGraph,
@@ -923,7 +1004,28 @@ pub(crate) fn solve_policy<'a>(
         let (dg, cc) = caches
             .reopt
             .get_or_insert_with(|| (rg.to_dense(), SingleSourceCache::new()));
-        let solved = solve_objective(rg, dg, cc, p);
+        let mut solved = solve_objective(rg, dg, cc, p);
+        let scoped_cycle = graph.negative_cycle
+            && sol.is_some_and(|s| s.scoped_negative_cycle_nodes.is_some());
+        if let Some(s) = solved
+            .as_mut()
+            .filter(|_| scoped_cycle && p.objective == ObjectiveKind::DisjointPair)
+        {
+            // Node-disjointness alone does not justify a path through `C`: after an S-BFD
+            // failover onto it the policy stays frozen until the cycle clears.
+            let have = backup_rank(rg, p.max_loss, s.backup.as_ref(), s.node_disjoint);
+            if (have.0, have.1) != (true, true) {
+                if let Some((bk, nd)) = disjoint_backup(graph, &s.primary.hops, p) {
+                    let got = backup_rank(graph, p.max_loss, Some(&bk), nd);
+                    if (got.0, got.1) > (have.0, have.1) {
+                        s.backup = Some(bk);
+                        s.node_disjoint = nd;
+                        s.degraded = false;
+                        s.backup_from_base = true;
+                    }
+                }
+            }
+        }
         if solved.is_some() || active_hops.is_some() {
             return (rg, solved);
         }
@@ -1040,6 +1142,7 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         req.hyst_abs_ms,
                         req.hyst_rtt_pct,
                         cap_pen,
+                        pair.backup_from_base,
                     );
                     let deg = stable_bk.is_none();
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
@@ -3091,13 +3194,18 @@ mod tests {
         o.loss_long = 0.5;
     }
 
+    fn w31_path(hops: &[u16]) -> Vec<NodeId> {
+        hops.iter().map(|&h| NodeId::new(h).unwrap()).collect()
+    }
+
     /// Policy `1 -> 2` whose active path `1 -> 3 -> 2` (if given) lost its first hop.
-    fn w31_run(
+    fn w31_req(
         obs: BTreeMap<EdgeKey, DirectedObservation>,
         objective: ObjectiveKind,
         active: Option<&[u16]>,
+        prev_bk: Option<&[u16]>,
         local_out_util: BTreeMap<NodeId, f64>,
-    ) -> ComputeResp {
+    ) -> ComputeReq {
         let n = |i: u16| NodeId::new(i).unwrap();
         let mut req = w53_req(1420, 0.0, Vec::new());
         req.observations = Arc::new(obs);
@@ -3113,11 +3221,16 @@ mod tests {
             None,
             false,
             0,
-            active.map(|a| a.iter().map(|&h| n(h)).collect()),
-            None,
+            active.map(w31_path),
+            prev_bk.map(w31_path),
         )];
         req.sbfd_pri_failed = vec![false];
-        let resp = run_compute_job(req, &mut GaugeWarmState::default());
+        req
+    }
+
+    fn w31_solve(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let resp = run_compute_job(req, warm);
         let sol = resp.solution.as_ref().unwrap();
         assert!(resp.graph.negative_cycle);
         assert_eq!(
@@ -3125,6 +3238,16 @@ mod tests {
             Some(BTreeSet::from([n(4), n(5)]))
         );
         resp
+    }
+
+    fn w31_run(
+        obs: BTreeMap<EdgeKey, DirectedObservation>,
+        objective: ObjectiveKind,
+        active: Option<&[u16]>,
+        local_out_util: BTreeMap<NodeId, f64>,
+    ) -> ComputeResp {
+        let req = w31_req(obs, objective, active, None, local_out_util);
+        w31_solve(req, &mut GaugeWarmState::default())
     }
 
     fn w31_ids(path: &Option<AbstractPath>) -> Vec<u16> {
@@ -3157,6 +3280,53 @@ mod tests {
     fn failover_prefers_scoped_real_latency_over_unit_cost() {
         let resp = w31_failover(&W31_TWO_WAYS, ObjectiveKind::MinLatency);
         assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 6, 2]);
+    }
+
+    /// Pruned graph cannot reach `2`; through C, `1 -> 4 -> 2` is lossy and `1 -> 4 -> 6 -> 2` clean.
+    fn w31_clean_only_long_through_c() -> BTreeMap<EdgeKey, DirectedObservation> {
+        let mut obs = w31_obs(&[
+            (1, 3, 1, 1000.0),
+            (4, 2, 10, 1000.0),
+            (4, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+        ]);
+        w31_lossy(&mut obs, 4, 2);
+        obs
+    }
+
+    #[test]
+    fn color10_failover_within_loss_through_c_when_scoped_unreachable() {
+        let resp = w31_run(
+            w31_clean_only_long_through_c(),
+            ObjectiveKind::MinLatency,
+            Some(&[1, 3, 2]),
+            BTreeMap::new(),
+        );
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 6, 2]);
+    }
+
+    #[test]
+    fn color10_failover_within_loss_through_c_over_lossy_scoped() {
+        let mut obs = w31_obs(&[(1, 3, 1, 1000.0), (1, 2, 80, 1000.0), (4, 2, 10, 1000.0)]);
+        w31_lossy(&mut obs, 1, 2);
+        let resp = w31_run(
+            obs,
+            ObjectiveKind::MinLatency,
+            Some(&[1, 3, 2]),
+            BTreeMap::new(),
+        );
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn color10_initial_install_within_loss_through_c() {
+        let resp = w31_run(
+            w31_clean_only_long_through_c(),
+            ObjectiveKind::MinLatency,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 6, 2]);
     }
 
     #[test]
@@ -3272,6 +3442,257 @@ mod tests {
         w31_lossy(&mut obs, 6, 2);
         let resp = w31_run(obs, ObjectiveKind::DisjointPair, Some(&[1, 3, 2]), BTreeMap::new());
         assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 4, 2]]);
+    }
+
+    /// `(cand, primary slot, backup slot, degraded)` of the only candidate.
+    fn w31_slots(resp: &ComputeResp) -> (Vec<u16>, Vec<u16>, Vec<u16>, bool) {
+        let (cand, pri, bk, deg, _) = &resp.candidates[0];
+        (w31_ids(cand), w31_ids(pri), w31_ids(bk), *deg)
+    }
+
+    fn w31_c30(obs: BTreeMap<EdgeKey, DirectedObservation>, active: Option<&[u16]>) -> ComputeResp {
+        w31_run(obs, ObjectiveKind::DisjointPair, active, BTreeMap::new())
+    }
+
+    /// Without `C` there is only the direct path; the sole backup is `1 -> 4 -> 2`.
+    const W31_BK_VIA_C: [W31Link; 3] =
+        [(1, 3, 1, 1000.0), (1, 2, 80, 1000.0), (4, 2, 10, 1000.0)];
+
+    #[test]
+    fn color30_initial_install_fills_backup_through_c() {
+        let resp = w31_c30(w31_obs(&W31_BK_VIA_C), None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 2], vec![1, 2], vec![1, 4, 2], false)
+        );
+    }
+
+    #[test]
+    fn color30_reopt_fills_backup_without_previous() {
+        let resp = w31_c30(w31_obs(&W31_BK_VIA_C), Some(&[1, 2]));
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 2], vec![1, 2], vec![1, 4, 2], false)
+        );
+    }
+
+    #[test]
+    fn color30_fill_never_takes_primary_from_base() {
+        let links = [(1, 6, 30, 1000.0), (6, 2, 30, 1000.0), (4, 2, 1, 1000.0)];
+        let resp = w31_c30(w31_obs(&links), None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], false)
+        );
+    }
+
+    /// A usable pruned backup is not traded for a path through `C` on node-disjointness alone:
+    /// failing over onto it would freeze the policy there until the cycle clears.
+    #[test]
+    fn color30_reopt_keeps_usable_node_sharing_backup() {
+        let links = [
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (1, 7, 10, 1000.0),
+            (7, 6, 10, 1000.0),
+            (6, 8, 10, 1000.0),
+            (8, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ];
+        let resp = w31_c30(w31_obs(&links), None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 7, 6, 8, 2], false)
+        );
+    }
+
+    #[test]
+    fn color30_reopt_upgrades_lossy_backup() {
+        let mut obs = w31_obs(&[
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ]);
+        w31_lossy(&mut obs, 6, 2);
+        let resp = w31_c30(obs, None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 2], vec![1, 2], vec![1, 4, 2], false)
+        );
+    }
+
+    /// The primary stays lossy either way; only the backup leg can improve.
+    #[test]
+    fn color30_reopt_upgrades_backup_of_lossy_primary() {
+        let mut obs = w31_obs(&[
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ]);
+        w31_lossy(&mut obs, 1, 2);
+        w31_lossy(&mut obs, 6, 2);
+        let resp = w31_c30(obs, None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], false)
+        );
+    }
+
+    /// `1 -> 4 -> 7 -> 6 -> 8 -> 2` would cross primary link `6 - 7` in reverse.
+    #[test]
+    fn color30_fill_rejects_primary_link_in_reverse() {
+        let links = [
+            (1, 6, 10, 1000.0),
+            (6, 7, 10, 1000.0),
+            (7, 2, 10, 1000.0),
+            (6, 8, 10, 1000.0),
+            (8, 2, 20, 1000.0),
+            (4, 7, 10, 1000.0),
+        ];
+        let resp = w31_c30(w31_obs(&links), None);
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 6, 7, 2], vec![1, 6, 7, 2], vec![], true)
+        );
+    }
+
+    #[test]
+    fn color30_reopt_keeps_scoped_pair_when_top_tier() {
+        let links = [
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ];
+        let resp = w31_c30(w31_obs(&links), None);
+        assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 6, 2]]);
+    }
+
+    /// One lossy tick fills a backup through `C`; once the clean pruned backup returns it must
+    /// replace the fill without having to win on cost.
+    #[test]
+    fn color30_fill_does_not_stick_after_pruned_backup_recovers() {
+        let links = [
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ];
+        let mut warm = GaugeWarmState::default();
+        let mut obs = w31_obs(&links);
+        w31_lossy(&mut obs, 6, 2);
+        let req = w31_req(obs, ObjectiveKind::DisjointPair, None, None, BTreeMap::new());
+        let first = w31_slots(&w31_solve(req, &mut warm));
+        assert_eq!(first.2, vec![1, 4, 2]);
+
+        let req = w31_req(
+            w31_obs(&links),
+            ObjectiveKind::DisjointPair,
+            Some(&first.0),
+            Some(&first.2),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            w31_slots(&w31_solve(req, &mut warm)),
+            (vec![1, 6, 2], vec![1, 2], vec![1, 6, 2], false)
+        );
+    }
+
+    /// Accepted cost of the fill: traffic that fails over onto it stays frozen there.
+    #[test]
+    fn color30_traffic_on_filled_backup_is_frozen() {
+        let resp = w31_c30(w31_obs(&W31_BK_VIA_C), Some(&[1, 2]));
+        let (_, _, bk, _, _) = &resp.candidates[0];
+        assert!(is_policy_neg_frozen(
+            resp.solution.as_deref(),
+            resp.graph.negative_cycle,
+            bk.as_ref().map(|b| b.hops.as_slice()),
+        ));
+    }
+
+    /// The fill is chosen by hop count, so it must not displace a still-valid backup on cost.
+    #[test]
+    fn color30_fill_keeps_valid_previous_backup() {
+        let obs = w31_obs(&[
+            (1, 2, 80, 1000.0),
+            (4, 6, 10, 1000.0),
+            (6, 2, 100, 1000.0),
+            (4, 2, 10, 1000.0),
+        ]);
+        let req = w31_req(
+            obs,
+            ObjectiveKind::DisjointPair,
+            Some(&[1, 2]),
+            Some(&[1, 4, 6, 2]),
+            BTreeMap::new(),
+        );
+        let resp = w31_solve(req, &mut GaugeWarmState::default());
+        assert_eq!(
+            w31_slots(&resp),
+            (vec![1, 2], vec![1, 2], vec![1, 4, 6, 2], false)
+        );
+    }
+
+    #[test]
+    fn color30_filled_backup_is_stable_across_ticks() {
+        let mut warm = GaugeWarmState::default();
+        let want = (vec![1, 2], vec![1, 2], vec![1, 4, 2], false);
+        let mut active: Option<Vec<u16>> = None;
+        let mut prev_bk: Option<Vec<u16>> = None;
+        for direct_ms in [80, 80, 81] {
+            let mut links = W31_BK_VIA_C;
+            links[1].2 = direct_ms;
+            let req = w31_req(
+                w31_obs(&links),
+                ObjectiveKind::DisjointPair,
+                active.as_deref(),
+                prev_bk.as_deref(),
+                BTreeMap::new(),
+            );
+            let resp = w31_solve(req, &mut warm);
+            let got = w31_slots(&resp);
+            assert_eq!(got, want);
+            active = Some(got.0);
+            prev_bk = Some(got.2);
+        }
+    }
+
+    #[test]
+    fn stabilize_backup_rejects_primary_link_in_reverse() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut g = TopologyGraph::new();
+        for (a, b) in [(1, 6), (6, 7), (7, 2), (1, 4), (4, 7), (7, 6), (6, 8), (8, 2)] {
+            g.insert_edge(
+                n(a),
+                n(b),
+                GraphEdge {
+                    delay_ms: 10.0,
+                    jitter_ms: 0.0,
+                    loss_ratio: 0.0,
+                    rtt_ms: 20.0,
+                    capacity_mbps: 100.0,
+                    residual_mbps: 100.0,
+                    effective_mtu: 1420,
+                    mtu_verified: true,
+                    link_down: false,
+                },
+            );
+        }
+        let kept = stabilize_backup_slot_path(
+            &g,
+            &w31_path(&[1, 6, 7, 2]),
+            Some(&w31_path(&[1, 4, 7, 6, 8, 2])),
+            None,
+            5,
+            false,
+            0,
+            0.02,
+            5.0,
+            0.1,
+        );
+        assert!(kept.is_none(), "{kept:?}");
     }
 
     #[test]

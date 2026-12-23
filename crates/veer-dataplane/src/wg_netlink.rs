@@ -127,6 +127,8 @@ pub struct WgPeerInfo {
     pub tx_bytes: u64,
     pub persistent_keepalive_s: u16,
     pub allowed_ips: Vec<(IpAddr, u8)>,
+    /// The kernel reports a non-zero PSK. The key itself is never copied.
+    pub preshared_key_set: bool,
 }
 
 /// Sanitized WireGuard device view. Intentionally omits `private_key`.
@@ -228,7 +230,8 @@ pub fn parse_sockaddr(data: &[u8]) -> Option<SocketAddr> {
 }
 
 /// Merges one genl `WG_CMD_GET_DEVICE` attribute frame into `dev` (supports multipart peer splits).
-/// Ignores `WGDEVICE_A_PRIVATE_KEY` and `WGPEER_A_PRESHARED_KEY` completely.
+/// Ignores `WGDEVICE_A_PRIVATE_KEY`. Of `WGPEER_A_PRESHARED_KEY` it keeps only whether it is
+/// non-zero.
 pub fn merge_wg_device_attrs(data: &[u8], now_realtime_s: i64, dev: &mut WgDeviceInfo) {
     for (t, v) in parse_nlas(data) {
         match t {
@@ -293,6 +296,9 @@ fn merge_wg_peer_attrs(
                     let age = now_realtime_s.saturating_sub(tv_sec).clamp(0, u32::MAX as i64) as u32;
                     entry.last_handshake_age_s = Some(age);
                 }
+            }
+            WGPEER_A_PRESHARED_KEY if v.len() == 32 => {
+                entry.preshared_key_set = v.iter().fold(0u8, |acc, b| acc | b) != 0;
             }
             WGPEER_A_RX_BYTES if v.len() == 8 => {
                 entry.rx_bytes = u64::from_ne_bytes(v.try_into().unwrap());
@@ -1156,6 +1162,7 @@ mod tests {
         push_nested_nla(&mut msg1, WGDEVICE_A_PEERS, |peers| {
             push_nested_nla(peers, 0, |p| {
                 push_nla(p, WGPEER_A_PUBLIC_KEY, &pk);
+                push_nla(p, WGPEER_A_PRESHARED_KEY, &[0x07u8; 32]);
                 push_nla(p, WGPEER_A_ENDPOINT, &encode_sockaddr(ep));
                 push_nla(p, WGPEER_A_RX_BYTES, &12345u64.to_ne_bytes());
                 push_nla(p, WGPEER_A_TX_BYTES, &67890u64.to_ne_bytes());
@@ -1172,8 +1179,13 @@ mod tests {
             });
         });
 
+        let zero_pk = [0x12u8; 32];
         let mut msg2 = Vec::new();
         push_nested_nla(&mut msg2, WGDEVICE_A_PEERS, |peers| {
+            push_nested_nla(peers, 0, |p| {
+                push_nla(p, WGPEER_A_PUBLIC_KEY, &zero_pk);
+                push_nla(p, WGPEER_A_PRESHARED_KEY, &[0u8; 32]);
+            });
             push_nested_nla(peers, 0, |p| {
                 push_nla(p, WGPEER_A_PUBLIC_KEY, &pk);
                 push_nested_nla(p, WGPEER_A_ALLOWEDIPS, |aips| {
@@ -1200,6 +1212,8 @@ mod tests {
         assert_eq!(p.tx_bytes, 67890);
         assert_eq!(p.last_handshake_age_s, Some(25));
         assert_eq!(p.allowed_ips.len(), 2);
+        assert!(p.preshared_key_set, "a continuation fragment must not clear the flag");
+        assert!(!dev.peers[&zero_pk].preshared_key_set);
     }
 
     #[test]
