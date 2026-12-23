@@ -62,3 +62,27 @@ strip = false
 [profile.release-bloat]
 inherits = "release"
 strip = false
+
+# Test builds only: the `veer-pqk/1` bounded model check (`crates/veerd/src/pqk_model.rs`) runs real
+# ML-KEM / Ed25519 handshakes, about 15x faster this way. ML-KEM is generic, so it is mostly
+# instantiated in `veerd` itself.
+[profile.test.package.veerd]
+opt-level = 1
+
+[profile.test.package.ml-kem]
+opt-level = 2
+
+[profile.test.package.module-lattice]
+opt-level = 2
+
+[profile.test.package.keccak]
+opt-level = 2
+
+[profile.test.package.ed25519-compact]
+opt-level = 2
+
+[profile.test.package.sha3]
+opt-level = 2
+
+[profile.test.package.blake3]
+opt-level = 2

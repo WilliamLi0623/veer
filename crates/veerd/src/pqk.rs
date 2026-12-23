@@ -887,6 +887,14 @@ impl PqkRuntime {
                         .collect();
                 }
             }
+            // A delayed M1 of an earlier rotation must not displace a newer held session: `min`
+            // may already have installed its PSK. Unverified fields, but this only drops a packet.
+            // An M1 from before a `boot_epoch` bump is not ordered by `rot_seq` and passes.
+            if st.max_held.as_ref().is_some_and(|held| {
+                held.peer_boot_epoch == init.boot_epoch && init.rot_seq < held.rot_seq
+            }) {
+                return Vec::new();
+            }
             // 6. Per-peer M1 budget (1 per 10 s, burst 2) BEFORE Ed25519 + KEM.
             #[cfg(any(feature = "fault-inject", test))]
             let bypass_rl = self.fault.bypass_m1_ratelimit;
@@ -1537,11 +1545,28 @@ impl PqkRuntime {
             // Gate W2 P2-3: immediate revert ONLY when a known K_prev exists (never overwrite
             // an unknown pre-existing PSK on first-rotation nack) and only advance state on Ok.
             if self.allow_writes {
-                if let Some(ref prev) = st.k_prev {
-                    if write_psk(wg_ops, &st.iface, &st.wg_pk_remote, prev) {
-                        st.k_cur = st.k_prev.take();
-                    } else {
-                        st.unconfirmed = Some(UnconfirmedPsk::Revert);
+                if let (Some(prev), Some(cur)) = (&st.k_prev, &st.k_cur) {
+                    // Same external-writer check as every other write. A zero PSK is a re-created
+                    // interface; a failed read leaves the revert to the `prev` rung.
+                    let ours = match wg_ops.verify_peer_psk(&st.iface, &st.wg_pk_remote, cur) {
+                        Ok(true) => Ok(true),
+                        Ok(false) => wg_ops.peer_psk_is_zero(&st.iface, &st.wg_pk_remote),
+                        Err(e) => Err(e),
+                    };
+                    match ours {
+                        Ok(true) => {
+                            if write_psk(wg_ops, &st.iface, &st.wg_pk_remote, prev) {
+                                st.k_cur = st.k_prev.take();
+                            } else {
+                                st.unconfirmed = Some(UnconfirmedPsk::Revert);
+                            }
+                        }
+                        Ok(false) => {
+                            st.mode = PqkPeerMode::ExternalWriterHalted;
+                            self.metrics.rot_external_writer =
+                                self.metrics.rot_external_writer.saturating_add(1);
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -1994,26 +2019,30 @@ impl PqkRuntime {
 }
 
 #[cfg(test)]
+#[path = "pqk_model.rs"]
+mod model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use veer_common::{encode_hex, IdentityMode, MeshRegistry, RegistryNodeRecord};
 
-    #[derive(Default)]
-    struct MockWgOps {
-        ifindex: u32,
-        local_pk: [u8; 32],
-        peer_pk: [u8; 32],
-        psk: [u8; 32],
-        hs_tv_sec: Option<i64>,
-        tx_bytes: u64,
-        set_calls: u64,
-        fail_set: bool,
+    #[derive(Clone, Default)]
+    pub(super) struct MockWgOps {
+        pub(super) ifindex: u32,
+        pub(super) local_pk: [u8; 32],
+        pub(super) peer_pk: [u8; 32],
+        pub(super) psk: [u8; 32],
+        pub(super) hs_tv_sec: Option<i64>,
+        pub(super) tx_bytes: u64,
+        pub(super) set_calls: u64,
+        pub(super) fail_set: bool,
         /// The `set_peer_psk` call with this ordinal stores the PSK and still returns `Err`.
-        applied_err_at_set: Option<u64>,
+        pub(super) applied_err_at_set: Option<u64>,
         /// Number of `verify_peer_psk` calls that fail after that injected write.
-        verify_err_after: u32,
-        verify_err_left: u32,
+        pub(super) verify_err_after: u32,
+        pub(super) verify_err_left: u32,
     }
 
     impl WgPskOps for MockWgOps {
@@ -2083,20 +2112,64 @@ mod tests {
         }
     }
 
-    struct SimPair {
-        rt1: PqkRuntime,
-        rt2: PqkRuntime,
-        id1: NodeIdentity,
-        id2: NodeIdentity,
-        vr1: VerifiedRegistry,
-        vr2: VerifiedRegistry,
-        wg1: MockWgOps,
-        wg2: MockWgOps,
-        ip1: IpAddr,
-        ip2: IpAddr,
+    pub(super) struct SimPair {
+        pub(super) rt1: PqkRuntime,
+        pub(super) rt2: PqkRuntime,
+        pub(super) id1: NodeIdentity,
+        pub(super) id2: NodeIdentity,
+        pub(super) vr1: VerifiedRegistry,
+        pub(super) vr2: VerifiedRegistry,
+        pub(super) wg1: MockWgOps,
+        pub(super) wg2: MockWgOps,
+        pub(super) ip1: IpAddr,
+        pub(super) ip2: IpAddr,
     }
 
-    fn mk_sim_pair(drain: bool) -> SimPair {
+    /// Config of node 1 or 2 of the two-node sim; the model also uses it to restart `veerd`.
+    pub(super) fn sim_cfg(my: u16, drain: bool) -> AgentConfig {
+        let admin = NodeIdentity::from_seed([0xAA; 32]).unwrap();
+        let (peer, loc, rem, peer_pk) = if my == 1 {
+            (2, "10.98.0.1", "10.98.0.2", [0x62; 32])
+        } else {
+            (1, "10.98.0.2", "10.98.0.1", [0x61; 32])
+        };
+        let peer_pk_hex = encode_hex(&peer_pk);
+        let toml = format!(
+            r#"
+wg_write_enabled = true
+wg_pq_psk_enabled = true
+wg_pq_port = 52040
+wg_pq_drain = {drain}
+[identity]
+mode = "enforce"
+mesh_admin_pk = "{}"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+[probe]
+node_id = {my}
+node_name = "n{my}"
+netns = "srv6-lab-pq"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = {peer}
+peer_name = "n{peer}"
+iface = "wg-p"
+local_addr = "{loc}"
+remote_addr = "{rem}"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "{peer_pk_hex}"
+"#,
+            encode_hex(&admin.ed25519_pk())
+        );
+        let cfg = AgentConfig::from_toml_str(&toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.identity.mode, IdentityMode::Enforce);
+        cfg
+    }
+
+    pub(super) fn mk_sim_pair(drain: bool) -> SimPair {
         let admin_seed = [0xAA; 32];
         let admin = NodeIdentity::from_seed(admin_seed).unwrap();
         let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
@@ -2127,46 +2200,8 @@ mod tests {
 
         let wg_pk1 = [0x61; 32];
         let wg_pk2 = [0x62; 32];
-        let pk1_hex = encode_hex(&wg_pk1);
-        let pk2_hex = encode_hex(&wg_pk2);
-
-        let mk_cfg = |my: u16, peer: u16, loc: &str, rem: &str, peer_pk_hex: &str| {
-            let toml = format!(
-                r#"
-wg_write_enabled = true
-wg_pq_psk_enabled = true
-wg_pq_port = 52040
-wg_pq_drain = {drain}
-[identity]
-mode = "enforce"
-mesh_admin_pk = "{}"
-node_key_path = "/tmp/k"
-registry_path = "/tmp/r"
-[probe]
-node_id = {my}
-node_name = "n{my}"
-netns = "srv6-lab-pq"
-metrics_bind = "127.0.0.1:19186"
-psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-[[probe.adjacencies]]
-peer_id = {peer}
-peer_name = "n{peer}"
-iface = "wg-p"
-local_addr = "{loc}"
-remote_addr = "{rem}"
-configured_mtu = 1420
-capacity_mbps = 100.0
-wg_public_key = "{peer_pk_hex}"
-"#,
-                encode_hex(&admin.ed25519_pk())
-            );
-            let cfg = AgentConfig::from_toml_str(&toml).unwrap();
-            cfg.validate().unwrap();
-            assert_eq!(cfg.identity.mode, IdentityMode::Enforce);
-            cfg
-        };
-        let cfg1 = mk_cfg(1, 2, "10.98.0.1", "10.98.0.2", &pk2_hex);
-        let cfg2 = mk_cfg(2, 1, "10.98.0.2", "10.98.0.1", &pk1_hex);
+        let cfg1 = sim_cfg(1, drain);
+        let cfg2 = sim_cfg(2, drain);
         let mut rt1 = PqkRuntime::new(&cfg1, 100, true);
         let mut rt2 = PqkRuntime::new(&cfg2, 200, true);
         rt1.test_rng_seed = Some(0x1111_2222_3333_4444);
@@ -2806,6 +2841,86 @@ wg_public_key = "{peer_pk_hex}"
         sim.stall_tick_at(281);
         assert_eq!(sim.rt1.metrics().rot_external_writer, 1);
         assert_eq!(sim.wg1.psk, [0xee; 32], "a foreign key is never overwritten");
+    }
+
+    /// An M1 whose rotation timed out on `min` reaches `max` after the M1 of the next one.
+    #[test]
+    fn pqk1_stale_reordered_m1_does_not_replace_newer_held() {
+        let (mut sim, k1) = mk_rotated_pair();
+        let handshake = |sim: &mut SimPair, t: i64| {
+            sim.wg1.hs_tv_sec = Some(1_700_000_000 + t);
+            sim.wg2.hs_tv_sec = Some(1_700_000_000 + t);
+        };
+        handshake(&mut sim, 130);
+        let (stale_m1, _) = sim.step_tick(130 * PQK_S);
+        assert_eq!(stale_m1.len(), 2);
+        let _ = sim.step_tick(142 * PQK_S); // M1 timeout
+        handshake(&mut sim, 250);
+        let (m1, _) = sim.step_tick(250 * PQK_S);
+        let src = SocketAddr::new(sim.ip1, 52040);
+        let to_max = |sim: &mut SimPair, pkts: &[PqkOutbound]| -> Vec<PqkOutbound> {
+            let mut out = Vec::new();
+            for p in pkts {
+                out.extend(sim.rt2.handle_rx(
+                    src,
+                    &p.bytes,
+                    250 * PQK_S,
+                    &sim.id2,
+                    &sim.vr2,
+                    &mut sim.wg2,
+                ));
+            }
+            out
+        };
+        let m2 = to_max(&mut sim, &m1);
+        assert_eq!(m2.len(), 2);
+        assert!(to_max(&mut sim, &stale_m1).is_empty(), "stale M1 must be dropped");
+        sim.deliver(Vec::new(), m2, 250 * PQK_S);
+        assert_eq!(sim.wg1.psk, sim.wg2.psk, "max must still answer the newer M3");
+        assert_ne!(sim.wg1.psk, k1);
+        assert_eq!(sim.rt1.metrics().rot_ok, 2);
+    }
+
+    /// A foreign key written between `min`'s install and `max`'s NACK: the revert must not
+    /// overwrite it. A failed read defers the revert to the 135 s `prev` rung.
+    #[test]
+    fn pqk1_nack_revert_checks_for_external_writer() {
+        for get_fails in [false, true] {
+            let (mut sim, k1) = mk_rotated_pair();
+            sim.wg2.fail_set = true;
+            sim.wg1.hs_tv_sec = Some(1_700_000_130);
+            sim.wg2.hs_tv_sec = Some(1_700_000_130);
+            let now = 130 * PQK_S;
+            let (m1, _) = sim.step_tick(now);
+            let (a1, a2) = (SocketAddr::new(sim.ip1, 52040), SocketAddr::new(sim.ip2, 52040));
+            let mut m2 = Vec::new();
+            for p in m1 {
+                m2.extend(sim.rt2.handle_rx(a1, &p.bytes, now, &sim.id2, &sim.vr2, &mut sim.wg2));
+            }
+            let mut m3 = Vec::new();
+            for p in m2 {
+                m3.extend(sim.rt1.handle_rx(a2, &p.bytes, now, &sim.id1, &sim.vr1, &mut sim.wg1));
+            }
+            let k2 = sim.wg1.psk;
+            assert_ne!(k2, k1);
+            if get_fails {
+                sim.wg1.verify_err_left = 1;
+            } else {
+                sim.wg1.psk = [0xee; 32];
+            }
+            sim.deliver(m3, Vec::new(), now);
+            assert_eq!(sim.rt1.metrics().rot_nack, 1);
+            if get_fails {
+                assert_eq!(sim.wg1.psk, k2, "no write without a read");
+                sim.assert_no_external_writer();
+                sim.stall_tick_at(265);
+                assert_eq!(sim.wg1.psk, k1);
+            } else {
+                assert_eq!(sim.wg1.psk, [0xee; 32], "a foreign key is never overwritten");
+                assert_eq!(sim.rt1.metrics().rot_external_writer, 1);
+                assert_eq!(sim.rt1.metrics().peers_pq, 0);
+            }
+        }
     }
 
     /// First rotation: without an explicit gate the ladder writes zero without reading anything.

@@ -476,7 +476,7 @@ struct ReassemblySlot {
 
 /// Bounded fragment reassembler: at most 1 in-flight reassembly per `(peer_id, tx_id)`,
 /// 2 s timeout, at most 2 fragments (`<= 2.6 KiB` per peer).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PqkReassembler {
     slots: BTreeMap<(NodeId, u8), ReassemblySlot>,
     max_slots: usize,

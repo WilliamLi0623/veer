@@ -359,6 +359,43 @@ pub struct XdpTestRunResult {
     pub data_out_head: Vec<u8>,
 }
 
+/// `struct __sk_buff` size and the field offsets that `BPF_PROG_TEST_RUN` accepts as `ctx_in`
+/// (checked against the kernel headers by the `uapi-verify` CI job).
+pub const SK_BUFF_SIZE: u32 = 192;
+pub const SK_BUFF_CB_OFFSET: u32 = 48;
+pub const SK_BUFF_GSO_SEGS_OFFSET: u32 = 164;
+pub const SK_BUFF_GSO_SIZE_OFFSET: u32 = 176;
+
+/// The `__sk_buff` fields a `tc` / `tcx` test run may set; every other byte stays zero, so the
+/// kernel attaches the skb to the loopback device of the current netns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkbTestRunCtx {
+    pub cb: [u32; 5],
+    pub gso_size: u32,
+    pub gso_segs: u32,
+}
+
+impl SkbTestRunCtx {
+    /// Encodes the context as `struct __sk_buff` in host byte order.
+    pub fn to_bytes(&self) -> [u8; SK_BUFF_SIZE as usize] {
+        let mut out = [0u8; SK_BUFF_SIZE as usize];
+        let mut put = |off: u32, v: u32| out[off as usize..off as usize + 4].copy_from_slice(&v.to_ne_bytes());
+        for (i, v) in self.cb.iter().enumerate() {
+            put(SK_BUFF_CB_OFFSET + 4 * i as u32, *v);
+        }
+        put(SK_BUFF_GSO_SEGS_OFFSET, self.gso_segs);
+        put(SK_BUFF_GSO_SIZE_OFFSET, self.gso_size);
+        out
+    }
+}
+
+/// Program verdict and resulting frame of one `BPF_PROG_TEST_RUN` on an skb program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkbTestRunResult {
+    pub retval: u32,
+    pub data_out: Vec<u8>,
+}
+
 /// Verifies `BPF_PROG_TEST_RUN` output packet state matches the expected post-repeat invariant.
 pub fn verify_xdp_test_run_output(mode: &str, repeat: u32, retval: u32, data_out: &[u8]) -> Result<(), String> {
     if retval != 1 {
@@ -1776,6 +1813,59 @@ mod imp {
         })
     }
 
+    /// Runs a pinned `tc` / `tcx` program once over `pkt` (an Ethernet frame) with `BPF_PROG_TEST_RUN`.
+    /// Exactly one repetition, because the program rewrites the skb. `out_cap` bounds the returned
+    /// frame; a larger result fails the syscall with `ENOSPC`.
+    pub fn run_skb_test_run(
+        prog_pin: &str,
+        pkt: &[u8],
+        ctx: Option<&SkbTestRunCtx>,
+        out_cap: usize,
+    ) -> Result<SkbTestRunResult, String> {
+        let cpath = CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
+        let mut attr = BpfAttr { pad: [0u8; 128] };
+        attr.obj = BpfAttrObjGet {
+            pathname: cpath.as_ptr() as usize as u64,
+            bpf_fd: 0,
+            file_flags: 0,
+        };
+        let fd = sys_bpf(BPF_OBJ_GET, &mut attr, std::mem::size_of::<BpfAttrObjGet>())
+            .map_err(|e| format!("BPF_OBJ_GET({prog_pin}) failed: {e}"))?;
+        let pfd = BpfFd(fd as RawFd);
+
+        let ctx_bytes = ctx.map(SkbTestRunCtx::to_bytes);
+        let mut data_out = vec![0u8; out_cap];
+        let mut tattr = BpfAttr { pad: [0u8; 128] };
+        tattr.test = BpfAttrTestRun {
+            prog_fd: pfd.0 as u32,
+            retval: 0,
+            data_size_in: pkt.len() as u32,
+            data_size_out: data_out.len() as u32,
+            data_in: pkt.as_ptr() as usize as u64,
+            data_out: data_out.as_mut_ptr() as usize as u64,
+            repeat: 1,
+            duration: 0,
+            ctx_size_in: ctx_bytes.as_ref().map_or(0, |b| b.len() as u32),
+            ctx_size_out: 0,
+            ctx_in: ctx_bytes.as_ref().map_or(0, |b| b.as_ptr() as usize as u64),
+            ctx_out: 0,
+            flags: 0,
+            cpu: 0,
+            batch_size: 0,
+        };
+        // Stop at the last field: the kernel rejects a non-zero byte past it, and struct padding is
+        // not guaranteed to be zero.
+        let size = std::mem::offset_of!(BpfAttrTestRun, batch_size) + std::mem::size_of::<u32>();
+        sys_bpf(BPF_PROG_TEST_RUN, &mut tattr, size)
+            .map_err(|e| format!("BPF_PROG_TEST_RUN({prog_pin}) failed: {e}"))?;
+        let out = unsafe { tattr.test };
+        data_out.truncate(out.data_size_out as usize);
+        Ok(SkbTestRunResult {
+            retval: out.retval,
+            data_out,
+        })
+    }
+
     /// Probes `BPF_PROG_LOAD` (minimal 2-instruction `SCHED_CLS`) and `BPF_LINK_CREATE(BPF_TCX_INGRESS)`
     /// on `lo` inside a throwaway `unshare(CLONE_NEWNET)` thread (zero host or `/run/netns` traces).
     pub fn probe_ebpf_tcx_in_anon_netns() -> Result<BpfTcxProbeReport, String> {
@@ -2056,6 +2146,14 @@ mod imp {
     ) -> Result<XdpTestRunResult, String> {
         Err("BPF syscall requires Linux".to_string())
     }
+    pub fn run_skb_test_run(
+        _prog_pin: &str,
+        _pkt: &[u8],
+        _ctx: Option<&SkbTestRunCtx>,
+        _out_cap: usize,
+    ) -> Result<SkbTestRunResult, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
     pub fn probe_ebpf_tcx_in_anon_netns() -> Result<BpfTcxProbeReport, String> {
         Err("BPF syscall requires Linux".to_string())
     }
@@ -2093,6 +2191,23 @@ mod tests {
         assert_eq!(parse_cpu_possible_count("0-1,4-5").unwrap(), 6);
         assert!(parse_cpu_possible_count("").is_err());
         assert!(parse_cpu_possible_count("5-2").is_err());
+    }
+
+    #[test]
+    fn skb_test_run_ctx_sets_only_cb_and_gso_fields() {
+        assert_eq!(SkbTestRunCtx::default().to_bytes(), [0u8; 192]);
+        let b = SkbTestRunCtx {
+            cb: [1, 2, 3, 4, 5],
+            gso_size: 1000,
+            gso_segs: 2,
+        }
+        .to_bytes();
+        let word = |off: usize| u32::from_ne_bytes(b[off..off + 4].try_into().unwrap());
+        let cb: Vec<u32> = (0..5).map(|i| word(48 + 4 * i)).collect();
+        assert_eq!(cb, [1, 2, 3, 4, 5]);
+        assert_eq!((word(164), word(176)), (2, 1000));
+        let set = [48..68, 164..168, 176..180];
+        assert!((0..b.len()).all(|i| set.iter().any(|r| r.contains(&i)) || b[i] == 0));
     }
 
     #[test]
