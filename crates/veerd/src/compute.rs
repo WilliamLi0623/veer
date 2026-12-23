@@ -224,17 +224,20 @@ pub(crate) fn collect_hard_down_peers(
 }
 
 /// How long past the silence threshold (350 ms at the default probe interval) a peer can be held
-/// back by [`declare_silent_peers`], so silence is declared after 1 s at the latest.
+/// back by [`declare_silent_peers`], so silence is declared after about 1 s at the latest.
 const ONSET_DEFER_NS: i64 = 650_000_000;
 
 /// Decides which probe-silent peers count as down. `loss_short` averages 100 probes, so the
 /// congestion detectors miss the first seconds of a saturating transfer. A newly silent peer is
-/// therefore held back for up to `ONSET_DEFER_NS` while at least 2 peers still being heard are also
-/// missing recent probes and, with the silent ones, make up a third of the live peers.
+/// therefore held back for up to `ONSET_DEFER_NS` while at least 2 peers still being heard have also
+/// just started losing probes on their reference transport and, with the silent ones, make up a
+/// third of the live peers.
 /// Peers in `declared` (the previous result) are never held back again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn declare_silent_peers(
     adjs: &[veer_common::AdjConfig],
     incoming: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::stats::IncomingEdgeStats>,
+    ref_tx_of: impl Fn(NodeId) -> veer_common::TransportId,
     probe_silent: &BTreeSet<NodeId>,
     silent_since_ns: &BTreeMap<NodeId, i64>,
     declared: &BTreeSet<NodeId>,
@@ -255,9 +258,7 @@ pub(crate) fn declare_silent_peers(
         live += 1;
         if probe_silent.contains(&pid) {
             silent += 1;
-        } else if adj.resolved_transports().iter().any(|tx| {
-            incoming.get(&(pid, tx.id)).is_some_and(|st| st.misses_recent_probes(now_ns))
-        }) {
+        } else if incoming.get(&(pid, ref_tx_of(pid))).is_some_and(|st| st.has_fresh_loss(now_ns)) {
             lossy += 1;
         }
     }
@@ -272,20 +273,35 @@ pub(crate) fn declare_silent_peers(
         .collect()
 }
 
+/// When to re-run the silence check for peers it has seen but not yet acted on (held back by
+/// [`declare_silent_peers`] or by the congestion guard, or first seen by the 1 s tick). They are
+/// already `link_down`, so they have no silence deadline of their own.
+pub(crate) fn silent_recheck_deadline(
+    silent_since_ns: &BTreeMap<NodeId, i64>,
+    acted_on: &BTreeSet<NodeId>,
+    now_ns: i64,
+) -> Option<i64> {
+    silent_since_ns
+        .keys()
+        .any(|pid| !acted_on.contains(pid))
+        .then(|| now_ns.saturating_add(100_000_000))
+}
+
 /// Updates the silent peers this node originates as `LSA_FLAG_LINK_DOWN`. Under shared-fate local
 /// congestion a probe-silent peer is not originated until it is `hard_down`: remote nodes cannot see
-/// this node's congestion and would move their traffic to a detour at once. A peer stays in the set
+/// this node's congestion and would move their traffic to a detour at once. That takes loss on at
+/// least 2 peers still being heard: with 3 or 4 peers a single lossy link is enough for the local
+/// guard, but must not hide a one-way failure that only this node can see. A peer stays in the set
 /// until it is heard again, so a flickering congestion verdict cannot make the flag flap.
 pub(crate) fn update_advertised_silent(
     advertised: &mut BTreeSet<NodeId>,
     silent_down: &BTreeSet<NodeId>,
     hard_down: &BTreeSet<NodeId>,
-    local_uplink_congested: bool,
+    evidence: UplinkEvidence,
 ) {
+    let congested = evidence.congested() && evidence.alive_lossy >= 2;
     advertised.retain(|pid| silent_down.contains(pid));
-    advertised.extend(
-        silent_down.iter().filter(|pid| !local_uplink_congested || hard_down.contains(pid)),
-    );
+    advertised.extend(silent_down.iter().filter(|pid| !congested || hard_down.contains(pid)));
 }
 
 /// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
@@ -359,6 +375,23 @@ pub(crate) fn mask_local_congestion_down_obs(
     masked
 }
 
+/// Peer counts behind the live shared-fate congestion verdict.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UplinkEvidence {
+    total: usize,
+    affected: usize,
+    alive_lossy: usize,
+}
+
+impl UplinkEvidence {
+    pub(crate) fn congested(self) -> bool {
+        self.total >= 3
+            && self.affected >= 2
+            && self.alive_lossy >= 1
+            && self.affected.saturating_mul(2) >= self.total
+    }
+}
+
 /// Live zero-lag shared-fate local uplink congestion detector used on `probe_tick` and urgent
 /// `EdgeLsa` RX (`rx.rs`), inspecting live `LsaDb` short-window loss / `LINK_DOWN` reports for
 /// `(my_id -> peer)` and ONLY the reference transport `ref_tx_of(peer)` in `IncomingEdgeStats`
@@ -374,6 +407,24 @@ pub(crate) fn detect_local_uplink_congestion_live(
     silent_down: &BTreeSet<NodeId>,
     extra_congested_peer: Option<NodeId>,
 ) -> bool {
+    local_uplink_evidence(
+        my_id, adjs, lsa_db, incoming, ref_tx_of, hard_down, silent_down, extra_congested_peer,
+    )
+    .congested()
+}
+
+/// The counts behind [`detect_local_uplink_congestion_live`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn local_uplink_evidence(
+    my_id: NodeId,
+    adjs: &[veer_common::AdjConfig],
+    lsa_db: &veer_probe::lsa::LsaDb,
+    incoming: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::stats::IncomingEdgeStats>,
+    ref_tx_of: impl Fn(NodeId) -> veer_common::TransportId,
+    hard_down: &BTreeSet<NodeId>,
+    silent_down: &BTreeSet<NodeId>,
+    extra_congested_peer: Option<NodeId>,
+) -> UplinkEvidence {
     const LOSS_SHORT_PPM_THR: u32 = 50_000; // 5%
     let mut total_admin_up = 0usize;
     let mut congested = 0usize;
@@ -401,7 +452,7 @@ pub(crate) fn detect_local_uplink_congestion_live(
             }
         }
     }
-    total_admin_up >= 3 && congested >= 2 && alive_lossy >= 1 && congested.saturating_mul(2) >= total_admin_up
+    UplinkEvidence { total: total_admin_up, affected: congested, alive_lossy }
 }
 
 /// Shared CSPF graph builder used by both offloaded (`veer-compute`) and inline paths (H5).
@@ -3848,6 +3899,7 @@ mod tests {
             silent_down = declare_silent_peers(
                 &adjs,
                 &incoming,
+                |_| veer_common::TransportId::PRIMARY,
                 &silent,
                 &since,
                 &silent_down,
@@ -3856,7 +3908,7 @@ mod tests {
             );
             let hard =
                 collect_hard_down_peers(me, &adjs, &db, &BTreeSet::new(), &since, now, 2_000 * MS);
-            let congested = detect_local_uplink_congestion_live(
+            let evidence = local_uplink_evidence(
                 me,
                 &adjs,
                 &db,
@@ -3866,7 +3918,7 @@ mod tests {
                 &silent_down,
                 None,
             );
-            update_advertised_silent(&mut advertised, &silent_down, &hard, congested);
+            update_advertised_silent(&mut advertised, &silent_down, &hard, evidence);
             for &p in &advertised {
                 first.entry(p.get()).or_insert(i);
             }
@@ -3941,6 +3993,40 @@ mod tests {
     }
 
     #[test]
+    fn lossy_links_do_not_delay_a_real_failure_in_small_meshes() {
+        // One link with a steady 7% loss: enough for the local guard with 3 or 4 peers, but the
+        // failure of peer 2 may be one-way and visible only here, so it is originated at once.
+        for peers in [&[2, 3, 4][..], &[2, 3, 4, 10][..]] {
+            let first = run_advertise_sim(peers, 330, |p, i| {
+                (p == 2 && i >= 300) || (p == 3 && i.is_multiple_of(14))
+            });
+            assert_eq!(first, BTreeMap::from([(2, 302)]), "{} peers", peers.len());
+        }
+    }
+
+    #[test]
+    fn steady_background_loss_does_not_delay_a_real_failure() {
+        // Every other peer steadily loses 1 probe in 33 (3%).
+        for peers in [&[2, 3, 4][..], &SIM_PEERS[..], &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..]] {
+            for phase in 0..33 {
+                let first = run_advertise_sim(peers, 330, |p, i| {
+                    if p == 2 { i >= 300 } else { (i + phase + p as u64 * 5).is_multiple_of(33) }
+                });
+                assert_eq!(first, BTreeMap::from([(2, 302)]), "{} peers, phase {phase}", peers.len());
+            }
+        }
+    }
+
+    #[test]
+    fn held_back_peers_are_rechecked_until_acted_on() {
+        let n2 = NodeId::new(2).unwrap();
+        let since = BTreeMap::from([(n2, 5)]);
+        assert_eq!(silent_recheck_deadline(&BTreeMap::new(), &BTreeSet::new(), 7), None);
+        assert_eq!(silent_recheck_deadline(&since, &BTreeSet::new(), 7), Some(100_000_007));
+        assert_eq!(silent_recheck_deadline(&since, &BTreeSet::from([n2]), 7), None);
+    }
+
+    #[test]
     fn real_failure_under_congestion_is_originated_after_the_long_silence_limit() {
         let first = run_advertise_sim(&SIM_PEERS, 400, |p, i| {
             (i >= 200 && sim_background_loss(p, i)) || (p == 2 && i >= 300)
@@ -3971,13 +4057,14 @@ mod tests {
     fn advertised_silence_is_sticky_until_the_peer_is_heard() {
         let (p2, none) = (BTreeSet::from([NodeId::new(2).unwrap()]), BTreeSet::new());
         let mut adv = BTreeSet::new();
-        update_advertised_silent(&mut adv, &p2, &none, true);
+        let busy = UplinkEvidence { total: 5, affected: 3, alive_lossy: 2 };
+        update_advertised_silent(&mut adv, &p2, &none, busy);
         assert!(adv.is_empty(), "deferred while congested");
-        update_advertised_silent(&mut adv, &p2, &p2, true);
+        update_advertised_silent(&mut adv, &p2, &p2, busy);
         assert_eq!(adv, p2, "hard-down peers are never deferred");
-        update_advertised_silent(&mut adv, &p2, &none, true);
+        update_advertised_silent(&mut adv, &p2, &none, busy);
         assert_eq!(adv, p2, "a flickering verdict must not withdraw the flag");
-        update_advertised_silent(&mut adv, &none, &none, true);
+        update_advertised_silent(&mut adv, &none, &none, busy);
         assert!(adv.is_empty(), "cleared once heard");
     }
 }
