@@ -400,6 +400,13 @@ impl<const WORDS: usize> BitRing<WORDS> {
         }
     }
 
+    /// Number of lost slots among the newest `n`.
+    fn lost_in_last(&self, n: usize) -> usize {
+        (1..=n.min(self.len))
+            .filter(|back| !self.get_bit((self.head + self.cap - back) % self.cap))
+            .count()
+    }
+
     #[inline]
     fn ratio(&self) -> f64 {
         if self.len == 0 {
@@ -1199,6 +1206,19 @@ impl IncomingEdgeStats {
         self.loss.short_ratio()
     }
 
+    /// `true` when a peer that is still being heard lost any of its newest 10 probes, counting the
+    /// ones overdue at `now_ns`. Always `false` above a 200 ms probe interval, where 10 probes no
+    /// longer describe the present.
+    pub fn misses_recent_probes(&self, now_ns: i64) -> bool {
+        let interval_ms = self.effective_probe_interval_ms();
+        if self.rx_count == 0 || self.link_down || interval_ms > 200 {
+            return false;
+        }
+        let overdue_ns = (interval_ms as i64).saturating_mul(1_500_000);
+        self.loss.short_ring.lost_in_last(10) > 0
+            || now_ns.saturating_sub(self.last_packet_rx_raw_ns) >= overdue_ns
+    }
+
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
     /// epoch/replay/baseline state intact.
@@ -1585,5 +1605,33 @@ mod tests {
             st.tick_1s(rx_ns);
         }
         assert!(st.is_h17_excursion_pinned(430 * 1_000_000_000));
+    }
+
+    #[test]
+    fn recent_miss_needs_a_live_fast_probed_peer() {
+        const MS: i64 = 1_000_000;
+        let feed = |st: &mut IncomingEdgeStats, seqs: &[u64]| {
+            for &q in seqs {
+                let t = q as i64 * 100 * MS;
+                st.record_probe(1, q, t, t + MS, 1, 0, 0, 0);
+            }
+        };
+        let at = |q: i64| q * 100 * MS + MS;
+        let mut st = IncomingEdgeStats::new(0.3, 100);
+        assert!(!st.misses_recent_probes(at(50)), "never heard");
+        feed(&mut st, &(1..=100).collect::<Vec<_>>());
+        assert!(!st.misses_recent_probes(at(100) + 100 * MS));
+        assert!(st.misses_recent_probes(at(100) + 150 * MS), "next probe is overdue");
+        feed(&mut st, &[102]);
+        assert!(st.misses_recent_probes(at(102)));
+        assert!(st.loss_short() < 0.05, "the 100-probe average has not caught up");
+        feed(&mut st, &(103..=112).collect::<Vec<_>>());
+        assert!(!st.misses_recent_probes(at(112)), "ages out after 10 probes");
+        assert!(st.check_silent_timeout(at(112) + 400 * MS, 350 * MS));
+        assert!(!st.misses_recent_probes(at(112) + 400 * MS), "a silent peer is down, not lossy");
+
+        let mut slow = IncomingEdgeStats::new(0.3, 1000);
+        feed(&mut slow, &[1, 2, 5]);
+        assert!(!slow.misses_recent_probes(at(5)), "too slow to describe the present");
     }
 }
