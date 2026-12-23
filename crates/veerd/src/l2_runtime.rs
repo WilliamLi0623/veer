@@ -906,6 +906,16 @@ impl L2Runtime {
                 && (!ctx.flex_ok_algos.contains(&svc.color)
                     || !flex_has_route(svc.color, svc.egress))
             {
+                if st.reason != "flex_route_unverified" {
+                    eprintln!(
+                        "WARN L2 E-Line '{}': flex_route_unverified (algo {} verified={}, route to {}={})",
+                        svc.name,
+                        svc.color,
+                        ctx.flex_ok_algos.contains(&svc.color),
+                        svc.egress,
+                        flex_has_route(svc.color, svc.egress),
+                    );
+                }
                 Err("flex_route_unverified")
             } else {
                 let parent_pair = if svc.color < 128 {
