@@ -5,7 +5,7 @@
 
 use crate::compute::PolicyRuntime;
 use crate::dataplane_sync::StartupDesiredSpec;
-use crate::flex_runtime::FlexAlgoStatusSnapshot;
+use crate::flex_runtime::{FlexAlgoStatusSnapshot, FLEX_RESTART_GRACE_S};
 use crate::identity_rt::IdentityRuntime;
 use crate::planner::{plan_l2_service_carrier, L2ServiceCompactStatus, PlannedL2Carrier};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,15 +16,17 @@ use veer_common::{
     CAP16_END_DX2, CAP16_MULTI_CONTAINER,
 };
 use veer_dataplane::{
-    flex_sid_64, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, RouteActionV6, RouteKeyV6,
-    Seg6LocalSpec,
+    encode_usid_carriers, flex_sid_64, DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer,
+    RouteActionV6, RouteKeyV6, Seg6LocalSpec,
 };
 use veer_ebpf::l2_abi::{
     TeL2PwKeyV1, TeL2PwV1, TE_L2_ABI_VERSION, TE_L2_FLAG_COUNTERS, TE_L2_FLAG_DROP,
+    TE_L2_FLAG_VLAN_STRIP,
 };
 
 /// Bounded hitless restart hold window (seconds) preserving a pre-existing valid forwarding
 /// entry in `te_l2_pw_map` while v3 state and parent policies converge after restart (`P1-1`).
+/// Flex colors hold for `FLEX_RESTART_GRACE_S` instead, as long as their underlay routes are kept.
 pub(crate) const L2_RESTART_HOLD_S: u64 = 15;
 
 /// Consecutive DX2 verification failures required before clearing `CAP16_END_DX2` once verified (`P1-4`).
@@ -412,6 +414,36 @@ pub(crate) fn compile_headend_value(
     })
 }
 
+/// Whether a pinned carrier still delivers where `svc` now points: color, VLAN handling, and the
+/// egress and DX2 function of its final segment. The transit path may be anything. A carrier that
+/// does not match is never held, or a moved or reassigned AC would keep feeding the old one.
+fn pinned_carrier_matches(cfg: &AgentConfig, svc: &L2ServiceConfig, val: &TeL2PwV1) -> bool {
+    if val.color != svc.color || ((val.flags & TE_L2_FLAG_VLAN_STRIP) != 0) != svc.vlan_strip {
+        return false;
+    }
+    let Some(last) = usize::from(val.n_segs).checked_sub(1).and_then(|i| val.segs.get(i)) else {
+        return false;
+    };
+    if svc.color >= 128 {
+        return val.n_segs == 1
+            && cfg.flex_algos.iter().find(|f| f.algo == svc.color).is_some_and(|fa| {
+                flex_sid_64(&fa.ula_prefix, svc.egress, svc.remote_dx2_func)
+                    .is_ok_and(|(sid, _)| *last == sid.octets())
+            });
+    }
+    // Block, egress, function: the last two used uSIDs of the last container are those two.
+    let Ok(direct) = encode_usid_carriers(&cfg.usid_prefix, &[svc.egress], svc.remote_dx2_func)
+    else {
+        return false;
+    };
+    let direct = direct[0].octets();
+    last[..4] == direct[..4]
+        && last
+            .chunks(2)
+            .rposition(|usid| usid != [0, 0])
+            .is_some_and(|i| i >= 3 && last[2 * i - 2..2 * i + 2] == direct[4..8])
+}
+
 /// Compiles a fail-closed drop entry (`TE_L2_FLAG_DROP`) so customer frames on a configured PW
 /// are never passed up to the local host stack while the PW is down or degraded.
 pub(crate) fn compile_drop_value(color: u8, sr_oif: u32) -> TeL2PwV1 {
@@ -739,10 +771,16 @@ impl L2Runtime {
                     && (val.flags & TE_L2_FLAG_DROP) == 0
                     && val.n_segs >= 1
                     && val.n_segs <= 2
+                    && pinned_carrier_matches(cfg, svc, &val)
                 {
                     let st = &mut self.services[idx];
                     st.committed = Some((key, val));
-                    st.restart_hold_until_s = mono_s.saturating_add(L2_RESTART_HOLD_S);
+                    let hold_s = if svc.color >= 128 {
+                        FLEX_RESTART_GRACE_S
+                    } else {
+                        L2_RESTART_HOLD_S
+                    };
+                    st.restart_hold_until_s = mono_s.saturating_add(hold_s);
                     st.state = L2PwState::Degraded;
                     st.reason = "restart_hold";
                     st.n_segs = val.n_segs;
@@ -799,7 +837,7 @@ impl L2Runtime {
     ///
     /// Invariants enforced:
     /// - Consumes ONLY committed, verified parent paths (`p.in_sync && p.sm.active.is_some()`).
-    /// - Preserves seeded pre-restart carriers during `L2_RESTART_HOLD_S` (`P1-1`).
+    /// - Preserves seeded pre-restart carriers during the restart hold (`P1-1`).
     /// - On `force_audit`, reads back FIRST and skips redundant `update` + counter bumps (`P2-1`),
     ///   prunes stale keys (`P1-2`), and detects detached TCX programs (`P2-3`).
     /// - Never fails open on DROP verification error (`P2-5`), restores state/sizes on skip (`P2-6`),
@@ -906,6 +944,16 @@ impl L2Runtime {
                 && (!ctx.flex_ok_algos.contains(&svc.color)
                     || !flex_has_route(svc.color, svc.egress))
             {
+                if st.reason != "flex_route_unverified" {
+                    eprintln!(
+                        "WARN L2 E-Line '{}': flex_route_unverified (algo {} verified={}, route to {}={})",
+                        svc.name,
+                        svc.color,
+                        ctx.flex_ok_algos.contains(&svc.color),
+                        svc.egress,
+                        flex_has_route(svc.color, svc.egress),
+                    );
+                }
                 Err("flex_route_unverified")
             } else {
                 let parent_pair = if svc.color < 128 {
@@ -951,7 +999,7 @@ impl L2Runtime {
             };
 
             // P1-1: Hitless restart hold preserves a valid pre-restart forwarding carrier while
-            // v3 state and parent policies converge, within `L2_RESTART_HOLD_S`.
+            // v3 state and parent policies (or Flex routes) converge, within the hold window.
             if target.is_err() && st.restart_hold_until_s > 0 && ctx.mono_s < st.restart_hold_until_s
             {
                 if let Some((ckey, cval)) = st.committed {
@@ -2040,6 +2088,139 @@ remote_dx2_func = 0xF802
         assert_eq!(rt.compact_statuses()[0].reason, "nf_frozen");
         rt.sync_services(&ctx_frozen, |_| false, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
         assert_ne!(map.entries[&k_v100].flags & TE_L2_FLAG_DROP, 0, "nf_frozen must still allow fail-closed DROP");
+    }
+
+    #[test]
+    fn flex_restart_hold_lasts_one_edge_attr_refresh_and_never_reads_up() {
+        let cfg = mk_l2_cfg();
+        let flex = cfg.l2_services.iter().position(|s| s.color >= 128).unwrap();
+        let plain = cfg.l2_services.iter().position(|s| s.color < 128).unwrap();
+        let mut map = MockL2Map::default();
+        let seeded: Vec<(usize, TeL2PwKeyV1, TeL2PwV1)> = [flex, plain]
+            .map(|i| {
+                let svc = &cfg.l2_services[i];
+                let key = TeL2PwKeyV1 {
+                    ifindex: std_resolve(&svc.ac_iface).unwrap(),
+                    vlan: svc.vlan,
+                    pad: 0,
+                };
+                let block = if svc.color >= 128 { "fd7e:7e80" } else { "fd7e:7e00" };
+                let sid = format!("{block}:7:{:x}::", svc.remote_dx2_func);
+                let val = TeL2PwV1 {
+                    abi_version: TE_L2_ABI_VERSION,
+                    flags: TE_L2_FLAG_COUNTERS,
+                    n_segs: 1,
+                    color: svc.color,
+                    hdr_len: 54,
+                    max_frame: 1380,
+                    oif_ifindex: 5,
+                    src6: [1; 16],
+                    segs: [sid.parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
+                };
+                map.entries.insert(key, val);
+                (i, key, val)
+            })
+            .into();
+        let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+        assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 2);
+
+        let uncommitted = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
+        let flex_snaps = mk_flex_snap(false);
+        let flex_mtus = BTreeMap::new();
+        let ok_algos = ok_flex_128();
+        let mut sync_at = |mono_s: u64, map: &mut MockL2Map| {
+            let ctx = L2SyncCtx {
+                cfg: &cfg,
+                policies: &uncommitted,
+                flex_snaps: &flex_snaps,
+                flex_min_mtu_by_algo: &flex_mtus,
+                flex_ok_algos: &ok_algos,
+                mc_enabled_now: false,
+                nf_frozen: false,
+                mono_s,
+                filter_parents: None,
+                force_audit: false,
+            };
+            rt.sync_services(&ctx, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(map));
+            let s = rt.compact_statuses();
+            [flex, plain].map(|i| (s[i].state.to_string(), s[i].reason.to_string()))
+        };
+        let (_, flex_key, flex_val) = seeded[0];
+        let (_, plain_key, plain_val) = seeded[1];
+
+        assert_eq!(sync_at(114, &mut map), [st("degraded", "restart_hold"), st("degraded", "restart_hold")]);
+        // A color below 128 keeps the 15 s hold.
+        let held = sync_at(115, &mut map);
+        assert_eq!(held[0], st("degraded", "restart_hold"));
+        assert_eq!(held[1].0, "down");
+        assert_ne!(map.entries[&plain_key], plain_val);
+        assert_eq!(sync_at(134, &mut map)[0], st("degraded", "restart_hold"));
+        assert_eq!(map.entries[&flex_key], flex_val, "Flex carrier held for one EdgeAttr refresh");
+        assert_eq!(sync_at(135, &mut map)[0], st("down", "flex_route_unverified"));
+        assert_ne!(map.entries[&flex_key].flags & TE_L2_FLAG_DROP, 0);
+    }
+
+    #[test]
+    fn restart_never_holds_a_carrier_the_service_no_longer_names() {
+        let cfg = mk_l2_cfg();
+        let sid = |a: &str| a.parse::<Ipv6Addr>().unwrap().octets();
+        let val = |color: u8, seg: &str| TeL2PwV1 {
+            abi_version: TE_L2_ABI_VERSION,
+            flags: TE_L2_FLAG_COUNTERS,
+            n_segs: 1,
+            color,
+            hdr_len: 54,
+            max_frame: 1380,
+            oif_ifindex: 5,
+            src6: [1; 16],
+            segs: [sid(seg), [0; 16], [0; 16]],
+        };
+        let flex = TeL2PwKeyV1 { ifindex: 11, vlan: 0, pad: 0 };
+        let port = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        // Pinned before the config moved: `eline-flex` (egress 7, F803) and `eline-a`
+        // (color 10, egress 7, F801).
+        for (key, stale) in [
+            (flex, val(128, "fd7e:7e80:6:f803::")),
+            (flex, val(128, "fd7e:7e80:7:f809::")),
+            (flex, val(129, "fd7e:7e80:7:f803::")),
+            (port, val(10, "fd7e:7e00:6:f801::")),
+            (port, val(10, "fd7e:7e00:2:7:f809::")),
+            (port, val(20, "fd7e:7e00:7:f801::")),
+        ] {
+            let mut map = MockL2Map::default();
+            map.entries.insert(key, stale);
+            let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+            assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 0, "{stale:?}");
+            let policies = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
+            let ctx = L2SyncCtx {
+                cfg: &cfg,
+                policies: &policies,
+                flex_snaps: &mk_flex_snap(false),
+                flex_min_mtu_by_algo: &BTreeMap::new(),
+                flex_ok_algos: &ok_flex_128(),
+                mc_enabled_now: false,
+                nf_frozen: false,
+                mono_s: 100,
+                filter_parents: None,
+                force_audit: false,
+            };
+            rt.sync_services(&ctx, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+            assert_ne!(map.entries[&key].flags & TE_L2_FLAG_DROP, 0, "{stale:?}");
+        }
+        // The same egress and function behind a longer uSID path, or in a second container, is held.
+        for held in [
+            val(10, "fd7e:7e00:2:3:7:f801::"),
+            TeL2PwV1 {
+                n_segs: 2,
+                segs: [sid("fd7e:7e00:2:3:4:5:6:0"), sid("fd7e:7e00:7:f801::"), [0; 16]],
+                ..val(10, "::")
+            },
+        ] {
+            let mut map = MockL2Map::default();
+            map.entries.insert(port, held);
+            let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+            assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 1, "{held:?}");
+        }
     }
 
     #[test]

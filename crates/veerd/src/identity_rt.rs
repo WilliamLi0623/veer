@@ -408,6 +408,16 @@ impl IdentityRuntime {
         })
     }
 
+    /// Non-revoked nodes of the verified registry; `None` when identity mode is off.
+    pub(crate) fn active_registry_nodes(&self) -> Option<std::collections::BTreeSet<NodeId>> {
+        self.registry.as_ref().map(|r| {
+            r.iter_nodes()
+                .filter(|(_, e)| !e.revoked)
+                .map(|(&n, _)| n)
+                .collect()
+        })
+    }
+
     /// Active verified registry generation (`0` when identity mode is off, `W5 #6`).
     #[inline]
     pub(crate) fn registry_generation(&self) -> u64 {

@@ -37,6 +37,17 @@ This document summarizes `veer`'s **RFC 9350 Flex-Algo semantics**, **Asymmetric
     cargo run --release -p veerctl -- verify-k1 --self-test
     cargo run --release -p veerctl -- verify-k1 --input <topo.json>
     ```
+- **`EdgeAttr` generation (`veerd`):**
+  - A node's LSAs name the generation (`attr_gen16`) of its current `EdgeAttr`. A peer uses a stored `EdgeAttr` whose generation equals that, or is ahead of it (16-bit serial arithmetic) within the same boot epoch as the LSA. Ahead happens because a node builds a tick's LSAs before it bumps the generation and sends the new `EdgeAttr`, and also when the newer LSA is lost.
+  - Otherwise, including an older generation, the edge is excluded from constrained and delay-metric algos until the two agree.
+  - Peers on `v0.7.0` or earlier require equality, so they exclude the node's edges for about 1 s after each bump.
+- **Peer restart (`veerd`):**
+  - A restarted node holds no FlexAlgo adverts or `EdgeAttr`, and needs both from every node on a path. A probe boot-epoch reset (neighbor), or an advert from a new origin or a newer boot epoch (any node), makes a peer re-originate both, plus its StructureLsa and MetricLsa, on its next tick, and the Flex frames once more 3 s later. The local node does the same when its own boot epoch moves (clock step).
+  - One request per node and boot epoch. Early sends are at least 5 s apart and each one doubles the gap, up to 30 s; the gap resets only after 90 s without an early send, so a crash-looping or misbehaving node gets at most one early send (plus its repeat) per 30 s after an initial burst of four. Pending requests are deferred rather than dropped, so many simultaneous restarts share one send.
+  - An adjacency with no current measurement (the gauge resets with the peer) is advertised with its last measured delay. A never-measured adjacency is omitted.
+  - Peers on `v0.7.0` or earlier answer only on their periodic refresh (advert 15 s, `EdgeAttr` 30 s).
+  - **Restart grace (35 s after startup):** the restarted node does not withdraw a previously installed plain unicast Flex `/48` just because it has not re-learned the destination. The route is kept only while its next hop (interface and gateway, or per-peer nexthop) belongs to a configured adjacency that is up (interface up, not silent, not reported down) and passes the algo's FAD with its configured affinity, SRLGs and MTU, and only while its destination is an active registry node (identity mode on). An algo whose FAD election a received advert shows this node has lost keeps nothing. A neighbor not heard since startup, or whose LSA still reports this node as unreachable, is tolerated only for the first long-silent timeout (`max(2 x silent threshold, 2 s)`). Carriers, encapsulated routes and SIDs are withdrawn at once, and any computed route replaces the kept one. After the grace, routes with no computed counterpart are withdrawn.
+  - A kept route reflects the topology and membership before the restart. Constraints on the neighbor's side or further away are not checked, and a completed re-learn does not end retention: a destination that left the algo or died, but is still in the registry, computes no route and keeps the old one until the 35 s end. Such a route can blackhole or micro-loop (bounded by the hop limit) until a route is computed or the grace ends.
 - **Shadow Risk Score (`veerd`):**
   - Exported strictly as `te_edge_shadow_risk_score{src,dst}` when `shadow_risk_logging = true`; never enters any SPF weight.
 

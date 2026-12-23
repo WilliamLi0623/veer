@@ -592,6 +592,7 @@ pub(crate) async fn handle_rx_frame(
                     *ctx.boot_epoch = ep;
                     ctx.identity_rt.reoriginate_on_next_tick();
                     ctx.identity_rt.on_local_boot_epoch_bump();
+                    ctx.flex_rt.request_reorigination(ctx.cfg.probe.node_id, ep);
                 }
                 if (was_down || was_never_heard) && !st.link_down {
                     if was_down {
@@ -612,6 +613,8 @@ pub(crate) async fn handle_rx_frame(
             if st.epoch_resets > pr {
                 // The peer restarted and lost our LSAs; on v3 the next refresh may be 30 s away.
                 ctx.identity_rt.reoriginate_on_next_tick();
+                // Nor our Flex state, which otherwise waits out its 15 s / 30 s refresh.
+                ctx.flex_rt.request_reorigination(p.src, p.boot_epoch);
             }
             let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
             if from_tx == ref_tx && st.epoch_resets > pr {
