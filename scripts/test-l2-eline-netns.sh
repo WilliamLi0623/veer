@@ -471,6 +471,17 @@ wait_sbfd_armed 19687 25
 
 # Verify /v1/l2 reports c=1 (n_segs=1, hdr_len=54) on eline-c30 and Flex 40 B carrier on eline-flex
 http_get "http://127.0.0.1:19681/v1/l2" > "${WORK_DIR}/l2-c1.json"
+l2_1_dump() {
+  echo "=== DEBUG L2-1: PE1 /v1/l2, /v1/flex, table 1601, n1.log (flex/link/failover lines, then tail) ===" >&2
+  cat "${WORK_DIR}/l2-c1.json" >&2 || true
+  echo >&2
+  http_get "http://127.0.0.1:19681/v1/flex" >&2 || true
+  echo >&2
+  ip -n srv6-lab-l2-n1 -6 route show table 1601 >&2 || true
+  grep -nE "flex|Flex|LINK_|failover|silent|WARN|ERROR" "${WORK_DIR}/n1.log" | tail -n 120 >&2 || true
+  tail -n 60 "${WORK_DIR}/n1.log" >&2 || true
+}
+trap 'l2_1_dump' ERR
 python3 - "${WORK_DIR}/l2-c1.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -483,6 +494,7 @@ assert flx["state"] == "up" and flx["n_segs"] == 1 and flx["hdr_len"] == 54, flx
 assert flx["segs"] == ["fd7e:7e80:7:f802::"], flx
 print("  [L2-1] /v1/l2 c=1 + Flex verified:", c30["segs"], flx["segs"])
 PY
+trap - ERR
 
 # Real CE1 <-> CE2 data-plane traffic: ARP + ping + 128 KiB TCP (c=1) + VLAN 100 ping (Flex 128)
 wait_ce_ping() {
