@@ -16,6 +16,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import manifest as bench_manifest  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import window as bench_window  # noqa: E402
+
+# G2 limit for steady-state cells, whose windows are whole LSA refresh periods (window.py).
+G2_STEADY_LIMIT_PCT = 1.5
 
 PROM_LINE_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+eE0-9.]+)$')
 
@@ -103,6 +108,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     # Parse per-node Prometheus deltas
     app_inner_bps_per_node = []
     netdev_inner_bps_per_node = []
+    node_durs = []
     probe_inner_bps_nodes = []
     lsa_inner_bps_nodes = []
     lsa_relay_bps_nodes = []
@@ -142,6 +148,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         hb0 = sum_metric(m0, "te_heartbeat_unix_ms")
         hb1 = sum_metric(m1, "te_heartbeat_unix_ms")
         node_dur = (hb1 - hb0) / 1000.0 if (hb1 > hb0 and (hb1 - hb0) >= 1000.0) else dur
+        node_durs.append(node_dur)
         if i == 1:
             prom_series_n1 = sum(1 for ln in p1_txt.splitlines() if ln and not ln.startswith("#"))
 
@@ -251,10 +258,17 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     mean_lsa_relay_bps = sum(lsa_relay_bps_nodes) / n
     mean_lsa_orig_hz = sum(lsa_orig_hz_nodes) / n
 
-    g2_err = (
-        abs(mean_app_inner_bps - mean_netdev_inner_bps) / mean_netdev_inner_bps
+    g2_signed = (
+        (mean_app_inner_bps - mean_netdev_inner_bps) / mean_netdev_inner_bps
         if mean_netdev_inner_bps > 0
         else 0.0
+    )
+    period = bench_window.refresh_period_ticks(cell)
+    # Cut and mixed-epoch cells restart or cut daemons, so their windows are not aligned.
+    window_aligned = (
+        None
+        if topo in ("cut", "mx-epoch")
+        else all(abs(s - round(s)) < 0.5 and round(s) % period == 0 for s in node_durs)
     )
 
     est = run_veerctl_estimate(veerctl, cell) if veerctl else None
@@ -305,14 +319,18 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "relay_rho": int(cell.get("relay_rho", 2)),
         "loss_pct": float(cell.get("loss_pct", 0.0)),
         "local_edges_only": bool(cell.get("local_edges_only", False)),
-        "duration_s": round(dur, 2),
+        "duration_s": round(dur, 3),
+        "window_s_min": round(min(node_durs), 3),
+        "window_s_max": round(max(node_durs), 3),
+        "window_aligned": window_aligned,
         "meas_inner_kbps": round(mean_app_inner_bps / 1e3, 2),
         "netdev_inner_kbps": round(mean_netdev_inner_bps / 1e3, 2),
         "est_inner_kbps": round(est_inner_bps / 1e3, 2) if est_inner_bps is not None else None,
         "g1_total_err_pct": round(g1_total_err * 100.0, 2) if g1_total_err is not None else None,
         "g1_probe_err_pct": round(g1_probe_err * 100.0, 2) if g1_probe_err is not None else None,
         "g1_lsa_err_pct": round(g1_lsa_err * 100.0, 2) if g1_lsa_err is not None else None,
-        "g2_instr_err_pct": round(g2_err * 100.0, 2),
+        "g2_instr_err_pct": round(abs(g2_signed) * 100.0, 2),
+        "g2_signed_pct": round(g2_signed * 100.0, 2),
         "meas_probe_inner_kbps": round(mean_probe_inner_bps / 1e3, 2),
         "meas_lsa_inner_kbps": round(mean_lsa_inner_bps / 1e3, 2),
         "meas_lsa_relay_kbps": round(mean_lsa_relay_bps / 1e3, 2),
@@ -361,6 +379,15 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     }
 
 
+def g2_inputs(r: dict) -> str:
+    signed = r.get("g2_signed_pct")
+    return (
+        f"app {r['meas_inner_kbps']:.2f} kbps, netdev {r['netdev_inner_kbps']:.2f} kbps, "
+        f"signed {'n/a' if signed is None else f'{signed:+.2f}%'}, duration_s {r['duration_s']}, "
+        f"window {r.get('window_s_min')}-{r.get('window_s_max')} s, aligned {r.get('window_aligned')}"
+    )
+
+
 def evaluate_gates(results: list[dict]) -> list[str]:
     failures = []
     by_id = {r["id"]: r for r in results}
@@ -371,7 +398,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         n = r["nodes"]
         d = r["degree"]
 
-        # G2: instrumentation error (steady-state <= 1.5%; cut cells allow <= 1.5s sec_tick snapshot lag;
+        # G2: instrumentation error (steady-state <= 1.5% over aligned windows; cut cells allow <= 1.5s sec_tick snapshot lag;
         # wireguard.ko counts padded+WG-header bytes on wg*, so W-N4 validates exact W_60 outer bytes on u0).
         if topo == "wireguard":
             if (not r.get("is_v3_cell")) and (not r.get("wg_pq_psk_enabled")):
@@ -383,10 +410,13 @@ def evaluate_gates(results: list[dict]) -> list[str]:
             g2_lim = (
                 max(2.0, 200.0 / max(r["duration_s"], 1.0))
                 if topo == "cut"
-                else (2.5 if r["duration_s"] <= 42.0 else 1.5)
+                else G2_STEADY_LIMIT_PCT
             )
             if r["g2_instr_err_pct"] > g2_lim:
-                failures.append(f"{cid}: G2 instrumentation error {r['g2_instr_err_pct']}% > {g2_lim:.1f}%")
+                failures.append(
+                    f"{cid}: G2 instrumentation error {r['g2_instr_err_pct']}% > {g2_lim:.1f}% "
+                    f"({g2_inputs(r)})"
+                )
 
         # G3: graph completeness + zero capacity rejects + T=2 EdgeTransport completeness
         if topo not in ("cut", "mx-epoch") and not r["graph_complete"]:
@@ -561,12 +591,16 @@ def veerd_release(manifest: dict) -> str:
 
 
 def render_markdown(results: list[dict], failures: list[str], manifest: dict, problems: list[str]) -> str:
+    # Archived summary.json files lack these fields and keep their published columns.
+    diag = any("g2_signed_pct" in r for r in results)
     lines = [
         f"# Veer{veerd_release(manifest)} Control-Plane Scale Benchmark Summary",
         "",
         *bench_manifest.provenance_lines(manifest, problems),
-        "| Cell | N | Mode | Loss | Meas inner kbps | Est inner kbps | Err % | LSA relay kbps | Orig Hz | VmHWM MiB | Tick p50 / max us | Series |",
-        "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Cell | N | Mode | Loss | Meas inner kbps | Est inner kbps | Err % | LSA relay kbps | Orig Hz | VmHWM MiB | Tick p50 / max us | Series |"
+        + (" App kbps | Netdev kbps | G2 signed | duration_s | Window s |" if diag else ""),
+        "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        + (" ---: | ---: | ---: | ---: | ---: |" if diag else ""),
     ]
     for r in results:
         est_s = f"{r['est_inner_kbps']:.1f}" if (r["est_inner_kbps"] is not None and not r.get("is_v3_cell")) else "n/a"
@@ -581,6 +615,12 @@ def render_markdown(results: list[dict], failures: list[str], manifest: dict, pr
             f"{r['meas_inner_kbps']:.1f} | {est_s} | {err_s} | {r['meas_lsa_relay_kbps']:.1f} | "
             f"{r['lsa_orig_hz']:.3f} | {r['max_vmhwm_mib']:.2f} | "
             f"{r['sec_tick_p50_us']} / {r['sec_tick_max60_us']} | {r['prom_series_n1']} |"
+            + (
+                f" {r['meas_inner_kbps']:.2f} | {r['netdev_inner_kbps']:.2f} | {r['g2_signed_pct']:+.2f}% | "
+                f"{r['duration_s']:.3f} | {r['window_s_min']:.3f}-{r['window_s_max']:.3f} |"
+                if diag
+                else ""
+            )
         )
     lines.append("")
     if failures:
