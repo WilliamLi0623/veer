@@ -52,6 +52,7 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) silent_down_peers: &'a mut BTreeSet<NodeId>,
     pub(crate) silent_since_ns: &'a mut BTreeMap<NodeId, i64>,
     pub(crate) plr_notified_silent: &'a mut BTreeSet<NodeId>,
+    pub(crate) advertised_silent: &'a mut BTreeSet<NodeId>,
     pub(crate) long_silent_thr_ns: i64,
     pub(crate) prev_down_peers: &'a BTreeSet<NodeId>,
     pub(crate) down_tx_ifaces: &'a BTreeSet<(NodeId, TransportId)>,
@@ -604,6 +605,7 @@ pub(crate) async fn handle_rx_frame(
                     ctx.silent_down_peers.remove(&p.src);
                     ctx.silent_since_ns.remove(&p.src);
                     ctx.plr_notified_silent.remove(&p.src);
+                    ctx.advertised_silent.remove(&p.src);
                 }
                 let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
                 if from_tx == ref_tx && st.check_fast_attack() {

@@ -13,6 +13,8 @@ netem_delay_ms = 5
 
 # ---------------------------------------------------------------------------
 # CI T2 Hosted Smoke Cells (t2-scale-smoke) & Linux 6.12 LTS Guest Cells
+# mtu_interval_s = 600 keeps the MTU keepalive round (default: at 60 s of daemon uptime) away
+# from the measurement window; `veerctl estimate` receives the same value for G1.
 # ---------------------------------------------------------------------------
 [[cells]]
 id = "S-N4-blind-L0.5"
@@ -25,6 +27,7 @@ loss_pct = 0.5
 warm_s = 25
 measure_s = 45
 local_edges_only = false
+mtu_interval_s = 600
 
 [[cells]]
 id = "S-N4-demand-L0.5"
@@ -37,6 +40,7 @@ loss_pct = 0.5
 warm_s = 25
 measure_s = 45
 local_edges_only = false
+mtu_interval_s = 600
 
 [[cells]]
 id = "S-N10-blind-L0.5"
@@ -49,6 +53,7 @@ loss_pct = 0.5
 warm_s = 25
 measure_s = 45
 local_edges_only = false
+mtu_interval_s = 600
 
 [[cells]]
 id = "S-N10-demand-L0.5"
@@ -61,6 +66,7 @@ loss_pct = 0.5
 warm_s = 25
 measure_s = 45
 local_edges_only = false
+mtu_interval_s = 600
 
 [[cells]]
 id = "C-N10-blind"
@@ -74,6 +80,7 @@ warm_s = 20
 measure_s = 35
 cut_duration_s = 20
 local_edges_only = false
+mtu_interval_s = 600
 
 [[cells]]
 id = "C-N10-demand"
@@ -87,6 +94,7 @@ warm_s = 20
 measure_s = 35
 cut_duration_s = 20
 local_edges_only = false
+mtu_interval_s = 600
 
 # ---------------------------------------------------------------------------
 # Standalone Multi-Node Scale Matrix (8+ vCPU, 16+ GiB RAM)

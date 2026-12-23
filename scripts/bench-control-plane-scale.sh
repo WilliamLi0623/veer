@@ -741,18 +741,23 @@ PY
   # Phase-locked snapshot helper: waits for each node's `te_heartbeat_unix_ms`
   # edge (new `sec_tick` publish) in parallel and immediately reads netdev
   # counters within < 5 ms so G2 never suffers up to 1.0 s sec_tick phase skew.
+  # At t1, steady-state cells wait for the edge that closes a whole number of LSA
+  # refresh periods since that node's t0 edge (bench/scale/window.py).
   # -------------------------------------------------------------------------
   snapshot_phase() {
     local phase="$1"
-    python3 - "$phase" "$n" "$topo" "$cdir" <<'PY'
-import concurrent.futures, json, re, subprocess, sys, time, urllib.request
+    python3 - "$phase" "$n" "$topo" "$cdir" "${REPO_ROOT}/bench/scale" "$cell_json" <<'PY'
+import concurrent.futures, json, subprocess, sys, time, urllib.request
 
 phase, n, topo, cdir = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-hb_re = re.compile(r'^te_heartbeat_unix_ms\s+(\d+)', re.M)
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[5])
+from window import read_hb, refresh_period_ticks, target_ticks, wait_closing_edge
 
-def read_hb(prom_txt: str) -> int:
-    m = hb_re.search(prom_txt)
-    return int(m.group(1)) if m else 0
+cell = json.loads(sys.argv[6])
+align = phase == "t1" and topo not in ("cut", "mx-epoch")
+period = refresh_period_ticks(cell)
+target = target_ticks(cell["measure_s"], period)
 
 def read_netdev(i: int):
     ns = f"srv6-lab-sc-n{i}"
@@ -785,16 +790,24 @@ def read_netdev(i: int):
 def snap_node(i: int):
     url_m = f"http://127.0.0.1:{19300 + i}/metrics"
     url_g = f"http://127.0.0.1:{19300 + i}/v1/graph"
-    prom = urllib.request.urlopen(url_m, timeout=10).read().decode("utf-8")
-    hb0 = read_hb(prom)
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline:
-        time.sleep(0.005)
-        cand = urllib.request.urlopen(url_m, timeout=10).read().decode("utf-8")
-        hb1 = read_hb(cand)
-        if hb1 > hb0:
-            prom = cand
-            break
+    def fetch():
+        return urllib.request.urlopen(url_m, timeout=10).read().decode("utf-8")
+    if align:
+        with open(f"{cdir}/raw/t0_n{i}.prom", encoding="utf-8") as f:
+            t0_hb = read_hb(f.read())
+        prom, aligned = wait_closing_edge(fetch, read_hb, t0_hb, target, period)
+        if not aligned:
+            print(f"WARN node {i}: no heartbeat edge closed a {target}-tick window", file=sys.stderr)
+    else:
+        prom = fetch()
+        hb0 = read_hb(prom)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            time.sleep(0.005)
+            cand = fetch()
+            if read_hb(cand) > hb0:
+                prom = cand
+                break
     stats = read_netdev(i)
     graph = urllib.request.urlopen(url_g, timeout=10).read()
     with open(f"{cdir}/raw/{phase}_n{i}.prom", "w", encoding="utf-8") as f:
@@ -803,7 +816,8 @@ def snap_node(i: int):
         f.write(graph)
     return (i, stats)
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=min(n, 16)) as ex:
+# Aligned waits are mostly sleep; a shared pool would make queued nodes miss their edge.
+with concurrent.futures.ThreadPoolExecutor(max_workers=n if align else min(n, 16)) as ex:
     rows = sorted(ex.map(snap_node, range(1, n + 1)), key=lambda x: x[0])
 
 with open(f"{cdir}/netdev.csv", "a", encoding="utf-8") as f:
@@ -1014,12 +1028,15 @@ open(out_path, "w").write(json.dumps(trace, indent=2) + "\n")
 print("  [MX] Phase 3:", json.dumps(trace))
 PY
   else
-    local elapsed=0
-    while (( elapsed < measure_s )); do
-      local step=5
-      (( elapsed + step > measure_s )) && step=$((measure_s - elapsed))
-      sleep "$step"
-      elapsed=$((elapsed + step))
+    # Stop sampling shortly before the t1 target edge; snapshot_phase waits for the edge itself.
+    local elapsed=0 sample_until_ms start_ms left_ms
+    sample_until_ms="$(python3 -B "${REPO_ROOT}/bench/scale/window.py" sample-until "$cell_json" "${cdir}/raw")"
+    start_ms="$(date +%s%3N)"
+    left_ms=$((sample_until_ms - start_ms))
+    while (( left_ms > 0 )); do
+      (( left_ms > 5000 )) && left_ms=5000
+      (( left_ms > 0 )) && sleep "$((left_ms / 1000)).$(printf '%03d' $((left_ms % 1000)))"
+      elapsed=$((($(date +%s%3N) - start_ms) / 1000))
       for i in $(seq 1 "$n"); do
         local pid="${PIDS[$((i - 1))]}"
         local rss_kib hwm_kib fds tick_tot tick_max
@@ -1037,6 +1054,7 @@ PY
         fi
         echo "${elapsed},${i},${rss_kib:-0},${hwm_kib:-0},${fds:-0},${tick_tot:-0},${tick_max:-0}" >> "${cdir}/rss.csv"
       done
+      left_ms=$((sample_until_ms - $(date +%s%3N)))
     done
   fi
 
