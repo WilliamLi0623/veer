@@ -613,6 +613,7 @@ async fn handle_fast_delay_triggers(
     active_outbound: &BTreeMap<NodeId, TransportId>,
     prev_down_peers: &BTreeSet<NodeId>,
     silent_down_peers: &BTreeSet<NodeId>,
+    advertised_silent: &BTreeSet<NodeId>,
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     last_local_out_util: &BTreeMap<NodeId, f64>,
@@ -660,7 +661,7 @@ async fn handle_fast_delay_triggers(
         return;
     }
     let (fe, fobs, frtts) = build_snapshot_maps(
-        cfg, incoming, mtu_states, tx_tracker, prev_down_peers, down_tx_ifaces, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
+        cfg, incoming, mtu_states, tx_tracker, prev_down_peers, silent_down_peers, advertised_silent, down_tx_ifaces, last_iface_rx_mbps, lsa_db, attr_gen16, now_fi, ttl_ns_f,
     );
     if send_lsa && !fe.is_empty() {
         *last_delay_lsa_ns = now_fu;
@@ -799,6 +800,8 @@ fn build_snapshot_maps(
     mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
     tx_tracker: &mut TransportMeasurementTracker,
     prev_down_peers: &BTreeSet<NodeId>,
+    silent_down_peers: &BTreeSet<NodeId>,
+    advertised_silent: &BTreeSet<NodeId>,
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
     last_iface_rx_mbps: &BTreeMap<String, f64>,
     lsa_db: &LsaDb,
@@ -824,11 +827,10 @@ fn build_snapshot_maps(
         let incoming_tx = tx_tracker.peer_incoming_active_tx(adj.peer_id);
         let residual = residual_capacity_mbps(adj, incoming_tx, last_iface_rx_mbps);
         let (eff_mtu, mtu_ver) = tx_tracker.effective_logical_mtu(adj, mtu_states);
-        let all_silent = compute_silent_down_peers(std::slice::from_ref(adj), incoming).contains(&adj.peer_id);
         let mut flags = 0u16;
         if prev_down_peers.contains(&adj.peer_id) {
             flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-        } else if all_silent {
+        } else if silent_down_peers.contains(&adj.peer_id) && advertised_silent.contains(&adj.peer_id) {
             flags |= LSA_FLAG_LINK_DOWN;
         }
         if mtu_ver { flags |= LSA_FLAG_MTU_VERIFIED; }
@@ -838,7 +840,8 @@ fn build_snapshot_maps(
             loss_short: sn.loss_short, loss_long: sn.loss_long,
             capacity_mbps: adj.capacity_mbps, residual_mbps: residual,
             effective_mtu: eff_mtu, mtu_verified: mtu_ver,
-            link_down: (flags & LSA_FLAG_LINK_DOWN) != 0,
+            // Local truth, not the originated flag: the congestion guard needs to see the silence.
+            link_down: silent_down_peers.contains(&adj.peer_id) || prev_down_peers.contains(&adj.peer_id),
         });
         local_entries.push(EdgeLsaEntry {
             peer_id: adj.peer_id, flags, peer_epoch: sn.peer_epoch,
@@ -1999,6 +2002,9 @@ pub(crate) fn run_agent(
         let mut silent_down_peers: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_since_ns: BTreeMap<NodeId, i64> = BTreeMap::new();
         let mut plr_notified_silent: BTreeSet<NodeId> = BTreeSet::new();
+        // Subset of `silent_down_peers` that this node originates as LINK_DOWN.
+        let mut advertised_silent: BTreeSet<NodeId> = BTreeSet::new();
+        let mut silent_recheck_ns: Option<i64> = None;
         let mut probe_stall_grace_until_ns: i64 = 0;
         let mut nf_frozen = false;
 
@@ -2491,6 +2497,10 @@ pub(crate) fn run_agent(
                     next_silent_dl = Some(next_silent_dl.map_or(d, |cur| cur.min(d)));
                 }
             }
+            if let Some(d) = silent_recheck_ns {
+                let d = d.max(probe_stall_grace_until_ns);
+                next_silent_dl = Some(next_silent_dl.map_or(d, |cur| cur.min(d)));
+            }
             let silent_wait_dur = next_silent_dl.map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
 
             tokio::select! {
@@ -2690,6 +2700,7 @@ pub(crate) fn run_agent(
                             silent_down_peers: &mut silent_down_peers,
                             silent_since_ns: &mut silent_since_ns,
                             plr_notified_silent: &mut plr_notified_silent,
+                            advertised_silent: &mut advertised_silent,
                             long_silent_thr_ns: probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000),
                             prev_down_peers: &prev_down_peers,
                             down_tx_ifaces: &down_tx_ifaces,
@@ -2751,7 +2762,8 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps,
+                        &prev_down_peers, &silent_down_peers, &advertised_silent,
+                        &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
@@ -2799,12 +2811,22 @@ pub(crate) fn run_agent(
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
-                    silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| silent_down_peers.contains(pid));
-                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
-                    for &pid in &silent_down_peers {
+                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
+                    for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_i);
                     }
+                    silent_down_peers = crate::compute::declare_silent_peers(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        |pid| tx_tracker.active_ref_tx(pid),
+                        &probe_silent,
+                        &silent_since_ns,
+                        &silent_down_peers,
+                        &prev_down_peers,
+                        now_i,
+                    );
+                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
                     let long_silent_thr_ns = probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
                     let hard_down = crate::compute::collect_hard_down_peers(
                         cfg.probe.node_id,
@@ -2815,7 +2837,7 @@ pub(crate) fn run_agent(
                         now_i,
                         long_silent_thr_ns,
                     );
-                    let uplink_congested = crate::compute::detect_local_uplink_congestion_live(
+                    let uplink_evidence = crate::compute::local_uplink_evidence(
                         cfg.probe.node_id,
                         &cfg.probe.adjacencies,
                         &lsa_db,
@@ -2824,6 +2846,13 @@ pub(crate) fn run_agent(
                         &hard_down,
                         &silent_down_peers,
                         None,
+                    );
+                    let uplink_congested = uplink_evidence.congested();
+                    crate::compute::update_advertised_silent(
+                        &mut advertised_silent,
+                        &silent_down_peers,
+                        &hard_down,
+                        uplink_evidence,
                     );
                     let newly_silent: Vec<NodeId> = silent_down_peers
                         .iter()
@@ -2840,6 +2869,9 @@ pub(crate) fn run_agent(
                                 && (!uplink_congested || hard_down.contains(pid))
                         })
                         .collect();
+                    plr_notified_silent.extend(action_silent.iter().copied());
+                    silent_recheck_ns =
+                        crate::compute::silent_recheck_deadline(&silent_since_ns, &plr_notified_silent, now_i);
                     if !newly_silent.is_empty() && uplink_congested && action_silent.is_empty() {
                         eprintln!(
                             "INFO suppressing fast_silent_probe_failover for {:?}: shared-fate local uplink congestion",
@@ -2850,7 +2882,6 @@ pub(crate) fn run_agent(
                         let mut all_down = hard_down.clone();
                         for pid in &silent_down_peers { all_down.insert(*pid); }
                         for &pid in &action_silent {
-                            plr_notified_silent.insert(pid);
                             if let Some(ge) = last_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) {
                                 ge.link_down = true;
                             }
@@ -3318,6 +3349,7 @@ pub(crate) fn run_agent(
                         silent_down_peers: &mut silent_down_peers,
                         silent_since_ns: &mut silent_since_ns,
                         plr_notified_silent: &mut plr_notified_silent,
+                        advertised_silent: &mut advertised_silent,
                         long_silent_thr_ns: probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000),
                         prev_down_peers: &prev_down_peers,
                         down_tx_ifaces: &down_tx_ifaces,
@@ -3387,7 +3419,8 @@ pub(crate) fn run_agent(
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
-                        &prev_down_peers, &silent_down_peers, &down_tx_ifaces, &last_iface_rx_mbps,
+                        &prev_down_peers, &silent_down_peers, &advertised_silent,
+                        &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, &sbfd_handles, topology_gen,
@@ -3978,18 +4011,55 @@ pub(crate) fn run_agent(
                     let mut indep_rtts = BTreeMap::new();
                     let mut tick_deltas = BTreeMap::new();
                     let ttl_ns = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
-                    let prev_silent_sec = silent_down_peers.clone();
 
                     for st in incoming.values_mut() {
                         st.tick_1s(now_ns);
                     }
-                    silent_down_peers = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| silent_down_peers.contains(pid));
-                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
-                    for &pid in &silent_down_peers {
+                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
+                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
+                    for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_ns);
                     }
-                    let any_newly_down = silent_down_peers.iter().any(|pid| !prev_silent_sec.contains(pid));
+                    silent_down_peers = crate::compute::declare_silent_peers(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        |pid| tx_tracker.active_ref_tx(pid),
+                        &probe_silent,
+                        &silent_since_ns,
+                        &silent_down_peers,
+                        &prev_down_peers,
+                        now_ns,
+                    );
+                    plr_notified_silent.retain(|pid| silent_down_peers.contains(pid));
+                    silent_recheck_ns =
+                        crate::compute::silent_recheck_deadline(&silent_since_ns, &plr_notified_silent, now_ns);
+                    let hard_down_lsa = crate::compute::collect_hard_down_peers(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &prev_down_peers,
+                        &silent_since_ns,
+                        now_ns,
+                        probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000),
+                    );
+                    let uplink_evidence = crate::compute::local_uplink_evidence(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &incoming,
+                        |pid| tx_tracker.active_ref_tx(pid),
+                        &hard_down_lsa,
+                        &silent_down_peers,
+                        None,
+                    );
+                    let prev_advertised = advertised_silent.clone();
+                    crate::compute::update_advertised_silent(
+                        &mut advertised_silent,
+                        &silent_down_peers,
+                        &hard_down_lsa,
+                        uplink_evidence,
+                    );
+                    let any_newly_down = advertised_silent.iter().any(|pid| !prev_advertised.contains(pid));
                     let transport_snaps = tx_tracker.update_and_build_snapshots(
                         &cfg.probe.adjacencies,
                         &incoming,
@@ -4051,7 +4121,7 @@ pub(crate) fn run_agent(
                         let mut flags = 0u16;
                         if prev_down_peers.contains(&adj.peer_id) {
                             flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-                        } else if silent_down_peers.contains(&adj.peer_id) {
+                        } else if advertised_silent.contains(&adj.peer_id) {
                             flags |= LSA_FLAG_LINK_DOWN;
                         }
                         if mtu_ver { flags |= LSA_FLAG_MTU_VERIFIED; }
@@ -4062,7 +4132,8 @@ pub(crate) fn run_agent(
                             loss_short: sn.loss_short, loss_long: sn.loss_long,
                             capacity_mbps: adj.capacity_mbps, residual_mbps: residual,
                             effective_mtu: eff_mtu, mtu_verified: mtu_ver,
-                            link_down: (flags & LSA_FLAG_LINK_DOWN) != 0,
+                            // Local truth, not the originated flag: the congestion guard needs to see the silence.
+                            link_down: prev_down_peers.contains(&adj.peer_id) || silent_down_peers.contains(&adj.peer_id),
                         });
                         local_entries.push(EdgeLsaEntry {
                             peer_id: adj.peer_id, flags, peer_epoch: sn.peer_epoch,
