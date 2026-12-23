@@ -1223,7 +1223,8 @@ impl IncomingEdgeStats {
         let in_ring = ring.lost_in_last(RECENT);
         let recent = in_ring + overdue;
         let older = ring.lost - in_ring;
-        recent > 0 && recent * (SHORT_LOSS_WINDOW - RECENT) >= 4 * (older + 1) * RECENT
+        // Too little history (under about 5 s) never counts: the older part is then too short.
+        recent > 0 && recent * ring.len.saturating_sub(RECENT) >= 4 * (older + 1) * RECENT
     }
 
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
@@ -1636,6 +1637,10 @@ mod tests {
         assert!(!st.has_fresh_loss(at(112)), "ages out after 10 probes");
         assert!(st.check_silent_timeout(at(112) + 400 * MS, 350 * MS));
         assert!(!st.has_fresh_loss(at(112) + 400 * MS), "a silent peer is down, not lossy");
+
+        let mut young = IncomingEdgeStats::new(0.3, 100);
+        feed(&mut young, &(1..=20).filter(|q| q % 4 != 0).collect::<Vec<_>>());
+        assert!(!young.has_fresh_loss(at(19)), "no history to compare with yet");
 
         let mut steady = IncomingEdgeStats::new(0.3, 100);
         feed(&mut steady, &(1..=200).filter(|q| q % 20 != 0).collect::<Vec<_>>());
