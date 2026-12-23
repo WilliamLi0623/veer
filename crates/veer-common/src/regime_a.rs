@@ -26,6 +26,10 @@ pub const fn default_ua_sid(peer_id: NodeId) -> u16 {
 /// different peer, preventing in-flight TI-LFA repair packets from mis-forwarding across churn.
 pub const UA_WITHDRAW_HOLD_S: u64 = 60;
 
+/// First token of a persisted `UaAllocator` state file.
+const UA_STATE_MAGIC: &str = "veer-ua-v1";
+const UA_STATE_MAX_RECORDS: usize = 4096;
+
 /// Sticky first-fit local-index `uA` adjacency SID allocator (`0xE000..=0xEFFF`, Wave 5 PR 11).
 ///
 /// Allocates slots deterministically over adjacencies sorted by `peer_id`:
@@ -40,6 +44,9 @@ pub struct UaAllocator {
     active: BTreeMap<NodeId, u16>,
     held: BTreeMap<u16, (NodeId, u64)>,
     withdraw_hold_s: u64,
+    /// Bindings or hold deadlines differ from what was last persisted (expiry alone does not count:
+    /// the loader drops expired holds).
+    dirty: bool,
 }
 
 impl Default for UaAllocator {
@@ -54,6 +61,7 @@ impl UaAllocator {
             active: BTreeMap::new(),
             held: BTreeMap::new(),
             withdraw_hold_s,
+            dirty: false,
         }
     }
 
@@ -77,6 +85,7 @@ impl UaAllocator {
             .collect();
         for (p, s) in removed {
             self.active.remove(&p);
+            self.dirty = true;
             if self.withdraw_hold_s > 0 {
                 self.held
                     .insert(s, (p, mono_s.saturating_add(self.withdraw_hold_s)));
@@ -107,6 +116,7 @@ impl UaAllocator {
                 self.held.remove(&slot);
                 self.active.insert(peer, slot);
                 occupied.insert(slot);
+                self.dirty = true;
                 continue;
             }
             let pref = default_ua_sid(peer);
@@ -119,10 +129,102 @@ impl UaAllocator {
             if let Some(slot) = chosen {
                 self.active.insert(peer, slot);
                 occupied.insert(slot);
+                self.dirty = true;
             }
         }
 
         &self.active
+    }
+
+    /// Returns whether the persisted state is stale, and clears the flag.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Serializes bindings and holds. Hold deadlines are written as wall-clock seconds because the
+    /// monotonic clock restarts at boot.
+    pub fn encode_state(&self, me: NodeId, mono_s: u64, unix_s: u64) -> String {
+        let mut out = format!("{UA_STATE_MAGIC} {}\n", me.get());
+        for (peer, slot) in &self.active {
+            out.push_str(&format!("a {} {slot}\n", peer.get()));
+        }
+        for (slot, &(peer, until_s)) in &self.held {
+            if until_s > mono_s {
+                let until_unix = unix_s.saturating_add(until_s - mono_s);
+                out.push_str(&format!("h {slot} {} {until_unix}\n", peer.get()));
+            }
+        }
+        out
+    }
+
+    /// Restores state written by `encode_state` for node `me`. Each remaining hold is capped at
+    /// `hold_s`, so a wall-clock step cannot extend it without bound; a capped hold marks the
+    /// state dirty so the stale deadline is replaced on disk.
+    pub fn decode_state(
+        text: &str,
+        me: NodeId,
+        hold_s: u64,
+        mono_s: u64,
+        unix_s: u64,
+    ) -> Result<Self, String> {
+        fn num<T: std::str::FromStr>(field: Option<&str>) -> Result<T, String> {
+            field
+                .and_then(|f| f.parse().ok())
+                .ok_or_else(|| "missing or invalid numeric field".to_string())
+        }
+        let mut lines = text.lines();
+        let header = format!("{UA_STATE_MAGIC} {}", me.get());
+        if lines.next() != Some(header.as_str()) {
+            return Err(format!("header is not '{header}' (corrupt or another node's file)"));
+        }
+        let mut alloc = Self::new(hold_s);
+        let mut slots = std::collections::BTreeSet::new();
+        for (idx, line) in lines.enumerate() {
+            if idx >= UA_STATE_MAX_RECORDS {
+                return Err("too many records".to_string());
+            }
+            let mut f = line.split_whitespace();
+            let (slot, peer, until_unix) = match f.next() {
+                Some("a") => {
+                    let peer = NodeId::new(num(f.next())?)?;
+                    (num::<u16>(f.next())?, peer, None)
+                }
+                Some("h") => {
+                    let slot = num::<u16>(f.next())?;
+                    let peer = NodeId::new(num(f.next())?)?;
+                    (slot, peer, Some(num::<u64>(f.next())?))
+                }
+                _ => return Err("unknown record".to_string()),
+            };
+            if f.next().is_some() {
+                return Err("unexpected trailing fields".to_string());
+            }
+            if !(crate::sid_space::UA_MIN..=crate::sid_space::UA_MAX).contains(&slot)
+                || !slots.insert(slot)
+            {
+                return Err(format!("out-of-range or duplicate slot {slot}"));
+            }
+            match until_unix {
+                None => {
+                    if alloc.active.insert(peer, slot).is_some()
+                        || alloc.active.len() > MAX_STRUCTURE_ADJS
+                    {
+                        return Err("duplicate peer or too many active bindings".to_string());
+                    }
+                }
+                Some(until_unix) => {
+                    let saved = until_unix.saturating_sub(unix_s);
+                    alloc.dirty |= saved > hold_s;
+                    let remaining = saved.min(hold_s);
+                    if remaining > 0 {
+                        alloc
+                            .held
+                            .insert(slot, (peer, mono_s.saturating_add(remaining)));
+                    }
+                }
+            }
+        }
+        Ok(alloc)
     }
 
     #[inline]
@@ -1993,5 +2095,152 @@ mod tests {
         let p_hi3 = NodeId::new(0x3001).unwrap();
         alloc.sync_peers(&[p7, p4095, p_hi, p_hi2, p_hi3], 106);
         assert_eq!(alloc.slot_for(p_hi3), Some(0xE001)); // now free after hold expired
+    }
+
+    const T_UNIX: u64 = 1_700_000_000;
+
+    fn nid(v: u16) -> NodeId {
+        NodeId::new(v).unwrap()
+    }
+
+    #[test]
+    fn ua_state_roundtrip_preserves_sticky_and_holds() {
+        let me = nid(9);
+        let mut a = UaAllocator::default();
+        a.sync_peers(&[nid(1), nid(2)], 100);
+        a.sync_peers(&[nid(2), nid(0x1001)], 110); // 0xE001 held until 170
+        let text = a.encode_state(me, 120, T_UNIX);
+
+        let mut b = UaAllocator::decode_state(&text, me, 60, 5, T_UNIX).unwrap();
+        assert_eq!(b.active_map(), a.active_map());
+        assert!(!b.take_dirty(), "an unchanged restore needs no rewrite");
+        // 50 s of hold remain: still reserved at t = 54, free at t = 55.
+        b.sync_peers(&[nid(2), nid(0x1001), nid(0x2001)], 54);
+        assert_ne!(b.slot_for(nid(0x2001)), Some(0xE001));
+        b.sync_peers(&[nid(2), nid(0x1001)], 54);
+        b.sync_peers(&[nid(2), nid(0x1001), nid(0x3001)], 55);
+        assert_eq!(b.slot_for(nid(0x3001)), Some(0xE001));
+
+        // The withdrawn peer itself reclaims its slot after a restart.
+        let mut c = UaAllocator::decode_state(&text, me, 60, 5, T_UNIX).unwrap();
+        c.sync_peers(&[nid(1), nid(2), nid(0x1001)], 6);
+        assert_eq!(c.slot_for(nid(1)), Some(0xE001));
+    }
+
+    #[test]
+    fn ua_restart_with_removed_peer_holds_slot_against_colliding_newcomer() {
+        let me = nid(9);
+        let mut a = UaAllocator::default();
+        a.sync_peers(&[nid(1)], 100);
+        let text = a.encode_state(me, 100, T_UNIX);
+
+        // The adjacency edit happens while stopped; the 60 s start when first observed.
+        let mut b = UaAllocator::decode_state(&text, me, 60, 500, T_UNIX + 3600).unwrap();
+        b.sync_peers(&[nid(0x1001)], 500);
+        assert!(b.take_dirty());
+        assert_ne!(b.slot_for(nid(0x1001)), Some(0xE001));
+        b.sync_peers(&[nid(0x1001), nid(0x2001)], 559);
+        assert_ne!(b.slot_for(nid(0x2001)), Some(0xE001));
+        b.sync_peers(&[nid(0x1001)], 559);
+        b.sync_peers(&[nid(0x1001), nid(0x3001)], 560);
+        assert_eq!(b.slot_for(nid(0x3001)), Some(0xE001));
+    }
+
+    #[test]
+    fn ua_restart_colliding_lower_id_does_not_steal_sticky_slot() {
+        let me = nid(9);
+        let mut a = UaAllocator::default();
+        a.sync_peers(&[nid(0x1001)], 100);
+        let text = a.encode_state(me, 100, T_UNIX);
+
+        let mut b = UaAllocator::decode_state(&text, me, 60, 1, T_UNIX).unwrap();
+        b.sync_peers(&[nid(1), nid(0x1001)], 1);
+        assert_eq!(b.slot_for(nid(0x1001)), Some(0xE001));
+        assert_eq!(b.slot_for(nid(1)), Some(0xE000));
+    }
+
+    #[test]
+    fn ua_state_hold_deadline_clamped_on_clock_step() {
+        let me = nid(9);
+        let mut a = UaAllocator::default();
+        a.sync_peers(&[nid(1)], 100);
+        a.sync_peers(&[], 100);
+        let text = a.encode_state(me, 100, T_UNIX);
+        let slot_of_newcomer = |alloc: &mut UaAllocator, at: u64| {
+            alloc.sync_peers(&[nid(0x1001)], at);
+            let s = alloc.slot_for(nid(0x1001));
+            alloc.sync_peers(&[], at);
+            s
+        };
+
+        // Backward step: the remainder is capped at one hold, and the capped deadline is rewritten
+        // so repeated restarts cannot re-arm it from the stale one.
+        let mut back = UaAllocator::decode_state(&text, me, 60, 10, T_UNIX - 86_400).unwrap();
+        assert!(back.take_dirty());
+        assert!(back
+            .encode_state(me, 10, T_UNIX - 86_400)
+            .contains(&format!("h 57345 1 {}\n", T_UNIX - 86_400 + 60)));
+        assert_ne!(slot_of_newcomer(&mut back.clone(), 69), Some(0xE001));
+        assert_eq!(slot_of_newcomer(&mut back, 70), Some(0xE001));
+
+        // Forward step: the hold expires early.
+        let mut fwd = UaAllocator::decode_state(&text, me, 60, 10, T_UNIX + 10_000).unwrap();
+        assert_eq!(slot_of_newcomer(&mut fwd, 10), Some(0xE001));
+    }
+
+    #[test]
+    fn ua_state_rejects_corrupt_foreign_node_and_duplicate_slot() {
+        let me = nid(9);
+        let ok = "veer-ua-v1 9\na 1 57345\nh 57346 2 1700000030\n";
+        assert!(UaAllocator::decode_state(ok, me, 60, 0, T_UNIX).is_ok());
+        let too_many_active: String = std::iter::once("veer-ua-v1 9\n".to_string())
+            .chain((1..=65u16).map(|p| format!("a {p} {}\n", 0xE000 + p)))
+            .collect();
+        let too_many_records = format!(
+            "veer-ua-v1 9\n{}",
+            "h 57345 1 1\n".repeat(4097)
+        );
+        for bad in [
+            "",
+            "garbage",
+            "veer-ua-v2 9\n",
+            "veer-ua-v1 8\na 1 57345\n",
+            "veer-ua-v1 9 extra\n",
+            "veer-ua-v1 9\na 1 100\n",
+            "veer-ua-v1 9\na 0 57345\n",
+            "veer-ua-v1 9\na 1\n",
+            "veer-ua-v1 9\na 1 57345 7\n",
+            "veer-ua-v1 9\nx 1 57345\n",
+            "veer-ua-v1 9\na 1 57345\na 2 57345\n",
+            "veer-ua-v1 9\na 1 57345\na 1 57346\n",
+            "veer-ua-v1 9\na 1 57345\nh 57345 2 1700000030\n",
+            "veer-ua-v1 9\nh 57345 2 soon\n",
+            too_many_active.as_str(),
+            too_many_records.as_str(),
+        ] {
+            assert!(
+                UaAllocator::decode_state(bad, me, 60, 0, T_UNIX).is_err(),
+                "accepted {:?}",
+                &bad[..bad.len().min(60)]
+            );
+        }
+    }
+
+    #[test]
+    fn ua_dirty_only_on_binding_change() {
+        let mut a = UaAllocator::default();
+        assert!(!a.take_dirty());
+        a.sync_peers(&[nid(1), nid(2)], 10);
+        assert!(a.take_dirty());
+        a.sync_peers(&[nid(2), nid(1)], 11);
+        assert!(!a.take_dirty());
+        a.sync_peers(&[nid(2)], 12); // removal
+        assert!(a.take_dirty());
+        a.sync_peers(&[nid(1), nid(2)], 13); // reclaim
+        assert!(a.take_dirty());
+        a.sync_peers(&[nid(2)], 14);
+        assert!(a.take_dirty());
+        a.sync_peers(&[nid(2)], 200); // expiry alone
+        assert!(!a.take_dirty());
     }
 }

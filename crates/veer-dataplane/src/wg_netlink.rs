@@ -422,6 +422,47 @@ pub fn encode_wg_set_endpoint_body(ifname: &str, pubkey: &[u8; 32], endpoint: So
     body
 }
 
+#[derive(Clone, Copy)]
+enum WgWrite {
+    Endpoint,
+    Psk,
+}
+
+/// Client-side backstop behind the daemon's config gates; both scopes default to open.
+struct WriteGate {
+    mode: WriteMode,
+    endpoint: bool,
+    psk: bool,
+    blocked: Arc<AtomicU64>,
+}
+
+impl WriteGate {
+    fn new(mode: WriteMode) -> Self {
+        Self {
+            mode,
+            endpoint: true,
+            psk: true,
+            blocked: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn admit(&self, kind: WgWrite) -> Result<(), String> {
+        let (in_scope, what) = match kind {
+            WgWrite::Endpoint => (self.endpoint, ""),
+            WgWrite::Psk => (self.psk, " (PSK)"),
+        };
+        let reason = if self.mode.is_blocked() {
+            "execution mode"
+        } else if !in_scope {
+            "write gate"
+        } else {
+            return Ok(());
+        };
+        self.blocked.fetch_add(1, Ordering::Relaxed);
+        Err(format!("WG_CMD_SET_DEVICE{what} blocked by {reason}"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -440,8 +481,7 @@ mod imp {
         seq: u32,
         family_id: u16,
         buf: Vec<u8>,
-        write_mode: WriteMode,
-        blocked_writes: Arc<AtomicU64>,
+        gate: WriteGate,
     }
 
     impl Drop for WgNetlinkClient {
@@ -470,16 +510,21 @@ mod imp {
                 seq: 0,
                 family_id: 0,
                 buf: vec![0u8; 65536],
-                write_mode: WriteMode::apply_unrestricted(),
-                blocked_writes: Arc::new(AtomicU64::new(0)),
+                gate: WriteGate::new(WriteMode::apply_unrestricted()),
             };
             client.family_id = client.resolve_family_id("wireguard")?;
             Ok(client)
         }
 
         pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
-            self.write_mode = mode;
-            self.blocked_writes = blocked_writes;
+            self.gate.mode = mode;
+            self.gate.blocked = blocked_writes;
+        }
+
+        /// Narrows which write kinds this client will issue.
+        pub fn set_write_scopes(&mut self, endpoint: bool, psk: bool) {
+            self.gate.endpoint = endpoint;
+            self.gate.psk = psk;
         }
 
         /// Probes whether the kernel `wireguard` Generic Netlink family is available in the
@@ -491,8 +536,7 @@ mod imp {
                 seq: 0,
                 family_id: 0,
                 buf: vec![0u8; 65536],
-                write_mode: WriteMode::Blocked,
-                blocked_writes: Arc::new(AtomicU64::new(0)),
+                gate: WriteGate::new(WriteMode::Blocked),
             };
             client.resolve_family_id("wireguard")
         }
@@ -730,10 +774,7 @@ mod imp {
             pubkey: &[u8; 32],
             endpoint: SocketAddr,
         ) -> Result<(), String> {
-            if self.write_mode.is_blocked() {
-                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
-                return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
-            }
+            self.gate.admit(WgWrite::Endpoint)?;
             let body = encode_wg_set_endpoint_body(ifname, pubkey, endpoint);
             let (seq, pkt) = self.build_genl_pkt(
                 self.family_id,
@@ -797,10 +838,7 @@ mod imp {
             pubkey: &[u8; 32],
             psk: &PskSecret,
         ) -> Result<(), String> {
-            if self.write_mode.is_blocked() {
-                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
-                return Err("WG_CMD_SET_DEVICE (PSK) blocked by execution mode".to_string());
-            }
+            self.gate.admit(WgWrite::Psk)?;
             let body = encode_wg_set_psk_body(ifname, pubkey, psk);
             let (seq, pkt_raw) = self.build_genl_pkt(
                 self.family_id,
@@ -1002,8 +1040,7 @@ mod imp {
 mod imp {
     use super::*;
     pub struct WgNetlinkClient {
-        write_mode: WriteMode,
-        blocked_writes: Arc<AtomicU64>,
+        gate: WriteGate,
     }
     impl WgNetlinkClient {
         pub fn open(netns: &str) -> Result<Self, String> {
@@ -1012,13 +1049,18 @@ mod imp {
         }
         pub fn open_with_handle(_ns: &veer_common::NetnsHandle) -> Result<Self, String> {
             Ok(Self {
-                write_mode: WriteMode::apply_unrestricted(),
-                blocked_writes: Arc::new(AtomicU64::new(0)),
+                gate: WriteGate::new(WriteMode::apply_unrestricted()),
             })
         }
         pub fn set_write_mode(&mut self, mode: WriteMode, blocked_writes: Arc<AtomicU64>) {
-            self.write_mode = mode;
-            self.blocked_writes = blocked_writes;
+            self.gate.mode = mode;
+            self.gate.blocked = blocked_writes;
+        }
+
+        /// Narrows which write kinds this client will issue.
+        pub fn set_write_scopes(&mut self, endpoint: bool, psk: bool) {
+            self.gate.endpoint = endpoint;
+            self.gate.psk = psk;
         }
         pub fn probe_family() -> Result<u16, String> {
             Err("WireGuard genl probe requires Linux".to_string())
@@ -1035,10 +1077,7 @@ mod imp {
             _pubkey: &[u8; 32],
             _endpoint: SocketAddr,
         ) -> Result<(), String> {
-            if self.write_mode.is_blocked() {
-                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
-                return Err("WG_CMD_SET_DEVICE blocked by execution mode".to_string());
-            }
+            self.gate.admit(WgWrite::Endpoint)?;
             Ok(())
         }
         pub fn set_peer_psk(
@@ -1047,10 +1086,7 @@ mod imp {
             _pubkey: &[u8; 32],
             _psk: &PskSecret,
         ) -> Result<(), String> {
-            if self.write_mode.is_blocked() {
-                self.blocked_writes.fetch_add(1, Ordering::Relaxed);
-                return Err("WG_CMD_SET_DEVICE (PSK) blocked by execution mode".to_string());
-            }
+            self.gate.admit(WgWrite::Psk)?;
             Ok(())
         }
         pub fn verify_peer_psk(
@@ -1076,6 +1112,23 @@ pub use imp::WgNetlinkClient;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_write_scopes_block_independently_and_count() {
+        let blocked = Arc::new(AtomicU64::new(0));
+        let mut gate = WriteGate::new(WriteMode::apply_unrestricted());
+        gate.blocked = Arc::clone(&blocked);
+        assert!(gate.admit(WgWrite::Endpoint).is_ok() && gate.admit(WgWrite::Psk).is_ok());
+        gate.endpoint = false;
+        assert!(gate.admit(WgWrite::Endpoint).is_err() && gate.admit(WgWrite::Psk).is_ok());
+        (gate.endpoint, gate.psk) = (true, false);
+        assert!(gate.admit(WgWrite::Endpoint).is_ok() && gate.admit(WgWrite::Psk).is_err());
+        assert_eq!(blocked.load(Ordering::Relaxed), 2);
+        gate.psk = true;
+        gate.mode = WriteMode::Blocked;
+        assert!(gate.admit(WgWrite::Endpoint).is_err() && gate.admit(WgWrite::Psk).is_err());
+        assert_eq!(blocked.load(Ordering::Relaxed), 4);
+    }
 
     #[test]
     fn sockaddr_roundtrip_v4_and_v6() {

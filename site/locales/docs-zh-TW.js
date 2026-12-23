@@ -112,8 +112,9 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.log": "選用 HTTP JSONL 匯入端點與本機輪替事件日誌（<code>1 MiB</code> 輪替）。",
   "cfg.a.write": "啟用有界寫入 API；開啟時必須使用 loopback <code>metrics_bind</code> 與 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "兩次有界寫入調校提交間的最小單調時間間隔（s）。",
-  "cfg.a.identity": "可選的 Ed25519/X25519 節點身分與管理員簽章註冊表（<code>off</code> / <code>observe</code> / <code>enforce</code>），支援協商升級至 <code>veer/v3</code> 協定紀元（<code>veerctl mesh keygen</code>）。",
+  "cfg.a.identity": "可選的 Ed25519/X25519 節點身分與管理員簽章註冊表（<code>off</code> / <code>observe</code> / <code>enforce</code>），支援協商升級至 <code>veer/v3</code> 協定紀元（<code>veerctl mesh keygen</code>）。當 <code>mode</code> 不為 <code>off</code> 時，鄰接 <code>uA</code> 槽位與 60&nbsp;s 撤銷保持期儲存於 <code>&lt;registry_state_path&gt;.ua</code>，重新啟動後仍然有效。",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 控制項：<code>usid_max_containers</code> 預設 <code>2</code>（Stage 0 通過且全網節點廣播 bit 5 時啟用雙容器 11 跳 uSID）；Flex-Algo 可選 <code>ua_alloc = \"local-index\"</code> 擴展節點 ID 至 <code>0xCFFF</code>；<code>pic_nexthops</code> 啟動時探測共享 PIC seg6 nexthop；另支援 <code>metric_refresh_s</code>（<code>30</code>）與 <code>structure_refresh_s</code>（<code>300</code>）。",
+  "cfg.a.wg": "WireGuard 核心寫入閘門。<code>wg_write_enabled</code> 為總開關；可選的 <code>wg_endpoint_write_enabled</code>（NAT 穿越端點）與 <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> PSK）未設定時繼承總開關，設定後覆寫總開關。<code>observe</code>/<code>simulate</code> 模式下兩者皆會被攔截。<code>v0.7.0</code> 會拒絕設定了任一分項鍵的設定檔。",
 
   "cfg.p.id": "唯一節點編號與可讀名稱。",
   "cfg.p.netns": "用於探測與路由的隔離 Linux 網路命名空間。",

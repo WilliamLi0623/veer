@@ -6,7 +6,7 @@ use crate::flex_runtime::FlexAlgoRuntime;
 use crate::transport_runtime::EdgeTransportDb;
 use crate::wg_nat::WgNatRuntime;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use veer_common::{
     decode_csnp_payload, decode_metric_lsa_payload, decode_structure_ack_payload,
     decode_structure_lsa_payload, decode_v3_legacy_payload, decode_packet_with_cache,
@@ -16,18 +16,41 @@ use veer_common::{
     read_persisted_registry_state, running_kernel_release, stage0_end_dx2_verified_for_kernel,
     stage0_multi_container_verified_for_kernel, verify_v3_flooded_frame_from_peer,
     verify_v3_p2p_frame_keys, wrap_v2_wire_as_v3_flooded, wrap_v2_wire_as_v3_p2p,
-    write_persisted_registry_state_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
+    write_persisted_registry_state_atomic, write_state_file_atomic, ActiveWireEpoch, AgentConfig, CsnpPacket,
     EdgeLsaEntry, IdentityMode, IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry,
     MetricAdjEntry, MetricLsaPacket, MsgType, NodeId, NodeIdentity, NodeKeyCache,
     OriginVerifyLimiter, Packet, PairMacCounters, PairMacKeyKind, StructureAckPacket,
     StructureAdjEntry, StructureDb, StructureLsaPacket, StructureTransportEntry, UaAllocator,
     UaTable, V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode,
-    WireError,
+    WireError, UA_WITHDRAW_HOLD_S,
     CAP16_ADAPTIVE_PROBE, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
     CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, PROTOCOL_VERSION_V3,
 };
 use veer_probe::lsa::LsaDb;
 use zeroize::Zeroizing;
+
+/// Far above any real `uA` state file; a larger file is treated as unreadable.
+const UA_STATE_MAX_BYTES: u64 = 128 * 1024;
+
+/// Reads the persisted `uA` bindings. Never fails startup: anything but a readable file is `None`.
+fn read_ua_state(path: &Path) -> Option<String> {
+    let read = || -> std::io::Result<String> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() || meta.len() > UA_STATE_MAX_BYTES {
+            return Err(std::io::Error::other("not a regular file or oversized"));
+        }
+        std::fs::read_to_string(path)
+    };
+    match read() {
+        Ok(raw) => Some(raw),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("WARN uA state {}: {e}; starting without it", path.display());
+            }
+            None
+        }
+    }
+}
 
 pub(crate) enum RxDecodeOutcome {
     Ok {
@@ -103,6 +126,10 @@ pub(crate) struct IdentityRuntime {
     pub(crate) epoch_ctl: WireEpochController,
     pub(crate) structure_db: StructureDb,
     pub(crate) ua_alloc: UaAllocator,
+    /// `<registry_state_path>.ua`; `None` when identity is off.
+    ua_state_path: Option<PathBuf>,
+    /// File content read at startup, decoded on the first `sync_ua` so holds share its clock.
+    ua_restore: Option<String>,
     pub(crate) stage0_mc_verified: bool,
     pub(crate) stage0_end_dx2_verified: bool,
     pub(crate) local_end_dx2_ready: bool,
@@ -239,6 +266,8 @@ impl IdentityRuntime {
             epoch_ctl: WireEpochController::default(),
             structure_db: StructureDb::new(300, 256),
             ua_alloc: UaAllocator::default(),
+            ua_state_path: None,
+            ua_restore: None,
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
             local_end_dx2_ready: false,
@@ -322,6 +351,8 @@ impl IdentityRuntime {
                 "IDENTITY enforce: registry has no legacy-v2 node, starting on veer/v3; veer/v2 floods are ignored"
             );
         }
+        let ua_state_path = PathBuf::from(format!("{}.ua", ic.registry_state_path));
+        let ua_restore = read_ua_state(&ua_state_path);
         Ok(Self {
             mode: ic.mode,
             wire_epoch_cfg: ic.wire_epoch,
@@ -341,6 +372,8 @@ impl IdentityRuntime {
             },
             structure_db: StructureDb::new(struct_ttl, max_orig),
             ua_alloc: UaAllocator::default(),
+            ua_state_path: Some(ua_state_path),
+            ua_restore,
             stage0_mc_verified: stage0_multi_container_verified_for_kernel(&running_kernel_release()),
             stage0_end_dx2_verified: stage0_end_dx2_verified_for_kernel(&running_kernel_release()),
             local_end_dx2_ready: false,
@@ -647,6 +680,33 @@ impl IdentityRuntime {
         )
     }
 
+    /// Syncs the sticky `uA` bindings, restoring them first and persisting any change. A bad or
+    /// unwritable state file only loses persistence; it never blocks allocation or advertisement.
+    fn sync_ua(&mut self, peers: &[NodeId], mono_s: u64) {
+        let unix_s = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        };
+        if let Some(raw) = self.ua_restore.take() {
+            match UaAllocator::decode_state(&raw, self.my_id, UA_WITHDRAW_HOLD_S, mono_s, unix_s())
+            {
+                Ok(alloc) => self.ua_alloc = alloc,
+                Err(e) => eprintln!("WARN uA state ignored: {e}"),
+            }
+        }
+        self.ua_alloc.sync_peers(peers, mono_s);
+        // A failed write is not retried until the next binding change.
+        if self.ua_alloc.take_dirty() {
+            if let Some(path) = &self.ua_state_path {
+                let body = self.ua_alloc.encode_state(self.my_id, mono_s, unix_s());
+                if let Err(e) = write_state_file_atomic(path, &body) {
+                    eprintln!("WARN uA state not persisted: {e}");
+                }
+            }
+        }
+    }
+
     /// Builds the verified `(origin, peer) -> uA` lookup table from `structure_db` plus local
     /// sticky `UaAllocator` bindings (Wave 5 PR 11).
     pub(crate) fn build_ua_table(&mut self, cfg: &AgentConfig, mono_s: u64) -> UaTable {
@@ -657,7 +717,7 @@ impl IdentityRuntime {
             .take(64)
             .map(|a| a.peer_id)
             .collect();
-        self.ua_alloc.sync_peers(&peers, mono_s);
+        self.sync_ua(&peers, mono_s);
         UaTable::from_structure_db(&self.structure_db, self.my_id, self.ua_alloc.active_map())
     }
 
@@ -688,7 +748,7 @@ impl IdentityRuntime {
             .take(64)
             .map(|a| a.peer_id)
             .collect();
-        self.ua_alloc.sync_peers(&peers, mono_s);
+        self.sync_ua(&peers, mono_s);
         let id = self.node_identity.as_ref()?;
         let caps16 = self.local_caps16(base_caps);
         let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(64));
@@ -1753,6 +1813,8 @@ mod tests {
             epoch_ctl: WireEpochController::new(5),
             structure_db: StructureDb::new(300, 64),
             ua_alloc: UaAllocator::default(),
+            ua_state_path: None,
+            ua_restore: None,
             stage0_mc_verified: true,
             stage0_end_dx2_verified: true,
             local_end_dx2_ready: false,
@@ -3327,5 +3389,151 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             RxDecodeOutcome::Rejected
         ));
         assert_eq!(rt1.counters.bad_sig, 3);
+    }
+
+    /// Temp state dir plus an Enforce config for node 5 whose adjacencies are `peers`.
+    fn ua_fixture(tag: &str) -> (std::path::PathBuf, impl Fn(&[u16]) -> AgentConfig) {
+        let dir = std::env::temp_dir().join(format!(
+            "veer-ua-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let admin_seed = [0xCC; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let seed = [0x55; 32];
+        let key = dir.join("n5.key");
+        write_test_key(&key, seed);
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: vec![RegistryNodeRecord {
+                node_id: 5,
+                ed25519_pk: encode_hex(&NodeIdentity::from_seed(seed).unwrap().ed25519_pk()),
+                roles: vec!["node".into()],
+                revoked: false,
+            }],
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let reg_path = dir.join("registry.toml");
+        std::fs::write(&reg_path, reg.to_toml_string().unwrap()).unwrap();
+        let state_path = dir.join("registry.generation");
+        let admin_pk = encode_hex(&admin.ed25519_pk());
+        let mk = move |peers: &[u16]| {
+            let mut toml = String::from(
+                r#"
+[probe]
+node_id = 5
+node_name = "n5"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+            );
+            for p in peers {
+                toml.push_str(&format!(
+                    "[[probe.adjacencies]]\npeer_id = {p}\npeer_name = \"p{p}\"\niface = \"wg{p}\"\nlocal_addr = \"10.98.0.1\"\nremote_addr = \"10.98.1.2\"\nconfigured_mtu = 1420\ncapacity_mbps = 100.0\n"
+                ));
+            }
+            let mut cfg = AgentConfig::from_toml_str(&toml).unwrap();
+            cfg.identity.mode = IdentityMode::Enforce;
+            cfg.identity.node_key_path = key.to_string_lossy().into_owned();
+            cfg.identity.registry_path = reg_path.to_string_lossy().into_owned();
+            cfg.identity.registry_state_path = state_path.to_string_lossy().into_owned();
+            cfg.identity.mesh_admin_pk = admin_pk.clone();
+            cfg
+        };
+        (dir, mk)
+    }
+
+    fn local_slot(rt: &mut IdentityRuntime, cfg: &AgentConfig, peer: u16) -> Option<u16> {
+        rt.build_ua_table(cfg, 10);
+        rt.ua_alloc.slot_for(NodeId::new(peer).unwrap())
+    }
+
+    #[test]
+    fn ua_bindings_persist_across_identity_runtime_reload() {
+        let (dir, mk) = ua_fixture("persist");
+        let state = dir.join("registry.generation.ua");
+
+        let cfg = mk(&[0x1001]);
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(local_slot(&mut rt, &cfg, 0x1001), Some(0xE001));
+        assert!(state.is_file());
+
+        // Restart with a colliding lower NodeId added: the sticky binding survives, both in the
+        // local table and in the advertised StructureLsa.
+        let cfg = mk(&[1, 0x1001]);
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        let (pkt, _) = rt
+            .maybe_build_structure_lsa(
+                &cfg,
+                &[],
+                &BTreeMap::new(),
+                &Default::default(),
+                0,
+                4,
+                1,
+                0,
+                10,
+                10_000_000_000,
+            )
+            .unwrap();
+        let slot = |peer: u16| {
+            pkt.entries
+                .iter()
+                .find(|e| e.peer_id.get() == peer)
+                .map(|e| e.ua_sid)
+        };
+        assert_eq!(slot(0x1001), Some(0xE001));
+        assert_eq!(slot(1), Some(0xE000));
+
+        // Restart with 0x1001 withdrawn: its slot is held against a colliding newcomer.
+        let cfg = mk(&[1, 0x2001]);
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(local_slot(&mut rt, &cfg, 0x2001), Some(0xE002));
+        let cfg = mk(&[1, 0x2001, 0x3001]);
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(local_slot(&mut rt, &cfg, 0x3001), Some(0xE003), "0xE001 is still held");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ua_state_corrupt_or_unwritable_is_non_fatal() {
+        let (dir, mk) = ua_fixture("bad");
+        let state = dir.join("registry.generation.ua");
+        let cfg = mk(&[0x1001]);
+
+        for junk in [&b"not a state file"[..], &[0xFF, 0xFE][..]] {
+            std::fs::write(&state, junk).unwrap();
+            let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+            assert_eq!(local_slot(&mut rt, &cfg, 0x1001), Some(0xE001));
+            // Overwritten on the first binding change.
+            assert!(std::fs::read_to_string(&state).unwrap().starts_with("veer-ua-v1 5\n"));
+        }
+
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(local_slot(&mut rt, &cfg, 0x1001), Some(0xE001));
+        assert!(state.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ua_state_not_written_when_identity_off() {
+        let (dir, mk) = ua_fixture("off");
+        let mut cfg = mk(&[2]);
+        cfg.identity.mode = IdentityMode::Off;
+        let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
+        assert_eq!(local_slot(&mut rt, &cfg, 2), Some(0xE002));
+        assert!(!dir.join("registry.generation.ua").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

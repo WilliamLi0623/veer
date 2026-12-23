@@ -348,8 +348,15 @@ pub struct AgentConfig {
     #[serde(default)]
     pub nat_role: crate::config::NatRole,
     /// Explicit authorization gate required before calling `WG_CMD_SET_DEVICE` (default `false`).
+    /// Read it only through `wg_endpoint_writes()` / `wg_psk_writes()`.
     #[serde(default)]
     pub wg_write_enabled: bool,
+    /// Endpoint-write gate; unset inherits `wg_write_enabled`.
+    #[serde(default)]
+    pub wg_endpoint_write_enabled: Option<bool>,
+    /// PSK-write gate; unset inherits `wg_write_enabled`.
+    #[serde(default)]
+    pub wg_psk_write_enabled: Option<bool>,
     /// Optional explicit WireGuard interface list polled by `static-public` reflector nodes.
     #[serde(default)]
     pub wg_reflector_ifaces: Vec<String>,
@@ -357,7 +364,7 @@ pub struct AgentConfig {
     #[serde(default)]
     pub wg_state_path: Option<String>,
     /// Wave 2 (`v0.7.0` Track A): opt-in native `veer-pqk/1` hybrid ML-KEM-768 + X25519 WireGuard
-    /// PSK rotation (`false` by default; requires `identity.mode != "off"` and `wg_write_enabled = true`).
+    /// PSK rotation (`false` by default; requires `identity.mode != "off"` and PSK writes granted).
     #[serde(default)]
     pub wg_pq_psk_enabled: bool,
     /// Dedicated UDP port inside the WireGuard overlay for `veer-pqk/1` (`>= 1024`, default `52040`).
@@ -417,6 +424,8 @@ impl std::fmt::Debug for AgentConfig {
                 &self.api_write_token.as_ref().map(|_| "<redacted>"),
             )
             .field("wg_write_enabled", &self.wg_write_enabled)
+            .field("wg_endpoint_write_enabled", &self.wg_endpoint_write_enabled)
+            .field("wg_psk_write_enabled", &self.wg_psk_write_enabled)
             .field("wg_pq_psk_enabled", &self.wg_pq_psk_enabled)
             .field("wg_pq_port", &self.wg_pq_port)
             .field("wg_pq_drain", &self.wg_pq_drain)
@@ -425,6 +434,24 @@ impl std::fmt::Debug for AgentConfig {
             .field("l2_write_enabled", &self.l2_write_enabled)
             .field("l2_services_len", &self.l2_services.len())
             .finish()
+    }
+}
+
+impl AgentConfig {
+    pub fn wg_endpoint_writes(&self) -> bool {
+        self.wg_endpoint_write_enabled
+            .unwrap_or(self.wg_write_enabled)
+    }
+
+    pub fn wg_psk_writes(&self) -> bool {
+        self.wg_psk_write_enabled.unwrap_or(self.wg_write_enabled)
+    }
+
+    /// Mode downgrade: explicit per-kind grants must not survive observe/simulate.
+    pub fn block_wg_writes(&mut self) {
+        self.wg_write_enabled = false;
+        self.wg_endpoint_write_enabled = Some(false);
+        self.wg_psk_write_enabled = Some(false);
     }
 }
 
@@ -1000,12 +1027,20 @@ impl AgentConfig {
                     .to_string(),
             );
         }
-        if self.wg_write_enabled
+        if self.wg_endpoint_write_enabled == Some(true)
+            && self.nat_role == crate::config::NatRole::Disabled
+        {
+            return Err("wg_endpoint_write_enabled=true requires nat_role != disabled".to_string());
+        }
+        if self.wg_psk_write_enabled == Some(true) && !self.wg_pq_psk_enabled {
+            return Err("wg_psk_write_enabled=true requires wg_pq_psk_enabled=true".to_string());
+        }
+        if self.wg_endpoint_writes()
             && self.nat_role != crate::config::NatRole::Disabled
             && self.wg_state_path.as_deref().is_none_or(|s| s.trim().is_empty())
         {
             return Err(
-                "wg_write_enabled=true with nat_role != disabled requires wg_state_path for rollback safety"
+                "WireGuard endpoint writes (wg_endpoint_write_enabled, default wg_write_enabled) with nat_role != disabled require wg_state_path for rollback safety"
                     .to_string(),
             );
         }
@@ -1018,9 +1053,10 @@ impl AgentConfig {
                     "wg_pq_psk_enabled=true requires identity.mode != off".to_string(),
                 );
             }
-            if !self.wg_write_enabled {
+            if !self.wg_psk_writes() {
                 return Err(
-                    "wg_pq_psk_enabled=true requires wg_write_enabled=true".to_string(),
+                    "wg_pq_psk_enabled=true requires wg_psk_write_enabled=true (default: wg_write_enabled)"
+                        .to_string(),
                 );
             }
             if self.wg_pq_port < 1024
@@ -1316,6 +1352,102 @@ adjacencies = []
         assert!(short_tok.validate().is_err());
         let ok_cfg: AgentConfig = basic_toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
         assert!(ok_cfg.validate().is_ok());
+    }
+
+    fn wg_gate_cfg(top: &str) -> Result<AgentConfig, String> {
+        let raw = format!(
+            r#"
+{top}
+[identity]
+mode = "enforce"
+mesh_admin_pk = "{}"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-wg"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+adjacencies = []
+"#,
+            "aa".repeat(32)
+        );
+        let cfg: AgentConfig = basic_toml::from_str(&raw).map_err(|e| e.to_string())?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    const NAT_UMBRELLA: &str =
+        "nat_role = \"nat-dynamic\"\nwg_state_path = \"/tmp/wg.json\"\nwg_write_enabled = true\n";
+
+    #[test]
+    fn wg_gates_inherit_legacy_umbrella() {
+        let off = wg_gate_cfg("").unwrap();
+        assert!(!off.wg_endpoint_writes() && !off.wg_psk_writes());
+        let on = wg_gate_cfg(NAT_UMBRELLA).unwrap();
+        assert!(on.wg_endpoint_writes() && on.wg_psk_writes());
+    }
+
+    #[test]
+    fn wg_gate_override_narrows_and_grants_independently() {
+        let narrowed =
+            wg_gate_cfg(&format!("{NAT_UMBRELLA}wg_endpoint_write_enabled = false\n")).unwrap();
+        assert!(!narrowed.wg_endpoint_writes() && narrowed.wg_psk_writes());
+        let psk = wg_gate_cfg("wg_pq_psk_enabled = true\nwg_psk_write_enabled = true\n").unwrap();
+        assert!(!psk.wg_endpoint_writes() && psk.wg_psk_writes());
+        let ep = wg_gate_cfg(
+            "nat_role = \"nat-dynamic\"\nwg_state_path = \"/tmp/wg.json\"\nwg_endpoint_write_enabled = true\n",
+        )
+        .unwrap();
+        assert!(ep.wg_endpoint_writes() && !ep.wg_psk_writes());
+    }
+
+    #[test]
+    fn wg_psk_gate_false_with_pq_enabled_rejected() {
+        let err = wg_gate_cfg(
+            "wg_write_enabled = true\nwg_pq_psk_enabled = true\nwg_psk_write_enabled = false\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("wg_psk_write_enabled") && err.contains("wg_write_enabled"), "{err}");
+        let err = wg_gate_cfg("wg_psk_write_enabled = true\n").unwrap_err();
+        assert!(err.contains("requires wg_pq_psk_enabled"), "{err}");
+    }
+
+    #[test]
+    fn wg_explicit_endpoint_true_with_nat_disabled_rejected() {
+        let err = wg_gate_cfg("wg_endpoint_write_enabled = true\n").unwrap_err();
+        assert!(err.contains("wg_endpoint_write_enabled"), "{err}");
+    }
+
+    #[test]
+    fn wg_legacy_pq_only_config_still_valid() {
+        let cfg = wg_gate_cfg("wg_write_enabled = true\nwg_pq_psk_enabled = true\n").unwrap();
+        assert!(cfg.wg_endpoint_writes() && cfg.wg_psk_writes());
+    }
+
+    #[test]
+    fn wg_state_path_required_only_for_endpoint_writes() {
+        let nat = "nat_role = \"nat-dynamic\"\n";
+        let err = wg_gate_cfg(&format!("{nat}wg_write_enabled = true\n")).unwrap_err();
+        assert!(err.contains("wg_state_path"), "{err}");
+        let err = wg_gate_cfg(&format!("{nat}wg_endpoint_write_enabled = true\n")).unwrap_err();
+        assert!(err.contains("wg_state_path"), "{err}");
+        wg_gate_cfg(&format!(
+            "{nat}wg_write_enabled = true\nwg_endpoint_write_enabled = false\n"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn block_wg_writes_overrides_explicit_true() {
+        let mut cfg = wg_gate_cfg(&format!(
+            "{NAT_UMBRELLA}wg_pq_psk_enabled = true\nwg_endpoint_write_enabled = true\nwg_psk_write_enabled = true\n"
+        ))
+        .unwrap();
+        cfg.block_wg_writes();
+        assert!(!cfg.wg_write_enabled);
+        assert!(!cfg.wg_endpoint_writes() && !cfg.wg_psk_writes());
     }
 
     #[test]

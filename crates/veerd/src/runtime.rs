@@ -1207,7 +1207,7 @@ pub(crate) fn run_agent(
     let effective_mode = ExecutionMode::effective(cli_mode, cfg.execution_mode);
     let allow_writes = effective_mode.allows_dataplane_writes();
     if !allow_writes {
-        cfg.wg_write_enabled = false;
+        cfg.block_wg_writes();
         cfg.agent_write_enabled = false;
     }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
@@ -1858,6 +1858,7 @@ pub(crate) fn run_agent(
             if cfg.nat_role != NatRole::Disabled || cfg.wg_pq_psk_enabled {
                 match veer_dataplane::WgNetlinkClient::open_with_handle(&ns_handle) {
                     Ok(mut c) => {
+                        c.set_write_scopes(cfg.wg_endpoint_writes(), cfg.wg_psk_writes());
                         if !allow_writes {
                             c.set_write_mode(WriteMode::Blocked, Arc::clone(&write_blocked_total));
                         }

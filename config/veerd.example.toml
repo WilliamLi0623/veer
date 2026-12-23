@@ -27,6 +27,9 @@ max_hold_s = 600
 # Optional kernel wireguard.ko NAT traversal & roaming (disabled by default):
 # nat_role = "disabled"         # disabled | static-public | nat-dynamic
 # wg_write_enabled = false      # explicit opt-in before calling WG_CMD_SET_DEVICE
+# Per-kind gates. Unset (default) inherits wg_write_enabled; v0.7.0 rejects configs that set them.
+# wg_endpoint_write_enabled = false   # NAT traversal endpoint writes (true needs nat_role != "disabled")
+# wg_psk_write_enabled = false        # veer-pqk/1 PSK writes (true needs wg_pq_psk_enabled = true)
 # wg_state_path = "/var/lib/veer/wg-state.json"
 
 # Optional HTTP parameter-tuning API write guard (does NOT disable kernel routing):
@@ -39,6 +42,7 @@ max_hold_s = 600
 # node_key_path = "/etc/veer/node.key"
 # registry_path = "/etc/veer/registry.toml"
 # registry_state_path = "/var/lib/veer/registry.generation" # anti-rollback floor persisted across SIGHUP/restart
+#                                  # uA slot bindings and holds persist next to it as "<path>.ua"
 # mesh_admin_pk = ""              # 64-hex-char admin Ed25519 public key (required unless mode = "off")
 # wire_epoch = "auto"             # v2 | auto (auto upgrades to veer/v3 once all live origins advertise V3_READY for 3 * lsa_ttl_s)
 

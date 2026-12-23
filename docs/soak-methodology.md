@@ -15,7 +15,7 @@ Never enable active route programming on day 1 of a new deployment:
    - Poll `veerctl plan` and `/v1/plan` periodically; confirm planned path choices match operator intuition, `te_write_blocked_total == 0`, and host/netns routes remain untouched.
 3. **Phase 3: `Apply` (7 to 30 days on shadow or canary VRF traffic)**
    - Switch `execution_mode = "apply"` on egress/transit nodes first, then headends.
-   - Keep `agent_write_enabled = false` and `wg_write_enabled = false` unless explicitly testing bounded API tuning or NAT traversal.
+   - Keep `agent_write_enabled = false` and `wg_write_enabled = false` (with `wg_endpoint_write_enabled` / `wg_psk_write_enabled` unset) unless explicitly testing bounded API tuning or NAT traversal.
 
 ## 2. Required Telemetry & Recording Rules
 

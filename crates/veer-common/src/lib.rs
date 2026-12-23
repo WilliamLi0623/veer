@@ -27,6 +27,7 @@ pub use identity::{
     derive_pair_mac_pq_key, encode_hex, parse_hex_32, parse_hex_64,
     read_persisted_registry_generation, read_persisted_registry_state, verify_ed25519_sig,
     write_persisted_registry_generation_atomic, write_persisted_registry_state_atomic,
+    write_state_file_atomic,
     x25519_diffie_hellman, x25519_public_from_secret,
     ActiveWireEpoch, IdentityConfig, IdentityMode, PersistedRegistryState,
     IdentityVerifyCounters, IngressVerifyDamper, MeshRegistry, NodeIdentity, OriginVerifyLimiter,
