@@ -165,7 +165,7 @@ pub struct FlexAlgoStatusSnapshot {
     pub repairs_direct_lfa: usize,
     pub repairs_protected: usize,
     /// `Protected` by CSPF but no carrier can be encoded. Says nothing about installed routes:
-    /// Step A uses a plain first-hop route for `dst == failed neighbor`.
+    /// outside VRF mode a carrier never covers SID-addressed traffic.
     pub repairs_unencodable: usize,
     pub repairs_budget_exceeded: usize,
     pub repairs_unreachable: usize,
@@ -1054,6 +1054,47 @@ fn repair_encap_route(
     }
 }
 
+/// Whether a carrier may start at `node`: seg6 routes the new outer DA on our own table and
+/// ignores the route's nexthop, so neither `node` nor our next hop to it may be held.
+fn carrier_start_clear_of_holds(
+    table: &FlexAlgoTable,
+    me: NodeId,
+    node: NodeId,
+    held: &BTreeSet<NodeId>,
+) -> bool {
+    !held.contains(&node)
+        && !table.ecmp_next_hops(me, node).first().is_some_and(|h| held.contains(h))
+}
+
+/// An unencapsulated route to `adj`, through its per-peer nexthop when it has extra transports.
+fn plain_peer_route(
+    fa: &FlexAlgoDef,
+    (dst, prefix_len): (Ipv6Addr, u8),
+    adj: &veer_common::AdjConfig,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+) -> DesiredV6Route {
+    let (oif_name, gateway, nexthop_id) =
+        if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
+            (None, None, Some(peer_nexthop_id(fa.route_proto, adj.peer_id)))
+        } else {
+            let (iface, gateway, _) = active_tx_route_endpoint(adj, active_outbound);
+            (Some(iface), gateway, None)
+        };
+    DesiredV6Route {
+        table_id: fa.table_id,
+        dst,
+        prefix_len,
+        proto: fa.route_proto,
+        action: RouteActionV6::Unicast,
+        oif_name,
+        gateway,
+        mtu: None,
+        metric: Some(256),
+        nexthop_id,
+        encap: EncapSpecV6::None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_flex_plan(
     cfg: &AgentConfig,
@@ -1163,6 +1204,8 @@ fn build_flex_plan(
         });
 
         let held_set: BTreeSet<NodeId> = active_holds.iter().map(|h| h.failed_nh).collect();
+        // Invariant outside VRF mode: no route is written via a held neighbor.
+        let via_held_hop = |nh: NodeId| fa.flex_vrf_table.is_none() && held_set.contains(&nh);
         // Held neighbors that got a Step A route, and their native-locator carrier routes.
         let mut step_a_done = BTreeSet::new();
         let mut native_carrier_routes = Vec::new();
@@ -1176,6 +1219,9 @@ fn build_flex_plan(
                 .or_else(|| repairs.get(&(fa.algo, failed_nh, failed_nh)));
             let Some(rep) = rep else { continue };
             let Some(r_nh) = rep.first_hop else { continue };
+            if via_held_hop(r_nh) {
+                continue; // Step B writes the converged or unreachable /48.
+            }
             let Some(adj) = adj_map.get(&r_nh) else { continue };
             let (act_iface, act_gw, act_mtu) = active_tx_route_endpoint(adj, active_outbound);
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, failed_nh)?;
@@ -1194,25 +1240,21 @@ fn build_flex_plan(
                 encap: EncapSpecV6::None,
             });
 
-            // The /48 also matches SID-addressed traffic, so it stays plain (a second encap would
-            // be dropped at the egress). The carrier goes on <locator>::/64, which no SID matches.
-            // Not in VRF mode: its tail SID decapsulates into the VRF, not the local table.
+            // Invariant outside VRF mode, for both steps: no Flex /48 carries seg6 encap. A /48
+            // also matches SID-addressed traffic, and a second encap is dropped at the egress
+            // (End.DT6 table 255 holds no SIDs). The carrier goes on <locator>::/64, which no SID
+            // or carrier matches. Step A has no /64 in VRF mode, where the tail SID decapsulates
+            // into the VRF.
             if fa.flex_vrf_table.is_some() || rep.status != RepairStatus::Protected {
                 continue;
             }
-            // seg6 routes the new outer DA on our own table and ignores the route's nexthop, so
-            // the first segment must be a node whose route here does not cross a held neighbor. A
-            // stripped local AdjSid gives no such guarantee.
+            // A stripped local AdjSid gives no guarantee about our route to what remains.
             let first_node = match rep.segments.first() {
                 Some(&RepairSegment::NodeSid(n)) => n,
                 Some(&RepairSegment::AdjSid(u, _)) if u != me => u,
                 _ => continue,
             };
-            let via_held = plan_table
-                .ecmp_next_hops(me, first_node)
-                .first()
-                .is_some_and(|h| held_set.contains(h));
-            if held_set.contains(&first_node) || via_held {
+            if !carrier_start_clear_of_holds(plan_table, me, first_node, &held_set) {
                 continue;
             }
             if let Ok((_, Some(carrier))) = encode_protected_repair(
@@ -1259,44 +1301,17 @@ fn build_flex_plan(
                     if let Some(r_nh) = rep.first_hop {
                         if let Some(adj) = adj_map.get(&r_nh) {
                             match rep.status {
-                                RepairStatus::DirectLfa => {
-                                    if adj.has_extra_transports()
-                                        && adj.transport_mode != TransportMode::PrimaryOnly
-                                    {
-                                        dest_routes.push(DesiredV6Route {
-                                            table_id: fa.table_id,
-                                            dst: dst48,
-                                            prefix_len: plen,
-                                            proto: fa.route_proto,
-                                            action: RouteActionV6::Unicast,
-                                            oif_name: None,
-                                            gateway: None,
-                                            mtu: None,
-                                            metric: Some(256),
-                                            nexthop_id: Some(peer_nexthop_id(fa.route_proto, r_nh)),
-                                            encap: EncapSpecV6::None,
-                                        });
-                                    } else {
-                                        let (act_iface, act_gw, _) =
-                                            active_tx_route_endpoint(adj, active_outbound);
-                                        dest_routes.push(DesiredV6Route {
-                                            table_id: fa.table_id,
-                                            dst: dst48,
-                                            prefix_len: plen,
-                                            proto: fa.route_proto,
-                                            action: RouteActionV6::Unicast,
-                                            oif_name: Some(act_iface),
-                                            gateway: act_gw,
-                                            mtu: None,
-                                            metric: Some(256),
-                                            nexthop_id: None,
-                                            encap: EncapSpecV6::None,
-                                        });
-                                    }
+                                RepairStatus::DirectLfa if !via_held_hop(r_nh) => {
+                                    dest_routes.push(plain_peer_route(
+                                        fa,
+                                        (dst48, plen),
+                                        adj,
+                                        active_outbound,
+                                    ));
                                     continue;
                                 }
                                 RepairStatus::Protected => {
-                                    if let Ok((steer_nh, carrier)) = encode_protected_repair(
+                                    let steered = encode_protected_repair(
                                         fa,
                                         cfg.service_func,
                                         me,
@@ -1304,45 +1319,23 @@ fn build_flex_plan(
                                         dst,
                                         rep,
                                         ua_table,
-                                    ) {
+                                    )
+                                    .ok()
+                                    .map(|(steer_nh, carrier)| {
                                         let steer_adj = adj_map.get(&steer_nh).copied().unwrap_or(*adj);
+                                        (steer_nh, steer_adj, carrier)
+                                    })
+                                    .filter(|&(_, steer_adj, _)| !via_held_hop(steer_adj.peer_id));
+                                    if let Some((steer_nh, steer_adj, carrier)) = steered {
                                         let (steer_iface, steer_gw, steer_mtu) =
                                             active_tx_route_endpoint(steer_adj, active_outbound);
                                         let Some(carrier) = carrier else {
-                                            if steer_adj.has_extra_transports()
-                                                && steer_adj.transport_mode != TransportMode::PrimaryOnly
-                                            {
-                                                dest_routes.push(DesiredV6Route {
-                                                    table_id: fa.table_id,
-                                                    dst: dst48,
-                                                    prefix_len: plen,
-                                                    proto: fa.route_proto,
-                                                    action: RouteActionV6::Unicast,
-                                                    oif_name: None,
-                                                    gateway: None,
-                                                    mtu: None,
-                                                    metric: Some(256),
-                                                    nexthop_id: Some(peer_nexthop_id(
-                                                        fa.route_proto,
-                                                        steer_adj.peer_id,
-                                                    )),
-                                                    encap: EncapSpecV6::None,
-                                                });
-                                            } else {
-                                                dest_routes.push(DesiredV6Route {
-                                                    table_id: fa.table_id,
-                                                    dst: dst48,
-                                                    prefix_len: plen,
-                                                    proto: fa.route_proto,
-                                                    action: RouteActionV6::Unicast,
-                                                    oif_name: Some(steer_iface),
-                                                    gateway: steer_gw,
-                                                    mtu: None,
-                                                    metric: Some(256),
-                                                    nexthop_id: None,
-                                                    encap: EncapSpecV6::None,
-                                                });
-                                            }
+                                            dest_routes.push(plain_peer_route(
+                                                fa,
+                                                (dst48, plen),
+                                                steer_adj,
+                                                active_outbound,
+                                            ));
                                             continue;
                                         };
                                         let uses_local_adj = steer_nh != r_nh
@@ -1352,13 +1345,42 @@ fn build_flex_plan(
                                         } else {
                                             (cfg.sr_dev.clone(), None)
                                         };
-                                        dest_routes.push(repair_encap_route(
+                                        if fa.flex_vrf_table.is_some() {
+                                            dest_routes.push(repair_encap_route(
+                                                fa,
+                                                (dst48, plen),
+                                                via,
+                                                steer_mtu,
+                                                rep,
+                                                carrier,
+                                            ));
+                                            continue;
+                                        }
+                                        // As in Step A, the carrier takes native locator traffic
+                                        // only and the /48 stays plain.
+                                        // The carrier's first node, past a local AdjSid that
+                                        // steering consumed.
+                                        let first_node = rep.segments.iter().find_map(|s| match *s {
+                                            RepairSegment::NodeSid(n) => Some(n),
+                                            RepairSegment::AdjSid(u, _) => (u != me).then_some(u),
+                                        });
+                                        if first_node.is_some_and(|n| {
+                                            carrier_start_clear_of_holds(plan_table, me, n, &held_set)
+                                        }) {
+                                            native_carrier_routes.push(repair_encap_route(
+                                                fa,
+                                                (dst48, 64),
+                                                via,
+                                                steer_mtu,
+                                                rep,
+                                                carrier,
+                                            ));
+                                        }
+                                        dest_routes.push(plain_peer_route(
                                             fa,
                                             (dst48, plen),
-                                            via,
-                                            steer_mtu,
-                                            rep,
-                                            carrier,
+                                            steer_adj,
+                                            active_outbound,
                                         ));
                                         continue;
                                     }
@@ -1373,39 +1395,12 @@ fn build_flex_plan(
                 if let Some(&conv_nh) = table.ecmp_next_hops(me, dst).first() {
                     if conv_nh != primary_nh {
                         if let Some(cadj) = adj_map.get(&conv_nh) {
-                            if cadj.has_extra_transports()
-                                && cadj.transport_mode != TransportMode::PrimaryOnly
-                            {
-                                dest_routes.push(DesiredV6Route {
-                                    table_id: fa.table_id,
-                                    dst: dst48,
-                                    prefix_len: plen,
-                                    proto: fa.route_proto,
-                                    action: RouteActionV6::Unicast,
-                                    oif_name: None,
-                                    gateway: None,
-                                    mtu: None,
-                                    metric: Some(256),
-                                    nexthop_id: Some(peer_nexthop_id(fa.route_proto, conv_nh)),
-                                    encap: EncapSpecV6::None,
-                                });
-                            } else {
-                                let (c_iface, c_gw, _) =
-                                    active_tx_route_endpoint(cadj, active_outbound);
-                                dest_routes.push(DesiredV6Route {
-                                    table_id: fa.table_id,
-                                    dst: dst48,
-                                    prefix_len: plen,
-                                    proto: fa.route_proto,
-                                    action: RouteActionV6::Unicast,
-                                    oif_name: Some(c_iface),
-                                    gateway: c_gw,
-                                    mtu: None,
-                                    metric: Some(256),
-                                    nexthop_id: None,
-                                    encap: EncapSpecV6::None,
-                                });
-                            }
+                            dest_routes.push(plain_peer_route(
+                                fa,
+                                (dst48, plen),
+                                cadj,
+                                active_outbound,
+                            ));
                             continue;
                         }
                     }
@@ -1426,35 +1421,7 @@ fn build_flex_plan(
                 continue;
             }
             if let Some(adj) = adj_map.get(&primary_nh) {
-                if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
-                    dest_routes.push(DesiredV6Route {
-                        table_id: fa.table_id,
-                        dst: dst48,
-                        prefix_len: plen,
-                        proto: fa.route_proto,
-                        action: RouteActionV6::Unicast,
-                        oif_name: None,
-                        gateway: None,
-                        mtu: None,
-                        metric: Some(256),
-                        nexthop_id: Some(peer_nexthop_id(fa.route_proto, primary_nh)),
-                        encap: EncapSpecV6::None,
-                    });
-                } else {
-                    dest_routes.push(DesiredV6Route {
-                        table_id: fa.table_id,
-                        dst: dst48,
-                        prefix_len: plen,
-                        proto: fa.route_proto,
-                        action: RouteActionV6::Unicast,
-                        oif_name: Some(adj.iface.clone()),
-                        gateway: adj.remote_addr6,
-                        mtu: None,
-                        metric: Some(256),
-                        nexthop_id: None,
-                        encap: EncapSpecV6::None,
-                    });
-                }
+                dest_routes.push(plain_peer_route(fa, (dst48, plen), adj, active_outbound));
             }
         }
         // Encap routes follow every plain route, and a failure here never blocks the others.
@@ -1979,6 +1946,23 @@ mod tests {
             self.plan(2)
         }
 
+        fn add_adj(&mut self, peer: u16) {
+            let mut adj = self.cfg.probe.adjacencies[1].clone();
+            adj.peer_id = NodeId::new(peer).unwrap();
+            adj.iface = format!("veth-n{peer}");
+            adj.remote_addr6 = Some(format!("fd7e:7e8f::{peer:x}").parse().unwrap());
+            self.cfg.probe.adjacencies.push(adj);
+        }
+
+        /// Lose neighbor 2, then neighbor 3 while the hold on 2 is still active.
+        fn fail_2_then_3(&mut self) -> Arc<FlexDataplanePlan> {
+            self.fail(2);
+            let n3 = NodeId::new(3).unwrap();
+            self.rt.on_neighbor_down(&self.cfg, n3, 3);
+            self.down.insert(n3);
+            self.plan(3)
+        }
+
         /// Plan `fa` from a hand-built hold on node 2 whose `(2, 2)` repair uses `segments`.
         fn plan_with_repair(
             &mut self,
@@ -2008,6 +1992,50 @@ mod tests {
                 &adj_map,
                 &BTreeMap::new(),
                 Some(&UaTable::default()),
+            )
+            .unwrap()
+        }
+    }
+
+    impl Plr {
+        /// Plan from hand-built holds on `held`; the first one carries a `(2, 4)` repair via
+        /// `first_hop` using `segments`, so node 4 is handled by Step B.
+        fn plan_with_step_b(
+            &mut self,
+            held: &[u16],
+            first_hop: u16,
+            segments: Vec<RepairSegment>,
+        ) -> FlexDataplanePlan {
+            let n = |v| NodeId::new(v).unwrap();
+            let fa = self.cfg.flex_algos[0].clone();
+            self.plan(1);
+            let table = Rc::clone(&self.rt.tables[&fa.algo]);
+            let mut rep = mk_protected(segments);
+            rep.dst = n(4);
+            rep.first_hop = Some(n(first_hop));
+            let mut holds: Vec<PlrHoldState> = held
+                .iter()
+                .map(|&h| PlrHoldState {
+                    failed_nh: n(h),
+                    entered_mono_s: 2,
+                    hold_s: 3,
+                    frozen_table: Rc::clone(&table),
+                    frozen_repairs: BTreeMap::new(),
+                })
+                .collect();
+            let failed = holds[0].failed_nh;
+            holds[0].frozen_repairs.insert((failed, n(4)), rep);
+            let refs: Vec<&PlrHoldState> = holds.iter().collect();
+            let adj_map = self.cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect();
+            build_flex_plan(
+                &self.cfg,
+                &fa,
+                &table,
+                &BTreeMap::new(),
+                &refs,
+                &adj_map,
+                &BTreeMap::new(),
+                None,
             )
             .unwrap()
         }
@@ -2070,7 +2098,7 @@ mod tests {
                     mtu: None,
                     metric: None,
                     nexthop_id: None,
-                    encap_type: None,
+                    encap_type: matches!(r.encap, EncapSpecV6::Seg6 { .. }).then_some(5),
                     seg6_mode: None,
                     seg6_segs: Vec::new(),
                     seg6_local: None,
@@ -2083,6 +2111,14 @@ mod tests {
         let dst: std::net::Ipv6Addr = "fd7e:7e80:2::".parse().unwrap();
         assert!(stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 64));
         assert!(!stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 48));
+        // Every encap route from the hold is withdrawn, not left behind or replaced in place.
+        let encap: Vec<&RouteKeyV6> = existing
+            .values()
+            .filter(|o| o.encap_type.is_some())
+            .map(|o| &o.key)
+            .collect();
+        assert_eq!(encap.len(), 2, "carriers for nodes 2 and 4: {encap:?}");
+        assert!(encap.iter().all(|key| stale.iter().any(|(k, _, _)| k == *key)));
     }
 
     #[test]
@@ -2133,6 +2169,225 @@ mod tests {
         let r = route(&plan.dest_routes, "fd7e:7e80:3::", 48).expect("held neighbor keeps a route");
         assert_eq!(r.oif_name.as_deref(), Some("veth-n2"));
         assert_eq!(r.action, RouteActionV6::Unicast);
+    }
+
+    fn vrf_fad() -> FlexAlgoDef {
+        FlexAlgoDef {
+            flex_vrf_table: Some(100),
+            ..mk_fad()
+        }
+    }
+
+    fn seg6(carrier: &str) -> EncapSpecV6 {
+        EncapSpecV6::Seg6 {
+            reduced: true,
+            segs: vec![carrier.parse().unwrap()],
+        }
+    }
+
+    fn assert_no_encapsulated_48(plan: &FlexDataplanePlan) {
+        for r in plan.plr_first_hop_routes.iter().chain(&plan.dest_routes) {
+            assert!(
+                r.prefix_len != 48 || !matches!(r.encap, EncapSpecV6::Seg6 { .. }),
+                "{}/48 carries seg6 encap",
+                r.dst
+            );
+        }
+    }
+
+    fn assert_plain_via_n3(r: &DesiredV6Route) {
+        assert_eq!(r.action, RouteActionV6::Unicast);
+        assert_eq!(r.encap, EncapSpecV6::None);
+        assert_eq!(r.oif_name.as_deref(), Some("veth-n3"));
+        assert_eq!(r.gateway, Some("fd7e:7e8f::3".parse().unwrap()));
+        assert_eq!((r.mtu, r.metric, r.nexthop_id), (None, Some(256), None));
+    }
+
+    #[test]
+    fn plr_step_b_protected_repair_splits_plain_48_and_native_carrier() {
+        let plan = Plr::new(mk_fad(), LAB_LINKS).fail(2);
+        // SID-addressed traffic to node 4 follows the repair first hop unencapsulated.
+        assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).expect("plain /48"));
+        // Native locator traffic gets exactly the route VRF mode still puts on the /48.
+        let vrf = Plr::new(vrf_fad(), LAB_LINKS).fail(2);
+        let mut want = route(&vrf.dest_routes, "fd7e:7e80:4::", 48).unwrap().clone();
+        want.prefix_len = 64;
+        assert_eq!(route(&plan.dest_routes, "fd7e:7e80:4::", 64), Some(&want));
+        // Carriers go in after every plain route: their outer DA is looked up in this table.
+        let first_64 = plan.dest_routes.iter().position(|r| r.prefix_len == 64).unwrap();
+        assert!(plan.dest_routes[first_64..].iter().all(|r| r.prefix_len == 64));
+    }
+
+    #[test]
+    fn plr_step_b_vrf_mode_keeps_the_carrier_on_the_48() {
+        let plan = Plr::new(vrf_fad(), LAB_LINKS).fail(2);
+        let want = DesiredV6Route {
+            table_id: 1601,
+            dst: "fd7e:7e80:4::".parse().unwrap(),
+            prefix_len: 48,
+            proto: 201,
+            action: RouteActionV6::Unicast,
+            oif_name: Some("sr0".to_string()),
+            gateway: None,
+            mtu: Some(1500 - 40 + 64),
+            metric: Some(256),
+            nexthop_id: None,
+            encap: seg6("fd7e:7e80:5:4:d010::"),
+        };
+        assert_eq!(route(&plan.dest_routes, "fd7e:7e80:4::", 48), Some(&want));
+        assert!(plan.dest_routes.iter().all(|r| r.prefix_len != 64));
+        // VRF mode keeps the repair even when its steering neighbor is held.
+        let segments = vec![RepairSegment::NodeSid(NodeId::new(5).unwrap())];
+        let plan = Plr::new(vrf_fad(), LAB_LINKS).plan_with_step_b(&[2, 3], 3, segments);
+        let r48 = route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap();
+        assert_eq!(r48.encap, seg6("fd7e:7e80:5:4:d010::"));
+    }
+
+    #[test]
+    fn plr_non_vrf_mode_never_encapsulates_a_48() {
+        let n = |v| NodeId::new(v).unwrap();
+        for peer in [2, 3] {
+            assert_no_encapsulated_48(&Plr::new(mk_fad(), LAB_LINKS).fail(peer));
+        }
+        // Concurrent holds.
+        let mut t = Plr::new(mk_fad(), LAB_LINKS);
+        t.fail(2);
+        t.rt.on_neighbor_down(&t.cfg, n(3), 3);
+        t.down.insert(n(3));
+        assert_no_encapsulated_48(&t.plan(3));
+    }
+
+    #[test]
+    fn plr_step_b_stripped_local_adj_sid_steers_the_48_via_the_adjacency() {
+        let n = |v| NodeId::new(v).unwrap();
+        let segments = vec![RepairSegment::AdjSid(n(1), n(3)), RepairSegment::NodeSid(n(5))];
+        let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&[2], 2, segments);
+        assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap());
+        let r64 = route(&plan.dest_routes, "fd7e:7e80:4::", 64).unwrap();
+        assert_eq!(r64.encap, seg6("fd7e:7e80:5:4:d010::"));
+        assert_eq!(r64.oif_name.as_deref(), Some("veth-n3"));
+    }
+
+    #[test]
+    fn plr_step_b_held_steer_neighbor_leaves_the_48_to_the_converged_fallback() {
+        let n = |v| NodeId::new(v).unwrap();
+        let segments = vec![RepairSegment::NodeSid(n(5))];
+        let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&[2, 3], 3, segments);
+        // The converged table still points at held node 2, so the /48 is unreachable.
+        let r48 = route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap();
+        assert_eq!(r48.action, RouteActionV6::Unreachable);
+        assert_eq!(r48.encap, EncapSpecV6::None);
+        assert!(route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none());
+        // A repair that needs no carrier is a plain route, and is refused the same way.
+        let segments = vec![RepairSegment::NodeSid(n(4))];
+        let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&[2, 3], 3, segments);
+        let r48 = route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap();
+        assert_eq!(r48.action, RouteActionV6::Unreachable);
+    }
+
+    #[test]
+    fn plr_step_b_carrier_needs_a_first_segment_clear_of_holds() {
+        let n = |v| NodeId::new(v).unwrap();
+        // Node 4 is reached through held node 2; node 5 is itself held.
+        for (held, segment) in [
+            (vec![2], RepairSegment::AdjSid(n(4), n(5))),
+            (vec![2, 5], RepairSegment::NodeSid(n(5))),
+        ] {
+            let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&held, 3, vec![segment]);
+            assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap());
+            assert!(route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none(), "{held:?}");
+        }
+    }
+
+    fn assert_no_route_via_n2_or_n3(plan: &FlexDataplanePlan) {
+        for r in plan.plr_first_hop_routes.iter().chain(&plan.dest_routes) {
+            let oif = r.oif_name.as_deref();
+            assert!(
+                oif != Some("veth-n2") && oif != Some("veth-n3"),
+                "{}/{} goes via held {oif:?}",
+                r.dst,
+                r.prefix_len
+            );
+        }
+    }
+
+    fn assert_plain_48_via_adj(plan: &FlexDataplanePlan, dst: &str, oif: &str) {
+        let r = plan
+            .plr_first_hop_routes
+            .iter()
+            .chain(&plan.dest_routes)
+            .find(|r| r.dst == dst.parse::<Ipv6Addr>().unwrap() && r.prefix_len == 48)
+            .unwrap_or_else(|| panic!("no /48 to {dst}"));
+        assert_eq!((r.oif_name.as_deref(), &r.encap), (Some(oif), &EncapSpecV6::None));
+    }
+
+    #[test]
+    fn plr_second_hold_keeps_plain_repairs_off_the_held_neighbor() {
+        // Node 4's repair around 2 is direct-LFA via 3, and node 2's own repair starts at 3.
+        let mut t = Plr::new(
+            mk_fad(),
+            &[
+                (1, 2, 2_000),
+                (2, 4, 2_000),
+                (1, 3, 2_000),
+                (3, 4, 5_000),
+                (1, 5, 10_000),
+                (5, 4, 10_000),
+            ],
+        );
+        t.add_adj(5);
+        let plan = t.fail_2_then_3();
+        assert_no_route_via_n2_or_n3(&plan);
+        for dst in ["fd7e:7e80:2::", "fd7e:7e80:4::"] {
+            assert_plain_48_via_adj(&plan, dst, "veth-n5");
+            assert!(route(&plan.dest_routes, dst, 64).is_none(), "{dst}");
+        }
+    }
+
+    #[test]
+    fn plr_second_hold_withdraws_the_carrier_through_the_held_neighbor() {
+        let mut links = LAB_LINKS.to_vec();
+        links.extend([(1, 6, 100_000), (6, 4, 100_000)]);
+        let mut t = Plr::new(mk_fad(), &links);
+        t.add_adj(6);
+        let one = t.fail(2);
+        assert!(route(&one.dest_routes, "fd7e:7e80:4::", 64).is_some());
+        let n3 = NodeId::new(3).unwrap();
+        t.rt.on_neighbor_down(&t.cfg, n3, 3);
+        t.down.insert(n3);
+        let plan = t.plan(3);
+        assert_no_route_via_n2_or_n3(&plan);
+        assert_plain_48_via_adj(&plan, "fd7e:7e80:4::", "veth-n6");
+        assert!(route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none());
+    }
+
+    #[test]
+    fn plr_step_b_plain_48_keeps_the_per_peer_nexthop() {
+        let n = |v| NodeId::new(v).unwrap();
+        let mut t = Plr::new(mk_fad(), LAB_LINKS);
+        let adj = &mut t.cfg.probe.adjacencies[1];
+        adj.transport_mode = TransportMode::PerDirection;
+        adj.transports.push(veer_common::TransportConfig {
+            id: TransportId::new(2).unwrap(),
+            name: "v6".to_string(),
+            iface: "veth-n3-6".to_string(),
+            local_addr: "10.98.213.1".parse().unwrap(),
+            remote_addr: "10.98.213.3".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1400,
+            local_addr6: Some("fd7e:7e8f:3::1".parse().unwrap()),
+            remote_addr6: Some("fd7e:7e8f:3::3".parse().unwrap()),
+            underlay: veer_common::UnderlayFamily::Ipv6,
+            bias_ms: 0.0,
+            capacity_mbps: None,
+            wg_public_key: None,
+            peer_nat_role: None,
+        });
+        let plan = t.plan_with_step_b(&[2], 3, vec![RepairSegment::NodeSid(n(5))]);
+        let r48 = route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap();
+        assert_eq!(r48.nexthop_id, Some(peer_nexthop_id(201, n(3))));
+        assert_eq!((&r48.oif_name, r48.gateway), (&None, None));
+        assert_eq!(r48.encap, EncapSpecV6::None);
     }
 
     #[test]
