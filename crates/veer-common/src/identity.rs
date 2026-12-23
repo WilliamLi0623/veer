@@ -609,6 +609,27 @@ pub enum RegistryLookup<'a> {
 pub struct VerifiedRegistry {
     pub generation: u64,
     nodes: BTreeMap<NodeId, VerifiedNodeEntry>,
+    /// Local identity the cached `pair_mac_key` values were derived under.
+    local_id: Option<NodeId>,
+    local_ed25519_pk: [u8; 32],
+}
+
+impl VerifiedRegistry {
+    fn wipe_pair_keys(&mut self) {
+        for key in self.nodes.values_mut().filter_map(|e| e.pair_mac_key.as_mut()) {
+            for b in key {
+                // SAFETY: `b` points into a key owned by this registry.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for VerifiedRegistry {
+    fn drop(&mut self) {
+        self.wipe_pair_keys();
+    }
 }
 
 impl VerifiedRegistry {
@@ -618,17 +639,47 @@ impl VerifiedRegistry {
         my_id: NodeId,
         my_identity: &NodeIdentity,
     ) -> Result<Self, String> {
+        Self::build_reusing(reg, mesh_admin_pk, my_id, my_identity, None)
+    }
+
+    /// Like [`Self::build`], but copies pair keys from `prev` instead of re-running X25519 DH for
+    /// peers whose Ed25519 key is unchanged. Every input of
+    /// [`NodeIdentity::derive_pair_mac_key`] must match: local id, local key, peer id, peer key.
+    pub fn build_reusing(
+        reg: &MeshRegistry,
+        mesh_admin_pk: &[u8; 32],
+        my_id: NodeId,
+        my_identity: &NodeIdentity,
+        prev: Option<&VerifiedRegistry>,
+    ) -> Result<Self, String> {
         reg.verify_admin_sig(mesh_admin_pk)?;
-        let mut nodes = BTreeMap::new();
+        let local_ed25519_pk = my_identity.ed25519_pk();
+        let prev = prev.filter(|p| {
+            p.local_id == Some(my_id) && p.local_ed25519_pk == local_ed25519_pk
+        });
+        // Built in place so that keys are wiped on the error returns too.
+        let mut out = Self {
+            generation: reg.generation,
+            nodes: BTreeMap::new(),
+            local_id: Some(my_id),
+            local_ed25519_pk,
+        };
         for rec in &reg.nodes {
             let nid = NodeId::new(rec.node_id)?;
             let pk = parse_hex_32(&rec.ed25519_pk)?;
             let pair_mac_key = if nid == my_id || rec.revoked {
                 None
             } else {
-                Some(my_identity.derive_pair_mac_key(my_id, nid, &pk)?)
+                let cached = prev
+                    .and_then(|p| p.nodes.get(&nid))
+                    .filter(|e| e.ed25519_pk == pk)
+                    .and_then(|e| e.pair_mac_key);
+                Some(match cached {
+                    Some(key) => key,
+                    None => my_identity.derive_pair_mac_key(my_id, nid, &pk)?,
+                })
             };
-            nodes.insert(
+            out.nodes.insert(
                 nid,
                 VerifiedNodeEntry {
                     node_id: nid,
@@ -640,18 +691,15 @@ impl VerifiedRegistry {
             );
         }
         // Verify local node is present, non-revoked, and its pk matches local seed!
-        match nodes.get(&my_id) {
+        match out.nodes.get(&my_id) {
             None => return Err(format!("local node_id {my_id} missing from verified registry")),
             Some(e) if e.revoked => return Err(format!("local node_id {my_id} is revoked in registry")),
-            Some(e) if e.ed25519_pk != my_identity.ed25519_pk() => {
+            Some(e) if e.ed25519_pk != local_ed25519_pk => {
                 return Err(format!("local node_id {my_id} public key does not match registry"));
             }
             Some(_) => {}
         }
-        Ok(Self {
-            generation: reg.generation,
-            nodes,
-        })
+        Ok(out)
     }
 
     pub fn lookup(&self, node_id: NodeId) -> RegistryLookup<'_> {
@@ -1189,5 +1237,143 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["registry.generation".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SENTINEL: [u8; 32] = [0x5E; 32];
+
+    fn nid(n: u16) -> NodeId {
+        NodeId::new(n).unwrap()
+    }
+
+    fn ident(seed: u8) -> NodeIdentity {
+        NodeIdentity::from_seed([seed; 32]).unwrap()
+    }
+
+    fn admin_pk() -> [u8; 32] {
+        ident(0xAA).ed25519_pk()
+    }
+
+    /// `(node_id, key seed, revoked)` records signed by the test admin.
+    fn signed_reg(generation: u64, nodes: &[(u16, u8, bool)]) -> MeshRegistry {
+        let mut reg = MeshRegistry {
+            generation,
+            admin_sig: String::new(),
+            nodes: nodes
+                .iter()
+                .map(|&(node_id, seed, revoked)| RegistryNodeRecord {
+                    node_id,
+                    ed25519_pk: encode_hex(&ident(seed).ed25519_pk()),
+                    roles: vec!["old".to_string()],
+                    revoked,
+                })
+                .collect(),
+        };
+        reg.sign_with_admin([0xAA; 32]).unwrap();
+        reg
+    }
+
+    /// Node 1's view with every cached key replaced by a value no derivation yields.
+    fn poisoned(reg: &MeshRegistry) -> VerifiedRegistry {
+        let mut vr = VerifiedRegistry::build(reg, &admin_pk(), nid(1), &ident(1)).unwrap();
+        for e in vr.nodes.values_mut() {
+            if let Some(k) = e.pair_mac_key.as_mut() {
+                *k = SENTINEL;
+            }
+        }
+        vr
+    }
+
+    fn reuse(reg: &MeshRegistry, prev: &VerifiedRegistry) -> VerifiedRegistry {
+        VerifiedRegistry::build_reusing(reg, &admin_pk(), nid(1), &ident(1), Some(prev)).unwrap()
+    }
+
+    fn fresh_key(reg: &MeshRegistry, peer: u16) -> Option<[u8; 32]> {
+        VerifiedRegistry::build(reg, &admin_pk(), nid(1), &ident(1))
+            .unwrap()
+            .pair_mac_key(nid(peer))
+    }
+
+    #[test]
+    fn build_reusing_carries_cached_pair_key_for_unchanged_pk() {
+        let prev = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false)]));
+        let mut reg = signed_reg(2, &[(1, 1, false), (2, 2, false)]);
+        reg.nodes[1].roles = vec!["relay".to_string()];
+        reg.sign_with_admin([0xAA; 32]).unwrap();
+        let next = reuse(&reg, &prev);
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.pair_mac_key(nid(2)), Some(SENTINEL), "DH must be skipped");
+        assert!(next.has_role(nid(2), "relay") && !next.has_role(nid(2), "old"));
+        assert_eq!(next.pair_mac_key(nid(1)), None);
+    }
+
+    #[test]
+    fn build_reusing_recomputes_on_rotation_unrevoke_and_new_node() {
+        let prev = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, true)]));
+        let reg = signed_reg(2, &[(1, 1, false), (2, 22, false), (3, 3, false), (4, 4, false)]);
+        let next = reuse(&reg, &prev);
+        for peer in [2, 3, 4] {
+            assert_eq!(next.pair_mac_key(nid(peer)), fresh_key(&reg, peer), "peer {peer}");
+            assert!(next.pair_mac_key(nid(peer)).is_some_and(|k| k != SENTINEL));
+        }
+    }
+
+    #[test]
+    fn build_reusing_drops_key_on_revoke_or_removal_and_rederives_on_readd() {
+        let prev = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, false)]));
+        let cut = signed_reg(2, &[(1, 1, false), (2, 2, true)]);
+        let next = reuse(&cut, &prev);
+        for peer in [2, 3] {
+            assert_eq!(next.pair_mac_key(nid(peer)), None);
+        }
+        assert!(next.nodes[&nid(2)].pair_mac_key.is_none());
+        assert!(!next.nodes.contains_key(&nid(3)));
+
+        let back = signed_reg(3, &[(1, 1, false), (2, 2, false), (3, 3, false)]);
+        let readded = reuse(&back, &next);
+        for peer in [2, 3] {
+            assert_eq!(readded.pair_mac_key(nid(peer)), fresh_key(&back, peer));
+        }
+    }
+
+    #[test]
+    fn build_reusing_ignores_cache_from_other_local_identity() {
+        let reg = signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, false)]);
+
+        // Same registry, different local node_id.
+        let mut other_id =
+            VerifiedRegistry::build(&reg, &admin_pk(), nid(3), &ident(3)).unwrap();
+        other_id.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
+        assert_eq!(reuse(&reg, &other_id).pair_mac_key(nid(2)), fresh_key(&reg, 2));
+
+        // Different local node_id holding the same local key: only the id check rejects it.
+        let twin = signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 1, false)]);
+        let mut same_key =
+            VerifiedRegistry::build(&twin, &admin_pk(), nid(3), &ident(1)).unwrap();
+        same_key.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
+        assert_eq!(reuse(&twin, &same_key).pair_mac_key(nid(2)), fresh_key(&twin, 2));
+
+        // Same local node_id, different local secret.
+        let old_reg = signed_reg(1, &[(1, 11, false), (2, 2, false)]);
+        let mut other_key =
+            VerifiedRegistry::build(&old_reg, &admin_pk(), nid(1), &ident(11)).unwrap();
+        other_key.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
+        assert_eq!(reuse(&reg, &other_key).pair_mac_key(nid(2)), fresh_key(&reg, 2));
+    }
+
+    #[test]
+    fn verified_registry_wipes_cached_pair_keys() {
+        let mut vr = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false)]));
+        vr.wipe_pair_keys();
+        assert_eq!(vr.pair_mac_key(nid(2)), Some([0u8; 32]));
+    }
+
+    #[test]
+    fn build_reusing_still_rejects_bad_admin_sig() {
+        let mut reg = signed_reg(1, &[(1, 1, false), (2, 2, false)]);
+        let prev = poisoned(&reg);
+        reg.generation = 2;
+        let res =
+            VerifiedRegistry::build_reusing(&reg, &admin_pk(), nid(1), &ident(1), Some(&prev));
+        assert!(res.is_err_and(|e| e.contains("admin_sig")));
     }
 }

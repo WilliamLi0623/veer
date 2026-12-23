@@ -725,8 +725,8 @@ async fn handle_fast_delay_triggers(
                 reset_nodes: std::mem::take(pending_reset_nodes),
                 admin_down: hard_down,
                 silent_down: silent_down_peers.clone(),
-                observations: fobs,
-                indep_rtts: frtts,
+                observations: Arc::new(fobs),
+                indep_rtts: Arc::new(frtts),
                 transport_adjustments,
                 local_out_util: last_local_out_util.clone(),
                 policy_specs,
@@ -4053,6 +4053,9 @@ pub(crate) fn run_agent(
                             link_down: (e.flags & LSA_FLAG_LINK_DOWN) != 0,
                         });
                     }
+                    // Immutable from here on; the compute thread may share them.
+                    let mut observations = Arc::new(observations);
+                    let mut indep_rtts = Arc::new(indep_rtts);
 
                     if detect_clock_step_on_node(cfg.probe.node_id, &tick_deltas) {
                         if let Ok(new_ep) = generate_boot_epoch() {
@@ -4393,11 +4396,10 @@ pub(crate) fn run_agent(
                     );
 
                     if let Some(ref ctx_tx) = compute_tx_opt {
-                        let (obs_for_req, rtts_for_req) = if cfg.flex_algos.is_empty() {
-                            (std::mem::take(&mut observations), std::mem::take(&mut indep_rtts))
-                        } else {
-                            (observations.clone(), indep_rtts.clone())
-                        };
+                        // Flex-Algo planning reads both maps again later in this tick.
+                        let flex_reads = !cfg.flex_algos.is_empty();
+                        let obs_for_req = crate::compute::hand_off(&mut observations, flex_reads);
+                        let rtts_for_req = crate::compute::hand_off(&mut indep_rtts, flex_reads);
                         let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
                             Vec::new()
                         } else {
