@@ -212,6 +212,42 @@ if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd00:beef::2
   exit 1
 fi
 
+# SID-addressed traffic to node 4, behind the neighbor that will fail: policy-style packets (small and
+# full-size) and an L2-in-SRv6 frame (next header 143) into a real End.DX2 SID. The veth pair, address and
+# routes all live in the temporary netns, so the EXIT trap removes them.
+ip -n srv6-lab-fa4 -6 addr add fd00:beef::4/128 dev lo
+ip -n srv6-lab-fa1 -6 route add fd00:beef::4/128 encap seg6 mode encap.red segs fd7e:7e80:4:d010:: dev sr0 mtu 1524
+ip -n srv6-lab-fa4 link add dx0 type veth peer name dx1
+ip -n srv6-lab-fa4 link set dx0 up
+ip -n srv6-lab-fa4 link set dx1 up
+ip -n srv6-lab-fa4 -6 route add fd7e:7e80:4:f802::/64 table 1601 encap seg6local action End.DX2 oif dx0 dev sr0
+
+sid_ping() {
+  ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s "$1" -c 3 -i 0.2 -W 1 fd00:beef::4 >/dev/null
+}
+# Succeeds only if a frame with ethertype 0x88B5 leaves node 4's End.DX2 port.
+l2_probe() {
+  ip netns exec srv6-lab-fa4 python3 -c '
+import socket
+r = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x88B5))
+r.bind(("dx1", 0)); r.settimeout(2); r.recv(2048)
+' >/dev/null 2>&1 &
+  local rx=$!
+  sleep 0.5
+  ip netns exec srv6-lab-fa1 python3 -c '
+import socket, time
+s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 143)
+s.bind(("fd7e:7e80:1::1", 0))
+f = bytes.fromhex("ffffffffffff02000000000188b5") + b"v" * 46
+for _ in range(5):
+    s.sendto(f, ("fd7e:7e80:4:f802::", 0)); time.sleep(0.1)
+'
+  wait "$rx"
+}
+sid_ping 56 || { echo "FAIL: baseline small SID ping to node 4 (fd00:beef::4)" >&2; exit 1; }
+sid_ping 1412 || { echo "FAIL: baseline 1460 B SID ping to node 4 (fd00:beef::4)" >&2; exit 1; }
+l2_probe || { echo "FAIL: baseline L2 frame into End.DX2 on node 4" >&2; exit 1; }
+
 echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
 before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
 before_ttl="${before_ttl:-0}"
@@ -276,6 +312,50 @@ if [[ "$after_ttl" != "$before_ttl" ]]; then
   echo "FAIL: Icmp6InTimeExcds increased (${before_ttl} -> ${after_ttl})" >&2
   exit 1
 fi
+# SID-addressed traffic to node 4 must survive the hold too. The probes must cross an encapsulated Step B
+# repair, with fa3 (first hop) already converged.
+ready=0
+for _ in $(seq 1 15); do
+  if ip -n srv6-lab-fa1 -6 route show table 1601 | grep -E "^fd7e:7e80:4::/(48|64) .*encap seg6 mode encap.red" >/dev/null &&
+    ip -n srv6-lab-fa3 -6 route show table 1601 | grep "^fd7e:7e80:4::/48 .*dev fa3-5 " >/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$ready" -ne 1 ]]; then
+  echo "FAIL: no encapsulated repair for node 4, or fa3 not converged" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa3 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+noroutes() { ip netns exec srv6-lab-fa4 nstat -az Ip6InNoRoutes | awk '/Ip6InNoRoutes/{print $2}'; }
+before_nr="$(noroutes || true)"
+# Run all three probes before judging, so one failure does not hide the others.
+sid_fail=()
+sid_ping 56 || sid_fail+=("FAIL [TILFA-SID-1] small SID-addressed ping to fd00:beef::4 lost during PLR hold")
+sid_ping 1412 || sid_fail+=("FAIL [TILFA-SID-2] 1460 B SID-addressed ping to fd00:beef::4 lost during PLR hold")
+l2_probe || sid_fail+=("FAIL [TILFA-SID-3] L2 frame (next header 143) to End.DX2 fd7e:7e80:4:f802:: lost during PLR hold")
+# A probe that ran after the hold expired saw converged routes and proved nothing.
+sid_hold="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+if [[ "$sid_hold" != "True" ]]; then
+  sid_fail+=("FAIL [TILFA-SID-HOLD] PLR hold ended before the SID probes finished; passing probes proved nothing, and failures may be late")
+fi
+if [[ "${#sid_fail[@]}" -ne 0 ]]; then
+  printf '%s\n' "${sid_fail[@]}" >&2
+  echo "diag: fa4 Ip6InNoRoutes ${before_nr} -> $(noroutes || true)" >&2
+  echo "diag: PLR fa1 table 1601 routes for node 4:" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 | grep -E "^fd7e:7e80:4::/(48|64) " >&2 || true
+  echo "diag: egress fa4 table 1601:" >&2
+  ip -n srv6-lab-fa4 -6 route show table 1601 >&2 || true
+  echo "diag: PLR fa1 and egress fa4 IPv6 drop counters:" >&2
+  for ns in srv6-lab-fa1 srv6-lab-fa4; do
+    echo "${ns}:" >&2
+    ip netns exec "$ns" nstat -az Ip6InNoRoutes Ip6OutNoRoutes Ip6FragFails Ip6InTooBigErrors >&2 || true
+  done
+  exit 1
+fi
+echo "PASS: SID-addressed pings and the End.DX2 L2 frame to node 4 delivered during PLR hold"
 # SID-addressed traffic follows the plain /48, so it may loop until fa3 converges (not yet TI-LFA
 # encapsulated). Checked after the TimeExceeded delta, once fa3 has moved node 2 off fa1.
 for _ in $(seq 1 15); do
