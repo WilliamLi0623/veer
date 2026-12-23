@@ -42,6 +42,8 @@
    ```
    任意の WAN 優先制御：`./scripts/chaos/apply-qos-prio.sh <role> apply`。
 
+**`v0.7.0` へのダウングレード：**設定に `wg_endpoint_write_enabled` または `wg_psk_write_enabled` がある場合、キーを削除するだけでは不十分で、書き込み権限が広がることがあります。先に[ダウングレード手順（英語）](../../runbook.md#downgrading-from-v080-to-v070)に従ってください。
+
 ## 3. ヘルスチェック
 
 ```bash
@@ -61,13 +63,13 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 | アラート | 発火条件 | 対応手順 |
 | :--- | :--- | :--- |
-| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` が `2m` 継続 | 全 PoP の `chronyc tracking`、`te_node_clock_potential_ms`、`/v1/graph.json` の閉路誤差を確認します。現行経路が健全な間、エージェントは fail-static を維持します。 |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` または `degraded == 1` が `1m` 継続 | `journalctl -u veerd -n 50`、`te_dataplane_verify_errors_total`、`ip -n srv6-lab -br link` を確認します。`verify_errors` が増加する場合は `veerd.prev` への切り戻しまたは `--rollback` を実行します。 |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` が `5m` 継続 | `te_event_ship_drops_total`、ポリシー数、`oif_stats` エントリ数（`bpftool map show`）を確認します。`veerd` は安全に再起動でき、投入済みの `proto 199` ルートは維持されます。 |
+| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` が `0m` 継続 | 全 PoP の `chronyc tracking`、`te_node_clock_potential_ms`、`/v1/graph.json` の閉路誤差を確認します。現行経路が健全な間、エージェントは fail-static を維持します。 |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` または `up{job="veer"} == 0` が `1m` 継続 | `journalctl -u veerd -n 50`、`te_dataplane_verify_errors_total`、`ip -n srv6-lab -br link` を確認します。`verify_errors` が増加する場合は `veerd.prev` への切り戻しまたは `--rollback` を実行します。`degraded == 1` は通知されないため、ダッシュボードで確認してください。 |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` または `changes(te_start_time_seconds[1h]) > 0` が `2m` 継続 | `te_event_ship_drops_total`、ポリシー数、cgroup の `memory.peak`/`oom_kill`、`oif_stats` エントリ数（`bpftool map show`）を確認します。`veerd` を再起動しても投入済みの `proto 199` ルートは維持されます。`te_sbfd_primary_failed == 1` の場合は、再起動の前に第 8 節の S-BFD の既知の問題を確認してください。 |
 
 ## 5. アトミックロールバック
 
-ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。
+ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
 
 ```bash
 # 1) エージェント停止
@@ -117,3 +119,4 @@ veerctl ebpf stats --prom
 - **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。
 - **クライアント netns からの `DF=1` TCP が停滞**：クライアントのデフォルトルート MTU が SRv6-uSID-over-WG 内側 MTU（`1380`）に制限されていることを確認してください。
 - **境界付き書き込み API 有効時に起動拒否**：`agent_write_enabled = true` の場合、`metrics_bind` がループバックアドレスであり、`api_write_token` が 32 バイト以上であることを確認してください。
+- **既知の問題：Color 30 のトラフィックが不通の経路に残る（`v0.7.0` にも存在）**：S-BFD はどの経路が故障したかを記憶しません。CSPF が経路の順位を入れ替えると故障経路が再投入されることがあり、投入時点ですでに不通の経路（`veerd` 再起動後を含む）は切り替わりません。S-BFD は主経路から 3 回以上の応答を受けた後にのみ不通と判定するためです。経路が復旧するかトポロジから外れるまでブラックホールが続くことがあります。同一ポリシーで `te_sbfd_primary_up == 0`、`te_sbfd_backup_up == 1`、`te_policy_using_backup == 0` が 30 s を超えて続く場合にアラートし、有効なホップを確認してください（`GET /v1/paths`。ヒステリシスが第三の正常な経路を保持している場合も一致します）。緩和策：障害が直るまで、どちらかの端でアンダーレイリンクを down にします（`ip -n <netns> link set dev <iface> down`）。`te_sbfd_primary_failed == 1` の間は、`veerd` の再起動やアップグレードの前にこれを実施してください。再起動だけでは解決しません。長距離やジッタの大きいリンクでは `fast_probe_timeout_ms` を大きくすると、この状態になる頻度が下がります。

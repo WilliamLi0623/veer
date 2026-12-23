@@ -42,6 +42,8 @@
    ```
    可选 WAN 优先级队列：`./scripts/chaos/apply-qos-prio.sh <role> apply`。
 
+**降级到 `v0.7.0`：**若配置中设置了 `wg_endpoint_write_enabled` 或 `wg_psk_write_enabled`，仅删除这两个键并不够，还可能扩大写权限。请先按[降级步骤（英文）](../../runbook.md#downgrading-from-v080-to-v070)操作。
+
 ## 3. 健康检查
 
 ```bash
@@ -61,13 +63,13 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 | 告警名称 | 触发条件 | 处置步骤 |
 | :--- | :--- | :--- |
-| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` 持续 `2m` | 检查各节点 `chronyc tracking`、查看 `te_node_clock_potential_ms` 与 `/v1/graph.json` 闭环误差。只要活跃路径健康，agent 会保持 fail-static。 |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` 或 `degraded == 1` 持续 `1m` | 检查 `journalctl -u veerd -n 50`、`te_dataplane_verify_errors_total` 与 `ip -n srv6-lab -br link`。若 `verify_errors` 上升，回退 `veerd.prev` 或执行 `--rollback`。 |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` 持续 `5m` | 检查 `te_event_ship_drops_total`、策略数量及 `oif_stats` 条目数（`bpftool map show`）。可安全重启 `veerd`，已下发的 `proto 199` 转发路由在重启期间持续生效。 |
+| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` 持续 `0m` | 检查各节点 `chronyc tracking`、查看 `te_node_clock_potential_ms` 与 `/v1/graph.json` 闭环误差。只要活跃路径健康，agent 会保持 fail-static。 |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` 或 `up{job="veer"} == 0` 持续 `1m` | 检查 `journalctl -u veerd -n 50`、`te_dataplane_verify_errors_total` 与 `ip -n srv6-lab -br link`。若 `verify_errors` 上升，回退 `veerd.prev` 或执行 `--rollback`。`degraded == 1` 不告警，请在看板上关注。 |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` 或 `changes(te_start_time_seconds[1h]) > 0` 持续 `2m` | 检查 `te_event_ship_drops_total`、策略数量、cgroup `memory.peak`/`oom_kill` 及 `oif_stats` 条目数（`bpftool map show`）。重启 `veerd` 时已下发的 `proto 199` 路由会保留；若 `te_sbfd_primary_failed == 1`，重启前请先阅读第 8 节的 S-BFD 已知问题。 |
 
 ## 5. 原子回滚
 
-回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。
+回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
 
 ```bash
 # 1) 停止守护进程
@@ -117,3 +119,4 @@ veerctl ebpf stats --prom
 - **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。
 - **客户端 netns 内 `DF=1` TCP 卡死**：确认客户端默认路由 MTU 已限制为 SRv6-uSID-over-WG 内层 MTU（`1380`）。
 - **启用有界写 API 后拒绝启动**：当 `agent_write_enabled = true` 时，确认 `metrics_bind` 为回环地址且 `api_write_token` 长度至少 `32` 字节。
+- **已知问题：Color 30 流量停留在已失效路径上（`v0.7.0` 同样存在）**：S-BFD 不记录是哪条路径发生了故障。CSPF 重新排序后，故障路径可能被重新安装；安装时就已失效的路径（包括 `veerd` 重启之后）不会触发切换，因为 S-BFD 只有在主路径至少回复过 3 次后才会判定其失效。流量可能持续黑洞，直到该路径恢复或从拓扑中移除。当同一策略同时出现 `te_sbfd_primary_up == 0`、`te_sbfd_backup_up == 1` 与 `te_policy_using_backup == 0` 超过 30 s 时告警，并确认当前生效的跳点（`GET /v1/paths`；迟滞保持第三条健康路径时也会匹配）。缓解措施：在任一端将故障的 underlay 链路置为 down（`ip -n <netns> link set dev <iface> down`），直到故障修复。当 `te_sbfd_primary_failed == 1` 时，请在重启或升级 `veerd` 之前执行；仅重启不能解决问题。在长距离或抖动大的链路上，调高 `fast_probe_timeout_ms` 可减少进入该状态的次数。

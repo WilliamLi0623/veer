@@ -261,6 +261,10 @@ pub fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
     if s.len() != 64 {
         return Err(format!("expected 64 hex chars (32 bytes), got {}", s.len()));
     }
+    // The byte-pair slices below need every byte to be a char boundary.
+    if !s.is_ascii() {
+        return Err("non-ASCII byte in hex string".to_string());
+    }
     let mut out = [0u8; 32];
     for i in 0..32 {
         out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
@@ -274,6 +278,10 @@ pub fn parse_hex_64(raw: &str) -> Result<[u8; 64], String> {
     let s = raw.trim();
     if s.len() != 128 {
         return Err(format!("expected 128 hex chars (64 bytes), got {}", s.len()));
+    }
+    // The byte-pair slices below need every byte to be a char boundary.
+    if !s.is_ascii() {
+        return Err("non-ASCII byte in hex string".to_string());
     }
     let mut out = [0u8; 64];
     for i in 0..64 {
@@ -1381,5 +1389,31 @@ mod tests {
         let res =
             VerifiedRegistry::build_reusing(&reg, &admin_pk(), nid(1), &ident(1), Some(&prev));
         assert!(res.is_err_and(|e| e.contains("admin_sig")));
+    }
+
+    #[test]
+    fn non_ascii_hex_of_the_right_length_is_an_error_not_a_panic() {
+        // Two-byte 'e-acute' at an odd offset: a byte-pair slice would split it.
+        let h32 = format!("0\u{e9}{}", "0".repeat(61));
+        let h64 = format!("0\u{e9}{}", "0".repeat(125));
+        assert_eq!((h32.len(), h64.len()), (64, 128));
+        assert!(parse_hex_32(&h32).is_err());
+        assert!(parse_hex_64(&h64).is_err());
+
+        // Both are read from a registry whose signature is not yet verified.
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: h64,
+            nodes: Vec::new(),
+        };
+        assert!(reg.verify_admin_sig(&[0u8; 32]).unwrap_err().contains("admin_sig"));
+        reg.admin_sig = "00".repeat(64);
+        reg.nodes.push(RegistryNodeRecord {
+            node_id: 1,
+            ed25519_pk: h32,
+            roles: Vec::new(),
+            revoked: false,
+        });
+        assert!(reg.verify_admin_sig(&[0u8; 32]).unwrap_err().contains("ed25519_pk"));
     }
 }

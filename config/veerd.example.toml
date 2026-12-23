@@ -60,7 +60,7 @@ probe_port = 52010
 probe_bind = "0.0.0.0"
 metrics_bind = "<NODE_MGMT_IP>:9186"
 psk_hex = "<64_HEX_CHAR_PSK>"
-# max_nodes = 64                  # optional 2..=1024 (> 256 requires [identity] mode != "off"; unset => 256 origins, 8192 edge keys)
+# max_nodes = 64                  # optional 2..=256 (unset => 256 origins, 8192 edge keys); larger values add no LSA capacity
 # flood_evict_after_s = 3600      # dead highest_seen silence eviction window (0 = legacy never evict)
 # probe_dscp = 48                 # control-plane UDP DSCP (0..=63, default 48 = CS6 + SO_PRIORITY=6; 0 disables)
 # adaptive_active_max_k = 0       # optional H17 step cap (0..=3, default 0) for quiet non-S-BFD active policy first hops (1 = 200 ms)

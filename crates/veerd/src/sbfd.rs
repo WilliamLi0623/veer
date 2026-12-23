@@ -358,6 +358,13 @@ impl SbfdSessionState {
         self.bk_down_rx_mark = None;
     }
 
+    /// Keeps a verdict that cannot be acted on yet: restarts the late-arm window and gives back its
+    /// one re-open, so backup outages during the hold cannot use it up.
+    pub fn hold_verdict(&mut self, now_ns: u64) {
+        self.pri_dead_since_ns = Some(now_ns);
+        self.late_reopen_used = false;
+    }
+
     /// Clears stale timestamps and sets a monotonic sequence floor `prev_sent_seq` so in-flight
     /// probes from the old backup path cannot falsely arm the new path or trigger false replays.
     pub fn on_backup_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {

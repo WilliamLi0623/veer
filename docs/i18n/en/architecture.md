@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Data["Linux Kernel Data Plane (netns: srv6-lab, proto 199)"]
         E["TCX eBPF Ingress Classifier<br/>flow -> dscp -> lpm_v4 -> default"]
-        B1["srv6-usid (default)<br/>NEXT-C-SID + encap.red (40 B)"]
+        B1["srv6-usid (default)<br/>NEXT-C-SID + encap.red (40 / 64 B)"]
         B2["srv6-full<br/>128-bit SID + SRH"]
         B3["sr-mpls<br/>MPLS over GRE"]
         E --> B1
@@ -81,7 +81,7 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 
 | Backend ID | Encoding | Overhead | Notes |
 | :--- | :--- | :--- | :--- |
-| `srv6-usid` *(default)* | SRv6 NEXT-C-SID + `encap.red` single carrier | Fixed `40 B` (no SRH) | `lblen 32 nflen 16` gives 6 slots (max 5 node hops + 1 function slot `0xD000..0xFFFF`). Best cloud/DRG compatibility. |
+| `srv6-usid` *(default)* | SRv6 NEXT-C-SID + `encap.red`, one or two containers | `40 B` (no SRH) up to 5 node hops; `64 B` (reduced SRH) for 6 to 11 | `lblen 32 nflen 16` gives 6 slots per container; one container holds 5 node hops + 1 function slot `0xD000..0xFFFF`. Two containers (`usid_max_containers = 2`, the default) are used only when every live node runs `veer/v3` on Linux `6.12` LTS or `7.0`; otherwise paths stop at 5 hops. Best cloud/DRG compatibility. |
 | `srv6-full` | Full 128-bit SID + SRH (RFC 8754 / 8986) | `40 B + 8 B + 16 B * N` | Supports `service_chain_sids` (up to 4 extra SIDs) with automatic MTU recomputation. |
 | `sr-mpls` | SR-MPLS over GRE (`mpls_router` / `mpls_iptunnel`) | Label stack + GRE | Uses explicit `mpls_neighbors`, `mpls_adj_labels`, and `mpls_node_labels` with label range checks (`16..=1048575`). |
 

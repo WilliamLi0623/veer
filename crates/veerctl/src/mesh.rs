@@ -10,7 +10,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use veer_common::identity::{IdentityMode, RegistryNodeRecord, WireEpochMode};
-use veer_common::scale::{assess as scale_assess, ScaleSeverity};
+use veer_common::scale::{assess as scale_assess, ScaleSeverity, DEFAULT_MAX_LSA_ORIGINS};
 use veer_common::sid_space;
 use veer_common::{encode_hex, parse_hex_32, AgentConfig, MeshRegistry, NodeId, NodeIdentity};
 
@@ -227,20 +227,36 @@ fn is_safe_toml_value(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']'))
 }
 
+/// The `usid_max_containers` that `render` writes; `None` leaves the daemon default. `legacy-v2`
+/// is a wire-epoch role, not a capability statement, so it never decides this.
+fn declared_usid_max_containers(mesh: &MeshSpec, node: &MeshNodeSpec) -> Option<u8> {
+    let single = node
+        .roles
+        .iter()
+        .any(|r| r == "v0.6" || r == "single-container");
+    node.usid_max_containers
+        .or(single.then_some(1))
+        .or(mesh.usid_max_containers)
+}
+
 fn render_node_toml_fragment(mesh: &MeshSpec, node: &MeshNodeSpec, psk_placeholder: &str) -> String {
     let mut s = format!(
-        "execution_mode = \"observe\"\ndefault_backend = \"srv6-usid\"\nroute_proto = {}\nvrf_name = \"vrf-c10\"\nsr_dev = \"sr0\"\nusid_prefix = \"{}\"\nfull_prefix = \"{}\"\nservice_func = {}\n\n[probe]\nnode_id = {}\nnode_name = \"{}\"\nnetns = \"{}\"\nprobe_port = {}\nprobe_bind = \"0.0.0.0\"\nmetrics_bind = \"{}\"\npsk_hex = \"{}\"\nmax_nodes = {}\n\n[identity]\nmode = \"{}\"\nnode_key_path = \"/etc/veer/node.key\"\nregistry_path = \"/etc/veer/registry.toml\"\nmesh_admin_pk = \"{}\"\nwire_epoch = \"{}\"\n",
+        "execution_mode = \"observe\"\ndefault_backend = \"srv6-usid\"\nroute_proto = {}\nvrf_name = \"vrf-c10\"\nsr_dev = \"sr0\"\nusid_prefix = \"{}\"\nfull_prefix = \"{}\"\nservice_func = {}\n{}\n[probe]\nnode_id = {}\nnode_name = \"{}\"\nnetns = \"{}\"\nprobe_port = {}\nprobe_bind = \"0.0.0.0\"\nmetrics_bind = \"{}\"\npsk_hex = \"{}\"\nmax_nodes = {}\n\n[identity]\nmode = \"{}\"\nnode_key_path = \"/etc/veer/node.key\"\nregistry_path = \"/etc/veer/registry.toml\"\nmesh_admin_pk = \"{}\"\nwire_epoch = \"{}\"\n",
         mesh.route_proto,
         mesh.usid_prefix,
         mesh.full_prefix,
         mesh.service_func,
+        declared_usid_max_containers(mesh, node)
+            .map(|c| format!("usid_max_containers = {c}\n"))
+            .unwrap_or_default(),
         node.node_id,
         node.node_name,
         mesh.netns,
         mesh.probe_port,
         node.metrics_bind,
         psk_placeholder,
-        mesh.nodes.len().clamp(2, 1024),
+        // Total, not active, count: links to revoked peers are still rendered as adjacencies.
+        mesh.nodes.len().clamp(2, DEFAULT_MAX_LSA_ORIGINS),
         match mesh.identity_mode {
             IdentityMode::Off => "off",
             IdentityMode::Observe => "observe",
@@ -334,6 +350,19 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         );
     }
 
+    // `render` writes these into node configs, so each must be one `veerd` accepts.
+    if let Some(bad) = std::iter::once(mesh.usid_max_containers)
+        .chain(mesh.nodes.iter().map(|n| n.usid_max_containers))
+        .flatten()
+        .find(|c| !(1..=2).contains(c))
+    {
+        push(
+            "usid_max_containers",
+            "fail",
+            format!("usid_max_containers {bad} out of range 1..=2"),
+        );
+    }
+
     // 3. NodeId uniqueness, zones (F1/A1), and key uniqueness
     let mut seen_ids = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
@@ -380,17 +409,14 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
             );
             node_ok = false;
         }
-        if mesh.nodes.len() > 256 && n.node_id <= 3 && !n.roles.iter().any(|r| r == "core" || r == "pop" || r == "abr") {
-            push(
-                "node_zone",
-                "warn",
-                format!("node {} in reserved core/PoP/ABR zone 0..=3 without core/pop/abr role", n.node_id),
-            );
-        }
     }
-    if mesh.nodes.len() > 256 && mesh.identity_mode == IdentityMode::Off {
-        push("regime_a_v3", "fail", "mesh > 256 nodes requires identity_mode != off".into());
-        node_ok = false;
+    let active = mesh.nodes.iter().filter(|n| !n.revoked).count();
+    if active > DEFAULT_MAX_LSA_ORIGINS {
+        push(
+            "mesh_size",
+            "fail",
+            format!("mesh has {active} active nodes; veerd supports at most {DEFAULT_MAX_LSA_ORIGINS}"),
+        );
     }
     if node_ok && !mesh.nodes.is_empty() {
         push(
@@ -595,16 +621,11 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
         if active.is_empty() {
             return false;
         }
-        let mesh_default = m.usid_max_containers.unwrap_or(2);
         active.iter().all(|n| {
-            let is_legacy = n
-                .roles
-                .iter()
-                .any(|r| r == "legacy-v2" || r == "v0.6" || r == "single-container");
-            let eff = n
-                .usid_max_containers
-                .unwrap_or(if is_legacy { 1 } else { mesh_default });
-            eff >= 2
+            // Without a node value, a `legacy-v2` node is predicted as still too old for c=2.
+            let assumed_old =
+                n.usid_max_containers.is_none() && n.roles.iter().any(|r| r == "legacy-v2");
+            !assumed_old && declared_usid_max_containers(m, n).unwrap_or(2) >= 2
         })
     };
     let old_c2 = mesh_supports_c2(old);
@@ -1171,5 +1192,131 @@ mod tests {
             assert!(!txt.contains("PRIVATE KEY"), "private key marker leaked into {}", p.display());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chain of `total` nodes, the last `revoked` of them revoked.
+    fn mk_chain_mesh(admin_pk: &str, total: u16, revoked: u16) -> MeshSpec {
+        let mut mesh = mk_sample_mesh(admin_pk, "", "");
+        mesh.nodes = (1..=total)
+            .map(|i| {
+                let mut seed = [7u8; 32];
+                seed[..2].copy_from_slice(&i.to_be_bytes());
+                MeshNodeSpec {
+                    node_id: i,
+                    node_name: format!("n{i}"),
+                    ed25519_pk: encode_hex(&NodeIdentity::from_seed(seed).unwrap().ed25519_pk()),
+                    metrics_bind: "127.0.0.1:19186".into(),
+                    roles: vec!["node".into()],
+                    usid_max_containers: None,
+                    revoked: i > total - revoked,
+                }
+            })
+            .collect();
+        mesh.links = (1..total)
+            .map(|i| {
+                let [hi, lo] = i.to_be_bytes();
+                MeshLinkSpec {
+                    a: i,
+                    b: i + 1,
+                    iface_a: format!("wg-n{}", i + 1),
+                    iface_b: format!("wg-p{i}"),
+                    addr_a: Ipv4Addr::new(10, hi, lo, 1),
+                    addr_b: Ipv4Addr::new(10, hi, lo, 2),
+                    mtu: 1420,
+                    capacity_mbps: 1000.0,
+                    transports: 1,
+                }
+            })
+            .collect();
+        mesh
+    }
+
+    #[test]
+    fn mesh_over_256_active_nodes_fails_once_and_revoked_nodes_do_not_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "veer-mesh-size-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        if is_inside_git_repo(&dir) {
+            return;
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let admin_key = dir.join("admin.key");
+        let (admin_pk, _) = generate_node_key(&admin_key).unwrap();
+
+        let over = mk_chain_mesh(&admin_pk, 257, 0);
+        let rep = validate_mesh(&over, None);
+        let fails: Vec<_> = rep.findings.iter().filter(|f| f.severity == "fail").collect();
+        assert_eq!(fails.len(), 1, "{fails:?}");
+        assert_eq!(fails[0].id, "mesh_size");
+        assert!(render_mesh(&over, &admin_key, &dir.join("over")).is_err());
+
+        let at_cap = mk_chain_mesh(&admin_pk, 261, 5);
+        let rep = validate_mesh(&at_cap, None);
+        assert_eq!(rep.fail, 0, "{:?}", rep.findings.iter().find(|f| f.severity == "fail"));
+        let out = dir.join("rendered");
+        render_mesh(&at_cap, &admin_key, &out).unwrap();
+        let cfg = std::fs::read_to_string(out.join("n1.veerd.toml")).unwrap();
+        assert!(cfg.contains("\nmax_nodes = 256\n"), "{cfg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_writes_the_declared_usid_max_containers() {
+        let pk = |seed: u8| encode_hex(&NodeIdentity::from_seed([seed; 32]).unwrap().ed25519_pk());
+        let mut mesh = mk_sample_mesh(&pk(1), &pk(2), &pk(3));
+        // What `veerd` reads back from each rendered fragment; `None` when the key is absent.
+        let rendered = |mesh: &MeshSpec| -> Vec<Option<u8>> {
+            mesh.nodes
+                .iter()
+                .map(|n| {
+                    let toml = render_node_toml_fragment(mesh, n, &"0a".repeat(32));
+                    let cfg = AgentConfig::from_toml_str(&toml).unwrap();
+                    toml.contains("\nusid_max_containers = ")
+                        .then_some(cfg.usid_max_containers)
+                })
+                .collect()
+        };
+        assert_eq!(rendered(&mesh), [None, None]);
+        mesh.usid_max_containers = Some(1);
+        assert_eq!(rendered(&mesh), [Some(1), Some(1)]);
+        mesh.nodes[1].usid_max_containers = Some(2);
+        assert_eq!(rendered(&mesh), [Some(1), Some(2)]);
+
+        // A capability role declares the node single-container.
+        mesh.usid_max_containers = Some(2);
+        mesh.nodes[0].roles = vec!["v0.6".into()];
+        mesh.nodes[1].usid_max_containers = None;
+        assert_eq!(rendered(&mesh), [Some(1), Some(2)]);
+
+        // `legacy-v2` is a wire-epoch role that can outlive the node's upgrade. Writing 1 for it
+        // would hold the whole mesh at c=1, so only `plan` assumes the node is still old.
+        mesh.nodes[0].roles = vec!["legacy-v2".into()];
+        assert_eq!(rendered(&mesh), [Some(2), Some(2)]);
+        mesh.usid_max_containers = None;
+        assert_eq!(rendered(&mesh), [None, None]);
+        let mut next = mesh.clone();
+        next.generation += 1;
+        let plan = plan_mesh_change(&mesh, &next).unwrap();
+        assert_eq!(plan.predicted_mc_transition, "steady c=1 (max_hops=5)");
+        next.nodes[0].usid_max_containers = Some(2);
+        let plan = plan_mesh_change(&mesh, &next).unwrap();
+        assert!(plan.predicted_mc_transition.starts_with("c=1 -> c=2"));
+
+        for (mesh_wide, per_node) in [(Some(3), None), (None, Some(0))] {
+            let mut bad = mk_sample_mesh(&pk(1), &pk(2), &pk(3));
+            bad.usid_max_containers = mesh_wide;
+            bad.nodes[1].usid_max_containers = per_node;
+            let rep = validate_mesh(&bad, None);
+            assert!(
+                rep.findings.iter().any(|f| f.id == "usid_max_containers" && f.severity == "fail"),
+                "{mesh_wide:?}/{per_node:?}: {:?}",
+                rep.findings
+            );
+        }
     }
 }

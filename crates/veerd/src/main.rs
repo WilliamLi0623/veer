@@ -625,4 +625,34 @@ adjacencies = []
         assert!(rep_bad.error.is_some());
         let _ = std::fs::remove_file(&p_bad);
     }
+
+    #[test]
+    fn check_config_stays_ok_but_warns_above_the_lsa_origin_cap() {
+        let path = std::env::temp_dir().join(format!("veer-chk-l3-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"
+[identity]
+mode = "enforce"
+node_key_path = "/etc/veer/node.key"
+registry_path = "/etc/veer/registry.toml"
+mesh_admin_pk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+wire_epoch = "auto"
+
+[probe]
+node_id = 10
+node_name = "n10"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+max_nodes = 300
+adjacencies = []
+"#,
+        )
+        .unwrap();
+        let rep = check_config_report(&path, false, None);
+        let _ = std::fs::remove_file(&path);
+        assert!(rep.ok, "a config that loads today must keep loading: {:?}", rep.error);
+        assert!(rep.warnings.iter().any(|w| w.starts_with("[L3]")), "{:?}", rep.warnings);
+    }
 }

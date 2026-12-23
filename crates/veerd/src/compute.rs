@@ -71,6 +71,8 @@ pub(crate) struct SbfdSessionPlan {
     pub(crate) pri_path_gen: u64,
     pub(crate) bk_path_gen: u64,
     pub(crate) nf_frozen: bool,
+    /// A probe table is being repaired, so a failover verdict is held rather than acted on.
+    pub(crate) probe_dirty: bool,
     pub(crate) failover_targets: Vec<SbfdPolicyBackupPlan>,
 }
 

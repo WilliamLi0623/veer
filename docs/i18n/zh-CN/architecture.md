@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Data["Linux 内核数据面 (netns: srv6-lab, proto 199)"]
         E["TCX eBPF 入向分类器<br/>flow -> dscp -> lpm_v4 -> default"]
-        B1["srv6-usid (默认)<br/>NEXT-C-SID + encap.red (40 B)"]
+        B1["srv6-usid (默认)<br/>NEXT-C-SID + encap.red (40 / 64 B)"]
         B2["srv6-full<br/>128-bit SID + SRH"]
         B3["sr-mpls<br/>MPLS over GRE"]
         E --> B1
@@ -81,7 +81,7 @@ flowchart LR
 
 | 后端 ID | 封装编码 | 额外开销 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `srv6-usid` *（默认）* | SRv6 NEXT-C-SID + `encap.red` 单载体 | 固定 `40 B`（无 SRH） | `lblen 32 nflen 16` 共 6 槽位（最多 5 个节点跳 + 1 个功能号 `0xD000..0xFFFF`），云/DRG 兼容性最佳。 |
+| `srv6-usid` *（默认）* | SRv6 NEXT-C-SID + `encap.red`，单或双容器 | 5 个节点跳以内 `40 B`（无 SRH）；6–11 跳 `64 B`（精简 SRH） | `lblen 32 nflen 16` 每容器 6 槽位；单容器容纳 5 个节点跳 + 1 个功能号 `0xD000..0xFFFF`。仅当所有存活节点都以 `veer/v3` 运行在 Linux `6.12` LTS 或 `7.0` 上且 `usid_max_containers = 2`（默认）时使用双容器，否则最多 5 跳。云/DRG 兼容性最佳。 |
 | `srv6-full` | 完整 128-bit SID + SRH（RFC 8754 / 8986） | `40 B + 8 B + 16 B × N` | 支持 `service_chain_sids`（最多 4 个额外 SID）并自动重算 MTU。 |
 | `sr-mpls` | SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`） | 标签栈 + GRE | 显式配置 `mpls_neighbors`、`mpls_adj_labels` 与 `mpls_node_labels`（标签范围 `16..=1048575`）。 |
 

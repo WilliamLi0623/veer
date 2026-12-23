@@ -41,6 +41,7 @@ pub struct ProbeConfig {
     #[serde(default)]
     pub allow_wildcard_metrics_bind: bool,
     /// Optional expected cluster size upper bound (2..=256) used to derive flood DB caps.
+    /// Values up to 1024 still load but add no `LsaDb` capacity.
     /// Unset defaults to 256 origins (with v0.5 default caps >= v0.4.1).
     #[serde(default)]
     pub max_nodes: Option<u16>,

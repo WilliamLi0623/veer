@@ -51,7 +51,8 @@ jobs:
           if [[ "$have_diff" -eq 1 ]]; then
             echo "Changed files:"
             echo "$changed"
-            if echo "$changed" | grep -qE '^(crates/|tools/|config/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$)'; then
+            # kernel-t1 is the only job that runs test-v3-epoch-netns.sh, so the script opens this gate.
+            if echo "$changed" | grep -qE '^(crates/|tools/|config/|Cargo\.|\.cargo/|\.github/workflows/ci\.yml$|scripts/test-v3-epoch-netns\.sh$)'; then
               echo "rust=true" >> "$GITHUB_OUTPUT"
             else
               echo "rust=false" >> "$GITHUB_OUTPUT"

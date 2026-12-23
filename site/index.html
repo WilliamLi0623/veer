@@ -202,7 +202,7 @@
             <li><code>0000</code><span>unused</span></li>
             <li><code>0000</code><span>unused</span></li>
           </ol>
-          <p class="fig-note" data-i18n="car.note"><code>lblen 32 / nflen 16</code> leaves 6 slots: up to 5 node hops plus 1 function slot (<code>0xD000–0xFFFF</code>). Fixed <span class="num">40&nbsp;B</span> overhead, no SRH. <code>d010</code> is the documented Color&nbsp;10 function; the IDs shown for Colors 20 and 30 are illustrative.</p>
+          <p class="fig-note" data-i18n="car.note"><code>lblen 32 / nflen 16</code> leaves 6 slots per carrier: up to 5 node hops plus 1 function slot (<code>0xD000–0xFFFF</code>), with <span class="num">40&nbsp;B</span> overhead and no SRH. On meshes that qualify, paths of 6 to 11 hops use two carriers plus a reduced SRH (<span class="num">64&nbsp;B</span>). <code>d010</code> is the documented Color&nbsp;10 function; the IDs shown for Colors 20 and 30 are illustrative.</p>
         </div>
       </div>
     </div>
@@ -246,7 +246,7 @@
           <h3 data-i18n="why.4.title">Hostile cloud fabrics, flapping, and shared-host blast radius</h3>
           <p data-i18n="why.4.problem">Cloud private fabrics may mishandle IPv6 Routing Headers (SRH). <code>wireguard.ko</code> drops non-IP EtherTypes, which blocks raw MPLS. Pure-delay routing oscillates (ARPANET, Khanna &amp; Zinky 1989). Non-atomic route updates create blackholes, and a routing daemon on a shared host risks disrupting the networks already there.</p>
         </div>
-        <p class="pair-answer" data-i18n="why.4.answer">Defaults to a single NEXT-C-SID carrier with no SRH, damps changes with gauge-invariant hysteresis, installs routes through a two-phase commit with atomic rollback, and isolates itself in its own network namespace.</p>
+        <p class="pair-answer" data-i18n="why.4.answer">Uses a single NEXT-C-SID carrier with no SRH for paths of up to 5 node hops, damps changes with gauge-invariant hysteresis, installs routes through a two-phase commit with atomic rollback, and isolates itself in its own network namespace.</p>
       </article>
 
       <article class="pair">
@@ -351,7 +351,7 @@
           <th scope="col" data-i18n="arch.backends.col.notes">Notes</th>
         </tr></thead>
         <tbody>
-          <tr><th scope="row"><code translate="no">srv6-usid</code> <span class="tag" data-i18n="arch.backends.default">default</span></th><td data-i18n="arch.usid.encap">SRv6 NEXT-C-SID + <code>encap.red</code>, single carrier, no SRH extension header</td><td class="num" data-i18n="arch.usid.overhead">Fixed <b>40&nbsp;B</b></td><td data-i18n="arch.usid.notes"><code>lblen 32 / nflen 16</code> = 6 slots: at most 5 node hops + 1 function slot (<code>0xD000–0xFFFF</code>). Example carrier A → B → C → D, Color&nbsp;10: <code>fd7e:7e00:0002:0003:0004:d010::</code></td></tr>
+          <tr><th scope="row"><code translate="no">srv6-usid</code> <span class="tag" data-i18n="arch.backends.default">default</span></th><td data-i18n="arch.usid.encap">SRv6 NEXT-C-SID + <code>encap.red</code>: one carrier with no SRH, or two carriers plus a reduced SRH</td><td class="num" data-i18n="arch.usid.overhead"><b>40&nbsp;B</b>, or <b>64&nbsp;B</b> for 6–11 hops</td><td data-i18n="arch.usid.notes"><code>lblen 32 / nflen 16</code> = 6 slots per carrier: one carrier holds 5 node hops + 1 function slot (<code>0xD000–0xFFFF</code>). Two carriers (<code>usid_max_containers = 2</code>, the default) reach 11 hops, only when every live node runs <code>veer/v3</code> on Linux <code>6.12</code> LTS or <code>7.0</code>. Example carrier A → B → C → D, Color&nbsp;10: <code>fd7e:7e00:0002:0003:0004:d010::</code></td></tr>
           <tr><th scope="row"><code translate="no">srv6-full</code></th><td data-i18n="arch.full.encap">Full 128-bit SIDs + SRH (RFC 8754 / 8986)</td><td class="num"><code>40 + 8 + 16*N</code>&nbsp;B</td><td data-i18n="arch.full.notes">Up to 4 <code>service_chain_sids</code>, with automatic MTU recomputation</td></tr>
           <tr><th scope="row"><code translate="no">sr-mpls</code></th><td data-i18n="arch.mpls.encap">SR-MPLS over GRE (<code>mpls_router</code> / <code>mpls_iptunnel</code>)</td><td class="num">&nbsp;</td><td data-i18n="arch.mpls.notes">Explicit <code>mpls_neighbors</code>; labels validated to <code>16–1,048,575</code></td></tr>
         </tbody>
