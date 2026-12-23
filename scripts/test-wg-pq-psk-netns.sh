@@ -16,6 +16,7 @@
 #   (5) Single-side `veerd` restart (both max and min restart -> classic fallback -> PQ recovery, 0 loss)
 #   (6a) Reboot model (stopped veerd + recreated wg0 on max -> zero fallback -> `pq`)
 #   (6b) Live interface re-creation (`wg-quick down/up` under RUNNING daemons, P1-1 -> 0 external_writer -> `pq`)
+#   (6d) Foreign PSK over the zero rung, peer interface down (latches `external_writer`; runs before 6c)
 #   (6c) Min reboot / max zero rung (`rung="zero"` on max side -> recovers to `pq`, P1-7)
 #   (7) `--rollback` freeze (Invariant S7: kernel PSK byte-identical before and after)
 #   (8) Non-fault-inject production `VEERD_BIN` rotation + re-handshake proof (+ optional real 120 s rekey when `PQ_TEST_REAL_120S=1`)
@@ -708,6 +709,41 @@ psk_s6b_after="$(wait_psk_equal "$psk_s6b_before")"
 pq_cur_n1_pre="$(prom_val 19481 'te_identity_pair_mac_total{key="pq_cur"}')"
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq_cur_n1_pre + 2))" 6
 echo "  PASS [PQ-6b]: live wg0 re-creation under running veerd recovered to pq (${psk_s6b_after}, external_writer=0)"
+
+# ==============================================================================
+# Scenario (6d): foreign PSK written over the zero rung, before any new handshake
+# ==============================================================================
+echo "=== [PQ-6d] Foreign PSK after the zero rung -> external_writer latch ==="
+start_pair "ladder_prev_s=5,ladder_zero_s=8,ladder_max_zero_s=12" "bypass_m1_ratelimit"
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 1 10
+wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 1 10
+
+kill "$PID2" 2>/dev/null || true
+wait "$PID2" 2>/dev/null || true
+PID2=""
+create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
+# n2 must not answer: a handshake under two zero PSKs would reset n1's ladder, and the ladder's own
+# external-writer check would then latch the key with or without the poll.
+ip -n "$NS2" link set wg0 down
+
+wait_metric_ge 19481 'te_wg_pq_ladder_steps_total{rung="zero"}' 1 15
+wait_metric_ge 19481 'te_wg_pq_psk_state{state="degraded_zero"}' 1 5
+[[ "$(prom_val 19481 'te_wg_pq_rotations_total{result="external_writer"}')" == "0" ]] || { echo "FAIL [PQ-6d]: latched before the foreign write" >&2; exit 1; }
+hs_s6d="$(wg_latest_hs "$NS1")"
+wg genpsk | ip netns exec "$NS1" wg set wg0 peer "$WG2_PUB" preshared-key /dev/stdin
+psk_s6d="$(nl_psk_tag "$NS1" wg0)"
+[[ "$psk_s6d" != "ZERO" ]] || { echo "FAIL [PQ-6d]: foreign PSK not installed" >&2; exit 1; }
+wait_metric_ge 19481 'te_wg_pq_rotations_total{result="external_writer"}' 1 5
+[[ "$(wg_latest_hs "$NS1")" == "$hs_s6d" ]] || { echo "FAIL [PQ-6d]: a handshake completed, the latch proves nothing" >&2; exit 1; }
+[[ "$(prom_val 19481 'te_wg_pq_psk_state{state="degraded_zero"}')" == "0" ]] || { echo "FAIL [PQ-6d]: latched peer still counted degraded_zero" >&2; exit 1; }
+sleep 3
+[[ "$(nl_psk_tag "$NS1" wg0)" == "$psk_s6d" ]] || { echo "FAIL [PQ-6d]: foreign PSK was overwritten" >&2; exit 1; }
+# Later scenarios need both interfaces free of the foreign key.
+stop_daemons
+create_wg_iface "$NS1" "${WORK_DIR}/wg1.key" 51941 "$WG2_PUB" "198.51.100.2:51942" "10.219.1.1/30"
+create_wg_iface "$NS2" "${WORK_DIR}/wg2.key" 51942 "$WG1_PUB" "198.51.100.1:51941" "10.219.1.2/30"
+wait_wg_ping "$NS1" 10.219.1.2
+echo "  PASS [PQ-6d]: foreign PSK over the zero rung latched external_writer and was kept"
 
 # ==============================================================================
 # Scenario (6c): Min reboot -> max-side zero rung (`ladder_max_zero_s`, Gate W2 P1-7)

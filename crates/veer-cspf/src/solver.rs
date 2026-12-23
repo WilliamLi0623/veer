@@ -1374,18 +1374,21 @@ pub fn solve_color10_cached_mtu_pen(
         }
     }
     if emergency {
-        if let Some(hops) = cache.get_color10_hops_mtu_pen(
-            dg,
-            src,
-            dst,
-            max_hops,
-            1.0,
-            true,
-            required_underlay_mtu,
-            SoftCapPenalty::NONE,
-        ) {
-            if let Some(p) = graph.summarize_path_with_penalty(&hops, cap_pen) {
-                return Some((p, true));
+        // Unit cost: hold the policy's loss bound before relaxing it.
+        for loss_lim in [max_loss_ratio, 1.0] {
+            if let Some(hops) = cache.get_color10_hops_mtu_pen(
+                dg,
+                src,
+                dst,
+                max_hops,
+                loss_lim,
+                true,
+                required_underlay_mtu,
+                SoftCapPenalty::NONE,
+            ) {
+                if let Some(p) = graph.summarize_path_with_penalty(&hops, cap_pen) {
+                    return Some((p, true));
+                }
             }
         }
     }
@@ -2243,6 +2246,53 @@ mod tests {
         let (p2, deg2) = solve_color10_with_fallback(&g, n1, n2, 5, 0.02, true).unwrap();
         assert_eq!(p2.hops, vec![n1, n2]);
         assert!(deg2);
+    }
+
+    /// Negative-cycle graph: direct `1 -> 2` at 50% loss, `1 -> 3 -> 2` with `via_loss` on `3 -> 2`.
+    fn unit_cost_graph(via_loss: f64) -> TopologyGraph {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut g = TopologyGraph::new();
+        g.insert_edge(n(1), n(2), mk(10.0, 100.0, 0.5));
+        g.insert_edge(n(1), n(3), mk(10.0, 100.0, 0.0));
+        g.insert_edge(n(3), n(2), mk(10.0, 100.0, via_loss));
+        g.negative_cycle = true;
+        g
+    }
+
+    #[test]
+    fn color10_unit_cost_prefers_within_loss() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let g = unit_cost_graph(0.0);
+        let (p, degraded) = solve_color10_with_fallback(&g, n(1), n(2), 5, 0.02, true).unwrap();
+        assert_eq!(p.hops, vec![n(1), n(3), n(2)]);
+        assert!(degraded);
+        assert!(solve_color10_with_fallback(&g, n(1), n(2), 5, 0.02, false).is_none());
+    }
+
+    #[test]
+    fn color10_unit_cost_relaxes_loss_when_bound_unreachable() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        // No within-loss path at all, then a clean one that exceeds max_hops.
+        for (via_loss, max_hops) in [(0.5, 5), (0.0, 1)] {
+            let g = unit_cost_graph(via_loss);
+            let (p, degraded) =
+                solve_color10_with_fallback(&g, n(1), n(2), max_hops, 0.02, true).unwrap();
+            assert_eq!(p.hops, vec![n(1), n(2)]);
+            assert!(degraded);
+        }
+    }
+
+    #[test]
+    fn color30_single_path_fallback_holds_loss_bound_at_unit_cost() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut g = TopologyGraph::new();
+        for (a, b, loss) in [(1, 3, 0.0), (3, 2, 0.5), (3, 4, 0.0), (4, 2, 0.0)] {
+            g.insert_edge(n(a), n(b), mk(10.0, 100.0, loss));
+        }
+        g.negative_cycle = true;
+        let pair = solve_color30_disjoint_pair(&g, n(1), n(2), 5, 0.02).unwrap();
+        assert_eq!(pair.primary.hops, vec![n(1), n(3), n(4), n(2)]);
+        assert!(pair.backup.is_none());
     }
 
     #[test]

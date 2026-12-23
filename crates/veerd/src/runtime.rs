@@ -4934,6 +4934,7 @@ pub(crate) fn run_agent(
                                     cfg.hysteresis_abs_ms,
                                     cfg.hysteresis_rtt_pct,
                                     cap_pen,
+                                    pair.backup_from_base,
                                 );
                                 let deg = stable_bk.is_none();
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
