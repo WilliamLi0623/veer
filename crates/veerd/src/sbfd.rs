@@ -23,6 +23,47 @@ pub const SBFD_LEG_BACKUP: u8 = 2;
 pub const SBFD_MIN_ARM_REPLIES: u64 = 3;
 pub const SBFD_MAX_FRESHNESS_NS: u64 = 1_000_000_000; // 1 s
 pub const SBFD_RECOVERY_HOLD_NS: u64 = 10_000_000_000; // 10 s
+/// Failed paths remembered at most; the oldest is evicted.
+pub const SBFD_FAILED_PATHS_MAX: usize = 4;
+/// How long slot 0 waits on a silent remembered path before the next one gets its turn.
+pub const SBFD_ROTATE_NS: u64 = 30_000_000_000; // 30 s
+/// Time without any reply after which a probe's silence is evidence about its path (the backup
+/// timeout if that is longer).
+pub const SBFD_SILENT_AFTER_NS: u64 = 2_000_000_000; // 2 s
+/// Shortest window over which a slot 0 that never armed is judged (ten primary timeouts if longer).
+pub const SBFD_NEVER_ARMED_WINDOW_NS: u64 = 2_000_000_000; // 2 s
+/// Slot-0 probes that must have gone out inside that window.
+pub const SBFD_NEVER_ARMED_MIN_SENDS: u32 = 20;
+/// How long a path slot 1 found silent still counts as silent after the slot has left it.
+pub const SBFD_UNANSWERED_HOLD_NS: u64 = 30_000_000_000; // 30 s
+
+/// The window of the never-armed verdict at this primary timeout.
+pub fn sbfd_never_armed_window_ns(pri_timeout_ns: u64) -> u64 {
+    SBFD_NEVER_ARMED_WINDOW_NS.max(pri_timeout_ns.saturating_mul(10))
+}
+
+/// The failed-path memory and what the two slots currently probe, as one snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct PathMemory {
+    /// Hop lists declared dead and not yet recovered, newest last. Never empty.
+    pub failed: Vec<Vec<NodeId>>,
+    /// Path slot 0 is bound to.
+    pub probing: Vec<NodeId>,
+    /// `probing` is a remembered path that has answered since its last gap.
+    pub pri_healthy: bool,
+    /// Slot 0 armed on `probing` and has heard it within the silence bound.
+    pub pri_answering: bool,
+    /// Slot 0 has been probing for the silence bound without any reply.
+    pub pri_silent: bool,
+    /// Path slot 1 is bound to.
+    pub bk_hops: Vec<NodeId>,
+    pub bk_alive: bool,
+    /// Slot 1 has been probing for the silence bound without any reply.
+    pub bk_silent: bool,
+    /// Paths slot 1 was found silent on within [`SBFD_UNANSWERED_HOLD_NS`] that no probe has heard
+    /// since.
+    pub unanswered: Vec<Vec<NodeId>>,
+}
 
 #[derive(Clone, Copy)]
 pub struct SbfdKey([u8; 32]);
@@ -220,6 +261,8 @@ pub struct SbfdSlotState {
     /// neither falsely arm the new path nor increment `replay_drops` on out-of-order arrival.
     reset_prev_seq: u64,
     reset_ns: u64,
+    /// Last authenticated reply to a probe sent since the reset, whether or not it was accepted.
+    last_heard_ns: u64,
     /// 32-slot ring of `(seq, tx_mono_raw_ns, copies_seen)` for pre-reset in-flight drain
     /// (covers up to 640 ms of in-flight probes at 20 ms cadence).
     pre_reset_copies: [(u64, i64, u8); 32],
@@ -244,6 +287,7 @@ impl Default for SbfdSlotState {
             seen_bitmap: 0,
             reset_prev_seq: 0,
             reset_ns: 0,
+            last_heard_ns: 0,
             pre_reset_copies: [(0, 0, 0); 32],
             pre_reset_copies_head: 0,
             recent_copies: [(0, 0, 0); 64],
@@ -264,6 +308,7 @@ impl SbfdSlotState {
         self.seen_bitmap = 0;
         self.reset_prev_seq = prev_sent_seq;
         self.reset_ns = now_ns;
+        self.last_heard_ns = 0;
         self.pre_reset_copies = [(0, 0, 0); 32];
         self.pre_reset_copies_head = 0;
         self.recent_copies = [(0, 0, 0); 64];
@@ -292,7 +337,16 @@ pub struct SbfdSessionState {
     pub armed_ns: u64,
     pub pri: SbfdSlotState,
     pub bk: SbfdSlotState,
-    pub primary_failed: bool,
+    /// Paths declared dead and not yet proven healthy again, newest last.
+    pub failed: Vec<Vec<NodeId>>,
+    /// Hop list each slot is bound to, as published with the path generation it was reset for.
+    pub pri_hops: Vec<NodeId>,
+    pub bk_hops: Vec<NodeId>,
+    /// Paths slot 1 was found silent on while a failed path was remembered, with when it last was:
+    /// rebinding the slot loses its silence.
+    unanswered: Vec<(Vec<NodeId>, u64)>,
+    /// When slot 0 was first bound to a path; the restart hold is timed from it.
+    pub first_bound_ns: Option<u64>,
     pub pri_healthy_since_ns: Option<u64>,
     pub pri_dead_since_ns: Option<u64>,
     pri_dead_bk_was_unarmed: bool,
@@ -305,6 +359,18 @@ pub struct SbfdSessionState {
     pub failover_count: u64,
     pub late_arm_failover_count: u64,
     pub both_slots_dead_count: u64,
+    /// Silence is not counted from before this instant (a scheduler stall of the worker).
+    quiet_floor_ns: u64,
+    /// Latest instant the worker drained the sockets for: silence is known only up to it. `None`
+    /// until the worker reports, `Some(0)` while the session is not probed.
+    observed_ns: Option<u64>,
+    /// Failover installs the worker started whose notice the main loop has not handled.
+    installs_unacked: u32,
+    /// Never-armed evidence: the last fresh slot-1 copy that came over the peer's ordinary route,
+    /// and the running window with the slot-0 probes sent inside it.
+    bk_legacy_rx_ns: u64,
+    na_since_ns: Option<u64>,
+    na_sent: u32,
     pub reply_first_leg_legacy: u64,
     pub reply_first_leg_primary: u64,
     pub reply_first_leg_backup: u64,
@@ -319,7 +385,11 @@ impl SbfdSessionState {
             armed_ns: now_ns,
             pri: SbfdSlotState::default(),
             bk: SbfdSlotState::default(),
-            primary_failed: false,
+            failed: Vec::new(),
+            pri_hops: Vec::new(),
+            bk_hops: Vec::new(),
+            unanswered: Vec::new(),
+            first_bound_ns: None,
             pri_healthy_since_ns: None,
             pri_dead_since_ns: None,
             pri_dead_bk_was_unarmed: false,
@@ -328,6 +398,12 @@ impl SbfdSessionState {
             failover_count: 0,
             late_arm_failover_count: 0,
             both_slots_dead_count: 0,
+            quiet_floor_ns: 0,
+            observed_ns: None,
+            installs_unacked: 0,
+            bk_legacy_rx_ns: 0,
+            na_since_ns: None,
+            na_sent: 0,
             reply_first_leg_legacy: 0,
             reply_first_leg_primary: 0,
             reply_first_leg_backup: 0,
@@ -344,11 +420,201 @@ impl SbfdSessionState {
     /// Clears stale timestamps and sets a monotonic sequence floor `prev_sent_seq` so in-flight
     /// probes from the old primary path cannot falsely arm the new path or trigger false replays.
     pub fn on_primary_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
+        self.first_bound_ns.get_or_insert(now_ns);
         self.pri.reset_at(now_ns, prev_sent_seq);
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
         self.clear_pri_dead_episode();
         self.both_dead_active = false;
+        self.reset_never_armed();
+    }
+
+    /// Some path is remembered as failed (`te_sbfd_primary_failed`).
+    pub fn primary_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// Slot 0 is probing a path already declared dead: it can only show that the path recovered,
+    /// so no failover verdict is taken from it.
+    pub fn suspended(&self) -> bool {
+        self.failed.contains(&self.pri_hops)
+    }
+
+    /// Records slot 0's path as the newest failed one, without counting a failover.
+    pub fn remember(&mut self) {
+        self.failed.retain(|f| *f != self.pri_hops);
+        if self.failed.len() >= SBFD_FAILED_PATHS_MAX {
+            self.failed.remove(0);
+        }
+        self.failed.push(self.pri_hops.clone());
+        self.pri_healthy_since_ns = None;
+        self.clear_pri_dead_episode();
+    }
+
+    /// Slot 0 probes one remembered path at a time: one that goes 30 s without a reply goes to the
+    /// front, so the next gets the slot. A single gap on a path that is healing does not.
+    pub fn rotate_stale(&mut self, now_ns: u64) {
+        let quiet_since = self.armed_ns.max(self.pri.last_rx_ns);
+        if self.failed.len() < 2
+            || self.pri_healthy_since_ns.is_some()
+            || now_ns.saturating_sub(quiet_since) < SBFD_ROTATE_NS
+        {
+            return;
+        }
+        // Not necessarily the newest: a newer one with a link down is not probed.
+        if let Some(i) = self.failed.iter().position(|f| *f == self.pri_hops) {
+            self.failed[..=i].rotate_right(1);
+        }
+    }
+
+    /// `None` while no path is remembered. Notes a silent slot-1 path, so that what the caller was
+    /// told still holds once it has moved the slot.
+    pub fn path_memory(&mut self, now_ns: u64, bk_timeout_ns: u64) -> Option<PathMemory> {
+        if self.failed.is_empty() {
+            self.unanswered.clear();
+            return None;
+        }
+        let pri_silent = self.slot_silent(&self.pri, now_ns, bk_timeout_ns);
+        let pri_answering = self.pri.rx_count >= SBFD_MIN_ARM_REPLIES && !pri_silent;
+        let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
+        let bk_silent = self.bk_silent(now_ns, bk_timeout_ns);
+        let (pri_hops, bk_hops) = (&self.pri_hops, &self.bk_hops);
+        self.unanswered.retain(|(hops, at)| {
+            now_ns.saturating_sub(*at) < SBFD_UNANSWERED_HOLD_NS
+                && !(bk_alive && hops == bk_hops)
+                && !(pri_answering && hops == pri_hops)
+        });
+        if bk_silent && !bk_hops.is_empty() {
+            self.unanswered.retain(|(hops, _)| hops != bk_hops);
+            self.unanswered.push((bk_hops.clone(), now_ns));
+        }
+        Some(PathMemory {
+            failed: self.failed.clone(),
+            probing: self.pri_hops.clone(),
+            pri_healthy: self.pri_healthy_since_ns.is_some(),
+            pri_answering,
+            pri_silent,
+            bk_hops: self.bk_hops.clone(),
+            bk_alive,
+            bk_silent,
+            unanswered: self.unanswered.iter().map(|(hops, _)| hops.clone()).collect(),
+        })
+    }
+
+    /// `slot` has gone without any reply, late and duplicate ones included, for the whole silence
+    /// bound, as far as the worker has looked and not counting a stall of its own.
+    fn slot_silent(&self, slot: &SbfdSlotState, now_ns: u64, bk_timeout_ns: u64) -> bool {
+        let seen = self.observed_ns.map_or(now_ns, |t| t.min(now_ns));
+        let since = slot.reset_ns.max(slot.last_heard_ns).max(self.quiet_floor_ns);
+        seen.saturating_sub(since) >= SBFD_SILENT_AFTER_NS.max(bk_timeout_ns)
+    }
+
+    /// Slot 1 is silent: evidence that its path does not deliver.
+    pub fn bk_silent(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
+        !self.bk.is_alive(now_ns, bk_timeout_ns) && self.slot_silent(&self.bk, now_ns, bk_timeout_ns)
+    }
+
+    /// The worker has drained the sockets of a probed session up to `now_ns`; 0 for a session it
+    /// does not probe, whose silence means nothing.
+    pub fn observe(&mut self, now_ns: u64) {
+        self.observed_ns = Some(now_ns);
+    }
+
+    /// The worker was stalled: what went unheard meanwhile says nothing about a path.
+    pub fn on_stall(&mut self, now_ns: u64) {
+        self.quiet_floor_ns = now_ns;
+        self.reset_never_armed();
+    }
+
+    /// The worker is about to install a failover: the main loop holds its own Color 30 steering
+    /// until it has handled the notice.
+    pub fn begin_install(&mut self) {
+        self.installs_unacked += 1;
+    }
+
+    /// The main loop has handled the notice of one install.
+    pub fn ack_install(&mut self) {
+        self.installs_unacked = self.installs_unacked.saturating_sub(1);
+    }
+
+    pub fn install_pending(&self) -> bool {
+        self.installs_unacked > 0
+    }
+
+    /// Slot 0 has been quiet long enough that a verdict may be near: slot 1 is then probed every
+    /// tick, so that a reply from after the primary timeout is at hand when it runs out. Bounded to
+    /// the late-arm window.
+    pub fn pri_overdue(
+        &self,
+        now_ns: u64,
+        interval_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+    ) -> bool {
+        let quiet = now_ns.saturating_sub(self.pri.last_rx_ns);
+        !self.suspended()
+            && self.pri.rx_count >= SBFD_MIN_ARM_REPLIES
+            && quiet > interval_ns.saturating_mul(2).max(pri_timeout_ns / 4)
+            && quiet <= pri_timeout_ns.saturating_add(bk_timeout_ns)
+    }
+
+    /// Whether this tick probes slot 1: every fifth tick, and every tick while it is re-arming
+    /// (PR 3b R3) or a verdict may be near. `legacy` is the fault-injection v0.6.0 cadence.
+    pub fn backup_due(
+        &self,
+        periodic: bool,
+        now_ns: u64,
+        interval_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        legacy: bool,
+    ) -> bool {
+        periodic
+            || (!legacy
+                && (self.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                    || self.pri_overdue(now_ns, interval_ns, pri_timeout_ns, bk_timeout_ns)))
+    }
+
+    /// One evaluation by the worker: recovery, rotation of the remembered paths, the both-dead
+    /// counter and the verdict. Returns the primary deadline it was made at and a due verdict as
+    /// `(late arm, never armed)`. `legacy` and `need_return_proof == false` are fault injection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        last_eval_deadline_ns: &mut u64,
+        legacy: bool,
+        need_return_proof: bool,
+    ) -> (u64, Option<(bool, bool)>) {
+        self.observe(now_ns);
+        let _ = self.check_recovery(now_ns, pri_timeout_ns, SBFD_RECOVERY_HOLD_NS);
+        self.rotate_stale(now_ns);
+        let _ = self.check_both_slots_dead(now_ns, pri_timeout_ns, bk_timeout_ns);
+        let dl = self.next_failover_deadline_ns(pri_timeout_ns).unwrap_or(0);
+        // PR 3b R2: Bounded late-arm window replaces single-shot deadline latch.
+        let failover = if legacy {
+            if dl == 0 || dl <= *last_eval_deadline_ns {
+                None
+            } else if self.should_failover(now_ns, pri_timeout_ns, bk_timeout_ns) {
+                Some(false)
+            } else {
+                if dl <= now_ns {
+                    *last_eval_deadline_ns = dl;
+                }
+                None
+            }
+        } else {
+            self.eval_failover_and_latch(now_ns, pri_timeout_ns, bk_timeout_ns, last_eval_deadline_ns)
+        };
+        let due = match failover {
+            Some(late) => Some((late, false)),
+            None => self
+                .never_armed_due(now_ns, pri_timeout_ns, bk_timeout_ns, need_return_proof)
+                .then_some((false, true)),
+        };
+        (dl, due)
     }
 
     fn clear_pri_dead_episode(&mut self) {
@@ -372,6 +638,8 @@ impl SbfdSessionState {
         // `reset_at` zeroed `rx_count`, so rebase the mark with it.
         self.bk_down_rx_mark = self.bk_down_rx_mark.map(|_| 0);
         self.both_dead_active = false;
+        self.bk_legacy_rx_ns = 0;
+        self.reset_never_armed();
     }
 
     /// Validates source node, strict sequence monotonicity (tolerating up to 2 extra multi-path
@@ -387,6 +655,16 @@ impl SbfdSessionState {
             1 => &mut self.bk,
             _ => return false,
         };
+        // Never-armed evidence is taken before the filters below: a stale, reordered or duplicate
+        // copy still shows that a probe of this binding came back.
+        if pkt.seq > slot.reset_prev_seq {
+            slot.last_heard_ns = slot.last_heard_ns.max(now_ns);
+            let fresh = u64::try_from(pkt.tx_mono_raw_ns)
+                .is_ok_and(|tx| tx > 0 && tx <= now_ns && now_ns - tx <= SBFD_MAX_FRESHNESS_NS);
+            if is_bk && pkt.return_leg == SBFD_LEG_LEGACY && fresh {
+                self.bk_legacy_rx_ns = self.bk_legacy_rx_ns.max(now_ns);
+            }
+        }
         if pkt.seq > 0 && pkt.seq <= slot.reset_prev_seq {
             if pkt.tx_mono_raw_ns <= 0 {
                 slot.stale_drops += 1;
@@ -502,13 +780,15 @@ impl SbfdSessionState {
     /// P0-5: Supports independent primary and backup timeouts (e.g., 60 ms / 300 ms).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_failover(&self, now_ns: u64, pri_timeout_ns: u64, bk_timeout_ns: u64) -> bool {
-        !self.primary_failed
+        !self.suspended()
             && self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns)
             && self.bk.is_alive(now_ns, bk_timeout_ns)
     }
 
     /// Bounded late-arm failover evaluation (`PR 3b` R2).
-    /// While primary is dead-armed and `!primary_failed`, evaluates `should_failover` across
+    /// Slot 1 vouches only with a reply received a primary timeout or more after slot 0's last one:
+    /// replies that stop together with slot 0's are a stopped peer or a dead return, not a dead path.
+    /// While primary is dead-armed and not [`Self::suspended`], evaluates `should_failover` across
     /// `[pri_dead_since_ns, pri_dead_since_ns + bk_timeout_ns]`. Returns `Some(is_late_arm)` when
     /// failover should trigger (`is_late_arm == true` when backup finished arming after primary died).
     /// After that window closes, a backup that went down and then collects `SBFD_MIN_ARM_REPLIES`
@@ -519,7 +799,7 @@ impl SbfdSessionState {
         pri_timeout_ns: u64,
         bk_timeout_ns: u64,
     ) -> Option<bool> {
-        if self.primary_failed {
+        if self.suspended() {
             return None;
         }
         if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
@@ -556,7 +836,7 @@ impl SbfdSessionState {
             self.pri_dead_since_ns = Some(now_ns);
             self.pri_dead_bk_was_unarmed = true;
         }
-        if !bk_alive {
+        if !bk_alive || self.bk.last_rx_ns < self.pri.last_rx_ns.saturating_add(pri_timeout_ns) {
             return None;
         }
         self.bk_down_rx_mark = None;
@@ -566,7 +846,7 @@ impl SbfdSessionState {
     /// Returns true when primary is dead and we are still within the bounded late-arm window.
     #[inline]
     pub fn in_late_arm_window(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
-        !self.primary_failed
+        !self.suspended()
             && self
                 .pri_dead_since_ns
                 .is_some_and(|t0| now_ns.saturating_sub(t0) <= bk_timeout_ns)
@@ -598,7 +878,7 @@ impl SbfdSessionState {
     /// P0-5: Returns the exact monotonic nanosecond deadline when the primary slot expires,
     /// allowing the worker `poll()` to wake immediately instead of waiting for a 20 ms tick.
     pub fn next_failover_deadline_ns(&self, pri_timeout_ns: u64) -> Option<u64> {
-        if self.primary_failed || self.pri.rx_count < SBFD_MIN_ARM_REPLIES || self.pri.last_rx_ns == 0 {
+        if self.suspended() || self.pri.rx_count < SBFD_MIN_ARM_REPLIES || self.pri.last_rx_ns == 0 {
             return None;
         }
         let d_rx = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
@@ -648,39 +928,102 @@ impl SbfdSessionState {
         fo
     }
 
-    /// Marks primary as failed (suppresses CSPF oscillation back to silent blackhole).
+    /// Starts the never-armed window over: it counts only if it holds without a break.
+    pub fn reset_never_armed(&mut self) {
+        self.na_since_ns = None;
+        self.na_sent = 0;
+    }
+
+    /// Counts a slot-0 probe toward the never-armed verdict if it went into its path
+    /// ([`sbfd_probe_offered`]).
+    pub fn note_probe_sent<T>(&mut self, res: &std::io::Result<T>) {
+        if sbfd_probe_offered(res) {
+            self.na_sent = self.na_sent.saturating_add(1);
+        }
+    }
+
+    /// The verdict for a primary that never armed, which [`Self::eval_failover_window`] cannot
+    /// judge. It is due once all of this has held without a break for a window, with
+    /// [`SBFD_NEVER_ARMED_MIN_SENDS`] probes sent inside it: slot 0 has been bound for a window and
+    /// nothing came back for that long, while slot 1 is alive and is answered on the legacy leg.
+    /// That leg is the only return slot 0 has, so the two slots differ in their forward path alone.
+    /// `need_return_proof` is false only in the fault-injection red control.
+    pub fn never_armed_due(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        need_return_proof: bool,
+    ) -> bool {
+        let window = sbfd_never_armed_window_ns(pri_timeout_ns);
+        let age = |t: u64| now_ns.saturating_sub(t);
+        let holds = !self.suspended()
+            && !self.pri_hops.is_empty()
+            && self.pri_hops != self.bk_hops
+            && self.pri.rx_count < SBFD_MIN_ARM_REPLIES
+            && (self.pri.last_heard_ns == 0 || age(self.pri.last_heard_ns) > window)
+            && age(self.pri.reset_ns) >= window
+            && self.bk.is_alive(now_ns, bk_timeout_ns)
+            && (!need_return_proof
+                || (self.bk_legacy_rx_ns != 0 && age(self.bk_legacy_rx_ns) <= bk_timeout_ns));
+        if !holds {
+            self.reset_never_armed();
+            return false;
+        }
+        let Some(since) = self.na_since_ns else {
+            self.na_since_ns = Some(now_ns);
+            self.na_sent = 0;
+            return false;
+        };
+        age(since) >= window && self.na_sent >= SBFD_NEVER_ARMED_MIN_SENDS
+    }
+
+    /// Remembers slot 0's path as failed and counts a failover.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_failed_over(&mut self) {
         self.mark_failed_over_with_late(false);
     }
 
-    /// Marks primary as failed and optionally records a late-arm failover (`PR 3b` R2).
+    /// As [`Self::mark_failed_over`], optionally recording a late-arm failover (`PR 3b` R2).
     pub fn mark_failed_over_with_late(&mut self, is_late_arm: bool) {
-        self.primary_failed = true;
-        self.pri_healthy_since_ns = None;
-        self.clear_pri_dead_episode();
+        self.remember();
         self.failover_count += 1;
         if is_late_arm {
             self.late_arm_failover_count += 1;
         }
     }
 
-    /// Tracks continuous primary health while failed over; clears `primary_failed` only after `hold_ns`.
+    /// Forgets the remembered path slot 0 is probing once it has answered without a gap for
+    /// `hold_ns`. Another path answering on slot 0 proves nothing about it.
     pub fn check_recovery(&mut self, now_ns: u64, timeout_ns: u64, hold_ns: u64) -> bool {
-        if !self.primary_failed {
+        if !self.suspended() || !self.pri.is_alive(now_ns, timeout_ns) {
+            self.pri_healthy_since_ns = None;
             return false;
         }
-        if self.pri.is_alive(now_ns, timeout_ns) {
-            let since = *self.pri_healthy_since_ns.get_or_insert(now_ns);
-            if now_ns.saturating_sub(since) >= hold_ns {
-                self.primary_failed = false;
-                self.pri_healthy_since_ns = None;
-                return true;
-            }
-        } else {
-            self.pri_healthy_since_ns = None;
+        let since = *self.pri_healthy_since_ns.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) < hold_ns {
+            return false;
         }
-        false
+        self.failed.retain(|f| *f != self.pri_hops);
+        self.pri_healthy_since_ns = None;
+        true
+    }
+}
+
+/// Whether a probe went into its path: the stack took it, or refused it with the error of a route
+/// the path leads into (none, unreachable, blackhole, prohibit), as it refuses data sent the same
+/// way. A seg6 probe route returns that error from the send itself. Any other failure is local
+/// trouble (a filter, a full queue) and says nothing about the path.
+pub fn sbfd_probe_offered<T>(res: &std::io::Result<T>) -> bool {
+    match res {
+        Ok(_) => true,
+        #[cfg(unix)]
+        Err(e) => matches!(
+            e.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EINVAL | libc::EACCES)
+        ),
+        #[cfg(not(unix))]
+        Err(_) => false,
     }
 }
 
@@ -846,14 +1189,14 @@ pub fn open_sbfd_shared_tx_in_netns(
 
 /// P2-4 + PR 3b: Sends a batch of S-BFD probes with per-packet aligned `SO_MARK` cmsg via
 /// `sendmmsg(2)`, skipping any individual failing index so a dead primary leg cannot abort
-/// the backup probe in the same batch.
+/// the backup probe in the same batch. Returns how item 0 (the slot-0 probe) fared.
 #[cfg(target_os = "linux")]
 pub fn send_sbfd_batch_marked(
     fd: std::os::unix::io::RawFd,
     items: &[([u8; SBFD_WIRE_LEN], SocketAddrV4, u32)],
-) -> std::io::Result<usize> {
+) -> std::io::Result<()> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let n = items.len();
     let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(n);
@@ -892,10 +1235,7 @@ pub fn send_sbfd_batch_marked(
         msgs[i].msg_hdr.msg_iov = &mut iovs[i];
         msgs[i].msg_hdr.msg_iovlen = 1;
     }
-    let mut total_sent = 0usize;
-    let mut off = 0usize;
-    let mut last_err: Option<std::io::Error> = None;
-    while off < n {
+    sbfd_send_batch(n, |off| {
         // Gate W1 P2-11: invoke SYS_sendmmsg directly so 64-bit musl issues a true single syscall
         // instead of its userspace sendmsg() compatibility loop.
         let rc = unsafe {
@@ -907,20 +1247,36 @@ pub fn send_sbfd_batch_marked(
                 0 as libc::c_int,
             )
         };
-        if rc > 0 {
-            let sent = rc as usize;
-            total_sent += sent;
-            off += sent;
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
         } else {
-            last_err = Some(std::io::Error::last_os_error());
-            off += 1;
+            Ok(rc as usize)
+        }
+    })
+}
+
+/// Drives a batch send of `n` datagrams: `send_from(off)` hands the stack those from `off` on and
+/// returns how many it took. One it refuses is skipped. Returns how datagram 0 fared.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn sbfd_send_batch(
+    n: usize,
+    mut send_from: impl FnMut(usize) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    let mut first: std::io::Result<()> = Ok(());
+    let mut off = 0usize;
+    while off < n {
+        match send_from(off) {
+            Ok(sent) if sent > 0 => off += sent,
+            res => {
+                // With `off == 0` nothing went out and the error is datagram 0's own.
+                if off == 0 {
+                    first = Err(res.err().unwrap_or_else(|| std::io::ErrorKind::WriteZero.into()));
+                }
+                off += 1;
+            }
         }
     }
-    if total_sent > 0 {
-        Ok(total_sent)
-    } else {
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("sendmmsg failed")))
-    }
+    first
 }
 
 /// PR 3b (R1): Receives a single S-BFD probe on the reflector socket, capturing the probed local
@@ -1649,7 +2005,7 @@ mod tests {
             seq += 1;
         }
         assert!(recovered);
-        assert!(!sm.primary_failed);
+        assert!(!sm.primary_failed());
     }
 
     #[test]
@@ -1928,7 +2284,7 @@ mod tests {
         for unarmed_at_death in [false, true] {
             let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
             feed(&mut sm, 0, 1..=3, 1060);
-            feed(&mut sm, 1, 1..=if unarmed_at_death { 1 } else { 3 }, 1100);
+            feed(&mut sm, 1, 1..=if unarmed_at_death { 1 } else { 3 }, 1285);
             let first = sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO);
             assert_eq!(first, if unarmed_at_death { None } else { Some(false) });
             feed(&mut sm, 1, 4..=9, 1330);
@@ -1986,6 +2342,432 @@ mod tests {
             (PRI_TO, BK_TO),
         );
         assert!(loops <= 260, "expected about one wake-up per tick, got {loops}");
+    }
+
+    fn hops(path: &[u16]) -> Vec<NodeId> {
+        path.iter().map(|&n| NodeId::new(n).unwrap()).collect()
+    }
+
+    fn session() -> SbfdSessionState {
+        SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 0)
+    }
+
+    /// Rebinds slot 0 to `path`, as the worker does for a new path generation.
+    fn bind_pri(sm: &mut SbfdSessionState, path: &[u16], at_ms: u64, prev_seq: u64) {
+        sm.on_primary_path_changed_at(at_ms * MS, prev_seq);
+        sm.pri_hops = hops(path);
+    }
+
+    /// Answers slot 0 every 20 ms over `[from_ms, to_ms)`, checking recovery after each reply.
+    fn answer_pri(sm: &mut SbfdSessionState, seq: &mut u64, from_ms: u64, to_ms: u64) {
+        for t in (from_ms..to_ms).step_by(20) {
+            *seq += 1;
+            feed(sm, 0, *seq..=*seq, t);
+            sm.check_recovery(t * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS);
+        }
+    }
+
+    #[test]
+    fn sbfd_only_the_failed_path_healthy_for_the_hold_clears_it() {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 2], 0, 0);
+        sm.mark_failed_over();
+        let mut seq = 0;
+        // Another path answering on slot 0 for 20 s is not recovery.
+        bind_pri(&mut sm, &[1, 3, 2], 100, seq);
+        answer_pri(&mut sm, &mut seq, 200, 20_200);
+        assert_eq!(sm.failed, vec![hops(&[1, 2])]);
+        // A second failed path, which the first one's recovery must leave alone.
+        bind_pri(&mut sm, &[1, 4, 2], 20_500, seq);
+        sm.mark_failed_over();
+        // Back on the failed path, a gap restarts the hold.
+        bind_pri(&mut sm, &[1, 2], 21_000, seq);
+        answer_pri(&mut sm, &mut seq, 21_100, 28_000);
+        sm.check_recovery(29_000 * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS);
+        answer_pri(&mut sm, &mut seq, 30_000, 39_900);
+        assert_eq!(sm.failed, vec![hops(&[1, 2]), hops(&[1, 4, 2])]);
+        answer_pri(&mut sm, &mut seq, 39_900, 40_040);
+        assert_eq!(sm.failed, vec![hops(&[1, 4, 2])]);
+    }
+
+    #[test]
+    fn sbfd_is_suspended_only_while_slot0_probes_a_remembered_path() {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 2], 1000, 0);
+        feed(&mut sm, 0, 1..=3, 1010);
+        feed(&mut sm, 1, 1..=3, 1010);
+        feed(&mut sm, 1, 4..=4, 1300);
+        assert_eq!(sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO), Some(false));
+        sm.mark_failed_over();
+        // Still on that path: dead with a live backup, but no verdict and nothing to wake for.
+        feed(&mut sm, 1, 5..=5, 1500);
+        assert!(sm.suspended());
+        assert!(!sm.should_failover(1600 * MS, PRI_TO, BK_TO));
+        assert_eq!(sm.eval_failover_window(1600 * MS, PRI_TO, BK_TO), None);
+        assert!(!sm.in_late_arm_window(1600 * MS, BK_TO));
+        assert_eq!(sm.next_failover_deadline_ns(PRI_TO), None);
+        // On another path S-BFD judges again, and keeps the earlier entry.
+        bind_pri(&mut sm, &[1, 4, 2], 2000, 10);
+        assert!(!sm.suspended() && sm.primary_failed());
+        feed(&mut sm, 0, 11..=13, 2010);
+        feed(&mut sm, 1, 11..=13, 2300);
+        assert_eq!(sm.eval_failover_window(2400 * MS, PRI_TO, BK_TO), Some(false));
+        sm.mark_failed_over();
+        assert_eq!(sm.failed, vec![hops(&[1, 2]), hops(&[1, 4, 2])]);
+        assert_eq!(sm.failover_count, 2);
+        bind_pri(&mut sm, &[1, 2], 3000, 20);
+        assert!(sm.suspended());
+    }
+
+    #[test]
+    fn sbfd_remembers_four_distinct_paths_newest_last_without_counting() {
+        let mut sm = session();
+        for p in [&[1, 2][..], &[1, 3, 2], &[1, 4, 2], &[1, 5, 2], &[1, 3, 2]] {
+            bind_pri(&mut sm, p, 0, 0);
+            sm.remember();
+        }
+        let want = [&[1, 2][..], &[1, 4, 2], &[1, 5, 2], &[1, 3, 2]];
+        assert_eq!(sm.failed, want.map(hops).to_vec());
+        bind_pri(&mut sm, &[1, 6, 2], 0, 0);
+        sm.remember();
+        let want = [&[1, 4, 2][..], &[1, 5, 2], &[1, 3, 2], &[1, 6, 2]];
+        assert_eq!(sm.failed, want.map(hops).to_vec());
+        assert_eq!(sm.failover_count, 0);
+    }
+
+    #[test]
+    fn sbfd_rotates_a_silent_remembered_path_after_30_s() {
+        let order = |sm: &SbfdSessionState| sm.failed.clone();
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 2], 0, 0);
+        sm.remember();
+        sm.rotate_stale(60_000 * MS);
+        assert_eq!(order(&sm), vec![hops(&[1, 2])]);
+        bind_pri(&mut sm, &[1, 3, 2], 0, 0);
+        sm.remember();
+        sm.rotate_stale(29_999 * MS);
+        assert_eq!(order(&sm), vec![hops(&[1, 2]), hops(&[1, 3, 2])]);
+        sm.rotate_stale(30_000 * MS);
+        assert_eq!(order(&sm), vec![hops(&[1, 3, 2]), hops(&[1, 2])]);
+        // Until slot 0 is rebound there is nothing more to move.
+        sm.rotate_stale(31_000 * MS);
+        assert_eq!(order(&sm), vec![hops(&[1, 3, 2]), hops(&[1, 2])]);
+        // A path that is answering keeps the slot.
+        let mut seq = 0;
+        bind_pri(&mut sm, &[1, 2], 40_000, seq);
+        answer_pri(&mut sm, &mut seq, 65_000, 70_100);
+        sm.rotate_stale(70_100 * MS);
+        assert_eq!(order(&sm), vec![hops(&[1, 3, 2]), hops(&[1, 2])]);
+        // A newer entry that slot 0 cannot probe (link down) does not stop the rotation.
+        bind_pri(&mut sm, &[1, 4, 2], 80_000, seq);
+        sm.remember();
+        bind_pri(&mut sm, &[1, 2], 80_000, seq);
+        sm.rotate_stale(110_000 * MS);
+        let want = [&[1, 2][..], &[1, 3, 2], &[1, 4, 2]];
+        assert_eq!(order(&sm), want.map(hops).to_vec());
+    }
+
+    #[test]
+    fn sbfd_path_memory_reports_what_the_slots_probe() {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 2], 1000, 0);
+        sm.on_backup_path_changed_at(1000 * MS, 0);
+        sm.bk_hops = hops(&[1, 3, 2]);
+        assert!(sm.path_memory(5000 * MS, BK_TO).is_none());
+        sm.mark_failed_over();
+        let m = sm.path_memory(2999 * MS, BK_TO).expect("memory");
+        assert_eq!((m.failed, m.probing, m.bk_hops), (vec![hops(&[1, 2])], hops(&[1, 2]), hops(&[1, 3, 2])));
+        assert!(!m.pri_healthy && !m.bk_alive && !m.bk_silent);
+        // Silent only once bound for 2 s, or for the backup timeout if that is longer.
+        assert!(sm.path_memory(3000 * MS, BK_TO).unwrap().bk_silent);
+        assert!(!sm.path_memory(3000 * MS, 5000 * MS).unwrap().bk_silent);
+        feed(&mut sm, 1, 1..=3, 3100);
+        let m = sm.path_memory(3130 * MS, BK_TO).unwrap();
+        assert!(m.bk_alive && !m.bk_silent);
+        // Down at once, but silent only 2 s after the last reply (3120 ms).
+        let m = sm.path_memory(3800 * MS, BK_TO).unwrap();
+        assert!(!m.bk_alive && !m.bk_silent);
+        let m = sm.path_memory(5120 * MS, BK_TO).unwrap();
+        assert!(!m.bk_alive && m.bk_silent);
+        assert!(m.pri_silent && !m.pri_answering);
+        let mut seq = 0;
+        answer_pri(&mut sm, &mut seq, 6000, 6100);
+        let m = sm.path_memory(6100 * MS, BK_TO).unwrap();
+        assert!(m.pri_healthy && m.pri_answering && !m.pri_silent);
+        // One gap over the primary timeout ends the health streak, not the answering.
+        sm.check_recovery(6500 * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS);
+        let m = sm.path_memory(6500 * MS, BK_TO).unwrap();
+        assert!(!m.pri_healthy && m.pri_answering && !m.pri_silent);
+    }
+
+    #[test]
+    fn sbfd_a_silent_slot1_path_is_kept_after_the_rebind_until_it_answers_or_30_s_pass() {
+        let mut sm = two_slots();
+        sm.mark_failed_over();
+        let noted = |sm: &mut SbfdSessionState, t_ms: u64, path: &[u16]| {
+            sm.path_memory(t_ms * MS, BK_TO).expect("memory").unanswered.contains(&hops(path))
+        };
+        assert!(!noted(&mut sm, 2999, &[1, 3, 2]));
+        assert!(noted(&mut sm, 3000, &[1, 3, 2]));
+        bind_bk(&mut sm, &[1, 4, 2], 3100, 0);
+        assert!(noted(&mut sm, 3200, &[1, 3, 2]));
+        assert!(noted(&mut sm, 32_999, &[1, 3, 2]));
+        assert!(!noted(&mut sm, 33_000, &[1, 3, 2]));
+        // Forgotten at once when a probe hears it: here slot 1 again.
+        bind_bk(&mut sm, &[1, 3, 2], 40_000, 0);
+        assert!(noted(&mut sm, 42_000, &[1, 3, 2]));
+        bind_bk(&mut sm, &[1, 3, 2], 43_000, 0);
+        assert!(noted(&mut sm, 43_100, &[1, 3, 2]));
+        for t in [43_200, 43_300, 43_400] {
+            assert!(bk_copy(&mut sm, SBFD_LEG_LEGACY, t));
+        }
+        assert!(!noted(&mut sm, 43_410, &[1, 3, 2]));
+        bind_bk(&mut sm, &[1, 4, 2], 43_500, 0);
+        assert!(!noted(&mut sm, 43_600, &[1, 3, 2]));
+        // Or slot 0, once traffic has moved onto it.
+        assert!(noted(&mut sm, 46_000, &[1, 4, 2]));
+        bind_bk(&mut sm, &[1, 3, 2], 46_100, 0);
+        bind_pri(&mut sm, &[1, 4, 2], 46_100, 0);
+        answer_pri(&mut sm, &mut 0, 46_200, 46_300);
+        assert!(!noted(&mut sm, 46_310, &[1, 4, 2]));
+    }
+
+    /// Rebinds slot 1 to `path`, as the worker does for a new path generation.
+    fn bind_bk(sm: &mut SbfdSessionState, path: &[u16], at_ms: u64, prev_seq: u64) {
+        sm.on_backup_path_changed_at(at_ms * MS, prev_seq);
+        sm.bk_hops = hops(path);
+    }
+
+    /// Slot 0 on 1-2 and slot 1 on 1-3-2, both bound at 1000 ms.
+    fn two_slots() -> SbfdSessionState {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 2], 1000, 0);
+        bind_bk(&mut sm, &[1, 3, 2], 1000, 0);
+        sm
+    }
+
+    /// The slot-1 reply copy on `leg` to the probe sent 5 ms before `t_ms`.
+    fn bk_copy(sm: &mut SbfdSessionState, leg: u8, t_ms: u64) -> bool {
+        let mut pkt = mk_reply(2, 1, 1, t_ms / 20, ((t_ms - 5) * MS) as i64);
+        pkt.return_leg = leg;
+        sm.on_reply(&pkt, t_ms * MS)
+    }
+
+    /// The worker's view of a session over `[from_ms, to_ms)`: a slot-0 probe sent every 20 ms and,
+    /// every 100 ms, slot-1 copies on `legs`. Returns when the never-armed verdict first comes due.
+    fn run_na(sm: &mut SbfdSessionState, from_ms: u64, to_ms: u64, legs: &[u8]) -> Option<u64> {
+        (from_ms..to_ms).step_by(20).find(|&t| {
+            if t.is_multiple_of(100) {
+                for &leg in legs {
+                    bk_copy(sm, leg, t);
+                }
+            }
+            sm.note_probe_sent(&Ok(()));
+            sm.never_armed_due(t * MS, PRI_TO, BK_TO, true)
+        })
+    }
+
+    const LEGACY: &[u8] = &[SBFD_LEG_LEGACY];
+
+    #[test]
+    fn sbfd_never_armed_is_due_after_a_silent_window_that_then_holds_for_a_window() {
+        // Bound at 1000: slot 0 has been silent for a window at 3000, and all of it must then hold.
+        assert_eq!(run_na(&mut two_slots(), 1000, 20_000, LEGACY), Some(5000));
+        // Ten primary timeouts when that is longer than 2 s.
+        let mut sm = two_slots();
+        let due = (1000..20_000u64).step_by(20).find(|&t| {
+            if t.is_multiple_of(100) {
+                bk_copy(&mut sm, SBFD_LEG_LEGACY, t);
+            }
+            sm.note_probe_sent(&Ok(()));
+            sm.never_armed_due(t * MS, 400 * MS, BK_TO, true)
+        });
+        assert_eq!(due, Some(9000));
+    }
+
+    #[test]
+    fn sbfd_never_armed_needs_a_recent_reply_on_the_legacy_leg() {
+        // Marked copies return by the peer's probe tables: they say nothing about slot 0's leg.
+        let marked: &[u8] = &[SBFD_LEG_PRIMARY, SBFD_LEG_BACKUP];
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 20_000, marked), None);
+        assert_eq!(run_na(&mut sm, 20_000, 30_000, LEGACY), Some(22_000));
+        // Legacy copies that stop before the verdict end the window.
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, &[SBFD_LEG_PRIMARY, SBFD_LEG_LEGACY]), None);
+        assert_eq!(run_na(&mut sm, 4000, 20_000, marked), None);
+        // A gap in the proof after the window opened at 3000 starts it over.
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        assert_eq!(run_na(&mut sm, 4000, 5000, marked), None);
+        assert_eq!(run_na(&mut sm, 5000, 20_000, LEGACY), Some(7000));
+        // A stale legacy copy is no proof.
+        let mut sm = two_slots();
+        let due = (2000..20_000u64).step_by(100).find(|&t| {
+            bk_copy(&mut sm, SBFD_LEG_PRIMARY, t);
+            let stale = mk_reply(2, 1, 1, t / 20, ((t - 1100) * MS) as i64);
+            sm.on_reply(&stale, t * MS);
+            (0..5).for_each(|_| sm.note_probe_sent(&Ok(())));
+            sm.never_armed_due(t * MS, PRI_TO, BK_TO, true)
+        });
+        assert_eq!(due, None);
+        // Without the proof term (the red control of netns case N1) marked copies would do.
+        let mut sm = two_slots();
+        let due = (1000..20_000u64).step_by(20).find(|&t| {
+            if t.is_multiple_of(100) {
+                bk_copy(&mut sm, SBFD_LEG_PRIMARY, t);
+            }
+            sm.note_probe_sent(&Ok(()));
+            sm.never_armed_due(t * MS, PRI_TO, BK_TO, false)
+        });
+        assert!(due.is_some());
+    }
+
+    /// The legacy copy often loses the race on slot 1 and is dropped as a duplicate.
+    #[test]
+    fn sbfd_never_armed_takes_a_duplicate_legacy_copy_as_proof() {
+        let mut sm = two_slots();
+        assert!(bk_copy(&mut sm, SBFD_LEG_PRIMARY, 1100));
+        assert!(!bk_copy(&mut sm, SBFD_LEG_LEGACY, 1100));
+        let due = run_na(&mut sm, 1200, 20_000, &[SBFD_LEG_PRIMARY, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY]);
+        assert_eq!(due, Some(5000));
+        assert_eq!(sm.bk.replay_drops, 0);
+    }
+
+    #[test]
+    fn sbfd_never_armed_needs_a_target_proven_alive() {
+        // Both slots silent: a broken return looks like this.
+        assert_eq!(run_na(&mut two_slots(), 1000, 20_000, &[]), None);
+        // Two replies, then only repeats of the second: the leg is proven, slot 1 never armed.
+        let mut sm = two_slots();
+        assert!(bk_copy(&mut sm, SBFD_LEG_LEGACY, 1100) && bk_copy(&mut sm, SBFD_LEG_LEGACY, 1200));
+        let due = (1220..20_000u64).step_by(20).find(|&t| {
+            let repeat = mk_reply(2, 1, 1, 60, ((t - 5) * MS) as i64);
+            sm.on_reply(&repeat, t * MS);
+            sm.note_probe_sent(&Ok(()));
+            sm.never_armed_due(t * MS, PRI_TO, BK_TO, true)
+        });
+        assert_eq!(due, None);
+    }
+
+    #[test]
+    fn sbfd_never_armed_leaves_a_remembered_unbound_only_or_armed_path_alone() {
+        // A remembered path: slot 0 only watches it for recovery, so a verdict cannot repeat.
+        let mut sm = two_slots();
+        sm.remember();
+        assert_eq!(run_na(&mut sm, 1000, 20_000, LEGACY), None);
+        // No hop list published for slot 0.
+        let mut sm = two_slots();
+        sm.pri_hops.clear();
+        assert_eq!(run_na(&mut sm, 1000, 20_000, LEGACY), None);
+        // The only path: both slots probe it and there is nothing to move to.
+        let mut sm = two_slots();
+        bind_bk(&mut sm, &[1, 2], 1000, 0);
+        assert_eq!(run_na(&mut sm, 1000, 20_000, LEGACY), None);
+        // Armed and then silent is the ordinary verdict's business.
+        let mut sm = two_slots();
+        feed(&mut sm, 0, 1..=3, 1010);
+        assert_eq!(run_na(&mut sm, 1100, 20_000, LEGACY), None);
+    }
+
+    #[test]
+    fn sbfd_never_armed_judges_a_slot0_that_stops_after_a_stray_reply() {
+        // Two replies do not arm it: due once a whole window has passed without another.
+        let mut sm = two_slots();
+        feed(&mut sm, 0, 1..=2, 1010);
+        assert_eq!(run_na(&mut sm, 1100, 20_000, LEGACY), Some(5040));
+        // A reply inside every window: never.
+        let mut sm = two_slots();
+        for (i, from) in (1100..20_000).step_by(1500).enumerate() {
+            let seq = i as u64 + 1;
+            sm.on_reply(&mk_reply(2, 1, 0, seq, ((from - 5) * MS) as i64), from * MS);
+            sm.pri.rx_count = 0;
+            assert_eq!(run_na(&mut sm, from, from + 1500, LEGACY), None, "at {from}");
+        }
+    }
+
+    #[test]
+    fn sbfd_never_armed_window_restarts_on_a_rejected_slot0_reply() {
+        // Answers past the freshness limit are dropped, yet the path carried the probe.
+        let mut sm = two_slots();
+        for (i, from) in (2000..20_000).step_by(1500).enumerate() {
+            let late = mk_reply(2, 1, 0, i as u64 + 1, ((from - 1100) * MS) as i64);
+            assert!(!sm.on_reply(&late, from * MS));
+            assert_eq!(run_na(&mut sm, from, from + 1500, LEGACY), None, "at {from}");
+        }
+        assert_eq!(sm.pri.rx_count, 0);
+        // A reply to a probe sent before the slot was bound belongs to the previous path.
+        let mut sm = two_slots();
+        bind_pri(&mut sm, &[1, 2], 1000, 100);
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 99, 995 * MS as i64), 4000 * MS));
+        assert_eq!(run_na(&mut sm, 4000, 20_000, LEGACY), Some(5000));
+    }
+
+    #[test]
+    fn sbfd_never_armed_needs_twenty_sends_inside_the_window() {
+        let mut sm = two_slots();
+        let tick = |sm: &mut SbfdSessionState, t: u64| {
+            if t.is_multiple_of(100) {
+                bk_copy(sm, SBFD_LEG_LEGACY, t);
+            }
+            sm.never_armed_due(t * MS, PRI_TO, BK_TO, true)
+        };
+        // Probes sent before the window opens at 3000 do not count.
+        for t in (1000..=3000).step_by(20) {
+            sm.note_probe_sent(&Ok(()));
+            assert!(!tick(&mut sm, t));
+        }
+        (0..19).for_each(|_| sm.note_probe_sent(&Ok(())));
+        assert!((3020..8000).step_by(20).all(|t| !tick(&mut sm, t)));
+        sm.note_probe_sent(&Ok(()));
+        assert!(tick(&mut sm, 8000));
+    }
+
+    #[test]
+    fn sbfd_never_armed_window_restarts_on_a_stall_and_on_either_path_change() {
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        sm.reset_never_armed();
+        assert_eq!(run_na(&mut sm, 4000, 20_000, LEGACY), Some(6000));
+        // Slot 0 rebound: bound and silent for a window again, and then held for one.
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        bind_pri(&mut sm, &[1, 4, 2], 4000, 0);
+        assert_eq!(run_na(&mut sm, 4000, 20_000, LEGACY), Some(8000));
+        // Slot 1 rebound: the proof and the live target belonged to its old path.
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        bind_bk(&mut sm, &[1, 4, 2], 4000, 200);
+        assert_eq!(sm.bk_legacy_rx_ns, 0);
+        assert_eq!(run_na(&mut sm, 4000, 20_000, LEGACY), Some(6300));
+        // A rebind ends the window even if nothing is evaluated until the slot has been bound long
+        // enough (the worker skips a session while it backs off).
+        let mut sm = two_slots();
+        assert_eq!(run_na(&mut sm, 1000, 4000, LEGACY), None);
+        bind_pri(&mut sm, &[1, 4, 2], 4000, 0);
+        for t in (4100..=6100).step_by(100) {
+            bk_copy(&mut sm, SBFD_LEG_LEGACY, t);
+            sm.note_probe_sent(&Ok(()));
+        }
+        assert!(!sm.never_armed_due(6100 * MS, PRI_TO, BK_TO, true));
+    }
+
+    #[test]
+    fn sbfd_a_probe_its_route_refuses_still_counts_as_sent() {
+        assert!(sbfd_probe_offered(&Ok(SBFD_WIRE_LEN)));
+        #[cfg(unix)]
+        {
+            let os = |code| Err::<usize, _>(std::io::Error::from_raw_os_error(code));
+            // No route, unreachable, blackhole, prohibit: the path refuses data the same way.
+            for code in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::EINVAL, libc::EACCES] {
+                assert!(sbfd_probe_offered(&os(code)), "errno {code}");
+            }
+            // A local filter or a full queue says nothing about the path.
+            for code in [libc::EPERM, libc::EAGAIN, libc::ENOBUFS] {
+                assert!(!sbfd_probe_offered(&os(code)), "errno {code}");
+            }
+        }
     }
 
     /// PR 3b R1: `match_refl_return` selects the longest-prefix match for `(peer, src_ip)`.
@@ -2097,6 +2879,7 @@ mod tests {
         assert_eq!(sm.eval_failover_and_latch(t, pri_to, bk_to, &mut last_eval), None);
         let wake = sm.next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0).expect("deadline re-armed");
         assert_eq!(wake, 7210 * ms + 1);
+        assert!(sm.on_reply(&mk_reply(4, 1, 1, 13, 7205 * ms as i64), 7210 * ms));
         assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), Some(false));
     }
 
@@ -2293,5 +3076,149 @@ mod tests {
             got_legs.push(rp.return_leg);
         }
         assert!(got_legs.contains(&SBFD_LEG_LEGACY));
+    }
+
+    #[test]
+    fn sbfd_slot1_is_silent_only_after_the_whole_silence_bound_without_a_reply() {
+        let mut sm = two_slots();
+        sm.mark_failed_over();
+        feed(&mut sm, 1, 1..=3, 4980);
+        // Longer than the backup timeout, far short of 2 s: not evidence about the path.
+        let m = sm.path_memory(5700 * MS, BK_TO).unwrap();
+        assert!(!m.bk_alive && !m.bk_silent);
+        assert!(!sm.path_memory(6999 * MS, BK_TO).unwrap().bk_silent);
+        assert!(sm.path_memory(7000 * MS, BK_TO).unwrap().bk_silent);
+    }
+
+    /// The peer's veerd stops: both slots go unanswered at the same instant and nothing is wrong
+    /// with the forward path.
+    #[test]
+    fn sbfd_no_verdict_when_both_slots_stop_together() {
+        let mut sm = two_slots();
+        let mut seq = 0;
+        answer_pri(&mut sm, &mut seq, 1000, 3000);
+        // Slot 1's last reply is older than slot 0's by less than one of its probe intervals.
+        for (i, t) in (1005..3000).step_by(100).enumerate() {
+            sm.on_reply(&mk_reply(2, 1, 1, i as u64 + 1, ((t - 5) * MS) as i64), t * MS);
+        }
+        for t in (3000..10_000).step_by(5) {
+            assert_eq!(sm.eval_failover_window(t * MS, PRI_TO, BK_TO), None, "at {t} ms");
+        }
+        // Slot 1 answering once the primary timeout has run out is the proof of a dead primary.
+        let mut sm = two_slots();
+        answer_pri(&mut sm, &mut seq, 1000, 3000);
+        feed(&mut sm, 1, 1..=3, 2900);
+        assert_eq!(sm.eval_failover_window(3200 * MS, PRI_TO, BK_TO), None);
+        feed(&mut sm, 1, 4..=4, 3200);
+        assert_eq!(sm.eval_failover_window(3201 * MS, PRI_TO, BK_TO), Some(false));
+    }
+
+    #[test]
+    fn sbfd_rotation_is_timed_from_the_last_reply_not_from_the_binding() {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 3, 2], 0, 0);
+        sm.remember();
+        bind_pri(&mut sm, &[1, 2], 0, 0);
+        sm.remember();
+        let order = vec![hops(&[1, 3, 2]), hops(&[1, 2])];
+        let mut seq = 0;
+        // Healed after 25 s; one gap over the primary timeout in the middle of the recovery hold.
+        answer_pri(&mut sm, &mut seq, 25_000, 34_900);
+        sm.check_recovery(35_200 * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS);
+        sm.rotate_stale(35_200 * MS);
+        assert_eq!(sm.failed, order);
+        // 30 s without a reply and the other path gets the slot.
+        sm.rotate_stale(64_000 * MS);
+        assert_eq!(sm.failed, order);
+        sm.rotate_stale(65_000 * MS);
+        assert_eq!(sm.failed, vec![hops(&[1, 2]), hops(&[1, 3, 2])]);
+    }
+
+    #[test]
+    fn sbfd_slot_silence_skips_a_stall_and_an_unprobed_session() {
+        let mut sm = two_slots();
+        sm.mark_failed_over();
+        assert!(sm.path_memory(3000 * MS, BK_TO).unwrap().bk_silent);
+        // The worker last drained its sockets at 2999 ms: nothing is known after that.
+        sm.observe(2999 * MS);
+        assert!(!sm.path_memory(9000 * MS, BK_TO).unwrap().bk_silent);
+        // A stall restarts the count.
+        sm.on_stall(2500 * MS);
+        sm.observe(4499 * MS);
+        assert!(!sm.path_memory(4499 * MS, BK_TO).unwrap().bk_silent);
+        sm.observe(4500 * MS);
+        let m = sm.path_memory(4500 * MS, BK_TO).unwrap();
+        assert!(m.bk_silent && m.pri_silent);
+        // A session that is not probed has no evidence.
+        sm.observe(0);
+        let m = sm.path_memory(9000 * MS, BK_TO).unwrap();
+        assert!(!m.bk_silent && !m.pri_silent);
+    }
+
+    #[test]
+    fn sbfd_slot1_is_probed_every_tick_while_slot0_is_overdue() {
+        let iv = 20 * MS;
+        let mut sm = two_slots();
+        feed(&mut sm, 0, 1..=3, 1010);
+        feed(&mut sm, 1, 1..=3, 1010);
+        let due = |sm: &SbfdSessionState, t: u64, legacy| sm.backup_due(false, t * MS, iv, PRI_TO, BK_TO, legacy);
+        // Slot 0's last reply is at 1030 ms; overdue past max(2 intervals, a quarter of the timeout).
+        assert!(!due(&sm, 1080, false));
+        assert!(due(&sm, 1081, false));
+        assert!(due(&sm, 1030 + 800, false));
+        assert!(!due(&sm, 1031 + 800, false), "bounded to the late-arm window");
+        assert!(!due(&sm, 1081, true));
+        sm.remember();
+        assert!(!due(&sm, 1081, false), "no verdict is near on a remembered path");
+        assert!(sm.backup_due(true, 1081 * MS, iv, PRI_TO, BK_TO, false));
+    }
+
+    /// A probe the send refused for a local reason says nothing about the path.
+    #[test]
+    fn sbfd_never_armed_counts_only_probes_the_send_offered_to_the_path() {
+        let mut sm = two_slots();
+        let refused: std::io::Result<()> = Err(std::io::ErrorKind::WouldBlock.into());
+        let eval = |sm: &mut SbfdSessionState, t: u64, sent: &std::io::Result<()>| {
+            if t.is_multiple_of(100) {
+                bk_copy(sm, SBFD_LEG_LEGACY, t);
+            }
+            sm.note_probe_sent(sent);
+            sm.evaluate(t * MS, PRI_TO, BK_TO, &mut 0, false, true).1
+        };
+        assert!((1000..20_000).step_by(20).all(|t| eval(&mut sm, t, &refused).is_none()));
+        let ok: std::io::Result<()> = Ok(());
+        let due = (20_000..40_000u64).step_by(20).find_map(|t| eval(&mut sm, t, &ok));
+        assert_eq!(due, Some((false, true)));
+    }
+
+    #[test]
+    fn sbfd_evaluate_rotates_the_remembered_paths() {
+        let mut sm = session();
+        bind_pri(&mut sm, &[1, 3, 2], 0, 0);
+        sm.remember();
+        bind_pri(&mut sm, &[1, 2], 0, 0);
+        sm.remember();
+        sm.evaluate(30_000 * MS, PRI_TO, BK_TO, &mut 0, false, true);
+        assert_eq!(sm.failed, vec![hops(&[1, 2]), hops(&[1, 3, 2])]);
+    }
+
+    #[test]
+    fn sbfd_batch_send_reports_only_how_datagram_0_fared() {
+        let run = |refused: &[usize]| {
+            let mut offered = Vec::new();
+            let res = sbfd_send_batch(2, |off| {
+                offered.push(off);
+                if refused.contains(&off) {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(1)
+            });
+            (res.map_err(|e| e.kind()), offered)
+        };
+        assert_eq!(run(&[]), (Ok(()), vec![0, 1]));
+        assert_eq!(run(&[0]), (Err(std::io::ErrorKind::PermissionDenied), vec![0, 1]));
+        assert_eq!(run(&[1]), (Ok(()), vec![0, 1]));
+        // Both taken by one call.
+        assert!(sbfd_send_batch(2, |_| Ok(2)).is_ok());
     }
 }

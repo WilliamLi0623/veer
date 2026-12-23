@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::compute::PolicyRuntime;
+use crate::l2_runtime::L2_RESTART_HOLD_S;
 use crate::netns_io::now_unix_ms;
+use crate::sbfd::{sbfd_never_armed_window_ns, SBFD_MIN_ARM_REPLIES};
 use crate::shipper::EventShipperHandle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
 use veer_common::{
-    AbstractPath, AdjConfig, AgentConfig, NodeId, ObjectiveKind, ResolvedTransport, TeEvent,
-    TransportMode,
+    AbstractPath, AdjConfig, AgentConfig, DataplaneKind, NodeId, ObjectiveKind, ResolvedTransport,
+    TeEvent, TransportMode,
 };
 use veer_dataplane::{
-    create_backend, format_v6_block_32, BackendContext, DesiredRoute, DesiredV6Route, EncapSpecV6,
-    NetnsRouteProgrammer, NexthopV6Spec, ObservedRoute, ObservedRule, ObservedV6Route,
-    RouteActionV6, RouteKey, RouteKeyV6, AF_INET6_NL, AF_INET_NL,
+    check_observed_v4_route, create_backend, format_v6_block_32, BackendContext, DesiredRoute,
+    DesiredV6Route, EncapSpecV6, NetnsRouteProgrammer, NexthopV6Spec, ObservedRoute, ObservedRule,
+    ObservedV6Route, RouteActionV6, RouteKey, RouteKeyV6, AF_INET6_NL, AF_INET_NL,
 };
 
 /// Deterministic, non-colliding per-peer IPv6 nexthop ID scoped to `proto` (`16..=255`).
@@ -203,16 +205,32 @@ pub(crate) fn compile_policy_route(
     Ok(route)
 }
 
+/// Where S-BFD probe table routes are written; tests substitute a recorder.
+pub(crate) trait ProbeRouteWriter {
+    fn install_route(&mut self, route: &DesiredRoute) -> Result<(), String>;
+}
+
+impl ProbeRouteWriter for NetnsRouteProgrammer {
+    fn install_route(&mut self, route: &DesiredRoute) -> Result<(), String> {
+        NetnsRouteProgrammer::install_route(self, route)
+    }
+}
+
 /// Installs fixed primary/backup S-BFD probe table routes and returns `(pri_ok, bk_ok)` (`Gate W1 P1-2`).
+/// `false` means the table may not hold the slot's path: it stays dirty and its generation unpublished.
 pub(crate) fn sync_probe_tables(
-    programmer: &mut NetnsRouteProgrammer,
+    programmer: &mut impl ProbeRouteWriter,
     backend: &dyn veer_dataplane::DataplaneBackend,
     ctx: &BackendContext,
     p: &PolicyRuntime,
     nf_frozen: bool,
 ) -> (bool, bool) {
-    if nf_frozen || p.rule.objective != ObjectiveKind::DisjointPair || p.rule.fast_probe_dst.is_none() {
+    if p.rule.objective != ObjectiveKind::DisjointPair || p.rule.fast_probe_dst.is_none() {
         return (true, true);
+    }
+    // Frozen: nothing is written, so the tables still hold the previous paths.
+    if nf_frozen {
+        return (false, false);
     }
     let mut pri_ok = true;
     let mut bk_ok = true;
@@ -252,6 +270,68 @@ pub(crate) fn sync_probe_tables(
         }
     }
     (pri_ok, bk_ok)
+}
+
+/// Where all restart holds end: before the L2 restart hold, whose followers wait for a committed
+/// parent.
+pub(crate) const fn sbfd_restart_hold_end_ns(startup_mono_s: u64) -> u64 {
+    startup_mono_s
+        .saturating_add(L2_RESTART_HOLD_S - 1)
+        .saturating_mul(1_000_000_000)
+}
+
+/// Whether the first install of `cand` after a restart must wait for S-BFD.
+///
+/// Held while the route the kernel kept is slot 1's path and not `cand`, and slot 0 has not armed
+/// on `cand`: moving off that route has no proof behind it, and the never-armed verdict needs time
+/// to judge slot 0. A hold only vetoes: it installs and records nothing. It ends as soon as slot 1
+/// stays silent (the kept route is dead too, so there is nothing to wait for), two never-armed
+/// windows and 2 s after the slots were first bound, and at `end_ns` at the latest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sbfd_restart_hold(
+    p: &PolicyRuntime,
+    cand: Option<&AbstractPath>,
+    boot: &BTreeMap<RouteKey, ObservedRoute>,
+    backend_ctx: &BackendContext,
+    default_backend: DataplaneKind,
+    ifindex: impl Fn(&str) -> Option<u32>,
+    now_ns: u64,
+    pri_timeout_ns: u64,
+    bk_timeout_ns: u64,
+    end_ns: u64,
+) -> bool {
+    let (None, Some(sbfd), Some(cand), Some(bk)) = (&p.sm.active, &p.sbfd, cand, &p.backup) else {
+        return false;
+    };
+    {
+        let st = sbfd.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = sbfd_never_armed_window_ns(pri_timeout_ns)
+            .saturating_mul(2)
+            .saturating_add(2_000_000_000);
+        let timed_out = st.first_bound_ns.is_some_and(|t| now_ns >= t.saturating_add(wait));
+        let armed = st.pri.rx_count >= SBFD_MIN_ARM_REPLIES && st.pri_hops == cand.hops;
+        let dead_route = st.first_bound_ns.is_some() && st.bk_silent(now_ns, bk_timeout_ns);
+        if now_ns >= end_ns || timed_out || armed || dead_route {
+            return false;
+        }
+    }
+    let backend = create_backend(p.rule.backend.unwrap_or(default_backend));
+    // The MTU is not compared: path MTUs are still being re-learned.
+    let kernel_follows = |path: &AbstractPath| {
+        let Some(mtu) = boot.get(&p.route_key).and_then(|r| r.mtu) else {
+            return false;
+        };
+        let compiled = compile_policy_route(
+            backend.as_ref(), backend_ctx, &p.rule, p.route_key.table_id,
+            p.route_key.dst, p.route_key.prefix_len, path,
+        );
+        compiled.is_ok_and(|mut route| {
+            route.route_mtu = mtu;
+            ifindex(&route.oif_name)
+                .is_some_and(|oif| check_observed_v4_route(&route, oif, boot).is_ok())
+        })
+    };
+    kernel_follows(bk) && !kernel_follows(cand)
 }
 
 #[allow(clippy::too_many_arguments)]
