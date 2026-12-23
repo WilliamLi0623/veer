@@ -6,10 +6,10 @@ use crate::api::{
 };
 use crate::compute::{
     backup_usable_on_link_down, build_reopt_cspf_graph_opt, classify_lsa_change, eval_path_excursion_ms,
-    eval_path_in_graph_pen, is_policy_neg_frozen, run_compute_job,
-    should_use_base_graph_for_policy, soft_cap_penalty_for_objective, ComputeReq, ComputeResp,
-    LsaChangeClass, PolicyRuntime, SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle,
-    SbfdSessionPlan, UrgentLsaDamp, SELF_LOAD_UTIL_JITTER_THR,
+    eval_path_in_graph_pen, is_policy_neg_frozen, run_compute_job, soft_cap_penalty_for_objective,
+    solve_failover, solve_policy, ComputeReq, ComputeResp, LsaChangeClass, PolicyRuntime,
+    SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, SolveCaches,
+    SolveParams, UrgentLsaDamp, SELF_LOAD_UTIL_JITTER_THR,
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
@@ -67,9 +67,8 @@ use veer_common::{
     LSA_FLAG_MTU_VERIFIED,
 };
 use veer_cspf::{
-    confirm_jitter_bit, solve_color10_cached_mtu, solve_color10_cached_mtu_pen,
-    solve_color20_cached_mtu, solve_color30_cached_mtu_pen, AntiFlapConfig, AntiFlapState,
-    Proposal, SingleSourceCache, TopologyGraph,
+    confirm_jitter_bit, solve_color10_cached_mtu, AntiFlapConfig, AntiFlapState, Proposal,
+    TopologyGraph,
 };
 use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
@@ -176,6 +175,12 @@ fn sync_sbfd_session_plans(
     }
 }
 
+/// H14 negative-cycle node set of the solution `last_graph` was built from.
+fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
+    sol.as_deref()
+        .and_then(|s| s.scoped_negative_cycle_nodes.as_ref())
+}
+
 /// Replacement for a downed active path: the precomputed backup if usable, else CSPF on `graph`.
 fn select_link_down_fallback(
     cfg: &AgentConfig,
@@ -183,7 +188,8 @@ fn select_link_down_fallback(
     graph: &TopologyGraph,
     all_down: &BTreeSet<NodeId>,
     mc_enabled: bool,
-    cached_dense: &mut Option<(veer_cspf::DenseGraph, SingleSourceCache)>,
+    c_nodes: Option<&BTreeSet<NodeId>>,
+    caches: &mut SolveCaches,
 ) -> Option<AbstractPath> {
     let max_h = veer_dataplane::effective_max_hops(
         p.rule.backend.unwrap_or(cfg.default_backend),
@@ -197,60 +203,45 @@ fn select_link_down_fallback(
         backup_usable_on_link_down(bk, graph, req_mtu, all_down)
     }) {
         p.backup.clone()
-    } else if p.rule.objective == ObjectiveKind::MinLatency {
-        let (dg, cc) = cached_dense
-            .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
-        let cap_pen = soft_cap_penalty_for_objective(
-            p.rule.objective,
-            p.rule.min_capacity_mbps,
-            p.rule.low_capacity_penalty_ms,
-        );
-        solve_color10_cached_mtu_pen(
-            graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
-            p.rule.max_loss_ratio, true, req_mtu, cap_pen,
-        )
-        .map(|(pa, _)| pa)
-    } else if p.rule.objective == ObjectiveKind::WidestPath {
-        let (dg, cc) = cached_dense
-            .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
-        solve_color20_cached_mtu(
-            graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
-            p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw,
-            req_mtu,
-        )
-        .map(|w| w.path)
-    } else if p.rule.objective == ObjectiveKind::DisjointPair {
-        let (dg, cc) = cached_dense
-            .get_or_insert_with(|| (graph.to_dense(), SingleSourceCache::new()));
-        let cap_pen = soft_cap_penalty_for_objective(
-            p.rule.objective,
-            p.rule.min_capacity_mbps,
-            p.rule.low_capacity_penalty_ms,
-        );
-        solve_color30_cached_mtu_pen(
-            graph, dg, cc, cfg.probe.node_id, p.rule.endpoint, max_h,
-            p.rule.max_loss_ratio, req_mtu, cap_pen,
-        )
-        .map(|pair| pair.primary)
     } else {
-        None
+        let params = SolveParams::for_rule(cfg.probe.node_id, &p.rule, max_h, req_mtu, true);
+        solve_failover(graph, c_nodes, caches, &params)
+            .1
+            .map(|s| s.primary)
     }
+}
+
+/// Copy of `last_graph` to solve on: local carrier-down and silent peers are not all marked in it.
+fn mark_down_first_hops(
+    last_graph: &TopologyGraph,
+    my_id: NodeId,
+    all_down: &BTreeSet<NodeId>,
+) -> TopologyGraph {
+    let mut g = last_graph.clone();
+    for &pid in all_down {
+        if let Some(ge) = g.edges.get_mut(&EdgeKey::new(my_id, pid)) {
+            ge.link_down = true;
+        }
+    }
+    g
 }
 
 fn collect_link_down_plans(
     cfg: &AgentConfig,
     policies: &[PolicyRuntime],
-    pruned_graph: &TopologyGraph,
+    last_graph: &TopologyGraph,
+    c_nodes: Option<&BTreeSet<NodeId>>,
     all_down: &BTreeSet<NodeId>,
     mc_enabled: bool,
 ) -> Vec<(usize, AbstractPath, AbstractPath)> {
+    let pruned_graph = mark_down_first_hops(last_graph, cfg.probe.node_id, all_down);
     let mut plans = Vec::new();
-    let mut cached_dense = None;
+    let mut caches = SolveCaches::default();
     for (pidx, p) in policies.iter().enumerate() {
         if let Some(cur) = p.sm.active.clone() {
             if cur.hops.len() >= 2 && all_down.contains(&cur.hops[1]) {
                 let fallback = select_link_down_fallback(
-                    cfg, p, pruned_graph, all_down, mc_enabled, &mut cached_dense,
+                    cfg, p, &pruned_graph, all_down, mc_enabled, c_nodes, &mut caches,
                 );
                 if let Some(bk) = fallback {
                     if bk.hops.len() >= 2 && !all_down.contains(&bk.hops[1]) {
@@ -269,18 +260,13 @@ pub(crate) fn collect_urgent_lsa_plans(
     policies: &[PolicyRuntime],
     last_graph: &TopologyGraph,
     down_edges: &BTreeSet<EdgeKey>,
+    c_nodes: Option<&BTreeSet<NodeId>>,
     all_down: &BTreeSet<NodeId>,
     mc_enabled: bool,
 ) -> Vec<(usize, AbstractPath, AbstractPath)> {
-    // Local carrier-down and silent peers are not all marked in `last_graph`.
-    let mut pruned_graph = last_graph.clone();
-    for &pid in all_down {
-        if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) {
-            ge.link_down = true;
-        }
-    }
+    let pruned_graph = mark_down_first_hops(last_graph, cfg.probe.node_id, all_down);
     let mut plans = Vec::new();
-    let mut cached_dense = None;
+    let mut caches = SolveCaches::default();
     for (pidx, p) in policies.iter().enumerate() {
         if let Some(cur) = p.sm.active.clone() {
             let hit = cur
@@ -291,7 +277,7 @@ pub(crate) fn collect_urgent_lsa_plans(
                 continue;
             }
             let fallback = select_link_down_fallback(
-                cfg, p, &pruned_graph, all_down, mc_enabled, &mut cached_dense,
+                cfg, p, &pruned_graph, all_down, mc_enabled, c_nodes, &mut caches,
             );
             if let Some(chosen) = fallback {
                 if chosen.hops != cur.hops
@@ -2574,7 +2560,7 @@ pub(crate) fn run_agent(
                                 mc_enabled_now: l2_mc_enabled,
                                 nf_frozen,
                                 mono_s: now_l2_s,
-                                filter_parent: None,
+                                filter_parents: None,
                                 force_audit: true,
                             };
                             l2_rt.sync_services(
@@ -2652,6 +2638,7 @@ pub(crate) fn run_agent(
                             wg_nudge_peers: &mut wg_nudge_peers,
                             topology_gen: &mut topology_gen,
                             last_graph: &mut last_graph,
+                            c_nodes: scoped_nodes(&last_solution),
                             policies: &mut policies,
                             programmer: &mut programmer,
                             backend_ctx: &backend_ctx,
@@ -2800,7 +2787,6 @@ pub(crate) fn run_agent(
                                 ge.link_down = true;
                             }
                         }
-                        let pruned_graph = last_graph.clone();
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &action_silent {
@@ -2808,7 +2794,7 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let plans = collect_link_down_plans(&cfg, &policies, &last_graph, scoped_nodes(&last_solution), &all_down, l2_mc_enabled);
                             let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_silent_probe_failover", mono_s, &mut events, &shipper,
@@ -3280,6 +3266,7 @@ pub(crate) fn run_agent(
                         wg_nudge_peers: &mut wg_nudge_peers,
                         topology_gen: &mut topology_gen,
                         last_graph: &mut last_graph,
+                        c_nodes: scoped_nodes(&last_solution),
                         policies: &mut policies,
                         programmer: &mut programmer,
                         backend_ctx: &backend_ctx,
@@ -3399,7 +3386,7 @@ pub(crate) fn run_agent(
                             mc_enabled_now: l2_mc_enabled,
                             nf_frozen,
                             mono_s: link_mono_s,
-                            filter_parent: None,
+                            filter_parents: None,
                             force_audit: true,
                         };
                         l2_rt.sync_services(
@@ -3441,10 +3428,6 @@ pub(crate) fn run_agent(
                         }
                         let mut all_down = down_now.clone();
                         for pid in &silent_down_peers { all_down.insert(*pid); }
-                        let mut pruned_graph = last_graph.clone();
-                        for &pid in &all_down {
-                            if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) { ge.link_down = true; }
-                        }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
@@ -3452,7 +3435,7 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let plans = collect_link_down_plans(&cfg, &policies, &last_graph, scoped_nodes(&last_solution), &all_down, l2_mc_enabled);
                             let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
@@ -3553,10 +3536,6 @@ pub(crate) fn run_agent(
                         }
                         let mut all_down = down_now.clone();
                         for pid in &silent_down_peers { all_down.insert(*pid); }
-                        let mut pruned_graph = last_graph.clone();
-                        for &pid in &all_down {
-                            if let Some(ge) = pruned_graph.edges.get_mut(&EdgeKey::new(cfg.probe.node_id, pid)) { ge.link_down = true; }
-                        }
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
@@ -3564,7 +3543,7 @@ pub(crate) fn run_agent(
                             }
                         }
                         if allow_writes {
-                            let plans = collect_link_down_plans(&cfg, &policies, &pruned_graph, &all_down, l2_mc_enabled);
+                            let plans = collect_link_down_plans(&cfg, &policies, &last_graph, scoped_nodes(&last_solution), &all_down, l2_mc_enabled);
                             let committed = apply_failovers_batch_2pc(
                                 &mut programmer, &backend_ctx, &cfg, &mut policies, plans,
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
@@ -4553,8 +4532,7 @@ pub(crate) fn run_agent(
                         .values()
                         .any(|&u| u >= SELF_LOAD_UTIL_JITTER_THR);
                     // Opus W4 P2-20: Build DenseGraph + SingleSourceCache ONCE per tick for inline/Simulate paths.
-                    let mut inline_dense_base: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
-                    let mut inline_dense_reopt: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
+                    let mut inline_caches = SolveCaches::default();
                     for (pidx, p) in policies.iter_mut().enumerate() {
                         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
                         let backend = create_backend(kind);
@@ -4606,11 +4584,6 @@ pub(crate) fn run_agent(
                                     &p.rule,
                                     cfg.default_backend,
                                 );
-                                let cap_pen = soft_cap_penalty_for_objective(
-                                    p.rule.objective,
-                                    p.rule.min_capacity_mbps,
-                                    p.rule.low_capacity_penalty_ms,
-                                );
                                 let sim_active_hops = shadow_planner.active_hops(pidx);
                                 let failover_emergency = sim_active_hops.as_deref().is_some_and(|h| {
                                     h.windows(2).any(|w| {
@@ -4619,57 +4592,26 @@ pub(crate) fn run_agent(
                                         })
                                     })
                                 });
-                                let neg_frozen = is_policy_neg_frozen(
-                                    last_solution.as_deref(),
-                                    last_graph.negative_cycle,
-                                    sim_active_hops.as_deref(),
-                                );
-                                let emergency = failover_emergency || sim_active_hops.is_none();
-                                let use_base = should_use_base_graph_for_policy(
-                                    failover_emergency,
-                                    neg_frozen,
-                                    sim_active_hops.as_deref(),
+                                let params = SolveParams::for_rule(
                                     cfg.probe.node_id,
-                                    p.rule.endpoint,
-                                    last_solution.as_deref(),
+                                    &p.rule,
+                                    max_hops,
+                                    req_mtu,
+                                    failover_emergency || sim_active_hops.is_none(),
                                 );
-                                let (sg, (dg_sim, cc_sim)) = match reopt_graph_inline_opt.as_ref() {
-                                    Some(rg) if !use_base => (
-                                        rg,
-                                        inline_dense_reopt.get_or_insert_with(|| {
-                                            (rg.to_dense(), SingleSourceCache::new())
-                                        }),
-                                    ),
-                                    _ => (
-                                        &last_graph,
-                                        inline_dense_base.get_or_insert_with(|| {
-                                            (last_graph.to_dense(), SingleSourceCache::new())
-                                        }),
-                                    ),
-                                };
-                                let (cand, degraded) = match p.rule.objective {
-                                    ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
-                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
-                                        max_hops, p.rule.max_loss_ratio, emergency, req_mtu, cap_pen,
-                                    ) {
-                                        Some((path, deg)) => (Some(path), deg),
-                                        None => (None, true),
-                                    },
-                                    ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint, max_hops,
-                                        p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
-                                    ) {
-                                        Some(w) => (Some(w.path), w.degraded),
-                                        None => (None, true),
-                                    },
-                                    ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
-                                        sg, dg_sim, cc_sim, cfg.probe.node_id, p.rule.endpoint,
-                                        max_hops, p.rule.max_loss_ratio, req_mtu, cap_pen,
-                                    ) {
-                                        Some(pair) => (Some(pair.primary), pair.backup.is_none()),
-                                        None => (None, true),
-                                    },
-                                    ObjectiveKind::FlexAlgo => (None, false),
+                                let (cand, degraded) = match solve_policy(
+                                    &last_graph,
+                                    reopt_graph_inline_opt.as_ref(),
+                                    last_solution.as_deref(),
+                                    sim_active_hops.as_deref(),
+                                    failover_emergency,
+                                    &mut inline_caches,
+                                    &params,
+                                )
+                                .1
+                                {
+                                    Some(s) => (Some(s.primary), s.degraded),
+                                    None => (None, true),
                                 };
                                 let effective_down_now = if local_uplink_congested_now {
                                     &hard_down_now
@@ -4953,89 +4895,57 @@ pub(crate) fn run_agent(
                         };
 
                         let failover_emergency = !cur_valid;
-                        let neg_frozen_inline = is_policy_neg_frozen(
-                            last_solution.as_deref(),
-                            last_graph.negative_cycle,
-                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
-                        );
-                        let emergency = failover_emergency || p.sm.active.is_none();
-                        let use_base = should_use_base_graph_for_policy(
-                            failover_emergency,
-                            neg_frozen_inline,
-                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                        let params = SolveParams::for_rule(
                             cfg.probe.node_id,
-                            p.rule.endpoint,
-                            last_solution.as_deref(),
+                            &p.rule,
+                            max_hops,
+                            req_mtu,
+                            failover_emergency || p.sm.active.is_none(),
                         );
-                        let (sg, (dg_inline, cc_inline)) = match reopt_graph_inline_opt.as_ref() {
-                            Some(rg) if !use_base => (
-                                rg,
-                                inline_dense_reopt.get_or_insert_with(|| {
-                                    (rg.to_dense(), SingleSourceCache::new())
-                                }),
-                            ),
-                            _ => (
-                                &last_graph,
-                                inline_dense_base.get_or_insert_with(|| {
-                                    (last_graph.to_dense(), SingleSourceCache::new())
-                                }),
-                            ),
-                        };
-                        let (cand, new_pri_slot, new_backup, degraded) = match p.rule.objective {
-                            ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
-                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
-                                max_hops, p.rule.max_loss_ratio, emergency, req_mtu, cap_pen,
-                            ) {
-                                Some((path, deg)) => (Some(path), None, None, deg),
-                                None => (None, None, None, true),
-                            },
-                            ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint, max_hops,
-                                p.rule.min_capacity_mbps, p.rule.max_loss_ratio, p.rule.use_residual_bw, req_mtu,
-                            ) {
-                                Some(w) => (Some(w.path), None, None, w.degraded),
-                                None => (None, None, None, true),
-                            },
-                            ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
-                                sg, dg_inline, cc_inline, cfg.probe.node_id, p.rule.endpoint,
-                                max_hops, p.rule.max_loss_ratio, req_mtu, cap_pen,
-                            ) {
-                                Some(pair) => {
-                                    let stable_bk = crate::compute::stabilize_backup_slot_path_pen(
-                                        &last_graph,
-                                        sg,
-                                        &pair.primary.hops,
-                                        p.backup.as_ref().map(|b| b.hops.as_slice()),
-                                        pair.backup,
-                                        max_hops,
-                                        pair.node_disjoint,
-                                        req_mtu,
-                                        p.rule.max_loss_ratio,
-                                        cfg.hysteresis_abs_ms,
-                                        cfg.hysteresis_rtt_pct,
-                                        cap_pen,
-                                    );
-                                    let deg = stable_bk.is_none();
-                                    let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                        sbfd_pri_failed,
-                                        p.sm.active.as_ref().map(|a| a.hops.as_slice()),
-                                        Some(pair.primary.clone()),
-                                        stable_bk,
-                                    );
-                                    if sbfd_pri_failed {
-                                        // Suppress oscillation back to silent-blackholed primary until 10 s recovery hold passes (Mythos M2).
-                                        (bk_slot.clone().or_else(|| Some(pair.primary.clone())), pri_slot, bk_slot, deg)
-                                    } else {
-                                        (Some(pair.primary), pri_slot, bk_slot, deg)
-                                    }
+                        let (sg, solved) = solve_policy(
+                            &last_graph,
+                            reopt_graph_inline_opt.as_ref(),
+                            last_solution.as_deref(),
+                            p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                            failover_emergency,
+                            &mut inline_caches,
+                            &params,
+                        );
+                        let (cand, new_pri_slot, new_backup, degraded) = match solved {
+                            Some(pair) if p.rule.objective == ObjectiveKind::DisjointPair => {
+                                let stable_bk = crate::compute::stabilize_backup_slot_path_pen(
+                                    &last_graph,
+                                    sg,
+                                    &pair.primary.hops,
+                                    p.backup.as_ref().map(|b| b.hops.as_slice()),
+                                    pair.backup,
+                                    max_hops,
+                                    pair.node_disjoint,
+                                    req_mtu,
+                                    p.rule.max_loss_ratio,
+                                    cfg.hysteresis_abs_ms,
+                                    cfg.hysteresis_rtt_pct,
+                                    cap_pen,
+                                );
+                                let deg = stable_bk.is_none();
+                                let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
+                                    sbfd_pri_failed,
+                                    p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                                    Some(pair.primary.clone()),
+                                    stable_bk,
+                                );
+                                if sbfd_pri_failed {
+                                    // Suppress oscillation back to silent-blackholed primary until 10 s recovery hold passes (Mythos M2).
+                                    (bk_slot.clone().or_else(|| Some(pair.primary.clone())), pri_slot, bk_slot, deg)
+                                } else {
+                                    (Some(pair.primary), pri_slot, bk_slot, deg)
                                 }
-                                None => (None, None, None, true),
-                            },
-                            ObjectiveKind::FlexAlgo => (None, None, None, false),
+                            }
+                            Some(s) => (Some(s.primary), None, None, s.degraded),
+                            None => (None, None, None, true),
                         };
                         let mtu_infeasible_only = req_mtu > 0 && cand.is_none() && {
-                            let (dg_b, cc_b) = inline_dense_base
-                                .get_or_insert_with(|| (last_graph.to_dense(), SingleSourceCache::new()));
+                            let (dg_b, cc_b) = inline_caches.base(&last_graph);
                             solve_color10_cached_mtu(
                                 &last_graph, dg_b, cc_b, cfg.probe.node_id, p.rule.endpoint,
                                 max_hops, 1.0, true, 0,
@@ -5689,7 +5599,7 @@ pub(crate) fn run_agent(
                             mc_enabled_now: l2_mc_enabled,
                             nf_frozen,
                             mono_s,
-                            filter_parent: None,
+                            filter_parents: None,
                             force_audit: l2_audit,
                         };
                         l2_rt.sync_services(
@@ -6294,7 +6204,7 @@ mod tests {
         down: &[u16],
     ) -> Vec<Vec<NodeId>> {
         let all_down: BTreeSet<NodeId> = down.iter().map(|&n| nid(n)).collect();
-        collect_link_down_plans(cfg, &[p], g, &all_down, false)
+        collect_link_down_plans(cfg, &[p], g, None, &all_down, false)
             .into_iter()
             .map(|(_, _, target)| target.hops)
             .collect()
@@ -6396,6 +6306,64 @@ mod tests {
     }
 
     #[test]
+    fn fast_failover_uses_scoped_real_latency_before_unit_cost() {
+        let (cfg, mut g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        p.backup = None;
+        // Unit cost prefers the single 80 ms hop; an unrelated cycle (C = {8, 9}) is active.
+        let slow = veer_cspf::GraphEdge {
+            delay_ms: 80.0,
+            rtt_ms: 160.0,
+            ..g.edges[&veer_common::EdgeKey::new(nid(1), nid(5))]
+        };
+        g.insert_edge(nid(1), nid(4), slow);
+        g.negative_cycle = true;
+        let c_nodes = BTreeSet::from([nid(8), nid(9)]);
+        let all_down = BTreeSet::from([nid(2)]);
+        let down_edges = BTreeSet::from([veer_common::EdgeKey::new(nid(1), nid(2))]);
+        mark_down(&mut g, 1, 2);
+        for objective in [ObjectiveKind::MinLatency, ObjectiveKind::DisjointPair] {
+            p.rule.objective = objective;
+            let ps = std::slice::from_ref(&p);
+            for plans in [
+                collect_link_down_plans(&cfg, ps, &g, Some(&c_nodes), &all_down, false),
+                collect_urgent_lsa_plans(&cfg, ps, &g, &down_edges, Some(&c_nodes), &all_down, false),
+            ] {
+                assert_eq!(plans.len(), 1);
+                assert_eq!(plans[0].2.hops, vec![nid(1), nid(5), nid(4)], "{objective:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn link_down_solve_avoids_down_first_hop_with_unmarked_edge() {
+        let (cfg, mut g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        p.backup = None;
+        let slow = veer_cspf::GraphEdge {
+            delay_ms: 80.0,
+            rtt_ms: 160.0,
+            ..g.edges[&veer_common::EdgeKey::new(nid(1), nid(5))]
+        };
+        g.insert_edge(nid(1), nid(4), slow);
+        mark_down(&mut g, 1, 2);
+        mark_down(&mut g, 3, 4);
+        // Peer 5 is down, but 1 -> 5 is still unmarked and on the cheapest path.
+        let all_down = BTreeSet::from([nid(2), nid(5)]);
+        let c_nodes = BTreeSet::from([nid(8), nid(9)]);
+        for (negative_cycle, scope) in [(false, None), (true, Some(&c_nodes))] {
+            g.negative_cycle = negative_cycle;
+            let targets: Vec<_> = collect_link_down_plans(
+                &cfg, std::slice::from_ref(&p), &g, scope, &all_down, false,
+            )
+            .into_iter()
+            .map(|(_, _, target)| target.hops)
+            .collect();
+            assert_eq!(targets, vec![vec![nid(1), nid(4)]], "scoped={negative_cycle}");
+        }
+    }
+
+    #[test]
     fn urgent_lsa_fallback_never_uses_down_first_hop() {
         let (cfg, mut g) = link_down_fixture();
         let p = link_down_policy(&cfg, &g);
@@ -6405,7 +6373,7 @@ mod tests {
         // Carrier to 5 is down, but 1 -> 5 is still unmarked in the graph.
         let all_down = BTreeSet::from([nid(5)]);
         let plans = collect_urgent_lsa_plans(
-            &cfg, std::slice::from_ref(&p), &g, &down_edges, &all_down, false,
+            &cfg, std::slice::from_ref(&p), &g, &down_edges, None, &all_down, false,
         );
         assert!(plans.is_empty());
 
@@ -6417,7 +6385,7 @@ mod tests {
         };
         g.insert_edge(nid(1), nid(6), via6);
         g.insert_edge(nid(6), nid(4), via6);
-        let targets: Vec<_> = collect_urgent_lsa_plans(&cfg, &[p], &g, &down_edges, &all_down, false)
+        let targets: Vec<_> = collect_urgent_lsa_plans(&cfg, &[p], &g, &down_edges, None, &all_down, false)
             .into_iter()
             .map(|(_, _, target)| target.hops)
             .collect();

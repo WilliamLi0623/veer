@@ -454,6 +454,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Here because this job runs on every PR; bench/ changes do not trigger the Rust jobs.
+      - name: Bench provenance & analyzer tests (stdlib only)
+        run: python3 -m unittest discover -s bench -p 'test_*.py'
+
       - name: Cross-check Rust netlink uAPI constants against real /usr/include/linux headers
         run: |
           python3 - <<'PY'

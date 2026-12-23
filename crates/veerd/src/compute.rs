@@ -412,6 +412,15 @@ pub(crate) const SELF_LOAD_UTIL_CLAMP_THR: f64 = 0.7;
 pub(crate) const SELF_LOAD_UTIL_JITTER_THR: f64 = 0.5;
 pub(crate) const SELF_LOAD_MAX_COMP_MS: f64 = 20.0;
 
+/// H14: `base` without any edge touching the negative-cycle nodes `c`.
+fn prune_nodes(base: &TopologyGraph, c: &BTreeSet<NodeId>) -> TopologyGraph {
+    let mut g = base.clone();
+    g.edges
+        .retain(|k, _| !c.contains(&k.src) && !c.contains(&k.dst));
+    g.negative_cycle = false;
+    g
+}
+
 /// H13 + H14: Builds a scoped copy of `base_graph` for non-failover re-optimization:
 /// - **H14**: when `sol.scoped_negative_cycle_nodes == Some(C)`, prunes all edges incident to `C`
 ///   and clears `negative_cycle = false` so unaffected policies optimize on real directed delays
@@ -463,12 +472,10 @@ pub(crate) fn build_reopt_cspf_graph_opt(
     if !build_graph || (c_nodes.is_none() && compensated == 0) {
         return (None, compensated);
     }
-    let mut g = base_graph.clone();
-    if let Some(c) = c_nodes {
-        g.edges
-            .retain(|k, _| !c.contains(&k.src) && !c.contains(&k.dst));
-        g.negative_cycle = false;
-    }
+    let mut g = match c_nodes {
+        Some(c) => prune_nodes(base_graph, c),
+        None => base_graph.clone(),
+    };
     for (k, new_delay) in clamped {
         if let Some(e) = g.edges.get_mut(&k) {
             e.delay_ms = new_delay;
@@ -497,19 +504,19 @@ pub(crate) fn build_reopt_cspf_graph(
     (opt.unwrap_or_else(|| base_graph.clone()), compensated)
 }
 
-/// Gate W3 P1-2: Returns `true` if a policy must solve on the unmodified `base_graph` rather than
-/// the H14-pruned `reopt_graph` (failover, frozen on `C`, or initial install when headend/endpoint
-/// is in `C`), keeping initial installs working and keeping Color 30 S-BFD slots armed!
+/// Gate W3 P1-2: Returns `true` if a non-failover solve must use the unmodified `base_graph`
+/// rather than the H14-pruned `reopt_graph` (frozen on `C`, or initial install when
+/// headend/endpoint is in `C`), keeping initial installs working and keeping Color 30 S-BFD slots
+/// armed! Failover goes through [`solve_failover`].
 #[inline]
-pub(crate) fn should_use_base_graph_for_policy(
-    failover_emergency: bool,
+fn should_use_base_graph_for_policy(
     neg_frozen: bool,
     active_hops: Option<&[NodeId]>,
     my_id: NodeId,
     endpoint: NodeId,
     sol: Option<&GaugeSolution>,
 ) -> bool {
-    if failover_emergency || neg_frozen {
+    if neg_frozen {
         return true;
     }
     active_hops.is_none()
@@ -704,6 +711,227 @@ pub(crate) fn hand_off<T: Default>(map: &mut Arc<T>, tick_reads_again: bool) -> 
     }
 }
 
+/// One policy's solve inputs, shared by every CSPF call site.
+pub(crate) struct SolveParams {
+    pub(crate) src: NodeId,
+    pub(crate) dst: NodeId,
+    pub(crate) objective: ObjectiveKind,
+    pub(crate) max_hops: usize,
+    pub(crate) max_loss: f64,
+    pub(crate) min_cap: Option<f64>,
+    pub(crate) use_residual_bw: bool,
+    pub(crate) req_mtu: u16,
+    pub(crate) cap_pen: SoftCapPenalty,
+    pub(crate) emergency: bool,
+}
+
+impl SolveParams {
+    pub(crate) fn for_rule(
+        src: NodeId,
+        rule: &veer_common::PolicyRule,
+        max_hops: usize,
+        req_mtu: u16,
+        emergency: bool,
+    ) -> Self {
+        Self {
+            src,
+            dst: rule.endpoint,
+            objective: rule.objective,
+            max_hops,
+            max_loss: rule.max_loss_ratio,
+            min_cap: rule.min_capacity_mbps,
+            use_residual_bw: rule.use_residual_bw,
+            req_mtu,
+            cap_pen: soft_cap_penalty_for_objective(
+                rule.objective,
+                rule.min_capacity_mbps,
+                rule.low_capacity_penalty_ms,
+            ),
+            emergency,
+        }
+    }
+}
+
+pub(crate) struct Solved {
+    pub(crate) primary: AbstractPath,
+    /// Color 30 only.
+    pub(crate) backup: Option<AbstractPath>,
+    pub(crate) node_disjoint: bool,
+    pub(crate) degraded: bool,
+}
+
+/// Dense forms of the graphs one tick or event solves on, each built on first use.
+#[derive(Default)]
+pub(crate) struct SolveCaches {
+    base: Option<(veer_cspf::DenseGraph, SingleSourceCache)>,
+    reopt: Option<(veer_cspf::DenseGraph, SingleSourceCache)>,
+    /// H14-pruned copy of the base graph, without the H13 self-load clamp.
+    scoped: Option<(TopologyGraph, veer_cspf::DenseGraph, SingleSourceCache)>,
+}
+
+impl SolveCaches {
+    pub(crate) fn base(
+        &mut self,
+        graph: &TopologyGraph,
+    ) -> (&veer_cspf::DenseGraph, &mut SingleSourceCache) {
+        let (dg, cc) = self.base.get_or_insert_with(|| new_base_dense(graph));
+        (dg, cc)
+    }
+}
+
+fn solve_objective(
+    graph: &TopologyGraph,
+    dg: &veer_cspf::DenseGraph,
+    cc: &mut SingleSourceCache,
+    p: &SolveParams,
+) -> Option<Solved> {
+    let single = |primary, degraded| Solved {
+        primary,
+        backup: None,
+        node_disjoint: false,
+        degraded,
+    };
+    match p.objective {
+        ObjectiveKind::MinLatency => solve_color10_cached_mtu_pen(
+            graph, dg, cc, p.src, p.dst, p.max_hops, p.max_loss, p.emergency, p.req_mtu, p.cap_pen,
+        )
+        .map(|(path, degraded)| single(path, degraded)),
+        ObjectiveKind::WidestPath => solve_color20_cached_mtu(
+            graph, dg, cc, p.src, p.dst, p.max_hops, p.min_cap, p.max_loss, p.use_residual_bw,
+            p.req_mtu,
+        )
+        .map(|w| single(w.path, w.degraded)),
+        ObjectiveKind::DisjointPair => solve_color30_cached_mtu_pen(
+            graph, dg, cc, p.src, p.dst, p.max_hops, p.max_loss, p.req_mtu, p.cap_pen,
+        )
+        .map(|pair| Solved {
+            degraded: pair.backup.is_none(),
+            primary: pair.primary,
+            backup: pair.backup,
+            node_disjoint: pair.node_disjoint,
+        }),
+        ObjectiveKind::FlexAlgo => None,
+    }
+}
+
+/// What a solve result guarantees; a scoped result must not give up any of it.
+struct Tier {
+    protected: bool,
+    node_disjoint: bool,
+    within_loss: bool,
+    meets_min_cap: bool,
+    /// Color 20 bottleneck; zero for the other objectives.
+    width: f64,
+}
+
+impl Tier {
+    fn of(graph: &TopologyGraph, p: &SolveParams, s: &Solved) -> Self {
+        let within = |path: &AbstractPath| {
+            path.hops.windows(2).all(|w| {
+                graph
+                    .edges
+                    .get(&EdgeKey::new(w[0], w[1]))
+                    .is_some_and(|e| e.loss_ratio <= p.max_loss)
+            })
+        };
+        let widest = p.objective == ObjectiveKind::WidestPath;
+        Self {
+            protected: s.backup.is_some(),
+            node_disjoint: s.backup.is_some() && s.node_disjoint,
+            within_loss: within(&s.primary) && s.backup.as_ref().is_none_or(within),
+            meets_min_cap: !widest
+                || p.min_cap.is_none_or(|c| s.primary.min_capacity_mbps >= c),
+            width: match (widest, p.use_residual_bw) {
+                (false, _) => 0.0,
+                (true, true) => s.primary.min_residual_mbps,
+                (true, false) => s.primary.min_capacity_mbps,
+            },
+        }
+    }
+
+    /// No other result can rank higher, so the base graph need not be solved.
+    /// Color 20 bottlenecks have no such bound.
+    fn is_top(&self, objective: ObjectiveKind) -> bool {
+        match objective {
+            ObjectiveKind::MinLatency => self.within_loss,
+            ObjectiveKind::DisjointPair => self.within_loss && self.node_disjoint,
+            ObjectiveKind::WidestPath | ObjectiveKind::FlexAlgo => false,
+        }
+    }
+
+    fn covers(&self, other: &Tier) -> bool {
+        self.protected >= other.protected
+            && self.node_disjoint >= other.node_disjoint
+            && self.within_loss >= other.within_loss
+            && self.meets_min_cap >= other.meets_min_cap
+            && self.width >= other.width - 1e-6
+    }
+}
+
+/// Failover solve. With a scoped negative cycle (`c_nodes`) the base graph costs every hop 1, so
+/// the H14-pruned real-latency graph is used unless its result is weaker than the base one or
+/// absent. Returns the graph that produced the result.
+pub(crate) fn solve_failover<'a>(
+    graph: &'a TopologyGraph,
+    c_nodes: Option<&BTreeSet<NodeId>>,
+    caches: &'a mut SolveCaches,
+    p: &SolveParams,
+) -> (&'a TopologyGraph, Option<Solved>) {
+    if let Some(c) = c_nodes.filter(|_| graph.negative_cycle) {
+        let (sg, sdg, scc) = caches.scoped.get_or_insert_with(|| {
+            let g = prune_nodes(graph, c);
+            let dg = g.to_dense();
+            (g, dg, SingleSourceCache::new())
+        });
+        if let Some(scoped) = solve_objective(sg, sdg, scc, p) {
+            let tier = Tier::of(sg, p, &scoped);
+            if tier.is_top(p.objective) {
+                return (sg, Some(scoped));
+            }
+            let (dg, cc) = caches.base.get_or_insert_with(|| new_base_dense(graph));
+            return match solve_objective(graph, dg, cc, p) {
+                Some(base) if !tier.covers(&Tier::of(graph, p, &base)) => (graph, Some(base)),
+                _ => (sg, Some(scoped)),
+            };
+        }
+    }
+    let (dg, cc) = caches.base.get_or_insert_with(|| new_base_dense(graph));
+    (graph, solve_objective(graph, dg, cc, p))
+}
+
+/// Per-tick candidate solve. Failover goes through [`solve_failover`]; otherwise H13/H14 and
+/// Gate W3 P1-2 pick `reopt_graph` or `graph`, and an initial install that finds nothing on
+/// `reopt_graph` retries on `graph`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_policy<'a>(
+    graph: &'a TopologyGraph,
+    reopt_graph: Option<&'a TopologyGraph>,
+    sol: Option<&GaugeSolution>,
+    active_hops: Option<&[NodeId]>,
+    failover_emergency: bool,
+    caches: &'a mut SolveCaches,
+    p: &SolveParams,
+) -> (&'a TopologyGraph, Option<Solved>) {
+    if failover_emergency {
+        let c_nodes = sol.and_then(|s| s.scoped_negative_cycle_nodes.as_ref());
+        return solve_failover(graph, c_nodes, caches, p);
+    }
+    let neg_frozen = is_policy_neg_frozen(sol, graph.negative_cycle, active_hops);
+    let use_base =
+        should_use_base_graph_for_policy(neg_frozen, active_hops, p.src, p.dst, sol);
+    if let Some(rg) = reopt_graph.filter(|_| !use_base) {
+        let (dg, cc) = caches
+            .reopt
+            .get_or_insert_with(|| (rg.to_dense(), SingleSourceCache::new()));
+        let solved = solve_objective(rg, dg, cc, p);
+        if solved.is_some() || active_hops.is_some() {
+            return (rg, solved);
+        }
+    }
+    let (dg, cc) = caches.base.get_or_insert_with(|| new_base_dense(graph));
+    (graph, solve_objective(graph, dg, cc, p))
+}
+
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
     let t_g = Instant::now();
     for nid in &req.reset_nodes {
@@ -747,9 +975,8 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
     let t_c = Instant::now();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
     if !req.policy_specs.is_empty() {
-        // Both dense forms are built on first use; the base one may never be needed.
-        let mut base_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
-        let mut reopt_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
+        // Dense forms are built on first use; the base one may never be needed.
+        let mut caches = SolveCaches::default();
         for (
             idx,
             (
@@ -776,92 +1003,69 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             let failover_emergency = active_hops
                 .as_deref()
                 .is_some_and(|hops| !hops_valid_in_graph(hops, &graph, *req_mtu));
-            let neg_frozen = is_policy_neg_frozen(
-                solution_arc.as_deref(),
-                graph.negative_cycle,
-                active_hops.as_deref(),
-            );
-            let emergency = failover_emergency || active_hops.is_none();
-            // H13 & H14 + Gate W3 P1-2: Use unmodified `graph` when failing over, frozen on `C`, or
-            // installing an initial path whose headend/endpoint is in `C`; keep `reopt_graph` for all
-            // other policies so unaffected policies never receive unit-cost paths.
-            let use_base = should_use_base_graph_for_policy(
-                failover_emergency,
-                neg_frozen,
-                active_hops.as_deref(),
-                req.my_id,
-                *endpoint,
-                solution_arc.as_deref(),
-            );
-            let (sg, sdg, scache) = match reopt_graph.as_ref() {
-                Some(rg) if !use_base => {
-                    let (dg_r, cc_r) = reopt_dense
-                        .get_or_insert_with(|| (rg.to_dense(), SingleSourceCache::new()));
-                    (rg, &*dg_r, cc_r)
-                }
-                _ => {
-                    let (dg_b, cc_b) = base_dense.get_or_insert_with(|| new_base_dense(&graph));
-                    (&graph, &*dg_b, cc_b)
-                }
-            };
             let cap_pen = soft_cap_penalty_for_objective(*obj, *min_cap, *low_cap_pen);
-            let (cand, pri_slot, bk, deg) = match obj {
-                ObjectiveKind::MinLatency => match solve_color10_cached_mtu_pen(
-                    sg, sdg, scache, req.my_id, *endpoint, *max_hops, *max_loss, emergency, *req_mtu, cap_pen,
-                ) {
-                    Some((path, deg)) => (Some(path), None, None, deg),
-                    None => (None, None, None, true),
-                },
-                ObjectiveKind::WidestPath => match solve_color20_cached_mtu(
-                    sg, sdg, scache, req.my_id, *endpoint, *max_hops, *min_cap, *max_loss, *use_res, *req_mtu,
-                ) {
-                    Some(w) => (Some(w.path), None, None, w.degraded),
-                    None => (None, None, None, true),
-                },
-                ObjectiveKind::DisjointPair => match solve_color30_cached_mtu_pen(
-                    sg, sdg, scache, req.my_id, *endpoint, *max_hops, *max_loss, *req_mtu, cap_pen,
-                ) {
-                    Some(pair) => {
-                        let stable_bk = stabilize_backup_slot_path_pen(
-                            &graph,
-                            sg,
-                            &pair.primary.hops,
-                            prev_bk_hops.as_deref(),
-                            pair.backup,
-                            *max_hops,
-                            pair.node_disjoint,
-                            *req_mtu,
-                            *max_loss,
-                            req.hyst_abs_ms,
-                            req.hyst_rtt_pct,
-                            cap_pen,
-                        );
-                        let deg = stable_bk.is_none();
-                        let (pri_slot, bk_slot) = align_color30_sbfd_slots(
-                            pri_failed,
-                            active_hops.as_deref(),
-                            Some(pair.primary.clone()),
-                            stable_bk,
-                        );
-                        if pri_failed {
-                            (
-                                bk_slot.clone().or_else(|| Some(pair.primary.clone())),
-                                pri_slot,
-                                bk_slot,
-                                deg,
-                            )
-                        } else {
-                            (Some(pair.primary), pri_slot, bk_slot, deg)
-                        }
+            let params = SolveParams {
+                src: req.my_id,
+                dst: *endpoint,
+                objective: *obj,
+                max_hops: *max_hops,
+                max_loss: *max_loss,
+                min_cap: *min_cap,
+                use_residual_bw: *use_res,
+                req_mtu: *req_mtu,
+                cap_pen,
+                emergency: failover_emergency || active_hops.is_none(),
+            };
+            let (sg, solved) = solve_policy(
+                &graph,
+                reopt_graph.as_ref(),
+                solution_arc.as_deref(),
+                active_hops.as_deref(),
+                failover_emergency,
+                &mut caches,
+                &params,
+            );
+            let (cand, pri_slot, bk, deg) = match solved {
+                Some(pair) if *obj == ObjectiveKind::DisjointPair => {
+                    let stable_bk = stabilize_backup_slot_path_pen(
+                        &graph,
+                        sg,
+                        &pair.primary.hops,
+                        prev_bk_hops.as_deref(),
+                        pair.backup,
+                        *max_hops,
+                        pair.node_disjoint,
+                        *req_mtu,
+                        *max_loss,
+                        req.hyst_abs_ms,
+                        req.hyst_rtt_pct,
+                        cap_pen,
+                    );
+                    let deg = stable_bk.is_none();
+                    let (pri_slot, bk_slot) = align_color30_sbfd_slots(
+                        pri_failed,
+                        active_hops.as_deref(),
+                        Some(pair.primary.clone()),
+                        stable_bk,
+                    );
+                    if pri_failed {
+                        (
+                            bk_slot.clone().or_else(|| Some(pair.primary.clone())),
+                            pri_slot,
+                            bk_slot,
+                            deg,
+                        )
+                    } else {
+                        (Some(pair.primary), pri_slot, bk_slot, deg)
                     }
-                    None => (None, None, None, true),
-                },
-                ObjectiveKind::FlexAlgo => (None, None, None, false),
+                }
+                Some(s) => (Some(s.primary), None, None, s.degraded),
+                None => (None, None, None, true),
             };
             let mtu_infeasible_only = *req_mtu > 0
                 && cand.is_none()
                 && {
-                    let (dg_b, cc_b) = base_dense.get_or_insert_with(|| new_base_dense(&graph));
+                    let (dg_b, cc_b) = caches.base(&graph);
                     solve_color10_cached_mtu(
                         &graph, dg_b, cc_b, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
                     )
@@ -2858,6 +3062,216 @@ mod tests {
             assert!(c.0.is_none() && c.4);
         }
         assert_eq!(builds, 1);
+    }
+
+    /// Symmetric link `a <-> b` as `(a, b, one_way_ms, capacity_mbps)`.
+    type W31Link = (u16, u16, i64, f64);
+
+    /// `4 <-> 5` is a negative 2-cycle, so `C = {4, 5}` and `graph` solves at unit cost.
+    const W31_CYCLE: [W31Link; 2] = [(1, 4, 10, 1000.0), (4, 5, -5, 1000.0)];
+
+    fn w31_obs(links: &[W31Link]) -> BTreeMap<EdgeKey, DirectedObservation> {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut obs = BTreeMap::new();
+        for &(a, b, ms, cap) in links.iter().chain(W31_CYCLE.iter()) {
+            for k in [EdgeKey::new(n(a), n(b)), EdgeKey::new(n(b), n(a))] {
+                let mut o = w53_obs(ms, ms, 1420);
+                o.capacity_mbps = cap;
+                o.residual_mbps = cap;
+                obs.insert(k, o);
+            }
+        }
+        obs
+    }
+
+    fn w31_lossy(obs: &mut BTreeMap<EdgeKey, DirectedObservation>, a: u16, b: u16) {
+        let k = EdgeKey::new(NodeId::new(a).unwrap(), NodeId::new(b).unwrap());
+        let o = obs.get_mut(&k).unwrap();
+        o.loss_short = 0.5;
+        o.loss_long = 0.5;
+    }
+
+    /// Policy `1 -> 2` whose active path `1 -> 3 -> 2` (if given) lost its first hop.
+    fn w31_run(
+        obs: BTreeMap<EdgeKey, DirectedObservation>,
+        objective: ObjectiveKind,
+        active: Option<&[u16]>,
+        local_out_util: BTreeMap<NodeId, f64>,
+    ) -> ComputeResp {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut req = w53_req(1420, 0.0, Vec::new());
+        req.observations = Arc::new(obs);
+        req.admin_down = BTreeSet::from([n(3)]);
+        req.local_out_util = local_out_util;
+        req.policy_specs = vec![(
+            0,
+            n(2),
+            objective,
+            5,
+            0.02,
+            None,
+            None,
+            false,
+            0,
+            active.map(|a| a.iter().map(|&h| n(h)).collect()),
+            None,
+        )];
+        req.sbfd_pri_failed = vec![false];
+        let resp = run_compute_job(req, &mut GaugeWarmState::default());
+        let sol = resp.solution.as_ref().unwrap();
+        assert!(resp.graph.negative_cycle);
+        assert_eq!(
+            sol.scoped_negative_cycle_nodes,
+            Some(BTreeSet::from([n(4), n(5)]))
+        );
+        resp
+    }
+
+    fn w31_ids(path: &Option<AbstractPath>) -> Vec<u16> {
+        path.as_ref()
+            .map(|p| p.hops.iter().map(|h| h.get()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Both slot paths of a Color 30 candidate, sorted.
+    fn w31_pair(resp: &ComputeResp) -> Vec<Vec<u16>> {
+        let (_, pri, bk, _, _) = &resp.candidates[0];
+        let mut pair = vec![w31_ids(pri), w31_ids(bk)];
+        pair.sort();
+        pair
+    }
+
+    fn w31_failover(links: &[W31Link], objective: ObjectiveKind) -> ComputeResp {
+        w31_run(w31_obs(links), objective, Some(&[1, 3, 2]), BTreeMap::new())
+    }
+
+    /// Direct `1 -> 2` costs 80 ms, `1 -> 6 -> 2` costs 20 ms; both are one or two unit hops.
+    const W31_TWO_WAYS: [W31Link; 4] = [
+        (1, 3, 1, 1000.0),
+        (1, 2, 80, 1000.0),
+        (1, 6, 10, 1000.0),
+        (6, 2, 10, 1000.0),
+    ];
+
+    #[test]
+    fn failover_prefers_scoped_real_latency_over_unit_cost() {
+        let resp = w31_failover(&W31_TWO_WAYS, ObjectiveKind::MinLatency);
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 6, 2]);
+    }
+
+    #[test]
+    fn color20_failover_uses_real_latency_at_equal_bottleneck() {
+        let resp = w31_failover(&W31_TWO_WAYS, ObjectiveKind::WidestPath);
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 6, 2]);
+    }
+
+    #[test]
+    fn color20_failover_never_lowers_bottleneck() {
+        let links = [(1, 3, 1, 1000.0), (1, 2, 10, 10.0), (4, 2, 10, 1000.0)];
+        let resp = w31_failover(&links, ObjectiveKind::WidestPath);
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn failover_falls_back_to_base_when_only_path_crosses_c() {
+        let links = [(1, 3, 1, 1000.0), (4, 2, 10, 1000.0)];
+        let resp = w31_failover(&links, ObjectiveKind::MinLatency);
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn color10_failover_rejects_lossy_scoped_path_when_base_is_clean() {
+        let mut obs = w31_obs(&[
+            (1, 3, 1, 1000.0),
+            (4, 2, 10, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 7, 10, 1000.0),
+            (7, 2, 10, 1000.0),
+        ]);
+        w31_lossy(&mut obs, 6, 7);
+        let resp = w31_run(obs, ObjectiveKind::MinLatency, Some(&[1, 3, 2]), BTreeMap::new());
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn failover_scoped_graph_ignores_self_load_clamp() {
+        // Unclamped: 1-6-2 = 40 ms, 1-7-2 = 30 ms. The H13 clamp would bring 1-6-2 to ~20 ms.
+        let mut obs = w31_obs(&[
+            (1, 3, 1, 1000.0),
+            (1, 6, 30, 1000.0),
+            (6, 2, 10, 1000.0),
+            (1, 7, 15, 1000.0),
+            (7, 2, 15, 1000.0),
+        ]);
+        let k = EdgeKey::new(NodeId::new(1).unwrap(), NodeId::new(6).unwrap());
+        obs.get_mut(&k).unwrap().baseline_offset_ns = 10_000_000;
+        let util = BTreeMap::from([(NodeId::new(6).unwrap(), 0.95)]);
+        let resp = w31_run(obs, ObjectiveKind::MinLatency, Some(&[1, 3, 2]), util);
+        assert!(resp.self_load_compensated_edges > 0);
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 7, 2]);
+    }
+
+    #[test]
+    fn initial_install_falls_back_when_c_is_cut_set() {
+        let resp = w31_run(
+            w31_obs(&[(4, 2, 10, 1000.0)]),
+            ObjectiveKind::MinLatency,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
+    }
+
+    #[test]
+    fn color30_failover_uses_scoped_node_disjoint_pair() {
+        let links = [
+            (1, 3, 1, 1000.0),
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ];
+        let resp = w31_failover(&links, ObjectiveKind::DisjointPair);
+        assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 6, 2]]);
+    }
+
+    #[test]
+    fn color30_failover_keeps_backup_when_scoped_has_none() {
+        let links = [(1, 3, 1, 1000.0), (1, 2, 80, 1000.0), (4, 2, 10, 1000.0)];
+        let resp = w31_failover(&links, ObjectiveKind::DisjointPair);
+        assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 4, 2]]);
+    }
+
+    #[test]
+    fn color30_failover_keeps_node_disjoint_over_scoped_edge_disjoint() {
+        // Without `C` every pair shares node 6.
+        let links = [
+            (1, 3, 1, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (1, 7, 10, 1000.0),
+            (7, 6, 10, 1000.0),
+            (6, 8, 10, 1000.0),
+            (8, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ];
+        let resp = w31_failover(&links, ObjectiveKind::DisjointPair);
+        let pair = w31_pair(&resp);
+        assert!(pair.contains(&vec![1, 4, 2]), "{pair:?}");
+    }
+
+    #[test]
+    fn color30_failover_keeps_within_loss_pair_over_lossy_scoped_pair() {
+        let mut obs = w31_obs(&[
+            (1, 3, 1, 1000.0),
+            (1, 2, 80, 1000.0),
+            (1, 6, 10, 1000.0),
+            (6, 2, 10, 1000.0),
+            (4, 2, 10, 1000.0),
+        ]);
+        w31_lossy(&mut obs, 6, 2);
+        let resp = w31_run(obs, ObjectiveKind::DisjointPair, Some(&[1, 3, 2]), BTreeMap::new());
+        assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 4, 2]]);
     }
 
     #[test]

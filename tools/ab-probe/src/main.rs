@@ -258,6 +258,10 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
     match args[0].as_str() {
+        "-V" | "--version" => {
+            println!("veer-ab-probe {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "now-ns" => {
             println!("{}", mono_raw_ns());
             Ok(())

@@ -8,6 +8,8 @@
 #   3. Hard direct cut -> parent S-BFD failover -> follower 2PC switches to c = 2 (6-hop, hdr_len=78)
 #      with measured failover outage <= S-BFD timeout + 1 tick
 #   4. Simulate diff (`GET /v1/plan` l2_services + zero writes)
+#   M1-M5. Fault matrix (run between 4 and 5): te_l2_pw_map reload under traffic, AC delete and
+#      recreate, service-removal pruning, staggered PE boot, vlan_strip asymmetric handoff
 #   5. `--rollback` clears te_l2_pw_map + End.DX2 routes and leaves host root netns byte-identical.
 set -euo pipefail
 
@@ -70,6 +72,8 @@ cleanup() {
   done
   ip netns del "srv6-lab-l2-ce1" 2>/dev/null || true
   ip netns del "srv6-lab-l2-ce2" 2>/dev/null || true
+  ip netns del "srv6-lab-l2-ce3" 2>/dev/null || true
+  ip netns del "srv6-lab-l2-ce4" 2>/dev/null || true
   rm -rf "$PIN1" "$PIN7" "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -159,30 +163,27 @@ setup_pe_vrf() {
 setup_pe_vrf 1
 setup_pe_vrf 7
 
-ip link add ce1 type veth peer name ac1
-ip link set ce1 netns srv6-lab-l2-ce1
-ip link set ac1 netns srv6-lab-l2-n1
-ip link add ce2 type veth peer name ac2
-ip link set ce2 netns srv6-lab-l2-ce2
-ip link set ac2 netns srv6-lab-l2-n7
-
 # Pure-L2 ACs: addrgenmode none (zero IP addresses), MTU 1420 (<= 1480 - 14 - 4 for Flex + c=2)
-ip -n srv6-lab-l2-n1 link set dev ac1 addrgenmode none mtu 1420 up
-ip -n srv6-lab-l2-n7 link set dev ac2 addrgenmode none mtu 1420 up
-ip -n srv6-lab-l2-ce1 link set dev ce1 mtu 1420 up
-ip -n srv6-lab-l2-ce2 link set dev ce2 mtu 1420 up
-ip netns exec srv6-lab-l2-ce1 ethtool -K ce1 tso off gso off 2>/dev/null || true
-ip netns exec srv6-lab-l2-ce2 ethtool -K ce2 tso off gso off 2>/dev/null || true
-ip -n srv6-lab-l2-ce1 addr add 198.51.100.1/24 dev ce1
-ip -n srv6-lab-l2-ce2 addr add 198.51.100.2/24 dev ce2
-
-# VLAN 100 subinterfaces for Flex-Algo 128 40 B L2 carrier
-ip -n srv6-lab-l2-ce1 link add link ce1 name ce1.100 type vlan id 100
-ip -n srv6-lab-l2-ce2 link add link ce2 name ce2.100 type vlan id 100
-ip -n srv6-lab-l2-ce1 link set dev ce1.100 mtu 1400 up
-ip -n srv6-lab-l2-ce2 link set dev ce2.100 mtu 1400 up
-ip -n srv6-lab-l2-ce1 addr add 198.51.101.1/24 dev ce1.100
-ip -n srv6-lab-l2-ce2 addr add 198.51.101.2/24 dev ce2.100
+provision_ac() { # <pe node id> <ac> <ce>
+  ip link add "$3" type veth peer name "$2"
+  ip link set "$3" netns "srv6-lab-l2-$3"
+  ip link set "$2" netns "srv6-lab-l2-n$1"
+  ip -n "srv6-lab-l2-n$1" link set dev "$2" addrgenmode none mtu 1420 up
+  ip -n "srv6-lab-l2-$3" link set dev "$3" mtu 1420 up
+  ip netns exec "srv6-lab-l2-$3" ethtool -K "$3" tso off gso off 2>/dev/null || true
+}
+# Port-mode address plus the VLAN 100 subinterface for the Flex-Algo 128 40 B L2 carrier.
+address_ce() { # <1|2>
+  local ns="srv6-lab-l2-ce$1"
+  ip -n "$ns" addr add "198.51.100.$1/24" dev "ce$1"
+  ip -n "$ns" link add link "ce$1" name "ce$1.100" type vlan id 100
+  ip -n "$ns" link set dev "ce$1.100" mtu 1400 up
+  ip -n "$ns" addr add "198.51.101.$1/24" dev "ce$1.100"
+}
+provision_ac 1 ac1 ce1
+provision_ac 7 ac2 ce2
+address_ce 1
+address_ce 2
 
 # Attach te_l2_pw TCX ingress on PE1 ac1 and PE2 ac2 (sets sr0 MAC 02:56:45:45:52:01 + AC gro off)
 NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1
@@ -752,6 +753,392 @@ l2s = {e["service"]: e for e in p.get("l2_services", [])}
 print("  PASS [L2-4]: Simulate /v1/plan l2_services verified:", [(k, v["action"], v["old_segs"], "->", v["new_segs"]) for k, v in l2s.items()])
 PY
 
+# 10b. Fault matrix (L2-M1..L2-M5). Runs after L2-4 so that L2-1..L2-4 see an undisturbed mesh;
+# L2-5 then rolls back whatever the matrix leaves running.
+stop_node() { # <node id>
+  local p="${PIDS[$(($1 - 1))]:-}"
+  if [[ -n "$p" ]]; then
+    kill "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+  fi
+  PIDS[$(($1 - 1))]=""
+}
+
+start_node() { # <node id> <log tag> [config]
+  "$VEERD_BIN" --config "${3:-${WORK_DIR}/n$1.toml}" >"${WORK_DIR}/n$1-$2.log" 2>&1 &
+  PIDS[$(($1 - 1))]="$!"
+}
+
+l2_is() { # <metrics port> <name=state/reason>...  (the listed services must be all of them)
+  local port="$1" body
+  shift
+  body="$(http_get "http://127.0.0.1:${port}/v1/l2" 2>/dev/null)" || return 1
+  python3 - "$body" "$@" <<'PY'
+import json, sys
+got = {s["name"]: s for s in json.loads(sys.argv[1])["services"]}
+want = dict(a.split("=", 1) for a in sys.argv[2:])
+sys.exit(0 if set(got) == set(want) and all(f'{got[n]["state"]}/{got[n]["reason"]}' == w for n, w in want.items()) else 1)
+PY
+}
+
+# Prints te_l2_pw_map as sorted "ifindex:vlan:drop|strip|fwd" tokens (flags: DROP=8, VLAN_STRIP=1).
+map_entries() { # <pin root>
+  python3 - "$1/maps/te_l2_pw_map" <<'PY'
+import json, subprocess, sys
+def raw(x):
+    return bytes(int(h, 16) for h in x)
+def num(b):
+    return int.from_bytes(b, sys.byteorder)
+rows = []
+for e in json.loads(subprocess.check_output(["bpftool", "-j", "map", "dump", "pinned", sys.argv[1]])):
+    key, val = e["key"], e["value"]
+    if isinstance(key, dict):
+        ifindex, vlan, flags = key["ifindex"], key["vlan"], val["flags"]
+    else:
+        k, v = raw(key), raw(val)
+        ifindex, vlan, flags = num(k[0:4]), num(k[4:6]), num(v[4:6])
+    rows.append(f"{ifindex}:{vlan}:{'drop' if flags & 8 else 'strip' if flags & 1 else 'fwd'}")
+print(" ".join(sorted(rows)))
+PY
+}
+
+map_is() { # <pin root> <token>...  (no tokens = empty map)
+  local pin="$1" got want
+  shift
+  got="$(map_entries "$pin" 2>/dev/null)" || return 1
+  want="$(python3 -c 'import sys; print(" ".join(sorted(sys.argv[1:])))' "$@")"
+  [[ "$got" == "$want" ]]
+}
+
+v6_routes_199() { ip -n "srv6-lab-l2-$1" -6 route show table all proto 199; }
+
+dx2_oif_is() { # <node ns suffix> <dst/len> <ac>
+  local out
+  out="$(v6_routes_199 "$1")" || return 1
+  grep -F "$2 " <<<"$out" | grep -qF "action End.DX2 oif $3 "
+}
+
+routes_lack() { # <node ns suffix> <substring>
+  local out
+  out="$(v6_routes_199 "$1")" || return 1
+  [[ "$out" != *"$2"* ]]
+}
+
+l2m_dump() {
+  local x
+  for x in 19681 19687; do
+    echo "--- /v1/l2 on ${x}" >&2
+    http_get "http://127.0.0.1:${x}/v1/l2" >&2 || true
+  done
+  echo "--- maps: PE1 [$(map_entries "$PIN1" 2>&1)] PE2 [$(map_entries "$PIN7" 2>&1)]" >&2
+  for x in n1 n7; do
+    echo "--- ${x}" >&2
+    nsenter --net="/run/netns/srv6-lab-l2-${x}" bpftool net show >&2 || true
+    ip -n "srv6-lab-l2-${x}" -o link show >&2 || true
+    v6_routes_199 "$x" >&2 || true
+    tail -n 30 "$(ls -t "${WORK_DIR}/${x}"*.log | head -n 1)" >&2 || true
+  done
+}
+
+expect() { # <tag> <description> <timeout_s> <command>...
+  local tag="$1" desc="$2" deadline=$((SECONDS + $3))
+  shift 3
+  until "$@"; do
+    if (( SECONDS >= deadline )); then
+      echo "FAIL [${tag}]: ${desc}" >&2
+      l2m_dump
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+ac_ifindex() { # <node ns suffix> <iface>
+  ip -n "srv6-lab-l2-$1" -o link show dev "$2" | awk -F: '{print $1}'
+}
+
+UP2=(eline-c30=up/active eline-flex=up/active)
+UP3=("${UP2[@]}" eline-strip=up/active)
+
+echo "=== [L2-M0] Restoring Apply mode on PE1 ==="
+stop_node 1
+start_node 1 m0
+expect L2-M0 "PE1 not up" 45 l2_is 19681 "${UP2[@]}"
+expect L2-M0 "PE2 not up" 45 l2_is 19687 "${UP2[@]}"
+wait_sbfd_armed 19681 25
+wait_ce_ping 198.51.100.2 "L2-M0 port-mode"
+
+echo "=== [L2-M1] Reloading te_l2_pw_map under live traffic ==="
+a1="$(ac_ifindex n1 ac1)"
+ino_before="$(stat -c %i "${PIN1}/maps/te_l2_pw_map")"
+ip netns exec srv6-lab-l2-ce2 python3 - "${WORK_DIR}/reload-rx.txt" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("198.51.100.2", 18098))
+s.settimeout(0.2)
+t_end = time.monotonic() + 7.5
+with open(sys.argv[1], "w") as f:
+    while time.monotonic() < t_end:
+        try:
+            data, _ = s.recvfrom(128)
+            f.write(f"{time.monotonic():.6f} {int(data)}\n")
+        except socket.timeout:
+            pass
+PY
+RX_PID=$!
+sleep 0.2
+ip netns exec srv6-lab-l2-ce1 python3 - <<'PY' &
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+t0 = time.monotonic()
+for seq in range(300):  # 6 s at 50 pps
+    try:
+        s.sendto(str(seq).encode(), ("198.51.100.2", 18098))
+    except OSError:
+        pass
+    time.sleep(max(0.0, t0 + (seq + 1) * 0.020 - time.monotonic()))
+PY
+TX_PID=$!
+sleep 1.0
+NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1
+wait "$TX_PID"
+wait "$RX_PID"
+ino_after="$(stat -c %i "${PIN1}/maps/te_l2_pw_map")"
+[[ "$ino_before" != "$ino_after" ]] || { echo "FAIL [L2-M1]: map inode unchanged (${ino_after}); no reload happened" >&2; exit 1; }
+# The reload itself may lose frames (program detached, then an empty map); only its length is bounded.
+if ! python3 - "${WORK_DIR}/reload-rx.txt" <<'PY'; then
+import sys
+rows = [line.split() for line in open(sys.argv[1]) if line.strip()]
+seqs = [int(r[1]) for r in rows]
+times = [float(r[0]) for r in rows]
+assert seqs and min(seqs) < 20 and max(seqs) >= 290, ("stream did not span the reload", len(seqs), seqs[:1], seqs[-1:])
+gap_ms = max((b - a) * 1000.0 for a, b in zip(times, times[1:]))
+assert gap_ms <= 3000.0, f"reload outage {gap_ms:.0f} ms > 3000 ms"
+print(f"  [L2-M1] reload outage {gap_ms:.0f} ms, received {len(seqs)}/300")
+PY
+  echo "FAIL [L2-M1]: traffic did not recover after map reload" >&2
+  l2m_dump
+  exit 1
+fi
+expect L2-M1 "fresh map not repopulated" 15 map_is "$PIN1" "${a1}:0:fwd" "${a1}:100:fwd"
+expect L2-M1 "PE1 not up after reload" 30 l2_is 19681 "${UP2[@]}"
+echo "  PASS [L2-M1]: map reload repopulated by veerd and forwarding resumed"
+
+echo "=== [L2-M2] Deleting and recreating PE1 AC ac1 ==="
+ip -n srv6-lab-l2-n1 link del ac1
+expect L2-M2 "PE1 did not report ac_iface_missing" 15 \
+  l2_is 19681 eline-c30=down/ac_iface_missing eline-flex=down/ac_iface_missing
+expect L2-M2 "keys of the deleted ifindex ${a1} not pruned" 15 map_is "$PIN1"
+provision_ac 1 ac1 ce1
+address_ce 1
+a1_old="$a1"
+a1="$(ac_ifindex n1 ac1)"
+[[ "$a1" != "$a1_old" ]] || { echo "FAIL [L2-M2]: recreated ac1 reused ifindex ${a1}" >&2; exit 1; }
+expect L2-M2 "recreated AC without TCX not reported tcx_detached" 25 \
+  l2_is 19681 eline-c30=degraded/tcx_detached eline-flex=degraded/tcx_detached
+expect L2-M2 "keys not rewritten at the new ifindex ${a1} only" 10 map_is "$PIN1" "${a1}:0:fwd" "${a1}:100:fwd"
+# Reattach to the existing maps (no reload), so this exercises the new-ifindex path only.
+nsenter --net=/run/netns/srv6-lab-l2-n1 ethtool -K ac1 gro off
+nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net attach tcx_ingress pinned "${PIN1}/progs/te_l2_pw_encap" dev ac1
+expect L2-M2 "PE1 not up after reattach" 30 l2_is 19681 "${UP2[@]}"
+# PE1 withdraws CAP16_END_DX2 while it has no AC, so PE2 has to re-learn it before pinging.
+expect L2-M2 "PE2 did not come back up" 45 l2_is 19687 "${UP2[@]}"
+expect L2-M2 "End.DX2 f801 not reinstalled with oif ac1" 15 dx2_oif_is n1 "fd7e:7e00:1:f801::/64" ac1
+expect L2-M2 "Flex End.DX2 f802 not reinstalled with oif ac1" 15 dx2_oif_is n1 "fd7e:7e80:1:f802::/64" ac1
+wait_ce_ping 198.51.100.2 "L2-M2 port-mode after AC recreate"
+wait_ce_ping 198.51.101.2 "L2-M2 Flex VLAN 100 after AC recreate"
+echo "  PASS [L2-M2]: AC recreate (ifindex ${a1_old} -> ${a1}) pruned, re-keyed and forwarded"
+
+echo "=== [L2-M3] Adding eline-strip: tagged VLAN 200 on PE1 handed off untagged on PE2 ==="
+stop_node 1
+stop_node 7
+for ce in srv6-lab-l2-ce3 srv6-lab-l2-ce4; do
+  ip netns del "$ce" 2>/dev/null || true
+  ip netns add "$ce"
+  ip -n "$ce" link set lo up
+done
+provision_ac 1 ac3 ce3
+provision_ac 7 ac4 ce4
+a2="$(ac_ifindex n7 ac2)"
+a3="$(ac_ifindex n1 ac3)"
+a4="$(ac_ifindex n7 ac4)"
+# Kept out of the base configs: doctor #18 warns on vlan_strip and the suite asserts a clean pass.
+strip_config() { # <node id> <egress> <ac> <vlan> <strip>
+  cp "${WORK_DIR}/n$1.toml" "${WORK_DIR}/n$1-strip.toml"
+  cat >> "${WORK_DIR}/n$1-strip.toml" <<EOF
+
+[[l2_services]]
+name = "eline-strip"
+egress = $2
+color = 30
+ac_iface = "$3"
+vlan = $4
+vlan_strip = $5
+local_dx2_func = 0xF803
+remote_dx2_func = 0xF803
+EOF
+  chmod 600 "${WORK_DIR}/n$1-strip.toml"
+  "$VEERD_BIN" --config "${WORK_DIR}/n$1-strip.toml" --check-config >/dev/null
+}
+strip_config 1 7 ac3 200 true
+strip_config 7 1 ac4 0 false
+NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1 ac3
+NETNS="srv6-lab-l2-n7" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN7" "$ATTACH_L2" ac2 ac4
+start_node 1 m3 "${WORK_DIR}/n1-strip.toml"
+start_node 7 m3 "${WORK_DIR}/n7-strip.toml"
+expect L2-M3 "PE1 not up with eline-strip" 45 l2_is 19681 "${UP3[@]}"
+expect L2-M3 "PE2 not up with eline-strip" 45 l2_is 19687 "${UP3[@]}"
+# (ac3, 0) is the fail-closed sentinel of the VLAN-only AC.
+expect L2-M3 "PE1 map lacks strip entry + untagged DROP sentinel" 10 \
+  map_is "$PIN1" "${a1}:0:fwd" "${a1}:100:fwd" "${a3}:200:strip" "${a3}:0:drop"
+expect L2-M3 "PE2 map wrong" 10 map_is "$PIN7" "${a2}:0:fwd" "${a2}:100:fwd" "${a4}:0:fwd"
+expect L2-M3 "PE1 End.DX2 f803 missing" 15 dx2_oif_is n1 "fd7e:7e00:1:f803::/64" ac3
+expect L2-M3 "PE2 End.DX2 f803 missing" 15 dx2_oif_is n7 "fd7e:7e00:7:f803::/64" ac4
+
+# Sends one marked 0x88B5 broadcast from a CE and prints how it arrives: untagged | tagged:<vid> | none.
+l2_frame() { # <tx ce> <rx ce> <tx vid, 0 = untagged> <marker>
+  local out="${WORK_DIR}/frame-$4.txt" ready="${WORK_DIR}/frame-$4.ready" rx
+  rm -f "$ready"
+  ip netns exec "srv6-lab-l2-$2" python3 - "$2" "$4" "$ready" >"$out" <<'PY' &
+import socket, struct, sys, time
+ifname, marker, ready = sys.argv[1], sys.argv[2].encode(), sys.argv[3]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+s.bind((ifname, 0))
+s.setsockopt(263, 8, 1)  # SOL_PACKET, PACKET_AUXDATA: the received tag is carried out of band
+open(ready, "w").close()
+deadline = time.monotonic() + 3
+result = "none"
+while (left := deadline - time.monotonic()) > 0:
+    s.settimeout(left)
+    try:
+        frame, anc, _, _ = s.recvmsg(2048, socket.CMSG_SPACE(20))
+    except socket.timeout:
+        break
+    if marker not in frame:
+        continue
+    result = "untagged" if frame[12:14] == b"\x88\xb5" else "other"
+    if frame[12:14] == b"\x81\x00":
+        result = f"tagged:{int.from_bytes(frame[14:16], 'big') & 0xfff}"
+    for level, kind, data in anc:
+        if level == 263 and kind == 8:
+            status, _, _, _, _, tci, _ = struct.unpack("IIIHHHH", data[:20])
+            if status & 0x10:  # TP_STATUS_VLAN_VALID
+                result = f"tagged:{tci & 0xfff}"
+    break
+print(result)
+PY
+  rx=$!
+  for _ in $(seq 1 50); do
+    [[ -e "$ready" ]] && break
+    sleep 0.1
+  done
+  # Callers test this function's status, which turns errexit off in here: fail explicitly.
+  ip netns exec "srv6-lab-l2-$1" python3 - "$1" "$3" "$4" <<'PY' || return 1
+import socket, struct, sys, time
+ifname, vid, marker = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+tag = struct.pack("!HH", 0x8100, vid) if vid else b""
+frame = b"\xff" * 6 + b"\x02\x00\x00\x00\x00\x33" + tag + b"\x88\xb5" + marker + bytes(46)
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind((ifname, 0))
+for _ in range(5):
+    s.send(frame)
+    time.sleep(0.1)
+PY
+  wait "$rx" || return 1
+  cat "$out"
+}
+frame_is() { # <expected> <l2_frame args>...
+  local want="$1" got
+  shift
+  got="$(l2_frame "$@")" || return 1
+  [[ "$got" == "$want" ]] || { echo "  frame $1 -> $2 (tx vid $3): got '${got}', want '${want}'" >&2; return 1; }
+}
+expect L2-M3 "VLAN 200 frame from ce3 did not arrive untagged at ce4" 10 frame_is untagged ce3 ce4 200 m3-fwd
+# Ingress-only strip (docs/l2-eline.md): the return path does not push VLAN 200 back.
+expect L2-M3 "untagged return frame from ce4 did not arrive untagged at ce3" 10 frame_is untagged ce4 ce3 0 m3-rev
+# ce4 alone cannot tell DROP from a pass into PE1's host stack. nft netdev ingress runs after TCX,
+# so it counts only the frames te_l2_pw let through on ac3.
+ip netns exec srv6-lab-l2-n1 nft -f - <<'EOF'
+table netdev l2m3_host {
+  chain ac3_ingress {
+    type filter hook ingress device "ac3" priority 0; policy accept;
+    ether type 0x88b5 counter
+  }
+}
+EOF
+ac3_host_frames() {
+  ip netns exec srv6-lab-l2-n1 nft list chain netdev l2m3_host ac3_ingress \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "packets") {print $(i + 1); found = 1}} END {exit !found}'
+}
+frame_is none ce3 ce4 0 m3-sentinel || { echo "FAIL [L2-M3]: untagged frame on the VLAN-only AC ac3 was forwarded, or was not sent" >&2; l2m_dump; exit 1; }
+host_frames="$(ac3_host_frames)"
+[[ "$host_frames" == 0 ]] || { echo "FAIL [L2-M3]: ${host_frames} untagged frame(s) on ac3 passed TCX into PE1's host stack" >&2; l2m_dump; exit 1; }
+# Positive control: without TCX the counter must move. ac3 stays detached; L2-M4 removes its service.
+nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net detach tcx_ingress dev ac3
+frame_is none ce3 ce4 0 m3-control || { echo "FAIL [L2-M3]: positive control frame was not sent, or reached ce4" >&2; l2m_dump; exit 1; }
+host_frames="$(ac3_host_frames)"
+(( host_frames > 0 )) || { echo "FAIL [L2-M3]: nft counter on ac3 never matched, so the DROP check proves nothing" >&2; l2m_dump; exit 1; }
+ip netns exec srv6-lab-l2-n1 nft delete table netdev l2m3_host
+echo "  PASS [L2-M3]: VLAN 200 stripped toward PE2, return untagged, untagged ingress on ac3 dropped"
+
+echo "=== [L2-M4] Removing services: one, then all ==="
+stop_node 1
+stop_node 7
+start_node 1 m4
+start_node 7 m4
+expect L2-M4 "stale PE1 keys of the removed service not pruned" 30 map_is "$PIN1" "${a1}:0:fwd" "${a1}:100:fwd"
+expect L2-M4 "stale PE2 key of the removed service not pruned" 30 map_is "$PIN7" "${a2}:0:fwd" "${a2}:100:fwd"
+expect L2-M4 "PE1 surviving services not up" 45 l2_is 19681 "${UP2[@]}"
+expect L2-M4 "PE2 surviving services not up" 45 l2_is 19687 "${UP2[@]}"
+expect L2-M4 "PE1 End.DX2 f803 not reaped" 30 routes_lack n1 ":f803::"
+expect L2-M4 "PE2 End.DX2 f803 not reaped" 30 routes_lack n7 ":f803::"
+wait_ce_ping 198.51.100.2 "L2-M4 surviving port-mode"
+wait_ce_ping 198.51.101.2 "L2-M4 surviving Flex VLAN 100"
+stop_node 1
+sed '/^\[\[l2_services\]\]/,$d' "${WORK_DIR}/n1.toml" > "${WORK_DIR}/n1-nol2.toml"
+chmod 600 "${WORK_DIR}/n1-nol2.toml"
+"$VEERD_BIN" --config "${WORK_DIR}/n1-nol2.toml" --check-config >/dev/null
+start_node 1 m4-nol2 "${WORK_DIR}/n1-nol2.toml"
+expect L2-M4 "veerd without l2_services did not serve an empty /v1/l2" 30 l2_is 19681
+expect L2-M4 "te_l2_pw_map not emptied after all services were removed" 20 map_is "$PIN1"
+expect L2-M4 "End.DX2 routes remain after all services were removed" 30 routes_lack n1 "End.DX2"
+stop_node 1
+start_node 1 m4-restore
+expect L2-M4 "PE1 not up after restoring services" 45 l2_is 19681 "${UP2[@]}"
+expect L2-M4 "PE2 not up after restoring services" 45 l2_is 19687 "${UP2[@]}"
+echo "  PASS [L2-M4]: removed services' keys and End.DX2 routes pruned, survivors forwarding"
+
+echo "=== [L2-M5] Staggered boot: PE1 before its egress PE2 ==="
+stop_daemons
+# Rollback first: a seeded map would put PE1 in restart_hold and hide the cold-boot state. Every
+# daemon restarts so that no node still advertises PE2's old CAP16_END_DX2.
+"$VEERD_BIN" --config "${WORK_DIR}/n1.toml" --rollback
+"$VEERD_BIN" --config "${WORK_DIR}/n7.toml" --rollback
+for i in 2 3 4 5 6 1; do
+  start_node "$i" m5
+done
+cold_drop() {
+  l2_is 19681 eline-c30=down/egress_no_end_dx2 eline-flex=down/egress_no_end_dx2 \
+    && map_is "$PIN1" "${a1}:0:drop" "${a1}:100:drop"
+}
+expect L2-M5 "PE1 did not fail closed without its egress" 30 cold_drop
+for _ in $(seq 1 5); do
+  cold_drop || { echo "FAIL [L2-M5]: PE1 left the DROP state before PE2 started" >&2; l2m_dump; exit 1; }
+  if ip netns exec srv6-lab-l2-ce1 ping -c 1 -W 1 198.51.100.2 >/dev/null 2>&1; then
+    echo "FAIL [L2-M5]: CE1 -> CE2 forwarded while PE2 was down" >&2
+    l2m_dump
+    exit 1
+  fi
+done
+start_node 7 m5
+expect L2-M5 "PE1 not up after PE2 joined" 45 l2_is 19681 "${UP2[@]}"
+expect L2-M5 "PE2 not up after joining late" 45 l2_is 19687 "${UP2[@]}"
+wait_sbfd_armed 19681 25
+wait_sbfd_armed 19687 25
+wait_ce_ping 198.51.100.2 "L2-M5 port-mode after staggered boot"
+wait_ce_ping 198.51.101.2 "L2-M5 Flex VLAN 100 after staggered boot"
+echo "  PASS [L2-M5]: PE1 stayed DROP until PE2 advertised End.DX2, then both converged"
+
 # 11. Rollback clears te_l2_pw_map AND End.DX2 routes + root netns byte-identical
 echo "=== [L2-5] Verifying --rollback clears te_l2_pw_map and End.DX2 routes ==="
 stop_daemons
@@ -779,10 +1166,12 @@ echo "  PASS [L2-5]: --rollback cleared te_l2_pw_map entries and End.DX2 routes 
 for i in 1 2 3 4 5 6 7; do ip netns del "srv6-lab-l2-n${i}" 2>/dev/null || true; done
 ip netns del "srv6-lab-l2-ce1" 2>/dev/null || true
 ip netns del "srv6-lab-l2-ce2" 2>/dev/null || true
+ip netns del "srv6-lab-l2-ce3" 2>/dev/null || true
+ip netns del "srv6-lab-l2-ce4" 2>/dev/null || true
 rm -rf "$PIN1" "$PIN7"
 snapshot_root_netns "${WORK_DIR}/root-after.txt"
 if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"; then
   echo "FAIL: host root netns state changed during L2 E-Line T2 suite!" >&2
   exit 1
 fi
-echo "PASS: all Wave 4 T2 Route C L2 E-Line scenarios (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback, zero root-netns contamination) passed on $(uname -r)."
+echo "PASS: all Wave 4 T2 Route C L2 E-Line scenarios (c=1, Flex, max_frame, c=2 failover, Simulate, fault matrix M1-M5, --rollback, zero root-netns contamination) passed on $(uname -r)."

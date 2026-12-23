@@ -137,7 +137,7 @@ jobs:
         if: matrix.suite == 'l2-eline'
         run: |
           set -euo pipefail
-          echo "=== [T2-13] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback) ==="
+          echo "=== [T2-13] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, fault matrix, --rollback) ==="
           mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
           bpftool --version
           sudo VEERD_BIN="$PWD/target/ci-fast/veerd" \
@@ -447,7 +447,7 @@ jobs:
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
             ;;
           l2-eline)
-            echo "=== [6.12 T2-12] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, --rollback) ==="
+            echo "=== [6.12 T2-12] Route C L2 E-Line (c=1, Flex, max_frame, c=2 failover, Simulate, fault matrix, --rollback) ==="
             VEERD_BIN="$PWD/target/ci-fast/veerd" \
               VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
               BPF_DIR="$PWD/ebpf" \

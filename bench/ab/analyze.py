@@ -21,6 +21,10 @@ import statistics
 import sys
 from collections import defaultdict
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import manifest as bench_manifest  # noqa: E402
+
 
 def percentile(sorted_vals, pct):
     if not sorted_vals:
@@ -176,16 +180,30 @@ def analyze_direction(sent_rows, recv_map, fault_start_ns, fault_end_ns, oracle_
     }
 
 
-def analyze_results_dir(results_dir, bootstrap_samples=1000):
+def analyze_results_dir(results_dir, bootstrap_samples=1000, legacy=False):
     root = pathlib.Path(results_dir)
-    manifest_path = root / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"missing manifest.json in {root}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
 
     trial_dirs = sorted(p for p in (root / "trials").glob("*") if p.is_dir())
     if not trial_dirs:
         raise RuntimeError(f"no trial directories found under {root / 'trials'}")
+
+    systems = [
+        json.loads(p.read_text(encoding="utf-8"))["system"]
+        for p in (td / "trial.json" for td in trial_dirs)
+        if p.exists()
+    ]
+    problems = bench_manifest.validate(
+        manifest, bench_manifest.ab_required_roles(systems), require_verified=True
+    )
+    if problems and not legacy:
+        raise bench_manifest.ProvenanceError(
+            f"{root / 'manifest.json'}: {'; '.join(problems)}"
+            f" (results that predate these fields: {bench_manifest.LEGACY_FLAG})"
+        )
 
     grouped = defaultdict(list)
     all_trials = []
@@ -297,7 +315,8 @@ def analyze_results_dir(results_dir, bootstrap_samples=1000):
         })
 
     out = {
-        "manifest": manifest,
+        "manifest": manifest or {},
+        "provenance_problems": problems,
         "trials_count": len(all_trials),
         "summary": summary_rows,
         "trials": all_trials,
@@ -311,10 +330,10 @@ def render_markdown(report):
         "# Veer A/B Benchmark Summary",
         "",
         f"- Kernel: `{m.get('uname', 'unknown')}`",
-        f"- Git commit: `{m.get('git_sha', 'unknown')}`",
         f"- Seed: `{m.get('seed', 'unknown')}` | Mode: `{m.get('mode', 'full')}` | Trials: `{report['trials_count']}`",
         "- All executed cells are reported unconditionally (including ties and losses).",
         "",
+        *bench_manifest.provenance_lines(m, report["provenance_problems"]),
         "| Cell | System | N | A->B p50/p95 (ms) | A->B loss (%) | B->A p50/p95 (ms) | B->A loss (%) | B->A max outage (ms) | Time-to-steer (ms) | Switches (non-deg) | Regret (ms*s) |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -367,6 +386,12 @@ def main():
     ap.add_argument("--dir", help="Results directory containing manifest.json and trials/")
     ap.add_argument("--bootstrap", type=int, default=1000, help="Bootstrap resample count")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
+    ap.add_argument(
+        bench_manifest.LEGACY_FLAG,
+        dest="legacy",
+        action="store_true",
+        help="Read-only: report results with incomplete provenance as UNVERIFIED and write nothing",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -376,11 +401,16 @@ def main():
     if not args.dir:
         ap.error("--dir <results_dir> is required unless --self-test is set")
 
-    report = analyze_results_dir(args.dir, bootstrap_samples=args.bootstrap)
-    root = pathlib.Path(args.dir)
-    (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    try:
+        report = analyze_results_dir(args.dir, bootstrap_samples=args.bootstrap, legacy=args.legacy)
+    except bench_manifest.ProvenanceError as e:
+        print(f"ERROR: bench provenance: {e}", file=sys.stderr)
+        raise SystemExit(1)
     md = render_markdown(report)
-    (root / "summary.md").write_text(md, encoding="utf-8")
+    if not args.legacy:
+        root = pathlib.Path(args.dir)
+        (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        (root / "summary.md").write_text(md, encoding="utf-8")
     print(md)
 
 
