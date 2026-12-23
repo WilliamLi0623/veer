@@ -240,15 +240,18 @@ mod imp {
                     return Err("host netns execution is disabled in v0.3.0".to_string());
                 }
             };
-            let handle = std::thread::spawn(move || -> Result<T, String> {
-                if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                    return Err(format!(
-                        "setns(/run/netns/{name}) failed: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                f()
-            });
+            // `thread::spawn` panics at a task limit, which aborts the daemon in release builds.
+            let handle = std::thread::Builder::new()
+                .spawn(move || -> Result<T, String> {
+                    if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                        return Err(format!(
+                            "setns(/run/netns/{name}) failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    f()
+                })
+                .map_err(|e| format!("netns helper thread spawn failed: {e}"))?;
             handle
                 .join()
                 .map_err(|_| "netns helper thread panicked".to_string())?

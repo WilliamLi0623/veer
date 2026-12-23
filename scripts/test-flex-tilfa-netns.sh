@@ -101,7 +101,7 @@ metric = "quantized-baseline-delay"
 exclude_any_affinity = ${excl_aff}
 cycle_epsilon_ms = 0.1
 usid_slot_budget = 5
-plr_hold_s = 6
+plr_hold_s = 10
 ula_prefix = "fd7e:7e80"
 route_proto = 201
 table_id = 1601
@@ -197,6 +197,21 @@ if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd7e:7e80:4:
 fi
 echo "PASS: non-participating node 6 dropped immediately and baseline path to node 4 is live"
 
+# Pin fa3 to its pre-convergence route to node 2 (via fa1): deterministically reproduces the window in which
+# the PLR's repair first hop still returns traffic. veerd does not manage table 999.
+ip -n srv6-lab-fa3 -6 route add fd7e:7e80:2::/48 via fd7e:7e8f:13::1 dev fa3-1 table 999
+ip -n srv6-lab-fa3 -6 rule add to fd7e:7e80:2::/48 lookup 999 pref 50
+
+# Policy-style SID-addressed traffic (outer DA = node 2's End.DT6 SID) must keep working during the hold.
+ip -n srv6-lab-fa2 -6 addr add fd00:beef::2/128 dev lo
+ip -n srv6-lab-fa1 -6 route add fd00:beef::2/128 encap seg6 mode encap.red segs fd7e:7e80:2:d010:: dev sr0
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 2 -W 1 fd00:beef::2 >/dev/null; then
+  echo "FAIL: baseline SID-addressed ping to fd00:beef::2 failed" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa2 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+
 echo "[3/5] Triggering fa1-2 link down and checking PLR hold + ICMPv6 TimeExceeded delta..."
 before_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6InTimeExcds/{print $2}')"
 before_ttl="${before_ttl:-0}"
@@ -214,6 +229,35 @@ if [[ "$hold_active" != "True" ]]; then
   curl -s http://127.0.0.1:19281/v1/flex >&2 || true
   exit 1
 fi
+# Both ends of the failed link are PLRs: wait for each one's native-locator carrier to the other.
+carrier_ok=0
+for _ in $(seq 1 15); do
+  if ip -n srv6-lab-fa1 -6 route show table 1601 | grep "^fd7e:7e80:2::/64 " >/dev/null &&
+    ip -n srv6-lab-fa2 -6 route show table 1601 | grep "^fd7e:7e80:1::/64 " >/dev/null; then
+    carrier_ok=1
+    break
+  fi
+  sleep 0.2
+done
+r64="$(ip -n srv6-lab-fa1 -6 route show table 1601 | grep "^fd7e:7e80:2::/64 " || true)"
+r48="$(ip -n srv6-lab-fa1 -6 route show table 1601 | grep "^fd7e:7e80:2::/48 " || true)"
+if [[ "$carrier_ok" -ne 1 || "$r64" != *"encap seg6 mode encap.red"* || "$r64" != *"fd7e:7e80:5:2:d010::"* ||
+  -z "$r48" || "$r48" == *encap* ]]; then
+  echo "FAIL: expected plain /48 and carrier /64 to node 2 (/48='${r48}', /64='${r64}')" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa2 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+# With fa3 still pinned, only the carrier gets native-locator traffic past it.
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1412 -c 3 -i 0.2 -W 1 fd7e:7e80:2::1; then
+  echo "FAIL: 1412 B DF probe to failed neighbor's locator failed during PLR hold" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa3 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa5 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+ip -n srv6-lab-fa3 -6 rule del to fd7e:7e80:2::/48 lookup 999 pref 50
+ip -n srv6-lab-fa3 -6 route del fd7e:7e80:2::/48 table 999
 if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -M do -s 1412 -c 3 -i 0.2 -W 1 fd7e:7e80:4::1; then
   echo "FAIL: 1412 B DF TI-LFA probe failed" >&2
   ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
@@ -230,6 +274,25 @@ after_ttl="$(ip netns exec srv6-lab-fa1 nstat -az Icmp6InTimeExcds | awk '/Icmp6
 after_ttl="${after_ttl:-0}"
 if [[ "$after_ttl" != "$before_ttl" ]]; then
   echo "FAIL: Icmp6InTimeExcds increased (${before_ttl} -> ${after_ttl})" >&2
+  exit 1
+fi
+# SID-addressed traffic follows the plain /48, so it may loop until fa3 converges (not yet TI-LFA
+# encapsulated). Checked after the TimeExceeded delta, once fa3 has moved node 2 off fa1.
+for _ in $(seq 1 15); do
+  if ip -n srv6-lab-fa3 -6 route show table 1601 | grep "^fd7e:7e80:2::/48 .*dev fa3-5 " >/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
+if ! ip netns exec srv6-lab-fa1 ping -6 -I fd7e:7e80:1::1 -c 3 -i 0.2 -W 1 fd00:beef::2; then
+  echo "FAIL: SID-addressed ping to fd00:beef::2 failed during PLR hold" >&2
+  ip -n srv6-lab-fa1 -6 route show table 1601 >&2 || true
+  ip -n srv6-lab-fa3 -6 route show table 1601 >&2 || true
+  exit 1
+fi
+hold_active="$(curl -sf http://127.0.0.1:19281/v1/flex | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["plr_hold_active"])' 2>/dev/null || echo False)"
+if [[ "$hold_active" != "True" ]]; then
+  echo "FAIL: PLR hold ended before the in-hold probes finished; they proved nothing" >&2
   exit 1
 fi
 echo "PASS: PLR hold_active=${hold_active}, 1412 B DF OK, 1413 B DF blocked, Icmp6InTimeExcds delta=0"

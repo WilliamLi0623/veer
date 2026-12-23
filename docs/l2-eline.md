@@ -102,6 +102,7 @@ curl -s http://127.0.0.1:9186/v1/l2 | jq .
 
 ### Observability (Zero Per-PW Prometheus Cardinality)
 - **Per-PW state:** read-only `GET /v1/l2` JSON (never exported as Prometheus labels).
+- **Detached TCX program (`state = "degraded"`, `reason = "tcx_detached"`):** `veerd` checks each AC for a TCX ingress program from inside the target netns on its periodic kernel audit and on link events. A TCX attach or detach raises no link event, so detection and clearing can take one audit interval (about 10 s). If the query cannot be answered, the last known verdict is kept. To reattach without reloading the maps, first disable ingress GRO (a re-created AC comes back with GRO on, and aggregated frames cannot be segmented), then attach: `nsenter --net=/run/netns/<ns> ethtool -K <ac> gro off` and `nsenter --net=/run/netns/<ns> bpftool net attach tcx_ingress pinned <PIN_ROOT>/progs/te_l2_pw_encap dev <ac>`.
 - **Prometheus metrics (7 constant-cardinality series, N- and PW-independent):**
   - `te_l2_pw_state{state="up|degraded|down"}` (3 gauges)
   - `te_l2_pw_installs_total{result="ok|verify_fail|reverted"}` (3 counters)
