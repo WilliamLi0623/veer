@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use veer_common::TeEvent;
 use veer_ebpf::{ColorStatsSnapshot, EndBpfStats};
+use veer_probe::gauge::GaugeSolution;
 use veer_probe::metrics::{
     render_graph_json_to, render_prometheus_scoped_to, TelemetrySnapshot,
 };
@@ -479,7 +480,7 @@ impl Default for ApiSnapshot {
 /// never allocate a single multi-megabyte contiguous `String`.
 pub const METRICS_CHUNK_SIZE: usize = 64 * 1024;
 
-/// O3 Step 2: Immutable 64 KiB chunk rope cached by `LazyApiCache` for `/metrics`.
+/// O3 Step 2: Immutable 64 KiB chunk rope cached by `LazyApiCache` for large response bodies.
 #[derive(Debug, Clone, Default)]
 pub struct RenderedBody {
     pub chunks: Vec<Box<[u8]>>,
@@ -493,7 +494,7 @@ impl RenderedBody {
         for c in &self.chunks {
             out.extend_from_slice(c);
         }
-        String::from_utf8(out).expect("rendered metrics body must be valid UTF-8")
+        String::from_utf8(out).expect("rendered body must be valid UTF-8")
     }
 }
 
@@ -557,21 +558,22 @@ impl std::io::Write for ChunkRopeWriter {
     }
 }
 
-/// P1-6 / O3 Step 2: Generation-keyed lazy response cache storing `/metrics` and `/v1/graph` as
-/// 64 KiB chunk ropes (`Arc<RenderedBody>`) and remaining JSON endpoints as `Arc<String>`,
+/// P1-6 / O3 Step 2: Generation-keyed lazy response cache storing `/metrics`, `/v1/graph`,
+/// `/v1/geomap` and `/v1/l2` as 64 KiB chunk ropes (`Arc<RenderedBody>`) and remaining endpoints
+/// as `Arc<String>`,
 /// evicting stale buffers immediately on `publish()` so peak `VmHWM` stays tightly bounded.
 #[derive(Default)]
 pub struct LazyApiCache {
     snapshot: Arc<ApiSnapshot>,
     metrics: Option<(u64, Arc<RenderedBody>)>,
     graph: Option<(u64, Arc<RenderedBody>)>,
-    geomap: Option<(u64, Arc<String>)>,
+    geomap: Option<(u64, Arc<RenderedBody>)>,
     paths: Option<(u64, Arc<String>)>,
     events: Option<(u64, Arc<String>)>,
     flex: Option<(u64, Arc<String>)>,
     wg: Option<(u64, Arc<String>)>,
     plan: Option<(u64, Arc<String>)>,
-    l2: Option<(u64, Arc<String>)>,
+    l2: Option<(u64, Arc<RenderedBody>)>,
     pub render_count: u64,
 }
 
@@ -637,8 +639,15 @@ impl LazyApiCache {
     }
 
     #[cfg(test)]
-    pub fn get_l2(&mut self) -> Arc<String> {
-        self.get_sync(ApiEndpoint::L2)
+    fn get_rope(&mut self, ep: RopeEndpoint) -> Arc<RenderedBody> {
+        match self.take_stale_rope_for_render(ep) {
+            Ok(hit) => hit,
+            Err((gen_id, snap)) => {
+                let r = Arc::new(render_rope(&snap, ep));
+                self.store_rendered_rope(ep, gen_id, Arc::clone(&r));
+                r
+            }
+        }
     }
 
     /// Lock-free read-side cache lookup for chunked `/metrics`.
@@ -673,41 +682,49 @@ impl LazyApiCache {
         self.render_count += 1;
     }
 
-    /// Lock-free read-side cache lookup for chunked `/v1/graph`.
-    pub fn try_get_cached_graph(&self) -> Option<Arc<RenderedBody>> {
-        if let Some((cg, ref body)) = self.graph {
-            if cg == self.snapshot.generation {
-                return Some(Arc::clone(body));
-            }
+    fn rope_slot_mut(&mut self, ep: RopeEndpoint) -> &mut Option<(u64, Arc<RenderedBody>)> {
+        match ep {
+            RopeEndpoint::Graph => &mut self.graph,
+            RopeEndpoint::Geomap => &mut self.geomap,
+            RopeEndpoint::L2 => &mut self.l2,
         }
-        None
     }
 
-    /// Drops stale cached `/v1/graph` rope before off-thread chunked render.
-    pub fn take_stale_graph_for_render(
+    /// Lock-free read-side cache lookup for the chunked JSON endpoints.
+    pub fn try_get_cached_rope(&self, ep: RopeEndpoint) -> Option<Arc<RenderedBody>> {
+        let slot = match ep {
+            RopeEndpoint::Graph => &self.graph,
+            RopeEndpoint::Geomap => &self.geomap,
+            RopeEndpoint::L2 => &self.l2,
+        };
+        match slot {
+            Some((cg, body)) if *cg == self.snapshot.generation => Some(Arc::clone(body)),
+            _ => None,
+        }
+    }
+
+    /// Drops a stale cached JSON rope before off-thread chunked render.
+    pub fn take_stale_rope_for_render(
         &mut self,
+        ep: RopeEndpoint,
     ) -> Result<Arc<RenderedBody>, (u64, Arc<ApiSnapshot>)> {
-        let target_gen = self.snapshot.generation;
-        if let Some((cg, ref body)) = self.graph {
-            if cg == target_gen {
-                return Ok(Arc::clone(body));
-            }
+        if let Some(hit) = self.try_get_cached_rope(ep) {
+            return Ok(hit);
         }
-        let _ = self.graph.take();
-        Err((target_gen, Arc::clone(&self.snapshot)))
+        let _ = self.rope_slot_mut(ep).take();
+        Err((self.snapshot.generation, Arc::clone(&self.snapshot)))
     }
 
-    /// Stores a rendered `/v1/graph` rope when small (`<= 256 KiB`, preserving Gate W4 P2-2).
-    pub fn store_rendered_graph(&mut self, gen_id: u64, rendered: Arc<RenderedBody>) {
+    /// Stores a rendered JSON rope when small (`<= 256 KiB`, Gate W4 P2-2: larger bodies are not
+    /// pinned in memory, bounding transient VmHWM even at 1,792 L2 PWs).
+    pub fn store_rendered_rope(&mut self, ep: RopeEndpoint, gen_id: u64, rendered: Arc<RenderedBody>) {
         if self.snapshot.generation != gen_id {
             return;
         }
-        if rendered.len > 262_144 {
-            self.render_count += 1;
-            return;
-        }
-        self.graph = Some((gen_id, rendered));
         self.render_count += 1;
+        if rendered.len <= 262_144 {
+            *self.rope_slot_mut(ep) = Some((gen_id, rendered));
+        }
     }
 
     /// Lock-free read-side cache lookup (fast path on cache hit) for JSON/NDJSON endpoints.
@@ -717,13 +734,11 @@ impl LazyApiCache {
             _ => self.snapshot.generation,
         };
         let slot = match ep {
-            ApiEndpoint::Geomap => &self.geomap,
             ApiEndpoint::Paths => &self.paths,
             ApiEndpoint::Events => &self.events,
             ApiEndpoint::Flex => &self.flex,
             ApiEndpoint::Wg => &self.wg,
             ApiEndpoint::Plan => &self.plan,
-            ApiEndpoint::L2 => &self.l2,
         };
         if let Some((cg, ref s)) = *slot {
             if cg == target_gen {
@@ -744,13 +759,11 @@ impl LazyApiCache {
             _ => self.snapshot.generation,
         };
         let slot = match ep {
-            ApiEndpoint::Geomap => &mut self.geomap,
             ApiEndpoint::Paths => &mut self.paths,
             ApiEndpoint::Events => &mut self.events,
             ApiEndpoint::Flex => &mut self.flex,
             ApiEndpoint::Wg => &mut self.wg,
             ApiEndpoint::Plan => &mut self.plan,
-            ApiEndpoint::L2 => &mut self.l2,
         };
         if let Some((cg, ref s)) = *slot {
             if cg == target_gen {
@@ -771,20 +784,12 @@ impl LazyApiCache {
         if cur_gen != gen_id {
             return;
         }
-        // Avoid pinning multi-hundred-KiB /v1/geomap or /v1/l2 JSON strings in memory
-        // (Gate W4 P2-2: bounds transient VmHWM even at 1,792 L2 PWs).
-        if matches!(ep, ApiEndpoint::Geomap | ApiEndpoint::L2) && rendered.len() > 262_144 {
-            self.render_count += 1;
-            return;
-        }
         let slot = match ep {
-            ApiEndpoint::Geomap => &mut self.geomap,
             ApiEndpoint::Paths => &mut self.paths,
             ApiEndpoint::Events => &mut self.events,
             ApiEndpoint::Flex => &mut self.flex,
             ApiEndpoint::Wg => &mut self.wg,
             ApiEndpoint::Plan => &mut self.plan,
-            ApiEndpoint::L2 => &mut self.l2,
         };
         *slot = Some((gen_id, rendered));
         self.render_count += 1;
@@ -793,18 +798,23 @@ impl LazyApiCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiEndpoint {
-    Geomap,
     Paths,
     Events,
     Flex,
     Wg,
     Plan,
+}
+
+/// JSON endpoints rendered and cached as chunk ropes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeEndpoint {
+    Graph,
+    Geomap,
     L2,
 }
 
 fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) -> Arc<String> {
     let s = match ep {
-        ApiEndpoint::Geomap => build_geomap_json(&snap.telemetry, &snap.paths, &snap.coords),
         ApiEndpoint::Paths => serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
         ApiEndpoint::Events => {
             let mut buf = String::with_capacity(cap_hint.min(65_536));
@@ -824,9 +834,6 @@ fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) ->
         }
         ApiEndpoint::Plan => {
             serde_json::to_string_pretty(&snap.plan).unwrap_or_else(|_| "{}".to_string())
-        }
-        ApiEndpoint::L2 => {
-            serde_json::to_string_pretty(&snap.l2).unwrap_or_else(|_| "{}".to_string())
         }
     };
     Arc::new(s)
@@ -868,29 +875,30 @@ async fn get_metrics_offthread(
     Ok(rendered)
 }
 
-/// Streams `/v1/graph` into a 64 KiB chunk rope off the reactor thread (`v0.7.0` peak `VmHWM`
-/// fix: eliminates the ~2.36 MiB `Vec` doubling spike observed on `N = 50` full-mesh scrapes).
-async fn get_graph_offthread(
+/// Streams a JSON endpoint into a 64 KiB chunk rope off the reactor thread (no contiguous
+/// `Vec` doubling on large meshes or L2 sets).
+async fn get_rope_offthread(
     cache: &Arc<RwLock<LazyApiCache>>,
+    ep: RopeEndpoint,
 ) -> Result<Arc<RenderedBody>, &'static str> {
     if let Some(hit) = cache
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .try_get_cached_graph()
+        .try_get_cached_rope(ep)
     {
         return Ok(hit);
     }
     let (gen_id, snap) = match cache
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .take_stale_graph_for_render()
+        .take_stale_rope_for_render(ep)
     {
         Ok(hit) => return Ok(hit),
         Err(miss) => miss,
     };
     let rendered = match tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || Arc::new(render_graph_rope(&snap))),
+        tokio::task::spawn_blocking(move || Arc::new(render_rope(&snap, ep))),
     )
     .await
     {
@@ -901,7 +909,7 @@ async fn get_graph_offthread(
     cache
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .store_rendered_graph(gen_id, Arc::clone(&rendered));
+        .store_rendered_rope(ep, gen_id, Arc::clone(&rendered));
     Ok(rendered)
 }
 
@@ -1020,16 +1028,89 @@ struct GeomapRoutePoint<'a> {
 struct GeomapFrame<'a> {
     headend: u16,
     nodes: Vec<GeomapNode>,
-    edges: Vec<GeomapEdge>,
+    edges: GeomapEdges<'a>,
     active_routes: Vec<GeomapActiveRoute<'a>>,
-    route_points: Vec<GeomapRoutePoint<'a>>,
+    route_points: GeomapRoutePoints<'a>,
 }
 
-pub fn build_geomap_json(
+fn coord_opt(coords: &std::collections::BTreeMap<u16, [f64; 2]>, id: u16) -> (Option<f64>, Option<f64>) {
+    match coords.get(&id) {
+        Some(&[la, lo]) => (Some(la), Some(lo)),
+        None => (None, None),
+    }
+}
+
+/// Edge and route-point rows are produced during serialization: collecting them first would
+/// rebuild the large contiguous buffers the chunk rope avoids.
+struct GeomapEdges<'a> {
+    solution: Option<&'a GaugeSolution>,
+    coords: &'a std::collections::BTreeMap<u16, [f64; 2]>,
+}
+
+impl Serialize for GeomapEdges<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.solution.into_iter().flat_map(|sol| &sol.edges).map(|(k, e)| {
+            let (src_lat, src_lon) = coord_opt(self.coords, k.src.get());
+            let (dst_lat, dst_lon) = coord_opt(self.coords, k.dst.get());
+            GeomapEdge {
+                source: k.src.get(),
+                target: k.dst.get(),
+                src_lat,
+                src_lon,
+                dst_lat,
+                dst_lon,
+                delay_ms: e.delay_ms,
+                jitter_ms: e.jitter_ms,
+                loss_long: e.loss_long,
+                capacity_mbps: e.capacity_mbps,
+                residual_mbps: e.residual_mbps,
+                link_down: e.link_down,
+            }
+        }))
+    }
+}
+
+struct GeomapRoutePoints<'a> {
+    paths: &'a [PolicyPathSnapshot],
+    coords: &'a std::collections::BTreeMap<u16, [f64; 2]>,
+}
+
+impl Serialize for GeomapRoutePoints<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.paths.iter().flat_map(|p| {
+            p.active_hops.iter().enumerate().map(move |(seq, &hop)| {
+                let (lat, lon) = coord_opt(self.coords, hop);
+                GeomapRoutePoint {
+                    policy: &p.name,
+                    color: p.color,
+                    seq,
+                    node_id: hop,
+                    lat,
+                    lon,
+                    sid_stack: &p.summary,
+                }
+            })
+        }))
+    }
+}
+
+#[cfg(test)]
+fn build_geomap_json(
     telemetry: &TelemetrySnapshot,
     paths: &[PolicyPathSnapshot],
     coords: &std::collections::BTreeMap<String, [f64; 2]>,
 ) -> String {
+    let mut out = Vec::new();
+    write_geomap_json(telemetry, paths, coords, &mut out).expect("serialize geomap");
+    String::from_utf8(out).expect("geomap JSON is UTF-8")
+}
+
+fn write_geomap_json(
+    telemetry: &TelemetrySnapshot,
+    paths: &[PolicyPathSnapshot],
+    coords: &std::collections::BTreeMap<String, [f64; 2]>,
+    out: &mut impl std::io::Write,
+) -> serde_json::Result<()> {
     // Normalize coordinate keys as u16 so "01" / "+1" match NodeId(1) (Mythos M2).
     let mut norm_coords: std::collections::BTreeMap<u16, [f64; 2]> = std::collections::BTreeMap::new();
     for (k, &v) in coords {
@@ -1037,13 +1118,6 @@ pub fn build_geomap_json(
             norm_coords.insert(id, v);
         }
     }
-    let coord_opt = |id: u16| -> (Option<f64>, Option<f64>) {
-        match norm_coords.get(&id) {
-            Some(&[la, lo]) => (Some(la), Some(lo)),
-            None => (None, None),
-        }
-    };
-
     // Include ALL nodes seen in node_names OR in edges (fixes missing remote nodes like KIX - Mythos M2).
     let mut all_ids: std::collections::BTreeMap<u16, String> = std::collections::BTreeMap::new();
     for (nid, name) in &telemetry.node_names {
@@ -1058,32 +1132,11 @@ pub fn build_geomap_json(
     let nodes: Vec<GeomapNode> = all_ids
         .into_iter()
         .map(|(id, name)| {
-            let (lat, lon) = coord_opt(id);
+            let (lat, lon) = coord_opt(&norm_coords, id);
             GeomapNode { id, name, lat, lon }
         })
         .collect();
 
-    let mut edges = Vec::new();
-    if let Some(ref sol) = telemetry.solution {
-        for (k, e) in &sol.edges {
-            let (src_lat, src_lon) = coord_opt(k.src.get());
-            let (dst_lat, dst_lon) = coord_opt(k.dst.get());
-            edges.push(GeomapEdge {
-                source: k.src.get(),
-                target: k.dst.get(),
-                src_lat,
-                src_lon,
-                dst_lat,
-                dst_lon,
-                delay_ms: e.delay_ms,
-                jitter_ms: e.jitter_ms,
-                loss_long: e.loss_long,
-                capacity_mbps: e.capacity_mbps,
-                residual_mbps: e.residual_mbps,
-                link_down: e.link_down,
-            });
-        }
-    }
     let active_routes: Vec<GeomapActiveRoute<'_>> = paths
         .iter()
         .map(|p| GeomapActiveRoute {
@@ -1095,29 +1148,22 @@ pub fn build_geomap_json(
             using_backup: p.using_backup,
         })
         .collect();
-    let mut route_points = Vec::new();
-    for p in paths {
-        for (seq, &hop) in p.active_hops.iter().enumerate() {
-            let (lat, lon) = coord_opt(hop);
-            route_points.push(GeomapRoutePoint {
-                policy: &p.name,
-                color: p.color,
-                seq,
-                node_id: hop,
-                lat,
-                lon,
-                sid_stack: &p.summary,
-            });
-        }
-    }
-    serde_json::to_string(&GeomapFrame {
-        headend: telemetry.node_id,
-        nodes,
-        edges,
-        active_routes,
-        route_points,
-    })
-    .unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_writer(
+        out,
+        &GeomapFrame {
+            headend: telemetry.node_id,
+            nodes,
+            edges: GeomapEdges {
+                solution: telemetry.solution.as_deref(),
+                coords: &norm_coords,
+            },
+            active_routes,
+            route_points: GeomapRoutePoints {
+                paths,
+                coords: &norm_coords,
+            },
+        },
+    )
 }
 
 fn prom_escape(s: &str) -> String {
@@ -1157,9 +1203,17 @@ pub fn render_metrics_rope(snap: &ApiSnapshot) -> RenderedBody {
     w.finish()
 }
 
-pub fn render_graph_rope(snap: &ApiSnapshot) -> RenderedBody {
+fn render_rope(snap: &ApiSnapshot, ep: RopeEndpoint) -> RenderedBody {
     let mut w = ChunkRopeWriter::new();
-    if render_graph_json_to(&snap.telemetry, &mut w).is_err() {
+    let ok = match ep {
+        RopeEndpoint::Graph => render_graph_json_to(&snap.telemetry, &mut w).is_ok(),
+        RopeEndpoint::Geomap => {
+            write_geomap_json(&snap.telemetry, &snap.paths, &snap.coords, &mut w).is_ok()
+        }
+        // /v1/l2 is pretty-printed on the wire.
+        RopeEndpoint::L2 => serde_json::to_writer_pretty(&mut w, &snap.l2).is_ok(),
+    };
+    if !ok {
         let mut fallback = ChunkRopeWriter::new();
         fallback.push_bytes(b"{}");
         return fallback.finish();
@@ -1656,12 +1710,12 @@ pub async fn serve_agent_http(
                         Ok(rope) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", ResponseBody::Rope(rope)),
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
-                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_graph_offthread(&c).await {
+                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_rope_offthread(&c, RopeEndpoint::Graph).await {
                         Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
-                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rendered_offthread(&c, ApiEndpoint::Geomap).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rope_offthread(&c, RopeEndpoint::Geomap).await {
+                        Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
@@ -1684,8 +1738,8 @@ pub async fn serve_agent_http(
                         Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
-                    ("GET" | "HEAD", "/v1/l2") => match get_rendered_offthread(&c, ApiEndpoint::L2).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
+                    ("GET" | "HEAD", "/v1/l2") => match get_rope_offthread(&c, RopeEndpoint::L2).await {
+                        Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
                         Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
                     },
                     ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
@@ -1750,7 +1804,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use veer_common::{EdgeKey, NodeId};
-    use veer_probe::gauge::{GaugeSolution, SolvedEdge};
+    use veer_probe::gauge::SolvedEdge;
     use veer_probe::metrics::Counters;
 
     #[test]
@@ -1832,6 +1886,182 @@ mod tests {
         assert_eq!(v["edges"][0]["source"], 1);
         assert_eq!(v["edges"][0]["target"], 4);
         assert_eq!(v["route_points"].as_array().unwrap().len(), 2);
+    }
+
+    fn golden_snapshot() -> ApiSnapshot {
+        let id = |n| NodeId::new(n).unwrap();
+        let edge = SolvedEdge {
+            delay_ms: 80.25,
+            baseline_delay_ms: 78.0,
+            p95_delay_ms: 82.0,
+            raw_offset_ms: 80.0,
+            rtt_ms: None,
+            indep_rtt_ms: None,
+            jitter_ms: 0.5,
+            loss_short: 0.0,
+            loss_long: 0.125,
+            capacity_mbps: 300.0,
+            residual_mbps: 299.0,
+            effective_mtu: 1420,
+            mtu_verified: true,
+            link_down: false,
+            attribution_valid: true,
+            attribution_age_s: 0,
+        };
+        let path = |name: &str, hops: Vec<u16>| PolicyPathSnapshot {
+            name: name.to_string(),
+            endpoint: 4,
+            color: 10,
+            table_id: 1010,
+            dst_prefix: "10.99.4.0/24".to_string(),
+            backend: "srv6-usid".to_string(),
+            active_hops: hops,
+            backup_hops: vec![],
+            active_cost_ms: 80.5,
+            route_mtu: 1444,
+            inner_mtu: 1380,
+            summary: "sid \"q\"".to_string(),
+            switches: 1,
+            runtime_switches: 0,
+            frozen: false,
+            degraded: false,
+            in_sync: true,
+            using_backup: false,
+        };
+        let mut snap = ApiSnapshot::default();
+        snap.telemetry.node_id = 1;
+        snap.telemetry.node_names = BTreeMap::from([(id(1), "wat".to_string())]);
+        snap.telemetry.solution = Some(Arc::new(GaugeSolution {
+            anchor_node: id(1),
+            node_potentials_ms: BTreeMap::new(),
+            edges: BTreeMap::from([(EdgeKey::new(id(1), id(4)), edge)]),
+            cycles: vec![],
+            negative_cycle_detected: false,
+            negative_cycle_raw_detected: false,
+            negative_cycles: Vec::new(),
+            scoped_negative_cycle_nodes: None,
+            robust_downweighted_pairs: 0,
+            gauge_inconsistency_ms: 0.0,
+            gauge_inconsistent: false,
+        }));
+        snap.coords = Arc::new(BTreeMap::from([("01".to_string(), [43.46, -80.52])]));
+        snap.paths = vec![path("p1", vec![1, 4]), path("p2", vec![]), path("p3", vec![4])];
+        snap
+    }
+
+    const GEOMAP_GOLDEN: &str = r#"{"headend":1,"nodes":[{"id":1,"name":"wat","lat":43.46,"lon":-80.52},{"id":4,"name":"node-4","lat":null,"lon":null}],"edges":[{"source":1,"target":4,"src_lat":43.46,"src_lon":-80.52,"dst_lat":null,"dst_lon":null,"delay_ms":80.25,"jitter_ms":0.5,"loss_long":0.125,"capacity_mbps":300.0,"residual_mbps":299.0,"link_down":false}],"active_routes":[{"policy":"p1","color":10,"hops":[1,4],"sid_stack":"sid \"q\"","cost_ms":80.5,"using_backup":false},{"policy":"p2","color":10,"hops":[],"sid_stack":"sid \"q\"","cost_ms":80.5,"using_backup":false},{"policy":"p3","color":10,"hops":[4],"sid_stack":"sid \"q\"","cost_ms":80.5,"using_backup":false}],"route_points":[{"policy":"p1","color":10,"seq":0,"node_id":1,"lat":43.46,"lon":-80.52,"sid_stack":"sid \"q\""},{"policy":"p1","color":10,"seq":1,"node_id":4,"lat":null,"lon":null,"sid_stack":"sid \"q\""},{"policy":"p3","color":10,"seq":0,"node_id":4,"lat":null,"lon":null,"sid_stack":"sid \"q\""}]}"#;
+
+    #[test]
+    fn geomap_bytes_match_contiguous_golden() {
+        let mut cache = LazyApiCache::default();
+        cache.publish(golden_snapshot());
+        let rope = render_rope(&golden_snapshot(), RopeEndpoint::Geomap);
+        assert_eq!(rope.len, GEOMAP_GOLDEN.len());
+        assert_eq!(rope.to_string_concat(), GEOMAP_GOLDEN);
+        assert_eq!(cache.get_rope(RopeEndpoint::Geomap).to_string_concat(), GEOMAP_GOLDEN);
+    }
+
+    fn assert_full_chunks(rope: &RenderedBody, expected: &str) {
+        assert!(rope.chunks.len() >= 3, "fixture must span several chunks");
+        for c in &rope.chunks[..rope.chunks.len() - 1] {
+            assert_eq!(c.len(), METRICS_CHUNK_SIZE);
+        }
+        assert_eq!(rope.len, expected.len());
+        assert_eq!(rope.to_string_concat(), expected);
+    }
+
+    fn large_l2_snapshot(n: u16) -> ApiSnapshot {
+        let seg: std::net::Ipv6Addr = "fd7e:7e00:7:f801::".parse().unwrap();
+        let meta: Vec<_> = (0..n)
+            .map(|i| crate::planner::L2ServiceStaticMeta {
+                name: format!("eline-{i}").into(),
+                egress: 7,
+                color: 10,
+                ac_iface: "veth-ac1".into(),
+                vlan: i,
+                vlan_strip: false,
+                local_dx2_func: 0xf801,
+                remote_dx2_func: 0xf801,
+                dx2_sid: seg,
+            })
+            .collect();
+        let status = crate::planner::L2ServiceCompactStatus {
+            state: "simulated",
+            reason: "simulate_install",
+            n_segs: 1,
+            hdr_len: 54,
+            max_frame: 1380,
+            segs: [seg, std::net::Ipv6Addr::UNSPECIFIED],
+        };
+        ApiSnapshot {
+            l2: L2ApiSnapshot {
+                execution_mode: "simulate",
+                l2_write_enabled: false,
+                pin_dir: Arc::from(veer_common::DEFAULT_L2_PW_PIN_DIR),
+                static_meta: meta.into(),
+                statuses: vec![status; usize::from(n)].into(),
+                stats: None,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn geomap_chunk_rope_spans_full_chunks() {
+        let mut snap = golden_snapshot();
+        let template = snap.paths[0].clone();
+        snap.paths = (0..600)
+            .map(|i| PolicyPathSnapshot { name: format!("p{i}"), ..template.clone() })
+            .collect();
+        let mut flat = Vec::new();
+        write_geomap_json(&snap.telemetry, &snap.paths, &snap.coords, &mut flat).unwrap();
+        let flat = String::from_utf8(flat).unwrap();
+        assert_full_chunks(&render_rope(&snap, RopeEndpoint::Geomap), &flat);
+    }
+
+    #[test]
+    fn l2_chunk_rope_byte_identical() {
+        let snap = large_l2_snapshot(1792);
+        let old = serde_json::to_string_pretty(&snap.l2).unwrap();
+        assert_full_chunks(&render_rope(&snap, RopeEndpoint::L2), &old);
+    }
+
+    #[test]
+    fn geomap_empty_solution_and_paths() {
+        let body = render_rope(&ApiSnapshot::default(), RopeEndpoint::Geomap).to_string_concat();
+        assert_eq!(
+            body,
+            r#"{"headend":0,"nodes":[],"edges":[],"active_routes":[],"route_points":[]}"#
+        );
+    }
+
+    #[test]
+    fn rope_cache_skips_oversize_and_rejects_stale_generation() {
+        for ep in [RopeEndpoint::Graph, RopeEndpoint::Geomap, RopeEndpoint::L2] {
+            let body = |len: usize| {
+                Arc::new(RenderedBody {
+                    chunks: vec![vec![b'x'; len].into_boxed_slice()],
+                    len,
+                })
+            };
+            let mut cache = LazyApiCache::default();
+            cache.publish(ApiSnapshot::default());
+            let (gen_id, _) = cache.take_stale_rope_for_render(ep).unwrap_err();
+
+            cache.store_rendered_rope(ep, gen_id, body(262_145));
+            assert_eq!(cache.render_count, 1);
+            assert!(cache.try_get_cached_rope(ep).is_none());
+
+            cache.store_rendered_rope(ep, gen_id, body(262_144));
+            assert_eq!(cache.render_count, 2);
+            assert!(cache.try_get_cached_rope(ep).is_some());
+            assert!(cache.take_stale_rope_for_render(ep).is_ok());
+
+            cache.publish(ApiSnapshot::default());
+            cache.store_rendered_rope(ep, gen_id, body(4));
+            assert_eq!(cache.render_count, 2);
+            assert!(cache.try_get_cached_rope(ep).is_none());
+        }
     }
 
     #[test]
@@ -2173,16 +2403,17 @@ mod tests {
         assert_eq!(eg, 7);
         cache.store_rendered(ApiEndpoint::Events, eg, Arc::new("ev_7".to_string()));
         assert_eq!(cache.try_get_cached(ApiEndpoint::Events).unwrap().as_str(), "ev_7");
-        cache.store_rendered_graph(
+        cache.store_rendered_rope(
+            RopeEndpoint::Graph,
             gen2,
             Arc::new(RenderedBody {
                 chunks: vec![b"g_v2".to_vec().into_boxed_slice()],
                 len: 4,
             }),
         );
-        assert!(cache.try_get_cached_graph().is_some());
+        assert!(cache.try_get_cached_rope(RopeEndpoint::Graph).is_some());
         cache.publish(ApiSnapshot { events_gen: 7, ..Default::default() });
-        assert!(cache.try_get_cached_graph().is_none());
+        assert!(cache.try_get_cached_rope(RopeEndpoint::Graph).is_none());
         assert!(cache.try_get_cached(ApiEndpoint::Events).is_some());
         cache.publish(ApiSnapshot { events_gen: 8, ..Default::default() });
         assert!(cache.try_get_cached(ApiEndpoint::Events).is_none());
@@ -2242,7 +2473,7 @@ mod tests {
             gauge_inconsistency_ms: 0.0,
             gauge_inconsistent: false,
         }));
-        let rope = render_graph_rope(&snap);
+        let rope = render_rope(&snap, RopeEndpoint::Graph);
         assert!(rope.chunks.len() >= 3, "expected >= 3 chunks, got {}", rope.chunks.len());
         let flat = render_graph_json(&snap.telemetry);
         let mut v_rope: serde_json::Value = serde_json::from_str(&rope.to_string_concat()).unwrap();
@@ -2421,7 +2652,7 @@ mod tests {
             ..Default::default()
         };
         cache.publish(snap);
-        let l2_json = cache.get_l2();
+        let l2_json = cache.get_rope(RopeEndpoint::L2).to_string_concat();
         let parsed: serde_json::Value = serde_json::from_str(&l2_json).expect("valid /v1/l2 JSON");
         assert_eq!(parsed["services"][0]["name"], "eline-a");
         assert_eq!(parsed["services"][0]["max_frame"], 1380);

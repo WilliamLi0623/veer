@@ -130,8 +130,8 @@ pub(crate) struct ComputeReq {
     pub(crate) reset_nodes: Vec<NodeId>,
     pub(crate) admin_down: BTreeSet<NodeId>,
     pub(crate) silent_down: BTreeSet<NodeId>,
-    pub(crate) observations: BTreeMap<EdgeKey, DirectedObservation>,
-    pub(crate) indep_rtts: BTreeMap<EdgeKey, i64>,
+    pub(crate) observations: Arc<BTreeMap<EdgeKey, DirectedObservation>>,
+    pub(crate) indep_rtts: Arc<BTreeMap<EdgeKey, i64>>,
     pub(crate) transport_adjustments: BTreeMap<EdgeKey, EdgeTransportAdjustment>,
     /// H13: Per-first-hop outgoing utilization ratio `u = tx_mbps / capacity_mbps`.
     pub(crate) local_out_util: BTreeMap<NodeId, f64>,
@@ -683,6 +683,27 @@ pub(crate) fn align_color30_sbfd_slots(
     (pri_slot, bk_slot)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BASE_DENSE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn new_base_dense(graph: &TopologyGraph) -> (veer_cspf::DenseGraph, SingleSourceCache) {
+    #[cfg(test)]
+    BASE_DENSE_BUILDS.with(|n| n.set(n.get() + 1));
+    (graph.to_dense(), SingleSourceCache::new())
+}
+
+/// Hands a tick's map to the compute job: shared if the tick reads it again, otherwise
+/// moved so it is freed when the job ends rather than at the end of the tick.
+pub(crate) fn hand_off<T: Default>(map: &mut Arc<T>, tick_reads_again: bool) -> Arc<T> {
+    if tick_reads_again {
+        Arc::clone(map)
+    } else {
+        std::mem::take(map)
+    }
+}
+
 pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> ComputeResp {
     let t_g = Instant::now();
     for nid in &req.reset_nodes {
@@ -719,15 +740,15 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         &req.transport_adjustments,
         req.my_id,
         &req.local_out_util,
-        !req.policy_specs.is_empty(),
+        req.policy_specs.iter().any(|s| s.2 != ObjectiveKind::FlexAlgo),
     );
     let gauge_us = t_g.elapsed().as_micros() as u64;
 
     let t_c = Instant::now();
     let mut candidates = Vec::with_capacity(req.policy_specs.len());
     if !req.policy_specs.is_empty() {
-        let dg_base = graph.to_dense();
-        let mut cache_base = SingleSourceCache::new();
+        // Both dense forms are built on first use; the base one may never be needed.
+        let mut base_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
         let mut reopt_dense: Option<(veer_cspf::DenseGraph, SingleSourceCache)> = None;
         for (
             idx,
@@ -746,6 +767,11 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             ),
         ) in req.policy_specs.iter().enumerate()
         {
+            // FlexAlgo is solved elsewhere; keep one inert entry so indices match `policy_specs`.
+            if *obj == ObjectiveKind::FlexAlgo {
+                candidates.push((None, None, None, false, false));
+                continue;
+            }
             let pri_failed = req.sbfd_pri_failed.get(idx).copied().unwrap_or(false);
             let failover_emergency = active_hops
                 .as_deref()
@@ -773,7 +799,10 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         .get_or_insert_with(|| (rg.to_dense(), SingleSourceCache::new()));
                     (rg, &*dg_r, cc_r)
                 }
-                _ => (&graph, &dg_base, &mut cache_base),
+                _ => {
+                    let (dg_b, cc_b) = base_dense.get_or_insert_with(|| new_base_dense(&graph));
+                    (&graph, &*dg_b, cc_b)
+                }
             };
             let cap_pen = soft_cap_penalty_for_objective(*obj, *min_cap, *low_cap_pen);
             let (cand, pri_slot, bk, deg) = match obj {
@@ -831,10 +860,13 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
             };
             let mtu_infeasible_only = *req_mtu > 0
                 && cand.is_none()
-                && solve_color10_cached_mtu(
-                    &graph, &dg_base, &mut cache_base, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
-                )
-                .is_some();
+                && {
+                    let (dg_b, cc_b) = base_dense.get_or_insert_with(|| new_base_dense(&graph));
+                    solve_color10_cached_mtu(
+                        &graph, dg_b, cc_b, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
+                    )
+                    .is_some()
+                };
             candidates.push((cand, pri_slot, bk, deg, mtu_infeasible_only));
         }
     }
@@ -1273,8 +1305,8 @@ mod tests {
             reset_nodes: Vec::new(),
             admin_down: BTreeSet::new(),
             silent_down: BTreeSet::new(),
-            observations: obs,
-            indep_rtts: BTreeMap::new(),
+            observations: obs.into(),
+            indep_rtts: Default::default(),
             transport_adjustments: BTreeMap::new(),
             local_out_util: BTreeMap::new(),
             policy_specs: vec![(
@@ -1349,8 +1381,8 @@ mod tests {
             reset_nodes: Vec::new(),
             admin_down: BTreeSet::new(),
             silent_down: BTreeSet::new(),
-            observations: obs,
-            indep_rtts: BTreeMap::new(),
+            observations: obs.into(),
+            indep_rtts: Default::default(),
             transport_adjustments: adjs,
             local_out_util: BTreeMap::new(),
             policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None)],
@@ -1488,8 +1520,8 @@ mod tests {
             reset_nodes: Vec::new(),
             admin_down: BTreeSet::new(),
             silent_down: BTreeSet::new(),
-            observations: obs,
-            indep_rtts: indep,
+            observations: obs.into(),
+            indep_rtts: indep.into(),
             transport_adjustments: BTreeMap::new(),
             local_out_util: BTreeMap::new(),
             policy_specs: vec![
@@ -1633,8 +1665,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::from([n2]),
-                observations: obs.clone(),
-                indep_rtts: BTreeMap::new(),
+                observations: obs.clone().into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
@@ -1811,8 +1843,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::from([n2]),
                 silent_down: BTreeSet::new(),
-                observations: obs.clone(),
-                indep_rtts: BTreeMap::new(),
+                observations: obs.clone().into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
@@ -1837,8 +1869,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::from([n2]),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
@@ -2110,8 +2142,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs.clone(),
-                indep_rtts: BTreeMap::new(),
+                observations: obs.clone().into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: util.clone(),
                 policy_specs: vec![(
@@ -2152,8 +2184,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::from([n2]),
                 silent_down: BTreeSet::new(),
-                observations: obs.clone(),
-                indep_rtts: BTreeMap::new(),
+                observations: obs.clone().into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: util.clone(),
                 policy_specs: vec![(
@@ -2189,8 +2221,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: util,
                 policy_specs: vec![(
@@ -2348,8 +2380,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![(
@@ -2417,8 +2449,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![(
@@ -2495,8 +2527,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: vec![
@@ -2597,8 +2629,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: adjs,
                 local_out_util: util,
                 policy_specs: vec![(
@@ -2658,8 +2690,8 @@ mod tests {
                 reset_nodes: Vec::new(),
                 admin_down: BTreeSet::new(),
                 silent_down: BTreeSet::new(),
-                observations: obs,
-                indep_rtts: BTreeMap::new(),
+                observations: obs.into(),
+                indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
                 policy_specs: Vec::new(),
@@ -2673,5 +2705,193 @@ mod tests {
         assert!(resp.candidates.is_empty());
         assert_eq!(resp.self_load_compensated_edges, 0);
         assert_eq!(resp.effective_reopt_graph().edges.len(), resp.graph.edges.len());
+    }
+
+    fn w53_obs(raw_ms: i64, base_ms: i64, mtu: u16) -> DirectedObservation {
+        DirectedObservation {
+            raw_offset_ns: raw_ms * 1_000_000,
+            baseline_offset_ns: base_ms * 1_000_000,
+            p95_offset_ns: raw_ms * 1_000_000,
+            jitter_ms: 1.0,
+            loss_short: 0.0,
+            loss_long: 0.0,
+            capacity_mbps: 100.0,
+            residual_mbps: 100.0,
+            effective_mtu: mtu,
+            mtu_verified: true,
+            link_down: false,
+        }
+    }
+
+    /// Triangle 1-2-3 with 1->2 bloated by self-load; `direct_mtu` applies to 1<->2 only.
+    fn w53_req(direct_mtu: u16, util_1_2: f64, policy_specs: Vec<ComputePolicySpec>) -> ComputeReq {
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
+        let observations = BTreeMap::from([
+            (EdgeKey::new(n1, n2), w53_obs(35, 20, direct_mtu)),
+            (EdgeKey::new(n2, n1), w53_obs(20, 20, direct_mtu)),
+            (EdgeKey::new(n1, n3), w53_obs(14, 14, 1420)),
+            (EdgeKey::new(n3, n1), w53_obs(14, 14, 1420)),
+            (EdgeKey::new(n3, n2), w53_obs(14, 14, 1420)),
+            (EdgeKey::new(n2, n3), w53_obs(14, 14, 1420)),
+        ]);
+        ComputeReq {
+            topology_gen: 1,
+            stats_tick_gen: 1,
+            now_ns: 1_000_000_000,
+            my_id: n1,
+            reset_nodes: Vec::new(),
+            admin_down: BTreeSet::new(),
+            silent_down: BTreeSet::new(),
+            observations: observations.into(),
+            indep_rtts: Default::default(),
+            transport_adjustments: BTreeMap::new(),
+            local_out_util: BTreeMap::from([(n2, util_1_2)]),
+            sbfd_pri_failed: vec![false; policy_specs.len()],
+            policy_specs,
+            hyst_abs_ms: 3.0,
+            hyst_rtt_pct: 0.10,
+        }
+    }
+
+    fn w53_spec(
+        objective: ObjectiveKind,
+        max_hops: usize,
+        req_mtu: u16,
+        active: Option<&[u16]>,
+    ) -> ComputePolicySpec {
+        (
+            0,
+            NodeId::new(2).unwrap(),
+            objective,
+            max_hops,
+            0.02,
+            None,
+            None,
+            false,
+            req_mtu,
+            active.map(|h| h.iter().map(|&n| NodeId::new(n).unwrap()).collect()),
+            None,
+        )
+    }
+
+    fn w53_run(req: ComputeReq) -> (ComputeResp, usize) {
+        BASE_DENSE_BUILDS.with(|n| n.set(0));
+        let resp = run_compute_job(req, &mut GaugeWarmState::default());
+        (resp, BASE_DENSE_BUILDS.with(|n| n.get()))
+    }
+
+    fn assert_inert(c: &ComputeCandidate) {
+        assert!(c.0.is_none() && c.1.is_none() && c.2.is_none() && !c.3 && !c.4);
+    }
+
+    #[test]
+    fn flex_algo_only_policy_set_skips_dense_and_reopt_graphs() {
+        let specs = vec![
+            w53_spec(ObjectiveKind::FlexAlgo, 5, 0, None),
+            w53_spec(ObjectiveKind::FlexAlgo, 1, 1400, None),
+        ];
+        let (resp, builds) = w53_run(w53_req(1300, 0.85, specs));
+        assert_eq!(resp.candidates.len(), 2);
+        resp.candidates.iter().for_each(assert_inert);
+        assert_eq!(resp.self_load_compensated_edges, 1);
+        assert!(resp.reopt_graph.is_none());
+        assert_eq!(builds, 0);
+    }
+
+    #[test]
+    fn mixed_flex_and_min_latency_candidates_stay_index_aligned() {
+        let specs = vec![
+            w53_spec(ObjectiveKind::FlexAlgo, 5, 0, None),
+            w53_spec(ObjectiveKind::MinLatency, 5, 0, None),
+            w53_spec(ObjectiveKind::MinLatency, 5, 0, None),
+        ];
+        let (resp, builds) = w53_run(w53_req(1420, 0.0, specs));
+        assert_eq!(resp.candidates.len(), 3);
+        assert_inert(&resp.candidates[0]);
+        let (n1, n2) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap());
+        let eager = solve_color10_cached_mtu_pen(
+            &resp.graph,
+            &resp.graph.to_dense(),
+            &mut SingleSourceCache::new(),
+            n1,
+            n2,
+            5,
+            0.02,
+            true,
+            0,
+            SoftCapPenalty::NONE,
+        )
+        .unwrap()
+        .0;
+        for c in &resp.candidates[1..] {
+            let got = c.0.as_ref().unwrap();
+            assert_eq!(got.hops, eager.hops);
+            assert_eq!(got.cost_ms.to_bits(), eager.cost_ms.to_bits());
+        }
+        assert_eq!(builds, 1);
+    }
+
+    #[test]
+    fn all_reopt_policy_set_skips_base_dense_graph() {
+        let specs = vec![w53_spec(ObjectiveKind::MinLatency, 5, 0, Some(&[1, 2]))];
+        let (resp, builds) = w53_run(w53_req(1420, 0.85, specs));
+        assert!(resp.reopt_graph.is_some());
+        assert_eq!(
+            resp.candidates[0].0.as_ref().unwrap().hops,
+            vec![NodeId::new(1).unwrap(), NodeId::new(2).unwrap()]
+        );
+        assert_eq!(builds, 0);
+    }
+
+    #[test]
+    fn all_reopt_policy_set_still_reports_mtu_infeasible() {
+        // Direct 1->2 fails MTU and the MTU-OK active path exceeds max_hops, so only the
+        // base-graph probe needs the base dense form; it is built once for both policies.
+        let spec = w53_spec(ObjectiveKind::MinLatency, 1, 1400, Some(&[1, 3, 2]));
+        let (resp, builds) = w53_run(w53_req(1300, 0.85, vec![spec.clone(), spec]));
+        assert!(resp.reopt_graph.is_some());
+        for c in &resp.candidates {
+            assert!(c.0.is_none() && c.4);
+        }
+        assert_eq!(builds, 1);
+    }
+
+    #[test]
+    fn hand_off_shares_only_when_the_tick_still_reads_the_map() {
+        let mut map = Arc::new(BTreeMap::from([(1u8, 2u8)]));
+        let original = Arc::as_ptr(&map);
+        let shared = hand_off(&mut map, true);
+        assert!(Arc::ptr_eq(&shared, &map));
+        drop(shared);
+        let moved = hand_off(&mut map, false);
+        assert_eq!(Arc::as_ptr(&moved), original);
+        assert_eq!(Arc::strong_count(&moved), 1);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn run_compute_job_releases_shared_observations() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let mut obs = BTreeMap::new();
+        for peer in 2..=4 {
+            for key in [EdgeKey::new(n(1), n(peer)), EdgeKey::new(n(peer), n(1))] {
+                let mut o = w53_obs(14, 14, 1420);
+                o.loss_short = if peer < 4 { 0.10 } else { 0.0 };
+                o.link_down = peer == 2;
+                obs.insert(key, o);
+            }
+        }
+        let shared = Arc::new(obs);
+        let mut req = w53_req(1420, 0.0, Vec::new());
+        req.observations = Arc::clone(&shared);
+        assert!(detect_local_uplink_congestion_obs(&shared, n(1), &req.admin_down, &req.silent_down));
+        let resp = run_compute_job(req, &mut GaugeWarmState::default());
+        assert!(resp.graph.edges.contains_key(&EdgeKey::new(n(1), n(2))));
+        assert_eq!(Arc::strong_count(&shared), 1);
+        assert!(shared[&EdgeKey::new(n(1), n(2))].link_down);
     }
 }

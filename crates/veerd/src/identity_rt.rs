@@ -407,14 +407,19 @@ impl IdentityRuntime {
                 return Err(e);
             }
         };
-        let new_verified =
-            match VerifiedRegistry::build(&mesh_reg, &admin_pk, self.my_id, my_id_obj) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
-                    return Err(e);
-                }
-            };
+        let new_verified = match VerifiedRegistry::build_reusing(
+            &mesh_reg,
+            &admin_pk,
+            self.my_id,
+            my_id_obj,
+            Some(active_reg),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.registry_reloads_invalid = self.registry_reloads_invalid.saturating_add(1);
+                return Err(e);
+            }
+        };
         let new_canonical = match mesh_reg.canonical_bytes() {
             Ok(c) => c,
             Err(e) => {
@@ -2672,10 +2677,13 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert!(IdentityRuntime::load_from_config(&cfg).is_err());
 
         // Bumped generation 2 rotates n2's key and purges replay/StructureDb state (P1-5).
+        let old_key = rt.registry.as_ref().unwrap().pair_mac_key(n2).unwrap();
         write_reg(2, &id2_new.ed25519_pk());
         let res = rt.reload_registry().unwrap();
         assert!(res.changed);
         assert_eq!(res.key_rotated, vec![n2]);
+        let new_key = rt.registry.as_ref().unwrap().pair_mac_key(n2).unwrap();
+        assert_ne!(new_key, old_key, "rotated peer must not reuse the cached pair key");
         assert_eq!(res.purged_nodes(), vec![n2]);
         assert!(!rt.structure_db.would_reject_stale_or_dup(n2, 1, 1));
         assert!(!rt.v3_seen.contains_key(&n2));
