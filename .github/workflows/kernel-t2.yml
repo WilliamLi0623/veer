@@ -21,6 +21,7 @@ on:
       - "scripts/ci/**"
       - "scripts/test-*.sh"
       - "scripts/bench-*.sh"
+      - "scripts/lab/stage0-sbfd-echo.sh"
       - "bench/**"
       - "eval/ab/**"
       - "tools/ab-probe/**"
@@ -50,13 +51,16 @@ jobs:
       fail-fast: false
       matrix:
         # `functional` and `pq` are split in two because the slowest shard sets the length of the run.
-        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore]
+        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore, stage0-echo]
     steps:
       - uses: actions/checkout@v4
 
+      # stage0-echo probes the kernel alone: no Rust toolchain, cache or build.
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.suite != 'stage0-echo'
 
       - uses: Swatinem/rust-cache@v2
+        if: matrix.suite != 'stage0-echo'
         with:
           # Shared by every ci-fast host build (T1, T2, clock harness); only this shard saves it.
           shared-key: host-ci-fast
@@ -74,7 +78,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
           make -C ebpf te_l2_pw.bpf.o
 
+      - name: Install tcpdump and capsh for the S-BFD echo Stage 0 probe
+        if: matrix.suite == 'stage0-echo'
+        run: |
+          bash ./scripts/ci/apt-install.sh tcpdump libcap2-bin
+
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
+        if: matrix.suite != 'stage0-echo'
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-') || startsWith(matrix.suite, 'sbfd-')) && '--fault-inject' || '' }}
 
       - name: Fetch the signature-verified v0.7.0 veerd for the mixed-version cases
@@ -222,6 +232,13 @@ jobs:
                bash ./bench/ab/run.sh --smoke --cells F6,F7 --repeats 2 --systems static --out /tmp/veer-ab-f67
           sudo rm -rf /tmp/veer-ab-f67
 
+      - name: Run S-BFD forward-path echo Stage 0 kernel probe (Hosted Latest)
+        if: matrix.suite == 'stage0-echo'
+        run: |
+          set -euo pipefail
+          echo "=== [Stage 0] S-BFD forward-path echo (R1..R7, no veer binary), kernel $(uname -r) ==="
+          sudo REQUIRE_WG=1 bash ./scripts/lab/stage0-sbfd-echo.sh
+
   t2-scale-smoke:
     name: T2 Scale Smoke (Hosted Latest, ${{ matrix.cells }}*)
     runs-on: ubuntu-latest
@@ -281,13 +298,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, scale]
+        suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, scale, stage0-echo]
     steps:
       - uses: actions/checkout@v4
 
+      # stage0-echo probes the kernel alone: no Rust toolchain, cache or build.
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.suite != 'stage0-echo'
 
       - uses: Swatinem/rust-cache@v2
+        if: matrix.suite != 'stage0-echo'
         with:
           shared-key: host-ci-fast
           cache-all-crates: true
@@ -305,6 +325,11 @@ jobs:
           bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
           make -C ebpf te_l2_pw.bpf.o test-objs
+
+      - name: Install tcpdump and capsh for the S-BFD echo Stage 0 probe
+        if: matrix.suite == 'stage0-echo'
+        run: |
+          bash ./scripts/ci/apt-install.sh tcpdump libcap2-bin
 
       - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
@@ -373,6 +398,7 @@ jobs:
           ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
 
       - name: Build veerd, veerctl (and fault-inject veerd)
+        if: matrix.suite != 'stage0-echo'
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-') || startsWith(matrix.suite, 'sbfd-')) && '--fault-inject' || '' }}
 
       - name: Fetch the signature-verified v0.7.0 veerd for the mixed-version cases
@@ -422,12 +448,14 @@ jobs:
           done
           mkdir -p /run/netns /sys/fs/bpf
           mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
-          set +e
-          ./target/ci-fast/veerctl doctor --json > /tmp/doctor-612.json
-          doc_rc=$?
-          set -e
-          echo "doctor exit_code=${doc_rc}"
-          python3 - /tmp/doctor-612.json <<'PY'
+          # stage0-echo builds no veer binary, so it has no veerctl to run the doctor with.
+          if [[ "${1:?suite required}" != "stage0-echo" ]]; then
+            set +e
+            ./target/ci-fast/veerctl doctor --json > /tmp/doctor-612.json
+            doc_rc=$?
+            set -e
+            echo "doctor exit_code=${doc_rc}"
+            python3 - /tmp/doctor-612.json <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))
           by_id = {c["id"]: c for c in d["checks"]}
@@ -436,6 +464,7 @@ jobs:
           assert by_id["kernel_version"]["status"] == "pass", by_id["kernel_version"]
           assert by_id["functional_dataplane"]["status"] == "pass", by_id["functional_dataplane"]
           PY
+          fi
 
           case "${1:?suite required}" in
           functional-core)
@@ -515,6 +544,10 @@ jobs:
               --veerctl "$PWD/target/ci-fast/veerctl" \
               --host-tag linux-6.12-lts-kvm
             rm -rf /tmp/veer-scale-612
+            ;;
+          stage0-echo)
+            echo "=== [6.12 Stage 0] S-BFD forward-path echo (R1..R7, no veer binary) ==="
+            REQUIRE_WG=1 bash ./scripts/lab/stage0-sbfd-echo.sh
             ;;
           *) echo "ERROR: unknown T2 suite '$1'" >&2; exit 1 ;;
           esac
