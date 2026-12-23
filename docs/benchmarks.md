@@ -123,6 +123,8 @@ Full sanitized 8-cell dataset archived in [`bench/scale/results/v0.7.0/dual-xeon
   - `MX-N10-v07` (5 real `veerd 0.6.0` + 5 `veerd 0.7.0`, `enforce`/`auto`): `0` steady-state decode rejects after warmup, `0` `bad_sig`, `verify_ok_delta = 43,633`, `verify_cpu_pct_max = 0.017%`.
   - `W-N4`: `WG` outer byte err **`0.00%`** (`1,126,032` vs `1,126,080 B`).
 
+**Measurement window and `G2` (harness as of this release line; the archives below predate it):** `G2` compares `veerd`'s TX counters, frozen at each `sec_tick` publish, with netdev TX read a few milliseconds later, so relayed LSA copies arriving between the two are seen only by netdev. Steady-state cells therefore close each node's window on the heartbeat edge a whole number of LSA refresh periods (4 ticks by default) after its `t0` edge: the multiple nearest to `measure_s` (ties up), or the next one if that edge is missed ([`bench/scale/window.py`](../bench/scale/window.py)). The burst then cancels and one limit, `<= 1.5%`, applies; cut cells keep `<= max(2%, 200/duration_s)`. The six CI cells set `mtu_interval_s = 600`, so no MTU keepalive round falls near their window. `summary.md` lists app and netdev kbps, signed `G2`, `duration_s` and the per-node window for every cell.
+
 ### 6.2 `v0.7.0` Route C L2 TCX vs L3 `End.DT4` Same-Veth Benchmark (archived)
 
 Archived in [`bench/l2/results/v0.7.0/dual-xeon-k7.0/summary.md`](../bench/l2/results/v0.7.0/dual-xeon-k7.0/summary.md) (`scripts/bench/bench-l2-tcx.sh`, `pktgen.ko` 60 B IPv4 frames, CPUs TX=8 / DUT=10 / RX=12, 3 trials x 4 s, `root_netns_byte_identical = true`):
