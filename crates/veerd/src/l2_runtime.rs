@@ -537,6 +537,9 @@ struct L2ServiceRuntimeState {
     n_segs: u8,
     hdr_len: u16,
     max_frame: u16,
+    /// The unverified Flex route was logged. Kept apart from `reason`, which a restart hold or a
+    /// failed write overwrites.
+    flex_warned: bool,
 }
 
 // 1,792 PWs * <= 128 B = <= 224 KiB total (zero per-PW heap Strings).
@@ -562,6 +565,7 @@ impl Default for L2ServiceRuntimeState {
             n_segs: 0,
             hdr_len: 0,
             max_frame: 0,
+            flex_warned: false,
         }
     }
 }
@@ -609,6 +613,9 @@ pub(crate) struct L2Runtime {
     status_gen: u64,
     cached_statuses_gen: u64,
     cached_statuses: Arc<[L2ServiceCompactStatus]>,
+    /// `flex_route_unverified` lines logged.
+    #[cfg(test)]
+    flex_warnings: usize,
 }
 
 impl L2Runtime {
@@ -667,6 +674,8 @@ impl L2Runtime {
             status_gen: 1,
             cached_statuses_gen: 0,
             cached_statuses: Arc::from([]),
+            #[cfg(test)]
+            flex_warnings: 0,
         }
     }
 
@@ -944,16 +953,6 @@ impl L2Runtime {
                 && (!ctx.flex_ok_algos.contains(&svc.color)
                     || !flex_has_route(svc.color, svc.egress))
             {
-                if st.reason != "flex_route_unverified" {
-                    eprintln!(
-                        "WARN L2 E-Line '{}': flex_route_unverified (algo {} verified={}, route to {}={})",
-                        svc.name,
-                        svc.color,
-                        ctx.flex_ok_algos.contains(&svc.color),
-                        svc.egress,
-                        flex_has_route(svc.color, svc.egress),
-                    );
-                }
                 Err("flex_route_unverified")
             } else {
                 let parent_pair = if svc.color < 128 {
@@ -1019,6 +1018,23 @@ impl L2Runtime {
             if target.is_ok() || ctx.mono_s >= st.restart_hold_until_s {
                 st.restart_hold_until_s = 0;
             }
+            // One line per transition, and none while a restart hold keeps the old carrier.
+            let flex_unverified = matches!(target, Err("flex_route_unverified"));
+            if flex_unverified && !st.flex_warned {
+                #[cfg(test)]
+                {
+                    self.flex_warnings += 1;
+                }
+                eprintln!(
+                    "WARN L2 E-Line '{}': flex_route_unverified (algo {} verified={}, route to {}={})",
+                    svc.name,
+                    svc.color,
+                    ctx.flex_ok_algos.contains(&svc.color),
+                    svc.egress,
+                    flex_has_route(svc.color, svc.egress),
+                );
+            }
+            st.flex_warned = flex_unverified;
 
             let (desired, is_drop, ok_reason, n_segs, hdr_len, max_frame) = match target {
                 Ok((val, ns, hl, mf)) => (val, false, "active", ns, hl, mf),
@@ -2158,6 +2174,90 @@ remote_dx2_func = 0xF802
         assert_eq!(map.entries[&flex_key], flex_val, "Flex carrier held for one EdgeAttr refresh");
         assert_eq!(sync_at(135, &mut map)[0], st("down", "flex_route_unverified"));
         assert_ne!(map.entries[&flex_key].flags & TE_L2_FLAG_DROP, 0);
+    }
+
+    #[test]
+    fn flex_route_unverified_is_logged_once_per_transition() {
+        let cfg = mk_l2_cfg();
+        let flex = cfg.l2_services.iter().position(|s| s.color >= 128).unwrap();
+        let svc = &cfg.l2_services[flex];
+        let key = TeL2PwKeyV1 {
+            ifindex: std_resolve(&svc.ac_iface).unwrap(),
+            vlan: svc.vlan,
+            pad: 0,
+        };
+        let val = TeL2PwV1 {
+            abi_version: TE_L2_ABI_VERSION,
+            flags: TE_L2_FLAG_COUNTERS,
+            n_segs: 1,
+            color: svc.color,
+            hdr_len: 54,
+            max_frame: 1380,
+            oif_ifindex: 5,
+            src6: [1; 16],
+            segs: [
+                format!("fd7e:7e80:7:{:x}::", svc.remote_dx2_func)
+                    .parse::<Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                [0; 16],
+                [0; 16],
+            ],
+        };
+        let mut map = MockL2Map::default();
+        map.entries.insert(key, val);
+        let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+        assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 1);
+
+        let uncommitted = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
+        let flex_snaps = mk_flex_snap(true);
+        let flex_mtus = BTreeMap::from([(128u8, 1400u16)]);
+        let ok_algos = ok_flex_128();
+        let sync = |rt: &mut L2Runtime, map: &mut MockL2Map, mono_s: u64, route: bool, tcx: bool| {
+            let ctx = L2SyncCtx {
+                cfg: &cfg,
+                policies: &uncommitted,
+                flex_snaps: &flex_snaps,
+                flex_min_mtu_by_algo: &flex_mtus,
+                flex_ok_algos: &ok_algos,
+                mc_enabled_now: false,
+                nf_frozen: false,
+                mono_s,
+                filter_parents: None,
+                force_audit: true,
+            };
+            rt.sync_services(&ctx, |_| true, |_| false, |_, _| route, std_resolve, |_| Some(tcx), Some(map));
+            let s = &rt.compact_statuses()[flex];
+            (s.state.to_string(), s.reason.to_string())
+        };
+
+        // Held: the old carrier keeps forwarding, under either reason, and nothing is logged.
+        for t in 101..120 {
+            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("degraded", "restart_hold"));
+        }
+        for t in 120..135 {
+            assert_eq!(sync(&mut rt, &mut map, t, false, false), st("degraded", "tcx_detached"));
+        }
+        assert_eq!(rt.flex_warnings, 0, "a held pseudowire is not yet affected");
+
+        // Hold over, and the DROP write keeps failing, which also rewrites `reason`.
+        map.fail_updates.insert(key, usize::MAX);
+        for t in 135..140 {
+            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("degraded", "verify_fail"));
+        }
+        assert_eq!(rt.flex_warnings, 1);
+        map.fail_updates.clear();
+        for t in 140..145 {
+            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("down", "flex_route_unverified"));
+        }
+        assert_eq!(rt.flex_warnings, 1);
+
+        // Verified again, then lost again: a new transition.
+        assert_eq!(sync(&mut rt, &mut map, 145, true, true), st("up", "active"));
+        for t in 146..149 {
+            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("down", "flex_route_unverified"));
+        }
+        assert_eq!(rt.flex_warnings, 2);
     }
 
     #[test]

@@ -81,4 +81,4 @@ Executed inside isolated temporary network namespaces (`proto 201`, ULA `fd7e:7e
   - `veerctl`: **`1.58 MiB`** (`1,660,656 B` `x86_64`) / **`1.30 MiB`** (`1,366,680 B` `aarch64`).
 - **Wave 3 & Regime A (`v0.6.0`) scaling benchmarks (workspace `opt-level = "z"`):**
   - `N = 200, d = 10` Flex + TI-LFA (`flex_memoization_hits_on_steady_tick_and_invalidates_on_change_n200_d10`): **`40 us`** memo hit (`<= 100 us` gate) / **`4.05 ms`** warm change recompute (`<= 5 ms` gate).
-  - `N = 1000, d = 10` Regime A SPT-DAG (`spt_dag_n1000_d10_change_and_heap_budget`): **`15.08 ms`** (`<= 50 ms` gate), `FlexAlgoTable` heap **`1.46 MiB`** (`1,532,360 B <= 4 MiB` gate); verified bit-identical to APSP across 10,000 random asymmetric seeds (`spt_dag_next_hops_equal_apsp`).
+  - `N = 1000, d = 10` Regime A SPT-DAG, a compute-only benchmark on a synthetic graph, not a supported mesh size (`spt_dag_n1000_d10_change_and_heap_budget`): **`15.08 ms`** (`<= 50 ms` gate), `FlexAlgoTable` heap **`1.46 MiB`** (`1,532,360 B <= 4 MiB` gate); verified bit-identical to APSP across 10,000 random asymmetric seeds (`spt_dag_next_hops_equal_apsp`).

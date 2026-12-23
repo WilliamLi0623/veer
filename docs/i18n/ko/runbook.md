@@ -42,6 +42,8 @@
    ```
    선택적 WAN 우선순위 큐: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
 
+**`v0.7.0`으로 다운그레이드:** 설정에 `wg_endpoint_write_enabled` 또는 `wg_psk_write_enabled`가 있으면 키를 삭제하는 것만으로는 부족하며 쓰기 권한이 넓어질 수 있습니다. 먼저 [다운그레이드 절차(영문)](../../runbook.md#downgrading-from-v080-to-v070)를 따르세요.
+
 ## 3. 상태 점검
 
 ```bash
@@ -61,13 +63,13 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 | 알림 이름 | 발생 조건 | 조치 절차 |
 | :--- | :--- | :--- |
-| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0`이 `2m` 지속 | 모든 PoP의 `chronyc tracking`, `te_node_clock_potential_ms`, `/v1/graph.json` 폐루프 오차를 점검합니다. 활성 경로가 정상이면 에이전트는 fail-static을 유지합니다. |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` 또는 `degraded == 1`이 `1m` 지속 | `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, `ip -n srv6-lab -br link`를 확인합니다. `verify_errors`가 증가하면 `veerd.prev`로 복원하거나 `--rollback`을 실행합니다. |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB`가 `5m` 지속 | `te_event_ship_drops_total`, 정책 수, `oif_stats` 항목 수(`bpftool map show`)를 확인합니다. `veerd`를 안전하게 재시작해도 기존 `proto 199` 라우트는 유지됩니다. |
+| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0`이 `0m` 지속 | 모든 PoP의 `chronyc tracking`, `te_node_clock_potential_ms`, `/v1/graph.json` 폐루프 오차를 점검합니다. 활성 경로가 정상이면 에이전트는 fail-static을 유지합니다. |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` 또는 `up{job="veer"} == 0`이 `1m` 지속 | `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, `ip -n srv6-lab -br link`를 확인합니다. `verify_errors`가 증가하면 `veerd.prev`로 복원하거나 `--rollback`을 실행합니다. `degraded == 1`은 호출하지 않으므로 대시보드에서 확인합니다. |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` 또는 `changes(te_start_time_seconds[1h]) > 0`이 `2m` 지속 | `te_event_ship_drops_total`, 정책 수, cgroup `memory.peak`/`oom_kill`, `oif_stats` 항목 수(`bpftool map show`)를 확인합니다. `veerd`를 재시작해도 설치된 `proto 199` 라우트는 유지됩니다. `te_sbfd_primary_failed == 1`이면 재시작 전에 8절의 S-BFD 알려진 문제를 확인하세요. |
 
 ## 5. 원자적 롤백
 
-롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다.
+롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다. 경로, L2 map, WireGuard 엔드포인트 단계 중 하나라도 실패하면 `--rollback`은 0이 아닌 코드로 종료합니다.
 
 ```bash
 # 1) 에이전트 중지
@@ -117,3 +119,4 @@ veerctl ebpf stats --prom
 - **`veerctl ebpf` 또는 `te_ebpf_read_errors_total`에서 BPF ABI 불일치**: `.bpf.o`와 유저스페이스 바이너리 버전이 어긋났습니다. 일치하는 `.bpf.o`로 `attach-ebpf.sh`를 다시 실행하세요.
 - **클라이언트 netns에서 `DF=1` TCP 멈춤**: 클라이언트 기본 라우트 MTU가 SRv6-uSID-over-WG 내부 MTU(`1380`)로 제한되어 있는지 확인하세요.
 - **제한적 쓰기 API 활성화 시 시작 거부**: `agent_write_enabled = true`일 때는 `metrics_bind`가 루프백 주소이고 `api_write_token` 길이가 최소 `32`바이트여야 합니다.
+- **알려진 문제: Color 30 트래픽이 끊긴 경로에 남습니다(`v0.7.0`에도 존재)**: S-BFD는 어느 경로가 실패했는지 기억하지 않습니다. CSPF가 경로 순위를 바꾸면 실패한 경로가 다시 설치될 수 있고, 설치 시점에 이미 끊긴 경로(`veerd` 재시작 후 포함)는 절체되지 않습니다. S-BFD는 주 경로에서 3회 이상 응답을 받은 뒤에만 끊김으로 판정하기 때문입니다. 경로가 복구되거나 토폴로지에서 빠질 때까지 블랙홀이 이어질 수 있습니다. 한 정책에서 `te_sbfd_primary_up == 0`, `te_sbfd_backup_up == 1`, `te_policy_using_backup == 0`이 30 s 넘게 지속되면 경보를 내고 활성 홉을 확인하세요(`GET /v1/paths`; 히스테리시스가 정상인 제3의 경로를 유지하는 경우도 일치합니다). 완화: 결함이 해결될 때까지 어느 한쪽에서 언더레이 링크를 down으로 두세요(`ip -n <netns> link set dev <iface> down`). `te_sbfd_primary_failed == 1`인 동안에는 `veerd`를 재시작하거나 업그레이드하기 전에 이 조치를 하세요. 재시작만으로는 해결되지 않습니다. 길거나 지터가 큰 링크에서는 `fast_probe_timeout_ms`를 높이면 이 상태에 덜 들어갑니다.

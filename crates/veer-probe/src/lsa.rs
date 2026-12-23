@@ -6,6 +6,9 @@ use veer_common::{
 };
 
 pub const MAX_LSA_ORIGINS: usize = 256;
+/// Largest accepted `frag_cnt`: 256 adjacencies at `MAX_LSA_ENTRIES` (16) per fragment. It bounds
+/// live fragments per origin and is not derived from local config, so peers cannot disagree on it.
+pub const MAX_LSA_FRAGMENTS: u8 = 16;
 
 #[derive(Debug, Clone)]
 pub struct StoredLsa {
@@ -200,7 +203,7 @@ impl LsaDb {
     ) -> FloodAcceptOutcome {
         let fcnt = lsa.frag_cnt.max(1);
         let fidx = if fcnt == 1 { 0 } else { lsa.frag_idx };
-        if fidx >= fcnt {
+        if fidx >= fcnt || fcnt > MAX_LSA_FRAGMENTS {
             self.rejects_older = self.rejects_older.saturating_add(1);
             return FloodAcceptOutcome::Older;
         }
@@ -596,7 +599,7 @@ impl LsaDb {
     ) -> bool {
         let fcnt = frag_cnt.max(1);
         let fidx = if fcnt == 1 { 0 } else { frag_idx };
-        if fidx >= fcnt {
+        if fidx >= fcnt || fcnt > MAX_LSA_FRAGMENTS {
             return true;
         }
         let Some(&(seen_ep, seen_seq, seen_fcnt, seen_bm, _)) =
@@ -1143,5 +1146,64 @@ mod tests {
         // Must stay live well past the 10s v2 lsa_ttl_s and past 90s.
         db.expire(150_000_000_000);
         assert!(db.latest_entry(n4, NodeId::new(5).unwrap()).is_some());
+    }
+
+    fn mk_frag(origin: u16, seq: u64, frag_idx: u8, frag_cnt: u8) -> EdgeLsaPacket {
+        EdgeLsaPacket {
+            origin: NodeId::new(origin).unwrap(),
+            ttl: 4,
+            boot_epoch: 1,
+            lsa_seq: seq,
+            frag_idx,
+            frag_cnt,
+            caps: 0,
+            entries: vec![mk_entry(2)],
+        }
+    }
+
+    #[test]
+    fn lsa_db_rejects_excess_fragment_counts_without_storing_state() {
+        let mut db = LsaDb::new(10);
+        let n1 = NodeId::new(1).unwrap();
+        for cnt in [17u8, 255] {
+            assert_eq!(db.accept_detailed(mk_frag(1, 1, 0, cnt), 0), FloodAcceptOutcome::Older);
+            assert_eq!(
+                db.accept_v3_metric_lsa(mk_frag(1, 1, 0, cnt), 0, 90_000_000_000, Vec::new()),
+                FloodAcceptOutcome::Older
+            );
+            assert!(db.would_reject_stale_or_dup(n1, 1, 1, 0, cnt));
+        }
+        assert_eq!((db.live_fragments_len(), db.versions_len()), (0, 0));
+        assert_eq!(db.rejects_older, 4);
+
+        // Nor may it advance the watermark of a known origin.
+        assert!(db.accept(mk_frag(1, 2, 0, 0), 0));
+        assert!(!db.accept(mk_frag(1, 3, 0, 17), 0));
+        assert!(db.accept(mk_frag(1, 3, 0, 0), 0));
+    }
+
+    #[test]
+    fn lsa_db_live_fragments_are_bounded_per_origin() {
+        // 16 fragments carry the 256 adjacencies a config may declare.
+        assert_eq!(usize::from(MAX_LSA_FRAGMENTS) * veer_common::MAX_LSA_ENTRIES, 256);
+        let mut db = LsaDb::new(10);
+        for origin in 1..=256u16 {
+            for idx in 0..255u8 {
+                db.accept(mk_frag(origin, 1, idx, 255), 0);
+            }
+            for idx in 0..16u8 {
+                let got = if origin % 2 == 0 {
+                    db.accept_detailed(mk_frag(origin, 1, idx, 16), 0)
+                } else {
+                    db.accept_v3_metric_lsa(mk_frag(origin, 1, idx, 16), 0, 90_000_000_000, Vec::new())
+                };
+                assert_eq!(got, FloodAcceptOutcome::Accepted, "origin {origin} frag {idx}");
+            }
+        }
+        assert_eq!(db.live_fragments_len(), 256 * 16);
+        assert_eq!(
+            db.accept_detailed(mk_frag(257, 1, 0, 16), 0),
+            FloodAcceptOutcome::CapacityRejected
+        );
     }
 }

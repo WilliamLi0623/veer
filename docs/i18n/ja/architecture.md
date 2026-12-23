@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Data["Linux カーネルデータプレーン (netns: srv6-lab, proto 199)"]
         E["TCX eBPF イングレス分類器<br/>flow -> dscp -> lpm_v4 -> default"]
-        B1["srv6-usid (デフォルト)<br/>NEXT-C-SID + encap.red (40 B)"]
+        B1["srv6-usid (デフォルト)<br/>NEXT-C-SID + encap.red (40 / 64 B)"]
         B2["srv6-full<br/>128-bit SID + SRH"]
         B3["sr-mpls<br/>MPLS over GRE"]
         E --> B1
@@ -81,7 +81,7 @@ flowchart LR
 
 | バックエンド ID | エンコーディング | オーバーヘッド | 備考 |
 | :--- | :--- | :--- | :--- |
-| `srv6-usid` *（デフォルト）* | SRv6 NEXT-C-SID + `encap.red` 単一キャリア | 固定 `40 B`（SRH なし） | `lblen 32 nflen 16` で 6 スロット（最大 5 ノードホップ + 機能スロット `0xD000..0xFFFF`）。クラウド／DRG 互換性が最適です。 |
+| `srv6-usid` *（デフォルト）* | SRv6 NEXT-C-SID + `encap.red`、1 または 2 コンテナ | 5 ノードホップまで `40 B`（SRH なし）、6〜11 ホップは `64 B`（縮小 SRH） | `lblen 32 nflen 16` でコンテナあたり 6 スロット。1 コンテナは 5 ノードホップ + 機能スロット `0xD000..0xFFFF`。2 コンテナは、稼働中の全ノードが Linux `6.12` LTS または `7.0` 上の `veer/v3` で `usid_max_containers = 2`（デフォルト）の場合にのみ使用し、それ以外は最大 5 ホップです。クラウド／DRG 互換性が最適です。 |
 | `srv6-full` | フル 128-bit SID + SRH（RFC 8754 / 8986） | `40 B + 8 B + 16 B × N` | `service_chain_sids`（追加最大 4 SID）と MTU 自動再計算に対応します。 |
 | `sr-mpls` | SR-MPLS over GRE（`mpls_router` / `mpls_iptunnel`） | ラベルスタック + GRE | 明示的な `mpls_neighbors`・`mpls_adj_labels`・`mpls_node_labels`（ラベル範囲 `16..=1048575`）を使用します。 |
 

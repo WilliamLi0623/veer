@@ -371,6 +371,9 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
         let mut tx_seq: BTreeMap<NodeId, u64> = BTreeMap::new();
         let mut rate_trackers: BTreeMap<String, IfaceRateTracker> = BTreeMap::new();
         let mut prev_remote_raw: BTreeMap<EdgeKey, i64> = BTreeMap::new();
+        if let Some(w) = veer_common::scale::max_nodes_over_lsa_cap_warning(cfg.max_nodes) {
+            eprintln!("WARN {w}");
+        }
         let caps = veer_common::scale::FloodCapacities::derive(cfg.max_nodes);
         let mut lsa_db = LsaDb::with_limits(cfg.lsa_ttl_s, caps.lsa_origins, cfg.flood_evict_after_s);
         let mut key_cache = NodeKeyCache::new();

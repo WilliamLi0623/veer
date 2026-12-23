@@ -42,6 +42,8 @@ Rolling upgrade order: **`egress / transit -> headend`** (save `/usr/local/bin/v
    ```
    Optional WAN priority queueing: `./scripts/chaos/apply-qos-prio.sh <role> apply`.
 
+**Downgrading to `v0.7.0`:** if the config sets `wg_endpoint_write_enabled` or `wg_psk_write_enabled`, deleting the keys is not enough and can widen write permission. Follow the [downgrade procedure](../../runbook.md#downgrading-from-v080-to-v070) first.
+
 ## 3. Health checks
 
 ```bash
@@ -61,13 +63,13 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 
 | Alert | Trigger | Action |
 | :--- | :--- | :--- |
-| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `2m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` and `/v1/graph.json` closure errors. Agents fail-static unless the active path fails. |
-| **`SrTePolicyNoPathOrDesync`** | `in_sync == 0` or `degraded == 1` for `1m` | Inspect `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, and `ip -n srv6-lab -br link`. If `verify_errors` climbs, restore `veerd.prev` or run `--rollback`. |
-| **`SrTeAgentHighRss`** | `te_process_rss_bytes > 24 MiB` for `5m` | Check `te_event_ship_drops_total`, policy count, and `oif_stats` entries (`bpftool map show`). Restart `veerd` safely; installed `proto 199` routes persist across restarts. |
+| **`SrTeCycleInconsistency`** | `increase(te_cycle_inconsistency_total[5m]) > 0` for `0m` | Check `chronyc tracking` on all PoPs; verify `te_node_clock_potential_ms` and `/v1/graph.json` closure errors. Agents fail-static unless the active path fails. |
+| **`SrTePolicyDesyncOrAgentDown`** | `te_policy_dataplane_in_sync == 0` or `up{job="veer"} == 0` for `1m` | Inspect `journalctl -u veerd -n 50`, `te_dataplane_verify_errors_total`, and `ip -n srv6-lab -br link`. If `verify_errors` climbs, restore `veerd.prev` or run `--rollback`. `degraded == 1` does not page; watch it on the dashboard. |
+| **`SrTeAgentHighRssOrRestart`** | `te_process_rss_bytes > 8 MiB` or `changes(te_start_time_seconds[1h]) > 0` for `2m` | Check `te_event_ship_drops_total`, policy count, cgroup `memory.peak`/`oom_kill`, and `oif_stats` entries (`bpftool map show`). Installed `proto 199` routes persist across a `veerd` restart; if `te_sbfd_primary_failed == 1`, read the S-BFD known issue in section 8 before restarting. |
 
 ## 5. Atomic rollback
 
-Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched.
+Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map or WireGuard endpoint step fails.
 
 ```bash
 # 1) Stop agent
@@ -117,3 +119,4 @@ veerctl ebpf stats --prom
 - **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`.
 - **`DF=1` TCP stalls from client netns:** Confirm the client default route MTU is capped to the inner SRv6-uSID-over-WG MTU (`1380`).
 - **Bounded-write agent refuses startup:** When `agent_write_enabled = true`, verify `metrics_bind` is a loopback address and `api_write_token` is at least 32 bytes.
+- **Known issue: Color 30 traffic stays on a dead path (also in `v0.7.0`):** S-BFD does not remember which path failed. A failed path can be reinstalled after CSPF re-ranks paths, and a path that is already dead when installed (also after a `veerd` restart) is not failed over, because S-BFD declares a primary dead only after at least 3 replies from it. Traffic can stay blackholed until the path recovers or leaves the topology. Alert when one policy shows `te_sbfd_primary_up == 0`, `te_sbfd_backup_up == 1` and `te_policy_using_backup == 0` for more than 30 s, then confirm the active hops (`GET /v1/paths`; hysteresis holding a third, healthy path also matches). Mitigation: take the faulty underlay link down at either end (`ip -n <netns> link set dev <iface> down`) until the fault is fixed. While `te_sbfd_primary_failed == 1`, do this before restarting or upgrading `veerd`; a restart alone is not a remedy. On long or jittery links, raise `fast_probe_timeout_ms` to enter this state less often.

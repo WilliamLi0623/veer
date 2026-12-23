@@ -258,17 +258,17 @@ const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 
 const RTA_DST: u16 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTA_OIF: u16 = 4;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTA_METRICS: u16 = 8;
 const RTA_TABLE: u16 = 15;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTA_ENCAP_TYPE: u16 = 21;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTA_ENCAP: u16 = 22;
 #[cfg(target_os = "linux")]
 const RTA_NH_ID: u16 = 30;
@@ -294,14 +294,14 @@ const NHA_RES_GROUP_BUCKETS: u16 = 1;
 #[cfg(target_os = "linux")]
 const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RTAX_MTU: u16 = 2;
 const LWTUNNEL_ENCAP_MPLS: u16 = 1;
 const LWTUNNEL_ENCAP_SEG6: u16 = 5;
 const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 7;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const MPLS_IPTUNNEL_DST: u16 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const SEG6_IPTUNNEL_SRH: u16 = 1;
 // Per <linux/seg6_iptunnel.h>: 0=INLINE, 1=ENCAP, 2=L2ENCAP, 3=ENCAP_RED, 4=L2ENCAP_RED.
 const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
@@ -355,8 +355,10 @@ const RT_SCOPE_UNIVERSE: u8 = 0;
 #[cfg(target_os = "linux")]
 const RT_SCOPE_NOWHERE: u8 = 255;
 const RT_TABLE_UNSPEC: u8 = 0;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const RT_TABLE_MAIN: u8 = 254;
+#[cfg(any(target_os = "linux", test))]
+const AF_MPLS: u8 = 28;
 #[cfg(target_os = "linux")]
 const NLM_F_DUMP_INTR: u16 = 0x10;
 
@@ -479,6 +481,79 @@ fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
+/// Parses one IPv4 `RTM_NEWROUTE` dump payload (`rtmsg` followed by its attributes). The seg6 and
+/// MPLS encap sub-attributes share type 1 and the kernel emits `RTA_ENCAP` before
+/// `RTA_ENCAP_TYPE`, so the encap is decoded only after every attribute has been read.
+#[cfg(any(target_os = "linux", test))]
+fn parse_v4_route_msg(msg: &[u8]) -> Option<ObservedRoute> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let prefix_len = msg[1];
+    let proto = msg[5];
+    let scope = msg[6];
+    let rtm_type = msg[7];
+    let mut table_id = msg[4] as u32;
+    let mut dst = Ipv4Addr::UNSPECIFIED;
+    let mut gateway = None;
+    let mut oif_index = 0u32;
+    let mut mtu = None;
+    let mut encap_type = None;
+    let mut encap_raw = None;
+    let mut seg6_mode = None;
+    let mut seg6_segs = Vec::new();
+    let mut mpls_labels = Vec::new();
+
+    for (t, v) in parse_nlas(&msg[12..]) {
+        match t {
+            RTA_TABLE if v.len() == 4 => table_id = u32::from_ne_bytes(v.try_into().unwrap()),
+            RTA_DST if v.len() == 4 => dst = Ipv4Addr::new(v[0], v[1], v[2], v[3]),
+            RTA_GATEWAY if v.len() == 4 => gateway = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+            RTA_OIF if v.len() == 4 => oif_index = u32::from_ne_bytes(v.try_into().unwrap()),
+            RTA_METRICS => {
+                for (mt, mv) in parse_nlas(v) {
+                    if mt == RTAX_MTU && mv.len() == 4 {
+                        mtu = Some(u32::from_ne_bytes(mv.try_into().unwrap()));
+                    }
+                }
+            }
+            RTA_ENCAP_TYPE if v.len() == 2 => encap_type = Some(u16::from_ne_bytes([v[0], v[1]])),
+            RTA_ENCAP => encap_raw = Some(v),
+            _ => {}
+        }
+    }
+    if let Some(v) = encap_raw {
+        for (et, ev) in parse_nlas(v) {
+            match encap_type {
+                Some(LWTUNNEL_ENCAP_SEG6) if et == SEG6_IPTUNNEL_SRH && ev.len() >= 12 => {
+                    seg6_mode = Some(u32::from_ne_bytes(ev[0..4].try_into().unwrap()));
+                    if let Some(parsed) = parse_raw_srh(&ev[4..]) {
+                        seg6_segs = parsed;
+                    }
+                }
+                Some(LWTUNNEL_ENCAP_MPLS) if et == MPLS_IPTUNNEL_DST => {
+                    let lses = ev.as_chunks::<4>().0.iter();
+                    mpls_labels.extend(lses.map(|c| u32::from_be_bytes(*c) >> 12));
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(ObservedRoute {
+        key: RouteKey { table_id, dst, prefix_len },
+        proto,
+        rtm_type,
+        scope,
+        oif_index,
+        gateway,
+        mtu,
+        encap_type,
+        seg6_mode,
+        seg6_segs,
+        mpls_labels,
+    })
+}
+
 /// Parses a Linux `fib_rule_hdr` (12 bytes) + trailing netlink attributes into `ObservedRule`.
 pub fn parse_rule_msg(hdr: &[u8], attrs: &[u8]) -> Option<ObservedRule> {
     if hdr.len() < 12 {
@@ -558,6 +633,22 @@ pub fn encode_v6_delroute_body(
     if let Some(m) = metric.filter(|&m| m > 0) {
         push_nla(&mut dbody, RTA_PRIORITY, &m.to_ne_bytes());
     }
+    dbody
+}
+
+/// Encodes an `RTM_DELROUTE` payload for an AF_MPLS label route from its dumped `RTA_DST`.
+/// `net/mpls` accepts only the main table, universe scope and `RTN_UNICAST`, and rejects
+/// `RTA_TABLE`.
+#[cfg(any(target_os = "linux", test))]
+fn encode_mpls_delroute_body(dst_len: u8, proto: u8, label: &[u8]) -> Vec<u8> {
+    let mut dbody = vec![0u8; 12];
+    dbody[0] = AF_MPLS;
+    dbody[1] = dst_len;
+    dbody[4] = RT_TABLE_MAIN;
+    dbody[5] = proto;
+    dbody[6] = RT_SCOPE_UNIVERSE;
+    dbody[7] = RTN_UNICAST;
+    push_nla(&mut dbody, RTA_DST, label);
     dbody
 }
 
@@ -1030,7 +1121,6 @@ mod imp {
     const NLM_F_DUMP: u16 = 0x300;
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
-    const AF_MPLS: u8 = 28;
     const IFF_UP: u32 = 0x1;
     const IFF_RUNNING: u32 = 0x40;
 
@@ -1840,6 +1930,10 @@ mod imp {
                     off += align4(mlen);
                 }
             }
+            if results.iter().any(|r| r.as_ref().is_err_and(|s| s == "Kernel(-19)")) {
+                // As in `install_route`: the retry must see a recreated interface's new index.
+                let _ = self.refresh_if_indices();
+            }
             results
         }
 
@@ -1949,80 +2043,11 @@ mod imp {
                             return Err(format!("netlink dump returned NLMSG_ERROR errno={errno}"));
                         }
                         if mtype == RTM_NEWROUTE && mlen >= 28 {
-                            let rtm = &buf[off + 16..off + 28];
-                            let proto = rtm[5];
-                            if proto == self.proto && family == libc::AF_INET as u8 {
-                                let prefix_len = rtm[1];
-                                let scope = rtm[6];
-                                let rtm_type = rtm[7];
-                                let mut table_id = rtm[4] as u32;
-                                let mut dst = Ipv4Addr::UNSPECIFIED;
-                                let mut gateway = None;
-                                let mut oif_index = 0u32;
-                                let mut mtu = None;
-                                let mut encap_type = None;
-                                let mut seg6_mode = None;
-                                let mut seg6_segs = Vec::new();
-                                let mut mpls_labels = Vec::new();
-
-                                for (t, v) in parse_nlas(&buf[off + 28..off + mlen]) {
-                                    match t {
-                                        RTA_TABLE if v.len() == 4 => table_id = u32::from_ne_bytes(v.try_into().unwrap()),
-                                        RTA_DST if v.len() == 4 => dst = Ipv4Addr::new(v[0], v[1], v[2], v[3]),
-                                        RTA_GATEWAY if v.len() == 4 => gateway = Some(Ipv4Addr::new(v[0], v[1], v[2], v[3])),
-                                        RTA_OIF if v.len() == 4 => oif_index = u32::from_ne_bytes(v.try_into().unwrap()),
-                                        RTA_METRICS => {
-                                            for (mt, mv) in parse_nlas(v) {
-                                                if mt == RTAX_MTU && mv.len() == 4 {
-                                                    mtu = Some(u32::from_ne_bytes(mv.try_into().unwrap()));
-                                                }
-                                            }
-                                        }
-                                        RTA_ENCAP_TYPE if v.len() == 2 => encap_type = Some(u16::from_ne_bytes([v[0], v[1]])),
-                                        RTA_ENCAP => {
-                                            for (et, ev) in parse_nlas(v) {
-                                                if et == SEG6_IPTUNNEL_SRH && ev.len() >= 12 {
-                                                    seg6_mode = Some(u32::from_ne_bytes(ev[0..4].try_into().unwrap()));
-                                                    let srh = &ev[4..];
-                                                    let count = (srh[1] as usize) / 2;
-                                                    let mut rev = Vec::with_capacity(count);
-                                                    for i in 0..count {
-                                                        let so = 8 + i * 16;
-                                                        if so + 16 <= srh.len() {
-                                                            let b: [u8; 16] = srh[so..so + 16].try_into().unwrap();
-                                                            rev.push(Ipv6Addr::from(b));
-                                                        }
-                                                    }
-                                                    rev.reverse();
-                                                    seg6_segs = rev;
-                                                } else if et == MPLS_IPTUNNEL_DST && ev.len() >= 4 {
-                                                    for chunk in ev.as_chunks::<4>().0 {
-                                                        let lse = u32::from_be_bytes(*chunk);
-                                                        mpls_labels.push(lse >> 12);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                            let msg = &buf[off + 16..off + mlen];
+                            if msg[5] == self.proto && family == libc::AF_INET as u8 {
+                                if let Some(obs) = parse_v4_route_msg(msg) {
+                                    out.insert(obs.key.clone(), obs);
                                 }
-                                let key = RouteKey { table_id, dst, prefix_len };
-                                out.insert(
-                                    key.clone(),
-                                    ObservedRoute {
-                                        key,
-                                        proto,
-                                        rtm_type,
-                                        scope,
-                                        oif_index,
-                                        gateway,
-                                        mtu,
-                                        encap_type,
-                                        seg6_mode,
-                                        seg6_segs,
-                                        mpls_labels,
-                                    },
-                                );
                             }
                         }
                     }
@@ -2123,7 +2148,7 @@ mod imp {
                         self.delete_v6_route_with_metric(key, proto, obs.scope, obs.metric)?;
                         removed += 1;
                     }
-                    removed += self.rollback_family_routes(AF_MPLS)?;
+                    removed += self.rollback_mpls_routes()?;
                     // 3) Policy rules owned by proto (v4 & v6) via exact dump_rules + delete_rule
                     for fam in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
                         let rules = self.dump_rules(fam, Some(proto))?;
@@ -2820,11 +2845,11 @@ mod imp {
             Ok(cnt)
         }
 
-        fn rollback_family_routes(&mut self, family: u8) -> Result<usize, String> {
+        fn rollback_mpls_routes(&mut self) -> Result<usize, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             let mut body = vec![0u8; 12];
-            body[0] = family;
+            body[0] = AF_MPLS;
             let total = (16 + body.len()) as u32;
             let mut pkt = Vec::with_capacity(total as usize);
             pkt.extend_from_slice(&total.to_ne_bytes());
@@ -2836,7 +2861,7 @@ mod imp {
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
                 return Ok(0);
             }
-            let mut to_del: Vec<(u8, u32, Vec<u8>)> = Vec::new();
+            let mut to_del: Vec<(u8, Vec<u8>)> = Vec::new();
             let mut buf = vec![0u8; 65536];
             for _ in 0..32 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
@@ -2856,18 +2881,13 @@ mod imp {
                         }
                         if mtype == RTM_NEWROUTE && mlen >= 28 {
                             let rtm = &buf[off + 16..off + 28];
-                            if rtm[5] == self.proto {
-                                let plen = rtm[1];
-                                let mut tid = rtm[4] as u32;
-                                let mut dst_bytes = Vec::new();
+                            // A family with no handler is answered with an all-family dump.
+                            if rtm[0] == AF_MPLS && rtm[5] == self.proto {
                                 for (t, v) in parse_nlas(&buf[off + 28..off + mlen]) {
-                                    if t == RTA_TABLE && v.len() == 4 {
-                                        tid = u32::from_ne_bytes(v.try_into().unwrap());
-                                    } else if t == RTA_DST {
-                                        dst_bytes = v.to_vec();
+                                    if t == RTA_DST {
+                                        to_del.push((rtm[1], v.to_vec()));
                                     }
                                 }
-                                to_del.push((plen, tid, dst_bytes));
                             }
                         }
                     }
@@ -2876,22 +2896,14 @@ mod imp {
                 if done { break; }
             }
             let mut cnt = 0usize;
-            for (plen, tid, dst_b) in to_del {
-                let mut dbody = vec![0u8; 12];
-                dbody[0] = family;
-                dbody[1] = plen;
-                dbody[4] = RT_TABLE_UNSPEC;
-                dbody[5] = self.proto;
-                push_nla(&mut dbody, RTA_TABLE, &tid.to_ne_bytes());
-                if !dst_b.is_empty() {
-                    push_nla(&mut dbody, RTA_DST, &dst_b);
-                }
+            for (plen, label) in to_del {
+                let dbody = encode_mpls_delroute_body(plen, self.proto, &label);
                 match self.send_and_ack(RTM_DELROUTE, 0, &dbody) {
                     Ok(()) => cnt += 1,
                     Err(NlErr::Kernel(-2)) | Err(NlErr::Kernel(-3)) => {}
                     Err(e) => {
                         return Err(format!(
-                            "rollback family={family} table={tid} proto={} failed: {e:?}",
+                            "rollback mpls route proto={} failed: {e:?}",
                             self.proto
                         ));
                     }
@@ -3443,6 +3455,107 @@ mod tests {
         assert_eq!(raw[8], 1);
         assert_eq!(&raw[12..28], &s2.octets());
         assert_eq!(&raw[28..44], &s1.octets());
+    }
+
+    /// Builds the kernel's dump of `desired` as `RTM_NEWROUTE` payload, in `fib_dump_info` order:
+    /// `RTA_ENCAP` (without `NLA_F_NESTED`) comes before `RTA_ENCAP_TYPE`.
+    fn v4_dump_msg(desired: &DesiredRoute, oif: u32) -> Vec<u8> {
+        let (encap_type, sub_type, payload) = match &desired.encap {
+            EncapSpec::Seg6 { reduced, segs } => (
+                LWTUNNEL_ENCAP_SEG6,
+                SEG6_IPTUNNEL_SRH,
+                encode_seg6_iptunnel_srh(*reduced, segs).unwrap(),
+            ),
+            EncapSpec::Mpls { labels, .. } => (
+                LWTUNNEL_ENCAP_MPLS,
+                MPLS_IPTUNNEL_DST,
+                encode_mpls_label_stack(labels).unwrap(),
+            ),
+        };
+        // struct rtmsg; rtm_table is RT_TABLE_COMPAT for table ids above 255.
+        let mut msg = vec![
+            AF_INET_NL, desired.prefix_len, 0, 0, 252, desired.proto,
+            RT_SCOPE_UNIVERSE, RTN_UNICAST, 0, 0, 0, 0,
+        ];
+        push_nla(&mut msg, RTA_TABLE, &desired.table_id.to_ne_bytes());
+        push_nla(&mut msg, RTA_DST, &desired.dst.octets());
+        let mut metrics = Vec::new();
+        push_nla(&mut metrics, RTAX_MTU, &desired.route_mtu.to_ne_bytes());
+        push_nla(&mut msg, RTA_METRICS, &metrics);
+        if let EncapSpec::Mpls { gateway, .. } = &desired.encap {
+            push_nla(&mut msg, RTA_GATEWAY, &gateway.octets());
+        }
+        push_nla(&mut msg, RTA_OIF, &oif.to_ne_bytes());
+        let mut nest = Vec::new();
+        push_nla(&mut nest, sub_type, &payload);
+        push_nla(&mut msg, RTA_ENCAP, &nest);
+        push_nla(&mut msg, RTA_ENCAP_TYPE, &encap_type.to_ne_bytes());
+        msg
+    }
+
+    /// Parses the dump of `encap` and runs the 2PC read-back check against it.
+    fn v4_readback(encap: EncapSpec) -> Result<ObservedRoute, String> {
+        let desired = DesiredRoute {
+            table_id: 1010,
+            dst: Ipv4Addr::new(10, 99, 4, 0),
+            prefix_len: 24,
+            proto: 199,
+            route_mtu: 1420,
+            inner_mtu: 1380,
+            real_overhead: 40,
+            kernel_headroom: 40,
+            oif_name: "sr0".to_string(),
+            encap,
+            backend: veer_common::DataplaneKind::SrMpls,
+        };
+        let obs = parse_v4_route_msg(&v4_dump_msg(&desired, 7)).expect("rtmsg header");
+        let dump = BTreeMap::from([(obs.key.clone(), obs.clone())]);
+        check_observed_v4_route(&desired, 7, &dump).map(|()| obs)
+    }
+
+    #[test]
+    fn v4_dump_reads_back_mpls_stacks_of_every_depth() {
+        // 1..=6 is every depth SrMplsBackend can emit; 12 B and up collide with a seg6 SRH.
+        let failed: Vec<String> = (1..=6u32)
+            .filter_map(|n| {
+                let got = v4_readback(EncapSpec::Mpls {
+                    labels: (0..n).map(|i| 16_001 + i).collect(),
+                    gateway: Ipv4Addr::new(10, 98, 112, 2),
+                    oif_name: "sr0".to_string(),
+                });
+                match got {
+                    Ok(obs) if obs.seg6_mode.is_none() && obs.seg6_segs.is_empty() => None,
+                    Ok(obs) => Some(format!("{n} labels: seg6 fields set: {obs:?}")),
+                    Err(e) => Some(format!("{n} labels: {e}")),
+                }
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn v4_dump_reads_back_seg6_encap() {
+        let segs: Vec<Ipv6Addr> = ["fd7e:7e0f:2::1", "fd7e:7e0f:3::1", "fd7e:7e0f:4::d010"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        for reduced in [false, true] {
+            for n in 1..=segs.len() {
+                let obs = v4_readback(EncapSpec::Seg6 { reduced, segs: segs[..n].to_vec() })
+                    .unwrap_or_else(|e| panic!("reduced={reduced} {n} segs: {e}"));
+                assert!(obs.mpls_labels.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mpls_delroute_body_is_what_net_mpls_accepts() {
+        let label = encode_mpls_label_stack(&[2024]).unwrap();
+        let body = encode_mpls_delroute_body(20, 199, &label);
+        // struct rtmsg: main table (254), universe scope, RTN_UNICAST, no flags.
+        assert_eq!(body[..12], [AF_MPLS, 20, 0, 0, 254, 199, 0, 1, 0, 0, 0, 0]);
+        // RTA_TABLE is an unsupported attribute for net/mpls.
+        assert_eq!(parse_nlas(&body[12..]), [(RTA_DST, &label[..])]);
     }
 
     #[test]

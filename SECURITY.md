@@ -2,10 +2,12 @@
 
 ## Supported Versions
 
+Current practice: only the latest minor release line receives security fixes. There is no long-term support branch.
+
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x` | Yes |
-| `<= 0.2.x` | No |
+| Latest minor release | Yes |
+| Older minor releases | No |
 
 ## Reporting a Vulnerability
 

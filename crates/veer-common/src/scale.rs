@@ -28,6 +28,16 @@ pub const DEFAULT_FIXED_FDS: usize = 32;
 /// Default packaged systemd `LimitNOFILE=256` (`packaging/systemd/veerd.service`).
 pub const DEFAULT_SYSTEMD_NOFILE: usize = 256;
 
+/// Startup notice for a `probe.max_nodes` above the `LsaDb` origin cap, which it cannot raise.
+pub fn max_nodes_over_lsa_cap_warning(max_nodes: Option<u16>) -> Option<String> {
+    let cap = DEFAULT_MAX_LSA_ORIGINS;
+    let n = max_nodes.filter(|&n| usize::from(n) > cap)?;
+    Some(format!(
+        "probe.max_nodes = {n} does not raise LSA capacity: veerd keeps link state for at most {cap} remote origins. \
+         Values above {cap} will be rejected in a later minor release; set it to {cap} or less, or remove it."
+    ))
+}
+
 /// Derived bounded capacities for all six control-plane flood databases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct FloodCapacities {
@@ -502,33 +512,28 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
 
     let mut findings = Vec::new();
 
-    // L3: LsaDb origin headroom (FAIL if exceeding derived cap; WARN at >= 80% of ceiling)
-    let lsa_ceiling = if cfg.identity.mode != crate::identity::IdentityMode::Off
-        && cfg.probe.max_nodes.is_some_and(|n| n > DEFAULT_MAX_LSA_ORIGINS as u16)
-    {
-        1024usize
-    } else {
-        DEFAULT_MAX_LSA_ORIGINS
-    };
-    let lsa_hard_pct = (n_remote * 100) / lsa_ceiling;
-    if n_remote > caps.lsa_origins && lsa_ceiling == DEFAULT_MAX_LSA_ORIGINS {
+    // L3: LsaDb origin headroom (FAIL past the origin cap; WARN at >= 80% of it). The cap is the
+    // same in every identity mode: `probe.max_nodes` above it adds no LSA capacity.
+    let lsa_pct = (n_remote * 100) / DEFAULT_MAX_LSA_ORIGINS;
+    if n_remote > DEFAULT_MAX_LSA_ORIGINS {
         findings.push(ScaleFinding {
             id: "L3",
             severity: ScaleSeverity::Fail,
             detail: format!(
-                "LsaDb origin headroom exceeded: {n_remote} remote origins > cap {}",
-                caps.lsa_origins
+                "LsaDb origin headroom exceeded: {n_remote} remote origins > cap {DEFAULT_MAX_LSA_ORIGINS}"
             ),
-            remediation: Some("Raise probe.max_nodes (up to 256, or 1024 with veer/v3 identity) or reduce cluster size".to_string()),
+            remediation: Some(format!(
+                "Set probe.max_nodes to {DEFAULT_MAX_LSA_ORIGINS} or less; veerd keeps link state for at most {DEFAULT_MAX_LSA_ORIGINS} remote origins"
+            )),
         });
-    } else if lsa_hard_pct >= 80 {
+    } else if lsa_pct >= 80 {
         findings.push(ScaleFinding {
             id: "L3",
             severity: ScaleSeverity::Warn,
             detail: format!(
-                "LsaDb origin utilization at {lsa_hard_pct}% of ceiling ({n_remote}/{lsa_ceiling})"
+                "LsaDb origin utilization at {lsa_pct}% of ceiling ({n_remote}/{DEFAULT_MAX_LSA_ORIGINS})"
             ),
-            remediation: Some(format!("Keep cluster size below {lsa_ceiling} origins")),
+            remediation: Some(format!("Keep cluster size below {DEFAULT_MAX_LSA_ORIGINS} origins")),
         });
     }
 
@@ -1066,5 +1071,50 @@ capacity_mbps = 1000.0
             "unexpected L16 finding when ttl=12: {:?}",
             ok_rep.findings
         );
+    }
+
+    /// `LsaDb` holds 256 remote origins under every identity mode: 257 nodes fit, 258 do not.
+    #[test]
+    fn l3_fails_past_the_lsa_origin_cap_even_with_v3_identity() {
+        let raw = r#"
+[identity]
+mode = "enforce"
+node_key_path = "/etc/veer/node.key"
+registry_path = "/etc/veer/registry.toml"
+mesh_admin_pk = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+wire_epoch = "auto"
+
+[probe]
+node_id = 10
+node_name = "n10"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:9186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+max_nodes = 256
+adjacencies = []
+"#;
+        for (max_nodes, want) in [
+            (256u16, ScaleSeverity::Warn),
+            (257, ScaleSeverity::Warn),
+            (258, ScaleSeverity::Fail),
+            (300, ScaleSeverity::Fail),
+            (1024, ScaleSeverity::Fail),
+        ] {
+            let toml = raw.replace("max_nodes = 256", &format!("max_nodes = {max_nodes}"));
+            let rep = assess(&AgentConfig::from_toml_str(&toml).unwrap());
+            let l3: Vec<_> = rep.findings.iter().filter(|f| f.id == "L3").collect();
+            assert_eq!(l3.len(), 1, "max_nodes={max_nodes}: {:?}", rep.findings);
+            assert_eq!(l3[0].severity, want, "max_nodes={max_nodes}: {:?}", l3[0]);
+            let rem = l3[0].remediation.as_deref().unwrap_or("");
+            assert!(rem.contains("256") && !rem.contains("1024"), "{rem}");
+        }
+    }
+
+    #[test]
+    fn max_nodes_above_the_lsa_origin_cap_warns_at_startup() {
+        assert_eq!(max_nodes_over_lsa_cap_warning(None), None);
+        assert_eq!(max_nodes_over_lsa_cap_warning(Some(256)), None);
+        let w = max_nodes_over_lsa_cap_warning(Some(257)).expect("warning");
+        assert!(w.contains("= 257") && w.contains("256 remote origins"), "{w}");
     }
 }

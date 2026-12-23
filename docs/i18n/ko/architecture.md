@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Data["Linux 커널 데이터플레인 (netns: srv6-lab, proto 199)"]
         E["TCX eBPF 인그레스 분류기<br/>flow -> dscp -> lpm_v4 -> default"]
-        B1["srv6-usid (기본값)<br/>NEXT-C-SID + encap.red (40 B)"]
+        B1["srv6-usid (기본값)<br/>NEXT-C-SID + encap.red (40 / 64 B)"]
         B2["srv6-full<br/>128-bit SID + SRH"]
         B3["sr-mpls<br/>MPLS over GRE"]
         E --> B1
@@ -81,7 +81,7 @@ flowchart LR
 
 | 백엔드 ID | 인코딩 | 오버헤드 | 비고 |
 | :--- | :--- | :--- | :--- |
-| `srv6-usid` *(기본값)* | SRv6 NEXT-C-SID + `encap.red` 단일 캐리어 | 고정 `40 B`(SRH 없음) | `lblen 32 nflen 16`으로 6슬롯(최대 5 노드 홉 + 기능 슬롯 `0xD000..0xFFFF`). 클라우드/DRG 호환성이 가장 우수합니다. |
+| `srv6-usid` *(기본값)* | SRv6 NEXT-C-SID + `encap.red`, 컨테이너 1개 또는 2개 | 노드 홉 5개까지 `40 B`(SRH 없음), 6–11홉은 `64 B`(축소 SRH) | `lblen 32 nflen 16`으로 컨테이너당 6슬롯. 컨테이너 1개는 노드 홉 5개 + 기능 슬롯 `0xD000..0xFFFF`. 컨테이너 2개는 활성 노드 모두 Linux `6.12` LTS 또는 `7.0`에서 `veer/v3`이고 `usid_max_containers = 2`(기본)일 때만 사용하며, 그 외에는 최대 5홉입니다. 클라우드/DRG 호환성이 가장 우수합니다. |
 | `srv6-full` | 전체 128-bit SID + SRH(RFC 8754 / 8986) | `40 B + 8 B + 16 B × N` | `service_chain_sids`(추가 최대 4 SID) 및 자동 MTU 재계산을 지원합니다. |
 | `sr-mpls` | SR-MPLS over GRE(`mpls_router` / `mpls_iptunnel`) | 레이블 스택 + GRE | 명시적 `mpls_neighbors`, `mpls_adj_labels`, `mpls_node_labels`(범위 `16..=1048575`)를 사용합니다. |
 

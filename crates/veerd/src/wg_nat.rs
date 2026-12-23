@@ -386,10 +386,18 @@ impl WgNatRuntime {
         Ok(())
     }
 
-    /// Restores any pre-mutation WireGuard peer endpoints recorded before `--rollback`.
+    /// Restores any pre-mutation WireGuard peer endpoints recorded before `--rollback`. The state
+    /// file is removed only when every entry was restored; anything less is an error.
     pub(crate) fn rollback_saved_endpoints(
         ns: &veer_common::NetnsHandle,
         state_path: &str,
+    ) -> Result<usize, String> {
+        Self::restore_saved_endpoints(state_path, || WgNetlinkClient::open_with_handle(ns))
+    }
+
+    fn restore_saved_endpoints<C: WgDeviceOps>(
+        state_path: &str,
+        open: impl FnOnce() -> Result<C, String>,
     ) -> Result<usize, String> {
         let raw = match std::fs::read_to_string(state_path) {
             Ok(s) => s,
@@ -398,7 +406,7 @@ impl WgNatRuntime {
         };
         let st: SavedEndpointState = serde_json::from_str(&raw)
             .map_err(|e| format!("parse wg state '{state_path}': {e}"))?;
-        let mut client = WgNetlinkClient::open_with_handle(ns)?;
+        let mut client = open()?;
         let mut restored = 0usize;
         let mut skipped = 0usize;
         let mut failed = 0usize;
@@ -425,16 +433,18 @@ impl WgNatRuntime {
                 }
             }
         }
-        if skipped == 0 && failed == 0 {
-            let _ = std::fs::remove_file(state_path);
-        } else {
-            eprintln!(
-                "WARN wg rollback skipped={skipped} failed={failed} in '{state_path}'; preserving state file"
-            );
+        if skipped > 0 || failed > 0 {
+            let last = if last_err.is_empty() {
+                String::new()
+            } else {
+                format!(" (last error: {last_err})")
+            };
+            return Err(format!(
+                "restored {restored}, failed {failed}, skipped {skipped}{last}; state file '{state_path}' kept, \
+                 rerun --rollback after fixing the cause or delete the file if those peers need no restore"
+            ));
         }
-        if failed > 0 && restored == 0 {
-            return Err(format!("wg rollback failed for all {failed} entry/entries (last: {last_err})"));
-        }
+        let _ = std::fs::remove_file(state_path);
         Ok(restored)
     }
 
@@ -1300,5 +1310,57 @@ mod tests {
                 .is_none(),
             "nat_role=disabled must block inbound PunchCoord even when wg_write_enabled=true"
         );
+    }
+
+    #[test]
+    fn rollback_restore_fails_unless_every_saved_endpoint_is_restored() {
+        struct Dev;
+        impl WgDeviceOps for Dev {
+            fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+                Err(format!("unused {ifname}"))
+            }
+            fn set_peer_endpoint(
+                &mut self,
+                ifname: &str,
+                _pubkey: &[u8; 32],
+                _endpoint: SocketAddr,
+            ) -> Result<(), String> {
+                if ifname == "wg-gone" {
+                    Err("no such device".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(format!("veer-wg-restore-{}.json", std::process::id()));
+        let path_str = path.to_string_lossy().to_string();
+        let pk = "0a".repeat(32);
+        let run = |entries: &[(&str, &str)]| {
+            let st = SavedEndpointState {
+                entries: entries
+                    .iter()
+                    .map(|(ifname, ep)| (format!("{ifname}:{pk}"), ep.to_string()))
+                    .collect(),
+            };
+            std::fs::write(&path, serde_json::to_string(&st).unwrap()).unwrap();
+            WgNatRuntime::restore_saved_endpoints(&path_str, || Ok(Dev))
+        };
+
+        let ok = ("wg-a", "198.51.100.1:51820");
+        assert_eq!(run(&[ok]), Ok(1));
+        assert!(!path.exists(), "a complete restore consumes the state file");
+
+        // Partial, total and unreadable-entry failures all keep the file and report.
+        for (entries, counts) in [
+            (vec![ok, ("wg-gone", "198.51.100.2:51820")], "restored 1, failed 1, skipped 0"),
+            (vec![("wg-gone", "198.51.100.2:51820")], "restored 0, failed 1, skipped 0"),
+            (vec![ok, ("wg-b", "not-an-address")], "restored 1, failed 0, skipped 1"),
+        ] {
+            let err = run(&entries).unwrap_err();
+            assert!(err.contains(counts), "{err}");
+            assert!(err.contains(&path_str), "{err}");
+            assert!(path.exists(), "{err}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
