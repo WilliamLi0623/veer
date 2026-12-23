@@ -223,6 +223,13 @@ impl<K: Ord + Clone, V> FloodDb<K, V> {
         self.by_key.get(&(origin, key.clone())).map(|(v, _)| v)
     }
 
+    /// `(boot_epoch, seq)` of the newest accepted version of `(origin, key)`, live or expired.
+    pub fn version(&self, origin: NodeId, key: &K) -> Option<(u64, u64)> {
+        self.highest_seen
+            .get(&(origin, key.clone()))
+            .map(|&(boot_epoch, seq, _)| (boot_epoch, seq))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&(NodeId, K), &V)> {
         self.by_key.iter().map(|(k, (v, _))| (k, v))
     }

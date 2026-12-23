@@ -44,7 +44,8 @@ pub struct LsaDb {
     pub rejects_capacity: u64,
     /// Monotonic generation bumped on every content mutation (accept, expire, evict) (H9).
     gen: u64,
-    /// Monotonic generation bumped only when any origin's `attr_gen16` or `caps` changes (H6-X4).
+    /// Monotonic generation bumped only when any origin's `attr_gen16`, `caps` or boot epoch changes
+    /// (H6-X4).
     flex_meta_gen: u64,
 }
 
@@ -98,8 +99,8 @@ impl LsaDb {
         self.gen
     }
 
-    /// Monotonic generation bumped whenever any origin's `attr_gen16`, `caps`, or live fragment
-    /// membership changes (used by Flex-Algo memoization to skip redundant `LsaDb` scans).
+    /// Monotonic generation bumped whenever any origin's `attr_gen16`, `caps`, boot epoch, or live
+    /// fragment membership changes (used by Flex-Algo memoization to skip redundant `LsaDb` scans).
     #[inline]
     pub fn flex_meta_gen(&self) -> u64 {
         self.flex_meta_gen
@@ -224,6 +225,10 @@ impl LsaDb {
                 bitmap = seen_bm;
             } else {
                 // Strictly newer version: drop stale trailing fragments in O(frags) (Opus W3 P2-1/N5).
+                // EdgeAttr acceptance depends on the boot epoch even when the generation does not move.
+                if lsa.boot_epoch != seen_ep {
+                    self.flex_meta_gen = self.flex_meta_gen.wrapping_add(1);
+                }
                 let origin = lsa.origin;
                 let stale_keys: Vec<(NodeId, u8)> = self
                     .by_origin_frag
