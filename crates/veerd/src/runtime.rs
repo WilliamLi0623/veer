@@ -1238,7 +1238,11 @@ fn run_sbfd_worker(
                 } else {
                     s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
                 };
-                s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
+                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.note_probe_sent(&pri_sent);
+                if send_backup {
+                    st.note_backup_sent(s.seq);
+                }
             }
         }
 
@@ -2497,11 +2501,9 @@ pub(crate) fn run_agent(
                 drop(sb_std);
                 continue;
             }
-            let state = Arc::new(std::sync::Mutex::new(SbfdSessionState::new(
-                cfg.probe.node_id,
-                dst_id,
-                now_boot_u,
-            )));
+            let mut session = SbfdSessionState::new(cfg.probe.node_id, dst_id, now_boot_u);
+            session.set_tick_ns(cfg.fast_probe_interval_ms.max(1).saturating_mul(1_000_000));
+            let state = Arc::new(std::sync::Mutex::new(session));
             let plan = Arc::new(std::sync::Mutex::new(SbfdSessionPlan::default()));
             let shared_tx_std = if cfg.sbfd_shared_socket {
                 match open_sbfd_shared_tx_in_netns(
@@ -5763,6 +5765,7 @@ pub(crate) fn run_agent(
                                 backup_up: st.bk.is_alive(now_u_m, bk_timeout_ns),
                                 primary_failed: st.primary_failed(),
                                 failover_total: st.failover_count,
+                                primary_resumed_total: st.primary_resumed_count,
                                 both_slots_dead_total: st.both_slots_dead_count,
                                 primary_rtt_ms: st.pri.rtt_ms,
                                 backup_rtt_ms: st.bk.rtt_ms,

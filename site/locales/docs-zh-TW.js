@@ -204,6 +204,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "rb.faq.4": "<b>啟用有界寫入後拒絕啟動：</b>當 <code>agent_write_enabled = true</code> 時，<code>metrics_bind</code> 必須是 loopback 位址，且 <code>api_write_token</code> 長度至少為 32 位元組。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢位或舊版標籤跳動：</b><code>v0.7.0</code> 已將舊版 <code>ifindex mod 32</code> 改為 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）使用者空間穩定分配的 255 槽位 + 255 號溢位槽（<code>iface=\"other\"</code>）。請先升級 <code>veerd</code> 再重新載入 <code>te_tc_classifier.bpf.o</code>。",
   "rb.faq.6": "<b>已知問題：Color 30 流量仍可能停留在已失效路徑上。</b>從未回覆過 S-BFD 的路徑會在約 4 s 後切換，但前提是備援探測在線且能經對端的一般路由收到回覆。若這條回程路由同樣中斷（兩端啟動時直接落到一條雙向都失效的路徑上，或對端回程路由持續中斷），則不會切換。在切換期間重新啟動時，僅當核心中的原路由正是新的備援路徑且對端在數秒內回覆，<code>veerd</code> 才會在判定新的主路徑期間保留原路由。當同一策略同時出現 <code>te_sbfd_primary_up == 0</code>、<code>te_sbfd_backup_up == 1</code> 與 <code>te_policy_using_backup == 0</code> 超過 30 s 時告警，並確認目前生效的跳點。將故障的 underlay 鏈路設為 down（<code>ip -n &lt;netns&gt; link set dev &lt;iface&gt; down</code>），直到故障修復。當 <code>te_sbfd_primary_failed == 1</code> 時，請在重新啟動或升級 <code>veerd</code> 之前執行此操作；僅重新啟動無法解決問題。",
+  "rb.faq.7": "<b>已知問題：Color 30 S-BFD 仍可能切走正常的主路徑。</b>兩條探測路徑短暫同時靜默後，即使主路徑仍在轉送，流量仍可能被切走，例如本節點出向丟包時備援回覆仍在途中。<code>te_sbfd_primary_resumed_total</code> 統計切換條件已經滿足、但主路徑在切換發生前重新回覆的次數。當備援回覆遺失或亂序到達時，主路徑的真實故障也可能延後切換，甚至不切換。",
 
   "footer.license": "採 <code>MIT OR Apache-2.0</code> 雙重授權。潔淨室 Rust 實作；未複製任何 AGPL 程式碼。",
   "footer.credit": "無需時鐘同步的單向延遲構想歸功於 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>（MIT）。",

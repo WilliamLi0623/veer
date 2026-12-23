@@ -195,7 +195,7 @@ pub fn estimate_prometheus_series_with_cycles(
     const S_NEW_V07_W4_PR10: usize = 7;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
-    const K_SBFD: usize = 10;
+    const K_SBFD: usize = 11;
     let e_exp = if local_edges_only {
         degree.saturating_mul(2)
     } else {

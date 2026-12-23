@@ -36,6 +36,8 @@ pub const SBFD_NEVER_ARMED_WINDOW_NS: u64 = 2_000_000_000; // 2 s
 pub const SBFD_NEVER_ARMED_MIN_SENDS: u32 = 20;
 /// How long a path slot 1 found silent still counts as silent after the slot has left it.
 pub const SBFD_UNANSWERED_HOLD_NS: u64 = 30_000_000_000; // 30 s
+/// Probe interval a session assumes until [`SbfdSessionState::set_tick_ns`].
+const SBFD_DEFAULT_TICK_NS: u64 = 20_000_000; // 20 ms
 
 /// The window of the never-armed verdict at this primary timeout.
 pub fn sbfd_never_armed_window_ns(pri_timeout_ns: u64) -> u64 {
@@ -267,12 +269,16 @@ pub struct SbfdSlotState {
     /// (covers up to 640 ms of in-flight probes at 20 ms cadence).
     pre_reset_copies: [(u64, i64, u8); 32],
     pre_reset_copies_head: u8,
-    /// 64-slot ring of `(seq, tx_mono_raw_ns, dup_copies_seen)` for slot-1 multi-path
+    /// 64-slot ring of `(seq, tx_mono_raw_ns, dup_copies_seen, first_arrival_ns)` (the arrival is 0
+    /// when the first copy was the legacy one) for slot-1 multi-path
     /// duplicate suppression even across wide WAN RTT spreads (up to 1,280 ms at 20 ms cadence)
     /// during R3 fast re-arm (`PR 3b` R1 + Gate W1 S4 fix).
-    recent_copies: [(u64, i64, u8); 64],
+    recent_copies: [(u64, i64, u8, u64); 64],
     recent_copies_head: u8,
     pub rtt_ms: f64,
+    /// Round trips of the last 8 accepted replies, 0 where there is none yet.
+    rtts_ns: [u64; 8],
+    rtts_head: u8,
     pub replay_drops: u64,
     pub stale_drops: u64,
 }
@@ -290,9 +296,11 @@ impl Default for SbfdSlotState {
             last_heard_ns: 0,
             pre_reset_copies: [(0, 0, 0); 32],
             pre_reset_copies_head: 0,
-            recent_copies: [(0, 0, 0); 64],
+            recent_copies: [(0, 0, 0, 0); 64],
             recent_copies_head: 0,
             rtt_ms: 0.0,
+            rtts_ns: [0; 8],
+            rtts_head: 0,
             replay_drops: 0,
             stale_drops: 0,
         }
@@ -311,9 +319,16 @@ impl SbfdSlotState {
         self.last_heard_ns = 0;
         self.pre_reset_copies = [(0, 0, 0); 32];
         self.pre_reset_copies_head = 0;
-        self.recent_copies = [(0, 0, 0); 64];
+        self.recent_copies = [(0, 0, 0, 0); 64];
         self.recent_copies_head = 0;
         self.rtt_ms = 0.0;
+        self.rtts_ns = [0; 8];
+        self.rtts_head = 0;
+    }
+
+    /// The largest round trip of the last 8 accepted replies, 0 if none.
+    fn rtt_ref_ns(&self) -> u64 {
+        self.rtts_ns.iter().copied().max().unwrap_or(0)
     }
 
     pub fn is_alive(&self, now_ns: u64, timeout_ns: u64) -> bool {
@@ -375,6 +390,31 @@ pub struct SbfdSessionState {
     pub reply_first_leg_primary: u64,
     pub reply_first_leg_backup: u64,
     both_dead_active: bool,
+    /// Probe interval, the unit of the settle time.
+    tick_ns: u64,
+    /// Sequence numbers of the last 64 slot-1 probes a send was attempted for, 0 where none.
+    bk_sent: [u64; 64],
+    bk_sent_head: u8,
+    /// `(arrival, send time)` of the gap reply: the first slot-1 reply since slot 0's last one whose
+    /// predecessor, the slot-1 probe sent before the one it answers, had not been answered. Slot 1
+    /// lost a probe too, as in a silence both slots share.
+    gap: Option<(u64, u64)>,
+    /// The sequence number of that predecessor, meaningful while `gap` is set. Should its reply
+    /// still arrive, it was overtaken and not lost: this becomes 0 and the gap holds nothing
+    /// back. It stays recorded, or a later one would start a new wait in the same episode.
+    gap_pred: u64,
+    /// The primary and backup replies call for a failover and only the settle time is missing: the
+    /// late-arm window does not cut that off.
+    settle_pending: bool,
+    /// They have done so at an evaluation of this primary-death episode.
+    verdict_held: bool,
+    /// The verdict has been returned in this episode: a further offer is a retry of it, which a
+    /// later gap reply neither holds back nor carries past the window.
+    verdict_given: bool,
+    pub primary_resumed_count: u64,
+    /// How much later than its first copy the legacy copy of a slot-1 reply came, last 8 samples.
+    lags_ns: [Option<u64>; 8],
+    lags_head: u8,
 }
 
 impl SbfdSessionState {
@@ -408,7 +448,51 @@ impl SbfdSessionState {
             reply_first_leg_primary: 0,
             reply_first_leg_backup: 0,
             both_dead_active: false,
+            tick_ns: SBFD_DEFAULT_TICK_NS,
+            bk_sent: [0; 64],
+            bk_sent_head: 0,
+            gap: None,
+            gap_pred: 0,
+            settle_pending: false,
+            verdict_held: false,
+            verdict_given: false,
+            primary_resumed_count: 0,
+            lags_ns: [None; 8],
+            lags_head: 0,
         }
+    }
+
+    /// The worker's probe interval.
+    pub fn set_tick_ns(&mut self, tick_ns: u64) {
+        self.tick_ns = tick_ns;
+    }
+
+    /// Records a slot-1 probe the worker tried to send, whatever the send returned.
+    pub fn note_backup_sent(&mut self, seq: u64) {
+        self.bk_sent[usize::from(self.bk_sent_head & 63)] = seq;
+        self.bk_sent_head = self.bk_sent_head.wrapping_add(1);
+    }
+
+    fn push_lag(&mut self, lag_ns: u64) {
+        self.lags_ns[usize::from(self.lags_head & 7)] = Some(lag_ns);
+        self.lags_head = self.lags_head.wrapping_add(1);
+    }
+
+    /// Without a gap reply there is nothing to wait for. With one, slot 0 gets the time to answer
+    /// what it answered: its reply only ever takes the legacy return, so it may follow by that
+    /// copy's lag, or be a round trip of its own after the probe went out; one tick of phase between
+    /// the probe streams and half of jitter. Never longer than the primary timeout.
+    fn gap_settled(&self, now_ns: u64, pri_timeout_ns: u64) -> bool {
+        self.gap.filter(|_| self.gap_pred != 0).is_none_or(|(rx, tx)| {
+            let rtt0 = self.pri.rtt_ref_ns();
+            let lag = self.lags_ns.iter().flatten().max().copied().unwrap_or(rtt0);
+            let settle = rx
+                .saturating_add(lag)
+                .max(tx.saturating_add(rtt0))
+                .saturating_add(self.tick_ns)
+                .saturating_add(self.tick_ns / 2);
+            now_ns >= settle.min(rx.saturating_add(pri_timeout_ns))
+        })
     }
 
     /// Clears stale timestamps and counters when the primary slot path changes (Mythos M1).
@@ -422,6 +506,7 @@ impl SbfdSessionState {
     pub fn on_primary_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
         self.first_bound_ns.get_or_insert(now_ns);
         self.pri.reset_at(now_ns, prev_sent_seq);
+        self.gap = None;
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
         self.clear_pri_dead_episode();
@@ -523,6 +608,7 @@ impl SbfdSessionState {
     /// The worker was stalled: what went unheard meanwhile says nothing about a path.
     pub fn on_stall(&mut self, now_ns: u64) {
         self.quiet_floor_ns = now_ns;
+        self.gap = None;
         self.reset_never_armed();
     }
 
@@ -622,6 +708,9 @@ impl SbfdSessionState {
         self.pri_dead_bk_was_unarmed = false;
         self.late_reopen_used = false;
         self.bk_down_rx_mark = None;
+        self.settle_pending = false;
+        self.verdict_held = false;
+        self.verdict_given = false;
     }
 
     /// Keeps a verdict that cannot be acted on yet: restarts the late-arm window and gives back its
@@ -639,6 +728,9 @@ impl SbfdSessionState {
         self.bk_down_rx_mark = self.bk_down_rx_mark.map(|_| 0);
         self.both_dead_active = false;
         self.bk_legacy_rx_ns = 0;
+        // The lag samples stay: they describe the peer's return legs.
+        self.gap = None;
+        self.settle_pending = false;
         self.reset_never_armed();
     }
 
@@ -708,6 +800,10 @@ impl SbfdSessionState {
                     return false;
                 }
                 entry.2 += 1;
+                let first = entry.3;
+                if pkt.return_leg == SBFD_LEG_LEGACY && first > 0 {
+                    self.push_lag(now_ns.saturating_sub(first));
+                }
                 return false;
             }
         }
@@ -728,8 +824,12 @@ impl SbfdSessionState {
                 slot.seen_bitmap |= 1u64 << delta;
                 if is_bk {
                     let idx = (slot.recent_copies_head as usize) & 63;
-                    slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
+                    let first = if pkt.return_leg == SBFD_LEG_LEGACY { 0 } else { now_ns };
+                    slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0, first);
                     slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
+                    if pkt.seq == self.gap_pred {
+                        self.gap_pred = 0;
+                    }
                 }
                 return false;
             }
@@ -751,18 +851,32 @@ impl SbfdSessionState {
         } else {
             (slot.seen_bitmap << advance) | 1u64
         };
+        // The slot-1 probe sent before this one, 0 if not known.
+        let before = if is_bk {
+            self.bk_sent.iter().copied().filter(|&s| s < pkt.seq).max().unwrap_or(0)
+        } else {
+            0
+        };
+        let unanswered = before > slot.last_seq;
         slot.last_seq = pkt.seq;
         slot.last_tx_ns = pkt.tx_mono_raw_ns;
         if is_bk {
             let idx = (slot.recent_copies_head as usize) & 63;
-            slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
+            let first = if pkt.return_leg == SBFD_LEG_LEGACY { 0 } else { now_ns };
+            slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0, first);
             slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
         }
         slot.last_rx_ns = slot.last_rx_ns.max(now_ns);
         slot.rx_count += 1;
         // Guard against backward clamp underflow (Mythos 6.2 P2-2).
         slot.rtt_ms = now_ns.saturating_sub(tx) as f64 / 1_000_000.0;
+        slot.rtts_ns[usize::from(slot.rtts_head & 7)] = now_ns.saturating_sub(tx);
+        slot.rtts_head = slot.rtts_head.wrapping_add(1);
         if pkt.path_slot == 0 {
+            if self.verdict_held {
+                self.primary_resumed_count += 1;
+            }
+            self.gap = None;
             self.clear_pri_dead_episode();
         } else {
             // Gate W1 P2-13: track first-arriving return leg on backup slot (slot 1) only so
@@ -771,6 +885,14 @@ impl SbfdSessionState {
                 SBFD_LEG_PRIMARY => self.reply_first_leg_primary += 1,
                 SBFD_LEG_BACKUP => self.reply_first_leg_backup += 1,
                 _ => self.reply_first_leg_legacy += 1,
+            }
+            if pkt.return_leg == SBFD_LEG_LEGACY {
+                self.push_lag(0);
+            }
+            // A reply that arrived before slot 0's last one, drained after it, does not count.
+            if self.gap.is_none() && unanswered && now_ns > self.pri.last_rx_ns {
+                self.gap = Some((now_ns, tx));
+                self.gap_pred = before;
             }
         }
         true
@@ -788,11 +910,16 @@ impl SbfdSessionState {
     /// Bounded late-arm failover evaluation (`PR 3b` R2).
     /// Slot 1 vouches only with a reply received a primary timeout or more after slot 0's last one:
     /// replies that stop together with slot 0's are a stopped peer or a dead return, not a dead path.
+    /// After a gap reply slot 0 first gets the settle time to answer: a silence of both slots that
+    /// ends with slot 1's reply first is no verdict.
     /// While primary is dead-armed and not [`Self::suspended`], evaluates `should_failover` across
     /// `[pri_dead_since_ns, pri_dead_since_ns + bk_timeout_ns]`. Returns `Some(is_late_arm)` when
     /// failover should trigger (`is_late_arm == true` when backup finished arming after primary died).
     /// After that window closes, a backup that went down and then collects `SBFD_MIN_ARM_REPLIES`
     /// further replies re-opens one more window of the same length.
+    /// A verdict waiting only for the settle time stays open past the window while slot 1 keeps
+    /// vouching, and restarts the window when it falls due, so that a refused one is retried. Once
+    /// returned, it is offered again as `main` offers it: no settle time, no restart.
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
@@ -823,7 +950,10 @@ impl SbfdSessionState {
                 self.bk_down_rx_mark.get_or_insert(0);
             }
         }
-        if now_ns.saturating_sub(dead_since) > bk_timeout_ns {
+        let bk_vouches = bk_alive
+            && self.bk.last_rx_ns >= self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
+        self.settle_pending &= bk_vouches;
+        if now_ns.saturating_sub(dead_since) > bk_timeout_ns && !self.settle_pending {
             let rearmed = bk_alive
                 && !self.late_reopen_used
                 && self
@@ -836,20 +966,31 @@ impl SbfdSessionState {
             self.pri_dead_since_ns = Some(now_ns);
             self.pri_dead_bk_was_unarmed = true;
         }
-        if !bk_alive || self.bk.last_rx_ns < self.pri.last_rx_ns.saturating_add(pri_timeout_ns) {
+        if !bk_vouches {
             return None;
         }
+        self.verdict_held = true;
+        if !self.verdict_given && !self.gap_settled(now_ns, pri_timeout_ns) {
+            self.settle_pending = true;
+            return None;
+        }
+        if std::mem::take(&mut self.settle_pending) {
+            self.pri_dead_since_ns = Some(now_ns);
+        }
+        self.verdict_given = true;
         self.bk_down_rx_mark = None;
         Some(self.pri_dead_bk_was_unarmed)
     }
 
-    /// Returns true when primary is dead and we are still within the bounded late-arm window.
+    /// Returns true when primary is dead and we are still within the bounded late-arm window, or a
+    /// verdict is waiting for its settle time.
     #[inline]
     pub fn in_late_arm_window(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
         !self.suspended()
-            && self
-                .pri_dead_since_ns
-                .is_some_and(|t0| now_ns.saturating_sub(t0) <= bk_timeout_ns)
+            && (self.settle_pending
+                || self
+                    .pri_dead_since_ns
+                    .is_some_and(|t0| now_ns.saturating_sub(t0) <= bk_timeout_ns))
     }
 
     /// Edge-triggered counter for simultaneous primary+backup slot timeouts (e.g. broken return path).
@@ -3220,5 +3361,1055 @@ mod tests {
         assert_eq!(run(&[1]), (Ok(()), vec![0, 1]));
         // Both taken by one call.
         assert!(sbfd_send_batch(2, |_| Ok(2)).is_ok());
+    }
+
+    // Simulation of `run_sbfd_worker` around the real session state.
+
+    /// One-way delays in ms: forward per slot, then the legacy, primary-marked and backup-marked
+    /// return legs. Slot 0 is answered on the legacy leg only.
+    #[derive(Debug, Clone, Copy)]
+    struct Net {
+        fwd: [u64; 2],
+        ret: [Option<u64>; 3],
+    }
+
+    impl Net {
+        /// A peer that answers on the legacy leg only.
+        const fn plain(fwd0: u64, fwd1: u64, ret: u64) -> Self {
+            Self { fwd: [fwd0, fwd1], ret: [Some(ret), None, None] }
+        }
+
+        /// A reciprocal policy: all three legs.
+        const fn reciprocal(fwd0: u64, fwd1: u64, legacy: u64, pri: u64, bk: u64) -> Self {
+            Self { fwd: [fwd0, fwd1], ret: [Some(legacy), Some(pri), Some(bk)] }
+        }
+    }
+
+    /// Times are ms after the session starts; intervals are `[from, to)`.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        HeadendEgress(u64, u64),
+        HeadendIngress(u64, u64),
+        PeerIngress(u64, u64),
+        PeerEgress(u64, u64),
+        /// The reflector answers nothing, then its queue in arrival order.
+        Stall(u64, u64),
+        PeerStop(u64),
+        /// The primary's forward direction dies.
+        PrimaryForward(u64),
+        /// Both directions of the primary die, and with them the legacy and primary-marked returns.
+        PrimaryBoth(u64),
+        /// From then on only every `n`-th probe gets through on the primary.
+        PrimaryThinned(u64, u64),
+        /// The primary's forward direction is down for `[from, to)`.
+        PrimaryOut(u64, u64),
+        /// From `from` on it is down for `down` ms, up for `up` ms, and so on.
+        PrimaryFlap(u64, u64, u64),
+        /// From `from` on it drops this percentage of its probes at random.
+        PrimaryLoss(u64, u64),
+        /// `PrimaryBoth` for `[from, to)`.
+        PrimaryBothOut(u64, u64),
+        /// No fault: every return copy takes up to this much longer, uniformly at random, so
+        /// that replies can overtake each other.
+        ReturnJitter(u64),
+        /// No fault: the gate refuses every verdict offered before this time.
+        GateRefusesUntil(u64),
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Timers {
+        iv: u64,
+        pri: u64,
+        bk: u64,
+    }
+
+    const DEFAULT_TIMERS: Timers = Timers { iv: 20, pri: 80, bk: 300 };
+    const LAB_TIMERS: Timers = Timers { iv: 20, pri: 200, bk: 600 };
+
+    /// `eval_failover_window` without the gap reply and the settle time: the first qualifying
+    /// reply is the verdict. The reference the rule must never be earlier than.
+    fn first_qualifying_reply_rule(sm: &mut SbfdSessionState, now_ns: u64, pri_to: u64, bk_to: u64) -> Option<bool> {
+        if sm.suspended() {
+            return None;
+        }
+        if !sm.pri.is_dead(now_ns, sm.armed_ns, pri_to) {
+            sm.clear_pri_dead_episode();
+            return None;
+        }
+        let bk_alive = sm.bk.is_alive(now_ns, bk_to);
+        let dead_since = match sm.pri_dead_since_ns {
+            Some(t) => t,
+            None => {
+                sm.pri_dead_since_ns = Some(now_ns);
+                sm.pri_dead_bk_was_unarmed = !bk_alive;
+                now_ns
+            }
+        };
+        if !bk_alive {
+            if sm.bk.last_rx_ns == 0 || now_ns.saturating_sub(sm.bk.last_rx_ns) > bk_to {
+                sm.bk_down_rx_mark = Some(sm.bk.rx_count);
+            } else {
+                sm.bk_down_rx_mark.get_or_insert(0);
+            }
+        }
+        if now_ns.saturating_sub(dead_since) > bk_to {
+            let rearmed = bk_alive
+                && !sm.late_reopen_used
+                && sm.bk_down_rx_mark.is_some_and(|m| sm.bk.rx_count >= m.saturating_add(SBFD_MIN_ARM_REPLIES));
+            if !rearmed {
+                return None;
+            }
+            sm.late_reopen_used = true;
+            sm.pri_dead_since_ns = Some(now_ns);
+            sm.pri_dead_bk_was_unarmed = true;
+        }
+        if !bk_alive || sm.bk.last_rx_ns < sm.pri.last_rx_ns.saturating_add(pri_to) {
+            return None;
+        }
+        sm.bk_down_rx_mark = None;
+        Some(sm.pri_dead_bk_was_unarmed)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum NetEvent {
+        AtPeer { slot: u8, seq: u64, tx_ns: u64 },
+        AtHeadend { slot: u8, seq: u64, tx_ns: u64, leg: u8 },
+    }
+
+    struct Outcome {
+        /// First verdict of the rule and of `first_qualifying_reply_rule` (`main`), in ns.
+        new: Option<u64>,
+        main: Option<u64>,
+        /// Whether a gap reply existed when `main` gave its verdict.
+        gap_at_main: bool,
+        /// Slot 0's last reply when the rule's verdict fell due.
+        pri_last_rx: u64,
+        /// Slot 0's first accepted reply after `main`'s verdict.
+        pri_after_main: Option<u64>,
+        sm: SbfdSessionState,
+        /// What the headend received, as `(ns, slot, seq, return leg)`.
+        arrivals: Vec<(u64, u8, u64, u8)>,
+        /// The slot-1 probes sent, by sequence number.
+        sent_bk: Vec<u64>,
+        /// When each of them was sent, in ns.
+        sent_bk_at: Vec<u64>,
+        /// When the rule and `main` first offered a verdict, refused ones included.
+        offered: (Option<u64>, Option<u64>),
+    }
+
+    const SIM_START: u64 = 1_000;
+
+    /// Runs one session to `end_ms` with `loss_pct` of
+    /// slot 1's probes and of each of its reply copies dropped. `Outcome::main` is `main`'s rule on
+    /// the same probes: the schedule is the same for both up to `main`'s verdict.
+    fn simulate(t: Timers, net: Net, faults: &[Fault], end_ms: u64, loss_pct: u64, seed: u64) -> Outcome {
+        use std::cmp::Reverse;
+        let (iv, pri_to, bk_to) = (t.iv * MS, t.pri * MS, t.bk * MS);
+        let at = |ms: u64| (SIM_START + ms) * MS;
+        let within = |now: u64, a: u64, b: u64| now >= at(a) && now < at(b);
+        // splitmix64.
+        let mut state = seed;
+        let mut draw = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let jitter = faults.iter().find_map(|&f| match f {
+            Fault::ReturnJitter(ms) => Some(ms * MS),
+            _ => None,
+        });
+        let open_from = faults.iter().find_map(|&f| match f {
+            Fault::GateRefusesUntil(ms) => Some(at(ms)),
+            _ => None,
+        });
+        let (mut sent_bk_at, mut offered) = (Vec::new(), (None, None));
+        let (mut arrivals, mut sent_bk) = (Vec::new(), Vec::new());
+        let mut sm = session();
+        sm.set_tick_ns(iv);
+        bind_pri(&mut sm, &[1, 2], SIM_START, 0);
+        bind_bk(&mut sm, &[1, 3, 2], SIM_START, 0);
+        let mut reference = sm.clone();
+        let mut limiter = ReflMultiLimiter::new(1, t.iv);
+        // `(time, place in a stalled reflector's queue, event)`.
+        let mut wire = std::collections::BinaryHeap::new();
+        let mut inbox: Vec<(u8, u64, SbfdPacket)> = Vec::new();
+        let (mut now, mut seq, mut ticks, mut last_eval) = (at(0), 0u64, 0u64, 0u64);
+        let mut next_tx = now + iv;
+        let (mut new, mut main, mut pri_last_rx) = (None, None, 0);
+        let (mut gap_at_main, mut pri_after_main) = (false, None);
+        while now < at(end_ms) {
+            let wake = sm
+                .next_eval_wake_ns(now, pri_to, bk_to, last_eval, 0, 0)
+                .map_or(next_tx, |w| w.min(next_tx));
+            let mut until = now + wake.saturating_sub(now).div_ceil(MS) * MS;
+            while let Some(&Reverse((time, _, ev))) = wire.peek() {
+                if time > until {
+                    break;
+                }
+                wire.pop();
+                match ev {
+                    NetEvent::AtPeer { slot, seq, tx_ns } => {
+                        let mut drop = false;
+                        let mut held = None;
+                        for &f in faults {
+                            match f {
+                                Fault::PeerIngress(a, b) => drop |= within(time, a, b),
+                                Fault::PeerStop(a) => drop |= time >= at(a),
+                                Fault::PrimaryForward(a) | Fault::PrimaryBoth(a) => {
+                                    drop |= slot == 0 && time >= at(a)
+                                }
+                                Fault::PrimaryThinned(a, n) => {
+                                    drop |= slot == 0 && time >= at(a) && !seq.is_multiple_of(n)
+                                }
+                                Fault::Stall(a, b) if within(time, a, b) => held = Some(at(b)),
+                                Fault::PrimaryOut(a, b) | Fault::PrimaryBothOut(a, b) => {
+                                    drop |= slot == 0 && within(time, a, b)
+                                }
+                                Fault::PrimaryFlap(a, down, up) => {
+                                    drop |= slot == 0 && time >= at(a) && (time - at(a)) % ((down + up) * MS) < down * MS
+                                }
+                                Fault::PrimaryLoss(a, pct) => drop |= slot == 0 && time >= at(a) && draw() % 100 < pct,
+                                _ => {}
+                            }
+                        }
+                        if let Some(release) = held.filter(|_| !drop) {
+                            wire.push(Reverse((release, time, ev)));
+                            continue;
+                        }
+                        let muted = faults.iter().any(|&f| matches!(f, Fault::PeerEgress(a, b) if within(time, a, b)));
+                        if drop || muted {
+                            continue;
+                        }
+                        let marked = slot == 1 && net.ret[1..].iter().any(Option::is_some) && limiter.allow(0, time);
+                        for (leg, delay) in net.ret.iter().enumerate() {
+                            let Some(delay) = delay.filter(|_| leg == 0 || marked) else { continue };
+                            if slot == 1 && loss_pct > 0 && draw() % 100 < loss_pct {
+                                continue;
+                            }
+                            let back = time + delay * MS + jitter.map_or(0, |j| draw() % (j + 1));
+                            let reply = NetEvent::AtHeadend { slot, seq, tx_ns, leg: leg as u8 };
+                            wire.push(Reverse((back, back, reply)));
+                        }
+                    }
+                    NetEvent::AtHeadend { slot, seq, tx_ns, leg } => {
+                        let drop = faults.iter().any(|&f| match f {
+                            Fault::HeadendIngress(a, b) => within(time, a, b),
+                            Fault::PrimaryBoth(a) => leg != SBFD_LEG_BACKUP && time >= at(a),
+                            Fault::PrimaryBothOut(a, b) => leg != SBFD_LEG_BACKUP && within(time, a, b),
+                            _ => false,
+                        });
+                        if !drop {
+                            let mut pkt = mk_reply(2, 1, slot, seq, tx_ns as i64);
+                            pkt.return_leg = leg;
+                            arrivals.push((time, slot, seq, leg));
+                            inbox.push((slot, time, pkt));
+                            until = until.min(time);
+                        }
+                    }
+                }
+            }
+            now = until.max(now + 1_000);
+            // The worker drains slot 0's socket, then slot 1's.
+            inbox.sort_by_key(|&(slot, time, _)| (slot, time));
+            for (slot, time, pkt) in inbox.drain(..) {
+                let accepted = sm.on_reply(&pkt, time);
+                reference.on_reply(&pkt, time);
+                if accepted && slot == 0 && main.is_some_and(|m| time > m) {
+                    pri_after_main.get_or_insert(time);
+                }
+            }
+            if now >= next_tx {
+                next_tx = now + iv;
+                ticks += 1;
+                let send_backup = sm.backup_due(ticks.is_multiple_of(5), now, iv, pri_to, bk_to, false);
+                seq += 1;
+                let dropped = faults.iter().any(|&f| matches!(f, Fault::HeadendEgress(a, b) if within(now, a, b)));
+                for slot in 0..=u8::from(send_backup) {
+                    if !(dropped || slot == 1 && loss_pct > 0 && draw() % 100 < loss_pct) {
+                        let time = now + net.fwd[usize::from(slot)] * MS;
+                        wire.push(Reverse((time, time, NetEvent::AtPeer { slot, seq, tx_ns: now })));
+                    }
+                }
+                sm.note_probe_sent(&Ok(()));
+                if send_backup {
+                    sm.note_backup_sent(seq);
+                    sent_bk.push(seq);
+                    sent_bk_at.push(now);
+                }
+            }
+            let due = sm.evaluate(now, pri_to, bk_to, &mut last_eval, false, true).1;
+            let open = open_from.is_none_or(|t| now >= t);
+            if main.is_none() && first_qualifying_reply_rule(&mut reference, now, pri_to, bk_to).is_some() {
+                offered.1.get_or_insert(now);
+                if open {
+                    main = Some(now);
+                    gap_at_main = sm.gap.is_some();
+                }
+            }
+            if due.is_some() {
+                offered.0.get_or_insert(now);
+            }
+            if let Some((late, never_armed)) = due.filter(|_| new.is_none() && open) {
+                assert!(!never_armed, "slot 0 armed during the warm-up");
+                new = Some(now);
+                pri_last_rx = sm.pri.last_rx_ns;
+                sm.mark_failed_over_with_late(late);
+            }
+        }
+        // Never before `main`, and `main`'s own verdict unless a gap reply stood in its way.
+        // With a refusing gate, a first offer delayed by the settle time restarts the window and
+        // can then be taken where `main`'s has closed; one that was not delayed cannot.
+        if let Some(new) = new.filter(|_| open_from.is_none() || offered.0 == offered.1) {
+            assert!(main.is_some_and(|m| new >= m), "before or without main: {t:?} {net:?} {faults:?} seed {seed}");
+        }
+        if main.is_some() && !gap_at_main && open_from.is_none() {
+            assert_eq!(new, main, "no gap reply: {t:?} {net:?} {faults:?} seed {seed}");
+        }
+        Outcome { new, main, gap_at_main, pri_last_rx, pri_after_main, sm, arrivals, sent_bk, sent_bk_at, offered }
+    }
+
+    /// Time the sessions run healthy before a fault: slot 1 arms and collects lag samples.
+    const WARM_UP: u64 = 800;
+
+    /// A silence of both slots from `WARM_UP + phase` for `len` ms.
+    fn silences(phase: u64, len: u64) -> [(&'static str, Fault); 5] {
+        let (a, b) = (WARM_UP + phase, WARM_UP + phase + len);
+        [
+            ("headend egress", Fault::HeadendEgress(a, b)),
+            ("headend ingress", Fault::HeadendIngress(a, b)),
+            ("peer ingress", Fault::PeerIngress(a, b)),
+            ("shared return", Fault::PeerEgress(a, b)),
+            ("reflector stall", Fault::Stall(a, b)),
+        ]
+    }
+
+    const NETS: [Net; 11] = [
+        Net::plain(10, 30, 10),
+        Net::plain(30, 10, 30),
+        Net::plain(15, 10, 10),
+        Net::plain(95, 10, 40),
+        Net::plain(10, 150, 10),
+        Net::plain(30, 250, 30),
+        Net::plain(110, 30, 110),
+        Net::reciprocal(10, 10, 10, 10, 30),
+        Net::reciprocal(35, 45, 35, 35, 45),
+        Net::reciprocal(10, 60, 70, 70, 10),
+        Net::reciprocal(95, 10, 95, 95, 20),
+    ];
+
+    /// How much later than its first copy a legacy slot-1 reply arrives on a healthy `net`.
+    fn legacy_lag(net: Net) -> u64 {
+        net.ret[0].unwrap() - net.ret.iter().flatten().min().copied().unwrap()
+    }
+
+    /// Why a shared silence was still judged, from what the headend received. `None`: a slot-1
+    /// probe went unanswered before slot 1's first reply after it, the verdict came after that
+    /// reply, and slot 0 answered within `legacy_lag + I` of it.
+    fn cause_of_a_verdict(t: Timers, net: Net, out: &Outcome) -> Option<&'static str> {
+        let verdict = out.new.expect("verdict");
+        let answered = |s: u64| out.arrivals.iter().any(|r| r.1 == 1 && r.2 == s);
+        // Not the ones still under way when the run ends.
+        let newest = out.arrivals.iter().filter(|r| r.1 == 1).map(|r| r.2).max().unwrap_or(0);
+        let Some(&lost) = out.sent_bk.iter().find(|&&s| s > 3 && s < newest && !answered(s)) else {
+            return Some("no slot-1 probe lost");
+        };
+        let after = out.arrivals.iter().find(|r| r.1 == 1 && r.2 > lost).map(|r| r.0);
+        let Some(after) = after.filter(|&after| after <= verdict) else {
+            return Some("replies in flight, none yet from after the loss");
+        };
+        let back = out.arrivals.iter().find(|r| r.1 == 0 && r.0 > out.pri_last_rx).map(|r| r.0);
+        // Slot 0 answering within its own round trip of the probe slot 1's reply answers, and
+        // within the cap, is waited for whatever the lag.
+        let answers = out.arrivals.iter().find(|r| r.1 == 1 && r.2 > lost).expect("after").2;
+        let tx = out.sent_bk_at[out.sent_bk.iter().position(|&s| s == answers).expect("sent")];
+        let rtt0 = (net.fwd[0] + net.ret[0].unwrap()) * MS;
+        if back.is_some_and(|back| back <= (tx + rtt0).min(after + t.pri * MS)) {
+            return Some("UNEXPLAINED: slot 0 answered within its round trip");
+        }
+        if back.is_none_or(|back| back > after + (legacy_lag(net) + t.iv) * MS) {
+            Some("slot 0 answered more than lag + I after slot 1")
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn sim_shared_silence_with_a_lost_slot1_probe_is_no_verdict() {
+        let (mut runs, mut by_main) = (0, 0);
+        let mut judged = std::collections::BTreeMap::new();
+        let mut unexplained = Vec::new();
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in NETS {
+                let lens = [t.pri - 10, t.pri, t.pri + 20, t.pri + 70, t.pri + t.bk / 2, t.pri + t.bk - 10, t.pri + t.bk];
+                for len in lens {
+                    for phase in 0..100 {
+                        for (kind, fault) in silences(phase, len) {
+                            let out = simulate(t, net, &[fault], WARM_UP + phase + len + 500, 0, 0);
+                            runs += 1;
+                            by_main += u32::from(out.main.is_some());
+                            if out.new.is_none() {
+                                continue;
+                            }
+                            match cause_of_a_verdict(t, net, &out) {
+                                Some(cause) if !cause.starts_with("UNEXPLAINED") => *judged.entry((kind, cause)).or_insert(0u32) += 1,
+                                _ => unexplained.push((kind, len, phase, t.pri, net)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let by_rule: u32 = judged.values().sum();
+        eprintln!("shared silences: {runs} runs, main failed over in {by_main}, the rule in {by_rule}:");
+        for ((kind, cause), n) in &judged {
+            eprintln!("  {kind}: {n} with {cause}");
+        }
+        assert!(unexplained.is_empty(), "{} runs, first {:?}", unexplained.len(), &unexplained[..unexplained.len().min(5)]);
+        // The grid has to hold cases `main` gets wrong, or it shows nothing.
+        assert!(by_main > by_rule + 500, "main {by_main}, the rule {by_rule}, of {runs}");
+    }
+
+    /// The faults of the primary alone, as `(name, fault from a given ms, how long the run lasts)`.
+    type PrimaryFault = (&'static str, fn(u64) -> Fault, u64);
+
+    const PRIMARY_FAULTS: [PrimaryFault; 16] = [
+        ("cut", |a| Fault::PrimaryForward(a), 2_500),
+        ("cut both ways", |a| Fault::PrimaryBoth(a), 2_500),
+        ("out 100 ms", |a| Fault::PrimaryOut(a, a + 100), 1_500),
+        ("out 200 ms", |a| Fault::PrimaryOut(a, a + 200), 1_500),
+        ("out 250 ms", |a| Fault::PrimaryOut(a, a + 250), 1_500),
+        ("out both ways 100 ms", |a| Fault::PrimaryBothOut(a, a + 100), 1_500),
+        ("out both ways 250 ms", |a| Fault::PrimaryBothOut(a, a + 250), 1_500),
+        ("flap 100/100", |a| Fault::PrimaryFlap(a, 100, 100), 4_000),
+        ("flap 120/200", |a| Fault::PrimaryFlap(a, 120, 200), 4_000),
+        ("flap 200/200", |a| Fault::PrimaryFlap(a, 200, 200), 4_000),
+        ("flap 250/100", |a| Fault::PrimaryFlap(a, 250, 100), 4_000),
+        ("loss 30 %", |a| Fault::PrimaryLoss(a, 30), 4_000),
+        ("loss 50 %", |a| Fault::PrimaryLoss(a, 50), 4_000),
+        ("thinned 1 in 2", |a| Fault::PrimaryThinned(a, 2), 4_000),
+        ("thinned 1 in 6", |a| Fault::PrimaryThinned(a, 6), 4_000),
+        ("thinned 1 in 12", |a| Fault::PrimaryThinned(a, 12), 4_000),
+    ];
+
+    /// Every fault of the primary over both timer sets, the grid's networks and the phases of one
+    /// slot-1 period. A fault of both directions leaves slot 1 replies only on its own marked leg.
+    fn primary_grid(loss_pct: u64, mut each: impl FnMut(&'static str, Timers, Net, u64, &Outcome)) {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in NETS {
+                for (name, fault, ms) in PRIMARY_FAULTS {
+                    if name.contains("both ways") && net.ret[2].is_none() {
+                        continue;
+                    }
+                    for phase in 0..100 {
+                        let from = WARM_UP + phase;
+                        let seed = if loss_pct == 0 { phase } else { phase * 7919 + from };
+                        let out = simulate(t, net, &[fault(from)], from + ms, loss_pct, seed);
+                        each(name, t, net, phase, &out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every slot-1 probe was answered, but for those still under way when the run ended.
+    fn no_slot1_probe_lost(out: &Outcome) -> bool {
+        let mut answered: Vec<u64> = out.arrivals.iter().filter(|r| r.1 == 1).map(|r| r.2).collect();
+        answered.sort_unstable();
+        answered.dedup();
+        let newest = answered.last().copied().unwrap_or(0);
+        out.sent_bk.iter().all(|s| *s >= newest || answered.binary_search(s).is_ok())
+    }
+
+    /// Slot 1 replies overtook each other after slot 0's last reply before `main`'s verdict.
+    fn slot1_reordered(out: &Outcome) -> bool {
+        let Some(main) = out.main else { return false };
+        let quiet_from = out.arrivals.iter().filter(|r| r.1 == 0 && r.0 <= main).map(|r| r.0).max();
+        let mut newest = 0;
+        out.arrivals.iter().filter(|r| r.1 == 1).any(|r| {
+            // A later copy of the newest reply is no reordering, nor is a second copy of an older.
+            let overtaken = r.2 < newest
+                && Some(r.0) > quiet_from
+                && !out.arrivals.iter().any(|e| e.1 == 1 && e.2 == r.2 && e.0 < r.0);
+            newest = newest.max(r.2);
+            overtaken
+        })
+    }
+
+    /// The runs in which slot 1 lost nothing and its replies only overtook each other are counted
+    /// apart, and their number is pinned: they break the property, and
+    /// `sim_reordered_slot1_replies_are_no_gap` holds them.
+    #[test]
+    fn sim_a_fault_of_the_primary_alone_is_judged_exactly_as_by_main() {
+        let (mut runs, mut judged, mut reordered) = (0, 0, 0);
+        let mut differ = std::collections::BTreeMap::new();
+        primary_grid(0, |name, t, net, phase, out| {
+            runs += 1;
+            judged += u32::from(out.main.is_some());
+            if out.new != out.main && no_slot1_probe_lost(out) && slot1_reordered(out) {
+                reordered += 1;
+            } else if out.new != out.main {
+                let first = (t.pri, net, phase, out.main.map(|m| m / MS), out.new.map(|m| m / MS));
+                differ.entry(name).or_insert((0u32, first)).0 += 1;
+            }
+        });
+        eprintln!(
+            "faults of the primary alone: {runs} runs, main failed over in {judged}, {} differ, and {reordered} with slot-1 replies only reordered",
+            differ.values().map(|d| d.0).sum::<u32>()
+        );
+        assert!(differ.is_empty(), "differ from main: {differ:?}");
+        assert_eq!(reordered, 15, "runs excused for reordered slot-1 replies");
+    }
+
+    /// The same faults, with each return copy up to 10 ms later than its path's delay. Slot 1 loses
+    /// nothing, so every verdict has to be `main`'s.
+    #[test]
+    fn sim_a_fault_of_the_primary_alone_under_return_jitter_is_judged_exactly_as_by_main() {
+        let (mut judged, mut lost, mut later) = (0, 0, 0);
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in NETS {
+                for (name, fault, ms) in PRIMARY_FAULTS {
+                    if name.contains("both ways") && net.ret[2].is_none() {
+                        continue;
+                    }
+                    for phase in 0..100 {
+                        let from = WARM_UP + phase;
+                        let faults = [fault(from), Fault::ReturnJitter(10)];
+                        let out = simulate(t, net, &faults, from + ms, 0, phase);
+                        judged += u32::from(out.main.is_some());
+                        lost += u32::from(out.main.is_some() && out.new.is_none());
+                        later += u32::from(out.new.is_some() && out.new != out.main);
+                    }
+                }
+            }
+        }
+        assert_eq!((lost, later), (0, 0), "of {judged} failovers of main: (lost, later)");
+    }
+
+    /// A gate that refuses for a while: once the rule has offered its verdict when `main` did, it
+    /// is taken only where `main`'s is (asserted inside `simulate`).
+    #[test]
+    fn sim_a_refused_verdict_is_retried_only_inside_mains_window() {
+        let mut taken = 0;
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in NETS {
+                for open in [t.pri + 100, t.pri + t.bk, t.pri + t.bk + 100, t.pri + 2 * t.bk] {
+                    for phase in 0..100 {
+                        let from = WARM_UP + phase;
+                        let faults = [Fault::PrimaryForward(from), Fault::GateRefusesUntil(from + open)];
+                        let out = simulate(t, net, &faults, from + open + 500, 30, phase * 7919 + open);
+                        taken += u32::from(out.new.is_some() && out.offered.0 == out.offered.1);
+                    }
+                }
+            }
+        }
+        assert!(taken > 0);
+    }
+
+    /// The reflector's limiter gives the marked reply copies to some probes of a long run of them
+    /// and not to others. With a legacy return 60 ms slower, a marked reply then overtakes the legacy
+    /// reply to the probe before it, which counts as unanswered although nothing is lost.
+    #[test]
+    fn sim_reordered_slot1_replies_are_no_gap() {
+        for phase in 0..100 {
+            let from = WARM_UP + phase;
+            let out = simulate(LAB_TIMERS, NETS[9], &[Fault::PrimaryThinned(from, 12)], from + 4_000, 0, 0);
+            assert!(no_slot1_probe_lost(&out), "phase {phase}");
+            assert_eq!(out.new, out.main, "phase {phase}");
+        }
+    }
+
+    #[test]
+    fn sim_a_lossy_backup_loses_or_delays_a_verdict_only_while_slot0_answers() {
+        // Per fault: runs main failed over in; of those lost, late in the same episode (with the
+        // longest delay), and taken only after slot 0 had answered again.
+        let mut rows = std::collections::BTreeMap::new();
+        primary_grid(30, |name, t, net, phase, out| {
+            let Some(main) = out.main else { return };
+            let row = rows.entry(name).or_insert([0u64; 5]);
+            row[0] += 1;
+            if out.new == Some(main) {
+                return;
+            }
+            assert!(out.gap_at_main, "{name} {t:?} {net:?} phase {phase}");
+            // At most the cap, and one worker wake.
+            let interval = (t.pri + 5) * MS;
+            if out.new.is_some_and(|new| new - main <= interval) {
+                row[2] += 1;
+                row[3] = row[3].max((out.new.unwrap() - main) / MS);
+                return;
+            }
+            assert!(
+                out.pri_after_main.is_some_and(|rx| rx <= main + interval),
+                "{name}: lost or late without an answer of slot 0 {t:?} {net:?} phase {phase}: {:?}",
+                (main / MS, out.new.map(|n| n / MS))
+            );
+            row[if out.new.is_some() { 4 } else { 1 }] += 1;
+        });
+        let mut total = [0u64; 4];
+        for (name, [by_main, lost, late, worst, later]) in &rows {
+            eprintln!("30 % backup loss, {name}: main {by_main}, lost {lost}, late {late} (at most {worst} ms), taken only after slot 0 answered {later}");
+            total = [total[0] + by_main, total[1] + lost, total[2] + late, total[3] + later];
+        }
+        eprintln!("30 % backup loss: main {}, lost {}, late {}, later episode {}", total[0], total[1], total[2], total[3]);
+        // A permanent cut is never lost.
+        assert_eq!((rows["cut"][1], rows["cut both ways"][1]), (0, 0));
+    }
+
+    /// Slot-1 replies still on their way when the headend's egress drops, over long backup paths:
+    /// no probe of slot 1 is known lost when `main`'s condition holds.
+    #[test]
+    fn sim_replies_in_flight_are_judged_as_by_main() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            // Forward delays further apart than the primary timeout, or nothing is in flight long
+            // enough to qualify.
+            let nets = if t.pri == LAB_TIMERS.pri { [NETS[5], Net::plain(10, 300, 10)] } else { [NETS[4], NETS[5]] };
+            for net in nets {
+                let mut by_main = 0;
+                for phase in 0..100 {
+                    let a = WARM_UP + phase;
+                    let out = simulate(t, net, &[Fault::HeadendEgress(a, a + t.pri + 200)], a + 1_800, 0, 0);
+                    by_main += u32::from(out.main.is_some());
+                    assert_eq!(out.new, out.main, "{t:?} {net:?} phase {phase}");
+                }
+                assert!(by_main > 0, "{t:?} {net:?}: the case shows nothing");
+            }
+        }
+    }
+
+    /// A stopped peer: what is judged is what was in flight, and no probe of slot 1 is lost first.
+    #[test]
+    fn sim_a_stopped_peer_is_judged_as_by_main() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in NETS {
+                for phase in 0..100 {
+                    let a = WARM_UP + phase;
+                    let out = simulate(t, net, &[Fault::PeerStop(a)], a + 2_500, 0, 0);
+                    assert_eq!(out.new, out.main, "{t:?} {net:?} phase {phase}");
+                }
+            }
+        }
+    }
+
+    /// Runs `fault` over every silence-end phase and returns `(runs main failed over in, the most
+    /// resumptions one run counted)`; the rule must not fail over in any.
+    fn no_verdict(t: Timers, net: Net, fault: impl Fn(u64) -> Fault, end_ms: u64) -> (u32, u64) {
+        (0..20).fold((0, 0), |(by_main, most), phase| {
+            let out = simulate(t, net, &[fault(phase)], end_ms + phase, 0, 0);
+            assert_eq!(out.new, None, "phase {phase} {net:?} {:?}", fault(phase));
+            if out.main.is_some() {
+                assert!(out.sm.primary_resumed_count >= 1, "phase {phase}: main failed over, not counted");
+            }
+            (by_main + u32::from(out.main.is_some()), most.max(out.sm.primary_resumed_count))
+        })
+    }
+
+    #[test]
+    fn sim_a_shared_blip_is_no_verdict_and_counts_once() {
+        let kinds: [fn(u64, u64) -> Fault; 3] = [Fault::PeerIngress, Fault::HeadendIngress, Fault::PeerEgress];
+        for len in [100, 200, 360] {
+            for kind in kinds {
+                let (by_main, most) =
+                    no_verdict(DEFAULT_TIMERS, NETS[2], |p| kind(WARM_UP + p, WARM_UP + p + len), 1_800);
+                assert!(by_main > 0, "{len} ms: main never failed over, the case shows nothing");
+                assert_eq!(most, 1, "{len} ms");
+            }
+        }
+    }
+
+    /// Slot 1's first copy normally beats the legacy one, which slot 0's reply takes.
+    #[test]
+    fn sim_a_slower_legacy_return_is_waited_for() {
+        let net = Net { fwd: [10, 60], ret: [Some(50), None, Some(10)] };
+        for kind in [Fault::PeerIngress, Fault::HeadendIngress] {
+            let (by_main, _) = no_verdict(DEFAULT_TIMERS, net, |p| kind(WARM_UP + p, WARM_UP + p + 200), 1_800);
+            assert!(by_main > 0);
+        }
+    }
+
+    /// The legacy copy 90 ms behind the first one, over an 80 ms primary timeout: the cap ends the
+    /// wait before slot 0's reply can be there, although it comes within `lag_ref + I` of slot 1's.
+    #[test]
+    fn sim_a_legacy_return_slower_than_the_primary_timeout_is_waited_for() {
+        let net = Net { fwd: [10, 10], ret: [Some(100), None, Some(10)] };
+        no_verdict(DEFAULT_TIMERS, net, |p| Fault::PeerIngress(WARM_UP + p, WARM_UP + p + 200), 1_800);
+    }
+
+    // The send ring, the gap reply, the settle time and their resets.
+
+    /// Slot 1 armed (probes 1..=3, replies at 910..930 ms), then slot 0 with round trips of
+    /// `rtt0_ms`, its last reply received at 1010 ms.
+    fn quiet_primary(rtt0_ms: u64) -> SbfdSessionState {
+        let mut sm = session();
+        sent(&mut sm, 1..=3);
+        feed(&mut sm, 1, 1..=3, 910);
+        for (seq, rx) in [(1, 970), (2, 990), (3, 1010)] {
+            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, ((rx - rtt0_ms) * MS) as i64), rx * MS));
+        }
+        sm
+    }
+
+    fn sent(sm: &mut SbfdSessionState, seqs: std::ops::RangeInclusive<u64>) {
+        for seq in seqs {
+            sm.note_backup_sent(seq);
+        }
+    }
+
+    /// One copy on `leg` of the reply to slot 1's probe `seq`, sent at `tx_ms`.
+    fn bk_reply(sm: &mut SbfdSessionState, seq: u64, leg: u8, tx_ms: u64, rx_ms: u64) -> bool {
+        let mut pkt = mk_reply(2, 1, 1, seq, (tx_ms * MS) as i64);
+        pkt.return_leg = leg;
+        sm.on_reply(&pkt, rx_ms * MS)
+    }
+
+    /// The verdict at the default 80 ms primary and 300 ms backup timeouts.
+    fn judge(sm: &mut SbfdSessionState, at_ms: u64) -> Option<bool> {
+        sm.eval_failover_window(at_ms * MS, 80 * MS, 300 * MS)
+    }
+
+    fn gap_ms(sm: &SbfdSessionState) -> Option<(u64, u64)> {
+        sm.gap.map(|(rx, tx)| (rx / MS, tx / MS))
+    }
+
+    #[test]
+    fn sbfd_gap_reply_is_one_whose_predecessor_was_not_answered() {
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=4);
+        assert!(bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1040, 1050));
+        assert_eq!(gap_ms(&sm), None);
+        // Probe 5 goes unanswered.
+        sent(&mut sm, 5..=6);
+        assert!(bk_reply(&mut sm, 6, SBFD_LEG_LEGACY, 1060, 1070));
+        assert_eq!(gap_ms(&sm), Some((1070, 1060)));
+        // Later ones do not move it.
+        sent(&mut sm, 7..=8);
+        assert!(bk_reply(&mut sm, 8, SBFD_LEG_LEGACY, 1100, 1110));
+        assert_eq!(gap_ms(&sm), Some((1070, 1060)));
+        // Probes sent with gaps in their numbers: the predecessor is the one recorded before.
+        let mut sm = quiet_primary(10);
+        sm.note_backup_sent(8);
+        assert!(bk_reply(&mut sm, 8, SBFD_LEG_LEGACY, 1040, 1050));
+        assert_eq!(gap_ms(&sm), None);
+        // Nothing recorded before this probe: not known, so not a gap.
+        let mut sm = session();
+        sm.note_backup_sent(7);
+        assert!(bk_reply(&mut sm, 7, SBFD_LEG_LEGACY, 1040, 1050));
+        assert_eq!(gap_ms(&sm), None);
+    }
+
+    #[test]
+    fn sbfd_gap_reply_needs_a_newly_accepted_reply_from_after_slot0s() {
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=5);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_BACKUP, 1040, 1050));
+        assert_eq!(gap_ms(&sm), Some((1050, 1040)));
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 4, 1090 * MS as i64), 1100 * MS));
+        assert_eq!(gap_ms(&sm), None);
+        // A second copy, and the reply overtaken by it.
+        assert!(!bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1040, 1110));
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1020, 1110));
+        assert_eq!(gap_ms(&sm), None);
+        // One that came before slot 0's last reply and was drained after it.
+        sent(&mut sm, 6..=7);
+        assert!(bk_reply(&mut sm, 7, SBFD_LEG_LEGACY, 1080, 1095));
+        assert_eq!(gap_ms(&sm), None);
+    }
+
+    #[test]
+    fn sbfd_gap_reply_is_dropped_by_slot0_path_changes_and_stalls() {
+        let held = || {
+            let mut sm = quiet_primary(10);
+            sent(&mut sm, 4..=5);
+            assert!(bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1090, 1100));
+            assert_eq!(judge(&mut sm, 1100), None);
+            assert!(sm.gap.is_some() && sm.settle_pending && sm.verdict_held);
+            sm
+        };
+        // A rejected slot-0 reply is no answer.
+        let mut sm = held();
+        assert!(!sm.on_reply(&mk_reply(2, 1, 0, 3, 1000 * MS as i64), 1105 * MS));
+        assert!(sm.gap.is_some());
+        sm.on_primary_path_changed_at(1110 * MS, 100);
+        assert!(sm.gap.is_none() && !sm.settle_pending && !sm.verdict_held);
+        assert_eq!(sm.pri.rtt_ref_ns(), 0);
+        let mut sm = held();
+        let lags = sm.lags_ns;
+        sm.on_backup_path_changed_at(1110 * MS, 100);
+        assert!(sm.gap.is_none() && !sm.settle_pending);
+        assert_eq!(sm.lags_ns, lags, "they describe the peer's return legs");
+        // The probes of the old path are no predecessors on the new one.
+        sent(&mut sm, 101..=101);
+        assert!(bk_reply(&mut sm, 101, SBFD_LEG_LEGACY, 1120, 1130));
+        assert_eq!(gap_ms(&sm), None);
+        sent(&mut sm, 102..=103);
+        assert!(bk_reply(&mut sm, 103, SBFD_LEG_LEGACY, 1160, 1170));
+        assert_eq!(gap_ms(&sm), Some((1170, 1160)));
+        // After a stall the verdict is open again, with no settle time to wait for.
+        let mut sm = held();
+        sm.on_stall(1110 * MS);
+        assert_eq!(gap_ms(&sm), None);
+        assert_eq!(judge(&mut sm, 1110), Some(false));
+        // A verdict the gate holds keeps it.
+        let mut sm = held();
+        assert_eq!(judge(&mut sm, 1130), Some(false));
+        sm.hold_verdict(1130 * MS);
+        assert_eq!(gap_ms(&sm), Some((1100, 1090)));
+        assert_eq!(judge(&mut sm, 1210), Some(false));
+    }
+
+    /// Probe 4's reply is overtaken by probe 5's and arrives 2 ms later: slot 1 lost nothing, so
+    /// the verdict is `main`'s, at 1095 and at 1097 ms.
+    #[test]
+    fn sbfd_a_reordered_slot1_reply_does_not_delay_the_verdict() {
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=5);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1060, 1095));
+        let at_1095 = judge(&mut sm.clone(), 1095);
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1040, 1097));
+        assert_eq!((at_1095, judge(&mut sm, 1097)), (Some(false), Some(false)));
+    }
+
+    /// The reply that showed the gap overtook the one to the probe before it: once that one is
+    /// here, no probe was lost and there is nothing left to wait for. The record stays used up: a
+    /// later loss starts no new wait, which could only lose what the first one delayed.
+    #[test]
+    fn sbfd_gap_reply_holds_nothing_once_its_predecessor_is_answered_after_all() {
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=5);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1060, 1095));
+        judge(&mut sm, 1095);
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1040, 1097));
+        sent(&mut sm, 6..=7);
+        assert!(bk_reply(&mut sm, 7, SBFD_LEG_LEGACY, 1090, 1098));
+        assert_eq!(judge(&mut sm, 1098), Some(false));
+        // The reply to an older probe than the predecessor changes nothing.
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=6);
+        assert!(bk_reply(&mut sm, 6, SBFD_LEG_LEGACY, 1060, 1095));
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1020, 1097));
+        assert_eq!(judge(&mut sm, 1097), None);
+    }
+
+    /// The verdict was given when `main` gave it (1095 ms) and refused. A backup probe lost later
+    /// must neither hold the retries back nor carry them past `main`'s window of 1095..1395 ms.
+    #[test]
+    fn sbfd_a_gap_after_the_verdict_neither_delays_nor_extends_the_retries() {
+        let mut sm = quiet_primary(10);
+        for (seq, rx) in (4..=21).zip((1035..).step_by(20)) {
+            sent(&mut sm, seq..=seq);
+            assert!(bk_reply(&mut sm, seq, SBFD_LEG_LEGACY, rx - 10, rx));
+            assert_eq!(judge(&mut sm, rx), (rx >= 1095).then_some(false), "at {rx} ms");
+        }
+        // Probe 22 is lost.
+        let mut held = sm.clone();
+        sent(&mut held, 22..=23);
+        assert!(bk_reply(&mut held, 23, SBFD_LEG_LEGACY, 1384, 1394));
+        assert_eq!(judge(&mut held, 1394), Some(false), "inside the window");
+        sent(&mut sm, 22..=23);
+        assert!(bk_reply(&mut sm, 23, SBFD_LEG_LEGACY, 1385, 1395));
+        for (seq, at) in [(24, 1425), (25, 1500), (26, 1700)] {
+            sent(&mut sm, seq..=seq);
+            assert!(bk_reply(&mut sm, seq, SBFD_LEG_LEGACY, at - 10, at));
+            assert_eq!(judge(&mut sm, at), None, "at {at} ms");
+        }
+    }
+
+    /// A stall drops the gap while the first verdict is still pending, after `main`'s window: it is
+    /// still given, and with the restarted window can be retried.
+    #[test]
+    fn sbfd_a_stall_does_not_drop_a_pending_verdict() {
+        let (mut sm, _) = gap_at_the_window_edge();
+        sm.on_stall(1395 * MS);
+        assert_eq!(judge(&mut sm, 1395), Some(false));
+        assert_eq!(judge(&mut sm, 1600), Some(false));
+    }
+
+    #[test]
+    fn sbfd_send_ring_holds_the_last_64_probes() {
+        let mut sm = session();
+        sent(&mut sm, 1..=70);
+        // 7 is the oldest one kept: its predecessor is forgotten.
+        let mut oldest = sm.clone();
+        assert!(bk_reply(&mut oldest, 7, SBFD_LEG_LEGACY, 1040, 1050));
+        assert_eq!(gap_ms(&oldest), None);
+        assert!(bk_reply(&mut sm, 8, SBFD_LEG_LEGACY, 1040, 1050));
+        assert_eq!(gap_ms(&sm), Some((1050, 1040)));
+    }
+
+    #[test]
+    fn sbfd_verdict_waits_for_the_settle_time_after_a_gap_reply() {
+        let gap = |sm: &mut SbfdSessionState| {
+            sent(sm, 4..=5);
+            assert!(bk_reply(sm, 5, SBFD_LEG_LEGACY, 1040, 1100));
+        };
+        // Legacy copy first, so no lag: the arrival and 1.5 ticks.
+        let mut sm = quiet_primary(10);
+        gap(&mut sm);
+        assert_eq!(judge(&mut sm, 1129), None);
+        assert_eq!(judge(&mut sm, 1130), Some(false));
+        // Slot 0's own round trip from that probe, when it is the longer of the two.
+        let mut sm = quiet_primary(80);
+        gap(&mut sm);
+        assert_eq!(judge(&mut sm, 1149), None);
+        assert_eq!(judge(&mut sm, 1150), Some(false));
+        // Never past the primary timeout after the gap reply.
+        let mut sm = quiet_primary(200);
+        gap(&mut sm);
+        assert_eq!(judge(&mut sm, 1179), None);
+        assert_eq!(judge(&mut sm, 1180), Some(false));
+        // Without one there is nothing to wait for.
+        let mut sm = quiet_primary(200);
+        sent(&mut sm, 4..=4);
+        assert!(bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1040, 1100));
+        assert_eq!(judge(&mut sm, 1100), Some(false));
+        // The legacy copy 40 ms behind the first one.
+        let mut sm = quiet_primary(10);
+        sm.lags_ns = [None; 8];
+        sent(&mut sm, 4..=4);
+        assert!(bk_reply(&mut sm, 4, SBFD_LEG_BACKUP, 905, 920));
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 905, 960));
+        sent(&mut sm, 5..=6);
+        assert!(bk_reply(&mut sm, 6, SBFD_LEG_BACKUP, 1040, 1100));
+        assert_eq!(judge(&mut sm, 1169), None);
+        assert_eq!(judge(&mut sm, 1170), Some(false));
+        // No lag sample yet: slot 0's round trip stands in for it.
+        let mut sm = quiet_primary(30);
+        sm.lags_ns = [None; 8];
+        sent(&mut sm, 4..=5);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_BACKUP, 1040, 1100));
+        assert_eq!(judge(&mut sm, 1159), None);
+        assert_eq!(judge(&mut sm, 1160), Some(false));
+    }
+
+    /// An isolated slot-1 loss just before a silence of both slots is the gap reply of the episode,
+    /// and its settle time is over before the silence ends: the reply that ends the silence is judged
+    /// although a probe went unanswered before it and slot 0 answers 5 ms later.
+    #[test]
+    fn sbfd_no_verdict_when_a_lost_slot1_probe_precedes_a_shared_silence() {
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=5);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1015, 1025));
+        assert_eq!(judge(&mut sm, 1091), None);
+        sent(&mut sm, 6..=20);
+        assert!(bk_reply(&mut sm, 20, SBFD_LEG_LEGACY, 1315, 1325));
+        assert_eq!(judge(&mut sm, 1325), None);
+    }
+
+    #[test]
+    fn sbfd_settle_references_are_the_largest_of_the_last_eight_samples() {
+        let mut sm = quiet_primary(10);
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 4, 1_000 * MS as i64), 1400 * MS));
+        for i in 0..7 {
+            feed(&mut sm, 0, 5 + i..=5 + i, 1500 + i * 20);
+        }
+        assert_eq!(sm.pri.rtt_ref_ns(), 400 * MS);
+        feed(&mut sm, 0, 12..=12, 1700);
+        assert_eq!(sm.pri.rtt_ref_ns(), 5 * MS);
+        // Lags: the legacy copy first counts as 0, else the distance to the legacy duplicate.
+        let mut sm = session();
+        assert!(bk_reply(&mut sm, 1, SBFD_LEG_PRIMARY, 100, 110));
+        assert!(!bk_reply(&mut sm, 1, SBFD_LEG_BACKUP, 100, 120));
+        assert_eq!(sm.lags_ns, [None; 8]);
+        assert!(!bk_reply(&mut sm, 1, SBFD_LEG_LEGACY, 100, 150));
+        assert_eq!(sm.lags_ns[0], Some(40 * MS));
+        assert!(bk_reply(&mut sm, 2, SBFD_LEG_LEGACY, 200, 210));
+        assert!(!bk_reply(&mut sm, 2, SBFD_LEG_PRIMARY, 200, 260));
+        assert_eq!(sm.lags_ns[1], Some(0));
+        // A first copy is still remembered after later ones.
+        assert!(bk_reply(&mut sm, 3, SBFD_LEG_BACKUP, 300, 310));
+        assert!(bk_reply(&mut sm, 4, SBFD_LEG_BACKUP, 320, 330));
+        assert!(!bk_reply(&mut sm, 3, SBFD_LEG_LEGACY, 300, 390));
+        assert!(!bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 320, 350));
+        assert_eq!(sm.lags_ns[2..4], [Some(80 * MS), Some(20 * MS)]);
+    }
+
+    /// Reply copies can lag by more than slot 1's probe spacing: every lag is still sampled.
+    #[test]
+    fn sbfd_a_lag_longer_than_the_probe_spacing_is_sampled() {
+        let mut sm = session();
+        assert!(bk_reply(&mut sm, 1, SBFD_LEG_LEGACY, 100, 110));
+        // Marked copy after 70 ms, legacy copy after 260 ms, probes 100 ms apart.
+        let mut copies: Vec<(u64, u64, u8, u64)> = (2..=19)
+            .flat_map(|seq| {
+                let tx = seq * 100;
+                [(tx + 70, seq, SBFD_LEG_BACKUP, tx), (tx + 260, seq, SBFD_LEG_LEGACY, tx)]
+            })
+            .collect();
+        copies.sort_unstable();
+        for (rx, seq, leg, tx) in copies {
+            bk_reply(&mut sm, seq, leg, tx, rx);
+        }
+        assert_eq!(sm.lags_ns, [Some(190 * MS); 8]);
+    }
+
+    /// Slot 1 has been silent since 930 ms and answers again, after lost probes, 21 ms before the
+    /// late-arm window of 1091..1391 ms closes.
+    fn gap_at_the_window_edge() -> (SbfdSessionState, u64) {
+        let mut sm = quiet_primary(10);
+        let mut last_eval = 0;
+        assert_eq!(sm.eval_failover_and_latch(1091 * MS, 80 * MS, 300 * MS, &mut last_eval), None);
+        sent(&mut sm, 4..=13);
+        for (seq, rx) in [(11, 1370), (12, 1380), (13, 1390)] {
+            assert!(bk_reply(&mut sm, seq, SBFD_LEG_LEGACY, rx - 10, rx));
+        }
+        assert_eq!(sm.eval_failover_and_latch(1390 * MS, 80 * MS, 300 * MS, &mut last_eval), None);
+        (sm, last_eval)
+    }
+
+    #[test]
+    fn sbfd_pending_verdict_outlasts_the_late_arm_window() {
+        let (mut sm, mut last_eval) = gap_at_the_window_edge();
+        // Not latched, and the worker keeps its 5 ms wake past the window's end.
+        assert!(sm.in_late_arm_window(1392 * MS, 300 * MS));
+        assert_eq!(sm.next_eval_wake_ns(1392 * MS, 80 * MS, 300 * MS, last_eval, 0, 0), Some(1397 * MS));
+        // Settle: the gap reply's arrival at 1370 ms and 1.5 ticks.
+        assert_eq!(sm.eval_failover_and_latch(1399 * MS, 80 * MS, 300 * MS, &mut last_eval), None);
+        assert_eq!(sm.eval_failover_and_latch(1400 * MS, 80 * MS, 300 * MS, &mut last_eval), Some(false));
+        assert!(!sm.late_reopen_used, "it did not take the re-open to get there");
+        // One that cannot be acted on is offered again, as inside `main`'s window, for one window.
+        assert_eq!(judge(&mut sm, 1600), Some(false));
+        sent(&mut sm, 14..=14);
+        assert!(bk_reply(&mut sm, 14, SBFD_LEG_LEGACY, 1590, 1600));
+        assert_eq!(judge(&mut sm, 1700), Some(false));
+        assert_eq!(judge(&mut sm, 1701), None);
+        assert!(!sm.in_late_arm_window(1701 * MS, 300 * MS));
+    }
+
+    #[test]
+    fn sbfd_pending_verdict_ends_with_a_slot1_that_stops_being_alive() {
+        let (mut sm, mut last_eval) = gap_at_the_window_edge();
+        // 1390 + 300: slot 1 is down, so the window and the latch apply as before.
+        assert_eq!(sm.eval_failover_and_latch(1691 * MS, 80 * MS, 300 * MS, &mut last_eval), None);
+        assert!(!sm.in_late_arm_window(1691 * MS, 300 * MS));
+        assert_eq!(sm.next_eval_wake_ns(1691 * MS, 80 * MS, 300 * MS, last_eval, 0, 0), None);
+    }
+
+    #[test]
+    fn sbfd_primary_resumption_is_counted_once_per_episode() {
+        // The verdict was held back, over several evaluations and replies.
+        let mut sm = quiet_primary(10);
+        sent(&mut sm, 4..=7);
+        assert!(bk_reply(&mut sm, 5, SBFD_LEG_LEGACY, 1090, 1100));
+        assert_eq!(judge(&mut sm, 1100), None);
+        assert_eq!(judge(&mut sm, 1110), None);
+        for seq in 4..=6 {
+            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, ((1100 + seq) * MS) as i64), (1110 + seq) * MS));
+        }
+        assert_eq!(sm.primary_resumed_count, 1);
+        // Slot 0 answering while nothing was held is not one.
+        let mut sm = quiet_primary(10);
+        assert_eq!(judge(&mut sm, 1080), None);
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 4, 1090 * MS as i64), 1100 * MS));
+        assert_eq!(sm.primary_resumed_count, 0);
+        // Nor is a failover taken.
+        let mut sm = quiet_primary(10);
+        sm.pri_hops = hops(&[1, 2]);
+        sent(&mut sm, 4..=4);
+        assert!(bk_reply(&mut sm, 4, SBFD_LEG_LEGACY, 1090, 1100));
+        assert_eq!(judge(&mut sm, 1100), Some(false));
+        sm.mark_failed_over();
+        assert!(sm.on_reply(&mk_reply(2, 1, 0, 4, 1190 * MS as i64), 1200 * MS));
+        assert_eq!(sm.primary_resumed_count, 0);
     }
 }

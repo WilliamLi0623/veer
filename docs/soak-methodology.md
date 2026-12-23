@@ -30,7 +30,7 @@ Collect four independent signal layers throughout the soak window:
    - `te_process_rss_bytes`, `te_start_time_seconds`, `te_heartbeat_unix_ms`
    - `te_sec_tick_max_60s_us`, `te_reactor_max_stall_us`, `te_compute_offload_drops_total`
    - `te_policy_dataplane_in_sync`, `te_policy_runtime_switch_total`, `te_dataplane_apply_errors_total`, `te_dataplane_verify_errors_total`
-   - `te_cycle_inconsistency_total`, `te_write_blocked_total`, `te_sbfd_both_slots_dead_total`
+   - `te_cycle_inconsistency_total`, `te_write_blocked_total`, `te_sbfd_both_slots_dead_total`, `te_sbfd_primary_resumed_total`
    - `te_lsa_originations_total`, `te_lsa_origination_suppressed_total`, `te_flood_db_entries`, `te_flood_db_evictions_total`, `te_flood_db_rejects_total`, `te_flood_relay_frames_total`, `te_control_tx_bytes_total`
 2. **Systemd cgroup accounting**:
    - `MemoryCurrent`, `MemoryPeak`, `NRestarts`, and `/sys/fs/cgroup/system.slice/veerd.service/memory.events` (`oom`, `oom_kill`, `high`)
