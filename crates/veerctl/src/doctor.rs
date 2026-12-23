@@ -2555,8 +2555,11 @@ fn check_wg_pq_psk(
     if cfg.identity.mode == veer_common::IdentityMode::Off {
         fails.push("identity.mode is off (required for veer-pqk/1 authentication)".to_string());
     }
-    if !cfg.wg_write_enabled {
-        fails.push("wg_write_enabled is false (required for kernel PSK installation)".to_string());
+    if !cfg.wg_psk_writes() {
+        fails.push(
+            "wg_psk_write_enabled (default: wg_write_enabled) is false (required for kernel PSK installation)"
+                .to_string(),
+        );
     }
     if cfg.wg_pq_port < 1024
         || cfg.wg_pq_port == cfg.probe.probe_port
@@ -2697,7 +2700,7 @@ fn check_wg_pq_psk(
             status: CheckStatus::Fail,
             detail: fails.join("; "),
             remediation: Some(
-                "Enable identity.mode != off, wg_write_enabled = true, set a non-colliding wg_pq_port >= 1024, and configure wg_public_key on PQ transports (see docs/pq-wireguard.md)"
+                "Enable identity.mode != off, wg_psk_write_enabled = true (or the wg_write_enabled umbrella), set a non-colliding wg_pq_port >= 1024, and configure wg_public_key on PQ transports (see docs/pq-wireguard.md)"
                     .to_string(),
             ),
         }
@@ -3776,6 +3779,17 @@ capacity_mbps = 100.0
         let chk = check_wg_pq_psk(None, Some(&pq_cfg));
         assert_eq!(chk.id, "wg_pq_psk");
         assert!(matches!(chk.status, CheckStatus::Pass | CheckStatus::Warn | CheckStatus::Fail));
+
+        let mut split = pq_cfg.clone();
+        split.wg_write_enabled = false;
+        split.wg_psk_write_enabled = Some(true);
+        split.validate().unwrap();
+        assert!(!check_wg_pq_psk(None, Some(&split)).detail.contains("kernel PSK installation"));
+        split.wg_write_enabled = true;
+        split.wg_psk_write_enabled = Some(false);
+        let chk = check_wg_pq_psk(None, Some(&split));
+        assert_eq!(chk.status, CheckStatus::Fail);
+        assert!(chk.detail.contains("wg_psk_write_enabled"), "{}", chk.detail);
     }
 
     #[test]

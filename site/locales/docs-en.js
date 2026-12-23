@@ -112,8 +112,9 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.log": "Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).",
   "cfg.a.write": "Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.",
   "cfg.a.wint": "Minimum monotonic interval between committed bounded-write tunes.",
-  "cfg.a.identity": "Optional Ed25519/X25519 node identity and signed registry (<code>off</code>, <code>observe</code>, or <code>enforce</code>) with negotiated <code>veer/v3</code> epoch upgrade (<code>veerctl mesh keygen</code>).",
+  "cfg.a.identity": "Optional Ed25519/X25519 node identity and signed registry (<code>off</code>, <code>observe</code>, or <code>enforce</code>) with negotiated <code>veer/v3</code> epoch upgrade (<code>veerctl mesh keygen</code>). Adjacency <code>uA</code> slots and the 60&nbsp;s withdrawal hold persist across restarts in <code>&lt;registry_state_path&gt;.ua</code> when <code>mode</code> is not <code>off</code>.",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> controls: <code>usid_max_containers</code> defaults to <code>2</code> (2-container 11-hop uSID once Stage 0 passes and all mesh nodes advertise bit 5; set <code>1</code> to pin 5-hop), <code>pic_nexthops</code> to probe shared PIC seg6 nexthops, <code>ua_alloc = \"local-index\"</code> on Flex-Algos to scale participant NodeId to <code>0xCFFF</code>, plus <code>metric_refresh_s</code> (<code>30</code>) and <code>structure_refresh_s</code> (<code>300</code>).",
+  "cfg.a.wg": "WireGuard kernel write gates. <code>wg_write_enabled</code> is the umbrella; the optional <code>wg_endpoint_write_enabled</code> (NAT traversal endpoints) and <code>wg_psk_write_enabled</code> (<code>veer-pqk/1</code> PSKs) inherit it when unset and override it when set. <code>observe</code>/<code>simulate</code> block both. <code>v0.7.0</code> rejects a config that sets either per-kind key.",
 
   "cfg.p.id": "Unique node identifier and human-readable label.",
   "cfg.p.netns": "Isolated Linux network namespace used for probing and routing.",

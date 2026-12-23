@@ -47,6 +47,35 @@ pub(crate) const PQK_LADDER_MIN_ZERO_NS: u64 = 150_000_000_000;
 pub(crate) const PQK_LADDER_MAX_ZERO_NS: u64 = 165_000_000_000;
 /// Maximum `GET_DEVICE` polls per second for PQ round-robin (plan Section 4.3).
 pub(crate) const PQK_MAX_POLLS_PER_SEC: usize = 16;
+/// New M1s (one ML-KEM-768 keygen each) per 1 s tick, so a burst does not stall the reactor.
+const PQK_MAX_KEYGEN_PER_TICK: usize = 8;
+/// A backlog of every initiating transport must start within this many ticks.
+const PQK_MAX_BACKLOG_TICKS: usize = 32;
+/// Peer transports from which a process's first rotations are also jittered.
+const PQK_JITTER_MIN_PEERS: usize = 32;
+const PQK_START_JITTER_NS: u64 = 4_000_000_000;
+// The most deferred start still leaves a full M1 timeout before the commit deadline.
+const _: () = assert!(
+    PQK_START_JITTER_NS + PQK_MAX_BACKLOG_TICKS as u64 * 1_000_000_000 + PQK_M1_TIMEOUT_NS
+        < PQK_COMMIT_DEADLINE_NS
+);
+
+/// Exceeds `PQK_MAX_KEYGEN_PER_TICK` only above 256 initiating transports, where a fixed cap
+/// would let the queue outlast the commit deadline.
+fn keygen_cap(initiating: usize) -> usize {
+    initiating
+        .div_ceil(PQK_MAX_BACKLOG_TICKS)
+        .max(PQK_MAX_KEYGEN_PER_TICK)
+}
+
+/// SplitMix64 finalizer over the transport identity. Spreads load only, not security sensitive.
+fn start_jitter_ns(my_id: NodeId, peer_id: NodeId, tx_id: u8) -> u64 {
+    let mut z = (u64::from(my_id.get()) << 32 | u64::from(peer_id.get()) << 8 | u64::from(tx_id))
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) % PQK_START_JITTER_NS
+}
 
 /// Trait abstracting WireGuard Generic Netlink operations for deterministic simulation testing.
 pub(crate) trait WgPskOps {
@@ -360,6 +389,8 @@ struct PqkPeerState {
     ladder_rung_level: u8,
     /// True when a new rotation should start on the next tick (triggered by `tv_sec` change or drain).
     pending_rotation: bool,
+    /// Earliest first M1 of this process, set when a rotation is first ready to start.
+    rot_not_before_ns: Option<u64>,
     min_phase: MinPhase,
     max_held: Option<Box<MaxHeldPending>>,
     m1_limiter: M1RateLimiter,
@@ -488,7 +519,7 @@ impl PqkRuntime {
         let mut peers = BTreeMap::new();
         let mut ip_to_peer = BTreeMap::new();
         let mut uniq_ifaces = BTreeSet::new();
-        let enabled = cfg.wg_pq_psk_enabled && cfg.wg_write_enabled && allow_writes;
+        let enabled = cfg.wg_pq_psk_enabled && cfg.wg_psk_writes() && allow_writes;
 
         if cfg.wg_pq_psk_enabled {
             for adj in &cfg.probe.adjacencies {
@@ -546,6 +577,7 @@ impl PqkRuntime {
                             has_rotated_once: false,
                             ladder_rung_level: 0,
                             pending_rotation: cfg.wg_pq_drain,
+                            rot_not_before_ns: None,
                             min_phase: MinPhase::Idle,
                             max_held: None,
                             m1_limiter: M1RateLimiter::default(),
@@ -1537,6 +1569,11 @@ impl PqkRuntime {
         self.reassembler.expire(now_ns);
         let mut out = Vec::new();
         let keys: Vec<(NodeId, u8)> = self.peers.keys().copied().collect();
+        let my_id = self.my_id;
+        let jitter_starts = keys.len() >= PQK_JITTER_MIN_PEERS;
+        // A deferred peer stays `pending_rotation` and `Idle`; a started one leaves the queue.
+        let mut keygen_budget =
+            keygen_cap(self.peers.values().filter(|p| p.role == PqkRole::Min).count());
 
         for key in keys {
             let is_active_in_reg = matches!(registry.lookup(key.0), RegistryLookup::Active(_));
@@ -1695,7 +1732,15 @@ impl PqkRuntime {
                             && st.mode != PqkPeerMode::ExternalWriterHalted
                             && st.mode != PqkPeerMode::Drained
                         {
-                            need_start_m1 = true;
+                            let due = *st.rot_not_before_ns.get_or_insert_with(|| {
+                                let jitter = if jitter_starts {
+                                    start_jitter_ns(my_id, st.peer_id, st.tx_id)
+                                } else {
+                                    0
+                                };
+                                now_ns.saturating_add(jitter)
+                            });
+                            need_start_m1 = now_ns >= due;
                         }
                     }
                 }
@@ -1859,7 +1904,9 @@ impl PqkRuntime {
                 if stepped {
                     self.bump_pair_mac_sync();
                 }
-            } else if need_start_m1 {
+            } else if need_start_m1 && keygen_budget > 0 {
+                // Counts attempts, so a failing CSPRNG cannot exceed the cap either.
+                keygen_budget -= 1;
                 if let Some(frags) = self.start_m1(key, now_ns, my_identity) {
                     out.extend(frags);
                 }
@@ -2794,6 +2841,253 @@ wg_public_key = "{peer_pk_hex}"
         let _ = sim.step_tick(131 * PQK_S);
         assert_eq!(sim.rt1.metrics().peers_degraded_zero, 0);
         sim.assert_no_external_writer();
+    }
+
+    fn gate_cfg() -> AgentConfig {
+        AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-pq"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+[[probe.adjacencies]]
+peer_id = 2
+peer_name = "n2"
+iface = "wg-p"
+local_addr = "10.98.0.1"
+remote_addr = "10.98.0.2"
+configured_mtu = 1420
+capacity_mbps = 100.0
+wg_public_key = "6161616161616161616161616161616161616161616161616161616161616161"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn psk_gate_off_disables_runtime() {
+        let mut cfg = gate_cfg();
+        cfg.wg_pq_psk_enabled = true;
+        cfg.wg_write_enabled = true;
+        cfg.wg_psk_write_enabled = Some(false);
+        assert!(!PqkRuntime::new(&cfg, 1, true).is_enabled());
+    }
+
+    #[test]
+    fn psk_gate_alone_enables_runtime_without_endpoint_gate() {
+        let mut cfg = gate_cfg();
+        cfg.wg_pq_psk_enabled = true;
+        cfg.wg_psk_write_enabled = Some(true);
+        assert!(PqkRuntime::new(&cfg, 1, true).is_enabled());
+        assert!(!PqkRuntime::new(&cfg, 1, false).is_enabled());
+    }
+
+    /// Node 1 (always `min`) with `n` peers sharing one WireGuard interface.
+    struct Hub {
+        rt: PqkRuntime,
+        id: NodeIdentity,
+        vr: VerifiedRegistry,
+        dev: BTreeMap<String, WgDeviceInfo>,
+        wg: MockWgOps,
+    }
+
+    fn mk_hub(n: u16, drain: bool) -> Hub {
+        let admin_seed = [0xAA; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let seed = |i: u16| {
+            let mut s = [0x33; 32];
+            s[..2].copy_from_slice(&i.to_be_bytes());
+            s
+        };
+        let id = NodeIdentity::from_seed(seed(1)).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: (1..=n + 1)
+                .map(|i| RegistryNodeRecord {
+                    node_id: i,
+                    ed25519_pk: encode_hex(&NodeIdentity::from_seed(seed(i)).unwrap().ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                })
+                .collect(),
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let n1 = NodeId::new(1).unwrap();
+        let vr = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), n1, &id).unwrap();
+
+        let mut toml = format!(
+            r#"
+wg_write_enabled = true
+wg_pq_psk_enabled = true
+[identity]
+mode = "enforce"
+mesh_admin_pk = "{}"
+node_key_path = "/tmp/k"
+registry_path = "/tmp/r"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab-pq"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+            encode_hex(&admin.ed25519_pk())
+        );
+        toml = format!("wg_pq_drain = {drain}\n{toml}");
+        let mut dev = WgDeviceInfo {
+            ifindex: 10,
+            ifname: "wg-p".into(),
+            public_key: Some([0x61; 32]),
+            listen_port: 51900,
+            peers: BTreeMap::new(),
+        };
+        for i in 2..=n + 1 {
+            let mut pk = [0x62; 32];
+            pk[..2].copy_from_slice(&i.to_be_bytes());
+            toml.push_str(&format!(
+                "[[probe.adjacencies]]\npeer_id = {i}\npeer_name = \"n{i}\"\niface = \"wg-p\"\n\
+                 local_addr = \"10.98.0.1\"\nremote_addr = \"10.98.{}.{}\"\nconfigured_mtu = 1420\n\
+                 capacity_mbps = 100.0\nwg_public_key = \"{}\"\n",
+                1 + i / 256,
+                i % 256,
+                encode_hex(&pk)
+            ));
+            dev.peers.insert(
+                pk,
+                veer_dataplane::WgPeerInfo {
+                    public_key: pk,
+                    endpoint: None,
+                    last_handshake_age_s: None,
+                    last_handshake_unix_s: None,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    persistent_keepalive_s: 0,
+                    allowed_ips: Vec::new(),
+                },
+            );
+        }
+        let cfg = AgentConfig::from_toml_str(&toml).unwrap();
+        let mut rt = PqkRuntime::new(&cfg, 100, true);
+        rt.test_rng_seed = Some(0x1111_2222_3333_4444);
+        Hub {
+            rt,
+            id,
+            vr,
+            dev: BTreeMap::from([("wg-p".to_string(), dev)]),
+            wg: MockWgOps::default(),
+        }
+    }
+
+    impl Hub {
+        fn handshake(&mut self, t_s: u64) {
+            for p in self.dev.get_mut("wg-p").unwrap().peers.values_mut() {
+                p.last_handshake_unix_s = Some(1_700_000_000 + t_s as i64);
+            }
+        }
+
+        /// Peers whose M1 was first built on this tick (retransmits keep the older `initiated_ns`).
+        fn started(&mut self, t_s: u64) -> Vec<NodeId> {
+            let now = t_s * PQK_S;
+            self.rt
+                .tick(now, &self.dev, &self.id, &self.vr, &mut self.wg);
+            self.rt
+                .peers
+                .values()
+                .filter(|p| matches!(&p.min_phase, MinPhase::AwaitingM2(i) if i.initiated_ns == now))
+                .map(|p| p.peer_id)
+                .collect()
+        }
+
+        /// Start count per tick over `ticks` 1 s ticks; asserts every peer starts exactly once.
+        fn run_round(&mut self, from_s: u64, ticks: u64) -> Vec<usize> {
+            let mut seen = BTreeSet::new();
+            let counts = (from_s..from_s + ticks)
+                .map(|t| {
+                    let s = self.started(t);
+                    for p in &s {
+                        assert!(seen.insert(*p), "peer {p} started twice in one round");
+                    }
+                    s.len()
+                })
+                .collect();
+            assert_eq!(seen.len(), self.rt.peers.len(), "every peer rotates");
+            counts
+        }
+    }
+
+    #[test]
+    fn pqk_keygen_capped_per_tick() {
+        let mut hub = mk_hub(64, false);
+        hub.handshake(100);
+        let counts = hub.run_round(100, 16);
+        assert!(counts.iter().all(|&c| c <= 8), "{counts:?}");
+    }
+
+    /// The first handshake may show up long after the first poll (host reboot).
+    #[test]
+    fn pqk_high_degree_late_first_handshake_is_jittered() {
+        let mut hub = mk_hub(32, false);
+        for t in 100..130 {
+            assert!(hub.started(t).is_empty());
+        }
+        hub.handshake(130);
+        let counts = hub.run_round(130, 10);
+        assert!(counts[0] < 8, "start not spread: {counts:?}");
+        assert!(counts[8..].iter().all(|&c| c == 0), "{counts:?}");
+        // Same node and peers, same schedule.
+        let mut again = mk_hub(32, false);
+        again.handshake(130);
+        assert_eq!(again.run_round(130, 10), counts);
+    }
+
+    #[test]
+    fn pqk_low_degree_starts_immediately() {
+        for n in [2u16, 31] {
+            let mut hub = mk_hub(n, false);
+            hub.handshake(100);
+            assert_eq!(hub.started(100).len(), usize::from(n).min(8));
+        }
+    }
+
+    #[test]
+    fn pqk_later_rekey_capped_without_jitter() {
+        let mut hub = mk_hub(32, false);
+        hub.handshake(100);
+        hub.run_round(100, 10);
+        // Past the 12 s M1 timeout of the unanswered first round.
+        for t in 110..130 {
+            assert!(hub.started(t).is_empty());
+        }
+        hub.handshake(130);
+        assert_eq!(hub.run_round(130, 4), [8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn pqk_keygen_cap_drains_any_backlog_in_time() {
+        for (initiating, cap) in [(0, 8), (256, 8), (257, 9), (1024, 32)] {
+            assert_eq!(keygen_cap(initiating), cap);
+        }
+    }
+
+    #[test]
+    fn pqk_start_jitter_is_bounded_and_per_node_peer_transport() {
+        let id = |n| NodeId::new(n).unwrap();
+        let base = start_jitter_ns(id(1), id(2), 1);
+        assert_eq!(base, start_jitter_ns(id(1), id(2), 1));
+        assert_ne!(base, start_jitter_ns(id(3), id(2), 1));
+        assert_ne!(base, start_jitter_ns(id(1), id(3), 1));
+        assert_ne!(base, start_jitter_ns(id(1), id(2), 2));
+        assert!((2..=512).all(|p| start_jitter_ns(id(1), id(p), 1) < PQK_START_JITTER_NS));
+    }
+
+    #[test]
+    fn pqk_drain_high_degree_capped() {
+        let mut hub = mk_hub(64, true);
+        let counts = hub.run_round(100, 16);
+        assert!(counts.iter().all(|&c| c <= 8), "{counts:?}");
     }
 
     /// Wave 2 PR 5 (Invariant S7): Observe/Simulate/rollback mode (`allow_writes = false`) never calls `set_peer_psk`.

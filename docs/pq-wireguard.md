@@ -44,16 +44,18 @@ Before implementing the rotator state machine, [`scripts/lab/stage0-pq.sh`](../s
 
 ### 2.2 Configuration, Doctor #17, Metrics & Operations (`PR 5`)
 
-Enable native `veer-pqk/1` on `veerd` nodes running `identity.mode = "observe"` or `"enforce"` with `wg_write_enabled = true`:
+Enable native `veer-pqk/1` on `veerd` nodes running `identity.mode = "observe"` or `"enforce"` with PSK writes granted:
 
 ```toml
-wg_write_enabled = true    # required for kernel PSK installation (allowed even with nat_role = "disabled")
+wg_psk_write_enabled = true # grants PSK writes only (allowed even with nat_role = "disabled")
 wg_pq_psk_enabled = true   # default false; opt-in per node
 wg_pq_port = 52040         # >= 1024, distinct from probe.probe_port and fast_probe_port
 wg_pq_drain = false        # set true for one final M1..M4 commit to all-zero before decommissioning
 ```
 
+- **Write gates:** `wg_endpoint_write_enabled` (NAT traversal endpoint writes) and `wg_psk_write_enabled` (PSK writes) are optional booleans; when unset each inherits `wg_write_enabled`, so `wg_write_enabled = true` keeps working and grants both (endpoint writes still require `nat_role != "disabled"`). An explicit value overrides the umbrella in either direction. Validation rejects `wg_endpoint_write_enabled = true` with `nat_role = "disabled"`, `wg_psk_write_enabled = true` without `wg_pq_psk_enabled = true`, and `wg_pq_psk_enabled = true` with PSK writes off. `wg_state_path` is required only when endpoint writes are on and `nat_role != "disabled"`. `execution_mode = "observe"`/`"simulate"` blocks both regardless of these keys. `v0.7.0` rejects a config that sets either new key, so remove them before rolling the binary back.
 - **Key schedule & authentication:** Each `WGPEER_A_LAST_HANDSHAKE_TIME` advance triggers an M1..M4 two-phase commit initiated by `min(node_id)`. Messages are fragmented to `<= 1,232 B`, verified in strict order (header -> overlay source IP -> `VerifiedRegistry` active lookup -> reassembly -> `(session_id, rot_seq)` dedup with cached M4 replay -> M1 rate limit 1/10s burst 2 -> Ed25519 / `K_confirm` -> `ML-KEM-768 + X25519`), and bound to both peers' WireGuard public keys.
+- **Keygen pacing:** `min` starts at most 8 new rotations per 1 s tick (above 256 initiating peer transports, their count / 32 rounded up). With 32 or more PQ peer transports, each one's first rotation after `veerd` starts is additionally delayed by a fixed per-(node, peer, transport) jitter of under 4 s (observed on the 1 s tick). A deferred rotation stays queued for at most about 36 s, inside the 65 s commit window. The wire format and responders are unaffected.
 - **Anti-deadlock ladder (`tv_sec_frozen_135s`):** If `tx_bytes` changed in the last 10 s (or no handshake has completed yet since boot) while `last_handshake_unix_s` stays unchanged for 135 s (monotonic time, immune to backward wall-clock steps and counter resets), `min` steps to `K_prev` at 135 s (or skips `prev` if absent and waits until 150 s) and to all-zero at 150 s; `max` steps to all-zero at 165 s. A peer operating on all-zero is reported under `te_wg_pq_psk_state{state="degraded_zero"}` and rotates back to `pq` on the next handshake change. Peers are only counted under `state="pq"` after at least one verified rotation commit.
 - **Deployment prerequisites & disclosed downgrade trade-off:**
   - Leave static `PresharedKey` **unset** in WireGuard interface configs (`wg-quick` / `systemd-networkd`) when running native `veer-pqk/1` (`veerctl doctor` check #17 warns on non-zero PSKs with no handshake).

@@ -687,7 +687,7 @@ impl WgNatRuntime {
                             let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
                             if allow_writes
                                 && cap_ready
-                                && cfg.wg_write_enabled
+                                && cfg.wg_endpoint_writes()
                                 && peer_observed.is_some()
                                 && !is_fresh
                                 && nat_type == NatClassification::ConeEim
@@ -792,7 +792,7 @@ impl WgNatRuntime {
         mono_s: u64,
     ) -> Option<(String, [u8; 32], SocketAddr)> {
         if cfg.nat_role == NatRole::Disabled
-            || !cfg.wg_write_enabled
+            || !cfg.wg_endpoint_writes()
             || pkt.dst_node != cfg.probe.node_id
         {
             return None;
@@ -1164,6 +1164,110 @@ mod tests {
         assert_eq!(ep4, Some("198.51.100.1:51900".parse().unwrap()));
         assert_eq!(c6, NatClassification::ConeEim);
         assert_eq!(ep6, Some("[2001:db8:1::1]:51901".parse().unwrap()));
+    }
+
+    fn ready_punch(cfg: &AgentConfig, peer_pk: [u8; 32]) -> (WgNatRuntime, PunchCoordPacket, [u8; 32]) {
+        let local_pk = [0x99u8; 32];
+        let peer_pkh = wg_pubkey_hash16(&peer_pk);
+        let local_pkh = wg_pubkey_hash16(&local_pk);
+        let mut rt = WgNatRuntime::new(cfg);
+        for (target, pkh, ip) in [(1, peer_pkh, "198.51.100.1"), (2, local_pkh, "198.51.100.2")] {
+            rt.accept_observe(&mk_obs(3, target, ip, 51900, pkh, 0xaa), 0);
+            rt.accept_observe(&mk_obs(4, target, ip, 51900, pkh, 0xbb), 0);
+        }
+        let punch = PunchCoordPacket {
+            origin: NodeId::new(1).unwrap(),
+            ttl: 4,
+            boot_epoch: 1,
+            seq: 1,
+            dst_node: NodeId::new(2).unwrap(),
+            initiator_ip: "198.51.100.1".parse().unwrap(),
+            initiator_port: 51900,
+            punch_id: 1,
+            window_ms: 2000,
+            initiator_pubkey_hash: peer_pkh,
+            target_pubkey_hash: local_pkh,
+        };
+        (rt, punch, local_pk)
+    }
+
+    struct CountingDev {
+        local_pk: [u8; 32],
+        peer_pk: [u8; 32],
+        set_calls: usize,
+    }
+
+    impl WgDeviceOps for CountingDev {
+        fn get_device(&mut self, ifname: &str) -> Result<WgDeviceInfo, String> {
+            let mut dev = WgDeviceInfo {
+                ifname: ifname.to_string(),
+                public_key: Some(self.local_pk),
+                ..Default::default()
+            };
+            dev.peers.insert(self.peer_pk, Default::default());
+            Ok(dev)
+        }
+        fn set_peer_endpoint(
+            &mut self,
+            _ifname: &str,
+            _pubkey: &[u8; 32],
+            _endpoint: SocketAddr,
+        ) -> Result<(), String> {
+            self.set_calls += 1;
+            Ok(())
+        }
+    }
+
+    /// Runs one outbound tick as node 1 < peer so both the netlink set and `PunchCoord` are reachable.
+    fn outbound_tick(cfg: &AgentConfig, peer_pk: [u8; 32]) -> (usize, usize) {
+        let (mut rt, _, local_pk) = ready_punch(cfg, peer_pk);
+        let mut cfg = cfg.clone();
+        cfg.probe.node_id = NodeId::new(1).unwrap();
+        cfg.probe.adjacencies[0].peer_id = NodeId::new(2).unwrap();
+        for (target, pkh, ip) in [
+            (2, wg_pubkey_hash16(&peer_pk), "198.51.100.1"),
+            (1, wg_pubkey_hash16(&local_pk), "198.51.100.2"),
+        ] {
+            rt.accept_observe(&mk_obs(3, target, ip, 51900, pkh, 0xaa), 0);
+            rt.accept_observe(&mk_obs(4, target, ip, 51900, pkh, 0xbb), 0);
+        }
+        let psk = cfg.probe.psk_bytes().unwrap();
+        let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
+        let mut dev = CountingDev { local_pk, peer_pk, set_calls: 0 };
+        let (outbound, _) = rt.evaluate_and_act_with_ops(
+            &cfg,
+            &LsaDb::new(30),
+            Some(&mut dev),
+            1,
+            &key,
+            true,
+            true,
+            10,
+        );
+        (dev.set_calls, outbound.len())
+    }
+
+    #[test]
+    fn endpoint_gate_off_blocks_outbound_set_punch_coord_and_inbound_punch() {
+        let (mut cfg, pk) = mk_cfg(true, NatRole::NatDynamic);
+        cfg.wg_endpoint_write_enabled = Some(false);
+        cfg.wg_psk_write_enabled = Some(true);
+        assert_eq!(outbound_tick(&cfg, pk), (0, 0));
+        let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
+        assert!(rt.validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10).is_none());
+    }
+
+    #[test]
+    fn endpoint_gate_alone_allows_nat_traversal() {
+        let (mut cfg, pk) = mk_cfg(false, NatRole::NatDynamic);
+        cfg.wg_endpoint_write_enabled = Some(true);
+        let path = std::env::temp_dir().join(format!("veer-wg-epgate-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        cfg.wg_state_path = Some(path.to_string_lossy().to_string());
+        assert_eq!(outbound_tick(&cfg, pk), (1, 1));
+        let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
+        assert!(rt.validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10).is_some());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Gate W2 P1-6: `nat_role = "disabled"` must block inbound PunchCoord endpoint writes

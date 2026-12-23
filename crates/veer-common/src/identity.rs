@@ -184,24 +184,34 @@ pub fn read_persisted_registry_generation(path: &Path) -> Result<Option<u64>, St
     Ok(read_persisted_registry_state(path)?.map(|s| s.generation))
 }
 
-/// Atomically persists the registry generation floor and optional canonical BLAKE3 hash via
-/// sibling tmp file + `fsync` + `rename` (+ parent directory `fsync` on Unix, `W5 #6` + P2-5).
+/// Atomically persists the registry generation floor and optional canonical BLAKE3 hash
+/// (`W5 #6` + P2-5).
 pub fn write_persisted_registry_state_atomic(
     path: &Path,
     generation: u64,
     canonical_hash: Option<&[u8; 32]>,
 ) -> Result<(), String> {
+    let body = match canonical_hash {
+        Some(h) => format!("{generation} {}\n", encode_hex(h)),
+        None => format!("{generation}\n"),
+    };
+    write_state_file_atomic(path, &body)
+}
+
+/// Replaces a daemon state file via sibling tmp file + `fsync` + `rename` (+ parent directory
+/// `fsync` on Unix), so readers see the old or the new content, never a partial one.
+pub fn write_state_file_atomic(path: &Path, body: &str) -> Result<(), String> {
     use std::io::Write;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
-        .map_err(|e| format!("create registry state dir {}: {e}", parent.display()))?;
+        .map_err(|e| format!("create state file dir {}: {e}", parent.display()))?;
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("registry.generation");
+        .unwrap_or("state");
     let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
     {
         let mut f = std::fs::OpenOptions::new()
@@ -209,20 +219,16 @@ pub fn write_persisted_registry_state_atomic(
             .write(true)
             .truncate(true)
             .open(&tmp_path)
-            .map_err(|e| format!("open tmp registry state {}: {e}", tmp_path.display()))?;
+            .map_err(|e| format!("open tmp state file {}: {e}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = f.set_permissions(std::fs::Permissions::from_mode(0o640));
         }
-        let body = match canonical_hash {
-            Some(h) => format!("{generation} {}\n", encode_hex(h)),
-            None => format!("{generation}\n"),
-        };
         f.write_all(body.as_bytes())
-            .map_err(|e| format!("write tmp registry state {}: {e}", tmp_path.display()))?;
+            .map_err(|e| format!("write tmp state file {}: {e}", tmp_path.display()))?;
         f.sync_all()
-            .map_err(|e| format!("fsync tmp registry state {}: {e}", tmp_path.display()))?;
+            .map_err(|e| format!("fsync tmp state file {}: {e}", tmp_path.display()))?;
     }
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);

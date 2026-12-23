@@ -112,8 +112,9 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
-  "cfg.a.identity": "任意の Ed25519/X25519 ノードアイデンティティと署名済みレジストリ（<code>off</code> / <code>observe</code> / <code>enforce</code>）。<code>veer/v3</code> ワイヤエポックへの自動ネゴシエーション移行に対応（<code>veerctl mesh keygen</code>）。",
+  "cfg.a.identity": "任意の Ed25519/X25519 ノードアイデンティティと署名済みレジストリ（<code>off</code> / <code>observe</code> / <code>enforce</code>）。<code>veer/v3</code> ワイヤエポックへの自動ネゴシエーション移行に対応（<code>veerctl mesh keygen</code>）。<code>mode</code> が <code>off</code> 以外の場合、隣接 <code>uA</code> スロットと 60&nbsp;s の撤回ホールドは <code>&lt;registry_state_path&gt;.ua</code> に保存され、再起動後も維持されます。",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 設定：<code>usid_max_containers</code> はデフォルト <code>2</code>（Stage 0 検証済みかつ全ノードが bit 5 を広告時に 2 コンテナ 11 ホップ uSID を有効化）、Flex-Algo の <code>ua_alloc = \"local-index\"</code> で NodeId を <code>0xCFFF</code> まで拡張、共有 PIC seg6 nexthop 探査の <code>pic_nexthops</code>、および <code>metric_refresh_s</code>（<code>30</code>）・<code>structure_refresh_s</code>（<code>300</code>）。",
+  "cfg.a.wg": "WireGuard のカーネル書き込みゲート。<code>wg_write_enabled</code> が包括スイッチで、任意の <code>wg_endpoint_write_enabled</code>（NAT トラバーサルのエンドポイント）と <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> の PSK）は未設定ならこれを継承し、設定すれば上書きします。<code>observe</code>/<code>simulate</code> は両方を遮断します。<code>v0.7.0</code> は個別キーのいずれかを含む設定を拒否します。",
 
   "cfg.p.id": "一意なノード ID と表示名。",
   "cfg.p.netns": "プローブと経路制御に使う隔離 Linux ネットワーク名前空間。",

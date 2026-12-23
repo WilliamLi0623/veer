@@ -112,8 +112,9 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.log": "선택적 HTTP JSONL 전송 엔드포인트와 로컬 순환 이벤트 로그 (<code>1 MiB</code> 순환).",
   "cfg.a.write": "제한된 쓰기 API 활성화 (루프백 <code>metrics_bind</code>와 <code>api_write_token &ge; 32 B</code> 필수).",
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",
-  "cfg.a.identity": "선택적 Ed25519/X25519 노드 신원 및 서명된 레지스트리(<code>off</code> / <code>observe</code> / <code>enforce</code>)와 자동 협상 기반 <code>veer/v3</code> 와이어 에포크 전환(<code>veerctl mesh keygen</code>).",
+  "cfg.a.identity": "선택적 Ed25519/X25519 노드 신원 및 서명된 레지스트리(<code>off</code> / <code>observe</code> / <code>enforce</code>)와 자동 협상 기반 <code>veer/v3</code> 와이어 에포크 전환(<code>veerctl mesh keygen</code>). <code>mode</code>가 <code>off</code>가 아니면 인접 <code>uA</code> 슬롯과 60&nbsp;s 철회 홀드가 <code>&lt;registry_state_path&gt;.ua</code>에 저장되어 재시작 후에도 유지됩니다.",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 제어: <code>usid_max_containers</code>는 기본 <code>2</code>(Stage 0 검증 및 모든 노드가 bit 5 광고 시 2-컨테이너 11-홉 uSID 활성화), Flex-Algo의 <code>ua_alloc = \"local-index\"</code>로 NodeId를 <code>0xCFFF</code>까지 확장, 공유 PIC seg6 nexthop 프로브 <code>pic_nexthops</code>, 및 <code>metric_refresh_s</code>(<code>30</code>) / <code>structure_refresh_s</code>(<code>300</code>).",
+  "cfg.a.wg": "WireGuard 커널 쓰기 게이트. <code>wg_write_enabled</code>가 전체 스위치이며, 선택 항목인 <code>wg_endpoint_write_enabled</code>(NAT 트래버설 엔드포인트)와 <code>wg_psk_write_enabled</code>(<code>veer-pqk/1</code> PSK)는 미설정 시 이를 상속하고 설정 시 덮어씁니다. <code>observe</code>/<code>simulate</code>는 둘 다 차단합니다. <code>v0.7.0</code>은 개별 키 중 하나라도 설정한 구성을 거부합니다.",
 
   "cfg.p.id": "고유 노드 식별자 및 표시 이름.",
   "cfg.p.netns": "프로브와 라우팅에 사용하는 격리 Linux 네트워크 네임스페이스.",
