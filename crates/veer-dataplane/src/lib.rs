@@ -5,7 +5,7 @@ pub mod wg_netlink;
 pub use backends::{
     compile_flex_policy_route, create_backend, effective_max_hops, encode_tilfa_repair_carrier,
     encode_tilfa_repair_carrier_with_ua, encode_usid_carrier, encode_usid_carriers, flex_adj_func,
-    flex_func_48, flex_node_locator_48, flex_sid_64, encode_usid_node_source, usid_container_count, BackendContext,
+    flex_func_48, flex_node_locator_48, flex_sid_64, usid_container_count, BackendContext,
     RepairHop, SrMplsBackend, Srv6FullBackend, Srv6UsidBackend,
 };
 pub use netlink::{

@@ -8,7 +8,7 @@
 //!   - Continuous probing while on backup + 10 s uninterrupted primary hold before recovery.
 
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use veer_common::NodeId;
 
 pub const SBFD_MAGIC: &[u8; 4] = b"SBFD";
@@ -22,10 +22,9 @@ pub const SBFD_LEG_PRIMARY: u8 = 1;
 pub const SBFD_LEG_BACKUP: u8 = 2;
 pub const SBFD_MIN_ARM_REPLIES: u64 = 3;
 pub const SBFD_MAX_FRESHNESS_NS: u64 = 1_000_000_000; // 1 s
-/// Give a primary reply that is already in flight a short chance to arrive after a backup proof.
-/// This is deliberately bounded. A real primary failure still fails over after the grace period.
+/// Minimum grace for a primary reply that is already in flight after a backup proof. The effective
+/// grace is scaled by the probe interval at evaluation time.
 pub const SBFD_PRIMARY_PROOF_GRACE_NS: u64 = 30_000_000; // 30 ms
-pub const SBFD_ECHO_MAGIC: &[u8; 8] = b"VRECHO01";
 pub const SBFD_RECOVERY_HOLD_NS: u64 = 10_000_000_000; // 10 s
 /// Failed paths remembered at most; the oldest is evicted.
 pub const SBFD_FAILED_PATHS_MAX: usize = 4;
@@ -71,213 +70,6 @@ pub struct PathMemory {
 
 #[derive(Clone, Copy)]
 pub struct SbfdKey([u8; 32]);
-
-/// Builds the IPv4-in-IPv6 packet used by the optional forward-path echo. The IPv6 carrier is a
-/// NEXT-C-SID `encap.red` destination that traverses the primary forward path and returns over the
-/// reverse of the backup path before End.DT4 delivers the inner UDP payload locally.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_sbfd_forward_echo(
-    outer_src: Ipv6Addr,
-    carrier: Ipv6Addr,
-    inner_src: Ipv4Addr,
-    inner_dst: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    seq: u64,
-    dscp: u8,
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(SBFD_ECHO_MAGIC.len() + 8);
-    payload.extend_from_slice(SBFD_ECHO_MAGIC);
-    payload.extend_from_slice(&seq.to_be_bytes());
-
-    let udp_len = 8usize + payload.len();
-    let mut udp = Vec::with_capacity(udp_len);
-    udp.extend_from_slice(&src_port.to_be_bytes());
-    udp.extend_from_slice(&dst_port.to_be_bytes());
-    udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
-    udp.extend_from_slice(&0u16.to_be_bytes());
-    udp.extend_from_slice(&payload);
-
-    let ipv4_len = 20usize + udp.len();
-    let mut ipv4 = vec![0u8; 20];
-    ipv4[0] = 0x45;
-    ipv4[2..4].copy_from_slice(&(ipv4_len as u16).to_be_bytes());
-    ipv4[4..6].copy_from_slice(&((seq as u16) | 0x4000).to_be_bytes());
-    ipv4[8] = 64;
-    ipv4[9] = 17;
-    ipv4[12..16].copy_from_slice(&inner_src.octets());
-    ipv4[16..20].copy_from_slice(&inner_dst.octets());
-    let checksum = ipv4_checksum(&ipv4);
-    ipv4[10..12].copy_from_slice(&checksum.to_be_bytes());
-
-    let payload_len = ipv4.len() + udp.len();
-    let traffic_class = dscp.min(63) << 2;
-    let first = (6u32 << 28) | ((traffic_class as u32) << 20);
-    let mut packet = Vec::with_capacity(40 + payload_len);
-    packet.extend_from_slice(&first.to_be_bytes());
-    packet.extend_from_slice(&(payload_len as u16).to_be_bytes());
-    packet.push(4); // IPv4-in-IPv6
-    packet.push(64);
-    packet.extend_from_slice(&outer_src.octets());
-    packet.extend_from_slice(&carrier.octets());
-    packet.extend_from_slice(&ipv4);
-    packet.extend_from_slice(&udp);
-    packet
-}
-
-fn ipv4_checksum(header: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for index in (0..header.len()).step_by(2) {
-        sum += u16::from_be_bytes([header[index], header[index + 1]]) as u32;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-pub fn decode_sbfd_forward_echo(payload: &[u8]) -> Option<u64> {
-    if payload.len() != SBFD_ECHO_MAGIC.len() + 8 || &payload[..8] != SBFD_ECHO_MAGIC {
-        return None;
-    }
-    Some(u64::from_be_bytes(payload[8..16].try_into().ok()?))
-}
-
-#[cfg(target_os = "linux")]
-pub fn open_sbfd_forward_echo_socket_in_netns(
-    ns: &veer_common::NetnsHandle,
-    probe_dscp: u8,
-) -> Result<Socket, String> {
-    ns.run(move || {
-        use std::os::unix::io::AsRawFd;
-        let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::from(libc::IPPROTO_RAW)))
-            .map_err(|e| format!("forward echo raw socket failed: {e}"))?;
-        socket.set_nonblocking(true).map_err(|e| e.to_string())?;
-        veer_common::apply_control_qos(socket.as_raw_fd(), probe_dscp);
-        Ok(socket)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn open_sbfd_forward_echo_socket_in_netns(
-    _ns: &veer_common::NetnsHandle,
-    _probe_dscp: u8,
-) -> Result<Socket, String> {
-    Err("forward echo requires Linux raw IPv6 sockets".to_string())
-}
-
-/// Opens the IPv4 UDP socket that receives the inner packet after a forward echo
-/// has traversed the primary path and returned over the backup path.
-#[cfg(target_os = "linux")]
-pub fn open_sbfd_forward_echo_rx_in_netns(
-    ns: &veer_common::NetnsHandle,
-    vrf_name: &str,
-    bind_ip: Ipv4Addr,
-    port: u16,
-    probe_dscp: u8,
-) -> Result<std::net::UdpSocket, String> {
-    let vrf = vrf_name.to_string();
-    ns.run(move || {
-        use std::os::unix::io::AsRawFd;
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| format!("forward echo RX socket failed: {e}"))?;
-        s.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let ifb = vrf.as_bytes();
-        if unsafe {
-            libc::setsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_BINDTODEVICE,
-                ifb.as_ptr() as *const _,
-                ifb.len() as _,
-            )
-        } != 0
-        {
-            return Err(format!(
-                "forward echo RX SO_BINDTODEVICE({vrf}) failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let _ = enable_so_timestampns(s.as_raw_fd());
-        veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
-        s.bind(&SocketAddr::V4(SocketAddrV4::new(bind_ip, port)).into())
-            .map_err(|e| format!("forward echo RX bind({bind_ip}:{port}) failed: {e}"))?;
-        Ok(s.into())
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn open_sbfd_forward_echo_rx_in_netns(
-    _ns: &veer_common::NetnsHandle,
-    _vrf_name: &str,
-    _bind_ip: Ipv4Addr,
-    _port: u16,
-    _probe_dscp: u8,
-) -> Result<std::net::UdpSocket, String> {
-    Err("forward echo RX requires Linux UDP sockets".to_string())
-}
-
-pub struct SbfdForwardEcho {
-    socket: Socket,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    rx_socket: std::net::UdpSocket,
-    outer_src: Ipv6Addr,
-    inner_src: Ipv4Addr,
-    inner_dst: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
-    dscp: u8,
-    carrier: Option<Ipv6Addr>,
-    seq: u64,
-}
-
-impl SbfdForwardEcho {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        socket: Socket,
-        rx_socket: std::net::UdpSocket,
-        outer_src: Ipv6Addr,
-        inner_src: Ipv4Addr,
-        inner_dst: Ipv4Addr,
-        src_port: u16,
-        dst_port: u16,
-        dscp: u8,
-    ) -> Self {
-        Self {
-            socket,
-            rx_socket,
-            outer_src,
-            inner_src,
-            inner_dst,
-            src_port,
-            dst_port,
-            dscp,
-            carrier: None,
-            seq: 0,
-        }
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn rx_socket(&self) -> &std::net::UdpSocket {
-        &self.rx_socket
-    }
-
-    pub fn set_carrier(&mut self, carrier: Option<Ipv6Addr>) {
-        self.carrier = carrier;
-    }
-
-    pub fn send(&mut self) -> std::io::Result<Option<u64>> {
-        let Some(carrier) = self.carrier else { return Ok(None) };
-        self.seq = self.seq.wrapping_add(1);
-        let packet = encode_sbfd_forward_echo(
-            self.outer_src, carrier, self.inner_src, self.inner_dst, self.src_port, self.dst_port,
-            self.seq, self.dscp,
-        );
-        let dst = socket2::SockAddr::from(SocketAddrV6::new(carrier, 0, 0, 0));
-        self.socket.send_to(&packet, &dst)?;
-        Ok(Some(self.seq))
-    }
-}
 
 impl SbfdKey {
     pub fn from_psk(psk: &[u8; 32]) -> Self {
@@ -570,9 +362,6 @@ pub struct SbfdSessionState {
     /// First backup reply whose probe was sent after the primary's timeout in this death episode.
     /// Its arrival starts a short grace period for a primary reply that was already in flight.
     bk_proof_rx_ns: Option<u64>,
-    echo_last_tx_ns: u64,
-    echo_last_rx_ns: u64,
-    echo_last_seq: u64,
     pub failover_count: u64,
     pub late_arm_failover_count: u64,
     pub both_slots_dead_count: u64,
@@ -613,9 +402,6 @@ impl SbfdSessionState {
             late_reopen_used: false,
             bk_down_rx_mark: None,
             bk_proof_rx_ns: None,
-            echo_last_tx_ns: 0,
-            echo_last_rx_ns: 0,
-            echo_last_seq: 0,
             failover_count: 0,
             late_arm_failover_count: 0,
             both_slots_dead_count: 0,
@@ -741,30 +527,6 @@ impl SbfdSessionState {
         self.observed_ns = Some(now_ns);
     }
 
-    pub fn note_echo_sent(&mut self, seq: u64, now_ns: u64) {
-        self.echo_last_seq = self.echo_last_seq.max(seq);
-        self.echo_last_tx_ns = now_ns;
-    }
-
-    pub fn note_echo_reply(&mut self, seq: u64, now_ns: u64) {
-        if seq >= self.echo_last_seq {
-            self.echo_last_seq = seq;
-            self.echo_last_rx_ns = now_ns;
-        }
-    }
-
-    fn echo_proves_primary(&mut self, now_ns: u64, pri_timeout_ns: u64) -> bool {
-        let expiry = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
-        if self.echo_last_tx_ns < expiry
-            || self.echo_last_rx_ns < self.echo_last_tx_ns
-            || now_ns.saturating_sub(self.echo_last_rx_ns) > pri_timeout_ns
-        {
-            return false;
-        }
-        self.clear_pri_dead_episode();
-        true
-    }
-
     /// The worker was stalled: what went unheard meanwhile says nothing about a path.
     pub fn on_stall(&mut self, now_ns: u64) {
         self.quiet_floor_ns = now_ns;
@@ -824,11 +586,34 @@ impl SbfdSessionState {
     /// counter and the verdict. Returns the primary deadline it was made at and a due verdict as
     /// `(late arm, never armed)`. `legacy` and `need_return_proof == false` are fault injection.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn evaluate(
         &mut self,
         now_ns: u64,
         pri_timeout_ns: u64,
         bk_timeout_ns: u64,
+        last_eval_deadline_ns: &mut u64,
+        legacy: bool,
+        need_return_proof: bool,
+    ) -> (u64, Option<(bool, bool)>) {
+        self.evaluate_with_interval(
+            now_ns,
+            pri_timeout_ns,
+            bk_timeout_ns,
+            20_000_000,
+            last_eval_deadline_ns,
+            legacy,
+            need_return_proof,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_interval(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
         last_eval_deadline_ns: &mut u64,
         legacy: bool,
         need_return_proof: bool,
@@ -851,7 +636,13 @@ impl SbfdSessionState {
                 None
             }
         } else {
-            self.eval_failover_and_latch(now_ns, pri_timeout_ns, bk_timeout_ns, last_eval_deadline_ns)
+            self.eval_failover_and_latch_with_interval(
+                now_ns,
+                pri_timeout_ns,
+                bk_timeout_ns,
+                interval_ns,
+                last_eval_deadline_ns,
+            )
         };
         let due = match failover {
             Some(late) => Some((late, false)),
@@ -868,9 +659,6 @@ impl SbfdSessionState {
         self.late_reopen_used = false;
         self.bk_down_rx_mark = None;
         self.bk_proof_rx_ns = None;
-        self.echo_last_tx_ns = 0;
-        self.echo_last_rx_ns = 0;
-        self.echo_last_seq = 0;
     }
 
     /// Keeps a verdict that cannot be acted on yet: restarts the late-arm window and gives back its
@@ -1043,20 +831,39 @@ impl SbfdSessionState {
     /// failover should trigger (`is_late_arm == true` when backup finished arming after primary died).
     /// After that window closes, a backup that went down and then collects `SBFD_MIN_ARM_REPLIES`
     /// further replies re-opens one more window of the same length.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
         pri_timeout_ns: u64,
         bk_timeout_ns: u64,
     ) -> Option<bool> {
+        self.eval_failover_window_impl(now_ns, pri_timeout_ns, bk_timeout_ns, 20_000_000, false)
+    }
+
+    pub fn eval_failover_window_with_interval(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
+    ) -> Option<bool> {
+        self.eval_failover_window_impl(now_ns, pri_timeout_ns, bk_timeout_ns, interval_ns, true)
+    }
+
+    fn eval_failover_window_impl(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
+        apply_late_arm_grace: bool,
+    ) -> Option<bool> {
         if self.suspended() {
             return None;
         }
         if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
             self.clear_pri_dead_episode();
-            return None;
-        }
-        if self.echo_proves_primary(now_ns, pri_timeout_ns) {
             return None;
         }
         let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
@@ -1077,7 +884,8 @@ impl SbfdSessionState {
                 self.bk_down_rx_mark.get_or_insert(0);
             }
         }
-        if now_ns.saturating_sub(dead_since) > bk_timeout_ns {
+        let window_ns = self.failover_window_ns(pri_timeout_ns, bk_timeout_ns, interval_ns);
+        if now_ns.saturating_sub(dead_since) > window_ns {
             let rearmed = bk_alive
                 && !self.late_reopen_used
                 && self
@@ -1105,8 +913,9 @@ impl SbfdSessionState {
             return None;
         }
         let proof_rx_ns = self.bk_proof_rx_ns.get_or_insert(self.bk.last_rx_ns);
-        if !self.pri_dead_bk_was_unarmed
-            && now_ns.saturating_sub(*proof_rx_ns) < SBFD_PRIMARY_PROOF_GRACE_NS
+        let grace_ns = SBFD_PRIMARY_PROOF_GRACE_NS.max(interval_ns.saturating_add(10_000_000));
+        if (apply_late_arm_grace || !self.pri_dead_bk_was_unarmed)
+            && now_ns.saturating_sub(*proof_rx_ns) < grace_ns
         {
             return None;
         }
@@ -1116,11 +925,25 @@ impl SbfdSessionState {
 
     /// Returns true when primary is dead and we are still within the bounded late-arm window.
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn in_late_arm_window(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
+        self.in_late_arm_window_with_interval(now_ns, 80_000_000, bk_timeout_ns, 20_000_000)
+    }
+
+    pub fn in_late_arm_window_with_interval(
+        &self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
+    ) -> bool {
         !self.suspended()
             && self
                 .pri_dead_since_ns
-                .is_some_and(|t0| now_ns.saturating_sub(t0) <= bk_timeout_ns)
+                .is_some_and(|t0| {
+                    now_ns.saturating_sub(t0)
+                        <= self.failover_window_ns(pri_timeout_ns, bk_timeout_ns, interval_ns)
+                })
     }
 
     /// Edge-triggered counter for simultaneous primary+backup slot timeouts (e.g. broken return path).
@@ -1163,6 +986,7 @@ impl SbfdSessionState {
     /// `last_eval_deadline_ns` is the newest primary deadline already evaluated to a final verdict;
     /// a deadline at or before it must not wake the worker again, because it stays in the past until
     /// the primary replies and would turn the worker's `poll()` timeout into a permanent 0 ms.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next_eval_wake_ns(
         &self,
         now_ns: u64,
@@ -1172,7 +996,29 @@ impl SbfdSessionState {
         not_before_ns: u64,
         backoff_until_ns: u64,
     ) -> Option<u64> {
-        if self.in_late_arm_window(now_ns, bk_timeout_ns) {
+        self.next_eval_wake_ns_with_interval(
+            now_ns,
+            pri_timeout_ns,
+            bk_timeout_ns,
+            20_000_000,
+            last_eval_deadline_ns,
+            not_before_ns,
+            backoff_until_ns,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_eval_wake_ns_with_interval(
+        &self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
+        last_eval_deadline_ns: u64,
+        not_before_ns: u64,
+        backoff_until_ns: u64,
+    ) -> Option<u64> {
+        if self.in_late_arm_window_with_interval(now_ns, pri_timeout_ns, bk_timeout_ns, interval_ns) {
             // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
             return Some(now_ns.saturating_add(5_000_000).max(backoff_until_ns));
         }
@@ -1183,6 +1029,7 @@ impl SbfdSessionState {
 
     /// Runs [`Self::eval_failover_window`] for the worker and records in `last_eval_deadline_ns`
     /// when the current primary deadline has reached its final "no failover" verdict.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn eval_failover_and_latch(
         &mut self,
         now_ns: u64,
@@ -1197,6 +1044,50 @@ impl SbfdSessionState {
             }
         }
         fo
+    }
+
+    pub fn eval_failover_and_latch_with_interval(
+        &mut self,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+        bk_timeout_ns: u64,
+        interval_ns: u64,
+        last_eval_deadline_ns: &mut u64,
+    ) -> Option<bool> {
+        let fo = self.eval_failover_window_with_interval(
+            now_ns,
+            pri_timeout_ns,
+            bk_timeout_ns,
+            interval_ns,
+        );
+        if fo.is_none()
+            && !self.in_late_arm_window_with_interval(
+                now_ns,
+                pri_timeout_ns,
+                bk_timeout_ns,
+                interval_ns,
+            )
+        {
+            if let Some(d) = self.next_failover_deadline_ns(pri_timeout_ns).filter(|&d| d <= now_ns) {
+                *last_eval_deadline_ns = d;
+            }
+        }
+        fo
+    }
+
+    fn failover_window_ns(&self, pri_timeout_ns: u64, bk_timeout_ns: u64, interval_ns: u64) -> u64 {
+        let bk_rtt_ns = if self.bk.rtt_ms.is_finite() && self.bk.rtt_ms > 0.0 {
+            (self.bk.rtt_ms * 1_000_000.0).min(u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        let grace_ns = SBFD_PRIMARY_PROOF_GRACE_NS.max(interval_ns.saturating_add(10_000_000));
+        bk_timeout_ns.max(
+            pri_timeout_ns
+                .saturating_add(bk_rtt_ns)
+                .saturating_add(grace_ns)
+                .saturating_add(interval_ns.saturating_mul(2)),
+        )
     }
 
     /// Starts the never-armed window over: it counts only if it holds without a break.
@@ -2463,6 +2354,43 @@ mod tests {
         assert_eq!(sm.failover_count, 1);
         assert_eq!(sm.late_arm_failover_count, 1);
         assert_eq!(sm.eval_failover_window(1390 * ms, pri_to, bk_to), None);
+    }
+
+    #[test]
+    fn sbfd_late_arm_uses_interval_scaled_grace() {
+        let ms = 1_000_000u64;
+        let pri_to = 200 * ms;
+        let bk_to = 600 * ms;
+        let interval = 50 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        for seq in 1..=3 {
+            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+        }
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 1, 1060 * ms as i64), 1100 * ms));
+        assert_eq!(sm.eval_failover_window_with_interval(1320 * ms, pri_to, bk_to, interval), None);
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 2, 1300 * ms as i64), 1360 * ms));
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 3, 1320 * ms as i64), 1380 * ms));
+        assert_eq!(sm.eval_failover_window_with_interval(1380 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1439 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1440 * ms, pri_to, bk_to, interval), Some(true));
+    }
+
+    #[test]
+    fn sbfd_window_covers_measured_high_rtt_backup_evidence() {
+        let ms = 1_000_000u64;
+        let pri_to = 80 * ms;
+        let bk_to = 300 * ms;
+        let interval = 20 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
+        for slot in [0u8, 1u8] {
+            for seq in 1..=3 {
+                assert!(sm.on_reply(&mk_reply(2, 1, slot, seq, 940 * ms as i64), 1000 * ms));
+            }
+        }
+        assert_eq!(sm.eval_failover_window_with_interval(1081 * ms, pri_to, bk_to, interval), None);
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1110 * ms as i64), 1390 * ms));
+        assert_eq!(sm.eval_failover_window_with_interval(1390 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1420 * ms, pri_to, bk_to, interval), Some(false));
     }
 
     /// PR 3b R2: Late-arm window closes after `pri_dead_since_ns + bk_timeout_ns`.

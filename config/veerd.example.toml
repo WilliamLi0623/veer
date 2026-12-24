@@ -23,7 +23,6 @@ max_hold_s = 600
 # For trans-Pacific / high-RTT WAN links (RTT > 150 ms), consider raising:
 # fast_probe_interval_ms = 30
 # fast_probe_timeout_ms = 180
-# sbfd_forward_echo = false
 
 # Optional kernel wireguard.ko NAT traversal & roaming (disabled by default):
 # nat_role = "disabled"         # disabled | static-public | nat-dynamic
