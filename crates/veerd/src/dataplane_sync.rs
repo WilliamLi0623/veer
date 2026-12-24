@@ -556,6 +556,8 @@ pub(crate) struct BootDataplaneSnapshot {
     pub(crate) v6_main_rules: Vec<ObservedRule>,
     pub(crate) v6_flex_rules: Vec<(u8, Vec<ObservedRule>)>,
     pub(crate) nexthops: Vec<(u8, Vec<u32>)>,
+    /// Detailed main-protocol nexthops used to preserve a live multi-transport choice across restart.
+    pub(crate) main_nexthop_details: BTreeMap<u32, (u32, Option<Ipv6Addr>)>,
 }
 
 /// Expected protocol-owned objects configured for the current daemon incarnation.
@@ -604,9 +606,10 @@ impl BootDataplaneSnapshot {
         let mut v6_flex_routes = Vec::with_capacity(cfg.flex_algos.len());
         let mut v6_flex_rules = Vec::with_capacity(cfg.flex_algos.len());
         let mut nexthops = Vec::new();
-        let main_nhs = programmer
-            .dump_nexthops_for_proto(cfg.route_proto)
+        let main_nexthop_details = programmer
+            .dump_nexthops_detailed_for_proto(cfg.route_proto)
             .unwrap_or_default();
+        let main_nhs: Vec<u32> = main_nexthop_details.keys().copied().collect();
         if !main_nhs.is_empty() {
             nexthops.push((cfg.route_proto, main_nhs));
         }
@@ -634,6 +637,7 @@ impl BootDataplaneSnapshot {
             v6_main_rules,
             v6_flex_rules,
             nexthops,
+            main_nexthop_details,
         })
     }
 }

@@ -2453,6 +2453,7 @@ remote_dx2_func = 0xF802
             v6_main_rules: Vec::new(),
             v6_flex_rules: Vec::new(),
             nexthops: Vec::new(),
+            main_nexthop_details: BTreeMap::new(),
         };
         let orphan = compute_orphan_plan(&snap, &spec);
         assert_eq!(orphan.v6_routes.len(), 1);

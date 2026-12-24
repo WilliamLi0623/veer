@@ -128,7 +128,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.p.scale": "選用節點規模提示（<code>2–256</code>），用於推導泛洪庫容量上限（<code>veerd</code> 最多保存 256 個遠端源節點的鏈路狀態；啟用 <code>[identity]</code> 且 <code>wire_epoch = \"auto\"</code> 時不超過 <code>1024</code> 的值仍可載入，但已棄用且不增加 LSA 容量），以及靜默回收單調時間視窗（s，<code>0</code> 關閉）。",
   "cfg.p.ewma": "單向延遲 EWMA 基準的平滑係數。",
   "cfg.p.nf": "除非明確覆寫，否則 <code>net.netfilter.nf_hooks_lwtunnel != 0</code> 時拒絕啟動。",
-  "cfg.p.adj": "對端 NodeID 與點對點 underlay 介面名稱（WireGuard 或 GRE）；可選掛載最多 3 條 <code>[[probe.adjacencies.transports]]</code> 並設定 <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>。僅丟包變化受保持期、確認 tick 與每小時切換配額約束，明確 down 事件仍可立即切換。",
+  "cfg.p.adj": "對端 NodeID 與點對點 underlay 介面名稱（WireGuard 或 GRE）；可選掛載最多 3 條 <code>[[probe.adjacencies.transports]]</code> 並設定 <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>。僅丟包變化受保持期、確認 tick 與每小時切換配額約束，明確 down 事件仍可立即切換；重啟時會保留匹配的 veer 自有 transport nexthop。",
   "cfg.p.addr": "該鄰接鏈路上的本端與對端探測位址。",
   "cfg.p.cap": "鏈路 MTU 與標稱容量，供 Color 20 最寬路徑 CSPF 使用。",
 
