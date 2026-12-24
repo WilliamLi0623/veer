@@ -28,6 +28,8 @@ The unreleased v0.9.0 work keeps the S18/S19 evidence guards and adds two schedu
 
 S-BFD failover events also expose optional `proof_age_ms`, `evidence_wait_ms`, and `install_ms` values. They measure the delay from primary expiry to backup proof, the bounded in-flight grace, and route install plus verification time. Other event types omit these fields.
 
+The same development candidate prevents the 1 s `sec_tick` audit from restoring a primary route while an S-BFD 2PC install is waiting for the main loop to acknowledge it. The audit resumes after acknowledgement.
+
 ## 1. Environment
 
 - **Host:** Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz` (40 vCPUs, NUMA-0 cores `8, 10, 12`), 62 GiB RAM

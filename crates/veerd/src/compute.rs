@@ -75,7 +75,7 @@ impl PolicyRuntime {
     }
 
     /// The S-BFD worker is installing a failover, or has one this loop has not committed yet.
-    fn sbfd_install_pending(&self) -> bool {
+    pub(crate) fn sbfd_install_pending(&self) -> bool {
         let lock = |s: &Arc<std::sync::Mutex<SbfdSessionState>>| {
             s.lock().unwrap_or_else(|e| e.into_inner()).install_pending()
         };
