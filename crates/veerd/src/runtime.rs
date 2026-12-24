@@ -19,8 +19,8 @@ use crate::dataplane_sync::{
     BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
-    apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, RetainInputs,
-    FLEX_RESTART_GRACE_S,
+    apply_flex_plans, flex_link_view, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexLinkSets,
+    RetainInputs, FLEX_RESTART_GRACE_S,
 };
 use crate::identity_rt::IdentityRuntime;
 use crate::l2_runtime::{
@@ -5567,12 +5567,22 @@ pub(crate) fn run_agent(
                         } else {
                             None
                         };
+                        let (flex_down, flex_obs) = flex_link_view(
+                            cfg.probe.node_id,
+                            FlexLinkSets {
+                                silent_down: &silent_down_peers,
+                                advertised_silent: &advertised_silent,
+                                hard_down: &hard_down_now,
+                                all_down: &all_down_now,
+                            },
+                            &observations,
+                        );
                         let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_v3(
                             &cfg,
                             &lsa_db,
-                            &observations,
+                            &flex_obs,
                             &indep_rtts,
-                            &all_down_now,
+                            &flex_down,
                             &active_outbound,
                             mono_s,
                             use_flex_spt_dag,
