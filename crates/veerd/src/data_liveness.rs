@@ -4,12 +4,17 @@
 //! When a peer's access link is saturated its probes are lost for hundreds of milliseconds while
 //! data packets keep arriving. Only the receiving node can tell that apart from a cut, by the RX
 //! byte counters of the peer's tunnel interfaces. A cut stops both.
+//!
+//! [`DataLiveness::sample`] and [`DataLiveness::judge`] are all the daemon calls, so the replay tests
+//! below run the same sequence.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use veer_common::{AdjConfig, NodeId, TransportId};
 use veer_probe::netlink_stats::LinkBytesMap;
 use veer_probe::stats::IncomingEdgeStats;
+
+use crate::compute::declare_silent_peers;
 
 type Incoming = BTreeMap<(NodeId, TransportId), IncomingEdgeStats>;
 
@@ -65,14 +70,57 @@ impl DataLiveness {
             .min()
     }
 
-    /// To be called right before each requested dump.
-    pub(crate) fn note_request(&mut self, now_ns: i64) {
+    /// Runs when `next_request_ns` is due: takes in the newest snapshot, then requests another.
+    pub(crate) fn sample(
+        &mut self,
+        adjs: &[AdjConfig],
+        incoming: &Incoming,
+        declared: &BTreeSet<NodeId>,
+        latest: impl FnOnce() -> (LinkBytesMap, i64),
+        request: impl FnOnce(),
+        now_ns: i64,
+    ) {
+        self.absorb(adjs, incoming, declared, latest, now_ns);
         self.last_request_ns = now_ns;
+        request();
+    }
+
+    /// The silence verdict: updates since when each peer is probe-silent and which of them count as
+    /// down.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn judge(
+        &mut self,
+        adjs: &[AdjConfig],
+        incoming: &Incoming,
+        ref_tx_of: impl Fn(NodeId) -> TransportId,
+        latest: impl FnOnce() -> (LinkBytesMap, i64),
+        silent_since_ns: &mut BTreeMap<NodeId, i64>,
+        declared: &mut BTreeSet<NodeId>,
+        admin_down: &BTreeSet<NodeId>,
+        now_ns: i64,
+    ) {
+        let probe_silent = probe_silent_peers(adjs, incoming);
+        silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
+        for &pid in &probe_silent {
+            silent_since_ns.entry(pid).or_insert(now_ns);
+        }
+        self.absorb(adjs, incoming, declared, latest, now_ns);
+        *declared = declare_silent_peers(
+            adjs,
+            incoming,
+            ref_tx_of,
+            &probe_silent,
+            &self.alive(incoming, now_ns),
+            silent_since_ns,
+            declared,
+            admin_down,
+            now_ns,
+        );
     }
 
     /// Takes in the newest counter snapshot; `sample` is only called if a peer is followed. Its
     /// time must not be later than the moment the counters were read.
-    pub(crate) fn absorb(
+    fn absorb(
         &mut self,
         adjs: &[AdjConfig],
         incoming: &Incoming,
@@ -128,7 +176,7 @@ impl DataLiveness {
     }
 
     /// Peers whose link delivered data or a probe within the last `EVIDENCE_TTL_NS`.
-    pub(crate) fn alive(&self, incoming: &Incoming, now_ns: i64) -> BTreeSet<NodeId> {
+    fn alive(&self, incoming: &Incoming, now_ns: i64) -> BTreeSet<NodeId> {
         let fresh = |t: i64| now_ns.saturating_sub(t) <= EVIDENCE_TTL_NS;
         probe_views(incoming)
             .filter(|v| {
@@ -138,6 +186,23 @@ impl DataLiveness {
             .map(|v| v.peer)
             .collect()
     }
+}
+
+/// Peers silent on every transport they were ever heard on. A transport that never answered (say its
+/// UDP port is blocked) does not show that the peer is reachable.
+fn probe_silent_peers(adjs: &[AdjConfig], incoming: &Incoming) -> BTreeSet<NodeId> {
+    adjs.iter()
+        .filter(|adj| {
+            let mut heard = adj
+                .resolved_transports()
+                .into_iter()
+                .filter_map(|tx| incoming.get(&(adj.peer_id, tx.id)))
+                .filter(|st| st.last_packet_rx_raw_ns() != 0)
+                .peekable();
+            heard.peek().is_some() && heard.all(|st| st.link_down)
+        })
+        .map(|adj| adj.peer_id)
+        .collect()
 }
 
 /// One entry per peer that was heard and is probed at least every `MAX_INTERVAL_MS`.
@@ -173,7 +238,6 @@ fn ifaces_of(adj: &AdjConfig) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compute::declare_silent_peers;
     use std::net::Ipv4Addr;
 
     const MS: i64 = 1_000_000;
@@ -262,37 +326,30 @@ mod tests {
                 pending = std::mem::take(&mut queued).then_some((t + r.latency, t));
             }
             if lv.next_request_ns(&incoming, &declared).is_some_and(|d| d <= now) {
-                lv.absorb(&adjs, &incoming, &declared, || sample.clone(), now);
-                lv.note_request(now);
-                dumps += 1;
-                queued = pending.is_some();
-                pending.get_or_insert((t + r.latency, t));
+                let request = || {
+                    dumps += 1;
+                    queued = pending.is_some();
+                    pending.get_or_insert((t + r.latency, t));
+                };
+                lv.sample(&adjs, &incoming, &declared, || sample.clone(), request, now);
             }
             let st = incoming.get_mut(&(n(2), TransportId::PRIMARY)).unwrap();
             let sec = t % 1000 == r.sec_phase;
             if st.check_silent_timeout(now, thr) || recheck.is_some_and(|d| d <= now) || sec {
-                let mut silent = BTreeSet::new();
-                if st.link_down {
-                    silent.insert(n(2));
-                    since.entry(n(2)).or_insert(now);
-                }
-                lv.absorb(&adjs, &incoming, &declared, || sample.clone(), now);
-                let alive = lv.alive(&incoming, now);
-                declared = declare_silent_peers(
+                lv.judge(
                     &adjs,
                     &incoming,
                     |_| TransportId::PRIMARY,
-                    &silent,
-                    &alive,
-                    &since,
-                    &declared,
+                    || sample.clone(),
+                    &mut since,
+                    &mut declared,
                     &BTreeSet::new(),
                     now,
                 );
                 if !declared.is_empty() {
                     return (Some(t), dumps);
                 }
-                recheck = (!silent.is_empty()).then_some(now + 100 * MS);
+                recheck = (!since.is_empty()).then_some(now + 100 * MS);
             }
         }
         (None, dumps)
@@ -382,11 +439,68 @@ mod tests {
             s.check_silent_timeout(1_400 * MS, 350 * MS);
         }
         assert!(probe_views(&two).next().unwrap().silent);
-        let mut lv = DataLiveness::default();
-        lv.note_request(5_000 * MS);
+        let mut lv = DataLiveness { last_request_ns: 5_000 * MS, ..Default::default() };
         assert_eq!(lv.next_request_ns(&two, &none), Some(5_070 * MS));
-        lv.note_request(6_000 * MS);
+        lv.last_request_ns = 6_000 * MS;
         assert_eq!(lv.next_request_ns(&two, &none), None, "sampling ends for a peer long gone");
+    }
+
+    #[test]
+    fn a_transport_that_never_answered_does_not_keep_a_silent_peer_up() {
+        let tx2 = TransportId::new(2).unwrap();
+        let second = veer_common::TransportConfig {
+            id: tx2,
+            name: "second".to_string(),
+            iface: "gre2".to_string(),
+            local_addr: Ipv4Addr::new(10, 99, 2, 1),
+            remote_addr: Ipv4Addr::new(10, 99, 2, 2),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            local_addr6: None,
+            remote_addr6: None,
+            underlay: veer_common::UnderlayFamily::Ipv4,
+            bias_ms: 0.0,
+            capacity_mbps: None,
+            wg_public_key: None,
+            peer_nat_role: None,
+        };
+        let a = AdjConfig { transports: vec![second], ..adj(2, "wg2") };
+        assert_eq!(a.resolved_transports().len(), 2);
+        let adjs = [a];
+        // Probed since 1 s; heard until then on the transports in `heard`, which time out at
+        // 1.35 s if they are in `lost`. Returns whether the peer is declared down then.
+        let verdict = |heard: &[TransportId], lost: &[TransportId]| {
+            let mut incoming = Incoming::new();
+            for id in [TransportId::PRIMARY, tx2] {
+                let mut st = IncomingEdgeStats::new(0.3, 100);
+                if heard.contains(&id) {
+                    st.record_probe(1, 1, 970 * MS, 1_000 * MS, 1, 0, 0, 0);
+                }
+                if lost.contains(&id) {
+                    st.check_silent_timeout(1_350 * MS, 350 * MS);
+                }
+                incoming.insert((n(2), id), st);
+            }
+            let (mut since, mut declared) = (BTreeMap::new(), BTreeSet::new());
+            DataLiveness::default().judge(
+                &adjs,
+                &incoming,
+                |_| TransportId::PRIMARY,
+                || (bytes("wg2", 0), 0),
+                &mut since,
+                &mut declared,
+                &BTreeSet::new(),
+                1_350 * MS,
+            );
+            assert_eq!(since.contains_key(&n(2)), declared.contains(&n(2)));
+            !declared.is_empty()
+        };
+        let (one, both) = ([TransportId::PRIMARY], [TransportId::PRIMARY, tx2]);
+        assert!(verdict(&one, &both), "primary silent, second never heard");
+        assert!(verdict(&[tx2], &both), "second silent, primary never heard");
+        assert!(verdict(&both, &both), "both silent");
+        assert!(!verdict(&both, &one), "second still heard");
+        assert!(!verdict(&[], &both), "never heard at all: not silent, as before");
     }
 
     #[test]

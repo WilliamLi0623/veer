@@ -650,30 +650,6 @@ pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
     ms.saturating_mul(1_000_000) as i64
 }
 
-fn compute_silent_down_peers(
-    adjs: &[AdjConfig],
-    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
-) -> BTreeSet<NodeId> {
-    let mut out = BTreeSet::new();
-    for adj in adjs {
-        let mut any_down = false;
-        let mut any_alive = false;
-        for tx in adj.resolved_transports() {
-            if let Some(st) = incoming.get(&(adj.peer_id, tx.id)) {
-                if st.link_down {
-                    any_down = true;
-                } else {
-                    any_alive = true;
-                }
-            }
-        }
-        if any_down && !any_alive {
-            out.insert(adj.peer_id);
-        }
-    }
-    out
-}
-
 /// Scans every transport interface. A socket whose interface was deleted and re-created is bound to
 /// the new one here; that transport is reported down for this one scan unless it already was, so the
 /// regular down -> up handling (locator routes, filters, LSAs) also runs when the outage was too
@@ -2641,9 +2617,14 @@ pub(crate) fn run_agent(
                     }
                 } => {
                     let now_s = mono_raw_ns();
-                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_s);
-                    data_liveness.note_request(now_s);
-                    async_nl_stats.trigger();
+                    data_liveness.sample(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        || async_nl_stats.trigger(),
+                        now_s,
+                    );
                 }
                 _ = &mut shutdown => {
                     shutdown_flag.store(true, Ordering::Relaxed);
@@ -2953,21 +2934,13 @@ pub(crate) fn run_agent(
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
-                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
-                    for &pid in &probe_silent {
-                        silent_since_ns.entry(pid).or_insert(now_i);
-                    }
-                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_i);
-                    let data_alive = data_liveness.alive(&incoming, now_i);
-                    silent_down_peers = crate::compute::declare_silent_peers(
+                    data_liveness.judge(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
-                        &probe_silent,
-                        &data_alive,
-                        &silent_since_ns,
-                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        &mut silent_since_ns,
+                        &mut silent_down_peers,
                         &prev_down_peers,
                         now_i,
                     );
@@ -4194,21 +4167,13 @@ pub(crate) fn run_agent(
                     for st in incoming.values_mut() {
                         st.tick_1s(now_ns);
                     }
-                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
-                    for &pid in &probe_silent {
-                        silent_since_ns.entry(pid).or_insert(now_ns);
-                    }
-                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_ns);
-                    let data_alive = data_liveness.alive(&incoming, now_ns);
-                    silent_down_peers = crate::compute::declare_silent_peers(
+                    data_liveness.judge(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
-                        &probe_silent,
-                        &data_alive,
-                        &silent_since_ns,
-                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        &mut silent_since_ns,
+                        &mut silent_down_peers,
                         &prev_down_peers,
                         now_ns,
                     );
