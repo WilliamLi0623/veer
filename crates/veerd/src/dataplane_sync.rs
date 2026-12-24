@@ -401,6 +401,9 @@ pub(crate) fn apply_failover_2pc(
         new_summary,
         old_cost_ms: Some(cur.cost_ms),
         new_cost_ms: bk.cost_ms,
+        proof_age_ms: None,
+        evidence_wait_ms: None,
+        install_ms: None,
     };
     shipper.try_ship(ev.clone());
     events.push_back(ev);
@@ -518,6 +521,9 @@ pub(crate) fn apply_failovers_batch_2pc(
                 new_summary: new_summary.clone(),
                 old_cost_ms: Some(cur.cost_ms),
                 new_cost_ms: bk.cost_ms,
+                proof_age_ms: None,
+                evidence_wait_ms: None,
+                install_ms: None,
             };
             deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), new_summary.clone(), ev));
             committed.push(*pidx);

@@ -95,6 +95,12 @@ struct VictoriaLogRecord<'a> {
     new_sid_stack: &'a str,
     old_cost_ms: Option<f64>,
     new_cost_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_age_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_wait_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_ms: Option<f64>,
 }
 
 pub fn format_victorialogs_jsonl(ev: &TeEvent) -> String {
@@ -117,6 +123,9 @@ pub fn format_victorialogs_jsonl(ev: &TeEvent) -> String {
         new_sid_stack: &ev.new_summary,
         old_cost_ms: ev.old_cost_ms,
         new_cost_ms: ev.new_cost_ms,
+        proof_age_ms: ev.proof_age_ms,
+        evidence_wait_ms: ev.evidence_wait_ms,
+        install_ms: ev.install_ms,
     };
     let mut line = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
@@ -277,6 +286,9 @@ mod tests {
             new_summary: "fd7e:7e00:3:4:d010::".to_string(),
             old_cost_ms: Some(80.0),
             new_cost_ms: 75.5,
+            proof_age_ms: Some(19.0),
+            evidence_wait_ms: Some(5.0),
+            install_ms: Some(0.25),
         };
         let line = format_victorialogs_jsonl(&ev);
         assert!(line.ends_with('\n'));
@@ -285,5 +297,8 @@ mod tests {
         assert_eq!(v["ts_unix_ms"], 1797700000123u64);
         assert_eq!(v["old_sid_stack"], "fd7e:7e00:2:4:d010::");
         assert_eq!(v["new_sid_stack"], "fd7e:7e00:3:4:d010::");
+        assert_eq!(v["proof_age_ms"], 19.0);
+        assert_eq!(v["evidence_wait_ms"], 5.0);
+        assert_eq!(v["install_ms"], 0.25);
     }
 }

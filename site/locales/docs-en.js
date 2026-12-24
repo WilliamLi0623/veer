@@ -178,7 +178,7 @@ window.VEER_DOCS_LOCALES.en = {
   "api.graph": "Directed gauge-fixed topology snapshot plus multi-transport <code>transports</code> array (alias: <code>/v1/graph.json</code>).",
   "api.geomap": "City coordinates, directed edges, and active SID stacks for Grafana Geomap.",
   "api.paths": "Current policy paths, MTUs, sync flags, and switch counters (alias: <code>/v1/policies</code>).",
-  "api.events": "Last 64 path-switch and audit events (<code>application/x-ndjson</code>).",
+  "api.events": "Last 64 path-switch and audit events (<code>application/x-ndjson</code>), with optional S-BFD proof-age, evidence-wait, and install timing fields.",
   "api.dryrun": "Guarded write step 1: validates bounds, returns diff and single-use <code>dry_run_token</code> (TTL 60&nbsp;s).",
   "api.tune": "Guarded write step 2: commits exact dry-run diff after Bearer auth, token match, and rate limit.",
   "api.curl.label": "Start the agent and verify endpoints",

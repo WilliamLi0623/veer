@@ -178,7 +178,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.graph": "게이지 고정 후 방향 토폴로지 스냅샷 및 멀티 트랜스포트 <code>transports</code> 배열 (별칭: <code>/v1/graph.json</code>).",
   "api.geomap": "Grafana Geomap용 도시 좌표, 방향 간선 및 활성 SID 스택.",
   "api.paths": "현재 정책 경로, MTU, 동기화 플래그 및 전환 카운터 (별칭: <code>/v1/policies</code>).",
-  "api.events": "최근 64개 경로 전환 및 감사 이벤트 (<code>application/x-ndjson</code>).",
+  "api.events": "최근 64개 경로 전환 및 감사 이벤트 (<code>application/x-ndjson</code>)와 선택적 S-BFD 증거 경과 시간, 증거 대기 시간, 설치 시간 필드.",
   "api.dryrun": "보호된 쓰기 1단계: 경계 검증 후 diff와 일회용 <code>dry_run_token</code>(TTL 60&nbsp;s) 반환.",
   "api.tune": "보호된 쓰기 2단계: Bearer 인증, 토큰 검증, 속도 제한 후 diff 커밋.",
   "api.curl.label": "에이전트 시작 및 엔드포인트 확인",

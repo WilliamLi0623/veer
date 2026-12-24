@@ -178,7 +178,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.graph": "ゲージ固定後の有向トポロジスナップショットとマルチトランスポート <code>transports</code> 配列（別名：<code>/v1/graph.json</code>）。",
   "api.geomap": "Grafana Geomap 用の都市座標・有向辺・アクティブ SID スタック。",
   "api.paths": "現在のポリシー経路・MTU・同期フラグ・切替回数（別名：<code>/v1/policies</code>）。",
-  "api.events": "直近 64 件の経路切替および監査イベント（<code>application/x-ndjson</code>）。",
+  "api.events": "直近 64 件の経路切替および監査イベント（<code>application/x-ndjson</code>）。S-BFD の証拠経過時間、証拠待ち時間、インストール時間の任意フィールドを含みます。",
   "api.dryrun": "制限付き書き込み 1 段階目：境界検証を行い差分と一回限り <code>dry_run_token</code>（TTL 60&nbsp;s）を返却。",
   "api.tune": "制限付き書き込み 2 段階目：Bearer 認証・トークン一致・レート制限後に差分をコミット。",
   "api.curl.label": "エージェント起動と疎通確認",

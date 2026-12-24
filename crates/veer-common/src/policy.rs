@@ -1316,6 +1316,12 @@ pub struct TeEvent {
     pub new_summary: String,
     pub old_cost_ms: Option<f64>,
     pub new_cost_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_age_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_wait_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_ms: Option<f64>,
 }
 
 #[cfg(test)]
