@@ -120,6 +120,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     sec_tick_max60_max = 0.0
     prom_series_n1 = 0
     graph_complete = True
+    graph_missing = []
     wg_outer_measured_bytes = 0
     wg_outer_predicted_bytes = 0
     id_mode = cell.get("identity_mode", "off")
@@ -155,9 +156,10 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         g0 = json.loads((cdir / "raw" / f"t0_n{i}.graph.json").read_text())
         g1 = json.loads((cdir / "raw" / f"t1_n{i}.graph.json").read_text())
         if topo not in ("cut", "mx-epoch"):
-            min_edges = n * d
-            if len(g0.get("edges", [])) < min_edges or len(g1.get("edges", [])) < min_edges:
-                graph_complete = False
+            for phase, g in (("t0", g0), ("t1", g1)):
+                if len(g.get("edges", [])) < n * d:
+                    graph_complete = False
+                    graph_missing.append(f"{phase} node {i}: {missing_edges(g, n, d)}")
         if cell.get("loss_pct", 0.0) == 0.0 and topo == "hub":
             for g in (g0, g1):
                 for e in g.get("edges", []):
@@ -342,6 +344,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "sec_tick_max60_us": int(sec_tick_max60_max),
         "prom_series_n1": prom_series_n1,
         "graph_complete": graph_complete,
+        "graph_missing": graph_missing,
         "edge_tx_entries_min": edge_tx_entries_min,
         "rx_drops_total": rx_drops_total,
         "host_saturated": rx_drops_total > 0,
@@ -388,6 +391,18 @@ def g2_inputs(r: dict) -> str:
     )
 
 
+def missing_edges(graph: dict, n: int, d: int) -> str:
+    """How many edges a snapshot has and, on a full mesh, which are missing."""
+    edges = graph.get("edges", [])
+    text = f"{len(edges)} of {n * d} edges"
+    if d == n - 1:
+        have = {(e["src"], e["dst"]) for e in edges}
+        gone = [f"{a}->{b}" for a in range(1, n + 1) for b in range(1, n + 1) if a != b and (a, b) not in have]
+        more = f" and {len(gone) - 20} more" if len(gone) > 20 else ""
+        text += f", missing {' '.join(gone[:20])}{more}"
+    return text
+
+
 def evaluate_gates(results: list[dict]) -> list[str]:
     failures = []
     by_id = {r["id"]: r for r in results}
@@ -421,6 +436,7 @@ def evaluate_gates(results: list[dict]) -> list[str]:
         # G3: graph completeness + zero capacity rejects + T=2 EdgeTransport completeness
         if topo not in ("cut", "mx-epoch") and not r["graph_complete"]:
             failures.append(f"{cid}: G3 incomplete /v1/graph (expected {n*(n-1)} edges on all nodes)")
+            failures.extend(f"{cid}: G3 {m}" for m in r.get("graph_missing", []))
         if r["cap_rejects_total"] != 0:
             failures.append(f"{cid}: G3 capacity rejects = {r['cap_rejects_total']} != 0")
         if r["transports"] >= 2 and r["edge_tx_entries_min"] < (n - 1) * (n - 1):
@@ -672,6 +688,10 @@ te_control_tx_bytes_total{kind="edge_lsa",path="relay"} 2000
     assert evaluate_gates([pq_stub]) == [], f"unexpected S-N10-wg-v3-pq failures: {evaluate_gates([pq_stub])}"
     pq_bad = dict(pq_stub, pq_ladder_steps_total=1)
     assert any("ladder steps" in f for f in evaluate_gates([pq_bad]))
+    g3_edges = [{"src": a, "dst": b} for a in (1, 2, 3) for b in (1, 2, 3) if a != b and (a, b) != (2, 3)]
+    assert missing_edges({"edges": g3_edges}, 3, 2) == "5 of 6 edges, missing 2->3"
+    g3_bad = dict(mx_stub, graph_complete=False, graph_missing=["t1 node 1: 5 of 6 edges, missing 2->3"])
+    assert any("missing 2->3" in f for f in evaluate_gates([g3_bad]))
     print("SCALE_ANALYZE_SELF_TEST_OK")
 
 
