@@ -15,14 +15,10 @@
 #     S6 (optional when VEERD_V06_BIN is set): mixed v0.7.0 headend <-> v0.6.0 reflector zero replay/stale drops.
 #     S9..S16: reproductions of three P1 defects (failed-path memory, never-armed primary, restart).
 #     S9i: S9 with offload_compute_thread = false. S17: a remembered active path goes gray again.
-#     Known issues (also in v0.7.0), which run to show whether they still reproduce and never fail
-#     the suite:
-#       S18: both slots go silent together and recover with slot 1's reply first. A healthy primary
-#       is failed over.
-#       S19: A's egress drops while slot-1 replies are still on their way. A healthy primary is
-#       failed over; at that moment the replies are the same as in a real outage of the primary.
-#       N10: the peer's veerd is stopped and continued. A failover needs the worker to evaluate
-#       between two replies that leave the peer together, so it is rare.
+#     S18, S19: false failovers of a healthy primary (v0.7.0 has them too).
+#       S18: both slots go silent together and recover with slot 1's reply first.
+#       S19: A's egress drops while slot-1 replies are still on their way.
+#     N10: the peer's veerd is stopped and continued.
 #     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
 #     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
 #     *-v07 (need VEERD_V07_BIN): B runs the v0.7.0 release.
@@ -571,10 +567,8 @@ fi # SBFD_CASES: S1..S8
 # ---------------------------------------------------------------------------------------------
 # S9..S17 reproduce three P1 defects of Color 30 S-BFD (present since v0.7.0) and assert the CORRECT
 # behaviour. S18 reproduces a false failover after a shared silence, S19 one on replies that were
-# already on their way when the headend's egress dropped, and N10 stalls the peer's reflector. All
-# three are known issues: they run to show whether they still reproduce and are not counted in the
-# result. The other N* and G* are guards against false failover and must pass with and without a fix
-# of the P1 defects.
+# already on their way when the headend's egress dropped. N* and G* are guards against false
+# failover; N10 stalls the peer's reflector.
 # Every case runs in its own subshell so that one failure does not hide the others; the script
 # prints a summary table and exits non-zero at the end.
 # ---------------------------------------------------------------------------------------------
@@ -617,7 +611,7 @@ m() { # <port> <metric>: the value, or NA; never fails
 }
 
 fail() {
-  echo "${FAIL_WORD:-FAIL} [${CASE}] $*" >&2
+  echo "FAIL [${CASE}] $*" >&2
   FAILS=$((FAILS + 1))
 }
 
@@ -979,7 +973,7 @@ finish_case() {
 
 RESULTS=()
 NEW_FAILED=0
-run_case() { # <tag> <repro|guard|known> <function>
+run_case() { # <tag> <repro|guard> <function>
   local rc status t0=$SECONDS
   echo "=== [$1] $3 ==="
   # Not inside `if`/`||`: that would disable errexit within the case.
@@ -988,10 +982,6 @@ run_case() { # <tag> <repro|guard|known> <function>
     set -e
     CASE="$1"
     CASE_T0="$(now_ms)"
-    FAIL_WORD="FAIL"
-    if [[ "$2" == "known" ]]; then
-      FAIL_WORD="KNOWN"
-    fi
     FAILS=0
     VAC=0
     FINISHED=0
@@ -1012,14 +1002,9 @@ run_case() { # <tag> <repro|guard|known> <function>
     guard:0) status="PASS" ;;
     guard:10) status="FAIL" ;;
     guard:11) status="VACUOUS" ;;
-    known:0) status="KNOWN ISSUE NOT REPRODUCED" ;;
-    known:10) status="KNOWN ISSUE" ;;
-    known:11) status="KNOWN ISSUE (VACUOUS)" ;;
-    known:*) status="KNOWN ISSUE (ERROR)" ;;
     *) status="ERROR" ;;
   esac
-  # A known issue is reported and never fails the suite.
-  if ((rc != 0)) && [[ "$2" != "known" ]]; then
+  if ((rc != 0)); then
     NEW_FAILED=$((NEW_FAILED + 1))
   fi
   RESULTS+=("[$1] ${status} ($((SECONDS - t0)) s)")
@@ -1996,8 +1981,8 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   for c in s9 s10 s11 s12 s13 s14 s15 s16 s17; do
     run_case "${c^^}" repro "case_${c}"
   done
-  run_case "S18" known case_s18
-  run_case "S19" known case_s19
+  run_case "S18" repro case_s18
+  run_case "S19" repro case_s19
   run_case "S9i" repro case_s9
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red
@@ -2009,7 +1994,7 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
   for c in n2 n3 n4 n5 n6 n7 n8 n9 g1; do
     run_case "${c^^}" guard "case_${c}"
   done
-  run_case "N10" known case_n10
+  run_case "N10" guard case_n10
   run_case "G1b" guard case_g1b
   run_case "G2" guard case_g2
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "N1-red" guard case_n1_red

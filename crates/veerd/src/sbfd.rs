@@ -5247,8 +5247,8 @@ mod tests {
                     let a = WARM_UP + phase;
                     let faults = [Fault::PrimaryOut(a, a + 100), Fault::InstallFails(a, a + failing)];
                     let out = simulate(DEFAULT_TIMERS, net, &faults, a + failing + 1_500, 0, 0);
-                    if out.new.is_some() && out.main.is_none() {
-                        let at = out.new.unwrap() / MS - SIM_START - a;
+                    if let (Some(new), None) = (out.new, out.main) {
+                        let at = new / MS - SIM_START - a;
                         broken.entry((net.fwd, failing)).or_insert((0u32, phase, at)).0 += 1;
                     }
                 }
