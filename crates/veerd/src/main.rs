@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 mod api;
 mod compute;
+mod data_liveness;
 mod dataplane_sync;
 mod flex_runtime;
 mod identity_rt;
