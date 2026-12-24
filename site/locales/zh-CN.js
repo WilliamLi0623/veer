@@ -234,7 +234,7 @@ window.VEER_LOCALES['zh-CN'] = {
   "perf.scale.mid": "中继链路断开（紧急 LSA）",
   "perf.scale.mid.c": "Color&nbsp;10 与 Color&nbsp;30 批量同步提交（较此前 <span class=\"num\">280.65&nbsp;ms</span> 快 14×）",
   "perf.scale.sbfd": "Color 30 S-BFD 静默黑洞",
-  "perf.scale.sbfd.c": "控制探测存活、超时 <span class=\"num\">120&nbsp;ms</span>；独立套接字 / 实验性共享套接字",
+  "perf.scale.sbfd.c": "控制探测存活、超时 <span class=\"num\">120&nbsp;ms</span>；独立套接字 / 实验性共享套接字。v0.9 开发版在主路径 deadline 调度超时后的证据，并移除无证据时的 5 ms 轮询。",
   "perf.scale.silent": "Color 10 静默黑洞（100% 丢包）",
   "perf.scale.silent.c": "接口保持 UP；严格单向剪枝（较此前 <span class=\"num\">3–4&nbsp;s</span> 快约 10×）",
   "perf.scale.stall": "进程卡顿防护（20× <code>SIGSTOP</code> 70&nbsp;ms）",

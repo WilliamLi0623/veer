@@ -108,6 +108,7 @@ struct SbfdWorkerSession {
     was_ready: bool,
     last_eval_deadline_ns: u64,
     backoff_until_ns: u64,
+    urgent_bk_deadline_ns: u64,
 }
 
 fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync::Mutex<SbfdSessionState>, dbuf: &mut [u8; 128]) {
@@ -117,6 +118,53 @@ fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync:
             state.lock().unwrap_or_else(|e| e.into_inner()).on_reply(&pkt, rx_i64.max(0) as u64);
         }
     }
+}
+
+fn should_send_urgent_backup_probe(
+    now_ns: u64,
+    next_tx_ns: u64,
+    primary_deadline_ns: u64,
+    last_urgent_deadline_ns: u64,
+    legacy: bool,
+) -> bool {
+    !legacy
+        && now_ns < next_tx_ns
+        && primary_deadline_ns != 0
+        && primary_deadline_ns <= now_ns
+        && primary_deadline_ns != last_urgent_deadline_ns
+}
+
+fn send_urgent_backup_probe(
+    s: &mut SbfdWorkerSession,
+    key: &SbfdKey,
+    my_id: NodeId,
+    fast_probe_port: u16,
+    now_ns: u64,
+) -> std::io::Result<()> {
+    s.seq = s.seq.wrapping_add(1);
+    let wire = encode_sbfd(
+        &SbfdPacket {
+            is_reply: false,
+            multi_ok: true,
+            path_slot: 1,
+            return_leg: SBFD_LEG_LEGACY,
+            src: my_id,
+            dst: s.dst_id,
+            seq: s.seq,
+            tx_mono_raw_ns: now_ns as i64,
+        },
+        key,
+    );
+    let target_addr = SocketAddrV4::new(s.dst_ip, fast_probe_port);
+    #[cfg(target_os = "linux")]
+    if let Some(ref sh) = s.shared_tx_std {
+        use std::os::unix::io::AsRawFd;
+        return crate::sbfd::send_sbfd_batch_marked(
+            sh.as_raw_fd(),
+            &[(wire, target_addr, s.bk_mark)],
+        );
+    }
+    s.tx_bk_std.send_to(&wire, target_addr).map(drop)
 }
 
 async fn send_pqk_batch(
@@ -1128,6 +1176,36 @@ fn run_sbfd_worker(
             drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
             if let Some(ref sh) = s.shared_tx_std {
                 drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+            }
+        }
+
+        if !fi_legacy_mode {
+            for s in &mut sessions {
+                if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
+                    continue;
+                }
+                let primary_deadline_ns = s
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_failover_deadline_ns(pri_timeout_ns)
+                    .unwrap_or(0);
+                if should_send_urgent_backup_probe(
+                    now_u,
+                    ticker.next_tx_ns,
+                    primary_deadline_ns,
+                    s.urgent_bk_deadline_ns,
+                    fi_legacy_mode,
+                ) {
+                    s.urgent_bk_deadline_ns = primary_deadline_ns;
+                    let _ = send_urgent_backup_probe(
+                        s,
+                        &key,
+                        my_id,
+                        fast_probe_port,
+                        now_u,
+                    );
+                }
             }
         }
 
@@ -2521,6 +2599,7 @@ pub(crate) fn run_agent(
                 was_ready: false,
                 last_eval_deadline_ns: 0,
                 backoff_until_ns: 0,
+                urgent_bk_deadline_ns: 0,
             });
         }
         let (sbfd_ev_tx, mut sbfd_ev_rx) = tokio::sync::mpsc::unbounded_channel::<SbfdFailoverNotice>();
@@ -6341,7 +6420,8 @@ mod tests {
     use super::{
         collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
         flood_cap_reject_hint, gate_sbfd_verdict, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
+        should_send_urgent_backup_probe, sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker,
+        SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{apply_path_memory, PathView, PolicyRuntime, SbfdSessionHandle, SolveParams};
@@ -6386,6 +6466,39 @@ mod tests {
         assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
         assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
         assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
+
+    #[test]
+    fn urgent_backup_probe_fires_at_primary_deadline_before_regular_tick() {
+        const MS: u64 = 1_000_000;
+        assert!(should_send_urgent_backup_probe(
+            81 * MS,
+            100 * MS,
+            81 * MS,
+            0,
+            false,
+        ));
+        assert!(!should_send_urgent_backup_probe(
+            80 * MS,
+            100 * MS,
+            81 * MS,
+            0,
+            false,
+        ));
+        assert!(!should_send_urgent_backup_probe(
+            81 * MS,
+            100 * MS,
+            81 * MS,
+            81 * MS,
+            false,
+        ));
+        assert!(!should_send_urgent_backup_probe(
+            81 * MS,
+            100 * MS,
+            81 * MS,
+            0,
+            true,
+        ));
     }
 
     #[test]

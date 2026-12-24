@@ -234,7 +234,7 @@ window.VEER_LOCALES['ko'] = {
   "perf.scale.mid": "중간 링크 다운 (긴급 LSA)",
   "perf.scale.mid.c": "Color&nbsp;10 및 Color&nbsp;30 일괄 커밋 (기존 <span class=\"num\">280.65&nbsp;ms</span> 대비 14× 단축)",
   "perf.scale.sbfd": "Color 30 S-BFD 무증상 블랙홀",
-  "perf.scale.sbfd.c": "제어 프로브 생존, 타임아웃 <span class=\"num\">120&nbsp;ms</span>; 개별 소켓 / 실험적 공유 소켓",
+  "perf.scale.sbfd.c": "제어 프로브 생존, 타임아웃 <span class=\"num\">120&nbsp;ms</span>; 개별 소켓 / 실험적 공유 소켓. v0.9 개발 버전은 주 경로 deadline에 만료 후 증거를 예약하고 증거가 없을 때의 5 ms 폴링을 제거합니다.",
   "perf.scale.silent": "Color 10 무증상 블랙홀 (100% 손실)",
   "perf.scale.silent.c": "인터페이스 UP 유지; 엄격한 단방향 제거 (기존 <span class=\"num\">3–4&nbsp;s</span> 대비 약 10× 단축)",
   "perf.scale.stall": "프로세스 스톨 보호 (20× <code>SIGSTOP</code> 70&nbsp;ms)",

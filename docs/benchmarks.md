@@ -22,6 +22,10 @@ The evidence-window adds the backup-path RTT and a bounded grace period to real 
 
 The current static musl measurements are `veerd` `3,265,328 B` (`3.11 MiB`, x86_64) and `2,581,760 B` (`2.46 MiB`, aarch64), with `veerctl` `1,807,312 B` (`1.72 MiB`) and `1,485,176 B` (`1.42 MiB`).
 
+## v0.9.0 Development Failover Scheduling
+
+The unreleased v0.9.0 work keeps the S18/S19 evidence guards and adds two scheduling changes. The worker sends one backup-only probe at the exact primary expiry when the normal probe tick has not arrived, then uses the measured proof deadline for the bounded in-flight grace. A late-arm window with no backup proof falls back to the regular probe tick instead of waking the shared worker every 5 ms. The candidate passed S1--S8 and S9--S19 on the Tailscale-reachable Oracle Linux `6.12.122+deb13-cloud-amd64` and Waterloo Linux `7.0.14-34-pve` devices. S18 and S19 passed on both devices. This is development evidence for v0.9.0 and has no release tag.
+
 ## 1. Environment
 
 - **Host:** Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz` (40 vCPUs, NUMA-0 cores `8, 10, 12`), 62 GiB RAM

@@ -1029,8 +1029,20 @@ impl SbfdSessionState {
         backoff_until_ns: u64,
     ) -> Option<u64> {
         if self.in_late_arm_window_with_interval(now_ns, pri_timeout_ns, bk_timeout_ns, interval_ns) {
-            // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
-            return Some(now_ns.saturating_add(5_000_000).max(backoff_until_ns));
+            // A backup reply wakes the poll immediately. Without proof, the regular probe tick is
+            // enough and a 5 ms timer here would wake every session in the shared worker for no
+            // new evidence. Once proof exists, sleep until the exact primary-proof deadline.
+            let floor = not_before_ns.max(backoff_until_ns);
+            let Some(proof_rx_ns) = self.bk_proof_rx_ns else {
+                return (floor > now_ns).then_some(floor);
+            };
+            let primary_expiry_ns = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
+            let proof_deadline_ns =
+                self.primary_proof_deadline_ns(primary_expiry_ns, proof_rx_ns, interval_ns);
+            if proof_deadline_ns > now_ns {
+                return Some(proof_deadline_ns.max(floor));
+            }
+            return (floor > now_ns).then_some(floor);
         }
         self.next_failover_deadline_ns(pri_timeout_ns)
             .filter(|&d| d > last_eval_deadline_ns)
@@ -2249,7 +2261,7 @@ mod tests {
         assert_eq!(sm.eval_failover_and_latch(1320 * ms, pri_to, bk_to, &mut last_eval), None);
         assert_eq!(
             sm.next_eval_wake_ns(1400 * ms, pri_to, bk_to, last_eval, 0, 0),
-            Some(1405 * ms)
+            None
         );
         assert_eq!(sm.eval_failover_and_latch(2000 * ms, pri_to, bk_to, &mut last_eval), None);
         assert_eq!(
@@ -2454,6 +2466,10 @@ mod tests {
         sm.note_primary_probe_sent(&Ok(()), 1220 * ms);
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1260 * ms as i64), 1261 * ms));
         assert_eq!(sm.eval_failover_window_with_interval(1261 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(
+            sm.next_eval_wake_ns_with_interval(1261 * ms, pri_to, bk_to, interval, 0, 0, 0),
+            Some(1266 * ms)
+        );
         assert_eq!(sm.eval_failover_window_with_interval(1264 * ms, pri_to, bk_to, interval), None);
         assert_eq!(sm.eval_failover_window_with_interval(1265 * ms, pri_to, bk_to, interval), None);
         assert_eq!(sm.eval_failover_window_with_interval(1266 * ms, pri_to, bk_to, interval), Some(false));
@@ -3172,8 +3188,9 @@ mod tests {
         sm.bk.last_rx_ns = 1;
         let mut last_eval = 0u64;
         let loops = count_worker_wakeups(&mut sm, &mut last_eval, (1070 * ms, 6070 * ms, tick), (pri_to, bk_to));
-        // 5 s at 20 ms = 250 ticks, plus at most one extra wake-up per 5 ms of the 300 ms window.
-        assert!(loops <= 330, "expected about one wake-up per tick, got {loops}");
+        // 5 s at 20 ms is about 250 ticks. No-proof late-arm polling must not add a shared 5 ms
+        // timer wake-up for every session.
+        assert!(loops <= 270, "expected about one wake-up per tick, got {loops}");
 
         // Latching must not disarm detection: a revived pair that dies again still fails over.
         for seq in 10..=12 {
