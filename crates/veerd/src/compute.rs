@@ -5011,13 +5011,13 @@ mod tests {
                     counters.get_mut(&format!("wg{p}")).unwrap().0 += 10_000;
                 }
             }
-            liveness.observe(&adjs, &incoming, || (counters.clone(), now - MS), now);
+            liveness.absorb(&adjs, &incoming, &silent_down, || (counters.clone(), now - MS), now);
             silent_down = declare_silent_peers(
                 &adjs,
                 &incoming,
                 |_| veer_common::TransportId::PRIMARY,
                 &silent,
-                &liveness.alive(now),
+                &liveness.alive(&incoming, now),
                 &since,
                 &silent_down,
                 &BTreeSet::new(),

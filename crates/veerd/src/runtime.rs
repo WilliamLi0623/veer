@@ -2629,7 +2629,22 @@ pub(crate) fn run_agent(
             }
             let silent_wait_dur = next_silent_dl.map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
 
+            let rx_sample_wait_dur = data_liveness
+                .next_request_ns(&incoming, &silent_down_peers)
+                .map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
+
             tokio::select! {
+                _ = async {
+                    match rx_sample_wait_dur {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now_s = mono_raw_ns();
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_s);
+                    data_liveness.note_request(now_s);
+                    async_nl_stats.trigger();
+                }
                 _ = &mut shutdown => {
                     shutdown_flag.store(true, Ordering::Relaxed);
                     eprintln!("veerd shutting down cleanly (installed proto {} routes stay intact)", cfg.route_proto);
@@ -2943,8 +2958,8 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_i);
                     }
-                    data_liveness.observe(&cfg.probe.adjacencies, &incoming, || async_nl_stats.latest_with_ts(), now_i);
-                    let data_alive = data_liveness.alive(now_i);
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_i);
+                    let data_alive = data_liveness.alive(&incoming, now_i);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,
@@ -3894,9 +3909,6 @@ pub(crate) fn run_agent(
                     if p_gap > p_exp.saturating_mul(2) {
                         probe_stall_grace_until_ns = (p_now as i64).saturating_add(probe_silent_thr_ns);
                     }
-                    if data_liveness.observe(&cfg.probe.adjacencies, &incoming, || async_nl_stats.latest_with_ts(), p_now as i64) {
-                        async_nl_stats.trigger();
-                    }
                     let now_tx_ms = p_now / 1_000_000;
                     let in_v3 = identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3;
                     // PR 3b R3 H17 coupling: exempt S-BFD first hop from probe-ladder pin ONLY
@@ -4187,7 +4199,8 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_ns);
                     }
-                    let data_alive = data_liveness.alive(now_ns);
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_ns);
+                    let data_alive = data_liveness.alive(&incoming, now_ns);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,

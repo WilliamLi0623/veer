@@ -11,11 +11,18 @@ use veer_common::{AdjConfig, NodeId, TransportId};
 use veer_probe::netlink_stats::LinkBytesMap;
 use veer_probe::stats::IncomingEdgeStats;
 
-/// Growth between two samples (about 100 ms apart) that counts as traffic. Above a WireGuard
-/// keepalive or handshake message, below the ACK stream of any bulk transfer.
+type Incoming = BTreeMap<(NodeId, TransportId), IncomingEdgeStats>;
+
+/// Time between two counter samples of a followed peer. From the first one, 1.3 probe intervals
+/// after the peer was last heard, two fit well before the 3.5-interval silence threshold.
+const SAMPLE_INTERVAL_NS: i64 = 70_000_000;
+/// Growth between two samples that counts as traffic. Above a WireGuard keepalive or handshake
+/// message, below the ACK stream of any bulk transfer.
 const MIN_GROWTH_BYTES: u64 = 500;
-/// Growth seen longer ago than this says nothing about the present.
+/// Data or probes that arrived longer ago than this say nothing about the present.
 const EVIDENCE_TTL_NS: i64 = 250_000_000;
+/// Slowest probing for which a peer is followed.
+const MAX_INTERVAL_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy)]
 struct PeerRx {
@@ -24,53 +31,75 @@ struct PeerRx {
     grew_at_ns: Option<i64>,
 }
 
-/// Follows the RX counters of peers whose next probe is overdue.
+/// What the probes say about one peer, over all its transports.
+struct ProbeView {
+    peer: NodeId,
+    last_rx_ns: i64,
+    overdue_from_ns: i64,
+    silent: bool,
+}
+
+/// Follows the RX counters of peers whose probes are overdue or silent, until they are heard again
+/// or declared down.
 #[derive(Debug, Default)]
 pub(crate) struct DataLiveness {
     peers: BTreeMap<NodeId, PeerRx>,
+    last_request_ns: i64,
 }
 
 impl DataLiveness {
-    /// Feeds the newest counter snapshot and its time; `sample` is only called while a peer is
-    /// overdue. Returns `true` in that case: the caller should then request another snapshot.
-    ///
-    /// Samples count only from 1.3 probe intervals after the peer was last heard: a link cut at any
-    /// time after its last probe, but before the next, has gone quiet by then and never shows
-    /// growth. With a 100 ms tick two samples still fit before the 350 ms silence threshold.
-    pub(crate) fn observe(
+    /// When the next counter dump should be requested, or `None` if no peer needs one.
+    pub(crate) fn next_request_ns(
+        &self,
+        incoming: &Incoming,
+        declared: &BTreeSet<NodeId>,
+    ) -> Option<i64> {
+        let earliest = self.last_request_ns.saturating_add(SAMPLE_INTERVAL_NS);
+        probe_views(incoming)
+            .filter(|v| v.last_rx_ns > 0 && !declared.contains(&v.peer))
+            .map(|v| if v.silent { earliest } else { earliest.max(v.overdue_from_ns) })
+            .min()
+    }
+
+    /// To be called right before each requested dump.
+    pub(crate) fn note_request(&mut self, now_ns: i64) {
+        self.last_request_ns = now_ns;
+    }
+
+    /// Takes in the newest counter snapshot; `sample` is only called if a peer is followed. Its
+    /// time must not be later than the moment the counters were read.
+    pub(crate) fn absorb(
         &mut self,
         adjs: &[AdjConfig],
-        incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+        incoming: &Incoming,
+        declared: &BTreeSet<NodeId>,
         sample: impl FnOnce() -> (LinkBytesMap, i64),
         now_ns: i64,
-    ) -> bool {
-        let mut overdue = Vec::new();
-        for adj in adjs {
-            let Some((last_rx, overdue_from)) = overdue_from_ns(adj, incoming) else {
-                self.peers.remove(&adj.peer_id);
-                continue;
-            };
-            if now_ns < overdue_from {
-                // Just heard. A silent peer needs 3 probes to be up again; the first ones prove
-                // that it is alive as well as data does.
-                self.peers.insert(
-                    adj.peer_id,
-                    PeerRx { bytes: u64::MAX, ts_ns: overdue_from, grew_at_ns: Some(last_rx) },
-                );
-                continue;
-            }
-            overdue.push((adj, overdue_from));
+    ) {
+        let followed: BTreeMap<NodeId, ProbeView> = probe_views(incoming)
+            .filter(|v| {
+                v.last_rx_ns > 0
+                    && !declared.contains(&v.peer)
+                    && (v.silent || now_ns >= v.overdue_from_ns)
+            })
+            .map(|v| (v.peer, v))
+            .collect();
+        self.peers.retain(|p, _| followed.contains_key(p));
+        if followed.is_empty() {
+            return;
         }
-        if overdue.is_empty() {
-            return false;
-        }
-        let (sample, sample_ts_ns) = sample();
+        let (sample, ts_ns) = sample();
         let mut iface_users: BTreeMap<String, usize> = BTreeMap::new();
         for iface in adjs.iter().flat_map(ifaces_of) {
             *iface_users.entry(iface).or_default() += 1;
         }
-        for (adj, overdue_from) in overdue {
-            if sample_ts_ns < overdue_from {
+        for adj in adjs {
+            let Some(view) = followed.get(&adj.peer_id) else { continue };
+            // A link cut after the last probe but before the next one is quiet from
+            // `overdue_from_ns` on, so a peer that is not silent yet is only judged by later
+            // samples. For a silent one, stray probes must not restart the count.
+            if !view.silent && ts_ns < view.overdue_from_ns {
+                self.peers.remove(&adj.peer_id);
                 continue;
             }
             // An interface shared with another peer cannot be attributed.
@@ -83,60 +112,73 @@ impl DataLiveness {
             let e = self
                 .peers
                 .entry(adj.peer_id)
-                .or_insert(PeerRx { bytes, ts_ns: sample_ts_ns, grew_at_ns: None });
-            if sample_ts_ns > e.ts_ns {
+                .or_insert(PeerRx { bytes, ts_ns, grew_at_ns: None });
+            if !view.silent && e.ts_ns < view.overdue_from_ns {
+                *e = PeerRx { bytes, ts_ns, grew_at_ns: None };
+            } else if ts_ns > e.ts_ns {
                 if bytes.saturating_sub(e.bytes) >= MIN_GROWTH_BYTES {
-                    e.grew_at_ns = Some(sample_ts_ns);
+                    e.grew_at_ns = Some(ts_ns);
                 }
-                (e.bytes, e.ts_ns) = (bytes, sample_ts_ns);
+                (e.bytes, e.ts_ns) = (bytes, ts_ns);
             }
         }
-        true
     }
 
     /// Peers whose link delivered data or a probe within the last `EVIDENCE_TTL_NS`.
-    pub(crate) fn alive(&self, now_ns: i64) -> BTreeSet<NodeId> {
-        self.peers
-            .iter()
-            .filter(|(_, e)| {
-                e.grew_at_ns.is_some_and(|t| now_ns.saturating_sub(t) <= EVIDENCE_TTL_NS)
+    pub(crate) fn alive(&self, incoming: &Incoming, now_ns: i64) -> BTreeSet<NodeId> {
+        let fresh = |t: i64| now_ns.saturating_sub(t) <= EVIDENCE_TTL_NS;
+        probe_views(incoming)
+            .filter(|v| {
+                v.last_rx_ns > 0 && fresh(v.last_rx_ns)
+                    || self.peers.get(&v.peer).and_then(|e| e.grew_at_ns).is_some_and(fresh)
             })
-            .map(|(&p, _)| p)
+            .map(|v| v.peer)
             .collect()
     }
+}
+
+/// One entry per peer probed at least every `MAX_INTERVAL_MS`.
+fn probe_views(incoming: &Incoming) -> impl Iterator<Item = ProbeView> + '_ {
+    let mut it = incoming.iter().peekable();
+    std::iter::from_fn(move || loop {
+        let (&(peer, _), first) = it.next()?;
+        let (mut last_rx_ns, mut interval_ms, mut silent) = view_of(first);
+        while let Some((_, st)) = it.next_if(|(&(p, _), _)| p == peer) {
+            let (rx, iv, down) = view_of(st);
+            last_rx_ns = last_rx_ns.max(rx);
+            interval_ms = interval_ms.min(iv);
+            silent &= down;
+        }
+        if interval_ms <= MAX_INTERVAL_MS {
+            let overdue_from_ns = last_rx_ns.saturating_add(interval_ms as i64 * 1_300_000);
+            return Some(ProbeView { peer, last_rx_ns, overdue_from_ns, silent });
+        }
+    })
+}
+
+fn view_of(st: &IncomingEdgeStats) -> (i64, u64, bool) {
+    (st.last_packet_rx_raw_ns(), st.effective_probe_interval_ms(), st.link_down)
 }
 
 fn ifaces_of(adj: &AdjConfig) -> BTreeSet<String> {
     adj.resolved_transports().into_iter().map(|t| t.iface).collect()
 }
 
-/// When the peer was last heard and when its next probe became overdue, or `None` if it was never
-/// heard or is probed too slowly (over 200 ms) for the counters to be followed.
-fn overdue_from_ns(
-    adj: &AdjConfig,
-    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
-) -> Option<(i64, i64)> {
-    let mut last_rx = 0i64;
-    let mut interval_ms = u64::MAX;
-    for tx in adj.resolved_transports() {
-        let Some(st) = incoming.get(&(adj.peer_id, tx.id)) else { continue };
-        last_rx = last_rx.max(st.last_packet_rx_raw_ns());
-        interval_ms = interval_ms.min(st.effective_probe_interval_ms());
-    }
-    (last_rx > 0 && interval_ms <= 200)
-        .then(|| (last_rx, last_rx.saturating_add(interval_ms as i64 * 1_300_000)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute::declare_silent_peers;
     use std::net::Ipv4Addr;
 
     const MS: i64 = 1_000_000;
 
+    fn n(pid: u16) -> NodeId {
+        NodeId::new(pid).unwrap()
+    }
+
     fn adj(pid: u16, iface: &str) -> AdjConfig {
         AdjConfig {
-            peer_id: NodeId::new(pid).unwrap(),
+            peer_id: n(pid),
             peer_name: format!("n{pid}"),
             iface: iface.to_string(),
             local_addr: Ipv4Addr::new(10, 98, pid as u8, 1),
@@ -157,95 +199,193 @@ mod tests {
         }
     }
 
-    fn heard(pid: u16, interval_ms: u64, last_rx_ms: i64) -> ((NodeId, TransportId), IncomingEdgeStats) {
-        let mut st = IncomingEdgeStats::new(0.3, interval_ms);
-        st.record_probe(1, 1, (last_rx_ms - 30) * MS, last_rx_ms * MS, 1, 0, 0, 0);
-        ((NodeId::new(pid).unwrap(), TransportId::PRIMARY), st)
-    }
-
     fn bytes(iface: &str, rx: i64) -> LinkBytesMap {
         BTreeMap::from([(iface.to_string(), (rx as u64, 0))])
     }
 
-    /// Runs the daemon's timing: a tick every 100 ms (first at `phase` ms after the last probe),
-    /// each requested dump finishing 3 ms later, the verdict 350 ms after the last probe. Data
-    /// arrives at 100 B/ms until `cut` ms after the last probe.
-    fn verdict(phase: i64, cut: i64) -> bool {
-        let t0 = 10_000i64;
+    #[derive(Clone, Copy)]
+    struct Run {
+        interval: i64,
+        /// Time from requesting a dump to its result.
+        latency: i64,
+        /// Phase of the 1 s tick.
+        sec_phase: i64,
+        /// Data and probes stop here (ms).
+        cut: i64,
+        /// Data rate in B/ms.
+        rate: i64,
+        until: i64,
+    }
+
+    /// Replays the daemon's schedule in 1 ms steps for one peer: probes every `interval` ms, of
+    /// which `delivered(k)` arrive after k = 0 at t = 0; dumps when `next_request_ns` says so; a
+    /// verdict at the silence deadline, at every 100 ms recheck and at the 1 s tick. Returns when
+    /// the peer was declared down, and the number of dumps.
+    fn replay(r: Run, delivered: impl Fn(i64) -> bool) -> (Option<i64>, u32) {
+        let t0 = 100_000i64;
+        let thr = (r.interval * 7 / 2).max(300) * MS;
         let adjs = [adj(2, "wg2")];
-        let incoming = BTreeMap::from([heard(2, 100, t0)]);
-        let rx = |t: i64| 5_000_000 + 100 * t.min(cut);
+        let mut st = IncomingEdgeStats::new(0.3, r.interval as u64);
+        let mut seq = 0u64;
+        let mut hear = |st: &mut IncomingEdgeStats, t: i64| {
+            seq += 1;
+            st.record_probe(1, seq, (t0 + t - 30) * MS, (t0 + t) * MS, 1, 0, 0, 0);
+        };
+        hear(&mut st, 0);
+        let mut incoming = BTreeMap::from([((n(2), TransportId::PRIMARY), st)]);
+        let rx = |t: i64| 5_000_000 + r.rate * t.min(r.cut);
         let mut lv = DataLiveness::default();
-        let mut sample = (bytes("wg2", rx(-500)), (t0 - 500) * MS);
-        let mut pending: Option<i64> = None;
-        for t in 0..=350 {
-            if pending == Some(t) {
-                sample = (bytes("wg2", rx(t)), (t0 + t) * MS);
-                pending = None;
-            }
-            let tick = t >= phase && (t - phase) % 100 == 0;
-            if (tick || t == 350)
-                && lv.observe(&adjs, &incoming, || sample.clone(), (t0 + t) * MS)
-                && tick
-            {
-                pending = Some(t + 3);
-            }
-        }
-        !lv.alive((t0 + 350) * MS).is_empty()
-    }
-
-    #[test]
-    fn verdict_is_ready_at_the_silence_threshold_for_every_tick_phase() {
-        for phase in 0..100 {
-            assert!(verdict(phase, i64::MAX), "data keeps flowing, tick phase {phase} ms");
-            for cut in 0..100 {
-                assert!(!verdict(phase, cut), "cut {cut} ms after the last probe, phase {phase} ms");
-            }
-        }
-    }
-
-    #[test]
-    fn evidence_expires_and_a_heard_peer_is_forgotten() {
-        let adjs = [adj(2, "wg2")];
-        let mut incoming = BTreeMap::from([heard(2, 100, 1_000)]);
-        let mut lv = DataLiveness::default();
-        assert!(!lv.observe(&adjs, &incoming, || (bytes("wg2", 0), 1_100 * MS), 1_100 * MS));
-        assert!(lv.observe(&adjs, &incoming, || (bytes("wg2", 0), 1_150 * MS), 1_150 * MS));
-        assert!(lv.observe(&adjs, &incoming, || (bytes("wg2", 499), 1_250 * MS), 1_250 * MS));
-        assert!(lv.alive(1_251 * MS).is_empty(), "a keepalive or handshake is not traffic");
-        lv.observe(&adjs, &incoming, || (bytes("wg2", 9_000), 1_350 * MS), 1_350 * MS);
-        assert_eq!(lv.alive(1_600 * MS).len(), 1);
-        assert!(lv.alive(1_601 * MS).is_empty());
-        lv.observe(&adjs, &incoming, || (bytes("wg2", 10), 1_450 * MS), 1_450 * MS);
-        assert!(lv.alive(1_601 * MS).is_empty(), "a recreated interface restarts its counters");
-        incoming.extend([heard(2, 100, 1_650)]);
-        assert!(!lv.observe(&adjs, &incoming, || (bytes("wg2", 10), 1_660 * MS), 1_660 * MS));
-        assert_eq!(lv.alive(1_700 * MS).len(), 1, "the first probe after a silence counts");
-        assert!(lv.alive(1_901 * MS).is_empty());
-    }
-
-    #[test]
-    fn unattributable_or_unusable_counters_are_no_evidence() {
-        // Shared interface, slow probing, missing counter, never heard.
-        let cases: [(Vec<AdjConfig>, u64, &str, bool); 4] = [
-            (vec![adj(2, "gre"), adj(3, "gre")], 100, "gre", true),
-            (vec![adj(2, "wg2")], 1000, "wg2", true),
-            (vec![adj(2, "wg2")], 100, "other", true),
-            (vec![adj(2, "wg2")], 100, "wg2", false),
-        ];
-        for (adjs, interval, iface, was_heard) in cases {
-            let incoming = if was_heard {
-                BTreeMap::from([heard(2, interval, 1_000), heard(3, interval, 1_000)])
-            } else {
-                BTreeMap::new()
-            };
-            let mut lv = DataLiveness::default();
-            for k in 0..20 {
-                let t = (1_000 + 100 * k) * MS;
-                lv.observe(&adjs, &incoming, || (bytes(iface, 100_000 * k), t), t);
-                if k >= 3 {
-                    assert!(lv.alive(t).is_empty(), "{iface} interval={interval} heard={was_heard}");
+        let mut sample = (bytes("wg2", rx(-600)), (t0 - 600) * MS);
+        // One dump runs at a time; one more request can wait, as in `AsyncNetnsLinkStats`.
+        let mut pending: Option<(i64, i64)> = None;
+        let mut queued = false;
+        let (mut since, mut declared) = (BTreeMap::new(), BTreeSet::new());
+        let (mut recheck, mut dumps) = (None, 0);
+        for t in 1..=r.until {
+            let now = (t0 + t) * MS;
+            if t % r.interval == 0 && t < r.cut && delivered(t / r.interval) {
+                let st = incoming.get_mut(&(n(2), TransportId::PRIMARY)).unwrap();
+                hear(st, t);
+                if !st.link_down {
+                    since.clear();
+                    declared.clear();
                 }
+            }
+            if let Some((at, stamped)) = pending.filter(|p| p.0 <= t) {
+                sample = (bytes("wg2", rx(at)), (t0 + stamped) * MS);
+                pending = std::mem::take(&mut queued).then_some((t + r.latency, t));
+            }
+            if lv.next_request_ns(&incoming, &declared).is_some_and(|d| d <= now) {
+                lv.absorb(&adjs, &incoming, &declared, || sample.clone(), now);
+                lv.note_request(now);
+                dumps += 1;
+                queued = pending.is_some();
+                pending.get_or_insert((t + r.latency, t));
+            }
+            let st = incoming.get_mut(&(n(2), TransportId::PRIMARY)).unwrap();
+            let sec = t % 1000 == r.sec_phase;
+            if st.check_silent_timeout(now, thr) || recheck.is_some_and(|d| d <= now) || sec {
+                let mut silent = BTreeSet::new();
+                if st.link_down {
+                    silent.insert(n(2));
+                    since.entry(n(2)).or_insert(now);
+                }
+                lv.absorb(&adjs, &incoming, &declared, || sample.clone(), now);
+                let alive = lv.alive(&incoming, now);
+                declared = declare_silent_peers(
+                    &adjs,
+                    &incoming,
+                    |_| TransportId::PRIMARY,
+                    &silent,
+                    &alive,
+                    &since,
+                    &declared,
+                    &BTreeSet::new(),
+                    now,
+                );
+                if !declared.is_empty() {
+                    return (Some(t), dumps);
+                }
+                recheck = (!silent.is_empty()).then_some(now + 100 * MS);
+            }
+        }
+        (None, dumps)
+    }
+
+    const BUSY: Run =
+        Run { interval: 100, latency: 3, sec_phase: 0, cut: i64::MAX, rate: 100, until: 2_290 };
+
+    #[test]
+    fn live_link_is_never_declared_down_whatever_probes_get_through() {
+        for interval in [50, 100, 150, 200] {
+            for sec_phase in (0..1000).step_by(37) {
+                for latency in [1, 30, 100] {
+                    // At 50 ms, dumps this slow do not fit before the 300 ms threshold; the peer
+                    // is then declared down as if there were no counters.
+                    if interval == 50 && latency == 100 {
+                        continue;
+                    }
+                    let r = Run { interval, latency, sec_phase, ..BUSY };
+                    assert_eq!(replay(r, |_| false).0, None, "none, {interval}/{latency}/{sec_phase}");
+                    for every in 4..8 {
+                        for first in 0..every {
+                            assert_eq!(
+                                replay(r, |k| k % every == first).0,
+                                None,
+                                "1 in {every} from {first}, {interval}/{latency}/{sec_phase}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cut_link_is_declared_at_the_silence_threshold() {
+        for interval in [100, 200] {
+            for sec_phase in (0..1000).step_by(97) {
+                for latency in [1, 30, 100] {
+                    for cut in 1..=interval {
+                        let r = Run { interval, latency, sec_phase, cut, ..BUSY };
+                        assert_eq!(
+                            replay(r, |_| true).0,
+                            Some(interval * 7 / 2),
+                            "cut {cut}, {interval}/{latency}/{sec_phase}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn data_that_stops_later_and_idle_links_are_declared_promptly() {
+        for cut in 400..1_000 {
+            let at = replay(Run { cut, ..BUSY }, |_| false).0.expect("declared");
+            assert!(at - cut <= 420, "cut {cut}, declared {at}");
+        }
+        assert_eq!(replay(Run { rate: 1, ..BUSY }, |_| false).0, Some(350), "keepalives only");
+        let (at, dumps) = replay(Run { until: 60_000, ..BUSY }, |_| false);
+        let at = at.expect("probes blocked for good while data flows");
+        assert!((2_350..=2_450).contains(&at), "{at}");
+        assert!(dumps <= 33, "{dumps} dumps");
+    }
+
+    #[test]
+    fn declared_heard_and_slow_peers_are_not_followed() {
+        let st = |interval| {
+            let mut st = IncomingEdgeStats::new(0.3, interval);
+            st.record_probe(1, 1, 970 * MS, 1_000 * MS, 1, 0, 0, 0);
+            BTreeMap::from([((n(2), TransportId::PRIMARY), st)])
+        };
+        let lv = DataLiveness::default();
+        let none = BTreeSet::new();
+        assert_eq!(lv.next_request_ns(&st(100), &none), Some(1_130 * MS));
+        assert_eq!(lv.next_request_ns(&st(100), &BTreeSet::from([n(2)])), None);
+        assert_eq!(lv.next_request_ns(&st(1_000), &none), None);
+        let never = BTreeMap::from([((n(2), TransportId::PRIMARY), IncomingEdgeStats::new(0.3, 100))]);
+        assert_eq!(lv.next_request_ns(&never, &none), None);
+        assert!(lv.alive(&never, 0).is_empty());
+    }
+
+    #[test]
+    fn unattributable_or_missing_counters_are_no_evidence() {
+        for (adjs, iface) in [
+            (vec![adj(2, "gre"), adj(3, "gre")], "gre"), // shared between two peers
+            (vec![adj(2, "wg2")], "other"),
+        ] {
+            let mut incoming = Incoming::new();
+            for pid in [2, 3] {
+                let mut st = IncomingEdgeStats::new(0.3, 100);
+                st.record_probe(1, 1, 970 * MS, 1_000 * MS, 1, 0, 0, 0);
+                incoming.insert((n(pid), TransportId::PRIMARY), st);
+            }
+            let mut lv = DataLiveness::default();
+            for k in 2..20 {
+                let t = (1_000 + 100 * k) * MS;
+                lv.absorb(&adjs, &incoming, &BTreeSet::new(), || (bytes(iface, 100_000 * k), t), t);
+                assert!(k < 3 || lv.alive(&incoming, t).is_empty(), "{iface}");
             }
         }
     }
