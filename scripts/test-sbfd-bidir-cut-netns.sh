@@ -15,6 +15,14 @@
 #     S6 (optional when VEERD_V06_BIN is set): mixed v0.7.0 headend <-> v0.6.0 reflector zero replay/stale drops.
 #     S9..S16: reproductions of three P1 defects (failed-path memory, never-armed primary, restart).
 #     S9i: S9 with offload_compute_thread = false. S17: a remembered active path goes gray again.
+#     Known issues (also in v0.7.0), which run to show whether they still reproduce and never fail
+#     the suite:
+#       S18: both slots go silent together and recover with slot 1's reply first. A healthy primary
+#       is failed over.
+#       S19: A's egress drops while slot-1 replies are still on their way. A healthy primary is
+#       failed over; at that moment the replies are the same as in a real outage of the primary.
+#       N10: the peer's veerd is stopped and continued. A failover needs the worker to evaluate
+#       between two replies that leave the peer together, so it is rare.
 #     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
 #     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
 #     *-v07 (need VEERD_V07_BIN): B runs the v0.7.0 release.
@@ -562,7 +570,11 @@ fi # SBFD_CASES: S1..S8
 
 # ---------------------------------------------------------------------------------------------
 # S9..S17 reproduce three P1 defects of Color 30 S-BFD (present since v0.7.0) and assert the CORRECT
-# behaviour. N* and G* are guards against false failover and must pass with and without a fix.
+# behaviour. S18 reproduces a false failover after a shared silence, S19 one on replies that were
+# already on their way when the headend's egress dropped, and N10 stalls the peer's reflector. All
+# three are known issues: they run to show whether they still reproduce and are not counted in the
+# result. The other N* and G* are guards against false failover and must pass with and without a fix
+# of the P1 defects.
 # Every case runs in its own subshell so that one failure does not hide the others; the script
 # prints a summary table and exits non-zero at the end.
 # ---------------------------------------------------------------------------------------------
@@ -599,7 +611,7 @@ m() { # <port> <metric>: the value, or NA; never fails
 }
 
 fail() {
-  echo "FAIL [${CASE}] $*" >&2
+  echo "${FAIL_WORD:-FAIL} [${CASE}] $*" >&2
   FAILS=$((FAILS + 1))
 }
 
@@ -751,6 +763,7 @@ route_of() { # <A|B>: the SID of the Color 30 route towards the other headend, o
 # Records every change of both headend routes (sampled every 0.2 s) for assertions and diagnostics.
 start_recorder() {
   : > "$HIST"
+  rm -f "${HIST}.pass"
   (
     set +e
     trap - EXIT
@@ -768,6 +781,8 @@ start_recorder() {
         printf '%s\tB\t%s\n' "$t" "$b"
         last_b="$b"
       fi
+      # When this pass began: recorder_sync waits for one that began after its call.
+      echo "$t" > "${HIST}.pass.tmp" 2>/dev/null && mv -f "${HIST}.pass.tmp" "${HIST}.pass" 2>/dev/null
       sleep 0.2
     done
   ) >> "$HIST" &
@@ -790,6 +805,23 @@ recorder_alive() {
   if ! kill -0 "$REC_PID" 2>/dev/null || [[ ! -s "$HIST" ]]; then
     vacuous "route recorder is not running"
   fi
+}
+
+# The recorder logs a change on its next pass, stamped with when that pass began, and on a loaded
+# runner one pass can outlast any fixed sleep (seen in CI: N3 failed on a window that began before
+# the route it had just waited for was logged). Returns once a pass that began after this call has
+# finished, so every change made before the call is in the history with an earlier timestamp.
+recorder_sync() {
+  local t n p
+  t="$(now_ms)"
+  for n in $(seq 1 100); do
+    p="$(cat "${HIST}.pass" 2>/dev/null)" || p=""
+    if [[ "$p" =~ ^[0-9]+$ ]] && ((p >= t)); then
+      return 0
+    fi
+    sleep 0.05
+  done
+  vacuous "the route recorder finished no pass within 5 s"
 }
 
 expect_never() { # <A|B> <from ms> <to ms> <substring> <what>
@@ -941,7 +973,7 @@ finish_case() {
 
 RESULTS=()
 NEW_FAILED=0
-run_case() { # <tag> <repro|guard> <function>
+run_case() { # <tag> <repro|guard|known> <function>
   local rc status t0=$SECONDS
   echo "=== [$1] $3 ==="
   # Not inside `if`/`||`: that would disable errexit within the case.
@@ -950,6 +982,10 @@ run_case() { # <tag> <repro|guard> <function>
     set -e
     CASE="$1"
     CASE_T0="$(now_ms)"
+    FAIL_WORD="FAIL"
+    if [[ "$2" == "known" ]]; then
+      FAIL_WORD="KNOWN"
+    fi
     FAILS=0
     VAC=0
     FINISHED=0
@@ -970,9 +1006,14 @@ run_case() { # <tag> <repro|guard> <function>
     guard:0) status="PASS" ;;
     guard:10) status="FAIL" ;;
     guard:11) status="VACUOUS" ;;
+    known:0) status="KNOWN ISSUE NOT REPRODUCED" ;;
+    known:10) status="KNOWN ISSUE" ;;
+    known:11) status="KNOWN ISSUE (VACUOUS)" ;;
+    known:*) status="KNOWN ISSUE (ERROR)" ;;
     *) status="ERROR" ;;
   esac
-  if ((rc != 0)); then
+  # A known issue is reported and never fails the suite.
+  if ((rc != 0)) && [[ "$2" != "known" ]]; then
     NEW_FAILED=$((NEW_FAILED + 1))
   fi
   RESULTS+=("[$1] ${status} ($((SECONDS - t0)) s)")
@@ -996,6 +1037,7 @@ case_s9() {
   gray "$NS_A" 2 vab
   wait_failover A "$A_VIA_D" 5 || { fail "no failover to via-D after the gray fault"; return 0; }
   sleep 0.5 # let the recorder log the new route before a window starts here
+  recorder_sync
   t_fo="$(now_ms)"
   sleep 3
   start_nodes 3
@@ -1042,6 +1084,7 @@ case_s10() {
   ((samples > 0)) || vacuous "no primary_failed sample before the cut"
   ((cleared == 0)) || fail "primary_failed was not 1 in ${cleared} of ${samples} samples while direct stayed dead"
   sleep 0.5
+  recorder_sync
   t_cut="$(now_ms)"
   cut_link "$NS_A" vac 5
   cut_link "$NS_C" vca 5
@@ -1087,6 +1130,7 @@ case_s12() {
   wait_any_route B 20 || { fail "B installed no route within 20 s"; return 0; }
   wait_direct B || fail "B never installed direct (failover_total=$(m 19402 "$FO"))"
   sleep 0.5
+  recorder_sync
   ti="$(now_ms)"
   sleep_until $((ti + 35000))
   t_end="$(now_ms)"
@@ -1234,6 +1278,234 @@ case_s17() {
   expect_delivery A
 }
 
+# --- shared silence that ends (S18, N10) ----------------------------------------------------
+# Direct 30 ms one-way, via-C 22 + 23 = 45 ms, via-D 70 ms, the same in both directions. The
+# Color 30 pair is direct (slot 0) and via-C (slot 1).
+#
+# Both slots' probes leave in the same worker tick (period P: 20 ms and a little, as poll rounds
+# up). At the far end, probe k of slot 0 arrives at 20k+30 and probe k of slot 1 at 20k+45. When a
+# blip that dropped both ends at E, slot 1's probe gets through first if E falls after a slot-0
+# arrival and before the next slot-1 arrival: 15 of every 20 ms. Slot 0 then follows P-15, about
+# 5 ms, later. Both replies come back over the direct link (the reflector's unmarked copy takes the
+# peer's active route and its primary-table copy the direct path; the via-C copy is later), so A
+# sees slot 1's reply about 5 ms before slot 0's. On B's own session the replies are what the blip
+# drops: A's answers to slot 0 reach B at 20k+60 and to slot 1 at 20k+75, the same 15 ms apart.
+# Ten blips miss that phase every time with a probability of about 0.25^10.
+slot1_first_topology() { build_topology 30 30 22 22 23 23 35 35 35 35; }
+
+slot1_first_setup() {
+  slot1_first_topology
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_four
+}
+
+# On both ends slot 0 is bound to direct and slot 1 to via-C.
+slots_on_pair() {
+  [[ "$(ip -n "$NS_A" route show table 1031 2>/dev/null)" == *"$A_DIRECT"* \
+    && "$(ip -n "$NS_A" route show table 1032 2>/dev/null)" == *"$A_VIA_C"* \
+    && "$(ip -n "$NS_B" route show table 1031 2>/dev/null)" == *"$B_DIRECT"* \
+    && "$(ip -n "$NS_B" route show table 1032 2>/dev/null)" == *"$B_VIA_C"* ]]
+}
+
+# Both ends on direct, slot 0 probing direct and slot 1 via-C, and both slots answered.
+armed_on_direct() { # <label>
+  wait_direct A && wait_direct B || { vacuous "$1: a route is not direct"; return 1; }
+  wait_sbfd_both_up 19401 "$1-A" && wait_sbfd_both_up 19402 "$1-B" \
+    || { vacuous "$1: a slot is not up"; return 1; }
+  slots_on_pair || { vacuous "$1: the slots do not probe direct and via-C"; return 1; }
+}
+
+# True when the case's loop must stop: an end failed over or remembers a failed primary, or a counter
+# stays unreadable over three scrapes, which makes the case vacuous.
+verdict_taken() {
+  local port metric v n
+  for port in 19401 19402; do
+    for metric in "$FO" "$PF"; do
+      for n in 1 2 3; do
+        v="$(m "$port" "$metric")"
+        [[ "$v" == "NA" ]] || break
+        sleep 0.2
+      done
+      if [[ "$v" != "0" ]]; then
+        [[ "$v" != "NA" ]] || vacuous "port ${port}: ${metric} is unreadable"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# The loops check the recovery from a fault only before the next one, so this checks the last one.
+expect_slots_answer_again() {
+  if ! verdict_taken; then
+    armed_on_direct "${CASE}-end" || true
+  fi
+}
+
+expect_no_verdict() {
+  expect_eq "A failover_total" "$(m 19401 "$FO")" 0
+  expect_eq "A primary_failed" "$(m 19401 "$PF")" 0
+  expect_eq "B failover_total" "$(m 19402 "$FO")" 0
+  expect_eq "B primary_failed" "$(m 19402 "$PF")" 0
+}
+
+# Drops the SRv6 packets arriving at B on every underlay interface for the given time. Neighbor
+# probes and LSAs are IPv4 and neighbor discovery is not addressed to a SID, so all of them pass.
+# Sets BLIP_DROPS and BLIP_MS (an upper bound: it includes the two nft calls).
+blip_srv6_into_b() { # <seconds>
+  local t0
+  t0="$(now_ms)"
+  ip netns exec "$NS_B" nft -f - <<'EOF'
+table ip6 veerblip {
+  chain in {
+    type filter hook prerouting priority -300; policy accept;
+    iifname { "vba", "vbc", "vbd" } ip6 daddr fd7e:7e00::/32 counter drop
+  }
+}
+EOF
+  sleep "$1"
+  BLIP_DROPS="$(ip netns exec "$NS_B" nft list table ip6 veerblip \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "packets" && !n++) print $(i + 1)}')"
+  ip netns exec "$NS_B" nft delete table ip6 veerblip
+  BLIP_MS=$(($(now_ms) - t0))
+}
+
+# Both slots are silent together for about 400 ms: slot 0 is declared dead (200 ms), inside the
+# late-arm window (600 ms after that). The path is healthy again when the replies return, so neither
+# headend may fail over, although slot 1's reply is the first to arrive.
+# A verdict that follows a blip too long to count makes the case vacuous, not failed.
+case_s18() {
+  local i=0 counted=0
+  slot1_first_setup
+  # Ten blips must count: one that may have outlasted the late-arm window is replaced by another.
+  while ((counted < 10)); do
+    ((i < 20)) || { vacuous "only ${counted} of ${i} blips lasted 750 ms or less"; break; }
+    i=$((i + 1))
+    armed_on_direct "${CASE}-${i}" || break
+    sleep "0.$((500 + RANDOM % 20))"
+    blip_srv6_into_b 0.4
+    ((${BLIP_DROPS:-0} > 0)) || { vacuous "blip ${i} dropped nothing"; break; }
+    if ((BLIP_MS <= 750)); then
+      counted=$((counted + 1))
+    else
+      echo "  [${CASE}] blip ${i} not counted: it lasted up to ${BLIP_MS} ms"
+    fi
+    sleep 1
+    if verdict_taken; then
+      echo "  [${CASE}] stopping after blip ${i} (at most ${BLIP_MS} ms, ${BLIP_DROPS} packets dropped)"
+      ((BLIP_MS <= 750)) || {
+        vacuous "a verdict or an unreadable counter followed blip ${i}, which lasted up to ${BLIP_MS} ms, over the 750 ms limit"
+        return 0
+      }
+      break
+    fi
+  done
+  expect_slots_answer_again
+  expect_no_verdict
+}
+
+# --- replies in flight (S19) ----------------------------------------------------------------
+# Direct 30 ms one-way, via-C 200 + 200 = 400 ms, via-D 600 ms, the same in both directions. The
+# Color 30 pair is direct + via-C (430 ms together; direct + via-D is 630): direct is slot 0, via-C
+# slot 1. Timers: probe interval I = 20 ms, primary timeout T = 200 ms, slot-1 timeout 600 ms.
+#
+# Only A's egress drops SRv6, from t0 for D = 400 ms. Slot 0 (round trip r0 = 60 ms): the probes
+# sent before t0 are answered, the last reply arriving at t0 + 60 - u, where u < P is the age of
+# the last probe at t0 and P is the tick (20 ms and a little, as poll rounds up). Slot 0 is
+# declared dead at t0 + 260 - u. Slot 1 (first copy of a reply: out over via-C, back direct, r1 =
+# 430 ms): replies to probes sent before t0 keep arriving until t0 + 430. Slot 1 is probed every
+# 5th tick (5P, about 103 ms); the every-tick probes of an overdue slot 0 start about t0 + 110 (the
+# first tick over 50 ms after the last reply) and, until the drop ends, are all dropped.
+#
+# The rule fails over on a slot-1 reply that arrives in [t0 + 260 - u, t0 + 430]. That range is
+# r1 - r0 - T + u = 170 + u ms long, more than 5P, so it always holds a periodic reply: the
+# probability of a failover is about 1 per drop (short of a late tick of over 60 ms or a lost
+# packet). The reply comes by t0 + 260 + 103 = t0 + 363, and slot 0 cannot answer before
+# t0 + D + r0 = t0 + 460. After the drop slot 0 is back 370 ms before any slot-1 probe sent after
+# t0: only those probes could show that the backup still works.
+#
+# Nothing else fires: neighbor probes and LSAs are IPv4 and pass. Slot 1's longest gap on A is about
+# (t0 + D + 430) - (t0 + 327), that is about 500 ms at D = 400, under the 600 ms slot-1 timeout. On a
+# longer drop it may briefly exceed 600 ms (about 700 ms at D = 600), long after the point where main
+# gives its verdict, and no assertion depends on it. B hears nothing from A for D, on both slots
+# together (S18's shared silence; its slot 1 leads only now and then). A silence that outlasts B's
+# late-arm window gives no verdict, so the length matters only as a bound: a drop
+# counts up to 900 ms, measured with its three nft calls, which took over 200 ms on the 6.12 lane.
+in_flight_setup() {
+  build_topology 30 30 200 200 200 200 300 300 300 300
+  write_all_cfgs 20 200 1
+  min_hold_2s 1 2
+  start_recorder
+  start_four
+}
+
+# Drops the SRv6 packets leaving A on every underlay interface for the given time: A's probes and
+# A's reflector replies. A seg6-encapsulated packet of local origin leaves through ip6_output, so
+# it passes ip6 postrouting with nf_hooks_lwtunnel = 0 as well. Packets already queued in netem
+# are past the hook and still arrive. Sets DROP_N and DROP_MS (an upper bound, as BLIP_MS).
+# The drop also returns EPERM to A's own sends (by reading of source): expect A's reflector to log
+# "WARN S-BFD reflector SO_MARK EPERM" and to answer B with the legacy copy only for 60 s, which does
+# not change which copy B sees first.
+drop_srv6_from_a() { # <seconds>
+  local t0
+  t0="$(now_ms)"
+  ip netns exec "$NS_A" nft -f - <<'EOF'
+table ip6 veerflight {
+  chain out {
+    type filter hook postrouting priority 0; policy accept;
+    oifname { "vab", "vac", "vad" } ip6 daddr fd7e:7e00::/32 counter drop
+  }
+}
+EOF
+  sleep "$1"
+  DROP_N="$(ip netns exec "$NS_A" nft list table ip6 veerflight \
+    | awk '{for (i = 1; i < NF; i++) if ($i == "packets" && !n++) print $(i + 1)}')"
+  ip netns exec "$NS_A" nft delete table ip6 veerflight
+  DROP_MS=$(($(now_ms) - t0))
+}
+
+# A's egress is down for longer than T while replies to slot-1 probes that left before are still on
+# their way. They say nothing about the backup now, and the primary is healthy when the drop ends.
+# Known issue: until slot 0 answers again these replies cannot be told from those of a real outage
+# of the primary, so a rule that decides at the timeout fails over on both or on neither.
+case_s19() {
+  local i=0 counted=0
+  in_flight_setup
+  # The first computations may not have via-C yet.
+  for _ in $(seq 1 60); do
+    ! slots_on_pair || break
+    sleep 0.5
+  done
+  # Ten drops must count: an overlong one is replaced by another.
+  while ((counted < 10)); do
+    ((i < 20)) || { vacuous "only ${counted} of ${i} drops lasted 900 ms or less"; break; }
+    i=$((i + 1))
+    armed_on_direct "${CASE}-${i}" || break
+    # Over one period of the periodic slot-1 probe.
+    sleep "0.$((500 + RANDOM % 120))"
+    drop_srv6_from_a 0.4
+    ((${DROP_N:-0} > 0)) || { vacuous "drop ${i} dropped nothing"; break; }
+    if ((DROP_MS <= 900)); then
+      counted=$((counted + 1))
+    else
+      echo "  [${CASE}] drop ${i} not counted: it lasted up to ${DROP_MS} ms"
+    fi
+    sleep 1
+    if verdict_taken; then
+      echo "  [${CASE}] stopping after drop ${i} (at most ${DROP_MS} ms, ${DROP_N} packets dropped)"
+      ((DROP_MS <= 900)) || {
+        vacuous "a verdict or an unreadable counter followed drop ${i}, which lasted up to ${DROP_MS} ms, over the 900 ms limit"
+        return 0
+      }
+      break
+    fi
+  done
+  expect_slots_answer_again
+  expect_no_verdict
+}
+
 # S16 with the proof-before-switch rule removed: the unproven, dead via-C must get installed.
 case_s16_red() {
   cheap_c_topology
@@ -1284,6 +1556,7 @@ case_n1() {
   wait_direct A || { fail "A never installed direct (failover_total=$(m 19401 "$FO"))"; return 0; }
   wait_metric 19401 "$BU" 1 10 || vacuous "A's backup slot did not arm again"
   sleep 0.5
+  recorder_sync
   t0="$(now_ms)"
   sleep 20
   t_end="$(now_ms)"
@@ -1312,6 +1585,7 @@ case_n1b() {
   start_four
   wait_direct A 20 || { fail "A did not install direct within 20 s"; return 0; }
   sleep 0.5
+  recorder_sync
   t0="$(now_ms)"
   sleep 20
   t_end="$(now_ms)"
@@ -1357,6 +1631,7 @@ case_n3() {
   start_four
   wait_direct A 20 || { fail "A did not install direct within 20 s"; return 0; }
   sleep 0.5
+  recorder_sync
   t0="$(now_ms)"
   sleep 15
   t_end="$(now_ms)"
@@ -1385,6 +1660,7 @@ case_n4() {
   wait_sbfd_both_up 19401 "${CASE}-A"
   old="${NPID[1]}"
   sleep 0.5
+  recorder_sync
   t0="$(now_ms)"
   kill_node 1
   start_node 1 n1.restart.log
@@ -1572,6 +1848,7 @@ case_g2() {
   gray "$NS_C" 2 vcb
   wait_failover A "$A_DIRECT" 5 || { fail "no failover to direct"; return 0; }
   sleep 0.5
+  recorder_sync
   t_cut="$(now_ms)"
   cut_link "$NS_A" vac 5
   cut_link "$NS_C" vca 5
@@ -1601,6 +1878,51 @@ case_n9() {
   [[ "$(m 19401 "$PU")" == "0" ]] || vacuous "A's primary is still answered"
   expect_eq "failover_total" "$(m 19401 "$FO")" 0
   expect_eq "primary_failed" "$(m 19401 "$PF")" 0
+}
+
+# S18's topology, with B's veerd stopped and continued: its kernel keeps forwarding, and on waking
+# the reflector answers the probes queued in its socket. This only smoke-tests a reflector stall.
+# Slot 1's reply leads only when the stop falls in the 15 ms between a slot-0 arrival and the periodic
+# slot-1 arrival (every 5th tick, about 102 ms; the extra probes of an overdue slot 0 reach B only
+# about 100 ms into the stop): about 1 stop in 7, and then by microseconds, as one sendmmsg batch
+# carries both replies. So a pass does not show that a stall is handled, and how often A's worker
+# sees that lead has not been measured.
+# A stop counts only up to 500 ms: with the 200 ms neighbor probe gap, a longer one can reach the
+# neighbor probes' 700 ms silence threshold. A verdict that follows a longer one makes the case
+# vacuous, not failed.
+case_n10() {
+  local i=0 counted=0 state t0 stop_ms
+  slot1_first_setup
+  while ((counted < 20)); do
+    ((i < 40)) || { vacuous "only ${counted} of ${i} stops lasted 500 ms or less"; break; }
+    i=$((i + 1))
+    armed_on_direct "${CASE}-${i}" || break
+    sleep "0.$((500 + RANDOM % 20))"
+    t0="$(now_ms)"
+    kill -STOP "${NPID[2]}"
+    sleep 0.4
+    # Nothing may abort the case before the SIGCONT: a stopped veerd cannot be torn down.
+    state="$(awk '$1 == "State:" {print $2}' "/proc/${NPID[2]}/status")" || state=""
+    kill -CONT "${NPID[2]}"
+    stop_ms=$(($(now_ms) - t0))
+    [[ "$state" == "T" ]] || { vacuous "stop ${i}: B's veerd was not seen stopped (state ${state:-unknown})"; break; }
+    if ((stop_ms <= 500)); then
+      counted=$((counted + 1))
+    else
+      echo "  [${CASE}] stop ${i} not counted: it lasted up to ${stop_ms} ms"
+    fi
+    sleep 1
+    if verdict_taken; then
+      echo "  [${CASE}] stopping after stop ${i} (at most ${stop_ms} ms)"
+      ((stop_ms <= 500)) || {
+        vacuous "a verdict or an unreadable counter followed stop ${i}, which lasted up to ${stop_ms} ms, over the 500 ms limit"
+        return 0
+      }
+      break
+    fi
+  done
+  expect_slots_answer_again
+  expect_no_verdict
 }
 
 # Red control of N1: without the legacy-leg proof of the never-armed verdict the same fault fails over.
@@ -1668,6 +1990,8 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   for c in s9 s10 s11 s12 s13 s14 s15 s16 s17; do
     run_case "${c^^}" repro "case_${c}"
   done
+  run_case "S18" known case_s18
+  run_case "S19" known case_s19
   run_case "S9i" repro case_s9
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red
@@ -1679,6 +2003,7 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
   for c in n2 n3 n4 n5 n6 n7 n8 n9 g1; do
     run_case "${c^^}" guard "case_${c}"
   done
+  run_case "N10" known case_n10
   run_case "G1b" guard case_g1b
   run_case "G2" guard case_g2
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "N1-red" guard case_n1_red
