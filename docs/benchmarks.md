@@ -6,6 +6,22 @@
 > - **Directly reproducible from this repository:** `cargo test --workspace --locked` (290+ unit and property tests, including 100-node CSPF, 200-node PCG gauge, 1,000-node Regime A SPT-DAG Flex, 1,000-graph demand-relay Theorem R1, RFC 8032/7748/FIPS 203 ML-KEM-768 vectors, and `aged_state_heap_budget`), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (12 scenarios including `S8_subms_intra_region`, `S9_adaptive_cadence`, `S9c_pin_flap`, `S10_oneway_congest_4n`, and `S10b_freq_plus_congest`), `veerctl verify-k1 --self-test` (APSP & SPT-DAG), `scripts/bench-control-plane-scale.sh` + `bench/scale/analyze.py` (`v0.7.0` 8-cell Linux `7.0.14` archive under [`bench/scale/results/v0.7.0/dual-xeon-k7.0/`](../bench/scale/results/v0.7.0/dual-xeon-k7.0/) alongside the `v0.6.0` 22-cell and `v0.5.0` 17-cell archives), `scripts/lab/stage0-joint.sh` (9/9 archived for `v0.7.0` on Linux `6.12 LTS` and `7.0.14`), `scripts/lab/stage0-pq.sh` (5/5 archived on both kernels), `scripts/bench/bench-l2-tcx.sh` (`98.44%` of L3 `End.DT4` archived under [`bench/l2/results/v0.7.0/dual-xeon-k7.0/`](../bench/l2/results/v0.7.0/dual-xeon-k7.0/)), and `scripts/bench/bench-64b.sh` (requires Linux + optional VPP).
 > - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), and earlier `v0.1` 4-node Prometheus series (`789`). Treat them as author-reported point-in-time lab notes, not independently verified benchmarks. Archived multi-node `VmRSS`/`VmHWM`, control-plane TX bandwidth, tick cost, PQ metrics, L2 TCX ratio, and Prometheus series across `N = 4..100` are reported in Section 6 below.
 
+## v0.8.0 Candidate Real-Kernel Evidence
+
+The merged v0.8.0 candidate was exercised by the hosted Linux `7.0.0-1024-azure` lane and the `virtme-ng` Linux `6.12.117+deb13-amd64` lane. These runs are the current evidence for the S-BFD evidence-window change. They are separate from the historical `v0.7.0` scale archives below.
+
+| Scenario | Linux 7.0.0 | Linux 6.12.117 | Guard budget |
+| :--- | ---: | ---: | ---: |
+| S1 outage | 355--365 ms | 360--370 ms | <= 400 ms |
+| S2 outage | 440 ms | 430--440 ms | <= 500 ms |
+| S4 outage | 375 ms | 370--385 ms | <= 400 ms |
+| S18 shared silence | PASS | PASS | mandatory guard |
+| S19 in-flight replies | PASS | PASS | mandatory guard |
+
+The evidence-window adds the backup-path RTT and a bounded grace period to real failover time. The v0.8.0 daemon does not include the experimental forward-path echo. The older `174 ms` and `280.5 ms` figures in Section 4 describe the earlier failover implementation and remain historical measurements.
+
+The current static musl measurements are `veerd` `3,265,328 B` (`3.11 MiB`, x86_64) and `2,581,760 B` (`2.46 MiB`, aarch64), with `veerctl` `1,807,312 B` (`1.72 MiB`) and `1,485,176 B` (`1.42 MiB`).
+
 ## 1. Environment
 
 - **Host:** Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz` (40 vCPUs, NUMA-0 cores `8, 10, 12`), 62 GiB RAM

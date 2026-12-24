@@ -45,14 +45,10 @@ use crate::sbfd::SbfdReflectorBatcher;
 #[cfg(not(target_os = "linux"))]
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
 use crate::sbfd::{
-    decode_sbfd, decode_sbfd_forward_echo, encode_sbfd, match_refl_return,
-    open_sbfd_forward_echo_rx_in_netns, open_sbfd_forward_echo_socket_in_netns,
-    open_sbfd_reflector_in_netns,
-    open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
-    recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
-    ReflMultiLimiter, ReflReturn, SbfdForwardEcho, SbfdKey, SbfdPacket, SbfdSessionState,
-    SBFD_LEG_BACKUP,
-    SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
+    decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
+    open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns, recv_udp_with_kernel_ts,
+    try_recv_udp_with_kernel_ts, ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket,
+    SbfdSessionState, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
@@ -70,7 +66,7 @@ use std::time::{Duration, Instant};
 use veer_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
     AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    DataplaneKind, ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
+    ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
     LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
     LSA_FLAG_MTU_VERIFIED,
 };
@@ -79,8 +75,8 @@ use veer_cspf::{
     TopologyGraph,
 };
 use veer_dataplane::{
-    create_backend, encode_usid_carrier, encode_usid_node_source, BackendContext, DesiredRoute,
-    NetnsRouteProgrammer, RouteKey, RouteKeyV6, WriteMode,
+    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer,
+    RouteKey, RouteKeyV6, WriteMode,
 };
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
@@ -97,7 +93,6 @@ use tokio::net::{TcpListener, UdpSocket};
 struct SbfdWorkerSession {
     dst_id: NodeId,
     dst_ip: std::net::Ipv4Addr,
-    echo: Option<SbfdForwardEcho>,
     tx_pri_std: std::net::UdpSocket,
     tx_bk_std: std::net::UdpSocket,
     shared_tx_std: Option<std::net::UdpSocket>,
@@ -120,8 +115,6 @@ fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync:
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else { break };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
             state.lock().unwrap_or_else(|e| e.into_inner()).on_reply(&pkt, rx_i64.max(0) as u64);
-        } else if let Some(seq) = decode_sbfd_forward_echo(&dbuf[..n]) {
-            state.lock().unwrap_or_else(|e| e.into_inner()).note_echo_reply(seq, rx_i64.max(0) as u64);
         }
     }
 }
@@ -185,12 +178,6 @@ fn sync_sbfd_session_plans(
         pl.nf_frozen = nf_frozen;
         pl.probe_dirty = probe_dirty;
         pl.nothing_installed = h.policy_indices.iter().all(|&i| policies[i].sm.active.is_none());
-        pl.echo_carrier = sbfd_forward_echo_carrier(
-            cfg,
-            rep.primary_slot_path.as_ref(),
-            rep.backup.as_ref(),
-            rep.rule.service_func.unwrap_or(cfg.service_func),
-        );
         // A dirty table still holds the previous path, which the published generation stands for.
         let hops_of = |p: &Option<AbstractPath>| p.as_ref().map(|p| p.hops.clone()).unwrap_or_default();
         if !rep.pri_probe_dirty {
@@ -247,30 +234,6 @@ fn sync_sbfd_slots(
     }
     *was_ready = true;
     true
-}
-
-fn sbfd_forward_echo_carrier(
-    cfg: &AgentConfig,
-    primary: Option<&AbstractPath>,
-    backup: Option<&AbstractPath>,
-    service_func: u16,
-) -> Option<Ipv6Addr> {
-    if !cfg.sbfd_forward_echo
-        || !matches!(cfg.default_backend, DataplaneKind::Srv6Usid)
-    {
-        return None;
-    }
-    let primary = primary?;
-    let backup = backup?;
-    if primary.hops.len() < 2
-        || backup.hops.len() < 2
-        || primary.hops.last() != backup.hops.last()
-    {
-        return None;
-    }
-    let mut echo_hops = primary.hops[1..].to_vec();
-    echo_hops.extend(backup.hops[..backup.hops.len() - 1].iter().rev().copied());
-    encode_usid_carrier(&cfg.usid_prefix, &echo_hops, service_func).ok()
 }
 
 /// Probe-tick bookkeeping of the S-BFD worker: a tick more than two intervals late is a scheduler
@@ -1090,14 +1053,6 @@ fn run_sbfd_worker(
                 fds.push(libc::pollfd { fd: sh.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                 slots.push((si, 2));
             }
-            if let Some(ref echo) = s.echo {
-                fds.push(libc::pollfd {
-                    fd: echo.rx_socket().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                slots.push((si, 3));
-            }
         }
         (fds, slots)
     };
@@ -1110,10 +1065,11 @@ fn run_sbfd_worker(
                 continue;
             }
             let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(w) = st.next_eval_wake_ns(
+            if let Some(w) = st.next_eval_wake_ns_with_interval(
                 now_u,
                 pri_timeout_ns,
                 bk_timeout_ns,
+                ticker.expected_ns,
                 s.last_eval_deadline_ns,
                 ticker.stall_grace_until_ns,
                 s.backoff_until_ns,
@@ -1156,11 +1112,6 @@ fn run_sbfd_worker(
                     match slot {
                         0 => drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf),
                         1 => drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf),
-                        3 => {
-                            if let Some(ref echo) = s.echo {
-                                drain_sbfd_sock(echo.rx_socket(), &key, &s.state, &mut dbuf);
-                            }
-                        }
                         _ => {
                             if let Some(ref sh) = s.shared_tx_std {
                                 drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
@@ -1202,10 +1153,6 @@ fn run_sbfd_worker(
                     now_u, s.seq,
                 ) {
                     continue;
-                }
-                let echo_carrier = s.plan.lock().unwrap_or_else(|e| e.into_inner()).echo_carrier;
-                if let Some(echo) = s.echo.as_mut() {
-                    echo.set_carrier(echo_carrier);
                 }
                 let send_backup = {
                     #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
@@ -1268,17 +1215,6 @@ fn run_sbfd_worker(
                     s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
                 };
                 s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
-                if let Some(echo) = s.echo.as_mut() {
-                    let overdue = {
-                        let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pri_overdue(now_u, ticker.expected_ns, pri_timeout_ns, bk_timeout_ns)
-                    };
-                    if overdue {
-                        if let Ok(Some(seq)) = echo.send() {
-                            s.state.lock().unwrap_or_else(|e| e.into_inner()).note_echo_sent(seq, now_u);
-                        }
-                    }
-                }
             }
         }
 
@@ -1295,8 +1231,9 @@ fn run_sbfd_worker(
             }
             let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                let evaluated = st.evaluate(
-                    now_u, pri_timeout_ns, bk_timeout_ns, &mut s.last_eval_deadline_ns,
+                let evaluated = st.evaluate_with_interval(
+                    now_u, pri_timeout_ns, bk_timeout_ns, ticker.expected_ns,
+                    &mut s.last_eval_deadline_ns,
                     fi_legacy_mode, need_return_proof,
                 );
                 #[cfg(feature = "fault-inject")]
@@ -2560,60 +2497,6 @@ pub(crate) fn run_agent(
             } else {
                 None
             };
-            let echo = if cfg.sbfd_forward_echo {
-                match (
-                    open_sbfd_forward_echo_socket_in_netns(&ns_handle, cfg.probe.probe_dscp),
-                    encode_usid_node_source(&cfg.usid_prefix, cfg.probe.node_id),
-                    sp_std.local_addr().ok(),
-                ) {
-                    (Ok(raw), Ok(outer_src), Some(local)) => match local.port().checked_add(1) {
-                        Some(echo_port) => match open_sbfd_forward_echo_rx_in_netns(
-                            &ns_handle,
-                            &cfg.vrf_name,
-                            src_ip,
-                            echo_port,
-                            cfg.probe.probe_dscp,
-                        ) {
-                            Ok(rx) => Some(SbfdForwardEcho::new(
-                                raw,
-                                rx,
-                                outer_src,
-                                dst_ip,
-                                src_ip,
-                                echo_port,
-                                local.port(),
-                                cfg.probe.probe_dscp,
-                            )),
-                            Err(e) => {
-                                eprintln!(
-                                    "WARN S-BFD forward echo disabled for peer {dst_id}: {e}"
-                                );
-                                None
-                            }
-                        },
-                        None => {
-                            eprintln!(
-                                "WARN S-BFD forward echo disabled for peer {dst_id}: TX port is 65535"
-                            );
-                            None
-                        }
-                    },
-                    (Err(e), _, _) => {
-                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: {e}");
-                        None
-                    }
-                    (_, Err(e), _) => {
-                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: {e}");
-                        None
-                    }
-                    (_, _, None) => {
-                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: no TX port");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
             sbfd_dedup.insert(dkey, sbfd_handles.len());
             sbfd_handles.push(SbfdSessionHandle {
                 policy_indices: vec![pidx],
@@ -2623,7 +2506,6 @@ pub(crate) fn run_agent(
             worker_sessions.push(SbfdWorkerSession {
                 dst_id,
                 dst_ip,
-                echo,
                 tx_pri_std: sp_std,
                 tx_bk_std: sb_std,
                 shared_tx_std,

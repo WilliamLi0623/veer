@@ -149,12 +149,6 @@ fn format_full_sid(prefix: &str, node: NodeId, func: Option<u16>) -> Result<Ipv6
         .map_err(|e| format!("invalid full SID '{s}': {e}"))
 }
 
-/// Builds the node locator used as the outer source of a hand-built SRv6 forward-path echo.
-/// The echo uses the same locator format as the kernel's `srv6-usid` routes.
-pub fn encode_usid_node_source(prefix: &str, node: NodeId) -> Result<Ipv6Addr, String> {
-    format_full_sid(prefix, node, None)
-}
-
 fn compensated_route_mtu(min_underlay_mtu: u16, real_overhead: u16, kernel_headroom: u16) -> (u32, u16) {
     let base = min_underlay_mtu.max(1280);
     let inner = base.saturating_sub(real_overhead);

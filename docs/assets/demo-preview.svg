@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="594" viewBox="0 0 900 594" role="img" aria-label="Real terminal output of sudo ./demo/run.sh on Linux 7.0.14">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="594" viewBox="0 0 900 594" role="img" aria-label="Real terminal output of sudo ./demo/run.sh on Linux 7.0">
   <rect width="900" height="594" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
   <!-- Window titlebar -->
   <path d="M 14 0 H 886 A 14 14 0 0 1 900 14 V 38 H 0 V 14 A 14 14 0 0 1 14 0 Z" fill="#161b22"/>
@@ -6,7 +6,7 @@
   <circle cx="24" cy="19" r="6" fill="#ff5f56"/>
   <circle cx="44" cy="19" r="6" fill="#ffbd2e"/>
   <circle cx="64" cy="19" r="6" fill="#27c93f"/>
-  <text x="450" y="24" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">sudo ./demo/run.sh - Linux 7.0.14 (3 ephemeral netns)</text>
+  <text x="450" y="24" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">sudo ./demo/run.sh - Linux 7.0 (3 ephemeral netns)</text>
   <!-- Terminal lines (verbatim captured output) -->
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5">
     <text x="24" y="68" fill="#58a6ff" font-weight="700">$ sudo ./demo/run.sh</text>

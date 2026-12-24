@@ -204,9 +204,6 @@ fast_probe_interval_ms = ${iv_ms}
 fast_probe_timeout_ms = ${to_ms}
 fast_probe_reflector_ip = "10.99.${nid}.1"
 EOF
-  if [[ "${SBFD_FORWARD_ECHO:-0}" == "1" ]]; then
-    printf '\nsbfd_forward_echo = true\n' >> "$cfg"
-  fi
   cat >> "$cfg" <<EOF
 
 [probe]
@@ -1386,7 +1383,7 @@ EOF
 # Both slots are silent together for about 400 ms: slot 0 is declared dead (200 ms), inside the
 # late-arm window (600 ms after that). The path is healthy again when the replies return, so neither
 # headend may fail over, although slot 1's reply is the first to arrive.
-# A verdict that follows a blip too long to count makes the case vacuous, not failed.
+# A verdict after any counted blip is a regression. The case is a mandatory guard.
 case_s18() {
   local i=0 counted=0
   slot1_first_setup
@@ -1479,8 +1476,7 @@ EOF
 
 # A's egress is down for longer than T while replies to slot-1 probes that left before are still on
 # their way. They say nothing about the backup now, and the primary is healthy when the drop ends.
-# Known issue: until slot 0 answers again these replies cannot be told from those of a real outage
-# of the primary, so a rule that decides at the timeout fails over on both or on neither.
+# A failover while the primary is forwarding is a regression. The case is a mandatory guard.
 case_s19() {
   local i=0 counted=0
   in_flight_setup
@@ -2001,8 +1997,8 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   for c in s9 s10 s11 s12 s13 s14 s15 s16 s17; do
     run_case "${c^^}" repro "case_${c}"
   done
-  run_case "S18" known case_s18
-  run_case "S19" known case_s19
+  run_case "S18" guard case_s18
+  run_case "S19" guard case_s19
   run_case "S9i" repro case_s9
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red

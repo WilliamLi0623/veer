@@ -33,8 +33,94 @@ env:
   NFPM_VERSION: "2.49.2"
 
 jobs:
+  release-gate:
+    name: Release Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version, tag provenance, signature, and CI evidence
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cargo_ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
+          test -n "$cargo_ver"
+          if ! grep -Fq "## [${cargo_ver}]" CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md has no release section for ${cargo_ver}" >&2
+            exit 1
+          fi
+          if ! cargo metadata --format-version 1 --no-deps | jq -e --arg v "$cargo_ver" 'all(.packages[]; .version == $v)' >/dev/null; then
+            echo "ERROR: workspace package versions are not all ${cargo_ver}" >&2
+            exit 1
+          fi
+
+          prerelease=false
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "$tag_version" != "$cargo_ver" ]]; then
+              echo "ERROR: tag version (${tag_version}) != Cargo.toml version (${cargo_ver})" >&2
+              exit 1
+            fi
+            [[ "$tag_version" == *-* ]] && prerelease=true
+
+            ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}")"
+            if [[ "$(jq -r '.object.type' <<<"$ref_json")" != "tag" ]]; then
+              echo "ERROR: release tags must be annotated signed tags" >&2
+              exit 1
+            fi
+            tag_object="$(jq -r '.object.sha' <<<"$ref_json")"
+            tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}")"
+            if [[ "$(jq -r '.verification.verified // false' <<<"$tag_json")" != "true" ]]; then
+              echo "ERROR: GitHub does not verify the release tag signature" >&2
+              exit 1
+            fi
+            candidate_sha="$(jq -r '.object.sha' <<<"$tag_json")"
+            git fetch origin main --force --tags
+            if ! git merge-base --is-ancestor "$candidate_sha" origin/main; then
+              echo "ERROR: release tag target is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+
+            required_checks=(
+              "Rust Test, Clippy & Static Musl"
+              "Synthetic Clock & Gauge Harness"
+              "Release CPU & Latency Gates"
+              "eBPF Bytecode"
+              "Secret & Leak Guard"
+              "Linux Kernel uAPI Constant Guard"
+              "T1 Hosted Kernel Doctor & eBPF Verifier"
+              "T2 Real Kernel Gate"
+              "Commit Signature Guard"
+            )
+            for check in "${required_checks[@]}"; do
+              count="$(CHECK_NAME="$check" gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}/check-runs" \
+                --jq '[.check_runs[] | select(.name == env.CHECK_NAME and .status == "completed" and .conclusion == "success")] | length' \
+                | awk '{sum += $1} END {print sum + 0}')"
+              if [[ "$count" -lt 1 ]]; then
+                echo "ERROR: required successful check missing on ${candidate_sha}: ${check}" >&2
+                exit 1
+              fi
+            done
+          else
+            candidate_sha="$GITHUB_SHA"
+          fi
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}"
+
   build:
     name: Package (${{ matrix.nfpm_arch }})
+    needs: release-gate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -370,7 +456,7 @@ jobs:
 
   publish:
     name: Checksums & GitHub Release
-    needs: [build, smoke-test]
+    needs: [build, smoke-test, release-gate]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -442,12 +528,16 @@ jobs:
             fi
             tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
           fi
-          gh release create "$tag" release-dist/* --title "veer ${tag}" --generate-notes
+          release_flags=()
+          if [[ "$tag" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$tag" release-dist/* --title "veer ${tag}" --generate-notes "${release_flags[@]}"
 
   publish-crates:
     name: Publish to crates.io
-    needs: [publish, pages-repo]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish, pages-repo, release-gate]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -469,7 +559,7 @@ jobs:
 
   pages-repo:
     name: Build & Verify Package Repository
-    needs: [publish]
+    needs: [publish, release-gate]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -651,8 +741,8 @@ jobs:
 
   deploy-pages:
     name: Deploy GitHub Pages Site & Package Repository
-    needs: [pages-repo]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    needs: [pages-repo, release-gate]
+    if: (startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
     concurrency:
       group: "pages"
       cancel-in-progress: false
