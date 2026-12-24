@@ -294,7 +294,11 @@ pub(crate) fn declare_silent_peers(
     let mut lossy = 0usize;
     for adj in adjs {
         let pid = adj.peer_id;
-        if admin_down.contains(&pid) {
+        // Neither do long-dead peers say anything about congestion now.
+        let long_dead = silent_since_ns
+            .get(&pid)
+            .is_some_and(|&t| now_ns.saturating_sub(t) >= DATA_ALIVE_DEFER_NS);
+        if admin_down.contains(&pid) || long_dead {
             continue;
         }
         live += 1;
@@ -5174,6 +5178,20 @@ mod tests {
             |p, _| p == 2,
         );
         assert!(first.is_empty(), "declared a live link down: {first:?}");
+    }
+
+    #[test]
+    fn long_dead_peers_do_not_make_a_real_failure_look_like_congestion() {
+        // Peer 12 has been dead for 20 s. Two others just lost one probe each when peer 2 is cut:
+        // 3 of 10 live peers are under a third, and the dead one must not tip that.
+        let peers = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let first = run_advertise_sim(&peers, 330, |p, i| match p {
+            2 => i >= 300,
+            12 => i >= 100,
+            3 | 4 => i == 299 || (i > 300 && i.is_multiple_of(9)),
+            _ => false,
+        });
+        assert_eq!(first[&2], 302, "{first:?}");
     }
 
     #[test]

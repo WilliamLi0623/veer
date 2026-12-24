@@ -1235,10 +1235,17 @@ impl IncomingEdgeStats {
 
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
-    /// epoch/replay/baseline state intact.
+    /// epoch/replay/baseline state intact. The filters restart from the 3 probes that ended the
+    /// outage: without a value `snapshot()` is `None`, and an LSA or path computation before the
+    /// next 1 s tick would treat the recovered edge as absent and move traffic off it.
     pub fn reset_ewma_for_recovery(&mut self) {
-        self.ewma_delta_ns = None;
-        self.ewma_slow_delta_ns = None;
+        let n = usize::from(self.trailing_len).min(3);
+        let seed = (1..=n)
+            .map(|back| self.trailing_rel_samples[(usize::from(self.trailing_head) + 5 - back) % 5])
+            .min()
+            .map(|v| v as f64);
+        self.ewma_delta_ns = seed;
+        self.ewma_slow_delta_ns = seed;
         self.prev_tick_ewma_ns = None;
         self.last_tick_delta_ns = None;
     }
@@ -1626,6 +1633,32 @@ mod tests {
             st.tick_1s(rx_ns);
         }
         assert!(st.is_h17_excursion_pinned(430 * 1_000_000_000));
+    }
+
+    #[test]
+    fn a_recovered_peer_has_a_measurement_at_once_and_it_is_fresh() {
+        const MS: i64 = 1_000_000;
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        let hear = |st: &mut IncomingEdgeStats, q: u64, owd: i64| {
+            let tx = q as i64 * 100 * MS;
+            st.record_probe(1, q, tx, tx + owd * MS, 1, 0, 0, 0);
+        };
+        for q in 1..=20 {
+            hear(&mut st, q, 30);
+            if q % 10 == 0 {
+                st.tick_1s(q as i64 * 100 * MS + 50 * MS);
+            }
+        }
+        assert!(st.check_silent_timeout(2_500 * MS, 350 * MS));
+        for (q, owd) in [(26, 52), (27, 50), (28, 51)] {
+            hear(&mut st, q, owd);
+        }
+        assert!(!st.link_down);
+        st.reset_ewma_for_recovery();
+        let sn = st.snapshot(2_860 * MS).expect("the edge must not vanish until the next 1 s tick");
+        assert_eq!(sn.raw_offset_ns, 50 * MS, "minimum after the outage, not the old 30 ms");
+        st.tick_1s(3_000 * MS);
+        assert_eq!(st.snapshot(3_000 * MS).unwrap().raw_offset_ns, 50 * MS);
     }
 
     #[test]
