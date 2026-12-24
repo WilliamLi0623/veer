@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::dataplane_sync::peer_nexthop_id;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 use std::rc::Rc;
@@ -81,6 +82,40 @@ fn encode_protected_repair(
         encode_ua,
     )
     .map(|carrier| (steer_nh, Some(carrier)))
+}
+
+/// The node sets [`flex_link_view`] chooses from. They share one type, so they are named.
+pub(crate) struct FlexLinkSets<'a> {
+    /// Peers whose probes are silent here.
+    pub silent_down: &'a BTreeSet<NodeId>,
+    /// The subset of `silent_down` originated as `LINK_DOWN`.
+    pub advertised_silent: &'a BTreeSet<NodeId>,
+    pub hard_down: &'a BTreeSet<NodeId>,
+    /// The local down set: `hard_down` and `silent_down`.
+    pub all_down: &'a BTreeSet<NodeId>,
+}
+
+/// The down set and observations the Flex-Algo recompute runs on: the view this node has
+/// advertised, not its local one. Flex routes are hop by hop, so dropping a probe-silent peer whose
+/// `LINK_DOWN` is withheld (see `update_advertised_silent`) can loop traffic with a neighbor that
+/// still uses the link. A hard-down peer stays down.
+pub(crate) fn flex_link_view<'a>(
+    me: NodeId,
+    sets: FlexLinkSets<'a>,
+    observations: &'a BTreeMap<EdgeKey, DirectedObservation>,
+) -> (Cow<'a, BTreeSet<NodeId>>, Cow<'a, BTreeMap<EdgeKey, DirectedObservation>>) {
+    let mut down = Cow::Borrowed(sets.all_down);
+    let mut obs = Cow::Borrowed(observations);
+    for &peer in sets.silent_down.difference(sets.advertised_silent) {
+        if sets.hard_down.contains(&peer) {
+            continue;
+        }
+        down.to_mut().remove(&peer);
+        if let Some(o) = obs.to_mut().get_mut(&EdgeKey::new(peer, me)) {
+            o.link_down = false;
+        }
+    }
+    (down, obs)
 }
 
 #[derive(Debug, Default)]
@@ -2312,6 +2347,118 @@ mod tests {
             )
             .unwrap()
         }
+    }
+
+    /// Node 1's recompute as the runtime feeds it while probes from node 2 are silent: the local
+    /// `2 -> 1` observation is `link_down` and node 2 is in the down set, whether or not the flag
+    /// was originated.
+    fn recompute_with_silent_2(net: &mut Plr, advertised: &[u16], hard: &[u16], mono_s: u64) {
+        let n = |v| NodeId::new(v).unwrap();
+        let ids = |v: &[u16]| v.iter().map(|&i| n(i)).collect::<BTreeSet<_>>();
+        let mut obs = net.obs.clone();
+        obs.get_mut(&EdgeKey::new(n(2), n(1))).unwrap().link_down = true;
+        let silent = ids(&[2]);
+        let (advertised, hard) = (ids(advertised), ids(hard));
+        let sets = FlexLinkSets {
+            silent_down: &silent,
+            advertised_silent: &advertised,
+            hard_down: &hard,
+            all_down: &silent,
+        };
+        let (down, obs) = flex_link_view(n(1), sets, &obs);
+        net.rt.recompute_and_plan(
+            &net.cfg,
+            &LsaDb::new(10),
+            &obs,
+            &net.rtts,
+            &down,
+            &BTreeMap::new(),
+            mono_s,
+        );
+    }
+
+    /// 1-2 and 1-3 are short, 2-3 is long: node 3 reaches node 2 through node 1.
+    const TRIANGLE: &[(u16, u16, i32)] = &[(1, 2, 2_000), (1, 3, 2_000), (2, 3, 40_000)];
+
+    fn next_hops(table: &FlexAlgoTable, from: u16, to: u16) -> Vec<u16> {
+        let n = |v| NodeId::new(v).unwrap();
+        table.ecmp_next_hops(n(from), n(to)).iter().map(|h| h.get()).collect()
+    }
+
+    fn node1_next_hops_to_2(net: &Plr) -> Vec<u16> {
+        next_hops(&net.rt.tables[&128], 1, 2)
+    }
+
+    #[test]
+    fn withheld_silent_peer_keeps_the_next_hop_the_other_nodes_assume() {
+        let mut net = Plr::new(mk_fad(), TRIANGLE);
+        net.plan(1);
+        // Node 3 never got the flag: it solves the unflagged graph and sends node 2 to node 1.
+        let fad = mk_fad();
+        let input = net.rt.build_flex_graph_input(
+            &net.cfg,
+            &LsaDb::new(10),
+            &net.obs,
+            &net.rtts,
+            &BTreeSet::new(),
+            &fad,
+        );
+        let n3 = NodeId::new(3).unwrap();
+        let at_3 = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(n3), false).unwrap();
+        assert_eq!(next_hops(&at_3, 3, 2), vec![1]);
+
+        recompute_with_silent_2(&mut net, &[], &[], 2);
+        assert_eq!(node1_next_hops_to_2(&net), vec![2], "1 and 3 would loop traffic for node 2");
+    }
+
+    #[test]
+    fn flex_view_without_withheld_peers_is_the_local_view() {
+        let net = Plr::new(mk_fad(), TRIANGLE);
+        let n = |v| NodeId::new(v).unwrap();
+        let none = BTreeSet::new();
+        let silent = BTreeSet::from([n(2)]);
+        for (silent, advertised, hard) in
+            [(&none, &none, &none), (&silent, &silent, &none), (&silent, &none, &silent)]
+        {
+            let sets = FlexLinkSets {
+                silent_down: silent,
+                advertised_silent: advertised,
+                hard_down: hard,
+                all_down: silent,
+            };
+            let (down, obs) = flex_link_view(n(1), sets, &net.obs);
+            assert!(matches!(down, Cow::Borrowed(d) if std::ptr::eq(d, silent)));
+            assert!(matches!(obs, Cow::Borrowed(o) if std::ptr::eq(o, &net.obs)));
+        }
+    }
+
+    #[test]
+    fn hard_down_peer_stays_down_for_flex() {
+        let mut net = Plr::new(mk_fad(), TRIANGLE);
+        recompute_with_silent_2(&mut net, &[], &[2], 1);
+        assert_eq!(node1_next_hops_to_2(&net), vec![3]);
+    }
+
+    #[test]
+    fn flex_drops_the_edge_once_the_withheld_flag_is_advertised() {
+        let mut net = Plr::new(mk_fad(), TRIANGLE);
+        recompute_with_silent_2(&mut net, &[], &[], 1);
+        assert_eq!(node1_next_hops_to_2(&net), vec![2]);
+        recompute_with_silent_2(&mut net, &[2], &[], 2);
+        assert_eq!(node1_next_hops_to_2(&net), vec![3]);
+    }
+
+    #[test]
+    fn a_change_of_the_withheld_set_misses_the_flex_memo() {
+        let mut net = Plr::new(mk_fad(), TRIANGLE);
+        recompute_with_silent_2(&mut net, &[], &[], 1);
+        let misses = net.rt.memo_misses;
+        recompute_with_silent_2(&mut net, &[], &[], 2);
+        assert_eq!(net.rt.memo_misses, misses, "same withheld set");
+        recompute_with_silent_2(&mut net, &[2], &[], 3);
+        assert_eq!(net.rt.memo_misses, misses + 1);
+        recompute_with_silent_2(&mut net, &[], &[], 4);
+        assert_eq!(net.rt.memo_misses, misses + 2);
     }
 
     fn route<'a>(routes: &'a [DesiredV6Route], dst: &str, len: u8) -> Option<&'a DesiredV6Route> {
