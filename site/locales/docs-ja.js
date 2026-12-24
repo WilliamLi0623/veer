@@ -128,7 +128,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.p.scale": "Flood DB 上限算出用の任意規模ヒント（<code>2–256</code>。<code>veerd</code> が保持するリンクステートはリモート発信元 256 まで。<code>[identity]</code> と <code>wire_epoch = \"auto\"</code> があれば <code>1024</code> までの値も読み込めるが、非推奨で LSA 容量は増えない）と、無効リプレイ履歴を退避する単調時刻無音ウィンドウ（秒、<code>0</code> で無効）。",
   "cfg.p.ewma": "片道遅延 EWMA ベースラインの平滑化係数。",
   "cfg.p.nf": "明示上書きしない限り <code>net.netfilter.nf_hooks_lwtunnel != 0</code> で起動を拒否。",
-  "cfg.p.adj": "対向 NodeID とアンダーレイ P2P インターフェース（WireGuard または GRE）。任意で最大 3 本の <code>[[probe.adjacencies.transports]]</code> と <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code> を追加可能。",
+  "cfg.p.adj": "対向 NodeID とアンダーレイ P2P インターフェース（WireGuard または GRE）。任意で最大 3 本の <code>[[probe.adjacencies.transports]]</code> と <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code> を追加可能です。損失だけの変化はホールドダウン、確認 tick、毎時の切替予算で抑制し、明示的な down では即時フェイルオーバーします。",
   "cfg.p.addr": "隣接リンク上の自端・対向プローブアドレス。",
   "cfg.p.cap": "Color 20 最大帯域経路 CSPF に渡す MTU と公称容量。",
 
