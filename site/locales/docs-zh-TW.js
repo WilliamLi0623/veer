@@ -178,7 +178,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.graph": "規範固定後的有向拓撲快照與多傳輸 <code>transports</code> 陣列（別名：<code>/v1/graph.json</code>）。",
   "api.geomap": "城市座標、有向邊與活躍 SID 堆疊，供 Grafana Geomap 使用。",
   "api.paths": "目前策略路徑、MTU、同步旗標與切換計數（別名：<code>/v1/policies</code>）。",
-  "api.events": "最近 64 筆路徑切換與稽核事件（<code>application/x-ndjson</code>）。",
+  "api.events": "最近 64 筆路徑切換與稽核事件（<code>application/x-ndjson</code>），包含可選的 S-BFD 證據年齡、證據等待與安裝時序欄位。",
   "api.dryrun": "受控寫入第 1 步：驗證邊界，回傳差異與一次性 <code>dry_run_token</code>（TTL 60&nbsp;s）。",
   "api.tune": "受控寫入第 2 步：經 Bearer 驗證、權杖核對與限流後提交確切 dry-run 差異。",
   "api.curl.label": "啟動代理程式並驗證端點",

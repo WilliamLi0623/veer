@@ -637,6 +637,9 @@ fn evaluate_and_apply_live_transports(
                                 ),
                                 old_cost_ms: Some(ref_delay_ms),
                                 new_cost_ms: (ref_delay_ms - improvement_ms).max(0.0),
+                                proof_age_ms: None,
+                                evidence_wait_ms: None,
+                                install_ms: None,
                             };
                             eprintln!(
                                 "TRANSPORT_SWITCH peer={}({}) [{reason}]: tx {from} ({from_iface}) -> tx {to} ({}) gain={improvement_ms:.2}ms",
@@ -1338,7 +1341,21 @@ fn run_sbfd_worker(
                     }
                     SbfdVerdict::Install(targets) => targets,
                 };
+                let evidence_timing = s
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .failover_evidence_timing_ns(pri_timeout_ns, ticker.expected_ns);
+                let (proof_age_ms, evidence_wait_ms) = evidence_timing
+                    .map(|(primary_expiry_ns, proof_rx_ns, proof_deadline_ns)| {
+                        (
+                            proof_rx_ns.saturating_sub(primary_expiry_ns) as f64 / 1_000_000.0,
+                            proof_deadline_ns.saturating_sub(proof_rx_ns) as f64 / 1_000_000.0,
+                        )
+                    })
+                    .unzip();
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
+                let install_start_ns = mono_raw_ns().max(0) as u64;
                 s.state.lock().unwrap_or_else(|e| e.into_inner()).begin_install();
                 let install_res = programmer.install_routes_batch(&routes);
                 let mut v_idx = Vec::new();
@@ -1366,6 +1383,12 @@ fn run_sbfd_worker(
                         verify_err += 1;
                     }
                 }
+                let install_ms = Some(
+                    mono_raw_ns()
+                        .max(0)
+                        .saturating_sub(install_start_ns as i64) as f64
+                        / 1_000_000.0,
+                );
                 if !committed.is_empty() {
                     s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
                     if never_armed {
@@ -1382,6 +1405,9 @@ fn run_sbfd_worker(
                     committed,
                     apply_errors: apply_err,
                     verify_errors: verify_err,
+                    proof_age_ms,
+                    evidence_wait_ms,
+                    install_ms,
                 });
             }
         }
@@ -2818,6 +2844,9 @@ pub(crate) fn run_agent(
                             new_summary,
                             old_cost_ms: Some(old_cost_ms),
                             new_cost_ms: bk_path.cost_ms,
+                            proof_age_ms: notice.proof_age_ms,
+                            evidence_wait_ms: notice.evidence_wait_ms,
+                            install_ms: notice.install_ms,
                         };
                         shipper.try_ship(ev.clone());
                         events.push_back(ev);
@@ -3477,6 +3506,9 @@ pub(crate) fn run_agent(
                                     new_summary: s.summary.clone(),
                                     old_cost_ms: s.live_old_cost_ms,
                                     new_cost_ms: s.chosen.cost_ms,
+                                    proof_age_ms: None,
+                                    evidence_wait_ms: None,
+                                    install_ms: None,
                                 };
                                 deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), s.reason.clone(), s.summary.clone(), ev));
                             } else {
@@ -3545,6 +3577,9 @@ pub(crate) fn run_agent(
                             new_summary: format!("reason: {}", tcmd.req.reason),
                             old_cost_ms: Some(cost),
                             new_cost_ms: cost,
+                            proof_age_ms: None,
+                            evidence_wait_ms: None,
+                            install_ms: None,
                         };
                         eprintln!("AUDIT bounded_agent_tune '{}' [{}]: {}", p.rule.name, tcmd.diff_summary, tcmd.req.reason);
                         shipper.try_ship(ev.clone());
@@ -4326,6 +4361,9 @@ pub(crate) fn run_agent(
                                 new_summary: format!("ref_tx={new_tx} shift_ms={shift_ms:+.3}"),
                                 old_cost_ms: None,
                                 new_cost_ms: shift_ms,
+                                proof_age_ms: None,
+                                evidence_wait_ms: None,
+                                install_ms: None,
                             };
                             eprintln!(
                                 "TRANSPORT_REF_SPLICE peer={}({}) tx {} -> {} (shift={:+.3} ms)",
@@ -5447,6 +5485,9 @@ pub(crate) fn run_agent(
                                                     new_summary,
                                                     old_cost_ms: live_old_cost_ms,
                                                     new_cost_ms: chosen.cost_ms,
+                                                    proof_age_ms: None,
+                                                    evidence_wait_ms: None,
+                                                    install_ms: None,
                                                 };
                                                 shipper.try_ship(ev.clone());
                                                 events.push_back(ev);
@@ -6299,6 +6340,9 @@ fn sync_policy_mtu_infeasible(
                 ),
                 old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
                 new_cost_ms: 0.0,
+                proof_age_ms: None,
+                evidence_wait_ms: None,
+                install_ms: None,
             };
             eprintln!(
                 "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
@@ -6356,6 +6400,9 @@ fn sync_route_mtu_below_v6_min(
                 ),
                 old_cost_ms: Some(active_cost),
                 new_cost_ms: active_cost,
+                proof_age_ms: None,
+                evidence_wait_ms: None,
+                install_ms: None,
             };
             eprintln!(
                 "WARN RouteMtuBelowIpv6Min '{}': inner_mtu={} B < 1280 B (route_mtu={})",

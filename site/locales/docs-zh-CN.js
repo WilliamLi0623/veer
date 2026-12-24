@@ -178,7 +178,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "api.graph": "规范固定后的有向拓扑快照与多传输 <code>transports</code> 数组（别名：<code>/v1/graph.json</code>）。",
   "api.geomap": "城市坐标、有向边与活跃 SID 栈，供 Grafana Geomap 使用。",
   "api.paths": "当前策略路径、MTU、同步标记与切换计数（别名：<code>/v1/policies</code>）。",
-  "api.events": "最近 64 条路径切换与审计事件（<code>application/x-ndjson</code>）。",
+  "api.events": "最近 64 条路径切换与审计事件（<code>application/x-ndjson</code>），包含可选的 S-BFD 证据年龄、证据等待与安装时序字段。",
   "api.dryrun": "受控写入第 1 步：校验参数边界，返回差异与一次性 <code>dry_run_token</code>（TTL 60&nbsp;s）。",
   "api.tune": "受控写入第 2 步：经 Bearer 鉴权、令牌核对与限流后提交精确 dry-run 差异。",
   "api.curl.label": "启动代理并核验接口",

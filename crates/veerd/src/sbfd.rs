@@ -1141,6 +1141,20 @@ impl SbfdSessionState {
             .max(last_tx_ns.saturating_add(rtt_ns).saturating_add(scheduler_margin_ns))
     }
 
+    /// Returns `(primary_expiry, proof_rx, proof_deadline)` for the current armed evidence
+    /// episode. The worker uses this to explain the timing of a committed S-BFD failover.
+    pub fn failover_evidence_timing_ns(
+        &self,
+        pri_timeout_ns: u64,
+        interval_ns: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let proof_rx_ns = self.bk_proof_rx_ns?;
+        let primary_expiry_ns = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
+        let proof_deadline_ns =
+            self.primary_proof_deadline_ns(primary_expiry_ns, proof_rx_ns, interval_ns);
+        Some((primary_expiry_ns, proof_rx_ns, proof_deadline_ns))
+    }
+
     /// Starts the never-armed window over: it counts only if it holds without a break.
     pub fn reset_never_armed(&mut self) {
         self.na_since_ns = None;
@@ -2466,6 +2480,10 @@ mod tests {
         sm.note_primary_probe_sent(&Ok(()), 1220 * ms);
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1260 * ms as i64), 1261 * ms));
         assert_eq!(sm.eval_failover_window_with_interval(1261 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(
+            sm.failover_evidence_timing_ns(pri_to, interval),
+            Some((1260 * ms, 1261 * ms, 1266 * ms))
+        );
         assert_eq!(
             sm.next_eval_wake_ns_with_interval(1261 * ms, pri_to, bk_to, interval, 0, 0, 0),
             Some(1266 * ms)

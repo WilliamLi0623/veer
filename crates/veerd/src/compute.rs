@@ -123,6 +123,9 @@ pub(crate) struct SbfdFailoverNotice {
     pub(crate) committed: Vec<(usize, Vec<NodeId>, f64, AbstractPath, DesiredRoute, String)>,
     pub(crate) apply_errors: u64,
     pub(crate) verify_errors: u64,
+    pub(crate) proof_age_ms: Option<f64>,
+    pub(crate) evidence_wait_ms: Option<f64>,
+    pub(crate) install_ms: Option<f64>,
 }
 
 pub(crate) type ComputePolicySpec = (
