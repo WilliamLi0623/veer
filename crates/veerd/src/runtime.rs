@@ -421,6 +421,15 @@ fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
         .and_then(|s| s.scoped_negative_cycle_nodes.as_ref())
 }
 
+fn audit_needs_route_heal(
+    sbfd_install_pending: bool,
+    in_sync: bool,
+    audit_mismatch: bool,
+    route_mtu_changed: bool,
+) -> bool {
+    !sbfd_install_pending && (!in_sync || audit_mismatch || route_mtu_changed)
+}
+
 /// Replacement for a downed active path: the precomputed backup if usable, else CSPF on `graph`.
 /// While S-BFD remembers a failed path, only a clean backup is taken as is.
 fn select_link_down_fallback(
@@ -5194,7 +5203,12 @@ pub(crate) fn run_agent(
                                     let audit_mismatch = kernel_snapshot
                                         .as_ref()
                                         .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                    let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
+                                    let need_heal = audit_needs_route_heal(
+                                        p.sbfd_install_pending(),
+                                        p.in_sync,
+                                        audit_mismatch.is_some(),
+                                        desired.route_mtu != p.last_route_mtu,
+                                    );
                                     if need_heal && !nf_frozen {
                                         if let Some(ref reason) = audit_mismatch {
                                             eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
@@ -5536,7 +5550,12 @@ pub(crate) fn run_agent(
                                         let audit_mismatch = kernel_snapshot
                                             .as_ref()
                                             .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                        let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
+                                        let need_heal = audit_needs_route_heal(
+                                            p.sbfd_install_pending(),
+                                            p.in_sync,
+                                            audit_mismatch.is_some(),
+                                            desired.route_mtu != p.last_route_mtu,
+                                        );
                                         if need_heal && !nf_frozen {
                                             if let Some(ref reason) = audit_mismatch {
                                                 eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
@@ -6465,7 +6484,7 @@ fn refresh_l2_pw_map_handle(
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
+        audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
         flood_cap_reject_hint, gate_sbfd_verdict, rollback_side_errors, sync_route_mtu_below_v6_min,
         should_send_urgent_backup_probe, sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker,
         SbfdVerdict,
@@ -6513,6 +6532,14 @@ mod tests {
         assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
         assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
         assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
+
+    #[test]
+    fn audit_does_not_restore_primary_while_sbfd_install_is_pending() {
+        assert!(!audit_needs_route_heal(true, true, true, true));
+        assert!(audit_needs_route_heal(false, true, true, false));
+        assert!(audit_needs_route_heal(false, false, false, false));
+        assert!(!audit_needs_route_heal(false, true, false, false));
     }
 
     #[test]
