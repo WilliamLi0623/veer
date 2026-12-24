@@ -300,8 +300,7 @@ enum SbfdVerdict {
 }
 
 /// Whether the published plan can be acted on by a slot state reset for `slot_gens`.
-fn sbfd_gate(plan: &std::sync::Mutex<SbfdSessionPlan>, slot_gens: (u64, u64)) -> SbfdGate {
-    let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
+fn sbfd_gate(pl: &SbfdSessionPlan, slot_gens: (u64, u64)) -> SbfdGate {
     // A newer generation was published since the slots were reset: the verdict is about an older
     // path.
     if slot_gens != (pl.pri_path_gen, pl.bk_path_gen) || pl.probe_dirty {
@@ -331,10 +330,11 @@ fn gate_sbfd_verdict(
     is_late_arm: bool,
     never_armed: bool,
 ) -> SbfdVerdict {
-    let gate = sbfd_gate(plan, slot_gens);
-    let (nothing_installed, targets) = {
+    // One lock for all of it: the targets must be those of the plan the gate was read from.
+    let (gate, nothing_installed, targets) = {
         let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
         (
+            sbfd_gate(&pl, slot_gens),
             pl.nothing_installed,
             pl.failover_targets
                 .iter()
@@ -1249,7 +1249,7 @@ fn run_sbfd_worker(
                 continue;
             }
             let slot_gens = (s.last_pri_gen, s.last_bk_gen);
-            let gate = sbfd_gate(&s.plan, slot_gens);
+            let gate = sbfd_gate(&s.plan.lock().unwrap_or_else(|e| e.into_inner()), slot_gens);
             let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                 let evaluated = st.evaluate(

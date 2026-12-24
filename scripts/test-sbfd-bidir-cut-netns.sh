@@ -1459,8 +1459,8 @@ EOF
 
 # A's egress is down for longer than T while replies to slot-1 probes that left before are still on
 # their way. They say nothing about the backup now, and the primary is healthy when the drop ends.
-# Known issue: until slot 0 answers again these replies cannot be told from those of a real outage
-# of the primary, so a rule that decides at the timeout fails over on both or on neither.
+# Until slot 0 answers again they cannot be told from those of a real outage of the primary: the
+# verdict has to wait for the slot-1 probes sent after the drop.
 case_s19() {
   local i=0 counted=0
   in_flight_setup
@@ -1880,7 +1880,7 @@ case_n9() {
 # sees that lead has not been measured.
 # A stop counts only up to 500 ms: with the 200 ms neighbor probe gap, a longer one can reach the
 # neighbor probes' 700 ms silence threshold. A verdict that follows a longer one makes the case
-# vacuous, not failed.
+# inconclusive, which fails the suite.
 case_n10() {
   local i=0 counted=0 state t0 stop_ms
   slot1_first_setup

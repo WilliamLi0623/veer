@@ -68,7 +68,7 @@ Event-driven `sleep_until` deadlines, `RTMGRP_LINK` netlink notifications, `LSA_
 | Silent E2E blackhole (S-BFD) | **`174 ms`** (`176 ms` shared socket) | Isolated 4-netns (`40 ms` netem, `120 ms` timeout) |
 | Silent E2E blackhole (trans-Pacific WAN lab) | **`p95 ≈ 280.5 ms`** | 4-node inter-region lab (~170 ms RTT, `20 ms` interval / `80 ms` timeout) |
 
-On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physical echo-mode timing: ~160–180 ms in-flight drain, `80 ms` S-BFD timeout, `0–20 ms` tick quantization, and `< 1 ms` 2PC netlink route install + `verify_route()`.
+On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physical echo-mode timing: ~160–180 ms in-flight drain, `80 ms` S-BFD timeout, `0–20 ms` tick quantization, and `< 1 ms` 2PC netlink route install + `verify_route()`. These S-BFD figures predate `v0.8.0`, which waits for the backup probes sent during the silence before it fails over: up to about one backup round trip more ([runbook](runbook.md#other-limits-of-color-30-s-bfd)). They have not been measured again.
 
 ## 5. Cloud Throughput, Control-Plane Scale & Resource Footprint
 

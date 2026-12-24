@@ -102,8 +102,6 @@ struct Pending {
 #[derive(Debug, Clone, Copy)]
 struct GapInput {
     after_seq: u64,
-    /// When the verdict fell due.
-    due_ns: u64,
     /// Sequence floor of slot 1's path.
     bk_floor: u64,
     now_ns: u64,
@@ -161,16 +159,7 @@ fn judge_gap(ticks: &[Tick], g: &GapInput) -> GapView {
         let lag = if slot == 1 { g.late_ns } else { 0 };
         g.now_ns >= t.tx_ns.saturating_add(g.rtt[slot].1).saturating_add(lag).saturating_add(g.tick_ns)
     };
-    // The gap starts at the oldest unanswered probe whose reply was due when the verdict fell: an
-    // answer to an older one, however soon after the verdict, says nothing about it.
-    let due_by = g.due_ns.saturating_sub(g.rtt[0].0);
-    let floor = ticks
-        .iter()
-        .filter(|t| t.seq > g.after_seq && !t.answered[0] && t.tx_ns <= due_by)
-        .map(|t| t.seq)
-        .min()
-        .map_or(g.after_seq, |s| s - 1);
-    let after = || ticks.iter().filter(|t| t.seq > floor);
+    let after = || ticks.iter().filter(|t| t.seq > g.after_seq);
     let mut windows = [Window::default(); 2];
     // Nothing sent since: no evidence either way.
     if after().next().is_none() {
@@ -1178,7 +1167,7 @@ impl SbfdSessionState {
             }
             return (p.open_seen && bk_alive).then_some(p.late);
         }
-        let view = self.gap_view(p.after_seq, p.since_ns, now_ns);
+        let view = self.gap_view(p.after_seq, now_ns);
         match view.judgement {
             Judgement::Go if bk_alive => {
                 // Refused for as long as it stood, and slot 0 is back: no failover either way.
@@ -1245,7 +1234,7 @@ impl SbfdSessionState {
         }
     }
 
-    fn gap_view(&self, after_seq: u64, due_ns: u64, now_ns: u64) -> GapView {
+    fn gap_view(&self, after_seq: u64, now_ns: u64) -> GapView {
         let max = |lags: &[u64; 8]| lags.iter().max().copied().unwrap_or(0);
         let lag = max(&self.lag_ns);
         let rtt = [self.pri.rtt_range(), self.bk.rtt_range()];
@@ -1255,7 +1244,6 @@ impl SbfdSessionState {
             &self.ticks,
             &GapInput {
                 after_seq,
-                due_ns,
                 bk_floor: self.bk.reset_prev_seq,
                 now_ns,
                 tick_ns: self.tick_ns,
@@ -4092,10 +4080,10 @@ mod tests {
                 continue;
             }
             let (held, dropped_before) = (sm.pending, sm.shared_silence_count);
-            let (after_seq, since) = held.map_or((sm.pri.last_seq, now), |p| (p.after_seq, p.since_ns));
+            let after_seq = held.map_or(sm.pri.last_seq, |p| p.after_seq);
             let due = sm.evaluate(now, pri_to, bk_to, &mut last_eval, false, true, gate).1;
             if blocked.is_none() && sm.shared_silence_count > dropped_before {
-                let view = sm.gap_view(after_seq, since, now);
+                let view = sm.gap_view(after_seq, now);
                 let probes = sent_bk
                     .iter()
                     .filter(|&&(_, tx)| {
@@ -4110,7 +4098,7 @@ mod tests {
             if let Some((late, never_armed)) = due.filter(|_| new.is_none()) {
                 assert!(!never_armed, "slot 0 armed during the warm-up");
                 offered.0.get_or_insert(now);
-                let view = sm.gap_view(after_seq, since, now);
+                let view = sm.gap_view(after_seq, now);
                 if act(&mut sm, &mut backoff) {
                     new = Some(now);
                     at_verdict = Some(view);
@@ -4554,7 +4542,6 @@ mod tests {
     fn input(now_ms: u64) -> GapInput {
         GapInput {
             after_seq: 5,
-            due_ns: 0,
             bk_floor: 0,
             now_ns: now_ms * MS,
             tick_ns: 20 * MS,
@@ -5255,18 +5242,6 @@ mod tests {
             }
         }
         assert!(broken.is_empty(), "installed where main never did, by (forward delays, failing for): {broken:?}");
-    }
-
-    /// `main`'s verdict falls just before slot 0's next reply, with probes the outage dropped
-    /// still in flight behind it: they are judged when overdue.
-    #[test]
-    fn sim_c1_a_reply_just_after_the_verdict_does_not_hide_the_probes_lost_behind_it() {
-        let t = Timers { iv: 10, pri: 30, bk: 150 };
-        let net = Net::reciprocal(50, 20, 50, 50, 300);
-        let a = WARM_UP + 813;
-        let out = simulate(t, net, &[Fault::PrimaryOut(a, a + 30), Fault::ReturnJitter(25)], a + 2_000, 0, 176);
-        assert!(out.main.is_some());
-        assert!(out.new.is_some(), "lost: {:?}", out.blocked.map(|b| b.1));
     }
 
     /// A decided verdict is offered again only while slot 1 is alive.
