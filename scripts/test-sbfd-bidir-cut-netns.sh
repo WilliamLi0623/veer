@@ -595,9 +595,15 @@ BU='te_sbfd_backup_up{policy="c30"}'
 EN='te_sbfd_enabled{policy="c30"}'
 NPID=()
 
-now_ms() { date +%s%3N; }
+# Milliseconds since boot (10 ms steps), only for differences. Not `date`: CI virtual machines step
+# the wall clock back, and a window start read after a step lies before events already logged.
+now_ms() {
+  local up _
+  read -r up _ < /proc/uptime
+  echo "$((10#${up/./} * 10))"
+}
 
-sleep_until() { # <epoch ms>
+sleep_until() { # <now_ms value>
   local d=$(($1 - $(now_ms)))
   if ((d > 0)); then
     sleep "$((d / 1000)).$(printf '%03d' $((d % 1000)))"
