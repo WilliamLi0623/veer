@@ -2119,6 +2119,7 @@ pub(crate) fn run_agent(
         // Subset of `silent_down_peers` that this node originates as LINK_DOWN.
         let mut advertised_silent: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_recheck_ns: Option<i64> = None;
+        let mut data_liveness = crate::data_liveness::DataLiveness::default();
         let mut probe_stall_grace_until_ns: i64 = 0;
         let mut nf_frozen = false;
 
@@ -2628,7 +2629,22 @@ pub(crate) fn run_agent(
             }
             let silent_wait_dur = next_silent_dl.map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
 
+            let rx_sample_wait_dur = data_liveness
+                .next_request_ns(&incoming, &silent_down_peers)
+                .map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
+
             tokio::select! {
+                _ = async {
+                    match rx_sample_wait_dur {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now_s = mono_raw_ns();
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_s);
+                    data_liveness.note_request(now_s);
+                    async_nl_stats.trigger();
+                }
                 _ = &mut shutdown => {
                     shutdown_flag.store(true, Ordering::Relaxed);
                     eprintln!("veerd shutting down cleanly (installed proto {} routes stay intact)", cfg.route_proto);
@@ -2942,11 +2958,14 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_i);
                     }
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_i);
+                    let data_alive = data_liveness.alive(&incoming, now_i);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
                         &probe_silent,
+                        &data_alive,
                         &silent_since_ns,
                         &silent_down_peers,
                         &prev_down_peers,
@@ -4180,11 +4199,14 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_ns);
                     }
+                    data_liveness.absorb(&cfg.probe.adjacencies, &incoming, &silent_down_peers, || async_nl_stats.latest_with_ts(), now_ns);
+                    let data_alive = data_liveness.alive(&incoming, now_ns);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
                         &probe_silent,
+                        &data_alive,
                         &silent_since_ns,
                         &silent_down_peers,
                         &prev_down_peers,

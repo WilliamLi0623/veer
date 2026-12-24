@@ -495,8 +495,9 @@ impl AsyncNetnsLinkStats {
             .name("veer-nl-stats".to_string())
             .spawn(move || {
                 while trigger_rx.recv().is_ok() {
+                    // Stamped before the read, so the counters are never older than `ts_ns`.
+                    let ts_ns = crate::clock::mono_raw_ns();
                     if let Ok(map) = dump_fn() {
-                        let ts_ns = crate::clock::mono_raw_ns();
                         if let Ok(mut guard) = latest_bg.lock() {
                             *guard = (map, ts_ns);
                         }
@@ -520,7 +521,8 @@ impl AsyncNetnsLinkStats {
             .unwrap_or_default()
     }
 
-    /// Returns the most recent completed link byte counter snapshot and its monotonic timestamp.
+    /// Returns the most recent completed link byte counter snapshot and the monotonic time
+    /// just before it was read.
     pub fn latest_with_ts(&self) -> (LinkBytesMap, i64) {
         self.latest
             .lock()

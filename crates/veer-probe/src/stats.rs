@@ -1227,12 +1227,25 @@ impl IncomingEdgeStats {
         recent > 0 && recent * ring.len.saturating_sub(RECENT) >= 4 * (older + 1) * RECENT
     }
 
+    /// Local receive time of the newest probe (`CLOCK_MONOTONIC_RAW`), `0` if none was ever heard.
+    #[inline]
+    pub fn last_packet_rx_raw_ns(&self) -> i64 {
+        self.last_packet_rx_raw_ns
+    }
+
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
-    /// epoch/replay/baseline state intact.
+    /// epoch/replay/baseline state intact. The filters restart from the 3 probes that ended the
+    /// outage: without a value `snapshot()` is `None`, and an LSA or path computation before the
+    /// next 1 s tick would treat the recovered edge as absent and move traffic off it.
     pub fn reset_ewma_for_recovery(&mut self) {
-        self.ewma_delta_ns = None;
-        self.ewma_slow_delta_ns = None;
+        let n = usize::from(self.trailing_len).min(3);
+        let seed = (1..=n)
+            .map(|back| self.trailing_rel_samples[(usize::from(self.trailing_head) + 5 - back) % 5])
+            .min()
+            .map(|v| v as f64);
+        self.ewma_delta_ns = seed;
+        self.ewma_slow_delta_ns = seed;
         self.prev_tick_ewma_ns = None;
         self.last_tick_delta_ns = None;
     }
@@ -1247,9 +1260,16 @@ pub struct IfaceRateTracker {
 }
 
 impl IfaceRateTracker {
+    /// Shortest window a rate is computed over. Snapshots can be much closer together than the
+    /// 1 s tick, and a rate over a few milliseconds is noise.
+    const MIN_WINDOW_NS: i64 = 500_000_000;
+
     pub fn update(&mut self, rx_bytes: u64, now_ns: i64) -> f64 {
         if let Some(prev) = self.last_bytes {
             let dt_ns = now_ns.saturating_sub(self.last_ns);
+            if (0..Self::MIN_WINDOW_NS).contains(&dt_ns) && rx_bytes >= prev {
+                return self.util_mbps;
+            }
             if dt_ns > 0 && rx_bytes >= prev {
                 let db = rx_bytes - prev;
                 self.util_mbps = (db as f64 * 8.0) / (dt_ns as f64 / 1000.0);
@@ -1613,6 +1633,44 @@ mod tests {
             st.tick_1s(rx_ns);
         }
         assert!(st.is_h17_excursion_pinned(430 * 1_000_000_000));
+    }
+
+    #[test]
+    fn a_recovered_peer_has_a_measurement_at_once_and_it_is_fresh() {
+        const MS: i64 = 1_000_000;
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        let hear = |st: &mut IncomingEdgeStats, q: u64, owd: i64| {
+            let tx = q as i64 * 100 * MS;
+            st.record_probe(1, q, tx, tx + owd * MS, 1, 0, 0, 0);
+        };
+        for q in 1..=20 {
+            hear(&mut st, q, 30);
+            if q % 10 == 0 {
+                st.tick_1s(q as i64 * 100 * MS + 50 * MS);
+            }
+        }
+        assert!(st.check_silent_timeout(2_500 * MS, 350 * MS));
+        for (q, owd) in [(26, 52), (27, 50), (28, 51)] {
+            hear(&mut st, q, owd);
+        }
+        assert!(!st.link_down);
+        st.reset_ewma_for_recovery();
+        let sn = st.snapshot(2_860 * MS).expect("the edge must not vanish until the next 1 s tick");
+        assert_eq!(sn.raw_offset_ns, 50 * MS, "minimum after the outage, not the old 30 ms");
+        st.tick_1s(3_000 * MS);
+        assert_eq!(st.snapshot(3_000 * MS).unwrap().raw_offset_ns, 50 * MS);
+    }
+
+    #[test]
+    fn iface_rate_ignores_windows_under_half_a_second() {
+        const MS: i64 = 1_000_000;
+        let mut t = IfaceRateTracker::default();
+        assert_eq!(t.update(0, 1_000 * MS), 0.0);
+        assert_eq!(t.update(1_000_000, 2_000 * MS), 8.0);
+        assert_eq!(t.update(1_900_000, 2_070 * MS), 8.0, "kept, not 100 Mbps over 70 ms");
+        assert_eq!(t.update(3_000_000, 3_000 * MS), 16.0, "the skipped sample is not lost");
+        assert_eq!(t.update(10, 3_010 * MS), 16.0, "a recreated interface restarts the window");
+        assert_eq!(t.update(125_010, 4_010 * MS), 1.0);
     }
 
     #[test]
