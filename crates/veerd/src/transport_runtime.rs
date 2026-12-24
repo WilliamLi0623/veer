@@ -208,6 +208,38 @@ impl TransportMeasurementTracker {
             ref_tx: TransportId::PRIMARY,
             splice_event: None,
         })
+        .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
+    }
+
+    /// Last measurement of the secondary transport that serves as reference, although it is silent.
+    /// Used when the primary has none (it was never heard, or not for `ttl_ns`): without it the peer
+    /// would be missing from the LSA instead of being reported as down.
+    fn silent_reference(
+        &self,
+        adj: &AdjConfig,
+        incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+        down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+        now_ns: i64,
+        ttl_ns: i64,
+    ) -> Option<ResolvedRefSnapshot> {
+        let &(ref_tx, shift_ns) = self.ref_splice.get(&adj.peer_id)?;
+        let key = (adj.peer_id, ref_tx);
+        if ref_tx.is_primary() || down_tx_ifaces.contains(&key) {
+            return None;
+        }
+        let st = incoming.get(&key)?;
+        let mut sn = st
+            .snapshot(now_ns)
+            .filter(|s| now_ns.saturating_sub(s.last_rx_ns) <= ttl_ns)?;
+        sn.raw_offset_ns = sn.raw_offset_ns.saturating_add(shift_ns);
+        sn.baseline_offset_ns = sn.baseline_offset_ns.saturating_add(shift_ns);
+        sn.p95_offset_ns = sn.p95_offset_ns.saturating_add(shift_ns);
+        Some(ResolvedRefSnapshot {
+            snapshot: sn,
+            last_tick_delta_ns: st.last_tick_delta_ns,
+            ref_tx,
+            splice_event: None,
+        })
     }
 
     /// Resolves the gauge-isolated reference observation for `adj`.
@@ -357,6 +389,7 @@ impl TransportMeasurementTracker {
             ref_tx: TransportId::PRIMARY,
             splice_event: None,
         })
+        .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
     }
 
     /// Computes logical edge `(effective_mtu, mtu_verified)` for an adjacency.
@@ -1479,6 +1512,41 @@ mod tests {
         assert_eq!(r2.ref_tx, t1);
         assert!(r2.splice_event.is_some());
         assert_eq!(trk.reference_splice_total, 2);
+    }
+
+    #[test]
+    fn a_silent_reference_stays_visible_when_the_primary_was_never_heard() {
+        let adj = mk_dual_adj();
+        let (pid, t2) = (adj.peer_id, TransportId::new(2).unwrap());
+        let at = 10_000_000_000i64;
+        let mut s2 = IncomingEdgeStats::new(0.5, 100);
+        s2.record_probe(1, 1, at, at + 15_000_000, 1, 0, 0, 0);
+        s2.tick_1s(at + 20_000_000);
+        let mut incoming = BTreeMap::from([
+            ((pid, TransportId::PRIMARY), IncomingEdgeStats::new(0.5, 100)),
+            ((pid, t2), s2),
+        ]);
+        let mut trk = TransportMeasurementTracker::default();
+        let (up, ttl) = (BTreeSet::new(), 10_000_000_000);
+        let r = trk.resolve_reference_snapshot(&adj, &incoming, &up, at + 20_000_000, ttl).unwrap();
+        assert_eq!((r.ref_tx, r.snapshot.link_down), (t2, false));
+
+        let now = at + 500_000_000;
+        assert!(incoming.get_mut(&(pid, t2)).unwrap().check_silent_timeout(now, 350_000_000));
+        for r in [
+            trk.peek_reference_snapshot(&adj, &incoming, &up, now, ttl),
+            trk.resolve_reference_snapshot(&adj, &incoming, &up, now, ttl),
+        ] {
+            let r = r.expect("the peer must be reported as down, not left out");
+            assert_eq!((r.ref_tx, r.snapshot.link_down), (t2, true));
+            assert_eq!(r.snapshot.raw_offset_ns, 15_000_000);
+            assert!(r.splice_event.is_none());
+        }
+        // As before: gone once the measurement expired or the interface is down.
+        let late = now + ttl;
+        assert!(trk.resolve_reference_snapshot(&adj, &incoming, &up, late, ttl).is_none());
+        let down = BTreeSet::from([(pid, t2)]);
+        assert!(trk.peek_reference_snapshot(&adj, &incoming, &down, now, ttl).is_none());
     }
 
     #[test]

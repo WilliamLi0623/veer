@@ -37,6 +37,13 @@ PIN1="/sys/fs/bpf/te_l2pw_t2_pe1_$$"
 PIN7="/sys/fs/bpf/te_l2pw_t2_pe7_$$"
 PIDS=()
 
+# Milliseconds since boot (10 ms steps): CI virtual machines step the wall clock back.
+now_ms() {
+  local up _
+  read -r up _ < /proc/uptime
+  echo "$((10#${up/./} * 10))"
+}
+
 snapshot_root_netns() {
   local out="$1"
   {
@@ -577,7 +584,7 @@ RPING_FLEX_PID=$!
 sleep 0.5
 kill "${PIDS[0]}" 2>/dev/null || true
 wait "${PIDS[0]}" 2>/dev/null || true
-restart_ms="$(date +%s%3N)"
+restart_ms="$(now_ms)"
 "$VEERD_BIN" --config "${WORK_DIR}/n1.toml" >"${WORK_DIR}/n1-restart.log" 2>&1 &
 PIDS[0]="$!"
 restart_failed=0
@@ -589,7 +596,7 @@ restart_failed=0
   for _ in $(seq 1 30); do
     table_1601="$(ip -n srv6-lab-l2-n1 -6 route show table 1601 2>/dev/null)" || table_1601=""
     grep -q '^fd7e:7e80:7::/48 ' <<<"$table_1601" ||
-      echo "  missing $(( $(date +%s%3N) - restart_ms )) ms after the restart"
+      echo "  missing $(( $(now_ms) - restart_ms )) ms after the restart"
     sleep 0.1
   done
 ) >"${WORK_DIR}/restart-route-gaps.txt" &
@@ -597,7 +604,7 @@ ROUTE_PID=$!
 
 # Polled while the pings are still running, so that the 12 s budget counts from the restart itself.
 reconverged=0
-while (( $(date +%s%3N) - restart_ms < 12000 )); do
+while (( $(now_ms) - restart_ms < 12000 )); do
   if out="$(http_get "http://127.0.0.1:19681/metrics" 2>/dev/null)"; then
     val="$(awk '/^te_l2_pw_state\{state="up"\}/ {print $2; exit}' <<<"$out")"
     if [[ -n "$val" && "$val" -ge 2 ]]; then
@@ -607,7 +614,7 @@ while (( $(date +%s%3N) - restart_ms < 12000 )); do
   fi
   sleep 0.4
 done
-elapsed_ms=$(( $(date +%s%3N) - restart_ms ))
+elapsed_ms=$(( $(now_ms) - restart_ms ))
 if [[ "$reconverged" == "1" ]]; then
   echo "  PASS [L2-1b-flex-reconverge]: both services up on PE1 ${elapsed_ms} ms after the restart"
 else

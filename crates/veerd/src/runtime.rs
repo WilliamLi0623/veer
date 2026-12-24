@@ -19,8 +19,8 @@ use crate::dataplane_sync::{
     BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
-    apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, RetainInputs,
-    FLEX_RESTART_GRACE_S,
+    apply_flex_plans, flex_link_view, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexLinkSets,
+    RetainInputs, FLEX_RESTART_GRACE_S,
 };
 use crate::identity_rt::IdentityRuntime;
 use crate::l2_runtime::{
@@ -666,30 +666,6 @@ pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
         .saturating_add(probe_interval_ms / 2)
         .max(300);
     ms.saturating_mul(1_000_000) as i64
-}
-
-fn compute_silent_down_peers(
-    adjs: &[AdjConfig],
-    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
-) -> BTreeSet<NodeId> {
-    let mut out = BTreeSet::new();
-    for adj in adjs {
-        let mut any_down = false;
-        let mut any_alive = false;
-        for tx in adj.resolved_transports() {
-            if let Some(st) = incoming.get(&(adj.peer_id, tx.id)) {
-                if st.link_down {
-                    any_down = true;
-                } else {
-                    any_alive = true;
-                }
-            }
-        }
-        if any_down && !any_alive {
-            out.insert(adj.peer_id);
-        }
-    }
-    out
 }
 
 /// Scans every transport interface. A socket whose interface was deleted and re-created is bound to
@@ -2139,6 +2115,7 @@ pub(crate) fn run_agent(
         // Subset of `silent_down_peers` that this node originates as LINK_DOWN.
         let mut advertised_silent: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_recheck_ns: Option<i64> = None;
+        let mut data_liveness = crate::data_liveness::DataLiveness::default();
         let mut probe_stall_grace_until_ns: i64 = 0;
         let mut nf_frozen = false;
 
@@ -2646,7 +2623,27 @@ pub(crate) fn run_agent(
             }
             let silent_wait_dur = next_silent_dl.map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
 
+            let rx_sample_wait_dur = data_liveness
+                .next_request_ns(&incoming, &silent_down_peers)
+                .map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
+
             tokio::select! {
+                _ = async {
+                    match rx_sample_wait_dur {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now_s = mono_raw_ns();
+                    data_liveness.sample(
+                        &cfg.probe.adjacencies,
+                        &incoming,
+                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        || async_nl_stats.trigger(),
+                        now_s,
+                    );
+                }
                 _ = &mut shutdown => {
                     shutdown_flag.store(true, Ordering::Relaxed);
                     eprintln!("veerd shutting down cleanly (installed proto {} routes stay intact)", cfg.route_proto);
@@ -2955,18 +2952,13 @@ pub(crate) fn run_agent(
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
-                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
-                    for &pid in &probe_silent {
-                        silent_since_ns.entry(pid).or_insert(now_i);
-                    }
-                    silent_down_peers = crate::compute::declare_silent_peers(
+                    data_liveness.judge(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
-                        &probe_silent,
-                        &silent_since_ns,
-                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        &mut silent_since_ns,
+                        &mut silent_down_peers,
                         &prev_down_peers,
                         now_i,
                     );
@@ -4193,18 +4185,13 @@ pub(crate) fn run_agent(
                     for st in incoming.values_mut() {
                         st.tick_1s(now_ns);
                     }
-                    let probe_silent = compute_silent_down_peers(&cfg.probe.adjacencies, &incoming);
-                    silent_since_ns.retain(|pid, _| probe_silent.contains(pid));
-                    for &pid in &probe_silent {
-                        silent_since_ns.entry(pid).or_insert(now_ns);
-                    }
-                    silent_down_peers = crate::compute::declare_silent_peers(
+                    data_liveness.judge(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
-                        &probe_silent,
-                        &silent_since_ns,
-                        &silent_down_peers,
+                        || async_nl_stats.latest_with_ts(),
+                        &mut silent_since_ns,
+                        &mut silent_down_peers,
                         &prev_down_peers,
                         now_ns,
                     );
@@ -5585,12 +5572,22 @@ pub(crate) fn run_agent(
                         } else {
                             None
                         };
+                        let (flex_down, flex_obs) = flex_link_view(
+                            cfg.probe.node_id,
+                            FlexLinkSets {
+                                silent_down: &silent_down_peers,
+                                advertised_silent: &advertised_silent,
+                                hard_down: &hard_down_now,
+                                all_down: &all_down_now,
+                            },
+                            &observations,
+                        );
                         let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_v3(
                             &cfg,
                             &lsa_db,
-                            &observations,
+                            &flex_obs,
                             &indep_rtts,
-                            &all_down_now,
+                            &flex_down,
                             &active_outbound,
                             mono_s,
                             use_flex_spt_dag,

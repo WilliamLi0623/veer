@@ -30,6 +30,13 @@ TMP_DIR="$(mktemp -d)"
 PID_A=""
 PID_B=""
 
+# Milliseconds since boot (10 ms steps): CI virtual machines step the wall clock back.
+now_ms() {
+  local up _
+  read -r up _ < /proc/uptime
+  echo "$((10#${up/./} * 10))"
+}
+
 snapshot_root() {
   local out="$1"
   {
@@ -399,7 +406,7 @@ fi
 echo "PASS [MT-2]: Asymmetric v6-out / v4-in byte split and 1360/1361 B DF boundary verified."
 
 echo "=== [MT-3] Single-transport carrier down (wg-t2 down) -> sub-second failover with ZERO logical LINK_DOWN ==="
-t_down_start=$(date +%s%3N)
+t_down_start=$(now_ms)
 ip -n "$NS_A" link set wg-t2 down
 FO_OK=0
 for _ in $(seq 1 20); do
@@ -410,7 +417,7 @@ for _ in $(seq 1 20); do
   fi
   sleep 0.1
 done
-t_down_end=$(date +%s%3N)
+t_down_end=$(now_ms)
 fo_ms=$((t_down_end - t_down_start))
 [[ "$FO_OK" -eq 1 ]] || { echo "FAIL: Node A did not fail over nexthop to wg-t1 within 2s"; ip -n "$NS_A" -6 nexthop show; exit 1; }
 echo "Single-transport failover completed in ${fo_ms} ms"
