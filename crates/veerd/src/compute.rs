@@ -2,6 +2,7 @@
 use crate::sbfd::{PathMemory, SbfdSessionState};
 use crate::transport_runtime::EdgeTransportAdjustment;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Instant;
 use veer_common::{AbstractPath, EdgeKey, EdgeLsaEntry, NodeId, ObjectiveKind};
@@ -100,6 +101,8 @@ pub(crate) struct SbfdSessionPlan {
     /// Hop lists the probe tables of those generations hold.
     pub(crate) pri_hops: Vec<NodeId>,
     pub(crate) bk_hops: Vec<NodeId>,
+    /// Optional `srv6-usid` carrier for the headend forward-path echo.
+    pub(crate) echo_carrier: Option<Ipv6Addr>,
     pub(crate) nf_frozen: bool,
     /// A probe table is being repaired, so a failover verdict is held rather than acted on.
     pub(crate) probe_dirty: bool,

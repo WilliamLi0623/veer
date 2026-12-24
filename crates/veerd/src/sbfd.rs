@@ -8,7 +8,7 @@
 //!   - Continuous probing while on backup + 10 s uninterrupted primary hold before recovery.
 
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use veer_common::NodeId;
 
 pub const SBFD_MAGIC: &[u8; 4] = b"SBFD";
@@ -22,6 +22,10 @@ pub const SBFD_LEG_PRIMARY: u8 = 1;
 pub const SBFD_LEG_BACKUP: u8 = 2;
 pub const SBFD_MIN_ARM_REPLIES: u64 = 3;
 pub const SBFD_MAX_FRESHNESS_NS: u64 = 1_000_000_000; // 1 s
+/// Give a primary reply that is already in flight a short chance to arrive after a backup proof.
+/// This is deliberately bounded. A real primary failure still fails over after the grace period.
+pub const SBFD_PRIMARY_PROOF_GRACE_NS: u64 = 30_000_000; // 30 ms
+pub const SBFD_ECHO_MAGIC: &[u8; 8] = b"VRECHO01";
 pub const SBFD_RECOVERY_HOLD_NS: u64 = 10_000_000_000; // 10 s
 /// Failed paths remembered at most; the oldest is evicted.
 pub const SBFD_FAILED_PATHS_MAX: usize = 4;
@@ -67,6 +71,142 @@ pub struct PathMemory {
 
 #[derive(Clone, Copy)]
 pub struct SbfdKey([u8; 32]);
+
+/// Builds the IPv4-in-IPv6 packet used by the optional forward-path echo. The IPv6 carrier is a
+/// NEXT-C-SID `encap.red` destination that traverses the primary forward path and returns over the
+/// reverse of the backup path before End.DT4 delivers the inner UDP payload locally.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sbfd_forward_echo(
+    outer_src: Ipv6Addr,
+    carrier: Ipv6Addr,
+    inner_src: Ipv4Addr,
+    inner_dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u64,
+    dscp: u8,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(SBFD_ECHO_MAGIC.len() + 8);
+    payload.extend_from_slice(SBFD_ECHO_MAGIC);
+    payload.extend_from_slice(&seq.to_be_bytes());
+
+    let udp_len = 8usize + payload.len();
+    let mut udp = Vec::with_capacity(udp_len);
+    udp.extend_from_slice(&src_port.to_be_bytes());
+    udp.extend_from_slice(&dst_port.to_be_bytes());
+    udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    udp.extend_from_slice(&0u16.to_be_bytes());
+    udp.extend_from_slice(&payload);
+
+    let ipv4_len = 20usize + udp.len();
+    let mut ipv4 = vec![0u8; 20];
+    ipv4[0] = 0x45;
+    ipv4[2..4].copy_from_slice(&(ipv4_len as u16).to_be_bytes());
+    ipv4[4..6].copy_from_slice(&((seq as u16) | 0x4000).to_be_bytes());
+    ipv4[8] = 64;
+    ipv4[9] = 17;
+    ipv4[12..16].copy_from_slice(&inner_src.octets());
+    ipv4[16..20].copy_from_slice(&inner_dst.octets());
+    let checksum = ipv4_checksum(&ipv4);
+    ipv4[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+    let payload_len = ipv4.len() + udp.len();
+    let traffic_class = dscp.min(63) << 2;
+    let first = (6u32 << 28) | ((traffic_class as u32) << 20);
+    let mut packet = Vec::with_capacity(40 + payload_len);
+    packet.extend_from_slice(&first.to_be_bytes());
+    packet.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    packet.push(4); // IPv4-in-IPv6
+    packet.push(64);
+    packet.extend_from_slice(&outer_src.octets());
+    packet.extend_from_slice(&carrier.octets());
+    packet.extend_from_slice(&ipv4);
+    packet.extend_from_slice(&udp);
+    packet
+}
+
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for index in (0..header.len()).step_by(2) {
+        sum += u16::from_be_bytes([header[index], header[index + 1]]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn decode_sbfd_forward_echo(payload: &[u8]) -> Option<u64> {
+    if payload.len() != SBFD_ECHO_MAGIC.len() + 8 || &payload[..8] != SBFD_ECHO_MAGIC {
+        return None;
+    }
+    Some(u64::from_be_bytes(payload[8..16].try_into().ok()?))
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_sbfd_forward_echo_socket_in_netns(
+    ns: &veer_common::NetnsHandle,
+    probe_dscp: u8,
+) -> Result<Socket, String> {
+    ns.run(move || {
+        use std::os::unix::io::AsRawFd;
+        let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::from(libc::IPPROTO_RAW)))
+            .map_err(|e| format!("forward echo raw socket failed: {e}"))?;
+        socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+        veer_common::apply_control_qos(socket.as_raw_fd(), probe_dscp);
+        Ok(socket)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_sbfd_forward_echo_socket_in_netns(
+    _ns: &veer_common::NetnsHandle,
+    _probe_dscp: u8,
+) -> Result<Socket, String> {
+    Err("forward echo requires Linux raw IPv6 sockets".to_string())
+}
+
+pub struct SbfdForwardEcho {
+    socket: Socket,
+    outer_src: Ipv6Addr,
+    inner_src: Ipv4Addr,
+    inner_dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    dscp: u8,
+    carrier: Option<Ipv6Addr>,
+    seq: u64,
+}
+
+impl SbfdForwardEcho {
+    pub fn new(
+        socket: Socket,
+        outer_src: Ipv6Addr,
+        inner_src: Ipv4Addr,
+        inner_dst: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        dscp: u8,
+    ) -> Self {
+        Self { socket, outer_src, inner_src, inner_dst, src_port, dst_port, dscp, carrier: None, seq: 0 }
+    }
+
+    pub fn set_carrier(&mut self, carrier: Option<Ipv6Addr>) {
+        self.carrier = carrier;
+    }
+
+    pub fn send(&mut self) -> std::io::Result<Option<u64>> {
+        let Some(carrier) = self.carrier else { return Ok(None) };
+        self.seq = self.seq.wrapping_add(1);
+        let packet = encode_sbfd_forward_echo(
+            self.outer_src, carrier, self.inner_src, self.inner_dst, self.src_port, self.dst_port,
+            self.seq, self.dscp,
+        );
+        let dst = socket2::SockAddr::from(SocketAddrV6::new(carrier, 0, 0, 0));
+        self.socket.send_to(&packet, &dst)?;
+        Ok(Some(self.seq))
+    }
+}
 
 impl SbfdKey {
     pub fn from_psk(psk: &[u8; 32]) -> Self {
@@ -356,6 +496,12 @@ pub struct SbfdSessionState {
     /// seen silent with the primary dead, or 0 if it was only still arming. Cleared once a failover
     /// verdict is returned, so install failures alone never earn a re-open.
     bk_down_rx_mark: Option<u64>,
+    /// First backup reply whose probe was sent after the primary's timeout in this death episode.
+    /// Its arrival starts a short grace period for a primary reply that was already in flight.
+    bk_proof_rx_ns: Option<u64>,
+    echo_last_tx_ns: u64,
+    echo_last_rx_ns: u64,
+    echo_last_seq: u64,
     pub failover_count: u64,
     pub late_arm_failover_count: u64,
     pub both_slots_dead_count: u64,
@@ -395,6 +541,10 @@ impl SbfdSessionState {
             pri_dead_bk_was_unarmed: false,
             late_reopen_used: false,
             bk_down_rx_mark: None,
+            bk_proof_rx_ns: None,
+            echo_last_tx_ns: 0,
+            echo_last_rx_ns: 0,
+            echo_last_seq: 0,
             failover_count: 0,
             late_arm_failover_count: 0,
             both_slots_dead_count: 0,
@@ -520,6 +670,30 @@ impl SbfdSessionState {
         self.observed_ns = Some(now_ns);
     }
 
+    pub fn note_echo_sent(&mut self, seq: u64, now_ns: u64) {
+        self.echo_last_seq = self.echo_last_seq.max(seq);
+        self.echo_last_tx_ns = now_ns;
+    }
+
+    pub fn note_echo_reply(&mut self, seq: u64, now_ns: u64) {
+        if seq >= self.echo_last_seq {
+            self.echo_last_seq = seq;
+            self.echo_last_rx_ns = now_ns;
+        }
+    }
+
+    fn echo_proves_primary(&mut self, now_ns: u64, pri_timeout_ns: u64) -> bool {
+        let expiry = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
+        if self.echo_last_tx_ns < expiry
+            || self.echo_last_rx_ns < self.echo_last_tx_ns
+            || now_ns.saturating_sub(self.echo_last_rx_ns) > pri_timeout_ns
+        {
+            return false;
+        }
+        self.clear_pri_dead_episode();
+        true
+    }
+
     /// The worker was stalled: what went unheard meanwhile says nothing about a path.
     pub fn on_stall(&mut self, now_ns: u64) {
         self.quiet_floor_ns = now_ns;
@@ -622,6 +796,10 @@ impl SbfdSessionState {
         self.pri_dead_bk_was_unarmed = false;
         self.late_reopen_used = false;
         self.bk_down_rx_mark = None;
+        self.bk_proof_rx_ns = None;
+        self.echo_last_tx_ns = 0;
+        self.echo_last_rx_ns = 0;
+        self.echo_last_seq = 0;
     }
 
     /// Keeps a verdict that cannot be acted on yet: restarts the late-arm window and gives back its
@@ -637,6 +815,7 @@ impl SbfdSessionState {
         self.bk.reset_at(now_ns, prev_sent_seq);
         // `reset_at` zeroed `rx_count`, so rebase the mark with it.
         self.bk_down_rx_mark = self.bk_down_rx_mark.map(|_| 0);
+        self.bk_proof_rx_ns = None;
         self.both_dead_active = false;
         self.bk_legacy_rx_ns = 0;
         self.reset_never_armed();
@@ -806,6 +985,9 @@ impl SbfdSessionState {
             self.clear_pri_dead_episode();
             return None;
         }
+        if self.echo_proves_primary(now_ns, pri_timeout_ns) {
+            return None;
+        }
         let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
         let dead_since = match self.pri_dead_since_ns {
             Some(t) => t,
@@ -816,6 +998,7 @@ impl SbfdSessionState {
             }
         };
         if !bk_alive {
+            self.bk_proof_rx_ns = None;
             // A mark that followed `rx_count` while arming would demand extra replies.
             if self.bk.last_rx_ns == 0 || now_ns.saturating_sub(self.bk.last_rx_ns) > bk_timeout_ns {
                 self.bk_down_rx_mark = Some(self.bk.rx_count);
@@ -837,6 +1020,23 @@ impl SbfdSessionState {
             self.pri_dead_bk_was_unarmed = true;
         }
         if !bk_alive || self.bk.last_rx_ns < self.pri.last_rx_ns.saturating_add(pri_timeout_ns) {
+            return None;
+        }
+        // A backup reply that was sent before the primary expired can be an in-flight reply from
+        // before a local egress outage. It proves that the backup path worked then, but says
+        // nothing about the current event. Use the echoed transmit timestamp to require current
+        // evidence. Once such evidence arrives, give a primary reply already in flight a bounded
+        // chance to arrive before committing to the failover.
+        let primary_expiry_ns = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
+        let backup_probe_tx_ns = u64::try_from(self.bk.last_tx_ns).ok();
+        if backup_probe_tx_ns.is_none_or(|tx| tx < primary_expiry_ns) {
+            self.bk_proof_rx_ns = None;
+            return None;
+        }
+        let proof_rx_ns = self.bk_proof_rx_ns.get_or_insert(self.bk.last_rx_ns);
+        if !self.pri_dead_bk_was_unarmed
+            && now_ns.saturating_sub(*proof_rx_ns) < SBFD_PRIMARY_PROOF_GRACE_NS
+        {
             return None;
         }
         self.bk_down_rx_mark = None;
@@ -941,6 +1141,7 @@ impl SbfdSessionState {
             self.na_sent = self.na_sent.saturating_add(1);
         }
     }
+
 
     /// The verdict for a primary that never armed, which [`Self::eval_failover_window`] cannot
     /// judge. It is due once all of this has held without a break for a window, with
@@ -2239,6 +2440,44 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn sbfd_ignores_backup_reply_sent_before_primary_expiry() {
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        feed(&mut sm, 0, 1..=3, 1060);
+        feed(&mut sm, 1, 1..=3, 1060);
+        // This reply arrives after the primary timeout, but its probe was sent before it.
+        feed(&mut sm, 1, 4..=4, 1205);
+
+        assert_eq!(sm.eval_failover_window(1300 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(1700 * MS, PRI_TO, BK_TO), None);
+    }
+
+    #[test]
+    fn sbfd_waits_for_primary_after_post_expiry_backup_proof() {
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        feed(&mut sm, 0, 1..=3, 1060);
+        feed(&mut sm, 1, 1..=3, 1060);
+        // The probe was sent after the primary expired, so it is usable evidence, but the
+        // decision waits one bounded grace interval for a primary reply already in flight.
+        feed(&mut sm, 1, 4..=4, 1290);
+
+        assert_eq!(sm.eval_failover_window(1290 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(1319 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO), Some(false));
+    }
+
+    #[test]
+    fn sbfd_primary_reply_cancels_post_expiry_backup_proof_grace() {
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        feed(&mut sm, 0, 1..=3, 1060);
+        feed(&mut sm, 1, 1..=3, 1060);
+        feed(&mut sm, 1, 4..=4, 1290);
+        assert_eq!(sm.eval_failover_window(1290 * MS, PRI_TO, BK_TO), None);
+
+        feed(&mut sm, 0, 4..=4, 1295);
+        assert_eq!(sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO), None);
+    }
+
     /// Backup arms (last reply 1030 ms) and then goes silent; primary dies after 1920 ms. Returns
     /// the session with the first late-arm window (1945..2545 ms) already closed.
     fn closed_window_with_dead_backup() -> SbfdSessionState {
@@ -2286,12 +2525,13 @@ mod tests {
             feed(&mut sm, 0, 1..=3, 1060);
             feed(&mut sm, 1, 1..=if unarmed_at_death { 1 } else { 3 }, 1285);
             let first = sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO);
-            assert_eq!(first, if unarmed_at_death { None } else { Some(false) });
+            assert_eq!(first, None);
             feed(&mut sm, 1, 4..=9, 1330);
             assert_eq!(
-                sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO),
+                sm.eval_failover_window(1340 * MS, PRI_TO, BK_TO),
                 Some(unarmed_at_death)
             );
+            assert_eq!(sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO), Some(unarmed_at_death));
             feed(&mut sm, 1, 10..=12, 1900);
             assert_eq!(sm.eval_failover_window(1921 * MS, PRI_TO, BK_TO), None, "{unarmed_at_death}");
         }
@@ -2879,8 +3119,9 @@ mod tests {
         assert_eq!(sm.eval_failover_and_latch(t, pri_to, bk_to, &mut last_eval), None);
         let wake = sm.next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0).expect("deadline re-armed");
         assert_eq!(wake, 7210 * ms + 1);
-        assert!(sm.on_reply(&mk_reply(4, 1, 1, 13, 7205 * ms as i64), 7210 * ms));
-        assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), Some(false));
+        assert!(sm.on_reply(&mk_reply(4, 1, 1, 13, 7225 * ms as i64), 7230 * ms));
+        assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), None);
+        assert_eq!(sm.eval_failover_and_latch(7260 * ms, pri_to, bk_to, &mut last_eval), Some(false));
     }
 
     /// Remote return-path speedup can cause earlier-sent probes to arrive 1-2 packets after a
@@ -3109,8 +3350,9 @@ mod tests {
         answer_pri(&mut sm, &mut seq, 1000, 3000);
         feed(&mut sm, 1, 1..=3, 2900);
         assert_eq!(sm.eval_failover_window(3200 * MS, PRI_TO, BK_TO), None);
-        feed(&mut sm, 1, 4..=4, 3200);
-        assert_eq!(sm.eval_failover_window(3201 * MS, PRI_TO, BK_TO), Some(false));
+        feed(&mut sm, 1, 4..=4, 3210);
+        assert_eq!(sm.eval_failover_window(3239 * MS, PRI_TO, BK_TO), None);
+        assert_eq!(sm.eval_failover_window(3240 * MS, PRI_TO, BK_TO), Some(false));
     }
 
     #[test]

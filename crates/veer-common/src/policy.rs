@@ -338,6 +338,10 @@ pub struct AgentConfig {
     /// Stage 6 (P2-4, experimental): Use a single shared `SO_MARK`-cmsg `sendmmsg` socket for S-BFD TX.
     #[serde(default)]
     pub sbfd_shared_socket: bool,
+    /// v0.8.0 experimental: send a kernel forward-path echo while Color 30 is overdue.
+    /// Disabled by default until the underlay has passed the Stage 0 echo checks.
+    #[serde(default)]
+    pub sbfd_forward_echo: bool,
     /// Stage 6A: Optional Flex-Algo definitions (RFC 9350 semantics; isolated proto/table/ULA).
     #[serde(default)]
     pub flex_algos: Vec<crate::flex_algo::FlexAlgoDef>,
