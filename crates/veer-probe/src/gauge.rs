@@ -827,8 +827,10 @@ pub fn solve_gauge_warm_at(
     let neg_raw_detected = pair_neg_raw || bf_found_1ms || exact_3cyc_1ms;
 
     // T1-6: Run short-cycle display DFS immediately when negative cycle detected, topology changed, or every 10 ticks.
+    let cached_negative_cycle = warm.cached_cycles.iter().any(|c| c.forward_sum_ms < -1.0);
     let need_cycle_dfs = neg_raw_detected
         || topo_changed
+        || cached_negative_cycle
         || warm.cached_cycles.is_empty()
         || warm.cycle_display_ticks.is_multiple_of(10);
     warm.cycle_display_ticks = warm.cycle_display_ticks.wrapping_add(1);
@@ -1939,6 +1941,26 @@ mod tests {
             "expected shifted BF in 1..=3 passes on sub-ms noise pairs, got {}",
             warm.last_bf_passes
         );
+    }
+
+    #[test]
+    fn cached_negative_display_cycle_is_cleared_on_the_next_healthy_tick() {
+        let n = |id: u16| NodeId::new(id).unwrap();
+        let mut negative = BTreeMap::new();
+        for (u, v, raw) in [(1, 2, -2.0), (2, 3, -2.0), (3, 1, -2.0)] {
+            negative.insert(EdgeKey::new(n(u), n(v)), mk(raw, 10.0));
+            negative.insert(EdgeKey::new(n(v), n(u)), mk(20.0, 10.0));
+        }
+        let healthy: BTreeMap<_, _> = [(1, 2), (2, 1), (1, 3), (3, 1), (2, 3), (3, 2)]
+            .into_iter()
+            .map(|(u, v)| (EdgeKey::new(n(u), n(v)), mk(10.0, 10.0)))
+            .collect();
+        let mut warm = GaugeWarmState::default();
+        let first = solve_gauge_warm(&negative, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(first.negative_cycle_detected);
+        let second = solve_gauge_warm(&healthy, &BTreeMap::new(), &mut warm).unwrap();
+        assert!(!second.negative_cycle_detected, "stale display cycle must not freeze a healthy tick");
+        assert!(second.scoped_negative_cycle_nodes.is_none());
     }
 
     #[test]
