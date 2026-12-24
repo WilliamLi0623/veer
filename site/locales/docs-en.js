@@ -128,7 +128,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.p.scale": "Optional mesh sizing hint (<code>2–256</code>) for derived flood DB caps (<code>veerd</code> keeps link state for at most 256 remote origins; values up to <code>1024</code> still load with <code>[identity] mode != \"off\"</code> and <code>wire_epoch = \"auto\"</code>, but are deprecated and add no LSA capacity), and monotonic silence window (s, <code>0</code> disables) before dead replay entries evict.",
   "cfg.p.ewma": "Smoothing factor for one-way delay EWMA baselines.",
   "cfg.p.nf": "Refuses startup if <code>net.netfilter.nf_hooks_lwtunnel != 0</code> unless explicitly overridden.",
-  "cfg.p.adj": "Peer NodeID and point-to-point underlay interface (WireGuard or GRE); optionally attach up to 3 extra <code>[[probe.adjacencies.transports]]</code> with <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>.",
+  "cfg.p.adj": "Peer NodeID and point-to-point underlay interface (WireGuard or GRE); optionally attach up to 3 extra <code>[[probe.adjacencies.transports]]</code> with <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>. Loss-only changes stay behind hold-down, confirm ticks, and the hourly switch budget, while explicit down events can fail over immediately.",
   "cfg.p.addr": "Underlay probe endpoint addresses on the adjacency.",
   "cfg.p.cap": "Link MTU and nominal capacity used by Color 20 widest-path CSPF.",
 

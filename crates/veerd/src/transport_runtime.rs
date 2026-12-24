@@ -1122,8 +1122,11 @@ impl PeerTransportSelector {
             a.loss_short >= 0.05 && best.loss_short <= a.loss_short * 0.5 && best.id != a.id
         });
 
-        // Fast failover path: ALWAYS bypasses PLR hold, hold-down, budget, and confirm ticks (Opus P1-7).
-        if (active_dead || active_severely_degraded) && best.id != self.committed {
+        // Fast failover path: an explicit local/remote down event ALWAYS bypasses PLR hold,
+        // hold-down, budget, and confirm ticks (Opus P1-7). Loss is deliberately excluded here.
+        // Loss is a noisy measurement and must use the damped path below, otherwise two lossy
+        // transports can alternate indefinitely while each one is briefly the better candidate.
+        if active_dead && best.id != self.committed {
             self.pending = None;
             let imp = active.map(|a| a.score_ms() - best.score_ms()).unwrap_or(0.0);
             return TransportProposal::Switch {
@@ -1227,7 +1230,11 @@ impl PeerTransportSelector {
             TransportProposal::Switch {
                 from: self.committed,
                 to: best.id,
-                reason: "transport_optimize",
+                reason: if active_severely_degraded {
+                    "transport_degraded_optimize"
+                } else {
+                    "transport_optimize"
+                },
                 is_failover: false,
                 improvement_ms: improvement,
             }
@@ -1625,6 +1632,76 @@ mod tests {
         // Wire mismatch forces fail-closed fallback to PRIMARY!
         let pm = sel.propose(202, TransportMode::PerDirection, 20.0, true, false, &v6_faster);
         assert!(matches!(pm, TransportProposal::Switch { to, is_failover: true, .. } if to == t1));
+    }
+
+    #[test]
+    fn selector_loss_degradation_uses_damping_instead_of_flapping() {
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let mut cfg = mk_sel_cfg();
+        cfg.confirm_ticks = 2;
+        cfg.min_hold_s = 30;
+        cfg.max_switches_per_hour = 1;
+        let mut sel = PeerTransportSelector::new(cfg);
+        let t2_better = [
+            TransportCandidateInput {
+                id: t1,
+                delta_ms_vs_ref: 0.0,
+                jitter_ms: 0.0,
+                loss_short: 0.10,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+            TransportCandidateInput {
+                id: t2,
+                delta_ms_vs_ref: -20.0,
+                jitter_ms: 0.0,
+                loss_short: 0.0,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+        ];
+        // Severe loss is a candidate for a damped switch, not an immediate failover.
+        assert_eq!(
+            sel.propose(100, TransportMode::PerDirection, 20.0, false, false, &t2_better),
+            TransportProposal::NoChange
+        );
+        let first = sel.propose(
+            101,
+            TransportMode::PerDirection,
+            20.0,
+            false,
+            false,
+            &t2_better,
+        );
+        assert_eq!(
+            first,
+            TransportProposal::Switch {
+                from: t1,
+                to: t2,
+                reason: "transport_degraded_optimize",
+                is_failover: false,
+                improvement_ms: 120.0,
+            }
+        );
+        sel.commit_switch(101, t2, false, "transport_degraded_optimize");
+
+        let t1_better = [
+            t2_better[0],
+            TransportCandidateInput {
+                loss_short: 0.10,
+                ..t2_better[1]
+            },
+        ];
+        // The reverse loss spike cannot bounce back through the hold-down or the one-switch budget.
+        assert_eq!(
+            sel.propose(102, TransportMode::PerDirection, 20.0, false, false, &t1_better),
+            TransportProposal::NoChange
+        );
     }
 
     #[test]
