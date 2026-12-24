@@ -107,6 +107,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.relay": "按需中繼模式（<code>\"demand\"</code> 或即時回退 <code>\"blind\"</code>）、確定性備份扇出 <code>0–8</code>，以及指數發包退避下限（ms，<code>0</code> 關閉）。",
   "cfg.a.offload": "是否將較重的規範固定與 CSPF 計算卸載至專用工作執行緒。",
   "cfg.a.shared": "實驗性選項：使用單一帶 <code>SO_MARK</code> cmsg 的 <code>sendmmsg</code> 共用 socket 傳送 S-BFD。",
+  "cfg.a.echo": "可選的 Stage 1 Color 30 資料面回環證據。僅在 Stage 0 核心、MTU、AllowedIPs 與 <code>rp_filter</code> 檢查通過後啟用。",
   "cfg.a.promlocal": "僅在 <code>/metrics</code> 匯出本機相連邊，以控制大型拓撲下的序列數量。",
   "cfg.a.ebpf": "已固定的 TCX map 目錄（<code>/sys/fs/bpf/te_tc</code>）與選用的 <code>End.BPF</code> 統計路徑。",
   "cfg.a.log": "選用 HTTP JSONL 匯入端點與本機輪替事件日誌（<code>1 MiB</code> 輪替）。",
@@ -204,7 +205,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "rb.faq.4": "<b>啟用有界寫入後拒絕啟動：</b>當 <code>agent_write_enabled = true</code> 時，<code>metrics_bind</code> 必須是 loopback 位址，且 <code>api_write_token</code> 長度至少為 32 位元組。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢位或舊版標籤跳動：</b><code>v0.7.0</code> 已將舊版 <code>ifindex mod 32</code> 改為 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）使用者空間穩定分配的 255 槽位 + 255 號溢位槽（<code>iface=\"other\"</code>）。請先升級 <code>veerd</code> 再重新載入 <code>te_tc_classifier.bpf.o</code>。",
   "rb.faq.6": "<b>已知問題：Color 30 流量仍可能停留在已失效路徑上。</b>從未回覆過 S-BFD 的路徑會在約 4 s 後切換，但前提是備援探測在線且能經對端的一般路由收到回覆。若這條回程路由同樣中斷（兩端啟動時直接落到一條雙向都失效的路徑上，或對端回程路由持續中斷），則不會切換。在切換期間重新啟動時，僅當核心中的原路由正是新的備援路徑且對端在數秒內回覆，<code>veerd</code> 才會在判定新的主路徑期間保留原路由。當同一策略同時出現 <code>te_sbfd_primary_up == 0</code>、<code>te_sbfd_backup_up == 1</code> 與 <code>te_policy_using_backup == 0</code> 超過 30 s 時告警，並確認目前生效的跳點。將故障的 underlay 鏈路設為 down（<code>ip -n &lt;netns&gt; link set dev &lt;iface&gt; down</code>），直到故障修復。當 <code>te_sbfd_primary_failed == 1</code> 時，請在重新啟動或升級 <code>veerd</code> 之前執行此操作；僅重新啟動無法解決問題。",
-  "rb.faq.7": "<b>已知問題：短暫靜默後，Color 30 S-BFD 可能把健康的主路徑切走（<code>v0.7.0</code> 同樣存在）。</b>當兩條探測路徑同時靜默超過 <code>fast_probe_timeout_ms</code> 且隨後很快恢復時（預設計時器下，在主路徑最後一次回覆後約 380 ms 內），或當本節點出向中斷、而備援回覆仍在長得多的備援路徑上傳輸時，即使主路徑正在正常轉送，流量也可能切到備援路徑。備援路徑可正常運作，主路徑在無間斷回覆滿 10 s 後重新具備切回資格。將 <code>fast_probe_timeout_ms</code> 調高到超過 underlay 會產生的靜默時長（至少留出一個探測間隔的餘量）即可避免。代價是真實故障時切換也會延後，備援逾時也隨之增大（主逾時的 3 倍超過預設的 300 ms 後即取該值）。<code>v0.8.0</code> 中尚未修復。詳情見主（英文）runbook（docs/runbook.md）的 \"Other limits of Color 30 S-BFD\" 一節。",
+  "rb.faq.7": "<b>已修正誤切場景：Color 30 S-BFD 現在使用證據視窗。</b>備援回覆必須對應主路徑逾時後送出的探測，並為已在途的主路徑回覆保留 30 ms 視窗。Linux 7.0.14 上的 S18 與 S19 真實核心用例通過。代價是真實故障切換最多增加一輪備援往返延遲與該視窗。詳情見主 runbook 的「Other limits of Color 30 S-BFD」。",
 
   "footer.license": "採 <code>MIT OR Apache-2.0</code> 雙重授權。潔淨室 Rust 實作；未複製任何 AGPL 程式碼。",
   "footer.credit": "無需時鐘同步的單向延遲構想歸功於 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>（MIT）。",

@@ -45,10 +45,12 @@ use crate::sbfd::SbfdReflectorBatcher;
 #[cfg(not(target_os = "linux"))]
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
 use crate::sbfd::{
-    decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
+    decode_sbfd, decode_sbfd_forward_echo, encode_sbfd, match_refl_return,
+    open_sbfd_forward_echo_socket_in_netns, open_sbfd_reflector_in_netns,
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
     recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
-    ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP,
+    ReflMultiLimiter, ReflReturn, SbfdForwardEcho, SbfdKey, SbfdPacket, SbfdSessionState,
+    SBFD_LEG_BACKUP,
     SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
@@ -67,7 +69,7 @@ use std::time::{Duration, Instant};
 use veer_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
     AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
+    DataplaneKind, ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
     LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
     LSA_FLAG_MTU_VERIFIED,
 };
@@ -76,8 +78,8 @@ use veer_cspf::{
     TopologyGraph,
 };
 use veer_dataplane::{
-    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
-    WriteMode,
+    create_backend, encode_usid_carrier, encode_usid_node_source, BackendContext, DesiredRoute,
+    NetnsRouteProgrammer, RouteKey, RouteKeyV6, WriteMode,
 };
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
@@ -94,6 +96,7 @@ use tokio::net::{TcpListener, UdpSocket};
 struct SbfdWorkerSession {
     dst_id: NodeId,
     dst_ip: std::net::Ipv4Addr,
+    echo: Option<SbfdForwardEcho>,
     tx_pri_std: std::net::UdpSocket,
     tx_bk_std: std::net::UdpSocket,
     shared_tx_std: Option<std::net::UdpSocket>,
@@ -116,6 +119,8 @@ fn drain_sbfd_sock(sock: &std::net::UdpSocket, key: &SbfdKey, state: &std::sync:
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else { break };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
             state.lock().unwrap_or_else(|e| e.into_inner()).on_reply(&pkt, rx_i64.max(0) as u64);
+        } else if let Some(seq) = decode_sbfd_forward_echo(&dbuf[..n]) {
+            state.lock().unwrap_or_else(|e| e.into_inner()).note_echo_reply(seq, rx_i64.max(0) as u64);
         }
     }
 }
@@ -179,6 +184,12 @@ fn sync_sbfd_session_plans(
         pl.nf_frozen = nf_frozen;
         pl.probe_dirty = probe_dirty;
         pl.nothing_installed = h.policy_indices.iter().all(|&i| policies[i].sm.active.is_none());
+        pl.echo_carrier = sbfd_forward_echo_carrier(
+            cfg,
+            rep.primary_slot_path.as_ref(),
+            rep.backup.as_ref(),
+            rep.rule.service_func.unwrap_or(cfg.service_func),
+        );
         // A dirty table still holds the previous path, which the published generation stands for.
         let hops_of = |p: &Option<AbstractPath>| p.as_ref().map(|p| p.hops.clone()).unwrap_or_default();
         if !rep.pri_probe_dirty {
@@ -235,6 +246,30 @@ fn sync_sbfd_slots(
     }
     *was_ready = true;
     true
+}
+
+fn sbfd_forward_echo_carrier(
+    cfg: &AgentConfig,
+    primary: Option<&AbstractPath>,
+    backup: Option<&AbstractPath>,
+    service_func: u16,
+) -> Option<Ipv6Addr> {
+    if !cfg.sbfd_forward_echo
+        || !matches!(cfg.default_backend, DataplaneKind::Srv6Usid)
+    {
+        return None;
+    }
+    let primary = primary?;
+    let backup = backup?;
+    if primary.hops.len() < 2
+        || backup.hops.len() < 2
+        || primary.hops.last() != backup.hops.last()
+    {
+        return None;
+    }
+    let mut echo_hops = primary.hops[1..].to_vec();
+    echo_hops.extend(backup.hops[..backup.hops.len() - 1].iter().rev().copied());
+    encode_usid_carrier(&cfg.usid_prefix, &echo_hops, service_func).ok()
 }
 
 /// Probe-tick bookkeeping of the S-BFD worker: a tick more than two intervals late is a scheduler
@@ -1154,6 +1189,10 @@ fn run_sbfd_worker(
                 ) {
                     continue;
                 }
+                let echo_carrier = s.plan.lock().unwrap_or_else(|e| e.into_inner()).echo_carrier;
+                if let Some(echo) = s.echo.as_mut() {
+                    echo.set_carrier(echo_carrier);
+                }
                 let send_backup = {
                     #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
                     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1215,6 +1254,17 @@ fn run_sbfd_worker(
                     s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
                 };
                 s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
+                if let Some(echo) = s.echo.as_mut() {
+                    let overdue = {
+                        let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pri_overdue(now_u, ticker.expected_ns, pri_timeout_ns, bk_timeout_ns)
+                    };
+                    if overdue {
+                        if let Ok(Some(seq)) = echo.send() {
+                            s.state.lock().unwrap_or_else(|e| e.into_inner()).note_echo_sent(seq, now_u);
+                        }
+                    }
+                }
             }
         }
 
@@ -2496,6 +2546,37 @@ pub(crate) fn run_agent(
             } else {
                 None
             };
+            let echo = if cfg.sbfd_forward_echo {
+                match (
+                    open_sbfd_forward_echo_socket_in_netns(&ns_handle, cfg.probe.probe_dscp),
+                    encode_usid_node_source(&cfg.usid_prefix, cfg.probe.node_id),
+                    sp_std.local_addr().ok(),
+                ) {
+                    (Ok(raw), Ok(outer_src), Some(local)) => Some(SbfdForwardEcho::new(
+                        raw,
+                        outer_src,
+                        dst_ip,
+                        src_ip,
+                        cfg.fast_probe_port.saturating_add(1),
+                        local.port(),
+                        cfg.probe.probe_dscp,
+                    )),
+                    (Err(e), _, _) => {
+                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: {e}");
+                        None
+                    }
+                    (_, Err(e), _) => {
+                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: {e}");
+                        None
+                    }
+                    (_, _, None) => {
+                        eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: no TX port");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             sbfd_dedup.insert(dkey, sbfd_handles.len());
             sbfd_handles.push(SbfdSessionHandle {
                 policy_indices: vec![pidx],
@@ -2505,6 +2586,7 @@ pub(crate) fn run_agent(
             worker_sessions.push(SbfdWorkerSession {
                 dst_id,
                 dst_ip,
+                echo,
                 tx_pri_std: sp_std,
                 tx_bk_std: sb_std,
                 shared_tx_std,
@@ -6686,7 +6768,8 @@ mod tests {
         sbfd_sync(&handle, |p| p.bk_probe_dirty = true);
         // Slot 0 stays silent and slot 1 keeps answering while the verdict is retried every 80 ms,
         // past both the ~1 s table retry and several 300 ms late-arm windows.
-        let (mut seq, mut now) = (4, 140 * MS);
+        assert!(sbfd_step(&handle, 140 * MS).is_none());
+        let (mut seq, mut now) = (4, 170 * MS);
         while now <= 1_500 * MS {
             seq += 1;
             sbfd_reply(&mut handle.state.lock().unwrap(), 1, seq, now - MS);
@@ -6765,7 +6848,7 @@ mod tests {
             other.hops = vec![nid(1), nid(5), nid(4)];
             p.primary_slot_path = Some(other);
         });
-        assert!(matches!(sbfd_step(&handle, 140 * MS), Some(SbfdVerdict::Latched)));
+        assert!(matches!(sbfd_step(&handle, 170 * MS), Some(SbfdVerdict::Latched)));
         let st = handle.state.lock().unwrap();
         assert!(st.primary_failed());
         assert_eq!(st.failover_count, 1);
@@ -6975,8 +7058,8 @@ mod tests {
         for seq in 15..=17 {
             sbfd_reply(&mut handle.state.lock().unwrap(), 1, seq, (200 + seq * 10) * MS);
         }
-        let late = handle.state.lock().unwrap().eval_failover_window(380 * MS, 80 * MS, 300 * MS);
-        let verdict = gate_sbfd_verdict(&handle.plan, &handle.state, (0, 1), 380 * MS, late.expect("verdict"), false);
+        let late = handle.state.lock().unwrap().eval_failover_window(420 * MS, 80 * MS, 300 * MS);
+        let verdict = gate_sbfd_verdict(&handle.plan, &handle.state, (0, 1), 420 * MS, late.expect("verdict"), false);
         assert!(matches!(verdict, SbfdVerdict::Latched));
         assert_eq!(handle.state.lock().unwrap().failed, vec![path_hops(&[1, 2, 4])]);
     }
