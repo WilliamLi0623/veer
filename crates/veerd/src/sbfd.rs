@@ -39,6 +39,7 @@ pub const SBFD_NEVER_ARMED_WINDOW_NS: u64 = 2_000_000_000; // 2 s
 pub const SBFD_NEVER_ARMED_MIN_SENDS: u32 = 20;
 /// How long a path slot 1 found silent still counts as silent after the slot has left it.
 pub const SBFD_UNANSWERED_HOLD_NS: u64 = 30_000_000_000; // 30 s
+const SBFD_PRIMARY_PROBE_HISTORY: usize = 8;
 
 /// The window of the never-armed verdict at this primary timeout.
 pub fn sbfd_never_armed_window_ns(pri_timeout_ns: u64) -> u64 {
@@ -340,6 +341,9 @@ pub struct SbfdSessionState {
     pub armed_ns: u64,
     pub pri: SbfdSlotState,
     pub bk: SbfdSlotState,
+    /// Recent primary probe transmit timestamps. These bound the reply that could still be in
+    /// flight when the primary evidence window opens.
+    pri_probe_txs: [u64; SBFD_PRIMARY_PROBE_HISTORY],
     /// Paths declared dead and not yet proven healthy again, newest last.
     pub failed: Vec<Vec<NodeId>>,
     /// Hop list each slot is bound to, as published with the path generation it was reset for.
@@ -391,6 +395,7 @@ impl SbfdSessionState {
             armed_ns: now_ns,
             pri: SbfdSlotState::default(),
             bk: SbfdSlotState::default(),
+            pri_probe_txs: [0; SBFD_PRIMARY_PROBE_HISTORY],
             failed: Vec::new(),
             pri_hops: Vec::new(),
             bk_hops: Vec::new(),
@@ -429,6 +434,7 @@ impl SbfdSessionState {
     pub fn on_primary_path_changed_at(&mut self, now_ns: u64, prev_sent_seq: u64) {
         self.first_bound_ns.get_or_insert(now_ns);
         self.pri.reset_at(now_ns, prev_sent_seq);
+        self.pri_probe_txs = [0; SBFD_PRIMARY_PROBE_HISTORY];
         self.armed_ns = now_ns;
         self.pri_healthy_since_ns = None;
         self.clear_pri_dead_episode();
@@ -912,10 +918,14 @@ impl SbfdSessionState {
             self.bk_proof_rx_ns = None;
             return None;
         }
-        let proof_rx_ns = self.bk_proof_rx_ns.get_or_insert(self.bk.last_rx_ns);
-        let grace_ns = SBFD_PRIMARY_PROOF_GRACE_NS.max(interval_ns.saturating_add(10_000_000));
+        let proof_rx_ns = *self.bk_proof_rx_ns.get_or_insert(self.bk.last_rx_ns);
+        let grace_deadline_ns = self.primary_proof_deadline_ns(
+            primary_expiry_ns,
+            proof_rx_ns,
+            interval_ns,
+        );
         if (apply_late_arm_grace || !self.pri_dead_bk_was_unarmed)
-            && now_ns.saturating_sub(*proof_rx_ns) < grace_ns
+            && now_ns < grace_deadline_ns
         {
             return None;
         }
@@ -1090,6 +1100,35 @@ impl SbfdSessionState {
         )
     }
 
+    fn primary_proof_deadline_ns(
+        &self,
+        primary_expiry_ns: u64,
+        proof_rx_ns: u64,
+        interval_ns: u64,
+    ) -> u64 {
+        let fallback = proof_rx_ns.saturating_add(
+            SBFD_PRIMARY_PROOF_GRACE_NS.max(interval_ns.saturating_add(10_000_000)),
+        );
+        let Some(last_tx_ns) = self
+            .pri_probe_txs
+            .iter()
+            .copied()
+            .filter(|&tx| tx > 0 && tx <= primary_expiry_ns)
+            .max()
+        else {
+            return fallback;
+        };
+        let rtt_ns = if self.pri.rtt_ms.is_finite() && self.pri.rtt_ms > 0.0 {
+            (self.pri.rtt_ms * 1_000_000.0).min(u64::MAX as f64) as u64
+        } else {
+            interval_ns
+        };
+        let scheduler_margin_ns = 5_000_000u64.max(interval_ns / 4);
+        proof_rx_ns
+            .saturating_add(5_000_000)
+            .max(last_tx_ns.saturating_add(rtt_ns).saturating_add(scheduler_margin_ns))
+    }
+
     /// Starts the never-armed window over: it counts only if it holds without a break.
     pub fn reset_never_armed(&mut self) {
         self.na_since_ns = None;
@@ -1104,6 +1143,13 @@ impl SbfdSessionState {
         }
     }
 
+    pub fn note_primary_probe_sent<T>(&mut self, res: &std::io::Result<T>, now_ns: u64) {
+        if !sbfd_probe_offered(res) {
+            return;
+        }
+        self.pri_probe_txs.copy_within(1.., 0);
+        self.pri_probe_txs[SBFD_PRIMARY_PROBE_HISTORY - 1] = now_ns;
+    }
 
     /// The verdict for a primary that never armed, which [`Self::eval_failover_window`] cannot
     /// judge. It is due once all of this has held without a break for a window, with
@@ -2391,6 +2437,26 @@ mod tests {
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1110 * ms as i64), 1390 * ms));
         assert_eq!(sm.eval_failover_window_with_interval(1390 * ms, pri_to, bk_to, interval), None);
         assert_eq!(sm.eval_failover_window_with_interval(1420 * ms, pri_to, bk_to, interval), Some(false));
+    }
+
+    #[test]
+    fn sbfd_grace_uses_the_latest_primary_probe_deadline() {
+        let ms = 1_000_000u64;
+        let pri_to = 200 * ms;
+        let bk_to = 600 * ms;
+        let interval = 20 * ms;
+        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
+        for slot in [0u8, 1u8] {
+            for seq in 1..=3 {
+                assert!(sm.on_reply(&mk_reply(2, 1, slot, seq, 1020 * ms as i64), 1060 * ms));
+            }
+        }
+        sm.note_primary_probe_sent(&Ok(()), 1220 * ms);
+        assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1260 * ms as i64), 1261 * ms));
+        assert_eq!(sm.eval_failover_window_with_interval(1261 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1264 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1265 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(sm.eval_failover_window_with_interval(1266 * ms, pri_to, bk_to, interval), Some(false));
     }
 
     /// PR 3b R2: Late-arm window closes after `pri_dead_since_ns + bk_timeout_ns`.

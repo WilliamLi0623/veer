@@ -69,9 +69,13 @@ snapshot_root() {
   local out="$1"
   {
     echo "=== V4_ROUTES ==="
-    ip -4 route show table all 2>/dev/null | sort
+    # Tailscale may add or remove peer host routes in table 52 while a test is
+    # running. Those routes are outside the lab namespace and are not Veer's
+    # write surface. Keep the rest of the host route snapshot strict.
+    ip -4 route show table all 2>/dev/null | sed -E '/(^| )dev tailscale0( |$)/d' | sort
     echo "=== V6_ROUTES ==="
-    ip -6 route show table all 2>/dev/null | sed -E 's/ expires [0-9]+sec//g' | sort
+    ip -6 route show table all 2>/dev/null \
+      | sed -E '/(^| )dev tailscale0( |$)/d; s/ expires [0-9]+sec//g' | sort
     echo "=== V4_RULES ==="
     ip -4 rule show 2>/dev/null | sort
     echo "=== V6_RULES ==="
