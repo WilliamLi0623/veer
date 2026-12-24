@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.hold": "指数抑制保持窗口的上下界与阶梯式减半间隔。",
   "cfg.a.severe": "可选开关（默认关闭）：主路径发生严重正向时延偏移时，每 <code>max_hold_s</code> 允许突破一次保持期，并阻止立即回切振荡。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 保活探测使用的 UDP 端口。",
-  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。",
+  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。超时后的备份证据使用主路径 deadline，且无证据时不进行 worker 轮询。",
   "cfg.a.frefl": "S-BFD 反射器套接字在 VRF 内绑定的显式地址。",
   "cfg.a.lsa": "LSA 泛洪 TTL（<code>1–16</code>）与全量刷新间隔（s，自动钳制在 <code>&le; lsa_ttl_s / 2</code>）。",
   "cfg.a.relay": "按需中继模式（<code>\"demand\"</code> 或即时回退 <code>\"blind\"</code>）、确定性备份扇出 <code>0–8</code>，以及指数发包退避下限（ms，<code>0</code> 关闭）。",

@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.hold": "Exponential hold-down window bounds and step-wise halving interval.",
   "cfg.a.severe": "Opt-in single hold-down override per <code>max_hold_s</code> on severe active-path excursion; blocks immediate ping-pong.",
   "cfg.a.fport": "UDP port for Color 30 BLAKE3-MAC S-BFD keepalives.",
-  "cfg.a.ftime": "S-BFD transmit interval and failover timeout (ms).",
+  "cfg.a.ftime": "S-BFD transmit interval and failover timeout (ms). Post-expiry backup proof uses the primary deadline, without no-proof worker polling.",
   "cfg.a.frefl": "Explicit VRF bind address for the S-BFD reflector socket.",
   "cfg.a.lsa": "LSA flood TTL (<code>1–16</code>) and full-refresh interval (s), clamped to <code>&le; lsa_ttl_s / 2</code>.",
   "cfg.a.relay": "Demand-relay mode (<code>\"demand\"</code> or <code>\"blind\"</code> rollback), deterministic backup fan-out <code>0–8</code>, and exponential origination damping floor (ms, <code>0</code> disables).",

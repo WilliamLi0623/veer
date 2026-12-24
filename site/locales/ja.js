@@ -234,7 +234,7 @@ window.VEER_LOCALES['ja'] = {
   "perf.scale.mid": "中継リンクダウン（緊急 LSA）",
   "perf.scale.mid.c": "Color&nbsp;10 と Color&nbsp;30 を一括コミット（従来の <span class=\"num\">280.65&nbsp;ms</span> 比 14× 高速）",
   "perf.scale.sbfd": "Color 30 S-BFD サイレントブラックホール",
-  "perf.scale.sbfd.c": "制御プローブ生存、タイムアウト <span class=\"num\">120&nbsp;ms</span>。個別ソケット / 実験的共有ソケット",
+  "perf.scale.sbfd.c": "制御プローブ生存、タイムアウト <span class=\"num\">120&nbsp;ms</span>。個別ソケット / 実験的共有ソケット。v0.9 開発版はプライマリ deadline でタイムアウト後の証拠をスケジュールし、証拠がない場合の 5 ms ポーリングを削減します。",
   "perf.scale.silent": "Color 10 サイレントブラックホール（100% 損失）",
   "perf.scale.silent.c": "インターフェース UP のまま厳格な片方向剪定（従来の <span class=\"num\">3–4&nbsp;s</span> 比約 10× 高速）",
   "perf.scale.stall": "プロセスストール保護（20× <code>SIGSTOP</code> 70&nbsp;ms）",
