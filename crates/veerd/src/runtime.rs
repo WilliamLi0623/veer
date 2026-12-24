@@ -46,7 +46,8 @@ use crate::sbfd::SbfdReflectorBatcher;
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
 use crate::sbfd::{
     decode_sbfd, decode_sbfd_forward_echo, encode_sbfd, match_refl_return,
-    open_sbfd_forward_echo_socket_in_netns, open_sbfd_reflector_in_netns,
+    open_sbfd_forward_echo_rx_in_netns, open_sbfd_forward_echo_socket_in_netns,
+    open_sbfd_reflector_in_netns,
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
     recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
     ReflMultiLimiter, ReflReturn, SbfdForwardEcho, SbfdKey, SbfdPacket, SbfdSessionState,
@@ -1089,6 +1090,14 @@ fn run_sbfd_worker(
                 fds.push(libc::pollfd { fd: sh.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                 slots.push((si, 2));
             }
+            if let Some(ref echo) = s.echo {
+                fds.push(libc::pollfd {
+                    fd: echo.rx_socket().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                slots.push((si, 3));
+            }
         }
         (fds, slots)
     };
@@ -1147,6 +1156,11 @@ fn run_sbfd_worker(
                     match slot {
                         0 => drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf),
                         1 => drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf),
+                        3 => {
+                            if let Some(ref echo) = s.echo {
+                                drain_sbfd_sock(echo.rx_socket(), &key, &s.state, &mut dbuf);
+                            }
+                        }
                         _ => {
                             if let Some(ref sh) = s.shared_tx_std {
                                 drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
@@ -2552,15 +2566,38 @@ pub(crate) fn run_agent(
                     encode_usid_node_source(&cfg.usid_prefix, cfg.probe.node_id),
                     sp_std.local_addr().ok(),
                 ) {
-                    (Ok(raw), Ok(outer_src), Some(local)) => Some(SbfdForwardEcho::new(
-                        raw,
-                        outer_src,
-                        dst_ip,
-                        src_ip,
-                        cfg.fast_probe_port.saturating_add(1),
-                        local.port(),
-                        cfg.probe.probe_dscp,
-                    )),
+                    (Ok(raw), Ok(outer_src), Some(local)) => match local.port().checked_add(1) {
+                        Some(echo_port) => match open_sbfd_forward_echo_rx_in_netns(
+                            &ns_handle,
+                            &cfg.vrf_name,
+                            src_ip,
+                            echo_port,
+                            cfg.probe.probe_dscp,
+                        ) {
+                            Ok(rx) => Some(SbfdForwardEcho::new(
+                                raw,
+                                rx,
+                                outer_src,
+                                dst_ip,
+                                src_ip,
+                                echo_port,
+                                local.port(),
+                                cfg.probe.probe_dscp,
+                            )),
+                            Err(e) => {
+                                eprintln!(
+                                    "WARN S-BFD forward echo disabled for peer {dst_id}: {e}"
+                                );
+                                None
+                            }
+                        },
+                        None => {
+                            eprintln!(
+                                "WARN S-BFD forward echo disabled for peer {dst_id}: TX port is 65535"
+                            );
+                            None
+                        }
+                    },
                     (Err(e), _, _) => {
                         eprintln!("WARN S-BFD forward echo disabled for peer {dst_id}: {e}");
                         None

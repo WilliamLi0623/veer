@@ -203,6 +203,11 @@ fast_probe_port = 52020
 fast_probe_interval_ms = ${iv_ms}
 fast_probe_timeout_ms = ${to_ms}
 fast_probe_reflector_ip = "10.99.${nid}.1"
+EOF
+  if [[ "${SBFD_FORWARD_ECHO:-0}" == "1" ]]; then
+    printf '\nsbfd_forward_echo = true\n' >> "$cfg"
+  fi
+  cat >> "$cfg" <<EOF
 
 [probe]
 node_id = ${nid}
@@ -232,9 +237,6 @@ backup_probe_table = 1032
 fast_probe_src = "10.99.${nid}.1"
 fast_probe_dst = "10.99.${dst_nid}.1"
 EOF
-  fi
-  if [[ "${SBFD_FORWARD_ECHO:-0}" == "1" ]]; then
-    printf '\nsbfd_forward_echo = true\n' >> "$cfg"
   fi
 }
 

@@ -166,8 +166,61 @@ pub fn open_sbfd_forward_echo_socket_in_netns(
     Err("forward echo requires Linux raw IPv6 sockets".to_string())
 }
 
+/// Opens the IPv4 UDP socket that receives the inner packet after a forward echo
+/// has traversed the primary path and returned over the backup path.
+#[cfg(target_os = "linux")]
+pub fn open_sbfd_forward_echo_rx_in_netns(
+    ns: &veer_common::NetnsHandle,
+    vrf_name: &str,
+    bind_ip: Ipv4Addr,
+    port: u16,
+    probe_dscp: u8,
+) -> Result<std::net::UdpSocket, String> {
+    let vrf = vrf_name.to_string();
+    ns.run(move || {
+        use std::os::unix::io::AsRawFd;
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|e| format!("forward echo RX socket failed: {e}"))?;
+        s.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let ifb = vrf.as_bytes();
+        if unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                ifb.as_ptr() as *const _,
+                ifb.len() as _,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "forward echo RX SO_BINDTODEVICE({vrf}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let _ = enable_so_timestampns(s.as_raw_fd());
+        veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
+        s.bind(&SocketAddr::V4(SocketAddrV4::new(bind_ip, port)).into())
+            .map_err(|e| format!("forward echo RX bind({bind_ip}:{port}) failed: {e}"))?;
+        Ok(s.into())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_sbfd_forward_echo_rx_in_netns(
+    _ns: &veer_common::NetnsHandle,
+    _vrf_name: &str,
+    _bind_ip: Ipv4Addr,
+    _port: u16,
+    _probe_dscp: u8,
+) -> Result<std::net::UdpSocket, String> {
+    Err("forward echo RX requires Linux UDP sockets".to_string())
+}
+
 pub struct SbfdForwardEcho {
     socket: Socket,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    rx_socket: std::net::UdpSocket,
     outer_src: Ipv6Addr,
     inner_src: Ipv4Addr,
     inner_dst: Ipv4Addr,
@@ -179,8 +232,10 @@ pub struct SbfdForwardEcho {
 }
 
 impl SbfdForwardEcho {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         socket: Socket,
+        rx_socket: std::net::UdpSocket,
         outer_src: Ipv6Addr,
         inner_src: Ipv4Addr,
         inner_dst: Ipv4Addr,
@@ -188,7 +243,23 @@ impl SbfdForwardEcho {
         dst_port: u16,
         dscp: u8,
     ) -> Self {
-        Self { socket, outer_src, inner_src, inner_dst, src_port, dst_port, dscp, carrier: None, seq: 0 }
+        Self {
+            socket,
+            rx_socket,
+            outer_src,
+            inner_src,
+            inner_dst,
+            src_port,
+            dst_port,
+            dscp,
+            carrier: None,
+            seq: 0,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn rx_socket(&self) -> &std::net::UdpSocket {
+        &self.rx_socket
     }
 
     pub fn set_carrier(&mut self, carrier: Option<Ipv6Addr>) {
