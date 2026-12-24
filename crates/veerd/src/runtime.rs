@@ -1214,7 +1214,9 @@ fn run_sbfd_worker(
                 } else {
                     s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
                 };
-                s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
+                let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.note_probe_sent(&pri_sent);
+                state.note_primary_probe_sent(&pri_sent, now_u);
             }
         }
 
