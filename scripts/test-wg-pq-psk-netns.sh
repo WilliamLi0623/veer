@@ -943,6 +943,14 @@ wait_metric_ge 19481 'te_wg_pq_rotations_total{result="ok"}' 2 12
 wait_metric_ge 19482 'te_wg_pq_rotations_total{result="ok"}' 2 12
 wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' 4 8
+# A frame sent with the classic key just before the first commit can wait in another receive queue
+# and be handled after the first PQ frame, which rejects it. From here on nothing may be rejected.
+bad1_base="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
+bad2_base="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
+[[ "$bad1_base" =~ ^[0-2]$ && "$bad2_base" =~ ^[0-2]$ ]] || {
+  echo "FAIL [PQ-9]: first PQ rotation caused bad_sig (n1=${bad1_base}, n2=${bad2_base})" >&2
+  exit 1
+}
 
 # Step A: Blackhole primary underlay veth-u while transport 2 (wg1) stays healthy!
 ip netns exec "$NS2" nft -f - <<'EOF'
@@ -967,8 +975,8 @@ wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_split_pr
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_split_pre + 4))" 6
 bad1_split="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
 bad2_split="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
-[[ "$bad1_split" == "0" && "$bad2_split" == "0" ]] || {
-  echo "FAIL [PQ-9]: degraded_zero split caused bad_sig (n1=${bad1_split}, n2=${bad2_split})" >&2
+[[ "$bad1_split" == "$bad1_base" && "$bad2_split" == "$bad2_base" ]] || {
+  echo "FAIL [PQ-9]: degraded_zero split caused bad_sig (n1=${bad1_base}->${bad1_split}, n2=${bad2_base}->${bad2_split})" >&2
   exit 1
 }
 
@@ -994,8 +1002,8 @@ wait_metric_ge 19481 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq1_re_pre +
 wait_metric_ge 19482 'te_identity_pair_mac_total{key="pq_cur"}' "$((pq2_re_pre + 4))" 6
 bad1_re="$(prom_val 19481 'te_identity_verify_total{result="bad_sig"}')"
 bad2_re="$(prom_val 19482 'te_identity_verify_total{result="bad_sig"}')"
-[[ "$bad1_re" == "0" && "$bad2_re" == "0" ]] || {
-  echo "FAIL [PQ-9]: live primary wg0 re-creation caused bad_sig (n1=${bad1_re}, n2=${bad2_re})" >&2
+[[ "$bad1_re" == "$bad1_base" && "$bad2_re" == "$bad2_base" ]] || {
+  echo "FAIL [PQ-9]: live primary wg0 re-creation caused bad_sig (n1=${bad1_base}->${bad1_re}, n2=${bad2_base}->${bad2_re})" >&2
   exit 1
 }
 # Verify transport 2 link is NOT down on either node (te_transport_link_down == 0)!
