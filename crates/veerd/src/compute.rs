@@ -4996,34 +4996,24 @@ mod tests {
                 }
             }
             let now = i as i64 * 100 * MS + 130 * MS;
-            let mut silent = BTreeSet::new();
-            for (&(pid, _), st) in &mut incoming {
+            for st in incoming.values_mut() {
                 if i.is_multiple_of(10) {
                     st.tick_1s(now);
                 }
                 st.check_silent_timeout(now, 350 * MS);
-                if st.link_down {
-                    silent.insert(pid);
-                }
-            }
-            since.retain(|p, _| silent.contains(p));
-            for &p in &silent {
-                since.entry(p).or_insert(now);
             }
             for &p in peers {
                 if data(p, i) {
                     counters.get_mut(&format!("wg{p}")).unwrap().0 += 10_000;
                 }
             }
-            liveness.absorb(&adjs, &incoming, &silent_down, || (counters.clone(), now - MS), now);
-            silent_down = declare_silent_peers(
+            liveness.judge(
                 &adjs,
                 &incoming,
                 |_| veer_common::TransportId::PRIMARY,
-                &silent,
-                &liveness.alive(&incoming, now),
-                &since,
-                &silent_down,
+                || (counters.clone(), now - MS),
+                &mut since,
+                &mut silent_down,
                 &BTreeSet::new(),
                 now,
             );

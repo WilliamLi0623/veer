@@ -717,6 +717,8 @@ pub struct IncomingEdgeStats {
     ewma_delta_ns: Option<f64>,
     /// H19: Slow EWMA (`alpha_slow = alpha / 8`) of per-second minimum (`divergence_ns = ewma_fast - ewma_slow`).
     ewma_slow_delta_ns: Option<f64>,
+    /// 1 s ticks left in which the filters restart instead of blending in the recovery seed.
+    seed_ticks: u8,
     alpha: f64,
     sec_samples: Vec<i64>,
     last_raw_offset_ns: Option<i64>,
@@ -874,6 +876,7 @@ impl IncomingEdgeStats {
             anchor_ns: None,
             ewma_delta_ns: None,
             ewma_slow_delta_ns: None,
+            seed_ticks: 0,
             alpha,
             sec_samples: Vec::with_capacity(32),
             last_raw_offset_ns: None,
@@ -918,6 +921,7 @@ impl IncomingEdgeStats {
         self.anchor_ns = None;
         self.ewma_delta_ns = None;
         self.ewma_slow_delta_ns = None;
+        self.seed_ticks = 0;
         self.sec_samples.clear();
         self.last_raw_offset_ns = None;
         self.prev_raw_offset_ns = None;
@@ -1153,6 +1157,14 @@ impl IncomingEdgeStats {
         let anchor = self.anchor_ns.unwrap_or(0);
         self.p95_offset_ns = anchor.saturating_add(p95_rel);
 
+        // The probes that ended an outage may still have sat in a queue: do not average them in.
+        if self.seed_ticks > 0 {
+            self.seed_ticks -= 1;
+            self.ewma_delta_ns = None;
+            self.ewma_slow_delta_ns = None;
+            self.prev_tick_ewma_ns = None;
+        }
+
         let min_f = min_rel as f64;
         let new_ewma = match self.ewma_delta_ns {
             None => min_f,
@@ -1237,7 +1249,9 @@ impl IncomingEdgeStats {
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
     /// epoch/replay/baseline state intact. The filters restart from the 3 probes that ended the
     /// outage: without a value `snapshot()` is `None`, and an LSA or path computation before the
-    /// next 1 s tick would treat the recovered edge as absent and move traffic off it.
+    /// next 1 s tick would treat the recovered edge as absent and move traffic off it. That value is
+    /// provisional for two ticks with samples: the first may hold nothing but those 3 probes, or
+    /// probes from before the outage.
     pub fn reset_ewma_for_recovery(&mut self) {
         let n = usize::from(self.trailing_len).min(3);
         let seed = (1..=n)
@@ -1246,6 +1260,7 @@ impl IncomingEdgeStats {
             .map(|v| v as f64);
         self.ewma_delta_ns = seed;
         self.ewma_slow_delta_ns = seed;
+        self.seed_ticks = 2;
         self.prev_tick_ewma_ns = None;
         self.last_tick_delta_ns = None;
     }
@@ -1659,6 +1674,47 @@ mod tests {
         assert_eq!(sn.raw_offset_ns, 50 * MS, "minimum after the outage, not the old 30 ms");
         st.tick_1s(3_000 * MS);
         assert_eq!(st.snapshot(3_000 * MS).unwrap().raw_offset_ns, 50 * MS);
+    }
+
+    #[test]
+    fn delayed_recovery_probes_do_not_inflate_the_delay_for_long() {
+        const MS: i64 = 1_000_000;
+        // `phase`: which probe slot of the 1 s tick the outage starts in. The longer outage leaves
+        // no earlier probe in the second of the recovery.
+        for (phase, lost) in (0..10u64).flat_map(|p| [(p, 5), (p, 12)]) {
+            let mut st = IncomingEdgeStats::new(0.2, 100);
+            let (first_lost, first_back) = (101 + phase, 101 + phase + lost);
+            let mut recovered = 0;
+            let mut settled = None;
+            for q in 1..=200u64 {
+                let tx = q as i64 * 100 * MS;
+                st.check_silent_timeout(tx, 350 * MS);
+                if !(first_lost..first_back).contains(&q) {
+                    // The first 3 probes after the outage still sat in the queue.
+                    let owd = if (first_back..first_back + 3).contains(&q) { 330 } else { 30 };
+                    let was_down = st.link_down;
+                    st.record_probe(1, q, tx, tx + owd * MS, 1, 0, 0, 0);
+                    if was_down && !st.link_down {
+                        st.reset_ewma_for_recovery();
+                        recovered = q;
+                        assert_eq!(st.snapshot(tx).unwrap().raw_offset_ns, 330 * MS);
+                    }
+                }
+                if q % 10 == 0 {
+                    st.tick_1s(tx + 50 * MS);
+                }
+                let near = st.snapshot(tx).is_some_and(|s| s.raw_offset_ns < 32 * MS);
+                if recovered > 0 && near && settled.is_none() {
+                    settled = Some(q);
+                } else if recovered > 0 && !near {
+                    settled = None;
+                }
+            }
+            assert_eq!(recovered, first_back + 2, "phase {phase}/{lost}");
+            let took = settled.expect("back at 30 ms") - recovered;
+            assert!(took <= 20, "phase {phase}/{lost}: {took} probes until back at 30 ms");
+            assert!(st.divergence_ns().abs() < MS as f64, "phase {phase}/{lost}: slow filter still off");
+        }
     }
 
     #[test]
