@@ -48,7 +48,7 @@ use crate::sbfd::{
     decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns,
     recv_udp_with_kernel_ts, try_recv_udp_with_kernel_ts,
-    ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP,
+    ReflMultiLimiter, ReflReturn, SbfdKey, SbfdPacket, SbfdGate, SbfdSessionState, SBFD_LEG_BACKUP,
     SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
@@ -299,6 +299,26 @@ enum SbfdVerdict {
     Install(Vec<(usize, Vec<NodeId>, f64, AbstractPath, DesiredRoute, String)>),
 }
 
+/// Whether the published plan can be acted on by a slot state reset for `slot_gens`.
+fn sbfd_gate(plan: &std::sync::Mutex<SbfdSessionPlan>, slot_gens: (u64, u64)) -> SbfdGate {
+    let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
+    // A newer generation was published since the slots were reset: the verdict is about an older
+    // path.
+    if slot_gens != (pl.pri_path_gen, pl.bk_path_gen) || pl.probe_dirty {
+        SbfdGate::Stale
+    } else if pl.nf_frozen {
+        SbfdGate::Frozen
+    } else {
+        SbfdGate::Open
+    }
+}
+
+/// No route of a verdict's install was verified: it may be tried again after the returned back-off.
+fn sbfd_install_failed(state: &std::sync::Mutex<SbfdSessionState>, now_ns: u64, pri_timeout_ns: u64) -> u64 {
+    state.lock().unwrap_or_else(|e| e.into_inner()).note_install_failed();
+    now_ns.saturating_add(pri_timeout_ns.saturating_mul(2))
+}
+
 /// Checks a failover verdict against the published plan, settling here what moves no route.
 /// `slot_gens` are the primary and backup path generations the slot state was last reset for.
 /// A `never_armed` verdict is acted on only for the path traffic is on, or while nothing is
@@ -311,13 +331,10 @@ fn gate_sbfd_verdict(
     is_late_arm: bool,
     never_armed: bool,
 ) -> SbfdVerdict {
-    let (stale, nf_frozen, probe_dirty, nothing_installed, targets) = {
+    let gate = sbfd_gate(plan, slot_gens);
+    let (nothing_installed, targets) = {
         let pl = plan.lock().unwrap_or_else(|e| e.into_inner());
         (
-            // Published since the slots were reset: the verdict is about an older path.
-            slot_gens != (pl.pri_path_gen, pl.bk_path_gen),
-            pl.nf_frozen,
-            pl.probe_dirty,
             pl.nothing_installed,
             pl.failover_targets
                 .iter()
@@ -326,15 +343,16 @@ fn gate_sbfd_verdict(
         )
     };
     let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
-    if stale || nf_frozen || probe_dirty {
+    if gate != SbfdGate::Open {
         if never_armed {
             lock().reset_never_armed();
-        } else if stale || probe_dirty {
+        } else if gate == SbfdGate::Stale {
             // Retrying alone could lose the verdict: the late-arm window can close before the table
             // is repaired or a new backup path arms. Restart it; a retry after the primary timeout
             // always lands inside it.
             lock().hold_verdict(now_ns);
         }
+        lock().note_refused();
         return SbfdVerdict::Retry;
     }
     if targets.is_empty() {
@@ -1238,7 +1256,8 @@ fn run_sbfd_worker(
                 } else {
                     s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
                 };
-                s.state.lock().unwrap_or_else(|e| e.into_inner()).note_probe_sent(&pri_sent);
+                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.record_tick(s.seq, now_u, send_backup, &pri_sent);
             }
         }
 
@@ -1253,11 +1272,13 @@ fn run_sbfd_worker(
             if now_u < s.backoff_until_ns {
                 continue;
             }
+            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
+            let gate = sbfd_gate(&s.plan, slot_gens);
             let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                 let evaluated = st.evaluate(
                     now_u, pri_timeout_ns, bk_timeout_ns, &mut s.last_eval_deadline_ns,
-                    fi_legacy_mode, need_return_proof,
+                    fi_legacy_mode, need_return_proof, gate,
                 );
                 #[cfg(feature = "fault-inject")]
                 if fi_no_latch {
@@ -1266,7 +1287,6 @@ fn run_sbfd_worker(
                 evaluated
             };
             if let Some((is_late_arm, never_armed)) = due {
-                let slot_gens = (s.last_pri_gen, s.last_bk_gen);
                 let targets = match gate_sbfd_verdict(&s.plan, &s.state, slot_gens, now_u, is_late_arm, never_armed) {
                     SbfdVerdict::Retry => {
                         s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns);
@@ -1316,7 +1336,7 @@ fn run_sbfd_worker(
                     }
                     s.last_eval_deadline_ns = eval_dl;
                 } else {
-                    s.backoff_until_ns = now_u.saturating_add(pri_timeout_ns.saturating_mul(2));
+                    s.backoff_until_ns = sbfd_install_failed(&s.state, now_u, pri_timeout_ns);
                 }
                 let _ = ev_tx.send(SbfdFailoverNotice {
                     session: Arc::clone(&s.state),
@@ -2497,11 +2517,9 @@ pub(crate) fn run_agent(
                 drop(sb_std);
                 continue;
             }
-            let state = Arc::new(std::sync::Mutex::new(SbfdSessionState::new(
-                cfg.probe.node_id,
-                dst_id,
-                now_boot_u,
-            )));
+            let session = SbfdSessionState::new(cfg.probe.node_id, dst_id, now_boot_u)
+                .with_probe_interval(cfg.fast_probe_interval_ms);
+            let state = Arc::new(std::sync::Mutex::new(session));
             let plan = Arc::new(std::sync::Mutex::new(SbfdSessionPlan::default()));
             let shared_tx_std = if cfg.sbfd_shared_socket {
                 match open_sbfd_shared_tx_in_netns(
@@ -5763,6 +5781,7 @@ pub(crate) fn run_agent(
                                 backup_up: st.bk.is_alive(now_u_m, bk_timeout_ns),
                                 primary_failed: st.primary_failed(),
                                 failover_total: st.failover_count,
+                                shared_silence_total: st.shared_silence_count,
                                 both_slots_dead_total: st.both_slots_dead_count,
                                 primary_rtt_ms: st.pri.rtt_ms,
                                 backup_rtt_ms: st.bk.rtt_ms,
