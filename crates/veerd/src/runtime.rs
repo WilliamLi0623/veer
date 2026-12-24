@@ -16,7 +16,7 @@ use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
     compile_policy_route, ensure_neighbor_locators, populate_multi_transport_desired_spec,
     reconcile_startup_orphans, sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables,
-    BootDataplaneSnapshot, StartupDesiredSpec,
+    peer_nexthop_id, transport_nexthop_gateway, BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
     apply_flex_plans, flex_link_view, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexLinkSets,
@@ -428,6 +428,21 @@ fn audit_needs_route_heal(
     route_mtu_changed: bool,
 ) -> bool {
     !sbfd_install_pending && (!in_sync || audit_mismatch || route_mtu_changed)
+}
+
+/// Recovers the transport represented by an existing veer-owned nexthop when its interface and
+/// gateway still match a configured transport. A mismatched or absent object is ignored so startup
+/// can safely fall back to the primary transport.
+fn preserved_transport_for_nexthop(
+    adj: &veer_common::AdjConfig,
+    observed: Option<&(u32, Option<Ipv6Addr>)>,
+    ifindex: impl Fn(&str) -> Option<u32>,
+) -> Option<TransportId> {
+    let &(oif, gateway) = observed?;
+    adj.resolved_transports()
+        .into_iter()
+        .find(|tx| ifindex(&tx.iface) == Some(oif) && transport_nexthop_gateway(tx) == gateway)
+        .map(|tx| tx.id)
 }
 
 /// Replacement for a downed active path: the precomputed backup if usable, else CSPF on `graph`.
@@ -2077,12 +2092,28 @@ pub(crate) fn run_agent(
         let mut live_tx_in_sync: BTreeMap<NodeId, bool> = BTreeMap::new();
         for adj in &cfg.probe.adjacencies {
             if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
-                live_tx_selectors.insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
+                let preserved_tx = preserved_transport_for_nexthop(
+                    adj,
+                    boot_snap
+                        .main_nexthop_details
+                        .get(&peer_nexthop_id(cfg.route_proto, adj.peer_id)),
+                    |name| programmer.ifindex(name).ok(),
+                );
+                let initial_tx = preserved_tx.unwrap_or(TransportId::PRIMARY);
+                let mut selector = PeerTransportSelector::new(sel_cfg.clone());
+                selector.committed = initial_tx;
+                live_tx_selectors.insert(adj.peer_id, selector);
+                active_outbound.insert(adj.peer_id, initial_tx);
                 if allow_writes {
-                    let ok = adj
-                        .transport_by_id(TransportId::PRIMARY)
-                        .and_then(|tx| apply_peer_transport_2pc(&mut programmer, &cfg, adj, &tx).ok())
-                        .is_some();
+                    let ok = if preserved_tx.is_some() {
+                        true
+                    } else {
+                        adj.transport_by_id(TransportId::PRIMARY)
+                            .and_then(|tx| {
+                                apply_peer_transport_2pc(&mut programmer, &cfg, adj, &tx).ok()
+                            })
+                            .is_some()
+                    };
                     live_tx_in_sync.insert(adj.peer_id, ok);
                 } else {
                     live_tx_in_sync.insert(adj.peer_id, false);
@@ -6486,8 +6517,8 @@ mod tests {
     use super::{
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
         flood_cap_reject_hint, gate_sbfd_verdict, rollback_side_errors, sync_route_mtu_below_v6_min,
-        should_send_urgent_backup_probe, sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker,
-        SbfdVerdict,
+        preserved_transport_for_nexthop, should_send_urgent_backup_probe, sync_sbfd_session_plans,
+        sync_sbfd_slots, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{apply_path_memory, PathView, PolicyRuntime, SbfdSessionHandle, SolveParams};
@@ -6501,7 +6532,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::net::Ipv4Addr;
     use veer_common::{
-        AbstractPath, Color, DataplaneKind, NodeId, ObjectiveKind, PolicyRule, TeEvent,
+        AbstractPath, AdjConfig, Color, DataplaneKind, NatRole, NodeId, ObjectiveKind, PolicyRule,
+        TeEvent, TransportConfig, TransportId, TransportMode, UnderlayFamily,
     };
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
     use veer_dataplane::{create_backend, ObservedRoute, RouteKey};
@@ -6540,6 +6572,69 @@ mod tests {
         assert!(audit_needs_route_heal(false, true, true, false));
         assert!(audit_needs_route_heal(false, false, false, false));
         assert!(!audit_needs_route_heal(false, true, false, false));
+    }
+
+    #[test]
+    fn restart_preserves_a_matching_live_transport_nexthop() {
+        let secondary = TransportId::new(2).unwrap();
+        let adj = AdjConfig {
+            peer_id: NodeId::new(2).unwrap(),
+            peer_name: "peer".to_string(),
+            iface: "wg-primary".to_string(),
+            local_addr: "10.0.0.1".parse().unwrap(),
+            remote_addr: "10.0.0.2".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            capacity_mbps: 1000.0,
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+            local_addr6: None,
+            remote_addr6: None,
+            wg_public_key: None,
+            peer_nat_role: NatRole::Disabled,
+            transport_mode: TransportMode::Failover,
+            underlay: UnderlayFamily::Ipv4,
+            bias_ms: 0.0,
+            transports: vec![TransportConfig {
+                id: secondary,
+                name: "backup".to_string(),
+                iface: "wg-secondary".to_string(),
+                local_addr: "10.0.1.1".parse().unwrap(),
+                remote_addr: "10.0.1.2".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1400,
+                local_addr6: None,
+                remote_addr6: None,
+                underlay: UnderlayFamily::Ipv4,
+                bias_ms: 0.0,
+                capacity_mbps: None,
+                wg_public_key: None,
+                peer_nat_role: None,
+            }],
+        };
+        let ifindex = |name: &str| match name {
+            "wg-primary" => Some(10),
+            "wg-secondary" => Some(42),
+            _ => None,
+        };
+        assert_eq!(
+            preserved_transport_for_nexthop(&adj, Some(&(42, None)), ifindex),
+            Some(secondary)
+        );
+        assert_eq!(
+            preserved_transport_for_nexthop(
+                &adj,
+                Some(&(42, Some("2001:db8::2".parse().unwrap()))),
+                ifindex,
+            ),
+            None,
+            "a gateway mismatch must not preserve a stale nexthop"
+        );
+        assert_eq!(
+            preserved_transport_for_nexthop(&adj, Some(&(99, None)), ifindex),
+            None,
+            "an interface mismatch must fall back to normal startup selection"
+        );
     }
 
     #[test]

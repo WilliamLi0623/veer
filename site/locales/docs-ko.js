@@ -128,7 +128,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.p.scale": "Flood DB 상한 계산용 선택 규모 힌트(<code>2–256</code>; <code>veerd</code>는 원격 발신 노드 256개까지의 링크 상태만 보관하며, <code>[identity]</code> 및 <code>wire_epoch = \"auto\"</code>에서는 <code>1024</code>까지의 값도 로드되지만 더 이상 권장하지 않고 LSA 용량은 늘지 않음)와 만료된 재생 기록을 정리하는 단조 시계 무음 창(초, <code>0</code>은 비활성).",
   "cfg.p.ewma": "단방향 지연 EWMA 기준선 평활 계수.",
   "cfg.p.nf": "명시적으로 재정의하지 않는 한 <code>net.netfilter.nf_hooks_lwtunnel != 0</code>이면 시작을 거부합니다.",
-  "cfg.p.adj": "상대 NodeID 및 점대점 언더레이 인터페이스(WireGuard 또는 GRE). 선택적으로 최대 3개의 <code>[[probe.adjacencies.transports]]</code>와 <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>을 추가할 수 있습니다. 손실만 변하는 경우 홀드다운, 확인 tick, 시간당 전환 예산으로 억제하며 명시적 down 이벤트에서는 즉시 페일오버합니다.",
+  "cfg.p.adj": "상대 NodeID 및 점대점 언더레이 인터페이스(WireGuard 또는 GRE). 선택적으로 최대 3개의 <code>[[probe.adjacencies.transports]]</code>와 <code>transport_mode = \"primary-only\" | \"failover\" | \"per-direction\"</code>을 추가할 수 있습니다. 손실만 변하는 경우 홀드다운, 확인 tick, 시간당 전환 예산으로 억제하며 명시적 down 이벤트에서는 즉시 페일오버합니다. 재시작 시 일치하는 veer 소유 transport nexthop을 유지합니다.",
   "cfg.p.addr": "인접 링크의 로컬 및 원격 프로브 주소.",
   "cfg.p.cap": "Color 20 최대 대역폭 CSPF에서 사용하는 MTU 및 공칭 용량.",
 
