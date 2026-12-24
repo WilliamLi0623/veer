@@ -1227,6 +1227,12 @@ impl IncomingEdgeStats {
         recent > 0 && recent * ring.len.saturating_sub(RECENT) >= 4 * (older + 1) * RECENT
     }
 
+    /// Local receive time of the newest probe (`CLOCK_MONOTONIC_RAW`), `0` if none was ever heard.
+    #[inline]
+    pub fn last_packet_rx_raw_ns(&self) -> i64 {
+        self.last_packet_rx_raw_ns
+    }
+
     /// Resets short-term EWMA state when a transport recovers from `link_down`, preventing
     /// stale pre-outage EWMA values from blending into post-recovery samples while keeping
     /// epoch/replay/baseline state intact.

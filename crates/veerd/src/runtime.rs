@@ -2119,6 +2119,7 @@ pub(crate) fn run_agent(
         // Subset of `silent_down_peers` that this node originates as LINK_DOWN.
         let mut advertised_silent: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_recheck_ns: Option<i64> = None;
+        let mut data_liveness = crate::data_liveness::DataLiveness::default();
         let mut probe_stall_grace_until_ns: i64 = 0;
         let mut nf_frozen = false;
 
@@ -2942,11 +2943,14 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_i);
                     }
+                    data_liveness.observe(&cfg.probe.adjacencies, &incoming, || async_nl_stats.latest_with_ts(), now_i);
+                    let data_alive = data_liveness.alive(now_i);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
                         &probe_silent,
+                        &data_alive,
                         &silent_since_ns,
                         &silent_down_peers,
                         &prev_down_peers,
@@ -3890,6 +3894,9 @@ pub(crate) fn run_agent(
                     if p_gap > p_exp.saturating_mul(2) {
                         probe_stall_grace_until_ns = (p_now as i64).saturating_add(probe_silent_thr_ns);
                     }
+                    if data_liveness.observe(&cfg.probe.adjacencies, &incoming, || async_nl_stats.latest_with_ts(), p_now as i64) {
+                        async_nl_stats.trigger();
+                    }
                     let now_tx_ms = p_now / 1_000_000;
                     let in_v3 = identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3;
                     // PR 3b R3 H17 coupling: exempt S-BFD first hop from probe-ladder pin ONLY
@@ -4180,11 +4187,13 @@ pub(crate) fn run_agent(
                     for &pid in &probe_silent {
                         silent_since_ns.entry(pid).or_insert(now_ns);
                     }
+                    let data_alive = data_liveness.alive(now_ns);
                     silent_down_peers = crate::compute::declare_silent_peers(
                         &cfg.probe.adjacencies,
                         &incoming,
                         |pid| tx_tracker.active_ref_tx(pid),
                         &probe_silent,
+                        &data_alive,
                         &silent_since_ns,
                         &silent_down_peers,
                         &prev_down_peers,

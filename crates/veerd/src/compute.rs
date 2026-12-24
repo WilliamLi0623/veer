@@ -262,11 +262,17 @@ pub(crate) fn collect_hard_down_peers(
 /// back by [`declare_silent_peers`], so silence is declared after about 1 s at the latest.
 const ONSET_DEFER_NS: i64 = 650_000_000;
 
+/// How long arriving data can keep a probe-silent peer from being declared down. Equal to the
+/// long-silence limit at the default probe interval, after which the peer is hard-down anyway.
+const DATA_ALIVE_DEFER_NS: i64 = 2_000_000_000;
+
 /// Decides which probe-silent peers count as down. `loss_short` averages 100 probes, so the
 /// congestion detectors miss the first seconds of a saturating transfer. A newly silent peer is
 /// therefore held back for up to `ONSET_DEFER_NS` while at least 2 peers still being heard have also
 /// just started losing probes on their reference transport and, with the silent ones, make up a
 /// third of the live peers.
+/// A peer in `data_alive` still delivers data although its probes are lost, which the far end of a
+/// saturated access link sees on one peer only; it is held back for up to `DATA_ALIVE_DEFER_NS`.
 /// Peers in `declared` (the previous result) are never held back again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn declare_silent_peers(
@@ -274,6 +280,7 @@ pub(crate) fn declare_silent_peers(
     incoming: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::stats::IncomingEdgeStats>,
     ref_tx_of: impl Fn(NodeId) -> veer_common::TransportId,
     probe_silent: &BTreeSet<NodeId>,
+    data_alive: &BTreeSet<NodeId>,
     silent_since_ns: &BTreeMap<NodeId, i64>,
     declared: &BTreeSet<NodeId>,
     admin_down: &BTreeSet<NodeId>,
@@ -303,7 +310,10 @@ pub(crate) fn declare_silent_peers(
         .copied()
         .filter(|pid| {
             let since = silent_since_ns.get(pid).copied().unwrap_or(now_ns);
-            !shared_onset || declared.contains(pid) || now_ns.saturating_sub(since) >= ONSET_DEFER_NS
+            let silent_for = now_ns.saturating_sub(since);
+            declared.contains(pid)
+                || !(shared_onset && silent_for < ONSET_DEFER_NS
+                    || data_alive.contains(pid) && silent_for < DATA_ALIVE_DEFER_NS)
         })
         .collect()
 }
@@ -4942,6 +4952,17 @@ mod tests {
         probes: u64,
         lost: impl Fn(u16, u64) -> bool,
     ) -> BTreeMap<u16, u64> {
+        run_advertise_sim_with_data(peers, probes, lost, |_, _| false)
+    }
+
+    /// As above; `data(peer, probe)` says whether data arrived from the peer in the 100 ms before
+    /// that probe slot ends.
+    fn run_advertise_sim_with_data(
+        peers: &[u16],
+        probes: u64,
+        lost: impl Fn(u16, u64) -> bool,
+        data: impl Fn(u16, u64) -> bool,
+    ) -> BTreeMap<u16, u64> {
         const MS: i64 = 1_000_000;
         let me = NodeId::new(1).unwrap();
         let adjs: Vec<_> = peers.iter().map(|&p| mk_sim_adj(p)).collect();
@@ -4957,6 +4978,9 @@ mod tests {
         let mut since: BTreeMap<NodeId, i64> = BTreeMap::new();
         let mut silent_down = BTreeSet::new();
         let mut first = BTreeMap::new();
+        let mut liveness = crate::data_liveness::DataLiveness::default();
+        let mut counters: BTreeMap<String, (u64, u64)> =
+            peers.iter().map(|p| (format!("wg{p}"), (1_000, 0))).collect();
         for i in 1..=probes {
             for &p in peers {
                 if !lost(p, i) {
@@ -4982,11 +5006,18 @@ mod tests {
             for &p in &silent {
                 since.entry(p).or_insert(now);
             }
+            for &p in peers {
+                if data(p, i) {
+                    counters.get_mut(&format!("wg{p}")).unwrap().0 += 10_000;
+                }
+            }
+            liveness.observe(&adjs, &incoming, || (counters.clone(), now - MS), now);
             silent_down = declare_silent_peers(
                 &adjs,
                 &incoming,
                 |_| veer_common::TransportId::PRIMARY,
                 &silent,
+                &liveness.alive(now),
                 &since,
                 &silent_down,
                 &BTreeSet::new(),
@@ -5130,6 +5161,52 @@ mod tests {
             _ => false,
         });
         assert_eq!(first, BTreeMap::from([(2, 309)]), "held back from probe 302 for 650 ms");
+    }
+
+    #[test]
+    fn a_silent_peer_that_still_delivers_data_is_not_declared_down() {
+        // The view from the far end of a saturated access link: only peer 2 loses probes (900 ms in
+        // a row), nothing else here hints at congestion, and its data keeps arriving.
+        let first = run_advertise_sim_with_data(
+            &SIM_PEERS,
+            400,
+            |p, i| p == 2 && (300..309).contains(&i),
+            |p, _| p == 2,
+        );
+        assert!(first.is_empty(), "declared a live link down: {first:?}");
+    }
+
+    #[test]
+    fn a_cut_on_a_busy_link_is_declared_at_the_silence_threshold() {
+        for cut in 300..310 {
+            let first = run_advertise_sim_with_data(
+                &SIM_PEERS,
+                340,
+                |p, i| p == 2 && i >= cut,
+                |p, i| p == 2 && i < cut,
+            );
+            assert_eq!(first, BTreeMap::from([(2, cut + 2)]), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_cut_during_probe_loss_is_declared_once_data_stops() {
+        // Probes stop at 300, data goes on until 310, then nothing.
+        let first = run_advertise_sim_with_data(
+            &SIM_PEERS,
+            340,
+            |p, i| p == 2 && i >= 300,
+            |p, i| p == 2 && i < 310,
+        );
+        assert_eq!(first.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!((310..=313).contains(&first[&2]), "{first:?}");
+    }
+
+    #[test]
+    fn data_cannot_hold_a_probe_silent_peer_for_more_than_two_seconds() {
+        let first =
+            run_advertise_sim_with_data(&SIM_PEERS, 400, |p, i| p == 2 && i >= 300, |p, _| p == 2);
+        assert_eq!(first, BTreeMap::from([(2, 322)]), "2 s after probe 302");
     }
 
     #[test]
