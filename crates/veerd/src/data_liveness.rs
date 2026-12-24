@@ -21,6 +21,9 @@ const SAMPLE_INTERVAL_NS: i64 = 70_000_000;
 const MIN_GROWTH_BYTES: u64 = 500;
 /// Data or probes that arrived longer ago than this say nothing about the present.
 const EVIDENCE_TTL_NS: i64 = 250_000_000;
+/// A peer unheard for longer is no longer sampled, declared down or not: at 200 ms probing the
+/// 2 s hold ends 2.7 s after the last probe.
+const FOLLOW_MAX_NS: i64 = 5_000_000_000;
 /// Slowest probing for which a peer is followed.
 const MAX_INTERVAL_MS: u64 = 200;
 
@@ -56,7 +59,8 @@ impl DataLiveness {
     ) -> Option<i64> {
         let earliest = self.last_request_ns.saturating_add(SAMPLE_INTERVAL_NS);
         probe_views(incoming)
-            .filter(|v| v.last_rx_ns > 0 && !declared.contains(&v.peer))
+            .filter(|v| !declared.contains(&v.peer))
+            .filter(|v| earliest <= v.last_rx_ns.saturating_add(FOLLOW_MAX_NS))
             .map(|v| if v.silent { earliest } else { earliest.max(v.overdue_from_ns) })
             .min()
     }
@@ -78,8 +82,7 @@ impl DataLiveness {
     ) {
         let followed: BTreeMap<NodeId, ProbeView> = probe_views(incoming)
             .filter(|v| {
-                v.last_rx_ns > 0
-                    && !declared.contains(&v.peer)
+                !declared.contains(&v.peer)
                     && (v.silent || now_ns >= v.overdue_from_ns)
             })
             .map(|v| (v.peer, v))
@@ -129,7 +132,7 @@ impl DataLiveness {
         let fresh = |t: i64| now_ns.saturating_sub(t) <= EVIDENCE_TTL_NS;
         probe_views(incoming)
             .filter(|v| {
-                v.last_rx_ns > 0 && fresh(v.last_rx_ns)
+                fresh(v.last_rx_ns)
                     || self.peers.get(&v.peer).and_then(|e| e.grew_at_ns).is_some_and(fresh)
             })
             .map(|v| v.peer)
@@ -137,14 +140,17 @@ impl DataLiveness {
     }
 }
 
-/// One entry per peer probed at least every `MAX_INTERVAL_MS`.
+/// One entry per peer that was heard and is probed at least every `MAX_INTERVAL_MS`.
 fn probe_views(incoming: &Incoming) -> impl Iterator<Item = ProbeView> + '_ {
     let mut it = incoming.iter().peekable();
     std::iter::from_fn(move || loop {
-        let (&(peer, _), first) = it.next()?;
-        let (mut last_rx_ns, mut interval_ms, mut silent) = view_of(first);
+        let &&(peer, _) = it.peek().map(|(k, _)| k)?;
+        let (mut last_rx_ns, mut interval_ms, mut silent) = (0, u64::MAX, true);
         while let Some((_, st)) = it.next_if(|(&(p, _), _)| p == peer) {
             let (rx, iv, down) = view_of(st);
+            if rx == 0 {
+                continue; // a transport that was never heard says nothing about the others
+            }
             last_rx_ns = last_rx_ns.max(rx);
             interval_ms = interval_ms.min(iv);
             silent &= down;
@@ -367,6 +373,20 @@ mod tests {
         let never = BTreeMap::from([((n(2), TransportId::PRIMARY), IncomingEdgeStats::new(0.3, 100))]);
         assert_eq!(lv.next_request_ns(&never, &none), None);
         assert!(lv.alive(&never, 0).is_empty());
+
+        // A second transport that never answered must not hide that the peer is silent.
+        let mut two = st(100);
+        two.extend(never.into_values().map(|s| ((n(2), TransportId::new(2).unwrap()), s)));
+        assert!(!probe_views(&two).next().unwrap().silent);
+        for s in two.values_mut() {
+            s.check_silent_timeout(1_400 * MS, 350 * MS);
+        }
+        assert!(probe_views(&two).next().unwrap().silent);
+        let mut lv = DataLiveness::default();
+        lv.note_request(5_000 * MS);
+        assert_eq!(lv.next_request_ns(&two, &none), Some(5_070 * MS));
+        lv.note_request(6_000 * MS);
+        assert_eq!(lv.next_request_ns(&two, &none), None, "sampling ends for a peer long gone");
     }
 
     #[test]

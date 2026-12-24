@@ -1253,9 +1253,16 @@ pub struct IfaceRateTracker {
 }
 
 impl IfaceRateTracker {
+    /// Shortest window a rate is computed over. Snapshots can be much closer together than the
+    /// 1 s tick, and a rate over a few milliseconds is noise.
+    const MIN_WINDOW_NS: i64 = 500_000_000;
+
     pub fn update(&mut self, rx_bytes: u64, now_ns: i64) -> f64 {
         if let Some(prev) = self.last_bytes {
             let dt_ns = now_ns.saturating_sub(self.last_ns);
+            if (0..Self::MIN_WINDOW_NS).contains(&dt_ns) && rx_bytes >= prev {
+                return self.util_mbps;
+            }
             if dt_ns > 0 && rx_bytes >= prev {
                 let db = rx_bytes - prev;
                 self.util_mbps = (db as f64 * 8.0) / (dt_ns as f64 / 1000.0);
@@ -1619,6 +1626,18 @@ mod tests {
             st.tick_1s(rx_ns);
         }
         assert!(st.is_h17_excursion_pinned(430 * 1_000_000_000));
+    }
+
+    #[test]
+    fn iface_rate_ignores_windows_under_half_a_second() {
+        const MS: i64 = 1_000_000;
+        let mut t = IfaceRateTracker::default();
+        assert_eq!(t.update(0, 1_000 * MS), 0.0);
+        assert_eq!(t.update(1_000_000, 2_000 * MS), 8.0);
+        assert_eq!(t.update(1_900_000, 2_070 * MS), 8.0, "kept, not 100 Mbps over 70 ms");
+        assert_eq!(t.update(3_000_000, 3_000 * MS), 16.0, "the skipped sample is not lost");
+        assert_eq!(t.update(10, 3_010 * MS), 16.0, "a recreated interface restarts the window");
+        assert_eq!(t.update(125_010, 4_010 * MS), 1.0);
     }
 
     #[test]
