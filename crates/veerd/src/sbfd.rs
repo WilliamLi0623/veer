@@ -938,7 +938,7 @@ impl SbfdSessionState {
         if self
             .pending
             .take()
-            .is_some_and(|p| self.pri_seq_floor() == p.after_seq)
+            .is_some_and(|p| self.pri.last_seq == p.after_seq)
         {
             // The verdict falls with the evidence of the old path, but the primary is still silent:
             // the new path gets a window of its own, and its one re-open.
@@ -1001,22 +1001,6 @@ impl SbfdSessionState {
             let usual = slot.rtt_range().1;
             let due = usual.saturating_add(self.tick_ns);
             let tick = &mut self.ticks[i];
-            // A reply over a second old was held on the way, not lost: its probe is answered,
-            // and it teaches nothing else.
-            if !fresh
-                && tick.seq == pkt.seq
-                && u64::try_from(pkt.tx_mono_raw_ns).is_ok_and(|tx| tx == tick.tx_ns)
-            {
-                tick.answered[usize::from(is_bk)] = true;
-                let rx = if is_bk {
-                    &mut tick.bk_rx_ns
-                } else {
-                    &mut tick.pri_rx_ns
-                };
-                if *rx == 0 {
-                    *rx = now_ns;
-                }
-            }
             if fresh && tick.seq == pkt.seq {
                 // The first reply to a probe after longer without any such than slot 1's steady
                 // probes are apart (five intervals): what was held is being let go.
@@ -1213,7 +1197,7 @@ impl SbfdSessionState {
         let given_up = |p: &Pending| p.install_failed || !retrying(p);
         if self
             .pending
-            .is_some_and(|p| p.go && self.pri_seq_floor() > p.after_seq && given_up(&p))
+            .is_some_and(|p| p.go && self.pri.last_seq > p.after_seq && given_up(&p))
         {
             self.pending = None;
         }
@@ -1221,10 +1205,10 @@ impl SbfdSessionState {
             && self.bk.last_rx_ns >= self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
         if let Some(p) = self
             .parked
-            .filter(|p| self.pri_seq_floor() > p.after_seq || self.pending.is_none() && vouched)
+            .filter(|p| self.pri.last_seq > p.after_seq || self.pending.is_none() && vouched)
         {
             self.parked = None;
-            if self.pri_seq_floor() == p.after_seq {
+            if self.pri.last_seq == p.after_seq {
                 self.pending = Some(Pending {
                     since_ns: now_ns,
                     ..p
@@ -1237,7 +1221,7 @@ impl SbfdSessionState {
             None => Pending {
                 since_ns: now_ns,
                 expiry_ns: self.pri.last_rx_ns.saturating_add(pri_timeout_ns),
-                after_seq: self.pri_seq_floor(),
+                after_seq: self.pri.last_seq,
                 late: due?,
                 budget_ns: self.pri_dead_since_ns.map_or(0, |t| {
                     t.saturating_add(bk_timeout_ns).saturating_sub(now_ns)
@@ -1245,7 +1229,7 @@ impl SbfdSessionState {
                 ..Pending::default()
             },
         };
-        let answered = self.pri_seq_floor() > p.after_seq;
+        let answered = self.pri.last_seq > p.after_seq;
         // What would have become of the verdict had it been offered when it fell due: tried again
         // every primary timeout while it stands, as the worker does.
         if !answered && due.is_some() && !p.open_seen && now_ns >= p.next_try_ns {
@@ -1332,20 +1316,6 @@ impl SbfdSessionState {
         ))
     }
 
-    /// Slot 0's last accepted reply, moved on over the probes right after it that were answered by
-    /// a reply too old to be accepted: the primary's silence starts after those.
-    fn pri_seq_floor(&self) -> u64 {
-        let mut seq = self.pri.last_seq;
-        while self.ticks.len() > 1 {
-            let t = &self.ticks[(seq + 1) as usize % self.ticks.len()];
-            if t.seq != seq + 1 || !t.answered[0] {
-                break;
-            }
-            seq += 1;
-        }
-        seq
-    }
-
     /// How long a verdict waits for evidence, and, refused, to be acted on.
     fn pending_limit_ns(&self) -> u64 {
         SBFD_PENDING_NS.saturating_add(self.bk.rtt_range().1)
@@ -1357,7 +1327,7 @@ impl SbfdSessionState {
         if self
             .pending
             .take()
-            .is_some_and(|p| self.pri_seq_floor() > p.after_seq)
+            .is_some_and(|p| self.pri.last_seq > p.after_seq)
         {
             self.pri_dead_since_ns = None;
         }
@@ -5312,19 +5282,14 @@ mod tests {
         // Overtaken, so not accepted, but answered.
         assert!(!reply(&mut sm, 1, 2, 1040, 1071));
         assert!(!reply(&mut sm, 0, 2, 1040, 1072) || sm.ticks[2].answered[0]);
-        // A stale one is not accepted, but its probe was not lost. One whose time does not match
-        // the probe answers nothing.
+        // A stale one answers nothing.
         assert!(!reply(&mut sm, 1, 4, 1080, 2500));
-        assert!(!reply(&mut sm, 1, 5, 1101, 2500));
         let answered = |sm: &SbfdSessionState, slot: usize| {
             (1..=5)
                 .filter(|&s| sm.ticks[s].answered[slot])
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            (answered(&sm, 1), answered(&sm, 0)),
-            (vec![2, 3, 4], vec![2])
-        );
+        assert_eq!((answered(&sm, 1), answered(&sm, 0)), (vec![2, 3], vec![2]));
         // Nor does a reply to a probe from before the path changed.
         sm.on_backup_path_changed_at(3_000 * MS, 5);
         reply(&mut sm, 1, 5, 1100, 1110);
@@ -6085,29 +6050,6 @@ mod tests {
         assert!(
             broken.is_empty(),
             "installed where main never did, by (forward delays, failing for): {broken:?}"
-        );
-    }
-
-    /// A reply held for over a second answers its probe and is not accepted. If the primary is dead
-    /// from the next probe on, that reply must not stand for the whole silence.
-    #[test]
-    fn sbfd_a_stale_reply_does_not_hide_the_dead_primary_behind_it() {
-        // Slot 0 answers ticks 1..=5, tick 6 after 1.1 s, and nothing later; slot 1 answers all.
-        let mut rig = Rig::new(|slot, seq| match (slot, seq) {
-            (0, 6) => Some(1_100),
-            (0, s) => (s <= 5).then_some(10),
-            _ => Some(10),
-        });
-        rig.run(1_000 + 6 * 20 + 1_100 + 1);
-        assert!(rig.sm.ticks[6].answered[0] && rig.sm.ticks[6].pri_rx_ns != 0);
-        assert_eq!((rig.sm.pri.last_seq, rig.sm.pri_seq_floor()), (5, 6));
-        rig.sm.pending = None;
-        rig.sm.pri_dead_since_ns = None;
-        let before = rig.verdicts.len();
-        rig.run(rig.now_ms + 600);
-        assert!(
-            rig.verdicts.len() > before,
-            "no verdict for a primary dead since tick 7"
         );
     }
 
