@@ -34,6 +34,9 @@ pub(crate) struct PolicyRuntime {
     pub(crate) frozen: bool,
     pub(crate) degraded: bool,
     pub(crate) in_sync: bool,
+    /// The kernel may have dropped the route with its device: the next audit writes it again.
+    /// Kept apart from `in_sync`, which the L2 followers need to stay up.
+    pub(crate) route_rewrite_due: bool,
     pub(crate) mtu_infeasible: bool,
     pub(crate) route_mtu_below_v6_min: bool,
     /// State of the policy's S-BFD session, once its worker runs.
@@ -41,6 +44,17 @@ pub(crate) struct PolicyRuntime {
 }
 
 impl PolicyRuntime {
+    /// A route install has been read back: the kernel holds what the policy intends.
+    pub(crate) fn note_route_verified(&mut self) {
+        self.in_sync = true;
+        self.route_rewrite_due = false;
+    }
+
+    /// `in_sync` as the route audit reads it: a route due for a rewrite counts as out of sync.
+    pub(crate) fn audit_in_sync(&self) -> bool {
+        self.in_sync && !self.route_rewrite_due
+    }
+
     /// Recomputes `using_backup` from the currently active path and primary/backup slots.
     /// Prevents sticky `using_backup = true` across `Proposal::NoChange`/`Frozen` or role flips.
     pub(crate) fn refresh_using_backup(&mut self) {
@@ -86,6 +100,24 @@ impl PolicyRuntime {
                 .install_pending()
         };
         self.sbfd.as_ref().is_some_and(lock)
+    }
+
+    /// The route audit leaves the route to the S-BFD worker: it is installing a failover, has one
+    /// this loop has not committed yet, or is to try again one off the active path that failed to
+    /// install and may have written the backup's route already.
+    pub(crate) fn sbfd_holds_route(&self) -> bool {
+        let Some(sbfd) = &self.sbfd else {
+            return false;
+        };
+        let st = sbfd.lock().unwrap_or_else(|e| e.into_inner());
+        // A verdict is about the path slot 0 probes, so a policy on another one is not held.
+        let judged = || {
+            self.sm
+                .active
+                .as_ref()
+                .is_some_and(|a| a.hops == st.pri_hops)
+        };
+        st.install_pending() || (st.failed_verdict_pending() && judged())
     }
 }
 
@@ -2270,6 +2302,7 @@ mod tests {
             frozen: false,
             degraded: false,
             in_sync: true,
+            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,
