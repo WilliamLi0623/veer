@@ -1228,14 +1228,6 @@ mod imp {
         if map_get_next_key::<LpmV4Key>(lpm_fd.0, None)?.is_some() {
             has_lpm = true;
         }
-        let sid_fd = open_pinned_map_checked(
-            &map_path(pin_dir, "blocked_sid_prefixes"),
-            true,
-            BPF_MAP_TYPE_LPM_TRIE,
-            std::mem::size_of::<LpmV6Key>(),
-            std::mem::size_of::<u32>(),
-        )?;
-        let _ = sid_fd;
         let config_fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
             true,

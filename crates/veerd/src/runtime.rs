@@ -2460,6 +2460,7 @@ pub(crate) fn run_agent(
             .ebpf_pin_dir
             .as_ref()
             .map(|dir| veer_ebpf::EbpfReader::new(dir.clone(), cfg.end_bpf_pin_path.clone()));
+        let mut sid_filter_sync_degraded = false;
         let mut ebpf_oif_slots_assigned: u64 = 0;
         let sync_oif_slots = |programmer: &mut NetnsRouteProgrammer,
                               cfg: &AgentConfig,
@@ -6053,14 +6054,20 @@ pub(crate) fn run_agent(
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
                                     let sid_map_reloaded = reader.take_sid_map_reloaded();
-                                    if sid_map_reloaded && allow_writes {
+                                    if (sid_map_reloaded || sid_filter_sync_degraded) && allow_writes {
                                         match sync_configured_sid_prefixes(&cfg) {
-                                            Ok(count) => eprintln!(
-                                                "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
-                                            ),
-                                            Err(e) => eprintln!(
-                                                "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
-                                            ),
+                                            Ok(count) => {
+                                                sid_filter_sync_degraded = false;
+                                                eprintln!(
+                                                    "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
+                                                )
+                                            }
+                                            Err(e) => {
+                                                sid_filter_sync_degraded = true;
+                                                eprintln!(
+                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                )
+                                            }
                                         }
                                     } else if sid_map_reloaded {
                                         eprintln!(
