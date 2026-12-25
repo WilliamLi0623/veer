@@ -1235,11 +1235,10 @@ impl SbfdSessionState {
         if !answered && due.is_some() && !p.open_seen && now_ns >= p.next_try_ns {
             match self.gate {
                 SbfdGate::Open => p.open_seen = true,
-                gate => {
+                SbfdGate::Stale | SbfdGate::Frozen => {
                     p.next_try_ns = now_ns.saturating_add(pri_timeout_ns);
-                    if gate == SbfdGate::Stale {
-                        self.hold_verdict(now_ns);
-                    }
+                    // A freeze moves no route either: the window stays open until it ends.
+                    self.hold_verdict(now_ns);
                 }
             }
         }
@@ -1370,6 +1369,13 @@ impl SbfdSessionState {
         bk_timeout_ns: u64,
     ) -> Option<bool> {
         if self.suspended() {
+            return None;
+        }
+        // Both slots on one path: slot 1 cannot vouch against it. A silence seen meanwhile is
+        // judged anew once the slots differ.
+        if !self.pri_hops.is_empty() && self.pri_hops == self.bk_hops {
+            self.clear_pri_dead_episode();
+            self.pending = None;
             return None;
         }
         if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
@@ -4469,9 +4475,7 @@ mod tests {
             // `gate_sbfd_verdict` and the install.
             let act = |session: &mut SbfdSessionState, backoff: &mut u64| {
                 if gate != SbfdGate::Open {
-                    if gate == SbfdGate::Stale {
-                        session.hold_verdict(now);
-                    }
+                    session.hold_verdict(now);
                     session.note_refused();
                     *backoff = now + pri_to;
                     false
