@@ -122,6 +122,9 @@ fn print_veerctl_usage() {
     println!("  mesh   <keygen|sign-registry|validate|plan|render> ...");
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
     println!("  estimate [--config <path>] [--nodes N] [--degree D] [--transports T] [--underlay ipv4|ipv6] [--relay-mode demand|blind] [--rho R] [--loss-rate p] [--adaptive-quiet-frac q] [--monthly-quota-gb Q] [--json]");
+    println!(
+        "         (--adaptive-quiet-frac: share of quiet links; a link carrying data is not quiet)"
+    );
     println!("  plan   [--agent-url <http://127.0.0.1:9186>]");
     println!("  status [--agent-url <http://127.0.0.1:9186>]");
     println!("  flex   [--agent-url <http://127.0.0.1:9186>]");

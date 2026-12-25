@@ -53,6 +53,7 @@ pub struct ProbeConfig {
     /// active policy first hops. `0` pins them strictly to `k = 0` (`probe_interval_ms`);
     /// `1` allows quiet active first hops to step down to `2 * probe_interval_ms` while
     /// preserving `RTMGRP_LINK` fast failover and instant drop to `k = 0` on any trigger.
+    /// Whatever this is set to, a link whose interfaces carry bulk data is always at `k = 0`.
     #[serde(default)]
     pub adaptive_active_max_k: u8,
     #[serde(default)]
