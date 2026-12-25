@@ -4200,6 +4200,8 @@ mod tests {
         pri_after_main: Option<u64>,
         /// The gap as judged when the rule's verdict was taken.
         at_verdict: Option<GapView>,
+        /// `evidence_timing_ns` as the rule's verdict was taken.
+        evidence: Option<(u64, u64)>,
         /// The first verdict dropped as a shared silence: its time, the gap, and the slot-1
         /// probes of the windows that were confirmed.
         blocked: Option<(u64, GapView, Vec<u64>)>,
@@ -4266,6 +4268,7 @@ mod tests {
         let mut next_tx = now + iv;
         let (mut new, mut main, mut pri_after_main) = (None, None, None);
         let (mut at_verdict, mut blocked) = (None, None);
+        let mut evidence = None;
         // A verdict `main` gave near the end still has to be decided.
         while now < at(end_ms) || (new.is_none() && main.is_some_and(|m| now < m + 3_000 * MS)) {
             let wake = sm
@@ -4520,8 +4523,10 @@ mod tests {
                 assert!(!never_armed, "slot 0 armed during the warm-up");
                 offered.0.get_or_insert(now);
                 let view = sm.gap_view(after_seq, now);
+                let timing = sm.evidence_timing_ns(now);
                 if act(&mut sm, &mut backoff) {
                     new = Some(now);
+                    evidence = timing;
                     at_verdict = Some(view);
                     sm.mark_failed_over_with_late(late);
                 }
@@ -4543,6 +4548,7 @@ mod tests {
             main,
             pri_after_main,
             at_verdict,
+            evidence,
             blocked,
             sm,
             arrivals,
@@ -4744,6 +4750,98 @@ mod tests {
         assert!(failed.is_empty(), "lost: {failed:?}");
     }
 
+    /// The absolute cost of a detection, which the comparisons with `main` do not show: from slot
+    /// 0's last accepted reply to the verdict, for a primary that stays dead. The same runs count
+    /// the failovers taken for a primary that does not. The bounds are what the rule measures, so
+    /// that a change of its timing shows up as a gain or a loss.
+    #[test]
+    fn sim_detection_latency_of_a_dead_primary_stays_within_bounds() {
+        // The default timers are the shipped ones.
+        let cfg = veer_common::AgentConfig::from_toml_str(
+            r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .expect("minimal config");
+        assert_eq!(
+            (DEFAULT_TIMERS.iv, DEFAULT_TIMERS.pri),
+            (cfg.fast_probe_interval_ms, cfg.fast_probe_timeout_ms)
+        );
+        // `(return jitter, primary timeout, fault, p50, worst)`, in ms.
+        const LATENCY: [(u64, u64, &str, u64, u64); 12] = [
+            (0, 80, "cut", 160, 340),
+            (0, 80, "cut both ways", 220, 320),
+            (0, 200, "cut", 201, 340),
+            (0, 200, "cut both ways", 220, 320),
+            (10, 80, "cut", 169, 349),
+            (10, 80, "cut both ways", 231, 355),
+            (10, 200, "cut", 212, 349),
+            (10, 200, "cut both ways", 233, 355),
+            (25, 80, "cut", 196, 362),
+            (25, 80, "cut both ways", 261, 389),
+            (25, 200, "cut", 217, 369),
+            (25, 200, "cut both ways", 266, 395),
+        ];
+        // `(return jitter, primary timeout, verdicts)` for faults the primary recovers from.
+        const PARTIAL: [(u64, u64, u32); 6] = [
+            (0, 80, 17580),
+            (0, 200, 8758),
+            (10, 80, 18355),
+            (10, 200, 8686),
+            (25, 80, 18323),
+            (25, 200, 8536),
+        ];
+        let (mut latency, mut partial) = (Vec::new(), Vec::new());
+        for jitter in [0, 10, 25] {
+            let mut delays = std::collections::BTreeMap::new();
+            let mut verdicts = std::collections::BTreeMap::new();
+            primary_grid(0, jitter, |f, t, _, _, out| {
+                if !f.3 {
+                    *verdicts.entry(t.pri).or_insert(0u32) += u32::from(out.new.is_some());
+                    return;
+                }
+                let new = out.new.expect("a dead primary not failed over");
+                let (waited, held) = out.evidence.expect("a verdict without its timing");
+                delays
+                    .entry((t.pri, f.0))
+                    .or_insert_with(Vec::new)
+                    .push(t.pri * MS + waited + held);
+                if jitter == 0 {
+                    let heard = out.arrivals.iter().filter(|a| a.1 == 0 && a.0 <= new);
+                    let last = heard.map(|a| a.0).max().expect("slot 0 armed");
+                    assert_eq!(new - last, t.pri * MS + waited + held);
+                }
+            });
+            for ((pri, fault), mut d) in delays {
+                d.sort_unstable();
+                let (p50, worst) = (d[(d.len() - 1) / 2] / MS, d[d.len() - 1] / MS);
+                latency.push((jitter, pri, fault, p50, worst));
+            }
+            partial.extend(verdicts.into_iter().map(|(pri, n)| (jitter, pri, n)));
+        }
+        eprintln!("detection latency: {latency:?}");
+        eprintln!("partial-fault verdicts: {partial:?}");
+        assert_eq!(latency.len(), LATENCY.len());
+        for (got, bound) in latency.iter().zip(LATENCY) {
+            assert_eq!((got.0, got.1, got.2), (bound.0, bound.1, bound.2));
+            assert!(
+                got.3 <= bound.3 && got.4 <= bound.4,
+                "{got:?} over {bound:?}"
+            );
+        }
+        assert_eq!(partial.len(), PARTIAL.len());
+        for (got, bound) in partial.iter().zip(PARTIAL) {
+            assert_eq!((got.0, got.1), (bound.0, bound.1));
+            assert!(got.2 <= bound.2, "{got:?} over {bound:?}");
+        }
+    }
+
     /// Lossy backup: a failover is lost only for an outage that had ended, and only with every
     /// slot-1 probe of a window lost.
     #[test]
@@ -4933,6 +5031,52 @@ mod tests {
             eprintln!("C3, jitter {jitter} ms, {kind}, primary timeout {pri}: {runs} runs, main {by_main}, the rule {by_rule}");
         }
         (rows, broken)
+    }
+
+    /// The verdicts given during a silence of both slots, by kind: some met no probe of the
+    /// matching window, which the tests above allow. Their number is pinned so that a change of
+    /// the rule's timing cannot add to them unnoticed.
+    #[test]
+    fn sim_c3_verdicts_during_a_shared_silence_stay_within_bounds() {
+        // `(return jitter, kind, primary timeout, verdicts)`.
+        const BOUNDS: [(u64, &str, u64, u32); 24] = [
+            (0, "headend egress", 80, 530),
+            (0, "headend egress", 200, 0),
+            (0, "headend ingress", 80, 520),
+            (0, "headend ingress", 200, 220),
+            (0, "peer ingress", 80, 415),
+            (0, "peer ingress", 200, 0),
+            (0, "shared return", 80, 415),
+            (0, "shared return", 200, 0),
+            (10, "headend egress", 80, 790),
+            (10, "headend egress", 200, 0),
+            (10, "headend ingress", 80, 1436),
+            (10, "headend ingress", 200, 738),
+            (10, "peer ingress", 80, 800),
+            (10, "peer ingress", 200, 23),
+            (10, "shared return", 80, 800),
+            (10, "shared return", 200, 23),
+            (25, "headend egress", 80, 813),
+            (25, "headend egress", 200, 0),
+            (25, "headend ingress", 80, 1492),
+            (25, "headend ingress", 200, 700),
+            (25, "peer ingress", 80, 911),
+            (25, "peer ingress", 200, 39),
+            (25, "shared return", 80, 911),
+            (25, "shared return", 200, 39),
+        ];
+        let mut got = Vec::new();
+        for jitter in [0, 10, 25] {
+            for ((kind, pri), [_, _, by_rule]) in silence_verdicts(|_, _| true, jitter).0 {
+                got.push((jitter, kind, pri, by_rule));
+            }
+        }
+        eprintln!("shared-silence verdicts: {got:?}");
+        assert_eq!(got.len(), BOUNDS.len());
+        for (got, bound) in got.iter().zip(BOUNDS) {
+            assert_eq!((got.0, got.1, got.2), (bound.0, bound.1, bound.2));
+            assert!(got.3 <= bound.3, "{got:?} over {bound:?}");
+        }
     }
 
     /// Silences longer than the pending limit and than the ticks remembered.
