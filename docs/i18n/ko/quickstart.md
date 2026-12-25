@@ -100,7 +100,7 @@ fast_probe_reflector_ip = "10.99.1.2"
 
 # 선택적 eBPF / 관측성 연동
 ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
-end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
+end_bpf_pin_path = "/sys/fs/bpf/tc/globals/end_bpf_stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
