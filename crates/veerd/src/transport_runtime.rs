@@ -1315,7 +1315,10 @@ pub(crate) fn build_outbound_candidates(
                 (m.flags & EDGE_TX_FLAG_DOWN) != 0,
                 (m.flags & EDGE_TX_FLAG_MTU_VERIFIED) != 0,
             ),
-            None => (0.0, 0.0, 0.0, !tx.id.is_primary(), tx.id.is_primary()),
+            // Missing feedback means the peer has not reported this transport yet. It is not
+            // evidence that a restored transport is down. Eligibility still fails closed on the
+            // secondary until local MTU verification and measurements are available.
+            None => (0.0, 0.0, 0.0, false, tx.id.is_primary()),
         };
         out.push(TransportCandidateInput {
             id: tx.id,
@@ -1384,6 +1387,26 @@ mod tests {
             decay_s: 300,
             max_switches_per_hour: 4,
         }
+    }
+
+    #[test]
+    fn missing_transport_feedback_is_not_remote_down_evidence() {
+        let adj = mk_dual_adj();
+        let db = EdgeTransportDb::new(10);
+        let candidates = build_outbound_candidates(
+            NodeId::new(1).unwrap(),
+            &adj,
+            &db,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(candidates.len(), 2);
+        assert!(!candidates[1].remote_down);
+        assert!(
+            !candidates[1].is_eligible(),
+            "unmeasured secondary remains fail-closed"
+        );
     }
 
     #[test]
