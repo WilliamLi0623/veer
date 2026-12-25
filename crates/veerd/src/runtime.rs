@@ -6489,6 +6489,21 @@ pub(crate) fn run_agent(
                             }
                             Proposal::Frozen(_) => {
                                 p.frozen = true;
+                                // The freeze holds the path, not a rewrite that is due: the
+                                // committed route goes back now, under the audit's guards.
+                                if p.route_rewrite_due {
+                                    audit_active_route(
+                                        &mut programmer,
+                                        backend.as_ref(),
+                                        &backend_ctx,
+                                        p,
+                                        &last_graph,
+                                        effective_down_now,
+                                        kernel_snapshot.as_ref(),
+                                        nf_frozen,
+                                        &mut apply_errors,
+                                    );
+                                }
                             }
                             Proposal::NoChange => {
                                 p.frozen = false;
