@@ -553,7 +553,8 @@ mod tests {
             let (snap, ts_ns) = async_stats.latest_with_ts();
             if let Some(&(rx, tx)) = snap.get("wg-sjc") {
                 assert_eq!((rx, tx), (100, 200));
-                assert!(ts_ns > 0);
+                // Off Linux the clock counts from its first reading, which this can be.
+                assert!(ts_ns >= 0);
                 assert_eq!(async_stats.latest().get("wg-sjc"), Some(&(100, 200)));
                 return;
             }

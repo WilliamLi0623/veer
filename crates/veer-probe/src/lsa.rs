@@ -376,15 +376,18 @@ impl LsaDb {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                // The slope is projected for up to 600 s, so bound it here as well: a peer may
-                // advertise one derived from a step in its offset.
+                // The slope is projected for up to 600 s, so bound it here as well: a peer up to
+                // `v0.8.0` advertises one derived from a step in its offset, bounded by `i32` only.
+                // Such a slope predicts nothing: clamped to the limit it would still add up to
+                // 300 ms to the link delay. One just over the limit is a pair at the limit whose
+                // sampling interval was counted in whole seconds.
                 let limit = veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S;
-                let slope = s
-                    .baseline_slopes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(-limit, limit);
+                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0);
+                let slope = if slope.unsigned_abs() > (limit + limit / 20) as u32 {
+                    0
+                } else {
+                    slope.clamp(-limit, limit)
+                };
                 let dt = dt_s.clamp(0, 600) as i128;
                 let extrapolate = |offset_ns: i64| {
                     ((offset_ns as i128) + (slope as i128) * dt)
@@ -1143,10 +1146,17 @@ mod tests {
     }
 
     #[test]
-    fn received_drift_slope_is_bounded_before_extrapolation() {
+    fn a_received_slope_outside_the_drift_envelope_is_not_extrapolated() {
         let n4 = NodeId::new(4).unwrap();
         let limit = i64::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
-        for (advertised, applied) in [(i32::MAX, limit), (i32::MIN, -limit), (20_000, 20_000)] {
+        for (advertised, applied) in [
+            (i32::MAX, 0),
+            (i32::MIN, 0),
+            (525_001, 0),
+            (525_000, limit),
+            (-510_000, -limit),
+            (20_000, 20_000),
+        ] {
             let mut db = LsaDb::new(10);
             let pkt = EdgeLsaPacket {
                 origin: n4,
