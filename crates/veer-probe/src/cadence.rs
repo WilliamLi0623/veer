@@ -124,8 +124,9 @@ impl PeerCarry {
     /// The traffic since the window started, summed over the interfaces that can be compared. One
     /// that appeared, vanished or has any counter gone backwards (it was recreated) is left out
     /// whole, so bytes are never counted without their packets; `None` if that leaves none. Each
-    /// interface is compared only with itself, so the counters of one never offset those of
-    /// another.
+    /// interface is compared only with itself, so a restart of one cannot cancel what another
+    /// carried. The deltas are then added up, so small packets on one interface still count
+    /// against the other's bytes beyond 256 B per packet, as they would on a single interface.
     fn window_traffic(&self, sample: &LinkBytesMap) -> Option<LinkCounters> {
         self.ifaces
             .iter()
