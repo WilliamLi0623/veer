@@ -2,14 +2,17 @@
 Description=veer one-way telemetry probe (te-probe v2)
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# No start limit: a dependency that comes up late (an overlay address to bind to, a tunnel
+# device) must not leave the daemon failed for good. Restarts back off instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/te-probe --config /etc/srv6-lab/probe.toml
 Restart=on-failure
-RestartSec=2
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=60
 # Hardened sandbox (setns requires CAP_SYS_ADMIN only; CAP_NET_RAW for SO_BINDTODEVICE/netlink)
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_NET_ADMIN
 MemoryHigh=24M
