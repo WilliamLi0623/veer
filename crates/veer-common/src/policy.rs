@@ -498,6 +498,19 @@ pub fn parse_ula_prefix_32(value: &str) -> Result<(Ipv6Addr, u8), String> {
     Ok((addr, 32))
 }
 
+fn validate_bpf_pin_path(name: &str, value: &str) -> Result<(), String> {
+    if !value.starts_with("/sys/fs/bpf/")
+        || value.contains("..")
+        || value.contains('\0')
+        || value.len() > 256
+    {
+        return Err(format!(
+            "invalid {name} '{value}': must stay under /sys/fs/bpf/ without '..'"
+        ));
+    }
+    Ok(())
+}
+
 fn default_usid_prefix() -> String {
     "fd7e:7e00".to_string()
 }
@@ -1167,15 +1180,13 @@ impl AgentConfig {
             }
         }
         if let Some(ref pdir) = self.l2_pw_pin_dir {
-            if !pdir.starts_with("/sys/fs/bpf/")
-                || pdir.contains("..")
-                || pdir.contains('\0')
-                || pdir.len() > 256
-            {
-                return Err(format!(
-                    "invalid l2_pw_pin_dir '{pdir}': must stay under /sys/fs/bpf/ without '..'"
-                ));
-            }
+            validate_bpf_pin_path("l2_pw_pin_dir", pdir)?;
+        }
+        if let Some(ref pdir) = self.ebpf_pin_dir {
+            validate_bpf_pin_path("ebpf_pin_dir", pdir)?;
+        }
+        if let Some(ref path) = self.end_bpf_pin_path {
+            validate_bpf_pin_path("end_bpf_pin_path", path)?;
         }
         if self.l2_services.len() > L2_MAX_SERVICES {
             return Err(format!(
@@ -2028,6 +2039,10 @@ name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF802
         // 11. Bad l2_pw_pin_dir
         let bad_pin = format!("l2_pw_pin_dir = \"/tmp/evil\"\n{base}");
         assert!(AgentConfig::from_toml_str(&bad_pin).is_err());
+        let bad_ebpf_pin = format!("ebpf_pin_dir = \"/tmp/evil\"\n{base}");
+        assert!(AgentConfig::from_toml_str(&bad_ebpf_pin).is_err());
+        let bad_end_bpf = format!("end_bpf_pin_path = \"/sys/fs/bpf/../evil\"\n{base}");
+        assert!(AgentConfig::from_toml_str(&bad_end_bpf).is_err());
         // 11b. Gate W4 P2-14: DX2 colliding with legacy L3 service_func is a hard validation error
         let mut l3_coll = cfg.clone();
         l3_coll.service_func = 0xF801;

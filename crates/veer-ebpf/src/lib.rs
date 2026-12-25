@@ -624,7 +624,8 @@ pub fn parse_cpu_possible_count(raw: &str) -> Result<usize, String> {
 mod imp {
     use super::*;
     use std::ffi::CString;
-    use std::os::unix::io::RawFd;
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
 
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
@@ -995,6 +996,35 @@ mod imp {
         Path::new(pin_dir).join(name).to_string_lossy().into_owned()
     }
 
+    struct ConfigMapLock(File);
+
+    impl Drop for ConfigMapLock {
+        fn drop(&mut self) {
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    fn lock_config_map(pin_dir: &str) -> Result<ConfigMapLock, String> {
+        let path = map_path(pin_dir, ".config_map.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open config map lock {path} failed: {e}"))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "lock config map {path} failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(ConfigMapLock(file))
+    }
+
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
         let fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
@@ -1059,6 +1089,7 @@ mod imp {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
+        let _config_lock = lock_config_map(pin_dir)?;
         let (fd, map_info) = open_pinned_map_info(
             &map_path(pin_dir, "blocked_sid_prefixes"),
             false,
@@ -1193,6 +1224,7 @@ mod imp {
     /// SRv6 tenant prefix map. Fails loudly if maps cannot be opened or updated so rules are never
     /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
+        let _config_lock = lock_config_map(pin_dir)?;
         let mut has_exact = false;
         let mut has_wild = false;
         let mut has_lpm = false;

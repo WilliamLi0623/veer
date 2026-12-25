@@ -544,6 +544,15 @@ impl MetricAdjEntry {
         .into_iter()
         .any(|diff| diff.abs() >= SIGNIFICANCE_NS)
     }
+
+    /// Returns `true` when non-offset quality metrics changed enough to require a fresh MetricLsa.
+    #[inline]
+    pub fn exceeds_aux_metric_significance(&self, actual: &Self) -> bool {
+        const JITTER_DELTA_US: u32 = 1_000;
+        const RESIDUAL_DELTA_X10: u32 = 100;
+        actual.jitter_us.abs_diff(self.jitter_us) >= JITTER_DELTA_US
+            || actual.residual_mbps_x10.abs_diff(self.residual_mbps_x10) >= RESIDUAL_DELTA_X10
+    }
 }
 
 #[inline]
@@ -1599,6 +1608,12 @@ mod tests {
         changed_at_large_offset.baseline_offset_ns += 6_000_000;
         changed_at_large_offset.p95_offset_ns += 6_000_000;
         assert!(large_clock_offset.exceeds_metric_significance(&changed_at_large_offset, 10));
+        let mut aux_changed = mp.entries[0];
+        aux_changed.jitter_us += 1_000;
+        assert!(mp.entries[0].exceeds_aux_metric_significance(&aux_changed));
+        aux_changed.jitter_us = mp.entries[0].jitter_us;
+        aux_changed.residual_mbps_x10 += 100;
+        assert!(mp.entries[0].exceeds_aux_metric_significance(&aux_changed));
         let mwire = encode_v3_metric_lsa(&mp, caps, &id1).unwrap();
         let V3FloodVerifyResult::Accepted { hdr, payload } =
             verify_v3_flooded_frame(&mwire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)

@@ -938,6 +938,7 @@ impl IdentityRuntime {
                             flag_changed = true;
                         } else if !delta_changed
                             && (prev.exceeds_metric_significance(&m, dt)
+                                || prev.exceeds_aux_metric_significance(&m)
                                 || (m.loss_short_ppm as i64 - prev.loss_short_ppm as i64).abs()
                                     >= veer_common::limits::LOSS_SHORT_DELTA_PPM as i64
                                 || (m.loss_long_ppm as i64 - prev.loss_long_ppm as i64).abs()
