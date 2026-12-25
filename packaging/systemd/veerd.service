@@ -3,15 +3,16 @@ Description=veer asymmetric SRv6/SR-MPLS TE daemon (veerd)
 After=network-online.target
 Wants=network-online.target
 Conflicts=te-agent.service te-probe.service
-StartLimitIntervalSec=120
-StartLimitBurst=10
+# No start limit: a dependency that comes up late (an overlay address to bind to, a tunnel
+# device) must not leave the daemon failed for good. It is started again every 5 s.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/veerd --config /etc/veer/veerd.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 Nice=-5
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_NET_ADMIN CAP_BPF
 MemoryHigh=24M
