@@ -1075,6 +1075,7 @@ fn verify_dual_transport_drift_and_splice() {
 /// stats plus the peer's `PROBE_FLAG_PIN_REQ` flag (zero oracle!):
 /// - `S9` (100 ms base -> 800 ms at k=3): >= 80% quiet probe savings, 0 false link_down, p99 within +0.1 ms.
 /// - `S9b` (250 ms base -> 1000 ms at k=2): verifies P2-18 phase-empty 1 s tick causes 0 false link_down.
+/// - `S9d`: probes lost while the cadence stretches cause 0 false link_down.
 fn verify_s9_adaptive_cadence() {
     use veer_probe::stats::AdaptiveProbeLadder;
 
@@ -1327,6 +1328,88 @@ fn verify_s9_adaptive_cadence() {
         post_flap_savings >= 80.0,
         "S9c post-flap quiet savings {post_flap_savings:.1}% < 80%"
     );
+
+    /// The daemon's silent-probe threshold, `compute_probe_silent_thr_ns` in veerd, for what `rx`
+    /// expects of its peer now.
+    fn silent_thr_ns(rx: &IncomingEdgeStats) -> i64 {
+        let ms = rx.effective_probe_interval_ms();
+        (ms * 3 + ms / 2).max(300) as i64 * 1_000_000
+    }
+
+    // S9d: losing probes while the cadence is stretching must not take a healthy link down.
+    // One sender ladder, one receiver, 100 ms probe tick, 10 ms silence check, 20 ms one way.
+    // Returns (false_downs, probes dropped, final k).
+    fn sim_promotion_loss(drop_announce: bool) -> (u64, u32, u8) {
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        let mut rx = IncomingEdgeStats::new(0.2, 100);
+        let mut in_flight = std::collections::VecDeque::new();
+        let (mut seq, mut last_tx_ms, mut last_gap_ms) = (0u64, 0u64, 0u64);
+        let (mut false_downs, mut dropped, mut level, mut level_drops) = (0u64, 0u32, 0u8, 0u32);
+        for step in 100u64..90_100 {
+            let now_ms = step * 10;
+            let now_ns = (now_ms as i64) * 1_000_000;
+            if now_ms.is_multiple_of(100) {
+                ladder.update(now_ms, true, false);
+                if ladder.should_send(now_ms) {
+                    seq += 1;
+                    let gap_ms = now_ms - last_tx_ms;
+                    let drop = if drop_announce {
+                        // The first two probes that carry each new k.
+                        if ladder.k() != level {
+                            level = ladder.k();
+                            level_drops = 0;
+                        }
+                        level > 0 && level_drops < 2
+                    } else {
+                        // The first probe after each widening of the spacing.
+                        last_gap_ms > 0 && gap_ms * 2 > last_gap_ms * 3
+                    };
+                    last_gap_ms = if last_tx_ms > 0 { gap_ms } else { 0 };
+                    last_tx_ms = now_ms;
+                    if drop {
+                        level_drops += 1;
+                        dropped += 1;
+                    } else {
+                        in_flight.push_back((now_ns + 20_000_000, seq, ladder.k(), now_ns));
+                    }
+                }
+            }
+            while in_flight.front().is_some_and(|p| p.0 <= now_ns) {
+                let (rx_ns, seq, k, tx_ns) = in_flight.pop_front().unwrap();
+                if rx.record_probe(1, seq, tx_ns, rx_ns, 1, 0, 0, 0) {
+                    rx.apply_peer_advertisement(1, seq, k, false);
+                }
+            }
+            if rx.check_silent_timeout(now_ns, silent_thr_ns(&rx)) {
+                false_downs += 1;
+            }
+            if now_ms.is_multiple_of(1000) {
+                let was_down = rx.link_down;
+                rx.tick_1s(now_ns);
+                if rx.link_down && !was_down {
+                    false_downs += 1;
+                }
+            }
+        }
+        (false_downs, dropped, ladder.k())
+    }
+
+    let (d_first, n_first, k_first) = sim_promotion_loss(false);
+    let (d_two, n_two, k_two) = sim_promotion_loss(true);
+    println!(
+        "| S9d_promotion_loss | 900s | first_wide_gap: dropped={n_first} false_down={d_first} k={k_first} | first_two_at_new_k: dropped={n_two} false_down={d_two} k={k_two} |"
+    );
+    assert_eq!(
+        (n_first, n_two),
+        (3, 6),
+        "S9d did not drop what it meant to"
+    );
+    assert_eq!(
+        (d_first, d_two),
+        (0, 0),
+        "S9d promotion loss caused false link_down"
+    );
+    assert_eq!((k_first, k_two), (3, 3), "S9d did not reach k=3");
 }
 
 /// Scenario 12 (`S10_oneway_congest_4n`, v0.7.0 H12 + H19):

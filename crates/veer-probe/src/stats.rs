@@ -575,6 +575,9 @@ pub struct EdgeSnapshot {
 /// (`k in 0..=3`, interval = `base * 2^k <= 1000 ms`; promotes after `60 s / 120 s / 600 s`
 /// quiet scaled by `2^min(pin_flaps, 3)` when pin-to-unpin transitions occur within 600 s;
 /// immediately returns to `k = 0` on any trigger or pin condition).
+///
+/// The peer learns a new `k` only from a probe, and until then waits for the old interval. So the
+/// first [`ANNOUNCE_PROBES`] probes after a promotion keep the previous spacing.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveProbeLadder {
     base_interval_ms: u64,
@@ -586,7 +589,12 @@ pub struct AdaptiveProbeLadder {
     pin_flaps: u8,
     last_flap_ms: u64,
     pin_flaps_total: u64,
+    announce_left: u8,
 }
+
+/// Probes that carry a new, longer cadence before the sender stretches to it. With three, a silent
+/// verdict during a promotion takes as many consecutive losses as at a steady cadence.
+const ANNOUNCE_PROBES: u8 = 3;
 
 impl AdaptiveProbeLadder {
     pub fn new(base_interval_ms: u64) -> Self {
@@ -600,6 +608,7 @@ impl AdaptiveProbeLadder {
             pin_flaps: 0,
             last_flap_ms: 0,
             pin_flaps_total: 0,
+            announce_left: 0,
         }
     }
 
@@ -632,12 +641,15 @@ impl AdaptiveProbeLadder {
 
     #[inline]
     pub fn current_interval_ms(&self) -> u64 {
-        if self.k == 0 {
+        self.interval_ms_at(self.k)
+    }
+
+    #[inline]
+    fn interval_ms_at(&self, k: u8) -> u64 {
+        if k == 0 {
             self.base_interval_ms
         } else {
-            self.base_interval_ms
-                .saturating_mul(1u64 << self.k)
-                .min(1000)
+            self.base_interval_ms.saturating_mul(1u64 << k).min(1000)
         }
     }
 
@@ -647,6 +659,7 @@ impl AdaptiveProbeLadder {
         self.quiet_since_ms = now_ms;
         self.pin_until_ms = now_ms.saturating_add(60_000);
         self.was_pinned = true;
+        self.announce_left = 0;
     }
 
     /// Advances or resets the ladder at monotonic time `now_ms` with default `cap_k = 3`.
@@ -671,6 +684,7 @@ impl AdaptiveProbeLadder {
             self.k = 0;
             self.quiet_since_ms = now_ms;
             self.was_pinned = false;
+            self.announce_left = 0;
             return;
         }
         let eff_pinned = pinned || now_ms < self.pin_until_ms;
@@ -678,6 +692,7 @@ impl AdaptiveProbeLadder {
             self.k = 0;
             self.quiet_since_ms = now_ms;
             self.was_pinned = true;
+            self.announce_left = 0;
             return;
         }
         if self.pin_flaps > 0 && now_ms.saturating_sub(self.last_flap_ms) >= 600_000 {
@@ -694,6 +709,7 @@ impl AdaptiveProbeLadder {
         if self.k > max_k {
             self.k = max_k;
             self.quiet_since_ms = now_ms;
+            self.announce_left = 0;
             return;
         }
         if self.k >= max_k {
@@ -709,26 +725,34 @@ impl AdaptiveProbeLadder {
         if now_ms.saturating_sub(self.quiet_since_ms) >= hold_ms {
             self.k += 1;
             self.quiet_since_ms = now_ms;
+            self.announce_left = ANNOUNCE_PROBES;
         }
     }
 
     /// Returns `true` if a probe should be emitted at `now_ms`, updating `last_tx_ms`.
     /// At `k == 0`, always returns `true` so sub-millisecond `probe_tick` jitter never drops
     /// a probe (preserving exact C2 v0.5.0 cadence). For `k > 0`, applies a `base / 4` alignment
-    /// margin so integer-ms timer jitter never skips an extra base tick.
+    /// margin so integer-ms timer jitter never skips an extra base tick. Right after a promotion the
+    /// spacing is still that of the level below (see [`ANNOUNCE_PROBES`]).
     pub fn should_send(&mut self, now_ms: u64) -> bool {
         if self.k == 0 {
             self.last_tx_ms = now_ms;
             return true;
         }
         let margin = self.base_interval_ms / 4;
+        let spacing_ms = if self.announce_left > 0 {
+            self.interval_ms_at(self.k - 1)
+        } else {
+            self.current_interval_ms()
+        };
         if self.last_tx_ms == 0
             || now_ms
                 .saturating_sub(self.last_tx_ms)
                 .saturating_add(margin)
-                >= self.current_interval_ms()
+                >= spacing_ms
         {
             self.last_tx_ms = now_ms;
+            self.announce_left = self.announce_left.saturating_sub(1);
             true
         } else {
             false
@@ -1660,9 +1684,80 @@ mod tests {
         lj.update(181_000, true, false);
         lj.update(781_000, true, false);
         assert_eq!(lj.k(), 3);
-        assert!(lj.should_send(781_000));
-        assert!(!lj.should_send(781_699));
-        assert!(lj.should_send(781_799));
+        // The first three probes that carry k=3 keep the k=2 spacing (400 ms).
+        for t in [781_000u64, 781_400, 781_800] {
+            assert!(lj.should_send(t), "announce probe missing at t={t}");
+        }
+        assert!(!lj.should_send(782_499));
+        assert!(lj.should_send(782_599));
+    }
+
+    #[test]
+    fn adaptive_probe_ladder_announces_a_new_level_before_stretching() {
+        let mut l = AdaptiveProbeLadder::new(100);
+        let mut now = 1_000u64;
+        l.update(now, true, false);
+        assert!(l.should_send(now));
+        let mut last = now;
+        // The quiet holds are 60 s, 120 s and 600 s, counted from the previous promotion.
+        for (promote_at, level, old_ms, new_ms) in [
+            (61_000u64, 1u8, 100u64, 200u64),
+            (181_000, 2, 200, 400),
+            (781_000, 3, 400, 800),
+        ] {
+            // Probe at the current level until the quiet hold ends.
+            while now + 100 < promote_at {
+                now += 100;
+                l.update(now, true, false);
+                if l.should_send(now) {
+                    last = now;
+                }
+            }
+            let mut gaps = Vec::new();
+            while gaps.len() < 4 {
+                now += 100;
+                l.update(now, true, false);
+                if l.should_send(now) {
+                    assert_eq!(l.k(), level);
+                    gaps.push(now - last);
+                    last = now;
+                }
+            }
+            assert_eq!(gaps, [old_ms, old_ms, old_ms, new_ms], "k={level}");
+        }
+    }
+
+    #[test]
+    fn adaptive_probe_ladder_drops_the_announcement_when_it_backs_off() {
+        fn at_k2() -> AdaptiveProbeLadder {
+            let mut l = AdaptiveProbeLadder::new(100);
+            l.update(1_000, true, false);
+            l.update(61_000, true, false);
+            l.update(181_000, true, false);
+            assert_eq!(l.k(), 2);
+            assert!(l.should_send(181_000));
+            l
+        }
+        // Pinned: k=0 at once, a probe on every tick.
+        let mut pinned = at_k2();
+        pinned.update(181_100, true, true);
+        assert!(pinned.should_send(181_100));
+        assert_eq!((pinned.k(), pinned.announce_left), (0, 0));
+
+        let mut recovered = at_k2();
+        recovered.pin_after_recovery(181_100);
+        assert_eq!((recovered.k(), recovered.announce_left), (0, 0));
+
+        // A lower cap leaves no announcement to send at the spacing below the new level.
+        let mut capped = at_k2();
+        capped.update_with_max_k(181_100, true, false, 1);
+        assert_eq!((capped.k(), capped.announce_left), (1, 0));
+        assert!(!capped.should_send(181_100));
+        assert!(capped.should_send(181_200));
+
+        let mut gone = at_k2();
+        gone.update(181_100, false, false);
+        assert_eq!((gone.k(), gone.announce_left), (0, 0));
     }
 
     #[test]
