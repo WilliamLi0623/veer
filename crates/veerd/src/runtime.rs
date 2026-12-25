@@ -1929,25 +1929,27 @@ fn run_sbfd_worker(
             continue;
         }
         for s in &mut sessions {
-            if !s.plan.lock().unwrap_or_else(|e| e.into_inner()).ready {
+            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
+            // The plan lock is released before the state lock is taken.
+            let (ready, gate) = {
+                let pl = s.plan.lock().unwrap_or_else(|e| e.into_inner());
+                (pl.ready, sbfd_gate(&pl, slot_gens))
+            };
+            if !ready {
                 s.was_ready = false;
                 continue;
             }
-            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
-            let pri_seq = s
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pri
-                .last_seq;
-            if s.install_retry
-                .backing_off(&mut s.backoff_until_ns, slot_gens, pri_seq, now_u)
-            {
-                continue;
-            }
-            let gate = sbfd_gate(&s.plan.lock().unwrap_or_else(|e| e.into_inner()), slot_gens);
             let (eval_dl, due) = {
+                // One lock for the back-off and the evaluation: every reply wakes this loop.
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                if s.install_retry.backing_off(
+                    &mut s.backoff_until_ns,
+                    slot_gens,
+                    st.pri.last_seq,
+                    now_u,
+                ) {
+                    continue;
+                }
                 let evaluated = st.evaluate(
                     now_u,
                     pri_timeout_ns,
