@@ -645,7 +645,13 @@ fn evaluate_and_apply_live_transports(
             .map(|e| e.delay_ms)
             .unwrap_or(20.0);
         let mismatch = tx_tracker.mismatch_peers.contains(&adj.peer_id);
-        let plr_frozen = plr_held_peers.contains(&adj.peer_id);
+        // Without the peer's report the scores are placeholders: only a failover off a transport
+        // that is down may happen, as under a PLR hold. A selector kept across a restart starts
+        // with no hold-down, so nothing else would stop it from leaving a working transport.
+        let unreported = edge_tx_db
+            .feedback_for_outgoing(cfg.probe.node_id, adj.peer_id)
+            .is_none();
+        let plr_frozen = unreported || plr_held_peers.contains(&adj.peer_id);
         match sel.propose(
             mono_s,
             adj.transport_mode,
@@ -5525,8 +5531,9 @@ pub(crate) fn run_agent(
                                     pair.backup_from_base,
                                 );
                                 let deg = stable_bk.is_none();
+                                // A path being left is not one for slot 0 to watch.
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                    p.sm.active.clone(),
+                                    p.sm.active.clone().filter(|_| cur_valid),
                                     Some(pair.primary.clone()),
                                     stable_bk,
                                 );

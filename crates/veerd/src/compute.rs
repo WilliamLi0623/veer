@@ -1208,7 +1208,7 @@ fn follow_backup(
     solve(view.pruned(|k| failed_link(k) || transit.contains(&k.src) || transit.contains(&k.dst)))
         .or_else(|| solve(view.pruned(failed_link)))
         .or_else(|| solve(view.pruned(|_| false)))
-        .or_else(|| computed.filter(kept))
+        .or_else(|| computed.filter(|bk| kept(bk) && view.usable(&bk.hops).is_some()))
 }
 
 /// The traffic candidate and the paths the two S-BFD slots should probe.
@@ -1883,7 +1883,11 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         pair.backup_from_base,
                     );
                     let deg = stable_bk.is_none();
-                    let active_path = active_hops.as_deref().and_then(|h| graph.summarize_path(h));
+                    // A path being left is not one for slot 0 to watch.
+                    let active_path = active_hops
+                        .as_deref()
+                        .filter(|_| !failover_emergency)
+                        .and_then(|h| graph.summarize_path(h));
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
                         active_path,
                         Some(pair.primary.clone()),
