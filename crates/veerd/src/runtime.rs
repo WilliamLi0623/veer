@@ -5575,7 +5575,7 @@ pub(crate) fn run_agent(
                                 let deg = stable_bk.is_none();
                                 // A path being left is not one for slot 0 to watch.
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                    p.sm.active.clone().filter(|_| cur_valid),
+                                    p.sm.active.as_ref().filter(|_| cur_valid).cloned(),
                                     Some(pair.primary.clone()),
                                     stable_bk,
                                 );
@@ -6241,7 +6241,11 @@ pub(crate) fn run_agent(
                                 adj.transport_mode,
                                 ref_delay_ms,
                                 tx_tracker.mismatch_peers.contains(&adj.peer_id),
-                                sim_plr_held.contains(&adj.peer_id),
+                                // As in apply mode: nothing but a failover before the peer reports.
+                                edge_tx_db
+                                    .feedback_for_outgoing(cfg.probe.node_id, adj.peer_id)
+                                    .is_none()
+                                    || sim_plr_held.contains(&adj.peer_id),
                                 &cands,
                             );
                         }

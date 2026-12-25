@@ -917,7 +917,7 @@ pub(crate) fn align_color30_sbfd_slots(
             if active.hops != pri.hops && active.hops != bk.hops {
                 // Hysteresis can hold a path outside the fresh pair. Keep probing the actual
                 // traffic path and use the fresh backup as the failover target.
-                return (Some(active), Some(bk.clone()));
+                return (Some(active), bk_slot);
             }
         } else if bk_slot
             .as_ref()
