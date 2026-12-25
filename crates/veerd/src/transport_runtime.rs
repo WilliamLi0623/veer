@@ -458,10 +458,13 @@ impl TransportMeasurementTracker {
             if !adj.has_extra_transports() {
                 continue;
             }
+            // A down primary keeps its last offset, so the secondary deltas hold rather than
+            // track that frozen value.
             let ref_sn = incoming
                 .get(&(adj.peer_id, TransportId::PRIMARY))
+                .filter(|_| !down_tx_ifaces.contains(&(adj.peer_id, TransportId::PRIMARY)))
                 .and_then(|s| s.snapshot(now_ns))
-                .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
+                .filter(|sn| !sn.link_down && now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
             let cur_ref_id = self
                 .ref_splice
                 .get(&adj.peer_id)
@@ -639,6 +642,27 @@ impl EdgeTxChangeClass {
     pub(crate) const fn is_exempt(self) -> bool {
         !matches!(self, Self::None | Self::Delta)
     }
+}
+
+/// Peers with a transport that is down in `cur` and was not down in `prev`.
+pub(crate) fn newly_down_tx_peers(
+    prev: &[EdgeTransportEntry],
+    cur: &[EdgeTransportEntry],
+) -> Vec<NodeId> {
+    let was_down = |peer: NodeId, tx_id: u8| {
+        prev.iter()
+            .filter(|e| e.peer_id == peer)
+            .flat_map(|e| &e.transports)
+            .any(|m| m.tx_id == tx_id && (m.flags & EDGE_TX_FLAG_DOWN) != 0)
+    };
+    cur.iter()
+        .filter(|e| {
+            e.transports
+                .iter()
+                .any(|m| (m.flags & EDGE_TX_FLAG_DOWN) != 0 && !was_down(e.peer_id, m.tx_id))
+        })
+        .map(|e| e.peer_id)
+        .collect()
 }
 
 /// Capability-gated flood database for `MsgType 9 (EdgeTransport)` summaries.
@@ -1036,7 +1060,8 @@ pub(crate) enum TransportProposal {
 pub(crate) struct PeerTransportSelector {
     cfg: TransportSelectorConfig,
     pub(crate) committed: TransportId,
-    pending: Option<(TransportId, u32)>,
+    /// Target, confirm streak and the last second counted into it.
+    pending: Option<(TransportId, u32, u64)>,
     last_switch_s: Option<u64>,
     current_hold_s: u64,
     last_decay_s: u64,
@@ -1184,10 +1209,7 @@ impl PeerTransportSelector {
                 self.pending = None;
                 return TransportProposal::NoChange;
             }
-            let streak = match self.pending {
-                Some((pid, cnt)) if pid == to => cnt.saturating_add(1),
-                _ => 1,
-            };
+            let streak = self.confirm_streak(to, now_s);
             if streak >= self.cfg.confirm_ticks {
                 self.pending = None;
                 return TransportProposal::Switch {
@@ -1198,7 +1220,7 @@ impl PeerTransportSelector {
                     improvement_ms: 0.0,
                 };
             }
-            self.pending = Some((to, streak));
+            self.pending = Some((to, streak, now_s));
             return TransportProposal::NoChange;
         }
 
@@ -1232,10 +1254,7 @@ impl PeerTransportSelector {
             return TransportProposal::NoChange;
         }
 
-        let streak = match self.pending {
-            Some((pid, cnt)) if pid == best.id => cnt.saturating_add(1),
-            _ => 1,
-        };
+        let streak = self.confirm_streak(best.id, now_s);
         if streak >= self.cfg.confirm_ticks {
             self.pending = None;
             TransportProposal::Switch {
@@ -1250,8 +1269,16 @@ impl PeerTransportSelector {
                 improvement_ms: improvement,
             }
         } else {
-            self.pending = Some((best.id, streak));
+            self.pending = Some((best.id, streak, now_s));
             TransportProposal::NoChange
+        }
+    }
+
+    /// Confirm ticks count seconds: event-driven evaluations within one second add nothing.
+    fn confirm_streak(&self, to: TransportId, now_s: u64) -> u32 {
+        match self.pending {
+            Some((pid, cnt, last_s)) if pid == to => cnt.saturating_add(u32::from(last_s != now_s)),
+            _ => 1,
         }
     }
 
@@ -1871,6 +1898,154 @@ mod tests {
         );
         assert_eq!(step(&mut sel, 202, 0.30, 0.0), None);
         assert_eq!(step(&mut sel, 203, 0.30, 0.0), None, "hold-down");
+    }
+
+    fn cand(id: TransportId, delta_ms: f64, down: bool) -> TransportCandidateInput {
+        TransportCandidateInput {
+            id,
+            delta_ms_vs_ref: delta_ms,
+            jitter_ms: 0.0,
+            loss_short: 0.0,
+            bias_ms: 0.0,
+            local_down: down,
+            remote_down: false,
+            mtu_verified: true,
+        }
+    }
+
+    /// Event-driven evaluations may call `propose` many times within one second, so the confirm
+    /// streak counts seconds, not calls.
+    #[test]
+    fn selector_confirm_streak_advances_once_per_second() {
+        let (t1, t2) = (TransportId::PRIMARY, TransportId::new(2).unwrap());
+        for (mode, start) in [
+            (TransportMode::PerDirection, t1),
+            (TransportMode::Failover, t2),
+        ] {
+            let mut sel = PeerTransportSelector::new(mk_sel_cfg());
+            sel.committed = start;
+            let other = if start == t1 { t2 } else { t1 };
+            let cands = [
+                cand(t1, 0.0, false),
+                cand(t2, if start == t1 { -20.0 } else { 0.0 }, false),
+            ];
+            let step = |sel: &mut PeerTransportSelector, t| {
+                sel.propose(t, mode, 20.0, false, false, &cands)
+            };
+            for _ in 0..3 {
+                assert_eq!(step(&mut sel, 100), TransportProposal::NoChange);
+            }
+            for _ in 0..3 {
+                assert_eq!(step(&mut sel, 101), TransportProposal::NoChange);
+            }
+            assert!(matches!(
+                step(&mut sel, 102),
+                TransportProposal::Switch { to, .. } if to == other
+            ));
+        }
+    }
+
+    #[test]
+    fn selector_plr_hold_refuses_return_to_primary_but_not_failover() {
+        let (t1, t2) = (TransportId::PRIMARY, TransportId::new(2).unwrap());
+        let mut sel = PeerTransportSelector::new(mk_sel_cfg());
+        sel.committed = t2;
+        let healthy = [cand(t1, 0.0, false), cand(t2, 0.0, false)];
+        for t in 100..110 {
+            assert_eq!(
+                sel.propose(t, TransportMode::Failover, 20.0, false, true, &healthy),
+                TransportProposal::NoChange
+            );
+        }
+        let dead = [cand(t1, 0.0, false), cand(t2, 0.0, true)];
+        assert!(matches!(
+            sel.propose(110, TransportMode::Failover, 20.0, false, true, &dead),
+            TransportProposal::Switch { to, is_failover: true, .. } if to == t1
+        ));
+    }
+
+    /// A silent primary keeps reporting its last offset, so the secondary's delta must hold
+    /// rather than drift away against that frozen value.
+    #[test]
+    fn secondary_delta_holds_while_the_primary_is_down() {
+        let adj = mk_dual_adj();
+        let pid = adj.peer_id;
+        let t2 = TransportId::new(2).unwrap();
+        let at = 1_000_000_000_i64;
+        let ttl = 10_000_000_000_i64;
+        let stat = |offset: i64, rx: i64| {
+            let mut s = IncomingEdgeStats::new(0.5, 100);
+            s.record_probe(1, 1, rx - offset, rx, 1, 0, 0, 0);
+            s.tick_1s(rx);
+            s
+        };
+        let mut incoming = BTreeMap::from([
+            ((pid, TransportId::PRIMARY), stat(5_000_000, at)),
+            ((pid, t2), stat(15_000_000, at)),
+        ]);
+        let mut trk = TransportMeasurementTracker::default();
+        let empty = BTreeSet::new();
+        let delta = |trk: &mut TransportMeasurementTracker,
+                     incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+                     down: &BTreeSet<(NodeId, TransportId)>,
+                     now: i64| {
+            trk.update_and_build_snapshots(
+                std::slice::from_ref(&adj),
+                incoming,
+                &BTreeMap::new(),
+                down,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                1.0,
+                now,
+                ttl,
+            )
+            .into_iter()
+            .find(|s| s.transport_id == t2.get())
+            .and_then(|s| s.delta_ms_vs_ref)
+        };
+        assert_eq!(delta(&mut trk, &incoming, &empty, at + 1), Some(10.0));
+
+        // The primary goes silent and the reference splices to the secondary.
+        let now = at + 500_000_000;
+        assert!(incoming
+            .get_mut(&(pid, TransportId::PRIMARY))
+            .unwrap()
+            .check_silent_timeout(now, 350_000_000));
+        incoming.insert((pid, t2), stat(40_000_000, now));
+        trk.resolve_reference_snapshot(&adj, &incoming, &empty, now, ttl);
+        assert_eq!(delta(&mut trk, &incoming, &empty, now), Some(10.0));
+
+        // The same holds for a local interface down on the primary.
+        incoming.insert((pid, TransportId::PRIMARY), stat(5_000_000, now));
+        let if_down = BTreeSet::from([(pid, TransportId::PRIMARY)]);
+        assert_eq!(delta(&mut trk, &incoming, &if_down, now), Some(10.0));
+        assert_eq!(delta(&mut trk, &incoming, &empty, now), Some(35.0));
+    }
+
+    #[test]
+    fn newly_down_transports_name_their_peer_once() {
+        let entry = |peer: u16, flags: u16| EdgeTransportEntry {
+            peer_id: NodeId::new(peer).unwrap(),
+            active_tx_echo: 1,
+            transports: vec![EdgeTransportMetric {
+                tx_id: 2,
+                flags,
+                effective_mtu: 1400,
+                loss_short_ppm: 0,
+                loss_long_ppm: 0,
+                delta_ns_vs_ref: 0,
+                jitter_us: 0,
+            }],
+        };
+        let up = [entry(2, 0), entry(3, EDGE_TX_FLAG_DOWN)];
+        let down = [entry(2, EDGE_TX_FLAG_DOWN), entry(3, EDGE_TX_FLAG_DOWN)];
+        assert_eq!(
+            newly_down_tx_peers(&up, &down),
+            vec![NodeId::new(2).unwrap()]
+        );
+        assert!(newly_down_tx_peers(&down, &down).is_empty());
+        assert!(newly_down_tx_peers(&down, &up).is_empty());
     }
 
     #[test]

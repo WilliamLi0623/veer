@@ -8,8 +8,8 @@ use crate::flex_runtime::FlexAlgoRuntime;
 use crate::identity_rt::{decrement_frame_ttl_in_place, IdentityRuntime, RxDecodeOutcome};
 use crate::netns_io::{now_unix_ms, send_control_to_peer};
 use crate::relay::{
-    is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers_memo, RelayClass, RelayPolicy,
-    RelayView,
+    is_edge_lsa_urgent, is_edge_transport_urgent, reports_new_tx_down_for, select_relay_peers_memo,
+    structure_lsa_relay_class, RelayClass, RelayPolicy, RelayView,
 };
 use crate::shipper::EventShipperHandle;
 use crate::transport_runtime::{
@@ -24,8 +24,8 @@ use veer_common::{
     decrement_edge_attr_ttl_in_place, decrement_edge_transport_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
     decrement_punch_coord_ttl_in_place, encode_mtu_probe, ActiveWireEpoch, AdjConfig, AgentConfig,
-    EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, Packet, TeEvent, TransportId,
-    LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, Packet, StructureDb, StructureLsaPacket,
+    TeEvent, TransportId, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::TopologyGraph;
 use veer_dataplane::{BackendContext, NetnsRouteProgrammer};
@@ -82,10 +82,15 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) pending_reset_nodes: &'a mut Vec<NodeId>,
     pub(crate) fast_attack_triggered: &'a mut bool,
     pub(crate) urgent_delay_lsa_rx: &'a mut bool,
+    /// Set when a neighbor newly reports one of our outgoing transports to it as down.
+    pub(crate) peer_tx_down_rx: &'a mut bool,
+    /// Set when an urgent LSA committed a failover, so the caller asks for a fresh compute.
+    pub(crate) failover_committed: &'a mut bool,
     pub(crate) allow_writes: bool,
 }
 
 /// Shared relay dispatcher across all 6 flooded control-plane frame types (v0.5.0 PR 3).
+/// Returns the neighbors the frame was sent to.
 #[allow(clippy::too_many_arguments)]
 async fn relay_frame_to_peers(
     ctx: &mut RxFrameCtx<'_>,
@@ -96,7 +101,7 @@ async fn relay_frame_to_peers(
     class: RelayClass,
     fwd: &[u8],
     require_multi_tx_cap: bool,
-) {
+) -> Vec<NodeId> {
     let (decisions, memo_hit) = select_relay_peers_memo(
         ctx.relay_policy,
         ctx.relay_view,
@@ -110,6 +115,7 @@ async fn relay_frame_to_peers(
     if let Some(hit) = memo_hit {
         ctx.relay_counters.record_memo(hit);
     }
+    let mut sent = Vec::new();
     for &(idx, decision) in decisions.iter() {
         let adj = &ctx.cfg.probe.adjacencies[usize::from(idx)];
         if require_multi_tx_cap && !peer_supports_multi_transport(ctx.lsa_db, adj.peer_id) {
@@ -130,7 +136,37 @@ async fn relay_frame_to_peers(
                 ctx.ctrl_counters,
             )
             .await;
+            sent.push(adj.peer_id);
         }
+    }
+    sent
+}
+
+/// Expects a `StructureAck` from exactly the neighbors a relayed `StructureLsa` went to, so a
+/// pruned neighbor is never sent a retransmit.
+fn track_relayed_structure(
+    db: &mut StructureDb,
+    sent: &[NodeId],
+    sp: &StructureLsaPacket,
+    wire: &[u8],
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    now_raw_ns: i64,
+) {
+    let wire: Arc<[u8]> = Arc::from(wire);
+    for &peer in sent {
+        let rtt_ms = incoming
+            .get(&(peer, TransportId::PRIMARY))
+            .and_then(|s| s.indep_rtt_ms())
+            .unwrap_or(50.0);
+        db.track_pending_ack(
+            peer,
+            sp.origin,
+            sp.boot_epoch,
+            sp.seq,
+            Arc::clone(&wire),
+            rtt_ms,
+            now_raw_ns,
+        );
     }
 }
 
@@ -192,6 +228,14 @@ pub(crate) async fn handle_rx_frame(
                     .await;
                 }
             }
+            // Judged against the stored copy, which `accept` replaces.
+            let class = structure_lsa_relay_class(
+                ctx.identity_rt
+                    .structure_db
+                    .get(sp.origin)
+                    .map(|s| &s.packet),
+                &sp,
+            );
             if sp.origin != ctx.cfg.probe.node_id
                 && ctx
                     .identity_rt
@@ -212,36 +256,25 @@ pub(crate) async fn handle_rx_frame(
                 }
                 let mut fwd = data;
                 if veer_common::decrement_v3_ttl_in_place(&mut fwd).is_some() {
-                    relay_frame_to_peers(
+                    let sent = relay_frame_to_peers(
                         ctx,
                         ControlFrameKind::EdgeLsa,
                         sp.origin,
                         from_peer,
                         sp.boot_epoch,
-                        RelayClass::Urgent,
+                        class,
                         &fwd,
                         false,
                     )
                     .await;
-                    let fwd_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(fwd.as_slice());
-                    for adj in &ctx.cfg.probe.adjacencies {
-                        if adj.peer_id != from_peer && adj.peer_id != sp.origin {
-                            let rtt_ms = ctx
-                                .incoming
-                                .get(&(adj.peer_id, TransportId::PRIMARY))
-                                .and_then(|s| s.indep_rtt_ms())
-                                .unwrap_or(50.0);
-                            ctx.identity_rt.structure_db.track_pending_ack(
-                                adj.peer_id,
-                                sp.origin,
-                                sp.boot_epoch,
-                                sp.seq,
-                                std::sync::Arc::clone(&fwd_arc),
-                                rtt_ms,
-                                rx_ns,
-                            );
-                        }
-                    }
+                    track_relayed_structure(
+                        &mut ctx.identity_rt.structure_db,
+                        &sent,
+                        &sp,
+                        &fwd,
+                        ctx.incoming,
+                        rx_ns,
+                    );
                 }
             }
             return;
@@ -862,7 +895,7 @@ pub(crate) async fn handle_rx_frame(
                                 lsa.origin,
                                 plans.len()
                             );
-                            let _ = apply_failovers_batch_2pc(
+                            let committed = apply_failovers_batch_2pc(
                                 ctx.programmer,
                                 ctx.backend_ctx,
                                 ctx.cfg,
@@ -876,6 +909,7 @@ pub(crate) async fn handle_rx_frame(
                                 ctx.apply_errors,
                                 ctx.events_gen,
                             );
+                            *ctx.failover_committed |= !committed.is_empty();
                         }
                     }
                 }
@@ -1135,10 +1169,13 @@ pub(crate) async fn handle_rx_frame(
                 return;
             }
             let urgent_et = is_edge_transport_urgent(&et, ctx.edge_tx_db);
+            let mine_down = ctx.adj_map.contains_key(&et.origin)
+                && reports_new_tx_down_for(&et, ctx.cfg.probe.node_id, ctx.edge_tx_db);
             match ctx.edge_tx_db.accept_detailed(&et, rx_ns) {
                 veer_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Accepted);
+                    *ctx.peer_tx_down_rx |= mine_down;
                 }
                 veer_common::FloodAcceptOutcome::CapacityRejected => {
                     ctx.ctrl_counters
@@ -1174,5 +1211,30 @@ pub(crate) async fn handle_rx_frame(
                 .await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structure_acks_are_tracked_only_for_the_peers_sent_to() {
+        let node = |id| NodeId::new(id).unwrap();
+        let sp = StructureLsaPacket {
+            origin: node(2),
+            ttl: 4,
+            boot_epoch: 100,
+            seq: 1,
+            caps16: 0,
+            attr_gen16: 0,
+            refresh_hint_30s: 10,
+            entries: Vec::new(),
+        };
+        let mut db = StructureDb::new(900, 16);
+        track_relayed_structure(&mut db, &[node(4)], &sp, &[1, 2, 3], &BTreeMap::new(), 0);
+        let due = db.poll_retransmits(1_000_000_000, |_| 50.0);
+        let peers: Vec<NodeId> = due.iter().map(|(peer, _)| *peer).collect();
+        assert_eq!(peers, vec![node(4)]);
     }
 }
