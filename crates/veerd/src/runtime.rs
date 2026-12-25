@@ -351,11 +351,11 @@ fn sbfd_install_failed(
     now_ns: u64,
     pri_timeout_ns: u64,
 ) -> (u64, bool) {
-    state
+    let after_seq = state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .note_install_failed();
-    let (backoff_ns, warn) = retry.failed(slot_gens, now_ns, pri_timeout_ns);
+    let (backoff_ns, warn) = retry.failed(slot_gens, after_seq, now_ns, pri_timeout_ns);
     (now_ns.saturating_add(backoff_ns), warn)
 }
 
@@ -1466,10 +1466,15 @@ fn run_sbfd_worker(
                 continue;
             }
             let slot_gens = (s.last_pri_gen, s.last_bk_gen);
-            if s.install_retry.rebound(slot_gens) {
-                s.backoff_until_ns = 0;
-            }
-            if now_u < s.backoff_until_ns {
+            let pri_seq = s
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pri
+                .last_seq;
+            if s.install_retry
+                .backing_off(&mut s.backoff_until_ns, slot_gens, pri_seq, now_u)
+            {
                 continue;
             }
             let gate = sbfd_gate(&s.plan.lock().unwrap_or_else(|e| e.into_inner()), slot_gens);
@@ -1488,10 +1493,8 @@ fn run_sbfd_worker(
                 if fi_no_latch {
                     s.last_eval_deadline_ns = 0;
                 }
-                // A failed verdict given up without an install ends its run of failures.
-                if evaluated.1.is_none() && !st.failed_verdict_pending() {
-                    s.install_retry.lapsed();
-                }
+                s.install_retry
+                    .lapse_if_given_up(&st, evaluated.1.is_some());
                 evaluated
             };
             if let Some((is_late_arm, never_armed)) = due {
