@@ -876,7 +876,7 @@ async fn handle_fast_delay_triggers(
     base_lsa_caps: u8,
     lsa_caps: u8,
     my_auth_key: &[u8; 32],
-    identity_rt: &IdentityRuntime,
+    identity_rt: &mut IdentityRuntime,
     adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
     policies: &[PolicyRuntime],
     shadow_planner: &ShadowPlanner,
@@ -967,6 +967,9 @@ async fn handle_fast_delay_triggers(
                             .await;
                         }
                     }
+                }
+                if identity_rt.active_epoch() == veer_common::ActiveWireEpoch::V3 {
+                    identity_rt.record_exempt_metric_anchor(&fe, now_fu / 1_000_000_000);
                 }
             }
             Err(_) => *lsa_encode_errors += 1,
@@ -1622,6 +1625,7 @@ pub(crate) fn run_agent(
     // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
     // the complete LPM prefix set has been committed. A missing map leaves the daemon running in
     // a loud degraded state so a boot-time eBPF ordering issue does not create a systemd crash loop.
+    let mut sid_filter_sync_degraded = false;
     if !rollback_mode && cfg.ebpf_pin_dir.is_some() {
         if allow_writes {
             match sync_configured_sid_prefixes(&cfg) {
@@ -1629,6 +1633,7 @@ pub(crate) fn run_agent(
                     eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)")
                 }
                 Err(e) => {
+                    sid_filter_sync_degraded = true;
                     eprintln!("ERROR eBPF SRv6 tenant filter unavailable (daemon degraded): {e}")
                 }
             }
@@ -1783,12 +1788,8 @@ pub(crate) fn run_agent(
     async_nl_stats.trigger();
 
     // Protect SID blocks from skb->mark hijacking + blackhole guard (Apply mode only).
-    let usid_block: Ipv6Addr = format!("{}::", cfg.usid_prefix)
-        .parse()
-        .map_err(|e| format!("{e}"))?;
-    let full_block: Ipv6Addr = format!("{}::", cfg.full_prefix)
-        .parse()
-        .map_err(|e| format!("{e}"))?;
+    let usid_block = veer_dataplane::format_v6_block_32(&cfg.usid_prefix)?.0;
+    let full_block = veer_dataplane::format_v6_block_32(&cfg.full_prefix)?.0;
     let mut locator_repair_errors = 0u64;
     if allow_writes {
         programmer.ensure_v6_main_rule(100, usid_block, 32)?;
@@ -2460,7 +2461,6 @@ pub(crate) fn run_agent(
             .ebpf_pin_dir
             .as_ref()
             .map(|dir| veer_ebpf::EbpfReader::new(dir.clone(), cfg.end_bpf_pin_path.clone()));
-        let mut sid_filter_sync_degraded = false;
         let mut ebpf_oif_slots_assigned: u64 = 0;
         let sync_oif_slots = |programmer: &mut NetnsRouteProgrammer,
                               cfg: &AgentConfig,
@@ -3240,7 +3240,7 @@ pub(crate) fn run_agent(
                         &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
-                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
+                        &my_auth_key, &mut identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -3932,7 +3932,7 @@ pub(crate) fn run_agent(
                         &down_tx_ifaces, &last_iface_rx_mbps,
                         &last_local_out_util, &lsa_db, &edge_tx_db,
                         flex_rt.local_attr_gen16(&cfg), lsa_ttl_cfg, boot_epoch, base_lsa_caps, lsa_caps,
-                        &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
+                        &my_auth_key, &mut identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
                         &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
@@ -4758,6 +4758,9 @@ pub(crate) fn run_agent(
                                         for adj in &cfg.probe.adjacencies {
                                             send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                                         }
+                                    }
+                                    if !in_v2_epoch && effective_lsa_class.is_exempt() {
+                                        identity_rt.record_exempt_metric_anchor(&local_entries, now_ms / 1000);
                                     }
                                 }
                                 Err(_) => lsa_encode_errors += 1,
@@ -6124,6 +6127,23 @@ pub(crate) fn run_agent(
                                     });
                                 }
                                 Err(_) => {
+                                    let sid_map_reloaded = reader.take_sid_map_reloaded();
+                                    if (sid_map_reloaded || sid_filter_sync_degraded) && allow_writes {
+                                        match sync_configured_sid_prefixes(&cfg) {
+                                            Ok(count) => {
+                                                sid_filter_sync_degraded = false;
+                                                eprintln!(
+                                                    "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
+                                                );
+                                            }
+                                            Err(e) => {
+                                                sid_filter_sync_degraded = true;
+                                                eprintln!(
+                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                );
+                                            }
+                                        }
+                                    }
                                     ebpf_read_errors += 1;
                                     // Gate W3 P2-6: Clear stale eBPF rates so netlink TX fallback engages immediately.
                                     ebpf_oif_tx_mbps.clear();
@@ -6472,6 +6492,7 @@ pub(crate) fn run_agent(
                         apply_errors,
                         rx_drops: rx_drops.load(Ordering::Relaxed),
                         ebpf_read_errors,
+                        ebpf_sid_filter_degraded: sid_filter_sync_degraded,
                         locator_repair_errors,
                         event_ship_ok: shipper.counters.ok.load(Ordering::Relaxed),
                         event_ship_errors: shipper.counters.errors.load(Ordering::Relaxed),

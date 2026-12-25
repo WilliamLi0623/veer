@@ -582,6 +582,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "veer-common",
 ]
 
 [[package]]

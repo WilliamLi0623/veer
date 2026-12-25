@@ -264,8 +264,9 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     __be16 dst_port = 0;
 
     __u32 feat = get_feature_flags();
-    __u16 is_frag = bpf_ntohs(ip->frag_off) & 0x3fff;
-    if (is_frag == 0) {
+    __u16 frag_off = bpf_ntohs(ip->frag_off);
+    __u16 frag_offset = frag_off & 0x1fffu;
+    if (frag_offset == 0) {
         if (proto == IPPROTO_TCP && (feat & 0x3u)) {
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct tcphdr)) <= data_end) {
                 struct tcphdr *th = (struct tcphdr *)((__u8 *)ip + 20);
@@ -293,7 +294,7 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     }
 
     /* 1) Flow rules (short-circuited when feature bits are clear). */
-    if (is_frag == 0 && dst_port != 0 && (feat & 0x3u)) {
+    if (frag_offset == 0 && dst_port != 0 && (feat & 0x3u)) {
         struct flow_key fk = {
             .dst_ip = dst_ip,
             .dst_port = dst_port,
@@ -335,10 +336,40 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
 }
 
 static __always_inline int is_icmpv6_ndp(void *data, void *data_end, __u32 l4_off) {
-    __u8 *icmp_type = data + l4_off;
-    if ((void *)(icmp_type + 1) > data_end)
+    __u8 *icmp = data + l4_off;
+    if ((void *)(icmp + 2) > data_end)
         return 0;
-    return (*icmp_type >= 133 && *icmp_type <= 136);
+    return (icmp[0] >= 133 && icmp[0] <= 136 && icmp[1] == 0);
+}
+
+static __always_inline int is_ndp_destination(const struct ipv6hdr *ip6) {
+    __u16 first = bpf_ntohs(ip6->daddr.in6_u.u6_addr16[0]);
+    return ((first & 0xffc0u) == 0xfe80u) || ip6->daddr.in6_u.u6_addr8[0] == 0xff;
+}
+
+/* Walk a bounded IPv6 extension-header chain and fail closed on malformed headers. */
+static __always_inline int has_ipv6_routing_header(struct __sk_buff *skb, const struct ipv6hdr *ip6) {
+    __u8 next = ip6->nexthdr;
+    __u32 off = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+#pragma unroll
+    for (int i = 0; i < 6; i++) {
+        if (next == IPPROTO_ROUTING)
+            return 1;
+        if (next != IPPROTO_HOPOPTS && next != IPPROTO_DSTOPTS && next != IPPROTO_FRAGMENT &&
+            next != IPPROTO_AH)
+            return 0;
+        __u8 hdr[8] = {};
+        if (off + sizeof(hdr) > skb->len || bpf_skb_load_bytes(skb, off, hdr, sizeof(hdr)) != 0)
+            return 1;
+        __u8 current = next;
+        next = hdr[0];
+        __u32 len = current == IPPROTO_FRAGMENT ? 8 :
+            (current == IPPROTO_AH ? ((__u32)hdr[1] + 2) * 4 : ((__u32)hdr[1] + 1) * 8);
+        if (len < 8 || off + len > skb->len)
+            return 1;
+        off += len;
+    }
+    return 1;
 }
 
 SEC("tc")
@@ -363,16 +394,16 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
         struct ipv6hdr *ip6 = data + sizeof(*eth);
         if ((void *)(ip6 + 1) > data_end)
             return TC_ACT_OK;
-        /* Tenant SRv6 injection protection: check the SID destination before the narrow NDP
-         * exemption. NDP is accepted only with the kernel-required hop limit 255 and never when
-         * the destination itself is an internal SID block. */
-        if (ip6->nexthdr == IPPROTO_ROUTING || is_tenant_sid_block(ip6)) {
-            bump_security_drop(skb->len);
-            return TC_ACT_SHOT;
-        }
-        if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 &&
+        /* NDP is accepted only for link-local or multicast destinations, with the kernel-required
+         * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
+         * fail-closed. */
+        if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 && is_ndp_destination(ip6) &&
             is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
             return TC_ACT_OK;
+        }
+        if (has_ipv6_routing_header(skb, ip6) || is_tenant_sid_block(ip6)) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
         }
         __u32 tc_byte = ((__u32)ip6->priority << 4) | ((__u32)ip6->flow_lbl[0] >> 4);
         __u32 dscp = (tc_byte >> 2) & 0x3f;

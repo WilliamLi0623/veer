@@ -116,7 +116,7 @@ veerctl ebpf stats --prom
 ## 8. 常見故障排查
 
 - **修改組態後 S-BFD `primary_up=0`**：確認 `fast_probe_src`（傳送端 overlay IP）與 `fast_probe_reflector_ip`（對端 `fast_probe_dst`）皆已設於 `vrf-c10` 內，且回程原則規則符合 `from <reflector_ip> to <src_ip>`。
-- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 回報 BPF ABI 不符**：`.bpf.o` 與使用者空間執行檔版本不一致，請使用相符的 `.bpf.o` 重新執行 `attach-ebpf.sh`。
+- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 回報 BPF ABI 不符**：`.bpf.o` 與使用者空間執行檔版本不一致，請使用相符的 `.bpf.o` 重新執行 `attach-ebpf.sh`。`te_ebpf_sid_filter_degraded` 顯示 Apply 模式的 SID 過濾器是否仍需同步。
 - **用戶端 netns 內 `DF=1` TCP 停滯**：確認用戶端預設路由 MTU 已限制為 SRv6-uSID-over-WG 內層 MTU（`1380`）。
 - **啟用有界寫入 API 後拒絕啟動**：當 `agent_write_enabled = true` 時，確認 `metrics_bind` 為迴環位址且 `api_write_token` 長度至少 `32` 位元組。
 - **已知問題：Color 30 流量仍可能停留在已失效路徑上**：從未回覆過 S-BFD 的路徑（安裝時就已失效）現在會在約 4 s 後切換（事件 `sbfd_never_armed_failover`），但前提是備援探測在線且能經對端的一般路由收到回覆。若這條回程路由同樣中斷，則不會切換：兩端啟動時直接落到一條雙向都失效的路徑上；或對端回程路由持續中斷（例如 `v0.7.0` 對端）。在切換期間重新啟動時，`veerd` 會保留核心中的原路由，直到新的主路徑回覆或被判定失效；前提是該路由正是新的備援路徑，且對端在保持期內回覆（預設計時器下 6 s，最晚為啟動後 14 s）。否則僅一端重新啟動時流量會回到故障路徑約 4 s，兩端同時重新啟動時可能一直停留在故障路徑上。`v0.7.0` 對任何從未回覆的路徑都不會切換。當同一策略同時出現 `te_sbfd_primary_up == 0`、`te_sbfd_backup_up == 1` 與 `te_policy_using_backup == 0` 超過 30 s 時告警，並確認目前生效的跳點（`GET /v1/paths`；遲滯保持第三條健康路徑時也會符合）。緩解措施：在任一端將故障的 underlay 鏈路設為 down（`ip -n <netns> link set dev <iface> down`），直到故障修復。當 `te_sbfd_primary_failed == 1` 時，請在重新啟動或升級 `veerd` 之前執行；僅重新啟動無法解決問題。在長距離或抖動大的鏈路上，調高 `fast_probe_timeout_ms` 可減少進入該狀態的次數。

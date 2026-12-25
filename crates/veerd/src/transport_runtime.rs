@@ -1254,7 +1254,7 @@ impl PeerTransportSelector {
             TransportProposal::Switch {
                 from: self.committed,
                 to: best.id,
-                reason: if loss_failover_target.is_some() {
+                reason: if loss_failover_target.is_some_and(|target| target.id == best.id) {
                     "transport_degraded_optimize"
                 } else {
                     "transport_optimize"

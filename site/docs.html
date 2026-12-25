@@ -589,7 +589,7 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
 # Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
+veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f [--flex-prefixes fd7e:7e80]
 
 # Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting veerd
 veerctl ebpf dscp-set --dscp 46 --color 10
@@ -715,7 +715,7 @@ ip -n srv6-lab rule show protocol 199 | wc -l</code></pre><button type="button" 
       <h3 data-i18n="rb.faq.title">Common failure modes</h3>
       <ul class="ruled">
         <li data-i18n="rb.faq.1"><b>S-BFD <code>primary_up = 0</code> after config change.</b> Verify both <code>fast_probe_src</code> and the peer's <code>fast_probe_reflector_ip</code> (<code>fast_probe_dst</code>) are assigned inside <code>vrf-c10</code>, with return policy rules matching <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>.</li>
-        <li data-i18n="rb.faq.2"><b>BPF ABI mismatch or <code>te_ebpf_read_errors_total</code> rising.</b> The pinned <code>.bpf.o</code> object and userspace binary drifted. Re-run <code>attach-ebpf.sh</code> with the matching object files.</li>
+        <li data-i18n="rb.faq.2"><b>BPF ABI mismatch or <code>te_ebpf_read_errors_total</code> rising.</b> The pinned <code>.bpf.o</code> object and userspace binary drifted. Re-run <code>attach-ebpf.sh</code> with the matching object files. <code>te_ebpf_sid_filter_degraded</code> reports whether the Apply-mode SID filter still needs synchronization.</li>
         <li data-i18n="rb.faq.3"><b><code>DF=1</code> TCP stalls from a client namespace.</b> Cap the client default route MTU to the inner SRv6-uSID-over-WireGuard MTU (<code>1380</code>).</li>
         <li data-i18n="rb.faq.4"><b>Bounded-write agent refuses startup.</b> When <code>agent_write_enabled = true</code>, <code>metrics_bind</code> must be a loopback address and <code>api_write_token</code> must be at least 32 bytes.</li>
         <li data-i18n="rb.faq.5"><b><code>oif_stats</code> label flaps on hosts with many interfaces.</b> <code>oif_slot_ifindex</code> hashes slots by <code>ifindex mod 32</code>, so two active interfaces sharing the same remainder share a label slot.</li>
