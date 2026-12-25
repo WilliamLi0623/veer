@@ -927,7 +927,7 @@ impl IdentityRuntime {
                         if prev.flags != m.flags {
                             flag_changed = true;
                         } else if !delta_changed
-                            && (prev.exceeds_metric_significance(m.baseline_offset_ns, dt)
+                            && (prev.exceeds_metric_significance(&m, dt)
                                 || (m.loss_short_ppm as i64 - prev.loss_short_ppm as i64).abs()
                                     >= veer_common::limits::LOSS_SHORT_DELTA_PPM as i64
                                 || (m.loss_long_ppm as i64 - prev.loss_long_ppm as i64).abs()
@@ -2440,11 +2440,13 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             90_000_000_000,
             vec![dec.entries[0].baseline_slope_ns_per_s],
         );
-        let (_, _, ext_base) = rx_db
+        let (_, _, ext) = rx_db
             .all_entries_extrapolated(25_000_000_000)
             .next()
             .unwrap();
-        assert_eq!(ext_base, 10_300_000);
+        assert_eq!(ext.baseline_offset_ns, 10_300_000);
+        assert_eq!(ext.raw_offset_ns, 10_300_000);
+        assert_eq!(ext.p95_offset_ns, 10_300_000);
     }
 
     /// Verifies that in `V3`, p2p probes toward peers marked `legacy-v2` (and peers currently

@@ -25,6 +25,15 @@ pub struct StoredLsa {
     pub from_metric_lsa: bool,
 }
 
+/// Metric offsets extrapolated from one received `MetricLsa` using its advertised baseline
+/// drift slope. The wire entry remains borrowed so the normal LSA database stays allocation-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtrapolatedMetricOffsets {
+    pub raw_offset_ns: i64,
+    pub baseline_offset_ns: i64,
+    pub p95_offset_ns: i64,
+}
+
 /// Strictly ordered `(boot_epoch, lsa_seq)` fragmented LSA database (Mythos Stage 1 C3/M5 + Stage 6 P2-3).
 /// Supports multi-fragment LSAs (> 16 adjacencies per node) while remaining backward-compatible with
 /// single-packet `frag_cnt == 0 | 1` v2 LSAs. Never accepts a lower `boot_epoch`.
@@ -351,24 +360,37 @@ impl LsaDb {
             .flat_map(|s| s.packet.entries.iter().map(move |e| (s.packet.origin, e)))
     }
 
-    /// Iterates live `(origin, entry, extrapolated_baseline_ns)` applying A2 linear drift
-    /// extrapolation `baseline + slope * dt_s` (clamped `0..=600 s`) for `MetricLsa` fragments (`P1-4`).
+    /// Iterates live `(origin, entry, extrapolated_offsets)` applying A2 linear drift
+    /// extrapolation to raw, baseline and p95 offsets (clamped `0..=600 s`) for `MetricLsa`
+    /// fragments (`P1-4`).
     pub fn all_entries_extrapolated(
         &self,
         now_raw_ns: i64,
-    ) -> impl Iterator<Item = (NodeId, &veer_common::EdgeLsaEntry, i64)> {
+    ) -> impl Iterator<
+        Item = (
+            NodeId,
+            &veer_common::EdgeLsaEntry,
+            ExtrapolatedMetricOffsets,
+        ),
+    > {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
-            let clamped_dt = dt_s.clamp(0, 600) as i128;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0) as i128;
-                let base = if slope == 0 || clamped_dt == 0 {
-                    e.baseline_offset_ns
-                } else {
-                    ((e.baseline_offset_ns as i128) + slope * clamped_dt)
+                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0);
+                let dt = dt_s.clamp(0, 600) as i128;
+                let extrapolate = |offset_ns: i64| {
+                    ((offset_ns as i128) + (slope as i128) * dt)
                         .clamp(i64::MIN as i128, i64::MAX as i128) as i64
                 };
-                (s.packet.origin, e, base)
+                (
+                    s.packet.origin,
+                    e,
+                    ExtrapolatedMetricOffsets {
+                        raw_offset_ns: extrapolate(e.raw_offset_ns),
+                        baseline_offset_ns: extrapolate(e.baseline_offset_ns),
+                        p95_offset_ns: extrapolate(e.p95_offset_ns),
+                    },
+                )
             })
         })
     }
