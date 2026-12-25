@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.p.port": "In-band UDP probe port and bind address inside <code>netns</code>.",
   "cfg.p.metrics": "Out-of-band HTTP API and Prometheus bind address (use loopback if write API is enabled).",
   "cfg.p.psk": "64-hex-char shared secret used to derive per-node BLAKE3 probe/LSA keys.",
-  "cfg.p.int": "Directed probe interval (ms) and binary-search MTU probe interval (s).",
+  "cfg.p.int": "Directed probe interval (ms) and binary-search MTU probe interval (s). In <code>veer/v3</code>, quiet links step down to slower probing (at most 800&nbsp;ms between probes). In versions after <code>v0.8.0</code> the first 3 probes that announce a slower step are still sent at the previous spacing, so a single probe lost at a step no longer marks a healthy link down.",
   "cfg.p.dscp": "Control-plane UDP DSCP (<code>0–63</code>, default <code>48</code> = CS6 + Linux <code>SO_PRIORITY=6</code>; <code>0</code> disables) so probes queue ahead of bulk flows on saturated uplinks.",
   "cfg.p.lsa": "Neighbor LSA flood interval and expiration TTL (s).",
   "cfg.p.scale": "Optional mesh sizing hint (<code>2–256</code>) for derived flood DB caps (<code>veerd</code> keeps link state for at most 256 remote origins; values up to <code>1024</code> still load with <code>[identity] mode != \"off\"</code> and <code>wire_epoch = \"auto\"</code>, but are deprecated and add no LSA capacity), and monotonic silence window (s, <code>0</code> disables) before dead replay entries evict.",
