@@ -15,6 +15,8 @@ const OBS_HEARTBEAT_S: u64 = 15;
 const OBS_MAX_HANDSHAKE_AGE_S: u32 = 180;
 const FRESH_HANDSHAKE_GUARD_S: u32 = 30;
 const RX_STALL_MIN_S: u64 = 3;
+/// Four of the slowest probe interval the config allows (5 s).
+const RX_STALL_MAX_S: u64 = 20;
 const PUNCH_RATE_WINDOW_S: u64 = 600;
 const PUNCH_RATE_MAX: u32 = 4;
 const PUNCH_BACKOFF_STEPS_S: [u64; 3] = [30, 60, 300];
@@ -114,13 +116,36 @@ fn ip_matches_underlay(ip: IpAddr, family: UnderlayFamily) -> bool {
     }
 }
 
-/// How long a tunnel's receive counter must stand still before it counts as not receiving. Four of
-/// our own probe intervals, because reflected probes are what keep the counter moving.
+/// The shortest time a tunnel's receive counter must stand still before it counts as not
+/// receiving: four of our own probe intervals. Probes are not reflected, so what keeps the counter
+/// moving is mostly the peer's own traffic; `RxProgress` stretches the window to its cadence.
 fn rx_stall_window_s(probe_interval_ms: u64) -> u64 {
     probe_interval_ms
         .saturating_mul(4)
         .div_ceil(1000)
         .max(RX_STALL_MIN_S)
+}
+
+/// What one tunnel's `rx_bytes` has done so far.
+#[derive(Debug, Clone, Copy)]
+struct RxProgress {
+    rx_bytes: u64,
+    /// The second `rx_bytes` was first seen at this value.
+    since_s: u64,
+    /// Seconds between the latest advances. A peer probing slower than we do shows up here.
+    gaps_s: [u64; 4],
+}
+
+impl RxProgress {
+    fn window_s(&self, min_s: u64) -> u64 {
+        let gap_s = self.gaps_s.into_iter().max().unwrap_or(0);
+        // A one-second gap is just the tick spacing and says nothing about the peer.
+        if gap_s <= 1 {
+            min_s
+        } else {
+            min_s.max(gap_s.saturating_mul(4).min(RX_STALL_MAX_S))
+        }
+    }
 }
 
 pub(crate) struct WgNatRuntime {
@@ -138,8 +163,7 @@ pub(crate) struct WgNatRuntime {
     punch_backoff_idx: BTreeMap<(NodeId, String), usize>,
     last_consensus_ep: BTreeMap<(NodeId, String), SocketAddr>,
     punch_window_counts: BTreeMap<(NodeId, String), (u64, u32)>,
-    /// Last `rx_bytes` per tunnel and the second it was first seen at that value.
-    rx_progress: BTreeMap<(NodeId, String), (u64, u64)>,
+    rx_progress: BTreeMap<(NodeId, String), RxProgress>,
     saved_originals: BTreeMap<String, SocketAddr>,
     state_load_error: Option<String>,
     pub(crate) punch_attempts: u64,
@@ -332,25 +356,38 @@ impl WgNatRuntime {
         }
     }
 
-    /// Records this tick's receive counter and reports whether it has stood still for `window_s`.
-    /// A first sample, or a counter that moved either way (a recreated device restarts at zero),
-    /// starts a new window.
+    /// Records this tick's receive counter and reports whether it has stood still for the window,
+    /// which is at least `min_window_s`. A first sample, or a counter that moved either way (a
+    /// recreated device restarts at zero), starts a new window.
     fn rx_stalled(
         &mut self,
         key: &(NodeId, String),
         rx_bytes: u64,
         mono_s: u64,
-        window_s: u64,
+        min_window_s: u64,
     ) -> bool {
-        match self.rx_progress.get(key) {
-            Some(&(prev, since_s)) if prev == rx_bytes => {
-                mono_s.saturating_sub(since_s) >= window_s
-            }
-            _ => {
-                self.rx_progress.insert(key.clone(), (rx_bytes, mono_s));
-                false
-            }
+        let fresh = RxProgress {
+            rx_bytes,
+            since_s: mono_s,
+            gaps_s: [0; 4],
+        };
+        let Some(seen) = self.rx_progress.get_mut(key) else {
+            self.rx_progress.insert(key.clone(), fresh);
+            return false;
+        };
+        let still_s = mono_s.saturating_sub(seen.since_s);
+        if rx_bytes == seen.rx_bytes {
+            return still_s >= seen.window_s(min_window_s);
         }
+        if rx_bytes > seen.rx_bytes {
+            seen.gaps_s.rotate_left(1);
+            seen.gaps_s[3] = still_s;
+            seen.rx_bytes = rx_bytes;
+            seen.since_s = mono_s;
+        } else {
+            *seen = fresh;
+        }
+        false
     }
 
     fn check_and_record_punch_rate(&mut self, peer: NodeId, iface: &str, mono_s: u64) -> bool {
@@ -1452,6 +1489,26 @@ mod tests {
             assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
         }
         assert_eq!(out.tick(103).0, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_slow_probing_peer_is_not_taken_for_a_stall() {
+        let (cfg, pk, path) = write_ready_cfg("rxslowpeer");
+        let mut out = Outbound::new(&cfg, pk);
+        assert_eq!(out.tick(10), (0, 0));
+        out.dev.rx_bytes += 148;
+        assert_eq!(out.tick(11), (0, 0));
+        // The peer sends every 5 s.
+        out.dev.rx_bytes += 148;
+        assert_eq!(out.tick(13), (0, 0));
+        out.dev.rx_bytes += 148;
+        assert_eq!(out.tick(18), (0, 0));
+        for mono_s in 19..38 {
+            assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
+        }
+        // Four of its intervals without anything is a stall.
+        assert_eq!(out.tick(38).0, 1);
         let _ = std::fs::remove_file(&path);
     }
 
