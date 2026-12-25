@@ -89,7 +89,7 @@ pub enum TransportMode {
     /// Legacy v0.3 behavior: always use transport 1 (primary) for forwarding.
     #[default]
     PrimaryOnly,
-    /// Switch off primary only when the active transport fails or degrades severely.
+    /// Switch off primary when it fails, at once, or loses packets heavily, behind damping.
     Failover,
     /// Independently select the best transport per direction using clock-free OWD deltas.
     PerDirection,

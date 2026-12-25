@@ -1330,6 +1330,9 @@ impl PeerTransportSelector {
 
 /// Builds `TransportCandidateInput`s for outbound peer `adj` using receiver `EdgeTransportDb`
 /// feedback combined with local interface/silent/MTU state.
+/// How long another transport must have delivered probes before one never heard counts as down.
+const UNHEARD_AFTER_MS: u64 = 2_000;
+
 pub(crate) fn build_outbound_candidates(
     my_id: NodeId,
     adj: &AdjConfig,
@@ -1339,11 +1342,23 @@ pub(crate) fn build_outbound_candidates(
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
 ) -> Vec<TransportCandidateInput> {
     let feedback = edge_tx_db.feedback_for_outgoing(my_id, adj.peer_id);
-    let mut out = Vec::new();
-    for tx in adj.resolved_transports() {
+    let transports = adj.resolved_transports();
+    let well_heard = transports.iter().any(|o| {
+        incoming.get(&(adj.peer_id, o.id)).is_some_and(|s| {
+            let probes = UNHEARD_AFTER_MS.div_ceil(s.effective_probe_interval_ms().max(1));
+            !s.link_down && s.rx_count >= probes.max(3)
+        })
+    });
+    let mut out = Vec::with_capacity(transports.len());
+    for tx in transports {
         let key = (adj.peer_id, tx.id);
         let local_iface_down = down_tx_ifaces.contains(&key);
-        let local_silent = incoming.get(&key).is_some_and(|s| s.link_down);
+        // A secondary never heard, while another transport of this peer has delivered 2 s worth of
+        // probes or more: dead since before this process started (kept across a restart). The
+        // primary is left to the peer's report.
+        let never_heard =
+            !tx.id.is_primary() && well_heard && incoming.get(&key).is_none_or(|s| s.rx_count == 0);
+        let local_silent = never_heard || incoming.get(&key).is_some_and(|s| s.link_down);
         let local_mtu_ok = mtu_states.get(&key).is_some_and(|m| m.verified);
         let fb = feedback.and_then(|e| e.transports.iter().find(|m| m.tx_id == tx.id.get()));
         let (delta_ms, jitter_ms, loss_short, remote_down, remote_mtu_ok) = match fb {
@@ -1354,10 +1369,17 @@ pub(crate) fn build_outbound_candidates(
                 (m.flags & EDGE_TX_FLAG_DOWN) != 0,
                 (m.flags & EDGE_TX_FLAG_MTU_VERIFIED) != 0,
             ),
-            // Missing feedback means the peer has not reported this transport yet. It is not
-            // evidence that a restored transport is down. Eligibility still fails closed on the
-            // secondary until local MTU verification and measurements are available.
-            None => (0.0, 0.0, 0.0, false, tx.id.is_primary()),
+            // No feedback at all means the peer has not reported yet. It is not evidence that a
+            // restored transport is down. Eligibility still fails closed on the secondary until
+            // local MTU verification and measurements are available. Feedback that leaves a
+            // secondary out says the peer does not have it.
+            None => (
+                0.0,
+                0.0,
+                0.0,
+                feedback.is_some() && !tx.id.is_primary(),
+                tx.id.is_primary(),
+            ),
         };
         out.push(TransportCandidateInput {
             id: tx.id,
@@ -1367,7 +1389,7 @@ pub(crate) fn build_outbound_candidates(
             bias_ms: tx.bias_ms,
             local_down: local_iface_down || local_silent,
             remote_down,
-            mtu_verified: local_mtu_ok && (remote_mtu_ok || feedback.is_none()),
+            mtu_verified: local_mtu_ok && remote_mtu_ok,
         });
     }
     out
@@ -1446,6 +1468,85 @@ mod tests {
             !candidates[1].is_eligible(),
             "unmeasured secondary remains fail-closed"
         );
+    }
+
+    /// A secondary kept across a restart that is dead: nothing is ever heard on it, so no silence
+    /// timeout can fire. It counts as down once the primary has delivered 2 s worth of probes.
+    #[test]
+    fn a_transport_never_heard_since_start_counts_as_down() {
+        let adj = mk_dual_adj();
+        let (me, peer, t2) = (
+            NodeId::new(1).unwrap(),
+            adj.peer_id,
+            TransportId::new(2).unwrap(),
+        );
+        let down = |incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+                    db: &EdgeTransportDb| {
+            let c = build_outbound_candidates(
+                me,
+                &adj,
+                db,
+                incoming,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+            );
+            (
+                c[0].local_down || c[0].remote_down,
+                c[1].local_down,
+                c[1].remote_down,
+            )
+        };
+        let empty = EdgeTransportDb::new(10);
+        let mut incoming = BTreeMap::new();
+        let mut pri = IncomingEdgeStats::new(0.5, 100);
+        for i in 1..=19u64 {
+            let tx = i as i64 * 100_000_000;
+            pri.record_probe(1, i, tx, tx + 20_000_000, 1, 0, 0, 0);
+        }
+        incoming.insert((peer, TransportId::PRIMARY), pri.clone());
+        assert_eq!(
+            down(&incoming, &empty),
+            (false, false, false),
+            "19 probes are too few"
+        );
+        pri.record_probe(1, 20, 2_000_000_000, 2_020_000_000, 1, 0, 0, 0);
+        incoming.insert((peer, TransportId::PRIMARY), pri.clone());
+        assert_eq!(down(&incoming, &empty), (false, true, false));
+        // Heard once: from then on the silence timeout judges it.
+        let mut sec = IncomingEdgeStats::new(0.5, 100);
+        sec.record_probe(1, 1, 2_000_000_000, 2_015_000_000, 1, 0, 0, 0);
+        incoming.insert((peer, t2), sec);
+        assert_eq!(down(&incoming, &empty), (false, false, false));
+        // The primary is never judged by this rule, however long only the secondary is heard.
+        let mut only_sec = BTreeMap::new();
+        only_sec.insert((peer, t2), pri);
+        assert_eq!(down(&only_sec, &empty), (false, false, false));
+        // Feedback that lists the primary only: the peer does not have the secondary.
+        let mut db = EdgeTransportDb::new(10);
+        let metric = EdgeTransportMetric {
+            tx_id: 1,
+            flags: EDGE_TX_FLAG_MTU_VERIFIED,
+            delta_ns_vs_ref: 0,
+            jitter_us: 100,
+            loss_short_ppm: 0,
+            loss_long_ppm: 0,
+            effective_mtu: 1400,
+        };
+        assert!(db.accept(
+            &EdgeTransportPacket {
+                origin: peer,
+                ttl: 8,
+                boot_epoch: 1,
+                seq: 1,
+                entries: vec![EdgeTransportEntry {
+                    peer_id: me,
+                    active_tx_echo: 1,
+                    transports: vec![metric],
+                }],
+            },
+            1,
+        ));
+        assert_eq!(down(&only_sec, &db), (false, false, true));
     }
 
     #[test]

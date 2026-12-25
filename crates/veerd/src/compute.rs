@@ -957,9 +957,15 @@ pub(crate) fn align_color30_sbfd_slots(
             if active.hops != pri.hops && active.hops != bk.hops {
                 // Hysteresis can hold a path outside the fresh pair. Keep probing the actual
                 // traffic path and use the fresh backup as the failover target.
-                return (Some(active), Some(bk.clone()));
+                return (Some(active), bk_slot);
             }
-        } else if pri_slot.is_some() || bk_slot.is_some() {
+        } else if bk_slot
+            .as_ref()
+            .or(pri_slot.as_ref())
+            .is_some_and(|other| other.hops != active.hops)
+        {
+            // One fresh path only. It can vouch for the active path only if it is another one:
+            // two slots on one path would give a verdict with nowhere to go.
             return (Some(active), bk_slot.or(pri_slot));
         }
     }
@@ -1217,7 +1223,7 @@ fn follow_backup(
     computed: Option<AbstractPath>,
 ) -> Option<AbstractPath> {
     let p = view.params;
-    let kept = |bk: &AbstractPath| !is_remembered(mem, &bk.hops);
+    let kept = |bk: &AbstractPath| bk.hops != traffic && !is_remembered(mem, &bk.hops);
     let solve = |g: TopologyGraph| {
         let (fresh, node_disjoint) = disjoint_backup(&g, traffic, p).unzip();
         stabilize_backup_slot_path_pen(
@@ -1242,7 +1248,7 @@ fn follow_backup(
     solve(view.pruned(|k| failed_link(k) || transit.contains(&k.src) || transit.contains(&k.dst)))
         .or_else(|| solve(view.pruned(failed_link)))
         .or_else(|| solve(view.pruned(|_| false)))
-        .or_else(|| computed.filter(kept))
+        .or_else(|| computed.filter(|bk| kept(bk) && view.usable(&bk.hops).is_some()))
 }
 
 /// The traffic candidate and the paths the two S-BFD slots should probe.
@@ -1944,7 +1950,11 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                     );
                     let deg =
                         stable_bk.is_none() || !path_within_loss(sg, &pair.primary, *max_loss);
-                    let active_path = active_hops.as_deref().and_then(|h| graph.summarize_path(h));
+                    // A path being left is not one for slot 0 to watch.
+                    let active_path = active_hops
+                        .as_deref()
+                        .filter(|_| !failover_emergency)
+                        .and_then(|h| graph.summarize_path(h));
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
                         active_path,
                         Some(pair.primary.clone()),
@@ -3338,6 +3348,23 @@ mod tests {
         );
         assert_eq!(pri.unwrap().hops, held.hops);
         assert_eq!(bk.unwrap().hops, fresh_backup.hops);
+    }
+
+    /// One fresh path: it serves as slot 1 only for another active path. Two slots on the active
+    /// path would arm a session whose verdict has no target.
+    #[test]
+    fn color30_slots_never_put_the_active_path_on_both() {
+        let (active, other) = (mk_path(&[1, 3, 2]), mk_path(&[1, 4, 2]));
+        let hops = |p: Option<AbstractPath>| p.map(|p| p.hops);
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), Some(active.clone()), None);
+        assert_eq!((hops(pri), hops(bk)), (Some(active.hops.clone()), None));
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), None, Some(active.clone()));
+        assert_eq!((hops(pri), hops(bk)), (None, Some(active.hops.clone())));
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), Some(other.clone()), None);
+        assert_eq!(
+            (hops(pri), hops(bk)),
+            (Some(active.hops.clone()), Some(other.hops.clone()))
+        );
     }
 
     #[test]
