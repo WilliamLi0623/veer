@@ -1488,6 +1488,10 @@ fn run_sbfd_worker(
                 if fi_no_latch {
                     s.last_eval_deadline_ns = 0;
                 }
+                // A failed verdict given up without an install ends its run of failures.
+                if evaluated.1.is_none() && !st.failed_verdict_pending() {
+                    s.install_retry.lapsed();
+                }
                 evaluated
             };
             if let Some((is_late_arm, never_armed)) = due {

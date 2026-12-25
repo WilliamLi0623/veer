@@ -155,6 +155,12 @@ impl SbfdInstallRetry {
     pub fn succeeded(&mut self) {
         *self = Self::default();
     }
+
+    /// The failed verdict was given up without an install: the next failure is a first one again,
+    /// without logging any faster.
+    pub fn lapsed(&mut self) {
+        self.failures = 0;
+    }
 }
 
 /// What the gap is judged with.
@@ -1379,6 +1385,11 @@ impl SbfdSessionState {
         if let Some(p) = self.pending.as_mut() {
             (p.refused, p.install_failed) = (true, true);
         }
+    }
+
+    /// Whether a verdict whose install failed is still on offer.
+    pub fn failed_verdict_pending(&self) -> bool {
+        self.pending.is_some_and(|p| p.install_failed)
     }
 
     /// For the failover event: from the primary's timeout to the backup reply that made the held
@@ -4583,6 +4594,10 @@ mod tests {
             let due = sm
                 .evaluate(now, pri_to, bk_to, &mut last_eval, false, true, gate)
                 .1;
+            // As the worker does.
+            if due.is_none() && !sm.failed_verdict_pending() {
+                retry.lapsed();
+            }
             if blocked.is_none() && sm.shared_silence_count > dropped_before {
                 let view = sm.gap_view(after_seq, now);
                 let probes = sent_bk
@@ -6185,6 +6200,41 @@ mod tests {
         }
     }
 
+    /// Installs that failed in an outage the primary healed from do not slow the retry of the
+    /// next one.
+    #[test]
+    fn sim_a_later_outage_starts_its_install_backoff_over() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in [Net::plain(10, 150, 10), Net::plain(10, 30, 10)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let b = a + 8_000;
+                    let switch_ms = |faults: &[Fault]| {
+                        let out = simulate(t, net, faults, b + 4_000, 0, phase);
+                        out.new.map(|n| n / MS - SIM_START - b)
+                    };
+                    // One install of the second outage fails, the one at its first offer.
+                    let second = [
+                        Fault::PrimaryForward(b),
+                        Fault::InstallFails(b, b + t.pri + 200),
+                    ];
+                    let alone = switch_ms(&second).expect("switched");
+                    let after_another = switch_ms(&[
+                        Fault::PrimaryOut(a, a + 3_000),
+                        Fault::InstallFails(a, a + 3_000),
+                        second[0],
+                        second[1],
+                    ])
+                    .expect("switched");
+                    assert!(
+                        after_another < alone + 2 * t.pri,
+                        "{t:?} {net:?} phase {phase}: {after_another} against {alone}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn sbfd_install_backoff_doubles_up_to_a_cap() {
         let ms = |n, pri| sbfd_install_backoff_ns(n, pri * MS) / MS;
@@ -6215,6 +6265,10 @@ mod tests {
         r.succeeded();
         assert!(!r.rebound((3, 1)));
         assert_eq!(r.failed((3, 1), 13 * s, pri), (160 * MS, true));
+        // A verdict given up without an install ends the run, but not the log rate limit.
+        assert_eq!(r.failed((3, 1), 14 * s, pri), (320 * MS, false));
+        r.lapsed();
+        assert_eq!(r.failed((3, 1), 15 * s, pri), (160 * MS, false));
     }
 
     /// A decided verdict is offered again only while slot 1 is alive.
