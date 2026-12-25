@@ -87,8 +87,9 @@ opt-level = 2
 [profile.test.package.blake3]
 opt-level = 2
 
-# Read by the release workflow. `0.8.1` adds public fields to `veer_common::TeEvent`, which would
-# break builds of the published `veerd 0.8.0` against a `veer-common 0.8.1` on crates.io: this
-# release ships binaries and packages only. Set back to true for `0.9.0`.
+# Read by the release workflow, which fails if the value is not a boolean. `0.8.1` changes public
+# items of `veer-common` and `veer-probe` (see CHANGELOG), which would break builds of the published
+# `veerd 0.8.0` against `0.8.1` crates on crates.io: this release ships binaries and packages only.
+# Set back to true for `0.9.0`.
 [workspace.metadata.veer-release]
 publish-crates = false

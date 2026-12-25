@@ -6,9 +6,20 @@ All notable changes to `veer` are documented in this file. The project follows S
 
 ## [0.8.1] - 2026-12-25
 
-Fixes for Color 30 S-BFD and multi-transport selection, on top of `v0.8.0`. Binaries and packages only: the crates are not published to crates.io for this version, because `veer_common::TeEvent` gains three public fields and a `veer-common 0.8.1` there would break builds of the published `veerd 0.8.0`. The next crates.io release is `0.9.0`.
+Fixes for Color 30 S-BFD and multi-transport selection, on top of `v0.8.0`. Binaries and packages only: the crates are not published to crates.io for this version, because the library changes listed below are breaking and a `veer-common 0.8.1` or `veer-probe 0.8.1` there would break builds of the published `veerd 0.8.0`. The next crates.io release is `0.9.0`.
 
 Upgrade notes: no config or wire change. The eBPF objects, `attach-ebpf.sh` and the pinned maps are those of `v0.8.0`, so a node keeps its attached programs. In a mesh that still has `v0.8.0` or `v0.7.0` nodes, upgrade them all before relying on delay-based path choice: see the drift slope entry below.
+
+### Public Crate API Changes
+
+Not published to crates.io; listed for those who build from the tag.
+
+- Breaking: `veer_common::TeEvent` has three new public fields, `proof_age_ms`, `evidence_wait_ms` and `install_ms`.
+- Breaking: `MetricAdjEntry::exceeds_metric_significance` takes the previously sent entry (`&Self`) instead of a baseline offset.
+- Breaking: `LsaDb::all_entries_extrapolated` yields `ExtrapolatedMetricOffsets` (raw, baseline and p95) instead of the baseline offset alone.
+- Added `veer_probe::lsa::ExtrapolatedMetricOffsets`, `MetricAdjEntry::extrapolated_raw_ns` and `extrapolated_p95_ns`, and `veer_common::regime_a::{MAX_DRIFT_SLOPE_NS_PER_S, usable_drift_slope}`.
+
+### Changes
 
 - **A drift slope outside 500 ppm is ignored where it is received**: since delay telemetry extrapolates the raw and p95 offsets with the advertised baseline slope (after `v0.8.0`), a slope from a `v0.8.0` or `v0.7.0` node, which is bounded by `i32` only and jumps with every baseline step, went straight into the link delay. In a mixed mesh a reboot of one node made its upgraded neighbors see a 10 ms link as tens of seconds and route around it. A slope more than 5 % beyond +/-500 ppm now predicts nothing in the receiver, and an origin advertises 0 for it, not only for steps of 20 ms or more. Still open: a smaller step on a `v0.8.0` or `v0.7.0` node (up to about 2.5 ms within 5 s) is sent as a slope inside the envelope and extrapolated until that node's next LSA, about 15 ms of error at the default 30 s refresh. In `v0.8.0` and `v0.7.0` the unbounded slope reaches only the baseline offset, which feeds the Flex-Algo delay attribute and the excursion and self-load checks, not the Color 10 and Color 30 link delay; that is bounded now too. The wire format is unchanged.
 - **The documented `ebpf_pin_dir` is the directory `attach-ebpf.sh` pins to**: the quickstart and the site named `/sys/fs/bpf/te_tc` and `/sys/fs/bpf/te_end_bpf/stats`; the maps are under `/sys/fs/bpf/te_stage3/maps` and at `/sys/fs/bpf/tc/globals/end_bpf_stats`. With the old value `veerd` read no eBPF counters and `veerctl doctor` failed the map check. Docs only.
