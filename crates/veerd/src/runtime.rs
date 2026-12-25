@@ -466,7 +466,7 @@ fn first_hop_down(hops: &[NodeId], down: &BTreeSet<NodeId>) -> bool {
 /// kernel drops routes through a device that goes down and the audit leaves them alone while the
 /// hop is down, so without this they would stay missing until the next kernel dump. `in_sync`
 /// stays as it is: an L2 follower of a parent that is out of sync drops its traffic.
-fn mark_relinked_policies(
+pub(crate) fn mark_relinked_policies(
     policies: &mut [PolicyRuntime],
     was_down: &BTreeSet<(NodeId, TransportId)>,
     now_down: &BTreeSet<(NodeId, TransportId)>,
@@ -4740,7 +4740,6 @@ pub(crate) fn run_agent(
                             l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                         );
                     }
-                    // Last, so that this arm's L2 pass still sees the parent as it was.
                     if allow_writes {
                         mark_relinked_policies(&mut policies, &was_down_tx, &down_tx_ifaces);
                     }
@@ -4876,7 +4875,6 @@ pub(crate) fn run_agent(
                     if flex_repair_due {
                         repair_flex_now!(sync_l2: true);
                     }
-                    // Last, so that this arm's L2 pass still sees the parent as it was.
                     if allow_writes {
                         mark_relinked_policies(&mut policies, &was_down_tx, &down_tx_ifaces);
                     }
