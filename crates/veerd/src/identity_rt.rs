@@ -37,10 +37,14 @@ struct BaselineSample {
     slope_ns_per_s: i32,
 }
 
+/// A baseline change this large is a path step, however long it took to show.
+const BASELINE_STEP_RESET_NS: i128 = 20_000_000;
+
 /// Returns the anchor to keep after observing `baseline_ns`. The slope is a finite difference
-/// over at least 5 s, so 1 s ticks do not flatten it to zero. A restarted peer, or a change too
-/// fast to be oscillator drift, is a step: it re-anchors with no slope, because receivers would
-/// otherwise project the jump forward.
+/// over at least 5 s, so 1 s ticks do not flatten it to zero. A restarted peer, a change too
+/// fast to be oscillator drift, or one of 20 ms or more is a step: it re-anchors with no slope,
+/// because receivers would otherwise project the jump forward. The last bound covers an anchor
+/// left old while the peer was unreachable, which the rate limit alone would let through.
 fn advance_baseline_sample(
     prev: Option<BaselineSample>,
     baseline_ns: i64,
@@ -62,11 +66,14 @@ fn advance_baseline_sample(
     }
     let delta = i128::from(baseline_ns) - i128::from(prev.baseline_ns);
     let limit = i128::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
-    if delta.abs() <= limit * i128::from(dt) {
+    if delta.abs() <= limit * i128::from(dt) && delta.abs() < BASELINE_STEP_RESET_NS {
         next.slope_ns_per_s = (delta / i128::from(dt)) as i32;
     }
     next
 }
+
+/// Shortest spacing of the CSNPs one healed adjacency gets outside the periodic round.
+const CSNP_PULL_FLOOR_S: u64 = 10;
 
 /// Far above any real `uA` state file; a larger file is treated as unreadable.
 const UA_STATE_MAX_BYTES: u64 = 128 * 1024;
@@ -191,8 +198,12 @@ pub(crate) struct IdentityRuntime {
     last_structure_hash: [u8; 32],
     /// Anchor of each peer's baseline drift slope (`P1-4`).
     last_baseline_sample: BTreeMap<NodeId, BaselineSample>,
-    /// Peers this node last reported as down; one coming back pulls the next CSNP forward.
+    /// Peers this node last reported as down; one coming back is owed a CSNP.
     down_peers: std::collections::BTreeSet<NodeId>,
+    /// Healed adjacencies not yet sent the CSNP they are owed.
+    csnp_owed: std::collections::BTreeSet<NodeId>,
+    /// When each adjacency last got a CSNP outside the periodic round.
+    csnp_pulled_s: BTreeMap<NodeId, u64>,
     adj_overflow_logged: bool,
     last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
     /// Per-origin `v3` TX-epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
@@ -338,6 +349,8 @@ impl IdentityRuntime {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
             adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
@@ -459,6 +472,8 @@ impl IdentityRuntime {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
             adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
@@ -811,13 +826,14 @@ impl IdentityRuntime {
             return None;
         }
         // A link that just healed may hide LSAs missed while it was down. Those repairs come
-        // from CSNP, so send one now instead of waiting out the period.
+        // from CSNP, so that peer is owed one now instead of at the end of the period.
         let down_mask = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
         for e in local_entries {
             if (e.flags & down_mask) != 0 {
                 self.down_peers.insert(e.peer_id);
+                self.csnp_owed.remove(&e.peer_id);
             } else if self.down_peers.remove(&e.peer_id) {
-                self.last_csnp_tx_s = 0;
+                self.csnp_owed.insert(e.peer_id);
             }
         }
         if cfg.probe.adjacencies.len() > MAX_STRUCTURE_ADJS && !self.adj_overflow_logged {
@@ -1274,6 +1290,8 @@ impl IdentityRuntime {
     }
 
     /// Builds periodic (every 30 s) per-adjacency pair-MAC `Csnp` summary frames (`MsgType 12`, `A3`).
+    /// Between rounds, a healed adjacency gets one of its own, at most once per
+    /// `CSNP_PULL_FLOOR_S`, so a flapping link cannot multiply the rounds.
     pub(crate) fn maybe_build_periodic_csnps(
         &mut self,
         peers: &[NodeId],
@@ -1284,16 +1302,28 @@ impl IdentityRuntime {
         if self.active_epoch() != ActiveWireEpoch::V3 || self.structure_db.is_empty() {
             return Vec::new();
         }
-        if self.last_csnp_tx_s != 0 && mono_s.saturating_sub(self.last_csnp_tx_s) < 30 {
-            return Vec::new();
+        let periodic = self.last_csnp_tx_s == 0 || mono_s.saturating_sub(self.last_csnp_tx_s) >= 30;
+        if periodic {
+            self.last_csnp_tx_s = mono_s;
         }
-        self.last_csnp_tx_s = mono_s;
         let caps16 = self.local_caps16(base_caps);
         let mut out = Vec::new();
         if self.registry.is_none() {
             return out;
         }
         for &peer_id in peers {
+            if periodic {
+                self.csnp_owed.remove(&peer_id);
+            } else {
+                let floor_passed = self
+                    .csnp_pulled_s
+                    .get(&peer_id)
+                    .is_none_or(|&t| mono_s.saturating_sub(t) >= CSNP_PULL_FLOOR_S);
+                if !(floor_passed && self.csnp_owed.remove(&peer_id)) {
+                    continue;
+                }
+                self.csnp_pulled_s.insert(peer_id, mono_s);
+            }
             let Some(pair_key) = self.tx_pair_mac_key(peer_id) else {
                 continue;
             };
@@ -1902,6 +1932,8 @@ mod tests {
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
             down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
             adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
@@ -2536,6 +2568,10 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             assert_eq!((step.baseline_ns, step.mono_s), (at_limit + sign, 110));
         }
 
+        // After a long gap the rate limit alone would pass a path step as drift.
+        let late = advance_baseline_sample(Some(drifting), 40_100_000, 7, 205);
+        assert_eq!((late.slope_ns_per_s, late.mono_s), (0, 205));
+
         // A new peer epoch re-anchors at once, without waiting for the 5 s window.
         let reboot = advance_baseline_sample(Some(drifting), 10_100_100, 8, 106);
         assert_eq!((reboot.slope_ns_per_s, reboot.mono_s), (0, 106));
@@ -2544,7 +2580,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 
     /// A node 1 runtime that has negotiated `veer/v3`, with `adjacencies` peers from id 2 up.
     fn v3_origin(adjacencies: u16) -> (IdentityRuntime, AgentConfig) {
-        let seeds = [(1, [1; 32]), (2, [2; 32])];
+        let seeds = [(1, [1; 32]), (2, [2; 32]), (3, [3; 32])];
         let mut rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
         let rt2 = mk_id_rt(2, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
         let mut toml = String::from(
@@ -2642,25 +2678,48 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     }
 
     #[test]
-    fn recovered_adjacency_pulls_the_next_csnp_forward() {
-        let (mut rt, cfg) = v3_origin(1);
-        let mut e = healthy_entry(2);
-        build_structure(&mut rt, &cfg, &[e], 0, 10).unwrap();
-        rt.last_csnp_tx_s = 10;
+    fn recovered_adjacency_alone_gets_a_damped_csnp() {
+        let (mut rt, cfg) = v3_origin(2);
+        let peers = [NodeId::new(2).unwrap(), NodeId::new(3).unwrap()];
+        let up = [healthy_entry(2), healthy_entry(3)];
+        let mut down = up;
+        down[0].flags |= veer_common::LSA_FLAG_LINK_DOWN;
+        let sent = |rt: &mut IdentityRuntime, mono_s: u64| {
+            rt.maybe_build_periodic_csnps(&peers, 1, LSA_CAP_FLEX_ALGO, mono_s)
+                .iter()
+                .map(|(peer, _)| peer.get())
+                .collect::<Vec<_>>()
+        };
 
-        e.flags |= veer_common::LSA_FLAG_LINK_DOWN;
-        build_structure(&mut rt, &cfg, &[e], 0, 11);
-        assert_eq!(rt.last_csnp_tx_s, 10);
+        build_structure(&mut rt, &cfg, &up, 0, 10).unwrap();
+        assert_eq!(sent(&mut rt, 10), [2, 3]);
+
+        build_structure(&mut rt, &cfg, &down, 0, 11);
+        assert!(sent(&mut rt, 11).is_empty());
         // A peer with no probe snapshot this tick has not recovered.
         build_structure(&mut rt, &cfg, &[], 0, 12);
-        assert_eq!(rt.last_csnp_tx_s, 10);
+        assert!(sent(&mut rt, 12).is_empty());
 
-        e.flags = veer_common::LSA_FLAG_MTU_VERIFIED;
-        build_structure(&mut rt, &cfg, &[e], 0, 13);
-        assert_eq!(rt.last_csnp_tx_s, 0);
-        rt.last_csnp_tx_s = 13;
-        build_structure(&mut rt, &cfg, &[e], 0, 14);
-        assert_eq!(rt.last_csnp_tx_s, 13);
+        build_structure(&mut rt, &cfg, &up, 0, 13);
+        assert_eq!(sent(&mut rt, 13), [2]);
+        assert!(sent(&mut rt, 14).is_empty());
+
+        // A second recovery inside the floor waits for it instead of being dropped.
+        build_structure(&mut rt, &cfg, &down, 0, 15);
+        build_structure(&mut rt, &cfg, &up, 0, 16);
+        assert!(sent(&mut rt, 16).is_empty());
+        assert!(sent(&mut rt, 22).is_empty());
+        assert_eq!(sent(&mut rt, 23), [2]);
+
+        // Down again before the floor passes: nothing is owed until it recovers.
+        build_structure(&mut rt, &cfg, &down, 0, 24);
+        build_structure(&mut rt, &cfg, &up, 0, 25);
+        build_structure(&mut rt, &cfg, &down, 0, 26);
+        assert!(sent(&mut rt, 33).is_empty());
+
+        // The periodic round keeps its own schedule.
+        assert!(sent(&mut rt, 39).is_empty());
+        assert_eq!(sent(&mut rt, 40), [2, 3]);
     }
 
     #[test]

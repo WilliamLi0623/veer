@@ -462,6 +462,23 @@ fn first_hop_down(hops: &[NodeId], down: &BTreeSet<NodeId>) -> bool {
     hops.get(1).is_some_and(|hop| down.contains(hop))
 }
 
+/// Marks out of sync the policies whose first hop just got a transport back. The kernel drops
+/// routes through a device that goes down and the audit leaves them alone while the hop is down,
+/// so without this they would stay missing until the next kernel dump.
+fn mark_relinked_policies(
+    policies: &mut [PolicyRuntime],
+    was_down: &BTreeSet<(NodeId, TransportId)>,
+    now_down: &BTreeSet<(NodeId, TransportId)>,
+) {
+    for &(peer, _) in was_down.difference(now_down) {
+        for p in policies.iter_mut() {
+            if p.sm.active.as_ref().and_then(|a| a.hops.get(1)) == Some(&peer) {
+                p.in_sync = false;
+            }
+        }
+    }
+}
+
 /// Recovers the transport represented by an existing veer-owned nexthop when its interface and
 /// gateway still match a configured transport. A mismatched or absent object is ignored so startup
 /// can safely fall back to the primary transport.
@@ -4553,7 +4570,7 @@ pub(crate) fn run_agent(
                         .iter()
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));
                     let tx_link_changed = down_tx_now != down_tx_ifaces;
-                    down_tx_ifaces = down_tx_now;
+                    let was_down_tx = std::mem::replace(&mut down_tx_ifaces, down_tx_now);
                     if allow_writes && newly_up_primary {
                         locator_repair_errors += ensure_neighbor_locators(&mut programmer, &cfg);
                     }
@@ -4710,6 +4727,10 @@ pub(crate) fn run_agent(
                             l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
                         );
                     }
+                    // Last, so that this arm's L2 pass still sees the parent as it was.
+                    if allow_writes {
+                        mark_relinked_policies(&mut policies, &was_down_tx, &down_tx_ifaces);
+                    }
                 }
                 _ = link_watch_tick.tick() => {
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
@@ -4717,7 +4738,7 @@ pub(crate) fn run_agent(
                         .iter()
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));
                     let tx_link_changed = down_tx_now != down_tx_ifaces;
-                    down_tx_ifaces = down_tx_now;
+                    let was_down_tx = std::mem::replace(&mut down_tx_ifaces, down_tx_now);
                     let mut flex_repair_due = false;
                     // A re-created interface shows as down for one scan and then has a new ifindex.
                     if tx_link_changed {
@@ -4841,6 +4862,10 @@ pub(crate) fn run_agent(
                     }
                     if flex_repair_due {
                         repair_flex_now!(sync_l2: true);
+                    }
+                    // Last, so that this arm's L2 pass still sees the parent as it was.
+                    if allow_writes {
+                        mark_relinked_policies(&mut policies, &was_down_tx, &down_tx_ifaces);
                     }
                 }
                 _ = probe_tick.tick() => {
@@ -7307,9 +7332,9 @@ mod tests {
     use super::{
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
         compute_probe_silent_thr_ns, first_hop_down, flood_cap_reject_hint, gate_sbfd_verdict,
-        peer_hears_us_cleanly, preserved_transport_for_nexthop, rollback_side_errors,
-        sync_route_mtu_below_v6_min, sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows,
-        ComputeRetry, SbfdTicker, SbfdVerdict,
+        mark_relinked_policies, peer_hears_us_cleanly, preserved_transport_for_nexthop,
+        rollback_side_errors, sync_route_mtu_below_v6_min, sync_sbfd_session_plans,
+        sync_sbfd_slots, urgent_damp_allows, ComputeRetry, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
@@ -7423,6 +7448,30 @@ mod tests {
             ));
             assert_eq!(peer_hears_us_cleanly(&db, peer, me), clean, "seq {seq}");
         }
+    }
+
+    #[test]
+    fn link_up_marks_policies_through_that_peer_for_rewrite() {
+        let (cfg, g) = link_down_fixture();
+        let down = |peer: u16| BTreeSet::from([(nid(peer), TransportId::PRIMARY)]);
+        let up = BTreeSet::new();
+        let mut policies = [link_down_policy(&cfg, &g)];
+
+        // Going down, staying down, and another peer coming back leave the policy alone.
+        mark_relinked_policies(&mut policies, &up, &down(2));
+        mark_relinked_policies(&mut policies, &down(2), &down(2));
+        mark_relinked_policies(&mut policies, &down(3), &up);
+        assert!(policies[0].in_sync);
+
+        mark_relinked_policies(&mut policies, &down(2), &up);
+        assert!(!policies[0].in_sync);
+        assert!(audit_needs_route_heal(
+            false,
+            false,
+            policies[0].in_sync,
+            false,
+            false
+        ));
     }
 
     #[test]
