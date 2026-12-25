@@ -47,8 +47,8 @@ use crate::sbfd::SbfdReflectorBatcher;
 use crate::sbfd::{
     decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns, recv_udp_with_kernel_ts,
-    try_recv_udp_with_kernel_ts, ReflMultiLimiter, ReflReturn, SbfdGate, SbfdKey, SbfdPacket,
-    SbfdSessionState, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
+    try_recv_udp_with_kernel_ts, ReflMultiLimiter, ReflReturn, SbfdGate, SbfdInstallRetry, SbfdKey,
+    SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
@@ -110,6 +110,7 @@ struct SbfdWorkerSession {
     was_ready: bool,
     last_eval_deadline_ns: u64,
     backoff_until_ns: u64,
+    install_retry: SbfdInstallRetry,
 }
 
 fn drain_sbfd_sock(
@@ -342,16 +343,20 @@ fn sbfd_gate(pl: &SbfdSessionPlan, slot_gens: (u64, u64)) -> SbfdGate {
 }
 
 /// No route of a verdict's install was verified: it may be tried again after the returned back-off.
+/// Also says whether this failure is to be logged.
 fn sbfd_install_failed(
     state: &std::sync::Mutex<SbfdSessionState>,
+    retry: &mut SbfdInstallRetry,
+    slot_gens: (u64, u64),
     now_ns: u64,
     pri_timeout_ns: u64,
-) -> u64 {
+) -> (u64, bool) {
     state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .note_install_failed();
-    now_ns.saturating_add(pri_timeout_ns.saturating_mul(2))
+    let (backoff_ns, warn) = retry.failed(slot_gens, now_ns, pri_timeout_ns);
+    (now_ns.saturating_add(backoff_ns), warn)
 }
 
 /// Checks a failover verdict against the published plan, settling here what moves no route.
@@ -1459,10 +1464,13 @@ fn run_sbfd_worker(
                 s.was_ready = false;
                 continue;
             }
+            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
+            if s.install_retry.rebound(slot_gens) {
+                s.backoff_until_ns = 0;
+            }
             if now_u < s.backoff_until_ns {
                 continue;
             }
-            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
             let gate = sbfd_gate(&s.plan.lock().unwrap_or_else(|e| e.into_inner()), slot_gens);
             let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1555,8 +1563,22 @@ fn run_sbfd_worker(
                         log_never_armed(&s.state);
                     }
                     s.last_eval_deadline_ns = eval_dl;
+                    s.install_retry.succeeded();
                 } else {
-                    s.backoff_until_ns = sbfd_install_failed(&s.state, now_u, pri_timeout_ns);
+                    let (until_ns, warn) = sbfd_install_failed(
+                        &s.state,
+                        &mut s.install_retry,
+                        slot_gens,
+                        now_u,
+                        pri_timeout_ns,
+                    );
+                    s.backoff_until_ns = until_ns;
+                    if warn {
+                        eprintln!(
+                            "WARN S-BFD failover to node {} failed to install: apply errors {apply_err}, verify errors {verify_err}; retrying",
+                            s.dst_id.get()
+                        );
+                    }
                 }
                 let _ = ev_tx.send(SbfdFailoverNotice {
                     session: Arc::clone(&s.state),
@@ -2850,6 +2872,7 @@ pub(crate) fn run_agent(
                 was_ready: false,
                 last_eval_deadline_ns: 0,
                 backoff_until_ns: 0,
+                install_retry: Default::default(),
             });
         }
         let (sbfd_ev_tx, mut sbfd_ev_rx) = tokio::sync::mpsc::unbounded_channel::<SbfdFailoverNotice>();
