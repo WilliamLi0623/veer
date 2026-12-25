@@ -90,7 +90,7 @@ All backends implement `trait DataplaneBackend` and manage routes via direct `AF
 
 ## eBPF enhancements (`ebpf/`, `crates/veer-ebpf`)
 
-- **TCX ingress classifier (`te_tc_classifier.bpf.c`):** Attached to `veth-te` via TCX with deterministic precedence: `flow_rules` -> `dscp_map` -> `lpm_rules_v4` -> `default_color`. Skips `flow_rules` on IPv4 fragments and drops tenant SRv6 SRH, SID-block, and probe-port (`52010`/`52030`) traffic (`TC_ACT_SHOT`).
+- **TCX ingress classifier (`te_tc_classifier.bpf.c`):** Attached to `veth-te` via TCX with deterministic precedence: `flow_rules` -> `dscp_map` -> `lpm_rules_v4` -> `default_color`. Skips `flow_rules` on IPv4 fragments and drops tenant SRv6 SRH and probe-port (`52010`/`52030`) traffic, plus destinations in the configuration-driven IPv6 SID-prefix LPM map (`TC_ACT_SHOT`). The filter remains fail-closed until `veerd` commits the map.
 - **Hot updates and ABI safety:** `veerctl ebpf` invokes `SYS_bpf` directly in pure Rust and validates map `type`, `key_size`, and `value_size` via `BPF_OBJ_GET_INFO_BY_FD` before every access. Hot rule updates complete in `12.067 ms` with `0%` packet loss. Total BPF map `bytes_memlock` is `71.6 KiB` (`2 vCPU`) / `233.3 KiB` (`40 vCPU`).
 - **Experimental `End.BPF` (`te_end_bpf.bpf.c`):** Uses `SEG6_LOCAL_ACTION_END_T` (`table=254`) returning `BPF_REDIRECT` on helper success without `bpf_skb_pull_data`.
 - **Multi-VRF and service chaining:** Supports `vrf-c20` (`table 120`, function `0xD020`) and `vrf-sc` (`table 150`, `End.T 0xD050`).

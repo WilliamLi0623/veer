@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 확장(`ebpf/`, `crates/veer-ebpf`)
 
-- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트에서 발생한 SRv6 SRH, SID 블록, 프로브 포트(`52010`/`52030`) 트래픽을 드롭(`TC_ACT_SHOT`)합니다.
+- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트의 SRv6 SRH·프로브 포트(`52010`/`52030`)와 구성 기반 IPv6 SID 프리픽스 LPM map 대상 트래픽을 드롭(`TC_ACT_SHOT`)합니다. `veerd`가 map을 커밋할 때까지 필터는 fail-closed입니다.
 - **핫 갱신 및 ABI 안전성**: `veerctl ebpf`은 순수 Rust에서 `SYS_bpf`를 직접 호출하며, 접근 전 반드시 `BPF_OBJ_GET_INFO_BY_FD`로 map의 `type`, `key_size`, `value_size`를 검증합니다. 핫 갱신은 `12.067 ms`, `0%` 손실이며 BPF map 총 `bytes_memlock`은 `71.6 KiB`(`2 vCPU`) / `233.3 KiB`(`40 vCPU`)입니다.
 - **실험적 `End.BPF`(`te_end_bpf.bpf.c`)**: `SEG6_LOCAL_ACTION_END_T`(`table=254`)를 사용하며 `bpf_skb_pull_data` 없이 헬퍼 성공 시 `BPF_REDIRECT`를 반환합니다.
 - **Multi-VRF 및 서비스 체인**: `vrf-c20`(`table 120`, 기능 `0xD020`)과 `vrf-sc`(`table 150`, `End.T 0xD050`)를 지원합니다.

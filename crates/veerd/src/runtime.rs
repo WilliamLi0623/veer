@@ -1644,6 +1644,31 @@ pub(crate) fn run_agent(
         cfg.block_wg_writes();
         cfg.agent_write_enabled = false;
     }
+
+    // Security gate: synchronize every configured SRv6 locator block before opening control
+    // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
+    // the complete LPM prefix set has been committed. A stale classifier without the new map is
+    // rejected instead of silently falling back to its old hard-coded prefix list.
+    if !rollback_mode {
+        if let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() {
+            let map_path = std::path::Path::new(pin_dir).join("blocked_sid_prefixes");
+            if !map_path.exists() {
+                return Err(format!(
+                    "eBPF SRv6 tenant filter map missing at {}. Reload te_tc_classifier.bpf.o before starting veerd",
+                    map_path.display()
+                ));
+            }
+            let mut prefixes = Vec::with_capacity(2 + cfg.flex_algos.len());
+            prefixes.push(veer_dataplane::format_v6_block_32(&cfg.usid_prefix)?);
+            prefixes.push(veer_dataplane::format_v6_block_32(&cfg.full_prefix)?);
+            for fa in &cfg.flex_algos {
+                prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
+            }
+            let count = veer_ebpf::sync_sid_prefixes(pin_dir, &prefixes)
+                .map_err(|e| format!("failed to synchronize eBPF SRv6 tenant prefixes: {e}"))?;
+            eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)");
+        }
+    }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
 
     // Pin the isolated network namespace descriptor ONCE at startup (verifying NSFS_MAGIC and

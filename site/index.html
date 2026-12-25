@@ -388,7 +388,7 @@
         <h3 class="sub" data-i18n="arch.ebpf.title">eBPF classification</h3>
         <ul class="ruled">
           <li data-i18n="arch.ebpf.tcx"><b>TCX ingress classifier.</b> Packets are matched in order: <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code>.</li>
-          <li data-i18n="arch.ebpf.safety"><b>Safe by default.</b> IPv4 fragments are handled safely, and tenant packets aimed at SRv6 or the control plane are dropped (<code>TC_ACT_SHOT</code>).</li>
+          <li data-i18n="arch.ebpf.safety"><b>Safe by default.</b> IPv4 fragments are handled safely, and tenant packets aimed at SRv6 or the control plane are dropped (<code>TC_ACT_SHOT</code>). Configured IPv6 SID-prefix filtering is fail-closed until <code>veerd</code> commits the LPM map.</li>
           <li data-i18n="arch.ebpf.loader"><b>bpftool attach + pure-Rust map control.</b> <code>scripts/ebpf/attach-ebpf.sh</code> loads and attaches <code>.bpf.o</code> via <code>bpftool</code>; <code>veerd</code> and <code>veerctl</code> use direct <code>SYS_bpf</code> calls with <code>BPF_OBJ_GET_INFO_BY_FD</code> ABI checking for hot map updates and counters.</li>
           <li data-i18n="arch.ebpf.endbpf"><b>Experimental <code>End.BPF</code>.</b> <code>SEG6_LOCAL_ACTION_END_T</code> with <code>BPF_REDIRECT</code>.</li>
         </ul>
