@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.hold": "指数ホールドダウン窓の上下限と段階的半減間隔。",
   "cfg.a.severe": "任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に <code>max_hold_s</code> ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD キープアライブの UDP ポート。",
-  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。",
+  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。<code>v0.8.0</code> より後のバージョンでは、経路インストールに失敗したフェイルオーバーは、プライマリが無応答でバックアップが応答している間は再試行されます（バックオフはタイムアウトの 2 倍から <code>max(1 s, 2 × timeout)</code> まで）。",
   "cfg.a.frefl": "S-BFD リフレクタソケットが VRF 内でバインドする明示アドレス。",
   "cfg.a.lsa": "LSA フラッディング TTL（<code>1–16</code>）と全量リフレッシュ間隔（秒、<code>&le; lsa_ttl_s / 2</code> に制限）。",
   "cfg.a.relay": "オンデマンド中継モード（<code>\"demand\"</code> または即時ロールバック用 <code>\"blind\"</code>）、決定論的バックアップファンアウト <code>0–8</code>、指数送信ダンピング下限（ms、<code>0</code> で無効）。",
@@ -115,7 +115,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
   "cfg.a.identity": "任意の Ed25519/X25519 ノードアイデンティティと署名済みレジストリ（<code>off</code> / <code>observe</code> / <code>enforce</code>）。<code>veer/v3</code> ワイヤエポックへの自動ネゴシエーション移行に対応（<code>veerctl mesh keygen</code>）。<code>mode</code> が <code>off</code> 以外の場合、隣接 <code>uA</code> スロットと 60&nbsp;s の撤回ホールドは <code>&lt;registry_state_path&gt;.ua</code> に保存され、再起動後も維持されます。",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 設定：<code>usid_max_containers</code> はデフォルト <code>2</code>（Stage 0 検証済みかつ全ノードが bit 5 を広告時に 2 コンテナ 11 ホップ uSID を有効化）、Flex-Algo の <code>ua_alloc = \"local-index\"</code> で NodeId を <code>0xCFFF</code> まで拡張、共有 PIC seg6 nexthop 探査の <code>pic_nexthops</code>、および <code>metric_refresh_s</code>（<code>30</code>）・<code>structure_refresh_s</code>（<code>300</code>）。",
-  "cfg.a.wg": "WireGuard のカーネル書き込みゲート。<code>wg_write_enabled</code> が包括スイッチで、任意の <code>wg_endpoint_write_enabled</code>（NAT トラバーサルのエンドポイント）と <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> の PSK）は未設定ならこれを継承し、設定すれば上書きします。<code>observe</code>/<code>simulate</code> は両方を遮断します。<code>v0.7.0</code> は個別キーのいずれかを含む設定を拒否します。",
+  "cfg.a.wg": "WireGuard のカーネル書き込みゲート。<code>wg_write_enabled</code> が包括スイッチで、任意の <code>wg_endpoint_write_enabled</code>（NAT トラバーサルのエンドポイント）と <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> の PSK）は未設定ならこれを継承し、設定すれば上書きします。<code>observe</code>/<code>simulate</code> は両方を遮断します。<code>v0.7.0</code> は個別キーのいずれかを含む設定を拒否します。エンドポイント書き込みとパンチ要求は、トンネルが数秒間何も受信していないことも条件です（少なくとも <code>max(3 s, 4 × probe_interval_ms)</code>、送信頻度の低いピアでは最大 20&nbsp;s まで延長）。",
 
   "cfg.p.id": "一意なノード ID と表示名。",
   "cfg.p.netns": "プローブと経路制御に使う隔離 Linux ネットワーク名前空間。",
@@ -183,7 +183,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.tune": "制限付き書き込み 2 段階目：Bearer 認証・トークン一致・レート制限後に差分をコミット。",
   "api.curl.label": "エージェント起動と疎通確認",
   "api.rca.title": "読み取り専用 RCA・護欄検証 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。",
+  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。<code>veerctl estimate</code> は S-BFD トラフィックを発信ノード単位で計算します。<code>--sbfd-policies</code> はこのノードが発信するセッション数で、メッシュ規模で割りません。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
   "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",

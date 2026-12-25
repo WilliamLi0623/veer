@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.hold": "지수 hold-down 윈도우 경계와 단계적 반감 간격.",
   "cfg.a.severe": "선택 옵션(기본 꺼짐): 활성 경로에 심각한 지연 급증이 발생할 때 <code>max_hold_s</code>마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단.",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 킵얼라이브 UDP 포트.",
-  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms).",
+  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms). <code>v0.8.0</code> 이후 버전에서는 경로 설치에 실패한 페일오버를 프라이머리가 계속 무응답이고 백업이 응답하는 동안 재시도합니다(백오프는 타임아웃의 2배에서 <code>max(1 s, 2 × timeout)</code>까지).",
   "cfg.a.frefl": "VRF 내 S-BFD 리플렉터 소켓의 명시적 바인드 주소.",
   "cfg.a.lsa": "LSA 플러딩 TTL(<code>1–16</code>) 및 전체 갱신 간격(초, <code>&le; lsa_ttl_s / 2</code>로 제한).",
   "cfg.a.relay": "온디맨드 릴레이 모드(<code>\"demand\"</code> 또는 즉시 롤백용 <code>\"blind\"</code>), 결정적 백업 팬아웃 <code>0–8</code>, 지수 발송 댐핑 하한(ms, <code>0</code>은 비활성).",
@@ -115,7 +115,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",
   "cfg.a.identity": "선택적 Ed25519/X25519 노드 신원 및 서명된 레지스트리(<code>off</code> / <code>observe</code> / <code>enforce</code>)와 자동 협상 기반 <code>veer/v3</code> 와이어 에포크 전환(<code>veerctl mesh keygen</code>). <code>mode</code>가 <code>off</code>가 아니면 인접 <code>uA</code> 슬롯과 60&nbsp;s 철회 홀드가 <code>&lt;registry_state_path&gt;.ua</code>에 저장되어 재시작 후에도 유지됩니다.",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 제어: <code>usid_max_containers</code>는 기본 <code>2</code>(Stage 0 검증 및 모든 노드가 bit 5 광고 시 2-컨테이너 11-홉 uSID 활성화), Flex-Algo의 <code>ua_alloc = \"local-index\"</code>로 NodeId를 <code>0xCFFF</code>까지 확장, 공유 PIC seg6 nexthop 프로브 <code>pic_nexthops</code>, 및 <code>metric_refresh_s</code>(<code>30</code>) / <code>structure_refresh_s</code>(<code>300</code>).",
-  "cfg.a.wg": "WireGuard 커널 쓰기 게이트. <code>wg_write_enabled</code>가 전체 스위치이며, 선택 항목인 <code>wg_endpoint_write_enabled</code>(NAT 트래버설 엔드포인트)와 <code>wg_psk_write_enabled</code>(<code>veer-pqk/1</code> PSK)는 미설정 시 이를 상속하고 설정 시 덮어씁니다. <code>observe</code>/<code>simulate</code>는 둘 다 차단합니다. <code>v0.7.0</code>은 개별 키 중 하나라도 설정한 구성을 거부합니다.",
+  "cfg.a.wg": "WireGuard 커널 쓰기 게이트. <code>wg_write_enabled</code>가 전체 스위치이며, 선택 항목인 <code>wg_endpoint_write_enabled</code>(NAT 트래버설 엔드포인트)와 <code>wg_psk_write_enabled</code>(<code>veer-pqk/1</code> PSK)는 미설정 시 이를 상속하고 설정 시 덮어씁니다. <code>observe</code>/<code>simulate</code>는 둘 다 차단합니다. <code>v0.7.0</code>은 개별 키 중 하나라도 설정한 구성을 거부합니다. 엔드포인트 쓰기와 펀치 요청은 터널이 몇 초 동안 아무것도 수신하지 않아야 합니다(최소 <code>max(3 s, 4 × probe_interval_ms)</code>, 드물게 송신하는 피어는 최대 20&nbsp;s까지 늘어남).",
 
   "cfg.p.id": "고유 노드 식별자 및 표시 이름.",
   "cfg.p.netns": "프로브와 라우팅에 사용하는 격리 Linux 네트워크 네임스페이스.",
@@ -183,7 +183,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.tune": "보호된 쓰기 2단계: Bearer 인증, 토큰 검증, 속도 제한 후 diff 커밋.",
   "api.curl.label": "에이전트 시작 및 엔드포인트 확인",
   "api.rca.title": "읽기 전용 RCA 및 가드레일 검증 CLI (<code>veerctl</code>)",
-  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다.",
+  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다. <code>veerctl estimate</code>는 S-BFD 트래픽을 발신 노드 기준으로 계산합니다. <code>--sbfd-policies</code>는 이 노드가 발신하는 세션 수이며 메시 크기로 나누지 않습니다.",
 
   "ops.title": "운영, 롤링 업그레이드 및 알림 대응",
   "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요.",
