@@ -439,13 +439,22 @@ fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
         .and_then(|s| s.scoped_negative_cycle_nodes.as_ref())
 }
 
+/// Whether the periodic audit should write a policy's active path back. Not while that path's
+/// first hop is down: after a failover whose verify failed, the kernel may already hold the new
+/// route, and restoring the dead path would blackhole it again.
 fn audit_needs_route_heal(
     sbfd_install_pending: bool,
+    first_hop_down: bool,
     in_sync: bool,
     audit_mismatch: bool,
     route_mtu_changed: bool,
 ) -> bool {
-    !sbfd_install_pending && (!in_sync || audit_mismatch || route_mtu_changed)
+    !sbfd_install_pending && !first_hop_down && (!in_sync || audit_mismatch || route_mtu_changed)
+}
+
+/// True when the peer a path leaves this node through is in `down`.
+fn first_hop_down(hops: &[NodeId], down: &BTreeSet<NodeId>) -> bool {
+    hops.get(1).is_some_and(|hop| down.contains(hop))
 }
 
 /// Recovers the transport represented by an existing veer-owned nexthop when its interface and
@@ -3924,50 +3933,11 @@ pub(crate) fn run_agent(
                     std::future::pending::<()>().await;
                 } => {
                     // P0-2 & P1-2: Immediate RTMGRP_LINK event -> failover + restore proto 4 on primary down->up!
-                    // H18 + Gate W4 P2-3: Always refresh ifindices on link events when L2 services
-                    // are configured (even if ebpf_pin_dir is unset) and immediately re-sync L2 DX2/TCX.
-                    sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
-                    if !cfg.l2_services.is_empty() && cfg.ebpf_pin_dir.is_none() {
-                        let _ = programmer.refresh_if_indices();
-                    }
-                    if l2_rt.is_authorized() {
-                        let dx2_out = sync_local_dx2_routes(&mut programmer, &cfg, nf_frozen);
-                        let ready = l2_rt.record_dx2_sync_outcome(&dx2_out);
-                        identity_rt.set_local_end_dx2_ready(ready);
-                        if refresh_l2_pw_map_handle(
-                            cfg.effective_l2_pw_pin_dir(),
-                            &mut l2_pw_map,
-                            &mut l2_pw_map_id,
-                        ) {
-                            l2_rt.on_map_reloaded();
-                        }
-                        let link_mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
-                        let ac_tcx = if l2_pw_map.is_some() {
-                            l2_rt.query_ac_tcx(&cfg, &ns_handle, |n| programmer.ifindex(n).ok())
-                        } else {
-                            BTreeMap::new()
-                        };
-                        let l2_ctx = L2SyncCtx {
-                            cfg: &cfg,
-                            policies: &policies,
-                            flex_snaps: &last_flex_snaps,
-                            flex_min_mtu_by_algo: &last_flex_min_mtu_by_algo,
-                            flex_ok_algos: &flex_ok_algos,
-                            mc_enabled_now: l2_mc_enabled,
-                            nf_frozen,
-                            mono_s: link_mono_s,
-                            filter_parents: None,
-                            force_audit: true,
-                        };
-                        l2_rt.sync_services(
-                            &l2_ctx,
-                            |eg| identity_rt.node_supports_caps16(eg, base_lsa_caps, veer_common::CAP16_END_DX2),
-                            |n| identity_rt.node_supports_caps16(n, base_lsa_caps, veer_common::CAP16_MULTI_CONTAINER),
-                            |algo, eg| flex_rt.has_route_to(algo, cfg.probe.node_id, eg),
-                            |name| programmer.ifindex(name).ok(),
-                            |ifidx| ac_tcx.get(&ifidx).copied(),
-                            l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
-                        );
+                    // Forwarding repair and the urgent LSA come first; L2/eBPF housekeeping follows.
+                    // Refresh ifindices on every link event: nexthop writes only refresh when a name is
+                    // missing, so a re-created interface would keep its old index.
+                    if let Err(e) = programmer.refresh_if_indices() {
+                        eprintln!("WARN link event refresh_if_indices failed: {e}");
                     }
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
                     let newly_up_primary = down_tx_ifaces
@@ -4071,6 +4041,48 @@ pub(crate) fn run_agent(
                         }
                         prev_down_peers = down_now;
                     }
+                    // H18 + Gate W4 P2-3: Re-sync eBPF slots and L2 DX2/TCX on every link event, so
+                    // AC-only changes that leave the peer set alone are handled too.
+                    sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
+                    if l2_rt.is_authorized() {
+                        let dx2_out = sync_local_dx2_routes(&mut programmer, &cfg, nf_frozen);
+                        let ready = l2_rt.record_dx2_sync_outcome(&dx2_out);
+                        identity_rt.set_local_end_dx2_ready(ready);
+                        if refresh_l2_pw_map_handle(
+                            cfg.effective_l2_pw_pin_dir(),
+                            &mut l2_pw_map,
+                            &mut l2_pw_map_id,
+                        ) {
+                            l2_rt.on_map_reloaded();
+                        }
+                        let link_mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        let ac_tcx = if l2_pw_map.is_some() {
+                            l2_rt.query_ac_tcx(&cfg, &ns_handle, |n| programmer.ifindex(n).ok())
+                        } else {
+                            BTreeMap::new()
+                        };
+                        let l2_ctx = L2SyncCtx {
+                            cfg: &cfg,
+                            policies: &policies,
+                            flex_snaps: &last_flex_snaps,
+                            flex_min_mtu_by_algo: &last_flex_min_mtu_by_algo,
+                            flex_ok_algos: &flex_ok_algos,
+                            mc_enabled_now: l2_mc_enabled,
+                            nf_frozen,
+                            mono_s: link_mono_s,
+                            filter_parents: None,
+                            force_audit: true,
+                        };
+                        l2_rt.sync_services(
+                            &l2_ctx,
+                            |eg| identity_rt.node_supports_caps16(eg, base_lsa_caps, veer_common::CAP16_END_DX2),
+                            |n| identity_rt.node_supports_caps16(n, base_lsa_caps, veer_common::CAP16_MULTI_CONTAINER),
+                            |algo, eg| flex_rt.has_route_to(algo, cfg.probe.node_id, eg),
+                            |name| programmer.ifindex(name).ok(),
+                            |ifidx| ac_tcx.get(&ifidx).copied(),
+                            l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                        );
+                    }
                 }
                 _ = link_watch_tick.tick() => {
                     let (down_now, down_tx_now) = scan_down_interfaces(&cfg.probe.adjacencies, &adj_sockets, &down_tx_ifaces);
@@ -4079,6 +4091,12 @@ pub(crate) fn run_agent(
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));
                     let tx_link_changed = down_tx_now != down_tx_ifaces;
                     down_tx_ifaces = down_tx_now;
+                    // A re-created interface shows as down for one scan and then has a new ifindex.
+                    if tx_link_changed {
+                        if let Err(e) = programmer.refresh_if_indices() {
+                            eprintln!("WARN link poll refresh_if_indices failed: {e}");
+                        }
+                    }
                     if allow_writes && newly_up_primary {
                         locator_repair_errors += ensure_neighbor_locators(&mut programmer, &cfg);
                     }
@@ -4952,7 +4970,6 @@ pub(crate) fn run_agent(
                     );
                     let mut all_down_now = hard_down_now.clone();
                     for pid in &silent_down_peers { all_down_now.insert(*pid); }
-                    let mut local_uplink_congested_now = false;
                     let offload_active = compute_tx_opt.is_some();
                     // Regime A (A4/A6): Evaluate mesh-wide caps16 across observed live nodes.
                     let mut live_nodes_set = BTreeSet::new();
@@ -4980,6 +4997,13 @@ pub(crate) fn run_agent(
                         veer_common::CAP16_FAD_SEMANTICS_2,
                     );
 
+                    // Judged before the compute job can take the map: the audit needs it either way.
+                    let local_uplink_congested_now = crate::compute::detect_local_uplink_congestion_obs(
+                        &observations,
+                        cfg.probe.node_id,
+                        &hard_down_now,
+                        &silent_down_peers,
+                    );
                     if let Some(ref ctx_tx) = compute_tx_opt {
                         // Flex-Algo planning reads both maps again later in this tick.
                         let flex_reads = !cfg.flex_algos.is_empty();
@@ -5054,13 +5078,6 @@ pub(crate) fn run_agent(
                         for nid in pending_reset_nodes.drain(..) {
                             inline_warm.reset_node_history(nid);
                         }
-                        local_uplink_congested_now =
-                            crate::compute::detect_local_uplink_congestion_obs(
-                                &observations,
-                                cfg.probe.node_id,
-                                &hard_down_now,
-                                &silent_down_peers,
-                            );
                         let inline_solution = if local_uplink_congested_now {
                             let masked_obs = crate::compute::mask_local_congestion_down_obs(
                                 &observations,
@@ -5380,6 +5397,10 @@ pub(crate) fn run_agent(
                                     active.min_verified_mtu = fresh.min_verified_mtu;
                                     active.all_mtu_verified = fresh.all_mtu_verified;
                                 }
+                                let active_first_hop_down = first_hop_down(
+                                    &active.hops,
+                                    if local_uplink_congested_now { &hard_down_now } else { &all_down_now },
+                                );
                                 let desired_res = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active);
                                 let desired_opt = match desired_res {
                                     Ok(d) => Some(d),
@@ -5398,6 +5419,7 @@ pub(crate) fn run_agent(
                                         .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
                                     let need_heal = audit_needs_route_heal(
                                         p.sbfd_install_pending(),
+                                        active_first_hop_down,
                                         p.in_sync,
                                         audit_mismatch.is_some(),
                                         desired.route_mtu != p.last_route_mtu,
@@ -5730,6 +5752,7 @@ pub(crate) fn run_agent(
                                         active.min_verified_mtu = fresh.min_verified_mtu;
                                         active.all_mtu_verified = fresh.all_mtu_verified;
                                     }
+                                    let active_first_hop_down = first_hop_down(&active.hops, effective_down_now);
                                     let desired_opt = match compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
                                         Ok(d) => Some(d),
                                         Err(e) => {
@@ -5746,6 +5769,7 @@ pub(crate) fn run_agent(
                                             .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
                                         let need_heal = audit_needs_route_heal(
                                             p.sbfd_install_pending(),
+                                            active_first_hop_down,
                                             p.in_sync,
                                             audit_mismatch.is_some(),
                                             desired.route_mtu != p.last_route_mtu,
@@ -6682,7 +6706,7 @@ fn refresh_l2_pw_map_handle(
 mod tests {
     use super::{
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
-        compute_probe_silent_thr_ns, flood_cap_reject_hint, gate_sbfd_verdict,
+        compute_probe_silent_thr_ns, first_hop_down, flood_cap_reject_hint, gate_sbfd_verdict,
         preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
         sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
     };
@@ -6739,10 +6763,24 @@ mod tests {
 
     #[test]
     fn audit_does_not_restore_primary_while_sbfd_install_is_pending() {
-        assert!(!audit_needs_route_heal(true, true, true, true));
-        assert!(audit_needs_route_heal(false, true, true, false));
-        assert!(audit_needs_route_heal(false, false, false, false));
-        assert!(!audit_needs_route_heal(false, true, false, false));
+        assert!(!audit_needs_route_heal(true, false, true, true, true));
+        assert!(audit_needs_route_heal(false, false, true, true, false));
+        assert!(audit_needs_route_heal(false, false, false, false, false));
+        assert!(!audit_needs_route_heal(false, false, true, false, false));
+    }
+
+    #[test]
+    fn audit_does_not_restore_a_path_whose_first_hop_is_down() {
+        // Out of sync, drifted and re-sized at once: still left alone while the first hop is down.
+        assert!(!audit_needs_route_heal(false, true, false, true, true));
+        let n = |i| NodeId::new(i).unwrap();
+        let down = BTreeSet::from([n(2)]);
+        assert!(first_hop_down(&[n(1), n(2), n(3)], &down));
+        assert!(
+            !first_hop_down(&[n(1), n(3), n(2)], &down),
+            "only the first hop counts"
+        );
+        assert!(!first_hop_down(&[n(1)], &down));
     }
 
     #[test]
