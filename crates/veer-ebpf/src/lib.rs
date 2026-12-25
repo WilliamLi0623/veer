@@ -8,7 +8,7 @@ pub mod l2_abi;
 pub use cli::run_ebpf_cli;
 
 use serde::Serialize;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/te_stage3/maps";
 pub const DEFAULT_END_BPF_PIN: &str = "/sys/fs/bpf/tc/globals/end_bpf_stats";
@@ -241,6 +241,38 @@ pub struct LpmV4Key {
     /// Network byte order IPv4 address bytes.
     pub addr_be: u32,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LpmV6Key {
+    pub prefixlen: u32,
+    pub addr: [u8; 16],
+}
+
+impl LpmV6Key {
+    pub fn new(prefix: std::net::Ipv6Addr, prefix_len: u8) -> Result<Self, String> {
+        if prefix_len > 128 {
+            return Err(format!("invalid IPv6 prefixlen {prefix_len}"));
+        }
+        let mut addr = prefix.octets();
+        let full_bytes = (prefix_len / 8) as usize;
+        let rem_bits = prefix_len % 8;
+        if full_bytes < addr.len() {
+            if rem_bits == 0 {
+                addr[full_bytes..].fill(0);
+            } else {
+                addr[full_bytes] &= 0xff << (8 - rem_bits);
+                addr[(full_bytes + 1)..].fill(0);
+            }
+        }
+        Ok(Self {
+            prefixlen: prefix_len as u32,
+            addr,
+        })
+    }
+}
+
+pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
 
 impl LpmV4Key {
     pub fn new(prefix: Ipv4Addr, prefix_len: u8) -> Result<Self, String> {
@@ -1020,6 +1052,66 @@ mod imp {
         map_delete(fd.0, &key)
     }
 
+    /// Replaces the configured SRv6 tenant-destination prefix set atomically from the BPF
+    /// program's perspective. The ready bit is cleared before deleting/updating entries and is
+    /// set only after every new entry succeeds, so a partial update remains fail-closed.
+    pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
+        if prefixes.is_empty() {
+            return Err("refusing an empty SRv6 tenant prefix set".to_string());
+        }
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            false,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        let config_idx = 3u32;
+        let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
+        map_update(
+            config_fd.0,
+            &config_idx,
+            &(old_state & !SID_PREFIXES_READY_BIT),
+        )?;
+
+        let mut old_key = None;
+        let mut old_keys = Vec::new();
+        for _ in 0..64 {
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
+                break;
+            };
+            old_keys.push(key);
+            old_key = Some(key);
+        }
+        for key in old_keys {
+            map_delete(fd.0, &key)?;
+        }
+
+        let mut inserted = Vec::new();
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if inserted.contains(&key) {
+                continue;
+            }
+            let value = 1u32;
+            map_update(fd.0, &key, &value)?;
+            inserted.push(key);
+        }
+        if inserted.is_empty() {
+            return Err("SRv6 tenant prefix set normalized to empty".to_string());
+        }
+        let ready_state = (old_state & !SID_PREFIXES_READY_BIT) | SID_PREFIXES_READY_BIT;
+        map_update(config_fd.0, &config_idx, &ready_state)?;
+        Ok(inserted.len())
+    }
+
     pub fn set_flow_rule(
         pin_dir: &str,
         dst_ip: Ipv4Addr,
@@ -1087,8 +1179,9 @@ mod imp {
     }
 
     /// P1-1: Computes inverted `known_empty_mask` (0 = all enabled, bit0=flow_exact_empty,
-    /// bit1=flow_wild_empty, bit2=lpm_empty) and writes `config_map[3]`. Fails loudly if maps
-    /// cannot be opened or updated so rules are never silently bypassed.
+    /// bit1=flow_wild_empty, bit2=lpm_empty) and preserves bit3, which commits the configured
+    /// SRv6 tenant prefix map. Fails loudly if maps cannot be opened or updated so rules are never
+    /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
         let mut has_exact = false;
         let mut has_wild = false;
@@ -1135,6 +1228,14 @@ mod imp {
         if map_get_next_key::<LpmV4Key>(lpm_fd.0, None)?.is_some() {
             has_lpm = true;
         }
+        let sid_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            true,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        let has_sid_prefixes = map_get_next_key::<LpmV6Key>(sid_fd.0, None)?.is_some();
 
         let mut known_empty_mask = 0u32;
         if !has_exact {
@@ -1146,8 +1247,14 @@ mod imp {
         if !has_lpm {
             known_empty_mask |= 0x4;
         }
-        set_config_u32(pin_dir, 3, known_empty_mask)?;
-        Ok(known_empty_mask)
+        let committed_state = known_empty_mask
+            | if has_sid_prefixes {
+                SID_PREFIXES_READY_BIT
+            } else {
+                0
+            };
+        set_config_u32(pin_dir, 3, committed_state)?;
+        Ok(committed_state)
     }
 
     fn open_oif_stats_any(pin_dir: &str) -> Result<(BpfFd, OifLayout), String> {
@@ -2147,9 +2254,15 @@ mod imp {
     ) -> Vec<(String, Result<String, String>)> {
         let mut out = Vec::new();
         if let Some(dir) = pin_dir {
-            let checks: [(&str, u32, usize, usize); 5] = [
+            let checks: [(&str, u32, usize, usize); 6] = [
                 ("config_map", BPF_MAP_TYPE_ARRAY, 4, 4),
                 ("dscp_map", BPF_MAP_TYPE_ARRAY, 4, 4),
+                (
+                    "blocked_sid_prefixes",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV6Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
                 (
                     "lpm_rules_v4",
                     BPF_MAP_TYPE_LPM_TRIE,
@@ -2246,6 +2359,12 @@ mod imp {
         _prefix: Ipv4Addr,
         _prefix_len: u8,
     ) -> Result<(), String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_sid_prefixes(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<usize, String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn set_flow_rule(
@@ -2443,6 +2562,25 @@ mod tests {
         assert_eq!(fk.dst_ip_be.to_ne_bytes(), [10, 97, 4, 2]);
         assert_eq!(fk.dst_port_be.to_ne_bytes(), 5211u16.to_be_bytes());
         assert_eq!(fk.proto, 6);
+    }
+
+    #[test]
+    fn lpm_v6_sid_keys_mask_to_the_configured_locator_block() {
+        let k = LpmV6Key::new("fd7e:7e80:1234:5678::1".parse().unwrap(), 32).unwrap();
+        assert_eq!(k.prefixlen, 32);
+        assert_eq!(
+            k.addr,
+            "fd7e:7e80::"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+        );
+
+        let k = LpmV6Key::new("fd7e:7e80:1234:5678::1".parse().unwrap(), 37).unwrap();
+        assert_eq!(k.prefixlen, 37);
+        assert_eq!(k.addr[4] & 0x07, 0);
+        assert!(k.addr[5..].iter().all(|b| *b == 0));
+        assert_eq!(std::mem::size_of::<LpmV6Key>(), 20);
     }
 
     #[test]

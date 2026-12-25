@@ -46,6 +46,11 @@ struct lpm_v4_key {
     __be32 addr;
 };
 
+struct lpm_v6_key {
+    __u32 prefixlen;
+    __u8 addr[16];
+};
+
 struct rule_val {
     __u32 color;
     __u32 rule_id;
@@ -75,6 +80,16 @@ struct {
     __type(key, struct lpm_v4_key);
     __type(value, struct rule_val);
 } lpm_rules_v4 SEC(".maps");
+
+/* Configured SRv6 locator blocks accepted as internal tenant destinations. Userspace must
+ * populate this map and set config_map[3] bit 3 before non-NDP IPv6 traffic is admitted. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 64);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct lpm_v6_key);
+    __type(value, __u32);
+} blocked_sid_prefixes SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -223,10 +238,14 @@ static __always_inline __u16 get_sbfd_port(void) {
 }
 
 static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
-    __u16 d0 = ip6->daddr.in6_u.u6_addr16[0];
-    __u16 d1 = ip6->daddr.in6_u.u6_addr16[1];
-    return d0 == bpf_htons(0xfd7e) &&
-           (d1 == bpf_htons(0x7e00) || d1 == bpf_htons(0x7e0f));
+    __u32 idx = 3;
+    __u32 *state = bpf_map_lookup_elem(&config_map, &idx);
+    /* Fail closed while the configured prefix map is empty or has not been committed. */
+    if (!state || !(*state & (1u << 3)))
+        return 1;
+    struct lpm_v6_key key = { .prefixlen = 128 };
+    __builtin_memcpy(key.addr, ip6->daddr.in6_u.u6_addr8, sizeof(key.addr));
+    return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
 }
 
 /* Returns 0xFFFFFFFF to signal TC_ACT_SHOT (security drop). */
@@ -344,15 +363,16 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
         struct ipv6hdr *ip6 = data + sizeof(*eth);
         if ((void *)(ip6 + 1) > data_end)
             return TC_ACT_OK;
-        /* Tenant SRv6 injection protection: drop any packet carrying a
-         * Routing Header (SRH, nexthdr 43) or targeting our internal SID blocks. */
-        if (ip6->nexthdr == IPPROTO_ROUTING || is_tenant_sid_block(ip6)) {
-            bump_security_drop(skb->len);
-            return TC_ACT_SHOT;
-        }
+        /* Tenant SRv6 injection protection: NDP must remain available for neighbor discovery.
+         * Other IPv6 packets carrying a Routing Header (SRH, nexthdr 43) or targeting a
+         * configured internal SID block are dropped. */
         if (ip6->nexthdr == IPPROTO_ICMPV6 &&
             is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
             return TC_ACT_OK;
+        }
+        if (ip6->nexthdr == IPPROTO_ROUTING || is_tenant_sid_block(ip6)) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
         }
         __u32 tc_byte = ((__u32)ip6->priority << 4) | ((__u32)ip6->flow_lbl[0] >> 4);
         __u32 dscp = (tc_byte >> 2) & 0x3f;

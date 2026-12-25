@@ -69,7 +69,7 @@ flowchart LR
    - **10 `min-latency`**：基于单向时延的有向 Bellman-Ford（含丢包与负环软回退）
    - **20 `widest-path`**：两阶段最宽路径（最大化瓶颈带宽，相同时取最小时延）
    - **30 `disjoint-pair`**：Bhandari/Suurballe 节点分离主备对，配合 `20 ms` BLAKE3-MAC S-BFD 保活
-4. **下发**：通过 `AF_NETLINK` 执行 `propose -> netlink install -> netlink readback verify -> in-memory commit`（配合每 10 s 内核对账巡检）；TCX eBPF 分类器由 `scripts/ebpf/attach-ebpf.sh` 调用 `bpftool` 加载挂载，`veerd` / `veerctl` 使用纯 Rust `SYS_bpf` 做 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新 map 规则（`五元组 -> DSCP -> 前缀 -> 默认`）和读取 per-CPU 计数。
+4. **下发**：通过 `AF_NETLINK` 执行 `propose -> netlink install -> netlink readback verify -> in-memory commit`（配合每 10 s 内核对账巡检）；TCX eBPF 分类器由 `scripts/ebpf/attach-ebpf.sh` 调用 `bpftool` 加载挂载，`veerd` / `veerctl` 使用纯 Rust `SYS_bpf` 做 `BPF_OBJ_GET_INFO_BY_FD` ABI 校验、热更新 map 规则（`五元组 -> DSCP -> 前缀 -> 默认`）、按配置驱动且 fail-closed 的 IPv6 SID 前缀过滤，以及读取 per-CPU 计数。
 
 ## veer 测量什么，以及不能测什么
 

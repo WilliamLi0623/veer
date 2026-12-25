@@ -171,7 +171,7 @@ window.VEER_LOCALES['ja'] = {
   "arch.safety.2pc": "<b>2相コミット・マルチトランスポート・事前診断：</b><code>veerctl init</code>（<code>0600</code>・<code>observe</code> モード・<code>wg-&lt;peer&gt;-&lt;tx&gt;</code> 自動グループ化）、<code>veerctl doctor</code>（18 項目診断）、<code>veerctl plan</code> で安全に開始できます。IPv4/IPv6 デュアルスタックおよび Multi-WAN は参照分離 Gauge と <code>RTM_NEWNEXTHOP</code> 原子置換で方向別に切り替え、アクティブ更新は <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自己修復、起動時孤児整理、スコープ付き <code>--rollback</code> を実行します。",
   "arch.ebpf.title": "eBPF による分類",
   "arch.ebpf.tcx": "<b>TCX イングレス分類器：</b>パケットは <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> の順に照合されます。",
-  "arch.ebpf.safety": "<b>デフォルトで安全：</b>IPv4 フラグメントは安全に処理され、SRv6 やコントロールプレーン宛てのテナントパケットは破棄されます (<code>TC_ACT_SHOT</code>)。",
+  "arch.ebpf.safety": "<b>デフォルトで安全：</b>IPv4 フラグメントは安全に処理され、SRv6 やコントロールプレーン宛てのテナントパケットは破棄されます (<code>TC_ACT_SHOT</code>)。設定駆動の IPv6 SID プレフィックスフィルターは、<code>veerd</code> が LPM map をコミットするまで fail-closed です。",
   "arch.ebpf.loader": "<b>bpftool アタッチ + 純粋 Rust マップ制御：</b><code>scripts/ebpf/attach-ebpf.sh</code> が <code>bpftool</code> で <code>.bpf.o</code> をロード・アタッチし、<code>veerd</code> と <code>veerctl</code> は <code>BPF_OBJ_GET_INFO_BY_FD</code> ABI チェック付きで <code>SYS_bpf</code> を直接呼び出します。",
   "arch.ebpf.endbpf": "<b>実験的な <code>End.BPF</code>：</b><code>BPF_REDIRECT</code> を伴う <code>SEG6_LOCAL_ACTION_END_T</code>。",
   "arch.ai.title": "AI 運用、まずは読み取り専用で",

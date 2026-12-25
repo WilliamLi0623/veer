@@ -69,7 +69,7 @@ flowchart LR
    - **10 `min-latency`:** directed Bellman-Ford on one-way delay with soft loss/negative-cycle fallback
    - **20 `widest-path`:** two-phase widest path (maximize bottleneck bandwidth, tie-break by delay)
    - **30 `disjoint-pair`:** Bhandari/Suurballe node-disjoint primary + backup, backed by `20 ms` BLAKE3-MAC S-BFD
-4. **Program.** Paths are installed via `AF_NETLINK` using `propose -> netlink install -> netlink readback verify -> in-memory commit` (with periodic 10 s kernel audit reconciliation). `scripts/ebpf/attach-ebpf.sh` loads and attaches the TCX eBPF classifier via `bpftool`; `veerd` and `veerctl` use pure-Rust `SYS_bpf` for `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot map rule updates (`5-tuple -> DSCP -> prefix -> default`), and per-CPU counter reads.
+4. **Program.** Paths are installed via `AF_NETLINK` using `propose -> netlink install -> netlink readback verify -> in-memory commit` (with periodic 10 s kernel audit reconciliation). `scripts/ebpf/attach-ebpf.sh` loads and attaches the TCX eBPF classifier via `bpftool`; `veerd` and `veerctl` use pure-Rust `SYS_bpf` for `BPF_OBJ_GET_INFO_BY_FD` ABI checks, hot map rule updates (`5-tuple -> DSCP -> prefix -> default`), fail-closed configuration-driven IPv6 SID-prefix filtering, and per-CPU counter reads.
 
 ## What veer measures (and what it doesn't)
 
