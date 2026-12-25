@@ -117,7 +117,11 @@ pub fn encode_usid_carriers(
 }
 
 /// Packs a NEXT-C-SID uSID carrier (`lblen=32, nflen=16`, up to 5 node hops + 1 function slot).
-pub fn encode_usid_carrier(prefix: &str, transit_and_egress: &[NodeId], func: u16) -> Result<Ipv6Addr, String> {
+pub fn encode_usid_carrier(
+    prefix: &str,
+    transit_and_egress: &[NodeId],
+    func: u16,
+) -> Result<Ipv6Addr, String> {
     if transit_and_egress.is_empty() || transit_and_egress.len() > 5 {
         return Err(format!(
             "srv6-usid supports 1..=5 node hops (got {}), 6th slot reserved for function",
@@ -149,7 +153,11 @@ fn format_full_sid(prefix: &str, node: NodeId, func: Option<u16>) -> Result<Ipv6
         .map_err(|e| format!("invalid full SID '{s}': {e}"))
 }
 
-fn compensated_route_mtu(min_underlay_mtu: u16, real_overhead: u16, kernel_headroom: u16) -> (u32, u16) {
+fn compensated_route_mtu(
+    min_underlay_mtu: u16,
+    real_overhead: u16,
+    kernel_headroom: u16,
+) -> (u32, u16) {
     let base = min_underlay_mtu.max(1280);
     let inner = base.saturating_sub(real_overhead);
     let route_mtu = (inner as u32) + (kernel_headroom as u32);
@@ -194,7 +202,11 @@ impl DataplaneBackend for Srv6UsidBackend {
         }
         let n_hops = path.hops.len() - 1;
         let segs = if n_hops <= 5 {
-            vec![encode_usid_carrier(&ctx.usid_prefix, &path.hops[1..], ctx.service_func)?]
+            vec![encode_usid_carrier(
+                &ctx.usid_prefix,
+                &path.hops[1..],
+                ctx.service_func,
+            )?]
         } else if ctx.max_usid_containers >= 2 && n_hops <= 11 {
             encode_usid_carriers(&ctx.usid_prefix, &path.hops[1..], ctx.service_func)?
         } else {
@@ -228,11 +240,19 @@ impl DataplaneBackend for Srv6UsidBackend {
     fn human_summary(&self, route: &DesiredRoute) -> String {
         match &route.encap {
             EncapSpec::Seg6 { segs, .. } if segs.len() == 1 => {
-                format!("srv6-usid encap.red [{}] mtu={} (inner={})", segs[0], route.route_mtu, route.inner_mtu)
+                format!(
+                    "srv6-usid encap.red [{}] mtu={} (inner={})",
+                    segs[0], route.route_mtu, route.inner_mtu
+                )
             }
             EncapSpec::Seg6 { segs, .. } => {
                 let s: Vec<String> = segs.iter().map(ToString::to_string).collect();
-                format!("srv6-usid encap.red [{}] mtu={} (inner={})", s.join(", "), route.route_mtu, route.inner_mtu)
+                format!(
+                    "srv6-usid encap.red [{}] mtu={} (inner={})",
+                    s.join(", "),
+                    route.route_mtu,
+                    route.inner_mtu
+                )
             }
             _ => "invalid".to_string(),
         }
@@ -253,7 +273,11 @@ impl DataplaneBackend for Srv6FullBackend {
     fn real_overhead(&self, sid_count: usize) -> u16 {
         let s = sid_count.max(1) as u16;
         if self.reduced {
-            if s == 1 { 40 } else { 40 + 8 + 16 * (s - 1) }
+            if s == 1 {
+                40
+            } else {
+                40 + 8 + 16 * (s - 1)
+            }
         } else {
             40 + 8 + 16 * s
         }
@@ -308,8 +332,15 @@ impl DataplaneBackend for Srv6FullBackend {
         match &route.encap {
             EncapSpec::Seg6 { reduced, segs } => {
                 let mode = if *reduced { "encap.red" } else { "encap" };
-                let list = segs.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
-                format!("srv6-full {mode} [{list}] mtu={} (inner={})", route.route_mtu, route.inner_mtu)
+                let list = segs
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "srv6-full {mode} [{list}] mtu={} (inner={})",
+                    route.route_mtu, route.inner_mtu
+                )
             }
             _ => "invalid".to_string(),
         }
@@ -363,11 +394,10 @@ impl DataplaneBackend for SrMplsBackend {
             labels.push(adj_lbl);
         }
         let egress = *path.hops.last().unwrap();
-        let svc_lbl = ctx
-            .mpls_node_labels
-            .get(&egress)
-            .copied()
-            .ok_or_else(|| format!("missing explicit mpls_node_labels entry for node {egress}"))?;
+        let svc_lbl =
+            ctx.mpls_node_labels.get(&egress).copied().ok_or_else(|| {
+                format!("missing explicit mpls_node_labels entry for node {egress}")
+            })?;
         labels.push(svc_lbl);
 
         let real = self.real_overhead(labels.len());
@@ -394,9 +424,20 @@ impl DataplaneBackend for SrMplsBackend {
     }
     fn human_summary(&self, route: &DesiredRoute) -> String {
         match &route.encap {
-            EncapSpec::Mpls { labels, gateway, oif_name } => {
-                let s = labels.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("/");
-                format!("sr-mpls [{s}] via {gateway} dev {oif_name} mtu={}", route.route_mtu)
+            EncapSpec::Mpls {
+                labels,
+                gateway,
+                oif_name,
+            } => {
+                let s = labels
+                    .iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!(
+                    "sr-mpls [{s}] via {gateway} dev {oif_name} mtu={}",
+                    route.route_mtu
+                )
             }
             _ => "invalid".to_string(),
         }
@@ -458,7 +499,12 @@ pub fn flex_sid_64(ula_prefix: &str, node: NodeId, func: u16) -> Result<(Ipv6Add
     let norm = ula_prefix.trim().trim_end_matches(':');
     let addr: Ipv6Addr = format!("{norm}:{:x}:{func:x}::", node.get())
         .parse()
-        .map_err(|e| format!("invalid flex SID '{ula_prefix}:{:x}:{func:x}::': {e}", node.get()))?;
+        .map_err(|e| {
+            format!(
+                "invalid flex SID '{ula_prefix}:{:x}:{func:x}::': {e}",
+                node.get()
+            )
+        })?;
     Ok((addr, 64))
 }
 
@@ -609,12 +655,26 @@ mod tests {
     #[test]
     fn compensation_formula_matches_stage0_c1() {
         let ctx = test_ctx();
-        let usid = Srv6UsidBackend.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420)).unwrap();
+        let usid = Srv6UsidBackend
+            .compile(
+                &ctx,
+                1010,
+                Ipv4Addr::new(10, 99, 4, 0),
+                24,
+                &sample_path(1420),
+            )
+            .unwrap();
         assert_eq!(usid.route_mtu, 1444);
         assert_eq!(usid.inner_mtu, 1380);
 
         let full = (Srv6FullBackend { reduced: false })
-            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420))
+            .compile(
+                &ctx,
+                1010,
+                Ipv4Addr::new(10, 99, 4, 0),
+                24,
+                &sample_path(1420),
+            )
             .unwrap();
         assert_eq!(full.route_mtu, 1420);
         assert_eq!(full.inner_mtu, 1340);
@@ -623,7 +683,13 @@ mod tests {
         assert_eq!(full_red_1.real_overhead(1), 40);
 
         let mpls = SrMplsBackend
-            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 4, 0), 24, &sample_path(1420))
+            .compile(
+                &ctx,
+                1010,
+                Ipv4Addr::new(10, 99, 4, 0),
+                24,
+                &sample_path(1420),
+            )
             .unwrap();
         assert_eq!(mpls.inner_mtu, 1388);
         assert_eq!(mpls.route_mtu, 1396); // compensated: inner 1388 + 8B MPLS headroom
@@ -692,7 +758,10 @@ mod tests {
         let c11 = encode_usid_carriers("fd7e:7e00", &h11, 0xd010).unwrap();
         assert_eq!(c11.len(), 2);
         assert_eq!(c11[0], "fd7e:7e00:2:3:4:5:6:7".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(c11[1], "fd7e:7e00:8:9:a:b:c:d010".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            c11[1],
+            "fd7e:7e00:8:9:a:b:c:d010".parse::<Ipv6Addr>().unwrap()
+        );
 
         // 12 hops: Container 0 gets 6, Container 1 gets 5, Container 2 gets [egress=13, 0xd010].
         let h12: Vec<NodeId> = (2..=13).map(|i| NodeId::new(i).unwrap()).collect();
@@ -704,7 +773,12 @@ mod tests {
 
         // 17 hops max; 18 hops rejected.
         let h17: Vec<NodeId> = (2..=18).map(|i| NodeId::new(i).unwrap()).collect();
-        assert_eq!(encode_usid_carriers("fd7e:7e00", &h17, 0xd010).unwrap().len(), 3);
+        assert_eq!(
+            encode_usid_carriers("fd7e:7e00", &h17, 0xd010)
+                .unwrap()
+                .len(),
+            3
+        );
         let h18: Vec<NodeId> = (2..=19).map(|i| NodeId::new(i).unwrap()).collect();
         assert!(encode_usid_carriers("fd7e:7e00", &h18, 0xd010).is_err());
     }
@@ -730,7 +804,14 @@ mod tests {
 
         let ctx = test_ctx();
         let route = compile_flex_policy_route(
-            &ctx, "fd7e:7e80", 1040, Ipv4Addr::new(10, 99, 4, 0), 24, n4, 0xd010, 1420,
+            &ctx,
+            "fd7e:7e80",
+            1040,
+            Ipv4Addr::new(10, 99, 4, 0),
+            24,
+            n4,
+            0xd010,
+            1420,
         )
         .unwrap();
         assert_eq!(route.inner_mtu, 1380);
@@ -744,7 +825,10 @@ mod tests {
             Some(0xd010),
         )
         .unwrap();
-        assert_eq!(c, "fd7e:7e80:3:2:e004:4:d010:0".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            c,
+            "fd7e:7e80:3:2:e004:4:d010:0".parse::<Ipv6Addr>().unwrap()
+        );
 
         // Overflow (> 6 slots) must error instead of truncating.
         let too_many = [
@@ -770,10 +854,14 @@ mod tests {
         };
         let bk = Srv6UsidBackend;
         // Disabled at max_usid_containers = 1.
-        assert!(bk.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path).is_err());
+        assert!(bk
+            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path)
+            .is_err());
         // Enabled at max_usid_containers = 2 -> 2 containers, 64 B real overhead, 80 B headroom.
         ctx.max_usid_containers = 2;
-        let route = bk.compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path).unwrap();
+        let route = bk
+            .compile(&ctx, 1010, Ipv4Addr::new(10, 99, 8, 0), 24, &path)
+            .unwrap();
         assert_eq!(route.real_overhead, 64);
         assert_eq!(route.kernel_headroom, 80);
         assert_eq!(route.inner_mtu, 1356);
@@ -808,7 +896,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             carrier,
-            "fd7e:7e80:3:2:e019:1004:d010:0".parse::<Ipv6Addr>().unwrap()
+            "fd7e:7e80:3:2:e019:1004:d010:0"
+                .parse::<Ipv6Addr>()
+                .unwrap()
         );
 
         // Missing StructureLsa / missing (n2 -> n3) entry in UaTable -> MUST fail closed (Err),

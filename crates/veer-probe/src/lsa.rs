@@ -358,10 +358,7 @@ impl LsaDb {
         now_raw_ns: i64,
     ) -> impl Iterator<Item = (NodeId, &veer_common::EdgeLsaEntry, i64)> {
         self.by_origin_frag.values().flat_map(move |s| {
-            let dt_s = now_raw_ns
-                .saturating_sub(s.received_raw_ns)
-                .max(0)
-                / 1_000_000_000;
+            let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             let clamped_dt = dt_s.clamp(0, 600) as i128;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
                 let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0) as i128;
@@ -398,7 +395,11 @@ impl LsaDb {
     }
 
     /// Returns the previously stored `EdgeLsaEntry` for `(origin, peer_id)`, if live.
-    pub fn latest_entry(&self, origin: NodeId, peer_id: NodeId) -> Option<&veer_common::EdgeLsaEntry> {
+    pub fn latest_entry(
+        &self,
+        origin: NodeId,
+        peer_id: NodeId,
+    ) -> Option<&veer_common::EdgeLsaEntry> {
         for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
             if let Some(e) = stored.packet.entries.iter().find(|e| e.peer_id == peer_id) {
                 return Some(e);
@@ -413,7 +414,9 @@ impl LsaDb {
     }
 
     pub fn current_epoch(&self, node: NodeId) -> Option<u64> {
-        self.highest_seen_epoch.get(&node).map(|&(ep, _, _, _, _)| ep)
+        self.highest_seen_epoch
+            .get(&node)
+            .map(|&(ep, _, _, _, _)| ep)
     }
 
     /// Returns the capability bitmask (`buf[7]`) advertised by active LSA fragments of `node`.
@@ -842,7 +845,10 @@ mod tests {
         assert!(db.accept(f0, 0));
         assert!(db.accept(f1, 100));
         assert_eq!(db.prev_entry_excursion_ns(n1, n2), Some(25_000_000));
-        assert_eq!(db.prev_entry_flags(n1, n2), Some(veer_common::LSA_FLAG_LINK_DOWN));
+        assert_eq!(
+            db.prev_entry_flags(n1, n2),
+            Some(veer_common::LSA_FLAG_LINK_DOWN)
+        );
         assert_eq!(db.prev_entry_excursion_ns(n1, n3), Some(-2_000_000));
         assert_eq!(db.prev_entry_flags(n1, n3), Some(0));
         assert_eq!(db.prev_entry_excursion_ns(n1, n4), None);
@@ -1166,7 +1172,10 @@ mod tests {
         let mut db = LsaDb::new(10);
         let n1 = NodeId::new(1).unwrap();
         for cnt in [17u8, 255] {
-            assert_eq!(db.accept_detailed(mk_frag(1, 1, 0, cnt), 0), FloodAcceptOutcome::Older);
+            assert_eq!(
+                db.accept_detailed(mk_frag(1, 1, 0, cnt), 0),
+                FloodAcceptOutcome::Older
+            );
             assert_eq!(
                 db.accept_v3_metric_lsa(mk_frag(1, 1, 0, cnt), 0, 90_000_000_000, Vec::new()),
                 FloodAcceptOutcome::Older
@@ -1185,7 +1194,10 @@ mod tests {
     #[test]
     fn lsa_db_live_fragments_are_bounded_per_origin() {
         // 16 fragments carry the 256 adjacencies a config may declare.
-        assert_eq!(usize::from(MAX_LSA_FRAGMENTS) * veer_common::MAX_LSA_ENTRIES, 256);
+        assert_eq!(
+            usize::from(MAX_LSA_FRAGMENTS) * veer_common::MAX_LSA_ENTRIES,
+            256
+        );
         let mut db = LsaDb::new(10);
         for origin in 1..=256u16 {
             for idx in 0..255u8 {
@@ -1195,9 +1207,18 @@ mod tests {
                 let got = if origin % 2 == 0 {
                     db.accept_detailed(mk_frag(origin, 1, idx, 16), 0)
                 } else {
-                    db.accept_v3_metric_lsa(mk_frag(origin, 1, idx, 16), 0, 90_000_000_000, Vec::new())
+                    db.accept_v3_metric_lsa(
+                        mk_frag(origin, 1, idx, 16),
+                        0,
+                        90_000_000_000,
+                        Vec::new(),
+                    )
                 };
-                assert_eq!(got, FloodAcceptOutcome::Accepted, "origin {origin} frag {idx}");
+                assert_eq!(
+                    got,
+                    FloodAcceptOutcome::Accepted,
+                    "origin {origin} frag {idx}"
+                );
             }
         }
         assert_eq!(db.live_fragments_len(), 256 * 16);

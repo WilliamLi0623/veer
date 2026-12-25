@@ -379,7 +379,9 @@ impl SkbTestRunCtx {
     /// Encodes the context as `struct __sk_buff` in host byte order.
     pub fn to_bytes(&self) -> [u8; SK_BUFF_SIZE as usize] {
         let mut out = [0u8; SK_BUFF_SIZE as usize];
-        let mut put = |off: u32, v: u32| out[off as usize..off as usize + 4].copy_from_slice(&v.to_ne_bytes());
+        let mut put = |off: u32, v: u32| {
+            out[off as usize..off as usize + 4].copy_from_slice(&v.to_ne_bytes())
+        };
         for (i, v) in self.cb.iter().enumerate() {
             put(SK_BUFF_CB_OFFSET + 4 * i as u32, *v);
         }
@@ -397,9 +399,16 @@ pub struct SkbTestRunResult {
 }
 
 /// Verifies `BPF_PROG_TEST_RUN` output packet state matches the expected post-repeat invariant.
-pub fn verify_xdp_test_run_output(mode: &str, repeat: u32, retval: u32, data_out: &[u8]) -> Result<(), String> {
+pub fn verify_xdp_test_run_output(
+    mode: &str,
+    repeat: u32,
+    retval: u32,
+    data_out: &[u8],
+) -> Result<(), String> {
     if retval != 1 {
-        return Err(format!("unexpected XDP retval={retval} (expected 1=XDP_DROP)"));
+        return Err(format!(
+            "unexpected XDP retval={retval} (expected 1=XDP_DROP)"
+        ));
     }
     if data_out.len() < 64 {
         return Err(format!("data_out len {} < 64", data_out.len()));
@@ -407,7 +416,10 @@ pub fn verify_xdp_test_run_output(mode: &str, repeat: u32, retval: u32, data_out
     match mode {
         "ipv6" => {
             if data_out[12..14] != [0x86, 0xdd] {
-                return Err(format!("ipv6 ethertype corrupted: {:02x?}", &data_out[12..14]));
+                return Err(format!(
+                    "ipv6 ethertype corrupted: {:02x?}",
+                    &data_out[12..14]
+                ));
             }
             let mut expected_hl: u8 = 64;
             let steps = repeat % 62;
@@ -432,8 +444,15 @@ pub fn verify_xdp_test_run_output(mode: &str, repeat: u32, retval: u32, data_out
                     &data_out[12..14]
                 ));
             }
-            if data_out[0..12] == [0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01] {
-                return Err("encap output MAC bytes untouched; program did not execute adjust_head(-40)".to_string());
+            if data_out[0..12]
+                == [
+                    0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01,
+                ]
+            {
+                return Err(
+                    "encap output MAC bytes untouched; program did not execute adjust_head(-40)"
+                        .to_string(),
+                );
             }
         }
         "end" => {
@@ -474,13 +493,20 @@ pub fn build_xdp_bench_packet(mode: &str) -> Result<Vec<u8>, String> {
             pkt[18..20].copy_from_slice(&10u16.to_be_bytes()); // payload len (10B => 14+40+10=64B)
             pkt[20] = 17; // UDP
             pkt[21] = 64; // hop_limit
-            // src = fd7e:7e00:9::1
-            let src: [u8; 16] = [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                          // src = fd7e:7e00:9::1
+            let src: [u8; 16] = [
+                0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ];
             // dst = fd7e:7e00:1:2:4:d010:: (for end shift test) or fd7e:7e00:4::1
             let dst: [u8; 16] = if mode == "end" {
-                [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10, 0, 0, 0, 0]
+                [
+                    0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10, 0, 0,
+                    0, 0,
+                ]
             } else {
-                [0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                [
+                    0xfd, 0x7e, 0x7e, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]
             };
             pkt[22..38].copy_from_slice(&src);
             pkt[38..54].copy_from_slice(&dst);
@@ -500,7 +526,11 @@ pub fn build_xdp_bench_packet(mode: &str) -> Result<Vec<u8>, String> {
             pkt[36..38].copy_from_slice(&50001u16.to_be_bytes());
             pkt[38..40].copy_from_slice(&30u16.to_be_bytes());
         }
-        other => return Err(format!("unknown xdp bench mode '{other}' (use ipv6|encap|end)")),
+        other => {
+            return Err(format!(
+                "unknown xdp bench mode '{other}' (use ipv6|encap|end)"
+            ))
+        }
     }
     Ok(pkt)
 }
@@ -720,7 +750,11 @@ mod imp {
         pad: [u8; 128],
     }
 
-    fn sys_bpf(cmd: libc::c_long, attr: &mut BpfAttr, size: usize) -> Result<libc::c_long, std::io::Error> {
+    fn sys_bpf(
+        cmd: libc::c_long,
+        attr: &mut BpfAttr,
+        size: usize,
+    ) -> Result<libc::c_long, std::io::Error> {
         let rc = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut BpfAttr, size) };
         if rc < 0 {
             Err(std::io::Error::last_os_error())
@@ -733,7 +767,9 @@ mod imp {
     impl Drop for BpfFd {
         fn drop(&mut self) {
             if self.0 >= 0 {
-                unsafe { libc::close(self.0); }
+                unsafe {
+                    libc::close(self.0);
+                }
             }
         }
     }
@@ -765,8 +801,12 @@ mod imp {
             info_len: std::mem::size_of::<BpfMapInfo>() as u32,
             info: &mut info as *mut BpfMapInfo as usize as u64,
         };
-        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut iattr, std::mem::size_of::<BpfAttrObjInfo>())
-            .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({path}) failed: {e}"))?;
+        sys_bpf(
+            BPF_OBJ_GET_INFO_BY_FD,
+            &mut iattr,
+            std::mem::size_of::<BpfAttrObjInfo>(),
+        )
+        .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({path}) failed: {e}"))?;
 
         if info.map_type != exp_type
             || info.key_size as usize != exp_key_size
@@ -800,7 +840,11 @@ mod imp {
             value_or_next_key: &mut val as *mut V as usize as u64,
             flags: 0,
         };
-        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>()) {
+        match sys_bpf(
+            BPF_MAP_LOOKUP_ELEM,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        ) {
             Ok(_) => Ok(Some(val)),
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
             Err(e) => Err(format!("BPF_MAP_LOOKUP_ELEM failed: {e}")),
@@ -816,8 +860,12 @@ mod imp {
             value_or_next_key: val as *const V as usize as u64,
             flags: BPF_ANY,
         };
-        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>())
-            .map_err(|e| format!("BPF_MAP_UPDATE_ELEM failed: {e}"))?;
+        sys_bpf(
+            BPF_MAP_UPDATE_ELEM,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        )
+        .map_err(|e| format!("BPF_MAP_UPDATE_ELEM failed: {e}"))?;
         Ok(())
     }
 
@@ -830,14 +878,22 @@ mod imp {
             value_or_next_key: 0,
             flags: 0,
         };
-        match sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>()) {
+        match sys_bpf(
+            BPF_MAP_DELETE_ELEM,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        ) {
             Ok(_) => Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
             Err(e) => Err(format!("BPF_MAP_DELETE_ELEM failed: {e}")),
         }
     }
 
-    fn map_lookup_percpu<K, V: Copy + Default>(fd: RawFd, key: &K, ncpus: usize) -> Result<Option<Vec<V>>, String> {
+    fn map_lookup_percpu<K, V: Copy + Default>(
+        fd: RawFd,
+        key: &K,
+        ncpus: usize,
+    ) -> Result<Option<Vec<V>>, String> {
         let stride = (std::mem::size_of::<V>() + 7) & !7;
         let mut raw = vec![0u8; stride * ncpus];
         let mut attr = BpfAttr { pad: [0u8; 128] };
@@ -848,7 +904,11 @@ mod imp {
             value_or_next_key: raw.as_mut_ptr() as usize as u64,
             flags: 0,
         };
-        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>()) {
+        match sys_bpf(
+            BPF_MAP_LOOKUP_ELEM,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        ) {
             Ok(_) => {
                 let mut out = Vec::with_capacity(ncpus);
                 for i in 0..ncpus {
@@ -869,7 +929,10 @@ mod imp {
         }
     }
 
-    fn map_get_next_key<K: Copy + Default>(fd: RawFd, prev: Option<&K>) -> Result<Option<K>, String> {
+    fn map_get_next_key<K: Copy + Default>(
+        fd: RawFd,
+        prev: Option<&K>,
+    ) -> Result<Option<K>, String> {
         let mut next = K::default();
         let mut attr = BpfAttr { pad: [0u8; 128] };
         attr.map = BpfAttrMapElem {
@@ -879,7 +942,11 @@ mod imp {
             value_or_next_key: &mut next as *mut K as usize as u64,
             flags: 0,
         };
-        match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr, std::mem::size_of::<BpfAttrMapElem>()) {
+        match sys_bpf(
+            BPF_MAP_GET_NEXT_KEY,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        ) {
             Ok(_) => Ok(Some(next)),
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
             Err(e) => Err(format!("BPF_MAP_GET_NEXT_KEY failed: {e}")),
@@ -897,7 +964,13 @@ mod imp {
     }
 
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
-        let fd = open_pinned_map_checked(&map_path(pin_dir, "config_map"), false, BPF_MAP_TYPE_ARRAY, 4, 4)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
         map_update(fd.0, &idx, &val)
     }
 
@@ -905,7 +978,13 @@ mod imp {
         if dscp >= 64 {
             return Err(format!("DSCP {dscp} out of range 0..=63"));
         }
-        let fd = open_pinned_map_checked(&map_path(pin_dir, "dscp_map"), false, BPF_MAP_TYPE_ARRAY, 4, 4)?;
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "dscp_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
         let k = dscp as u32;
         map_update(fd.0, &k, &color)
     }
@@ -961,7 +1040,12 @@ mod imp {
         map_update(fd.0, &key, &val)
     }
 
-    pub fn del_flow_rule(pin_dir: &str, dst_ip: Ipv4Addr, proto: u8, dst_port: u16) -> Result<(), String> {
+    pub fn del_flow_rule(
+        pin_dir: &str,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        dst_port: u16,
+    ) -> Result<(), String> {
         let fd = open_pinned_map_checked(
             &map_path(pin_dir, "flow_rules"),
             false,
@@ -1020,7 +1104,9 @@ mod imp {
         let mut prev: Option<FlowKey> = None;
         let mut flow_truncated = false;
         for i in 0..512 {
-            let Some(k) = map_get_next_key(flow_fd.0, prev.as_ref())? else { break };
+            let Some(k) = map_get_next_key(flow_fd.0, prev.as_ref())? else {
+                break;
+            };
             if k.dst_ip_be == 0 {
                 has_wild = true;
             } else {
@@ -1083,10 +1169,17 @@ mod imp {
             info_len: std::mem::size_of::<BpfMapInfo>() as u32,
             info: &mut info as *mut BpfMapInfo as usize as u64,
         };
-        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut iattr, std::mem::size_of::<BpfAttrObjInfo>())
-            .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({p}) failed: {e}"))?;
+        sys_bpf(
+            BPF_OBJ_GET_INFO_BY_FD,
+            &mut iattr,
+            std::mem::size_of::<BpfAttrObjInfo>(),
+        )
+        .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({p}) failed: {e}"))?;
         if info.value_size as usize != std::mem::size_of::<PktStat>() {
-            return Err(format!("oif_stats value_size mismatch: {}", info.value_size));
+            return Err(format!(
+                "oif_stats value_size mismatch: {}",
+                info.value_size
+            ));
         }
         let layout = classify_oif_stats_layout(info.map_type, info.max_entries)?;
         Ok((wrapped, layout))
@@ -1117,7 +1210,9 @@ mod imp {
         }
     }
 
-    fn read_oif_slot_map_from_fd(fd: RawFd) -> Result<std::collections::BTreeMap<u32, u32>, String> {
+    fn read_oif_slot_map_from_fd(
+        fd: RawFd,
+    ) -> Result<std::collections::BTreeMap<u32, u32>, String> {
         let mut out = std::collections::BTreeMap::new();
         let mut prev: Option<u32> = None;
         for _ in 0..=TE_OIF_SLOTS {
@@ -1167,8 +1262,12 @@ mod imp {
             value_or_next_key: raw.as_mut_ptr() as usize as u64,
             flags: BPF_ANY,
         };
-        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr, std::mem::size_of::<BpfAttrMapElem>())
-            .map_err(|e| format!("BPF_MAP_UPDATE_ELEM(percpu) failed: {e}"))?;
+        sys_bpf(
+            BPF_MAP_UPDATE_ELEM,
+            &mut attr,
+            std::mem::size_of::<BpfAttrMapElem>(),
+        )
+        .map_err(|e| format!("BPF_MAP_UPDATE_ELEM(percpu) failed: {e}"))?;
         Ok(())
     }
 
@@ -1276,7 +1375,11 @@ mod imp {
             vals: &[crate::l2_abi::TeL2PwV1],
         ) -> Result<(), String> {
             if keys.len() != vals.len() {
-                return Err(format!("batch of {} keys and {} values", keys.len(), vals.len()));
+                return Err(format!(
+                    "batch of {} keys and {} values",
+                    keys.len(),
+                    vals.len()
+                ));
             }
             if keys.is_empty() {
                 return Ok(());
@@ -1293,8 +1396,12 @@ mod imp {
                 elem_flags: 0,
                 flags: 0,
             };
-            sys_bpf(BPF_MAP_UPDATE_BATCH, &mut attr, std::mem::size_of::<BpfAttrBatch>())
-                .map_err(|e| format!("BPF_MAP_UPDATE_BATCH failed: {e}"))?;
+            sys_bpf(
+                BPF_MAP_UPDATE_BATCH,
+                &mut attr,
+                std::mem::size_of::<BpfAttrBatch>(),
+            )
+            .map_err(|e| format!("BPF_MAP_UPDATE_BATCH failed: {e}"))?;
             Ok(())
         }
 
@@ -1306,7 +1413,8 @@ mod imp {
             let mut keys = Vec::new();
             let mut prev: Option<crate::l2_abi::TeL2PwKeyV1> = None;
             for _ in 0..=crate::l2_abi::TE_L2_MAP_MAX_ENTRIES {
-                let Some(k) = map_get_next_key::<crate::l2_abi::TeL2PwKeyV1>(self.fd.0, prev.as_ref())?
+                let Some(k) =
+                    map_get_next_key::<crate::l2_abi::TeL2PwKeyV1>(self.fd.0, prev.as_ref())?
                 else {
                     break;
                 };
@@ -1336,7 +1444,9 @@ mod imp {
         }
         let mut sum = crate::l2_abi::TeL2PwStatsV1::default();
         let k0 = 0u32;
-        if let Some(vals) = map_lookup_percpu::<u32, crate::l2_abi::TeL2PwStatsV1>(fd.0, &k0, ncpus)? {
+        if let Some(vals) =
+            map_lookup_percpu::<u32, crate::l2_abi::TeL2PwStatsV1>(fd.0, &k0, ncpus)?
+        {
             for v in vals {
                 sum.passed = sum.passed.saturating_add(v.passed);
                 sum.dropped_max_frame = sum.dropped_max_frame.saturating_add(v.dropped_max_frame);
@@ -1367,8 +1477,12 @@ mod imp {
             info_len: std::mem::size_of::<BpfProgInfoHead>() as u32,
             info: &mut info as *mut BpfProgInfoHead as usize as u64,
         };
-        sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut iattr, std::mem::size_of::<BpfAttrObjInfo>())
-            .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({prog_pin_path}) failed: {e}"))?;
+        sys_bpf(
+            BPF_OBJ_GET_INFO_BY_FD,
+            &mut iattr,
+            std::mem::size_of::<BpfAttrObjInfo>(),
+        )
+        .map_err(|e| format!("BPF_OBJ_GET_INFO_BY_FD({prog_pin_path}) failed: {e}"))?;
         Ok(info.id)
     }
 
@@ -1390,8 +1504,12 @@ mod imp {
             link_attach_flags: 0,
             revision: 0,
         };
-        sys_bpf(BPF_PROG_QUERY, &mut qattr, std::mem::size_of::<BpfAttrProgQuery>())
-            .map_err(|e| format!("BPF_PROG_QUERY(TCX_INGRESS, ifindex={ifindex}) failed: {e}"))?;
+        sys_bpf(
+            BPF_PROG_QUERY,
+            &mut qattr,
+            std::mem::size_of::<BpfAttrProgQuery>(),
+        )
+        .map_err(|e| format!("BPF_PROG_QUERY(TCX_INGRESS, ifindex={ifindex}) failed: {e}"))?;
         let cnt = (unsafe { qattr.prog_query.prog_cnt } as usize).min(ids.len());
         Ok(ids[..cnt].to_vec())
     }
@@ -1403,25 +1521,26 @@ mod imp {
         assigned_slots: Option<&std::collections::BTreeMap<u32, u32>>,
         legacy_slot_ifindices: Option<&[u32; 32]>,
     ) -> Result<Vec<OifStatEntry>, String> {
-        if matches!(layout, OifLayout::LegacyArray32 | OifLayout::AssignedArray256) {
-            return decode_oif_array_stats(
-                layout,
-                assigned_slots,
-                legacy_slot_ifindices,
-                |slot| {
-                    if let Some(vals) = map_lookup_percpu::<u32, PktStat>(fd, &slot, ncpus)? {
-                        let mut pkts = 0u64;
-                        let mut bytes = 0u64;
-                        for v in vals {
-                            pkts = pkts.saturating_add(v.packets);
-                            bytes = bytes.saturating_add(v.bytes);
-                        }
-                        Ok(Some(PktStat { packets: pkts, bytes }))
-                    } else {
-                        Ok(None)
+        if matches!(
+            layout,
+            OifLayout::LegacyArray32 | OifLayout::AssignedArray256
+        ) {
+            return decode_oif_array_stats(layout, assigned_slots, legacy_slot_ifindices, |slot| {
+                if let Some(vals) = map_lookup_percpu::<u32, PktStat>(fd, &slot, ncpus)? {
+                    let mut pkts = 0u64;
+                    let mut bytes = 0u64;
+                    for v in vals {
+                        pkts = pkts.saturating_add(v.packets);
+                        bytes = bytes.saturating_add(v.bytes);
                     }
-                },
-            );
+                    Ok(Some(PktStat {
+                        packets: pkts,
+                        bytes,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            });
         }
         let mut out = Vec::new();
         // Legacy PERCPU_HASH: loop BPF_MAP_LOOKUP_BATCH (5.6+) until ENOENT; fall back to
@@ -1438,7 +1557,11 @@ mod imp {
         for _ in 0..64 {
             let mut battr = BpfAttr { pad: [0u8; 128] };
             battr.batch = BpfAttrBatch {
-                in_batch: if has_in_batch { &in_batch_val as *const u64 as usize as u64 } else { 0 },
+                in_batch: if has_in_batch {
+                    &in_batch_val as *const u64 as usize as u64
+                } else {
+                    0
+                },
                 out_batch: &mut out_batch as *mut u64 as usize as u64,
                 keys: keys.as_mut_ptr() as usize as u64,
                 values: vals_raw.as_mut_ptr() as usize as u64,
@@ -1447,7 +1570,11 @@ mod imp {
                 elem_flags: 0,
                 flags: 0,
             };
-            let batch_rc = sys_bpf(BPF_MAP_LOOKUP_BATCH, &mut battr, std::mem::size_of::<BpfAttrBatch>());
+            let batch_rc = sys_bpf(
+                BPF_MAP_LOOKUP_BATCH,
+                &mut battr,
+                std::mem::size_of::<BpfAttrBatch>(),
+            );
             let got = unsafe { battr.batch.count } as usize;
             let done_enoent = matches!(&batch_rc, Err(e) if e.raw_os_error() == Some(libc::ENOENT));
             if batch_rc.is_ok() || done_enoent {
@@ -1492,7 +1619,9 @@ mod imp {
         }
         let mut prev: Option<OifKey> = None;
         for _ in 0..512 {
-            let Some(k) = map_get_next_key(fd, prev.as_ref())? else { break };
+            let Some(k) = map_get_next_key(fd, prev.as_ref())? else {
+                break;
+            };
             if let Some(vals) = map_lookup_percpu::<OifKey, PktStat>(fd, &k, ncpus)? {
                 let mut pkts = 0u64;
                 let mut bytes = 0u64;
@@ -1595,8 +1724,13 @@ mod imp {
             let cino = path_ino(&cp);
             if self.color_fd.is_none() || cino != self.color_ino {
                 self.color_fd = open_pinned_map_checked(
-                    &cp, true, BPF_MAP_TYPE_PERCPU_ARRAY, 4, std::mem::size_of::<PktStat>(),
-                ).ok();
+                    &cp,
+                    true,
+                    BPF_MAP_TYPE_PERCPU_ARRAY,
+                    4,
+                    std::mem::size_of::<PktStat>(),
+                )
+                .ok();
                 self.color_ino = cino;
             }
             let op = map_path(&self.pin_dir, "oif_stats");
@@ -1623,9 +1757,8 @@ mod imp {
                     let sp = map_path(&self.pin_dir, "oif_slot_ifindex");
                     let sino = path_ino(&sp);
                     if self.oif_slot_fd.is_none() || sino != self.oif_slot_ino {
-                        self.oif_slot_fd = open_pinned_map_checked(
-                            &sp, true, BPF_MAP_TYPE_ARRAY, 4, 4,
-                        ).ok();
+                        self.oif_slot_fd =
+                            open_pinned_map_checked(&sp, true, BPF_MAP_TYPE_ARRAY, 4, 4).ok();
                         self.oif_slot_ino = sino;
                     }
                 }
@@ -1635,14 +1768,21 @@ mod imp {
                 let eino = path_ino(ep);
                 if self.end_fd.is_none() || eino != self.end_ino {
                     self.end_fd = open_pinned_map_checked(
-                        ep, true, BPF_MAP_TYPE_PERCPU_ARRAY, 4, std::mem::size_of::<EndStat>(),
-                    ).ok();
+                        ep,
+                        true,
+                        BPF_MAP_TYPE_PERCPU_ARRAY,
+                        4,
+                        std::mem::size_of::<EndStat>(),
+                    )
+                    .ok();
                     self.end_ino = eino;
                 }
             }
         }
 
-        pub fn read_all(&mut self) -> Result<(ColorStatsSnapshot, Vec<OifStatEntry>, Option<EndBpfStats>), String> {
+        pub fn read_all(
+            &mut self,
+        ) -> Result<(ColorStatsSnapshot, Vec<OifStatEntry>, Option<EndBpfStats>), String> {
             self.maybe_refresh();
             let cfd = self.color_fd.as_ref().ok_or("color_stats not pinned")?.0;
             let read_slot = |slot: u32| -> Result<PktStat, String> {
@@ -1719,7 +1859,8 @@ mod imp {
             let end_st = if let Some(ref efd) = self.end_fd {
                 let read_es = |slot: u32| -> Result<EndStat, String> {
                     let mut sum = EndStat::default();
-                    if let Some(vals) = map_lookup_percpu::<u32, EndStat>(efd.0, &slot, self.ncpus)? {
+                    if let Some(vals) = map_lookup_percpu::<u32, EndStat>(efd.0, &slot, self.ncpus)?
+                    {
                         for v in vals {
                             sum.packets = sum.packets.saturating_add(v.packets);
                             sum.bytes = sum.bytes.saturating_add(v.bytes);
@@ -1784,7 +1925,8 @@ mod imp {
         repeat: u32,
         live_frames: bool,
     ) -> Result<XdpTestRunResult, String> {
-        let cpath = CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
+        let cpath =
+            CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
         let mut attr = BpfAttr { pad: [0u8; 128] };
         attr.obj = BpfAttrObjGet {
             pathname: cpath.as_ptr() as usize as u64,
@@ -1803,20 +1945,32 @@ mod imp {
             data_size_in: pkt_in.len() as u32,
             data_size_out: if live_frames { 0 } else { pkt_out.len() as u32 },
             data_in: pkt_in.as_ptr() as usize as u64,
-            data_out: if live_frames { 0 } else { pkt_out.as_mut_ptr() as usize as u64 },
+            data_out: if live_frames {
+                0
+            } else {
+                pkt_out.as_mut_ptr() as usize as u64
+            },
             repeat,
             duration: 0,
             ctx_size_in: 0,
             ctx_size_out: 0,
             ctx_in: 0,
             ctx_out: 0,
-            flags: if live_frames { BPF_F_TEST_XDP_LIVE_FRAMES } else { 0 },
+            flags: if live_frames {
+                BPF_F_TEST_XDP_LIVE_FRAMES
+            } else {
+                0
+            },
             cpu: 0,
             batch_size: if live_frames { 64 } else { 0 },
         };
         let t0 = std::time::Instant::now();
-        sys_bpf(BPF_PROG_TEST_RUN, &mut tattr, std::mem::size_of::<BpfAttrTestRun>())
-            .map_err(|e| format!("BPF_PROG_TEST_RUN({prog_pin}) failed: {e}"))?;
+        sys_bpf(
+            BPF_PROG_TEST_RUN,
+            &mut tattr,
+            std::mem::size_of::<BpfAttrTestRun>(),
+        )
+        .map_err(|e| format!("BPF_PROG_TEST_RUN({prog_pin}) failed: {e}"))?;
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
         let out = unsafe { tattr.test };
         let ns_per_pkt = if repeat > 0 {
@@ -1853,7 +2007,8 @@ mod imp {
         ctx: Option<&SkbTestRunCtx>,
         out_cap: usize,
     ) -> Result<SkbTestRunResult, String> {
-        let cpath = CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
+        let cpath =
+            CString::new(prog_pin).map_err(|e| format!("invalid pin path '{prog_pin}': {e}"))?;
         let mut attr = BpfAttr { pad: [0u8; 128] };
         attr.obj = BpfAttrObjGet {
             pathname: cpath.as_ptr() as usize as u64,
@@ -1941,7 +2096,11 @@ mod imp {
                 prog_ifindex: 0,
                 expected_attach_type: 0,
             };
-            let pfd = match sys_bpf(BPF_PROG_LOAD, &mut pattr, std::mem::size_of::<BpfAttrProgLoad>()) {
+            let pfd = match sys_bpf(
+                BPF_PROG_LOAD,
+                &mut pattr,
+                std::mem::size_of::<BpfAttrProgLoad>(),
+            ) {
                 Ok(fd) => {
                     rep.prog_load_ok = true;
                     BpfFd(fd as RawFd)
@@ -1970,7 +2129,8 @@ mod imp {
                     rep.tcx_link_ok = true;
                 }
                 Err(e) => {
-                    rep.tcx_link_err = Some(format!("BPF_LINK_CREATE(BPF_TCX_INGRESS) failed: {e}"));
+                    rep.tcx_link_err =
+                        Some(format!("BPF_LINK_CREATE(BPF_TCX_INGRESS) failed: {e}"));
                 }
             }
             Ok(rep)
@@ -2047,7 +2207,12 @@ mod imp {
                 4,
                 std::mem::size_of::<EndStat>(),
             )
-            .map(|_| format!("ABI ok (type={BPF_MAP_TYPE_PERCPU_ARRAY}, ks=4, vs={})", std::mem::size_of::<EndStat>()));
+            .map(|_| {
+                format!(
+                    "ABI ok (type={BPF_MAP_TYPE_PERCPU_ARRAY}, ks=4, vs={})",
+                    std::mem::size_of::<EndStat>()
+                )
+            });
             out.push((ep.to_string(), res));
         }
         out
@@ -2076,7 +2241,11 @@ mod imp {
     ) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
-    pub fn del_lpm_v4_rule(_pin_dir: &str, _prefix: Ipv4Addr, _prefix_len: u8) -> Result<(), String> {
+    pub fn del_lpm_v4_rule(
+        _pin_dir: &str,
+        _prefix: Ipv4Addr,
+        _prefix_len: u8,
+    ) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn set_flow_rule(
@@ -2089,7 +2258,12 @@ mod imp {
     ) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
-    pub fn del_flow_rule(_pin_dir: &str, _dst_ip: Ipv4Addr, _proto: u8, _dst_port: u16) -> Result<(), String> {
+    pub fn del_flow_rule(
+        _pin_dir: &str,
+        _dst_ip: Ipv4Addr,
+        _proto: u8,
+        _dst_port: u16,
+    ) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn read_color_stats(_pin_dir: &str) -> Result<ColorStatsSnapshot, String> {
@@ -2115,7 +2289,9 @@ mod imp {
         pub fn take_oif_map_reloaded(&mut self) -> bool {
             false
         }
-        pub fn read_all(&mut self) -> Result<(ColorStatsSnapshot, Vec<OifStatEntry>, Option<EndBpfStats>), String> {
+        pub fn read_all(
+            &mut self,
+        ) -> Result<(ColorStatsSnapshot, Vec<OifStatEntry>, Option<EndBpfStats>), String> {
             Err("BPF syscall requires Linux".to_string())
         }
     }
@@ -2296,7 +2472,9 @@ mod tests {
     fn verify_xdp_test_run_checks_cyclic_rotation_and_retval() {
         let mut p = build_xdp_bench_packet("end").unwrap();
         // 10_000_000 % 6 == 4 -> [0x0000, 0x0000, 0x0001, 0x0002, 0x0004, 0xd010]
-        p[42..54].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10]);
+        p[42..54].copy_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0xd0, 0x10,
+        ]);
         assert!(verify_xdp_test_run_output("end", 10_000_000, 1, &p).is_ok());
         assert!(verify_xdp_test_run_output("end", 10_000_000, 2, &p).is_err());
         assert!(verify_xdp_test_run_output("end", 1, 1, &p).is_err());
@@ -2374,7 +2552,10 @@ mod tests {
             .collect();
         let capped = compute_stable_oif_slot_plan(&empty, &many);
         assert_eq!(capped.assigned_count, TE_OIF_MAX_ASSIGNED);
-        assert!(capped.by_ifindex.values().all(|&s| s < TE_OIF_OVERFLOW_SLOT));
+        assert!(capped
+            .by_ifindex
+            .values()
+            .all(|&s| s < TE_OIF_OVERFLOW_SLOT));
     }
 
     /// Wave 3 PR 7 (H18): dual-layout 160 (legacy) & 1280 (256-slot) OIF reader detection,
@@ -2383,29 +2564,37 @@ mod tests {
     fn oif_reader_legacy_160_and_new_1280() {
         use std::collections::BTreeMap;
 
-        assert_eq!(classify_oif_stats_layout(6, 160).unwrap(), OifLayout::LegacyArray32);
-        assert_eq!(classify_oif_stats_layout(6, 1280).unwrap(), OifLayout::AssignedArray256);
-        assert_eq!(classify_oif_stats_layout(5, 512).unwrap(), OifLayout::LegacyHash);
+        assert_eq!(
+            classify_oif_stats_layout(6, 160).unwrap(),
+            OifLayout::LegacyArray32
+        );
+        assert_eq!(
+            classify_oif_stats_layout(6, 1280).unwrap(),
+            OifLayout::AssignedArray256
+        );
+        assert_eq!(
+            classify_oif_stats_layout(5, 512).unwrap(),
+            OifLayout::LegacyHash
+        );
         assert!(classify_oif_stats_layout(6, 320).is_err());
 
         // Legacy 160 layout: scans 160 slots and resolves real ifindex from `oif_slot_ifindex`.
         let mut legacy_ifs = [0u32; 32];
         legacy_ifs[7] = 39; // 39 & 31 == 7
         let mut legacy_lookups = 0usize;
-        let legacy_res = decode_oif_array_stats(
-            OifLayout::LegacyArray32,
-            None,
-            Some(&legacy_ifs),
-            |slot| {
+        let legacy_res =
+            decode_oif_array_stats(OifLayout::LegacyArray32, None, Some(&legacy_ifs), |slot| {
                 legacy_lookups += 1;
                 if slot == 7 * 5 + 1 {
-                    Ok(Some(PktStat { packets: 42, bytes: 4200 }))
+                    Ok(Some(PktStat {
+                        packets: 42,
+                        bytes: 4200,
+                    }))
                 } else {
                     Ok(None)
                 }
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(legacy_lookups, 160);
         assert_eq!(legacy_res.len(), 1);
         assert_eq!(legacy_res[0].ifindex, 39);
@@ -2417,25 +2606,40 @@ mod tests {
         assigned.insert(39u32, 0u32);
         assigned.insert(71u32, 1u32); // same mod-32 residue as 39 (7), now zero aliasing!
         let mut new_lookups = 0usize;
-        let new_res = decode_oif_array_stats(
-            OifLayout::AssignedArray256,
-            Some(&assigned),
-            None,
-            |slot| {
+        let new_res =
+            decode_oif_array_stats(OifLayout::AssignedArray256, Some(&assigned), None, |slot| {
                 new_lookups += 1;
                 match slot {
-                    1 => Ok(Some(PktStat { packets: 100, bytes: 10_000 })),        // slot 0 bucket 1 (c10)
-                    7 => Ok(Some(PktStat { packets: 200, bytes: 20_000 })),        // slot 1 bucket 2 (c20)
-                    1279 => Ok(Some(PktStat { packets: 5, bytes: 500 })),          // slot 255 bucket 4 (other)
+                    1 => Ok(Some(PktStat {
+                        packets: 100,
+                        bytes: 10_000,
+                    })), // slot 0 bucket 1 (c10)
+                    7 => Ok(Some(PktStat {
+                        packets: 200,
+                        bytes: 20_000,
+                    })), // slot 1 bucket 2 (c20)
+                    1279 => Ok(Some(PktStat {
+                        packets: 5,
+                        bytes: 500,
+                    })), // slot 255 bucket 4 (other)
                     _ => Ok(None),
                 }
-            },
-        )
-        .unwrap();
-        assert_eq!(new_lookups, 2 * 5 + 5, "must read ONLY assigned slots + overflow");
+            })
+            .unwrap();
+        assert_eq!(
+            new_lookups,
+            2 * 5 + 5,
+            "must read ONLY assigned slots + overflow"
+        );
         assert_eq!(new_res.len(), 3);
-        assert_eq!((new_res[0].ifindex, new_res[0].bucket, new_res[0].packets), (39, 10, 100));
-        assert_eq!((new_res[1].ifindex, new_res[1].bucket, new_res[1].packets), (71, 20, 200));
+        assert_eq!(
+            (new_res[0].ifindex, new_res[0].bucket, new_res[0].packets),
+            (39, 10, 100)
+        );
+        assert_eq!(
+            (new_res[1].ifindex, new_res[1].bucket, new_res[1].packets),
+            (71, 20, 200)
+        );
         assert_eq!(
             (new_res[2].ifindex, new_res[2].bucket, new_res[2].packets),
             (OIF_OVERFLOW_IFINDEX, 99, 5)

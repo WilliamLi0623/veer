@@ -158,7 +158,11 @@ pub mod imp {
                         }
                         return Ok(out);
                     }
-                    Err(err) if err.contains("EOPNOTSUPP") || err.contains("errno=-95") || err.contains("errno=-22") => {
+                    Err(err)
+                        if err.contains("EOPNOTSUPP")
+                            || err.contains("errno=-95")
+                            || err.contains("errno=-22") =>
+                    {
                         self.use_getstats = false;
                     }
                     Err(err) => return Err(err),
@@ -222,8 +226,12 @@ pub mod imp {
                         std::io::Error::last_os_error()
                     ));
                 }
-                let (done, saw_unknown) =
-                    parse_stats_frame(&self.buf[..n as usize], target_seq, &self.ifnames, &mut out)?;
+                let (done, saw_unknown) = parse_stats_frame(
+                    &self.buf[..n as usize],
+                    target_seq,
+                    &self.ifnames,
+                    &mut out,
+                )?;
                 unknown_idx |= saw_unknown;
                 if done {
                     return Ok((out, unknown_idx));
@@ -318,7 +326,7 @@ pub mod imp {
                             if attr_start <= msg_end {
                                 let ifi = unsafe {
                                     std::ptr::read_unaligned(
-                                        self.buf.as_ptr().add(ifinfo_off) as *const IfInfoMsg,
+                                        self.buf.as_ptr().add(ifinfo_off) as *const IfInfoMsg
                                     )
                                 };
                                 let mut aoff = attr_start;
@@ -327,11 +335,12 @@ pub mod imp {
                                 while aoff + std::mem::size_of::<RtAttr>() <= msg_end {
                                     let rta = unsafe {
                                         std::ptr::read_unaligned(
-                                            self.buf.as_ptr().add(aoff) as *const RtAttr,
+                                            self.buf.as_ptr().add(aoff) as *const RtAttr
                                         )
                                     };
                                     let rlen = rta.rta_len as usize;
-                                    if rlen < std::mem::size_of::<RtAttr>() || aoff + rlen > msg_end {
+                                    if rlen < std::mem::size_of::<RtAttr>() || aoff + rlen > msg_end
+                                    {
                                         break;
                                     }
                                     let val_off = aoff + std::mem::size_of::<RtAttr>();
@@ -391,9 +400,8 @@ pub mod imp {
         let total = frame.len();
         let mut unknown_idx = false;
         while offset + std::mem::size_of::<NlMsgHdr>() <= total {
-            let hdr = unsafe {
-                std::ptr::read_unaligned(frame.as_ptr().add(offset) as *const NlMsgHdr)
-            };
+            let hdr =
+                unsafe { std::ptr::read_unaligned(frame.as_ptr().add(offset) as *const NlMsgHdr) };
             let msg_len = hdr.nlmsg_len as usize;
             if msg_len < std::mem::size_of::<NlMsgHdr>() || offset + msg_len > total {
                 return Err("truncated netlink stats frame".to_string());
@@ -515,19 +523,13 @@ impl AsyncNetnsLinkStats {
 
     /// Returns the most recent completed link byte counter snapshot.
     pub fn latest(&self) -> LinkBytesMap {
-        self.latest
-            .lock()
-            .map(|g| g.0.clone())
-            .unwrap_or_default()
+        self.latest.lock().map(|g| g.0.clone()).unwrap_or_default()
     }
 
     /// Returns the most recent completed link byte counter snapshot and the monotonic time
     /// just before it was read.
     pub fn latest_with_ts(&self) -> (LinkBytesMap, i64) {
-        self.latest
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 

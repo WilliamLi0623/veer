@@ -275,7 +275,9 @@ pub fn verify_v3_flooded_frame<'a, F>(
 where
     F: FnOnce(&V3Header) -> bool,
 {
-    verify_v3_flooded_frame_inner(buf, None, registry, limiter, None, counters, now_raw_ns, is_dup)
+    verify_v3_flooded_frame_inner(
+        buf, None, registry, limiter, None, counters, now_raw_ns, is_dup,
+    )
 }
 
 /// Runs the strict dedup-before-verify pipeline for a flooded `veer/v3` frame received from
@@ -484,7 +486,8 @@ pub fn verify_v3_p2p_frame<'a>(
     registry: &VerifiedRegistry,
     counters: &mut IdentityVerifyCounters,
 ) -> Result<(V3Header, &'a [u8]), WireError> {
-    verify_v3_p2p_frame_keys(buf, registry, None, None, None, true, counters).map(|(h, p, _)| (h, p))
+    verify_v3_p2p_frame_keys(buf, registry, None, None, None, true, counters)
+        .map(|(h, p, _)| (h, p))
 }
 
 /// Wraps an already-encoded v2 wire frame (types `1, 3..=9`) into a frozen `veer/v3` frame by
@@ -514,10 +517,7 @@ pub fn wrap_v2_wire_as_v3_p2p(
         return Err(WireError::TooShort);
     }
     let mut v2_body = &v2_wire[..v2_wire.len() - AUTH_TAG_LEN];
-    if hdr.msg_type == MsgType::MtuProbe
-        && v2_body.len() >= 28 + V3_HEADER_LEN
-        && v2_body[1] == 0
-    {
+    if hdr.msg_type == MsgType::MtuProbe && v2_body.len() >= 28 + V3_HEADER_LEN && v2_body[1] == 0 {
         v2_body = &v2_body[..v2_body.len() - V3_HEADER_LEN];
     }
     encode_v3_p2p_frame(hdr, v2_body, pair_mac_key)
@@ -592,7 +592,12 @@ mod tests {
     use crate::identity::{encode_hex, MeshRegistry, RegistryNodeRecord};
     use crate::wire::{encode_edge_lsa, encode_probe, EdgeLsaEntry, EdgeLsaPacket, ProbePacket};
 
-    fn mk_mesh() -> (NodeIdentity, NodeIdentity, VerifiedRegistry, VerifiedRegistry) {
+    fn mk_mesh() -> (
+        NodeIdentity,
+        NodeIdentity,
+        VerifiedRegistry,
+        VerifiedRegistry,
+    ) {
         let admin_seed = [0x99; 32];
         let admin = NodeIdentity::from_seed(admin_seed).unwrap();
         let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
@@ -623,10 +628,10 @@ mod tests {
             ],
         };
         reg.sign_with_admin(admin_seed).unwrap();
-        let vr1 =
-            VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1).unwrap();
-        let vr2 =
-            VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(2).unwrap(), &id2).unwrap();
+        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1)
+            .unwrap();
+        let vr2 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(2).unwrap(), &id2)
+            .unwrap();
         (id1, id2, vr1, vr2)
     }
 
@@ -686,13 +691,17 @@ mod tests {
         assert_eq!(wire[20], 0);
         assert_eq!(wire[21], 0x01);
         assert_eq!(&wire[24..32], &[0u8; 8]);
-        assert_eq!(wire.len(), V3_HEADER_LEN + (v2.len() - AUTH_TAG_LEN) + V3_SIG_LEN);
+        assert_eq!(
+            wire.len(),
+            V3_HEADER_LEN + (v2.len() - AUTH_TAG_LEN) + V3_SIG_LEN
+        );
 
         // Decrementing TTL in-place preserves Ed25519 signature!
         assert_eq!(decrement_v3_ttl_in_place(&mut wire), Some(3));
         let mut lim = OriginVerifyLimiter::default();
         let mut cnt = IdentityVerifyCounters::default();
-        let res = verify_v3_flooded_frame(&wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false);
+        let res =
+            verify_v3_flooded_frame(&wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false);
         match res {
             V3FloodVerifyResult::Accepted { hdr: got, payload } => {
                 assert_eq!(got.ttl, 3);
@@ -714,7 +723,9 @@ mod tests {
         let mut forged_ttl = wire.clone();
         forged_ttl[1] = 5;
         assert_eq!(
-            verify_v3_flooded_frame(&forged_ttl, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            verify_v3_flooded_frame(&forged_ttl, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                false
+            }),
             V3FloodVerifyResult::Malformed
         );
     }
@@ -800,7 +811,9 @@ mod tests {
         bad_dup[V3_HEADER_LEN + 7] ^= 0xff;
         for _ in 0..1000 {
             assert_eq!(
-                verify_v3_flooded_frame(&bad_dup, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| true),
+                verify_v3_flooded_frame(&bad_dup, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                    true
+                }),
                 V3FloodVerifyResult::Duplicate
             );
         }
@@ -813,14 +826,18 @@ mod tests {
         rev_hdr.node_id = n3_revoked;
         let rev_wire = encode_v3_flooded_frame(rev_hdr, b"payload", &id1).unwrap();
         assert_eq!(
-            verify_v3_flooded_frame(&rev_wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            verify_v3_flooded_frame(&rev_wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                false
+            }),
             V3FloodVerifyResult::Revoked
         );
         let mut unk_hdr = hdr;
         unk_hdr.node_id = n99_unknown;
         let unk_wire = encode_v3_flooded_frame(unk_hdr, b"payload", &id1).unwrap();
         assert_eq!(
-            verify_v3_flooded_frame(&unk_wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            verify_v3_flooded_frame(&unk_wire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                false
+            }),
             V3FloodVerifyResult::UnknownNode
         );
         assert_eq!(cnt.revoked, 1);
@@ -966,9 +983,16 @@ mod tests {
                 V3FloodVerifyResult::BadSig | V3FloodVerifyResult::IngressDamped
             ));
         }
-        assert!(cnt.bad_sig <= 8, "expected <= 8 bad sigs before damp, got {}", cnt.bad_sig);
+        assert!(
+            cnt.bad_sig <= 8,
+            "expected <= 8 bad sigs before damp, got {}",
+            cnt.bad_sig
+        );
         assert_eq!(cnt.bad_sig + cnt.ingress_damped, 10_000);
-        assert_eq!(cnt.budget, 0, "origin X verify budget must NOT be exhausted by rogue relay");
+        assert_eq!(
+            cnt.budget, 0,
+            "origin X verify budget must NOT be exhausted by rogue relay"
+        );
 
         // Genuine signed frames from origin X (n3) arriving via honest peer n4 still verify cleanly!
         for seq in 1u32..=100 {
@@ -1088,10 +1112,30 @@ mod tests {
             generation: 1,
             admin_sig: String::new(),
             nodes: vec![
-                RegistryNodeRecord { node_id: 1, ed25519_pk: encode_hex(&id1.ed25519_pk()), roles: vec!["node".into()], revoked: false },
-                RegistryNodeRecord { node_id: 2, ed25519_pk: encode_hex(&id2.ed25519_pk()), roles: vec!["node".into()], revoked: false },
-                RegistryNodeRecord { node_id: 3, ed25519_pk: encode_hex(&id3_old.ed25519_pk()), roles: vec!["node".into()], revoked: false },
-                RegistryNodeRecord { node_id: 4, ed25519_pk: encode_hex(&id4.ed25519_pk()), roles: vec!["node".into()], revoked: false },
+                RegistryNodeRecord {
+                    node_id: 1,
+                    ed25519_pk: encode_hex(&id1.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 2,
+                    ed25519_pk: encode_hex(&id2.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 3,
+                    ed25519_pk: encode_hex(&id3_old.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
+                RegistryNodeRecord {
+                    node_id: 4,
+                    ed25519_pk: encode_hex(&id4.ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                },
             ],
         };
         reg.sign_with_admin([0xAA; 32]).unwrap();
@@ -1120,7 +1164,16 @@ mod tests {
                 &id3_new,
             )
             .unwrap();
-            let _ = verify_v3_flooded_frame_from_peer(&f, n2, &vr1, &mut lim, &mut damper, &mut cnt, t0, |_| false);
+            let _ = verify_v3_flooded_frame_from_peer(
+                &f,
+                n2,
+                &vr1,
+                &mut lim,
+                &mut damper,
+                &mut cnt,
+                t0,
+                |_| false,
+            );
         }
         assert!(damper.is_damped(n2, n3, t0), "(n2, n3) must be damped");
         assert!(!damper.is_damped(n2, n4, t0), "(n2, n4) must NOT be damped");
@@ -1144,7 +1197,16 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            verify_v3_flooded_frame_from_peer(&urgent_y, n2, &vr1, &mut lim, &mut damper, &mut cnt, t0, |_| false),
+            verify_v3_flooded_frame_from_peer(
+                &urgent_y,
+                n2,
+                &vr1,
+                &mut lim,
+                &mut damper,
+                &mut cnt,
+                t0,
+                |_| false
+            ),
             V3FloodVerifyResult::Accepted { .. }
         ));
     }

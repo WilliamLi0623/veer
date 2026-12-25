@@ -106,7 +106,9 @@ pub(crate) struct TransportMeasurementTracker {
 
 impl TransportMeasurementTracker {
     pub(crate) fn record_probe_active_tx(&mut self, peer_id: NodeId, active_tx_id: u8) {
-        if (veer_common::PRIMARY_TRANSPORT_ID..=veer_common::MAX_TRANSPORT_ID).contains(&active_tx_id) {
+        if (veer_common::PRIMARY_TRANSPORT_ID..=veer_common::MAX_TRANSPORT_ID)
+            .contains(&active_tx_id)
+        {
             self.peer_reported_active_tx.insert(peer_id, active_tx_id);
         }
     }
@@ -202,13 +204,14 @@ impl TransportMeasurementTracker {
         let pri_sn = pri_st
             .and_then(|s| s.snapshot(now_ns))
             .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
-        pri_sn.map(|sn| ResolvedRefSnapshot {
-            snapshot: sn,
-            last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
-            ref_tx: TransportId::PRIMARY,
-            splice_event: None,
-        })
-        .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
+        pri_sn
+            .map(|sn| ResolvedRefSnapshot {
+                snapshot: sn,
+                last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
+                ref_tx: TransportId::PRIMARY,
+                splice_event: None,
+            })
+            .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
     }
 
     /// Last measurement of the secondary transport that serves as reference, although it is silent.
@@ -263,8 +266,8 @@ impl TransportMeasurementTracker {
         let pri_sn = pri_st
             .and_then(|s| s.snapshot(now_ns))
             .filter(|sn| now_ns.saturating_sub(sn.last_rx_ns) <= ttl_ns);
-        let pri_alive = !down_tx_ifaces.contains(&pri_key)
-            && pri_sn.as_ref().is_some_and(|sn| !sn.link_down);
+        let pri_alive =
+            !down_tx_ifaces.contains(&pri_key) && pri_sn.as_ref().is_some_and(|sn| !sn.link_down);
 
         // If currently spliced onto a live backup and primary just recovered, keep spliced
         // for PRIMARY_UNSPLICE_STABLE_TICKS so primary's EWMA stabilizes first.
@@ -273,9 +276,12 @@ impl TransportMeasurementTracker {
                 if cur_tx != TransportId::PRIMARY {
                     let sec_key = (adj.peer_id, cur_tx);
                     let sec_live = !down_tx_ifaces.contains(&sec_key)
-                        && incoming.get(&sec_key).and_then(|s| s.snapshot(now_ns)).is_some_and(|s| {
-                            now_ns.saturating_sub(s.last_rx_ns) <= ttl_ns && !s.link_down
-                        });
+                        && incoming
+                            .get(&sec_key)
+                            .and_then(|s| s.snapshot(now_ns))
+                            .is_some_and(|s| {
+                                now_ns.saturating_sub(s.last_rx_ns) <= ttl_ns && !s.link_down
+                            });
                     let ticks = self.primary_recovery_ticks.entry(adj.peer_id).or_insert(0);
                     *ticks = ticks.saturating_add(1);
                     if sec_live && *ticks < PRIMARY_UNSPLICE_STABLE_TICKS {
@@ -303,7 +309,9 @@ impl TransportMeasurementTracker {
         if let Some(sn) = pri_sn.clone() {
             if pri_alive || !adj.has_extra_transports() {
                 self.primary_recovery_ticks.remove(&adj.peer_id);
-                let prev = self.ref_splice.insert(adj.peer_id, (TransportId::PRIMARY, 0));
+                let prev = self
+                    .ref_splice
+                    .insert(adj.peer_id, (TransportId::PRIMARY, 0));
                 let splice_event = prev.and_then(|(old_tx, _)| {
                     if old_tx != TransportId::PRIMARY {
                         self.reference_splice_total += 1;
@@ -383,13 +391,14 @@ impl TransportMeasurementTracker {
         }
 
         // All secondary transports also unavailable: return stale/down primary snapshot if any.
-        pri_sn.map(|sn| ResolvedRefSnapshot {
-            snapshot: sn,
-            last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
-            ref_tx: TransportId::PRIMARY,
-            splice_event: None,
-        })
-        .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
+        pri_sn
+            .map(|sn| ResolvedRefSnapshot {
+                snapshot: sn,
+                last_tick_delta_ns: pri_st.and_then(|s| s.last_tick_delta_ns),
+                ref_tx: TransportId::PRIMARY,
+                splice_event: None,
+            })
+            .or_else(|| self.silent_reference(adj, incoming, down_tx_ifaces, now_ns, ttl_ns))
     }
 
     /// Computes logical edge `(effective_mtu, mtu_verified)` for an adjacency.
@@ -593,18 +602,12 @@ impl TransportMeasurementTracker {
                     loss_short_ppm: sn
                         .as_ref()
                         .map(|s| {
-                            (s.loss_short * 1_000_000.0)
-                                .round()
-                                .clamp(0.0, 1_000_000.0) as u32
+                            (s.loss_short * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32
                         })
                         .unwrap_or(1_000_000),
                     loss_long_ppm: sn
                         .as_ref()
-                        .map(|s| {
-                            (s.loss_long * 1_000_000.0)
-                                .round()
-                                .clamp(0.0, 1_000_000.0) as u32
-                        })
+                        .map(|s| (s.loss_long * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32)
                         .unwrap_or(1_000_000),
                     effective_mtu: mtu_st.map(|m| m.effective_mtu).unwrap_or(1280),
                 });
@@ -913,7 +916,11 @@ impl EdgeTransportDb {
             if entry.active_tx_echo <= 1 {
                 continue;
             }
-            if let Some(m) = entry.transports.iter().find(|t| t.tx_id == entry.active_tx_echo) {
+            if let Some(m) = entry
+                .transports
+                .iter()
+                .find(|t| t.tx_id == entry.active_tx_echo)
+            {
                 if (m.flags & EDGE_TX_FLAG_DOWN) == 0 {
                     out.insert(
                         EdgeKey::new(entry.peer_id, my_id),
@@ -997,7 +1004,10 @@ impl TransportCandidateInput {
     /// Clock-free Color-10-shaped relative cost:
     /// `delta_ms + 0.25 * jitter_ms + (loss_short * 100) * 10 ms + bias_ms`.
     pub(crate) fn score_ms(&self) -> f64 {
-        self.delta_ms_vs_ref + 0.25 * self.jitter_ms + (self.loss_short * 100.0) * 10.0 + self.bias_ms
+        self.delta_ms_vs_ref
+            + 0.25 * self.jitter_ms
+            + (self.loss_short * 100.0) * 10.0
+            + self.bias_ms
     }
 
     pub(crate) fn is_healthy(&self) -> bool {
@@ -1128,7 +1138,9 @@ impl PeerTransportSelector {
         // transports can alternate indefinitely while each one is briefly the better candidate.
         if active_dead && best.id != self.committed {
             self.pending = None;
-            let imp = active.map(|a| a.score_ms() - best.score_ms()).unwrap_or(0.0);
+            let imp = active
+                .map(|a| a.score_ms() - best.score_ms())
+                .unwrap_or(0.0);
             return TransportProposal::Switch {
                 from: self.committed,
                 to: best.id,
@@ -1409,7 +1421,9 @@ mod tests {
         let t2 = TransportId::new(2).unwrap();
         let mut seed = 0x5EED_1234_u64;
         for _ in 0..50 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let theta_ns = ((seed >> 16) as i64) - (1i64 << 47);
             let drift_ppm = ((seed & 0x3FF) as i64 % 1001) - 500; // [-500, +500] ppm
             let stagger_s = 0.050;
@@ -1452,7 +1466,9 @@ mod tests {
                 TransportProposal::NoChange
             );
             match sel.propose(12, TransportMode::PerDirection, 25.0, false, false, &cands) {
-                TransportProposal::Switch { to, is_failover, .. } => {
+                TransportProposal::Switch {
+                    to, is_failover, ..
+                } => {
                     assert_eq!(to, t2);
                     assert!(!is_failover);
                 }
@@ -1530,16 +1546,24 @@ mod tests {
         s2.record_probe(1, 1, at, at + 15_000_000, 1, 0, 0, 0);
         s2.tick_1s(at + 20_000_000);
         let mut incoming = BTreeMap::from([
-            ((pid, TransportId::PRIMARY), IncomingEdgeStats::new(0.5, 100)),
+            (
+                (pid, TransportId::PRIMARY),
+                IncomingEdgeStats::new(0.5, 100),
+            ),
             ((pid, t2), s2),
         ]);
         let mut trk = TransportMeasurementTracker::default();
         let (up, ttl) = (BTreeSet::new(), 10_000_000_000);
-        let r = trk.resolve_reference_snapshot(&adj, &incoming, &up, at + 20_000_000, ttl).unwrap();
+        let r = trk
+            .resolve_reference_snapshot(&adj, &incoming, &up, at + 20_000_000, ttl)
+            .unwrap();
         assert_eq!((r.ref_tx, r.snapshot.link_down), (t2, false));
 
         let now = at + 500_000_000;
-        assert!(incoming.get_mut(&(pid, t2)).unwrap().check_silent_timeout(now, 350_000_000));
+        assert!(incoming
+            .get_mut(&(pid, t2))
+            .unwrap()
+            .check_silent_timeout(now, 350_000_000));
         for r in [
             trk.peek_reference_snapshot(&adj, &incoming, &up, now, ttl),
             trk.resolve_reference_snapshot(&adj, &incoming, &up, now, ttl),
@@ -1551,9 +1575,13 @@ mod tests {
         }
         // As before: gone once the measurement expired or the interface is down.
         let late = now + ttl;
-        assert!(trk.resolve_reference_snapshot(&adj, &incoming, &up, late, ttl).is_none());
+        assert!(trk
+            .resolve_reference_snapshot(&adj, &incoming, &up, late, ttl)
+            .is_none());
         let down = BTreeSet::from([(pid, t2)]);
-        assert!(trk.peek_reference_snapshot(&adj, &incoming, &down, now, ttl).is_none());
+        assert!(trk
+            .peek_reference_snapshot(&adj, &incoming, &down, now, ttl)
+            .is_none());
     }
 
     #[test]
@@ -1589,7 +1617,14 @@ mod tests {
             },
         ];
         // Switch 1 at t=100 (t1 -> t2)
-        let p1 = sel.propose(100, TransportMode::PerDirection, 20.0, false, false, &v6_faster);
+        let p1 = sel.propose(
+            100,
+            TransportMode::PerDirection,
+            20.0,
+            false,
+            false,
+            &v6_faster,
+        );
         assert!(matches!(p1, TransportProposal::Switch { to, .. } if to == t2));
         sel.commit_switch(100, t2, false, "transport_optimize");
 
@@ -1602,18 +1637,39 @@ mod tests {
             },
         ];
         assert_eq!(
-            sel.propose(105, TransportMode::PerDirection, 20.0, false, false, &v4_faster),
+            sel.propose(
+                105,
+                TransportMode::PerDirection,
+                20.0,
+                false,
+                false,
+                &v4_faster
+            ),
             TransportProposal::NoChange
         );
 
         // After hold expires (t=111), switch 2 commits and hold doubles to 20s
-        let p2 = sel.propose(111, TransportMode::PerDirection, 20.0, false, false, &v4_faster);
+        let p2 = sel.propose(
+            111,
+            TransportMode::PerDirection,
+            20.0,
+            false,
+            false,
+            &v4_faster,
+        );
         assert!(matches!(p2, TransportProposal::Switch { to, .. } if to == t1));
         sel.commit_switch(111, t1, false, "transport_optimize");
 
         // Hourly budget (2/2 exhausted) blocks 3rd performance switch even after hold expires
         assert_eq!(
-            sel.propose(200, TransportMode::PerDirection, 20.0, false, false, &v6_faster),
+            sel.propose(
+                200,
+                TransportMode::PerDirection,
+                20.0,
+                false,
+                false,
+                &v6_faster
+            ),
             TransportProposal::NoChange
         );
 
@@ -1625,12 +1681,26 @@ mod tests {
             },
             v6_faster[1],
         ];
-        let pf = sel.propose(201, TransportMode::PerDirection, 20.0, false, false, &pri_dead);
+        let pf = sel.propose(
+            201,
+            TransportMode::PerDirection,
+            20.0,
+            false,
+            false,
+            &pri_dead,
+        );
         assert!(matches!(pf, TransportProposal::Switch { to, is_failover: true, .. } if to == t2));
         sel.commit_switch(201, t2, true, "transport_failover");
 
         // Wire mismatch forces fail-closed fallback to PRIMARY!
-        let pm = sel.propose(202, TransportMode::PerDirection, 20.0, true, false, &v6_faster);
+        let pm = sel.propose(
+            202,
+            TransportMode::PerDirection,
+            20.0,
+            true,
+            false,
+            &v6_faster,
+        );
         assert!(matches!(pm, TransportProposal::Switch { to, is_failover: true, .. } if to == t1));
     }
 
@@ -1667,7 +1737,14 @@ mod tests {
         ];
         // Severe loss is a candidate for a damped switch, not an immediate failover.
         assert_eq!(
-            sel.propose(100, TransportMode::PerDirection, 20.0, false, false, &t2_better),
+            sel.propose(
+                100,
+                TransportMode::PerDirection,
+                20.0,
+                false,
+                false,
+                &t2_better
+            ),
             TransportProposal::NoChange
         );
         let first = sel.propose(
@@ -1699,7 +1776,14 @@ mod tests {
         ];
         // The reverse loss spike cannot bounce back through the hold-down or the one-switch budget.
         assert_eq!(
-            sel.propose(102, TransportMode::PerDirection, 20.0, false, false, &t1_better),
+            sel.propose(
+                102,
+                TransportMode::PerDirection,
+                20.0,
+                false,
+                false,
+                &t1_better
+            ),
             TransportProposal::NoChange
         );
     }
@@ -1841,7 +1925,14 @@ mod tests {
         ];
         for t in 51..55 {
             assert_eq!(
-                sel.propose(t, TransportMode::Failover, 20.0, false, false, &lossy_primary),
+                sel.propose(
+                    t,
+                    TransportMode::Failover,
+                    20.0,
+                    false,
+                    false,
+                    &lossy_primary
+                ),
                 TransportProposal::NoChange
             );
         }
@@ -1893,8 +1984,13 @@ mod tests {
             })
             .collect();
         let pkts = db.build_outbound_packets(NodeId::new(1).unwrap(), 8, 1, &[7u8; 32], &entries);
-        assert!(pkts.len() >= 2, "16x4 entries must split into >=2 DF-safe packets");
-        assert!(pkts.iter().all(|p| p.len() <= MAX_EDGE_TRANSPORT_WIRE_BYTES));
+        assert!(
+            pkts.len() >= 2,
+            "16x4 entries must split into >=2 DF-safe packets"
+        );
+        assert!(pkts
+            .iter()
+            .all(|p| p.len() <= MAX_EDGE_TRANSPORT_WIRE_BYTES));
     }
 
     #[test]

@@ -273,7 +273,9 @@ mod imp {
 
     #[derive(Clone, Debug)]
     enum NetnsTarget {
-        Isolated { name: String },
+        Isolated {
+            name: String,
+        },
         #[allow(dead_code)]
         Host,
     }
@@ -339,9 +341,9 @@ mod imp {
     }
 }
 
+pub use imp::{run_in_netns, NetnsHandle};
 #[cfg(target_os = "linux")]
 pub use imp::{stat_ns_fd, stat_proc_netns};
-pub use imp::{run_in_netns, NetnsHandle};
 
 /// Applies best-effort control-plane QoS (`IP_TOS` DSCP + Linux `SO_PRIORITY = 6`) so probe,
 /// LSA, and S-BFD packets queue ahead of bulk data on saturated uplinks.
@@ -446,7 +448,8 @@ mod tests {
         assert!(check_netns_identity("srv6-lab", isolated, None, self_ns).is_ok());
 
         // Bind-mount spoofing of /proc/1/ns/net -> rejected!
-        let err_init = check_netns_identity("srv6-lab", init_ns, Some(init_ns), self_ns).unwrap_err();
+        let err_init =
+            check_netns_identity("srv6-lab", init_ns, Some(init_ns), self_ns).unwrap_err();
         assert!(err_init.contains("init/root"));
 
         // Alias of current process netns -> rejected even if /proc/1/ns/net unreadable!
@@ -454,7 +457,8 @@ mod tests {
         assert!(err_self.contains("current process"));
 
         // Non-nsfs regular file / tmpfs -> rejected!
-        let err_fs = check_netns_identity("srv6-lab", fake_tmpfs, Some(init_ns), self_ns).unwrap_err();
+        let err_fs =
+            check_netns_identity("srv6-lab", fake_tmpfs, Some(init_ns), self_ns).unwrap_err();
         assert!(err_fs.contains("nsfs"));
 
         // Host mode remains explicitly disabled in v0.3.0 (forward-reserved enum, never string sentinel).

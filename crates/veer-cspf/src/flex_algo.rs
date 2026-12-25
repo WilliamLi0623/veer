@@ -142,8 +142,8 @@ impl RowLru {
             .map(|(_, r)| r.capacity() * size_of::<f64>() + 40)
             .sum();
         let pin_b = self.pinned.capacity() * size_of::<usize>();
-        let scratch_b = self.d_red.capacity() * size_of::<f64>()
-            + self.heap.capacity() * size_of::<HeapItem>();
+        let scratch_b =
+            self.d_red.capacity() * size_of::<f64>() + self.heap.capacity() * size_of::<HeapItem>();
         rows_b + pin_b + scratch_b
     }
 }
@@ -262,7 +262,10 @@ fn dijkstra_csr_into(
     d_red.fill(f64::INFINITY);
     heap.clear();
     d_red[src] = 0.0;
-    heap.push(HeapItem { cost: 0.0, node: src });
+    heap.push(HeapItem {
+        cost: 0.0,
+        node: src,
+    });
     while let Some(HeapItem { cost, node: u }) = heap.pop() {
         if cost > d_red[u] + 1e-12 {
             continue;
@@ -296,7 +299,10 @@ pub fn dijkstra_johnson_from(
     let mut d_red = vec![f64::INFINITY; n];
     let mut heap = BinaryHeap::new();
     d_red[src] = 0.0;
-    heap.push(HeapItem { cost: 0.0, node: src });
+    heap.push(HeapItem {
+        cost: 0.0,
+        node: src,
+    });
     while let Some(HeapItem { cost, node: u }) = heap.pop() {
         if cost > d_red[u] + 1e-12 {
             continue;
@@ -350,7 +356,9 @@ fn compute_apsp_flat(n: usize, adj: &[Vec<(usize, f64)>], potentials: &[f64]) ->
     let mut heap = BinaryHeap::with_capacity(n);
     for s in 0..n {
         let row = &mut dist[s * n..(s + 1) * n];
-        dijkstra_csr_into(&offsets, &red_edges, potentials, s, row, &mut d_red, &mut heap);
+        dijkstra_csr_into(
+            &offsets, &red_edges, potentials, s, row, &mut d_red, &mut heap,
+        );
     }
     dist
 }
@@ -591,7 +599,10 @@ fn build_adj_and_weights(
 }
 
 /// Computes the full `N`-row Flex-Algo routing table (used by `verify-k1` and full-table callers).
-pub fn compute_flex_algo_table_full(fad: &FlexAlgoDef, input: &FlexGraphInput) -> Option<FlexAlgoTable> {
+pub fn compute_flex_algo_table_full(
+    fad: &FlexAlgoDef,
+    input: &FlexGraphInput,
+) -> Option<FlexAlgoTable> {
     compute_flex_algo_table_for_node(fad, input, None)
 }
 
@@ -646,10 +657,9 @@ pub fn compute_flex_algo_table_for_node_with_mode(
         .iter()
         .copied()
         .filter(|nid| {
-            input
-                .adverts
-                .get(nid)
-                .is_some_and(|a| a.algo == fad.algo && a.participating && a.fad_digest == winner.fad_digest)
+            input.adverts.get(nid).is_some_and(|a| {
+                a.algo == fad.algo && a.participating && a.fad_digest == winner.fad_digest
+            })
         })
         .collect();
     participants.sort();
@@ -664,7 +674,8 @@ pub fn compute_flex_algo_table_for_node_with_mode(
         node_idx.insert(nid, i);
     }
 
-    let (mut adj, mut ew) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, false);
+    let (mut adj, mut ew) =
+        build_adj_and_weights(&participants, &node_idx, &input.edges, fad, false);
     let mut used_rtt_fallback = false;
 
     if use_spt_dag {
@@ -680,16 +691,19 @@ pub fn compute_flex_algo_table_for_node_with_mode(
                 potentials_opt = None;
             }
         }
-        let (potentials, red_offsets, red_edges, min_cycle_weight) = match (potentials_opt, csr_opt) {
+        let (potentials, red_offsets, red_edges, min_cycle_weight) = match (potentials_opt, csr_opt)
+        {
             (Some(h), Some((offs, reds, mc))) => (h, offs, reds, mc),
             _ => {
                 used_rtt_fallback = true;
-                let (a2, e2) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, true);
+                let (a2, e2) =
+                    build_adj_and_weights(&participants, &node_idx, &input.edges, fad, true);
                 adj = a2;
                 ew = e2;
                 let h = compute_johnson_potentials(n, &adj)?;
                 let (offs, reds) = build_reduced_csr(n, &adj, &h);
-                let (_ok, mc) = spt_dag_check_min_cycle_ge_eps(n, &offs, &reds, fad.cycle_epsilon_ms);
+                let (_ok, mc) =
+                    spt_dag_check_min_cycle_ge_eps(n, &offs, &reds, fad.cycle_epsilon_ms);
                 (h, offs, reds, mc)
             }
         };
@@ -807,7 +821,8 @@ pub fn compute_flex_algo_table_for_node_with_mode(
             let mc = min_directed_cycle_weight(n, &adj, &trial_dist);
             if mc < fad.cycle_epsilon_ms {
                 used_rtt_fallback = true;
-                let (a2, e2) = build_adj_and_weights(&participants, &node_idx, &input.edges, fad, true);
+                let (a2, e2) =
+                    build_adj_and_weights(&participants, &node_idx, &input.edges, fad, true);
                 adj = a2;
                 ew = e2;
                 compute_johnson_potentials(n, &adj)?
@@ -910,7 +925,11 @@ impl FlexAlgoTable {
         let parts = self.participants.capacity() * size_of::<NodeId>();
         let nidx = self.node_idx.len() * 32;
         let adj_b: usize = self.adj.capacity() * size_of::<Vec<(usize, f64)>>()
-            + self.adj.iter().map(|v| v.capacity() * size_of::<(usize, f64)>()).sum::<usize>();
+            + self
+                .adj
+                .iter()
+                .map(|v| v.capacity() * size_of::<(usize, f64)>())
+                .sum::<usize>();
         let ew_b = self.edge_weights.len() * 40;
         let pot_b = self.potentials.capacity() * size_of::<f64>();
         let dist_b = self.dist.capacity() * size_of::<f64>();
@@ -1009,7 +1028,8 @@ mod tests {
             }
             // H6-X5: Daemon single-row mode stores only row `me` yet matches full table next-hops.
             let me = tbl.participants[0];
-            let tbl_me = compute_flex_algo_table_for_node(&fad, &input, Some(me)).expect("me table");
+            let tbl_me =
+                compute_flex_algo_table_for_node(&fad, &input, Some(me)).expect("me table");
             assert_eq!(tbl_me.next_hops.len(), 1);
             assert_eq!(tbl_me.next_hops_owner, Some(0));
             for &dst in &tbl.participants {
@@ -1040,14 +1060,28 @@ mod tests {
         };
         for seed in 1u64..=10_000u64 {
             let n_nodes = 6 + (seed % 7) as usize;
-            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
-            let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(NodeId::new(1).unwrap()), false)
-                .expect("apsp");
-            let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(NodeId::new(1).unwrap()), true)
-                .expect("spt");
+            let (input, _) =
+                crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let apsp = compute_flex_algo_table_for_node_with_mode(
+                &fad,
+                &input,
+                Some(NodeId::new(1).unwrap()),
+                false,
+            )
+            .expect("apsp");
+            let spt = compute_flex_algo_table_for_node_with_mode(
+                &fad,
+                &input,
+                Some(NodeId::new(1).unwrap()),
+                true,
+            )
+            .expect("spt");
             assert!(spt.used_spt_dag);
             assert!(spt.dist.is_empty());
-            assert_eq!(spt.used_rtt_fallback, apsp.used_rtt_fallback, "seed {seed} fallback mismatch");
+            assert_eq!(
+                spt.used_rtt_fallback, apsp.used_rtt_fallback,
+                "seed {seed} fallback mismatch"
+            );
             let me = NodeId::new(1).unwrap();
             for &dst in &apsp.participants {
                 assert_eq!(
@@ -1063,7 +1097,10 @@ mod tests {
                 for (a, b) in r_apsp.iter().zip(r_spt.iter()) {
                     assert_eq!(a.0, b.0);
                     assert_eq!(a.1, b.1);
-                    assert_eq!(a.2.segments, b.2.segments, "seed {seed} repair segments mismatch");
+                    assert_eq!(
+                        a.2.segments, b.2.segments,
+                        "seed {seed} repair segments mismatch"
+                    );
                     assert_eq!(a.2.status, b.2.status, "seed {seed} repair status mismatch");
                 }
             }
@@ -1151,10 +1188,15 @@ mod tests {
                 );
             }
         }
-        let input = FlexGraphInput { nodes, edges, adverts };
+        let input = FlexGraphInput {
+            nodes,
+            edges,
+            adverts,
+        };
         let me = NodeId::new(1).unwrap();
         let t0 = std::time::Instant::now();
-        let tbl = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true).expect("n1000 table");
+        let tbl = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true)
+            .expect("n1000 table");
         let repairs = crate::tilfa::compute_tilfa_repairs_for_plr(&tbl, me);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let heap_b = tbl.heap_bytes_estimate();
@@ -1205,7 +1247,8 @@ mod tests {
         let me = NodeId::new(1).unwrap();
         for seed in 1u64..=10_000u64 {
             let n_nodes = 5 + (seed % 7) as usize;
-            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let (input, _) =
+                crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
             let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), false)
                 .expect("apsp");
             let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true)
@@ -1280,8 +1323,13 @@ mod tests {
                 );
             }
         }
-        let input = FlexGraphInput { nodes, edges, adverts };
-        let apsp = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), false).unwrap();
+        let input = FlexGraphInput {
+            nodes,
+            edges,
+            adverts,
+        };
+        let apsp =
+            compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), false).unwrap();
         let spt = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(me), true).unwrap();
         for u in 0..n {
             for v in (0..n).step_by(17) {
@@ -1379,7 +1427,11 @@ mod tests {
                     },
                 );
             }
-            FlexGraphInput { nodes, edges, adverts }
+            FlexGraphInput {
+                nodes,
+                edges,
+                adverts,
+            }
         };
 
         // 1) Adversarial N = 1000 ring (diameter 500, worst-case P/Q space walks).
@@ -1412,9 +1464,11 @@ mod tests {
         let grid_in = mk_input(1024, grid_pairs);
         // Center node (16, 16) has degree 4 -> 4 independent link/node failures.
         let center = NodeId::new((16 * 32 + 16 + 1) as u16).unwrap();
-        let grid_tbl = compute_flex_algo_table_for_node_with_mode(&fad, &grid_in, Some(center), true)
-            .expect("grid table");
-        let grid_groups = crate::tilfa::compute_tilfa_repairs_for_plr_per_failure(&grid_tbl, center);
+        let grid_tbl =
+            compute_flex_algo_table_for_node_with_mode(&fad, &grid_in, Some(center), true)
+                .expect("grid table");
+        let grid_groups =
+            crate::tilfa::compute_tilfa_repairs_for_plr_per_failure(&grid_tbl, center);
         let grid_count: usize = grid_groups.iter().map(|(_, r, _)| r.len()).sum();
         let grid_max_fail_ms = grid_groups
             .iter()

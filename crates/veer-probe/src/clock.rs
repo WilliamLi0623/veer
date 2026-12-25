@@ -38,9 +38,10 @@ pub fn realtime_to_mono_raw_ns(sw_realtime_ns: i64) -> i64 {
     let rt_now = realtime_ns();
     let delta = rt_now.saturating_sub(sw_realtime_ns);
     // Clamp against wall-clock steps between NIC enqueue and recvmsg (2 s window).
-    raw_now
-        .saturating_sub(delta)
-        .clamp(raw_now.saturating_sub(2_000_000_000), raw_now.saturating_add(1_000_000))
+    raw_now.saturating_sub(delta).clamp(
+        raw_now.saturating_sub(2_000_000_000),
+        raw_now.saturating_add(1_000_000),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -112,7 +113,9 @@ const MIN_PLAUSIBLE_UNIX_S: u64 = 1_767_225_600;
 /// The limit on `echoed_epoch` moves forward with the wall clock (`now_unix_s`), so whatever a faulty
 /// peer made us adopt can be exceeded again after a later restart. A fixed limit could not offer that.
 pub fn epoch_above_echo(current_epoch: u64, echoed_epoch: u64, now_unix_s: u64) -> Option<u64> {
-    let max_s = now_unix_s.max(MIN_PLAUSIBLE_UNIX_S).saturating_add(MAX_EPOCH_LEAD_S);
+    let max_s = now_unix_s
+        .max(MIN_PLAUSIBLE_UNIX_S)
+        .saturating_add(MAX_EPOCH_LEAD_S);
     (echoed_epoch > current_epoch && (echoed_epoch >> 20) < max_s).then(|| echoed_epoch + 1)
 }
 
@@ -125,7 +128,10 @@ mod tests {
         let now_s = 1_800_000_000u64;
         let now = now_s << 20;
         let hour_back = (now_s - 3600) << 20;
-        assert_eq!(epoch_above_echo(hour_back, now, now_s - 3600), Some(now + 1));
+        assert_eq!(
+            epoch_above_echo(hour_back, now, now_s - 3600),
+            Some(now + 1)
+        );
         // Clock reset to 1970 by a dead RTC battery.
         assert_eq!(epoch_above_echo(5 << 20, now, 5), Some(now + 1));
         // Normal echo, no echo yet, and an echo of an older incarnation change nothing.
@@ -138,6 +144,9 @@ mod tests {
         let worst = ((now_s + MAX_EPOCH_LEAD_S) << 20) - 1;
         let imposed = epoch_above_echo(now, worst, now_s).unwrap();
         assert_eq!(epoch_above_echo(now, imposed, now_s), None);
-        assert_eq!(epoch_above_echo((now_s + 1) << 20, imposed, now_s + 1), Some(imposed + 1));
+        assert_eq!(
+            epoch_above_echo((now_s + 1) << 20, imposed, now_s + 1),
+            Some(imposed + 1)
+        );
     }
 }

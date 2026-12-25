@@ -4,9 +4,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use veer_common::NodeId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use veer_common::NodeId;
 
 #[derive(Debug, Clone, Default)]
 pub struct Counters {
@@ -266,14 +266,21 @@ impl Serialize for GraphJsonRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let sol = self.snap.solution.as_deref();
-        let fields = if self.snap.transports.is_empty() { 11 } else { 12 };
+        let fields = if self.snap.transports.is_empty() {
+            11
+        } else {
+            12
+        };
         let mut s = serializer.serialize_struct("GraphJson", fields)?;
         s.serialize_field("node_id", &self.snap.node_id)?;
         s.serialize_field("node_name", self.snap.node_name.as_str())?;
         s.serialize_field("boot_epoch", &self.snap.boot_epoch)?;
         s.serialize_field("rss_bytes", &self.rss_bytes)?;
         s.serialize_field("anchor_node", &sol.map(|x| x.anchor_node.get()))?;
-        s.serialize_field("negative_cycle", &sol.is_some_and(|x| x.negative_cycle_detected))?;
+        s.serialize_field(
+            "negative_cycle",
+            &sol.is_some_and(|x| x.negative_cycle_detected),
+        )?;
         s.serialize_field(
             "gauge_inconsistency_ms",
             &sol.map_or(0.0, |x| x.gauge_inconsistency_ms),
@@ -399,7 +406,10 @@ pub fn render_prometheus_scoped_to_with_rss(
             "# HELP te_clock_event_resets_total Filter resets triggered by local clock-step signatures.\n# TYPE te_clock_event_resets_total counter"
         );
         for (node, count) in &snap.counters.clock_event_resets {
-            let _ = writeln!(out, "te_clock_event_resets_total{{node=\"{node}\"}} {count}");
+            let _ = writeln!(
+                out,
+                "te_clock_event_resets_total{{node=\"{node}\"}} {count}"
+            );
         }
     }
 
@@ -408,14 +418,20 @@ pub fn render_prometheus_scoped_to_with_rss(
         "# HELP te_adj_configured_mtu Configured underlay MTU per adjacency.\n# TYPE te_adj_configured_mtu gauge"
     );
     for ((peer, iface), mtu) in &snap.counters.adj_configured_mtu {
-        let _ = writeln!(out, "te_adj_configured_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}");
+        let _ = writeln!(
+            out,
+            "te_adj_configured_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}"
+        );
     }
     let _ = writeln!(
         out,
         "# HELP te_adj_effective_mtu Last DF-verified underlay MTU per adjacency (1280 if unverified).\n# TYPE te_adj_effective_mtu gauge"
     );
     for ((peer, iface), mtu) in &snap.counters.adj_effective_mtu {
-        let _ = writeln!(out, "te_adj_effective_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}");
+        let _ = writeln!(
+            out,
+            "te_adj_effective_mtu{{peer=\"{peer}\",iface=\"{iface}\"}} {mtu}"
+        );
     }
     let _ = writeln!(
         out,
@@ -436,7 +452,10 @@ pub fn render_prometheus_scoped_to_with_rss(
             "# HELP te_node_clock_potential_ms Baseline-anchored clock potential relative to canonical anchor.\n# TYPE te_node_clock_potential_ms gauge"
         );
         for (node, pot) in &sol.node_potentials_ms {
-            let _ = writeln!(out, "te_node_clock_potential_ms{{node=\"{node}\"}} {pot:.3}");
+            let _ = writeln!(
+                out,
+                "te_node_clock_potential_ms{{node=\"{node}\"}} {pot:.3}"
+            );
         }
 
         let edge_keep = |k: &veer_common::EdgeKey| {
@@ -444,60 +463,112 @@ pub fn render_prometheus_scoped_to_with_rss(
         };
         let _ = writeln!(out, "# HELP te_edge_delay_ms Gauge-fixed smoothed 1s-min one-way latency in ms.\n# TYPE te_edge_delay_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.delay_ms);
+            let _ = writeln!(
+                out,
+                "te_edge_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}",
+                k.src, k.dst, e.delay_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_baseline_delay_ms Gauge-fixed lower-envelope baseline latency in ms.\n# TYPE te_edge_baseline_delay_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_baseline_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.baseline_delay_ms);
+            let _ = writeln!(
+                out,
+                "te_edge_baseline_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}",
+                k.src, k.dst, e.baseline_delay_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_p95_delay_ms Gauge-fixed 1s p95 latency in ms.\n# TYPE te_edge_p95_delay_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_p95_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.p95_delay_ms);
+            let _ = writeln!(
+                out,
+                "te_edge_p95_delay_ms{{src=\"{}\",dst=\"{}\"}} {:.4}",
+                k.src, k.dst, e.p95_delay_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_raw_offset_ms Un-gauged raw clock offset + latency in ms.\n# TYPE te_edge_raw_offset_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_raw_offset_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.raw_offset_ms);
+            let _ = writeln!(
+                out,
+                "te_edge_raw_offset_ms{{src=\"{}\",dst=\"{}\"}} {:.4}",
+                k.src, k.dst, e.raw_offset_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_rtt_ms Sum of opposite raw one-way offsets m(u->v)+m(v->u) in ms.\n# TYPE te_edge_rtt_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             if let Some(rtt) = e.rtt_ms {
-                let _ = writeln!(out, "te_edge_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
+                let _ = writeln!(
+                    out,
+                    "te_edge_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}",
+                    k.src, k.dst
+                );
             }
         }
         let _ = writeln!(out, "# HELP te_edge_indep_rtt_ms Independently measured 4-timestamp RTT in local monotonic domain.\n# TYPE te_edge_indep_rtt_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
             if let Some(rtt) = e.indep_rtt_ms {
-                let _ = writeln!(out, "te_edge_indep_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}", k.src, k.dst);
+                let _ = writeln!(
+                    out,
+                    "te_edge_indep_rtt_ms{{src=\"{}\",dst=\"{}\"}} {rtt:.4}",
+                    k.src, k.dst
+                );
             }
         }
         let _ = writeln!(out, "# HELP te_edge_loss_ratio Long-window (1000 pkt) one-way loss ratio.\n# TYPE te_edge_loss_ratio gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_loss_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_long);
+            let _ = writeln!(
+                out,
+                "te_edge_loss_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}",
+                k.src, k.dst, e.loss_long
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_loss_short_ratio Short-window (100 pkt) one-way loss ratio.\n# TYPE te_edge_loss_short_ratio gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_loss_short_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}", k.src, k.dst, e.loss_short);
+            let _ = writeln!(
+                out,
+                "te_edge_loss_short_ratio{{src=\"{}\",dst=\"{}\"}} {:.6}",
+                k.src, k.dst, e.loss_short
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_jitter_ms RFC 3550 one-way jitter in ms.\n# TYPE te_edge_jitter_ms gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_jitter_ms{{src=\"{}\",dst=\"{}\"}} {:.4}", k.src, k.dst, e.jitter_ms);
+            let _ = writeln!(
+                out,
+                "te_edge_jitter_ms{{src=\"{}\",dst=\"{}\"}} {:.4}",
+                k.src, k.dst, e.jitter_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_capacity_mbps Static link capacity in Mbps.\n# TYPE te_edge_capacity_mbps gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_capacity_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.capacity_mbps);
+            let _ = writeln!(
+                out,
+                "te_edge_capacity_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}",
+                k.src, k.dst, e.capacity_mbps
+            );
         }
         let _ = writeln!(out, "# HELP te_edge_residual_mbps Residual incoming link capacity from netlink IFLA_STATS64 rx_bytes.\n# TYPE te_edge_residual_mbps gauge");
         for (k, e) in sol.edges.iter().filter(|(k, _)| edge_keep(k)) {
-            let _ = writeln!(out, "te_edge_residual_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}", k.src, k.dst, e.residual_mbps);
+            let _ = writeln!(
+                out,
+                "te_edge_residual_mbps{{src=\"{}\",dst=\"{}\"}} {:.2}",
+                k.src, k.dst, e.residual_mbps
+            );
         }
         let _ = writeln!(out, "# HELP te_cycle_sum_ms Directed cycle sum of measured one-way offsets in ms.\n# TYPE te_cycle_sum_ms gauge");
         for c in &sol.cycles {
-            let _ = writeln!(out, "te_cycle_sum_ms{{cycle=\"{}\"}} {:.4}", c.label, c.forward_sum_ms);
+            let _ = writeln!(
+                out,
+                "te_cycle_sum_ms{{cycle=\"{}\"}} {:.4}",
+                c.label, c.forward_sum_ms
+            );
         }
         let _ = writeln!(out, "# HELP te_cycle_rtt_closure_error_ms Independent |(fwd+rev)-sum(4ts_RTT)| error in ms.\n# TYPE te_cycle_rtt_closure_error_ms gauge");
         for c in &sol.cycles {
             if let Some(err) = c.closure_error_ms {
-                let _ = writeln!(out, "te_cycle_rtt_closure_error_ms{{cycle=\"{}\"}} {err:.4}", c.label);
+                let _ = writeln!(
+                    out,
+                    "te_cycle_rtt_closure_error_ms{{cycle=\"{}\"}} {err:.4}",
+                    c.label
+                );
             }
         }
         let _ = writeln!(
@@ -659,7 +730,8 @@ pub async fn serve_http(
             let _guard = Guard(active_c);
 
             let mut req = [0u8; 1024];
-            let read_res = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut req)).await;
+            let read_res =
+                tokio::time::timeout(Duration::from_millis(500), stream.read(&mut req)).await;
             let Ok(Ok(n)) = read_res else { return };
             if n == 0 {
                 return;
@@ -681,14 +753,22 @@ pub async fn serve_http(
             let (status, content_type, body) = match path {
                 "/metrics" => {
                     let snap = st.read().unwrap().clone();
-                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(&snap))
+                    (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        render_prometheus(&snap),
+                    )
                 }
                 "/v1/graph.json" | "/v1/graph" => {
                     let snap = st.read().unwrap().clone();
                     ("200 OK", "application/json", render_graph_json(&snap))
                 }
                 "/healthz" => ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string()),
-                _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_string()),
+                _ => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "not found\n".to_string(),
+                ),
             };
             let hdr = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -818,7 +898,11 @@ mod tests {
             transports: Vec::new(),
         };
         let rss = 123_456u64;
-        let streamed = serde_json::to_string(&GraphJsonRef { snap: &snap, rss_bytes: rss }).unwrap();
+        let streamed = serde_json::to_string(&GraphJsonRef {
+            snap: &snap,
+            rss_bytes: rss,
+        })
+        .unwrap();
         let owned = serde_json::to_string(&GraphJson {
             node_id: snap.node_id,
             node_name: snap.node_name.clone(),
@@ -829,8 +913,16 @@ mod tests {
             gauge_inconsistency_ms: sol.gauge_inconsistency_ms,
             gauge_inconsistent: sol.gauge_inconsistent,
             nodes: vec![
-                GraphNodeJson { id: 1, name: "alpha".to_string(), clock_potential_ms: 0.0 },
-                GraphNodeJson { id: 2, name: "node-2".to_string(), clock_potential_ms: 1.25 },
+                GraphNodeJson {
+                    id: 1,
+                    name: "alpha".to_string(),
+                    clock_potential_ms: 0.0,
+                },
+                GraphNodeJson {
+                    id: 2,
+                    name: "node-2".to_string(),
+                    clock_potential_ms: 1.25,
+                },
             ],
             edges: vec![GraphEdgeJson {
                 src: 1,

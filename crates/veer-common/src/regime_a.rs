@@ -175,7 +175,9 @@ impl UaAllocator {
         let mut lines = text.lines();
         let header = format!("{UA_STATE_MAGIC} {}", me.get());
         if lines.next() != Some(header.as_str()) {
-            return Err(format!("header is not '{header}' (corrupt or another node's file)"));
+            return Err(format!(
+                "header is not '{header}' (corrupt or another node's file)"
+            ));
         }
         let mut alloc = Self::new(hold_s);
         let mut slots = std::collections::BTreeSet::new();
@@ -339,7 +341,10 @@ pub fn stage0_multi_container_verified_for_kernel(kernel_release: &str) -> bool 
         None => return false,
     };
     let minor_raw = parts.next().unwrap_or("");
-    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     let minor: u32 = match minor_digits.parse() {
         Ok(v) => v,
         Err(_) => return false,
@@ -508,8 +513,8 @@ impl MetricAdjEntry {
     #[inline]
     pub fn extrapolated_baseline_ns(&self, dt_s: i64) -> i64 {
         let clamped_dt = dt_s.clamp(0, 600) as i128;
-        let pred = (self.baseline_offset_ns as i128)
-            + (self.baseline_slope_ns_per_s as i128) * clamped_dt;
+        let pred =
+            (self.baseline_offset_ns as i128) + (self.baseline_slope_ns_per_s as i128) * clamped_dt;
         pred.clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
@@ -749,7 +754,8 @@ pub fn decode_metric_lsa_payload(
         let flags = payload[off + 2];
         let peer_epoch = u64::from_be_bytes(payload[off + 3..off + 11].try_into().unwrap());
         let raw_offset_ns = i64::from_be_bytes(payload[off + 11..off + 19].try_into().unwrap());
-        let baseline_offset_ns = i64::from_be_bytes(payload[off + 19..off + 27].try_into().unwrap());
+        let baseline_offset_ns =
+            i64::from_be_bytes(payload[off + 19..off + 27].try_into().unwrap());
         let baseline_slope_ns_per_s =
             i32::from_be_bytes(payload[off + 27..off + 31].try_into().unwrap());
         let p95_offset_ns = i64::from_be_bytes(payload[off + 31..off + 39].try_into().unwrap());
@@ -809,7 +815,10 @@ pub fn encode_v3_metric_lsa(
 }
 
 pub fn encode_csnp_payload(pkt: &CsnpPacket) -> Result<Vec<u8>, WireError> {
-    if pkt.entries.len() > MAX_CSNP_ENTRIES || pkt.range_start == 0 || pkt.range_start > pkt.range_end {
+    if pkt.entries.len() > MAX_CSNP_ENTRIES
+        || pkt.range_start == 0
+        || pkt.range_start > pkt.range_end
+    {
         return Err(WireError::BadLength);
     }
     let mut out = Vec::with_capacity(8 + pkt.entries.len() * CSNP_ENTRY_LEN);
@@ -830,8 +839,8 @@ pub fn decode_csnp_payload(hdr: &V3Header, payload: &[u8]) -> Result<CsnpPacket,
     if hdr.msg_type != MsgType::Csnp || payload.len() < 8 {
         return Err(WireError::BadLength);
     }
-    let dst = NodeId::new(u16::from_be_bytes([payload[0], payload[1]]))
-        .map_err(WireError::BadNodeId)?;
+    let dst =
+        NodeId::new(u16::from_be_bytes([payload[0], payload[1]])).map_err(WireError::BadNodeId)?;
     let count = payload[2] as usize;
     let range_start = u16::from_be_bytes([payload[4], payload[5]]);
     let range_end = u16::from_be_bytes([payload[6], payload[7]]);
@@ -904,10 +913,10 @@ pub fn decode_structure_ack_payload(
     if hdr.msg_type != MsgType::StructureAck || payload.len() != STRUCTURE_ACK_PAYLOAD_LEN {
         return Err(WireError::BadLength);
     }
-    let dst = NodeId::new(u16::from_be_bytes([payload[0], payload[1]]))
-        .map_err(WireError::BadNodeId)?;
-    let acked_origin = NodeId::new(u16::from_be_bytes([payload[2], payload[3]]))
-        .map_err(WireError::BadNodeId)?;
+    let dst =
+        NodeId::new(u16::from_be_bytes([payload[0], payload[1]])).map_err(WireError::BadNodeId)?;
+    let acked_origin =
+        NodeId::new(u16::from_be_bytes([payload[2], payload[3]])).map_err(WireError::BadNodeId)?;
     let acked_boot_epoch = u64::from_be_bytes(payload[4..12].try_into().unwrap());
     let acked_seq = u32::from_be_bytes(payload[12..16].try_into().unwrap());
     Ok(StructureAckPacket {
@@ -964,8 +973,8 @@ pub fn decode_dyn_flood_topo_payload(
     if hdr.msg_type != MsgType::DynFloodTopo || payload.len() < 8 {
         return Err(WireError::BadLength);
     }
-    let area_leader = NodeId::new(u16::from_be_bytes([payload[0], payload[1]]))
-        .map_err(WireError::BadNodeId)?;
+    let area_leader =
+        NodeId::new(u16::from_be_bytes([payload[0], payload[1]])).map_err(WireError::BadNodeId)?;
     let topo_gen = u32::from_be_bytes(payload[2..6].try_into().unwrap());
     let count = u16::from_be_bytes([payload[6], payload[7]]) as usize;
     if count > MAX_DYN_FLOOD_EDGES || payload.len() != 8 + count * 4 {
@@ -1220,7 +1229,10 @@ impl StructureDb {
         }
         let lo = NodeId::new(crate::types::MIN_NODE_ID).unwrap();
         let hi = NodeId::new(crate::types::MAX_NODE_ID).unwrap();
-        let peer_count = self.pending_acks.range((peer_id, lo)..=(peer_id, hi)).count();
+        let peer_count = self
+            .pending_acks
+            .range((peer_id, lo)..=(peer_id, hi))
+            .count();
         if peer_count >= self.max_origins && !self.pending_acks.contains_key(&(peer_id, origin)) {
             return;
         }
@@ -1244,7 +1256,12 @@ impl StructureDb {
             .pending_acks
             .get(&(ack.src, ack.acked_origin))
             .is_some_and(|pa| (ack.acked_boot_epoch, ack.acked_seq) >= (pa.boot_epoch, pa.seq));
-        self.record_peer_acked(ack.src, ack.acked_origin, ack.acked_boot_epoch, ack.acked_seq);
+        self.record_peer_acked(
+            ack.src,
+            ack.acked_origin,
+            ack.acked_boot_epoch,
+            ack.acked_seq,
+        );
         had_covered_pending
     }
 
@@ -1288,7 +1305,8 @@ impl StructureDb {
                 pa.retries += 1;
                 let rto_ms = (2.0 * rtt_ms_for(peer_id).clamp(1.0, 2000.0) + 50.0) as i64;
                 let backoff_ms = rto_ms.saturating_mul(1i64 << (pa.retries.min(4) - 1));
-                pa.next_retry_raw_ns = now_raw_ns.saturating_add(backoff_ms.saturating_mul(1_000_000));
+                pa.next_retry_raw_ns =
+                    now_raw_ns.saturating_add(backoff_ms.saturating_mul(1_000_000));
                 out.push((peer_id, std::sync::Arc::clone(&pa.wire)));
                 peer_emitted += 1;
             }
@@ -1363,15 +1381,15 @@ impl StructureDb {
         let mut out = Vec::with_capacity(n_chunks);
         for (i, chunk) in chunks.iter().enumerate() {
             *seq_counter = seq_counter.wrapping_add(1).max(1);
-            let range_start = if i == 0 {
-                1u16
-            } else {
-                chunk[0].origin.get()
-            };
+            let range_start = if i == 0 { 1u16 } else { chunk[0].origin.get() };
             let range_end = if i + 1 == n_chunks {
                 u16::MAX
             } else {
-                chunks[i + 1][0].origin.get().saturating_sub(1).max(range_start)
+                chunks[i + 1][0]
+                    .origin
+                    .get()
+                    .saturating_sub(1)
+                    .max(range_start)
             };
             out.push(CsnpPacket {
                 src,
@@ -1421,13 +1439,21 @@ impl StructureDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{encode_hex, IdentityVerifyCounters, MeshRegistry, OriginVerifyLimiter, RegistryNodeRecord, VerifiedRegistry};
+    use crate::identity::{
+        encode_hex, IdentityVerifyCounters, MeshRegistry, OriginVerifyLimiter, RegistryNodeRecord,
+        VerifiedRegistry,
+    };
     use crate::wire_v3::{
         verify_v3_flooded_frame, verify_v3_p2p_frame, V3FloodVerifyResult, CAP16_FAD_SEMANTICS_2,
         CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT, CAP16_V3,
     };
 
-    fn mk_pair() -> (NodeIdentity, NodeIdentity, VerifiedRegistry, VerifiedRegistry) {
+    fn mk_pair() -> (
+        NodeIdentity,
+        NodeIdentity,
+        VerifiedRegistry,
+        VerifiedRegistry,
+    ) {
         let admin_seed = [0xAA; 32];
         let admin = NodeIdentity::from_seed(admin_seed).unwrap();
         let id1 = NodeIdentity::from_seed([0x11; 32]).unwrap();
@@ -1451,8 +1477,10 @@ mod tests {
             ],
         };
         reg.sign_with_admin(admin_seed).unwrap();
-        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1).unwrap();
-        let vr2 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(2).unwrap(), &id2).unwrap();
+        let vr1 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1)
+            .unwrap();
+        let vr2 = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(2).unwrap(), &id2)
+            .unwrap();
         (id1, id2, vr1, vr2)
     }
 
@@ -1481,8 +1509,16 @@ mod tests {
                 effective_mtu: 1420,
                 capacity_mbps_x10: 10_000,
                 transports: vec![
-                    StructureTransportEntry { tx_id: TransportId::PRIMARY, flags: 1, effective_mtu: 1420 },
-                    StructureTransportEntry { tx_id: TransportId::new(2).unwrap(), flags: 1, effective_mtu: 1400 },
+                    StructureTransportEntry {
+                        tx_id: TransportId::PRIMARY,
+                        flags: 1,
+                        effective_mtu: 1420,
+                    },
+                    StructureTransportEntry {
+                        tx_id: TransportId::new(2).unwrap(),
+                        flags: 1,
+                        effective_mtu: 1400,
+                    },
                 ],
             }],
         };
@@ -1540,7 +1576,11 @@ mod tests {
             seq: 1,
             range_start: 1,
             range_end: u16::MAX,
-            entries: vec![CsnpEntry { origin: n1, boot_epoch: 100, seq: 7 }],
+            entries: vec![CsnpEntry {
+                origin: n1,
+                boot_epoch: 100,
+                seq: 7,
+            }],
         };
         let cwire = encode_v3_csnp(&csnp, caps, &pair_key).unwrap();
         let (ch, cp) = verify_v3_p2p_frame(&cwire, &vr2, &mut cnt).unwrap();
@@ -1627,7 +1667,9 @@ mod tests {
         let mut lim = OriginVerifyLimiter::default();
         let mut cnt = IdentityVerifyCounters::default();
         let V3FloodVerifyResult::Accepted { hdr, payload } =
-            verify_v3_flooded_frame(&repairs[0], &vr2, &mut lim, &mut cnt, 2_000_000_000, |_| false)
+            verify_v3_flooded_frame(&repairs[0], &vr2, &mut lim, &mut cnt, 2_000_000_000, |_| {
+                false
+            })
         else {
             panic!("repair frame failed Ed25519 verify");
         };
@@ -1643,10 +1685,14 @@ mod tests {
 
     #[test]
     fn multi_container_disabled_without_stage0_pass() {
-        assert!(stage0_multi_container_verified_for_kernel("6.12.117+deb13-cloud-amd64"));
+        assert!(stage0_multi_container_verified_for_kernel(
+            "6.12.117+deb13-cloud-amd64"
+        ));
         assert!(stage0_multi_container_verified_for_kernel("7.0.14-34-pve"));
         assert!(!stage0_multi_container_verified_for_kernel("6.6.44-lts"));
-        assert!(!stage0_multi_container_verified_for_kernel("6.1.0-28-amd64"));
+        assert!(!stage0_multi_container_verified_for_kernel(
+            "6.1.0-28-amd64"
+        ));
         assert!(!stage0_multi_container_verified_for_kernel(""));
     }
 
@@ -1682,11 +1728,19 @@ mod tests {
         for c in &chunks {
             repairs.extend(db1.diff_csnp_missing_for_peer(c));
         }
-        assert_eq!(repairs.len(), 1, "expected exactly 1 repair for missing origin 137");
+        assert_eq!(
+            repairs.len(),
+            1,
+            "expected exactly 1 repair for missing origin 137"
+        );
         assert_eq!(repairs[0], vec![137u8]);
 
         // Once origin 137 is present in db2, all 5 chunks produce 0 repairs.
-        db2.accept(db1.get(NodeId::new(137).unwrap()).unwrap().packet.clone(), vec![137], 2_000_000_000);
+        db2.accept(
+            db1.get(NodeId::new(137).unwrap()).unwrap().packet.clone(),
+            vec![137],
+            2_000_000_000,
+        );
         let synced_chunks = db2.build_csnp_packets(n2, n1, 10, &mut seq);
         assert_eq!(synced_chunks.len(), 5);
         for c in &synced_chunks {
@@ -1729,13 +1783,17 @@ mod tests {
 
         let mut lim = OriginVerifyLimiter::default();
         let mut cnt = IdentityVerifyCounters::default();
-        let V3FloodVerifyResult::Accepted { hdr: h_nz, payload: p_nz } =
-            verify_v3_flooded_frame(&wire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        let V3FloodVerifyResult::Accepted {
+            hdr: h_nz,
+            payload: p_nz,
+        } = verify_v3_flooded_frame(&wire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
         else {
             panic!("nonzero structure hint failed verify");
         };
-        let V3FloodVerifyResult::Accepted { hdr: h_z, payload: p_z } =
-            verify_v3_flooded_frame(&wire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        let V3FloodVerifyResult::Accepted {
+            hdr: h_z,
+            payload: p_z,
+        } = verify_v3_flooded_frame(&wire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
         else {
             panic!("zero structure hint failed verify");
         };
@@ -1754,7 +1812,9 @@ mod tests {
         let mut tampered_s = wire_nz.clone();
         tampered_s[crate::wire_v3::V3_HEADER_LEN + 3] ^= 0x01;
         assert_eq!(
-            verify_v3_flooded_frame(&tampered_s, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            verify_v3_flooded_frame(&tampered_s, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                false
+            }),
             V3FloodVerifyResult::BadSig
         );
 
@@ -1788,13 +1848,19 @@ mod tests {
         };
         let mwire_nz = encode_v3_metric_lsa(&mp, caps, &id1).unwrap();
         let mwire_z = encode_v3_metric_lsa(&mp_zero, caps, &id1).unwrap();
-        let V3FloodVerifyResult::Accepted { hdr: mh_nz, payload: mp_nz } =
-            verify_v3_flooded_frame(&mwire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        let V3FloodVerifyResult::Accepted {
+            hdr: mh_nz,
+            payload: mp_nz,
+        } = verify_v3_flooded_frame(&mwire_nz, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+            false
+        })
         else {
             panic!("nonzero metric hint failed verify");
         };
-        let V3FloodVerifyResult::Accepted { hdr: mh_z, payload: mp_z } =
-            verify_v3_flooded_frame(&mwire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
+        let V3FloodVerifyResult::Accepted {
+            hdr: mh_z,
+            payload: mp_z,
+        } = verify_v3_flooded_frame(&mwire_z, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)
         else {
             panic!("zero metric hint failed verify");
         };
@@ -1811,7 +1877,9 @@ mod tests {
         let mut tampered_m = mwire_nz.clone();
         tampered_m[crate::wire_v3::V3_HEADER_LEN + 1] ^= 0x01;
         assert_eq!(
-            verify_v3_flooded_frame(&tampered_m, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false),
+            verify_v3_flooded_frame(&tampered_m, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| {
+                false
+            }),
             V3FloodVerifyResult::BadSig
         );
     }
@@ -1894,9 +1962,18 @@ mod tests {
     fn ttl_max_rule_never_shortens() {
         // MetricLsa lengthen-only TTL
         assert_eq!(effective_metric_lsa_ttl_s(30, 10, 0), 90);
-        assert_eq!(effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(10)), 90);
-        assert_eq!(effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(120)), 360);
-        assert_eq!(effective_metric_lsa_ttl_s(5, 30, encode_metric_refresh_hint(6)), 30);
+        assert_eq!(
+            effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(10)),
+            90
+        );
+        assert_eq!(
+            effective_metric_lsa_ttl_s(30, 10, encode_metric_refresh_hint(120)),
+            360
+        );
+        assert_eq!(
+            effective_metric_lsa_ttl_s(5, 30, encode_metric_refresh_hint(6)),
+            30
+        );
 
         // StructureDb lengthen-only per-entry TTL (local floor = 900 s = 3 * 300 s)
         let mut db = StructureDb::new(900, 16);
@@ -1918,9 +1995,18 @@ mod tests {
         // Origin 3: advertised 600 s (> local 300 s) -> lengthens to 1800 s
         db.accept(mk(3, encode_structure_refresh_hint(600)), vec![3], t0);
 
-        assert_eq!(db.get(NodeId::new(1).unwrap()).unwrap().ttl_ns, 900_000_000_000);
-        assert_eq!(db.get(NodeId::new(2).unwrap()).unwrap().ttl_ns, 900_000_000_000);
-        assert_eq!(db.get(NodeId::new(3).unwrap()).unwrap().ttl_ns, 1_800_000_000_000);
+        assert_eq!(
+            db.get(NodeId::new(1).unwrap()).unwrap().ttl_ns,
+            900_000_000_000
+        );
+        assert_eq!(
+            db.get(NodeId::new(2).unwrap()).unwrap().ttl_ns,
+            900_000_000_000
+        );
+        assert_eq!(
+            db.get(NodeId::new(3).unwrap()).unwrap().ttl_ns,
+            1_800_000_000_000
+        );
 
         // At t0 + 500 s: all 3 still live (origin 2 was not shortened to 90 s!).
         db.expire(t0 + 500_000_000_000);
@@ -1971,7 +2057,11 @@ mod tests {
         assert_eq!(seq, 11);
 
         let repairs = responder.diff_csnp_missing_for_peer(&req_csnp);
-        assert_eq!(repairs, vec![vec![2u8]], "must repair ONLY origin 2, not origin 4");
+        assert_eq!(
+            repairs,
+            vec![vec![2u8]],
+            "must repair ONLY origin 2, not origin 4"
+        );
 
         // Also test stale version repair: requester holds n4@(10, 2) while responder has (10, 5).
         let stale_n4 = StructureLsaPacket {
@@ -1988,7 +2078,10 @@ mod tests {
         let req_n4 = requester.build_targeted_csnp_packet(n1, n2, 99, &mut seq, n4);
         assert_eq!(req_n4.entries.len(), 1);
         assert_eq!(req_n4.entries[0].seq, 2);
-        assert_eq!(responder.diff_csnp_missing_for_peer(&req_n4), vec![vec![4u8]]);
+        assert_eq!(
+            responder.diff_csnp_missing_for_peer(&req_n4),
+            vec![vec![4u8]]
+        );
     }
 
     /// W5 #2: `poll_retransmits` enforces max 16 frames per peer per call (oldest deadline first)
@@ -2017,21 +2110,41 @@ mod tests {
         // At t = 10 s, all 60 entries are due. First call returns 16 oldest for p2 + 16 oldest for p3.
         let t_poll = 10_000_000_000i64;
         let batch1 = db.poll_retransmits(t_poll, |_| 10.0);
-        let b1_p2: Vec<u8> = batch1.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
-        let b1_p3: Vec<u8> = batch1.iter().filter(|(p, _)| *p == p3).map(|(_, w)| w[0]).collect();
+        let b1_p2: Vec<u8> = batch1
+            .iter()
+            .filter(|(p, _)| *p == p2)
+            .map(|(_, w)| w[0])
+            .collect();
+        let b1_p3: Vec<u8> = batch1
+            .iter()
+            .filter(|(p, _)| *p == p3)
+            .map(|(_, w)| w[0])
+            .collect();
         assert_eq!(b1_p2, (1u8..=16).collect::<Vec<_>>());
         assert_eq!(b1_p3, (1u8..=16).collect::<Vec<_>>());
 
         // Second call at same timestamp returns the next 16 oldest for p2 (17..=32) and remaining 4 for p3 (17..=20).
         let batch2 = db.poll_retransmits(t_poll, |_| 10.0);
-        let b2_p2: Vec<u8> = batch2.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
-        let b2_p3: Vec<u8> = batch2.iter().filter(|(p, _)| *p == p3).map(|(_, w)| w[0]).collect();
+        let b2_p2: Vec<u8> = batch2
+            .iter()
+            .filter(|(p, _)| *p == p2)
+            .map(|(_, w)| w[0])
+            .collect();
+        let b2_p3: Vec<u8> = batch2
+            .iter()
+            .filter(|(p, _)| *p == p3)
+            .map(|(_, w)| w[0])
+            .collect();
         assert_eq!(b2_p2, (17u8..=32).collect::<Vec<_>>());
         assert_eq!(b2_p3, (17u8..=20).collect::<Vec<_>>());
 
         // Third call returns remaining 8 for p2 (33..=40) and 0 for p3.
         let batch3 = db.poll_retransmits(t_poll, |_| 10.0);
-        let b3_p2: Vec<u8> = batch3.iter().filter(|(p, _)| *p == p2).map(|(_, w)| w[0]).collect();
+        let b3_p2: Vec<u8> = batch3
+            .iter()
+            .filter(|(p, _)| *p == p2)
+            .map(|(_, w)| w[0])
+            .collect();
         assert_eq!(b3_p2, (33u8..=40).collect::<Vec<_>>());
         assert_eq!(batch3.iter().filter(|(p, _)| *p == p3).count(), 0);
 
@@ -2048,11 +2161,37 @@ mod tests {
             acked_seq: 7,
         };
         assert!(!db_ack.on_ack(&dup_ack)); // no pending entry yet, still records acked_hw!
-        db_ack.track_pending_ack(p2, orig_x, 10, 7, std::sync::Arc::from([0xAA].as_slice()), 10.0, t_poll);
-        db_ack.track_pending_ack(p2, orig_x, 10, 6, std::sync::Arc::from([0xAB].as_slice()), 10.0, t_poll);
-        assert!(db_ack.poll_retransmits(t_poll + 1_000_000_000, |_| 10.0).is_empty());
+        db_ack.track_pending_ack(
+            p2,
+            orig_x,
+            10,
+            7,
+            std::sync::Arc::from([0xAA].as_slice()),
+            10.0,
+            t_poll,
+        );
+        db_ack.track_pending_ack(
+            p2,
+            orig_x,
+            10,
+            6,
+            std::sync::Arc::from([0xAB].as_slice()),
+            10.0,
+            t_poll,
+        );
+        assert!(db_ack
+            .poll_retransmits(t_poll + 1_000_000_000, |_| 10.0)
+            .is_empty());
         // Strictly newer version (10, 8) IS tracked and returned when due.
-        db_ack.track_pending_ack(p2, orig_x, 10, 8, std::sync::Arc::from([0xAC].as_slice()), 10.0, t_poll);
+        db_ack.track_pending_ack(
+            p2,
+            orig_x,
+            10,
+            8,
+            std::sync::Arc::from([0xAC].as_slice()),
+            10.0,
+            t_poll,
+        );
         let batch4 = db_ack.poll_retransmits(t_poll + 5_000_000_000, |_| 10.0);
         assert_eq!(batch4.len(), 1);
         assert_eq!(batch4[0].0, p2);
@@ -2196,10 +2335,7 @@ mod tests {
         let too_many_active: String = std::iter::once("veer-ua-v1 9\n".to_string())
             .chain((1..=65u16).map(|p| format!("a {p} {}\n", 0xE000 + p)))
             .collect();
-        let too_many_records = format!(
-            "veer-ua-v1 9\n{}",
-            "h 57345 1 1\n".repeat(4097)
-        );
+        let too_many_records = format!("veer-ua-v1 9\n{}", "h 57345 1 1\n".repeat(4097));
         for bad in [
             "",
             "garbage",

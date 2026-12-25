@@ -223,10 +223,7 @@ impl RelayView {
     ) -> bool {
         let lsa_gen = lsa_db.gen();
         let local_hash = hash_local_entries(last_sent_entries);
-        if self.initialized
-            && self.last_lsa_gen == lsa_gen
-            && self.last_local_hash == local_hash
-        {
+        if self.initialized && self.last_lsa_gen == lsa_gen && self.last_local_hash == local_hash {
             return false;
         }
         self.rebuild(me, last_sent_entries, lsa_db);
@@ -400,7 +397,10 @@ impl RelayView {
         }
 
         // 2) Update `origin`'s own `IFACE_DOWN` reverse overrides (`origin -> peer`).
-        let prev_down = self.iface_down_by_origin.remove(&origin).unwrap_or_default();
+        let prev_down = self
+            .iface_down_by_origin
+            .remove(&origin)
+            .unwrap_or_default();
         for old_p in &prev_down {
             if !new_down.contains(old_p) {
                 // Restore `(origin -> old_p)` from `old_p`'s own LSA / `last_sent_entries`.
@@ -580,8 +580,16 @@ pub(crate) fn select_relay_peers_memo(
             .into()
     };
     if matches!(class, RelayClass::Urgent | RelayClass::NatSignal) {
-        let computed =
-            select_relay_peers(policy, view, me, origin, from_peer, origin_epoch, class, adjs);
+        let computed = select_relay_peers(
+            policy,
+            view,
+            me,
+            origin,
+            from_peer,
+            origin_epoch,
+            class,
+            adjs,
+        );
         return (pack(computed), None);
     }
     let key: RelayMemoKey = (origin, from_peer, origin_epoch, class as u8);
@@ -589,7 +597,14 @@ pub(crate) fn select_relay_peers_memo(
         return (hit, Some(true));
     }
     let computed = pack(select_relay_peers(
-        policy, view, me, origin, from_peer, origin_epoch, class, adjs,
+        policy,
+        view,
+        me,
+        origin,
+        from_peer,
+        origin_epoch,
+        class,
+        adjs,
     ));
     view.memo.insert(key, Arc::clone(&computed));
     (computed, Some(false))
@@ -908,14 +923,30 @@ mod tests {
             let rho = 2usize;
 
             let blind_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-                .map(|u| (u, RelayPolicy { mode: RelayMode::Blind, rho: 2 }))
+                .map(|u| {
+                    (
+                        u,
+                        RelayPolicy {
+                            mode: RelayMode::Blind,
+                            rho: 2,
+                        },
+                    )
+                })
                 .collect();
             let (blind_copies, blind_rx) = simulate_flood(n, 1, 4, 42, &edges, &down, &blind_pols);
             assert_eq!(blind_copies, d * d);
             assert_eq!(blind_rx.len(), n as usize);
 
             let demand_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-                .map(|u| (u, RelayPolicy { mode: RelayMode::Demand, rho: 2 }))
+                .map(|u| {
+                    (
+                        u,
+                        RelayPolicy {
+                            mode: RelayMode::Demand,
+                            rho: 2,
+                        },
+                    )
+                })
                 .collect();
             let (demand_copies, demand_rx) =
                 simulate_flood(n, 1, 4, 42, &edges, &down, &demand_pols);
@@ -964,10 +995,26 @@ mod tests {
             }
 
             let blind_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-                .map(|u| (u, RelayPolicy { mode: RelayMode::Blind, rho: 2 }))
+                .map(|u| {
+                    (
+                        u,
+                        RelayPolicy {
+                            mode: RelayMode::Blind,
+                            rho: 2,
+                        },
+                    )
+                })
                 .collect();
             let demand_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-                .map(|u| (u, RelayPolicy { mode: RelayMode::Demand, rho: 2 }))
+                .map(|u| {
+                    (
+                        u,
+                        RelayPolicy {
+                            mode: RelayMode::Demand,
+                            rho: 2,
+                        },
+                    )
+                })
                 .collect();
 
             let (bc, b_rx) = simulate_flood(n, 1, init_ttl, epoch, &edges, &down, &blind_pols);
@@ -994,7 +1041,15 @@ mod tests {
         down.insert((1, 5)); // asymmetric failure O->5
 
         let demand_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-            .map(|u| (u, RelayPolicy { mode: RelayMode::Demand, rho: 2 }))
+            .map(|u| {
+                (
+                    u,
+                    RelayPolicy {
+                        mode: RelayMode::Demand,
+                        rho: 2,
+                    },
+                )
+            })
             .collect();
         let mixed_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
             .map(|u| {
@@ -1007,7 +1062,15 @@ mod tests {
             })
             .collect();
         let blind_pols: BTreeMap<u16, RelayPolicy> = (1..=n)
-            .map(|u| (u, RelayPolicy { mode: RelayMode::Blind, rho: 2 }))
+            .map(|u| {
+                (
+                    u,
+                    RelayPolicy {
+                        mode: RelayMode::Blind,
+                        rho: 2,
+                    },
+                )
+            })
             .collect();
 
         let (dc, d_rx) = simulate_flood(n, 1, 4, 777, &edges, &down, &demand_pols);
@@ -1182,9 +1245,8 @@ mod tests {
         assert_eq!(view.health(n2, n3), EdgeHealth::Unhealthy);
 
         // Exceeding MAX_RELAY_VIEW_NODES (512) clears view so demand mode falls back to blind.
-        let synthetic_local: Vec<EdgeLsaEntry> = (2u16..=515u16)
-            .map(|id| mk_lsa_entry(id, 0, 0))
-            .collect();
+        let synthetic_local: Vec<EdgeLsaEntry> =
+            (2u16..=515u16).map(|id| mk_lsa_entry(id, 0, 0)).collect();
         view.rebuild(n1, &synthetic_local, &lsa_db);
         assert_eq!(view.health(n2, n3), EdgeHealth::Unknown);
     }
@@ -1312,10 +1374,24 @@ mod tests {
             let sample_orig = NodeId::new(2 + (step % (n_nodes as u64 - 1)) as u16).unwrap();
             let sample_from = NodeId::new(2 + ((step + 1) % (n_nodes as u64 - 1)) as u16).unwrap();
             let d_inc = select_relay_peers(
-                policy, &inc_view, me, sample_orig, sample_from, 100, RelayClass::Telemetry, &adjs,
+                policy,
+                &inc_view,
+                me,
+                sample_orig,
+                sample_from,
+                100,
+                RelayClass::Telemetry,
+                &adjs,
             );
             let d_ref = select_relay_peers(
-                policy, &ref_view, me, sample_orig, sample_from, 100, RelayClass::Telemetry, &adjs,
+                policy,
+                &ref_view,
+                me,
+                sample_orig,
+                sample_from,
+                100,
+                RelayClass::Telemetry,
+                &adjs,
             );
             assert_eq!(d_inc, d_ref, "step {step}: select_relay_peers diverged");
         }
@@ -1412,7 +1488,11 @@ mod tests {
 
             let orig = NodeId::new(2 + (next() as usize % (n_nodes - 1)) as u16).unwrap();
             let from = NodeId::new(2 + (next() as usize % (n_nodes - 1)) as u16).unwrap();
-            let ep = if in_lru_burst { 100 + (next() % 8) } else { 100 };
+            let ep = if in_lru_burst {
+                100 + (next() % 8)
+            } else {
+                100
+            };
             let class = match next() % 8 {
                 0 => RelayClass::Urgent,
                 1 => RelayClass::NatSignal,
@@ -1441,8 +1521,14 @@ mod tests {
             }
         }
         assert!(hits > 500, "expected substantial memo hits, got {hits}");
-        assert!(misses > 100, "expected misses across invalidations, got {misses}");
-        assert!(bypasses > 500, "expected Urgent/NatSignal bypasses, got {bypasses}");
+        assert!(
+            misses > 100,
+            "expected misses across invalidations, got {misses}"
+        );
+        assert!(
+            bypasses > 500,
+            "expected Urgent/NatSignal bypasses, got {bypasses}"
+        );
 
         // Gate W3 P2-14: Steady-state periodic EdgeLsa refreshes where health bits do NOT change
         // must keep `view.generation` unchanged so `apply_origin` right before relay lookup HITS!
@@ -1498,10 +1584,24 @@ mod tests {
                 assert!(lsa_db.accept(lsa, now_ns));
                 view.apply_origin(me, orig, &local_entries, &lsa_db);
                 let (res, hit_opt) = select_relay_peers_memo(
-                    policy, &mut view, me, orig, from, epochs[origin_id], RelayClass::Telemetry, &adjs,
+                    policy,
+                    &mut view,
+                    me,
+                    orig,
+                    from,
+                    epochs[origin_id],
+                    RelayClass::Telemetry,
+                    &adjs,
                 );
                 let expected = select_relay_peers(
-                    policy, &view, me, orig, from, epochs[origin_id], RelayClass::Telemetry, &adjs,
+                    policy,
+                    &view,
+                    me,
+                    orig,
+                    from,
+                    epochs[origin_id],
+                    RelayClass::Telemetry,
+                    &adjs,
                 );
                 let res_expanded: Vec<(usize, RelayDecision)> =
                     res.iter().map(|&(i, d)| (usize::from(i), d)).collect();
@@ -1515,7 +1615,13 @@ mod tests {
                 }
             }
         }
-        assert_eq!(steady_misses, 0, "steady refreshes must not invalidate memo");
-        assert!(steady_hits >= 250, "expected >= 250 steady hits, got {steady_hits}");
+        assert_eq!(
+            steady_misses, 0,
+            "steady refreshes must not invalidate memo"
+        );
+        assert!(
+            steady_hits >= 250,
+            "expected >= 250 steady hits, got {steady_hits}"
+        );
     }
 }

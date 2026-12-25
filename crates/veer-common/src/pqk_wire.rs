@@ -243,7 +243,9 @@ impl PqkRespBody {
         let x25519_e: [u8; 32] = data[12..44].try_into().unwrap();
         let mut ct = Box::new([0u8; MLKEM768_CT_LEN]);
         ct.copy_from_slice(&data[44..44 + MLKEM768_CT_LEN]);
-        let h_m1: [u8; 32] = data[44 + MLKEM768_CT_LEN..PQK_M2_BODY_LEN].try_into().unwrap();
+        let h_m1: [u8; 32] = data[44 + MLKEM768_CT_LEN..PQK_M2_BODY_LEN]
+            .try_into()
+            .unwrap();
         Ok(Self {
             rot_seq,
             boot_epoch,
@@ -765,6 +767,9 @@ mod tests {
         let th2 = pqk_transcript_hash(b"m1", b"m2", &pk_a, &pk_b_alt, n1, n2);
         let th3 = pqk_transcript_hash(b"m1", b"m2", &pk_b, &pk_a, n1, n2);
         assert_ne!(th1, th2, "transcript must bind wg_pk_max");
-        assert_ne!(th1, th3, "transcript must bind ordered (wg_pk_min, wg_pk_max)");
+        assert_ne!(
+            th1, th3,
+            "transcript must bind ordered (wg_pk_min, wg_pk_max)"
+        );
     }
 }

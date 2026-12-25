@@ -122,7 +122,10 @@ impl ResolvedFailure {
                 None => Self::None,
             },
             FailureTarget::Link { u, v } => {
-                match (table.node_idx.get(&u).copied(), table.node_idx.get(&v).copied()) {
+                match (
+                    table.node_idx.get(&u).copied(),
+                    table.node_idx.get(&v).copied(),
+                ) {
                     (Some(ui), Some(vi)) => Self::Link {
                         u: ui,
                         v: vi,
@@ -149,7 +152,9 @@ impl ResolvedFailure {
                 }
                 let d_sf = table.dist_idx(src_idx, f_idx);
                 let d_fd = table.dist_idx(f_idx, dst_idx);
-                !(d_sf.is_finite() && d_fd.is_finite() && (d_sf + d_fd - d_sd).abs() <= FLEX_EPS_TIE)
+                !(d_sf.is_finite()
+                    && d_fd.is_finite()
+                    && (d_sf + d_fd - d_sd).abs() <= FLEX_EPS_TIE)
             }
             Self::Link { u, v, w_uv, w_vu } => {
                 if let Some(w) = w_uv {
@@ -255,7 +260,10 @@ impl FailureSpt {
         let mut parent = vec![usize::MAX; n];
         let mut heap = BinaryHeap::with_capacity(n);
         d_red[src_idx] = 0.0;
-        heap.push(HeapItem { cost: 0.0, node: src_idx });
+        heap.push(HeapItem {
+            cost: 0.0,
+            node: src_idx,
+        });
         while let Some(HeapItem { cost, node: u }) = heap.pop() {
             if cost > d_red[u] + 1e-12 {
                 continue;
@@ -276,7 +284,11 @@ impl FailureSpt {
                 }
             }
         }
-        Self { src_idx, d_red, parent }
+        Self {
+            src_idx,
+            d_red,
+            parent,
+        }
     }
 
     fn extract_path(&self, table: &FlexAlgoTable, dst_idx: usize) -> Option<(Vec<usize>, f64)> {
@@ -301,8 +313,7 @@ impl FailureSpt {
             return None;
         }
         path.reverse();
-        let cost =
-            self.d_red[dst_idx] - table.potentials[self.src_idx] + table.potentials[dst_idx];
+        let cost = self.d_red[dst_idx] - table.potentials[self.src_idx] + table.potentials[dst_idx];
         Some((path, cost))
     }
 }
@@ -319,7 +330,10 @@ fn post_convergence_path(
     let mut parent = vec![usize::MAX; n];
     let mut heap = BinaryHeap::new();
     d_red[src_idx] = 0.0;
-    heap.push(HeapItem { cost: 0.0, node: src_idx });
+    heap.push(HeapItem {
+        cost: 0.0,
+        node: src_idx,
+    });
     while let Some(HeapItem { cost, node: u }) = heap.pop() {
         if cost > d_red[u] + 1e-12 {
             continue;
@@ -490,7 +504,10 @@ pub fn compute_tilfa_repair(
     primary_nh: NodeId,
     dst: NodeId,
 ) -> TiLfaRepair {
-    let link_fail = FailureTarget::Link { u: plr, v: primary_nh };
+    let link_fail = FailureTarget::Link {
+        u: plr,
+        v: primary_nh,
+    };
     let node_fail = FailureTarget::Node {
         failed: primary_nh,
         plr,
@@ -505,10 +522,18 @@ pub fn compute_tilfa_repair(
         if let Some(p) = post_convergence_path(table, plr_i, dst_i, node_fail) {
             (node_fail, "node", Some(p))
         } else {
-            (link_fail, "link-fallback", post_convergence_path(table, plr_i, dst_i, link_fail))
+            (
+                link_fail,
+                "link-fallback",
+                post_convergence_path(table, plr_i, dst_i, link_fail),
+            )
         }
     } else {
-        (link_fail, "link", post_convergence_path(table, plr_i, dst_i, link_fail))
+        (
+            link_fail,
+            "link",
+            post_convergence_path(table, plr_i, dst_i, link_fail),
+        )
     };
 
     finalize_repair(table, plr, dst, failure, mode, path_opt)
@@ -542,7 +567,9 @@ pub fn compute_tilfa_repairs_for_plr(
 
     let mut out = Vec::with_capacity(table.participants.len().saturating_sub(1));
     for (primary_nh, dsts) in by_primary {
-        out.extend(compute_tilfa_repairs_for_single_primary_nh(table, plr, plr_i, primary_nh, &dsts));
+        out.extend(compute_tilfa_repairs_for_single_primary_nh(
+            table, plr, plr_i, primary_nh, &dsts,
+        ));
     }
     out
 }
@@ -575,7 +602,8 @@ pub fn compute_tilfa_repairs_for_plr_per_failure(
     let mut groups = Vec::with_capacity(by_primary.len());
     for (primary_nh, dsts) in by_primary {
         let t0 = std::time::Instant::now();
-        let reps = compute_tilfa_repairs_for_single_primary_nh(table, plr, plr_i, primary_nh, &dsts);
+        let reps =
+            compute_tilfa_repairs_for_single_primary_nh(table, plr, plr_i, primary_nh, &dsts);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         groups.push((primary_nh, reps, ms));
     }
@@ -607,7 +635,8 @@ fn compute_tilfa_repairs_for_single_primary_nh(
             if let Some(p) = node_spt.as_ref().and_then(|s| s.extract_path(table, dst_i)) {
                 (node_fail, "node", Some(p))
             } else {
-                let ls = link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
+                let ls =
+                    link_spt.get_or_insert_with(|| FailureSpt::compute(table, plr_i, link_fail));
                 (link_fail, "link-fallback", ls.extract_path(table, dst_i))
             }
         } else {
@@ -712,9 +741,18 @@ mod tests {
                     .expect("batched result must contain every reachable dst");
                 assert_eq!(old.segments, new.segments, "seed {seed} dst {dst} segments");
                 assert_eq!(old.status, new.status, "seed {seed} dst {dst} status");
-                assert_eq!(old.first_hop, new.first_hop, "seed {seed} dst {dst} first_hop");
-                assert_eq!(old.post_conv_path, new.post_conv_path, "seed {seed} dst {dst} path");
-                assert_eq!(old.protection_mode, new.protection_mode, "seed {seed} dst {dst} mode");
+                assert_eq!(
+                    old.first_hop, new.first_hop,
+                    "seed {seed} dst {dst} first_hop"
+                );
+                assert_eq!(
+                    old.post_conv_path, new.post_conv_path,
+                    "seed {seed} dst {dst} path"
+                );
+                assert_eq!(
+                    old.protection_mode, new.protection_mode,
+                    "seed {seed} dst {dst} mode"
+                );
                 checked_repairs += 1;
 
                 // Cross-check O(1) avoids_failure_all_ecmp vs full edge scan on first 500 seeds.
@@ -730,6 +768,9 @@ mod tests {
                 }
             }
         }
-        assert!(checked_repairs > 40_000, "checked {checked_repairs} repairs across 10k seeds");
+        assert!(
+            checked_repairs > 40_000,
+            "checked {checked_repairs} repairs across 10k seeds"
+        );
     }
 }

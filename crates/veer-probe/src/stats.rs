@@ -178,10 +178,9 @@ impl BaselineWindow {
         if self.buckets.len() >= 4 {
             if let Some(est) = self.estimate_at_cached(now_ns) {
                 let above_fit = raw_offset_ns.saturating_sub(est) > BASELINE_EXCURSION_NS;
-                let jumped_from_prev = self
-                    .buckets
-                    .back()
-                    .is_some_and(|prev| raw_offset_ns.saturating_sub(prev.min_val_ns) > BASELINE_EXCURSION_NS);
+                let jumped_from_prev = self.buckets.back().is_some_and(|prev| {
+                    raw_offset_ns.saturating_sub(prev.min_val_ns) > BASELINE_EXCURSION_NS
+                });
                 if above_fit && (self.in_excursion || jumped_from_prev) {
                     let since = *self.excursion_since_ns.get_or_insert(now_ns);
                     let horizon_ns = BASELINE_BUCKETS as i64 * BASELINE_BUCKET_NS;
@@ -235,11 +234,18 @@ impl BaselineWindow {
                 resids.reserve_exact(n);
             }
             for b in &self.buckets {
-                resids.push(((b.sample_ns - t0) as f64 / 1e9, (b.min_val_ns - v0) as f64, 0.0));
+                resids.push((
+                    (b.sample_ns - t0) as f64 / 1e9,
+                    (b.min_val_ns - v0) as f64,
+                    0.0,
+                ));
             }
             let mean_x = resids.iter().map(|(x, _, _)| *x).sum::<f64>() / n as f64;
             let mean_y = resids.iter().map(|(_, y, _)| *y).sum::<f64>() / n as f64;
-            let var_x = resids.iter().map(|(x, _, _)| (x - mean_x).powi(2)).sum::<f64>();
+            let var_x = resids
+                .iter()
+                .map(|(x, _, _)| (x - mean_x).powi(2))
+                .sum::<f64>();
             let slope = if var_x > 1e-6 {
                 let cov = resids
                     .iter()
@@ -421,8 +427,8 @@ impl<const WORDS: usize> BitRing<WORDS> {
 #[derive(Debug, Clone)]
 struct LossWindow {
     last_seq: Option<u64>,
-    short_ring: BitRing<2>,  // 100 slots = 16 B
-    long_ring: BitRing<16>,  // 1000 slots = 128 B
+    short_ring: BitRing<2>, // 100 slots = 16 B
+    long_ring: BitRing<16>, // 1000 slots = 128 B
 }
 
 impl Default for LossWindow {
@@ -517,7 +523,11 @@ impl TxHistory {
             return None;
         }
         let (s, ts) = self.slots[(seq as usize) & 127];
-        if s == seq { Some(ts) } else { None }
+        if s == seq {
+            Some(ts)
+        } else {
+            None
+        }
     }
 }
 
@@ -816,7 +826,9 @@ impl IncomingEdgeStats {
             return 0;
         };
         let base = self.baseline.estimate_at_cached(now_ns).unwrap_or(raw);
-        (raw as i128 - base as i128).unsigned_abs().min(i64::MAX as u128) as i64
+        (raw as i128 - base as i128)
+            .unsigned_abs()
+            .min(i64::MAX as u128) as i64
     }
 
     /// H19: Min-EWMA divergence (`ewma_fast - ewma_slow`) in nanoseconds.
@@ -1319,7 +1331,7 @@ mod tests {
     fn independent_4ts_rtt_computed_locally() {
         let mut st = IncomingEdgeStats::new(1.0, 100);
         st.record_tx(7, 1_000_000_000); // sent at t=1000ms
-        // Arrived back at t=1105ms with remote dwell 5ms => RTT = 100ms
+                                        // Arrived back at t=1105ms with remote dwell 5ms => RTT = 100ms
         assert!(st.record_probe(1, 1, 0, 1_105_000_000, 55, 55, 7, 5_000_000));
         st.tick_1s(1_105_000_000);
         let sn = st.snapshot(1_105_000_000).unwrap();
@@ -1375,7 +1387,9 @@ mod tests {
             // Mid-bucket update that does NOT lower min must preserve exact fit without recompute.
             bw.record(t + 10_000_000_000, sample + 5_000_000);
             let cached = bw.estimate_at_cached(t + 15_000_000_000);
-            let full = bw.recompute_fit().map(|f| BaselineWindow::eval_fit(f, t + 15_000_000_000));
+            let full = bw
+                .recompute_fit()
+                .map(|f| BaselineWindow::eval_fit(f, t + 15_000_000_000));
             if min >= 3 {
                 assert_eq!(cached, full);
             }
@@ -1423,13 +1437,19 @@ mod tests {
             if min == 30 + 720 {
                 // At +12 h, excursion gate keeps baseline near original +5 ms.
                 let est = bw.estimate_at(t_ns).unwrap();
-                assert!((est - base_ms).abs() < 1_000_000, "expected ~5 ms at +12h, got {est}");
+                assert!(
+                    (est - base_ms).abs() < 1_000_000,
+                    "expected ~5 ms at +12h, got {est}"
+                );
             }
         }
         // Past 24 h horizon (+25 h), baseline must have re-anchored to +15 ms.
         let t_end = (30 + 1500) * 60_000_000_000;
         let est_end = bw.estimate_at(t_end).unwrap();
-        assert!((est_end - step_ms).abs() < 1_000_000, "expected ~15 ms at +25h, got {est_end}");
+        assert!(
+            (est_end - step_ms).abs() < 1_000_000,
+            "expected ~15 ms at +25h, got {est_end}"
+        );
     }
 
     #[test]
@@ -1463,7 +1483,10 @@ mod tests {
             }
             st.tick_1s(t_ns);
         }
-        assert!(!st.link_down, "expected recovery after 3 healthy 5 s probes");
+        assert!(
+            !st.link_down,
+            "expected recovery after 3 healthy 5 s probes"
+        );
     }
 
     #[test]
@@ -1605,8 +1628,16 @@ mod tests {
                 let exp = ref_recompute_fit(&bw).unwrap();
                 assert_eq!(got.0, exp.0);
                 assert_eq!(got.1, exp.1);
-                assert_eq!(got.2.to_bits(), exp.2.to_bits(), "slope mismatch at min={min}");
-                assert_eq!(got.3.to_bits(), exp.3.to_bits(), "intercept mismatch at min={min}");
+                assert_eq!(
+                    got.2.to_bits(),
+                    exp.2.to_bits(),
+                    "slope mismatch at min={min}"
+                );
+                assert_eq!(
+                    got.3.to_bits(),
+                    exp.3.to_bits(),
+                    "intercept mismatch at min={min}"
+                );
             }
         }
     }
@@ -1670,8 +1701,14 @@ mod tests {
         }
         assert!(!st.link_down);
         st.reset_ewma_for_recovery();
-        let sn = st.snapshot(2_860 * MS).expect("the edge must not vanish until the next 1 s tick");
-        assert_eq!(sn.raw_offset_ns, 50 * MS, "minimum after the outage, not the old 30 ms");
+        let sn = st
+            .snapshot(2_860 * MS)
+            .expect("the edge must not vanish until the next 1 s tick");
+        assert_eq!(
+            sn.raw_offset_ns,
+            50 * MS,
+            "minimum after the outage, not the old 30 ms"
+        );
         st.tick_1s(3_000 * MS);
         assert_eq!(st.snapshot(3_000 * MS).unwrap().raw_offset_ns, 50 * MS);
     }
@@ -1691,7 +1728,11 @@ mod tests {
                 st.check_silent_timeout(tx, 350 * MS);
                 if !(first_lost..first_back).contains(&q) {
                     // The first 3 probes after the outage still sat in the queue.
-                    let owd = if (first_back..first_back + 3).contains(&q) { 330 } else { 30 };
+                    let owd = if (first_back..first_back + 3).contains(&q) {
+                        330
+                    } else {
+                        30
+                    };
                     let was_down = st.link_down;
                     st.record_probe(1, q, tx, tx + owd * MS, 1, 0, 0, 0);
                     if was_down && !st.link_down {
@@ -1712,8 +1753,14 @@ mod tests {
             }
             assert_eq!(recovered, first_back + 2, "phase {phase}/{lost}");
             let took = settled.expect("back at 30 ms") - recovered;
-            assert!(took <= 20, "phase {phase}/{lost}: {took} probes until back at 30 ms");
-            assert!(st.divergence_ns().abs() < MS as f64, "phase {phase}/{lost}: slow filter still off");
+            assert!(
+                took <= 20,
+                "phase {phase}/{lost}: {took} probes until back at 30 ms"
+            );
+            assert!(
+                st.divergence_ns().abs() < MS as f64,
+                "phase {phase}/{lost}: slow filter still off"
+            );
         }
     }
 
@@ -1723,9 +1770,21 @@ mod tests {
         let mut t = IfaceRateTracker::default();
         assert_eq!(t.update(0, 1_000 * MS), 0.0);
         assert_eq!(t.update(1_000_000, 2_000 * MS), 8.0);
-        assert_eq!(t.update(1_900_000, 2_070 * MS), 8.0, "kept, not 100 Mbps over 70 ms");
-        assert_eq!(t.update(3_000_000, 3_000 * MS), 16.0, "the skipped sample is not lost");
-        assert_eq!(t.update(10, 3_010 * MS), 16.0, "a recreated interface restarts the window");
+        assert_eq!(
+            t.update(1_900_000, 2_070 * MS),
+            8.0,
+            "kept, not 100 Mbps over 70 ms"
+        );
+        assert_eq!(
+            t.update(3_000_000, 3_000 * MS),
+            16.0,
+            "the skipped sample is not lost"
+        );
+        assert_eq!(
+            t.update(10, 3_010 * MS),
+            16.0,
+            "a recreated interface restarts the window"
+        );
         assert_eq!(t.update(125_010, 4_010 * MS), 1.0);
     }
 
@@ -1743,26 +1802,50 @@ mod tests {
         assert!(!st.has_fresh_loss(at(50)), "never heard");
         feed(&mut st, &(1..=100).collect::<Vec<_>>());
         assert!(!st.has_fresh_loss(at(100) + 100 * MS));
-        assert!(st.has_fresh_loss(at(100) + 150 * MS), "next probe is overdue");
+        assert!(
+            st.has_fresh_loss(at(100) + 150 * MS),
+            "next probe is overdue"
+        );
         feed(&mut st, &[102]);
         assert!(st.has_fresh_loss(at(102)));
-        assert!(st.loss_short() < 0.05, "the 100-probe average has not caught up");
+        assert!(
+            st.loss_short() < 0.05,
+            "the 100-probe average has not caught up"
+        );
         feed(&mut st, &(103..=112).collect::<Vec<_>>());
         assert!(!st.has_fresh_loss(at(112)), "ages out after 10 probes");
         assert!(st.check_silent_timeout(at(112) + 400 * MS, 350 * MS));
-        assert!(!st.has_fresh_loss(at(112) + 400 * MS), "a silent peer is down, not lossy");
+        assert!(
+            !st.has_fresh_loss(at(112) + 400 * MS),
+            "a silent peer is down, not lossy"
+        );
 
         let mut young = IncomingEdgeStats::new(0.3, 100);
-        feed(&mut young, &(1..=20).filter(|q| q % 4 != 0).collect::<Vec<_>>());
-        assert!(!young.has_fresh_loss(at(19)), "no history to compare with yet");
+        feed(
+            &mut young,
+            &(1..=20).filter(|q| q % 4 != 0).collect::<Vec<_>>(),
+        );
+        assert!(
+            !young.has_fresh_loss(at(19)),
+            "no history to compare with yet"
+        );
 
         let mut steady = IncomingEdgeStats::new(0.3, 100);
-        feed(&mut steady, &(1..=200).filter(|q| q % 20 != 0).collect::<Vec<_>>());
+        feed(
+            &mut steady,
+            &(1..=200).filter(|q| q % 20 != 0).collect::<Vec<_>>(),
+        );
         feed(&mut steady, &[201]);
-        assert!(!steady.has_fresh_loss(at(201)), "steady 5% loss is not an onset");
+        assert!(
+            !steady.has_fresh_loss(at(201)),
+            "steady 5% loss is not an onset"
+        );
 
         let mut slow = IncomingEdgeStats::new(0.3, 1000);
         feed(&mut slow, &[1, 2, 5]);
-        assert!(!slow.has_fresh_loss(at(5)), "too slow to describe the present");
+        assert!(
+            !slow.has_fresh_loss(at(5)),
+            "too slow to describe the present"
+        );
     }
 }

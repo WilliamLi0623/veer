@@ -74,14 +74,8 @@ fn encode_protected_repair(
     } else {
         None
     };
-    encode_tilfa_repair_carrier_with_ua(
-        &fa.ula_prefix,
-        &hops,
-        dst,
-        Some(service_func),
-        encode_ua,
-    )
-    .map(|carrier| (steer_nh, Some(carrier)))
+    encode_tilfa_repair_carrier_with_ua(&fa.ula_prefix, &hops, dst, Some(service_func), encode_ua)
+        .map(|carrier| (steer_nh, Some(carrier)))
 }
 
 /// The node sets [`flex_link_view`] chooses from. They share one type, so they are named.
@@ -103,7 +97,10 @@ pub(crate) fn flex_link_view<'a>(
     me: NodeId,
     sets: FlexLinkSets<'a>,
     observations: &'a BTreeMap<EdgeKey, DirectedObservation>,
-) -> (Cow<'a, BTreeSet<NodeId>>, Cow<'a, BTreeMap<EdgeKey, DirectedObservation>>) {
+) -> (
+    Cow<'a, BTreeSet<NodeId>>,
+    Cow<'a, BTreeMap<EdgeKey, DirectedObservation>>,
+) {
     let mut down = Cow::Borrowed(sets.all_down);
     let mut obs = Cow::Borrowed(observations);
     for &peer in sets.silent_down.difference(sets.advertised_silent) {
@@ -333,9 +330,14 @@ impl FlexAlgoRuntime {
             priority: pkt.priority,
             fad_digest: pkt.fad_digest,
         };
-        let outcome = self
-            .adverts
-            .accept_detailed(pkt.origin, pkt.algo, pkt.boot_epoch, pkt.seq, adv, now_ns);
+        let outcome = self.adverts.accept_detailed(
+            pkt.origin,
+            pkt.algo,
+            pkt.boot_epoch,
+            pkt.seq,
+            adv,
+            now_ns,
+        );
         // A new origin or boot epoch holds none of our Flex state, neighbor or not.
         if outcome.is_accepted() {
             self.request_reorigination(pkt.origin, pkt.boot_epoch);
@@ -502,7 +504,12 @@ impl FlexAlgoRuntime {
                 attr_gen16: self.attr_gen16,
                 affinity_bits: adj.affinity_bits,
                 quantized_delay_us: q_us,
-                srlg_ids: adj.srlg_ids.iter().copied().take(veer_common::MAX_SRLG_PER_EDGE).collect(),
+                srlg_ids: adj
+                    .srlg_ids
+                    .iter()
+                    .copied()
+                    .take(veer_common::MAX_SRLG_PER_EDGE)
+                    .collect(),
             });
         }
         let refresh_due = self
@@ -553,7 +560,9 @@ impl FlexAlgoRuntime {
             .filter(|&(&(origin, algo), adv)| algo == fa.algo && origin != me && adv.participating)
             .map(|(_, adv)| adv)
             .max_by_key(|adv| (adv.priority, adv.origin))
-            .is_some_and(|w| (w.priority, w.origin) > (fa.priority, me) && w.fad_digest != fa.digest())
+            .is_some_and(|w| {
+                (w.priority, w.origin) > (fa.priority, me) && w.fad_digest != fa.digest()
+            })
     }
 
     /// Per-algo next hops that may keep a pre-restart route. An algo this node is known to have
@@ -567,7 +576,12 @@ impl FlexAlgoRuntime {
         cfg.flex_algos
             .iter()
             .filter(|fa| !self.lost_election(cfg.probe.node_id, fa))
-            .map(|fa| (fa.algo, FlexRetainHops::new(cfg, fa, known, &resolve_ifindex)))
+            .map(|fa| {
+                (
+                    fa.algo,
+                    FlexRetainHops::new(cfg, fa, known, &resolve_ifindex),
+                )
+            })
             .collect()
     }
 
@@ -620,14 +634,16 @@ impl FlexAlgoRuntime {
                     .map(|(&(_, pnh, dst), rep)| ((pnh, dst), rep.clone()))
                     .collect();
                 self.plr_hold_seq += 1;
-                self.plr_holds.entry((fa.algo, failed_nh)).or_insert(PlrHoldState {
-                    failed_nh,
-                    entered_mono_s: mono_s,
-                    hold_s: fa.plr_hold_s,
-                    seq: self.plr_hold_seq,
-                    frozen_table: Rc::clone(table),
-                    frozen_repairs,
-                });
+                self.plr_holds
+                    .entry((fa.algo, failed_nh))
+                    .or_insert(PlrHoldState {
+                        failed_nh,
+                        entered_mono_s: mono_s,
+                        hold_s: fa.plr_hold_s,
+                        seq: self.plr_hold_seq,
+                        frozen_table: Rc::clone(table),
+                        frozen_repairs,
+                    });
             }
         }
     }
@@ -694,18 +710,18 @@ impl FlexAlgoRuntime {
                 .map(|&ns| ns as f64 / 1_000_000.0)
                 .unwrap_or(0.0);
 
-            let edge_mtu = if obs.mtu_verified { obs.effective_mtu } else { 1280 };
+            let edge_mtu = if obs.mtu_verified {
+                obs.effective_mtu
+            } else {
+                1280
+            };
             let attr_meta = if ek.src == cfg.probe.node_id {
                 local_adjs.get(&ek.dst).map(|adj| EdgeFlexMeta {
                     owner: ek.src,
                     affinity_bits: adj.affinity_bits,
                     srlg_ids: adj.srlg_ids.clone(),
-                    quantized_delay_ms: self
-                        .quantizer
-                        .last_us
-                        .get(&ek.dst)
-                        .copied()
-                        .unwrap_or(0) as f64
+                    quantized_delay_ms: self.quantizer.last_us.get(&ek.dst).copied().unwrap_or(0)
+                        as f64
                         / 1000.0,
                     loss_ratio: obs.loss_long,
                     rtt_ms,
@@ -809,25 +825,50 @@ impl FlexAlgoRuntime {
         };
 
         let me = cfg.probe.node_id;
-        push(&mut h, &mut buf, &mut pos, &[
-            u8::from(cap_ready),
-            fa.algo,
-            fa.priority,
-            fa.route_proto,
-            fa.metric as u8,
-            u8::from(include_rtt_fallback),
-            u8::from(use_spt_dag),
-        ]);
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &[
+                u8::from(cap_ready),
+                fa.algo,
+                fa.priority,
+                fa.route_proto,
+                fa.metric as u8,
+                u8::from(include_rtt_fallback),
+                u8::from(use_spt_dag),
+            ],
+        );
         push(&mut h, &mut buf, &mut pos, &fa.digest());
         push(&mut h, &mut buf, &mut pos, &fa.table_id.to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &fa.cycle_epsilon_ms.to_bits().to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &(fa.usid_slot_budget as u64).to_le_bytes());
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &fa.cycle_epsilon_ms.to_bits().to_le_bytes(),
+        );
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &(fa.usid_slot_budget as u64).to_le_bytes(),
+        );
         push(&mut h, &mut buf, &mut pos, &fa.plr_hold_s.to_le_bytes());
         push(&mut h, &mut buf, &mut pos, fa.ula_prefix.as_bytes());
         push(&mut h, &mut buf, &mut pos, cfg.sr_dev.as_bytes());
         push(&mut h, &mut buf, &mut pos, &cfg.service_func.to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &fa.flex_vrf_table.unwrap_or(u32::MAX).to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &fa.min_link_mtu.unwrap_or(0).to_le_bytes());
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &fa.flex_vrf_table.unwrap_or(u32::MAX).to_le_bytes(),
+        );
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &fa.min_link_mtu.unwrap_or(0).to_le_bytes(),
+        );
         if let Some(ud) = ua_digest {
             push(&mut h, &mut buf, &mut pos, &[1u8]);
             push(&mut h, &mut buf, &mut pos, &ud);
@@ -837,15 +878,35 @@ impl FlexAlgoRuntime {
 
         // O(1) generation stamps for `adverts`, `edge_attrs`, and `LsaDb` origin
         // `attr_gen16`/caps/boot epoch.
-        push(&mut h, &mut buf, &mut pos, &self.adverts.gen().to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &self.edge_attrs.gen().to_le_bytes());
-        push(&mut h, &mut buf, &mut pos, &lsa_db.flex_meta_gen().to_le_bytes());
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &self.adverts.gen().to_le_bytes(),
+        );
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &self.edge_attrs.gen().to_le_bytes(),
+        );
+        push(
+            &mut h,
+            &mut buf,
+            &mut pos,
+            &lsa_db.flex_meta_gen().to_le_bytes(),
+        );
 
         // Active PLR hold keys for `fa.algo`.
         for (&(algo, failed_nh), hold) in &self.plr_holds {
             if algo == fa.algo {
                 push(&mut h, &mut buf, &mut pos, &failed_nh.get().to_le_bytes());
-                push(&mut h, &mut buf, &mut pos, &hold.entered_mono_s.to_le_bytes());
+                push(
+                    &mut h,
+                    &mut buf,
+                    &mut pos,
+                    &hold.entered_mono_s.to_le_bytes(),
+                );
             }
         }
         push(&mut h, &mut buf, &mut pos, &[0xfd]);
@@ -856,7 +917,12 @@ impl FlexAlgoRuntime {
                 .get(&adj.peer_id)
                 .copied()
                 .unwrap_or(TransportId::PRIMARY);
-            let q = self.quantizer.last_us.get(&adj.peer_id).copied().unwrap_or(0);
+            let q = self
+                .quantizer
+                .last_us
+                .get(&adj.peer_id)
+                .copied()
+                .unwrap_or(0);
             let mut rec = [0u8; 11];
             rec[0..2].copy_from_slice(&adj.peer_id.get().to_le_bytes());
             rec[2] = act_tid.get();
@@ -882,11 +948,20 @@ impl FlexAlgoRuntime {
             let packed = ((ek.src.get() as u32) | ((ek.dst.get() as u32) << 16)).to_le_bytes();
             push(&mut h, &mut buf, &mut pos, &packed);
             if hash_mtu {
-                let emtu = if obs.mtu_verified { obs.effective_mtu } else { 1280 };
+                let emtu = if obs.mtu_verified {
+                    obs.effective_mtu
+                } else {
+                    1280
+                };
                 push(&mut h, &mut buf, &mut pos, &emtu.to_le_bytes());
             }
             if hash_loss {
-                push(&mut h, &mut buf, &mut pos, &obs.loss_long.to_bits().to_le_bytes());
+                push(
+                    &mut h,
+                    &mut buf,
+                    &mut pos,
+                    &obs.loss_long.to_bits().to_le_bytes(),
+                );
             }
             if hash_unquant_rtt {
                 let rtt_ns = indep_rtts.get(&ek).copied().unwrap_or(0);
@@ -998,12 +1073,10 @@ impl FlexAlgoRuntime {
             let algo_ua_digest = algo_ua_table.map(|t| t.digest());
             // Wave 5 PR 11: Local-index uA algos strictly require CAP16_FAD_SEMANTICS_2 from all
             // participants (`use_spt_dag == true`) AND a live UaTable; fail closed otherwise.
-            let algo_cap_ready = cap_ready && (!needs_local_ua || (use_spt_dag && algo_ua_table.is_some()));
+            let algo_cap_ready =
+                cap_ready && (!needs_local_ua || (use_spt_dag && algo_ua_table.is_some()));
 
-            let prev_rtt_fb = self
-                .memo
-                .get(&fa.algo)
-                .is_some_and(|m| m.used_rtt_fallback);
+            let prev_rtt_fb = self.memo.get(&fa.algo).is_some_and(|m| m.used_rtt_fallback);
             let memo_key = self.compute_memo_key(
                 cfg,
                 lsa_db,
@@ -1032,8 +1105,14 @@ impl FlexAlgoRuntime {
             let table_opt = if needs_local_ua && (!use_spt_dag || algo_ua_table.is_none()) {
                 None
             } else {
-                let input =
-                    self.build_flex_graph_input(cfg, lsa_db, observations, indep_rtts, down_peers, fa);
+                let input = self.build_flex_graph_input(
+                    cfg,
+                    lsa_db,
+                    observations,
+                    indep_rtts,
+                    down_peers,
+                    fa,
+                );
                 compute_flex_algo_table_for_node_with_mode(fa, &input, Some(me), use_spt_dag)
             };
             let Some(table) = table_opt else {
@@ -1065,8 +1144,17 @@ impl FlexAlgoRuntime {
                 };
                 let final_key = if prev_rtt_fb {
                     self.compute_memo_key(
-                        cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                        algo_cap_ready, false, use_spt_dag, algo_ua_digest,
+                        cfg,
+                        lsa_db,
+                        observations,
+                        indep_rtts,
+                        down_peers,
+                        active_outbound,
+                        fa,
+                        algo_cap_ready,
+                        false,
+                        use_spt_dag,
+                        algo_ua_digest,
                     )
                 } else {
                     memo_key
@@ -1126,7 +1214,11 @@ impl FlexAlgoRuntime {
             let plan_opt = if algo_cap_ready {
                 let _ = idx;
                 let adj_map = adj_map_opt.get_or_insert_with(|| {
-                    cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect()
+                    cfg.probe
+                        .adjacencies
+                        .iter()
+                        .map(|a| (a.peer_id, a))
+                        .collect()
                 });
                 build_flex_plan(
                     cfg,
@@ -1147,8 +1239,17 @@ impl FlexAlgoRuntime {
             let used_rtt_fb = table.used_rtt_fallback;
             let final_key = if used_rtt_fb != prev_rtt_fb {
                 self.compute_memo_key(
-                    cfg, lsa_db, observations, indep_rtts, down_peers, active_outbound, fa,
-                    algo_cap_ready, used_rtt_fb, use_spt_dag, algo_ua_digest,
+                    cfg,
+                    lsa_db,
+                    observations,
+                    indep_rtts,
+                    down_peers,
+                    active_outbound,
+                    fa,
+                    algo_cap_ready,
+                    used_rtt_fb,
+                    use_spt_dag,
+                    algo_ua_digest,
                 )
             } else {
                 memo_key
@@ -1227,7 +1328,10 @@ fn carrier_start_clear_of_holds(
     held: &BTreeSet<NodeId>,
 ) -> bool {
     !held.contains(&node)
-        && !table.ecmp_next_hops(me, node).first().is_some_and(|h| held.contains(h))
+        && !table
+            .ecmp_next_hops(me, node)
+            .first()
+            .is_some_and(|h| held.contains(h))
 }
 
 /// The table that drives our route to `dst`: that of the newest hold whose failure hit the path
@@ -1254,7 +1358,11 @@ fn plain_peer_route(
 ) -> DesiredV6Route {
     let (oif_name, gateway, nexthop_id) =
         if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
-            (None, None, Some(peer_nexthop_id(fa.route_proto, adj.peer_id)))
+            (
+                None,
+                None,
+                Some(peer_nexthop_id(fa.route_proto, adj.peer_id)),
+            )
         } else {
             let (iface, gateway, _) = active_tx_route_endpoint(adj, active_outbound);
             (Some(iface), gateway, None)
@@ -1402,7 +1510,9 @@ fn build_flex_plan(
             if via_held_hop(r_nh) {
                 continue; // Step B writes the converged or unreachable /48.
             }
-            let Some(adj) = adj_map.get(&r_nh) else { continue };
+            let Some(adj) = adj_map.get(&r_nh) else {
+                continue;
+            };
             let (act_iface, act_gw, act_mtu) = active_tx_route_endpoint(adj, active_outbound);
             let (dst48, plen) = flex_node_locator_48(&fa.ula_prefix, failed_nh)?;
             step_a_done.insert(failed_nh);
@@ -1438,15 +1548,9 @@ fn build_flex_plan(
             if !carrier_start_clear_of_holds(&hold.frozen_table, me, first_node, &held_set) {
                 continue;
             }
-            if let Ok((_, Some(carrier))) = encode_protected_repair(
-                fa,
-                cfg.service_func,
-                me,
-                r_nh,
-                failed_nh,
-                rep,
-                ua_table,
-            ) {
+            if let Ok((_, Some(carrier))) =
+                encode_protected_repair(fa, cfg.service_func, me, r_nh, failed_nh, rep, ua_table)
+            {
                 native_carrier_routes.push(repair_encap_route(
                     fa,
                     (dst48, 64),
@@ -1503,7 +1607,8 @@ fn build_flex_plan(
                                     )
                                     .ok()
                                     .map(|(steer_nh, carrier)| {
-                                        let steer_adj = adj_map.get(&steer_nh).copied().unwrap_or(*adj);
+                                        let steer_adj =
+                                            adj_map.get(&steer_nh).copied().unwrap_or(*adj);
                                         (steer_nh, steer_adj, carrier)
                                     })
                                     .filter(|&(_, steer_adj, _)| !via_held_hop(steer_adj.peer_id));
@@ -1541,12 +1646,20 @@ fn build_flex_plan(
                                         // only and the /48 stays plain.
                                         // The carrier's first node, past a local AdjSid that
                                         // steering consumed.
-                                        let first_node = rep.segments.iter().find_map(|s| match *s {
-                                            RepairSegment::NodeSid(n) => Some(n),
-                                            RepairSegment::AdjSid(u, _) => (u != me).then_some(u),
-                                        });
+                                        let first_node =
+                                            rep.segments.iter().find_map(|s| match *s {
+                                                RepairSegment::NodeSid(n) => Some(n),
+                                                RepairSegment::AdjSid(u, _) => {
+                                                    (u != me).then_some(u)
+                                                }
+                                            });
                                         if first_node.zip(hold).is_some_and(|(n, h)| {
-                                            carrier_start_clear_of_holds(&h.frozen_table, me, n, &held_set)
+                                            carrier_start_clear_of_holds(
+                                                &h.frozen_table,
+                                                me,
+                                                n,
+                                                &held_set,
+                                            )
                                         }) {
                                             native_carrier_routes.push(repair_encap_route(
                                                 fa,
@@ -1761,9 +1874,10 @@ impl FlexRetainHops {
     /// routes and SIDs are never retained.
     fn retains(&self, obs: &ObservedV6Route) -> bool {
         // `flex_node_locator_48` puts the node id right after the /32 block.
-        let member = self.members.as_ref().is_none_or(|m| {
-            NodeId::new(obs.key.dst.segments()[2]).is_ok_and(|n| m.contains(&n))
-        });
+        let member = self
+            .members
+            .as_ref()
+            .is_none_or(|m| NodeId::new(obs.key.dst.segments()[2]).is_ok_and(|n| m.contains(&n)));
         member
             && obs.key.prefix_len == 48
             && obs.rtm_type == RTN_UNICAST
@@ -1846,7 +1960,10 @@ pub(crate) fn apply_flex_plans(
                 errs += 1;
                 plan_errs += 1;
                 step_a_ok = false;
-                eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
+                eprintln!(
+                    "WARN flex install {:?}/{}: {e}",
+                    route.dst, route.prefix_len
+                );
                 continue;
             }
             step_a_installed.push(route.clone());
@@ -1860,7 +1977,10 @@ pub(crate) fn apply_flex_plans(
                     errs += 1;
                     plan_errs += 1;
                     step_a_ok = false;
-                    eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+                    eprintln!(
+                        "WARN flex verify {:?}/{}: {ve}",
+                        route.dst, route.prefix_len
+                    );
                 }
             }
         }
@@ -1875,7 +1995,10 @@ pub(crate) fn apply_flex_plans(
             if let Err(e) = programmer.install_v6_route(route) {
                 errs += 1;
                 plan_errs += 1;
-                eprintln!("WARN flex install {:?}/{}: {e}", route.dst, route.prefix_len);
+                eprintln!(
+                    "WARN flex install {:?}/{}: {e}",
+                    route.dst, route.prefix_len
+                );
                 continue;
             }
             step_b_installed.push(route.clone());
@@ -1888,14 +2011,19 @@ pub(crate) fn apply_flex_plans(
                 if let Err(ve) = res {
                     errs += 1;
                     plan_errs += 1;
-                    eprintln!("WARN flex verify {:?}/{}: {ve}", route.dst, route.prefix_len);
+                    eprintln!(
+                        "WARN flex verify {:?}/{}: {ve}",
+                        route.dst, route.prefix_len
+                    );
                 }
             }
         }
         if existing_ok {
             let retain = retain.and_then(|r| r.get(&plan.algo));
             for (stale_key, scope, metric) in stale_v6_to_withdraw(plan, &existing, retain) {
-                if let Err(e) = programmer.delete_v6_route_with_metric(&stale_key, proto, scope, metric) {
+                if let Err(e) =
+                    programmer.delete_v6_route_with_metric(&stale_key, proto, scope, metric)
+                {
                     errs += 1;
                     plan_errs += 1;
                     eprintln!(
@@ -2076,8 +2204,15 @@ mod tests {
             },
             0,
         ));
-        let (plans, snaps) =
-            rt.recompute_and_plan(&cfg, &lsa_db, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), 1);
+        let (plans, snaps) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+        );
         assert!(plans.is_empty());
         assert_eq!(snaps.len(), 1);
         assert!(!snaps[0].capability_ready);
@@ -2110,7 +2245,12 @@ mod tests {
             );
         }
         // Triangle 1-2-3 with owner-quantized EdgeAttrs from n2 and n3.
-        for (o, p, d) in [(n2, n1, 5_000), (n2, n3, 5_000), (n3, n1, 15_000), (n3, n2, 5_000)] {
+        for (o, p, d) in [
+            (n2, n1, 5_000),
+            (n2, n3, 5_000),
+            (n3, n1, 15_000),
+            (n3, n2, 5_000),
+        ] {
             rt.edge_attrs.accept(
                 o,
                 p,
@@ -2140,9 +2280,25 @@ mod tests {
             rtts.insert(EdgeKey::new(a, b), r);
         }
         let lsa_db = LsaDb::new(10); // No remote LSAs -> cap_ready = true
-        let _ = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1);
+        let _ = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+        );
         rt.on_neighbor_down(&cfg, n2, 2);
-        let (plans, snaps) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2);
+        let (plans, snaps) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            2,
+        );
         assert!(snaps[0].plr_hold_active);
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].unreachable_guard.table_id, 1601);
@@ -2226,7 +2382,13 @@ mod tests {
                     );
                 }
             }
-            Self { cfg, rt, obs, rtts, down: BTreeSet::new() }
+            Self {
+                cfg,
+                rt,
+                obs,
+                rtts,
+                down: BTreeSet::new(),
+            }
         }
 
         fn plan(&mut self, mono_s: u64) -> Arc<FlexDataplanePlan> {
@@ -2289,7 +2451,13 @@ mod tests {
                 frozen_table: Rc::clone(&table),
                 frozen_repairs: BTreeMap::from([((n(2), n(2)), rep)]),
             };
-            let adj_map = self.cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect();
+            let adj_map = self
+                .cfg
+                .probe
+                .adjacencies
+                .iter()
+                .map(|a| (a.peer_id, a))
+                .collect();
             build_flex_plan(
                 &self.cfg,
                 fa,
@@ -2334,7 +2502,13 @@ mod tests {
             let failed = holds[0].failed_nh;
             holds[0].frozen_repairs.insert((failed, n(4)), rep);
             let refs: Vec<&PlrHoldState> = holds.iter().collect();
-            let adj_map = self.cfg.probe.adjacencies.iter().map(|a| (a.peer_id, a)).collect();
+            let adj_map = self
+                .cfg
+                .probe
+                .adjacencies
+                .iter()
+                .map(|a| (a.peer_id, a))
+                .collect();
             build_flex_plan(
                 &self.cfg,
                 &fa,
@@ -2382,7 +2556,11 @@ mod tests {
 
     fn next_hops(table: &FlexAlgoTable, from: u16, to: u16) -> Vec<u16> {
         let n = |v| NodeId::new(v).unwrap();
-        table.ecmp_next_hops(n(from), n(to)).iter().map(|h| h.get()).collect()
+        table
+            .ecmp_next_hops(n(from), n(to))
+            .iter()
+            .map(|h| h.get())
+            .collect()
     }
 
     fn node1_next_hops_to_2(net: &Plr) -> Vec<u16> {
@@ -2404,11 +2582,16 @@ mod tests {
             &fad,
         );
         let n3 = NodeId::new(3).unwrap();
-        let at_3 = compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(n3), false).unwrap();
+        let at_3 =
+            compute_flex_algo_table_for_node_with_mode(&fad, &input, Some(n3), false).unwrap();
         assert_eq!(next_hops(&at_3, 3, 2), vec![1]);
 
         recompute_with_silent_2(&mut net, &[], &[], 2);
-        assert_eq!(node1_next_hops_to_2(&net), vec![2], "1 and 3 would loop traffic for node 2");
+        assert_eq!(
+            node1_next_hops_to_2(&net),
+            vec![2],
+            "1 and 3 would loop traffic for node 2"
+        );
     }
 
     #[test]
@@ -2417,9 +2600,11 @@ mod tests {
         let n = |v| NodeId::new(v).unwrap();
         let none = BTreeSet::new();
         let silent = BTreeSet::from([n(2)]);
-        for (silent, advertised, hard) in
-            [(&none, &none, &none), (&silent, &silent, &none), (&silent, &none, &silent)]
-        {
+        for (silent, advertised, hard) in [
+            (&none, &none, &none),
+            (&silent, &silent, &none),
+            (&silent, &none, &silent),
+        ] {
             let sets = FlexLinkSets {
                 silent_down: silent,
                 advertised_silent: advertised,
@@ -2495,7 +2680,10 @@ mod tests {
         assert_eq!(r64.oif_name.as_deref(), Some(t.cfg.sr_dev.as_str()));
         assert_eq!(r64.gateway, None);
         assert_eq!(r64.mtu, Some(1500 - 40 + 64));
-        assert_eq!((r64.table_id, r64.proto, r64.metric), (1601, 201, Some(256)));
+        assert_eq!(
+            (r64.table_id, r64.proto, r64.metric),
+            (1601, 201, Some(256))
+        );
     }
 
     #[test]
@@ -2507,7 +2695,11 @@ mod tests {
             .iter()
             .chain(held.dest_routes.iter())
             .map(|r| {
-                let key = RouteKeyV6 { table_id: r.table_id, dst: r.dst, prefix_len: r.prefix_len };
+                let key = RouteKeyV6 {
+                    table_id: r.table_id,
+                    dst: r.dst,
+                    prefix_len: r.prefix_len,
+                };
                 let obs = ObservedV6Route {
                     key: key.clone(),
                     proto: r.proto,
@@ -2529,8 +2721,12 @@ mod tests {
         let after = t.plan(10);
         let stale = compute_stale_v6_keys(&after, &existing);
         let dst: std::net::Ipv6Addr = "fd7e:7e80:2::".parse().unwrap();
-        assert!(stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 64));
-        assert!(!stale.iter().any(|(k, _, _)| k.dst == dst && k.prefix_len == 48));
+        assert!(stale
+            .iter()
+            .any(|(k, _, _)| k.dst == dst && k.prefix_len == 64));
+        assert!(!stale
+            .iter()
+            .any(|(k, _, _)| k.dst == dst && k.prefix_len == 48));
         // Every encap route from the hold is withdrawn, not left behind or replaced in place.
         let encap: Vec<&RouteKeyV6> = existing
             .values()
@@ -2538,7 +2734,9 @@ mod tests {
             .map(|o| &o.key)
             .collect();
         assert_eq!(encap.len(), 2, "carriers for nodes 2 and 4: {encap:?}");
-        assert!(encap.iter().all(|key| stale.iter().any(|(k, _, _)| k == *key)));
+        assert!(encap
+            .iter()
+            .all(|key| stale.iter().any(|(k, _, _)| k == *key)));
     }
 
     #[test]
@@ -2552,7 +2750,10 @@ mod tests {
     fn plr_native_carrier_requires_encodable_repair() {
         let n = |v| NodeId::new(v).unwrap();
         let mut fa = mk_fad();
-        let segments = vec![RepairSegment::NodeSid(n(5)), RepairSegment::AdjSid(n(5), n(4))];
+        let segments = vec![
+            RepairSegment::NodeSid(n(5)),
+            RepairSegment::AdjSid(n(5), n(4)),
+        ];
         let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&fa, segments.clone());
         assert!(route(&plan.dest_routes, "fd7e:7e80:2::", 64).is_some());
         // Local-index uA with an empty table: the AdjSid cannot be encoded.
@@ -2564,7 +2765,10 @@ mod tests {
     fn plr_native_carrier_skipped_for_stripped_local_adj_sid() {
         // The kernel re-routes the remaining carrier on our own table, not via the adjacency.
         let n = |v| NodeId::new(v).unwrap();
-        let segments = vec![RepairSegment::AdjSid(n(1), n(3)), RepairSegment::NodeSid(n(5))];
+        let segments = vec![
+            RepairSegment::AdjSid(n(1), n(3)),
+            RepairSegment::NodeSid(n(5)),
+        ];
         let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&mk_fad(), segments);
         assert_plain_48_only(&plan);
     }
@@ -2574,7 +2778,10 @@ mod tests {
         // Node 1 reaches 4 through held node 2.
         let n = |v| NodeId::new(v).unwrap();
         for first in [4, 2] {
-            let segments = vec![RepairSegment::NodeSid(n(first)), RepairSegment::NodeSid(n(5))];
+            let segments = vec![
+                RepairSegment::NodeSid(n(first)),
+                RepairSegment::NodeSid(n(5)),
+            ];
             let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_repair(&mk_fad(), segments);
             assert_plain_48_only(&plan);
         }
@@ -2630,12 +2837,20 @@ mod tests {
         assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).expect("plain /48"));
         // Native locator traffic gets exactly the route VRF mode still puts on the /48.
         let vrf = Plr::new(vrf_fad(), LAB_LINKS).fail(2);
-        let mut want = route(&vrf.dest_routes, "fd7e:7e80:4::", 48).unwrap().clone();
+        let mut want = route(&vrf.dest_routes, "fd7e:7e80:4::", 48)
+            .unwrap()
+            .clone();
         want.prefix_len = 64;
         assert_eq!(route(&plan.dest_routes, "fd7e:7e80:4::", 64), Some(&want));
         // Carriers go in after every plain route: their outer DA is looked up in this table.
-        let first_64 = plan.dest_routes.iter().position(|r| r.prefix_len == 64).unwrap();
-        assert!(plan.dest_routes[first_64..].iter().all(|r| r.prefix_len == 64));
+        let first_64 = plan
+            .dest_routes
+            .iter()
+            .position(|r| r.prefix_len == 64)
+            .unwrap();
+        assert!(plan.dest_routes[first_64..]
+            .iter()
+            .all(|r| r.prefix_len == 64));
     }
 
     #[test]
@@ -2680,7 +2895,10 @@ mod tests {
     #[test]
     fn plr_step_b_stripped_local_adj_sid_steers_the_48_via_the_adjacency() {
         let n = |v| NodeId::new(v).unwrap();
-        let segments = vec![RepairSegment::AdjSid(n(1), n(3)), RepairSegment::NodeSid(n(5))];
+        let segments = vec![
+            RepairSegment::AdjSid(n(1), n(3)),
+            RepairSegment::NodeSid(n(5)),
+        ];
         let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&[2], 2, segments);
         assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap());
         let r64 = route(&plan.dest_routes, "fd7e:7e80:4::", 64).unwrap();
@@ -2715,7 +2933,10 @@ mod tests {
         ] {
             let plan = Plr::new(mk_fad(), LAB_LINKS).plan_with_step_b(&held, 3, vec![segment]);
             assert_plain_via_n3(route(&plan.dest_routes, "fd7e:7e80:4::", 48).unwrap());
-            assert!(route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none(), "{held:?}");
+            assert!(
+                route(&plan.dest_routes, "fd7e:7e80:4::", 64).is_none(),
+                "{held:?}"
+            );
         }
     }
 
@@ -2738,7 +2959,10 @@ mod tests {
             .chain(&plan.dest_routes)
             .find(|r| r.dst == dst.parse::<Ipv6Addr>().unwrap() && r.prefix_len == 48)
             .unwrap_or_else(|| panic!("no /48 to {dst}"));
-        assert_eq!((r.oif_name.as_deref(), &r.encap), (Some(oif), &EncapSpecV6::None));
+        assert_eq!(
+            (r.oif_name.as_deref(), &r.encap),
+            (Some(oif), &EncapSpecV6::None)
+        );
     }
 
     #[test]
@@ -2800,7 +3024,9 @@ mod tests {
             let mut t = Plr::new(mk_fad(), &links);
             t.add_adj(4);
             let one = t.fail(3);
-            let carrier = route(&one.dest_routes, "fd7e:7e80:5::", 64).expect("carrier").clone();
+            let carrier = route(&one.dest_routes, "fd7e:7e80:5::", 64)
+                .expect("carrier")
+                .clone();
             t.rt.on_neighbor_down(&t.cfg, n2, second_at);
             t.down.insert(n2);
             let two = t.plan(second_at);
@@ -2846,14 +3072,21 @@ mod tests {
         for (first, second) in [(3, 2), (2, 3)] {
             let plan = fail_primary_then_its_successor(mk_fad(), first, second);
             let r48 = route(&plan.dest_routes, "fd7e:7e80:5::", 48).expect("plain /48");
-            assert_eq!((r48.oif_name.as_deref(), &r48.encap), (Some("veth-n4"), &EncapSpecV6::None));
+            assert_eq!(
+                (r48.oif_name.as_deref(), &r48.encap),
+                (Some("veth-n4"), &EncapSpecV6::None)
+            );
             let r64 = route(&plan.dest_routes, "fd7e:7e80:5::", 64)
                 .unwrap_or_else(|| panic!("no carrier, failing {first} then {second}"));
             assert_eq!(r64.encap, seg6("fd7e:7e80:6:5:d010::"));
 
             let plan = fail_primary_then_its_successor(vrf_fad(), first, second);
             let r48 = route(&plan.dest_routes, "fd7e:7e80:5::", 48).expect("carrier /48");
-            assert_eq!(r48.encap, seg6("fd7e:7e80:6:5:d010::"), "failing {first} then {second}");
+            assert_eq!(
+                r48.encap,
+                seg6("fd7e:7e80:6:5:d010::"),
+                "failing {first} then {second}"
+            );
             let dead = format!("veth-n{second}");
             assert!(route(&plan.dest_routes, "fd7e:7e80:5::", 64).is_none());
             assert_ne!(r48.oif_name.as_deref(), Some(dead.as_str()));
@@ -2965,7 +3198,15 @@ mod tests {
             );
         }
         let lsa_db = LsaDb::new(10);
-        let (plans_full, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1);
+        let (plans_full, _) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+        );
         assert_eq!(plans_full.len(), 1);
         // Simulate kernel table holding full plan's routes.
         let mut existing = BTreeMap::new();
@@ -3014,7 +3255,15 @@ mod tests {
             },
             1,
         );
-        let (plans_after, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2);
+        let (plans_after, _) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            2,
+        );
         let stale = compute_stale_v6_keys(&plans_after[0], &existing);
         assert_eq!(stale.len(), 1);
         assert_eq!(
@@ -3041,7 +3290,15 @@ mod tests {
             },
             2,
         );
-        let (plans_mismatch, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 3);
+        let (plans_mismatch, _) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            3,
+        );
         assert_eq!(plans_mismatch.len(), 1);
         let stale_all = compute_stale_v6_keys(&plans_mismatch[0], &existing);
         assert!(!stale_all.is_empty());
@@ -3095,8 +3352,16 @@ mod tests {
             "wg-3" => Ok(3u32),
             other => Err(format!("unknown {other}")),
         };
-        assert!(matches_existing_v6_with_oif(&route_same, &existing, resolver));
-        assert!(!matches_existing_v6_with_oif(&route_switched, &existing, resolver));
+        assert!(matches_existing_v6_with_oif(
+            &route_same,
+            &existing,
+            resolver
+        ));
+        assert!(!matches_existing_v6_with_oif(
+            &route_switched,
+            &existing,
+            resolver
+        ));
     }
 
     #[test]
@@ -3185,7 +3450,14 @@ mod tests {
         );
         let mut obs = BTreeMap::new();
         obs.insert(EdgeKey::new(n2, n3), mk_obs(0.0));
-        let input = rt.build_flex_graph_input(&cfg, &lsa_db, &obs, &BTreeMap::new(), &BTreeSet::new(), &fad);
+        let input = rt.build_flex_graph_input(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &fad,
+        );
         assert!(
             input.edges.contains_key(&EdgeKey::new(n2, n3)),
             "receiver n3 attr_gen16 bump must NOT drop sender n2's edge 2->3"
@@ -3205,7 +3477,14 @@ mod tests {
             },
             1,
         );
-        let input_stale = rt.build_flex_graph_input(&cfg, &lsa_db, &obs, &BTreeMap::new(), &BTreeSet::new(), &fad);
+        let input_stale = rt.build_flex_graph_input(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &fad,
+        );
         assert!(!input_stale.edges.contains_key(&EdgeKey::new(n2, n3)));
 
         // > 16 measured adjacencies (17 peers) must emit 2 fragmented EdgeAttr packets instead of 0.
@@ -3242,13 +3521,18 @@ mod tests {
         let mut attr_entries_decoded = 0usize;
         let mut attr_pkt_cnt = 0usize;
         for wire in &pkts {
-            if let Ok(veer_common::Packet::EdgeAttr(ea)) = veer_common::decode_packet_with_cache(wire, &psk, &mut kc) {
+            if let Ok(veer_common::Packet::EdgeAttr(ea)) =
+                veer_common::decode_packet_with_cache(wire, &psk, &mut kc)
+            {
                 attr_pkt_cnt += 1;
                 attr_entries_decoded += ea.entries.len();
             }
         }
         assert_eq!(attr_pkt_cnt, 2, "expected 2 EdgeAttr packets for 17 peers");
-        assert_eq!(attr_entries_decoded, 17, "expected all 17 EdgeAttr entries decoded");
+        assert_eq!(
+            attr_entries_decoded, 17,
+            "expected all 17 EdgeAttr entries decoded"
+        );
     }
 
     #[test]
@@ -3259,22 +3543,24 @@ mod tests {
         let n2 = NodeId::new(2).unwrap();
         let t2_nh6: std::net::Ipv6Addr = "fd7e:7e8f:2::2".parse().unwrap();
         cfg.probe.adjacencies[0].transport_mode = TransportMode::PerDirection;
-        cfg.probe.adjacencies[0].transports.push(veer_common::TransportConfig {
-            id: TransportId::new(2).unwrap(),
-            name: "v6".to_string(),
-            iface: "veth-n2-6".to_string(),
-            local_addr: "10.98.212.1".parse().unwrap(),
-            remote_addr: "10.98.212.2".parse().unwrap(),
-            remote_port: 52010,
-            configured_mtu: 1400,
-            local_addr6: Some("fd7e:7e8f:2::1".parse().unwrap()),
-            remote_addr6: Some(t2_nh6),
-            underlay: veer_common::UnderlayFamily::Ipv6,
-            bias_ms: 0.0,
-            capacity_mbps: None,
-            wg_public_key: None,
-            peer_nat_role: None,
-        });
+        cfg.probe.adjacencies[0]
+            .transports
+            .push(veer_common::TransportConfig {
+                id: TransportId::new(2).unwrap(),
+                name: "v6".to_string(),
+                iface: "veth-n2-6".to_string(),
+                local_addr: "10.98.212.1".parse().unwrap(),
+                remote_addr: "10.98.212.2".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1400,
+                local_addr6: Some("fd7e:7e8f:2::1".parse().unwrap()),
+                remote_addr6: Some(t2_nh6),
+                underlay: veer_common::UnderlayFamily::Ipv6,
+                bias_ms: 0.0,
+                capacity_mbps: None,
+                wg_public_key: None,
+                peer_nat_role: None,
+            });
         let mut rt = FlexAlgoRuntime::new(&cfg);
         rt.adverts.accept(
             n2,
@@ -3313,7 +3599,8 @@ mod tests {
         let mut active = BTreeMap::new();
         active.insert(n2, TransportId::new(2).unwrap());
         let lsa_db = LsaDb::new(10);
-        let (plans, _) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &active, 1);
+        let (plans, _) =
+            rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &active, 1);
         assert_eq!(plans.len(), 1);
         let p = &plans[0];
         // End.X for n2 must carry transport 2's nh6.
@@ -3327,7 +3614,10 @@ mod tests {
             .iter()
             .find(|r| r.dst == "fd7e:7e80:2::".parse::<std::net::Ipv6Addr>().unwrap())
             .expect("expected dest route for n2");
-        assert_eq!(dest_n2.nexthop_id, Some(peer_nexthop_id(fa.route_proto, n2)));
+        assert_eq!(
+            dest_n2.nexthop_id,
+            Some(peer_nexthop_id(fa.route_proto, n2))
+        );
         assert_eq!(dest_n2.oif_name, None);
 
         // P1-3: During PLR hold on another neighbor (n3), repair routes through multi-transport n2
@@ -3446,7 +3736,8 @@ mod tests {
         rt3.on_neighbor_down(&cfg3, n3, 2);
         let mut down = BTreeSet::new();
         down.insert(n3);
-        let (plans_hold, _) = rt3.recompute_and_plan(&cfg3, &lsa3, &obs3, &rtts3, &down, &active, 2);
+        let (plans_hold, _) =
+            rt3.recompute_and_plan(&cfg3, &lsa3, &obs3, &rtts3, &down, &active, 2);
         assert_eq!(plans_hold.len(), 1);
         let step_a = plans_hold[0]
             .plr_first_hop_routes
@@ -3632,21 +3923,47 @@ route_proto = 200
         }
 
         let t_miss = std::time::Instant::now();
-        let (p1, s1) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1);
+        let (p1, s1) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+        );
         let miss_us = t_miss.elapsed().as_micros();
         assert_eq!(rt.memo_misses, 1);
         assert_eq!(rt.memo_hits, 0);
         assert_eq!(s1[0].participants.len(), 200);
-        assert_eq!(rt.tables[&128].next_hops.len(), 1, "daemon mode must keep only row `me`");
+        assert_eq!(
+            rt.tables[&128].next_hops.len(),
+            1,
+            "daemon mode must keep only row `me`"
+        );
 
         // Perturb unquantized RTT slightly: steady quantized-delay tick MUST still hit memo cache!
-        rtts.insert(EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap()), 12_345_678);
+        rtts.insert(
+            EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap()),
+            12_345_678,
+        );
         let t_hit = std::time::Instant::now();
-        let (p2, s2) = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2);
+        let (p2, s2) = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            2,
+        );
         let hit_us = t_hit.elapsed().as_micros();
         assert_eq!(rt.memo_hits, 1);
         assert_eq!(p1[0].dest_routes.len(), p2[0].dest_routes.len());
-        assert_eq!(s1[0].repairs_direct_lfa + s1[0].repairs_protected, s2[0].repairs_direct_lfa + s2[0].repairs_protected);
+        assert_eq!(
+            s1[0].repairs_direct_lfa + s1[0].repairs_protected,
+            s2[0].repairs_direct_lfa + s2[0].repairs_protected
+        );
         eprintln!("BENCH flex_n200_d10: miss={miss_us}us hit={hit_us}us");
 
         // Change one EdgeAttr quantized delay -> MUST invalidate cache and recompute!
@@ -3667,10 +3984,23 @@ route_proto = 200
             now_ns + 1_000_000_000,
         );
         let t_chg = std::time::Instant::now();
-        let _ = rt.recompute_and_plan(&cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 3);
+        let _ = rt.recompute_and_plan(
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            3,
+        );
         let chg_us = t_chg.elapsed().as_micros();
-        eprintln!("BENCH flex_n200_d10_change: miss_cold={miss_us}us miss_warm={chg_us}us hit={hit_us}us");
-        assert_eq!(rt.memo_misses, 2, "EdgeAttr change must invalidate Flex memo cache");
+        eprintln!(
+            "BENCH flex_n200_d10_change: miss_cold={miss_us}us miss_warm={chg_us}us hit={hit_us}us"
+        );
+        assert_eq!(
+            rt.memo_misses, 2,
+            "EdgeAttr change must invalidate Flex memo cache"
+        );
     }
 
     /// A4 gate: mixed-epoch Flex fleets (missing `CAP16_FAD_SEMANTICS_2` on any participant)
@@ -3773,14 +4103,28 @@ route_proto = 200
         }
         // Mixed-epoch: use_spt_dag = false -> MUST use APSP (`used_spt_dag == false`).
         let (p_apsp, _) = rt.recompute_and_plan_with_spt_dag(
-            &cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 1, false,
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            1,
+            false,
         );
         assert!(!rt.tables[&128].used_spt_dag);
         assert!(!rt.tables[&128].dist.is_empty());
 
         // Homogeneous v3 (all participants advertise bit 9): use_spt_dag = true -> SPT-DAG with identical routes.
         let (p_spt, _) = rt.recompute_and_plan_with_spt_dag(
-            &cfg, &lsa_db, &obs, &rtts, &BTreeSet::new(), &BTreeMap::new(), 2, true,
+            &cfg,
+            &lsa_db,
+            &obs,
+            &rtts,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            2,
+            true,
         );
         assert!(rt.tables[&128].used_spt_dag);
         assert!(rt.tables[&128].dist.is_empty());
@@ -3799,7 +4143,10 @@ route_proto = 200
         cfg.probe.adjacencies[0].remote_addr6 = Some("fd7e:7e01:12::2".parse().unwrap());
         cfg.probe.adjacencies[1].peer_id = n_hi;
         cfg.probe.adjacencies[1].remote_addr6 = Some("fd7e:7e01:13::2".parse().unwrap());
-        assert!(cfg.validate().is_ok(), "local-index Flex-Algo must accept peer_id 0x1002 <= 0xCFFF");
+        assert!(
+            cfg.validate().is_ok(),
+            "local-index Flex-Algo must accept peer_id 0x1002 <= 0xCFFF"
+        );
 
         let mut rt = FlexAlgoRuntime::new(&cfg);
         let mut lsa_db = LsaDb::new(30);
@@ -3909,8 +4256,7 @@ route_proto = 200
             Some(&ua_tbl),
         );
         assert!(s_ok[0].participating);
-        let sid_addrs: Vec<std::net::Ipv6Addr> =
-            p_ok[0].local_sids.iter().map(|r| r.dst).collect();
+        let sid_addrs: Vec<std::net::Ipv6Addr> = p_ok[0].local_sids.iter().map(|r| r.dst).collect();
         assert!(
             sid_addrs.contains(&"fd7e:7e80:e002::".parse().unwrap()),
             "missing uA 0xE002 for n2: {sid_addrs:?}"
@@ -4103,9 +4449,16 @@ route_proto = 200
                 fired.push(t);
             }
         }
-        assert_eq!(&fired[..2], &[0, 5], "simultaneous restarts coalesce into one send");
+        assert_eq!(
+            &fired[..2],
+            &[0, 5],
+            "simultaneous restarts coalesce into one send"
+        );
         assert!(
-            fired.windows(2).skip(3).all(|w| w[1] - w[0] >= EDGE_ATTR_REFRESH_S),
+            fired
+                .windows(2)
+                .skip(3)
+                .all(|w| w[1] - w[0] >= EDGE_ATTR_REFRESH_S),
             "sustained churn must back off to the refresh period: {fired:?}"
         );
         assert!(fired.len() >= 20, "requests must not be dropped: {fired:?}");
@@ -4125,7 +4478,10 @@ route_proto = 200
                 fired += u64::from(rt.begin_tick_reorigination(t));
             }
             // One per refresh period once a burst of four is spent.
-            assert!(fired <= 4 + 3600 / EDGE_ATTR_REFRESH_S, "period {period}: {fired} early sends");
+            assert!(
+                fired <= 4 + 3600 / EDGE_ATTR_REFRESH_S,
+                "period {period}: {fired} early sends"
+            );
         }
     }
 
@@ -4138,7 +4494,10 @@ route_proto = 200
             mk_installed("fd7e:7e80:2::", 48, 2, "fd7e:7e8f::2"),
             mk_installed("fd7e:7e80:3::", 48, 3, "fd7e:7e8f::3"),
         ]);
-        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), kept(&["fd7e:7e80:3::"]));
+        assert_eq!(
+            survivors(&existing, Some(&hops_of(&cfg))),
+            kept(&["fd7e:7e80:3::"])
+        );
     }
 
     #[test]
@@ -4181,11 +4540,16 @@ route_proto = 200
             members: None,
         };
         // (advertised priority, same FAD digest, still retains)
-        for case @ (priority, same_fad, retains) in
-            [(200, false, false), (200, true, true), (100, false, true), (128, false, false)]
-        {
+        for case @ (priority, same_fad, retains) in [
+            (200, false, false),
+            (200, true, true),
+            (100, false, true),
+            (128, false, false),
+        ] {
             let mut rt = FlexAlgoRuntime::new(&cfg);
-            assert!(rt.restart_retain_hops(&cfg, &known, veth_ifindex).contains_key(&128));
+            assert!(rt
+                .restart_retain_hops(&cfg, &known, veth_ifindex)
+                .contains_key(&128));
             let mut advert = peer_advert(7, 1, 1);
             advert.priority = priority;
             if !same_fad {
@@ -4208,7 +4572,11 @@ route_proto = 200
                 .collect()
         };
         let (_, first) = originate(&mut rt, &cfg, 1, &[(2, 10_000)], 1);
-        assert_eq!(entries(first), vec![(2, 10_000, 2)], "never measured n3 is omitted");
+        assert_eq!(
+            entries(first),
+            vec![(2, 10_000, 2)],
+            "never measured n3 is omitted"
+        );
         let (_, refresh) = originate(&mut rt, &cfg, 1, &[], 40);
         assert_eq!(entries(refresh), vec![(2, 10_000, 2)]);
         assert_eq!((rt.attr_orig_refresh, rt.attr_orig_quant), (1, 1));
@@ -4291,7 +4659,10 @@ route_proto = 200
         for e in &attrs {
             pe1.accept_edge_attr(e, 0);
         }
-        assert!(route(&mut pe1), "node 7 must re-originate without waiting for its refresh");
+        assert!(
+            route(&mut pe1),
+            "node 7 must re-originate without waiting for its refresh"
+        );
     }
 
     /// An LSA from `origin` in `boot_epoch`, naming `attr_gen16` as its current EdgeAttr generation.
@@ -4369,7 +4740,11 @@ route_proto = 200
                 &BTreeSet::new(),
                 &mk_fad(),
             );
-            assert_eq!(input.edges.contains_key(&EdgeKey::new(nid(2), nid(3))), usable, "{case:?}");
+            assert_eq!(
+                input.edges.contains_key(&EdgeKey::new(nid(2), nid(3))),
+                usable,
+                "{case:?}"
+            );
         }
     }
 
@@ -4398,7 +4773,10 @@ route_proto = 200
         rt.accept_advert(&peer_advert(7, 2, 1), 0);
         rt.accept_edge_attr(&mk_gen_attr(7, 1, 2, 2), 0);
 
-        assert!(!route(&mut rt, mk_gen_lsa(7, 1, 1, 1)), "the LSA is from the old boot epoch");
+        assert!(
+            !route(&mut rt, mk_gen_lsa(7, 1, 1, 1)),
+            "the LSA is from the old boot epoch"
+        );
         // Same generation and capabilities as before: only the boot epoch moved.
         assert!(route(&mut rt, mk_gen_lsa(7, 1, 2, 1)));
     }
@@ -4613,8 +4991,14 @@ route_proto = 200
         let unheard = IncomingEdgeStats::new(0.2, 100);
 
         assert_eq!(after(&clean, &none, &no_tx, Some(&up), false), both);
-        assert_eq!(after(&clean, &[n2].into(), &no_tx, Some(&up), true), only_n3);
-        assert_eq!(after(&clean, &none, &[primary].into(), Some(&up), true), only_n3);
+        assert_eq!(
+            after(&clean, &[n2].into(), &no_tx, Some(&up), true),
+            only_n3
+        );
+        assert_eq!(
+            after(&clean, &none, &[primary].into(), Some(&up), true),
+            only_n3
+        );
         assert_eq!(after(&clean, &none, &no_tx, Some(&silent), true), only_n3);
         // A neighbor that died while we were down: tolerated only for the first probe timeout.
         assert_eq!(after(&clean, &none, &no_tx, None, true), both);
@@ -4639,10 +5023,16 @@ route_proto = 200
         let mut removed_peer = mk_installed("fd7e:7e80:9::", 48, 2, "fd7e:7e8f::2");
         removed_peer.nexthop_id = Some(peer_nexthop_id(mk_fad().route_proto, nid(9)));
         let existing = dump(&[via_nh, removed_peer]);
-        assert_eq!(survivors(&existing, Some(&hops_of(&cfg))), kept(&["fd7e:7e80:2::"]));
+        assert_eq!(
+            survivors(&existing, Some(&hops_of(&cfg))),
+            kept(&["fd7e:7e80:2::"])
+        );
 
-        let down_tx = [TransportId::PRIMARY, cfg.probe.adjacencies[0].transports[0].id]
-            .map(|t| (nid(2), t));
+        let down_tx = [
+            TransportId::PRIMARY,
+            cfg.probe.adjacencies[0].transports[0].id,
+        ]
+        .map(|t| (nid(2), t));
         let one = hops_with(&cfg, &down_tx[..1], None);
         assert_eq!(survivors(&existing, Some(&one)), kept(&["fd7e:7e80:2::"]));
         let both = hops_with(&cfg, &down_tx, None);

@@ -118,7 +118,11 @@ pub const fn lsa_origination_wire_bytes(degree: usize, underlay_overhead: usize)
     let frags = lsa_fragment_count(degree);
     let full_frags = frags - 1;
     let rem = degree - full_frags * MAX_LSA_ENTRIES;
-    full_frags * wg_wire_bytes(lsa_fragment_payload_bytes(MAX_LSA_ENTRIES), underlay_overhead)
+    full_frags
+        * wg_wire_bytes(
+            lsa_fragment_payload_bytes(MAX_LSA_ENTRIES),
+            underlay_overhead,
+        )
         + wg_wire_bytes(lsa_fragment_payload_bytes(rem), underlay_overhead)
 }
 
@@ -269,7 +273,8 @@ pub const fn endpoint_observe_wire_bytes(underlay_overhead: usize) -> usize {
 }
 
 /// `veer/v3` pair-MAC probe UDP payload length: `32 + (72 - 16) + 16 = 104 B` (`W5 #9`).
-pub const V3_PROBE_PACKET_LEN: usize = V3_HEADER_LEN + (PROBE_PACKET_LEN - AUTH_TAG_LEN) + V3_MAC_LEN;
+pub const V3_PROBE_PACKET_LEN: usize =
+    V3_HEADER_LEN + (PROBE_PACKET_LEN - AUTH_TAG_LEN) + V3_MAC_LEN;
 /// `veer/v3` pair-MAC MTU probe ACK UDP payload length: `32 + (44 - 16) + 16 = 76 B`.
 pub const V3_MTU_ACK_PAYLOAD_LEN: usize =
     V3_HEADER_LEN + (MTU_ACK_PAYLOAD_LEN - AUTH_TAG_LEN) + V3_MAC_LEN;
@@ -370,8 +375,10 @@ pub const fn v3_edge_transport_origination_wire_bytes(
     let pkts = multi_adj_count.div_ceil(per_pkt);
     let full_pkts = pkts - 1;
     let rem = multi_adj_count - full_pkts * per_pkt;
-    let full_payload =
-        EDGE_TRANSPORT_HEADER_LEN + per_pkt * entry_bytes + AUTH_TAG_LEN + V3_FLOOD_WRAP_DELTA_BYTES;
+    let full_payload = EDGE_TRANSPORT_HEADER_LEN
+        + per_pkt * entry_bytes
+        + AUTH_TAG_LEN
+        + V3_FLOOD_WRAP_DELTA_BYTES;
     let rem_payload =
         EDGE_TRANSPORT_HEADER_LEN + rem * entry_bytes + AUTH_TAG_LEN + V3_FLOOD_WRAP_DELTA_BYTES;
     full_pkts * wg_wire_bytes(full_payload, underlay_overhead)
@@ -400,8 +407,10 @@ pub const fn v3_edge_attr_origination_wire_bytes(
     let frags = edge_attr_fragment_count(degree);
     let full_frags = frags - 1;
     let rem = degree - full_frags * MAX_EDGE_ATTR_ENTRIES;
-    let full_payload =
-        EDGE_ATTR_HEADER_LEN + MAX_EDGE_ATTR_ENTRIES * entry_bytes + AUTH_TAG_LEN + V3_FLOOD_WRAP_DELTA_BYTES;
+    let full_payload = EDGE_ATTR_HEADER_LEN
+        + MAX_EDGE_ATTR_ENTRIES * entry_bytes
+        + AUTH_TAG_LEN
+        + V3_FLOOD_WRAP_DELTA_BYTES;
     let rem_payload =
         EDGE_ATTR_HEADER_LEN + rem * entry_bytes + AUTH_TAG_LEN + V3_FLOOD_WRAP_DELTA_BYTES;
     full_frags * wg_wire_bytes(full_payload, underlay_overhead)
@@ -411,7 +420,10 @@ pub const fn v3_edge_attr_origination_wire_bytes(
 /// Outer L3 WireGuard bytes for one `veer/v3`-wrapped `FlexAlgo` frame (`+80 B`).
 #[inline]
 pub const fn v3_flex_algo_wire_bytes(underlay_overhead: usize) -> usize {
-    wg_wire_bytes(FLEX_ALGO_PACKET_LEN + V3_FLOOD_WRAP_DELTA_BYTES, underlay_overhead)
+    wg_wire_bytes(
+        FLEX_ALGO_PACKET_LEN + V3_FLOOD_WRAP_DELTA_BYTES,
+        underlay_overhead,
+    )
 }
 
 /// Outer L3 WireGuard bytes for one `MsgType 7 (PunchCoord)` frame.
@@ -466,8 +478,14 @@ mod tests {
         );
 
         // EdgeAttr (k=16, s=0 -> 24+256+16 = 296 -> +28 = 324 -> pad 336 + 60/80 = 396 / 416).
-        assert_eq!(edge_attr_origination_wire_bytes(16, 0, WG_OVERHEAD_IPV4), 396);
-        assert_eq!(edge_attr_origination_wire_bytes(16, 0, WG_OVERHEAD_IPV6), 416);
+        assert_eq!(
+            edge_attr_origination_wire_bytes(16, 0, WG_OVERHEAD_IPV4),
+            396
+        );
+        assert_eq!(
+            edge_attr_origination_wire_bytes(16, 0, WG_OVERHEAD_IPV6),
+            416
+        );
 
         // Fixed control frames.
         assert_eq!(flex_algo_wire_bytes(WG_OVERHEAD_IPV4), 156);
@@ -480,7 +498,10 @@ mod tests {
         // W5 #9: veer/v3 probe (104 B payload), +80 B flooded wrap delta, 59 B MetricLsa entries.
         assert_eq!(V3_PROBE_PACKET_LEN, 104);
         assert_eq!(V3_FLOOD_WRAP_DELTA_BYTES, 80);
-        assert_eq!(v3_probe_wire_bytes(WG_OVERHEAD_IPV4), wg_wire_bytes(104, WG_OVERHEAD_IPV4));
+        assert_eq!(
+            v3_probe_wire_bytes(WG_OVERHEAD_IPV4),
+            wg_wire_bytes(104, WG_OVERHEAD_IPV4)
+        );
         assert_eq!(v3_metric_lsa_fragment_payload_bytes(16), 98 + 16 * 59);
     }
 }

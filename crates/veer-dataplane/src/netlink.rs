@@ -68,7 +68,10 @@ impl WriteMode {
 
 /// Returns true for mutating rtnetlink message types (`RTM_{NEW,DEL}{LINK,ADDR,ROUTE,NEIGH,RULE,NEXTHOP}`).
 pub fn is_mutating_rtnetlink_msg(msg_type: u16) -> bool {
-    matches!(msg_type, 16 | 17 | 20 | 21 | 24 | 25 | 28 | 29 | 32 | 33 | 104 | 105)
+    matches!(
+        msg_type,
+        16 | 17 | 20 | 21 | 24 | 25 | 28 | 29 | 32 | 33 | 104 | 105
+    )
 }
 
 /// Validates whether a netlink message `(msg_type, body)` is permitted under `mode`.
@@ -436,7 +439,10 @@ fn parse_raw_srh(srh: &[u8]) -> Option<Vec<Ipv6Addr>> {
 }
 
 /// Encodes `struct ipv6_sr_hdr` + mode inside `SEG6_IPTUNNEL_SRH` (reversed per RFC 8754).
-pub fn encode_seg6_iptunnel_srh(reduced: bool, segs_forward: &[Ipv6Addr]) -> Result<Vec<u8>, String> {
+pub fn encode_seg6_iptunnel_srh(
+    reduced: bool,
+    segs_forward: &[Ipv6Addr],
+) -> Result<Vec<u8>, String> {
     let raw = encode_raw_srh(segs_forward)?;
     let mode = if reduced {
         SEG6_IPTUN_MODE_ENCAP_RED
@@ -540,7 +546,11 @@ fn parse_v4_route_msg(msg: &[u8]) -> Option<ObservedRoute> {
         }
     }
     Some(ObservedRoute {
-        key: RouteKey { table_id, dst, prefix_len },
+        key: RouteKey {
+            table_id,
+            dst,
+            prefix_len,
+        },
         proto,
         rtm_type,
         scope,
@@ -607,7 +617,9 @@ pub fn parse_rule_msg(hdr: &[u8], attrs: &[u8]) -> Option<ObservedRule> {
 pub fn validate_rollback_protos(protos: &[u8]) -> Result<(), String> {
     for &p in protos {
         if p <= 15 {
-            return Err(format!("refusing rollback for reserved rt_proto {p} (must be > 15)"));
+            return Err(format!(
+                "refusing rollback for reserved rt_proto {p} (must be > 15)"
+            ));
         }
     }
     Ok(())
@@ -657,45 +669,93 @@ pub fn encode_seg6_local_nlas(spec: &Seg6LocalSpec) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(64);
     match *spec {
         Seg6LocalSpec::EndNextCsid => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END.to_ne_bytes(),
+            );
             push_nested_nla(&mut buf, SEG6_LOCAL_FLAVORS, |f| {
-                push_nla(f, SEG6_LOCAL_FLV_OPERATION, &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes());
+                push_nla(
+                    f,
+                    SEG6_LOCAL_FLV_OPERATION,
+                    &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes(),
+                );
                 push_nla(f, SEG6_LOCAL_FLV_LCBLOCK_BITS, &[NEXT_CSID_LCBLOCK_BITS]);
-                push_nla(f, SEG6_LOCAL_FLV_LCNODE_FCT_BITS, &[NEXT_CSID_LCNODE_FCT_BITS]);
+                push_nla(
+                    f,
+                    SEG6_LOCAL_FLV_LCNODE_FCT_BITS,
+                    &[NEXT_CSID_LCNODE_FCT_BITS],
+                );
             });
         }
         Seg6LocalSpec::EndXNextCsid { nh6 } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_X.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_X.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_NH6, &nh6.octets());
             push_nested_nla(&mut buf, SEG6_LOCAL_FLAVORS, |f| {
-                push_nla(f, SEG6_LOCAL_FLV_OPERATION, &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes());
+                push_nla(
+                    f,
+                    SEG6_LOCAL_FLV_OPERATION,
+                    &SEG6_LOCAL_FLV_NEXT_CSID_MASK.to_ne_bytes(),
+                );
                 push_nla(f, SEG6_LOCAL_FLV_LCBLOCK_BITS, &[NEXT_CSID_LCBLOCK_BITS]);
-                push_nla(f, SEG6_LOCAL_FLV_LCNODE_FCT_BITS, &[NEXT_CSID_LCNODE_FCT_BITS]);
+                push_nla(
+                    f,
+                    SEG6_LOCAL_FLV_LCNODE_FCT_BITS,
+                    &[NEXT_CSID_LCNODE_FCT_BITS],
+                );
             });
         }
         Seg6LocalSpec::EndDx2 { oif } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DX2.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_DX2.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_OIF, &oif.to_ne_bytes());
         }
         Seg6LocalSpec::EndB6Encaps { ref srh } => {
             let raw = encode_raw_srh(srh)?;
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_B6_ENCAP.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_B6_ENCAP.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_SRH, &raw);
         }
         Seg6LocalSpec::EndDt6Table { table } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_TABLE, &table.to_ne_bytes());
         }
         Seg6LocalSpec::EndDt6VrfTable { vrftable } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_DT6.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
         }
         Seg6LocalSpec::EndDt4VrfTable { vrftable } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT4.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_DT4.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
         }
         Seg6LocalSpec::EndDt46VrfTable { vrftable } => {
-            push_nla(&mut buf, SEG6_LOCAL_ACTION, &SEG6_LOCAL_ACTION_END_DT46.to_ne_bytes());
+            push_nla(
+                &mut buf,
+                SEG6_LOCAL_ACTION,
+                &SEG6_LOCAL_ACTION_END_DT46.to_ne_bytes(),
+            );
             push_nla(&mut buf, SEG6_LOCAL_VRFTABLE, &vrftable.to_ne_bytes());
         }
     }
@@ -776,8 +836,12 @@ pub fn parse_seg6_local_nlas(data: &[u8]) -> Option<Seg6LocalSpec> {
                 Some(Seg6LocalSpec::EndDt6Table { table: table? })
             }
         }
-        SEG6_LOCAL_ACTION_END_DT4 => Some(Seg6LocalSpec::EndDt4VrfTable { vrftable: vrftable? }),
-        SEG6_LOCAL_ACTION_END_DT46 => Some(Seg6LocalSpec::EndDt46VrfTable { vrftable: vrftable? }),
+        SEG6_LOCAL_ACTION_END_DT4 => Some(Seg6LocalSpec::EndDt4VrfTable {
+            vrftable: vrftable?,
+        }),
+        SEG6_LOCAL_ACTION_END_DT46 => Some(Seg6LocalSpec::EndDt46VrfTable {
+            vrftable: vrftable?,
+        }),
         _ => None,
     }
 }
@@ -881,34 +945,55 @@ pub fn check_observed_v6_route(
         RouteActionV6::Blackhole => RTN_BLACKHOLE,
     };
     if obs.rtm_type != exp_type {
-        return Err(format!("v6 rtm_type mismatch: expected {exp_type}, got {}", obs.rtm_type));
+        return Err(format!(
+            "v6 rtm_type mismatch: expected {exp_type}, got {}",
+            obs.rtm_type
+        ));
     }
     if obs.proto != desired.proto {
-        return Err(format!("v6 proto mismatch: expected {}, got {}", desired.proto, obs.proto));
+        return Err(format!(
+            "v6 proto mismatch: expected {}, got {}",
+            desired.proto, obs.proto
+        ));
     }
     if let Some(oif) = expected_oif {
         if obs.oif_index != oif {
-            return Err(format!("v6 oif mismatch: expected {oif}, got {}", obs.oif_index));
+            return Err(format!(
+                "v6 oif mismatch: expected {oif}, got {}",
+                obs.oif_index
+            ));
         }
     }
     if let Some(gw) = desired.gateway {
         if obs.gateway != Some(gw) {
-            return Err(format!("v6 gateway mismatch: expected {gw}, got {:?}", obs.gateway));
+            return Err(format!(
+                "v6 gateway mismatch: expected {gw}, got {:?}",
+                obs.gateway
+            ));
         }
     }
     if let Some(mtu) = desired.mtu {
         if obs.mtu != Some(mtu) {
-            return Err(format!("v6 mtu mismatch: expected {mtu}, got {:?}", obs.mtu));
+            return Err(format!(
+                "v6 mtu mismatch: expected {mtu}, got {:?}",
+                obs.mtu
+            ));
         }
     }
     if let Some(metric) = desired.metric {
         if obs.metric != Some(metric) {
-            return Err(format!("v6 metric mismatch: expected {metric}, got {:?}", obs.metric));
+            return Err(format!(
+                "v6 metric mismatch: expected {metric}, got {:?}",
+                obs.metric
+            ));
         }
     }
     if let Some(nh_id) = desired.nexthop_id {
         if obs.nexthop_id != Some(nh_id) {
-            return Err(format!("v6 nexthop_id mismatch: expected {nh_id}, got {:?}", obs.nexthop_id));
+            return Err(format!(
+                "v6 nexthop_id mismatch: expected {nh_id}, got {:?}",
+                obs.nexthop_id
+            ));
         }
     }
     match &desired.encap {
@@ -916,7 +1001,10 @@ pub fn check_observed_v6_route(
         // a nexthop object are identified by its id.
         EncapSpecV6::None => {
             if desired.nexthop_id.is_none() && obs.encap_type.is_some() {
-                return Err(format!("v6 encap_type mismatch: expected none, got {:?}", obs.encap_type));
+                return Err(format!(
+                    "v6 encap_type mismatch: expected none, got {:?}",
+                    obs.encap_type
+                ));
             }
         }
         EncapSpecV6::Seg6 { reduced, segs } => {
@@ -929,18 +1017,30 @@ pub fn check_observed_v6_route(
                 return Err(format!("v6 encap_type mismatch: got {:?}", obs.encap_type));
             }
             if obs.seg6_mode != Some(exp_mode) {
-                return Err(format!("v6 seg6 mode mismatch: expected {exp_mode}, got {:?}", obs.seg6_mode));
+                return Err(format!(
+                    "v6 seg6 mode mismatch: expected {exp_mode}, got {:?}",
+                    obs.seg6_mode
+                ));
             }
             if &obs.seg6_segs != segs {
-                return Err(format!("v6 seg6 segs mismatch: expected {segs:?}, got {:?}", obs.seg6_segs));
+                return Err(format!(
+                    "v6 seg6 segs mismatch: expected {segs:?}, got {:?}",
+                    obs.seg6_segs
+                ));
             }
         }
         EncapSpecV6::Seg6Local(spec) => {
             if obs.encap_type != Some(LWTUNNEL_ENCAP_SEG6_LOCAL) {
-                return Err(format!("v6 encap_type mismatch: expected SEG6_LOCAL, got {:?}", obs.encap_type));
+                return Err(format!(
+                    "v6 encap_type mismatch: expected SEG6_LOCAL, got {:?}",
+                    obs.encap_type
+                ));
             }
             if obs.seg6_local.as_ref() != Some(spec) {
-                return Err(format!("v6 seg6local mismatch: expected {spec:?}, got {:?}", obs.seg6_local));
+                return Err(format!(
+                    "v6 seg6local mismatch: expected {spec:?}, got {:?}",
+                    obs.seg6_local
+                ));
             }
         }
     }
@@ -948,7 +1048,8 @@ pub fn check_observed_v6_route(
 }
 
 /// Per-`(proto, table_id)` IPv6 route dump map used by `verify_v6_routes_batch` (`F2`).
-pub type V6RouteDumpMap = BTreeMap<(u8, u32), Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>>;
+pub type V6RouteDumpMap =
+    BTreeMap<(u8, u32), Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>>;
 
 /// Cross-platform pure batch verifier mirroring `NetnsRouteProgrammer::verify_v6_routes_batch` (`F2`).
 /// Evaluates each desired IPv6 route against the `(proto, table_id)` dump map in order.
@@ -974,7 +1075,12 @@ pub fn check_observed_v6_routes_batch(
             };
             let dump = dumps
                 .get(&(r.proto, r.table_id))
-                .ok_or_else(|| format!("missing v6 dump for (proto={}, table={})", r.proto, r.table_id))?
+                .ok_or_else(|| {
+                    format!(
+                        "missing v6 dump for (proto={}, table={})",
+                        r.proto, r.table_id
+                    )
+                })?
                 .as_ref()
                 .map_err(Clone::clone)?;
             check_observed_v6_route(r, expected_oif, dump)
@@ -1146,7 +1252,9 @@ mod imp {
 
     impl Drop for NetnsRouteProgrammer {
         fn drop(&mut self) {
-            unsafe { libc::close(self.fd); }
+            unsafe {
+                libc::close(self.fd);
+            }
         }
     }
 
@@ -1154,10 +1262,17 @@ mod imp {
 
     fn open_nl_in_current_netns() -> Result<(RawFd, bool), String> {
         let fd = unsafe {
-            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, NETLINK_ROUTE)
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_ROUTE,
+            )
         };
         if fd < 0 {
-            return Err(format!("netlink socket failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "netlink socket failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         // P0-4: Enable kernel-side strict dump filtering by rtm_protocol + RTA_TABLE.
         let one: libc::c_int = 1;
@@ -1171,7 +1286,10 @@ mod imp {
             )
         } == 0;
         // Enforce 200ms SO_RCVTIMEO so netlink calls can never hang the daemon (Mythos C4).
-        let tv = libc::timeval { tv_sec: 0, tv_usec: 200_000 };
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 200_000,
+        };
         let _ = unsafe {
             libc::setsockopt(
                 fd,
@@ -1184,11 +1302,17 @@ mod imp {
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as _;
         if unsafe {
-            libc::bind(fd, &addr as *const _ as *const _, std::mem::size_of::<libc::sockaddr_nl>() as _)
+            libc::bind(
+                fd,
+                &addr as *const _ as *const _,
+                std::mem::size_of::<libc::sockaddr_nl>() as _,
+            )
         } != 0
         {
             let e = std::io::Error::last_os_error();
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             return Err(format!("netlink bind failed: {e}"));
         }
         Ok((fd, strict_ok))
@@ -1210,17 +1334,26 @@ mod imp {
                 )
             };
             if fd < 0 {
-                return Err(format!("link-event netlink socket failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "link-event netlink socket failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
             addr.nl_family = libc::AF_NETLINK as _;
             addr.nl_groups = RTMGRP_LINK;
             if unsafe {
-                libc::bind(fd, &addr as *const _ as *const _, std::mem::size_of::<libc::sockaddr_nl>() as _)
+                libc::bind(
+                    fd,
+                    &addr as *const _ as *const _,
+                    std::mem::size_of::<libc::sockaddr_nl>() as _,
+                )
             } != 0
             {
                 let e = std::io::Error::last_os_error();
-                unsafe { libc::close(fd); }
+                unsafe {
+                    libc::close(fd);
+                }
                 return Err(format!("link-event netlink bind failed: {e}"));
             }
             Ok(fd)
@@ -1244,7 +1377,9 @@ mod imp {
             }
             if (mtype == RTM_NEWLINK || mtype == RTM_DELLINK) && mlen >= 32 {
                 let ifi_flags = u32::from_ne_bytes(frame[off + 24..off + 28].try_into().unwrap());
-                let is_up = mtype == RTM_NEWLINK && (ifi_flags & IFF_UP) != 0 && (ifi_flags & IFF_RUNNING) != 0;
+                let is_up = mtype == RTM_NEWLINK
+                    && (ifi_flags & IFF_UP) != 0
+                    && (ifi_flags & IFF_RUNNING) != 0;
                 for (t, v) in parse_nlas(&frame[off + 32..off + mlen]) {
                     if t == 3 && !v.is_empty() {
                         if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
@@ -1261,7 +1396,12 @@ mod imp {
     }
 
     impl NetnsRouteProgrammer {
-        pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
+        pub fn open(
+            netns: &str,
+            proto: u8,
+            sr_dev: &str,
+            ifaces: &[String],
+        ) -> Result<Self, String> {
             let ns = veer_common::NetnsHandle::open_checked(netns)?;
             Self::open_with_handle(ns, proto, sr_dev, ifaces)
         }
@@ -1371,14 +1511,20 @@ mod imp {
             req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
             req[8..12].copy_from_slice(&target_seq.to_ne_bytes());
             if unsafe { libc::send(self.fd, req.as_ptr() as *const _, req.len(), 0) } < 0 {
-                return Err(format!("RTM_GETLINK send failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "RTM_GETLINK send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut links = Vec::new();
             let mut buf = vec![0u8; 65536];
             for _ in 0..128 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
-                    return Err(format!("RTM_GETLINK recv failed/timeout: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "RTM_GETLINK recv failed/timeout: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let mut off = 0usize;
                 let tot = n as usize;
@@ -1403,10 +1549,10 @@ mod imp {
                             return Err("RTM_GETLINK returned NLMSG_ERROR".to_string());
                         }
                         if mtype == RTM_NEWLINK && mlen >= 32 {
-                            let ifi_type =
-                                u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
+                            let ifi_type = u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
                             let ifi_index =
-                                i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap()) as u32;
+                                i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap())
+                                    as u32;
                             let mut name = None;
                             let mut mtu = 0u32;
                             let mut has_linkinfo = false;
@@ -1429,7 +1575,8 @@ mod imp {
                                     has_linkinfo = true;
                                     for (lt, lv) in parse_nlas(v) {
                                         if lt == IFLA_INFO_KIND && !lv.is_empty() {
-                                            if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(lv) {
+                                            if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(lv)
+                                            {
                                                 if let Ok(s) = cs.to_str() {
                                                     kind = Some(s.to_string());
                                                 }
@@ -1470,7 +1617,9 @@ mod imp {
 
         /// Read-only `RTM_GETADDR` dump mapping `ifindex -> Vec<ObservedIfaceAddr>`
         /// for `veerctl doctor` #18 AC IP hygiene checks (zero writes).
-        pub fn list_iface_addrs(&mut self) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
+        pub fn list_iface_addrs(
+            &mut self,
+        ) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
             self.seq = self.seq.wrapping_add(1).max(1);
             let target_seq = self.seq;
             // 16 B nlmsghdr + 8 B struct ifaddrmsg (family=0 dumps AF_INET + AF_INET6).
@@ -1480,14 +1629,20 @@ mod imp {
             req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
             req[8..12].copy_from_slice(&target_seq.to_ne_bytes());
             if unsafe { libc::send(self.fd, req.as_ptr() as *const _, req.len(), 0) } < 0 {
-                return Err(format!("RTM_GETADDR send failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "RTM_GETADDR send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut out: BTreeMap<u32, Vec<ObservedIfaceAddr>> = BTreeMap::new();
             let mut buf = vec![0u8; 65536];
             for _ in 0..128 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
-                    return Err(format!("RTM_GETADDR recv failed/timeout: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "RTM_GETADDR recv failed/timeout: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let mut off = 0usize;
                 let tot = n as usize;
@@ -1514,7 +1669,8 @@ mod imp {
                         if mtype == RTM_NEWADDR && mlen >= 24 {
                             let fam = buf[off + 16];
                             let plen = buf[off + 17];
-                            let ifidx = u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
+                            let ifidx =
+                                u32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
                             let mut local_bytes: Option<&[u8]> = None;
                             let mut addr_bytes: Option<&[u8]> = None;
                             for (t, v) in parse_nlas(&buf[off + 24..off + mlen]) {
@@ -1556,10 +1712,14 @@ mod imp {
 
         pub fn reconnect(&mut self) -> Result<(), String> {
             if self.ns.name() == "<anon>" {
-                return Err("refusing netlink reconnect on single-use anonymous probe handle".to_string());
+                return Err(
+                    "refusing netlink reconnect on single-use anonymous probe handle".to_string(),
+                );
             }
             let (new_fd, strict_chk) = open_nl_with_handle(&self.ns)?;
-            unsafe { libc::close(self.fd); }
+            unsafe {
+                libc::close(self.fd);
+            }
             self.fd = new_fd;
             self.strict_chk = strict_chk;
             self.refresh_if_indices()
@@ -1574,14 +1734,20 @@ mod imp {
             req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
             req[8..12].copy_from_slice(&target_seq.to_ne_bytes());
             if unsafe { libc::send(self.fd, req.as_ptr() as *const _, req.len(), 0) } < 0 {
-                return Err(format!("RTM_GETLINK send failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "RTM_GETLINK send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut idxs = BTreeMap::new();
             let mut buf = vec![0u8; 32768];
             for _ in 0..32 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
                 if n <= 0 {
-                    return Err(format!("RTM_GETLINK recv failed/timeout: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "RTM_GETLINK recv failed/timeout: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let mut off = 0usize;
                 let tot = n as usize;
@@ -1602,7 +1768,9 @@ mod imp {
                             return Err("RTM_GETLINK returned NLMSG_ERROR".to_string());
                         }
                         if mtype == 16 && mlen >= 32 {
-                            let ifi_index = i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap()) as u32;
+                            let ifi_index =
+                                i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap())
+                                    as u32;
                             for (t, v) in parse_nlas(&buf[off + 32..off + mlen]) {
                                 if t == 3 && !v.is_empty() {
                                     if let Ok(cs) = std::ffi::CStr::from_bytes_until_nul(v) {
@@ -1661,13 +1829,19 @@ mod imp {
             pkt.extend_from_slice(body);
 
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-                return Err(NlErr::Io(format!("send failed: {}", std::io::Error::last_os_error())));
+                return Err(NlErr::Io(format!(
+                    "send failed: {}",
+                    std::io::Error::last_os_error()
+                )));
             }
             let mut resp = [0u8; 4096];
             for _ in 0..8 {
                 let n = unsafe { libc::recv(self.fd, resp.as_mut_ptr() as *mut _, resp.len(), 0) };
                 if n < 20 {
-                    return Err(NlErr::Io(format!("recv timeout/short ({n}): {}", std::io::Error::last_os_error())));
+                    return Err(NlErr::Io(format!(
+                        "recv timeout/short ({n}): {}",
+                        std::io::Error::last_os_error()
+                    )));
                 }
                 let rtype = u16::from_ne_bytes([resp[4], resp[5]]);
                 let rseq = u32::from_ne_bytes([resp[8], resp[9], resp[10], resp[11]]);
@@ -1677,14 +1851,25 @@ mod imp {
                 }
                 if rtype == NLMSG_ERROR {
                     let errno = i32::from_ne_bytes([resp[16], resp[17], resp[18], resp[19]]);
-                    return if errno == 0 { Ok(()) } else { Err(NlErr::Kernel(errno)) };
+                    return if errno == 0 {
+                        Ok(())
+                    } else {
+                        Err(NlErr::Kernel(errno))
+                    };
                 }
                 return Err(NlErr::Io(format!("unexpected netlink reply type {rtype}")));
             }
-            Err(NlErr::Io("no matching netlink ACK after 8 frames".to_string()))
+            Err(NlErr::Io(
+                "no matching netlink ACK after 8 frames".to_string(),
+            ))
         }
 
-        pub fn ensure_v6_main_rule(&mut self, pref: u32, prefix: Ipv6Addr, len: u8) -> Result<(), String> {
+        pub fn ensure_v6_main_rule(
+            &mut self,
+            pref: u32,
+            prefix: Ipv6Addr,
+            len: u8,
+        ) -> Result<(), String> {
             let mut body = vec![0u8; 12];
             body[0] = libc::AF_INET6 as u8;
             body[1] = len;
@@ -1699,7 +1884,12 @@ mod imp {
             }
         }
 
-        pub fn ensure_v4_fwmark_rule(&mut self, pref: u32, fwmark: u32, table_id: u32) -> Result<(), String> {
+        pub fn ensure_v4_fwmark_rule(
+            &mut self,
+            pref: u32,
+            fwmark: u32,
+            table_id: u32,
+        ) -> Result<(), String> {
             let mut body = vec![0u8; 12];
             body[0] = libc::AF_INET as u8;
             body[4] = RT_TABLE_UNSPEC;
@@ -1717,7 +1907,12 @@ mod imp {
         /// Ensures a static (`RTPROT_STATIC = 4`) IPv6 neighbor locator route exists in `main` table.
         /// Intentionally uses `proto 4` rather than `self.proto` so `--rollback` does not wipe
         /// underlay locators owned by Stage 0.
-        pub fn ensure_v6_locator_route(&mut self, prefix: Ipv6Addr, len: u8, iface: &str) -> Result<(), String> {
+        pub fn ensure_v6_locator_route(
+            &mut self,
+            prefix: Ipv6Addr,
+            len: u8,
+            iface: &str,
+        ) -> Result<(), String> {
             let oif = match self.ifindex(iface) {
                 Ok(i) => i,
                 Err(_) => {
@@ -1797,15 +1992,25 @@ mod imp {
 
             match &route.encap {
                 EncapSpec::Seg6 { reduced, segs } => {
-                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+                    push_nla(
+                        &mut body,
+                        RTA_ENCAP_TYPE,
+                        &LWTUNNEL_ENCAP_SEG6.to_ne_bytes(),
+                    );
                     let srh = encode_seg6_iptunnel_srh(*reduced, segs)?;
                     push_nested_nla(&mut body, RTA_ENCAP, |e| {
                         push_nla(e, SEG6_IPTUNNEL_SRH, &srh);
                     });
                 }
-                EncapSpec::Mpls { labels, gateway, .. } => {
+                EncapSpec::Mpls {
+                    labels, gateway, ..
+                } => {
                     push_nla(&mut body, RTA_GATEWAY, &gateway.octets());
-                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_MPLS.to_ne_bytes());
+                    push_nla(
+                        &mut body,
+                        RTA_ENCAP_TYPE,
+                        &LWTUNNEL_ENCAP_MPLS.to_ne_bytes(),
+                    );
                     let stack = encode_mpls_label_stack(labels)?;
                     push_nested_nla(&mut body, RTA_ENCAP, |e| {
                         push_nla(e, MPLS_IPTUNNEL_DST, &stack);
@@ -1858,7 +2063,8 @@ mod imp {
                         continue;
                     }
                 };
-                if let Err(e) = check_rtnetlink_write_allowed(&self.write_mode, RTM_NEWROUTE, &body) {
+                if let Err(e) = check_rtnetlink_write_allowed(&self.write_mode, RTM_NEWROUTE, &body)
+                {
                     self.blocked_writes.fetch_add(1, Ordering::Relaxed);
                     results[i] = Err(e);
                     continue;
@@ -1873,7 +2079,9 @@ mod imp {
                 let total = (16 + body.len()) as u32;
                 batch_pkt.extend_from_slice(&total.to_ne_bytes());
                 batch_pkt.extend_from_slice(&RTM_NEWROUTE.to_ne_bytes());
-                batch_pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes());
+                batch_pkt.extend_from_slice(
+                    &(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes(),
+                );
                 batch_pkt.extend_from_slice(&seq.to_ne_bytes());
                 batch_pkt.extend_from_slice(&0u32.to_ne_bytes());
                 batch_pkt.extend_from_slice(&body);
@@ -1882,7 +2090,9 @@ mod imp {
             if seq_to_idx.is_empty() {
                 return results;
             }
-            if unsafe { libc::send(self.fd, batch_pkt.as_ptr() as *const _, batch_pkt.len(), 0) } < 0 {
+            if unsafe { libc::send(self.fd, batch_pkt.as_ptr() as *const _, batch_pkt.len(), 0) }
+                < 0
+            {
                 let e = format!("batch send failed: {}", std::io::Error::last_os_error());
                 let _ = self.reconnect();
                 for &idx in seq_to_idx.values() {
@@ -1898,10 +2108,16 @@ mod imp {
                 }
                 let n = unsafe { libc::recv(self.fd, resp.as_mut_ptr() as *mut _, resp.len(), 0) };
                 if n <= 0 {
-                    let e = format!("batch recv timeout/error: {}", std::io::Error::last_os_error());
+                    let e = format!(
+                        "batch recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    );
                     let _ = self.reconnect();
                     for &idx in seq_to_idx.values() {
-                        if results[idx].as_ref().is_err_and(|s| s == "missing netlink ACK") {
+                        if results[idx]
+                            .as_ref()
+                            .is_err_and(|s| s == "missing netlink ACK")
+                        {
                             results[idx] = Err(e.clone());
                         }
                     }
@@ -1918,7 +2134,8 @@ mod imp {
                     }
                     if let Some(&idx) = seq_to_idx.get(&mseq) {
                         if mtype == NLMSG_ERROR && mlen >= 20 {
-                            let errno = i32::from_ne_bytes(resp[off + 16..off + 20].try_into().unwrap());
+                            let errno =
+                                i32::from_ne_bytes(resp[off + 16..off + 20].try_into().unwrap());
                             results[idx] = if errno == 0 {
                                 Ok(())
                             } else {
@@ -1930,7 +2147,10 @@ mod imp {
                     off += align4(mlen);
                 }
             }
-            if results.iter().any(|r| r.as_ref().is_err_and(|s| s == "Kernel(-19)")) {
+            if results
+                .iter()
+                .any(|r| r.as_ref().is_err_and(|s| s == "Kernel(-19)"))
+            {
                 // As in `install_route`: the retry must see a recreated interface's new index.
                 let _ = self.refresh_if_indices();
             }
@@ -1956,7 +2176,9 @@ mod imp {
             }
         }
 
-        pub fn dump_managed_v4_routes(&mut self) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+        pub fn dump_managed_v4_routes(
+            &mut self,
+        ) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
             self.dump_routes_family(libc::AF_INET as u8, None)
         }
 
@@ -1994,7 +2216,10 @@ mod imp {
             pkt.extend_from_slice(&body);
 
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-                return Err(format!("netlink dump send failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "netlink dump send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
 
             let mut out = BTreeMap::new();
@@ -2009,7 +2234,10 @@ mod imp {
                 };
                 if n <= 0 {
                     let _ = self.reconnect();
-                    return Err(format!("netlink dump recv timeout/error: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "netlink dump recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let buf = &self.dump_buf;
                 let mut off = 0usize;
@@ -2082,7 +2310,8 @@ mod imp {
             let mut table_dumps: BTreeMap<u32, Result<BTreeMap<RouteKey, ObservedRoute>, String>> =
                 BTreeMap::new();
             for r in routes {
-                if let std::collections::btree_map::Entry::Vacant(e) = table_dumps.entry(r.table_id) {
+                if let std::collections::btree_map::Entry::Vacant(e) = table_dumps.entry(r.table_id)
+                {
                     e.insert(self.dump_managed_v4_routes_in_table(Some(r.table_id)));
                 }
             }
@@ -2349,14 +2578,22 @@ mod imp {
             match &route.encap {
                 EncapSpecV6::None => {}
                 EncapSpecV6::Seg6 { reduced, segs } => {
-                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+                    push_nla(
+                        &mut body,
+                        RTA_ENCAP_TYPE,
+                        &LWTUNNEL_ENCAP_SEG6.to_ne_bytes(),
+                    );
                     let srh = encode_seg6_iptunnel_srh(*reduced, segs)?;
                     push_nested_nla(&mut body, RTA_ENCAP, |e| {
                         push_nla(e, SEG6_IPTUNNEL_SRH, &srh);
                     });
                 }
                 EncapSpecV6::Seg6Local(spec) => {
-                    push_nla(&mut body, RTA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6_LOCAL.to_ne_bytes());
+                    push_nla(
+                        &mut body,
+                        RTA_ENCAP_TYPE,
+                        &LWTUNNEL_ENCAP_SEG6_LOCAL.to_ne_bytes(),
+                    );
                     let local_nlas = encode_seg6_local_nlas(spec)?;
                     push_nested_nla(&mut body, RTA_ENCAP, |e| {
                         e.extend_from_slice(&local_nlas);
@@ -2401,16 +2638,27 @@ mod imp {
             pkt.extend_from_slice(&0u32.to_ne_bytes());
             pkt.extend_from_slice(&body);
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-                return Err(format!("netlink v6 dump send failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "netlink v6 dump send failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut out = BTreeMap::new();
             for _ in 0..64 {
                 let n = unsafe {
-                    libc::recv(self.fd, self.dump_buf.as_mut_ptr() as *mut _, self.dump_buf.len(), 0)
+                    libc::recv(
+                        self.fd,
+                        self.dump_buf.as_mut_ptr() as *mut _,
+                        self.dump_buf.len(),
+                        0,
+                    )
                 };
                 if n <= 0 {
                     let _ = self.reconnect();
-                    return Err(format!("netlink v6 dump recv timeout/error: {}", std::io::Error::last_os_error()));
+                    return Err(format!(
+                        "netlink v6 dump recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 let buf = &self.dump_buf;
                 let mut off = 0usize;
@@ -2441,7 +2689,9 @@ mod imp {
                                 -1
                             };
                             let _ = self.reconnect();
-                            return Err(format!("netlink v6 dump returned NLMSG_ERROR errno={errno}"));
+                            return Err(format!(
+                                "netlink v6 dump returned NLMSG_ERROR errno={errno}"
+                            ));
                         }
                         if mtype == RTM_NEWROUTE && mlen >= 28 {
                             let rtm = &buf[off + 16..off + 28];
@@ -2463,7 +2713,9 @@ mod imp {
                                 let mut seg6_local = None;
                                 for (t, v) in parse_nlas(&buf[off + 28..off + mlen]) {
                                     match t {
-                                        RTA_TABLE if v.len() == 4 => tid = u32::from_ne_bytes(v.try_into().unwrap()),
+                                        RTA_TABLE if v.len() == 4 => {
+                                            tid = u32::from_ne_bytes(v.try_into().unwrap())
+                                        }
                                         RTA_DST if v.len() == 16 => {
                                             let b: [u8; 16] = v.try_into().unwrap();
                                             dst = Ipv6Addr::from(b);
@@ -2472,17 +2724,28 @@ mod imp {
                                             let b: [u8; 16] = v.try_into().unwrap();
                                             gateway = Some(Ipv6Addr::from(b));
                                         }
-                                        RTA_OIF if v.len() == 4 => oif_index = u32::from_ne_bytes(v.try_into().unwrap()),
-                                        RTA_PRIORITY if v.len() == 4 => metric = Some(u32::from_ne_bytes(v.try_into().unwrap())),
-                                        RTA_NH_ID if v.len() == 4 => nexthop_id = Some(u32::from_ne_bytes(v.try_into().unwrap())),
+                                        RTA_OIF if v.len() == 4 => {
+                                            oif_index = u32::from_ne_bytes(v.try_into().unwrap())
+                                        }
+                                        RTA_PRIORITY if v.len() == 4 => {
+                                            metric = Some(u32::from_ne_bytes(v.try_into().unwrap()))
+                                        }
+                                        RTA_NH_ID if v.len() == 4 => {
+                                            nexthop_id =
+                                                Some(u32::from_ne_bytes(v.try_into().unwrap()))
+                                        }
                                         RTA_METRICS => {
                                             for (mt, mv) in parse_nlas(v) {
                                                 if mt == RTAX_MTU && mv.len() == 4 {
-                                                    mtu = Some(u32::from_ne_bytes(mv.try_into().unwrap()));
+                                                    mtu = Some(u32::from_ne_bytes(
+                                                        mv.try_into().unwrap(),
+                                                    ));
                                                 }
                                             }
                                         }
-                                        RTA_ENCAP_TYPE if v.len() == 2 => encap_type = Some(u16::from_ne_bytes([v[0], v[1]])),
+                                        RTA_ENCAP_TYPE if v.len() == 2 => {
+                                            encap_type = Some(u16::from_ne_bytes([v[0], v[1]]))
+                                        }
                                         RTA_ENCAP => encap_raw = Some(v),
                                         _ => {}
                                     }
@@ -2493,7 +2756,9 @@ mod imp {
                                     } else if encap_type == Some(LWTUNNEL_ENCAP_SEG6) {
                                         for (et, ev) in parse_nlas(v) {
                                             if et == SEG6_IPTUNNEL_SRH && ev.len() >= 12 {
-                                                seg6_mode = Some(u32::from_ne_bytes(ev[0..4].try_into().unwrap()));
+                                                seg6_mode = Some(u32::from_ne_bytes(
+                                                    ev[0..4].try_into().unwrap(),
+                                                ));
                                                 if let Some(parsed) = parse_raw_srh(&ev[4..]) {
                                                     seg6_segs = parsed;
                                                 }
@@ -2502,7 +2767,11 @@ mod imp {
                                     }
                                 }
                                 if table_id.is_none_or(|want| want == tid) {
-                                    let key = RouteKeyV6 { table_id: tid, dst, prefix_len };
+                                    let key = RouteKeyV6 {
+                                        table_id: tid,
+                                        dst,
+                                        prefix_len,
+                                    };
                                     out.insert(
                                         key.clone(),
                                         ObservedV6Route {
@@ -2545,12 +2814,17 @@ mod imp {
 
         /// F2: Verifies multiple desired IPv6 routes using at most ONE kernel dump per distinct
         /// `(proto, table_id)`, preserving per-route verification diagnostics.
-        pub fn verify_v6_routes_batch(&mut self, routes: &[DesiredV6Route]) -> Vec<Result<(), String>> {
+        pub fn verify_v6_routes_batch(
+            &mut self,
+            routes: &[DesiredV6Route],
+        ) -> Vec<Result<(), String>> {
             if routes.is_empty() {
                 return Vec::new();
             }
-            let mut dumps: BTreeMap<(u8, u32), Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>> =
-                BTreeMap::new();
+            let mut dumps: BTreeMap<
+                (u8, u32),
+                Result<BTreeMap<RouteKeyV6, ObservedV6Route>, String>,
+            > = BTreeMap::new();
             let mut oifs: Vec<Result<Option<u32>, String>> = Vec::with_capacity(routes.len());
             for r in routes {
                 let oif_res = match r.oif_name {
@@ -2611,7 +2885,11 @@ mod imp {
             body[2] = proto;
             push_nla(&mut body, NHA_ID, &id.to_ne_bytes());
             push_nla(&mut body, NHA_OIF, &oif.to_ne_bytes());
-            push_nla(&mut body, NHA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+            push_nla(
+                &mut body,
+                NHA_ENCAP_TYPE,
+                &LWTUNNEL_ENCAP_SEG6.to_ne_bytes(),
+            );
             push_nested_nla(&mut body, NHA_ENCAP, |enc| {
                 push_nla(enc, SEG6_IPTUNNEL_SRH, &srh);
             });
@@ -2642,7 +2920,11 @@ mod imp {
             body[2] = proto;
             push_nla(&mut body, NHA_ID, &PROBE_NH_ID.to_ne_bytes());
             push_nla(&mut body, NHA_OIF, &oif.to_ne_bytes());
-            push_nla(&mut body, NHA_ENCAP_TYPE, &LWTUNNEL_ENCAP_SEG6.to_ne_bytes());
+            push_nla(
+                &mut body,
+                NHA_ENCAP_TYPE,
+                &LWTUNNEL_ENCAP_SEG6.to_ne_bytes(),
+            );
             push_nested_nla(&mut body, NHA_ENCAP, |enc| {
                 push_nla(enc, SEG6_IPTUNNEL_SRH, &srh);
             });
@@ -2656,7 +2938,10 @@ mod imp {
         }
 
         /// Installs or atomically replaces a resilient nexthop group (`NEXTHOP_GRP_TYPE_RES`).
-        pub fn install_resilient_nh_group(&mut self, grp: &ResilientNhGroupSpec) -> Result<(), String> {
+        pub fn install_resilient_nh_group(
+            &mut self,
+            grp: &ResilientNhGroupSpec,
+        ) -> Result<(), String> {
             if grp.members.is_empty() {
                 return Err("resilient nexthop group requires at least one member".to_string());
             }
@@ -2670,7 +2955,11 @@ mod imp {
                 members_bytes.extend_from_slice(&[0u8; 3]);
             }
             push_nla(&mut body, NHA_GROUP, &members_bytes);
-            push_nla(&mut body, NHA_GROUP_TYPE, &NEXTHOP_GRP_TYPE_RES.to_ne_bytes());
+            push_nla(
+                &mut body,
+                NHA_GROUP_TYPE,
+                &NEXTHOP_GRP_TYPE_RES.to_ne_bytes(),
+            );
             push_nested_nla(&mut body, NHA_RES_GROUP, |rg| {
                 push_nla(rg, NHA_RES_GROUP_BUCKETS, &grp.buckets.to_ne_bytes());
             });
@@ -2750,7 +3039,9 @@ mod imp {
                                 return Ok(BTreeMap::new());
                             }
                             let _ = self.reconnect();
-                            return Err(format!("RTM_GETNEXTHOP dump returned NLMSG_ERROR errno={errno}"));
+                            return Err(format!(
+                                "RTM_GETNEXTHOP dump returned NLMSG_ERROR errno={errno}"
+                            ));
                         }
                         if mtype == RTM_NEWNEXTHOP && mlen >= 24 {
                             let nhm = &buf[off + 16..off + 24];
@@ -2865,7 +3156,9 @@ mod imp {
             let mut buf = vec![0u8; 65536];
             for _ in 0..32 {
                 let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
-                if n <= 0 { break; }
+                if n <= 0 {
+                    break;
+                }
                 let mut off = 0usize;
                 let tot = n as usize;
                 let mut done = false;
@@ -2873,7 +3166,9 @@ mod imp {
                     let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
                     let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
                     let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
-                    if mlen < 16 || off + mlen > tot { break; }
+                    if mlen < 16 || off + mlen > tot {
+                        break;
+                    }
                     if mseq == target_seq {
                         if mtype == NLMSG_DONE || mtype == NLMSG_ERROR {
                             done = true;
@@ -2893,7 +3188,9 @@ mod imp {
                     }
                     off += align4(mlen);
                 }
-                if done { break; }
+                if done {
+                    break;
+                }
             }
             let mut cnt = 0usize;
             for (plen, label) in to_del {
@@ -2944,18 +3241,26 @@ mod imp {
         let mut pkt = Vec::with_capacity(total as usize);
         pkt.extend_from_slice(&total.to_ne_bytes());
         pkt.extend_from_slice(&RTM_NEWLINK.to_ne_bytes());
-        pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL).to_ne_bytes());
+        pkt.extend_from_slice(
+            &(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL).to_ne_bytes(),
+        );
         pkt.extend_from_slice(&target_seq.to_ne_bytes());
         pkt.extend_from_slice(&0u32.to_ne_bytes());
         pkt.extend_from_slice(&body);
         if unsafe { libc::send(fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-            return Err(format!("RTM_NEWLINK({name}) send failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "RTM_NEWLINK({name}) send failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let mut resp = [0u8; 4096];
         for _ in 0..8 {
             let n = unsafe { libc::recv(fd, resp.as_mut_ptr() as *mut _, resp.len(), 0) };
             if n < 20 {
-                return Err(format!("RTM_NEWLINK({name}) recv failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "RTM_NEWLINK({name}) recv failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let rtype = u16::from_ne_bytes([resp[4], resp[5]]);
             let rseq = u32::from_ne_bytes(resp[8..12].try_into().unwrap());
@@ -2994,18 +3299,26 @@ mod imp {
         let mut pkt = Vec::with_capacity(total as usize);
         pkt.extend_from_slice(&total.to_ne_bytes());
         pkt.extend_from_slice(&RTM_NEWADDR.to_ne_bytes());
-        pkt.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes());
+        pkt.extend_from_slice(
+            &(NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE).to_ne_bytes(),
+        );
         pkt.extend_from_slice(&target_seq.to_ne_bytes());
         pkt.extend_from_slice(&0u32.to_ne_bytes());
         pkt.extend_from_slice(&body);
         if unsafe { libc::send(fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
-            return Err(format!("RTM_NEWADDR send failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "RTM_NEWADDR send failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let mut resp = [0u8; 4096];
         for _ in 0..8 {
             let n = unsafe { libc::recv(fd, resp.as_mut_ptr() as *mut _, resp.len(), 0) };
             if n < 20 {
-                return Err(format!("RTM_NEWADDR recv failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "RTM_NEWADDR recv failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let rtype = u16::from_ne_bytes([resp[4], resp[5]]);
             let rseq = u32::from_ne_bytes(resp[8..12].try_into().unwrap());
@@ -3014,7 +3327,11 @@ mod imp {
             }
             if rtype == NLMSG_ERROR {
                 let errno = i32::from_ne_bytes(resp[16..20].try_into().unwrap());
-                return if errno == 0 { Ok(()) } else { Err(format!("RTM_NEWADDR errno={errno}")) };
+                return if errno == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("RTM_NEWADDR errno={errno}"))
+                };
             }
         }
         Err("RTM_NEWADDR no ACK".to_string())
@@ -3037,7 +3354,9 @@ mod imp {
             let mut seq = 0u32;
             let dummy_sr0 = create_link_in_current(fd, &mut seq, "sr0", "dummy", None);
             if let Err(ref e) = dummy_sr0 {
-                unsafe { libc::close(fd); }
+                unsafe {
+                    libc::close(fd);
+                }
                 return Ok(KernelFeatureProbe {
                     dummy_sr0: Err(e.clone()),
                     seg6local_next_csid: Err("skipped: sr0 creation failed".to_string()),
@@ -3149,7 +3468,13 @@ mod imp {
                     }
                     let sr0_idx = prog.ifindex("sr0")?;
                     let mut aseq = prog.seq;
-                    add_v4_addr_in_current(prog.fd, &mut aseq, sr0_idx, Ipv4Addr::new(10, 254, 0, 1), 30)?;
+                    add_v4_addr_in_current(
+                        prog.fd,
+                        &mut aseq,
+                        sr0_idx,
+                        Ipv4Addr::new(10, 254, 0, 1),
+                        30,
+                    )?;
                     prog.seq = aseq;
                     prog.install_route(&DesiredRoute {
                         table_id: 1010,
@@ -3205,7 +3530,12 @@ mod imp {
             }
             Ok(())
         }
-        pub fn open(netns: &str, proto: u8, sr_dev: &str, ifaces: &[String]) -> Result<Self, String> {
+        pub fn open(
+            netns: &str,
+            proto: u8,
+            sr_dev: &str,
+            ifaces: &[String],
+        ) -> Result<Self, String> {
             let ns = veer_common::NetnsHandle::open_checked(netns)?;
             Self::open_with_handle(ns, proto, sr_dev, ifaces)
         }
@@ -3256,10 +3586,17 @@ mod imp {
         pub fn list_all_links_detailed(&mut self) -> Result<Vec<DetailedLinkInfo>, String> {
             Ok(Vec::new())
         }
-        pub fn list_iface_addrs(&mut self) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
+        pub fn list_iface_addrs(
+            &mut self,
+        ) -> Result<BTreeMap<u32, Vec<ObservedIfaceAddr>>, String> {
             Ok(BTreeMap::new())
         }
-        pub fn ensure_v6_main_rule(&mut self, _pref: u32, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
+        pub fn ensure_v6_main_rule(
+            &mut self,
+            _pref: u32,
+            _prefix: Ipv6Addr,
+            _len: u8,
+        ) -> Result<(), String> {
             self.check_write(32)
         }
         pub fn refresh_if_indices(&mut self) -> Result<(), String> {
@@ -3271,10 +3608,20 @@ mod imp {
         pub fn ifname_by_index(&self, _idx: u32) -> Option<String> {
             None
         }
-        pub fn ensure_v4_fwmark_rule(&mut self, _pref: u32, _fwmark: u32, _table_id: u32) -> Result<(), String> {
+        pub fn ensure_v4_fwmark_rule(
+            &mut self,
+            _pref: u32,
+            _fwmark: u32,
+            _table_id: u32,
+        ) -> Result<(), String> {
             self.check_write(32)
         }
-        pub fn ensure_v6_locator_route(&mut self, _prefix: Ipv6Addr, _len: u8, _iface: &str) -> Result<(), String> {
+        pub fn ensure_v6_locator_route(
+            &mut self,
+            _prefix: Ipv6Addr,
+            _len: u8,
+            _iface: &str,
+        ) -> Result<(), String> {
             self.check_write(24)
         }
         pub fn ensure_v6_blackhole(&mut self, _prefix: Ipv6Addr, _len: u8) -> Result<(), String> {
@@ -3289,14 +3636,23 @@ mod imp {
         pub fn delete_route(&mut self, _key: &RouteKey) -> Result<(), String> {
             self.check_write(25)
         }
-        pub fn delete_route_with_scope(&mut self, _key: &RouteKey, _scope: u8) -> Result<(), String> {
+        pub fn delete_route_with_scope(
+            &mut self,
+            _key: &RouteKey,
+            _scope: u8,
+        ) -> Result<(), String> {
             self.check_write(25)
         }
-        pub fn dump_managed_v4_routes(&mut self) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+        pub fn dump_managed_v4_routes(
+            &mut self,
+        ) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
             let _ = self.proto;
             Ok(BTreeMap::new())
         }
-        pub fn dump_managed_v4_routes_in_table(&mut self, _table_id: Option<u32>) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
+        pub fn dump_managed_v4_routes_in_table(
+            &mut self,
+            _table_id: Option<u32>,
+        ) -> Result<BTreeMap<RouteKey, ObservedRoute>, String> {
             let _ = self.proto;
             Ok(BTreeMap::new())
         }
@@ -3389,7 +3745,10 @@ mod imp {
         pub fn verify_v6_route(&mut self, _desired: &DesiredV6Route) -> Result<(), String> {
             Ok(())
         }
-        pub fn verify_v6_routes_batch(&mut self, routes: &[DesiredV6Route]) -> Vec<Result<(), String>> {
+        pub fn verify_v6_routes_batch(
+            &mut self,
+            routes: &[DesiredV6Route],
+        ) -> Vec<Result<(), String>> {
             vec![Ok(()); routes.len()]
         }
         pub fn install_nexthop_v6(&mut self, _nh: &NexthopV6Spec) -> Result<(), String> {
@@ -3413,7 +3772,10 @@ mod imp {
         ) -> bool {
             false
         }
-        pub fn install_resilient_nh_group(&mut self, _grp: &ResilientNhGroupSpec) -> Result<(), String> {
+        pub fn install_resilient_nh_group(
+            &mut self,
+            _grp: &ResilientNhGroupSpec,
+        ) -> Result<(), String> {
             self.check_write(104)
         }
     }
@@ -3474,8 +3836,18 @@ mod tests {
         };
         // struct rtmsg; rtm_table is RT_TABLE_COMPAT for table ids above 255.
         let mut msg = vec![
-            AF_INET_NL, desired.prefix_len, 0, 0, 252, desired.proto,
-            RT_SCOPE_UNIVERSE, RTN_UNICAST, 0, 0, 0, 0,
+            AF_INET_NL,
+            desired.prefix_len,
+            0,
+            0,
+            252,
+            desired.proto,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            0,
+            0,
+            0,
+            0,
         ];
         push_nla(&mut msg, RTA_TABLE, &desired.table_id.to_ne_bytes());
         push_nla(&mut msg, RTA_DST, &desired.dst.octets());
@@ -3541,8 +3913,11 @@ mod tests {
             .collect();
         for reduced in [false, true] {
             for n in 1..=segs.len() {
-                let obs = v4_readback(EncapSpec::Seg6 { reduced, segs: segs[..n].to_vec() })
-                    .unwrap_or_else(|e| panic!("reduced={reduced} {n} segs: {e}"));
+                let obs = v4_readback(EncapSpec::Seg6 {
+                    reduced,
+                    segs: segs[..n].to_vec(),
+                })
+                .unwrap_or_else(|e| panic!("reduced={reduced} {n} segs: {e}"));
                 assert!(obs.mpls_labels.is_empty());
             }
         }
@@ -3650,27 +4025,77 @@ mod tests {
         let oifs = vec![Ok(Some(12)), Ok(Some(13)), Ok(None)];
 
         let mut dump_flex = BTreeMap::new();
-        let k1 = RouteKeyV6 { table_id: 1601, dst: d1, prefix_len: 48 };
-        dump_flex.insert(k1.clone(), ObservedV6Route {
-            key: k1, proto: 201, rtm_type: 1, scope: 0, oif_index: 12,
-            gateway: None, mtu: None, metric: Some(256), nexthop_id: None,
-            encap_type: None, seg6_mode: None, seg6_segs: Vec::new(), seg6_local: None,
-        });
+        let k1 = RouteKeyV6 {
+            table_id: 1601,
+            dst: d1,
+            prefix_len: 48,
+        };
+        dump_flex.insert(
+            k1.clone(),
+            ObservedV6Route {
+                key: k1,
+                proto: 201,
+                rtm_type: 1,
+                scope: 0,
+                oif_index: 12,
+                gateway: None,
+                mtu: None,
+                metric: Some(256),
+                nexthop_id: None,
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: None,
+            },
+        );
         // Intentionally mismatch r2 seg6_local oif (9 != 7) to test mixed pass/fail parity!
-        let k2 = RouteKeyV6 { table_id: 1601, dst: d2, prefix_len: 48 };
-        dump_flex.insert(k2.clone(), ObservedV6Route {
-            key: k2, proto: 201, rtm_type: 1, scope: 0, oif_index: 13,
-            gateway: None, mtu: None, metric: Some(256), nexthop_id: None,
-            encap_type: Some(LWTUNNEL_ENCAP_SEG6_LOCAL), seg6_mode: None, seg6_segs: Vec::new(),
-            seg6_local: Some(Seg6LocalSpec::EndDx2 { oif: 9 }),
-        });
+        let k2 = RouteKeyV6 {
+            table_id: 1601,
+            dst: d2,
+            prefix_len: 48,
+        };
+        dump_flex.insert(
+            k2.clone(),
+            ObservedV6Route {
+                key: k2,
+                proto: 201,
+                rtm_type: 1,
+                scope: 0,
+                oif_index: 13,
+                gateway: None,
+                mtu: None,
+                metric: Some(256),
+                nexthop_id: None,
+                encap_type: Some(LWTUNNEL_ENCAP_SEG6_LOCAL),
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: Some(Seg6LocalSpec::EndDx2 { oif: 9 }),
+            },
+        );
         let mut dump_main = BTreeMap::new();
-        let k3 = RouteKeyV6 { table_id: 254, dst: d3, prefix_len: 48 };
-        dump_main.insert(k3.clone(), ObservedV6Route {
-            key: k3, proto: 199, rtm_type: 1, scope: 0, oif_index: 0,
-            gateway: None, mtu: None, metric: Some(512), nexthop_id: Some(7004),
-            encap_type: None, seg6_mode: None, seg6_segs: Vec::new(), seg6_local: None,
-        });
+        let k3 = RouteKeyV6 {
+            table_id: 254,
+            dst: d3,
+            prefix_len: 48,
+        };
+        dump_main.insert(
+            k3.clone(),
+            ObservedV6Route {
+                key: k3,
+                proto: 199,
+                rtm_type: 1,
+                scope: 0,
+                oif_index: 0,
+                gateway: None,
+                mtu: None,
+                metric: Some(512),
+                nexthop_id: Some(7004),
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                seg6_local: None,
+            },
+        );
 
         let mut dumps = BTreeMap::new();
         dumps.insert((201, 1601), Ok(dump_flex.clone()));
@@ -3692,7 +4117,11 @@ mod tests {
     fn check_observed_v6_route_rejects_leftover_encap_on_a_plain_route() {
         let dst: Ipv6Addr = "fd7e:7e80:4::".parse().unwrap();
         let gw: Ipv6Addr = "fd7e:7e8f::3".parse().unwrap();
-        let key = RouteKeyV6 { table_id: 1601, dst, prefix_len: 48 };
+        let key = RouteKeyV6 {
+            table_id: 1601,
+            dst,
+            prefix_len: 48,
+        };
         let mut desired = DesiredV6Route {
             table_id: 1601,
             dst,
@@ -3707,10 +4136,19 @@ mod tests {
             encap: EncapSpecV6::None,
         };
         let mut obs = ObservedV6Route {
-            key: key.clone(), proto: 201, rtm_type: RTN_UNICAST, scope: 0, oif_index: 13,
-            gateway: Some(gw), mtu: Some(1524), metric: Some(256), nexthop_id: None,
-            encap_type: Some(LWTUNNEL_ENCAP_SEG6), seg6_mode: Some(SEG6_IPTUN_MODE_ENCAP_RED),
-            seg6_segs: vec!["fd7e:7e80:5:4:d010::".parse().unwrap()], seg6_local: None,
+            key: key.clone(),
+            proto: 201,
+            rtm_type: RTN_UNICAST,
+            scope: 0,
+            oif_index: 13,
+            gateway: Some(gw),
+            mtu: Some(1524),
+            metric: Some(256),
+            nexthop_id: None,
+            encap_type: Some(LWTUNNEL_ENCAP_SEG6),
+            seg6_mode: Some(SEG6_IPTUN_MODE_ENCAP_RED),
+            seg6_segs: vec!["fd7e:7e80:5:4:d010::".parse().unwrap()],
+            seg6_local: None,
         };
         let check = |d: &DesiredV6Route, o: &ObservedV6Route| {
             check_observed_v6_route(d, Some(13), &BTreeMap::from([(key.clone(), o.clone())]))
@@ -4051,7 +4489,10 @@ mod tests {
     #[cfg(feature = "fault-inject")]
     #[test]
     fn fault_inject_spec_parses_and_triggers_deterministically() {
-        let spec = fault_inject::NetlinkFaultSpec::parse("fail:RTM_NEWROUTE_V4:nth=2:count=2:errno=ENOBUFS").unwrap();
+        let spec = fault_inject::NetlinkFaultSpec::parse(
+            "fail:RTM_NEWROUTE_V4:nth=2:count=2:errno=ENOBUFS",
+        )
+        .unwrap();
         assert_eq!(spec.msg_type, Some(RTM_NEWROUTE));
         assert_eq!(spec.family, Some(AF_INET_NL));
         assert_eq!(spec.nth, 2);
@@ -4070,6 +4511,9 @@ mod tests {
         assert_eq!(inj.check(RTM_NEWROUTE, Some(AF_INET_NL)), None);
 
         assert!(fault_inject::NetlinkFaultSpec::parse("bogus").is_none());
-        assert!(fault_inject::NetlinkFaultSpec::parse("fail:RTM_NEWROUTE:nth=0:errno=ENOBUFS").is_none());
+        assert!(
+            fault_inject::NetlinkFaultSpec::parse("fail:RTM_NEWROUTE:nth=0:errno=ENOBUFS")
+                .is_none()
+        );
     }
 }

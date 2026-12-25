@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
-use veer_common::{encode_mtu_probe, AdjConfig, MtuProbePacket, NodeId};
 use tokio::net::UdpSocket;
+use veer_common::{encode_mtu_probe, AdjConfig, MtuProbePacket, NodeId};
 
 /// Per-adjacency DF MTU self-check state with strict ACK matching and binary search
 /// (fixes Mythos Stage 1 M3).
@@ -50,7 +50,13 @@ impl MtuState {
     }
 
     /// Strict in-flight ACK matching: must match `seq`, `probe_size`, and `my_boot_epoch`.
-    pub fn on_ack(&mut self, my_boot_epoch: u64, echo_epoch: u64, seq: u32, probe_size: u16) -> bool {
+    pub fn on_ack(
+        &mut self,
+        my_boot_epoch: u64,
+        echo_epoch: u64,
+        seq: u32,
+        probe_size: u16,
+    ) -> bool {
         if !self.pending_ack
             || echo_epoch != my_boot_epoch
             || seq != self.in_flight_seq
@@ -352,7 +358,10 @@ mod tests {
         // Runtime interface MTU drops from 1440 to 1420 (e.g., migrating WG underlay v4 -> v6).
         // First EMSGSIZE on 1440 must immediately invalidate the stale verified 1440 state.
         let next = st.on_local_emsgsize(1440).expect("should keep searching");
-        assert!(!st.verified, "stale verified flag must clear on EMSGSIZE <= low_mtu");
+        assert!(
+            !st.verified,
+            "stale verified flag must clear on EMSGSIZE <= low_mtu"
+        );
         assert_eq!(st.effective_mtu, 1280);
         assert_eq!(st.low_mtu, 1280);
         assert_eq!(st.high_mtu, 1439);

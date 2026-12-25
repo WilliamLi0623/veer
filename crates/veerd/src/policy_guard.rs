@@ -177,7 +177,10 @@ fn canonical_diff_hash(req: &TuneRequest) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn validate_bounds(req: &TuneRequest, cur: &PolicyTuneSnapshot) -> Result<Vec<ParamDiff>, GuardError> {
+fn validate_bounds(
+    req: &TuneRequest,
+    cur: &PolicyTuneSnapshot,
+) -> Result<Vec<ParamDiff>, GuardError> {
     if req.reason.trim().is_empty()
         || req.reason.len() > 256
         || req.reason.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -185,7 +188,8 @@ fn validate_bounds(req: &TuneRequest, cur: &PolicyTuneSnapshot) -> Result<Vec<Pa
         return Err(GuardError {
             status: "400 Bad Request",
             reason: "invalid_reason",
-            message: "reason must be non-empty, <= 256 bytes, and contain no control characters".to_string(),
+            message: "reason must be non-empty, <= 256 bytes, and contain no control characters"
+                .to_string(),
         });
     }
     let mut diffs = Vec::new();
@@ -334,7 +338,10 @@ impl PolicyGuard {
             }));
         };
         let supplied = auth_header
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
             .map(str::trim)
             .unwrap_or("");
         if supplied.is_empty() || !ct_eq(supplied, expected) {
@@ -347,7 +354,12 @@ impl PolicyGuard {
         Ok(())
     }
 
-    pub fn dry_run(&self, auth_header: Option<&str>, body: &str, now_mono_s: u64) -> Result<String, GuardError> {
+    pub fn dry_run(
+        &self,
+        auth_header: Option<&str>,
+        body: &str,
+        now_mono_s: u64,
+    ) -> Result<String, GuardError> {
         self.check_auth(auth_header)?;
         let req: TuneRequest = serde_json::from_str(body).map_err(|e| {
             let (status, reason) = if e.to_string().contains("unknown field") {
@@ -400,7 +412,12 @@ impl PolicyGuard {
         .to_string())
     }
 
-    pub fn commit(&self, auth_header: Option<&str>, body: &str, now_mono_s: u64) -> Result<(TuneCommand, String), GuardError> {
+    pub fn commit(
+        &self,
+        auth_header: Option<&str>,
+        body: &str,
+        now_mono_s: u64,
+    ) -> Result<(TuneCommand, String), GuardError> {
         self.check_auth(auth_header)?;
         let raw_val: serde_json::Value = serde_json::from_str(body).map_err(|e| {
             self.reject(GuardError {
@@ -409,7 +426,11 @@ impl PolicyGuard {
                 message: e.to_string(),
             })
         })?;
-        if raw_val.get("dry_run_token").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+        if raw_val
+            .get("dry_run_token")
+            .and_then(|v| v.as_str())
+            .is_none_or(str::is_empty)
+        {
             return Err(self.reject(GuardError {
                 status: "403 Forbidden",
                 reason: "missing_dry_run_token",
@@ -441,13 +462,17 @@ impl PolicyGuard {
                 }));
             }
         }
-        let cur = g.policies.get(&req.policy).ok_or_else(|| {
-            self.reject(GuardError {
-                status: "400 Bad Request",
-                reason: "unknown_policy",
-                message: format!("unknown policy '{}'", req.policy),
-            })
-        })?.clone();
+        let cur = g
+            .policies
+            .get(&req.policy)
+            .ok_or_else(|| {
+                self.reject(GuardError {
+                    status: "400 Bad Request",
+                    reason: "unknown_policy",
+                    message: format!("unknown policy '{}'", req.policy),
+                })
+            })?
+            .clone();
         let diffs = validate_bounds(&req, &cur).map_err(|e| self.reject(e))?;
 
         g.pending.retain(|p| p.expires_unix_s > now_mono_s);
@@ -466,12 +491,24 @@ impl PolicyGuard {
         g.pending.remove(pos);
 
         if let Some(snap) = g.policies.get_mut(&req.policy) {
-            if let Some(v) = req.hysteresis_abs_ms { snap.hysteresis_abs_ms = v; }
-            if let Some(v) = req.hysteresis_rtt_pct { snap.hysteresis_rtt_pct = v; }
-            if let Some(v) = req.confirm_ticks { snap.confirm_ticks = v; }
-            if let Some(v) = req.min_hold_s { snap.min_hold_s = v; }
-            if let Some(v) = req.max_hold_s { snap.max_hold_s = v; }
-            if let Some(v) = req.max_loss_ratio { snap.max_loss_ratio = v; }
+            if let Some(v) = req.hysteresis_abs_ms {
+                snap.hysteresis_abs_ms = v;
+            }
+            if let Some(v) = req.hysteresis_rtt_pct {
+                snap.hysteresis_rtt_pct = v;
+            }
+            if let Some(v) = req.confirm_ticks {
+                snap.confirm_ticks = v;
+            }
+            if let Some(v) = req.min_hold_s {
+                snap.min_hold_s = v;
+            }
+            if let Some(v) = req.max_hold_s {
+                snap.max_hold_s = v;
+            }
+            if let Some(v) = req.max_loss_ratio {
+                snap.max_loss_ratio = v;
+            }
         }
         g.last_commit_unix_s = Some(now_mono_s);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
@@ -514,10 +551,23 @@ mod tests {
     #[test]
     fn rejects_when_disabled_or_unauthorized() {
         let off = mk_guard(false);
-        assert_eq!(off.dry_run(Some("Bearer secret-tok"), "{}", 100).unwrap_err().reason, "disabled");
+        assert_eq!(
+            off.dry_run(Some("Bearer secret-tok"), "{}", 100)
+                .unwrap_err()
+                .reason,
+            "disabled"
+        );
         let on = mk_guard(true);
-        assert_eq!(on.dry_run(None, "{}", 100).unwrap_err().reason, "unauthorized");
-        assert_eq!(on.dry_run(Some("Bearer wrong"), "{}", 100).unwrap_err().reason, "unauthorized");
+        assert_eq!(
+            on.dry_run(None, "{}", 100).unwrap_err().reason,
+            "unauthorized"
+        );
+        assert_eq!(
+            on.dry_run(Some("Bearer wrong"), "{}", 100)
+                .unwrap_err()
+                .reason,
+            "unauthorized"
+        );
     }
 
     #[test]
@@ -525,31 +575,73 @@ mod tests {
         let g = mk_guard(true);
         let auth = Some("Bearer secret-tok");
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","netns":"prod-net","reason":"bad"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","netns":"prod-net","reason":"bad"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "forbidden_field"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","route_proto":186,"reason":"bad"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","route_proto":186,"reason":"bad"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "forbidden_field"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.2,"reason":"too low"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.2,"reason":"too low"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "out_of_bounds"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","hysteresis_abs_ms":50.0,"reason":"too high"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","hysteresis_abs_ms":50.0,"reason":"too high"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "out_of_bounds"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"inverted"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"inverted"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "out_of_bounds"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"too loose"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"too loose"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "out_of_bounds"
         );
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"nope","hysteresis_abs_ms":4.0,"reason":"missing"}"#, 100).unwrap_err().reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"nope","hysteresis_abs_ms":4.0,"reason":"missing"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "unknown_policy"
         );
     }
@@ -561,33 +653,56 @@ mod tests {
         let req_json = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}"#;
 
         // Missing token rejected
-        assert_eq!(g.commit(auth, req_json, 100).unwrap_err().reason, "missing_dry_run_token");
+        assert_eq!(
+            g.commit(auth, req_json, 100).unwrap_err().reason,
+            "missing_dry_run_token"
+        );
 
         // Dry run issues token
-        let dr: serde_json::Value = serde_json::from_str(&g.dry_run(auth, req_json, 100).unwrap()).unwrap();
+        let dr: serde_json::Value =
+            serde_json::from_str(&g.dry_run(auth, req_json, 100).unwrap()).unwrap();
         let tok = dr["dry_run_token"].as_str().unwrap();
 
         // Tampered payload rejected
-        let tampered = format!(r#"{{"dry_run_token":"{tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"damp jitter"}}"#);
-        assert_eq!(g.commit(auth, &tampered, 105).unwrap_err().reason, "token_mismatch_or_expired");
+        let tampered = format!(
+            r#"{{"dry_run_token":"{tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"damp jitter"}}"#
+        );
+        assert_eq!(
+            g.commit(auth, &tampered, 105).unwrap_err().reason,
+            "token_mismatch_or_expired"
+        );
 
         // Exact match commits cleanly
-        let ok_body = format!(r#"{{"dry_run_token":"{tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}}"#);
+        let ok_body = format!(
+            r#"{{"dry_run_token":"{tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}}"#
+        );
         let (cmd, _) = g.commit(auth, &ok_body, 110).unwrap();
         assert_eq!(cmd.req.hysteresis_abs_ms, Some(5.0));
         assert_eq!(g.counters.commits.load(Ordering::Relaxed), 1);
 
         // Immediate retry rejected by rate limiter
-        assert_eq!(g.commit(auth, &ok_body, 115).unwrap_err().reason, "rate_limited");
+        assert_eq!(
+            g.commit(auth, &ok_body, 115).unwrap_err().reason,
+            "rate_limited"
+        );
 
         // After rate limit expires, replay of consumed token still rejected!
-        assert_eq!(g.commit(auth, &ok_body, 200).unwrap_err().reason, "token_mismatch_or_expired");
+        assert_eq!(
+            g.commit(auth, &ok_body, 200).unwrap_err().reason,
+            "token_mismatch_or_expired"
+        );
 
         // Expired token rejected
-        let dr2: serde_json::Value = serde_json::from_str(&g.dry_run(auth, req_json, 300).unwrap()).unwrap();
+        let dr2: serde_json::Value =
+            serde_json::from_str(&g.dry_run(auth, req_json, 300).unwrap()).unwrap();
         let tok2 = dr2["dry_run_token"].as_str().unwrap();
-        let exp_body = format!(r#"{{"dry_run_token":"{tok2}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}}"#);
-        assert_eq!(g.commit(auth, &exp_body, 400).unwrap_err().reason, "token_mismatch_or_expired");
+        let exp_body = format!(
+            r#"{{"dry_run_token":"{tok2}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"damp jitter"}}"#
+        );
+        assert_eq!(
+            g.commit(auth, &exp_body, 400).unwrap_err().reason,
+            "token_mismatch_or_expired"
+        );
     }
 
     #[test]
@@ -595,9 +710,13 @@ mod tests {
         let g = mk_guard(true);
         let auth = Some("Bearer secret-tok");
         assert_eq!(
-            g.dry_run(auth, r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"bad\nAUDIT forged"}"#, 100)
-                .unwrap_err()
-                .reason,
+            g.dry_run(
+                auth,
+                r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"bad\nAUDIT forged"}"#,
+                100
+            )
+            .unwrap_err()
+            .reason,
             "invalid_reason"
         );
         let snap = PolicyTuneSnapshot {
@@ -618,21 +737,33 @@ mod tests {
             max_loss_ratio: None,
             reason: "nan check".to_string(),
         };
-        assert_eq!(validate_bounds(&nan_req, &snap).unwrap_err().reason, "out_of_bounds");
+        assert_eq!(
+            validate_bounds(&nan_req, &snap).unwrap_err().reason,
+            "out_of_bounds"
+        );
         let inf_req = TuneRequest {
             hysteresis_abs_ms: Some(f64::INFINITY),
             ..nan_req
         };
-        assert_eq!(validate_bounds(&inf_req, &snap).unwrap_err().reason, "out_of_bounds");
+        assert_eq!(
+            validate_bounds(&inf_req, &snap).unwrap_err().reason,
+            "out_of_bounds"
+        );
 
         // Queue eviction: issuing > MAX_PENDING_TOKENS evicts the oldest token.
         let req_json = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"evict"}"#;
-        let first: serde_json::Value = serde_json::from_str(&g.dry_run(auth, req_json, 100).unwrap()).unwrap();
+        let first: serde_json::Value =
+            serde_json::from_str(&g.dry_run(auth, req_json, 100).unwrap()).unwrap();
         let first_tok = first["dry_run_token"].as_str().unwrap().to_string();
         for i in 0..MAX_PENDING_TOKENS {
             let _ = g.dry_run(auth, req_json, 101 + i as u64).unwrap();
         }
-        let body = format!(r#"{{"dry_run_token":"{first_tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"evict"}}"#);
-        assert_eq!(g.commit(auth, &body, 120).unwrap_err().reason, "token_mismatch_or_expired");
+        let body = format!(
+            r#"{{"dry_run_token":"{first_tok}","policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"evict"}}"#
+        );
+        assert_eq!(
+            g.commit(auth, &body, 120).unwrap_err().reason,
+            "token_mismatch_or_expired"
+        );
     }
 }
