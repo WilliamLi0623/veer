@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 数据面增强（`ebpf/`、`crates/veer-ebpf`）
 
-- **TCX 入向分类器（`te_tc_classifier.bpf.c`）**：通过 TCX 挂载在 `veth-te`，按固定优先级匹配：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。对 IPv4 分片跳过 `flow_rules`，并丢弃租户 SRv6 SRH、探针端口（`52010`/`52030`）以及配置驱动 IPv6 SID 前缀 LPM map 中的目标（`TC_ACT_SHOT`）。在 `veerd` 提交 map 前过滤器保持 fail-closed。
+- **TCX 入向分类器（`te_tc_classifier.bpf.c`）**：通过 TCX 挂载在 `veth-te`，按固定优先级匹配：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。对 IPv4 分片跳过 `flow_rules`，并对租户发出的 SRv6 SRH、SID 段与探针端口（`52010`/`52030`）执行丢弃（`TC_ACT_SHOT`）。
 - **热更新与 ABI 安全**：`veerctl ebpf` 直接以纯 Rust 调用 `SYS_bpf`，访问前强制通过 `BPF_OBJ_GET_INFO_BY_FD` 校验 map 的 `type`、`key_size` 与 `value_size`。热更新耗时 `12.067 ms`、`0%` 丢包；BPF map 总 `bytes_memlock` 为 `71.6 KiB`（`2 vCPU`）/ `233.3 KiB`（`40 vCPU`）。
 - **实验性 `End.BPF`（`te_end_bpf.bpf.c`）**：基于 `SEG6_LOCAL_ACTION_END_T`（`table=254`），helper 成功后返回 `BPF_REDIRECT`，不使用 `bpf_skb_pull_data`。
 - **Multi-VRF 与服务链**：支持 `vrf-c20`（`table 120`，功能号 `0xD020`）与 `vrf-sc`（`table 150`，`End.T 0xD050`）。

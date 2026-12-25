@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "ebpf.title": "eBPF 分類器とホットルール（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX イングレス分類器は <code>srv6-lab</code> 内の <code>veth-te</code> 上で動作し、<code>veerd</code> を再起動せずにルールを更新できます。照合順は厳密に固定です：",
   "ebpf.flow.aria": "TCX 分類器の照合順序",
-  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・設定済み IPv6 SID プレフィックス・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期され、SID フィルターは LPM map のコミットまで fail-closed です。",
+  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期されます。",
   "ebpf.cmd.label": "よく使うホットルール・確認コマンド",
 
   "api.title": "HTTP API・指標・読み取り専用 RCA",
