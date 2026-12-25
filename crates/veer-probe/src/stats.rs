@@ -426,7 +426,10 @@ impl<const WORDS: usize> BitRing<WORDS> {
 /// Out-of-order-aware, time-advancing loss tracker over 100-pkt and 1000-pkt bitmap rings.
 #[derive(Debug, Clone)]
 struct LossWindow {
+    /// Head of the rings. Silent ticks move it past sequence numbers nothing was received for.
     last_seq: Option<u64>,
+    /// Highest sequence number actually received.
+    real_high: Option<u64>,
     short_ring: BitRing<2>, // 100 slots = 16 B
     long_ring: BitRing<16>, // 1000 slots = 128 B
 }
@@ -435,6 +438,7 @@ impl Default for LossWindow {
     fn default() -> Self {
         Self {
             last_seq: None,
+            real_high: None,
             short_ring: BitRing::new(SHORT_LOSS_WINDOW),
             long_ring: BitRing::new(LONG_LOSS_WINDOW),
         }
@@ -444,6 +448,7 @@ impl Default for LossWindow {
 impl LossWindow {
     fn reset(&mut self) {
         self.last_seq = None;
+        self.real_high = None;
         self.short_ring.reset();
         self.long_ring.reset();
     }
@@ -454,6 +459,23 @@ impl LossWindow {
     }
 
     fn record_seq(&mut self, seq: u64) {
+        // A sender only counts probes it really sent, so after an outage on its side (paused VM,
+        // interface down) it resumes far behind the slots the silent ticks filled in. Those
+        // sequence numbers were never sent: kept, they would hide every new probe as too old and
+        // hold the loss at 100% for about as long as the outage lasted.
+        if let (Some(high), Some(head)) = (self.real_high, self.last_seq) {
+            if seq > high && head >= seq.saturating_add(SHORT_LOSS_WINDOW as u64) {
+                if seq - high <= SHORT_LOSS_WINDOW as u64 {
+                    self.reset();
+                } else {
+                    // The sender kept sending through the gap, only slower than the silent ticks
+                    // assumed, so the losses are real. Keep them and move the head back to it.
+                    self.push(seq, true);
+                    self.last_seq = Some(seq);
+                }
+            }
+        }
+        self.real_high = self.real_high.max(Some(seq));
         match self.last_seq {
             None => {
                 self.push(seq, true);
@@ -1336,6 +1358,73 @@ mod tests {
         st.tick_1s(1_105_000_000);
         let sn = st.snapshot(1_105_000_000).unwrap();
         assert_eq!(sn.indep_rtt_ns, Some(100_000_000));
+    }
+
+    /// 100 probes at 100 ms, then 30 s in which nothing arrives.
+    fn heard_then_silent() -> (IncomingEdgeStats, i64) {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        let mut now = 0i64;
+        for seq in 1..=100u64 {
+            now = seq as i64 * 100_000_000;
+            assert!(st.record_probe(1, seq, now - 1_000_000, now, 1, 0, 0, 0));
+            if seq % 10 == 0 {
+                st.tick_1s(now);
+            }
+        }
+        for _ in 0..30 {
+            now += 1_000_000_000;
+            st.tick_1s(now);
+        }
+        assert_eq!(st.loss_short(), 1.0);
+        (st, now)
+    }
+
+    #[test]
+    fn sender_that_stopped_sending_clears_the_loss_window_on_resume() {
+        let (mut st, mut now) = heard_then_silent();
+        // The sender only counts probes it really sent, so it resumes right where it stopped,
+        // far behind the slots the silent ticks filled in.
+        for seq in 101..=110u64 {
+            now += 100_000_000;
+            assert!(st.record_probe(1, seq, now - 1_000_000, now, 1, 0, 0, 0));
+        }
+        assert_eq!(st.loss_short(), 0.0);
+        assert_eq!(st.snapshot(now).unwrap().loss_long, 0.0);
+        // Later losses are counted again.
+        assert!(st.record_probe(1, 112, now, now + 200_000_000, 1, 0, 0, 0));
+        assert!(st.loss_short() > 0.0);
+    }
+
+    #[test]
+    fn blackhole_keeps_its_losses_when_the_sender_kept_sending() {
+        let (mut st, now) = heard_then_silent();
+        // 300 probes were sent into the blackhole.
+        assert!(st.record_probe(1, 401, now, now + 100_000_000, 1, 0, 0, 0));
+        assert_eq!(st.loss_short(), 0.99);
+    }
+
+    #[test]
+    fn blackhole_keeps_its_losses_when_a_slower_sender_kept_sending() {
+        let (mut st, mut now) = heard_then_silent();
+        // The silent ticks assumed 300 probes, but this sender only sent 150.
+        for seq in 251..=252u64 {
+            now += 200_000_000;
+            assert!(st.record_probe(1, seq, now - 1_000_000, now, 1, 0, 0, 0));
+        }
+        // The losses stay, and the probes after the outage count again.
+        assert_eq!(st.loss_short(), 0.98);
+    }
+
+    #[test]
+    fn late_probe_from_before_the_newest_received_keeps_the_loss_window() {
+        let mut loss = LossWindow::default();
+        loss.record_seq(1);
+        loss.record_seq(200);
+        let before = loss.short_ratio();
+        // Older than the whole short window, but not newer than what was already received.
+        loss.record_seq(50);
+        assert_eq!(loss.short_ratio(), before);
+        assert_eq!(loss.last_seq, Some(200));
     }
 
     #[test]
