@@ -551,11 +551,15 @@ pub const MAX_DRIFT_SLOPE_NS_PER_S: i32 = 500_000;
 
 /// The slope to extrapolate with. One outside the drift envelope is a delay step that an origin up
 /// to `v0.8.0` advertised as drift (its slope is bounded by `i32` only): it predicts nothing.
+///
+/// A pair right at the bound measures a little over it now and then (the sampling interval is
+/// counted in whole seconds): up to 5 % over still counts, as the bound itself.
 pub fn usable_drift_slope(slope_ns_per_s: i32) -> i32 {
-    if slope_ns_per_s.unsigned_abs() > MAX_DRIFT_SLOPE_NS_PER_S as u32 {
+    let max = MAX_DRIFT_SLOPE_NS_PER_S;
+    if slope_ns_per_s.unsigned_abs() > (max + max / 20) as u32 {
         0
     } else {
-        slope_ns_per_s
+        slope_ns_per_s.clamp(-max, max)
     }
 }
 
@@ -1483,7 +1487,9 @@ mod tests {
     fn a_slope_outside_the_drift_envelope_predicts_nothing() {
         assert_eq!(usable_drift_slope(500_000), 500_000);
         assert_eq!(usable_drift_slope(-500_000), -500_000);
-        for s in [500_001, -500_001, i32::MAX, i32::MIN] {
+        assert_eq!(usable_drift_slope(525_000), 500_000);
+        assert_eq!(usable_drift_slope(-525_000), -500_000);
+        for s in [525_001, -525_001, i32::MAX, i32::MIN] {
             assert_eq!(usable_drift_slope(s), 0);
             assert_eq!(extrapolate_metric_offset(10_000_000, s, 600), 10_000_000);
         }
