@@ -1053,7 +1053,8 @@ async fn send_wg_nudges(
     identity_rt: &IdentityRuntime,
     base_lsa_caps: u8,
     ctrl_counters: &mut ControlPlaneCounters,
-    adaptive_ladders: &BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder>,
+    adaptive_ladders: &mut BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder>,
+    ladder_epoch: &mut u64,
     incoming: &mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
 ) {
     for peer_id in peers {
@@ -1074,7 +1075,10 @@ async fn send_wg_nudges(
                     (0, 0)
                 };
                 let (probe_k, flags) = nudge_advert(
-                    adaptive_ladders.get(&key),
+                    adaptive_ladders,
+                    ladder_epoch,
+                    boot_epoch,
+                    key,
                     incoming.get_mut(&key),
                     mono_raw_ns(),
                 );
@@ -1118,12 +1122,23 @@ async fn send_wg_nudges(
 
 /// The cadence step and probe flags of a NAT nudge, the same as a regular probe sent now would
 /// carry. A nudge that claimed the base cadence while the ladder is stretched would leave the peer
-/// with a silence threshold shorter than the gap to our next probe.
+/// with a silence threshold shorter than the gap to our next probe. A boot epoch raised since the
+/// last probe tick first puts every ladder back at the base, as that tick would: the nudge must
+/// not carry the step from before the raise.
 fn nudge_advert(
-    ladder: Option<&AdaptiveProbeLadder>,
+    ladders: &mut BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder>,
+    ladder_epoch: &mut u64,
+    boot_epoch: u64,
+    key: (NodeId, TransportId),
     st: Option<&mut IncomingEdgeStats>,
     now_ns: i64,
 ) -> (u8, u8) {
+    hold_on_new_epoch(
+        ladders.values_mut(),
+        ladder_epoch,
+        boot_epoch,
+        now_ns.max(0) as u64 / 1_000_000,
+    );
     let pin_req = st.is_none_or(|st| {
         let trigger = st.link_down || st.has_short_loss() || st.is_h17_excursion_pinned(now_ns);
         st.should_request_peer_pin(now_ns, trigger)
@@ -1133,7 +1148,7 @@ fn nudge_advert(
     } else {
         0
     };
-    (ladder.map_or(0, AdaptiveProbeLadder::k), flags)
+    (ladders.get(&key).map_or(0, AdaptiveProbeLadder::k), flags)
 }
 
 /// Least time between two event-driven compute requests.
@@ -3827,7 +3842,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &adaptive_ladders, &mut incoming,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                     ).await;
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
@@ -4568,7 +4583,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &adaptive_ladders, &mut incoming,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                     ).await;
                 }
                 _ = async {
@@ -4930,7 +4945,8 @@ pub(crate) fn run_agent(
                         }
                     }
                     // Checked here, ahead of every probe this tick sends, so that it covers each
-                    // place that raises the epoch.
+                    // place that raises the epoch. NAT nudges can leave before the next tick, and
+                    // `nudge_advert` checks for them.
                     hold_on_new_epoch(
                         adaptive_ladders.values_mut(),
                         &mut ladder_epoch,
@@ -6705,7 +6721,7 @@ pub(crate) fn run_agent(
                         }
                         send_wg_nudges(
                             nudge_peers, &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                            cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &adaptive_ladders, &mut incoming,
+                            cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                         ).await;
                     }
 
@@ -7775,17 +7791,30 @@ mod tests {
         ladder.update(181_000, true, false);
         let mut st = veer_probe::stats::IncomingEdgeStats::new(0.2, 100);
         assert!(st.record_probe(1, 1, s, s, 1, 0, 0, 0));
+        let key = (NodeId::new(2).unwrap(), TransportId::PRIMARY);
+        let other = (NodeId::new(3).unwrap(), TransportId::PRIMARY);
+        let mut ladders = BTreeMap::from([(key, ladder), (other, ladder)]);
+        let mut seen = 7;
+        let mut advert = |key, st: Option<&mut _>, boot_epoch, now_ns| {
+            nudge_advert(&mut ladders, &mut seen, boot_epoch, key, st, now_ns)
+        };
 
-        assert_eq!(nudge_advert(Some(&ladder), Some(&mut st), 2 * s), (2, 0));
+        assert_eq!(advert(key, Some(&mut st), 7, 2 * s), (2, 0));
         // A peer never heard from: no ladder yet, and the pin is requested.
-        assert_eq!(nudge_advert(None, None, 2 * s), (0, PIN));
+        let unknown = (NodeId::new(4).unwrap(), TransportId::PRIMARY);
+        assert_eq!(advert(unknown, None, 7, 2 * s), (0, PIN));
 
         // A down link asks for the pin, and the request outlasts it by 30 s.
         st.link_down = true;
-        assert_eq!(nudge_advert(Some(&ladder), Some(&mut st), 3 * s), (2, PIN));
+        assert_eq!(advert(key, Some(&mut st), 7, 3 * s), (2, PIN));
         st.link_down = false;
-        assert_eq!(nudge_advert(Some(&ladder), Some(&mut st), 32 * s), (2, PIN));
-        assert_eq!(nudge_advert(Some(&ladder), Some(&mut st), 34 * s), (2, 0));
+        assert_eq!(advert(key, Some(&mut st), 7, 32 * s), (2, PIN));
+        assert_eq!(advert(key, Some(&mut st), 7, 34 * s), (2, 0));
+
+        // The boot epoch is raised and a nudge goes out before the next probe tick: it, and
+        // every ladder, are back at the base cadence.
+        assert_eq!(advert(key, Some(&mut st), 9, 35 * s), (0, 0));
+        assert_eq!((ladders[&other].k(), seen), (0, 9));
     }
 
     fn link_down_fixture() -> (veer_common::AgentConfig, veer_cspf::TopologyGraph) {
