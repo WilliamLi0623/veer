@@ -548,6 +548,12 @@ mod tests {
             feed.counters.insert("wg1".into(), old);
             feed.sample_after(SEC);
             assert!(!feed.busy());
+            // Had the old totals counted as a window, this one would confirm it.
+            feed.second(BULK, NONE);
+            assert!(
+                !feed.busy(),
+                "the returning interface's totals were counted"
+            );
         }
     }
 
