@@ -167,8 +167,12 @@ pub mod imp {
             if self.use_getstats {
                 match self.dump_getstats() {
                     Ok((out, unknown_idx)) => {
+                        // A link created since the names were read is not in `out`. The
+                        // `RTM_GETLINK` dump that learns its name has every link's counters.
                         if unknown_idx {
-                            let _ = self.refresh_ifnames();
+                            if let Ok(links) = self.refresh_ifnames() {
+                                return Ok(links);
+                            }
                         }
                         return Ok(out);
                     }
@@ -476,6 +480,20 @@ pub mod imp {
         }
         Ok((false, unknown_idx))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Needs no privileges: reads the links of the namespace the test runs in.
+        #[test]
+        fn a_link_without_a_cached_name_is_in_the_first_snapshot() {
+            let mut stats = NetnsLinkStats::open_in_current_netns().unwrap();
+            // As for a link created after the names were read.
+            stats.ifnames.clear();
+            assert!(stats.dump_bytes().unwrap().contains_key("lo"));
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -571,6 +589,11 @@ mod linux_tests {
         frame.extend_from_slice(&7u32.to_ne_bytes()); // ifindex
         frame.extend_from_slice(&1u32.to_ne_bytes()); // filter_mask
         frame.extend_from_slice(&attr);
+
+        // An index with no cached name is reported and left out, for `dump_bytes` to resolve.
+        let mut unnamed = LinkBytesMap::new();
+        let flags = imp::parse_stats_frame(&frame, 5, &BTreeMap::new(), &mut unnamed).unwrap();
+        assert_eq!((flags, unnamed.len()), ((false, true), 0));
 
         let names = BTreeMap::from([(7, "wg-test".to_string())]);
         let mut out = LinkBytesMap::new();
