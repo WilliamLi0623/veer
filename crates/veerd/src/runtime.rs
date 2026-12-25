@@ -90,7 +90,9 @@ use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::{Counters, TelemetrySnapshot};
 use veer_probe::mtu::{run_mtu_probe_for_transport_counted_with, MtuState};
 use veer_probe::netlink_stats::AsyncNetnsLinkStats;
-use veer_probe::stats::{AdaptiveProbeLadder, IfaceRateTracker, IncomingEdgeStats};
+use veer_probe::stats::{
+    hold_on_new_epoch, AdaptiveProbeLadder, IfaceRateTracker, IncomingEdgeStats,
+};
 
 struct SbfdWorkerSession {
     dst_id: NodeId,
@@ -2217,6 +2219,8 @@ pub(crate) fn run_agent(
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut adaptive_ladders: BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder> = BTreeMap::new();
+        // The boot epoch the ladders last sent under.
+        let mut ladder_epoch = boot_epoch;
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
         let mut orig_counters = OriginationCounters::default();
@@ -4283,6 +4287,14 @@ pub(crate) fn run_agent(
                             }
                         }
                     }
+                    // Checked here, ahead of every probe this tick sends, so that it covers each
+                    // place that raises the epoch.
+                    hold_on_new_epoch(
+                        adaptive_ladders.values_mut(),
+                        &mut ladder_epoch,
+                        boot_epoch,
+                        now_tx_ms,
+                    );
                     for adj in &cfg.probe.adjacencies {
                         let peer_adaptive = in_v3
                             && identity_rt.probe_wraps_v3(adj.peer_id)

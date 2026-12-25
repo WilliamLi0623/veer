@@ -1076,8 +1076,9 @@ fn verify_dual_transport_drift_and_splice() {
 /// - `S9` (100 ms base -> 800 ms at k=3): >= 80% quiet probe savings, 0 false link_down, p99 within +0.1 ms.
 /// - `S9b` (250 ms base -> 1000 ms at k=2): verifies P2-18 phase-empty 1 s tick causes 0 false link_down.
 /// - `S9d`: probes lost while the cadence stretches cause 0 false link_down.
+/// - `S9e`: raising the boot epoch while stretched causes 0 false link_down at a `v0.8.0` receiver.
 fn verify_s9_adaptive_cadence() {
-    use veer_probe::stats::AdaptiveProbeLadder;
+    use veer_probe::stats::{hold_on_new_epoch, AdaptiveProbeLadder};
 
     fn sim_adaptive(base_ms: u64, adaptive: bool) -> (f64, u64, u64, u64, u8) {
         let mut rng = Rng(0x5eed_c10c_0000_000b);
@@ -1410,6 +1411,65 @@ fn verify_s9_adaptive_cadence() {
         "S9d promotion loss caused false link_down"
     );
     assert_eq!((k_first, k_two), (3, 3), "S9d did not reach k=3");
+
+    // S9e: raising our own boot epoch while stretched must not take a healthy link down at a
+    // v0.8.0 receiver, which takes k from a probe before accepting it and then, for a higher
+    // epoch, resets it to the base. Returns (false_downs, k just before the raise).
+    fn sim_epoch_raise(hold: bool) -> (u64, u8) {
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        let mut rx = IncomingEdgeStats::new(0.2, 100);
+        let mut in_flight = std::collections::VecDeque::new();
+        let (mut epoch, mut ladder_epoch, mut seq) = (1u64, 1u64, 0u64);
+        let (mut false_downs, mut k_before) = (0u64, 0u8);
+        for step in 100u64..100_000 {
+            let now_ms = step * 10;
+            let now_ns = (now_ms as i64) * 1_000_000;
+            // The clock-step and probe-echo paths raise it between two probe ticks.
+            if now_ms == 850_050 {
+                k_before = ladder.k();
+                epoch = 2;
+            }
+            if now_ms.is_multiple_of(100) {
+                if hold {
+                    hold_on_new_epoch([&mut ladder], &mut ladder_epoch, epoch, now_ms);
+                }
+                ladder.update(now_ms, true, false);
+                if ladder.should_send(now_ms) {
+                    seq += 1;
+                    in_flight.push_back((now_ns + 20_000_000, epoch, seq, ladder.k(), now_ns));
+                }
+            }
+            while in_flight.front().is_some_and(|p| p.0 <= now_ns) {
+                let (rx_ns, epoch, seq, k, tx_ns) = in_flight.pop_front().unwrap();
+                let restarted = rx.peer_epoch != 0 && epoch > rx.peer_epoch;
+                rx.set_peer_probe_interval_log2(k);
+                rx.record_probe(epoch, seq, tx_ns, rx_ns, 1, 0, 0, 0);
+                if restarted {
+                    rx.set_peer_probe_interval_log2(0);
+                }
+            }
+            if rx.check_silent_timeout(now_ns, silent_thr_ns(&rx)) {
+                false_downs += 1;
+            }
+            if now_ms.is_multiple_of(1000) {
+                let was_down = rx.link_down;
+                rx.tick_1s(now_ns);
+                if rx.link_down && !was_down {
+                    false_downs += 1;
+                }
+            }
+        }
+        (false_downs, k_before)
+    }
+
+    let (d_held, k_held) = sim_epoch_raise(true);
+    let (d_plain, k_plain) = sim_epoch_raise(false);
+    println!(
+        "| S9e_epoch_raise | 1000s | v0.8.0 receiver: false_down={d_held} k_before={k_held} | without the hold: false_down={d_plain} |"
+    );
+    assert_eq!((k_held, k_plain), (3, 3), "S9e did not reach k=3");
+    assert!(d_plain > 0, "S9e no longer shows what the hold prevents");
+    assert_eq!(d_held, 0, "S9e epoch raise caused false link_down");
 }
 
 /// Scenario 12 (`S10_oneway_congest_4n`, v0.7.0 H12 + H19):
