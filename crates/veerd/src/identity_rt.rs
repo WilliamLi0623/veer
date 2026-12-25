@@ -65,9 +65,9 @@ fn advance_baseline_sample(
         return prev;
     }
     let delta = i128::from(baseline_ns) - i128::from(prev.baseline_ns);
-    let limit = i128::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
-    if delta.abs() <= limit * i128::from(dt) && delta.abs() < BASELINE_STEP_RESET_NS {
-        next.slope_ns_per_s = (delta / i128::from(dt)) as i32;
+    if delta.abs() < BASELINE_STEP_RESET_NS {
+        let slope = (delta / i128::from(dt)).clamp(i128::from(i32::MIN), i128::from(i32::MAX));
+        next.slope_ns_per_s = veer_common::limits::usable_drift_slope(slope as i32);
     }
     next
 }
@@ -2613,9 +2613,13 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             let at_limit = drifting.baseline_ns + sign * limit * 5;
             let kept = advance_baseline_sample(Some(drifting), at_limit, 7, 110);
             assert_eq!(i64::from(kept.slope_ns_per_s), sign * limit);
-            let step = advance_baseline_sample(Some(drifting), at_limit + sign, 7, 110);
+            // Up to 5 % over is the limit itself: `dt` counts whole seconds.
+            let near = advance_baseline_sample(Some(drifting), at_limit + sign * limit / 4, 7, 110);
+            assert_eq!(i64::from(near.slope_ns_per_s), sign * limit);
+            let over = at_limit + sign * (limit / 4 + 5);
+            let step = advance_baseline_sample(Some(drifting), over, 7, 110);
             assert_eq!(step.slope_ns_per_s, 0);
-            assert_eq!((step.baseline_ns, step.mono_s), (at_limit + sign, 110));
+            assert_eq!((step.baseline_ns, step.mono_s), (over, 110));
         }
 
         // After a long gap the rate limit alone would pass a path step as drift.
