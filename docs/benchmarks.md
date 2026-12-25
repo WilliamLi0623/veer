@@ -20,15 +20,15 @@ The merged v0.8.0 candidate was exercised by the hosted Linux `7.0.0-1024-azure`
 
 The `v0.8.0` evidence window adds the backup-path RTT and a bounded grace period to real failover time. The v0.8.0 daemon does not include the experimental forward-path echo. The older `174 ms` and `280.5 ms` figures in Section 4 describe the earlier failover implementation and remain historical measurements.
 
-The current static musl measurements are `veerd` `3,265,328 B` (`3.11 MiB`, x86_64) and `2,581,760 B` (`2.46 MiB`, aarch64), with `veerctl` `1,807,312 B` (`1.72 MiB`) and `1,485,176 B` (`1.42 MiB`).
+The current static musl measurements are `veerd` `3,263,368 B` (`3.11 MiB`, x86_64) and `2,576,328 B` (`2.46 MiB`, aarch64), with `veerctl` `1,802,824 B` (`1.72 MiB`) and `1,479,744 B` (`1.41 MiB`).
 
-## v0.9.0 Development Failover Scheduling
+## v0.8.1 Failover Decision
 
-The unreleased v0.9.0 work keeps the S18/S19 guards and changes how S-BFD decides. A failover is held until the backup probes sent during the primary's silence are answered or overdue, and dropped if all of them were lost too. While none is held, the shared worker keeps to the regular probe tick instead of waking every 5 ms. In the first CI run of this rule S1, S2 and S4 were interrupted for 235, 290 and 270 ms on hosted Linux 7.0 and 255, 295 and 275 ms on 6.12, one run each, and `S20` (a primary that passes one S-BFD probe in 12) failed over on both; the rule it replaces stayed on that path. The transport selector also keeps loss-only degradation on the damped hold/confirm/budget path while preserving immediate switching for explicit down events, startup preserves a matching veer-owned transport nexthop across restart, and a cached negative display cycle is refreshed immediately until healthy evidence clears it. An earlier candidate, with a different verdict rule, passed S1--S8 and S9--S19 on one Linux 6.12 and one Linux 7.0 lab host. S18 and S19 passed on both devices. This is development evidence for v0.9.0 and has no release tag.
+`v0.8.1` keeps the S18/S19 guards and changes how S-BFD decides. A failover is held until the backup probes sent during the primary's silence are answered or overdue, and dropped if all of them were lost too. While none is held, the shared worker keeps to the regular probe tick instead of waking every 5 ms. In the first CI run of this rule S1, S2 and S4 were interrupted for 235, 290 and 270 ms on hosted Linux 7.0 and 255, 295 and 275 ms on 6.12, one run each, and `S20` (a primary that passes one S-BFD probe in 12) failed over on both; the rule it replaces stayed on that path. The transport selector also keeps loss-only degradation on the damped hold/confirm/budget path while preserving immediate switching for explicit down events, startup preserves a matching veer-owned transport nexthop across restart, and a cached negative display cycle is refreshed immediately until healthy evidence clears it.
 
 S-BFD failover events also expose optional `proof_age_ms`, `evidence_wait_ms`, and `install_ms` values. They measure the delay from the primary's timeout to the backup reply that started the failover, the wait for the remaining evidence, and route install plus verification time. Other event types omit these fields.
 
-The same development candidate prevents the 1 s `sec_tick` audit from restoring a primary route while an S-BFD 2PC install is waiting for the main loop to acknowledge it. The audit resumes after acknowledgement.
+`v0.8.1` also prevents the 1 s `sec_tick` audit from restoring a primary route while an S-BFD 2PC install is waiting for the main loop to acknowledge it. The audit resumes after acknowledgement.
 
 ## 1. Environment
 
