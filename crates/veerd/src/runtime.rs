@@ -4936,6 +4936,7 @@ pub(crate) fn run_agent(
                     }
                     for adj in &cfg.probe.adjacencies {
                         let peer_adaptive = in_v3
+                            && identity_rt.probe_wraps_v3(adj.peer_id)
                             && identity_rt
                                 .structure_db
                                 .get(adj.peer_id)
