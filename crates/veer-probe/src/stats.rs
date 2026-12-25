@@ -1005,9 +1005,9 @@ impl IncomingEdgeStats {
         self.recent_attack = [(0, None); 8];
         self.recent_attack_head = 0;
         self.recent_attack_len = 0;
-        self.adaptive_k = 0;
+        // `adaptive_k` and `expected_pps` stay: they say how often the peer sends, which a reset
+        // on this side does not change. A restarted peer's first probe sets them again.
         self.peer_pin_requested = false;
-        self.expected_pps = (1000 / self.probe_interval_ms.max(10)).max(1) as usize;
         self.trailing_rel_samples = [0; 5];
         self.trailing_head = 0;
         self.trailing_len = 0;
@@ -1758,6 +1758,24 @@ mod tests {
         let mut gone = at_k2();
         gone.update(181_100, false, false);
         assert_eq!((gone.k(), gone.announce_left), (0, 0));
+    }
+
+    #[test]
+    fn a_local_filter_reset_keeps_the_cadence_the_peer_sends_at() {
+        const MS: i64 = 1_000_000;
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(1, 1, 1_000 * MS, 1_001 * MS, 1, 0, 0, 0));
+        st.apply_peer_advertisement(1, 1, 3, false);
+        // A local clock step resets the filters; the peer goes on sending every 800 ms.
+        st.reset_filters();
+        // veerd's silence threshold at this cadence: 3.5 intervals, above its 300 ms floor.
+        let thr_ns = st.effective_probe_interval_ms() as i64 * 7 / 2 * MS;
+        assert!(!st.check_silent_timeout(1_501 * MS, thr_ns));
+
+        // A restarted peer's cadence is the one its first probe carries.
+        assert!(st.record_probe(2, 1, 2_000 * MS, 2_001 * MS, 1, 0, 0, 0));
+        st.apply_peer_advertisement(2, 1, 0, false);
+        assert_eq!(st.effective_probe_interval_ms(), 100);
     }
 
     #[test]
