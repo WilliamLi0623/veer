@@ -462,9 +462,10 @@ fn first_hop_down(hops: &[NodeId], down: &BTreeSet<NodeId>) -> bool {
     hops.get(1).is_some_and(|hop| down.contains(hop))
 }
 
-/// Marks out of sync the policies whose first hop just got a transport back. The kernel drops
-/// routes through a device that goes down and the audit leaves them alone while the hop is down,
-/// so without this they would stay missing until the next kernel dump.
+/// Marks for a rewrite the routes of the policies whose first hop just got a transport back. The
+/// kernel drops routes through a device that goes down and the audit leaves them alone while the
+/// hop is down, so without this they would stay missing until the next kernel dump. `in_sync`
+/// stays as it is: an L2 follower of a parent that is out of sync drops its traffic.
 fn mark_relinked_policies(
     policies: &mut [PolicyRuntime],
     was_down: &BTreeSet<(NodeId, TransportId)>,
@@ -473,7 +474,7 @@ fn mark_relinked_policies(
     for &(peer, _) in was_down.difference(now_down) {
         for p in policies.iter_mut() {
             if p.sm.active.as_ref().and_then(|a| a.hops.get(1)) == Some(&peer) {
-                p.in_sync = false;
+                p.route_rewrite_due = true;
             }
         }
     }
@@ -2676,6 +2677,7 @@ pub(crate) fn run_agent(
                     frozen: false,
                     degraded: false,
                     in_sync: false,
+                    route_rewrite_due: false,
                     mtu_infeasible: false,
                     route_mtu_below_v6_min: false,
                     sbfd: None,
@@ -3598,7 +3600,7 @@ pub(crate) fn run_agent(
                         let old_summary = p.last_summary.clone();
                         p.sm.commit_install(notice.mono_s, bk_path.clone(), true);
                         p.refresh_using_backup();
-                        p.in_sync = true;
+                        p.note_route_verified();
                         p.last_summary = new_summary.clone();
                         p.last_route_mtu = desired.route_mtu;
                         p.last_inner_mtu = desired.inner_mtu;
@@ -4304,7 +4306,7 @@ pub(crate) fn run_agent(
                                 p.last_desired = Some(s.desired.clone());
                                 p.refresh_using_backup();
                                 p.frozen = false;
-                                p.in_sync = true;
+                                p.note_route_verified();
                                 batch_committed_pidxs.push(s.pidx);
                                 if s.reason != "initial" {
                                     p.runtime_switches += 1;
@@ -6005,7 +6007,7 @@ pub(crate) fn run_agent(
                                                             p.last_route_mtu = desired.route_mtu;
                                                             p.last_inner_mtu = desired.inner_mtu;
                                                             p.last_desired = Some(desired);
-                                                            p.in_sync = true;
+                                                            p.note_route_verified();
                                                         }
                                                         Err(e) => {
                                                             apply_errors += 1;
@@ -6087,7 +6089,7 @@ pub(crate) fn run_agent(
                                     let need_heal = audit_needs_route_heal(
                                         p.sbfd_install_pending(),
                                         active_first_hop_down,
-                                        p.in_sync,
+                                        p.in_sync && !p.route_rewrite_due,
                                         audit_mismatch.is_some(),
                                         desired.route_mtu != p.last_route_mtu,
                                     );
@@ -6102,7 +6104,7 @@ pub(crate) fn run_agent(
                                                 .next()
                                                 .is_some_and(|r| r.is_ok())
                                         {
-                                            p.in_sync = true;
+                                            p.note_route_verified();
                                             p.last_summary = backend.human_summary(&desired);
                                             p.last_route_mtu = desired.route_mtu;
                                             p.last_inner_mtu = desired.inner_mtu;
@@ -6373,7 +6375,7 @@ pub(crate) fn run_agent(
                                                 p.last_desired = Some(desired);
                                                 p.refresh_using_backup();
                                                 p.frozen = false;
-                                                p.in_sync = true;
+                                                p.note_route_verified();
                                                 if reason != "initial" {
                                                     p.runtime_switches += 1;
                                                 }
@@ -6446,7 +6448,7 @@ pub(crate) fn run_agent(
                                         let need_heal = audit_needs_route_heal(
                                             p.sbfd_install_pending(),
                                             active_first_hop_down,
-                                            p.in_sync,
+                                            p.in_sync && !p.route_rewrite_due,
                                             audit_mismatch.is_some(),
                                             desired.route_mtu != p.last_route_mtu,
                                         );
@@ -6461,7 +6463,7 @@ pub(crate) fn run_agent(
                                                 .next()
                                                 .is_some_and(|r| r.is_ok())
                                         {
-                                                p.in_sync = true;
+                                                p.note_route_verified();
                                                 p.last_summary = backend.human_summary(&desired);
                                                 p.last_route_mtu = desired.route_mtu;
                                                 p.last_inner_mtu = desired.inner_mtu;
@@ -7500,17 +7502,19 @@ mod tests {
         mark_relinked_policies(&mut policies, &up, &down(2));
         mark_relinked_policies(&mut policies, &down(2), &down(2));
         mark_relinked_policies(&mut policies, &down(3), &up);
-        assert!(policies[0].in_sync);
+        assert!(!policies[0].route_rewrite_due);
 
+        // The rewrite is due, and the L2 followers still see the parent as in sync.
         mark_relinked_policies(&mut policies, &down(2), &up);
-        assert!(!policies[0].in_sync);
-        assert!(audit_needs_route_heal(
-            false,
-            false,
-            policies[0].in_sync,
-            false,
-            false
-        ));
+        assert!(policies[0].route_rewrite_due && policies[0].in_sync);
+        let heal = |p: &PolicyRuntime| {
+            let in_sync = p.in_sync && !p.route_rewrite_due;
+            audit_needs_route_heal(false, false, in_sync, false, false)
+        };
+        assert!(heal(&policies[0]));
+
+        policies[0].note_route_verified();
+        assert!(!heal(&policies[0]));
     }
 
     #[test]
@@ -7643,6 +7647,7 @@ mod tests {
             frozen: false,
             degraded: false,
             in_sync: true,
+            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,
@@ -7804,6 +7809,7 @@ mod tests {
             frozen: false,
             degraded: false,
             in_sync: true,
+            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,

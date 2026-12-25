@@ -415,7 +415,7 @@ pub(crate) fn apply_failover_2pc(
     let new_summary = backend.human_summary(&desired);
     p.sm.commit_install(mono_s, bk.clone(), true);
     p.refresh_using_backup();
-    p.in_sync = true;
+    p.note_route_verified();
     p.last_summary = new_summary.clone();
     p.last_route_mtu = desired.route_mtu;
     p.last_inner_mtu = desired.inner_mtu;
@@ -556,7 +556,7 @@ pub(crate) fn apply_failovers_batch_2pc(
             let old_summary = p.last_summary.clone();
             p.sm.commit_install(mono_s, bk.clone(), true);
             p.refresh_using_backup();
-            p.in_sync = true;
+            p.note_route_verified();
             p.last_summary = new_summary.clone();
             p.last_route_mtu = desired.route_mtu;
             p.last_inner_mtu = desired.inner_mtu;
