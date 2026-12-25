@@ -2,6 +2,7 @@
 name = "veer-ebpf"
 description = "eBPF loader and control helpers for Veer directional traffic engineering."
 version.workspace = true
+publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
