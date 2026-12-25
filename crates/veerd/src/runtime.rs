@@ -1005,6 +1005,162 @@ async fn send_wg_nudges(
     }
 }
 
+/// Least time between two event-driven compute requests.
+const FAST_COMPUTE_MIN_GAP_NS: u64 = 250_000_000;
+
+/// Remembers that an urgent compute is still owed, so a throttled, rejected or discarded one is
+/// sent shortly afterwards instead of waiting for the next 1 s tick.
+#[derive(Debug, Default)]
+struct ComputeRetry {
+    wanted: bool,
+    not_before_ns: u64,
+}
+
+impl ComputeRetry {
+    fn request(&mut self) {
+        self.wanted = true;
+    }
+
+    /// The worker's queue was full; wait a gap before trying again, so this cannot spin.
+    fn queue_full(&mut self, now_ns: u64) {
+        self.wanted = true;
+        self.not_before_ns = now_ns.saturating_add(FAST_COMPUTE_MIN_GAP_NS);
+    }
+
+    /// Any accepted compute request covers everything asked for before it.
+    fn sent(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Time to sleep before the owed request may be sent, if one is owed. Without offload there
+    /// is nothing to send to, so the request is forgotten.
+    fn wait_ns(&mut self, now_ns: u64, last_sent_ns: u64, offload_active: bool) -> Option<u64> {
+        if !offload_active {
+            self.sent();
+            return None;
+        }
+        self.wanted.then(|| {
+            self.not_before_ns
+                .max(last_sent_ns.saturating_add(FAST_COMPUTE_MIN_GAP_NS))
+                .saturating_sub(now_ns)
+        })
+    }
+}
+
+/// Hands one event-driven compute request to the worker; shared by the RX triggers and the retry.
+#[allow(clippy::too_many_arguments)]
+fn send_fast_compute(
+    observations: BTreeMap<EdgeKey, DirectedObservation>,
+    indep_rtts: BTreeMap<EdgeKey, i64>,
+    now_ns: i64,
+    cfg: &AgentConfig,
+    edge_tx_db: &EdgeTransportDb,
+    last_local_tx_entries: &[veer_common::EdgeTransportEntry],
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+    lsa_db: &LsaDb,
+    prev_down_peers: &BTreeSet<NodeId>,
+    silent_down_peers: &BTreeSet<NodeId>,
+    last_local_out_util: &BTreeMap<NodeId, f64>,
+    policies: &[PolicyRuntime],
+    shadow_planner: &ShadowPlanner,
+    effective_mode: ExecutionMode,
+    mc_enabled: bool,
+    topology_gen: u64,
+    stats_tick_gen: u64,
+    pending_reset_nodes: &mut Vec<NodeId>,
+    compute_tx_opt: &mut Option<std::sync::mpsc::SyncSender<ComputeReq>>,
+    compute_rx_opt: &mut Option<tokio::sync::mpsc::Receiver<ComputeResp>>,
+    compute_offload_drops: &mut u64,
+    last_fast_compute_ns: &mut u64,
+    compute_retry: &mut ComputeRetry,
+) {
+    let Some(ref ctx_tx) = *compute_tx_opt else {
+        return;
+    };
+    let now_u = now_ns.max(0) as u64;
+    let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
+        Vec::new()
+    } else {
+        policies
+            .iter()
+            .enumerate()
+            .map(|(pidx, p)| {
+                let mh = veer_dataplane::effective_max_hops(
+                    p.rule.backend.unwrap_or(cfg.default_backend),
+                    mc_enabled,
+                );
+                let req_mtu =
+                    crate::compute::required_underlay_mtu_for_policy(&p.rule, cfg.default_backend);
+                let active_h = if effective_mode == ExecutionMode::Simulate {
+                    shadow_planner.active_hops(pidx)
+                } else {
+                    p.sm.active.as_ref().map(|a| a.hops.clone())
+                };
+                (
+                    pidx,
+                    p.rule.endpoint,
+                    p.rule.objective,
+                    mh,
+                    p.rule.max_loss_ratio,
+                    p.rule.min_capacity_mbps,
+                    p.rule.low_capacity_penalty_ms,
+                    p.rule.use_residual_bw,
+                    req_mtu,
+                    active_h,
+                    p.backup.as_ref().map(|b| b.hops.clone()),
+                )
+            })
+            .collect()
+    };
+    let transport_adjustments = edge_tx_db.build_cspf_adjustments(
+        cfg.probe.node_id,
+        last_local_tx_entries,
+        active_outbound,
+    );
+    let hard_down = crate::compute::collect_hard_down_peers(
+        cfg.probe.node_id,
+        &cfg.probe.adjacencies,
+        lsa_db,
+        prev_down_peers,
+        &BTreeMap::new(),
+        now_ns,
+        i64::MAX,
+    );
+    let req = ComputeReq {
+        topology_gen,
+        stats_tick_gen,
+        now_ns,
+        my_id: cfg.probe.node_id,
+        reset_nodes: std::mem::take(pending_reset_nodes),
+        admin_down: hard_down,
+        silent_down: silent_down_peers.clone(),
+        observations: Arc::new(observations),
+        indep_rtts: Arc::new(indep_rtts),
+        transport_adjustments,
+        local_out_util: last_local_out_util.clone(),
+        policy_specs,
+        hyst_abs_ms: cfg.hysteresis_abs_ms,
+        hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+    };
+    match ctx_tx.try_send(req) {
+        Ok(()) => {
+            *last_fast_compute_ns = now_u;
+            compute_retry.sent();
+        }
+        Err(std::sync::mpsc::TrySendError::Full(r)) => {
+            *pending_reset_nodes = r.reset_nodes;
+            *compute_offload_drops += 1;
+            compute_retry.queue_full(now_u);
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(r)) => {
+            *pending_reset_nodes = r.reset_nodes;
+            eprintln!("WARN veer-compute worker disconnected; falling back to inline compute");
+            *compute_tx_opt = None;
+            *compute_rx_opt = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_fast_delay_triggers(
     fast_attack_triggered: bool,
@@ -1041,6 +1197,7 @@ async fn handle_fast_delay_triggers(
     compute_offload_drops: &mut u64,
     last_delay_lsa_ns: &mut u64,
     last_fast_compute_ns: &mut u64,
+    compute_retry: &mut ComputeRetry,
     last_local_entries: &mut Vec<EdgeLsaEntry>,
     last_sent_entries: &mut Vec<EdgeLsaEntry>,
     last_local_tx_entries: &[veer_common::EdgeTransportEntry],
@@ -1059,8 +1216,11 @@ async fn handle_fast_delay_triggers(
     let ttl_ns_f = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
     let send_lsa =
         fast_attack_triggered && now_fu.saturating_sub(*last_delay_lsa_ns) >= 250_000_000;
-    let send_cmp =
-        compute_tx_opt.is_some() && now_fu.saturating_sub(*last_fast_compute_ns) >= 250_000_000;
+    let send_cmp = compute_tx_opt.is_some()
+        && now_fu.saturating_sub(*last_fast_compute_ns) >= FAST_COMPUTE_MIN_GAP_NS;
+    if compute_tx_opt.is_some() && !send_cmp {
+        compute_retry.request();
+    }
     if !send_lsa && !send_cmp {
         return;
     }
@@ -1125,91 +1285,31 @@ async fn handle_fast_delay_triggers(
         }
     }
     if send_cmp {
-        let mut disconnect = false;
-        if let Some(ref ctx_tx) = *compute_tx_opt {
-            let policy_specs: Vec<_> = if effective_mode == ExecutionMode::Observe {
-                Vec::new()
-            } else {
-                policies
-                    .iter()
-                    .enumerate()
-                    .map(|(pidx, p)| {
-                        let mh = veer_dataplane::effective_max_hops(
-                            p.rule.backend.unwrap_or(cfg.default_backend),
-                            mc_enabled,
-                        );
-                        let req_mtu = crate::compute::required_underlay_mtu_for_policy(
-                            &p.rule,
-                            cfg.default_backend,
-                        );
-                        let active_h = if effective_mode == ExecutionMode::Simulate {
-                            shadow_planner.active_hops(pidx)
-                        } else {
-                            p.sm.active.as_ref().map(|a| a.hops.clone())
-                        };
-                        (
-                            pidx,
-                            p.rule.endpoint,
-                            p.rule.objective,
-                            mh,
-                            p.rule.max_loss_ratio,
-                            p.rule.min_capacity_mbps,
-                            p.rule.low_capacity_penalty_ms,
-                            p.rule.use_residual_bw,
-                            req_mtu,
-                            active_h,
-                            p.backup.as_ref().map(|b| b.hops.clone()),
-                        )
-                    })
-                    .collect()
-            };
-            let transport_adjustments = edge_tx_db.build_cspf_adjustments(
-                cfg.probe.node_id,
-                last_local_tx_entries,
-                active_outbound,
-            );
-            let hard_down = crate::compute::collect_hard_down_peers(
-                cfg.probe.node_id,
-                &cfg.probe.adjacencies,
-                lsa_db,
-                prev_down_peers,
-                &BTreeMap::new(),
-                now_fi,
-                i64::MAX,
-            );
-            let req = ComputeReq {
-                topology_gen,
-                stats_tick_gen,
-                now_ns: now_fi,
-                my_id: cfg.probe.node_id,
-                reset_nodes: std::mem::take(pending_reset_nodes),
-                admin_down: hard_down,
-                silent_down: silent_down_peers.clone(),
-                observations: Arc::new(fobs),
-                indep_rtts: Arc::new(frtts),
-                transport_adjustments,
-                local_out_util: last_local_out_util.clone(),
-                policy_specs,
-                hyst_abs_ms: cfg.hysteresis_abs_ms,
-                hyst_rtt_pct: cfg.hysteresis_rtt_pct,
-            };
-            match ctx_tx.try_send(req) {
-                Ok(()) => *last_fast_compute_ns = now_fu,
-                Err(std::sync::mpsc::TrySendError::Full(r)) => {
-                    *pending_reset_nodes = r.reset_nodes;
-                    *compute_offload_drops += 1;
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(r)) => {
-                    *pending_reset_nodes = r.reset_nodes;
-                    disconnect = true;
-                }
-            }
-        }
-        if disconnect {
-            eprintln!("WARN veer-compute worker disconnected; falling back to inline compute");
-            *compute_tx_opt = None;
-            *compute_rx_opt = None;
-        }
+        send_fast_compute(
+            fobs,
+            frtts,
+            now_fi,
+            cfg,
+            edge_tx_db,
+            last_local_tx_entries,
+            active_outbound,
+            lsa_db,
+            prev_down_peers,
+            silent_down_peers,
+            last_local_out_util,
+            policies,
+            shadow_planner,
+            effective_mode,
+            mc_enabled,
+            topology_gen,
+            stats_tick_gen,
+            pending_reset_nodes,
+            compute_tx_opt,
+            compute_rx_opt,
+            compute_offload_drops,
+            last_fast_compute_ns,
+            compute_retry,
+        );
     }
 }
 
@@ -2572,6 +2672,7 @@ pub(crate) fn run_agent(
         let mut last_iface_rx_mbps: BTreeMap<String, f64> = BTreeMap::new();
         let mut last_delay_lsa_ns: u64 = 0;
         let mut last_fast_compute_ns: u64 = 0;
+        let mut compute_retry = ComputeRetry::default();
         let mut prev_down_peers: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_down_peers: BTreeSet<NodeId> = BTreeSet::new();
         let mut silent_since_ns: BTreeMap<NodeId, i64> = BTreeMap::new();
@@ -3094,6 +3195,13 @@ pub(crate) fn run_agent(
             let rx_sample_wait_dur = data_liveness
                 .next_request_ns(&incoming, &silent_down_peers)
                 .map(|d| Duration::from_nanos((d - now_loop_ns as i64).max(0) as u64));
+            let compute_retry_wait_dur = compute_retry
+                .wait_ns(
+                    now_loop_ns,
+                    last_fast_compute_ns,
+                    compute_tx_opt.is_some() && effective_mode != ExecutionMode::Observe,
+                )
+                .map(Duration::from_nanos);
 
             tokio::select! {
                 _ = async {
@@ -3110,6 +3218,30 @@ pub(crate) fn run_agent(
                         || async_nl_stats.latest_with_ts(),
                         || async_nl_stats.trigger(),
                         now_s,
+                    );
+                }
+                _ = async {
+                    match compute_retry_wait_dur {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now_cr = mono_raw_ns();
+                    let ttl_ns_cr = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
+                    // Only the compute request: the delay LSA has its own trigger and limit.
+                    let (_, observations, indep_rtts) = build_snapshot_maps(
+                        &cfg, &incoming, &mtu_states, &mut tx_tracker, &prev_down_peers,
+                        &silent_down_peers, &advertised_silent, &down_tx_ifaces,
+                        &last_iface_rx_mbps, &lsa_db, flex_rt.local_attr_gen16(&cfg), now_cr,
+                        ttl_ns_cr,
+                    );
+                    send_fast_compute(
+                        observations, indep_rtts, now_cr, &cfg, &edge_tx_db, &last_local_tx_entries,
+                        &active_outbound, &lsa_db, &prev_down_peers, &silent_down_peers,
+                        &last_local_out_util, &policies, &shadow_planner, effective_mode,
+                        l2_mc_enabled, topology_gen, stats_tick_gen, &mut pending_reset_nodes,
+                        &mut compute_tx_opt, &mut compute_rx_opt, &mut compute_offload_drops,
+                        &mut last_fast_compute_ns, &mut compute_retry,
                     );
                 }
                 _ = &mut shutdown => {
@@ -3289,6 +3421,7 @@ pub(crate) fn run_agent(
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
                     let mut peer_tx_down_rx = false;
+                    let mut failover_committed = false;
                     let prev_ev_gen = events_gen;
                     for _ in 0..512 {
                         let Ok((from_peer, from_tx, data, rx_ns)) =
@@ -3343,6 +3476,7 @@ pub(crate) fn run_agent(
                             fast_attack_triggered: &mut fast_attack_triggered,
                             urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                             peer_tx_down_rx: &mut peer_tx_down_rx,
+                            failover_committed: &mut failover_committed,
                             allow_writes,
                         };
                         handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
@@ -3383,6 +3517,9 @@ pub(crate) fn run_agent(
                         }
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
+                    if failover_committed {
+                        compute_retry.request();
+                    }
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
@@ -3393,7 +3530,7 @@ pub(crate) fn run_agent(
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
-                        &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
+                        &mut last_fast_compute_ns, &mut compute_retry, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
                         &mut lsa_limiter, &mut orig_counters, l2_mc_enabled,
                     ).await;
@@ -3530,6 +3667,9 @@ pub(crate) fn run_agent(
                                 "fast_silent_probe_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
                             );
+                            if !committed.is_empty() {
+                                compute_retry.request();
+                            }
                             if !committed.is_empty() && l2_rt.is_authorized() {
                                 if refresh_l2_pw_map_handle(
                                     cfg.effective_l2_pw_pin_dir(),
@@ -3601,6 +3741,7 @@ pub(crate) fn run_agent(
                 } => {
                     // P2-5: Drop stale compute responses whose topology_gen predates an urgent prune.
                     if resp.topology_gen < topology_gen {
+                        compute_retry.request();
                         continue;
                     }
                     // P2-5: Apply off-thread compute result after re-checking against live down peers.
@@ -3918,6 +4059,14 @@ pub(crate) fn run_agent(
                                 policies[s.pidx].in_sync = false;
                             }
                         }
+                        // The slots were solved against the old active path; another compute
+                        // rotates them so S-BFD has a failover target again.
+                        if batch_committed_pidxs
+                            .iter()
+                            .any(|&pidx| policies[pidx].rule.fast_probe_dst.is_some())
+                        {
+                            compute_retry.request();
+                        }
                         if !batch_committed_pidxs.is_empty() && l2_rt.is_authorized() {
                             if refresh_l2_pw_map_handle(
                                 cfg.effective_l2_pw_pin_dir(),
@@ -4003,6 +4152,7 @@ pub(crate) fn run_agent(
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
                     let mut peer_tx_down_rx = false;
+                    let mut failover_committed = false;
                     let prev_ev_gen = events_gen;
                     let mut rctx = RxFrameCtx {
                         cfg: &cfg,
@@ -4051,6 +4201,7 @@ pub(crate) fn run_agent(
                         fast_attack_triggered: &mut fast_attack_triggered,
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
                         peer_tx_down_rx: &mut peer_tx_down_rx,
+                        failover_committed: &mut failover_committed,
                         allow_writes,
                     };
                     let (from_peer, from_tx, data, rx_ns) = first_rx;
@@ -4099,6 +4250,9 @@ pub(crate) fn run_agent(
                         }
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                     }
+                    if failover_committed {
+                        compute_retry.request();
+                    }
                     handle_fast_delay_triggers(
                         fast_attack_triggered, urgent_delay_lsa_rx, &cfg, &incoming, &mtu_states,
                         &mut tx_tracker, &active_outbound,
@@ -4109,7 +4263,7 @@ pub(crate) fn run_agent(
                         &my_auth_key, &identity_rt, &adj_sockets, &policies, &shadow_planner, effective_mode, topology_gen,
                         stats_tick_gen, &mut pending_reset_nodes, &mut compute_tx_opt,
                         &mut compute_rx_opt, &mut compute_offload_drops, &mut last_delay_lsa_ns,
-                        &mut last_fast_compute_ns, &mut last_local_entries, &mut last_sent_entries,
+                        &mut last_fast_compute_ns, &mut compute_retry, &mut last_local_entries, &mut last_sent_entries,
                         &last_local_tx_entries, &mut lsa_seq, &mut lsa_encode_errors, &mut ctrl_counters,
                         &mut lsa_limiter, &mut orig_counters, l2_mc_enabled,
                     ).await;
@@ -4186,6 +4340,9 @@ pub(crate) fn run_agent(
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
                             );
+                            if !committed.is_empty() {
+                                compute_retry.request();
+                            }
                             if !committed.is_empty() && l2_rt.is_authorized() {
                                 if refresh_l2_pw_map_handle(
                                     cfg.effective_l2_pw_pin_dir(),
@@ -4350,6 +4507,9 @@ pub(crate) fn run_agent(
                                 "fast_link_down_failover", mono_s, &mut events, &shipper,
                                 &mut verify_errors, &mut apply_errors, &mut events_gen,
                             );
+                            if !committed.is_empty() {
+                                compute_retry.request();
+                            }
                             if !committed.is_empty() && l2_rt.is_authorized() {
                                 if refresh_l2_pw_map_handle(
                                     cfg.effective_l2_pw_pin_dir(),
@@ -5269,7 +5429,7 @@ pub(crate) fn run_agent(
                             hyst_rtt_pct: cfg.hysteresis_rtt_pct,
                         };
                         match ctx_tx.try_send(req) {
-                            Ok(()) => {}
+                            Ok(()) => compute_retry.sent(),
                             Err(std::sync::mpsc::TrySendError::Full(r)) => {
                                 pending_reset_nodes = r.reset_nodes;
                                 compute_offload_drops += 1;
@@ -6896,11 +7056,13 @@ mod tests {
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
         compute_probe_silent_thr_ns, first_hop_down, flood_cap_reject_hint, gate_sbfd_verdict,
         preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows, SbfdTicker, SbfdVerdict,
+        sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows, ComputeRetry, SbfdTicker,
+        SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
-        apply_path_memory, PathView, PolicyRuntime, SbfdSessionHandle, SolveParams,
+        apply_path_memory, propose_steered, steer_color30, PathView, PolicyRuntime,
+        SbfdSessionHandle, SolveParams,
     };
     use crate::dataplane_sync::{
         compile_policy_route, sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables,
@@ -6915,7 +7077,7 @@ mod tests {
         AbstractPath, AdjConfig, Color, DataplaneKind, NatRole, NodeId, ObjectiveKind, PolicyRule,
         TeEvent, TransportConfig, TransportId, TransportMode, UnderlayFamily,
     };
-    use veer_cspf::{AntiFlapConfig, AntiFlapState};
+    use veer_cspf::{AntiFlapConfig, AntiFlapState, Proposal};
     use veer_dataplane::{create_backend, ObservedRoute, RouteKey};
 
     #[test]
@@ -7849,6 +8011,103 @@ mod tests {
                 vec![path_hops(want)],
                 "{via5_down}"
             );
+        }
+    }
+
+    #[test]
+    fn compute_retry_waits_out_the_shared_throttle() {
+        let mut retry = ComputeRetry::default();
+        assert_eq!(retry.wait_ns(1_000 * MS, 900 * MS, true), None);
+        retry.request();
+        assert_eq!(retry.wait_ns(1_000 * MS, 900 * MS, true), Some(150 * MS));
+        assert_eq!(retry.wait_ns(1_200 * MS, 900 * MS, true), Some(0));
+        // Asking does not consume the request; only a sent compute does.
+        assert_eq!(retry.wait_ns(1_200 * MS, 900 * MS, true), Some(0));
+        retry.sent();
+        assert_eq!(retry.wait_ns(1_200 * MS, 900 * MS, true), None);
+    }
+
+    #[test]
+    fn compute_retry_backs_off_after_a_full_queue() {
+        let mut retry = ComputeRetry::default();
+        retry.queue_full(1_000 * MS);
+        // The last accepted compute is long ago, so only the back-off keeps this from spinning.
+        assert_eq!(retry.wait_ns(1_000 * MS, 0, true), Some(250 * MS));
+        assert_eq!(retry.wait_ns(1_250 * MS, 0, true), Some(0));
+        retry.sent();
+        retry.request();
+        assert_eq!(retry.wait_ns(1_000 * MS, 0, true), Some(0));
+    }
+
+    #[test]
+    fn compute_retry_keeps_a_stale_discard_and_clears_without_offload() {
+        let mut retry = ComputeRetry::default();
+        // A discarded response asks again, no sooner than the throttle after its request.
+        retry.request();
+        assert_eq!(retry.wait_ns(1_010 * MS, 1_000 * MS, true), Some(240 * MS));
+        // Offload off, worker gone or observe mode: nothing is left to retry later.
+        assert_eq!(retry.wait_ns(1_010 * MS, 1_000 * MS, false), None);
+        assert_eq!(retry.wait_ns(2_000 * MS, 1_000 * MS, true), None);
+    }
+
+    #[test]
+    fn compute_right_after_a_failover_does_not_move_back() {
+        for (remembered, congested) in [(true, false), (false, false), (false, true)] {
+            let (cfg, g) = link_down_fixture();
+            let mut p = link_down_policy(&cfg, &g);
+            let old = path_hops(&[1, 2, 4]);
+            let new = g.summarize_path(&path_hops(&[1, 3, 4])).unwrap();
+            p.sm.commit_install(10, new.clone(), true);
+            if remembered {
+                remember_failed(&mut p, &[1, 2, 4], &[1, 3, 4], true);
+            }
+            let params = SolveParams::for_rule(nid(1), &p.rule, 8, 0, true);
+            let down = BTreeSet::new();
+            let view = PathView {
+                graph: &g,
+                reopt_graph: &g,
+                c_nodes: None,
+                params: &params,
+                down: &down,
+                active: p.sm.active.as_ref(),
+                cur_valid: true,
+                cur_cost: Some(new.cost_ms),
+                hyst_abs_ms: cfg.hysteresis_abs_ms,
+                hyst_rtt_pct: cfg.hysteresis_rtt_pct,
+                congested,
+            };
+            let mut better = g.summarize_path(&old).unwrap();
+            better.cost_ms = 0.1;
+            let choice = steer_color30(
+                &p,
+                &view,
+                veer_probe::clock::mono_raw_ns() as u64,
+                60_000 * MS,
+                Some(better),
+                None,
+                None,
+            );
+            // The same second as the failover: an extra compute carries the same confirm tick.
+            let proposal = propose_steered(
+                &mut p.sm,
+                false,
+                choice.leave,
+                10,
+                p.rule.objective,
+                choice.cand,
+                true,
+                Some(new.cost_ms),
+                Some(new.min_capacity_mbps),
+                congested,
+                None,
+                Some(1),
+                0,
+            );
+            assert!(
+                !matches!(proposal, Proposal::Install { .. }),
+                "{remembered} {congested}"
+            );
+            assert_eq!(p.sm.active.as_ref().map(|a| &a.hops), Some(&new.hops));
         }
     }
 

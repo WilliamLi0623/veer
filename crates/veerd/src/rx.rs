@@ -84,6 +84,8 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) urgent_delay_lsa_rx: &'a mut bool,
     /// Set when a neighbor newly reports one of our outgoing transports to it as down.
     pub(crate) peer_tx_down_rx: &'a mut bool,
+    /// Set when an urgent LSA committed a failover, so the caller asks for a fresh compute.
+    pub(crate) failover_committed: &'a mut bool,
     pub(crate) allow_writes: bool,
 }
 
@@ -864,7 +866,7 @@ pub(crate) async fn handle_rx_frame(
                                 lsa.origin,
                                 plans.len()
                             );
-                            let _ = apply_failovers_batch_2pc(
+                            let committed = apply_failovers_batch_2pc(
                                 ctx.programmer,
                                 ctx.backend_ctx,
                                 ctx.cfg,
@@ -878,6 +880,7 @@ pub(crate) async fn handle_rx_frame(
                                 ctx.apply_errors,
                                 ctx.events_gen,
                             );
+                            *ctx.failover_committed |= !committed.is_empty();
                         }
                     }
                 }
