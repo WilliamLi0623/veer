@@ -4751,8 +4751,6 @@ pub(crate) fn run_agent(
                         if let Some((sp, s_wire)) = identity_rt.maybe_build_structure_lsa(
                             &cfg,
                             &local_entries,
-                            &mtu_states,
-                            &down_tx_ifaces,
                             flex_rt.local_attr_gen16(&cfg),
                             lsa_ttl_cfg,
                             boot_epoch,
