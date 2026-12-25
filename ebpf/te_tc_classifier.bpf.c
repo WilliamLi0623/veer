@@ -392,8 +392,10 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
         }
     } else if (h_proto == ETH_P_IPV6) {
         struct ipv6hdr *ip6 = data + sizeof(*eth);
-        if ((void *)(ip6 + 1) > data_end)
-            return TC_ACT_OK;
+        if ((void *)(ip6 + 1) > data_end) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
         /* NDP is accepted only for link-local or multicast destinations, with the kernel-required
          * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
          * fail-closed. */
