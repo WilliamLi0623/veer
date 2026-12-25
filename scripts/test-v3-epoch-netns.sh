@@ -306,9 +306,9 @@ echo "=== [Phase 2b2] Adaptive cadence: an idle link stretches, a link carrying 
 # with the link to n2 at the base cadence and at most about 75 once that one is stretched.
 probe_tx_5s() {
   local pat='te_control_tx_packets_total{kind="probe",path="origin"}' before after
-  before="$(metric_val 19301 "$pat")"
+  before="$(metric_val 19301 "$pat" || true)"
   sleep 5
-  after="$(metric_val 19301 "$pat")"
+  after="$(metric_val 19301 "$pat" || true)"
   # A failed read must not pass for a count: an empty "before" would leave the whole counter.
   [[ -n "$before" && -n "$after" ]] || { echo -1; return 0; }
   echo $((after - before))
