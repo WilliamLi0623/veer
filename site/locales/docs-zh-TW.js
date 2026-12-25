@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.p.port": "命名空間內頻內 UDP 探測連接埠與繫結位址。",
   "cfg.p.metrics": "頻外 HTTP API 與 Prometheus 繫結位址（啟用寫入 API 時須為 loopback）。",
   "cfg.p.psk": "64 字元十六進位共用密鑰，用於衍生各節點 BLAKE3 探測與 LSA 金鑰。",
-  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。對已驗證 MTU 的複檢若無回應，在鏈路正常且近期無遺失時約 5&nbsp;s 後重試。",
+  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。對已驗證 MTU 的複檢若無回應，在鏈路正常且近期無遺失時約 5&nbsp;s 後重試。在 <code>veer/v3</code> 中，閒置鏈路會逐級放慢探測（探測間隔最長 800&nbsp;ms）。在 <code>v0.8.0</code> 之後的版本中，通告更慢一級的前 3 個探測封包仍依原間隔送出，因此換級時遺失一個探測封包不會再把健康鏈路判為中斷。自 <code>v0.9.0</code> 起，自身介面（不與其他鄰居共用）承載大量資料的鏈路維持 <code>probe_interval_ms</code> 間隔（流量開始約 2–3&nbsp;s 後生效）：預設值下，這類鏈路上的靜默故障約 0.25–0.35&nbsp;s 即可偵測到，而非最長 2.8&nbsp;s（由程式碼與時鐘測試工具推得，未在實際網路上量測）。",
   "cfg.p.dscp": "控制面 UDP DSCP 標記（<code>0–63</code>，預設 <code>48</code> = CS6 並設定 Linux <code>SO_PRIORITY=6</code>；<code>0</code> 關閉），在上行打滿時優先佇列化探測與 LSA 封包。",
   "cfg.p.lsa": "鄰接 LSA 氾濫間隔與過期 TTL（s）。",
   "cfg.p.scale": "選用節點規模提示（<code>2–256</code>），用於推導泛洪庫容量上限（<code>veerd</code> 最多保存 256 個遠端源節點的鏈路狀態；啟用 <code>[identity]</code> 且 <code>wire_epoch = \"auto\"</code> 時不超過 <code>1024</code> 的值仍可載入，但已棄用且不增加 LSA 容量），以及靜默回收單調時間視窗（s，<code>0</code> 關閉）。",
@@ -184,7 +184,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.tune": "受控寫入第 2 步：經 Bearer 驗證、權杖核對與限流後提交確切 dry-run 差異。",
   "api.curl.label": "啟動代理程式並驗證端點",
   "api.rca.title": "唯讀 RCA 與護欄測試 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、18 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 與 Route C <code>l2_services</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>、<code>/v1/l2</code>）與有界寫入護欄測試。<code>veerctl estimate</code> 按發起節點計算 S-BFD 流量：<code>--sbfd-policies</code> 是本節點發起的工作階段數，不再除以網格規模。",
+  "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、18 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 與 Route C <code>l2_services</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>；承載資料的鏈路不算閒置）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>、<code>/v1/l2</code>）與有界寫入護欄測試。<code>veerctl estimate</code> 按發起節點計算 S-BFD 流量：<code>--sbfd-policies</code> 是本節點發起的工作階段數，不再除以網格規模。",
 
   "ops.title": "維運、滾動升級與告警處置",
   "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。",
