@@ -623,15 +623,26 @@ mod tests {
 
     #[test]
     fn an_interface_in_a_restart_loop_does_not_turn_small_packets_into_bulk() {
+        // wg1 goes away, returns with large old totals and is then recreated, over and over.
         let mut feed = Feed::new(&["wg0", "wg1"]);
+        let old = LinkCounters {
+            rx_bytes: 10_000 * 188,
+            tx_bytes: 10_000 * 188,
+            rx_packets: 10_000,
+            tx_packets: 10_000,
+        };
         for s in 0..60 {
-            if s % 3 == 0 {
-                feed.counters.remove("wg1");
-            } else {
-                if s % 3 == 1 {
-                    feed.recreate("wg1");
+            match s % 3 {
+                0 => {
+                    feed.counters.remove("wg1");
                 }
-                feed.add("wg1", (80, 188), (80, 188));
+                1 => {
+                    feed.counters.insert("wg1".into(), old);
+                }
+                _ => {
+                    feed.recreate("wg1");
+                    feed.add("wg1", (80, 188), (80, 188));
+                }
             }
             feed.second((80, 188), (80, 188));
             assert!(!feed.busy(), "at {s} s");
