@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.hold": "指数ホールドダウン窓の上下限と段階的半減間隔。",
   "cfg.a.severe": "任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に <code>max_hold_s</code> ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD キープアライブの UDP ポート。",
-  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。<code>v0.8.0</code> より後のバージョンでは、経路インストールに失敗したフェイルオーバーは、プライマリが無応答でバックアップが応答している間は再試行されます（バックオフはタイムアウトの 2 倍から <code>max(1 s, 2 × timeout)</code> まで）。",
+  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。<code>v0.8.1</code> 以降では、経路インストールに失敗したフェイルオーバーは、プライマリが無応答でバックアップが応答している間は再試行されます（バックオフはタイムアウトの 2 倍から <code>max(1 s, 2 × timeout)</code> まで）。",
   "cfg.a.frefl": "S-BFD リフレクタソケットが VRF 内でバインドする明示アドレス。",
   "cfg.a.lsa": "LSA フラッディング TTL（<code>1–16</code>）と全量リフレッシュ間隔（秒、<code>&le; lsa_ttl_s / 2</code> に制限）。",
   "cfg.a.relay": "オンデマンド中継モード（<code>\"demand\"</code> または即時ロールバック用 <code>\"blind\"</code>）、決定論的バックアップファンアウト <code>0–8</code>、指数送信ダンピング下限（ms、<code>0</code> で無効）。",

@@ -22,7 +22,7 @@ The `v0.8.0` evidence window adds the backup-path RTT and a bounded grace period
 
 ## v0.8.1 Failover Decision
 
-The static musl binaries of `v0.8.1` are `veerd` `3.11 MiB` (x86_64) and `2.46 MiB` (aarch64), and `veerctl` `1.72 MiB` and `1.41 MiB`, as built by CI on the release branch.
+The static musl binaries of `v0.8.1` are `veerd` `3.12 MiB` (x86_64) and `2.47 MiB` (aarch64), and `veerctl` `1.72 MiB` and `1.41 MiB`, as built by CI on the release branch.
 
 `v0.8.1` keeps the S18/S19 guards and changes how S-BFD decides. A failover is held until the backup probes sent during the primary's silence are answered or overdue, and dropped if all of them were lost too. While none is held, the shared worker keeps to the regular probe tick instead of waking every 5 ms. In the first CI run of this rule S1, S2 and S4 were interrupted for 235, 290 and 270 ms on hosted Linux 7.0 and 255, 295 and 275 ms on 6.12, one run each, and `S20` (a primary that passes one S-BFD probe in 12) failed over on both; the rule it replaces stayed on that path. The transport selector also keeps loss-only degradation on the damped hold/confirm/budget path while preserving immediate switching for explicit down events, startup preserves a matching veer-owned transport nexthop across restart, and a cached negative display cycle is refreshed immediately until healthy evidence clears it.
 

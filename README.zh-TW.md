@@ -18,7 +18,7 @@
 
 **veer** 是一個用純 Rust 撰寫的小巧 Linux 常駐程式：量測節點之間**每個方向**的延遲、遺失率與頻寬變化，於頭端本機算路，並直接寫入 Linux 原生 Segment Routing 資料面（SRv6 或 SR-MPLS）。
 
-無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~3.11 MiB` `x86_64` / `~2.46 MiB` `aarch64`）與 `veerctl`（`~1.72 MiB` `x86_64` / `~1.41 MiB` `aarch64`），`v0.7.0` 實測 `N = 50` 全互連 `v3 enforce` 峰值 RSS `13.22 MiB`、`N = 100 (d = 10)` `v3 enforce` `10.92 MiB`。
+無需 PTP / GPS 時鐘同步，無需集中式 SDN 控制器，無需 DPDK。兩個靜態 `musl` 執行檔：`veerd`（`~3.12 MiB` `x86_64` / `~2.47 MiB` `aarch64`）與 `veerctl`（`~1.72 MiB` `x86_64` / `~1.41 MiB` `aarch64`），`v0.7.0` 實測 `N = 50` 全互連 `v3 enforce` 峰值 RSS `13.22 MiB`、`N = 100 (d = 10)` `v3 enforce` `10.92 MiB`。
 
 ## 為什麼做它
 
@@ -97,7 +97,7 @@ flowchart LR
 - **`veer/v3` 節點身分、Regime A 引擎與自適應探測（`v0.6.0+`）**：純 Rust `ed25519-compact` 實作 Ed25519 泛洪簽章（含每入向鄰居驗簽阻尼）與 X25519+BLAKE3 點對點 MAC、管理員簽章 `registry.toml`（支援 `SIGHUP` 熱重載、原子持久化防回滾與吊銷即時清除）與 `legacy-v2` 混合紀元升級（`MX-N10` 實測 5 × `v0.5.0` + 5 × `v0.6.0` 通過）、可靠 `StructureLsa`/`MetricLsa` 拆分（只增不減刷新提示與定向 CSNP 修復）、鏈路狀態上限為 `256` 個遠端源節點（`probe.max_nodes` 取值 `2..=256`；`veer/v3` 身分下不超過 `1024` 的值仍可載入，但已棄用且不增加 LSA 容量）、Johnson SPT-DAG Flex-Algo（`N = 1000` `15.08 ms` / `1.46 MiB`，僅為合成圖上的純運算基準、並非支援的叢集規模；含可選 `ua_alloc = "local-index"` 擴展 Flex 節點 ID 至 `0xCFFF`）、預設啟用雙容器 11 跳 `srv6-usid`（`usid_max_containers = 2`，全網 `CAP16_MULTI_CONTAINER` 門禁，Stage 0 9/9 PASS）、H17 幾何自適應探測（`N = 32` 總 TX 降 `52.8%`，含抖動退避與可選 `probe.adaptive_active_max_k`）與 `veerctl mesh keygen/validate/plan/render`，附 22/22 全綠歸檔基準（[`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale--route-c-l2-tcx-v070--v060-archived)）。
 - **硬 MTU 剪枝、Route B 與 Route C 原生 L2 E-Line（`v0.6.0+`）**：支援策略級 `min_path_mtu`（`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` 事件）與 Flex-Algo `min_link_mtu`，搭配分支劃分 Suurballe-Tarjan Color 30 求解、Route B L2-over-L3 指南（[`docs/l2-route-b.md`](docs/l2-route-b.md)）、凍結 L2 ABI v1（[`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)）與可選 Route C 原生 SRv6 L2 E-Line（`[[l2_services]]`、`End.DX2`、follower 2PC、`CAP16_END_DX2`、`GET /v1/l2`、雙核心 T2 `scripts/test-l2-eline-netns.sh`；[`docs/l2-eline.md`](docs/l2-eline.md)）。當修復路徑需要載體時，TI-LFA 不保護以 SID 定址的流量（Flex L3 策略與 Flex L2 偽線；啟用 `flex_vrf_table` 時未經驗證）；direct-LFA 修復不受影響。
 - **雙軌真實核心 CI 與 A/B 套件（`v0.3.0+`）**：GitHub Actions 自動於 Linux `6.12 LTS`（`virtme-ng` KVM）與 `7.0` 驗證 eBPF 驗證器、Flex-Algo TI-LFA、WireGuard NAT、多傳輸雙棧倒換與黑洞測試、6 項故障注入、混合紀元 `MX-N4`、控制平面規模煙霧測試（`t2-scale-smoke`）與 `veer` vs `babeld` vs 靜態路由 A/B 煙霧測試。
-- **極小體積**：靜態 `musl` 執行檔 `veerd ~3.11 MiB`（`x86_64`）/ `~2.46 MiB`（`aarch64`）、`veerctl ~1.72 MiB`（`x86_64`）/ `~1.41 MiB`（`aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
+- **極小體積**：靜態 `musl` 執行檔 `veerd ~3.12 MiB`（`x86_64`）/ `~2.47 MiB`（`aarch64`）、`veerctl ~1.72 MiB`（`x86_64`）/ `~1.41 MiB`（`aarch64`）；支援 `veerd --rollback` 範圍回滾（保留 `proto 4` 靜態 locator）。
 - **可觀測性與打包**：Prometheus 指標、告警與記錄規則（`deploy/observability/te-recording-rules.yml`）、Grafana Geomap、VictoriaLogs；提供簽名 `deb` / `rpm` / `apk` / `archlinux`（`amd64`、`arm64`）。
 - **基準限制**：無實體 10GbE 網卡，所有數值皆為單機 `veth` 或單核微基準，並非 RFC 2544 線速結果，詳見 **[docs/benchmarks.md](docs/benchmarks.md)** 與 **[docs/evidence.md](docs/evidence.md)**。
 

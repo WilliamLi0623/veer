@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.hold": "지수 hold-down 윈도우 경계와 단계적 반감 간격.",
   "cfg.a.severe": "선택 옵션(기본 꺼짐): 활성 경로에 심각한 지연 급증이 발생할 때 <code>max_hold_s</code>마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단.",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 킵얼라이브 UDP 포트.",
-  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms). <code>v0.8.0</code> 이후 버전에서는 경로 설치에 실패한 페일오버를 프라이머리가 계속 무응답이고 백업이 응답하는 동안 재시도합니다(백오프는 타임아웃의 2배에서 <code>max(1 s, 2 × timeout)</code>까지).",
+  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms). <code>v0.8.1</code>부터는 경로 설치에 실패한 페일오버를 프라이머리가 계속 무응답이고 백업이 응답하는 동안 재시도합니다(백오프는 타임아웃의 2배에서 <code>max(1 s, 2 × timeout)</code>까지).",
   "cfg.a.frefl": "VRF 내 S-BFD 리플렉터 소켓의 명시적 바인드 주소.",
   "cfg.a.lsa": "LSA 플러딩 TTL(<code>1–16</code>) 및 전체 갱신 간격(초, <code>&le; lsa_ttl_s / 2</code>로 제한).",
   "cfg.a.relay": "온디맨드 릴레이 모드(<code>\"demand\"</code> 또는 즉시 롤백용 <code>\"blind\"</code>), 결정적 백업 팬아웃 <code>0–8</code>, 지수 발송 댐핑 하한(ms, <code>0</code>은 비활성).",
