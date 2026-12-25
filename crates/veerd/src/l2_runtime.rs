@@ -1399,7 +1399,7 @@ mod tests {
     use super::*;
     use crate::dataplane_sync::{compile_policy_route, compute_orphan_plan, BootDataplaneSnapshot};
     use crate::planner::{build_l2_static_meta, L2ServiceStaticMeta};
-    use veer_common::{parse_ipv4_cidr, AbstractPath};
+    use veer_common::{parse_ipv4_cidr, AbstractPath, TransportId};
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
     use veer_dataplane::{create_backend, BackendContext, ObservedV6Route, RouteKey};
     use veer_ebpf::l2_abi::{TE_L2_FLAG_FLEX_CARRIER, TE_L2_FLAG_VLAN_STRIP};
@@ -1573,6 +1573,7 @@ remote_dx2_func = 0xF803
             runtime_switches: 0,
             frozen: false,
             degraded: false,
+            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,
@@ -1988,6 +1989,55 @@ remote_dx2_func = 0xF803
         let snaps = rt.compact_statuses();
         assert_eq!(snaps[0].state, "down");
         assert_eq!(snaps[0].reason, "egress_no_end_dx2");
+    }
+
+    /// A transport coming back asks for the parent's route to be written again. The parent is
+    /// still in sync meanwhile, so its followers keep their carrier.
+    #[test]
+    fn l2_follower_keeps_its_carrier_while_a_relinked_parent_is_rewritten() {
+        let cfg = mk_l2_cfg();
+        let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
+        let mut map = MockL2Map::default();
+        let flex_mtus = BTreeMap::new();
+        let flex_ok = BTreeSet::new();
+        let flex_snaps = mk_flex_snap(false);
+        let mut policies = vec![mk_policy_rt(&cfg, &[1, 7], 1420, true)];
+        let key = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        };
+        let mut sync = |policies: &[PolicyRuntime], mono_s| {
+            let ctx = L2SyncCtx {
+                cfg: &cfg,
+                policies,
+                flex_snaps: &flex_snaps,
+                flex_min_mtu_by_algo: &flex_mtus,
+                flex_ok_algos: &flex_ok,
+                mc_enabled_now: false,
+                nf_frozen: false,
+                mono_s,
+                filter_parents: None,
+                force_audit: true,
+            };
+            rt.sync_services(
+                &ctx,
+                |_| true,
+                |_| false,
+                |_, _| false,
+                std_resolve,
+                |_| Some(true),
+                Some(&mut map),
+            );
+            map.entries[&key]
+        };
+        let before = sync(&policies, 10);
+        assert_eq!(before.flags & TE_L2_FLAG_DROP, 0);
+
+        let down = BTreeSet::from([(NodeId::new(7).unwrap(), TransportId::PRIMARY)]);
+        crate::runtime::mark_relinked_policies(&mut policies, &down, &BTreeSet::new());
+        assert!(policies[0].route_rewrite_due && policies[0].in_sync);
+        assert_eq!(sync(&policies, 11), before);
     }
 
     #[test]
