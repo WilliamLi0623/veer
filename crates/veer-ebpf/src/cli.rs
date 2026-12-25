@@ -186,6 +186,7 @@ fn print_prom(r: &StatsReport) {
 fn usage() {
     println!("Usage: veerctl ebpf [--pin-dir <dir>] <cmd> [opts] (compat: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts])");
     println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030] [--usid-prefix fd7e:7e00] [--full-prefix fd7e:7e0f] [--flex-prefixes fd7e:7e80]");
+    println!("  sid-sync --usid-prefix <prefix> --full-prefix <prefix> --flex-prefixes <prefix[,prefix...]>");
     println!("  dscp-set --dscp <0..63> --color <0|10|20|30> [--allow-custom-color]");
     println!("  lpm-set --prefix <a.b.c.d/len> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  lpm-del --prefix <a.b.c.d/len>");
@@ -214,6 +215,30 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
     let rest = &raw[cmd_idx + 1..];
 
     match cmd {
+        "sid-sync" => {
+            check_unknown_flags(
+                rest,
+                &["--usid-prefix", "--full-prefix", "--flex-prefixes"],
+                &[],
+            )?;
+            let usid_prefix =
+                parse_sid_prefix(take_opt(rest, "--usid-prefix")?.ok_or("missing --usid-prefix")?)?;
+            let full_prefix =
+                parse_sid_prefix(take_opt(rest, "--full-prefix")?.ok_or("missing --full-prefix")?)?;
+            let flex_prefixes = take_opt(rest, "--flex-prefixes")?
+                .ok_or("missing --flex-prefixes")?
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_sid_prefix)
+                .collect::<Result<Vec<_>, _>>()?;
+            if flex_prefixes.is_empty() {
+                return Err("--flex-prefixes must contain at least one prefix".to_string());
+            }
+            let mut prefixes = vec![usid_prefix, full_prefix];
+            prefixes.extend(flex_prefixes);
+            let count = sync_sid_prefixes(&pin_dir, &prefixes)?;
+            println!("ok: synchronized {count} SRv6 SID prefix blocks");
+        }
         "init-defaults" => {
             check_unknown_flags(
                 rest,
@@ -255,6 +280,15 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                     "--usid-prefix" | "--full-prefix" | "--flex-prefixes"
                 )
             });
+            let sid_prefix_flags_complete = take_opt(rest, "--usid-prefix")?.is_some()
+                && take_opt(rest, "--full-prefix")?.is_some()
+                && take_opt(rest, "--flex-prefixes")?.is_some();
+            if sid_prefixes_requested && !sid_prefix_flags_complete {
+                return Err(
+                    "pass all three SID prefix flags together, or use sid-sync for SID-only updates"
+                        .to_string(),
+                );
+            }
             for c in [def_c, ef_c, af11_c] {
                 validate_allowed_color(c, false)?;
             }
