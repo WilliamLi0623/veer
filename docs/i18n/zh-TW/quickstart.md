@@ -100,7 +100,7 @@ fast_probe_reflector_ip = "10.99.1.2"
 
 # 選用 eBPF 與可觀測性整合
 ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
-end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
+end_bpf_pin_path = "/sys/fs/bpf/tc/globals/end_bpf_stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
@@ -239,9 +239,6 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 ```bash
 # 初始化預設 DSCP 與探針連接埠對應
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
-
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
 
 # 無須重新啟動 te-agent 即可管理 LPM、DSCP 與五元組規則
 veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42

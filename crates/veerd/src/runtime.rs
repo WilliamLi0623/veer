@@ -1570,27 +1570,6 @@ fn flood_cap_reject_hint(db: FloodDbKind, lsa_origins: usize) -> &'static str {
     }
 }
 
-fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
-    let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
-        return Ok(0);
-    };
-    let map_path = std::path::Path::new(pin_dir).join("blocked_sid_prefixes");
-    if !map_path.exists() {
-        return Err(format!(
-            "missing blocked_sid_prefixes at {}. Reload te_tc_classifier.bpf.o",
-            map_path.display()
-        ));
-    }
-    let mut prefixes = Vec::with_capacity(2 + cfg.flex_algos.len());
-    prefixes.push(veer_dataplane::format_v6_block_32(&cfg.usid_prefix)?);
-    prefixes.push(veer_dataplane::format_v6_block_32(&cfg.full_prefix)?);
-    for fa in &cfg.flex_algos {
-        prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
-    }
-    veer_ebpf::sync_sid_prefixes(pin_dir, &prefixes)
-        .map_err(|e| format!("failed to synchronize configured prefixes: {e}"))
-}
-
 pub(crate) fn run_agent(
     cfg_path: PathBuf,
     rollback_mode: bool,
@@ -1616,27 +1595,6 @@ pub(crate) fn run_agent(
     if !allow_writes {
         cfg.block_wg_writes();
         cfg.agent_write_enabled = false;
-    }
-
-    // Security gate: synchronize every configured SRv6 locator block before opening control
-    // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
-    // the complete LPM prefix set has been committed. A missing map leaves the daemon running in
-    // a loud degraded state so a boot-time eBPF ordering issue does not create a systemd crash loop.
-    if !rollback_mode && cfg.ebpf_pin_dir.is_some() {
-        if allow_writes {
-            match sync_configured_sid_prefixes(&cfg) {
-                Ok(count) => {
-                    eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)")
-                }
-                Err(e) => {
-                    eprintln!("ERROR eBPF SRv6 tenant filter unavailable (daemon degraded): {e}")
-                }
-            }
-        } else {
-            eprintln!(
-                    "WARN eBPF SRv6 tenant filter is read-only in Observe/Simulate mode; preseed the configured SID map with veerctl ebpf"
-                );
-        }
     }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
 
@@ -2460,7 +2418,6 @@ pub(crate) fn run_agent(
             .ebpf_pin_dir
             .as_ref()
             .map(|dir| veer_ebpf::EbpfReader::new(dir.clone(), cfg.end_bpf_pin_path.clone()));
-        let mut sid_filter_sync_degraded = false;
         let mut ebpf_oif_slots_assigned: u64 = 0;
         let sync_oif_slots = |programmer: &mut NetnsRouteProgrammer,
                               cfg: &AgentConfig,
@@ -6053,27 +6010,6 @@ pub(crate) fn run_agent(
                         if startup_ticks == 1 || startup_ticks.is_multiple_of(5) {
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
-                                    let sid_map_reloaded = reader.take_sid_map_reloaded();
-                                    if (sid_map_reloaded || sid_filter_sync_degraded) && allow_writes {
-                                        match sync_configured_sid_prefixes(&cfg) {
-                                            Ok(count) => {
-                                                sid_filter_sync_degraded = false;
-                                                eprintln!(
-                                                    "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
-                                                )
-                                            }
-                                            Err(e) => {
-                                                sid_filter_sync_degraded = true;
-                                                eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
-                                                )
-                                            }
-                                        }
-                                    } else if sid_map_reloaded {
-                                        eprintln!(
-                                            "WARN eBPF SRv6 tenant filter map reloaded in Observe/Simulate mode; map synchronization skipped"
-                                        );
-                                    }
                                     if reader.take_oif_map_reloaded() {
                                         sync_oif_slots(
                                             &mut programmer,

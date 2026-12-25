@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "ebpf.title": "eBPF 분류기 및 핫 규칙 (<code>veerctl ebpf</code>)",
   "ebpf.lede": "TCX 인그레스 분류기는 <code>srv6-lab</code>의 <code>veth-te</code>에서 실행되며 <code>veerd</code> 재시작 없이 규칙을 바꿉니다. 우선순위는 엄격히 결정적입니다:",
   "ebpf.flow.aria": "TCX 분류기 우선순위",
-  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰으며, SRv6 SRH, 구성된 IPv6 SID 프리픽스, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화되며 SID 필터는 LPM map이 커밋될 때까지 fail-closed입니다.",
+  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다.",
   "ebpf.cmd.label": "자주 쓰는 핫 규칙 및 조회 명령",
 
   "api.title": "HTTP API, 지표 및 읽기 전용 RCA",

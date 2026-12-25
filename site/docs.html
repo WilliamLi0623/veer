@@ -255,7 +255,7 @@ fast_probe_timeout_ms = 80
 
 # Optional eBPF and observability integrations
 ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
-end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
+end_bpf_pin_path = "/sys/fs/bpf/tc/globals/end_bpf_stats"
 victorialogs_url = "http://&lt;MONITORING_MGMT_IP&gt;:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
 manage_fwmark_rules = true
@@ -582,14 +582,11 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
         <span class="flow-step" role="listitem"><span class="flow-num">4</span><code>default_color</code></span>
       </div>
 
-      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, configured IPv6 SID prefixes, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags, and the SID filter remains fail-closed until its LPM map is committed.</p>
+      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, the SID block, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags.</p>
 
       <p class="codebox-label" data-i18n="ebpf.cmd.label">Common hot-rule and inspection commands</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-ebpf"># Initialize default DSCP and control-plane probe-port mappings
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
-
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
 
 # Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting veerd
 veerctl ebpf dscp-set --dscp 46 --color 10
