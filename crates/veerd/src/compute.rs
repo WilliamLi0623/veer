@@ -369,6 +369,46 @@ pub(crate) fn update_advertised_silent(
     );
 }
 
+const LSA_DOWN_FLAGS: u16 = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+
+/// Rewrites the down flags of an origination from the current down sets, so an urgent re-send
+/// keeps every peer that is still down and drops any that has recovered. Carrier or admin down
+/// (`iface_down`) sets both flags and prunes both directions; probe silence (`link_down`) must only
+/// ever set `LINK_DOWN`.
+pub(crate) fn stamp_down_flags(
+    entries: &mut [EdgeLsaEntry],
+    iface_down: &BTreeSet<NodeId>,
+    link_down: &BTreeSet<NodeId>,
+) {
+    for e in entries {
+        e.flags &= !LSA_DOWN_FLAGS;
+        if iface_down.contains(&e.peer_id) {
+            e.flags |= LSA_DOWN_FLAGS;
+        } else if link_down.contains(&e.peer_id) {
+            e.flags |= veer_common::LSA_FLAG_LINK_DOWN;
+        }
+    }
+}
+
+/// Peers that `entries` advertises as down.
+pub(crate) fn down_flagged_peers(entries: &[EdgeLsaEntry]) -> impl Iterator<Item = NodeId> + '_ {
+    entries
+        .iter()
+        .filter(|e| (e.flags & LSA_DOWN_FLAGS) != 0)
+        .map(|e| e.peer_id)
+}
+
+/// True when a peer flagged down by an urgent frame is no longer down in `entries`. A flap shorter
+/// than one tick never reaches the last periodic origination, so comparing against that cannot see
+/// the recovery and only this check gets the flag withdrawn promptly.
+pub(crate) fn urgent_flag_retracted(
+    urgent_flagged: &BTreeSet<NodeId>,
+    entries: &[EdgeLsaEntry],
+) -> bool {
+    let still_down: BTreeSet<NodeId> = down_flagged_peers(entries).collect();
+    !urgent_flagged.is_subset(&still_down)
+}
+
 /// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
 /// (BEFORE `solve_gauge_warm_at` filters out `link_down` pairs):
 /// returns `true` when at least 3 non-hard-down local peers exist, at least 2 of them
@@ -5872,5 +5912,59 @@ mod tests {
         assert_eq!(adv, p2, "a flickering verdict must not withdraw the flag");
         update_advertised_silent(&mut adv, &none, &none, busy);
         assert!(adv.is_empty(), "cleared once heard");
+    }
+
+    fn peers(ids: &[u16]) -> BTreeSet<NodeId> {
+        ids.iter().map(|&i| NodeId::new(i).unwrap()).collect()
+    }
+
+    const BOTH_DOWN: u16 = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+
+    fn down_bits(entries: &[EdgeLsaEntry]) -> Vec<u16> {
+        entries.iter().map(|e| e.flags & BOTH_DOWN).collect()
+    }
+
+    #[test]
+    fn stamping_keeps_every_peer_still_down_across_urgent_sends() {
+        let link = veer_common::LSA_FLAG_LINK_DOWN;
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3), mk_lsa_entry(4)];
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[2]));
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[2, 3]));
+        assert_eq!(down_bits(&e), [link, link, 0], "two successive silences");
+
+        stamp_down_flags(&mut e, &peers(&[3]), &peers(&[2]));
+        assert_eq!(
+            down_bits(&e),
+            [link, BOTH_DOWN, 0],
+            "silence then carrier down"
+        );
+    }
+
+    #[test]
+    fn stamping_clears_recovered_peers_and_leaves_other_flags() {
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3)];
+        e[0].flags = veer_common::LSA_FLAG_MTU_VERIFIED | BOTH_DOWN;
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[3]));
+        assert_eq!(e[0].flags, veer_common::LSA_FLAG_MTU_VERIFIED);
+        assert_eq!(
+            e[1].flags,
+            veer_common::LSA_FLAG_LINK_DOWN,
+            "a silent peer never gets IFACE_DOWN"
+        );
+    }
+
+    #[test]
+    fn urgent_flag_retraction_is_seen_even_without_a_periodic_down_origination() {
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3)];
+        assert!(!urgent_flag_retracted(&peers(&[]), &e));
+        stamp_down_flags(&mut e, &peers(&[2]), &peers(&[]));
+        assert!(!urgent_flag_retracted(&peers(&[2]), &e), "still down");
+        assert!(urgent_flag_retracted(&peers(&[2, 3]), &e), "3 recovered");
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[]));
+        assert!(urgent_flag_retracted(&peers(&[2]), &e), "2 flapped back");
+        assert!(
+            urgent_flag_retracted(&peers(&[9]), &e),
+            "a peer missing from the origination is not down in it"
+        );
     }
 }
