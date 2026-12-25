@@ -1001,6 +1001,14 @@ impl SbfdSessionState {
             let usual = slot.rtt_range().1;
             let due = usual.saturating_add(self.tick_ns);
             let tick = &mut self.ticks[i];
+            // A reply over a second old was held on the way, not lost: its probe is answered,
+            // and it teaches nothing else.
+            if !fresh
+                && tick.seq == pkt.seq
+                && u64::try_from(pkt.tx_mono_raw_ns).is_ok_and(|tx| tx == tick.tx_ns)
+            {
+                tick.answered[usize::from(is_bk)] = true;
+            }
             if fresh && tick.seq == pkt.seq {
                 // The first reply to a probe after longer without any such than slot 1's steady
                 // probes are apart (five intervals): what was held is being let go.
@@ -1237,9 +1245,8 @@ impl SbfdSessionState {
                 SbfdGate::Open => p.open_seen = true,
                 gate => {
                     p.next_try_ns = now_ns.saturating_add(pri_timeout_ns);
-                    if gate == SbfdGate::Stale {
-                        self.hold_verdict(now_ns);
-                    }
+                    // A freeze moves no route either: the window stays open until it ends.
+                    self.hold_verdict(now_ns);
                 }
             }
         }
@@ -4470,9 +4477,7 @@ mod tests {
             // `gate_sbfd_verdict` and the install.
             let act = |session: &mut SbfdSessionState, backoff: &mut u64| {
                 if gate != SbfdGate::Open {
-                    if gate == SbfdGate::Stale {
-                        session.hold_verdict(now);
-                    }
+                    session.hold_verdict(now);
                     session.note_refused();
                     *backoff = now + pri_to;
                     false
@@ -5279,14 +5284,19 @@ mod tests {
         // Overtaken, so not accepted, but answered.
         assert!(!reply(&mut sm, 1, 2, 1040, 1071));
         assert!(!reply(&mut sm, 0, 2, 1040, 1072) || sm.ticks[2].answered[0]);
-        // A stale one answers nothing.
+        // A stale one is not accepted, but its probe was not lost. One whose time does not match
+        // the probe answers nothing.
         assert!(!reply(&mut sm, 1, 4, 1080, 2500));
+        assert!(!reply(&mut sm, 1, 5, 1101, 2500));
         let answered = |sm: &SbfdSessionState, slot: usize| {
             (1..=5)
                 .filter(|&s| sm.ticks[s].answered[slot])
                 .collect::<Vec<_>>()
         };
-        assert_eq!((answered(&sm, 1), answered(&sm, 0)), (vec![2, 3], vec![2]));
+        assert_eq!(
+            (answered(&sm, 1), answered(&sm, 0)),
+            (vec![2, 3, 4], vec![2])
+        );
         // Nor does a reply to a probe from before the path changed.
         sm.on_backup_path_changed_at(3_000 * MS, 5);
         reply(&mut sm, 1, 5, 1100, 1110);

@@ -390,10 +390,10 @@ fn gate_sbfd_verdict(
     if gate != SbfdGate::Open {
         if never_armed {
             lock().reset_never_armed();
-        } else if gate == SbfdGate::Stale {
+        } else {
             // Retrying alone could lose the verdict: the late-arm window can close before the table
-            // is repaired or a new backup path arms. Restart it; a retry after the primary timeout
-            // always lands inside it.
+            // is repaired, a new backup path arms or a write freeze ends. Restart it; a retry after
+            // the primary timeout always lands inside it.
             lock().hold_verdict(now_ns);
         }
         lock().note_refused();
