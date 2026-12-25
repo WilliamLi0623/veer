@@ -307,12 +307,11 @@ impl AntiFlapState {
             && self
                 .last_severe_override_s
                 .is_none_or(|t| now_s.saturating_sub(t) >= self.cfg.max_hold_s);
-        let escape = loss_escape && may_override;
-        self.pending_severe_override = escape;
+        let escape_allowed = loss_escape && may_override;
 
         // Hold-down window check (with optional T2-5 severe excursion override, default off).
         let in_hold = now_s.saturating_sub(self.last_switch_s) < self.current_hold_s;
-        if in_hold && !escape {
+        if in_hold && !escape_allowed {
             let sev_thr = 50.0_f64.max(0.5 * cur.path_rtt_ms.max(0.0));
             let severe = self.cfg.severe_hold_override
                 && may_override
@@ -401,8 +400,12 @@ impl AntiFlapState {
             }
         }
 
-        // Latency and capacity do not decide a loss escape, and its ticks are not margin-scaled.
+        // The escape acts only where ordinary hysteresis would not, so a move that is already due
+        // keeps its margin-scaled ticks and the override allowance. Latency and capacity do not
+        // decide an escape, and its ticks are not margin-scaled.
+        let escape = escape_allowed && (in_hold || !better);
         if escape {
+            self.pending_severe_override = true;
             better = true;
             req_confirms = self.cfg.confirm_ticks;
         }
@@ -590,6 +593,29 @@ mod tests {
             escape(&mut sm, t0 + 2, &[1, 2, 4], false),
             Proposal::Install { .. }
         ));
+    }
+
+    #[test]
+    fn loss_escape_stays_unused_when_ordinary_hysteresis_already_moves() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig::default());
+        sm.seed_existing(100, mk_path(&[1, 4], 320.0, 20.0, 100.0));
+        // The hold-down is over and the margin is large, so one tick is enough.
+        sm.set_loss_escape(true);
+        let p = sm.propose(
+            200,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(&[1, 3, 4], 90.0, 180.0, 300.0)),
+            true,
+            Some(320.0),
+            None,
+            false,
+        );
+        let Proposal::Install { path, reason, .. } = p else {
+            panic!("expected an install, got {p:?}");
+        };
+        assert_eq!(reason, "hysteresis_confirmed");
+        sm.commit_install(200, path, false);
+        assert_eq!(sm.last_severe_override_s, None);
     }
 
     #[test]
