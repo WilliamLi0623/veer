@@ -88,8 +88,9 @@ pub fn carry_ifaces(adjs: &[AdjConfig]) -> BTreeMap<NodeId, Vec<String>> {
 #[derive(Debug, Default)]
 struct PeerCarry {
     ifaces: Vec<String>,
-    /// Start of the window being collected: its time and the counters summed over `ifaces`.
-    start: Option<(i64, LinkCounters)>,
+    /// Start of the window being collected: its time, which of `ifaces` existed (one bit each)
+    /// and the counters summed over those.
+    start: Option<(i64, u32, LinkCounters)>,
     last_bulk_ns: Option<i64>,
     busy_until_ns: i64,
 }
@@ -119,31 +120,32 @@ impl CarryMap {
     /// again changes nothing.
     pub fn observe(&mut self, sample: &LinkBytesMap, ts_ns: i64) {
         for peer in self.peers.values_mut() {
-            let sum = peer
-                .ifaces
-                .iter()
-                .try_fold(LinkCounters::default(), |sum, iface| {
-                    let c = sample.get(iface)?;
-                    Some(LinkCounters {
-                        rx_bytes: sum.rx_bytes.saturating_add(c.rx_bytes),
-                        tx_bytes: sum.tx_bytes.saturating_add(c.tx_bytes),
-                        rx_packets: sum.rx_packets.saturating_add(c.rx_packets),
-                        tx_packets: sum.tx_packets.saturating_add(c.tx_packets),
-                    })
-                });
-            let Some(sum) = sum else {
+            let mut present = 0u32;
+            let mut sum = LinkCounters::default();
+            for (i, iface) in peer.ifaces.iter().enumerate() {
+                let Some(c) = sample.get(iface) else { continue };
+                present |= 1 << i;
+                sum.rx_bytes = sum.rx_bytes.saturating_add(c.rx_bytes);
+                sum.tx_bytes = sum.tx_bytes.saturating_add(c.tx_bytes);
+                sum.rx_packets = sum.rx_packets.saturating_add(c.rx_packets);
+                sum.tx_packets = sum.tx_packets.saturating_add(c.tx_packets);
+            }
+            if present == 0 {
                 peer.start = None;
                 continue;
-            };
-            let Some((start_ns, start)) = peer.start else {
-                peer.start = Some((ts_ns, sum));
+            }
+            // An interface that appeared or vanished changes the sum without any traffic, so
+            // the window starts over with the ones there now.
+            let Some((start_ns, _, start)) = peer.start.filter(|&(_, was, _)| was == present)
+            else {
+                peer.start = Some((ts_ns, present, sum));
                 continue;
             };
             let dt_ns = ts_ns.saturating_sub(start_ns);
             if dt_ns < CARRY_MIN_WINDOW_NS {
                 continue;
             }
-            peer.start = Some((ts_ns, sum));
+            peer.start = Some((ts_ns, present, sum));
             if dt_ns > CARRY_MAX_WINDOW_NS {
                 continue;
             }
@@ -218,6 +220,9 @@ mod tests {
         step_ladder(&mut ladder, 62_000, true, false, true, 3, false);
         assert_eq!(ladder.k(), 0);
         step_ladder(&mut ladder, 122_000, false, false, false, 3, false);
+        assert_eq!(ladder.k(), 0);
+        // Long enough past the pin to climb, had the missing capability not been passed on.
+        step_ladder(&mut ladder, 300_000, false, false, false, 3, false);
         assert_eq!(ladder.k(), 0);
     }
 
@@ -412,6 +417,31 @@ mod tests {
             alone.second((10, 1420), NONE);
         }
         assert!(!alone.busy());
+    }
+
+    #[test]
+    fn an_interface_that_goes_or_returns_does_not_stop_or_fake_the_judgement() {
+        // A backup transport is removed and data carries on over the other one.
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        feed.counters.remove("wg1");
+        for windows_after_restart in 0..3 {
+            feed.second(BULK, NONE);
+            assert_eq!(feed.busy(), windows_after_restart == 2);
+        }
+
+        // An interface that returns brings its old counts, which are not one window's traffic.
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        for _ in 0..3 {
+            feed.counters.remove("wg1");
+            feed.sample_after(SEC);
+            let old = LinkCounters {
+                rx_bytes: 1 << 30,
+                ..LinkCounters::default()
+            };
+            feed.counters.insert("wg1".into(), old);
+            feed.sample_after(SEC);
+            assert!(!feed.busy());
+        }
     }
 
     #[test]
