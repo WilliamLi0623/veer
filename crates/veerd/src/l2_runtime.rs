@@ -1573,7 +1573,6 @@ remote_dx2_func = 0xF803
             runtime_switches: 0,
             frozen: false,
             degraded: false,
-            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,

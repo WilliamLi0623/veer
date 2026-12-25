@@ -465,7 +465,6 @@ fn print_estimate_help() {
     println!("                   [--flex-algos K] [--srlg-per-edge s] [--sbfd-policies P]");
     println!("                   [--avg-hops H] [--reply-hops Hr] [--dual-send worst|none|<frac>]");
     println!("                   [--local-edges-only] [--adaptive-quiet-frac 0..1] [--wire-epoch v2|v3] [--month-days 30] [--monthly-quota-gb Q] [--json]");
-    println!("  --sbfd-policies P: S-BFD sessions this node originates, not a mesh-wide total.");
 }
 
 /// Exact Skellam tail `q(p) = P(|K1 - K2| >= 3)` for independent `K1, K2 ~ Poisson(100 * p)`.
@@ -749,16 +748,6 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         })
         .unwrap_or(if is_v3 { 30 } else { 4 })
         .max(1);
-    // In veer/v3 `lsa_refresh_s` is the `MetricLsa` cadence; `veerd` still re-sends
-    // `EdgeTransport` on the LSA refresh.
-    let tx_refresh_s = if is_v3 {
-        cfg_ref
-            .map(|c| c.lsa_full_refresh_s.min((c.probe.lsa_ttl_s / 2).max(1)))
-            .unwrap_or(4)
-            .max(1)
-    } else {
-        lsa_refresh_s
-    };
     let probe_interval_ms = opts
         .probe_interval_ms
         .or_else(|| cfg_ref.map(|c| c.probe.probe_interval_ms))
@@ -849,11 +838,11 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
                 multi_adj_count,
                 opts.loss_rate,
                 lsa_min_interval_ms,
-                tx_refresh_s,
+                lsa_refresh_s,
             ),
             OriginationModel::Legacy => {
                 let pps = 1000.0 / (probe_interval_ms as f64);
-                (1.0 / (tx_refresh_s as f64)
+                (1.0 / (lsa_refresh_s as f64)
                     + 2.0 * (multi_adj_count as f64) * pps * opts.loss_rate)
                     .min(1.0)
             }
@@ -1033,9 +1022,8 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
     let mut sbfd_wire_bps = 0.0;
     if sbfd_policies > 0 {
         let f_pps = 1000.0 / (sbfd_interval_ms as f64);
-        // `sbfd_policies` is this node's own sessions, so no division by the mesh size: the hops
-        // a node serves for others equal the hops others serve for it.
-        let pps = (sbfd_policies as f64) * f_pps * (1.2 * opts.avg_hops + 1.6 * opts.reply_hops);
+        let pps = (sbfd_policies as f64) * f_pps * (1.2 * opts.avg_hops + 1.6 * opts.reply_hops)
+            / (nodes as f64);
         let inner_bps = pps * (sbfd_inner_bytes(srv6_overhead) as f64) * 8.0;
         sbfd_wire_bps = pps * (sbfd_wire_bytes(srv6_overhead, u_ov) as f64) * 8.0;
         per_kind.push(PerKindEstimate {
@@ -1471,52 +1459,6 @@ mod tests {
         // Under 0.1% loss with 49 peers, 3-step Skellam tail keeps rate close to 0.25 Hz.
         let hz_low = simulate_v05_origination_hz(49, 0.001, 2000, 4);
         assert!(hz_low < 0.30, "hz_low={hz_low}");
-    }
-
-    #[test]
-    fn sbfd_tx_is_per_node_not_divided_by_mesh_size() {
-        let sbfd_pps = |nodes: usize| {
-            compute_estimate(&EstimateOptions {
-                nodes: Some(nodes),
-                sbfd_policies: Some(1),
-                sbfd_interval_ms: Some(20),
-                avg_hops: 1.0,
-                reply_hops: 1.0,
-                ..Default::default()
-            })
-            .unwrap()
-            .per_kind
-            .iter()
-            .find(|k| k.kind == "sbfd")
-            .unwrap()
-            .pps
-        };
-        // 50 probes/s, 1.2 probe and 1.6 reply factors.
-        for nodes in [4, 10, 50] {
-            assert!((sbfd_pps(nodes) - 140.0).abs() < 1e-9, "nodes={nodes}");
-        }
-    }
-
-    #[test]
-    fn v3_edge_transport_keeps_the_lsa_refresh() {
-        let hz = |wire_epoch| {
-            let rep = compute_estimate(&EstimateOptions {
-                nodes: Some(10),
-                transports: Some(2),
-                multi_transport_frac: Some(1.0),
-                loss_rate: 0.0,
-                wire_epoch: Some(wire_epoch),
-                ..Default::default()
-            })
-            .unwrap();
-            let rate = |kind: &str| rep.per_kind.iter().find(|k| k.kind == kind).unwrap().pps;
-            (rate("edge_lsa"), rate("edge_transport"))
-        };
-        let (lsa_v2, tx_v2) = hz(WireEpochArg::V2);
-        let (lsa_v3, tx_v3) = hz(WireEpochArg::V3);
-        // MetricLsa drops from the 4 s to the 30 s cadence; EdgeTransport does not move.
-        assert!((lsa_v3 / lsa_v2 - 4.0 / 30.0).abs() < 1e-9);
-        assert!((tx_v3 - tx_v2).abs() < 1e-9, "{tx_v3} != {tx_v2}");
     }
 
     #[test]

@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.hold": "指数抑制保持窗口的上下界与阶梯式减半间隔。",
   "cfg.a.severe": "可选开关（默认关闭）：主路径发生严重正向时延偏移时，每 <code>max_hold_s</code> 允许突破一次保持期，并阻止立即回切振荡。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 保活探测使用的 UDP 端口。",
-  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。<code>v0.8.0</code> 之后的版本中，路由安装失败的故障切换会在主路径持续无应答且备份路径有应答时重试（退避从超时的两倍增至 <code>max(1 s, 2 × timeout)</code>）。",
+  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。",
   "cfg.a.frefl": "S-BFD 反射器套接字在 VRF 内绑定的显式地址。",
   "cfg.a.lsa": "LSA 泛洪 TTL（<code>1–16</code>）与全量刷新间隔（s，自动钳制在 <code>&le; lsa_ttl_s / 2</code>）。",
   "cfg.a.relay": "按需中继模式（<code>\"demand\"</code> 或即时回退 <code>\"blind\"</code>）、确定性备份扇出 <code>0–8</code>，以及指数发包退避下限（ms，<code>0</code> 关闭）。",
@@ -115,7 +115,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.wint": "两次有界写入参数提交之间的最小单调时间间隔（s）。",
   "cfg.a.identity": "可选的 Ed25519/X25519 节点身份与管理员签名注册表（<code>off</code> / <code>observe</code> / <code>enforce</code>），支持按需协商升级至 <code>veer/v3</code> 协议纪元（<code>veerctl mesh keygen</code>）。当 <code>mode</code> 不为 <code>off</code> 时，邻接 <code>uA</code> 槽位与 60&nbsp;s 撤销保持期保存在 <code>&lt;registry_state_path&gt;.ua</code> 中，重启后仍然有效。",
   "cfg.a.regime_a": "Regime A <code>veer/v3</code> 控制项：<code>usid_max_containers</code> 默认 <code>2</code>（Stage 0 通过且全网节点广播 bit 5 时启用双容器 11 跳 uSID；设为 <code>1</code> 可锁定 5 跳）；Flex-Algo 可选 <code>ua_alloc = \"local-index\"</code> 将参与节点 ID 扩至 <code>0xCFFF</code>；<code>pic_nexthops</code> 启动时探测共享 PIC seg6 nexthop；另支持 <code>metric_refresh_s</code>（<code>30</code>）与 <code>structure_refresh_s</code>（<code>300</code>）。",
-  "cfg.a.wg": "WireGuard 内核写入门禁。<code>wg_write_enabled</code> 为总开关；可选的 <code>wg_endpoint_write_enabled</code>（NAT 穿透端点）与 <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> PSK）未设置时继承总开关，设置后覆盖总开关。<code>observe</code>/<code>simulate</code> 模式下两者均被拦截。<code>v0.7.0</code> 会拒绝设置了任一分项键的配置。端点写入与打洞请求还需等到隧道数秒内没有收到任何数据（至少 <code>max(3 s, 4 × probe_interval_ms)</code>，对发送较稀疏的对端最长放宽到 20&nbsp;s）。",
+  "cfg.a.wg": "WireGuard 内核写入门禁。<code>wg_write_enabled</code> 为总开关；可选的 <code>wg_endpoint_write_enabled</code>（NAT 穿透端点）与 <code>wg_psk_write_enabled</code>（<code>veer-pqk/1</code> PSK）未设置时继承总开关，设置后覆盖总开关。<code>observe</code>/<code>simulate</code> 模式下两者均被拦截。<code>v0.7.0</code> 会拒绝设置了任一分项键的配置。",
 
   "cfg.p.id": "节点唯一编号与可读名称。",
   "cfg.p.netns": "探测与路由运行的隔离 Linux 网络命名空间。",
@@ -183,7 +183,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "api.tune": "受控写入第 2 步：经 Bearer 鉴权、令牌核对与限流后提交精确 dry-run 差异。",
   "api.curl.label": "启动代理并核验接口",
   "api.rca.title": "只读 RCA 与护栏自测 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、18 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 与 Route C <code>l2_services</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>、<code>/v1/l2</code>）以及有界写入护栏回环自测。<code>veerctl estimate</code> 按发起节点计算 S-BFD 流量：<code>--sbfd-policies</code> 是本节点发起的会话数，不再除以网格规模。",
+  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、18 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 与 Route C <code>l2_services</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>、<code>/v1/l2</code>）以及有界写入护栏回环自测。",
 
   "ops.title": "运维、滚动升级与告警处置",
   "ops.upgrade.intro": "滚动升级请严格遵循<b>出口 / 中继 &rarr; 头端</b>顺序，并保留 <code>veerd.prev</code> 以便随时快速回退。",

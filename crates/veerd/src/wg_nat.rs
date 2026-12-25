@@ -14,9 +14,6 @@ const OBS_DAMP_S: u64 = 3;
 const OBS_HEARTBEAT_S: u64 = 15;
 const OBS_MAX_HANDSHAKE_AGE_S: u32 = 180;
 const FRESH_HANDSHAKE_GUARD_S: u32 = 30;
-const RX_STALL_MIN_S: u64 = 3;
-/// Four of the slowest probe interval the config allows (5 s).
-const RX_STALL_MAX_S: u64 = 20;
 const PUNCH_RATE_WINDOW_S: u64 = 600;
 const PUNCH_RATE_MAX: u32 = 4;
 const PUNCH_BACKOFF_STEPS_S: [u64; 3] = [30, 60, 300];
@@ -116,38 +113,6 @@ fn ip_matches_underlay(ip: IpAddr, family: UnderlayFamily) -> bool {
     }
 }
 
-/// The shortest time a tunnel's receive counter must stand still before it counts as not
-/// receiving: four of our own probe intervals. Probes are not reflected, so what keeps the counter
-/// moving is mostly the peer's own traffic; `RxProgress` stretches the window to its cadence.
-fn rx_stall_window_s(probe_interval_ms: u64) -> u64 {
-    probe_interval_ms
-        .saturating_mul(4)
-        .div_ceil(1000)
-        .max(RX_STALL_MIN_S)
-}
-
-/// What one tunnel's `rx_bytes` has done so far.
-#[derive(Debug, Clone, Copy)]
-struct RxProgress {
-    rx_bytes: u64,
-    /// The second `rx_bytes` was first seen at this value.
-    since_s: u64,
-    /// Seconds between the latest advances. A peer probing slower than we do shows up here.
-    gaps_s: [u64; 4],
-}
-
-impl RxProgress {
-    fn window_s(&self, min_s: u64) -> u64 {
-        let gap_s = self.gaps_s.into_iter().max().unwrap_or(0);
-        // A one-second gap is just the tick spacing and says nothing about the peer.
-        if gap_s <= 1 {
-            min_s
-        } else {
-            min_s.max(gap_s.saturating_mul(4).min(RX_STALL_MAX_S))
-        }
-    }
-}
-
 pub(crate) struct WgNatRuntime {
     /// Keyed by `(origin, (target_node, pubkey_hash))` so multi-transport peers with distinct
     /// per-transport WireGuard keys never overwrite each other's reflector observations.
@@ -163,7 +128,6 @@ pub(crate) struct WgNatRuntime {
     punch_backoff_idx: BTreeMap<(NodeId, String), usize>,
     last_consensus_ep: BTreeMap<(NodeId, String), SocketAddr>,
     punch_window_counts: BTreeMap<(NodeId, String), (u64, u32)>,
-    rx_progress: BTreeMap<(NodeId, String), RxProgress>,
     saved_originals: BTreeMap<String, SocketAddr>,
     state_load_error: Option<String>,
     pub(crate) punch_attempts: u64,
@@ -240,7 +204,6 @@ impl WgNatRuntime {
             punch_backoff_idx: BTreeMap::new(),
             last_consensus_ep: BTreeMap::new(),
             punch_window_counts: BTreeMap::new(),
-            rx_progress: BTreeMap::new(),
             saved_originals,
             state_load_error,
             punch_attempts: 0,
@@ -354,40 +317,6 @@ impl WgNatRuntime {
         } else {
             (NatClassification::Unknown, None, n)
         }
-    }
-
-    /// Records this tick's receive counter and reports whether it has stood still for the window,
-    /// which is at least `min_window_s`. A first sample, or a counter that moved either way (a
-    /// recreated device restarts at zero), starts a new window.
-    fn rx_stalled(
-        &mut self,
-        key: &(NodeId, String),
-        rx_bytes: u64,
-        mono_s: u64,
-        min_window_s: u64,
-    ) -> bool {
-        let fresh = RxProgress {
-            rx_bytes,
-            since_s: mono_s,
-            gaps_s: [0; 4],
-        };
-        let Some(seen) = self.rx_progress.get_mut(key) else {
-            self.rx_progress.insert(key.clone(), fresh);
-            return false;
-        };
-        let still_s = mono_s.saturating_sub(seen.since_s);
-        if rx_bytes == seen.rx_bytes {
-            return still_s >= seen.window_s(min_window_s);
-        }
-        if rx_bytes > seen.rx_bytes {
-            seen.gaps_s.rotate_left(1);
-            seen.gaps_s[3] = still_s;
-            seen.rx_bytes = rx_bytes;
-            seen.since_s = mono_s;
-        } else {
-            *seen = fresh;
-        }
-        false
     }
 
     fn check_and_record_punch_rate(&mut self, peer: NodeId, iface: &str, mono_s: u64) -> bool {
@@ -765,7 +694,6 @@ impl WgNatRuntime {
         let mut outbound = Vec::new();
         let mut nudge = Vec::new();
         let mut snaps = Vec::with_capacity(cfg.probe.adjacencies.len());
-        let rx_window_s = rx_stall_window_s(cfg.probe.probe_interval_ms);
 
         for adj in &cfg.probe.adjacencies {
             for tx in adj.resolved_transports() {
@@ -803,15 +731,10 @@ impl WgNatRuntime {
                                 }
                             }
                             let is_fresh = hs_age.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S);
-                            // A healthy tunnel's handshake is usually older than the guard above.
-                            // While it still receives, the kernel has already roamed to a source
-                            // that works, so neither overwrite it nor ask the peer to punch.
-                            let rx_stalled = peer_observed.is_some()
-                                && self.rx_stalled(&scope_key, rx_b, mono_s, rx_window_s);
                             if allow_writes
                                 && cap_ready
                                 && cfg.wg_endpoint_writes()
-                                && rx_stalled
+                                && peer_observed.is_some()
                                 && !is_fresh
                                 && nat_type == NatClassification::ConeEim
                             {
@@ -1375,7 +1298,6 @@ mod tests {
     struct CountingDev {
         local_pk: [u8; 32],
         peer_pk: [u8; 32],
-        rx_bytes: u64,
         set_calls: usize,
     }
 
@@ -1386,12 +1308,7 @@ mod tests {
                 public_key: Some(self.local_pk),
                 ..Default::default()
             };
-            // A default peer has no handshake at all, so only the receive counter holds writes back.
-            let peer = veer_dataplane::WgPeerInfo {
-                rx_bytes: self.rx_bytes,
-                ..Default::default()
-            };
-            dev.peers.insert(self.peer_pk, peer);
+            dev.peers.insert(self.peer_pk, Default::default());
             Ok(dev)
         }
         fn set_peer_endpoint(
@@ -1405,119 +1322,37 @@ mod tests {
         }
     }
 
-    /// Node 1 < peer, so both the netlink set and `PunchCoord` are reachable.
-    struct Outbound {
-        cfg: AgentConfig,
-        rt: WgNatRuntime,
-        dev: CountingDev,
-        key: [u8; 32],
-    }
-
-    impl Outbound {
-        fn new(cfg: &AgentConfig, peer_pk: [u8; 32]) -> Self {
-            let (mut rt, _, local_pk) = ready_punch(cfg, peer_pk);
-            let mut cfg = cfg.clone();
-            cfg.probe.node_id = NodeId::new(1).unwrap();
-            cfg.probe.adjacencies[0].peer_id = NodeId::new(2).unwrap();
-            for (target, pkh, ip) in [
-                (2, wg_pubkey_hash16(&peer_pk), "198.51.100.1"),
-                (1, wg_pubkey_hash16(&local_pk), "198.51.100.2"),
-            ] {
-                rt.accept_observe(&mk_obs(3, target, ip, 51900, pkh, 0xaa), 0);
-                rt.accept_observe(&mk_obs(4, target, ip, 51900, pkh, 0xbb), 0);
-            }
-            let psk = cfg.probe.psk_bytes().unwrap();
-            let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
-            let dev = CountingDev {
-                local_pk,
-                peer_pk,
-                rx_bytes: 1000,
-                set_calls: 0,
-            };
-            Self { cfg, rt, dev, key }
+    /// Runs one outbound tick as node 1 < peer so both the netlink set and `PunchCoord` are reachable.
+    fn outbound_tick(cfg: &AgentConfig, peer_pk: [u8; 32]) -> (usize, usize) {
+        let (mut rt, _, local_pk) = ready_punch(cfg, peer_pk);
+        let mut cfg = cfg.clone();
+        cfg.probe.node_id = NodeId::new(1).unwrap();
+        cfg.probe.adjacencies[0].peer_id = NodeId::new(2).unwrap();
+        for (target, pkh, ip) in [
+            (2, wg_pubkey_hash16(&peer_pk), "198.51.100.1"),
+            (1, wg_pubkey_hash16(&local_pk), "198.51.100.2"),
+        ] {
+            rt.accept_observe(&mk_obs(3, target, ip, 51900, pkh, 0xaa), 0);
+            rt.accept_observe(&mk_obs(4, target, ip, 51900, pkh, 0xbb), 0);
         }
-
-        /// One tick at `mono_s`: endpoint sets and punch frames it produced.
-        fn tick(&mut self, mono_s: u64) -> (usize, usize) {
-            let before = self.dev.set_calls;
-            let (outbound, _) = self.rt.evaluate_and_act_with_ops(
-                &self.cfg,
-                &LsaDb::new(30),
-                Some(&mut self.dev),
-                1,
-                &self.key,
-                true,
-                true,
-                mono_s,
-            );
-            (self.dev.set_calls - before, outbound.len())
-        }
-    }
-
-    fn write_ready_cfg(tag: &str) -> (AgentConfig, [u8; 32], std::path::PathBuf) {
-        let (mut cfg, pk) = mk_cfg(true, NatRole::NatDynamic);
-        let path = std::env::temp_dir().join(format!("veer-wg-{tag}-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        cfg.wg_state_path = Some(path.to_string_lossy().to_string());
-        (cfg, pk, path)
-    }
-
-    #[test]
-    fn advancing_receive_counter_blocks_endpoint_set_and_punch() {
-        let (cfg, pk, path) = write_ready_cfg("rxadvance");
-        let mut out = Outbound::new(&cfg, pk);
-        for mono_s in 10..30 {
-            out.dev.rx_bytes += 148;
-            assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn stalled_receive_counter_writes_only_after_the_window() {
-        let (cfg, pk, path) = write_ready_cfg("rxstall");
-        let mut out = Outbound::new(&cfg, pk);
-        // The first sample says nothing about progress, and 3 s must pass without any.
-        for mono_s in 10..13 {
-            assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
-        }
-        assert_eq!(out.tick(13), (1, 1));
-
-        // A counter that goes backwards (device recreated) is unknown, so the window restarts.
-        out.dev.rx_bytes = 5;
-        for mono_s in 100..103 {
-            assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
-        }
-        assert_eq!(out.tick(103).0, 1);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn a_slow_probing_peer_is_not_taken_for_a_stall() {
-        let (cfg, pk, path) = write_ready_cfg("rxslowpeer");
-        let mut out = Outbound::new(&cfg, pk);
-        assert_eq!(out.tick(10), (0, 0));
-        out.dev.rx_bytes += 148;
-        assert_eq!(out.tick(11), (0, 0));
-        // The peer sends every 5 s.
-        out.dev.rx_bytes += 148;
-        assert_eq!(out.tick(13), (0, 0));
-        out.dev.rx_bytes += 148;
-        assert_eq!(out.tick(18), (0, 0));
-        for mono_s in 19..38 {
-            assert_eq!(out.tick(mono_s), (0, 0), "tick {mono_s}");
-        }
-        // Four of its intervals without anything is a stall.
-        assert_eq!(out.tick(38).0, 1);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn receive_stall_window_covers_four_slow_probe_intervals() {
-        assert_eq!(rx_stall_window_s(10), 3);
-        assert_eq!(rx_stall_window_s(750), 3);
-        assert_eq!(rx_stall_window_s(751), 4);
-        assert_eq!(rx_stall_window_s(5_000), 20);
+        let psk = cfg.probe.psk_bytes().unwrap();
+        let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
+        let mut dev = CountingDev {
+            local_pk,
+            peer_pk,
+            set_calls: 0,
+        };
+        let (outbound, _) = rt.evaluate_and_act_with_ops(
+            &cfg,
+            &LsaDb::new(30),
+            Some(&mut dev),
+            1,
+            &key,
+            true,
+            true,
+            10,
+        );
+        (dev.set_calls, outbound.len())
     }
 
     #[test]
@@ -1525,9 +1360,7 @@ mod tests {
         let (mut cfg, pk) = mk_cfg(true, NatRole::NatDynamic);
         cfg.wg_endpoint_write_enabled = Some(false);
         cfg.wg_psk_write_enabled = Some(true);
-        let mut out = Outbound::new(&cfg, pk);
-        assert_eq!(out.tick(10), (0, 0));
-        assert_eq!(out.tick(20), (0, 0));
+        assert_eq!(outbound_tick(&cfg, pk), (0, 0));
         let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
         assert!(rt
             .validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10)
@@ -1541,9 +1374,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("veer-wg-epgate-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         cfg.wg_state_path = Some(path.to_string_lossy().to_string());
-        let mut out = Outbound::new(&cfg, pk);
-        assert_eq!(out.tick(10), (0, 0));
-        assert_eq!(out.tick(20), (1, 1));
+        assert_eq!(outbound_tick(&cfg, pk), (1, 1));
         let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
         assert!(rt
             .validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10)

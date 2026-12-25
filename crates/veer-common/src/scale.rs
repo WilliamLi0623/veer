@@ -376,13 +376,6 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
         .min((cfg.probe.lsa_ttl_s / 2).max(1))
         .max(1) as f64;
     let r_lsa = 1.0 / refresh_s;
-    // In veer/v3 the steady-state link metrics travel in `MetricLsa`, which `veerd` re-sends every
-    // `metric_refresh_s`; `EdgeTransport` stays on the LSA refresh.
-    let r_metric = if is_v3 {
-        1.0 / (cfg.metric_refresh_s.max(1) as f64)
-    } else {
-        r_lsa
-    };
     let c_copies = match cfg.relay_mode {
         crate::policy::RelayMode::Blind => {
             (n_est
@@ -399,7 +392,7 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     } else {
         lsa_origination_wire_bytes(d, avg_u)
     };
-    let b_lsa = c_copies * (lsa_w as f64) * r_metric * 8.0;
+    let b_lsa = c_copies * (lsa_w as f64) * r_lsa * 8.0;
 
     let b_tx = if let Some(avg_raw) = sum_multi_t.checked_div(multi_adj) {
         let avg_t = avg_raw.clamp(2, 4);
@@ -440,14 +433,12 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
         .iter()
         .filter(|p| p.objective == ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some())
         .count() as f64;
-    // `sbfd_p` counts this node's own sessions, so the result is already per node: in a mesh where
-    // every node runs as many, the hops a node serves for others equal the hops others serve for it.
-    let b_sbfd = if sbfd_p > 0.0 {
+    let b_sbfd = if sbfd_p > 0.0 && n_est > 0 {
         // Gate W1 P2-17: separate S-BFD probe factor (1.0 primary + 0.2 backup = 1.2) and
         // multi-path reflector reply factor (1.0 primary + 0.2 * 3 backup copies = 1.6).
         let f_pps = 1000.0 / (cfg.fast_probe_interval_ms.max(1) as f64);
         let w = sbfd_wire_bytes(SRV6_USID_OVERHEAD, avg_u) as f64;
-        sbfd_p * f_pps * (1.2 + 1.6) * w * 8.0
+        sbfd_p * f_pps * (1.2 + 1.6) * w * 8.0 / (n_est as f64)
     } else {
         0.0
     };
@@ -1132,116 +1123,6 @@ adjacencies = []
             let rem = l3[0].remediation.as_deref().unwrap_or("");
             assert!(rem.contains("256") && !rem.contains("1024"), "{rem}");
         }
-    }
-
-    fn budget_cfg(
-        extra_top: &str,
-        identity: bool,
-        extra_adj: &str,
-        extra_tail: &str,
-    ) -> AgentConfig {
-        let id = if identity {
-            "[identity]\nmode = \"enforce\"\nnode_key_path = \"/etc/veer/node.key\"\n\
-             registry_path = \"/etc/veer/registry.toml\"\n\
-             mesh_admin_pk = \"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\"\n\
-             wire_epoch = \"auto\"\n"
-        } else {
-            ""
-        };
-        let raw = format!(
-            r#"
-{extra_top}
-{id}
-[probe]
-node_id = 1
-node_name = "n1"
-netns = "srv6-lab"
-metrics_bind = "127.0.0.1:9186"
-psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-
-[[probe.adjacencies]]
-peer_id = 2
-peer_name = "n2"
-iface = "wg-2"
-local_addr = "10.98.12.1"
-remote_addr = "10.98.12.2"
-remote_port = 52010
-configured_mtu = 1420
-capacity_mbps = 300.0
-{extra_adj}
-{extra_tail}
-"#
-        );
-        AgentConfig::from_toml_str(&raw).unwrap()
-    }
-
-    /// Every configured fast-probed pair is a session this node originates, so its bytes do not
-    /// shrink as the mesh grows.
-    #[test]
-    fn monthly_baseline_sbfd_bytes_are_independent_of_mesh_size() {
-        let policy = r#"
-[[policies]]
-name = "c30"
-endpoint = 2
-color = 30
-objective = "disjoint-pair"
-dst_prefix = "10.99.4.30/32"
-table_id = 1030
-fast_probe_dst = "10.99.4.30"
-fast_probe_src = "10.99.1.1"
-primary_probe_table = 1031
-backup_probe_table = 1032
-"#;
-        let without = budget_cfg("", false, "", "");
-        let with = budget_cfg("", false, "", policy);
-        let sbfd_gb = |n: usize| {
-            estimate_monthly_tx_gb_baseline(&with, n) - estimate_monthly_tx_gb_baseline(&without, n)
-        };
-        let w = sbfd_wire_bytes(SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4) as f64;
-        let f_pps = 1000.0 / (with.fast_probe_interval_ms as f64);
-        let want = f_pps * (1.2 + 1.6) * w * 8.0 / 8.0 * 86_400.0 * 30.0 / 1e9;
-        for n in [4usize, 10, 50] {
-            assert!((sbfd_gb(n) - want).abs() < 1e-6, "n={n}: {}", sbfd_gb(n));
-        }
-    }
-
-    /// `veerd` re-sends `MetricLsa` every `metric_refresh_s`; `EdgeTransport` still follows the
-    /// LSA refresh.
-    #[test]
-    fn monthly_baseline_v3_metric_lsa_uses_metric_refresh() {
-        let cfg = |metric: u64| budget_cfg(&format!("metric_refresh_s = {metric}"), true, "", "");
-        let n = 10usize;
-        // One adjacency in demand mode sends one copy of each origination.
-        let w = v3_metric_lsa_origination_wire_bytes(1, WG_OVERHEAD_IPV4) as f64;
-        let gb = |bps: f64| bps / 8.0 * 86_400.0 * 30.0 / 1e9;
-        let got = estimate_monthly_tx_gb_baseline(&cfg(30), n)
-            - estimate_monthly_tx_gb_baseline(&cfg(300), n);
-        let want = gb(w * 8.0 * (1.0 / 30.0 - 1.0 / 300.0));
-        assert!((got - want).abs() < 1e-9, "{got} != {want}");
-
-        let transports = r#"
-[[probe.adjacencies.transports]]
-id = 2
-name = "b"
-iface = "wg-2b"
-local_addr = "10.98.22.1"
-remote_addr = "10.98.22.2"
-remote_port = 52011
-configured_mtu = 1420
-"#;
-        let multi = |lsa_s: u64| {
-            budget_cfg(
-                &format!("lsa_full_refresh_s = {lsa_s}"),
-                true,
-                transports,
-                "",
-            )
-        };
-        let got = estimate_monthly_tx_gb_baseline(&multi(1), n)
-            - estimate_monthly_tx_gb_baseline(&multi(4), n);
-        let w = v3_edge_transport_origination_wire_bytes(1, 2, WG_OVERHEAD_IPV4) as f64;
-        let want = gb(w * 8.0 * (1.0 - 0.25));
-        assert!((got - want).abs() < 1e-9, "{got} != {want}");
     }
 
     #[test]
