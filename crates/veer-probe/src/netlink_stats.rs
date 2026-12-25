@@ -547,13 +547,16 @@ mod tests {
             m.insert("wg-sjc".to_string(), (count * 100, count * 200));
             Ok(m)
         });
+        // The stamp is taken before the read, so it lies between here and the check. Reading the
+        // clock first also starts the stub clock off Linux, which counts from its first reading.
+        let t0 = crate::clock::mono_raw_ns();
         async_stats.trigger();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let (snap, ts_ns) = async_stats.latest_with_ts();
             if let Some(&(rx, tx)) = snap.get("wg-sjc") {
                 assert_eq!((rx, tx), (100, 200));
-                assert!(ts_ns > 0);
+                assert!((t0..=crate::clock::mono_raw_ns()).contains(&ts_ns));
                 assert_eq!(async_stats.latest().get("wg-sjc"), Some(&(100, 200)));
                 return;
             }
