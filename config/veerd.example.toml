@@ -37,6 +37,11 @@ max_hold_s = 600
 # Optional HTTP parameter-tuning API write guard (does NOT disable kernel routing):
 # agent_write_enabled = false
 
+# Optional TCX eBPF map integration. The attach script pins maps under this directory.
+# Observe/Simulate never write the SID map. Preseed it with `veerctl ebpf sid-sync` when using
+# those modes. Apply mode synchronizes it from usid_prefix, full_prefix, and flex_algos.
+# ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
+
 # Optional veer/v3 per-node Ed25519/X25519 identity and signed mesh registry (default off):
 # Generate per-node key outside any Git repo via: `veerctl mesh keygen --out /etc/veer/node.key`
 # [identity]
