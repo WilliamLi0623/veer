@@ -46,8 +46,8 @@ use crate::sbfd::SbfdReflectorBatcher;
 use crate::sbfd::{
     decode_sbfd, encode_sbfd, match_refl_return, open_sbfd_reflector_in_netns,
     open_sbfd_shared_tx_in_netns, open_sbfd_tx_pair_in_netns, recv_udp_with_kernel_ts,
-    try_recv_udp_with_kernel_ts, ReflMultiLimiter, ReflReturn, SbfdGate, SbfdKey, SbfdPacket,
-    SbfdSessionState, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
+    try_recv_udp_with_kernel_ts, ReflMultiLimiter, ReflReturn, SbfdGate, SbfdInstallRetry, SbfdKey,
+    SbfdPacket, SbfdSessionState, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY, SBFD_LEG_PRIMARY,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
@@ -109,6 +109,7 @@ struct SbfdWorkerSession {
     was_ready: bool,
     last_eval_deadline_ns: u64,
     backoff_until_ns: u64,
+    install_retry: SbfdInstallRetry,
 }
 
 fn drain_sbfd_sock(
@@ -341,16 +342,20 @@ fn sbfd_gate(pl: &SbfdSessionPlan, slot_gens: (u64, u64)) -> SbfdGate {
 }
 
 /// No route of a verdict's install was verified: it may be tried again after the returned back-off.
+/// Also says whether this failure is to be logged.
 fn sbfd_install_failed(
     state: &std::sync::Mutex<SbfdSessionState>,
+    retry: &mut SbfdInstallRetry,
+    slot_gens: (u64, u64),
     now_ns: u64,
     pri_timeout_ns: u64,
-) -> u64 {
+) -> (u64, bool) {
     state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .note_install_failed();
-    now_ns.saturating_add(pri_timeout_ns.saturating_mul(2))
+    let (backoff_ns, warn) = retry.failed(slot_gens, now_ns, pri_timeout_ns);
+    (now_ns.saturating_add(backoff_ns), warn)
 }
 
 /// Checks a failover verdict against the published plan, settling here what moves no route.
@@ -1346,20 +1351,23 @@ fn run_sbfd_worker(
                 ) {
                     continue;
                 }
-                let send_backup = {
+                let (send_primary, send_backup) = {
                     #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
                     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                     #[cfg(feature = "fault-inject")]
                     if fi_reset_bk {
                         st.on_backup_path_changed_at(now_u, s.seq);
                     }
-                    st.backup_due(
-                        periodic,
-                        now_u,
-                        ticker.expected_ns,
-                        pri_timeout_ns,
-                        bk_timeout_ns,
-                        fi_legacy_mode,
+                    (
+                        st.primary_due(periodic, now_u, fi_legacy_mode),
+                        st.backup_due(
+                            periodic,
+                            now_u,
+                            ticker.expected_ns,
+                            pri_timeout_ns,
+                            bk_timeout_ns,
+                            fi_legacy_mode,
+                        ),
                     )
                 };
                 s.seq += 1;
@@ -1377,8 +1385,8 @@ fn run_sbfd_worker(
                     },
                     &key,
                 );
-                let pri_sent = if send_backup {
-                    let b_wire = encode_sbfd(
+                let b_wire = send_backup.then(|| {
+                    encode_sbfd(
                         &SbfdPacket {
                             is_reply: false,
                             multi_ok: true,
@@ -1390,31 +1398,53 @@ fn run_sbfd_worker(
                             tx_mono_raw_ns: now_u as i64,
                         },
                         &key,
-                    );
-                    let send_apart = || {
-                        let pri = s.tx_pri_std.send_to(&p_wire, target_addr);
+                    )
+                });
+                // How slot 0's probe fared, or `None` if this tick did not send one.
+                let pri_sent = match (send_primary, b_wire) {
+                    (true, Some(b_wire)) => {
+                        let send_apart = || {
+                            let pri = s.tx_pri_std.send_to(&p_wire, target_addr);
+                            let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
+                            pri.map(drop)
+                        };
+                        #[cfg(target_os = "linux")]
+                        let sent = if let Some(ref sh) = s.shared_tx_std {
+                            use std::os::unix::io::AsRawFd;
+                            let batch = [
+                                (p_wire, target_addr, s.pri_mark),
+                                (b_wire, target_addr, s.bk_mark),
+                            ];
+                            crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
+                        } else {
+                            send_apart()
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let sent = send_apart();
+                        Some(sent)
+                    }
+                    (true, None) => Some(s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)),
+                    (false, Some(b_wire)) => {
+                        // A shared socket carries both slots and tells them apart by the mark.
+                        #[cfg(target_os = "linux")]
+                        let _ = if let Some(ref sh) = s.shared_tx_std {
+                            use std::os::unix::io::AsRawFd;
+                            let batch = [(b_wire, target_addr, s.bk_mark)];
+                            crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
+                        } else {
+                            s.tx_bk_std.send_to(&b_wire, target_addr).map(drop)
+                        };
+                        #[cfg(not(target_os = "linux"))]
                         let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
-                        pri.map(drop)
-                    };
-                    #[cfg(target_os = "linux")]
-                    let sent = if let Some(ref sh) = s.shared_tx_std {
-                        use std::os::unix::io::AsRawFd;
-                        let batch = [
-                            (p_wire, target_addr, s.pri_mark),
-                            (b_wire, target_addr, s.bk_mark),
-                        ];
-                        crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
-                    } else {
-                        send_apart()
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let sent = send_apart();
-                    sent
-                } else {
-                    s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
+                        None
+                    }
+                    (false, None) => None,
                 };
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.record_tick(s.seq, now_u, send_backup, &pri_sent);
+                match pri_sent {
+                    Some(res) => st.record_tick(s.seq, now_u, send_backup, &res),
+                    None => st.note_tick(s.seq, now_u, send_backup),
+                }
             }
         }
 
@@ -1426,10 +1456,13 @@ fn run_sbfd_worker(
                 s.was_ready = false;
                 continue;
             }
+            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
+            if s.install_retry.rebound(slot_gens) {
+                s.backoff_until_ns = 0;
+            }
             if now_u < s.backoff_until_ns {
                 continue;
             }
-            let slot_gens = (s.last_pri_gen, s.last_bk_gen);
             let gate = sbfd_gate(&s.plan.lock().unwrap_or_else(|e| e.into_inner()), slot_gens);
             let (eval_dl, due) = {
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1522,8 +1555,22 @@ fn run_sbfd_worker(
                         log_never_armed(&s.state);
                     }
                     s.last_eval_deadline_ns = eval_dl;
+                    s.install_retry.succeeded();
                 } else {
-                    s.backoff_until_ns = sbfd_install_failed(&s.state, now_u, pri_timeout_ns);
+                    let (until_ns, warn) = sbfd_install_failed(
+                        &s.state,
+                        &mut s.install_retry,
+                        slot_gens,
+                        now_u,
+                        pri_timeout_ns,
+                    );
+                    s.backoff_until_ns = until_ns;
+                    if warn {
+                        eprintln!(
+                            "WARN S-BFD failover to node {} failed to install: apply errors {apply_err}, verify errors {verify_err}; retrying",
+                            s.dst_id.get()
+                        );
+                    }
                 }
                 let _ = ev_tx.send(SbfdFailoverNotice {
                     session: Arc::clone(&s.state),
@@ -1589,6 +1636,31 @@ pub(crate) fn run_agent(
     if !allow_writes {
         cfg.block_wg_writes();
         cfg.agent_write_enabled = false;
+    }
+
+    // Security gate: synchronize every configured SRv6 locator block before opening control
+    // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
+    // the complete LPM prefix set has been committed. A stale classifier without the new map is
+    // rejected instead of silently falling back to its old hard-coded prefix list.
+    if !rollback_mode {
+        if let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() {
+            let map_path = std::path::Path::new(pin_dir).join("blocked_sid_prefixes");
+            if !map_path.exists() {
+                return Err(format!(
+                    "eBPF SRv6 tenant filter map missing at {}. Reload te_tc_classifier.bpf.o before starting veerd",
+                    map_path.display()
+                ));
+            }
+            let mut prefixes = Vec::with_capacity(2 + cfg.flex_algos.len());
+            prefixes.push(veer_dataplane::format_v6_block_32(&cfg.usid_prefix)?);
+            prefixes.push(veer_dataplane::format_v6_block_32(&cfg.full_prefix)?);
+            for fa in &cfg.flex_algos {
+                prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
+            }
+            let count = veer_ebpf::sync_sid_prefixes(pin_dir, &prefixes)
+                .map_err(|e| format!("failed to synchronize eBPF SRv6 tenant prefixes: {e}"))?;
+            eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)");
+        }
     }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
 
@@ -2817,6 +2889,7 @@ pub(crate) fn run_agent(
                 was_ready: false,
                 last_eval_deadline_ns: 0,
                 backoff_until_ns: 0,
+                install_retry: Default::default(),
             });
         }
         let (sbfd_ev_tx, mut sbfd_ev_rx) = tokio::sync::mpsc::unbounded_channel::<SbfdFailoverNotice>();

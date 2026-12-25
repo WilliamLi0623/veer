@@ -171,7 +171,7 @@ window.VEER_LOCALES['zh-CN'] = {
   "arch.safety.2pc": "<b>两阶段提交、多传输双栈与上线预检：</b>通过 <code>veerctl init</code>（<code>0600</code>、<code>observe</code> 模式，自动分组 <code>wg-&lt;peer&gt;-&lt;tx&gt;</code>）、<code>veerctl doctor</code>（18 项诊断）和 <code>veerctl plan</code> 安全起步；IPv4/IPv6 双栈与 Multi-WAN 通过参考隔离 Gauge + <code>RTM_NEWNEXTHOP</code> 原子替换按方向切换，主动变更经 <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自愈审计、启动孤儿清理与按协议号 <code>--rollback</code>。",
   "arch.ebpf.title": "eBPF 分类",
   "arch.ebpf.tcx": "<b>TCX 入向分类器：</b>报文按 <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> 顺序匹配。",
-  "arch.ebpf.safety": "<b>默认安全：</b>IPv4 分片得到安全处理，指向 SRv6 或控制面的租户报文会被丢弃（<code>TC_ACT_SHOT</code>）。",
+  "arch.ebpf.safety": "<b>默认安全：</b>IPv4 分片得到安全处理，指向 SRv6 或控制面的租户报文会被丢弃（<code>TC_ACT_SHOT</code>）。配置驱动的 IPv6 SID 前缀过滤在 <code>veerd</code> 提交 LPM map 前保持 fail-closed。",
   "arch.ebpf.loader": "<b>bpftool 挂载 + 纯 Rust map 控制：</b>由 <code>scripts/ebpf/attach-ebpf.sh</code> 调用 <code>bpftool</code> 加载挂载 <code>.bpf.o</code>；<code>veerd</code> 与 <code>veerctl</code> 直接调用 <code>SYS_bpf</code> 并通过 <code>BPF_OBJ_GET_INFO_BY_FD</code> 进行 ABI 检查以支持热更新和计数读取。",
   "arch.ebpf.endbpf": "<b>实验性 <code>End.BPF</code>：</b><code>SEG6_LOCAL_ACTION_END_T</code> 配合 <code>BPF_REDIRECT</code>。",
   "arch.ai.title": "AI 运维，只读优先",

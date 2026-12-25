@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES.en = {
   "ebpf.title": "eBPF classifier &amp; hot rules (<code>veerctl ebpf</code>)",
   "ebpf.lede": "The TCX ingress classifier runs on <code>veth-te</code> inside <code>srv6-lab</code> and steers packets without restarting <code>veerd</code>. Precedence is strictly deterministic:",
   "ebpf.flow.aria": "TCX classifier precedence",
-  "ebpf.safety": "IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, the SID block, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags.",
+  "ebpf.safety": "IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, configured IPv6 SID prefixes, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags, and the SID filter remains fail-closed until its LPM map is committed.",
   "ebpf.cmd.label": "Common hot-rule and inspection commands",
 
   "api.title": "HTTP API, observability &amp; read-only RCA",
