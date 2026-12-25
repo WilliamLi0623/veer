@@ -13,10 +13,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use veer_common::TeEvent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use veer_common::TeEvent;
 
 pub const EVENT_LOG_MAX_BYTES: u64 = 1_048_576; // 1 MiB
 
@@ -30,7 +30,10 @@ pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("expected http:// URL, got '{url}'"))?;
-    if rest.bytes().any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace()) {
+    if rest
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+    {
         return Err(format!("URL '{url}' contains whitespace or CRLF"));
     }
     let (host_port, path) = match rest.split_once('/') {
@@ -171,7 +174,10 @@ fn append_with_rotate(path: &str, line: &str) -> std::io::Result<()> {
             let _ = std::fs::rename(p, backup);
         }
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)?;
     f.write_all(line.as_bytes())
 }
 
@@ -259,7 +265,9 @@ mod tests {
     fn status_line_checks_strict_2xx() {
         assert!(is_http_2xx_status_line("HTTP/1.1 200 OK\r\n"));
         assert!(is_http_2xx_status_line("HTTP/1.1 204 No Content\r\n"));
-        assert!(!is_http_2xx_status_line("HTTP/1.1 500 Server Error\r\nX-Note: 200 OK\r\n"));
+        assert!(!is_http_2xx_status_line(
+            "HTTP/1.1 500 Server Error\r\nX-Note: 200 OK\r\n"
+        ));
         assert!(!is_http_2xx_status_line(""));
     }
 

@@ -9,13 +9,11 @@ use std::time::Duration;
 use veer_common::TeEvent;
 use veer_ebpf::{ColorStatsSnapshot, EndBpfStats};
 use veer_probe::gauge::GaugeSolution;
-use veer_probe::metrics::{
-    render_graph_json_to, render_prometheus_scoped_to, TelemetrySnapshot,
-};
 #[cfg(test)]
 use veer_probe::metrics::render_graph_json;
 #[cfg(test)]
 use veer_probe::metrics::render_prometheus_scoped_to_with_rss;
+use veer_probe::metrics::{render_graph_json_to, render_prometheus_scoped_to, TelemetrySnapshot};
 
 /// P0-8: Per-phase `sec_tick` duration observability (microseconds).
 #[derive(Debug, Clone, Copy, Default)]
@@ -185,7 +183,12 @@ pub struct ControlPlaneCounters {
 
 impl ControlPlaneCounters {
     #[inline]
-    pub fn record_tx(&mut self, kind: ControlFrameKind, path: ControlTxPath, udp_payload_bytes: usize) {
+    pub fn record_tx(
+        &mut self,
+        kind: ControlFrameKind,
+        path: ControlTxPath,
+        udp_payload_bytes: usize,
+    ) {
         let k = kind as usize;
         let p = path as usize;
         self.tx_bytes[k][p] = self.tx_bytes[k][p].saturating_add(udp_payload_bytes as u64);
@@ -717,7 +720,12 @@ impl LazyApiCache {
 
     /// Stores a rendered JSON rope when small (`<= 256 KiB`, Gate W4 P2-2: larger bodies are not
     /// pinned in memory, bounding transient VmHWM even at 1,792 L2 PWs).
-    pub fn store_rendered_rope(&mut self, ep: RopeEndpoint, gen_id: u64, rendered: Arc<RenderedBody>) {
+    pub fn store_rendered_rope(
+        &mut self,
+        ep: RopeEndpoint,
+        gen_id: u64,
+        rendered: Arc<RenderedBody>,
+    ) {
         if self.snapshot.generation != gen_id {
             return;
         }
@@ -815,7 +823,9 @@ pub enum RopeEndpoint {
 
 fn render_endpoint_sync(snap: &ApiSnapshot, ep: ApiEndpoint, cap_hint: usize) -> Arc<String> {
     let s = match ep {
-        ApiEndpoint::Paths => serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string()),
+        ApiEndpoint::Paths => {
+            serde_json::to_string(&snap.paths).unwrap_or_else(|_| "[]".to_string())
+        }
         ApiEndpoint::Events => {
             let mut buf = String::with_capacity(cap_hint.min(65_536));
             for ev in snap.events.iter() {
@@ -951,7 +961,11 @@ async fn get_rendered_offthread(
     cache: &Arc<RwLock<LazyApiCache>>,
     ep: ApiEndpoint,
 ) -> Result<Arc<String>, &'static str> {
-    if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).try_get_cached(ep) {
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_get_cached(ep)
+    {
         return Ok(hit);
     }
     let (gen_id, snap, cap_hint) = match cache
@@ -1033,7 +1047,10 @@ struct GeomapFrame<'a> {
     route_points: GeomapRoutePoints<'a>,
 }
 
-fn coord_opt(coords: &std::collections::BTreeMap<u16, [f64; 2]>, id: u16) -> (Option<f64>, Option<f64>) {
+fn coord_opt(
+    coords: &std::collections::BTreeMap<u16, [f64; 2]>,
+    id: u16,
+) -> (Option<f64>, Option<f64>) {
     match coords.get(&id) {
         Some(&[la, lo]) => (Some(la), Some(lo)),
         None => (None, None),
@@ -1049,24 +1066,26 @@ struct GeomapEdges<'a> {
 
 impl Serialize for GeomapEdges<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.solution.into_iter().flat_map(|sol| &sol.edges).map(|(k, e)| {
-            let (src_lat, src_lon) = coord_opt(self.coords, k.src.get());
-            let (dst_lat, dst_lon) = coord_opt(self.coords, k.dst.get());
-            GeomapEdge {
-                source: k.src.get(),
-                target: k.dst.get(),
-                src_lat,
-                src_lon,
-                dst_lat,
-                dst_lon,
-                delay_ms: e.delay_ms,
-                jitter_ms: e.jitter_ms,
-                loss_long: e.loss_long,
-                capacity_mbps: e.capacity_mbps,
-                residual_mbps: e.residual_mbps,
-                link_down: e.link_down,
-            }
-        }))
+        serializer.collect_seq(self.solution.into_iter().flat_map(|sol| &sol.edges).map(
+            |(k, e)| {
+                let (src_lat, src_lon) = coord_opt(self.coords, k.src.get());
+                let (dst_lat, dst_lon) = coord_opt(self.coords, k.dst.get());
+                GeomapEdge {
+                    source: k.src.get(),
+                    target: k.dst.get(),
+                    src_lat,
+                    src_lon,
+                    dst_lat,
+                    dst_lon,
+                    delay_ms: e.delay_ms,
+                    jitter_ms: e.jitter_ms,
+                    loss_long: e.loss_long,
+                    capacity_mbps: e.capacity_mbps,
+                    residual_mbps: e.residual_mbps,
+                    link_down: e.link_down,
+                }
+            },
+        ))
     }
 }
 
@@ -1112,7 +1131,8 @@ fn write_geomap_json(
     out: &mut impl std::io::Write,
 ) -> serde_json::Result<()> {
     // Normalize coordinate keys as u16 so "01" / "+1" match NodeId(1) (Mythos M2).
-    let mut norm_coords: std::collections::BTreeMap<u16, [f64; 2]> = std::collections::BTreeMap::new();
+    let mut norm_coords: std::collections::BTreeMap<u16, [f64; 2]> =
+        std::collections::BTreeMap::new();
     for (k, &v) in coords {
         if let Ok(id) = k.parse::<u16>() {
             norm_coords.insert(id, v);
@@ -1125,8 +1145,12 @@ fn write_geomap_json(
     }
     if let Some(ref sol) = telemetry.solution {
         for k in sol.edges.keys() {
-            all_ids.entry(k.src.get()).or_insert_with(|| format!("node-{}", k.src.get()));
-            all_ids.entry(k.dst.get()).or_insert_with(|| format!("node-{}", k.dst.get()));
+            all_ids
+                .entry(k.src.get())
+                .or_insert_with(|| format!("node-{}", k.src.get()));
+            all_ids
+                .entry(k.dst.get())
+                .or_insert_with(|| format!("node-{}", k.dst.get()));
         }
     }
     let nodes: Vec<GeomapNode> = all_ids
@@ -1182,7 +1206,9 @@ pub struct EbpfMetricsSnapshot {
 
 fn mono_secs_since_boot() -> u64 {
     static BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs()
+    BOOT.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
 }
 
 #[cfg(test)]
@@ -1222,11 +1248,7 @@ fn render_rope(snap: &ApiSnapshot, ep: RopeEndpoint) -> RenderedBody {
 }
 
 fn render_metrics_to(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
-    render_prometheus_scoped_to(
-        &snap.telemetry,
-        snap.extra.prometheus_local_edges_only,
-        out,
-    );
+    render_prometheus_scoped_to(&snap.telemetry, snap.extra.prometheus_local_edges_only, out);
     render_metrics_tail(snap, out);
 }
 
@@ -1284,14 +1306,46 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
         let _ = writeln!(out, "# HELP te_flex_plr_hold_active 1 if PLR hold timer is active for Flex-Algo.\n# TYPE te_flex_plr_hold_active gauge");
         for fa in snap.flex_algos.iter() {
             let a = fa.algo;
-            let _ = writeln!(out, "te_flex_participants{{algo=\"{a}\"}} {}", fa.participants.len());
-            let _ = writeln!(out, "te_flex_used_rtt_fallback{{algo=\"{a}\"}} {}", u8::from(fa.used_rtt_fallback));
-            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"direct_lfa\"}} {}", fa.repairs_direct_lfa);
-            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"protected\"}} {}", fa.repairs_protected);
-            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unencodable\"}} {}", fa.repairs_unencodable);
-            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"budget_exceeded\"}} {}", fa.repairs_budget_exceeded);
-            let _ = writeln!(out, "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unreachable\"}} {}", fa.repairs_unreachable);
-            let _ = writeln!(out, "te_flex_plr_hold_active{{algo=\"{a}\"}} {}", u8::from(fa.plr_hold_active));
+            let _ = writeln!(
+                out,
+                "te_flex_participants{{algo=\"{a}\"}} {}",
+                fa.participants.len()
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_used_rtt_fallback{{algo=\"{a}\"}} {}",
+                u8::from(fa.used_rtt_fallback)
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"direct_lfa\"}} {}",
+                fa.repairs_direct_lfa
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"protected\"}} {}",
+                fa.repairs_protected
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unencodable\"}} {}",
+                fa.repairs_unencodable
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"budget_exceeded\"}} {}",
+                fa.repairs_budget_exceeded
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_tilfa_repairs{{algo=\"{a}\",status=\"unreachable\"}} {}",
+                fa.repairs_unreachable
+            );
+            let _ = writeln!(
+                out,
+                "te_flex_plr_hold_active{{algo=\"{a}\"}} {}",
+                u8::from(fa.plr_hold_active)
+            );
         }
     }
     let _ = writeln!(out, "# HELP te_start_time_seconds Process start time in unix seconds.\n# TYPE te_start_time_seconds gauge\nte_start_time_seconds {}", extra.start_time_unix_s);
@@ -1360,52 +1414,166 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     }
     let _ = writeln!(out, "# HELP te_flood_db_entries Live entries stored per control-plane flood database.\n# TYPE te_flood_db_entries gauge");
     for db in FloodDbKind::ALL {
-        let _ = writeln!(out, "te_flood_db_entries{{db=\"{}\"}} {}", db.as_label(), extra.flood_dbs[db as usize].entries);
+        let _ = writeln!(
+            out,
+            "te_flood_db_entries{{db=\"{}\"}} {}",
+            db.as_label(),
+            extra.flood_dbs[db as usize].entries
+        );
     }
     let _ = writeln!(out, "# HELP te_flood_db_versions Retained highest_seen replay-tracking keys per flood database.\n# TYPE te_flood_db_versions gauge");
     for db in FloodDbKind::ALL {
-        let _ = writeln!(out, "te_flood_db_versions{{db=\"{}\"}} {}", db.as_label(), extra.flood_dbs[db as usize].versions);
+        let _ = writeln!(
+            out,
+            "te_flood_db_versions{{db=\"{}\"}} {}",
+            db.as_label(),
+            extra.flood_dbs[db as usize].versions
+        );
     }
     let _ = writeln!(out, "# HELP te_flood_db_evictions_total Evicted dead replay-tracking keys per flood database and reason.\n# TYPE te_flood_db_evictions_total counter");
     for db in FloodDbKind::ALL {
         let l = db.as_label();
         let s = extra.flood_dbs[db as usize];
-        let _ = writeln!(out, "te_flood_db_evictions_total{{db=\"{l}\",reason=\"silence\"}} {}", s.evictions_silence);
-        let _ = writeln!(out, "te_flood_db_evictions_total{{db=\"{l}\",reason=\"capacity\"}} {}", s.evictions_capacity);
+        let _ = writeln!(
+            out,
+            "te_flood_db_evictions_total{{db=\"{l}\",reason=\"silence\"}} {}",
+            s.evictions_silence
+        );
+        let _ = writeln!(
+            out,
+            "te_flood_db_evictions_total{{db=\"{l}\",reason=\"capacity\"}} {}",
+            s.evictions_capacity
+        );
     }
     let _ = writeln!(out, "# HELP te_flood_db_rejects_total Rejected flood database insertions per database and reason.\n# TYPE te_flood_db_rejects_total counter");
     for db in FloodDbKind::ALL {
         let l = db.as_label();
         let s = extra.flood_dbs[db as usize];
-        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"duplicate\"}} {}", s.rejects_duplicate);
-        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"older\"}} {}", s.rejects_older);
-        let _ = writeln!(out, "te_flood_db_rejects_total{{db=\"{l}\",reason=\"capacity\"}} {}", s.rejects_capacity);
+        let _ = writeln!(
+            out,
+            "te_flood_db_rejects_total{{db=\"{l}\",reason=\"duplicate\"}} {}",
+            s.rejects_duplicate
+        );
+        let _ = writeln!(
+            out,
+            "te_flood_db_rejects_total{{db=\"{l}\",reason=\"older\"}} {}",
+            s.rejects_older
+        );
+        let _ = writeln!(
+            out,
+            "te_flood_db_rejects_total{{db=\"{l}\",reason=\"capacity\"}} {}",
+            s.rejects_capacity
+        );
     }
     let o = &extra.origination;
     let _ = writeln!(out, "# HELP te_lsa_originations_total Local control-plane originations by frame kind and trigger reason.\n# TYPE te_lsa_originations_total counter");
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"refresh\"}} {}", o.lsa_refresh);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"delta\"}} {}", o.lsa_delta);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_down\"}} {}", o.lsa_urgent_down);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_delay\"}} {}", o.lsa_urgent_delay);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"topology\"}} {}", o.lsa_topology);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"attr_gen\"}} {}", o.lsa_attr_gen);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"mtu_decrease\"}} {}", o.lsa_mtu_decrease);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"relay_health\"}} {}", o.lsa_relay_health);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"refresh\"}} {}", o.tx_refresh);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"delta\"}} {}", o.tx_delta);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"urgent_down\"}} {}", o.tx_urgent_down);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"tx_state\"}} {}", o.tx_state);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"topology\"}} {}", o.tx_topology);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"refresh\"}} {}", o.attr_refresh);
-    let _ = writeln!(out, "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"quant\"}} {}", o.attr_quant);
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"refresh\"}} {}",
+        o.lsa_refresh
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"delta\"}} {}",
+        o.lsa_delta
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_down\"}} {}",
+        o.lsa_urgent_down
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"urgent_delay\"}} {}",
+        o.lsa_urgent_delay
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"topology\"}} {}",
+        o.lsa_topology
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"attr_gen\"}} {}",
+        o.lsa_attr_gen
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"mtu_decrease\"}} {}",
+        o.lsa_mtu_decrease
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_lsa\",reason=\"relay_health\"}} {}",
+        o.lsa_relay_health
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"refresh\"}} {}",
+        o.tx_refresh
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"delta\"}} {}",
+        o.tx_delta
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"urgent_down\"}} {}",
+        o.tx_urgent_down
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"tx_state\"}} {}",
+        o.tx_state
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_transport\",reason=\"topology\"}} {}",
+        o.tx_topology
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"refresh\"}} {}",
+        o.attr_refresh
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_originations_total{{kind=\"edge_attr\",reason=\"quant\"}} {}",
+        o.attr_quant
+    );
     let _ = writeln!(out, "# HELP te_lsa_origination_suppressed_total Delta originations deferred by the origination rate limiter.\n# TYPE te_lsa_origination_suppressed_total counter");
-    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_lsa\"}} {}", o.suppressed_lsa);
-    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_transport\"}} {}", o.suppressed_tx);
-    let _ = writeln!(out, "te_lsa_origination_suppressed_total{{kind=\"edge_attr\"}} {}", o.suppressed_attr);
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_suppressed_total{{kind=\"edge_lsa\"}} {}",
+        o.suppressed_lsa
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_suppressed_total{{kind=\"edge_transport\"}} {}",
+        o.suppressed_tx
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_suppressed_total{{kind=\"edge_attr\"}} {}",
+        o.suppressed_attr
+    );
     let _ = writeln!(out, "# HELP te_lsa_origination_interval_ms Current active delta origination backoff interval in milliseconds.\n# TYPE te_lsa_origination_interval_ms gauge");
-    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_lsa\"}} {}", o.interval_ms_lsa);
-    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_transport\"}} {}", o.interval_ms_tx);
-    let _ = writeln!(out, "te_lsa_origination_interval_ms{{kind=\"edge_attr\"}} {}", o.interval_ms_attr);
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_interval_ms{{kind=\"edge_lsa\"}} {}",
+        o.interval_ms_lsa
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_interval_ms{{kind=\"edge_transport\"}} {}",
+        o.interval_ms_tx
+    );
+    let _ = writeln!(
+        out,
+        "te_lsa_origination_interval_ms{{kind=\"edge_attr\"}} {}",
+        o.interval_ms_attr
+    );
     let _ = writeln!(out, "# HELP te_flood_relay_frames_total Flood relay decisions per control frame kind and decision.\n# TYPE te_flood_relay_frames_total counter");
     const DEC_LABELS: [&str; 5] = ["blind", "urgent", "fallback", "designated", "pruned"];
     for kind in ControlFrameKind::FLOODED {
@@ -1420,58 +1588,167 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
         }
     }
     let _ = writeln!(out, "# HELP te_relay_memo_total Demand-relay LRU memoization lookup outcomes (H15).\n# TYPE te_relay_memo_total counter");
-    let _ = writeln!(out, "te_relay_memo_total{{result=\"hit\"}} {}", extra.relay.memo_hits);
-    let _ = writeln!(out, "te_relay_memo_total{{result=\"miss\"}} {}", extra.relay.memo_misses);
+    let _ = writeln!(
+        out,
+        "te_relay_memo_total{{result=\"hit\"}} {}",
+        extra.relay.memo_hits
+    );
+    let _ = writeln!(
+        out,
+        "te_relay_memo_total{{result=\"miss\"}} {}",
+        extra.relay.memo_misses
+    );
     if !extra.shadow_risk_scores.is_empty() {
         let _ = writeln!(out, "# HELP te_edge_shadow_risk_score Shadow-mode edge risk score [0,1] (logging only; never enters SPF).\n# TYPE te_edge_shadow_risk_score gauge");
         for &((s, d), score) in &extra.shadow_risk_scores {
-            let _ = writeln!(out, "te_edge_shadow_risk_score{{src=\"{s}\",dst=\"{d}\"}} {score:.4}");
+            let _ = writeln!(
+                out,
+                "te_edge_shadow_risk_score{{src=\"{s}\",dst=\"{d}\"}} {score:.4}"
+            );
         }
     }
     let _ = writeln!(out, "# HELP te_write_commits_total Total bounded-write AI agent parameter commits.\n# TYPE te_write_commits_total counter\nte_write_commits_total {}", extra.write_commits);
     let (cspf_rej_non_simple, cspf_rej_not_disjoint) = veer_cspf::cspf_pair_rejected_counts();
     let _ = writeln!(out, "# HELP te_cspf_pair_rejected_total Color 30 disjoint pairs rejected by simplicity or disjointness validation.\n# TYPE te_cspf_pair_rejected_total counter");
-    let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"non_simple\"}} {cspf_rej_non_simple}");
-    let _ = writeln!(out, "te_cspf_pair_rejected_total{{reason=\"not_disjoint\"}} {cspf_rej_not_disjoint}");
+    let _ = writeln!(
+        out,
+        "te_cspf_pair_rejected_total{{reason=\"non_simple\"}} {cspf_rej_non_simple}"
+    );
+    let _ = writeln!(
+        out,
+        "te_cspf_pair_rejected_total{{reason=\"not_disjoint\"}} {cspf_rej_not_disjoint}"
+    );
     let iv = &extra.identity_verify;
     let _ = writeln!(out, "# HELP te_identity_verify_total Node identity verification outcomes for veer/v3 frames.\n# TYPE te_identity_verify_total counter");
     let _ = writeln!(out, "te_identity_verify_total{{result=\"ok\"}} {}", iv.ok);
-    let _ = writeln!(out, "te_identity_verify_total{{result=\"bad_sig\"}} {}", iv.bad_sig);
-    let _ = writeln!(out, "te_identity_verify_total{{result=\"unknown_node\"}} {}", iv.unknown_node);
-    let _ = writeln!(out, "te_identity_verify_total{{result=\"revoked\"}} {}", iv.revoked);
-    let _ = writeln!(out, "te_identity_verify_total{{result=\"budget\"}} {}", iv.budget);
-    let _ = writeln!(out, "te_identity_verify_total{{result=\"ingress_damped\"}} {}", iv.ingress_damped);
+    let _ = writeln!(
+        out,
+        "te_identity_verify_total{{result=\"bad_sig\"}} {}",
+        iv.bad_sig
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_verify_total{{result=\"unknown_node\"}} {}",
+        iv.unknown_node
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_verify_total{{result=\"revoked\"}} {}",
+        iv.revoked
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_verify_total{{result=\"budget\"}} {}",
+        iv.budget
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_verify_total{{result=\"ingress_damped\"}} {}",
+        iv.ingress_damped
+    );
     let _ = writeln!(out, "# HELP te_identity_verify_us_total Cumulative microseconds spent in Ed25519 signature verification.\n# TYPE te_identity_verify_us_total counter\nte_identity_verify_us_total {}", iv.verify_us_total);
     let _ = writeln!(out, "# HELP te_identity_pair_mac_total Verified veer/v3 point-to-point frames by pair-MAC key tier.\n# TYPE te_identity_pair_mac_total counter");
-    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"pq_cur\"}} {}", extra.identity_pair_mac.pq_cur);
-    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"pq_prev\"}} {}", extra.identity_pair_mac.pq_prev);
-    let _ = writeln!(out, "te_identity_pair_mac_total{{key=\"classic\"}} {}", extra.identity_pair_mac.classic);
+    let _ = writeln!(
+        out,
+        "te_identity_pair_mac_total{{key=\"pq_cur\"}} {}",
+        extra.identity_pair_mac.pq_cur
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_pair_mac_total{{key=\"pq_prev\"}} {}",
+        extra.identity_pair_mac.pq_prev
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_pair_mac_total{{key=\"classic\"}} {}",
+        extra.identity_pair_mac.classic
+    );
     let _ = writeln!(out, "# HELP te_identity_registry_generation Active verified mesh registry generation (0 when identity mode is off).\n# TYPE te_identity_registry_generation gauge\nte_identity_registry_generation {}", extra.identity_registry_generation);
     let _ = writeln!(out, "# HELP te_identity_registry_reloads_total Live SIGHUP mesh registry reload outcomes.\n# TYPE te_identity_registry_reloads_total counter");
-    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"ok\"}} {}", extra.identity_registry_reloads_ok);
-    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"rollback_rejected\"}} {}", extra.identity_registry_reloads_rollback_rejected);
-    let _ = writeln!(out, "te_identity_registry_reloads_total{{result=\"invalid\"}} {}", extra.identity_registry_reloads_invalid);
+    let _ = writeln!(
+        out,
+        "te_identity_registry_reloads_total{{result=\"ok\"}} {}",
+        extra.identity_registry_reloads_ok
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_registry_reloads_total{{result=\"rollback_rejected\"}} {}",
+        extra.identity_registry_reloads_rollback_rejected
+    );
+    let _ = writeln!(
+        out,
+        "te_identity_registry_reloads_total{{result=\"invalid\"}} {}",
+        extra.identity_registry_reloads_invalid
+    );
     let _ = writeln!(out, "# HELP te_probe_adaptive_pin_flaps_total Total H17 adaptive probe pin-to-unpin transitions across adjacencies.\n# TYPE te_probe_adaptive_pin_flaps_total counter\nte_probe_adaptive_pin_flaps_total {}", extra.probe_adaptive_pin_flaps_total);
     let _ = writeln!(out, "# HELP te_structure_csnp_requests_total Targeted single-origin ranged CSNP repair requests transmitted.\n# TYPE te_structure_csnp_requests_total counter\nte_structure_csnp_requests_total {}", extra.structure_csnp_requests_total);
     let _ = writeln!(out, "# HELP te_sbfd_reflector_multi_replies_total Slot-1 S-BFD probes answered with multi-path reflector replies.\n# TYPE te_sbfd_reflector_multi_replies_total counter\nte_sbfd_reflector_multi_replies_total {}", extra.sbfd_reflector_multi_replies_total);
     let _ = writeln!(out, "# HELP te_sbfd_reflector_batches_total Non-empty recvmmsg batches processed by the S-BFD reflector (H16).\n# TYPE te_sbfd_reflector_batches_total counter\nte_sbfd_reflector_batches_total {}", extra.sbfd_reflector_batches_total);
     let _ = writeln!(out, "# HELP te_sbfd_reply_first_leg_total Accepted S-BFD replies by first-arriving return leg.\n# TYPE te_sbfd_reply_first_leg_total counter");
-    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"legacy\"}} {}", extra.sbfd_reply_first_leg_legacy);
-    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"primary\"}} {}", extra.sbfd_reply_first_leg_primary);
-    let _ = writeln!(out, "te_sbfd_reply_first_leg_total{{leg=\"backup\"}} {}", extra.sbfd_reply_first_leg_backup);
+    let _ = writeln!(
+        out,
+        "te_sbfd_reply_first_leg_total{{leg=\"legacy\"}} {}",
+        extra.sbfd_reply_first_leg_legacy
+    );
+    let _ = writeln!(
+        out,
+        "te_sbfd_reply_first_leg_total{{leg=\"primary\"}} {}",
+        extra.sbfd_reply_first_leg_primary
+    );
+    let _ = writeln!(
+        out,
+        "te_sbfd_reply_first_leg_total{{leg=\"backup\"}} {}",
+        extra.sbfd_reply_first_leg_backup
+    );
     let _ = writeln!(out, "# HELP te_sbfd_late_arm_failovers_total S-BFD failovers triggered inside the bounded late-arm window.\n# TYPE te_sbfd_late_arm_failovers_total counter\nte_sbfd_late_arm_failovers_total {}", extra.sbfd_late_arm_failovers_total);
     let _ = writeln!(out, "# HELP te_wg_pq_psk_state Count of PQ-enabled WireGuard peers in each rotation state.\n# TYPE te_wg_pq_psk_state gauge");
-    let _ = writeln!(out, "te_wg_pq_psk_state{{state=\"pq\"}} {}", extra.pqk.peers_pq);
-    let _ = writeln!(out, "te_wg_pq_psk_state{{state=\"degraded_zero\"}} {}", extra.pqk.peers_degraded_zero);
+    let _ = writeln!(
+        out,
+        "te_wg_pq_psk_state{{state=\"pq\"}} {}",
+        extra.pqk.peers_pq
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_psk_state{{state=\"degraded_zero\"}} {}",
+        extra.pqk.peers_degraded_zero
+    );
     let _ = writeln!(out, "# HELP te_wg_pq_rotations_total Total veer-pqk/1 PSK rotation outcomes.\n# TYPE te_wg_pq_rotations_total counter");
-    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"ok\"}} {}", extra.pqk.rot_ok);
-    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"nack\"}} {}", extra.pqk.rot_nack);
-    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"timeout\"}} {}", extra.pqk.rot_timeout);
-    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"bad_auth\"}} {}", extra.pqk.rot_bad_auth);
-    let _ = writeln!(out, "te_wg_pq_rotations_total{{result=\"external_writer\"}} {}", extra.pqk.rot_external_writer);
+    let _ = writeln!(
+        out,
+        "te_wg_pq_rotations_total{{result=\"ok\"}} {}",
+        extra.pqk.rot_ok
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_rotations_total{{result=\"nack\"}} {}",
+        extra.pqk.rot_nack
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_rotations_total{{result=\"timeout\"}} {}",
+        extra.pqk.rot_timeout
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_rotations_total{{result=\"bad_auth\"}} {}",
+        extra.pqk.rot_bad_auth
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_rotations_total{{result=\"external_writer\"}} {}",
+        extra.pqk.rot_external_writer
+    );
     let _ = writeln!(out, "# HELP te_wg_pq_ladder_steps_total Anti-deadlock PSK ladder fallback steps taken.\n# TYPE te_wg_pq_ladder_steps_total counter");
-    let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"prev\"}} {}", extra.pqk.ladder_prev);
-    let _ = writeln!(out, "te_wg_pq_ladder_steps_total{{rung=\"zero\"}} {}", extra.pqk.ladder_zero);
+    let _ = writeln!(
+        out,
+        "te_wg_pq_ladder_steps_total{{rung=\"prev\"}} {}",
+        extra.pqk.ladder_prev
+    );
+    let _ = writeln!(
+        out,
+        "te_wg_pq_ladder_steps_total{{rung=\"zero\"}} {}",
+        extra.pqk.ladder_zero
+    );
     let _ = writeln!(out, "# HELP te_wg_pq_kem_us_total Cumulative microseconds spent in hybrid ML-KEM-768 + X25519 operations.\n# TYPE te_wg_pq_kem_us_total counter\nte_wg_pq_kem_us_total {}", extra.pqk.kem_us_total);
     let _ = writeln!(out, "# HELP te_ebpf_oif_slots_assigned Number of transport interfaces assigned to dedicated slots in eBPF oif_slot_by_ifindex (0..=255).\n# TYPE te_ebpf_oif_slots_assigned gauge\nte_ebpf_oif_slots_assigned {}", extra.ebpf_oif_slots_assigned);
     let _ = writeln!(out, "# HELP te_gauge_robust_downweighted_pairs Quiet pairs downweighted by Cauchy one-way divergence or Huber IRLS in the latest gauge solve.\n# TYPE te_gauge_robust_downweighted_pairs gauge\nte_gauge_robust_downweighted_pairs {}", extra.gauge_robust_downweighted_pairs);
@@ -1480,36 +1757,114 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     let _ = writeln!(out, "# HELP te_cspf_confirm_set_installs_total Committed installs bridged by confirm-set hysteresis across alternating better candidates.\n# TYPE te_cspf_confirm_set_installs_total counter\nte_cspf_confirm_set_installs_total {}", extra.cspf_confirm_set_installs_total);
     let _ = writeln!(out, "# HELP te_l2_pw_state Count of configured Route C L2 E-Line pseudowires by operational state.\n# TYPE te_l2_pw_state gauge");
     let _ = writeln!(out, "te_l2_pw_state{{state=\"up\"}} {}", extra.l2.state_up);
-    let _ = writeln!(out, "te_l2_pw_state{{state=\"degraded\"}} {}", extra.l2.state_degraded);
-    let _ = writeln!(out, "te_l2_pw_state{{state=\"down\"}} {}", extra.l2.state_down);
+    let _ = writeln!(
+        out,
+        "te_l2_pw_state{{state=\"degraded\"}} {}",
+        extra.l2.state_degraded
+    );
+    let _ = writeln!(
+        out,
+        "te_l2_pw_state{{state=\"down\"}} {}",
+        extra.l2.state_down
+    );
     let _ = writeln!(out, "# HELP te_l2_pw_installs_total Route C L2 E-Line follower 2PC map update outcomes.\n# TYPE te_l2_pw_installs_total counter");
-    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"ok\"}} {}", extra.l2.installs_ok);
-    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"verify_fail\"}} {}", extra.l2.installs_verify_fail);
-    let _ = writeln!(out, "te_l2_pw_installs_total{{result=\"reverted\"}} {}", extra.l2.installs_reverted);
+    let _ = writeln!(
+        out,
+        "te_l2_pw_installs_total{{result=\"ok\"}} {}",
+        extra.l2.installs_ok
+    );
+    let _ = writeln!(
+        out,
+        "te_l2_pw_installs_total{{result=\"verify_fail\"}} {}",
+        extra.l2.installs_verify_fail
+    );
+    let _ = writeln!(
+        out,
+        "te_l2_pw_installs_total{{result=\"reverted\"}} {}",
+        extra.l2.installs_reverted
+    );
     let _ = writeln!(out, "# HELP te_l2_pw_dropped_max_frame_total Customer Ethernet frames dropped in te_l2_pw because frame length exceeded max_frame.\n# TYPE te_l2_pw_dropped_max_frame_total counter\nte_l2_pw_dropped_max_frame_total {}", extra.l2.dropped_max_frame_total);
-    let _ = writeln!(out, "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge");
-    let _ = writeln!(out, "te_wire_epoch{{epoch=\"v2\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2));
-    let _ = writeln!(out, "te_wire_epoch{{epoch=\"v3\"}} {}", u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3));
+    let _ = writeln!(
+        out,
+        "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge"
+    );
+    let _ = writeln!(
+        out,
+        "te_wire_epoch{{epoch=\"v2\"}} {}",
+        u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V2)
+    );
+    let _ = writeln!(
+        out,
+        "te_wire_epoch{{epoch=\"v3\"}} {}",
+        u8::from(extra.active_wire_epoch == veer_common::ActiveWireEpoch::V3)
+    );
     if !extra.write_rejects.is_empty() {
         let _ = writeln!(out, "# HELP te_write_guardrail_rejects_total Rejected bounded-write requests by reason.\n# TYPE te_write_guardrail_rejects_total counter");
         for (reason, cnt) in &extra.write_rejects {
-            let _ = writeln!(out, "te_write_guardrail_rejects_total{{reason=\"{}\"}} {cnt}", prom_escape(reason));
+            let _ = writeln!(
+                out,
+                "te_write_guardrail_rejects_total{{reason=\"{}\"}} {cnt}",
+                prom_escape(reason)
+            );
         }
     }
     if !extra.sbfd.is_empty() {
-        let _ = writeln!(out, "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge");
+        let _ = writeln!(
+            out,
+            "# HELP te_sbfd_enabled 1 if S-BFD session is active.\n# TYPE te_sbfd_enabled gauge"
+        );
         for s in &extra.sbfd {
             let ep = prom_escape(&s.policy);
-            let _ = writeln!(out, "te_sbfd_enabled{{policy=\"{ep}\"}} {}", u8::from(s.enabled));
-            let _ = writeln!(out, "te_sbfd_primary_up{{policy=\"{ep}\"}} {}", u8::from(s.primary_up));
-            let _ = writeln!(out, "te_sbfd_backup_up{{policy=\"{ep}\"}} {}", u8::from(s.backup_up));
-            let _ = writeln!(out, "te_sbfd_primary_failed{{policy=\"{ep}\"}} {}", u8::from(s.primary_failed));
-            let _ = writeln!(out, "te_sbfd_failover_total{{policy=\"{ep}\"}} {}", s.failover_total);
-            let _ = writeln!(out, "te_sbfd_both_slots_dead_total{{policy=\"{ep}\"}} {}", s.both_slots_dead_total);
-            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"primary\"}} {:.3}", s.primary_rtt_ms);
-            let _ = writeln!(out, "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"backup\"}} {:.3}", s.backup_rtt_ms);
-            let _ = writeln!(out, "te_sbfd_replay_drops_total{{policy=\"{ep}\"}} {}", s.replay_drops);
-            let _ = writeln!(out, "te_sbfd_stale_drops_total{{policy=\"{ep}\"}} {}", s.stale_drops);
+            let _ = writeln!(
+                out,
+                "te_sbfd_enabled{{policy=\"{ep}\"}} {}",
+                u8::from(s.enabled)
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_primary_up{{policy=\"{ep}\"}} {}",
+                u8::from(s.primary_up)
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_backup_up{{policy=\"{ep}\"}} {}",
+                u8::from(s.backup_up)
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_primary_failed{{policy=\"{ep}\"}} {}",
+                u8::from(s.primary_failed)
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_failover_total{{policy=\"{ep}\"}} {}",
+                s.failover_total
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_both_slots_dead_total{{policy=\"{ep}\"}} {}",
+                s.both_slots_dead_total
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"primary\"}} {:.3}",
+                s.primary_rtt_ms
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_rtt_ms{{policy=\"{ep}\",slot=\"backup\"}} {:.3}",
+                s.backup_rtt_ms
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_replay_drops_total{{policy=\"{ep}\"}} {}",
+                s.replay_drops
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_stale_drops_total{{policy=\"{ep}\"}} {}",
+                s.stale_drops
+            );
         }
     }
     if !paths.is_empty() {
@@ -1527,45 +1882,116 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
         }
         let _ = writeln!(out, "# HELP te_policy_dataplane_in_sync 1 if kernel route matches policy intent.\n# TYPE te_policy_dataplane_in_sync gauge");
         for p in paths {
-            let _ = writeln!(out, "te_policy_dataplane_in_sync{{policy=\"{}\"}} {}", prom_escape(&p.name), u8::from(p.in_sync));
+            let _ = writeln!(
+                out,
+                "te_policy_dataplane_in_sync{{policy=\"{}\"}} {}",
+                prom_escape(&p.name),
+                u8::from(p.in_sync)
+            );
         }
         let _ = writeln!(out, "# HELP te_policy_degraded 1 if policy is running on relaxed constraint fallback.\n# TYPE te_policy_degraded gauge");
         for p in paths {
-            let _ = writeln!(out, "te_policy_degraded{{policy=\"{}\"}} {}", prom_escape(&p.name), u8::from(p.degraded));
+            let _ = writeln!(
+                out,
+                "te_policy_degraded{{policy=\"{}\"}} {}",
+                prom_escape(&p.name),
+                u8::from(p.degraded)
+            );
         }
         let _ = writeln!(out, "# HELP te_policy_using_backup 1 if Color 30 policy is currently on backup path.\n# TYPE te_policy_using_backup gauge");
         for p in paths {
-            let _ = writeln!(out, "te_policy_using_backup{{policy=\"{}\"}} {}", prom_escape(&p.name), u8::from(p.using_backup));
+            let _ = writeln!(
+                out,
+                "te_policy_using_backup{{policy=\"{}\"}} {}",
+                prom_escape(&p.name),
+                u8::from(p.using_backup)
+            );
         }
     }
     if let Some(ref eb) = snap.ebpf {
         let _ = writeln!(out, "# HELP te_ebpf_color_packets_total Packets classified by TC eBPF per Color.\n# TYPE te_ebpf_color_packets_total counter");
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"0\"}} {}", eb.color_stats.unclassified.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"10\"}} {}", eb.color_stats.color10.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"20\"}} {}", eb.color_stats.color20.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"30\"}} {}", eb.color_stats.color30.packets);
-        let _ = writeln!(out, "te_ebpf_color_packets_total{{color=\"other\"}} {}", eb.color_stats.other.packets);
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_packets_total{{color=\"0\"}} {}",
+            eb.color_stats.unclassified.packets
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_packets_total{{color=\"10\"}} {}",
+            eb.color_stats.color10.packets
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_packets_total{{color=\"20\"}} {}",
+            eb.color_stats.color20.packets
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_packets_total{{color=\"30\"}} {}",
+            eb.color_stats.color30.packets
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_packets_total{{color=\"other\"}} {}",
+            eb.color_stats.other.packets
+        );
         let _ = writeln!(out, "# HELP te_ebpf_security_drops_total Tenant packets dropped by TC eBPF guardrails.\n# TYPE te_ebpf_security_drops_total counter\nte_ebpf_security_drops_total {}", eb.color_stats.security_drops.packets);
         let _ = writeln!(out, "# HELP te_ebpf_color_bytes_total Bytes classified by TC eBPF per Color.\n# TYPE te_ebpf_color_bytes_total counter");
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"0\"}} {}", eb.color_stats.unclassified.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"10\"}} {}", eb.color_stats.color10.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"20\"}} {}", eb.color_stats.color20.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"30\"}} {}", eb.color_stats.color30.bytes);
-        let _ = writeln!(out, "te_ebpf_color_bytes_total{{color=\"other\"}} {}", eb.color_stats.other.bytes);
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_bytes_total{{color=\"0\"}} {}",
+            eb.color_stats.unclassified.bytes
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_bytes_total{{color=\"10\"}} {}",
+            eb.color_stats.color10.bytes
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_bytes_total{{color=\"20\"}} {}",
+            eb.color_stats.color20.bytes
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_bytes_total{{color=\"30\"}} {}",
+            eb.color_stats.color30.bytes
+        );
+        let _ = writeln!(
+            out,
+            "te_ebpf_color_bytes_total{{color=\"other\"}} {}",
+            eb.color_stats.other.bytes
+        );
         if !eb.oif_named.is_empty() {
             let _ = writeln!(out, "# HELP te_ebpf_oif_packets_total Egress packets per interface and bucket.\n# TYPE te_ebpf_oif_packets_total counter");
             for (iface, bucket, pkts, _) in &eb.oif_named {
-                let _ = writeln!(out, "te_ebpf_oif_packets_total{{iface=\"{}\",bucket=\"{bucket}\"}} {pkts}", prom_escape(iface));
+                let _ = writeln!(
+                    out,
+                    "te_ebpf_oif_packets_total{{iface=\"{}\",bucket=\"{bucket}\"}} {pkts}",
+                    prom_escape(iface)
+                );
             }
             let _ = writeln!(out, "# HELP te_ebpf_oif_bytes_total Egress bytes per interface and bucket.\n# TYPE te_ebpf_oif_bytes_total counter");
             for (iface, bucket, _, bytes) in &eb.oif_named {
-                let _ = writeln!(out, "te_ebpf_oif_bytes_total{{iface=\"{}\",bucket=\"{bucket}\"}} {bytes}", prom_escape(iface));
+                let _ = writeln!(
+                    out,
+                    "te_ebpf_oif_bytes_total{{iface=\"{}\",bucket=\"{bucket}\"}} {bytes}",
+                    prom_escape(iface)
+                );
             }
         }
         if let Some(ref end_st) = eb.end_bpf {
             let _ = writeln!(out, "# HELP te_end_bpf_packets_total Experimental End.BPF SID packet counter.\n# TYPE te_end_bpf_packets_total counter");
-            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"ok\"}} {}", end_st.ok.packets);
-            let _ = writeln!(out, "te_end_bpf_packets_total{{result=\"err\"}} {}", end_st.err.packets);
+            let _ = writeln!(
+                out,
+                "te_end_bpf_packets_total{{result=\"ok\"}} {}",
+                end_st.ok.packets
+            );
+            let _ = writeln!(
+                out,
+                "te_end_bpf_packets_total{{result=\"err\"}} {}",
+                end_st.err.packets
+            );
         }
     }
 }
@@ -1611,13 +2037,22 @@ pub async fn serve_agent_http(
                     let mut tmp = [0u8; 2048];
                     let header_end = loop {
                         let n = stream.read(&mut tmp).await.ok()?;
-                        if n == 0 { return None; }
+                        if n == 0 {
+                            return None;
+                        }
                         buf.extend_from_slice(&tmp[..n]);
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             break pos + 4;
                         }
                         if buf.len() >= MAX_REQ_BYTES {
-                            return Some((String::new(), String::new(), String::new(), None, String::new(), Some(("413 Payload Too Large", "payload_too_large"))));
+                            return Some((
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                None,
+                                String::new(),
+                                Some(("413 Payload Too Large", "payload_too_large")),
+                            ));
                         }
                     };
                     let (method, path, query, auth_header, content_len, framing_err) = {
@@ -1637,16 +2072,22 @@ pub async fn serve_agent_http(
                                 let kl = k.trim().to_ascii_lowercase();
                                 if kl == "authorization" {
                                     auth_header = Some(v.trim().to_string());
-                                } else if kl == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                                } else if kl == "transfer-encoding"
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
                                     has_chunked = true;
                                 } else if kl == "content-length" {
                                     match v.trim().parse::<usize>() {
                                         Ok(n) if n > MAX_REQ_BYTES => {
-                                            bad_cl = Some(("413 Payload Too Large", "payload_too_large"));
+                                            bad_cl = Some((
+                                                "413 Payload Too Large",
+                                                "payload_too_large",
+                                            ));
                                         }
                                         Ok(n) => content_len = n,
                                         Err(_) => {
-                                            bad_cl = Some(("400 Bad Request", "invalid_content_length"));
+                                            bad_cl =
+                                                Some(("400 Bad Request", "invalid_content_length"));
                                         }
                                     }
                                 }
@@ -1657,23 +2098,48 @@ pub async fn serve_agent_http(
                         } else {
                             bad_cl
                         };
-                        (method, path.to_string(), query.to_string(), auth_header, content_len, ferr)
+                        (
+                            method,
+                            path.to_string(),
+                            query.to_string(),
+                            auth_header,
+                            content_len,
+                            ferr,
+                        )
                     };
                     if framing_err.is_some() {
-                        return Some((method, path, query, auth_header, String::new(), framing_err));
+                        return Some((
+                            method,
+                            path,
+                            query,
+                            auth_header,
+                            String::new(),
+                            framing_err,
+                        ));
                     }
                     while method == "POST" && buf.len() < header_end + content_len {
                         let n = stream.read(&mut tmp).await.ok()?;
-                        if n == 0 { break; }
+                        if n == 0 {
+                            break;
+                        }
                         buf.extend_from_slice(&tmp[..n]);
                         if buf.len() > header_end + MAX_REQ_BYTES {
-                            return Some((method, path, query, auth_header, String::new(), Some(("413 Payload Too Large", "payload_too_large"))));
+                            return Some((
+                                method,
+                                path,
+                                query,
+                                auth_header,
+                                String::new(),
+                                Some(("413 Payload Too Large", "payload_too_large")),
+                            ));
                         }
                     }
                     let body = if method == "POST" && buf.len() >= header_end {
-                        std::str::from_utf8(&buf[header_end..buf.len().min(header_end + content_len)])
-                            .unwrap_or("")
-                            .to_string()
+                        std::str::from_utf8(
+                            &buf[header_end..buf.len().min(header_end + content_len)],
+                        )
+                        .unwrap_or("")
+                        .to_string()
                     } else {
                         String::new()
                     };
@@ -1703,72 +2169,232 @@ pub async fn serve_agent_http(
             let lazy_arc: Arc<String>;
             let (status, ctype, body) = if let Some((st, code)) = framing_err {
                 owned_body = format!("{{\"error\":\"{code}\"}}");
-                (st, "application/json", ResponseBody::Slice(owned_body.as_bytes()))
+                (
+                    st,
+                    "application/json",
+                    ResponseBody::Slice(owned_body.as_bytes()),
+                )
             } else {
                 match (method.as_str(), path.as_str()) {
                     ("GET" | "HEAD", "/metrics") => match get_metrics_offthread(&c).await {
-                        Ok(rope) => ("200 OK", "text/plain; version=0.0.4; charset=utf-8", ResponseBody::Rope(rope)),
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
+                        Ok(rope) => (
+                            "200 OK",
+                            "text/plain; version=0.0.4; charset=utf-8",
+                            ResponseBody::Rope(rope),
+                        ),
+                        Err(code) => {
+                            owned_body = format!("{{\"error\":\"{code}\"}}");
+                            (
+                                "503 Service Unavailable",
+                                "application/json",
+                                ResponseBody::Slice(owned_body.as_bytes()),
+                            )
+                        }
                     },
-                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => match get_rope_offthread(&c, RopeEndpoint::Graph).await {
-                        Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => match get_rope_offthread(&c, RopeEndpoint::Geomap).await {
-                        Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/events") => match get_rendered_offthread(&c, ApiEndpoint::Events).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/x-ndjson", ResponseBody::Slice(lazy_arc.as_bytes())) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/flex") => match get_rendered_offthread(&c, ApiEndpoint::Flex).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/wg") => match get_rendered_offthread(&c, ApiEndpoint::Wg).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/plan") => match get_rendered_offthread(&c, ApiEndpoint::Plan).await {
-                        Ok(s) => { lazy_arc = s; ("200 OK", "application/json", ResponseBody::Slice(lazy_arc.as_bytes())) }
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("GET" | "HEAD", "/v1/l2") => match get_rope_offthread(&c, RopeEndpoint::L2).await {
-                        Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
-                        Err(code) => { owned_body = format!("{{\"error\":\"{code}\"}}"); ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                    },
-                    ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
-                        let (st, j) = run_dry_run_offthread(Arc::clone(&g), auth_header, req_body, now_mono_s).await;
-                        owned_body = j;
-                        (st, "application/json", ResponseBody::Slice(owned_body.as_bytes()))
-                    }
-                    ("POST", "/v1/policies/tune") if query.split('&').any(|kv| kv == "dry_run=1") => {
-                        owned_body = "{\"error\":\"invalid_query\",\"message\":\"dry_run=1 is only valid on POST /v1/policies\"}".to_string();
-                        ("400 Bad Request", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
-                    }
-                    ("POST", "/v1/policies/tune") => {
-                        match tx.try_reserve() {
-                            Ok(permit) => match g.commit(auth_header.as_deref(), &req_body, now_mono_s) {
-                                Ok((cmd, j)) => {
-                                    permit.send(cmd);
-                                    owned_body = j;
-                                    ("200 OK", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
-                                }
-                                Err(e) => { owned_body = e.to_json(); (e.status, "application/json", ResponseBody::Slice(owned_body.as_bytes())) }
-                            },
-                            Err(_) => {
-                                owned_body = "{\"error\":\"queue_full\",\"message\":\"agent tune queue full; token not consumed\"}".to_string();
-                                ("503 Service Unavailable", "application/json", ResponseBody::Slice(owned_body.as_bytes()))
+                    ("GET" | "HEAD", "/v1/graph") | ("GET" | "HEAD", "/v1/graph.json") => {
+                        match get_rope_offthread(&c, RopeEndpoint::Graph).await {
+                            Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
                             }
                         }
                     }
-                    ("GET" | "HEAD", "/healthz") => ("200 OK", "text/plain; charset=utf-8", ResponseBody::Slice(b"ok\n")),
-                    _ => ("404 Not Found", "text/plain; charset=utf-8", ResponseBody::Slice(b"not found\n")),
+                    ("GET" | "HEAD", "/v1/geomap") | ("GET" | "HEAD", "/v1/geomap.json") => {
+                        match get_rope_offthread(&c, RopeEndpoint::Geomap).await {
+                            Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/paths") | ("GET" | "HEAD", "/v1/policies") => {
+                        match get_rendered_offthread(&c, ApiEndpoint::Paths).await {
+                            Ok(s) => {
+                                lazy_arc = s;
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    ResponseBody::Slice(lazy_arc.as_bytes()),
+                                )
+                            }
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/events") => {
+                        match get_rendered_offthread(&c, ApiEndpoint::Events).await {
+                            Ok(s) => {
+                                lazy_arc = s;
+                                (
+                                    "200 OK",
+                                    "application/x-ndjson",
+                                    ResponseBody::Slice(lazy_arc.as_bytes()),
+                                )
+                            }
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/flex") => {
+                        match get_rendered_offthread(&c, ApiEndpoint::Flex).await {
+                            Ok(s) => {
+                                lazy_arc = s;
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    ResponseBody::Slice(lazy_arc.as_bytes()),
+                                )
+                            }
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/wg") => {
+                        match get_rendered_offthread(&c, ApiEndpoint::Wg).await {
+                            Ok(s) => {
+                                lazy_arc = s;
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    ResponseBody::Slice(lazy_arc.as_bytes()),
+                                )
+                            }
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/plan") => {
+                        match get_rendered_offthread(&c, ApiEndpoint::Plan).await {
+                            Ok(s) => {
+                                lazy_arc = s;
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    ResponseBody::Slice(lazy_arc.as_bytes()),
+                                )
+                            }
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("GET" | "HEAD", "/v1/l2") => {
+                        match get_rope_offthread(&c, RopeEndpoint::L2).await {
+                            Ok(rope) => ("200 OK", "application/json", ResponseBody::Rope(rope)),
+                            Err(code) => {
+                                owned_body = format!("{{\"error\":\"{code}\"}}");
+                                (
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        }
+                    }
+                    ("POST", "/v1/policies") if query.split('&').any(|kv| kv == "dry_run=1") => {
+                        let (st, j) = run_dry_run_offthread(
+                            Arc::clone(&g),
+                            auth_header,
+                            req_body,
+                            now_mono_s,
+                        )
+                        .await;
+                        owned_body = j;
+                        (
+                            st,
+                            "application/json",
+                            ResponseBody::Slice(owned_body.as_bytes()),
+                        )
+                    }
+                    ("POST", "/v1/policies/tune")
+                        if query.split('&').any(|kv| kv == "dry_run=1") =>
+                    {
+                        owned_body = "{\"error\":\"invalid_query\",\"message\":\"dry_run=1 is only valid on POST /v1/policies\"}".to_string();
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            ResponseBody::Slice(owned_body.as_bytes()),
+                        )
+                    }
+                    ("POST", "/v1/policies/tune") => match tx.try_reserve() {
+                        Ok(permit) => match g.commit(auth_header.as_deref(), &req_body, now_mono_s)
+                        {
+                            Ok((cmd, j)) => {
+                                permit.send(cmd);
+                                owned_body = j;
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                            Err(e) => {
+                                owned_body = e.to_json();
+                                (
+                                    e.status,
+                                    "application/json",
+                                    ResponseBody::Slice(owned_body.as_bytes()),
+                                )
+                            }
+                        },
+                        Err(_) => {
+                            owned_body = "{\"error\":\"queue_full\",\"message\":\"agent tune queue full; token not consumed\"}".to_string();
+                            (
+                                "503 Service Unavailable",
+                                "application/json",
+                                ResponseBody::Slice(owned_body.as_bytes()),
+                            )
+                        }
+                    },
+                    ("GET" | "HEAD", "/healthz") => (
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        ResponseBody::Slice(b"ok\n"),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        ResponseBody::Slice(b"not found\n"),
+                    ),
                 }
             };
             let hdr = format!(
@@ -1876,7 +2502,8 @@ mod tests {
             in_sync: true,
             using_backup: false,
         }];
-        let v: serde_json::Value = serde_json::from_str(&build_geomap_json(&tel, &paths, &coords)).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&build_geomap_json(&tel, &paths, &coords)).unwrap();
         let nodes = v["nodes"].as_array().unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0]["id"], 1);
@@ -1945,7 +2572,11 @@ mod tests {
             gauge_inconsistent: false,
         }));
         snap.coords = Arc::new(BTreeMap::from([("01".to_string(), [43.46, -80.52])]));
-        snap.paths = vec![path("p1", vec![1, 4]), path("p2", vec![]), path("p3", vec![4])];
+        snap.paths = vec![
+            path("p1", vec![1, 4]),
+            path("p2", vec![]),
+            path("p3", vec![4]),
+        ];
         snap
     }
 
@@ -1958,7 +2589,10 @@ mod tests {
         let rope = render_rope(&golden_snapshot(), RopeEndpoint::Geomap);
         assert_eq!(rope.len, GEOMAP_GOLDEN.len());
         assert_eq!(rope.to_string_concat(), GEOMAP_GOLDEN);
-        assert_eq!(cache.get_rope(RopeEndpoint::Geomap).to_string_concat(), GEOMAP_GOLDEN);
+        assert_eq!(
+            cache.get_rope(RopeEndpoint::Geomap).to_string_concat(),
+            GEOMAP_GOLDEN
+        );
     }
 
     fn assert_full_chunks(rope: &RenderedBody, expected: &str) {
@@ -2011,7 +2645,10 @@ mod tests {
         let mut snap = golden_snapshot();
         let template = snap.paths[0].clone();
         snap.paths = (0..600)
-            .map(|i| PolicyPathSnapshot { name: format!("p{i}"), ..template.clone() })
+            .map(|i| PolicyPathSnapshot {
+                name: format!("p{i}"),
+                ..template.clone()
+            })
             .collect();
         let mut flat = Vec::new();
         write_geomap_json(&snap.telemetry, &snap.paths, &snap.coords, &mut flat).unwrap();
@@ -2152,7 +2789,8 @@ mod tests {
         let mut c = ControlPlaneCounters::default();
         c.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, 72);
         c.record_tx(ControlFrameKind::Probe, ControlTxPath::Origin, 72);
-        let fake_lsa = [((veer_common::PROTOCOL_VERSION << 4) | (veer_common::MsgType::EdgeLsa as u8))];
+        let fake_lsa =
+            [((veer_common::PROTOCOL_VERSION << 4) | (veer_common::MsgType::EdgeLsa as u8))];
         c.record_tx_wire(&fake_lsa, ControlTxPath::Origin, 220);
         c.record_tx_wire(&fake_lsa, ControlTxPath::Relay, 220);
         c.record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
@@ -2169,23 +2807,49 @@ mod tests {
         assert!(prom.contains("te_control_tx_packets_total{kind=\"probe\",path=\"origin\"} 2"));
         assert!(prom.contains("te_control_tx_bytes_total{kind=\"edge_lsa\",path=\"origin\"} 220"));
         assert!(prom.contains("te_control_tx_bytes_total{kind=\"edge_lsa\",path=\"relay\"} 220"));
-        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"accepted\"} 1"));
-        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"duplicate\"} 1"));
-        assert!(prom.contains("te_control_rx_frames_total{kind=\"edge_transport\",result=\"rejected\"} 1"));
+        assert!(
+            prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"accepted\"} 1")
+        );
+        assert!(
+            prom.contains("te_control_rx_frames_total{kind=\"edge_lsa\",result=\"duplicate\"} 1")
+        );
+        assert!(prom
+            .contains("te_control_rx_frames_total{kind=\"edge_transport\",result=\"rejected\"} 1"));
 
-        let tx_bytes_series = prom.lines().filter(|l| l.starts_with("te_control_tx_bytes_total{")).count();
-        let tx_pkts_series = prom.lines().filter(|l| l.starts_with("te_control_tx_packets_total{")).count();
-        let rx_series = prom.lines().filter(|l| l.starts_with("te_control_rx_frames_total{")).count();
+        let tx_bytes_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_control_tx_bytes_total{"))
+            .count();
+        let tx_pkts_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_control_tx_packets_total{"))
+            .count();
+        let rx_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_control_rx_frames_total{"))
+            .count();
         assert_eq!(tx_bytes_series, 14);
         assert_eq!(tx_pkts_series, 14);
         assert_eq!(rx_series, 18);
-        let db_series = prom.lines().filter(|l| l.starts_with("te_flood_db_")).count();
-        let orig_series = prom.lines().filter(|l| l.starts_with("te_lsa_originat")).count();
-        let relay_series = prom.lines().filter(|l| l.starts_with("te_flood_relay_frames_total{")).count();
+        let db_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_flood_db_"))
+            .count();
+        let orig_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_lsa_originat"))
+            .count();
+        let relay_series = prom
+            .lines()
+            .filter(|l| l.starts_with("te_flood_relay_frames_total{"))
+            .count();
         assert_eq!(db_series, 42);
         assert_eq!(orig_series, 21);
         assert_eq!(relay_series, 30);
-        assert_eq!(tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series, 139);
+        assert_eq!(
+            tx_bytes_series + tx_pkts_series + rx_series + db_series + orig_series + relay_series,
+            139
+        );
     }
 
     #[test]
@@ -2274,14 +2938,32 @@ mod tests {
         // 5 peers, 1 multi-transport peer (2 transports) -> total_transports=6, multi_adj_transports=2.
         for p in 2..=(n as u16) {
             let pid = NodeId::new(p).unwrap();
-            snap.telemetry.counters.adj_configured_mtu.insert((pid, format!("wg-{p}-4")), 1420);
-            snap.telemetry.counters.adj_effective_mtu.insert((pid, format!("wg-{p}-4")), 1420);
-            snap.telemetry.counters.adj_mtu_verified.insert((pid, format!("wg-{p}-4")), true);
+            snap.telemetry
+                .counters
+                .adj_configured_mtu
+                .insert((pid, format!("wg-{p}-4")), 1420);
+            snap.telemetry
+                .counters
+                .adj_effective_mtu
+                .insert((pid, format!("wg-{p}-4")), 1420);
+            snap.telemetry
+                .counters
+                .adj_mtu_verified
+                .insert((pid, format!("wg-{p}-4")), true);
         }
         let n2 = NodeId::new(2).unwrap();
-        snap.telemetry.counters.adj_configured_mtu.insert((n2, "wg-2-6".to_string()), 1400);
-        snap.telemetry.counters.adj_effective_mtu.insert((n2, "wg-2-6".to_string()), 1400);
-        snap.telemetry.counters.adj_mtu_verified.insert((n2, "wg-2-6".to_string()), true);
+        snap.telemetry
+            .counters
+            .adj_configured_mtu
+            .insert((n2, "wg-2-6".to_string()), 1400);
+        snap.telemetry
+            .counters
+            .adj_effective_mtu
+            .insert((n2, "wg-2-6".to_string()), 1400);
+        snap.telemetry
+            .counters
+            .adj_mtu_verified
+            .insert((n2, "wg-2-6".to_string()), true);
         for (tid, iface) in [(1u8, "wg-2-4"), (2u8, "wg-2-6")] {
             snap.telemetry.transports.push(TransportMetricSnapshot {
                 peer_id: 2,
@@ -2353,7 +3035,10 @@ mod tests {
         for local_only in [false, true] {
             snap.extra.prometheus_local_edges_only = local_only;
             let prom = render_metrics_only(&snap);
-            let actual = prom.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
+            let actual = prom
+                .lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .count();
             let est = veer_common::scale::estimate_prometheus_series_with_cycles(
                 n, d, 6, 2, 1, 1, 1, 2, local_only,
             );
@@ -2367,7 +3052,10 @@ mod tests {
     #[test]
     fn offthread_cache_hit_miss_and_stale_generation_rejection() {
         let mut cache = LazyApiCache::default();
-        let s1 = ApiSnapshot { events_gen: 7, ..Default::default() };
+        let s1 = ApiSnapshot {
+            events_gen: 7,
+            ..Default::default()
+        };
         cache.publish(s1);
 
         // First lookup misses and returns generation 1 + cloned Arc<ApiSnapshot>.
@@ -2381,10 +3069,16 @@ mod tests {
         });
         cache.store_rendered_metrics(gen1, r1);
         assert_eq!(cache.render_count, 1);
-        assert_eq!(cache.try_get_cached_metrics().unwrap().to_string_concat(), "m_v1");
+        assert_eq!(
+            cache.try_get_cached_metrics().unwrap().to_string_concat(),
+            "m_v1"
+        );
 
         // Publish generation 2; old gen1 payload must be rejected by store_rendered_metrics.
-        let s2 = ApiSnapshot { events_gen: 7, ..Default::default() };
+        let s2 = ApiSnapshot {
+            events_gen: 7,
+            ..Default::default()
+        };
         cache.publish(s2);
         let (gen2, _snap2) = cache.take_stale_metrics_for_render().unwrap_err();
         assert_eq!(gen2, 2);
@@ -2399,10 +3093,15 @@ mod tests {
         // Events endpoint tracks events_gen independently from generation:
         // publishing a new generation with identical events_gen keeps cached events warm,
         // while advancing events_gen evicts the stale events string immediately.
-        let (eg, _, _) = cache.take_stale_for_render(ApiEndpoint::Events).unwrap_err();
+        let (eg, _, _) = cache
+            .take_stale_for_render(ApiEndpoint::Events)
+            .unwrap_err();
         assert_eq!(eg, 7);
         cache.store_rendered(ApiEndpoint::Events, eg, Arc::new("ev_7".to_string()));
-        assert_eq!(cache.try_get_cached(ApiEndpoint::Events).unwrap().as_str(), "ev_7");
+        assert_eq!(
+            cache.try_get_cached(ApiEndpoint::Events).unwrap().as_str(),
+            "ev_7"
+        );
         cache.store_rendered_rope(
             RopeEndpoint::Graph,
             gen2,
@@ -2412,10 +3111,16 @@ mod tests {
             }),
         );
         assert!(cache.try_get_cached_rope(RopeEndpoint::Graph).is_some());
-        cache.publish(ApiSnapshot { events_gen: 7, ..Default::default() });
+        cache.publish(ApiSnapshot {
+            events_gen: 7,
+            ..Default::default()
+        });
         assert!(cache.try_get_cached_rope(RopeEndpoint::Graph).is_none());
         assert!(cache.try_get_cached(ApiEndpoint::Events).is_some());
-        cache.publish(ApiSnapshot { events_gen: 8, ..Default::default() });
+        cache.publish(ApiSnapshot {
+            events_gen: 8,
+            ..Default::default()
+        });
         assert!(cache.try_get_cached(ApiEndpoint::Events).is_none());
     }
 
@@ -2474,7 +3179,11 @@ mod tests {
             gauge_inconsistent: false,
         }));
         let rope = render_rope(&snap, RopeEndpoint::Graph);
-        assert!(rope.chunks.len() >= 3, "expected >= 3 chunks, got {}", rope.chunks.len());
+        assert!(
+            rope.chunks.len() >= 3,
+            "expected >= 3 chunks, got {}",
+            rope.chunks.len()
+        );
         let flat = render_graph_json(&snap.telemetry);
         let mut v_rope: serde_json::Value = serde_json::from_str(&rope.to_string_concat()).unwrap();
         let mut v_flat: serde_json::Value = serde_json::from_str(&flat).unwrap();
@@ -2547,11 +3256,23 @@ mod tests {
         let prod_flat = render_metrics_with_capacity(&snap, 4096);
         assert!(prod_rope.len > 0 && !prod_flat.is_empty());
         assert_eq!(rope.len, flat.len());
-        assert!(rope.chunks.len() >= 3, "expected >= 3 64 KiB chunks, got {}", rope.chunks.len());
+        assert!(
+            rope.chunks.len() >= 3,
+            "expected >= 3 64 KiB chunks, got {}",
+            rope.chunks.len()
+        );
         for (i, ch) in rope.chunks.iter().enumerate() {
-            assert!(ch.len() <= METRICS_CHUNK_SIZE, "chunk {i} exceeded 64 KiB: {}", ch.len());
+            assert!(
+                ch.len() <= METRICS_CHUNK_SIZE,
+                "chunk {i} exceeded 64 KiB: {}",
+                ch.len()
+            );
             if i + 1 < rope.chunks.len() {
-                assert_eq!(ch.len(), METRICS_CHUNK_SIZE, "non-final chunk {i} must be full 64 KiB");
+                assert_eq!(
+                    ch.len(),
+                    METRICS_CHUNK_SIZE,
+                    "non-final chunk {i} must be full 64 KiB"
+                );
             }
         }
         assert_eq!(rope.to_string_concat(), flat);
@@ -2596,7 +3317,9 @@ mod tests {
         let valid_body = r#"{"policy":"to-n2-c10","confirm_ticks":4,"reason":"test offthread"}"#;
         let invalid_body = r#"{"policy":"to-n2-c10","unknown_field":true,"reason":"bad"}"#;
 
-        let sync_ok = guard_sync.dry_run(auth.as_deref(), valid_body, 100).unwrap();
+        let sync_ok = guard_sync
+            .dry_run(auth.as_deref(), valid_body, 100)
+            .unwrap();
         let (st_ok, async_ok) = rt.block_on(run_dry_run_offthread(
             Arc::clone(&guard_async),
             auth.clone(),
@@ -2606,7 +3329,9 @@ mod tests {
         assert_eq!(st_ok, "200 OK");
         assert_eq!(async_ok, sync_ok);
 
-        let sync_err = guard_sync.dry_run(auth.as_deref(), invalid_body, 101).unwrap_err();
+        let sync_err = guard_sync
+            .dry_run(auth.as_deref(), invalid_body, 101)
+            .unwrap_err();
         let (st_err, async_err) = rt.block_on(run_dry_run_offthread(
             guard_async,
             auth,
@@ -2659,6 +3384,9 @@ mod tests {
         assert_eq!(parsed["services"][0]["segs"][0], "fd7e:7e00:7:f801::");
         // Per-PW detail must never appear in Prometheus /metrics.
         let metrics = cache.get_metrics();
-        assert!(!metrics.contains("eline-a"), "per-PW name leaked into /metrics");
+        assert!(
+            !metrics.contains("eline-a"),
+            "per-PW name leaked into /metrics"
+        );
     }
 }

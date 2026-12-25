@@ -223,8 +223,9 @@ fn is_safe_ident(s: &str, max_len: usize) -> bool {
 fn is_safe_toml_value(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']'))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'[' | b']')
+        })
 }
 
 /// The `usid_max_containers` that `render` writes; `None` leaves the daemon default. `legacy-v2`
@@ -239,7 +240,11 @@ fn declared_usid_max_containers(mesh: &MeshSpec, node: &MeshNodeSpec) -> Option<
         .or(mesh.usid_max_containers)
 }
 
-fn render_node_toml_fragment(mesh: &MeshSpec, node: &MeshNodeSpec, psk_placeholder: &str) -> String {
+fn render_node_toml_fragment(
+    mesh: &MeshSpec,
+    node: &MeshNodeSpec,
+    psk_placeholder: &str,
+) -> String {
     let mut s = format!(
         "execution_mode = \"observe\"\ndefault_backend = \"srv6-usid\"\nroute_proto = {}\nvrf_name = \"vrf-c10\"\nsr_dev = \"sr0\"\nusid_prefix = \"{}\"\nfull_prefix = \"{}\"\nservice_func = {}\n{}\n[probe]\nnode_id = {}\nnode_name = \"{}\"\nnetns = \"{}\"\nprobe_port = {}\nprobe_bind = \"0.0.0.0\"\nmetrics_bind = \"{}\"\npsk_hex = \"{}\"\nmax_nodes = {}\n\n[identity]\nmode = \"{}\"\nnode_key_path = \"/etc/veer/node.key\"\nregistry_path = \"/etc/veer/registry.toml\"\nmesh_admin_pk = \"{}\"\nwire_epoch = \"{}\"\n",
         mesh.route_proto,
@@ -315,7 +320,11 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
     // 1. Admin pubkey & netns
     let admin_pk = match parse_hex_32(&mesh.mesh_admin_pk) {
         Ok(pk) => {
-            push("admin_pk", "pass", "mesh_admin_pk is a valid 32 B Ed25519 hex key".into());
+            push(
+                "admin_pk",
+                "pass",
+                "mesh_admin_pk is a valid 32 B Ed25519 hex key".into(),
+            );
             Some(pk)
         }
         Err(e) => {
@@ -329,13 +338,19 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         push(
             "sid_space",
             "pass",
-            format!("service_func 0x{:04x} inside L3 decap partition 0xD000..=0xD0FF", mesh.service_func),
+            format!(
+                "service_func 0x{:04x} inside L3 decap partition 0xD000..=0xD0FF",
+                mesh.service_func
+            ),
         );
     } else {
         push(
             "sid_space",
             "fail",
-            format!("service_func 0x{:04x} outside L3 decap partition 0xD000..=0xD0FF", mesh.service_func),
+            format!(
+                "service_func 0x{:04x} outside L3 decap partition 0xD000..=0xD0FF",
+                mesh.service_func
+            ),
         );
     }
 
@@ -373,7 +388,10 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
             push(
                 "node_ident",
                 "fail",
-                format!("node {} has invalid node_name or metrics_bind characters", n.node_id),
+                format!(
+                    "node {} has invalid node_name or metrics_bind characters",
+                    n.node_id
+                ),
             );
             node_ok = false;
         }
@@ -382,22 +400,38 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
             node_ok = false;
         }
         if !seen_ids.insert(n.node_id) {
-            push("node_id_dup", "fail", format!("duplicate node_id {}", n.node_id));
+            push(
+                "node_id_dup",
+                "fail",
+                format!("duplicate node_id {}", n.node_id),
+            );
             node_ok = false;
         }
         if !seen_names.insert(n.node_name.as_str()) {
-            push("node_name_dup", "fail", format!("duplicate node_name '{}'", n.node_name));
+            push(
+                "node_name_dup",
+                "fail",
+                format!("duplicate node_name '{}'", n.node_name),
+            );
             node_ok = false;
         }
         match parse_hex_32(&n.ed25519_pk) {
             Ok(pk) => {
                 if !seen_pks.insert(pk) {
-                    push("key_dup", "fail", format!("duplicate ed25519_pk on node {}", n.node_id));
+                    push(
+                        "key_dup",
+                        "fail",
+                        format!("duplicate ed25519_pk on node {}", n.node_id),
+                    );
                     node_ok = false;
                 }
             }
             Err(e) => {
-                push("key_fmt", "fail", format!("node {} bad ed25519_pk: {e}", n.node_id));
+                push(
+                    "key_fmt",
+                    "fail",
+                    format!("node {} bad ed25519_pk: {e}", n.node_id),
+                );
                 node_ok = false;
             }
         }
@@ -415,14 +449,19 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         push(
             "mesh_size",
             "fail",
-            format!("mesh has {active} active nodes; veerd supports at most {DEFAULT_MAX_LSA_ORIGINS}"),
+            format!(
+                "mesh has {active} active nodes; veerd supports at most {DEFAULT_MAX_LSA_ORIGINS}"
+            ),
         );
     }
     if node_ok && !mesh.nodes.is_empty() {
         push(
             "nodes_and_keys",
             "pass",
-            format!("{} nodes have unique NodeIds and valid unique Ed25519 keys", mesh.nodes.len()),
+            format!(
+                "{} nodes have unique NodeIds and valid unique Ed25519 keys",
+                mesh.nodes.len()
+            ),
         );
     }
 
@@ -431,36 +470,66 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
     let mut links_ok = true;
     for l in &mesh.links {
         if !is_safe_ident(&l.iface_a, 15) || !is_safe_ident(&l.iface_b, 15) {
-            push("link_iface", "fail", format!("link {}<->{} has invalid iface name", l.a, l.b));
+            push(
+                "link_iface",
+                "fail",
+                format!("link {}<->{} has invalid iface name", l.a, l.b),
+            );
             links_ok = false;
         }
         if l.a == l.b || !seen_ids.contains(&l.a) || !seen_ids.contains(&l.b) {
-            push("link_endpoints", "fail", format!("invalid link endpoints {} <-> {}", l.a, l.b));
+            push(
+                "link_endpoints",
+                "fail",
+                format!("invalid link endpoints {} <-> {}", l.a, l.b),
+            );
             links_ok = false;
             continue;
         }
         let pair = (l.a.min(l.b), l.a.max(l.b));
         if !seen_pairs.insert(pair) {
-            push("link_dup", "fail", format!("duplicate link {} <-> {}", pair.0, pair.1));
+            push(
+                "link_dup",
+                "fail",
+                format!("duplicate link {} <-> {}", pair.0, pair.1),
+            );
             links_ok = false;
         }
         if !(1280..=9000).contains(&l.mtu) {
-            push("link_mtu", "fail", format!("link {}<->{} mtu {} out of 1280..=9000", l.a, l.b, l.mtu));
+            push(
+                "link_mtu",
+                "fail",
+                format!("link {}<->{} mtu {} out of 1280..=9000", l.a, l.b, l.mtu),
+            );
             links_ok = false;
         } else if l.mtu < 1320 {
             push(
                 "link_mtu_tight",
                 "warn",
-                format!("link {}<->{} mtu {} leaves inner payload < 1280 B under 40 B SRv6 encap", l.a, l.b, l.mtu),
+                format!(
+                    "link {}<->{} mtu {} leaves inner payload < 1280 B under 40 B SRv6 encap",
+                    l.a, l.b, l.mtu
+                ),
             );
         }
         if !(1..=4).contains(&l.transports) {
-            push("link_tx", "fail", format!("link {}<->{} transports {} out of 1..=4", l.a, l.b, l.transports));
+            push(
+                "link_tx",
+                "fail",
+                format!(
+                    "link {}<->{} transports {} out of 1..=4",
+                    l.a, l.b, l.transports
+                ),
+            );
             links_ok = false;
         }
     }
     if links_ok {
-        push("links_and_mtu", "pass", format!("{} symmetric links validated", mesh.links.len()));
+        push(
+            "links_and_mtu",
+            "pass",
+            format!("{} symmetric links validated", mesh.links.len()),
+        );
     }
 
     // 5. Per-node scale::assess using synthetic placeholder PSK
@@ -496,7 +565,11 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         }
     }
     if scale_fails == 0 && scale_warns == 0 && !mesh.nodes.is_empty() {
-        push("scale_assess", "pass", "all active nodes passed per-node scale::assess".into());
+        push(
+            "scale_assess",
+            "pass",
+            "all active nodes passed per-node scale::assess".into(),
+        );
     }
 
     // 6. Optional rendered `--configs <dir>`: verify signed `registry.toml` admin signature if present.
@@ -508,7 +581,11 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
                     Ok(()) => push(
                         "registry_sig",
                         "pass",
-                        format!("verified registry.toml generation={} ({} nodes)", reg.generation, reg.nodes.len()),
+                        format!(
+                            "verified registry.toml generation={} ({} nodes)",
+                            reg.generation,
+                            reg.nodes.len()
+                        ),
                     ),
                     Err(e) => push("registry_sig", "fail", e),
                 },
@@ -524,7 +601,13 @@ pub fn validate_mesh(mesh: &MeshSpec, configs_dir: Option<&Path>) -> MeshValidat
         }
     }
 
-    let exit_code = if fail > 0 { 1 } else if warn > 0 { 2 } else { 0 };
+    let exit_code = if fail > 0 {
+        1
+    } else if warn > 0 {
+        2
+    } else {
+        0
+    };
     MeshValidateReport {
         exit_code,
         pass,
@@ -591,7 +674,10 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
     }
 
     let link_set = |m: &MeshSpec| -> BTreeSet<(u16, u16)> {
-        m.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect()
+        m.links
+            .iter()
+            .map(|l| (l.a.min(l.b), l.a.max(l.b)))
+            .collect()
     };
     let old_links = link_set(old);
     let new_links = link_set(new);
@@ -637,7 +723,9 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
             warnings.push(warn);
             "c=1 -> c=2 (max_hops 5 -> 11; mesh-wide CAP16_MULTI_CONTAINER activates)".to_string()
         }
-        (true, false) => "c=2 -> c=1 (max_hops 11 -> 5; mesh-wide CAP16_MULTI_CONTAINER disarms)".to_string(),
+        (true, false) => {
+            "c=2 -> c=1 (max_hops 11 -> 5; mesh-wide CAP16_MULTI_CONTAINER disarms)".to_string()
+        }
         (true, true) => "steady c=2 (max_hops=11)".to_string(),
         (false, false) => "steady c=1 (max_hops=5)".to_string(),
     };
@@ -675,7 +763,9 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
             added_nodes, rotated_keys
         ));
     }
-    rollout_steps.push(format!("3. Verify wire epoch convergence: {predicted_epoch_transition}"));
+    rollout_steps.push(format!(
+        "3. Verify wire epoch convergence: {predicted_epoch_transition}"
+    ));
     if !revoked_nodes.is_empty() || !removed_nodes.is_empty() {
         rollout_steps.push(format!(
             "4. Drain and decommission revoked {:?} / removed {:?} nodes after verifying te_identity_verify_total",
@@ -720,7 +810,11 @@ pub fn plan_mesh_change(old: &MeshSpec, new: &MeshSpec) -> Result<MeshPlanReport
 
 /// Renders signed `registry.toml` (`generation + 1`) and per-node `veerd.toml` fragments ONLY
 /// inside `out_dir`. Refuses to emit any private key material (hard-checked against admin seed).
-pub fn render_mesh(mesh: &MeshSpec, admin_key_path: &Path, out_dir: &Path) -> Result<usize, String> {
+pub fn render_mesh(
+    mesh: &MeshSpec,
+    admin_key_path: &Path,
+    out_dir: &Path,
+) -> Result<usize, String> {
     let val = validate_mesh(mesh, None);
     if val.fail > 0 {
         return Err(format!(
@@ -757,7 +851,9 @@ pub fn render_mesh(mesh: &MeshSpec, admin_key_path: &Path, out_dir: &Path) -> Re
     reg.sign_with_admin_identity(&admin)?;
     let reg_toml = reg.to_toml_string()?;
     if !raw_admin_secret.is_empty() && reg_toml.to_ascii_lowercase().contains(&raw_admin_secret) {
-        return Err("internal guard: refusing to emit private key material in registry.toml".into());
+        return Err(
+            "internal guard: refusing to emit private key material in registry.toml".into(),
+        );
     }
     std::fs::write(out_dir.join("registry.toml"), &reg_toml)
         .map_err(|e| format!("write registry.toml: {e}"))?;
@@ -769,15 +865,22 @@ pub fn render_mesh(mesh: &MeshSpec, admin_key_path: &Path, out_dir: &Path) -> Re
             continue;
         }
         if !is_safe_ident(&n.node_name, 32) {
-            return Err(format!("node {} has unsafe node_name '{}'", n.node_id, n.node_name));
+            return Err(format!(
+                "node {} has unsafe node_name '{}'",
+                n.node_id, n.node_name
+            ));
         }
         let safe_name = n.node_name.clone();
         if !written_names.insert(safe_name.clone()) {
-            return Err(format!("duplicate rendered filename for node_name '{safe_name}'"));
+            return Err(format!(
+                "duplicate rendered filename for node_name '{safe_name}'"
+            ));
         }
         let body = render_node_toml_fragment(mesh, n, "<64_HEX_CHAR_PSK>");
         if !raw_admin_secret.is_empty() && body.to_ascii_lowercase().contains(&raw_admin_secret) {
-            return Err("internal guard: refusing to emit private key material in node config".into());
+            return Err(
+                "internal guard: refusing to emit private key material in node config".into(),
+            );
         }
         std::fs::write(out_dir.join(format!("{safe_name}.veerd.toml")), body)
             .map_err(|e| format!("write {safe_name}.veerd.toml: {e}"))?;
@@ -1065,7 +1168,9 @@ mod tests {
         .unwrap();
         assert_eq!(rc, 0);
         let signed = MeshRegistry::from_file(&reg_out).unwrap();
-        signed.verify_admin_sig(&parse_hex_32(&admin_pk).unwrap()).unwrap();
+        signed
+            .verify_admin_sig(&parse_hex_32(&admin_pk).unwrap())
+            .unwrap();
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&admin_path);
         let _ = std::fs::remove_file(&reg_in);
@@ -1089,7 +1194,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let admin_key = dir.join("admin.key");
         let (admin_pk, _) = generate_node_key(&admin_key).unwrap();
-        let admin_secret_hex = std::fs::read_to_string(&admin_key).unwrap().trim().to_string();
+        let admin_secret_hex = std::fs::read_to_string(&admin_key)
+            .unwrap()
+            .trim()
+            .to_string();
         let pk1 = encode_hex(&NodeIdentity::from_seed([0x11; 32]).unwrap().ed25519_pk());
         let pk2 = encode_hex(&NodeIdentity::from_seed([0x22; 32]).unwrap().ed25519_pk());
         let pk3 = encode_hex(&NodeIdentity::from_seed([0x33; 32]).unwrap().ed25519_pk());
@@ -1098,7 +1206,11 @@ mod tests {
         let mut old_mesh = mk_sample_mesh(&admin_pk, &pk1, &pk2);
         old_mesh.wire_epoch = WireEpochMode::V2;
         let v_ok = validate_mesh(&old_mesh, None);
-        assert_eq!(v_ok.exit_code, 0, "unexpected findings: {:?}", v_ok.findings);
+        assert_eq!(
+            v_ok.exit_code, 0,
+            "unexpected findings: {:?}",
+            v_ok.findings
+        );
 
         // 2) Duplicate key + bad sid_space FAIL (exit 1)
         let mut bad = old_mesh.clone();
@@ -1106,8 +1218,14 @@ mod tests {
         bad.nodes[1].ed25519_pk = pk1.clone();
         let v_bad = validate_mesh(&bad, None);
         assert_eq!(v_bad.exit_code, 1);
-        assert!(v_bad.findings.iter().any(|f| f.id == "sid_space" && f.severity == "fail"));
-        assert!(v_bad.findings.iter().any(|f| f.id == "key_dup" && f.severity == "fail"));
+        assert!(v_bad
+            .findings
+            .iter()
+            .any(|f| f.id == "sid_space" && f.severity == "fail"));
+        assert!(v_bad
+            .findings
+            .iter()
+            .any(|f| f.id == "key_dup" && f.severity == "fail"));
 
         // 3) Plan: error if generation did not increase (W5 #6), then succeed with bumped generation.
         let mut new_mesh = old_mesh.clone();
@@ -1182,14 +1300,27 @@ mod tests {
         assert_eq!(n_written, 4); // registry.toml + 3 node configs
         let reg = MeshRegistry::from_file(&out_dir.join("registry.toml")).unwrap();
         assert_eq!(reg.generation, 3);
-        reg.verify_admin_sig(&parse_hex_32(&admin_pk).unwrap()).unwrap();
+        reg.verify_admin_sig(&parse_hex_32(&admin_pk).unwrap())
+            .unwrap();
         let v_with_cfgs = validate_mesh(&new_mesh, Some(&out_dir));
-        assert_eq!(v_with_cfgs.exit_code, 0, "rendered validate findings: {:?}", v_with_cfgs.findings);
+        assert_eq!(
+            v_with_cfgs.exit_code, 0,
+            "rendered validate findings: {:?}",
+            v_with_cfgs.findings
+        );
         for entry in std::fs::read_dir(&out_dir).unwrap() {
             let p = entry.unwrap().path();
             let txt = std::fs::read_to_string(&p).unwrap();
-            assert!(!txt.contains(&admin_secret_hex), "admin seed leaked into {}", p.display());
-            assert!(!txt.contains("PRIVATE KEY"), "private key marker leaked into {}", p.display());
+            assert!(
+                !txt.contains(&admin_secret_hex),
+                "admin seed leaked into {}",
+                p.display()
+            );
+            assert!(
+                !txt.contains("PRIVATE KEY"),
+                "private key marker leaked into {}",
+                p.display()
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1250,14 +1381,23 @@ mod tests {
 
         let over = mk_chain_mesh(&admin_pk, 257, 0);
         let rep = validate_mesh(&over, None);
-        let fails: Vec<_> = rep.findings.iter().filter(|f| f.severity == "fail").collect();
+        let fails: Vec<_> = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == "fail")
+            .collect();
         assert_eq!(fails.len(), 1, "{fails:?}");
         assert_eq!(fails[0].id, "mesh_size");
         assert!(render_mesh(&over, &admin_key, &dir.join("over")).is_err());
 
         let at_cap = mk_chain_mesh(&admin_pk, 261, 5);
         let rep = validate_mesh(&at_cap, None);
-        assert_eq!(rep.fail, 0, "{:?}", rep.findings.iter().find(|f| f.severity == "fail"));
+        assert_eq!(
+            rep.fail,
+            0,
+            "{:?}",
+            rep.findings.iter().find(|f| f.severity == "fail")
+        );
         let out = dir.join("rendered");
         render_mesh(&at_cap, &admin_key, &out).unwrap();
         let cfg = std::fs::read_to_string(out.join("n1.veerd.toml")).unwrap();
@@ -1313,7 +1453,9 @@ mod tests {
             bad.nodes[1].usid_max_containers = per_node;
             let rep = validate_mesh(&bad, None);
             assert!(
-                rep.findings.iter().any(|f| f.id == "usid_max_containers" && f.severity == "fail"),
+                rep.findings
+                    .iter()
+                    .any(|f| f.id == "usid_max_containers" && f.severity == "fail"),
                 "{mesh_wide:?}/{per_node:?}: {:?}",
                 rep.findings
             );

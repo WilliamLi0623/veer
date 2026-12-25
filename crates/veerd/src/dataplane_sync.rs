@@ -136,7 +136,10 @@ pub(crate) fn populate_multi_transport_desired_spec(
     }
 }
 
-pub(crate) fn ensure_neighbor_locators(programmer: &mut NetnsRouteProgrammer, cfg: &AgentConfig) -> u64 {
+pub(crate) fn ensure_neighbor_locators(
+    programmer: &mut NetnsRouteProgrammer,
+    cfg: &AgentConfig,
+) -> u64 {
     if !cfg.manage_locator_routes {
         return 0;
     }
@@ -153,7 +156,10 @@ pub(crate) fn ensure_neighbor_locators(programmer: &mut NetnsRouteProgrammer, cf
                 }
                 Err(e) => {
                     errs += 1;
-                    eprintln!("WARN locator parse failed ({pfx}:{:x}::): {e}", adj.peer_id.get());
+                    eprintln!(
+                        "WARN locator parse failed ({pfx}:{:x}::): {e}",
+                        adj.peer_id.get()
+                    );
                 }
             }
         }
@@ -240,11 +246,20 @@ pub(crate) fn sync_probe_tables(
         }
         if let Some(ref pri) = p.primary_slot_path {
             match compile_policy_route(
-                backend, ctx, &p.rule, pt, p.route_key.dst, p.route_key.prefix_len, pri,
+                backend,
+                ctx,
+                &p.rule,
+                pt,
+                p.route_key.dst,
+                p.route_key.prefix_len,
+                pri,
             ) {
                 Ok(pd) => {
                     if let Err(e) = programmer.install_route(&pd) {
-                        eprintln!("WARN probe table {pt} install failed for '{}': {e}", p.rule.name);
+                        eprintln!(
+                            "WARN probe table {pt} install failed for '{}': {e}",
+                            p.rule.name
+                        );
                         pri_ok = false;
                     }
                 }
@@ -255,11 +270,20 @@ pub(crate) fn sync_probe_tables(
         }
         if let Some(ref bk) = p.backup {
             match compile_policy_route(
-                backend, ctx, &p.rule, bt, p.route_key.dst, p.route_key.prefix_len, bk,
+                backend,
+                ctx,
+                &p.rule,
+                bt,
+                p.route_key.dst,
+                p.route_key.prefix_len,
+                bk,
             ) {
                 Ok(bd) => {
                     if let Err(e) = programmer.install_route(&bd) {
-                        eprintln!("WARN probe table {bt} install failed for '{}': {e}", p.rule.name);
+                        eprintln!(
+                            "WARN probe table {bt} install failed for '{}': {e}",
+                            p.rule.name
+                        );
                         bk_ok = false;
                     }
                 }
@@ -308,7 +332,9 @@ pub(crate) fn sbfd_restart_hold(
         let wait = sbfd_never_armed_window_ns(pri_timeout_ns)
             .saturating_mul(2)
             .saturating_add(2_000_000_000);
-        let timed_out = st.first_bound_ns.is_some_and(|t| now_ns >= t.saturating_add(wait));
+        let timed_out = st
+            .first_bound_ns
+            .is_some_and(|t| now_ns >= t.saturating_add(wait));
         let armed = st.pri.rx_count >= SBFD_MIN_ARM_REPLIES && st.pri_hops == cand.hops;
         let dead_route = st.first_bound_ns.is_some() && st.bk_silent(now_ns, bk_timeout_ns);
         if now_ns >= end_ns || timed_out || armed || dead_route {
@@ -322,8 +348,13 @@ pub(crate) fn sbfd_restart_hold(
             return false;
         };
         let compiled = compile_policy_route(
-            backend.as_ref(), backend_ctx, &p.rule, p.route_key.table_id,
-            p.route_key.dst, p.route_key.prefix_len, path,
+            backend.as_ref(),
+            backend_ctx,
+            &p.rule,
+            p.route_key.table_id,
+            p.route_key.dst,
+            p.route_key.prefix_len,
+            path,
         );
         compiled.is_ok_and(|mut route| {
             route.route_mtu = mtu;
@@ -352,8 +383,13 @@ pub(crate) fn apply_failover_2pc(
     let kind = p.rule.backend.unwrap_or(cfg.default_backend);
     let backend = create_backend(kind);
     let Ok(desired) = compile_policy_route(
-        backend.as_ref(), backend_ctx, &p.rule, p.rule.table_id,
-        p.route_key.dst, p.route_key.prefix_len, bk,
+        backend.as_ref(),
+        backend_ctx,
+        &p.rule,
+        p.rule.table_id,
+        p.route_key.dst,
+        p.route_key.prefix_len,
+        bk,
     ) else {
         *apply_errors += 1;
         p.in_sync = false;
@@ -387,7 +423,12 @@ pub(crate) fn apply_failover_2pc(
     if reason != "initial" {
         p.runtime_switches += 1;
     }
-    eprintln!("POLICY '{}' ({}) [{reason}]: {}", p.rule.name, kind.as_str(), p.last_summary);
+    eprintln!(
+        "POLICY '{}' ({}) [{reason}]: {}",
+        p.rule.name,
+        kind.as_str(),
+        p.last_summary
+    );
     let ev = TeEvent {
         ts_unix_ms: now_unix_ms(),
         node: cfg.probe.node_name.clone(),
@@ -436,8 +477,18 @@ pub(crate) fn apply_failovers_batch_2pc(
     if plans.len() == 1 {
         let (pidx, cur, bk) = plans.into_iter().next().unwrap();
         if apply_failover_2pc(
-            programmer, backend_ctx, cfg, &mut policies[pidx], &cur, &bk,
-            reason, mono_s, events, shipper, verify_errors, apply_errors,
+            programmer,
+            backend_ctx,
+            cfg,
+            &mut policies[pidx],
+            &cur,
+            &bk,
+            reason,
+            mono_s,
+            events,
+            shipper,
+            verify_errors,
+            apply_errors,
         ) {
             *events_gen = events_gen.wrapping_add(1);
             return vec![pidx];
@@ -453,8 +504,13 @@ pub(crate) fn apply_failovers_batch_2pc(
         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
         let backend = create_backend(kind);
         match compile_policy_route(
-            backend.as_ref(), backend_ctx, &p.rule, p.rule.table_id,
-            p.route_key.dst, p.route_key.prefix_len, &bk,
+            backend.as_ref(),
+            backend_ctx,
+            &p.rule,
+            p.rule.table_id,
+            p.route_key.dst,
+            p.route_key.prefix_len,
+            &bk,
         ) {
             Ok(d) => {
                 let summary = backend.human_summary(&d);
@@ -525,7 +581,12 @@ pub(crate) fn apply_failovers_batch_2pc(
                 evidence_wait_ms: None,
                 install_ms: None,
             };
-            deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), new_summary.clone(), ev));
+            deferred_logs.push((
+                p.rule.name.clone(),
+                kind.as_str().to_string(),
+                new_summary.clone(),
+                ev,
+            ));
             committed.push(*pidx);
         } else {
             *verify_errors += 1;
@@ -642,7 +703,9 @@ impl BootDataplaneSnapshot {
     }
 }
 
-pub(crate) fn build_flex_desired_rules(cfg: &AgentConfig) -> BTreeMap<u8, (u32, u32, Ipv6Addr, u8)> {
+pub(crate) fn build_flex_desired_rules(
+    cfg: &AgentConfig,
+) -> BTreeMap<u8, (u32, u32, Ipv6Addr, u8)> {
     let mut map = BTreeMap::new();
     for fa in &cfg.flex_algos {
         if let Ok((blk, plen)) = format_v6_block_32(&fa.ula_prefix) {
@@ -665,7 +728,9 @@ pub(crate) fn compute_orphan_plan(
     }
     for (key, obs) in &snap.v6_main_routes {
         if !desired.v6_main_routes.contains(key)
-            && !desired.v6_local_sids.contains(&(desired.route_proto, key.clone()))
+            && !desired
+                .v6_local_sids
+                .contains(&(desired.route_proto, key.clone()))
         {
             plan.v6_routes
                 .push((desired.route_proto, key.clone(), obs.scope, obs.metric));
@@ -677,7 +742,8 @@ pub(crate) fn compute_orphan_plan(
             if key.table_id != *expected_tid
                 && !desired.v6_local_sids.contains(&(*proto, key.clone()))
             {
-                plan.v6_routes.push((*proto, key.clone(), obs.scope, obs.metric));
+                plan.v6_routes
+                    .push((*proto, key.clone(), obs.scope, obs.metric));
             }
         }
     }
@@ -743,7 +809,10 @@ pub(crate) fn reconcile_startup_orphans(
         }
     }
     for (proto, key, scope, metric) in &plan.v6_routes {
-        eprintln!("RECONCILE: deleting orphan proto {proto} v6 route {:?}", key);
+        eprintln!(
+            "RECONCILE: deleting orphan proto {proto} v6 route {:?}",
+            key
+        );
         if let Err(e) = programmer.delete_v6_route_with_metric(key, *proto, *scope, *metric) {
             eprintln!("WARN reconcile v6 route {:?} failed: {e}", key);
         }
@@ -820,13 +889,31 @@ mod tests {
         snap.v4_routes.insert(keep_v4.clone(), mk_v4(&keep_v4));
         snap.v4_routes.insert(orphan_v4.clone(), mk_v4(&orphan_v4));
 
-        let keep_v6_k = RouteKeyV6 { table_id: 254, dst: usid, prefix_len: 32 };
-        let orphan_v6_k = RouteKeyV6 { table_id: 254, dst: orphan_v6, prefix_len: 32 };
-        snap.v6_main_routes.insert(keep_v6_k.clone(), mk_v6(&keep_v6_k, 199));
-        snap.v6_main_routes.insert(orphan_v6_k.clone(), mk_v6(&orphan_v6_k, 199));
+        let keep_v6_k = RouteKeyV6 {
+            table_id: 254,
+            dst: usid,
+            prefix_len: 32,
+        };
+        let orphan_v6_k = RouteKeyV6 {
+            table_id: 254,
+            dst: orphan_v6,
+            prefix_len: 32,
+        };
+        snap.v6_main_routes
+            .insert(keep_v6_k.clone(), mk_v6(&keep_v6_k, 199));
+        snap.v6_main_routes
+            .insert(orphan_v6_k.clone(), mk_v6(&orphan_v6_k, 199));
 
-        let flex_in_tbl = RouteKeyV6 { table_id: 1601, dst: flex, prefix_len: 32 };
-        let flex_wrong_tbl = RouteKeyV6 { table_id: 1699, dst: flex, prefix_len: 32 };
+        let flex_in_tbl = RouteKeyV6 {
+            table_id: 1601,
+            dst: flex,
+            prefix_len: 32,
+        };
+        let flex_wrong_tbl = RouteKeyV6 {
+            table_id: 1699,
+            dst: flex,
+            prefix_len: 32,
+        };
         let mut fm = BTreeMap::new();
         fm.insert(flex_in_tbl.clone(), mk_v6(&flex_in_tbl, 201));
         fm.insert(flex_wrong_tbl.clone(), mk_v6(&flex_wrong_tbl, 201));
@@ -906,7 +993,11 @@ mod tests {
         };
         desired.v4_routes.insert(keep_v4);
         desired.v6_main_routes.insert(keep_v6_k);
-        desired.v6_main_routes.insert(RouteKeyV6 { table_id: 254, dst: full, prefix_len: 32 });
+        desired.v6_main_routes.insert(RouteKeyV6 {
+            table_id: 254,
+            dst: full,
+            prefix_len: 32,
+        });
         desired.v4_rules.insert((800, 10, 1010));
         desired.v6_main_rules.insert((100, 254, usid, 32));
         desired.v6_main_rules.insert((101, 254, full, 32));
@@ -940,8 +1031,16 @@ mod tests {
     fn orphan_reaper_skips_registered_v6_local_sids() {
         let dx2_keep: Ipv6Addr = "fd7e:7e00:1:f801::".parse().unwrap();
         let dx2_stale: Ipv6Addr = "fd7e:7e00:1:f802::".parse().unwrap();
-        let k_keep = RouteKeyV6 { table_id: 254, dst: dx2_keep, prefix_len: 64 };
-        let k_stale = RouteKeyV6 { table_id: 254, dst: dx2_stale, prefix_len: 64 };
+        let k_keep = RouteKeyV6 {
+            table_id: 254,
+            dst: dx2_keep,
+            prefix_len: 64,
+        };
+        let k_stale = RouteKeyV6 {
+            table_id: 254,
+            dst: dx2_stale,
+            prefix_len: 64,
+        };
         let mk = |k: &RouteKeyV6| ObservedV6Route {
             key: k.clone(),
             proto: 199,

@@ -134,7 +134,11 @@ impl TopologyGraph {
             if e.residual_mbps < min_res {
                 min_res = e.residual_mbps;
             }
-            let edge_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+            let edge_mtu = if e.mtu_verified {
+                e.effective_mtu
+            } else {
+                1280
+            };
             if edge_mtu < min_mtu {
                 min_mtu = edge_mtu;
             }
@@ -201,7 +205,11 @@ impl TopologyGraph {
                 residual_mbps: e.residual_mbps,
                 src: u as u32,
                 dst: v as u32,
-                mtu: if e.mtu_verified { e.effective_mtu } else { 1280 },
+                mtu: if e.mtu_verified {
+                    e.effective_mtu
+                } else {
+                    1280
+                },
             };
         }
         DenseGraph {
@@ -281,9 +289,7 @@ impl MtuTiers {
         let pos = self
             .thresholds
             .partition_point(|&t| t < required_underlay_mtu);
-        self.thresholds
-            .get(pos)
-            .map(|&t| ((pos + 1) as u8, t))
+        self.thresholds.get(pos).map(|&t| ((pos + 1) as u8, t))
     }
 }
 
@@ -367,7 +373,9 @@ mod tests {
         assert_eq!(tiers.thresholds(), &[1280, 1380, 1420, 1500, 8976]);
 
         // For every threshold T (<= 8 distinct MTUs), pruning by tier threshold matches raw T identically.
-        for t in [0u16, 1280, 1300, 1380, 1400, 1420, 1460, 1500, 1501, 8976, 9000] {
+        for t in [
+            0u16, 1280, 1300, 1380, 1400, 1420, 1460, 1500, 1501, 8976, 9000,
+        ] {
             let raw_allowed: Vec<usize> = dg
                 .edges
                 .iter()
@@ -411,7 +419,9 @@ mod tests {
         let tiers_many = MtuTiers::from_dense(&dg_many);
         assert_eq!(tiers_many.thresholds().len(), MtuTiers::MAX_TIERS);
         for t in (1280u16..=2680).step_by(37) {
-            let (tid, eff) = tiers_many.tier_for_threshold(t).expect("<= max must resolve");
+            let (tid, eff) = tiers_many
+                .tier_for_threshold(t)
+                .expect("<= max must resolve");
             if t <= tiers_many.thresholds()[0] {
                 assert_eq!((tid, eff), (0, 0));
             } else {

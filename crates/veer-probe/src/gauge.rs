@@ -124,7 +124,9 @@ impl PairClockState {
     }
 
     fn new(now_ns: i64, seed_rtt_ns: i128, inst_j: f64, raw_f_ns: i64, raw_r_ns: i64) -> Self {
-        let hour = now_ns.div_euclid(HOUR_NS).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let hour = now_ns
+            .div_euclid(HOUR_NS)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let slot = hour.rem_euclid(RTT_WINDOW_HOURS as i32) as usize;
         let mut rtt_ring_us = [0u32; RTT_WINDOW_HOURS];
         rtt_ring_us[slot] = Self::ns_to_us_sat(seed_rtt_ns);
@@ -180,7 +182,9 @@ impl PairClockState {
     }
 
     fn update_rtt(&mut self, now_ns: i64, rtt_ns: i128) -> i128 {
-        let hour = now_ns.div_euclid(HOUR_NS).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let hour = now_ns
+            .div_euclid(HOUR_NS)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let rtt_us = Self::ns_to_us_sat(rtt_ns);
         let gap = hour as i64 - self.last_hour as i64;
         if gap >= RTT_WINDOW_HOURS as i64 || gap < 0 {
@@ -271,7 +275,8 @@ impl NodeClockModel {
                     cov += dx * dy;
                 }
                 if var > 1e-6 {
-                    self.drift_ns_per_s = (cov / var).clamp(-MAX_DRIFT_NS_PER_S, MAX_DRIFT_NS_PER_S);
+                    self.drift_ns_per_s =
+                        (cov / var).clamp(-MAX_DRIFT_NS_PER_S, MAX_DRIFT_NS_PER_S);
                 }
             }
         }
@@ -349,7 +354,11 @@ pub fn solve_gauge_warm_at(
         if let Some(rev) = observations.get(&rev_key) {
             if !rev.link_down {
                 bidir_obs.insert(k, obs);
-                let pair = if k.src < k.dst { (k.src, k.dst) } else { (k.dst, k.src) };
+                let pair = if k.src < k.dst {
+                    (k.src, k.dst)
+                } else {
+                    (k.dst, k.src)
+                };
                 live_pairs.insert(pair);
             }
         }
@@ -464,7 +473,8 @@ pub fn solve_gauge_warm_at(
         });
         let rtt_floor_ns = pst.update_rtt(now_ns, rtt_ns);
         let (div_f_ns, div_r_ns) = pst.update_divergence(f.raw_offset_ns, r.raw_offset_ns);
-        pst.smooth_jitter_ms = (pst.smooth_jitter_ms as f64 * (59.0 / 60.0) + inst_j * (1.0 / 60.0)) as f32;
+        pst.smooth_jitter_ms =
+            (pst.smooth_jitter_ms as f64 * (59.0 / 60.0) + inst_j * (1.0 / 60.0)) as f32;
         let rtt_excess_ns = rtt_ns - rtt_floor_ns;
         let pair_cold_quiet = is_brand_new_graph || is_new_pair;
         let is_quiet = pair_cold_quiet
@@ -552,7 +562,11 @@ pub fn solve_gauge_warm_at(
                         .get(&nid)
                         .map(|m| m.drift_ns_per_s * dt_s)
                         .unwrap_or(0.0);
-                    let val = if i == 0 { 0.0 } else { (pp - anchor_prev) + drift };
+                    let val = if i == 0 {
+                        0.0
+                    } else {
+                        (pp - anchor_prev) + drift
+                    };
                     coarse[i] = Some(val);
                     bq.push_back(i);
                 }
@@ -562,7 +576,8 @@ pub fn solve_gauge_warm_at(
         for &(ai, bi, a, b) in &warm.cached_pairs {
             let f = bidir_obs[&EdgeKey::new(a, b)];
             let r = bidir_obs[&EdgeKey::new(b, a)];
-            let diff_ab = ((f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2) as f64;
+            let diff_ab =
+                ((f.baseline_offset_ns as i128 - r.baseline_offset_ns as i128) / 2) as f64;
             tree_adj[ai].push((bi, diff_ab));
             tree_adj[bi].push((ai, -diff_ab));
         }
@@ -698,7 +713,8 @@ pub fn solve_gauge_warm_at(
             model.record_quiet(now_ns, pot_f[i]);
             node_age_s[i] = 0;
         } else {
-            node_age_s[i] = (now_ns.saturating_sub(model.last_quiet_ns).max(0) / 1_000_000_000) as u64;
+            node_age_s[i] =
+                (now_ns.saturating_sub(model.last_quiet_ns).max(0) / 1_000_000_000) as u64;
         }
     }
 
@@ -881,7 +897,8 @@ pub fn solve_gauge_warm_at(
         let baseline_delay_ms = (obs.baseline_offset_ns as i128 - gauge_ns) as f64 / 1_000_000.0;
         let p95_delay_ms = (obs.p95_offset_ns as i128 - gauge_ns) as f64 / 1_000_000.0;
         let rev = bidir_obs[&EdgeKey::new(k.dst, k.src)];
-        let rtt_ms = Some((obs.raw_offset_ns as i128 + rev.raw_offset_ns as i128) as f64 / 1_000_000.0);
+        let rtt_ms =
+            Some((obs.raw_offset_ns as i128 + rev.raw_offset_ns as i128) as f64 / 1_000_000.0);
         let indep_rtt_ms = indep_rtts_ns
             .get(&k)
             .or_else(|| indep_rtts_ns.get(&EdgeKey::new(k.dst, k.src)))
@@ -1352,10 +1369,7 @@ fn dfs_cycles_short(
 
 /// Detects a sudden local clock offset step on `target` by combining local incoming
 /// edge deltas (+delta) with peer-advertised outgoing edge deltas (-delta).
-pub fn detect_clock_step_on_node(
-    target: NodeId,
-    tick_deltas_ns: &BTreeMap<EdgeKey, i64>,
-) -> bool {
+pub fn detect_clock_step_on_node(target: NodeId, tick_deltas_ns: &BTreeMap<EdgeKey, i64>) -> bool {
     let ins: Vec<i64> = tick_deltas_ns
         .iter()
         .filter(|(k, _)| k.dst == target)
@@ -1414,9 +1428,12 @@ mod tests {
         let n4 = NodeId::new(4).unwrap();
         let mut obs = BTreeMap::new();
         for (u, v, d) in [
-            (n1, n2, 30.0), (n2, n1, 30.0),
-            (n2, n3, 50.0), (n3, n2, 50.0),
-            (n1, n3, 85.0), (n3, n1, 85.0),
+            (n1, n2, 30.0),
+            (n2, n1, 30.0),
+            (n2, n3, 50.0),
+            (n3, n2, 50.0),
+            (n1, n3, 85.0),
+            (n3, n1, 85.0),
         ] {
             obs.insert(EdgeKey::new(u, v), mk(d, d));
         }
@@ -1455,7 +1472,11 @@ mod tests {
             obs.insert(EdgeKey::new(v, u), mk(10.0, 10.0));
         }
         // Inject a negative cycle strictly at high node IDs 95->96->97->95 (would be missed by 64-cycle DFS!).
-        let (n95, n96, n97) = (NodeId::new(95).unwrap(), NodeId::new(96).unwrap(), NodeId::new(97).unwrap());
+        let (n95, n96, n97) = (
+            NodeId::new(95).unwrap(),
+            NodeId::new(96).unwrap(),
+            NodeId::new(97).unwrap(),
+        );
         obs.insert(EdgeKey::new(n95, n96), mk(-5.0, 10.0));
         obs.insert(EdgeKey::new(n96, n95), mk(15.0, 10.0));
         obs.insert(EdgeKey::new(n96, n97), mk(-5.0, 10.0));
@@ -1478,7 +1499,11 @@ mod tests {
             "BENCH gauge_100_node_neg_cycle: cold={cold_elapsed:?} (iters={cold_iters}) warm={warm_elapsed:?} (iters={})",
             warm.last_iterations
         );
-        assert!(warm.last_iterations <= 3, "expected warm-start <=3 iters, got {}", warm.last_iterations);
+        assert!(
+            warm.last_iterations <= 3,
+            "expected warm-start <=3 iters, got {}",
+            warm.last_iterations
+        );
         assert!(sol2.negative_cycle_raw_detected);
     }
 
@@ -1530,20 +1555,46 @@ mod tests {
         };
         // 30 minutes quiet history (step by 30 s) so drift model fits -20 ppm.
         for t in (0..=1800i64).step_by(30) {
-            let sol = solve_gauge_warm_at(&mk_pair(t, 0.0), &BTreeMap::new(), &mut warm, t * 1_000_000_000).unwrap();
+            let sol = solve_gauge_warm_at(
+                &mk_pair(t, 0.0),
+                &BTreeMap::new(),
+                &mut warm,
+                t * 1_000_000_000,
+            )
+            .unwrap();
             assert!(sol.edges[&EdgeKey::new(n1, n2)].attribution_valid);
         }
         // Step B->A by +80 ms and hold for 2 hours.
         let mut expired = false;
         for t in (1830..=9000i64).step_by(30) {
-            let sol = solve_gauge_warm_at(&mk_pair(t, 80.0), &BTreeMap::new(), &mut warm, t * 1_000_000_000).unwrap();
+            let sol = solve_gauge_warm_at(
+                &mk_pair(t, 80.0),
+                &BTreeMap::new(),
+                &mut warm,
+                t * 1_000_000_000,
+            )
+            .unwrap();
             let e_ab = &sol.edges[&EdgeKey::new(n1, n2)];
             let e_ba = &sol.edges[&EdgeKey::new(n2, n1)];
-            assert!((e_ab.delay_ms - 20.0).abs() < 0.5, "A->B drifted to {} at t={t}", e_ab.delay_ms);
-            assert!((e_ba.delay_ms - 100.0).abs() < 0.5, "B->A drifted to {} at t={t}", e_ba.delay_ms);
+            assert!(
+                (e_ab.delay_ms - 20.0).abs() < 0.5,
+                "A->B drifted to {} at t={t}",
+                e_ab.delay_ms
+            );
+            assert!(
+                (e_ba.delay_ms - 100.0).abs() < 0.5,
+                "B->A drifted to {} at t={t}",
+                e_ba.delay_ms
+            );
             if t > 1800 + 3630 {
-                assert!(!e_ab.attribution_valid, "expected expired attribution at t={t}");
-                assert!(!e_ba.attribution_valid, "expected expired attribution at t={t}");
+                assert!(
+                    !e_ab.attribution_valid,
+                    "expected expired attribution at t={t}"
+                );
+                assert!(
+                    !e_ba.attribution_valid,
+                    "expected expired attribution at t={t}"
+                );
                 expired = true;
             }
         }
@@ -1559,49 +1610,60 @@ mod tests {
                 // Connect ring + 3 deterministic chords per node so the graph is well-connected.
                 for step in [1u16, 7, 19, 37] {
                     let v = ((u - 1 + step) % n) + 1;
-                    let jitter_ab = 0.2 + (((u as u64 * 31 + v as u64 * 17 + phase * 13) % 25) as f64) * 0.05;
-                    let jitter_ba = 0.2 + (((v as u64 * 29 + u as u64 * 11 + phase * 7) % 25) as f64) * 0.05;
-                    let noise_ab_ns = (((u as u64 * 19 + v as u64 * 43 + phase * 37) % 200) as i64) * 2_000;
-                    let noise_ba_ns = (((v as u64 * 23 + u as u64 * 41 + phase * 19) % 200) as i64) * 2_000;
+                    let jitter_ab =
+                        0.2 + (((u as u64 * 31 + v as u64 * 17 + phase * 13) % 25) as f64) * 0.05;
+                    let jitter_ba =
+                        0.2 + (((v as u64 * 29 + u as u64 * 11 + phase * 7) % 25) as f64) * 0.05;
+                    let noise_ab_ns =
+                        (((u as u64 * 19 + v as u64 * 43 + phase * 37) % 200) as i64) * 2_000;
+                    let noise_ba_ns =
+                        (((v as u64 * 23 + u as u64 * 41 + phase * 19) % 200) as i64) * 2_000;
                     let pot_u = (u as i64 - 1) * 5_000_000;
                     let pot_v = (v as i64 - 1) * 5_000_000;
                     let ab_ns = 15_000_000 + (pot_v - pot_u) + noise_ab_ns;
                     let ba_ns = 15_000_000 + (pot_u - pot_v) + noise_ba_ns;
-                    obs.entry(EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()))
-                        .or_insert(DirectedObservation {
-                            raw_offset_ns: ab_ns,
-                            baseline_offset_ns: ab_ns,
-                            p95_offset_ns: ab_ns,
-                            jitter_ms: jitter_ab,
-                            loss_short: 0.0,
-                            loss_long: 0.0,
-                            capacity_mbps: 1000.0,
-                            residual_mbps: 900.0,
-                            effective_mtu: 1420,
-                            mtu_verified: true,
-                            link_down: false,
-                        });
-                    obs.entry(EdgeKey::new(NodeId::new(v).unwrap(), NodeId::new(u).unwrap()))
-                        .or_insert(DirectedObservation {
-                            raw_offset_ns: ba_ns,
-                            baseline_offset_ns: ba_ns,
-                            p95_offset_ns: ba_ns,
-                            jitter_ms: jitter_ba,
-                            loss_short: 0.0,
-                            loss_long: 0.0,
-                            capacity_mbps: 1000.0,
-                            residual_mbps: 900.0,
-                            effective_mtu: 1420,
-                            mtu_verified: true,
-                            link_down: false,
-                        });
+                    obs.entry(EdgeKey::new(
+                        NodeId::new(u).unwrap(),
+                        NodeId::new(v).unwrap(),
+                    ))
+                    .or_insert(DirectedObservation {
+                        raw_offset_ns: ab_ns,
+                        baseline_offset_ns: ab_ns,
+                        p95_offset_ns: ab_ns,
+                        jitter_ms: jitter_ab,
+                        loss_short: 0.0,
+                        loss_long: 0.0,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                    });
+                    obs.entry(EdgeKey::new(
+                        NodeId::new(v).unwrap(),
+                        NodeId::new(u).unwrap(),
+                    ))
+                    .or_insert(DirectedObservation {
+                        raw_offset_ns: ba_ns,
+                        baseline_offset_ns: ba_ns,
+                        p95_offset_ns: ba_ns,
+                        jitter_ms: jitter_ba,
+                        loss_short: 0.0,
+                        loss_long: 0.0,
+                        capacity_mbps: 1000.0,
+                        residual_mbps: 900.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                    });
                 }
             }
             obs
         };
         let mut warm = GaugeWarmState::default();
         let sol1 = solve_gauge_warm_at(&build_obs(1), &BTreeMap::new(), &mut warm, 0).unwrap();
-        let sol2 = solve_gauge_warm_at(&build_obs(2), &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
+        let sol2 =
+            solve_gauge_warm_at(&build_obs(2), &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
         // Degree-8 sparse 100-node mesh converges in ~68 iters (vs hitting the 400 cap with pinned anchor;
         // complete K_100 meshes converge in ~12 iters).
         assert!(
@@ -1637,16 +1699,29 @@ mod tests {
         let _ = solve_gauge_warm_at(&obs_2n(0.0), &BTreeMap::new(), &mut warm, 0).unwrap();
         // Sustain +80 ms on B->A past 1h validity horizon.
         for t in (60..=3720i64).step_by(60) {
-            let _ = solve_gauge_warm_at(&obs_2n(80.0), &BTreeMap::new(), &mut warm, t * 1_000_000_000).unwrap();
+            let _ = solve_gauge_warm_at(
+                &obs_2n(80.0),
+                &BTreeMap::new(),
+                &mut warm,
+                t * 1_000_000_000,
+            )
+            .unwrap();
         }
-        let before = solve_gauge_warm_at(&obs_2n(80.0), &BTreeMap::new(), &mut warm, 3780 * 1_000_000_000).unwrap();
+        let before = solve_gauge_warm_at(
+            &obs_2n(80.0),
+            &BTreeMap::new(),
+            &mut warm,
+            3780 * 1_000_000_000,
+        )
+        .unwrap();
         assert!(!before.edges[&EdgeKey::new(n1, n2)].attribution_valid);
 
         // Add unrelated leaf node 3 attached only to node 1; expired (1, 2) must stay expired!
         let mut obs_3n = obs_2n(80.0);
         obs_3n.insert(EdgeKey::new(n1, n3), mk(15.0, 15.0));
         obs_3n.insert(EdgeKey::new(n3, n1), mk(15.0, 15.0));
-        let after = solve_gauge_warm_at(&obs_3n, &BTreeMap::new(), &mut warm, 3840 * 1_000_000_000).unwrap();
+        let after = solve_gauge_warm_at(&obs_3n, &BTreeMap::new(), &mut warm, 3840 * 1_000_000_000)
+            .unwrap();
         assert!(!after.edges[&EdgeKey::new(n1, n2)].attribution_valid);
         assert!(after.edges[&EdgeKey::new(n1, n3)].attribution_valid);
     }
@@ -1662,7 +1737,11 @@ mod tests {
                 for j in (i + 1)..4usize {
                     let u = NodeId::new((i + 1) as u16).unwrap();
                     let v = NodeId::new((j + 1) as u16).unwrap();
-                    let extra = if i == 1 && j == 2 { (shift_ms * 1e6).round() as i64 } else { 0 };
+                    let extra = if i == 1 && j == 2 {
+                        (shift_ms * 1e6).round() as i64
+                    } else {
+                        0
+                    };
                     let ab = 15_000_000 + (pots[j] - pots[i]) + extra;
                     let ba = 15_000_000 + (pots[i] - pots[j]);
                     let mk_e = |x: i64| DirectedObservation {
@@ -1686,8 +1765,13 @@ mod tests {
         };
         let mut warm = GaugeWarmState::default();
         let _ = solve_gauge_warm_at(&mk_obs(0.0), &BTreeMap::new(), &mut warm, 0).unwrap();
-        let sol = solve_gauge_warm_at(&mk_obs(0.5), &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
-        assert!(warm.last_iterations <= 15, "delta-form PCG took {} iters at 115-day offset", warm.last_iterations);
+        let sol =
+            solve_gauge_warm_at(&mk_obs(0.5), &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
+        assert!(
+            warm.last_iterations <= 15,
+            "delta-form PCG took {} iters at 115-day offset",
+            warm.last_iterations
+        );
         let e23 = &sol.edges[&EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap())];
         assert!((e23.delay_ms - 15.5).abs() <= 0.5, "got {}", e23.delay_ms);
     }
@@ -1703,7 +1787,9 @@ mod tests {
         };
         for _ in 0..10_000 {
             let n = 3 + (next_u64() % 6) as usize;
-            let pots: Vec<i128> = (0..n).map(|_| ((next_u64() % 200_000) as i128 - 100_000) * 1000).collect();
+            let pots: Vec<i128> = (0..n)
+                .map(|_| ((next_u64() % 200_000) as i128 - 100_000) * 1000)
+                .collect();
             let mut edges = Vec::new();
             let mut min_rw = i128::MAX;
             for u in 0..n {
@@ -1720,7 +1806,10 @@ mod tests {
             }
             if min_rw >= 0 {
                 let (raw_neg, neg_1ms) = find_negative_cycle_bf(n, &edges);
-                assert!(!raw_neg && !neg_1ms, "precheck false negative on graph with min_rw={min_rw}");
+                assert!(
+                    !raw_neg && !neg_1ms,
+                    "precheck false negative on graph with min_rw={min_rw}"
+                );
             }
         }
     }
@@ -1748,12 +1837,22 @@ mod tests {
                 mtu_verified: true,
                 link_down: false,
             };
-            obs.insert(EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()), mk_e(ab));
-            obs.insert(EdgeKey::new(NodeId::new(v).unwrap(), NodeId::new(u).unwrap()), mk_e(ba));
+            obs.insert(
+                EdgeKey::new(NodeId::new(u).unwrap(), NodeId::new(v).unwrap()),
+                mk_e(ab),
+            );
+            obs.insert(
+                EdgeKey::new(NodeId::new(v).unwrap(), NodeId::new(u).unwrap()),
+                mk_e(ba),
+            );
         }
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, 0).unwrap();
-        assert!(warm.last_iterations <= 128, "PCG exceeded 128 iters: {}", warm.last_iterations);
+        assert!(
+            warm.last_iterations <= 128,
+            "PCG exceeded 128 iters: {}",
+            warm.last_iterations
+        );
         for u in 1..=n {
             let nid = NodeId::new(u).unwrap();
             let exp = (u as f64 - 1.0) * 2.0;
@@ -1766,9 +1865,19 @@ mod tests {
         let mut w4 = GaugeWarmState::default();
         let mk_4 = |cong_anchor: bool| {
             let mut m = BTreeMap::new();
-            let add_pair = |m: &mut BTreeMap<EdgeKey, DirectedObservation>, a: u16, b: u16, d_ab: f64, d_ba: f64| {
-                m.insert(EdgeKey::new(NodeId::new(a).unwrap(), NodeId::new(b).unwrap()), mk(d_ab, 10.0));
-                m.insert(EdgeKey::new(NodeId::new(b).unwrap(), NodeId::new(a).unwrap()), mk(d_ba, 10.0));
+            let add_pair = |m: &mut BTreeMap<EdgeKey, DirectedObservation>,
+                            a: u16,
+                            b: u16,
+                            d_ab: f64,
+                            d_ba: f64| {
+                m.insert(
+                    EdgeKey::new(NodeId::new(a).unwrap(), NodeId::new(b).unwrap()),
+                    mk(d_ab, 10.0),
+                );
+                m.insert(
+                    EdgeKey::new(NodeId::new(b).unwrap(), NodeId::new(a).unwrap()),
+                    mk(d_ba, 10.0),
+                );
             };
             let ae = if cong_anchor { 50.0 } else { 0.0 };
             add_pair(&mut m, 1, 2, 10.0 + ae, 10.0 + ae);
@@ -1780,12 +1889,20 @@ mod tests {
         let _ = solve_gauge_warm_at(&mk_4(false), &BTreeMap::new(), &mut w4, 0).unwrap();
         let mut sol_end = None;
         for t in (60..=3720i64).step_by(60) {
-            sol_end = solve_gauge_warm_at(&mk_4(true), &BTreeMap::new(), &mut w4, t * 1_000_000_000);
+            sol_end =
+                solve_gauge_warm_at(&mk_4(true), &BTreeMap::new(), &mut w4, t * 1_000_000_000);
         }
         let s = sol_end.unwrap();
         let e23 = &s.edges[&EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap())];
-        assert!((e23.delay_ms - 10.0).abs() <= 0.5, "non-anchor quiet component drifted: {}", e23.delay_ms);
-        assert!(!e23.attribution_valid, "disconnected quiet component must expire attribution after 1h");
+        assert!(
+            (e23.delay_ms - 10.0).abs() <= 0.5,
+            "non-anchor quiet component drifted: {}",
+            e23.delay_ms
+        );
+        assert!(
+            !e23.attribution_valid,
+            "disconnected quiet component must expire attribution after 1h"
+        );
     }
 
     #[test]
@@ -1835,7 +1952,8 @@ mod tests {
                     mk_obs(u, v, 20.0, 20.0),
                 );
             }
-            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000).unwrap();
+            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000)
+                .unwrap();
         }
 
         // Original anchor (node 1) exits; 1 quiet minute on {2, 3}, then 5 minutes at true 90/10 ms.
@@ -1843,7 +1961,8 @@ mod tests {
             let mut obs = BTreeMap::new();
             obs.insert(EdgeKey::new(n2, n3), mk_obs(2, 3, 20.0, 20.0));
             obs.insert(EdgeKey::new(n3, n2), mk_obs(3, 2, 20.0, 20.0));
-            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000).unwrap();
+            let _ = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, sec * 1_000_000_000)
+                .unwrap();
         }
         let mut last_sol = None;
         for sec in (380..=680i64).step_by(10) {
@@ -1856,8 +1975,14 @@ mod tests {
         assert_eq!(sol.anchor_node, n2);
         let d23 = sol.edges[&EdgeKey::new(n2, n3)].delay_ms;
         let d32 = sol.edges[&EdgeKey::new(n3, n2)].delay_ms;
-        assert!((d23 - 90.0).abs() <= 0.5, "expected ~90 ms on 2->3 after anchor exit, got {d23}");
-        assert!((d32 - 10.0).abs() <= 0.5, "expected ~10 ms on 3->2 after anchor exit, got {d32}");
+        assert!(
+            (d23 - 90.0).abs() <= 0.5,
+            "expected ~90 ms on 2->3 after anchor exit, got {d23}"
+        );
+        assert!(
+            (d32 - 10.0).abs() <= 0.5,
+            "expected ~10 ms on 3->2 after anchor exit, got {d32}"
+        );
         assert!(sol.edges[&EdgeKey::new(n2, n3)].attribution_valid);
 
         // Lower-ID node 1 re-joining must also keep potentials normalized with anchor=0.
@@ -1868,11 +1993,20 @@ mod tests {
                 mk_obs(u, v, 20.0, 20.0),
             );
         }
-        let s_rejoin = solve_gauge_warm_at(&rejoin_obs, &BTreeMap::new(), &mut warm, 690 * 1_000_000_000).unwrap();
+        let s_rejoin = solve_gauge_warm_at(
+            &rejoin_obs,
+            &BTreeMap::new(),
+            &mut warm,
+            690 * 1_000_000_000,
+        )
+        .unwrap();
         assert_eq!(s_rejoin.anchor_node, n1);
         assert_eq!(s_rejoin.node_potentials_ms[&n1], 0.0);
         let r23 = s_rejoin.edges[&EdgeKey::new(n2, n3)].delay_ms;
-        assert!((r23 - 20.0).abs() <= 0.5, "expected ~20 ms after anchor rejoin, got {r23}");
+        assert!(
+            (r23 - 20.0).abs() <= 0.5,
+            "expected ~20 ms after anchor rejoin, got {r23}"
+        );
     }
 
     #[test]
@@ -1933,8 +2067,14 @@ mod tests {
 
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
-        assert!(!sol.negative_cycle_detected, "sub-ms noise pairs must not freeze");
-        assert!(sol.negative_cycle_raw_detected, "raw 2-cycle < 0 sets raw flag");
+        assert!(
+            !sol.negative_cycle_detected,
+            "sub-ms noise pairs must not freeze"
+        );
+        assert!(
+            sol.negative_cycle_raw_detected,
+            "raw 2-cycle < 0 sets raw flag"
+        );
         assert!(sol.negative_cycles.is_empty());
         assert!(
             warm.last_bf_passes >= 1 && warm.last_bf_passes <= 3,
@@ -1959,7 +2099,10 @@ mod tests {
         let first = solve_gauge_warm(&negative, &BTreeMap::new(), &mut warm).unwrap();
         assert!(first.negative_cycle_detected);
         let second = solve_gauge_warm(&healthy, &BTreeMap::new(), &mut warm).unwrap();
-        assert!(!second.negative_cycle_detected, "stale display cycle must not freeze a healthy tick");
+        assert!(
+            !second.negative_cycle_detected,
+            "stale display cycle must not freeze a healthy tick"
+        );
         assert!(second.scoped_negative_cycle_nodes.is_none());
     }
 
@@ -1985,7 +2128,11 @@ mod tests {
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
         assert!(sol.negative_cycle_detected);
-        assert_eq!(sol.negative_cycles.len(), 4, "must cap reported cycles at 4");
+        assert_eq!(
+            sol.negative_cycles.len(),
+            4,
+            "must cap reported cycles at 4"
+        );
     }
 
     #[test]
@@ -2009,7 +2156,10 @@ mod tests {
 
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm(&obs, &BTreeMap::new(), &mut warm).unwrap();
-        assert!(sol.negative_cycle_detected, "must catch -1.2 ms 3-cycle on high nodes {{6,7,8}}");
+        assert!(
+            sol.negative_cycle_detected,
+            "must catch -1.2 ms 3-cycle on high nodes {{6,7,8}}"
+        );
         assert!(
             sol.negative_cycles.contains(&vec![n(6), n(7), n(8)]),
             "expected [6, 7, 8] in negative_cycles, got {:?}",

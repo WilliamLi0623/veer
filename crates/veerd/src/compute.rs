@@ -70,14 +70,20 @@ impl PolicyRuntime {
 
     /// The failed-path memory of the policy's S-BFD session, read live; `None` while it is empty.
     pub(crate) fn path_memory(&self, now_ns: u64, bk_timeout_ns: u64) -> Option<PathMemory> {
-        let mut st = self.sbfd.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self
+            .sbfd
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         st.path_memory(now_ns, bk_timeout_ns)
     }
 
     /// The S-BFD worker is installing a failover, or has one this loop has not committed yet.
     pub(crate) fn sbfd_install_pending(&self) -> bool {
         let lock = |s: &Arc<std::sync::Mutex<SbfdSessionState>>| {
-            s.lock().unwrap_or_else(|e| e.into_inner()).install_pending()
+            s.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .install_pending()
         };
         self.sbfd.as_ref().is_some_and(lock)
     }
@@ -307,7 +313,10 @@ pub(crate) fn declare_silent_peers(
         live += 1;
         if probe_silent.contains(&pid) {
             silent += 1;
-        } else if incoming.get(&(pid, ref_tx_of(pid))).is_some_and(|st| st.has_fresh_loss(now_ns)) {
+        } else if incoming
+            .get(&(pid, ref_tx_of(pid)))
+            .is_some_and(|st| st.has_fresh_loss(now_ns))
+        {
             lossy += 1;
         }
     }
@@ -353,7 +362,11 @@ pub(crate) fn update_advertised_silent(
 ) {
     let congested = evidence.congested() && evidence.alive_lossy >= 2;
     advertised.retain(|pid| silent_down.contains(pid));
-    advertised.extend(silent_down.iter().filter(|pid| !congested || hard_down.contains(pid)));
+    advertised.extend(
+        silent_down
+            .iter()
+            .filter(|pid| !congested || hard_down.contains(pid)),
+    );
 }
 
 /// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
@@ -460,7 +473,14 @@ pub(crate) fn detect_local_uplink_congestion_live(
     extra_congested_peer: Option<NodeId>,
 ) -> bool {
     local_uplink_evidence(
-        my_id, adjs, lsa_db, incoming, ref_tx_of, hard_down, silent_down, extra_congested_peer,
+        my_id,
+        adjs,
+        lsa_db,
+        incoming,
+        ref_tx_of,
+        hard_down,
+        silent_down,
+        extra_congested_peer,
     )
     .congested()
 }
@@ -494,8 +514,10 @@ pub(crate) fn local_uplink_evidence(
         let ref_st = incoming.get(&(pid, ref_tx_of(pid)));
         let local_down = ref_st.is_some_and(|st| st.link_down);
         let local_lossy = ref_st.is_some_and(|st| st.loss_short() >= UPLINK_CONGESTION_LOSS_THR);
-        let any_down =
-            silent_down.contains(&pid) || extra_congested_peer == Some(pid) || remote_down || local_down;
+        let any_down = silent_down.contains(&pid)
+            || extra_congested_peer == Some(pid)
+            || remote_down
+            || local_down;
         let any_lossy = remote_lossy || local_lossy;
         if any_down || any_lossy {
             congested += 1;
@@ -504,7 +526,11 @@ pub(crate) fn local_uplink_evidence(
             }
         }
     }
-    UplinkEvidence { total: total_admin_up, affected: congested, alive_lossy }
+    UplinkEvidence {
+        total: total_admin_up,
+        affected: congested,
+        alive_lossy,
+    }
 }
 
 /// Shared CSPF graph builder used by both offloaded (`veer-compute`) and inline paths (H5).
@@ -549,13 +575,29 @@ pub(crate) fn build_cspf_graph(
         let (delay_ms, jitter_ms, loss_ratio) = match transport_adjustments.get(&k) {
             Some(adj) if adj.delta_ms.is_finite() => (
                 (base_delay_ms + adj.delta_ms.clamp(-10_000.0, 10_000.0)).max(0.05),
-                if adj.jitter_ms.is_finite() { adj.jitter_ms.max(0.0) } else { e.jitter_ms },
+                if adj.jitter_ms.is_finite() {
+                    adj.jitter_ms.max(0.0)
+                } else {
+                    e.jitter_ms
+                },
                 effective_cspf_loss(
-                    if adj.loss_short.is_finite() { adj.loss_short } else { e.loss_short },
-                    if adj.loss_long.is_finite() { adj.loss_long } else { e.loss_long },
+                    if adj.loss_short.is_finite() {
+                        adj.loss_short
+                    } else {
+                        e.loss_short
+                    },
+                    if adj.loss_long.is_finite() {
+                        adj.loss_long
+                    } else {
+                        e.loss_long
+                    },
                 ),
             ),
-            _ => (base_delay_ms, e.jitter_ms, effective_cspf_loss(e.loss_short, e.loss_long)),
+            _ => (
+                base_delay_ms,
+                e.jitter_ms,
+                effective_cspf_loss(e.loss_short, e.loss_long),
+            ),
         };
         graph.insert_edge(
             k.src,
@@ -801,9 +843,10 @@ pub(crate) fn stabilize_backup_slot_path_pen(
         }
     }
     for bw in prev_hops.windows(2) {
-        if pri_hops.windows(2).any(|pw| {
-            (pw[0] == bw[0] && pw[1] == bw[1]) || (pw[0] == bw[1] && pw[1] == bw[0])
-        }) {
+        if pri_hops
+            .windows(2)
+            .any(|pw| (pw[0] == bw[0] && pw[1] == bw[1]) || (pw[0] == bw[1] && pw[1] == bw[0]))
+        {
             return fresh_bk;
         }
     }
@@ -818,7 +861,11 @@ pub(crate) fn stabilize_backup_slot_path_pen(
         if e.link_down || e.loss_ratio > max_loss {
             return fresh_bk;
         }
-        let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+        let eff_mtu = if e.mtu_verified {
+            e.effective_mtu
+        } else {
+            1280
+        };
         if req_mtu > 0 && eff_mtu < req_mtu {
             return fresh_bk;
         }
@@ -937,7 +984,14 @@ impl PathView<'_> {
             return None;
         }
         let path = self.summarize(hops)?;
-        eval_path_in_graph_pen(&path, self.graph, self.down, p.use_residual_bw, p.req_mtu, p.cap_pen)?;
+        eval_path_in_graph_pen(
+            &path,
+            self.graph,
+            self.down,
+            p.use_residual_bw,
+            p.req_mtu,
+            p.cap_pen,
+        )?;
         Some(path)
     }
 
@@ -973,10 +1027,16 @@ impl PathView<'_> {
         let (&node, before) = root.split_last()?;
         let taken = |k: &EdgeKey| {
             k.src == node
-                && skip.iter().any(|s| s.starts_with(root) && s.get(root.len()) == Some(&k.dst))
+                && skip
+                    .iter()
+                    .any(|s| s.starts_with(root) && s.get(root.len()) == Some(&k.dst))
         };
         let g = self.pruned(|k| before.contains(&k.src) || before.contains(&k.dst) || taken(k));
-        let max_hops = self.params.max_hops.checked_sub(before.len()).filter(|&h| h > 0)?;
+        let max_hops = self
+            .params
+            .max_hops
+            .checked_sub(before.len())
+            .filter(|&h| h > 0)?;
         let spur = SolveParams {
             src: node,
             max_hops,
@@ -991,7 +1051,8 @@ impl PathView<'_> {
 
 /// The paths slot 1 has had nothing from, now or lately.
 fn silent_paths(mem: &PathMemory) -> impl Iterator<Item = &[NodeId]> {
-    let now = (mem.bk_silent && !mem.unanswered.contains(&mem.bk_hops)).then_some(mem.bk_hops.as_slice());
+    let now =
+        (mem.bk_silent && !mem.unanswered.contains(&mem.bk_hops)).then_some(mem.bk_hops.as_slice());
     mem.unanswered.iter().map(Vec::as_slice).chain(now)
 }
 
@@ -1012,8 +1073,8 @@ fn path_rank(mem: &PathMemory, view: &PathView<'_>, hops: &[NodeId]) -> u8 {
     } else if silent_paths(mem).any(|s| s == hops) && !held() {
         3
     } else {
-        let crosses = touches_remembered(mem, hops)
-            || failed_transit(mem).iter().any(|n| hops.contains(n));
+        let crosses =
+            touches_remembered(mem, hops) || failed_transit(mem).iter().any(|n| hops.contains(n));
         u8::from(crosses)
     }
 }
@@ -1082,7 +1143,9 @@ fn pick_challenger(
     options: &[AbstractPath],
     admit: impl Fn(&AbstractPath) -> bool,
 ) -> Option<AbstractPath> {
-    let margin = view.hyst_abs_ms.max(view.hyst_rtt_pct * held.path_rtt_ms.max(0.0));
+    let margin = view
+        .hyst_abs_ms
+        .max(view.hyst_rtt_pct * held.path_rtt_ms.max(0.0));
     let cur_cost = view.cur_cost.unwrap_or(held.cost_ms);
     let better = || {
         options.iter().filter(|c| {
@@ -1093,8 +1156,11 @@ fn pick_challenger(
         })
     };
     let silent = |c: &AbstractPath| path_rank(mem, view, &c.hops) == 3;
-    let cheapest = better()
-        .min_by(|a, b| silent(a).cmp(&silent(b)).then(a.cost_ms.total_cmp(&b.cost_ms)))?;
+    let cheapest = better().min_by(|a, b| {
+        silent(a)
+            .cmp(&silent(b))
+            .then(a.cost_ms.total_cmp(&b.cost_ms))
+    })?;
     let proving = better()
         .find(|c| !mem.bk_silent && c.hops == mem.bk_hops)
         .filter(|c| silent(c) == silent(cheapest) && c.cost_ms <= cheapest.cost_ms + margin);
@@ -1163,12 +1229,22 @@ pub(crate) fn apply_path_memory(
     bk_slot: Option<AbstractPath>,
 ) -> PathChoice {
     let Some(mem) = memory else {
-        return PathChoice { cand, pri_slot, bk_slot, leave: false };
+        return PathChoice {
+            cand,
+            pri_slot,
+            bk_slot,
+            leave: false,
+        };
     };
-    let options = path_options(mem, view, [cand.as_ref(), pri_slot.as_ref(), bk_slot.as_ref()]);
+    let options = path_options(
+        mem,
+        view,
+        [cand.as_ref(), pri_slot.as_ref(), bk_slot.as_ref()],
+    );
     let rank = |p: &AbstractPath| path_rank(mem, view, &p.hops);
-    let order =
-        |a: &&AbstractPath, b: &&AbstractPath| rank(a).cmp(&rank(b)).then(a.cost_ms.total_cmp(&b.cost_ms));
+    let order = |a: &&AbstractPath, b: &&AbstractPath| {
+        rank(a).cmp(&rank(b)).then(a.cost_ms.total_cmp(&b.cost_ms))
+    };
     let best = options.iter().min_by(order).cloned();
     // Slot 0 watches the newest remembered path that can be probed: only it can show recovery.
     let pinned = mem.failed.iter().rev().find_map(|f| view.probeable(f));
@@ -1198,7 +1274,9 @@ pub(crate) fn apply_path_memory(
                 // waiting on. One it gave up on earlier ranks last among them.
                 options
                     .iter()
-                    .filter(|o| !is_remembered(mem, &o.hops) && (o.hops != mem.bk_hops || mem.bk_alive))
+                    .filter(|o| {
+                        !is_remembered(mem, &o.hops) && (o.hops != mem.bk_hops || mem.bk_alive)
+                    })
                     .min_by(order)
                     .cloned()
             } else if on_bk && rank(held) == 1 {
@@ -1213,22 +1291,32 @@ pub(crate) fn apply_path_memory(
                 let free = !remembered || watched;
                 // Drops the proof, as the red half of test case S16.
                 #[cfg(feature = "fault-inject")]
-                let unproven = std::env::var("VEER_FI_SBFD_SWITCH_NO_PROOF").ok().as_deref() == Some("1");
+                let unproven = std::env::var("VEER_FI_SBFD_SWITCH_NO_PROOF")
+                    .ok()
+                    .as_deref()
+                    == Some("1");
                 #[cfg(not(feature = "fault-inject"))]
                 let unproven = false;
                 if pinned.is_some() {
-                    challenger = free.then(|| pick_challenger(mem, view, held, &options, |_| true)).flatten();
-                    let proven = |c: &&AbstractPath| unproven || (mem.bk_alive && mem.bk_hops == c.hops);
+                    challenger = free
+                        .then(|| pick_challenger(mem, view, held, &options, |_| true))
+                        .flatten();
+                    let proven =
+                        |c: &&AbstractPath| unproven || (mem.bk_alive && mem.bk_hops == c.hops);
                     return Some(challenger.as_ref().filter(proven).unwrap_or(held).clone());
                 }
                 // S-BFD protects the traffic again, so a move needs no proof: not to a failed or a
                 // silent path, and crossing a failed one only to get back within the loss bound.
-                let lossless = |p: &AbstractPath| path_within_loss(view.graph, p, view.params.max_loss);
+                let lossless =
+                    |p: &AbstractPath| path_within_loss(view.graph, p, view.params.max_loss);
                 let allowed = |c: &AbstractPath| {
                     rank(c) == 0 || (rank(c) == 1 && !lossless(held) && lossless(c))
                 };
                 let computed = cand.filter(|c| allowed(c));
-                let other = || free.then(|| pick_challenger(mem, view, held, &options, allowed)).flatten();
+                let other = || {
+                    free.then(|| pick_challenger(mem, view, held, &options, allowed))
+                        .flatten()
+                };
                 Some(computed.or_else(other).unwrap_or_else(|| held.clone()))
             })
         }
@@ -1250,7 +1338,12 @@ pub(crate) fn apply_path_memory(
             (traffic, bk)
         }
     };
-    PathChoice { cand, pri_slot, bk_slot, leave }
+    PathChoice {
+        cand,
+        pri_slot,
+        bk_slot,
+        leave,
+    }
 }
 
 /// [`apply_path_memory`] for one policy, as both apply sites call it. While a failover of the S-BFD
@@ -1273,7 +1366,13 @@ pub(crate) fn steer_color30(
             leave: false,
         };
     }
-    apply_path_memory(p.path_memory(now_ns, bk_timeout_ns).as_ref(), view, cand, pri_slot, bk_slot)
+    apply_path_memory(
+        p.path_memory(now_ns, bk_timeout_ns).as_ref(),
+        view,
+        cand,
+        pri_slot,
+        bk_slot,
+    )
 }
 
 /// Event reason of a move off a path S-BFD remembers as failed, without hold-down.
@@ -1303,7 +1402,16 @@ pub(crate) fn propose_steered(
     }
     let valid = cur_valid && !leave;
     let mut proposal = sm.propose_with_options(
-        now_s, objective, cand, valid, cur_cost, cur_bw, frozen, cur_excursion_ms, confirm_gen, jitter,
+        now_s,
+        objective,
+        cand,
+        valid,
+        cur_cost,
+        cur_bw,
+        frozen,
+        cur_excursion_ms,
+        confirm_gen,
+        jitter,
     );
     if let Proposal::Install { reason, .. } = &mut proposal {
         if leave {
@@ -1419,11 +1527,28 @@ fn solve_objective(
     };
     match p.objective {
         ObjectiveKind::MinLatency => solve_color10_cached_mtu_pen(
-            graph, dg, cc, p.src, p.dst, p.max_hops, p.max_loss, p.emergency, p.req_mtu, p.cap_pen,
+            graph,
+            dg,
+            cc,
+            p.src,
+            p.dst,
+            p.max_hops,
+            p.max_loss,
+            p.emergency,
+            p.req_mtu,
+            p.cap_pen,
         )
         .map(|(path, degraded)| single(path, degraded)),
         ObjectiveKind::WidestPath => solve_color20_cached_mtu(
-            graph, dg, cc, p.src, p.dst, p.max_hops, p.min_cap, p.max_loss, p.use_residual_bw,
+            graph,
+            dg,
+            cc,
+            p.src,
+            p.dst,
+            p.max_hops,
+            p.min_cap,
+            p.max_loss,
+            p.use_residual_bw,
             p.req_mtu,
         )
         .map(|w| single(w.path, w.degraded)),
@@ -1529,8 +1654,7 @@ impl Tier {
             protected: s.backup.is_some(),
             node_disjoint: s.backup.is_some() && s.node_disjoint,
             within_loss: within(&s.primary) && s.backup.as_ref().is_none_or(within),
-            meets_min_cap: !widest
-                || p.min_cap.is_none_or(|c| s.primary.min_capacity_mbps >= c),
+            meets_min_cap: !widest || p.min_cap.is_none_or(|c| s.primary.min_capacity_mbps >= c),
             width: match (widest, p.use_residual_bw) {
                 (false, _) => 0.0,
                 (true, true) => s.primary.min_residual_mbps,
@@ -1609,15 +1733,14 @@ pub(crate) fn solve_policy<'a>(
         return solve_failover(graph, c_nodes, caches, p);
     }
     let neg_frozen = is_policy_neg_frozen(sol, graph.negative_cycle, active_hops);
-    let use_base =
-        should_use_base_graph_for_policy(neg_frozen, active_hops, p.src, p.dst, sol);
+    let use_base = should_use_base_graph_for_policy(neg_frozen, active_hops, p.src, p.dst, sol);
     if let Some(rg) = reopt_graph.filter(|_| !use_base) {
         let (dg, cc) = caches
             .reopt
             .get_or_insert_with(|| (rg.to_dense(), SingleSourceCache::new()));
         let mut solved = solve_objective(rg, dg, cc, p);
-        let scoped_cycle = graph.negative_cycle
-            && sol.is_some_and(|s| s.scoped_negative_cycle_nodes.is_some());
+        let scoped_cycle =
+            graph.negative_cycle && sol.is_some_and(|s| s.scoped_negative_cycle_nodes.is_some());
         if let Some(s) = solved
             .as_mut()
             .filter(|_| scoped_cycle && p.objective == ObjectiveKind::DisjointPair)
@@ -1681,7 +1804,9 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
         &req.transport_adjustments,
         req.my_id,
         &req.local_out_util,
-        req.policy_specs.iter().any(|s| s.2 != ObjectiveKind::FlexAlgo),
+        req.policy_specs
+            .iter()
+            .any(|s| s.2 != ObjectiveKind::FlexAlgo),
     );
     let gauge_us = t_g.elapsed().as_micros() as u64;
 
@@ -1763,15 +1888,13 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                 Some(s) => (Some(s.primary), None, None, s.degraded),
                 None => (None, None, None, true),
             };
-            let mtu_infeasible_only = *req_mtu > 0
-                && cand.is_none()
-                && {
-                    let (dg_b, cc_b) = caches.base(&graph);
-                    solve_color10_cached_mtu(
-                        &graph, dg_b, cc_b, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
-                    )
-                    .is_some()
-                };
+            let mtu_infeasible_only = *req_mtu > 0 && cand.is_none() && {
+                let (dg_b, cc_b) = caches.base(&graph);
+                solve_color10_cached_mtu(
+                    &graph, dg_b, cc_b, req.my_id, *endpoint, *max_hops, 1.0, true, 0,
+                )
+                .is_some()
+            };
             candidates.push((cand, pri_slot, bk, deg, mtu_infeasible_only));
         }
     }
@@ -1872,7 +1995,8 @@ pub(crate) fn classify_lsa_change(prev: &[EdgeLsaEntry], cur: &[EdgeLsaEntry]) -
             || a.jitter_us.abs_diff(b.jitter_us) >= jitter_thr
             || a.residual_mbps_x10.abs_diff(b.residual_mbps_x10) >= 50
             || a.loss_long_ppm.abs_diff(b.loss_long_ppm) >= veer_common::limits::LOSS_LONG_DELTA_PPM
-            || a.loss_short_ppm.abs_diff(b.loss_short_ppm) >= veer_common::limits::LOSS_SHORT_DELTA_PPM
+            || a.loss_short_ppm.abs_diff(b.loss_short_ppm)
+                >= veer_common::limits::LOSS_SHORT_DELTA_PPM
         {
             upgrade(&mut best, LsaChangeClass::Delta);
         }
@@ -1901,7 +2025,11 @@ fn hops_valid_in_graph(hops: &[NodeId], g: &TopologyGraph, required_underlay_mtu
                 return false;
             }
             if required_underlay_mtu > 0 {
-                let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+                let eff_mtu = if e.mtu_verified {
+                    e.effective_mtu
+                } else {
+                    1280
+                };
                 if eff_mtu < required_underlay_mtu {
                     return false;
                 }
@@ -1961,7 +2089,11 @@ pub(crate) fn eval_path_in_graph_pen(
             return None;
         }
         if required_underlay_mtu > 0 {
-            let eff_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+            let eff_mtu = if e.mtu_verified {
+                e.effective_mtu
+            } else {
+                1280
+            };
             if eff_mtu < required_underlay_mtu {
                 return None;
             }
@@ -1981,7 +2113,10 @@ pub(crate) fn eval_path_in_graph_pen(
 
 /// Sums clock-free upward latency excursion `(delay_ms - baseline_delay_ms).max(0.0)`
 /// across all directed hops of `path`.
-pub(crate) fn eval_path_excursion_ms(path: &AbstractPath, sol: Option<&GaugeSolution>) -> Option<f64> {
+pub(crate) fn eval_path_excursion_ms(
+    path: &AbstractPath,
+    sol: Option<&GaugeSolution>,
+) -> Option<f64> {
     let sol = sol?;
     if path.hops.len() < 2 {
         return None;
@@ -2116,7 +2251,10 @@ mod tests {
             attr_gen16: 0,
             indep_rtt_us: 40_000,
         };
-        assert!(!lsa_entries_changed(std::slice::from_ref(&base_entry), std::slice::from_ref(&base_entry)));
+        assert!(!lsa_entries_changed(
+            std::slice::from_ref(&base_entry),
+            std::slice::from_ref(&base_entry)
+        ));
         let mut stepped = base_entry;
         // Baseline stays frozen at 20 ms while raw offset jumps +80 ms.
         stepped.raw_offset_ns = 100_000_000;
@@ -2168,7 +2306,10 @@ mod tests {
             gauge_inconsistent: false,
         };
         assert_eq!(eval_path_excursion_ms(&path, Some(&sol)), Some(35.0));
-        assert_eq!(eval_path_excursion_ms(&mk_path(&[1, 2, 4]), Some(&sol)), None);
+        assert_eq!(
+            eval_path_excursion_ms(&mk_path(&[1, 2, 4]), Some(&sol)),
+            None
+        );
     }
 
     #[test]
@@ -2235,7 +2376,10 @@ mod tests {
         let mut warm = GaugeWarmState::default();
         let resp = run_compute_job(req, &mut warm);
         assert!(resp.graph.negative_cycle);
-        let cand = resp.candidates[0].0.as_ref().expect("expected emergency backup path");
+        let cand = resp.candidates[0]
+            .0
+            .as_ref()
+            .expect("expected emergency backup path");
         assert_eq!(cand.hops, vec![n1, n3, n4]);
     }
 
@@ -2291,7 +2435,19 @@ mod tests {
             indep_rtts: Default::default(),
             transport_adjustments: adjs,
             local_out_util: BTreeMap::new(),
-            policy_specs: vec![(0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None)],
+            policy_specs: vec![(
+                0,
+                n2,
+                ObjectiveKind::MinLatency,
+                5,
+                0.02,
+                None,
+                None,
+                false,
+                0,
+                None,
+                None,
+            )],
             hyst_abs_ms: 3.0,
             hyst_rtt_pct: 0.10,
         };
@@ -2343,7 +2499,10 @@ mod tests {
         // 3 lost probes (30_000 ppm) triggers Delta.
         let mut three_drops = base.clone();
         three_drops[0].loss_short_ppm = 30_000;
-        assert_eq!(classify_lsa_change(&base, &three_drops), LsaChangeClass::Delta);
+        assert_eq!(
+            classify_lsa_change(&base, &three_drops),
+            LsaChangeClass::Delta
+        );
     }
 
     #[test]
@@ -2352,13 +2511,19 @@ mod tests {
         // Full silent tick at 10 pps adds 10 losses = 100_000 ppm (crosses RELAY_LOSSY_PPM upward -> RelayHealth exempt).
         let mut silent = base.clone();
         silent[0].loss_short_ppm = 100_000;
-        assert_eq!(classify_lsa_change(&base, &silent), LsaChangeClass::RelayHealth);
+        assert_eq!(
+            classify_lsa_change(&base, &silent),
+            LsaChangeClass::RelayHealth
+        );
         assert!(classify_lsa_change(&base, &silent).is_exempt());
 
         // LINK_DOWN flag triggers UrgentDown (exempt from limiter).
         let mut down = base.clone();
         down[0].flags |= veer_common::LSA_FLAG_LINK_DOWN;
-        assert_eq!(classify_lsa_change(&base, &down), LsaChangeClass::UrgentDown);
+        assert_eq!(
+            classify_lsa_change(&base, &down),
+            LsaChangeClass::UrgentDown
+        );
         assert!(classify_lsa_change(&base, &down).is_exempt());
     }
 
@@ -2374,7 +2539,10 @@ mod tests {
         // MTU decrease is exempt; MTU increase is routine Delta.
         let mut mtu_drop = base.clone();
         mtu_drop[0].effective_mtu = 1380;
-        assert_eq!(classify_lsa_change(&base, &mtu_drop), LsaChangeClass::MtuDecrease);
+        assert_eq!(
+            classify_lsa_change(&base, &mtu_drop),
+            LsaChangeClass::MtuDecrease
+        );
         assert!(classify_lsa_change(&base, &mtu_drop).is_exempt());
         assert_eq!(classify_lsa_change(&mtu_drop, &base), LsaChangeClass::Delta);
     }
@@ -2430,8 +2598,32 @@ mod tests {
             transport_adjustments: BTreeMap::new(),
             local_out_util: BTreeMap::new(),
             policy_specs: vec![
-                (0, n2, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None),
-                (1, n6, ObjectiveKind::MinLatency, 5, 0.02, None, None, false, 0, None, None),
+                (
+                    0,
+                    n2,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    None,
+                    None,
+                ),
+                (
+                    1,
+                    n6,
+                    ObjectiveKind::MinLatency,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    None,
+                    None,
+                ),
             ],
             hyst_abs_ms: 3.0,
             hyst_rtt_pct: 0.10,
@@ -2500,9 +2692,15 @@ mod tests {
 
         // Verify RelayHealth bypasses OriginationLimiter immediately after a prior send.
         let mut lim = veer_common::OriginationLimiter::new(2000, 4000);
-        assert!(lim.poll(1_000, veer_common::OriginationTrigger::Delta).should_send());
-        assert!(!lim.poll(1_200, veer_common::OriginationTrigger::Delta).should_send());
-        assert!(lim.poll(1_200, veer_common::OriginationTrigger::Exempt).should_send());
+        assert!(lim
+            .poll(1_000, veer_common::OriginationTrigger::Delta)
+            .should_send());
+        assert!(!lim
+            .poll(1_200, veer_common::OriginationTrigger::Delta)
+            .should_send());
+        assert!(lim
+            .poll(1_200, veer_common::OriginationTrigger::Exempt)
+            .should_send());
     }
 
     #[test]
@@ -2521,7 +2719,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_fate_local_uplink_congestion_suppresses_spurious_failover_but_single_link_still_fails_over() {
+    fn shared_fate_local_uplink_congestion_suppresses_spurious_failover_but_single_link_still_fails_over(
+    ) {
         let n1 = NodeId::new(1).unwrap(); // home node (wat)
         let n2 = NodeId::new(2).unwrap(); // sjc (1000 Mbps)
         let n3 = NodeId::new(3).unwrap(); // tyo (1000 Mbps)
@@ -2529,19 +2728,20 @@ mod tests {
         let n10 = NodeId::new(10).unwrap(); // sin-a (1000 Mbps)
         let n11 = NodeId::new(11).unwrap(); // csc (1000 Mbps)
 
-        let mk_o = |ms: i64, cap: f64, loss_short: f64, loss_long: f64, down: bool| DirectedObservation {
-            raw_offset_ns: ms * 1_000_000,
-            baseline_offset_ns: ms * 1_000_000,
-            p95_offset_ns: ms * 1_000_000,
-            jitter_ms: 0.5,
-            loss_short,
-            loss_long,
-            capacity_mbps: cap,
-            residual_mbps: cap,
-            effective_mtu: 1420,
-            mtu_verified: true,
-            link_down: down,
-        };
+        let mk_o =
+            |ms: i64, cap: f64, loss_short: f64, loss_long: f64, down: bool| DirectedObservation {
+                raw_offset_ns: ms * 1_000_000,
+                baseline_offset_ns: ms * 1_000_000,
+                p95_offset_ns: ms * 1_000_000,
+                jitter_ms: 0.5,
+                loss_short,
+                loss_long,
+                capacity_mbps: cap,
+                residual_mbps: cap,
+                effective_mtu: 1420,
+                mtu_verified: true,
+                link_down: down,
+            };
 
         // 1) Shared-fate local uplink congestion: 4 of 5 local outgoing edges degraded/silent
         // while 50 Mbps Micro (1->5) escaped loss. Guard MUST detect congestion and keep 1->2 alive.
@@ -2573,14 +2773,29 @@ mod tests {
                 indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::WidestPath,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
         assert!(resp.local_uplink_congested);
-        assert!(resp.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "non-admin-down 1->2 must stay alive under shared-fate uplink congestion");
+        assert!(
+            resp.graph.edges.contains_key(&EdgeKey::new(n1, n2)),
+            "non-admin-down 1->2 must stay alive under shared-fate uplink congestion"
+        );
         let cur_path = mk_path(&[1, 2]);
         assert!(
             eval_path_in_graph(&cur_path, &resp.graph, &BTreeSet::new(), false, 0).is_some(),
@@ -2689,7 +2904,10 @@ mod tests {
             1_000_000_000,
             2_000_000_000,
         );
-        assert!(hard_down.contains(&n2), "remote LSA_FLAG_IFACE_DOWN must be in hard_down");
+        assert!(
+            hard_down.contains(&n2),
+            "remote LSA_FLAG_IFACE_DOWN must be in hard_down"
+        );
         let mut obs3 = BTreeMap::new();
         obs3.insert(EdgeKey::new(n1, n2), mk_o(30, 1000.0, 0.0, 0.0, true));
         obs3.insert(EdgeKey::new(n2, n1), mk_o(30, 1000.0, 0.0, 0.0, true));
@@ -2702,7 +2920,10 @@ mod tests {
             "1 remote IFACE_DOWN + 1 lossy peer must NOT trigger uplink congestion"
         );
         let masked_check = mask_local_congestion_down_obs(&obs3, n1, &hard_down);
-        assert!(masked_check[&EdgeKey::new(n1, n2)].link_down, "remote IFACE_DOWN edge must stay link_down");
+        assert!(
+            masked_check[&EdgeKey::new(n1, n2)].link_down,
+            "remote IFACE_DOWN edge must stay link_down"
+        );
 
         // Opus W3 P1-3: Two simultaneous completely dark peer crashes (alive_lossy == 0) must NOT suppress failover.
         let mut obs_dark = BTreeMap::new();
@@ -2734,7 +2955,10 @@ mod tests {
             4_000_000_000,
             2_000_000_000,
         );
-        assert!(hard_long.contains(&n2), "peer silent >= 2s must be promoted to hard_down");
+        assert!(
+            hard_long.contains(&n2),
+            "peer silent >= 2s must be promoted to hard_down"
+        );
 
         // 2) Admin/carrier down on 1->2 MUST still prune 1->2 even if other links are congested.
         let resp_admin = run_compute_job(
@@ -2750,13 +2974,28 @@ mod tests {
                 indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::WidestPath,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
-        assert!(!resp_admin.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "admin_down MUST always prune 1->2");
+        assert!(
+            !resp_admin.graph.edges.contains_key(&EdgeKey::new(n1, n2)),
+            "admin_down MUST always prune 1->2"
+        );
 
         // 3) Single-link silent failure (only 1->2 down, 1->3/5/10/11 clean) MUST fail over immediately.
         obs.insert(EdgeKey::new(n1, n3), mk_o(80, 1000.0, 0.0, 0.0, false));
@@ -2775,15 +3014,33 @@ mod tests {
                 indep_rtts: Default::default(),
                 transport_adjustments: BTreeMap::new(),
                 local_out_util: BTreeMap::new(),
-                policy_specs: vec![(0, n2, ObjectiveKind::WidestPath, 5, 0.02, None, None, false, 0, Some(vec![n1, n2]), None)],
+                policy_specs: vec![(
+                    0,
+                    n2,
+                    ObjectiveKind::WidestPath,
+                    5,
+                    0.02,
+                    None,
+                    None,
+                    false,
+                    0,
+                    Some(vec![n1, n2]),
+                    None,
+                )],
                 hyst_abs_ms: 3.0,
                 hyst_rtt_pct: 0.10,
             },
             &mut warm,
         );
         assert!(!resp_single.local_uplink_congested);
-        assert!(!resp_single.graph.edges.contains_key(&EdgeKey::new(n1, n2)), "single-link silent failure MUST still prune 1->2");
-        assert_eq!(resp_single.candidates[0].0.as_ref().unwrap().hops, vec![n1, n5, n2]);
+        assert!(
+            !resp_single.graph.edges.contains_key(&EdgeKey::new(n1, n2)),
+            "single-link silent failure MUST still prune 1->2"
+        );
+        assert_eq!(
+            resp_single.candidates[0].0.as_ref().unwrap().hops,
+            vec![n1, n5, n2]
+        );
     }
 
     /// PR 3b R3: `stabilize_backup_slot_path` keeps previous disjoint backup hops within
@@ -2841,7 +3098,10 @@ mod tests {
             0.10,
         )
         .unwrap();
-        assert_eq!(kept.hops, prev_bk, "backup within hysteresis must NOT churn");
+        assert_eq!(
+            kept.hops, prev_bk,
+            "backup within hysteresis must NOT churn"
+        );
 
         // Fresh candidate beats prev by 10 ms (> 6.2 ms margin) -> switches!
         let fresh_big = AbstractPath {
@@ -2962,7 +3222,10 @@ mod tests {
             0.10,
         )
         .unwrap();
-        assert_eq!(out.hops, fresh.hops, "clean 36 ms path must beat lossy 46 ms path");
+        assert_eq!(
+            out.hops, fresh.hops,
+            "clean 36 ms path must beat lossy 46 ms path"
+        );
     }
 
     /// Gate W1 P1-3: when active path sits on the backup slot (hysteresis held active while CSPF
@@ -2990,7 +3253,8 @@ mod tests {
             min_verified_mtu: 1420,
             all_mtu_verified: true,
         };
-        let (pri, bk) = align_color30_sbfd_slots(Some(p1.clone()), Some(p2.clone()), Some(p1.clone()));
+        let (pri, bk) =
+            align_color30_sbfd_slots(Some(p1.clone()), Some(p2.clone()), Some(p1.clone()));
         assert_eq!(pri.unwrap().hops, p1.hops);
         assert_eq!(bk.unwrap().hops, p2.hops);
     }
@@ -3077,7 +3341,10 @@ mod tests {
             &mut warm,
         );
         assert_eq!(resp_reopt.self_load_compensated_edges, 1);
-        assert_eq!(resp_reopt.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
+        assert_eq!(
+            resp_reopt.candidates[0].0.as_ref().unwrap().hops,
+            vec![n1, n2]
+        );
         assert!(resp_reopt.reopt_graph.is_some());
         assert!(
             resp_reopt.effective_reopt_graph().edges[&EdgeKey::new(n1, n2)].delay_ms
@@ -3117,7 +3384,10 @@ mod tests {
             },
             &mut warm,
         );
-        assert_eq!(resp_fail.candidates[0].0.as_ref().unwrap().hops, vec![n1, n3, n2]);
+        assert_eq!(
+            resp_fail.candidates[0].0.as_ref().unwrap().hops,
+            vec![n1, n3, n2]
+        );
 
         // 3) Genuine severe degradation (+80 ms, raw=100 ms) under u=0.85 MUST NOT be hidden:
         //    max compensation is capped at 20 ms -> effective ~80 ms >> 28 ms alternate -> detours!
@@ -3153,7 +3423,10 @@ mod tests {
             },
             &mut warm,
         );
-        assert_eq!(resp_sev.candidates[0].0.as_ref().unwrap().hops, vec![n1, n3, n2]);
+        assert_eq!(
+            resp_sev.candidates[0].0.as_ref().unwrap().hops,
+            vec![n1, n3, n2]
+        );
     }
 
     #[test]
@@ -3193,7 +3466,10 @@ mod tests {
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
         assert!(sol.negative_cycle_detected);
-        let c_nodes = sol.scoped_negative_cycle_nodes.as_ref().expect("expected complete C={4,5}");
+        let c_nodes = sol
+            .scoped_negative_cycle_nodes
+            .as_ref()
+            .expect("expected complete C={4,5}");
         assert_eq!(c_nodes, &BTreeSet::from([n4, n5]));
 
         // (a) Per-edge attribution_valid vetoed ONLY on edges incident to {4, 5}.
@@ -3236,7 +3512,10 @@ mod tests {
         let mut warm = GaugeWarmState::default();
         let sol = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, 1_000_000_000).unwrap();
         assert!(sol.negative_cycle_detected);
-        assert!(sol.scoped_negative_cycle_nodes.is_none(), ">= 4 cycles must fall back to global freeze");
+        assert!(
+            sol.scoped_negative_cycle_nodes.is_none(),
+            ">= 4 cycles must fall back to global freeze"
+        );
         assert!(!sol.edges[&EdgeKey::new(n(1), n(2))].attribution_valid);
         assert!(is_policy_neg_frozen(Some(&sol), true, Some(&[n(1), n(2)])));
     }
@@ -3314,9 +3593,19 @@ mod tests {
         assert!(resp.graph.negative_cycle);
         assert!(resp.reopt_graph.is_some());
         assert!(!resp.effective_reopt_graph().negative_cycle);
-        assert!(!resp.effective_reopt_graph().edges.contains_key(&EdgeKey::new(n4, n5)));
-        let cand = resp.candidates[0].0.as_ref().expect("unaffected policy must compute real path");
-        assert_eq!(cand.hops, vec![n1, n3, n2], "scoped reopt_graph must use real latencies, never unit cost");
+        assert!(!resp
+            .effective_reopt_graph()
+            .edges
+            .contains_key(&EdgeKey::new(n4, n5)));
+        let cand = resp.candidates[0]
+            .0
+            .as_ref()
+            .expect("unaffected policy must compute real path");
+        assert_eq!(
+            cand.hops,
+            vec![n1, n3, n2],
+            "scoped reopt_graph must use real latencies, never unit cost"
+        );
     }
 
     #[test]
@@ -3379,7 +3668,12 @@ mod tests {
             },
             &mut warm,
         );
-        assert!(resp.solution.as_ref().unwrap().scoped_negative_cycle_nodes.is_some());
+        assert!(resp
+            .solution
+            .as_ref()
+            .unwrap()
+            .scoped_negative_cycle_nodes
+            .is_some());
         let cand = resp.candidates[0]
             .0
             .as_ref()
@@ -3474,11 +3768,20 @@ mod tests {
             &mut warm,
         );
         // Policy 0 (frozen on C) must retain BOTH primary and backup S-BFD slots.
-        assert!(resp.candidates[0].1.is_some(), "frozen Color 30 primary S-BFD slot was disarmed");
-        assert!(resp.candidates[0].2.is_some(), "frozen Color 30 backup S-BFD slot was disarmed");
+        assert!(
+            resp.candidates[0].1.is_some(),
+            "frozen Color 30 primary S-BFD slot was disarmed"
+        );
+        assert!(
+            resp.candidates[0].2.is_some(),
+            "frozen Color 30 backup S-BFD slot was disarmed"
+        );
         // Policy 1 (unaffected) keeps a valid backup slot (prev [1, 4, 2] stays alive on base_graph).
         assert!(resp.candidates[1].1.is_some());
-        assert!(resp.candidates[1].2.is_some(), "unaffected Color 30 backup S-BFD slot was dropped");
+        assert!(
+            resp.candidates[1].2.is_some(),
+            "unaffected Color 30 backup S-BFD slot was dropped"
+        );
     }
 
     #[test]
@@ -3561,7 +3864,10 @@ mod tests {
         assert!(resp.reopt_graph.is_some());
         let clamped_12 = resp.effective_reopt_graph().edges[&EdgeKey::new(n1, n2)].delay_ms;
         // Target = (20 + 5).max(0.05) + 1 = 26.0 ms (honoring +5 ms non-reference transport delta!).
-        assert!((clamped_12 - 26.0).abs() < 0.25, "expected ~26.0 ms, got {clamped_12}");
+        assert!(
+            (clamped_12 - 26.0).abs() < 0.25,
+            "expected ~26.0 ms, got {clamped_12}"
+        );
         assert_eq!(resp.candidates[0].0.as_ref().unwrap().hops, vec![n1, n2]);
     }
 
@@ -3608,7 +3914,10 @@ mod tests {
         assert!(resp.reopt_graph.is_none());
         assert!(resp.candidates.is_empty());
         assert_eq!(resp.self_load_compensated_edges, 0);
-        assert_eq!(resp.effective_reopt_graph().edges.len(), resp.graph.edges.len());
+        assert_eq!(
+            resp.effective_reopt_graph().edges.len(),
+            resp.graph.edges.len()
+        );
     }
 
     fn w53_obs(raw_ms: i64, base_ms: i64, mtu: u16) -> DirectedObservation {
@@ -3954,7 +4263,12 @@ mod tests {
             (7, 2, 10, 1000.0),
         ]);
         w31_lossy(&mut obs, 6, 7);
-        let resp = w31_run(obs, ObjectiveKind::MinLatency, Some(&[1, 3, 2]), BTreeMap::new());
+        let resp = w31_run(
+            obs,
+            ObjectiveKind::MinLatency,
+            Some(&[1, 3, 2]),
+            BTreeMap::new(),
+        );
         assert_eq!(w31_ids(&resp.candidates[0].0), vec![1, 4, 2]);
     }
 
@@ -4035,7 +4349,12 @@ mod tests {
             (4, 2, 10, 1000.0),
         ]);
         w31_lossy(&mut obs, 6, 2);
-        let resp = w31_run(obs, ObjectiveKind::DisjointPair, Some(&[1, 3, 2]), BTreeMap::new());
+        let resp = w31_run(
+            obs,
+            ObjectiveKind::DisjointPair,
+            Some(&[1, 3, 2]),
+            BTreeMap::new(),
+        );
         assert_eq!(w31_pair(&resp), vec![vec![1, 2], vec![1, 4, 2]]);
     }
 
@@ -4050,8 +4369,7 @@ mod tests {
     }
 
     /// Without `C` there is only the direct path; the sole backup is `1 -> 4 -> 2`.
-    const W31_BK_VIA_C: [W31Link; 3] =
-        [(1, 3, 1, 1000.0), (1, 2, 80, 1000.0), (4, 2, 10, 1000.0)];
+    const W31_BK_VIA_C: [W31Link; 3] = [(1, 3, 1, 1000.0), (1, 2, 80, 1000.0), (4, 2, 10, 1000.0)];
 
     #[test]
     fn color30_initial_install_fills_backup_through_c() {
@@ -4178,7 +4496,13 @@ mod tests {
         let mut warm = GaugeWarmState::default();
         let mut obs = w31_obs(&links);
         w31_lossy(&mut obs, 6, 2);
-        let req = w31_req(obs, ObjectiveKind::DisjointPair, None, None, BTreeMap::new());
+        let req = w31_req(
+            obs,
+            ObjectiveKind::DisjointPair,
+            None,
+            None,
+            BTreeMap::new(),
+        );
         let first = w31_slots(&w31_solve(req, &mut warm));
         assert_eq!(first.2, vec![1, 4, 2]);
 
@@ -4258,7 +4582,16 @@ mod tests {
     fn stabilize_backup_rejects_primary_link_in_reverse() {
         let n = |i: u16| NodeId::new(i).unwrap();
         let mut g = TopologyGraph::new();
-        for (a, b) in [(1, 6), (6, 7), (7, 2), (1, 4), (4, 7), (7, 6), (6, 8), (8, 2)] {
+        for (a, b) in [
+            (1, 6),
+            (6, 7),
+            (7, 2),
+            (1, 4),
+            (4, 7),
+            (7, 6),
+            (6, 8),
+            (8, 2),
+        ] {
             g.insert_edge(
                 n(a),
                 n(b),
@@ -4318,7 +4651,12 @@ mod tests {
         let shared = Arc::new(obs);
         let mut req = w53_req(1420, 0.0, Vec::new());
         req.observations = Arc::clone(&shared);
-        assert!(detect_local_uplink_congestion_obs(&shared, n(1), &req.admin_down, &req.silent_down));
+        assert!(detect_local_uplink_congestion_obs(
+            &shared,
+            n(1),
+            &req.admin_down,
+            &req.silent_down
+        ));
         let resp = run_compute_job(req, &mut GaugeWarmState::default());
         assert!(resp.graph.edges.contains_key(&EdgeKey::new(n(1), n(2))));
         assert_eq!(Arc::strong_count(&shared), 1);
@@ -4356,7 +4694,13 @@ mod tests {
 
     /// Direct 30 ms one-way, via-3 10 ms, via-4 70 ms (the netns `cheap_c` shape).
     fn pm_three_paths() -> TopologyGraph {
-        pm_graph(&[(1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 4, 35.0), (4, 2, 35.0)])
+        pm_graph(&[
+            (1, 2, 30.0),
+            (1, 3, 5.0),
+            (3, 2, 5.0),
+            (1, 4, 35.0),
+            (4, 2, 35.0),
+        ])
     }
 
     /// Slot 0 on the newest entry and unanswered for the whole silence bound, slot 1 bound to `bk`.
@@ -4384,7 +4728,13 @@ mod tests {
 
     impl Steer {
         fn on(graph: TopologyGraph, active: &[u16]) -> Self {
-            Self { graph, down: BTreeSet::new(), active: Some(active.to_vec()), req_mtu: 0, congested: false }
+            Self {
+                graph,
+                down: BTreeSet::new(),
+                active: Some(active.to_vec()),
+                req_mtu: 0,
+                congested: false,
+            }
         }
 
         /// `apply_path_memory` as the runtime calls it, given compute's candidate and slots.
@@ -4393,7 +4743,9 @@ mod tests {
             rule.endpoint = nid(2);
             let params = SolveParams::for_rule(nid(1), &rule, 5, self.req_mtu, true);
             let summarize = |p: &[u16]| {
-                self.graph.summarize_path(&hops(p)).unwrap_or_else(|| mk_path(p))
+                self.graph
+                    .summarize_path(&hops(p))
+                    .unwrap_or_else(|| mk_path(p))
             };
             let active = self.active.as_deref().map(summarize);
             let (cur_valid, cur_cost) = match &active {
@@ -4424,12 +4776,18 @@ mod tests {
     /// `(candidate, slot 0, slot 1, leave)`.
     fn chosen(c: PathChoice) -> (Vec<u16>, Vec<u16>, Vec<u16>, bool) {
         let ids = |p: Option<AbstractPath>| {
-            p.map(|p| p.hops.iter().map(|h| h.get()).collect()).unwrap_or_default()
+            p.map(|p| p.hops.iter().map(|h| h.get()).collect())
+                .unwrap_or_default()
         };
         (ids(c.cand), ids(c.pri_slot), ids(c.bk_slot), c.leave)
     }
 
-    fn pm(cand: &[u16], pri: &[u16], bk: &[u16], leave: bool) -> (Vec<u16>, Vec<u16>, Vec<u16>, bool) {
+    fn pm(
+        cand: &[u16],
+        pri: &[u16],
+        bk: &[u16],
+        leave: bool,
+    ) -> (Vec<u16>, Vec<u16>, Vec<u16>, bool) {
         (cand.to_vec(), pri.to_vec(), bk.to_vec(), leave)
     }
 
@@ -4442,7 +4800,10 @@ mod tests {
         let s = Steer::on(pm_three_paths(), VIA4);
         let out = s.run(None, [Some(DIRECT), Some(VIA4), Some(VIA3)]);
         assert_eq!(chosen(out), pm(DIRECT, VIA4, VIA3, false));
-        assert_eq!(chosen(s.run(None, [None, None, None])), pm(&[], &[], &[], false));
+        assert_eq!(
+            chosen(s.run(None, [None, None, None])),
+            pm(&[], &[], &[], false)
+        );
     }
 
     #[test]
@@ -4450,7 +4811,11 @@ mod tests {
         // Only the failed direct path and the detour: compute's pair and its flip both offer direct.
         let s = Steer::on(pm_graph(&[(1, 2, 30.0), (1, 4, 35.0), (4, 2, 35.0)]), VIA4);
         let mem = pm_memory(&[DIRECT], VIA4, true, false);
-        for computed in [[DIRECT, DIRECT, VIA4], [DIRECT, VIA4, DIRECT], [VIA4, VIA4, DIRECT]] {
+        for computed in [
+            [DIRECT, DIRECT, VIA4],
+            [DIRECT, VIA4, DIRECT],
+            [VIA4, VIA4, DIRECT],
+        ] {
             let out = s.run(Some(&mem), computed.map(Some));
             assert_eq!(chosen(out), pm(VIA4, DIRECT, VIA4, false), "{computed:?}");
         }
@@ -4462,21 +4827,39 @@ mod tests {
         let computed = [Some(VIA3), Some(VIA3), Some(DIRECT)];
         // Slot 1 still on the active path: via-3 goes to slot 1 to be proven, traffic stays.
         let mem = pm_memory(&[DIRECT], VIA4, true, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, VIA3, false)
+        );
         let mem = pm_memory(&[DIRECT], VIA3, false, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, VIA3, false)
+        );
         // A silent one is never proposed, and stays under probe.
         let mem = pm_memory(&[DIRECT], VIA3, false, true);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, VIA3, false)
+        );
         let mem = pm_memory(&[DIRECT], VIA3, true, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA3, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA3, DIRECT, VIA3, false)
+        );
     }
 
     #[test]
     fn path_memory_discretionary_move_needs_the_hysteresis_margin() {
         // Direct failed; via-3 is only 2 ms under the active via-4.
         let s = Steer::on(
-            pm_graph(&[(1, 2, 30.0), (1, 3, 34.0), (3, 2, 34.0), (1, 4, 35.0), (4, 2, 35.0)]),
+            pm_graph(&[
+                (1, 2, 30.0),
+                (1, 3, 34.0),
+                (3, 2, 34.0),
+                (1, 4, 35.0),
+                (4, 2, 35.0),
+            ]),
             VIA4,
         );
         let mem = pm_memory(&[DIRECT], VIA3, true, false);
@@ -4487,21 +4870,44 @@ mod tests {
     #[test]
     fn path_memory_keeps_the_challenger_under_proof_against_a_near_equal_one() {
         let s = Steer::on(
-            pm_graph(&[(1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 5, 5.2), (5, 2, 5.2), (1, 4, 35.0), (4, 2, 35.0)]),
+            pm_graph(&[
+                (1, 2, 30.0),
+                (1, 3, 5.0),
+                (3, 2, 5.0),
+                (1, 5, 5.2),
+                (5, 2, 5.2),
+                (1, 4, 35.0),
+                (4, 2, 35.0),
+            ]),
             VIA4,
         );
         let via5: &[u16] = &[1, 5, 2];
         let computed = [Some(VIA3), Some(VIA3), Some(DIRECT)];
         let mem = pm_memory(&[DIRECT], via5, false, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, via5, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, via5, false)
+        );
         let mem = pm_memory(&[DIRECT], via5, false, true);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, VIA3, false)
+        );
     }
 
     #[test]
     fn path_memory_keeps_a_clean_active_over_a_primary_sharing_a_failed_link() {
         // 1-3-2 failed on the 3-2 hop; 1-4-3-2 (15 ms) still crosses it, direct is clean.
-        let g = || pm_graph(&[(1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 4, 5.0), (4, 3, 5.0), (4, 2, 35.0)]);
+        let g = || {
+            pm_graph(&[
+                (1, 2, 30.0),
+                (1, 3, 5.0),
+                (3, 2, 5.0),
+                (1, 4, 5.0),
+                (4, 3, 5.0),
+                (4, 2, 35.0),
+            ])
+        };
         let across: &[u16] = &[1, 4, 3, 2];
         let mem = pm_memory(&[VIA3], DIRECT, true, false);
         let computed = [Some(across), Some(DIRECT), Some(across)];
@@ -4516,13 +4922,25 @@ mod tests {
         // A down first hop releases slot 0 the same way while the edge is still in the graph.
         let mut down = Steer::on(g(), DIRECT);
         down.down.insert(nid(3));
-        assert_eq!(chosen(down.run(Some(&mem), computed)), pm(DIRECT, DIRECT, VIA4, false));
+        assert_eq!(
+            chosen(down.run(Some(&mem), computed)),
+            pm(DIRECT, DIRECT, VIA4, false)
+        );
     }
 
     #[test]
     fn path_memory_backup_of_a_released_slot_is_not_churned_by_jitter() {
         // Direct is link-down, so S-BFD protects via-3 again. Backups via-4 and via-5 are 0.4 ms apart.
-        let g = |via5_ms| pm_graph(&[(1, 3, 5.0), (3, 2, 5.0), (1, 4, 35.0), (4, 2, 35.0), (1, 5, via5_ms), (5, 2, via5_ms)]);
+        let g = |via5_ms| {
+            pm_graph(&[
+                (1, 3, 5.0),
+                (3, 2, 5.0),
+                (1, 4, 35.0),
+                (4, 2, 35.0),
+                (1, 5, via5_ms),
+                (5, 2, via5_ms),
+            ])
+        };
         let computed = [Some(VIA3), Some(VIA3), Some(VIA4)];
         let mem = pm_memory(&[DIRECT], VIA4, true, false);
         let out = Steer::on(g(34.8), VIA3).run(Some(&mem), computed);
@@ -4535,10 +4953,16 @@ mod tests {
     #[test]
     fn path_memory_leaves_a_dead_remembered_active_at_once_and_keeps_an_answering_one() {
         let computed = [Some(DIRECT), Some(DIRECT), Some(VIA3)];
-        let s = Steer::on(pm_graph(&[(1, 2, 30.0), (1, 4, 35.0), (4, 2, 35.0)]), DIRECT);
+        let s = Steer::on(
+            pm_graph(&[(1, 2, 30.0), (1, 4, 35.0), (4, 2, 35.0)]),
+            DIRECT,
+        );
         let computed4 = [Some(DIRECT), Some(DIRECT), Some(VIA4)];
         let mem = pm_memory(&[DIRECT], VIA4, true, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed4)), pm(VIA4, DIRECT, VIA4, true));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed4)),
+            pm(VIA4, DIRECT, VIA4, true)
+        );
         // Slot 0 healthy on it, or slot 1 alive on it, is an answer.
         let mut healthy = mem.clone();
         healthy.pri_healthy = true;
@@ -4549,7 +4973,10 @@ mod tests {
         // The only path is held, and both slots probe it.
         let only = Steer::on(pm_graph(&[(1, 2, 30.0)]), DIRECT);
         let mem = pm_memory(&[DIRECT], DIRECT, false, true);
-        assert_eq!(chosen(only.run(Some(&mem), computed)), pm(DIRECT, DIRECT, DIRECT, false));
+        assert_eq!(
+            chosen(only.run(Some(&mem), computed)),
+            pm(DIRECT, DIRECT, DIRECT, false)
+        );
     }
 
     #[test]
@@ -4559,23 +4986,41 @@ mod tests {
         let computed = [Some(VIA3), Some(VIA3), Some(DIRECT)];
         let mem = pm_memory(&[DIRECT, VIA4], DIRECT, true, false);
         // Giving slot 1 to via-3 would leave direct unprobed, and so look dead a tick later.
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(DIRECT, VIA4, DIRECT, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(DIRECT, VIA4, DIRECT, false)
+        );
         // Once slot 0 watches direct and it answers, slot 1 is free to prove via-3.
         let mut watched = pm_memory(&[VIA4, DIRECT], DIRECT, true, false);
         watched.pri_healthy = true;
-        assert_eq!(chosen(s.run(Some(&watched), computed)), pm(DIRECT, DIRECT, VIA3, false));
+        assert_eq!(
+            chosen(s.run(Some(&watched), computed)),
+            pm(DIRECT, DIRECT, VIA3, false)
+        );
     }
 
     #[test]
     fn path_memory_leaves_a_silent_shared_link_active_for_a_clean_path() {
-        let g = pm_graph(&[(1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 4, 5.0), (4, 3, 5.0)]);
+        let g = pm_graph(&[
+            (1, 2, 30.0),
+            (1, 3, 5.0),
+            (3, 2, 5.0),
+            (1, 4, 5.0),
+            (4, 3, 5.0),
+        ]);
         let across: &[u16] = &[1, 4, 3, 2];
         let s = Steer::on(g, across);
         let computed = [Some(across), Some(across), Some(DIRECT)];
         let mem = pm_memory(&[VIA3], across, false, true);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(DIRECT, VIA3, DIRECT, true));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(DIRECT, VIA3, DIRECT, true)
+        );
         let mem = pm_memory(&[VIA3], across, false, false);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(across, VIA3, across, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(across, VIA3, across, false)
+        );
     }
 
     #[test]
@@ -4658,7 +5103,11 @@ mod tests {
             mem.pri_silent = false;
             let out = s.run(Some(&mem), computed);
             assert!(!out.leave, "silent={silent}");
-            assert_eq!(out.cand.map(|c| c.hops), Some(hops(DIRECT)), "silent={silent}");
+            assert_eq!(
+                out.cand.map(|c| c.hops),
+                Some(hops(DIRECT)),
+                "silent={silent}"
+            );
         }
     }
 
@@ -4675,8 +5124,16 @@ mod tests {
     /// Path 1-5-2 failed at node 5: 1-6-5-7-2 shares no link with it but still crosses 5.
     fn pm_transit_node() -> TopologyGraph {
         pm_graph(&[
-            (1, 5, 5.0), (5, 2, 5.0), (1, 6, 10.0), (6, 5, 8.0), (5, 7, 8.0), (7, 2, 9.0),
-            (1, 8, 20.0), (8, 2, 20.0), (1, 9, 15.0), (9, 2, 15.0),
+            (1, 5, 5.0),
+            (5, 2, 5.0),
+            (1, 6, 10.0),
+            (6, 5, 8.0),
+            (5, 7, 8.0),
+            (7, 2, 9.0),
+            (1, 8, 20.0),
+            (8, 2, 20.0),
+            (1, 9, 15.0),
+            (9, 2, 15.0),
         ])
     }
 
@@ -4712,7 +5169,13 @@ mod tests {
     /// With two remembered paths, removing one link always leaves the other one to be chosen.
     #[test]
     fn path_memory_finds_a_usable_path_that_no_single_link_removal_reaches() {
-        let g = pm_graph(&[(1, 3, 1.0), (3, 2, 1.0), (1, 4, 1.5), (4, 2, 1.0), (3, 4, 20.0)]);
+        let g = pm_graph(&[
+            (1, 3, 1.0),
+            (3, 2, 1.0),
+            (1, 4, 1.5),
+            (4, 2, 1.0),
+            (3, 4, 20.0),
+        ]);
         let mut s = Steer::on(g, VIA4);
         s.active = None;
         let mem = pm_memory(&[VIA3, VIA4], VIA4, false, true);
@@ -4726,8 +5189,17 @@ mod tests {
         let failed: &[u16] = &[1, 5, 2];
         let across: &[u16] = &[1, 5, 3, 2];
         let graph = |loss| {
-            let mut g = pm_graph(&[(1, 5, 5.0), (5, 3, 5.0), (3, 2, 5.0), (1, 4, 20.0), (4, 2, 20.0)]);
-            g.edges.get_mut(&EdgeKey::new(nid(1), nid(4))).unwrap().loss_ratio = loss;
+            let mut g = pm_graph(&[
+                (1, 5, 5.0),
+                (5, 3, 5.0),
+                (3, 2, 5.0),
+                (1, 4, 20.0),
+                (4, 2, 20.0),
+            ]);
+            g.edges
+                .get_mut(&EdgeKey::new(nid(1), nid(4)))
+                .unwrap()
+                .loss_ratio = loss;
             g
         };
         let mem = pm_memory(&[failed], VIA4, true, false);
@@ -4767,9 +5239,17 @@ mod tests {
         let through: &[u16] = &[1, 3, 5, 6, 2];
         let graph = |loss| {
             let mut g = pm_graph(&[
-                (1, 4, 35.0), (4, 2, 35.0), (1, 3, 5.0), (3, 5, 5.0), (5, 6, 5.0), (6, 2, 5.0),
+                (1, 4, 35.0),
+                (4, 2, 35.0),
+                (1, 3, 5.0),
+                (3, 5, 5.0),
+                (5, 6, 5.0),
+                (6, 2, 5.0),
             ]);
-            g.edges.get_mut(&EdgeKey::new(nid(1), nid(4))).unwrap().loss_ratio = loss;
+            g.edges
+                .get_mut(&EdgeKey::new(nid(1), nid(4)))
+                .unwrap()
+                .loss_ratio = loss;
             g
         };
         let mem = pm_memory(&[failed], VIA4, true, false);
@@ -4788,17 +5268,28 @@ mod tests {
         let via5: &[u16] = &[1, 5, 2];
         let via6: &[u16] = &[1, 6, 2];
         let mut links = vec![
-            (1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 5, 10.0), (5, 2, 10.0),
-            (1, 4, 35.0), (4, 2, 35.0),
+            (1, 2, 30.0),
+            (1, 3, 5.0),
+            (3, 2, 5.0),
+            (1, 5, 10.0),
+            (5, 2, 10.0),
+            (1, 4, 35.0),
+            (4, 2, 35.0),
         ];
         let computed = [Some(VIA3), Some(VIA3), Some(VIA4)];
         let s = Steer::on(pm_graph(&links), VIA4);
         let mem = pm_memory(&[DIRECT], VIA3, false, true);
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(VIA4, DIRECT, via5, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(VIA4, DIRECT, via5, false)
+        );
         // Rebound to via-5, via-3 stays behind it, and the proven path is proposed.
         let mut mem = pm_memory(&[DIRECT], via5, true, false);
         mem.unanswered = vec![hops(VIA3)];
-        assert_eq!(chosen(s.run(Some(&mem), computed)), pm(via5, DIRECT, via5, false));
+        assert_eq!(
+            chosen(s.run(Some(&mem), computed)),
+            pm(via5, DIRECT, via5, false)
+        );
         // A second silent path does not hand the slot back to the first.
         links.extend([(1, 6, 12.0), (6, 2, 12.0)]);
         let mut mem = pm_memory(&[DIRECT], via5, false, true);
@@ -4830,8 +5321,15 @@ mod tests {
         let via6: &[u16] = &[1, 6, 2];
         let mut s = Steer::on(
             pm_graph(&[
-                (1, 2, 30.0), (1, 3, 5.0), (3, 2, 5.0), (1, 5, 10.0), (5, 2, 10.0),
-                (1, 6, 12.0), (6, 2, 12.0), (1, 4, 35.0), (4, 2, 35.0),
+                (1, 2, 30.0),
+                (1, 3, 5.0),
+                (3, 2, 5.0),
+                (1, 5, 10.0),
+                (5, 2, 10.0),
+                (1, 6, 12.0),
+                (6, 2, 12.0),
+                (1, 4, 35.0),
+                (4, 2, 35.0),
             ]),
             VIA4,
         );
@@ -4884,7 +5382,14 @@ mod tests {
         st.pri_hops = hops(&[1, 2, 4]);
         st.begin_install();
         let state = Arc::new(std::sync::Mutex::new(st));
-        let g = pm_graph(&[(1, 2, 5.0), (2, 4, 5.0), (1, 3, 5.0), (3, 4, 5.0), (1, 5, 1.0), (5, 4, 1.0)]);
+        let g = pm_graph(&[
+            (1, 2, 5.0),
+            (2, 4, 5.0),
+            (1, 3, 5.0),
+            (3, 4, 5.0),
+            (1, 5, 1.0),
+            (5, 4, 1.0),
+        ]);
         let mut p = mk_runtime(ObjectiveKind::DisjointPair);
         p.sbfd = Some(Arc::clone(&state));
         p.sm.commit_install(1, mk_path(&[1, 2, 4]), true);
@@ -4907,7 +5412,15 @@ mod tests {
                 congested: false,
             };
             let cheap = Some(mk_path(&[1, 5, 4]));
-            steer_color30(p, &view, 10_000_000_000, 300_000_000, cheap.clone(), cheap.clone(), cheap)
+            steer_color30(
+                p,
+                &view,
+                10_000_000_000,
+                300_000_000,
+                cheap.clone(),
+                cheap.clone(),
+                cheap,
+            )
         };
         let out = steer(&p, true);
         assert_eq!(chosen(out), pm(&[1, 2, 4], &[1, 2, 4], &[1, 3, 4], false));
@@ -4925,7 +5438,10 @@ mod tests {
     #[test]
     fn path_memory_does_not_force_a_departure_under_uplink_congestion() {
         let computed = [Some(DIRECT), Some(DIRECT), Some(VIA4)];
-        let mut s = Steer::on(pm_graph(&[(1, 2, 30.0), (1, 4, 35.0), (4, 2, 35.0)]), DIRECT);
+        let mut s = Steer::on(
+            pm_graph(&[(1, 2, 30.0), (1, 4, 35.0), (4, 2, 35.0)]),
+            DIRECT,
+        );
         let mem = pm_memory(&[DIRECT], VIA4, true, false);
         assert!(s.run(Some(&mem), computed).leave);
         s.congested = true;
@@ -4947,7 +5463,11 @@ mod tests {
         let mem = pm_memory(&[DIRECT], VIA3, false, true);
         let out = s.run(Some(&mem), computed);
         assert!(out.leave);
-        assert_eq!(out.cand.map(|c| c.hops), Some(hops(VIA4)), "via-3 is silent");
+        assert_eq!(
+            out.cand.map(|c| c.hops),
+            Some(hops(VIA4)),
+            "via-3 is silent"
+        );
         let mem = pm_memory(&[DIRECT], VIA3, true, false);
         let out = s.run(Some(&mem), computed);
         assert_eq!(out.cand.map(|c| c.hops), Some(hops(VIA3)), "via-3 answers");
@@ -4960,19 +5480,35 @@ mod tests {
             let mut sm = AntiFlapState::new(AntiFlapConfig::default());
             sm.commit_install(100, mk_path(&[1, 2]), false);
             propose_steered(
-                &mut sm, restart_hold, leave, 101, ObjectiveKind::DisjointPair,
-                Some(mk_path(&[1, 3, 2])), true, Some(50.0), None, frozen, None, Some(1), 0,
+                &mut sm,
+                restart_hold,
+                leave,
+                101,
+                ObjectiveKind::DisjointPair,
+                Some(mk_path(&[1, 3, 2])),
+                true,
+                Some(50.0),
+                None,
+                frozen,
+                None,
+                Some(1),
+                0,
             )
         };
         // Inside hold-down the same candidate is otherwise not installed.
-        assert!(!matches!(propose(false, false, false), Proposal::Install { .. }));
+        assert!(!matches!(
+            propose(false, false, false),
+            Proposal::Install { .. }
+        ));
         for frozen in [false, true] {
             assert!(matches!(
                 propose(false, true, frozen),
                 Proposal::Install { reason, is_failover: true, .. } if reason == SBFD_AVOID_REASON
             ));
         }
-        assert!(matches!(propose(true, true, false), Proposal::Frozen(r) if r == "sbfd_restart_hold"));
+        assert!(
+            matches!(propose(true, true, false), Proposal::Frozen(r) if r == "sbfd_restart_hold")
+        );
     }
 
     /// Drives the live detector and `update_advertised_silent` as `probe_tick` does (100 ms probes,
@@ -5010,8 +5546,10 @@ mod tests {
         let mut silent_down = BTreeSet::new();
         let mut first = BTreeMap::new();
         let mut liveness = crate::data_liveness::DataLiveness::default();
-        let mut counters: BTreeMap<String, (u64, u64)> =
-            peers.iter().map(|p| (format!("wg{p}"), (1_000, 0))).collect();
+        let mut counters: BTreeMap<String, (u64, u64)> = peers
+            .iter()
+            .map(|p| (format!("wg{p}"), (1_000, 0)))
+            .collect();
         for i in 1..=probes {
             for &p in peers {
                 if !lost(p, i) {
@@ -5101,7 +5639,10 @@ mod tests {
         let first = run_advertise_sim(&SIM_PEERS, 400, |p, i| {
             i >= 200 && (sim_background_loss(p, i) || (p == 2 && (300..306).contains(&i)))
         });
-        assert!(first.is_empty(), "originated LINK_DOWN under local congestion: {first:?}");
+        assert!(
+            first.is_empty(),
+            "originated LINK_DOWN under local congestion: {first:?}"
+        );
     }
 
     #[test]
@@ -5113,13 +5654,20 @@ mod tests {
             300 | 302 => p != 2,
             _ => false,
         });
-        assert!(first.is_empty(), "originated LINK_DOWN at the onset of congestion: {first:?}");
+        assert!(
+            first.is_empty(),
+            "originated LINK_DOWN at the onset of congestion: {first:?}"
+        );
     }
 
     #[test]
     fn real_single_peer_failure_is_originated_at_the_silence_threshold() {
         let first = run_advertise_sim(&SIM_PEERS, 330, |p, i| p == 2 && i >= 300);
-        assert_eq!(first, BTreeMap::from([(2, 302)]), "a clean failure must not be delayed");
+        assert_eq!(
+            first,
+            BTreeMap::from([(2, 302)]),
+            "a clean failure must not be delayed"
+        );
     }
 
     #[test]
@@ -5145,12 +5693,25 @@ mod tests {
     #[test]
     fn steady_background_loss_does_not_delay_a_real_failure() {
         // Every other peer steadily loses 1 probe in 33 (3%).
-        for peers in [&[2, 3, 4][..], &SIM_PEERS[..], &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..]] {
+        for peers in [
+            &[2, 3, 4][..],
+            &SIM_PEERS[..],
+            &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12][..],
+        ] {
             for phase in 0..33 {
                 let first = run_advertise_sim(peers, 330, |p, i| {
-                    if p == 2 { i >= 300 } else { (i + phase + p as u64 * 5).is_multiple_of(33) }
+                    if p == 2 {
+                        i >= 300
+                    } else {
+                        (i + phase + p as u64 * 5).is_multiple_of(33)
+                    }
                 });
-                assert_eq!(first, BTreeMap::from([(2, 302)]), "{} peers, phase {phase}", peers.len());
+                assert_eq!(
+                    first,
+                    BTreeMap::from([(2, 302)]),
+                    "{} peers, phase {phase}",
+                    peers.len()
+                );
             }
         }
     }
@@ -5159,9 +5720,18 @@ mod tests {
     fn held_back_peers_are_rechecked_until_acted_on() {
         let n2 = NodeId::new(2).unwrap();
         let since = BTreeMap::from([(n2, 5)]);
-        assert_eq!(silent_recheck_deadline(&BTreeMap::new(), &BTreeSet::new(), 7), None);
-        assert_eq!(silent_recheck_deadline(&since, &BTreeSet::new(), 7), Some(100_000_007));
-        assert_eq!(silent_recheck_deadline(&since, &BTreeSet::from([n2]), 7), None);
+        assert_eq!(
+            silent_recheck_deadline(&BTreeMap::new(), &BTreeSet::new(), 7),
+            None
+        );
+        assert_eq!(
+            silent_recheck_deadline(&since, &BTreeSet::new(), 7),
+            Some(100_000_007)
+        );
+        assert_eq!(
+            silent_recheck_deadline(&since, &BTreeSet::from([n2]), 7),
+            None
+        );
     }
 
     #[test]
@@ -5170,7 +5740,10 @@ mod tests {
             (i >= 200 && sim_background_loss(p, i)) || (p == 2 && i >= 300)
         });
         assert_eq!(first.keys().copied().collect::<Vec<_>>(), vec![2]);
-        assert!((320..=325).contains(&first[&2]), "expected about 2.3 s after the cut: {first:?}");
+        assert!(
+            (320..=325).contains(&first[&2]),
+            "expected about 2.3 s after the cut: {first:?}"
+        );
     }
 
     #[test]
@@ -5181,7 +5754,11 @@ mod tests {
             3 | 4 | 10 => i >= 290 && (i + p as u64).is_multiple_of(9),
             _ => false,
         });
-        assert_eq!(first, BTreeMap::from([(2, 309)]), "held back from probe 302 for 650 ms");
+        assert_eq!(
+            first,
+            BTreeMap::from([(2, 309)]),
+            "held back from probe 302 for 650 ms"
+        );
     }
 
     #[test]
@@ -5255,7 +5832,11 @@ mod tests {
     fn advertised_silence_is_sticky_until_the_peer_is_heard() {
         let (p2, none) = (BTreeSet::from([NodeId::new(2).unwrap()]), BTreeSet::new());
         let mut adv = BTreeSet::new();
-        let busy = UplinkEvidence { total: 5, affected: 3, alive_lossy: 2 };
+        let busy = UplinkEvidence {
+            total: 5,
+            affected: 3,
+            alive_lossy: 2,
+        };
         update_advertised_silent(&mut adv, &p2, &none, busy);
         assert!(adv.is_empty(), "deferred while congested");
         update_advertised_silent(&mut adv, &p2, &p2, busy);

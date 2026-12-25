@@ -95,7 +95,11 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
     if !summary.all_edges_down_nodes.is_empty() {
         let nid = summary.all_edges_down_nodes[0];
         let is_partition = !summary.degraded_nodes.is_empty();
-        let rc = if is_partition { "network_partition" } else { "transit_node_outage" };
+        let rc = if is_partition {
+            "network_partition"
+        } else {
+            "transit_node_outage"
+        };
         let edges: Vec<String> = summary
             .down_edges
             .iter()
@@ -108,7 +112,9 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
             direction: "bidirectional".to_string(),
             affected_node: Some(nid),
             confidence: 0.90,
-            reasoning: format!("All adjacencies attached to node {nid} are down (degraded={is_partition})."),
+            reasoning: format!(
+                "All adjacencies attached to node {nid} are down (degraded={is_partition})."
+            ),
             suggested_bounded_tune: None,
         };
     }
@@ -120,7 +126,9 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
             affected_node: None,
             confidence: 0.88,
             reasoning: format!("Adjacency link_down detected on {:?}.", summary.down_edges),
-            suggested_bounded_tune: Some("increase min_hold_s within [10, 120] if flapping continues".to_string()),
+            suggested_bounded_tune: Some(
+                "increase min_hold_s within [10, 120] if flapping continues".to_string(),
+            ),
         };
     }
     if !summary.loss_spikes.is_empty() {
@@ -136,7 +144,10 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
             direction: dir,
             affected_node: None,
             confidence: 0.90,
-            reasoning: format!("Directed one-way packet loss spike detected: {:?}.", summary.loss_spikes),
+            reasoning: format!(
+                "Directed one-way packet loss spike detected: {:?}.",
+                summary.loss_spikes
+            ),
             suggested_bounded_tune: None,
         };
     }
@@ -153,7 +164,10 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
             direction: dir,
             affected_node: None,
             confidence: 0.91,
-            reasoning: format!("Directed one-way latency jump detected: {:?}.", summary.latency_spikes),
+            reasoning: format!(
+                "Directed one-way latency jump detected: {:?}.",
+                summary.latency_spikes
+            ),
             suggested_bounded_tune: None,
         };
     }
@@ -164,7 +178,8 @@ pub fn run_heuristic(summary: &AnomalySummary) -> RcaVerdict {
             direction: "none".to_string(),
             affected_node: None,
             confidence: 0.85,
-            reasoning: "Small delay variance within hysteresis band; zero runtime switches.".to_string(),
+            reasoning: "Small delay variance within hysteresis band; zero runtime switches."
+                .to_string(),
             suggested_bounded_tune: None,
         };
     }
@@ -309,12 +324,18 @@ pub fn run_local_claude(case: &RcaCase, model: &str) -> Result<RcaVerdict, Strin
 
     let deadline = Instant::now() + CLAUDE_TIMEOUT;
     let status = loop {
-        match child.try_wait().map_err(|e| format!("claude try_wait failed: {e}"))? {
+        match child
+            .try_wait()
+            .map_err(|e| format!("claude try_wait failed: {e}"))?
+        {
             Some(st) => break st,
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("claude CLI timed out after {}s", CLAUDE_TIMEOUT.as_secs()));
+                return Err(format!(
+                    "claude CLI timed out after {}s",
+                    CLAUDE_TIMEOUT.as_secs()
+                ));
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -344,7 +365,11 @@ pub fn run_local_claude(case: &RcaCase, model: &str) -> Result<RcaVerdict, Strin
         .map_err(|e| format!("failed to parse claude RCA JSON '{json_s}': {e}"))
 }
 
-pub fn analyze(case: &RcaCase, summary: &AnomalySummary, backend: &RcaBackend) -> Result<RcaVerdict, String> {
+pub fn analyze(
+    case: &RcaCase,
+    summary: &AnomalySummary,
+    backend: &RcaBackend,
+) -> Result<RcaVerdict, String> {
     match backend {
         RcaBackend::Heuristic => Ok(run_heuristic(summary)),
         RcaBackend::LocalClaude { model } => run_local_claude(case, model),
@@ -358,7 +383,8 @@ mod tests {
 
     #[test]
     fn extract_json_object_strips_fences_and_prose() {
-        let raw = "Sure!\n```json\n{\"root_cause_type\":\"healthy\",\"faulty_edges\":[]}\n```\nDone.";
+        let raw =
+            "Sure!\n```json\n{\"root_cause_type\":\"healthy\",\"faulty_edges\":[]}\n```\nDone.";
         assert_eq!(
             extract_json_object(raw).unwrap(),
             "{\"root_cause_type\":\"healthy\",\"faulty_edges\":[]}"
@@ -372,8 +398,13 @@ mod tests {
             case_id: "chaos99_secret_ground_truth".to_string(),
             description: "secret desc".to_string(),
             edges: vec![EdgeSample {
-                src: 4, dst: 2, delay_ms: 90.0, baseline_delay_ms: 50.0,
-                jitter_ms: 0.2, loss_long: 0.0, link_down: false,
+                src: 4,
+                dst: 2,
+                delay_ms: 90.0,
+                baseline_delay_ms: 50.0,
+                jitter_ms: 0.2,
+                loss_long: 0.0,
+                link_down: false,
             }],
             events: vec![SwitchEventSample {
                 node: "wat-real-name".to_string(),
@@ -384,9 +415,14 @@ mod tests {
                 new_hops: vec![1, 3, 2],
             }],
             nodes: vec![NodeHealthSample {
-                node_id: 1, node_name: "wat-real-name".to_string(), heartbeat_stalled: false,
-                event_ship_errors_delta: 0, sbfd_primary_failed: false, runtime_switches: 1,
-                in_sync: true, degraded: false,
+                node_id: 1,
+                node_name: "wat-real-name".to_string(),
+                heartbeat_stalled: false,
+                event_ship_errors_delta: 0,
+                sbfd_primary_failed: false,
+                runtime_switches: 1,
+                in_sync: true,
+                degraded: false,
             }],
             ground_truth: None,
         };

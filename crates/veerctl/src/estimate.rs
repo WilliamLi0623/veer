@@ -214,9 +214,17 @@ pub struct EstimateReport {
 
 impl EstimateReport {
     pub fn exit_code(&self) -> i32 {
-        if self.headroom.iter().any(|f| f.severity == ScaleSeverity::Fail) {
+        if self
+            .headroom
+            .iter()
+            .any(|f| f.severity == ScaleSeverity::Fail)
+        {
             1
-        } else if self.headroom.iter().any(|f| f.severity == ScaleSeverity::Warn) {
+        } else if self
+            .headroom
+            .iter()
+            .any(|f| f.severity == ScaleSeverity::Warn)
+        {
             2
         } else {
             0
@@ -274,7 +282,9 @@ pub fn parse_estimate_args(args: &[String]) -> Result<EstimateOptions, String> {
                 o.relay_mode = Some(match next(i, flag)? {
                     "demand" => RelayMode::Demand,
                     "blind" => RelayMode::Blind,
-                    other => return Err(format!("invalid --relay-mode '{other}' (use demand|blind)")),
+                    other => {
+                        return Err(format!("invalid --relay-mode '{other}' (use demand|blind)"))
+                    }
                 });
                 i += 2;
             }
@@ -290,7 +300,9 @@ pub fn parse_estimate_args(args: &[String]) -> Result<EstimateOptions, String> {
                 o.origination = match next(i, flag)? {
                     "v05" => OriginationModel::V05,
                     "legacy" => OriginationModel::Legacy,
-                    other => return Err(format!("invalid --origination '{other}' (use v05|legacy)")),
+                    other => {
+                        return Err(format!("invalid --origination '{other}' (use v05|legacy)"))
+                    }
                 };
                 i += 2;
             }
@@ -349,13 +361,19 @@ pub fn parse_estimate_args(args: &[String]) -> Result<EstimateOptions, String> {
                 i += 2;
             }
             "--srlg-per-edge" => {
-                o.srlg_per_edge =
-                    Some(next(i, flag)?.parse().map_err(|_| "invalid --srlg-per-edge")?);
+                o.srlg_per_edge = Some(
+                    next(i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid --srlg-per-edge")?,
+                );
                 i += 2;
             }
             "--sbfd-policies" => {
-                o.sbfd_policies =
-                    Some(next(i, flag)?.parse().map_err(|_| "invalid --sbfd-policies")?);
+                o.sbfd_policies = Some(
+                    next(i, flag)?
+                        .parse()
+                        .map_err(|_| "invalid --sbfd-policies")?,
+                );
                 i += 2;
             }
             "--avg-hops" => {
@@ -438,7 +456,9 @@ fn print_estimate_help() {
     println!("veerctl estimate: analytic control-plane bandwidth, quota, cardinality, and headroom estimator");
     println!("Usage:");
     println!("  veerctl estimate [--config <veerd.toml>] [--nodes N] [--degree D]");
-    println!("                   [--transports T] [--multi-transport-frac F] [--underlay ipv4|ipv6]");
+    println!(
+        "                   [--transports T] [--multi-transport-frac F] [--underlay ipv4|ipv6]"
+    );
     println!("                   [--relay-mode demand|blind] [--rho R] [--origination v05|legacy]");
     println!("                   [--lsa-min-interval-ms 2000] [--lsa-refresh-s 4] [--probe-interval-ms 100]");
     println!("                   [--mtu-interval-s 60] [--loss-rate p] [--unhealthy-frac u]");
@@ -517,13 +537,7 @@ pub fn simulate_v05_origination_hz(
     sends as f64 / total_ticks as f64
 }
 
-fn copy_count(
-    mode: RelayMode,
-    n: usize,
-    d: usize,
-    rho: usize,
-    unhealthy_frac: f64,
-) -> (f64, bool) {
+fn copy_count(mode: RelayMode, n: usize, d: usize, rho: usize, unhealthy_frac: f64) -> (f64, bool) {
     if n <= 1 || d == 0 {
         return (0.0, false);
     }
@@ -628,7 +642,9 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
                 (total, m_adj, m_sum, t_avg, t_m, mtu)
             } else {
                 let t = opts.transports.unwrap_or(1).clamp(1, 4);
-                let frac = opts.multi_transport_frac.unwrap_or(if t > 1 { 1.0 } else { 0.0 });
+                let frac = opts
+                    .multi_transport_frac
+                    .unwrap_or(if t > 1 { 1.0 } else { 0.0 });
                 let m = if t > 1 {
                     ((degree as f64) * frac).round() as usize
                 } else {
@@ -644,7 +660,9 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
             }
         } else {
             let t = opts.transports.unwrap_or(1).clamp(1, 4);
-            let frac = opts.multi_transport_frac.unwrap_or(if t > 1 { 1.0 } else { 0.0 });
+            let frac = opts
+                .multi_transport_frac
+                .unwrap_or(if t > 1 { 1.0 } else { 0.0 });
             let m = if t > 1 {
                 ((degree as f64) * frac).round() as usize
             } else {
@@ -787,13 +805,8 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         1.0
     };
 
-    let (c_mode, used_sparse_approx) = copy_count(
-        relay_mode,
-        nodes,
-        degree,
-        rho as usize,
-        opts.unhealthy_frac,
-    );
+    let (c_mode, used_sparse_approx) =
+        copy_count(relay_mode, nodes, degree, rho as usize, opts.unhealthy_frac);
     let (c_blind, _) = copy_count(RelayMode::Blind, nodes, degree, rho as usize, 0.0);
     let (c_flex, _) = copy_count(
         relay_mode,
@@ -886,9 +899,7 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         mtu_ack_wire_bytes(u_ov)
     };
     let mtu_pps = (total_tx_count as f64) * 2.0 / (mtu_interval_s as f64);
-    let mtu_inner_bps = (total_tx_count as f64)
-        * ((avg_mtu + mtu_ack_inner) as f64)
-        * 8.0
+    let mtu_inner_bps = (total_tx_count as f64) * ((avg_mtu + mtu_ack_inner) as f64) * 8.0
         / (mtu_interval_s as f64);
     let mtu_wire_bps = (total_tx_count as f64)
         * ((mtu_probe_wire_bytes(avg_mtu, u_ov) + mtu_ack_wire) as f64)
@@ -1011,9 +1022,7 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
     let mut sbfd_wire_bps = 0.0;
     if sbfd_policies > 0 {
         let f_pps = 1000.0 / (sbfd_interval_ms as f64);
-        let pps = (sbfd_policies as f64)
-            * f_pps
-            * (1.2 * opts.avg_hops + 1.6 * opts.reply_hops)
+        let pps = (sbfd_policies as f64) * f_pps * (1.2 * opts.avg_hops + 1.6 * opts.reply_hops)
             / (nodes as f64);
         let inner_bps = pps * (sbfd_inner_bytes(srv6_overhead) as f64) * 8.0;
         sbfd_wire_bps = pps * (sbfd_wire_bytes(srv6_overhead, u_ov) as f64) * 8.0;
@@ -1031,8 +1040,12 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
     let inner_bps: f64 = per_kind.iter().map(|k| k.inner_bps).sum();
     let wire_bps: f64 = per_kind.iter().map(|k| k.wire_bps).sum();
     let monthly_tx_gb = wire_bps * month_factor;
-    let blind_wire_bps =
-        probe_wire_bps + mtu_wire_bps + lsa_blind_wire_bps + tx_blind_wire_bps + flex_blind_wire_bps + sbfd_wire_bps;
+    let blind_wire_bps = probe_wire_bps
+        + mtu_wire_bps
+        + lsa_blind_wire_bps
+        + tx_blind_wire_bps
+        + flex_blind_wire_bps
+        + sbfd_wire_bps;
     let blind_monthly_tx_gb = blind_wire_bps * month_factor;
     let quota_pct = opts.monthly_quota_gb.map(|q| monthly_tx_gb * 100.0 / q);
 
@@ -1085,14 +1098,19 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
             headroom.push(ScaleFinding {
                 id: "L4",
                 severity: ScaleSeverity::Fail,
-                detail: format!("EdgeTransportDb keys {est_tx_keys} exceeds cap {}", caps.edge_keys),
+                detail: format!(
+                    "EdgeTransportDb keys {est_tx_keys} exceeds cap {}",
+                    caps.edge_keys
+                ),
                 remediation: Some("Reduce multi-transport degree or stay <= 8192 keys".to_string()),
             });
         } else if (est_tx_keys * 100) / MAX_FLOOD_EDGE_KEYS >= 80 {
             headroom.push(ScaleFinding {
                 id: "L4",
                 severity: ScaleSeverity::Warn,
-                detail: format!("EdgeTransportDb keys {est_tx_keys}/{MAX_FLOOD_EDGE_KEYS} (>= 80%)"),
+                detail: format!(
+                    "EdgeTransportDb keys {est_tx_keys}/{MAX_FLOOD_EDGE_KEYS} (>= 80%)"
+                ),
                 remediation: Some("Bound multi-transport mesh degree".to_string()),
             });
         }
@@ -1152,7 +1170,9 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         headroom.push(ScaleFinding {
             id: "L8",
             severity: ScaleSeverity::Fail,
-            detail: format!("estimated {est_fds} FDs exceeds packaged LimitNOFILE={DEFAULT_SYSTEMD_NOFILE}"),
+            detail: format!(
+                "estimated {est_fds} FDs exceeds packaged LimitNOFILE={DEFAULT_SYSTEMD_NOFILE}"
+            ),
             remediation: Some("Raise LimitNOFILE in a veerd.service systemd drop-in".to_string()),
         });
     } else if (est_fds * 100) / DEFAULT_SYSTEMD_NOFILE >= 80 {
@@ -1177,7 +1197,9 @@ pub fn compute_estimate(opts: &EstimateOptions) -> Result<EstimateReport, String
         headroom.push(ScaleFinding {
             id: "L10",
             severity: ScaleSeverity::Warn,
-            detail: format!("relay_mode = \"blind\" at degree {degree} produces O(d^2) relay amplification"),
+            detail: format!(
+                "relay_mode = \"blind\" at degree {degree} produces O(d^2) relay amplification"
+            ),
             remediation: Some("Use relay_mode = \"demand\" with relay_rho = 2".to_string()),
         });
     }
@@ -1395,7 +1417,11 @@ mod tests {
             };
             let rep_d = compute_estimate(&opts_d).unwrap();
             let probe = rep_d.per_kind.iter().find(|k| k.kind == "probe").unwrap();
-            let lsa_d = rep_d.per_kind.iter().find(|k| k.kind == "edge_lsa").unwrap();
+            let lsa_d = rep_d
+                .per_kind
+                .iter()
+                .find(|k| k.kind == "edge_lsa")
+                .unwrap();
             assert!(
                 (probe.wire_bps / 1e3 - exp_probe).abs() < 0.1,
                 "N={n}: probe {:.2} != {exp_probe}",
@@ -1410,7 +1436,11 @@ mod tests {
             let mut opts_b = opts_d.clone();
             opts_b.relay_mode = Some(RelayMode::Blind);
             let rep_b = compute_estimate(&opts_b).unwrap();
-            let lsa_b = rep_b.per_kind.iter().find(|k| k.kind == "edge_lsa").unwrap();
+            let lsa_b = rep_b
+                .per_kind
+                .iter()
+                .find(|k| k.kind == "edge_lsa")
+                .unwrap();
             assert!(
                 (lsa_b.wire_bps / 1e3 - exp_blind_lsa).abs() < 0.1,
                 "N={n}: blind LSA {:.2} != {exp_blind_lsa}",
@@ -1435,12 +1465,10 @@ mod tests {
     fn config_vs_parametric_parity_on_example_toml() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let raw = std::fs::read_to_string(root.join("config/veerd.example.toml")).unwrap();
-        let sanitized = raw
-            .replace("<NODE_MGMT_IP>", "127.0.0.1")
-            .replace(
-                "<64_HEX_CHAR_PSK>",
-                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-            );
+        let sanitized = raw.replace("<NODE_MGMT_IP>", "127.0.0.1").replace(
+            "<64_HEX_CHAR_PSK>",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
         let tmp = std::env::temp_dir().join("veer_estimate_parity_test.toml");
         std::fs::write(&tmp, sanitized).unwrap();
         let cfg_opts = EstimateOptions {
@@ -1486,8 +1514,18 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let base_probe = base.per_kind.iter().find(|k| k.kind == "probe").unwrap().inner_bps;
-        let adap_probe = adap_v2.per_kind.iter().find(|k| k.kind == "probe").unwrap().inner_bps;
+        let base_probe = base
+            .per_kind
+            .iter()
+            .find(|k| k.kind == "probe")
+            .unwrap()
+            .inner_bps;
+        let adap_probe = adap_v2
+            .per_kind
+            .iter()
+            .find(|k| k.kind == "probe")
+            .unwrap()
+            .inner_bps;
         // Exact -87.5% probe TX reduction at steady k=3 (800 ms vs 100 ms base).
         assert!((adap_probe / base_probe - 0.125).abs() < 1e-9);
         // Combined veer/v3 Regime A (metric_refresh_s = 30) + H17 adaptive quiet cadence:

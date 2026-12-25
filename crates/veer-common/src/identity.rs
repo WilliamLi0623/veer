@@ -105,10 +105,14 @@ impl IdentityConfig {
             return Ok(());
         }
         if self.node_key_path.trim().is_empty() {
-            return Err("identity.node_key_path must not be empty when identity.mode != off".to_string());
+            return Err(
+                "identity.node_key_path must not be empty when identity.mode != off".to_string(),
+            );
         }
         if self.registry_path.trim().is_empty() {
-            return Err("identity.registry_path must not be empty when identity.mode != off".to_string());
+            return Err(
+                "identity.registry_path must not be empty when identity.mode != off".to_string(),
+            );
         }
         if self.registry_state_path.trim().is_empty() {
             return Err(
@@ -134,7 +138,9 @@ pub struct PersistedRegistryState {
 /// Reads the persisted anti-rollback registry state (`W5 #6` + Gate W1 P2-5).
 /// Accepts both legacy single-integer files (`"<gen>\n"`) and hash-pinned files
 /// (`"<gen> <blake3_hex64>\n"`). Returns `Ok(None)` when the file does not yet exist.
-pub fn read_persisted_registry_state(path: &Path) -> Result<Option<PersistedRegistryState>, String> {
+pub fn read_persisted_registry_state(
+    path: &Path,
+) -> Result<Option<PersistedRegistryState>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -208,10 +214,7 @@ pub fn write_state_file_atomic(path: &Path, body: &str) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("create state file dir {}: {e}", parent.display()))?;
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state");
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
     {
         let mut f = std::fs::OpenOptions::new()
@@ -232,11 +235,7 @@ pub fn write_state_file_atomic(path: &Path, body: &str) -> Result<(), String> {
     }
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "rename {} -> {}: {e}",
-            tmp_path.display(),
-            path.display()
-        )
+        format!("rename {} -> {}: {e}", tmp_path.display(), path.display())
     })?;
     #[cfg(unix)]
     {
@@ -277,7 +276,10 @@ pub fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
 pub fn parse_hex_64(raw: &str) -> Result<[u8; 64], String> {
     let s = raw.trim();
     if s.len() != 128 {
-        return Err(format!("expected 128 hex chars (64 bytes), got {}", s.len()));
+        return Err(format!(
+            "expected 128 hex chars (64 bytes), got {}",
+            s.len()
+        ));
     }
     // The byte-pair slices below need every byte to be a char boundary.
     if !s.is_ascii() {
@@ -344,17 +346,20 @@ impl NodeIdentity {
                 ));
             }
         }
-        let raw = std::fs::read(path)
-            .map_err(|e| format!("read key file {}: {e}", path.display()))?;
+        let raw =
+            std::fs::read(path).map_err(|e| format!("read key file {}: {e}", path.display()))?;
         let seed = if raw.len() == 32 {
             let mut s = [0u8; 32];
             s.copy_from_slice(&raw);
             s
         } else {
-            let txt = std::str::from_utf8(&raw)
-                .map_err(|_| format!("key file {} is neither 32 raw bytes nor valid UTF-8 hex", path.display()))?;
-            parse_hex_32(txt)
-                .map_err(|e| format!("invalid hex seed in {}: {e}", path.display()))?
+            let txt = std::str::from_utf8(&raw).map_err(|_| {
+                format!(
+                    "key file {} is neither 32 raw bytes nor valid UTF-8 hex",
+                    path.display()
+                )
+            })?;
+            parse_hex_32(txt).map_err(|e| format!("invalid hex seed in {}: {e}", path.display()))?
         };
         Self::from_seed(seed)
     }
@@ -630,7 +635,11 @@ pub struct VerifiedRegistry {
 
 impl VerifiedRegistry {
     fn wipe_pair_keys(&mut self) {
-        for key in self.nodes.values_mut().filter_map(|e| e.pair_mac_key.as_mut()) {
+        for key in self
+            .nodes
+            .values_mut()
+            .filter_map(|e| e.pair_mac_key.as_mut())
+        {
             for b in key {
                 // SAFETY: `b` points into a key owned by this registry.
                 unsafe { std::ptr::write_volatile(b, 0) };
@@ -668,9 +677,8 @@ impl VerifiedRegistry {
     ) -> Result<Self, String> {
         reg.verify_admin_sig(mesh_admin_pk)?;
         let local_ed25519_pk = my_identity.ed25519_pk();
-        let prev = prev.filter(|p| {
-            p.local_id == Some(my_id) && p.local_ed25519_pk == local_ed25519_pk
-        });
+        let prev =
+            prev.filter(|p| p.local_id == Some(my_id) && p.local_ed25519_pk == local_ed25519_pk);
         // Built in place so that keys are wiped on the error returns too.
         let mut out = Self {
             generation: reg.generation,
@@ -706,10 +714,18 @@ impl VerifiedRegistry {
         }
         // Verify local node is present, non-revoked, and its pk matches local seed!
         match out.nodes.get(&my_id) {
-            None => return Err(format!("local node_id {my_id} missing from verified registry")),
-            Some(e) if e.revoked => return Err(format!("local node_id {my_id} is revoked in registry")),
+            None => {
+                return Err(format!(
+                    "local node_id {my_id} missing from verified registry"
+                ))
+            }
+            Some(e) if e.revoked => {
+                return Err(format!("local node_id {my_id} is revoked in registry"))
+            }
             Some(e) if e.ed25519_pk != local_ed25519_pk => {
-                return Err(format!("local node_id {my_id} public key does not match registry"));
+                return Err(format!(
+                    "local node_id {my_id} public key does not match registry"
+                ));
             }
             Some(_) => {}
         }
@@ -752,7 +768,9 @@ impl VerifiedRegistry {
 
     /// Returns `true` iff any non-revoked node holds `role`.
     pub fn any_active_with_role(&self, role: &str) -> bool {
-        self.nodes.values().any(|e| !e.revoked && e.roles.iter().any(|r| r == role))
+        self.nodes
+            .values()
+            .any(|e| !e.revoked && e.roles.iter().any(|r| r == role))
     }
 
     pub fn iter_nodes(&self) -> impl Iterator<Item = (&NodeId, &VerifiedNodeEntry)> {
@@ -1003,7 +1021,12 @@ impl WireEpochController {
         if !eligible {
             self.ready_since_mono_s = None;
             // Immediate fail-safe downgrade when any origin lacks V3_READY or identity is disabled.
-            if self.active == ActiveWireEpoch::V3 && (!all_origins_v3_ready || mode == IdentityMode::Off || wire_epoch_cfg == WireEpochMode::V2 || !has_valid_identity) {
+            if self.active == ActiveWireEpoch::V3
+                && (!all_origins_v3_ready
+                    || mode == IdentityMode::Off
+                    || wire_epoch_cfg == WireEpochMode::V2
+                    || !has_valid_identity)
+            {
                 self.active = ActiveWireEpoch::V2;
                 self.transitions_to_v2 += 1;
                 return Some(ActiveWireEpoch::V2);
@@ -1016,7 +1039,11 @@ impl WireEpochController {
         }
         let since = *self.ready_since_mono_s.get_or_insert(mono_s);
         let first_upgrade = self.transitions_to_v3 == 0 && self.transitions_to_v2 == 0;
-        let hold_s = if first_upgrade && self.v3_frame_seen { 0 } else { self.upgrade_hold_s };
+        let hold_s = if first_upgrade && self.v3_frame_seen {
+            0
+        } else {
+            self.upgrade_hold_s
+        };
         if mono_s.saturating_sub(since) >= hold_s {
             self.active = ActiveWireEpoch::V3;
             self.transitions_to_v3 += 1;
@@ -1034,14 +1061,12 @@ mod tests {
     #[test]
     fn rfc8032_ed25519_test_vectors() {
         // Test 1: empty message
-        let seed1 = parse_hex_32(
-            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-        )
-        .unwrap();
-        let expected_pk1 = parse_hex_32(
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-        )
-        .unwrap();
+        let seed1 =
+            parse_hex_32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap();
+        let expected_pk1 =
+            parse_hex_32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap();
         let expected_sig1 = parse_hex_64(
             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
              5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
@@ -1055,14 +1080,12 @@ mod tests {
         assert!(!verify_ed25519_sig(&expected_pk1, b"x", &sig1));
 
         // Test 2: single byte 0x72
-        let seed2 = parse_hex_32(
-            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
-        )
-        .unwrap();
-        let expected_pk2 = parse_hex_32(
-            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
-        )
-        .unwrap();
+        let seed2 =
+            parse_hex_32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+                .unwrap();
+        let expected_pk2 =
+            parse_hex_32("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+                .unwrap();
         let expected_sig2 = parse_hex_64(
             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
              085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
@@ -1138,8 +1161,12 @@ mod tests {
             ],
         };
         reg.sign_with_admin(admin_seed).unwrap();
-        let vr = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1).unwrap();
-        assert!(matches!(vr.lookup(NodeId::new(2).unwrap()), RegistryLookup::Active(_)));
+        let vr = VerifiedRegistry::build(&reg, &admin.ed25519_pk(), NodeId::new(1).unwrap(), &id1)
+            .unwrap();
+        assert!(matches!(
+            vr.lookup(NodeId::new(2).unwrap()),
+            RegistryLookup::Active(_)
+        ));
         assert_eq!(vr.lookup(NodeId::new(3).unwrap()), RegistryLookup::Revoked);
         assert_eq!(vr.lookup(NodeId::new(99).unwrap()), RegistryLookup::Unknown);
         assert!(vr.pair_mac_key(NodeId::new(2).unwrap()).is_some());
@@ -1159,7 +1186,10 @@ mod tests {
         for _ in 0..128 {
             assert!(lim.allow(n2, t0));
         }
-        assert!(!lim.allow(n2, t0), "129th verify at same ns must hit budget");
+        assert!(
+            !lim.allow(n2, t0),
+            "129th verify at same ns must hit budget"
+        );
         // After 500 ms, 32 tokens refill.
         let t1 = t0 + 500_000_000;
         for _ in 0..32 {
@@ -1175,7 +1205,14 @@ mod tests {
         // Mixed cluster (v0.5 present -> all_origins_v3_ready = false) stays V2 forever.
         for t in 0..20 {
             assert_eq!(
-                ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, false, t),
+                ctl.evaluate(
+                    IdentityMode::Enforce,
+                    WireEpochMode::Auto,
+                    true,
+                    true,
+                    false,
+                    t
+                ),
                 None
             );
             assert_eq!(ctl.active(), ActiveWireEpoch::V2);
@@ -1183,20 +1220,41 @@ mod tests {
         // All-v0.6 cluster upgrades after continuous 5 s hold.
         for t in 20..25 {
             assert_eq!(
-                ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, t),
+                ctl.evaluate(
+                    IdentityMode::Enforce,
+                    WireEpochMode::Auto,
+                    true,
+                    true,
+                    true,
+                    t
+                ),
                 None
             );
             assert_eq!(ctl.active(), ActiveWireEpoch::V2);
         }
         assert_eq!(
-            ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, true, 25),
+            ctl.evaluate(
+                IdentityMode::Enforce,
+                WireEpochMode::Auto,
+                true,
+                true,
+                true,
+                25
+            ),
             Some(ActiveWireEpoch::V3)
         );
         assert_eq!(ctl.active(), ActiveWireEpoch::V3);
 
         // v0.5 rejoin reverts to V2 IMMEDIATELY (within 1 tick / refresh).
         assert_eq!(
-            ctl.evaluate(IdentityMode::Enforce, WireEpochMode::Auto, true, true, false, 26),
+            ctl.evaluate(
+                IdentityMode::Enforce,
+                WireEpochMode::Auto,
+                true,
+                true,
+                false,
+                26
+            ),
             Some(ActiveWireEpoch::V2)
         );
         assert_eq!(ctl.active(), ActiveWireEpoch::V2);
@@ -1207,7 +1265,14 @@ mod tests {
     #[test]
     fn e3_restart_joins_v3_fleet_without_hold_but_later_upgrades_wait() {
         let step = |ctl: &mut WireEpochController, ready: bool, t: u64| {
-            ctl.evaluate(IdentityMode::Observe, WireEpochMode::Auto, true, true, ready, t)
+            ctl.evaluate(
+                IdentityMode::Observe,
+                WireEpochMode::Auto,
+                true,
+                true,
+                ready,
+                t,
+            )
         };
         let mut ctl = WireEpochController::new(30);
         ctl.note_v3_frame();
@@ -1236,12 +1301,21 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(uniq);
         let state_path = dir.join("registry.generation");
-        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), None);
+        assert_eq!(
+            read_persisted_registry_generation(&state_path).unwrap(),
+            None
+        );
 
         write_persisted_registry_generation_atomic(&state_path, 7).unwrap();
-        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(7));
+        assert_eq!(
+            read_persisted_registry_generation(&state_path).unwrap(),
+            Some(7)
+        );
         write_persisted_registry_generation_atomic(&state_path, 42).unwrap();
-        assert_eq!(read_persisted_registry_generation(&state_path).unwrap(), Some(42));
+        assert_eq!(
+            read_persisted_registry_generation(&state_path).unwrap(),
+            Some(42)
+        );
 
         // Verify no leftover .tmp files remain in parent directory.
         let entries: Vec<String> = std::fs::read_dir(&dir)
@@ -1315,25 +1389,42 @@ mod tests {
         reg.sign_with_admin([0xAA; 32]).unwrap();
         let next = reuse(&reg, &prev);
         assert_eq!(next.generation, 2);
-        assert_eq!(next.pair_mac_key(nid(2)), Some(SENTINEL), "DH must be skipped");
+        assert_eq!(
+            next.pair_mac_key(nid(2)),
+            Some(SENTINEL),
+            "DH must be skipped"
+        );
         assert!(next.has_role(nid(2), "relay") && !next.has_role(nid(2), "old"));
         assert_eq!(next.pair_mac_key(nid(1)), None);
     }
 
     #[test]
     fn build_reusing_recomputes_on_rotation_unrevoke_and_new_node() {
-        let prev = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, true)]));
-        let reg = signed_reg(2, &[(1, 1, false), (2, 22, false), (3, 3, false), (4, 4, false)]);
+        let prev = poisoned(&signed_reg(
+            1,
+            &[(1, 1, false), (2, 2, false), (3, 3, true)],
+        ));
+        let reg = signed_reg(
+            2,
+            &[(1, 1, false), (2, 22, false), (3, 3, false), (4, 4, false)],
+        );
         let next = reuse(&reg, &prev);
         for peer in [2, 3, 4] {
-            assert_eq!(next.pair_mac_key(nid(peer)), fresh_key(&reg, peer), "peer {peer}");
+            assert_eq!(
+                next.pair_mac_key(nid(peer)),
+                fresh_key(&reg, peer),
+                "peer {peer}"
+            );
             assert!(next.pair_mac_key(nid(peer)).is_some_and(|k| k != SENTINEL));
         }
     }
 
     #[test]
     fn build_reusing_drops_key_on_revoke_or_removal_and_rederives_on_readd() {
-        let prev = poisoned(&signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, false)]));
+        let prev = poisoned(&signed_reg(
+            1,
+            &[(1, 1, false), (2, 2, false), (3, 3, false)],
+        ));
         let cut = signed_reg(2, &[(1, 1, false), (2, 2, true)]);
         let next = reuse(&cut, &prev);
         for peer in [2, 3] {
@@ -1354,24 +1445,31 @@ mod tests {
         let reg = signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 3, false)]);
 
         // Same registry, different local node_id.
-        let mut other_id =
-            VerifiedRegistry::build(&reg, &admin_pk(), nid(3), &ident(3)).unwrap();
+        let mut other_id = VerifiedRegistry::build(&reg, &admin_pk(), nid(3), &ident(3)).unwrap();
         other_id.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
-        assert_eq!(reuse(&reg, &other_id).pair_mac_key(nid(2)), fresh_key(&reg, 2));
+        assert_eq!(
+            reuse(&reg, &other_id).pair_mac_key(nid(2)),
+            fresh_key(&reg, 2)
+        );
 
         // Different local node_id holding the same local key: only the id check rejects it.
         let twin = signed_reg(1, &[(1, 1, false), (2, 2, false), (3, 1, false)]);
-        let mut same_key =
-            VerifiedRegistry::build(&twin, &admin_pk(), nid(3), &ident(1)).unwrap();
+        let mut same_key = VerifiedRegistry::build(&twin, &admin_pk(), nid(3), &ident(1)).unwrap();
         same_key.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
-        assert_eq!(reuse(&twin, &same_key).pair_mac_key(nid(2)), fresh_key(&twin, 2));
+        assert_eq!(
+            reuse(&twin, &same_key).pair_mac_key(nid(2)),
+            fresh_key(&twin, 2)
+        );
 
         // Same local node_id, different local secret.
         let old_reg = signed_reg(1, &[(1, 11, false), (2, 2, false)]);
         let mut other_key =
             VerifiedRegistry::build(&old_reg, &admin_pk(), nid(1), &ident(11)).unwrap();
         other_key.nodes.get_mut(&nid(2)).unwrap().pair_mac_key = Some(SENTINEL);
-        assert_eq!(reuse(&reg, &other_key).pair_mac_key(nid(2)), fresh_key(&reg, 2));
+        assert_eq!(
+            reuse(&reg, &other_key).pair_mac_key(nid(2)),
+            fresh_key(&reg, 2)
+        );
     }
 
     #[test]
@@ -1406,7 +1504,10 @@ mod tests {
             admin_sig: h64,
             nodes: Vec::new(),
         };
-        assert!(reg.verify_admin_sig(&[0u8; 32]).unwrap_err().contains("admin_sig"));
+        assert!(reg
+            .verify_admin_sig(&[0u8; 32])
+            .unwrap_err()
+            .contains("admin_sig"));
         reg.admin_sig = "00".repeat(64);
         reg.nodes.push(RegistryNodeRecord {
             node_id: 1,
@@ -1414,6 +1515,9 @@ mod tests {
             roles: Vec::new(),
             revoked: false,
         });
-        assert!(reg.verify_admin_sig(&[0u8; 32]).unwrap_err().contains("ed25519_pk"));
+        assert!(reg
+            .verify_admin_sig(&[0u8; 32])
+            .unwrap_err()
+            .contains("ed25519_pk"));
     }
 }

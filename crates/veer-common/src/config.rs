@@ -348,7 +348,10 @@ impl ProbeConfig {
             return Err(format!("ewma_alpha {} must be in (0, 1]", self.ewma_alpha));
         }
         if self.probe_dscp > 63 {
-            return Err(format!("probe_dscp {} out of range 0..=63", self.probe_dscp));
+            return Err(format!(
+                "probe_dscp {} out of range 0..=63",
+                self.probe_dscp
+            ));
         }
         if self.adaptive_active_max_k > 3 {
             return Err(format!(
@@ -413,7 +416,10 @@ impl ProbeConfig {
                 return Err(format!("invalid iface name '{}'", adj.iface));
             }
             if adj.peer_id == self.node_id {
-                return Err(format!("self-adjacency not allowed for node {}", self.node_id));
+                return Err(format!(
+                    "self-adjacency not allowed for node {}",
+                    self.node_id
+                ));
             }
             if !peers.insert(adj.peer_id) {
                 return Err(format!("duplicate adjacency for peer {}", adj.peer_id));
@@ -464,7 +470,12 @@ impl ProbeConfig {
                 ));
             }
             if !adj.transports.is_empty() {
-                if global_iface_counts.get(adj.iface.as_str()).copied().unwrap_or(0) > 1 {
+                if global_iface_counts
+                    .get(adj.iface.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
                     return Err(format!(
                         "multi-transport peer {} primary iface '{}' must be globally unique across all adjacencies and transports",
                         adj.peer_id, adj.iface
@@ -511,7 +522,12 @@ impl ProbeConfig {
                             adj.peer_id, t.name, t.iface
                         ));
                     }
-                    if global_iface_counts.get(t.iface.as_str()).copied().unwrap_or(0) > 1 {
+                    if global_iface_counts
+                        .get(t.iface.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                    {
                         return Err(format!(
                             "peer {} transport '{}' iface '{}' must be globally unique across all adjacencies and transports",
                             adj.peer_id, t.name, t.iface
@@ -580,7 +596,10 @@ impl ProbeConfig {
 pub fn parse_hex_32(hex: &str) -> Result<[u8; 32], String> {
     let s = hex.trim();
     if s.len() != 64 {
-        return Err(format!("psk_hex must be exactly 64 hex chars, got {}", s.len()));
+        return Err(format!(
+            "psk_hex must be exactly 64 hex chars, got {}",
+            s.len()
+        ));
     }
     let mut out = [0u8; 32];
     let bytes = s.as_bytes();
@@ -693,19 +712,27 @@ node_name = "wat"
 metrics_bind = "127.0.0.1:9186"
 psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 "#;
-        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"prod-net\"\n"))
-            .unwrap()
-            .validate()
-            .is_err());
-        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"../etc\"\n"))
-            .unwrap()
-            .validate()
-            .is_err());
-        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}unknown_key = 123\n")).is_err());
-        assert!(basic_toml::from_str::<ProbeConfig>(&format!("{base}lsa_ttl_s = 0\n"))
-            .unwrap()
-            .validate()
-            .is_err());
+        assert!(
+            basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"prod-net\"\n"))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            basic_toml::from_str::<ProbeConfig>(&format!("{base}netns = \"../etc\"\n"))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            basic_toml::from_str::<ProbeConfig>(&format!("{base}unknown_key = 123\n")).is_err()
+        );
+        assert!(
+            basic_toml::from_str::<ProbeConfig>(&format!("{base}lsa_ttl_s = 0\n"))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
         assert!(basic_toml::from_str::<ProbeConfig>(
             &base.replace("127.0.0.1:9186", "0.0.0.0:9186")
         )
@@ -787,11 +814,17 @@ configured_mtu = 1420
 capacity_mbps = 300.0
 transport_mode = "per-direction"
 "#;
-        assert!(basic_toml::from_str::<ProbeConfig>(missing_tx).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(missing_tx)
+            .unwrap()
+            .validate()
+            .is_err());
 
         // Reject id = 1 in extra transports
         let bad_id = valid.replace("id = 2", "id = 1");
-        assert!(basic_toml::from_str::<ProbeConfig>(&bad_id).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&bad_id)
+            .unwrap()
+            .validate()
+            .is_err());
 
         // Reject id = 5 (out of range at parse time)
         let bad_id5 = valid.replace("id = 2", "id = 5");
@@ -799,15 +832,24 @@ transport_mode = "per-direction"
 
         // Reject duplicate iface across transports
         let dup_iface = valid.replace("wg-sjc-6", "wg-sjc-4");
-        assert!(basic_toml::from_str::<ProbeConfig>(&dup_iface).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_iface)
+            .unwrap()
+            .validate()
+            .is_err());
 
         // Reject duplicate inner remote_addr across transports
         let dup_ip = valid.replace("10.98.212.2", "10.98.12.2");
-        assert!(basic_toml::from_str::<ProbeConfig>(&dup_ip).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_ip)
+            .unwrap()
+            .validate()
+            .is_err());
 
         // Reject negative bias_ms
         let neg_bias = valid.replace("bias_ms = 0.5", "bias_ms = -1.0");
-        assert!(basic_toml::from_str::<ProbeConfig>(&neg_bias).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&neg_bias)
+            .unwrap()
+            .validate()
+            .is_err());
 
         // Reject duplicate wg_public_key across transports of the same peer
         let dup_pk = format!(
@@ -817,7 +859,10 @@ transport_mode = "per-direction"
             "underlay = \"ipv4\"",
             "underlay = \"ipv4\"\nwg_public_key = \"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"",
         );
-        assert!(basic_toml::from_str::<ProbeConfig>(&dup_pk).unwrap().validate().is_err());
+        assert!(basic_toml::from_str::<ProbeConfig>(&dup_pk)
+            .unwrap()
+            .validate()
+            .is_err());
     }
 
     #[test]
@@ -836,7 +881,8 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert_eq!(off.probe_dscp, 0);
         off.validate().unwrap();
 
-        let max_ok: ProbeConfig = basic_toml::from_str(&format!("{base}probe_dscp = 63\n")).unwrap();
+        let max_ok: ProbeConfig =
+            basic_toml::from_str(&format!("{base}probe_dscp = 63\n")).unwrap();
         max_ok.validate().unwrap();
 
         let bad: ProbeConfig = basic_toml::from_str(&format!("{base}probe_dscp = 64\n")).unwrap();

@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 use veer_common::{EdgeKey, NodeId};
-use veer_cspf::{solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph};
+use veer_cspf::{
+    solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph,
+};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
 use veer_probe::stats::IncomingEdgeStats;
 
@@ -121,11 +123,12 @@ fn node_clock_ns(kind: ScenarioKind, node: u16, true_t_s: f64, step_at_s: u64) -
         4 => -21.0,
         _ => 0.0,
     };
-    let extra_s = if kind == ScenarioKind::FreqShiftB5ppm && node == 2 && true_t_s >= step_at_s as f64 {
-        (true_t_s - step_at_s as f64) * 5e-6
-    } else {
-        0.0
-    };
+    let extra_s =
+        if kind == ScenarioKind::FreqShiftB5ppm && node == 2 && true_t_s >= step_at_s as f64 {
+            (true_t_s - step_at_s as f64) * 5e-6
+        } else {
+            0.0
+        };
     ((true_t_s + base_offset_s + true_t_s * drift_ppm * 1e-6 + extra_s) * 1e9).round() as i64
 }
 
@@ -224,7 +227,8 @@ fn run_scenario(def: &ScenarioDef, seed: u64) -> ScenarioResult {
                 );
             }
         }
-        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns) else {
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns)
+        else {
             continue;
         };
 
@@ -302,9 +306,11 @@ fn run_scenario(def: &ScenarioDef, seed: u64) -> ScenarioResult {
             let k_ba = EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(1).unwrap());
             let k_bc = EdgeKey::new(NodeId::new(2).unwrap(), NodeId::new(3).unwrap());
             let k_ca = EdgeKey::new(NodeId::new(3).unwrap(), NodeId::new(1).unwrap());
-            if let (Some(e_ba), Some(e_bc), Some(e_ca)) =
-                (sol.edges.get(&k_ba), sol.edges.get(&k_bc), sol.edges.get(&k_ca))
-            {
+            if let (Some(e_ba), Some(e_bc), Some(e_ca)) = (
+                sol.edges.get(&k_ba),
+                sol.edges.get(&k_bc),
+                sol.edges.get(&k_ca),
+            ) {
                 let est_diff = e_ba.delay_ms - (e_bc.delay_ms + e_ca.delay_ms);
                 let tru_diff = true_map[&(2, 1)] - (true_map[&(2, 3)] + true_map[&(3, 1)]);
                 let err = (est_diff - tru_diff).abs();
@@ -320,14 +326,16 @@ fn run_scenario(def: &ScenarioDef, seed: u64) -> ScenarioResult {
             for (src, dst) in [(n1, n2), (n2, n1)] {
                 let opt = true_best_delay(&true_map, src.get(), dst.get(), def.nodes);
                 route_secs += 1;
-                if let Some((p, _)) = solve_color10_with_fallback(&g_veer, src, dst, 5, 0.5, false) {
+                if let Some((p, _)) = solve_color10_with_fallback(&g_veer, src, dst, 5, 0.5, false)
+                {
                     if path_true_delay(&true_map, &p.hops) > opt + 0.5 {
                         veer_wrong += 1;
                     }
                 } else {
                     veer_wrong += 1;
                 }
-                if let Some((p, _)) = solve_color10_with_fallback(&g_rtt2, src, dst, 5, 0.5, false) {
+                if let Some((p, _)) = solve_color10_with_fallback(&g_rtt2, src, dst, 5, 0.5, false)
+                {
                     if path_true_delay(&true_map, &p.hops) > opt + 0.5 {
                         rtt2_wrong += 1;
                     }
@@ -359,15 +367,69 @@ fn run_scenario(def: &ScenarioDef, seed: u64) -> ScenarioResult {
 fn main() {
     let enforce = std::env::args().any(|a| a == "--assert");
     let scenarios = [
-        ScenarioDef { name: "S0_control",       nodes: 3, duration_s: 14_400, step_at_s: 14_400, kind: ScenarioKind::Control },
-        ScenarioDef { name: "S1_step80_30m",    nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
-        ScenarioDef { name: "S1_2n_step80",     nodes: 2, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
-        ScenarioDef { name: "S1L_step80_2h30m", nodes: 3, duration_s: 14_400, step_at_s:  9_000, kind: ScenarioKind::StepBA80 },
-        ScenarioDef { name: "S3_ramp80_2h",     nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::SlowRampBA80 },
-        ScenarioDef { name: "S4_static_10_50",  nodes: 3, duration_s:  7_200, step_at_s:      0, kind: ScenarioKind::StaticAsym10_50 },
-        ScenarioDef { name: "S5_freq_5ppm",     nodes: 3, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::FreqShiftB5ppm },
-        ScenarioDef { name: "S6_4node_step80",  nodes: 4, duration_s: 14_400, step_at_s:  1_800, kind: ScenarioKind::StepBA80 },
-        ScenarioDef { name: "S7_step40_recov",  nodes: 3, duration_s: 18_000, step_at_s:  1_800, kind: ScenarioKind::StepBA40Recover },
+        ScenarioDef {
+            name: "S0_control",
+            nodes: 3,
+            duration_s: 14_400,
+            step_at_s: 14_400,
+            kind: ScenarioKind::Control,
+        },
+        ScenarioDef {
+            name: "S1_step80_30m",
+            nodes: 3,
+            duration_s: 14_400,
+            step_at_s: 1_800,
+            kind: ScenarioKind::StepBA80,
+        },
+        ScenarioDef {
+            name: "S1_2n_step80",
+            nodes: 2,
+            duration_s: 14_400,
+            step_at_s: 1_800,
+            kind: ScenarioKind::StepBA80,
+        },
+        ScenarioDef {
+            name: "S1L_step80_2h30m",
+            nodes: 3,
+            duration_s: 14_400,
+            step_at_s: 9_000,
+            kind: ScenarioKind::StepBA80,
+        },
+        ScenarioDef {
+            name: "S3_ramp80_2h",
+            nodes: 3,
+            duration_s: 14_400,
+            step_at_s: 1_800,
+            kind: ScenarioKind::SlowRampBA80,
+        },
+        ScenarioDef {
+            name: "S4_static_10_50",
+            nodes: 3,
+            duration_s: 7_200,
+            step_at_s: 0,
+            kind: ScenarioKind::StaticAsym10_50,
+        },
+        ScenarioDef {
+            name: "S5_freq_5ppm",
+            nodes: 3,
+            duration_s: 14_400,
+            step_at_s: 1_800,
+            kind: ScenarioKind::FreqShiftB5ppm,
+        },
+        ScenarioDef {
+            name: "S6_4node_step80",
+            nodes: 4,
+            duration_s: 14_400,
+            step_at_s: 1_800,
+            kind: ScenarioKind::StepBA80,
+        },
+        ScenarioDef {
+            name: "S7_step40_recov",
+            nodes: 3,
+            duration_s: 18_000,
+            step_at_s: 1_800,
+            kind: ScenarioKind::StepBA40Recover,
+        },
     ];
 
     println!("| Scenario | Route-sec | veer wrong | RTT/2 wrong | Max read err (ms) | Max path-diff err (ms) | Notes |");
@@ -385,8 +447,12 @@ fn main() {
         let note = match r.attr_expired_after_1h {
             Some(true) => "attr_valid=false after 1h".to_string(),
             Some(false) => "MISSING attr expiry!".to_string(),
-            None if sc.kind == ScenarioKind::StaticAsym10_50 => "unidentifiable abs OWD".to_string(),
-            None if r.min_clean_edge_ms.is_finite() => format!("min C->A={:.1} ms", r.min_clean_edge_ms),
+            None if sc.kind == ScenarioKind::StaticAsym10_50 => {
+                "unidentifiable abs OWD".to_string()
+            }
+            None if r.min_clean_edge_ms.is_finite() => {
+                format!("min C->A={:.1} ms", r.min_clean_edge_ms)
+            }
             None => "ok".to_string(),
         };
         let err_str = if sc.kind == ScenarioKind::StaticAsym10_50 {
@@ -402,31 +468,52 @@ fn main() {
         if enforce {
             match sc.name {
                 "S0_control" if r.max_read_err_ms > 1.0 => {
-                    failures.push(format!("{} max_read_err_ms={:.2} > 1.0", r.name, r.max_read_err_ms));
+                    failures.push(format!(
+                        "{} max_read_err_ms={:.2} > 1.0",
+                        r.name, r.max_read_err_ms
+                    ));
                 }
                 "S1_step80_30m" | "S1L_step80_2h30m" | "S6_4node_step80" | "S7_step40_recov"
                     if r.max_read_err_ms > 3.0 =>
                 {
-                    failures.push(format!("{} max_read_err_ms={:.2} > 3.0", r.name, r.max_read_err_ms));
+                    failures.push(format!(
+                        "{} max_read_err_ms={:.2} > 3.0",
+                        r.name, r.max_read_err_ms
+                    ));
                 }
                 "S1_2n_step80" => {
                     if r.max_read_err_ms > 3.0 {
-                        failures.push(format!("{} max_read_err_ms={:.2} > 3.0", r.name, r.max_read_err_ms));
+                        failures.push(format!(
+                            "{} max_read_err_ms={:.2} > 3.0",
+                            r.name, r.max_read_err_ms
+                        ));
                     }
                     if r.attr_expired_after_1h != Some(true) {
-                        failures.push(format!("{} did not expire attribution_valid after 1h", r.name));
+                        failures.push(format!(
+                            "{} did not expire attribution_valid after 1h",
+                            r.name
+                        ));
                     }
                 }
                 "S3_ramp80_2h" if r.max_read_err_ms > 4.0 => {
-                    failures.push(format!("{} max_read_err_ms={:.2} > 4.0", r.name, r.max_read_err_ms));
+                    failures.push(format!(
+                        "{} max_read_err_ms={:.2} > 4.0",
+                        r.name, r.max_read_err_ms
+                    ));
                 }
                 "S5_freq_5ppm" if r.max_read_err_ms > 2.5 => {
-                    failures.push(format!("{} max_read_err_ms={:.2} > 2.5", r.name, r.max_read_err_ms));
+                    failures.push(format!(
+                        "{} max_read_err_ms={:.2} > 2.5",
+                        r.name, r.max_read_err_ms
+                    ));
                 }
                 _ => {}
             }
             if r.min_clean_edge_ms.is_finite() && r.min_clean_edge_ms < 10.0 {
-                failures.push(format!("{} C->A dipped to {:.2} ms (< 10.0)", r.name, r.min_clean_edge_ms));
+                failures.push(format!(
+                    "{} C->A dipped to {:.2} ms (< 10.0)",
+                    r.name, r.min_clean_edge_ms
+                ));
             }
         }
     }
@@ -443,7 +530,9 @@ fn main() {
             failures.push(format!("veer routing error rate {veer_pct:.4}% >= 0.05%"));
         }
         if rtt2_pct <= 20.0 {
-            failures.push(format!("sanity check: RTT/2 error rate {rtt2_pct:.1}% <= 20%"));
+            failures.push(format!(
+                "sanity check: RTT/2 error rate {rtt2_pct:.1}% <= 20%"
+            ));
         }
         if !failures.is_empty() {
             for f in &failures {
@@ -470,7 +559,14 @@ fn verify_s8_subms_intra_region() {
     let mut warm = GaugeWarmState::default();
     let mut max_bf_passes = 0usize;
     let mut freezes = 0u64;
-    let base_pots_ns: [i64; 6] = [0, 750_000_000, -420_000_000, 1_100_000_000, -900_000_000, 310_000_000];
+    let base_pots_ns: [i64; 6] = [
+        0,
+        750_000_000,
+        -420_000_000,
+        1_100_000_000,
+        -900_000_000,
+        310_000_000,
+    ];
 
     for tick in 1..=600i64 {
         let now_ns = tick * 1_000_000_000;
@@ -484,7 +580,11 @@ fn verify_s8_subms_intra_region() {
                     // (drives w_shifted < 0 so shifted BF runs and converges in <= 3 passes).
                     let pair_sum_ms = -0.80 + 0.90 * rng.uniform();
                     let asym_ms = -0.35 + 0.70 * rng.uniform();
-                    (pair_sum_ms * 0.5 + asym_ms, pair_sum_ms * 0.5 - asym_ms, 350_000i64)
+                    (
+                        pair_sum_ms * 0.5 + asym_ms,
+                        pair_sum_ms * 0.5 - asym_ms,
+                        350_000i64,
+                    )
                 } else {
                     // Cross-AZ intra-region links (~1.0-1.5 ms symmetric).
                     let d = 1.0 + 0.5 * rng.uniform();
@@ -551,14 +651,18 @@ fn verify_s8_subms_intra_region() {
     obs_cyc.insert(EdgeKey::new(n(6), n(4)), mk_c(-1.0));
     obs_cyc.insert(EdgeKey::new(n(4), n(6)), mk_c(20.0));
     let mut warm_cyc = GaugeWarmState::default();
-    let sol_cyc = solve_gauge_warm_at(&obs_cyc, &BTreeMap::new(), &mut warm_cyc, 1_000_000_000).unwrap();
+    let sol_cyc =
+        solve_gauge_warm_at(&obs_cyc, &BTreeMap::new(), &mut warm_cyc, 1_000_000_000).unwrap();
     let real_cyc_ok = sol_cyc.negative_cycle_detected
         && sol_cyc.negative_cycles.contains(&vec![n(4), n(5), n(6)]);
 
     println!(
         "| S8_subms_intra_region | 6n 600s | freezes={freezes} | max_bf_passes={max_bf_passes} | real_3cyc={real_cyc_ok} | [-0.8,+0.1]ms | ok |"
     );
-    assert_eq!(freezes, 0, "S8_subms_intra_region falsely froze {freezes} times");
+    assert_eq!(
+        freezes, 0,
+        "S8_subms_intra_region falsely froze {freezes} times"
+    );
     assert!(
         max_bf_passes <= 3,
         "S8_subms_intra_region exceeded 3 shifted-BF passes (got {max_bf_passes})"
@@ -579,12 +683,25 @@ fn verify_fast_attack_and_oscillation() {
     let base_owd_ns = 20_000_000i64;
     for i in 1..=864_000u64 {
         let tx_ns = (i as i64) * 100_000_000;
-        let spike = if rng.uniform() < 0.02 { 10.0 + rng.uniform() * 10.0 } else { 0.0 };
+        let spike = if rng.uniform() < 0.02 {
+            10.0 + rng.uniform() * 10.0
+        } else {
+            0.0
+        };
         let q_ms = rng.exp_ms(3.0) + spike;
         let q_ns = (q_ms * 1e6).round() as i64;
         let rx_ns = tx_ns + base_owd_ns + q_ns;
         st.record_tx(i, tx_ns);
-        st.record_probe(1, i, tx_ns, rx_ns, 1, 1, i, (rx_ns - tx_ns - base_rtt_ns).max(0) as u64);
+        st.record_probe(
+            1,
+            i,
+            tx_ns,
+            rx_ns,
+            1,
+            1,
+            i,
+            (rx_ns - tx_ns - base_rtt_ns).max(0) as u64,
+        );
         if i >= 20 && st.check_fast_attack() {
             triggers += 1;
         }
@@ -592,7 +709,10 @@ fn verify_fast_attack_and_oscillation() {
             st.tick_1s(rx_ns);
         }
     }
-    assert_eq!(triggers, 0, "expected 0 fast-attack false triggers in 24h noisy run, got {triggers}");
+    assert_eq!(
+        triggers, 0,
+        "expected 0 fast-attack false triggers in 24h noisy run, got {triggers}"
+    );
 
     // 2) +40 ms clock-step immunity (OWD jumps +40 ms, 4-TS RTT remains flat at 40 ms -> 0 triggers).
     let mut st_clk = IncomingEdgeStats::new(0.2, 100);
@@ -611,14 +731,21 @@ fn verify_fast_attack_and_oscillation() {
             clk_triggers += 1;
         }
     }
-    assert_eq!(clk_triggers, 0, "clock step triggered fast attack {clk_triggers} times");
+    assert_eq!(
+        clk_triggers, 0,
+        "clock step triggered fast attack {clk_triggers} times"
+    );
 
     // 3) 300 ms transient 3-sample spike immunity (must not trigger 8-sample window fast attack).
     let mut st_spk = IncomingEdgeStats::new(0.2, 100);
     let mut spk_triggers = 0u64;
     for i in 1..=40u64 {
         let tx_ns = (i as i64) * 100_000_000;
-        let spike_ns = if (21..=23).contains(&i) { 300_000_000 } else { 0 };
+        let spike_ns = if (21..=23).contains(&i) {
+            300_000_000
+        } else {
+            0
+        };
         let rx_ns = tx_ns + base_owd_ns + spike_ns;
         let dwell_ns = 0; // true RTT spike
         st_spk.record_tx(i, tx_ns);
@@ -633,13 +760,20 @@ fn verify_fast_attack_and_oscillation() {
             spk_triggers += 1;
         }
     }
-    assert_eq!(spk_triggers, 0, "3-sample 300 ms spike triggered fast attack {spk_triggers} times");
+    assert_eq!(
+        spk_triggers, 0,
+        "3-sample 300 ms spike triggered fast attack {spk_triggers} times"
+    );
 
     // 4) 20-headend load-coupled oscillation test: exponential hold-down bounds switches/headend.
     let cfg = AntiFlapConfig::default();
     let mut sms: Vec<AntiFlapState> = (0..20).map(|_| AntiFlapState::new(cfg.clone())).collect();
     let mk_p = |hop: u16, cost: f64| veer_common::AbstractPath {
-        hops: vec![NodeId::new(1).unwrap(), NodeId::new(hop).unwrap(), NodeId::new(9).unwrap()],
+        hops: vec![
+            NodeId::new(1).unwrap(),
+            NodeId::new(hop).unwrap(),
+            NodeId::new(9).unwrap(),
+        ],
         cost_ms: cost,
         path_rtt_ms: cost * 2.0,
         min_capacity_mbps: 1000.0,
@@ -652,16 +786,25 @@ fn verify_fast_attack_and_oscillation() {
     }
     let mut total_switches = 0u64;
     for t in 1..=3600u64 {
-        let on_p2 = sms.iter().filter(|s| s.active.as_ref().unwrap().hops[1].get() == 2).count() as f64;
+        let on_p2 = sms
+            .iter()
+            .filter(|s| s.active.as_ref().unwrap().hops[1].get() == 2)
+            .count() as f64;
         let on_p3 = 20.0 - on_p2;
         let cost_p2 = 20.0 + on_p2 * 3.0;
         let cost_p3 = 20.0 + on_p3 * 3.0;
-        let (best_hop, best_cost) = if cost_p2 <= cost_p3 { (2, cost_p2) } else { (3, cost_p3) };
+        let (best_hop, best_cost) = if cost_p2 <= cost_p3 {
+            (2, cost_p2)
+        } else {
+            (3, cost_p3)
+        };
         let mut next_installs = Vec::new();
         for (idx, sm) in sms.iter_mut().enumerate() {
             let cur_hop = sm.active.as_ref().unwrap().hops[1].get();
             let cur_cost = if cur_hop == 2 { cost_p2 } else { cost_p3 };
-            if let Proposal::Install { path, is_failover, .. } = sm.propose_with_excursion(
+            if let Proposal::Install {
+                path, is_failover, ..
+            } = sm.propose_with_excursion(
                 t,
                 veer_common::ObjectiveKind::MinLatency,
                 Some(mk_p(best_hop, best_cost)),
@@ -684,7 +827,10 @@ fn verify_fast_attack_and_oscillation() {
     println!("| Fast-attack & oscillation | 24h false={triggers} | clk={clk_triggers} | spk={spk_triggers} | 20-headend total_sw={total_switches} max/he={max_per_headend} | ok |");
     // With decay_s=300 and max_hold_s=600, each headend's hold halves from 600->300 at +300 s,
     // yielding a theoretical bound of ~14-15 switches/hour (vs ~1,200 without hold-down).
-    assert!(max_per_headend <= 15, "hold-down failed to bound oscillation: max/headend={max_per_headend}");
+    assert!(
+        max_per_headend <= 15,
+        "hold-down failed to bound oscillation: max/headend={max_per_headend}"
+    );
 }
 
 /// v0.4.0 PR 5: Synthetic dual-transport (v4 reference + asymmetric v6) drift & reference-splice
@@ -721,7 +867,11 @@ fn verify_dual_transport_drift_and_splice() {
     let mut last_rx_21_v6 = 0i64;
 
     let clk = |node: u16, t_s: f64| -> i64 {
-        let (off_s, ppm) = if node == 1 { (10.0, 10.0) } else { (10.75, -20.0) }; // 30 ppm relative drift
+        let (off_s, ppm) = if node == 1 {
+            (10.0, 10.0)
+        } else {
+            (10.75, -20.0)
+        }; // 30 ppm relative drift
         ((off_s + t_s * (1.0 + ppm * 1e-6)) * 1e9).round() as i64
     };
 
@@ -740,8 +890,21 @@ fn verify_dual_transport_drift_and_splice() {
                 let tx1 = clk(1, tf);
                 let rx2 = clk(2, tf + (20.0 + j1) * 1e-3);
                 s21_v4.record_tx(seq, tx1);
-                let dwell1 = if last_seq_21_v4 > 0 { tx1.saturating_sub(last_rx_21_v4).max(0) as u64 } else { 0 };
-                s12_v4.record_probe(1, seq, tx1, rx2, 1, u64::from(last_seq_21_v4 > 0), last_seq_21_v4, dwell1);
+                let dwell1 = if last_seq_21_v4 > 0 {
+                    tx1.saturating_sub(last_rx_21_v4).max(0) as u64
+                } else {
+                    0
+                };
+                s12_v4.record_probe(
+                    1,
+                    seq,
+                    tx1,
+                    rx2,
+                    1,
+                    u64::from(last_seq_21_v4 > 0),
+                    last_seq_21_v4,
+                    dwell1,
+                );
 
                 let tx2 = clk(2, tf + 0.05);
                 let rx1 = clk(1, tf + 0.05 + (20.0 + j2) * 1e-3);
@@ -756,8 +919,21 @@ fn verify_dual_transport_drift_and_splice() {
             let tx1_v6 = clk(1, tf + 0.025);
             let rx2_v6 = clk(2, tf + 0.025 + (12.0 + j3) * 1e-3);
             s21_v6.record_tx(seq, tx1_v6);
-            let dwell1_v6 = if last_seq_21_v6 > 0 { tx1_v6.saturating_sub(last_rx_21_v6).max(0) as u64 } else { 0 };
-            s12_v6.record_probe(1, seq, tx1_v6, rx2_v6, 1, u64::from(last_seq_21_v6 > 0), last_seq_21_v6, dwell1_v6);
+            let dwell1_v6 = if last_seq_21_v6 > 0 {
+                tx1_v6.saturating_sub(last_rx_21_v6).max(0) as u64
+            } else {
+                0
+            };
+            s12_v6.record_probe(
+                1,
+                seq,
+                tx1_v6,
+                rx2_v6,
+                1,
+                u64::from(last_seq_21_v6 > 0),
+                last_seq_21_v6,
+                dwell1_v6,
+            );
 
             let tx2_v6 = clk(2, tf + 0.075);
             let rx1_v6 = clk(1, tf + 0.075 + (28.0 + j4) * 1e-3);
@@ -876,10 +1052,22 @@ fn verify_dual_transport_drift_and_splice() {
     println!(
         "| Dual-transport drift & splice | 30ppm 1h | delta_err={max_delta_err_ms:.2}ms | div_err={max_div_err_ms:.2}ms | pre_err={max_pre_splice_gauge_err_ms:.2}ms | post_err={max_post_splice_gauge_err_ms:.2}ms | ok |"
     );
-    assert!(max_delta_err_ms < 0.75, "dual-transport delta error too high: {max_delta_err_ms:.3} ms");
-    assert!(max_div_err_ms < 1.0, "asymmetry divergence error too high: {max_div_err_ms:.3} ms");
-    assert!(max_pre_splice_gauge_err_ms < 1.5, "pre-splice gauge polluted: {max_pre_splice_gauge_err_ms:.3} ms");
-    assert!(max_post_splice_gauge_err_ms < 2.0, "post-splice gauge jump: {max_post_splice_gauge_err_ms:.3} ms");
+    assert!(
+        max_delta_err_ms < 0.75,
+        "dual-transport delta error too high: {max_delta_err_ms:.3} ms"
+    );
+    assert!(
+        max_div_err_ms < 1.0,
+        "asymmetry divergence error too high: {max_div_err_ms:.3} ms"
+    );
+    assert!(
+        max_pre_splice_gauge_err_ms < 1.5,
+        "pre-splice gauge polluted: {max_pre_splice_gauge_err_ms:.3} ms"
+    );
+    assert!(
+        max_post_splice_gauge_err_ms < 2.0,
+        "post-splice gauge jump: {max_post_splice_gauge_err_ms:.3} ms"
+    );
 }
 
 /// Scenario 11 (`S9_adaptive_cadence`, v0.6.0 H17 + P1-7 reverse pin-request + P2-18 250ms base):
@@ -971,8 +1159,14 @@ fn verify_s9_adaptive_cadence() {
                     last_seq_ba = seq_ba;
                 }
                 // Check scaled silent timeout: must NEVER fire false link_down!
-                let thr_ab = (st_ab.effective_probe_interval_ms() * 3 + st_ab.effective_probe_interval_ms() / 2).max(300) as i64 * 1_000_000;
-                let thr_ba = (st_ba.effective_probe_interval_ms() * 3 + st_ba.effective_probe_interval_ms() / 2).max(300) as i64 * 1_000_000;
+                let thr_ab = (st_ab.effective_probe_interval_ms() * 3
+                    + st_ab.effective_probe_interval_ms() / 2)
+                    .max(300) as i64
+                    * 1_000_000;
+                let thr_ba = (st_ba.effective_probe_interval_ms() * 3
+                    + st_ba.effective_probe_interval_ms() / 2)
+                    .max(300) as i64
+                    * 1_000_000;
                 let check_off = (base_ms as f64) * 0.0009;
                 if st_ab.check_silent_timeout(clk_b(tf + check_off), thr_ab) {
                     false_downs += 1;
@@ -1114,9 +1308,21 @@ fn verify_s9_adaptive_cadence() {
         "S9c expected pin_flaps_total >= 10, got {}",
         lad_direct.pin_flaps_total()
     );
-    assert_eq!(lad_direct.pin_flaps(), 0, "S9c pin_flaps did not decay after quiet recovery");
-    assert_eq!(lad_sticky.k(), 3, "S9c sticky ladder did not recover to k=3");
-    assert_eq!(lad_direct.k(), 3, "S9c direct ladder did not recover to k=3");
+    assert_eq!(
+        lad_direct.pin_flaps(),
+        0,
+        "S9c pin_flaps did not decay after quiet recovery"
+    );
+    assert_eq!(
+        lad_sticky.k(),
+        3,
+        "S9c sticky ladder did not recover to k=3"
+    );
+    assert_eq!(
+        lad_direct.k(),
+        3,
+        "S9c direct ladder did not recover to k=3"
+    );
     assert!(
         post_flap_savings >= 80.0,
         "S9c post-flap quiet savings {post_flap_savings:.1}% < 80%"
@@ -1200,7 +1406,11 @@ fn verify_s10_oneway_congest_4n() {
         let mut true_map = BTreeMap::new();
         for &(u, v, k) in &edges_list {
             let base = true_delay_ms(ScenarioKind::Control, u, v, t_s, 0);
-            let td = if u == 1 && v == 2 { base + ab_extra_ms } else { base };
+            let td = if u == 1 && v == 2 {
+                base + ab_extra_ms
+            } else {
+                base
+            };
             true_map.insert((u, v), td);
             let st = stats.get_mut(&k).unwrap();
             for p in 0..5u64 {
@@ -1240,7 +1450,8 @@ fn verify_s10_oneway_congest_4n() {
                 );
             }
         }
-        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns) else {
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm, anchor_now_ns)
+        else {
             continue;
         };
 
@@ -1320,8 +1531,11 @@ fn verify_s10_oneway_congest_4n() {
                 .as_ref()
                 .and_then(|a| g.summarize_path(&a.hops))
                 .map(|p| p.cost_ms);
-            let cand = solve_color10_with_fallback(g, src, dst, 4, 0.02, cur_cost.is_none()).map(|(p, _)| p);
-            if let Proposal::Install { path, is_failover, .. } = sm.propose(
+            let cand = solve_color10_with_fallback(g, src, dst, 4, 0.02, cur_cost.is_none())
+                .map(|(p, _)| p);
+            if let Proposal::Install {
+                path, is_failover, ..
+            } = sm.propose(
                 t_s,
                 veer_common::ObjectiveKind::MinLatency,
                 cand,
@@ -1339,7 +1553,8 @@ fn verify_s10_oneway_congest_4n() {
         step_dir(&g_rtt2, &mut sm_rtt2_ba, n2, n1);
 
         // Score routing decisions outside burst transition windows (where hysteresis intentionally holds).
-        let score_ab = !in_ab_step_transient && !(t_s >= sawtooth_end_s && (t_s - sawtooth_end_s) % 120 < 35);
+        let score_ab =
+            !in_ab_step_transient && !(t_s >= sawtooth_end_s && (t_s - sawtooth_end_s) % 120 < 35);
         let true_ab_direct = true_map[&(1, 2)];
         let true_ab_relay = true_map[&(1, 3)] + true_map[&(3, 2)]; // 30 ms
         let true_ba_direct = true_map[&(2, 1)]; // always 20 ms
@@ -1426,7 +1641,11 @@ fn verify_s10_oneway_congest_4n() {
         let mut true_map = BTreeMap::new();
         for &(u, v, k) in &edges_list {
             let base = true_delay_ms(ScenarioKind::Control, u, v, t_s, 0);
-            let td = if u == 1 && v == 2 { base + ab_extra_ms } else { base };
+            let td = if u == 1 && v == 2 {
+                base + ab_extra_ms
+            } else {
+                base
+            };
             true_map.insert((u, v), td);
             let st = stats_comb.get_mut(&k).unwrap();
             for p in 0..5u64 {
@@ -1466,7 +1685,8 @@ fn verify_s10_oneway_congest_4n() {
                 );
             }
         }
-        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm_comb, anchor_now_ns) else {
+        let Some(sol) = solve_gauge_warm_at(&obs, &BTreeMap::new(), &mut warm_comb, anchor_now_ns)
+        else {
             continue;
         };
         if t_s < 60 {

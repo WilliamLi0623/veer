@@ -510,7 +510,11 @@ impl SbfdSessionState {
             bk_hops: self.bk_hops.clone(),
             bk_alive,
             bk_silent,
-            unanswered: self.unanswered.iter().map(|(hops, _)| hops.clone()).collect(),
+            unanswered: self
+                .unanswered
+                .iter()
+                .map(|(hops, _)| hops.clone())
+                .collect(),
         })
     }
 
@@ -518,13 +522,17 @@ impl SbfdSessionState {
     /// bound, as far as the worker has looked and not counting a stall of its own.
     fn slot_silent(&self, slot: &SbfdSlotState, now_ns: u64, bk_timeout_ns: u64) -> bool {
         let seen = self.observed_ns.map_or(now_ns, |t| t.min(now_ns));
-        let since = slot.reset_ns.max(slot.last_heard_ns).max(self.quiet_floor_ns);
+        let since = slot
+            .reset_ns
+            .max(slot.last_heard_ns)
+            .max(self.quiet_floor_ns);
         seen.saturating_sub(since) >= SBFD_SILENT_AFTER_NS.max(bk_timeout_ns)
     }
 
     /// Slot 1 is silent: evidence that its path does not deliver.
     pub fn bk_silent(&self, now_ns: u64, bk_timeout_ns: u64) -> bool {
-        !self.bk.is_alive(now_ns, bk_timeout_ns) && self.slot_silent(&self.bk, now_ns, bk_timeout_ns)
+        !self.bk.is_alive(now_ns, bk_timeout_ns)
+            && self.slot_silent(&self.bk, now_ns, bk_timeout_ns)
     }
 
     /// The worker has drained the sockets of a probed session up to `now_ns`; 0 for a session it
@@ -739,9 +747,11 @@ impl SbfdSessionState {
             }
         }
         if is_bk && pkt.seq > slot.reset_prev_seq && pkt.seq <= slot.last_seq {
-            if let Some(entry) = slot.recent_copies.iter_mut().find(|e| {
-                e.0 == pkt.seq && e.1 == pkt.tx_mono_raw_ns && e.2 < 2
-            }) {
+            if let Some(entry) = slot
+                .recent_copies
+                .iter_mut()
+                .find(|e| e.0 == pkt.seq && e.1 == pkt.tx_mono_raw_ns && e.2 < 2)
+            {
                 if pkt.tx_mono_raw_ns <= 0 {
                     slot.stale_drops += 1;
                     return false;
@@ -884,7 +894,8 @@ impl SbfdSessionState {
         if !bk_alive {
             self.bk_proof_rx_ns = None;
             // A mark that followed `rx_count` while arming would demand extra replies.
-            if self.bk.last_rx_ns == 0 || now_ns.saturating_sub(self.bk.last_rx_ns) > bk_timeout_ns {
+            if self.bk.last_rx_ns == 0 || now_ns.saturating_sub(self.bk.last_rx_ns) > bk_timeout_ns
+            {
                 self.bk_down_rx_mark = Some(self.bk.rx_count);
             } else {
                 self.bk_down_rx_mark.get_or_insert(0);
@@ -919,14 +930,9 @@ impl SbfdSessionState {
             return None;
         }
         let proof_rx_ns = *self.bk_proof_rx_ns.get_or_insert(self.bk.last_rx_ns);
-        let grace_deadline_ns = self.primary_proof_deadline_ns(
-            primary_expiry_ns,
-            proof_rx_ns,
-            interval_ns,
-        );
-        if (apply_late_arm_grace || !self.pri_dead_bk_was_unarmed)
-            && now_ns < grace_deadline_ns
-        {
+        let grace_deadline_ns =
+            self.primary_proof_deadline_ns(primary_expiry_ns, proof_rx_ns, interval_ns);
+        if (apply_late_arm_grace || !self.pri_dead_bk_was_unarmed) && now_ns < grace_deadline_ns {
             return None;
         }
         self.bk_down_rx_mark = None;
@@ -948,12 +954,10 @@ impl SbfdSessionState {
         interval_ns: u64,
     ) -> bool {
         !self.suspended()
-            && self
-                .pri_dead_since_ns
-                .is_some_and(|t0| {
-                    now_ns.saturating_sub(t0)
-                        <= self.failover_window_ns(pri_timeout_ns, bk_timeout_ns, interval_ns)
-                })
+            && self.pri_dead_since_ns.is_some_and(|t0| {
+                now_ns.saturating_sub(t0)
+                    <= self.failover_window_ns(pri_timeout_ns, bk_timeout_ns, interval_ns)
+            })
     }
 
     /// Edge-triggered counter for simultaneous primary+backup slot timeouts (e.g. broken return path).
@@ -982,7 +986,8 @@ impl SbfdSessionState {
     /// P0-5: Returns the exact monotonic nanosecond deadline when the primary slot expires,
     /// allowing the worker `poll()` to wake immediately instead of waiting for a 20 ms tick.
     pub fn next_failover_deadline_ns(&self, pri_timeout_ns: u64) -> Option<u64> {
-        if self.suspended() || self.pri.rx_count < SBFD_MIN_ARM_REPLIES || self.pri.last_rx_ns == 0 {
+        if self.suspended() || self.pri.rx_count < SBFD_MIN_ARM_REPLIES || self.pri.last_rx_ns == 0
+        {
             return None;
         }
         let d_rx = self.pri.last_rx_ns.saturating_add(pri_timeout_ns);
@@ -1028,7 +1033,8 @@ impl SbfdSessionState {
         not_before_ns: u64,
         backoff_until_ns: u64,
     ) -> Option<u64> {
-        if self.in_late_arm_window_with_interval(now_ns, pri_timeout_ns, bk_timeout_ns, interval_ns) {
+        if self.in_late_arm_window_with_interval(now_ns, pri_timeout_ns, bk_timeout_ns, interval_ns)
+        {
             // A backup reply wakes the poll immediately. Without proof, the regular probe tick is
             // enough and a 5 ms timer here would wake every session in the shared worker for no
             // new evidence. Once proof exists, sleep until the exact primary-proof deadline.
@@ -1061,7 +1067,10 @@ impl SbfdSessionState {
     ) -> Option<bool> {
         let fo = self.eval_failover_window(now_ns, pri_timeout_ns, bk_timeout_ns);
         if fo.is_none() && !self.in_late_arm_window(now_ns, bk_timeout_ns) {
-            if let Some(d) = self.next_failover_deadline_ns(pri_timeout_ns).filter(|&d| d <= now_ns) {
+            if let Some(d) = self
+                .next_failover_deadline_ns(pri_timeout_ns)
+                .filter(|&d| d <= now_ns)
+            {
                 *last_eval_deadline_ns = d;
             }
         }
@@ -1090,7 +1099,10 @@ impl SbfdSessionState {
                 interval_ns,
             )
         {
-            if let Some(d) = self.next_failover_deadline_ns(pri_timeout_ns).filter(|&d| d <= now_ns) {
+            if let Some(d) = self
+                .next_failover_deadline_ns(pri_timeout_ns)
+                .filter(|&d| d <= now_ns)
+            {
                 *last_eval_deadline_ns = d;
             }
         }
@@ -1136,9 +1148,11 @@ impl SbfdSessionState {
             interval_ns
         };
         let scheduler_margin_ns = 5_000_000u64.max(interval_ns / 4);
-        proof_rx_ns
-            .saturating_add(5_000_000)
-            .max(last_tx_ns.saturating_add(rtt_ns).saturating_add(scheduler_margin_ns))
+        proof_rx_ns.saturating_add(5_000_000).max(
+            last_tx_ns
+                .saturating_add(rtt_ns)
+                .saturating_add(scheduler_margin_ns),
+        )
     }
 
     /// Returns `(primary_expiry, proof_rx, proof_deadline)` for the current armed evidence
@@ -1312,7 +1326,8 @@ pub fn try_recv_udp_with_kernel_ts(
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS
+            {
                 let min_len = libc::CMSG_LEN(std::mem::size_of::<libc::timespec>() as u32) as usize;
                 if (*cmsg).cmsg_len as usize >= min_len {
                     let ts_ptr = libc::CMSG_DATA(cmsg) as *const libc::timespec;
@@ -1330,7 +1345,11 @@ pub fn try_recv_udp_with_kernel_ts(
     }
     let ip = Ipv4Addr::from(u32::from_be(addr_storage.sin_addr.s_addr));
     let port = u16::from_be(addr_storage.sin_port);
-    Ok((n as usize, SocketAddr::V4(SocketAddrV4::new(ip, port)), rx_ns))
+    Ok((
+        n as usize,
+        SocketAddr::V4(SocketAddrV4::new(ip, port)),
+        rx_ns,
+    ))
 }
 
 /// P1-1: Async receive with kernel `SO_TIMESTAMPNS` (falls back to `mono_raw_ns` if unavailable).
@@ -1366,8 +1385,11 @@ pub async fn recv_udp_with_kernel_ts(
             unsafe {
                 let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
                 while !cmsg.is_null() {
-                    if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS {
-                        let min_len = libc::CMSG_LEN(std::mem::size_of::<libc::timespec>() as u32) as usize;
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS
+                    {
+                        let min_len =
+                            libc::CMSG_LEN(std::mem::size_of::<libc::timespec>() as u32) as usize;
                         if (*cmsg).cmsg_len as usize >= min_len {
                             let ts_ptr = libc::CMSG_DATA(cmsg) as *const libc::timespec;
                             let tv: libc::timespec = std::ptr::read_unaligned(ts_ptr);
@@ -1384,7 +1406,11 @@ pub async fn recv_udp_with_kernel_ts(
             }
             let ip = Ipv4Addr::from(u32::from_be(addr_storage.sin_addr.s_addr));
             let port = u16::from_be(addr_storage.sin_port);
-            Ok((n as usize, SocketAddr::V4(SocketAddrV4::new(ip, port)), rx_ns))
+            Ok((
+                n as usize,
+                SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                rx_ns,
+            ))
         }) {
             Ok(v) => return Ok(v),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -1409,10 +1435,19 @@ pub fn open_sbfd_shared_tx_in_netns(
         s.set_nonblocking(true).map_err(|e| e.to_string())?;
         let ifb = vrf.as_bytes();
         if unsafe {
-            libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                ifb.as_ptr() as *const _,
+                ifb.len() as _,
+            )
         } != 0
         {
-            return Err(format!("SO_BINDTODEVICE({vrf}) failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "SO_BINDTODEVICE({vrf}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let _ = enable_so_timestampns(s.as_raw_fd());
         veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
@@ -1505,7 +1540,9 @@ pub fn sbfd_send_batch(
             res => {
                 // With `off == 0` nothing went out and the error is datagram 0's own.
                 if off == 0 {
-                    first = Err(res.err().unwrap_or_else(|| std::io::ErrorKind::WriteZero.into()));
+                    first = Err(res
+                        .err()
+                        .unwrap_or_else(|| std::io::ErrorKind::WriteZero.into()));
                 }
                 off += 1;
             }
@@ -1639,8 +1676,7 @@ pub fn send_sbfd_reflector_replies(
                     if !cm.is_null() {
                         (*cm).cmsg_level = libc::SOL_SOCKET;
                         (*cm).cmsg_type = libc::SO_MARK;
-                        (*cm).cmsg_len =
-                            libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
+                        (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
                         std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, mark);
                     }
                 }
@@ -1786,7 +1822,7 @@ impl SbfdReflectorBatcher {
                         libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as usize;
                     if (*cmsg).cmsg_len as usize >= min_len {
                         let pi: libc::in_pktinfo = std::ptr::read_unaligned(
-                            libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo,
+                            libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo
                         );
                         let spec = Ipv4Addr::from(u32::from_be(pi.ipi_spec_dst.s_addr));
                         let dst = Ipv4Addr::from(u32::from_be(pi.ipi_addr.s_addr));
@@ -1805,7 +1841,11 @@ impl SbfdReflectorBatcher {
         let sa = self.rx_addrs[i];
         let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
         let port = u16::from_be(sa.sin_port);
-        (&self.rx_bufs[i][..len], SocketAddrV4::new(ip, port), local_ip)
+        (
+            &self.rx_bufs[i][..len],
+            SocketAddrV4::new(ip, port),
+            local_ip,
+        )
     }
 
     pub fn clear_tx(&mut self) {
@@ -1867,8 +1907,7 @@ impl SbfdReflectorBatcher {
                             (*cm).cmsg_level = libc::IPPROTO_IP;
                             (*cm).cmsg_type = libc::IP_PKTINFO;
                             (*cm).cmsg_len =
-                                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32)
-                                    as _;
+                                libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
                             let mut pi: libc::in_pktinfo = std::mem::zeroed();
                             pi.ipi_ifindex = 0;
                             pi.ipi_spec_dst.s_addr = u32::from_ne_bytes(lip.octets());
@@ -1883,8 +1922,7 @@ impl SbfdReflectorBatcher {
                         if !cm.is_null() {
                             (*cm).cmsg_level = libc::SOL_SOCKET;
                             (*cm).cmsg_type = libc::SO_MARK;
-                            (*cm).cmsg_len =
-                                libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
+                            (*cm).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as _;
                             std::ptr::write_unaligned(libc::CMSG_DATA(cm) as *mut u32, mark);
                         }
                     }
@@ -2081,7 +2119,8 @@ pub fn open_sbfd_shared_tx_in_netns(
     _src_ip: Ipv4Addr,
     _probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    let s =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s.set_nonblocking(true).map_err(|e| e.to_string())?;
     s.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())
         .map_err(|e| e.to_string())?;
@@ -2096,7 +2135,8 @@ pub fn open_sbfd_reflector_in_netns(
     _port: u16,
     _probe_dscp: u8,
 ) -> Result<std::net::UdpSocket, String> {
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    let s =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s.set_nonblocking(true).map_err(|e| e.to_string())?;
     s.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())
         .map_err(|e| e.to_string())?;
@@ -2112,11 +2152,13 @@ pub fn open_sbfd_tx_pair_in_netns(
     _backup_mark: u32,
     _probe_dscp: u8,
 ) -> Result<(std::net::UdpSocket, std::net::UdpSocket), String> {
-    let s1 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    let s1 =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s1.set_nonblocking(true).map_err(|e| e.to_string())?;
     s1.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())
         .map_err(|e| e.to_string())?;
-    let s2 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+    let s2 =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     s2.set_nonblocking(true).map_err(|e| e.to_string())?;
     s2.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())
         .map_err(|e| e.to_string())?;
@@ -2183,10 +2225,17 @@ mod tests {
     #[test]
     fn sbfd_rearm_zeroes_state_and_requires_3_replies() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1080 + seq * 20) * ms));
-            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1080 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1080 + seq * 20) * ms
+            ));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1080 + seq * 20) * ms
+            ));
         }
         sm.on_primary_path_changed(2000 * ms);
         assert!(!sm.should_failover(2200 * ms, 80 * ms, 300 * ms));
@@ -2206,7 +2255,8 @@ mod tests {
     #[test]
     fn sbfd_rejects_replay_stale_and_wrong_src() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
         assert!(!sm.on_reply(&mk_reply(2, 1, 0, 1, 1000 * ms as i64), 1080 * ms));
         assert!(sm.on_reply(&mk_reply(4, 1, 0, 10, 2000 * ms as i64), 2080 * ms));
         assert!(!sm.on_reply(&mk_reply(4, 1, 0, 10, 2050 * ms as i64), 2100 * ms));
@@ -2222,7 +2272,10 @@ mod tests {
         let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 0);
         sm.mark_failed_over();
         for seq in 1..=3 {
-            sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms);
+            sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1050 + seq * 20) * ms,
+            );
         }
         assert!(!sm.check_recovery(1110 * ms, 80 * ms, 10_000 * ms));
         assert!(!sm.check_recovery(5000 * ms, 80 * ms, 10_000 * ms));
@@ -2246,10 +2299,17 @@ mod tests {
     #[test]
     fn sbfd_double_failure_does_not_trigger_failover() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms);
-            sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms);
+            sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1050 + seq * 20) * ms,
+            );
+            sm.on_reply(
+                &mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1050 + seq * 20) * ms,
+            );
         }
         // Both primary (60ms) and backup (300ms) have expired at 2000ms.
         assert!(!sm.should_failover(2000 * ms, 60 * ms, 300 * ms));
@@ -2264,7 +2324,8 @@ mod tests {
         let ms = 1_000_000u64;
         let pri_to = 200 * ms;
         let bk_to = 600 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         for seq in 1..=3 {
             assert!(sm.on_reply(
                 &mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
@@ -2272,12 +2333,18 @@ mod tests {
             ));
         }
         let mut last_eval = 0u64;
-        assert_eq!(sm.eval_failover_and_latch(1320 * ms, pri_to, bk_to, &mut last_eval), None);
+        assert_eq!(
+            sm.eval_failover_and_latch(1320 * ms, pri_to, bk_to, &mut last_eval),
+            None
+        );
         assert_eq!(
             sm.next_eval_wake_ns(1400 * ms, pri_to, bk_to, last_eval, 0, 0),
             None
         );
-        assert_eq!(sm.eval_failover_and_latch(2000 * ms, pri_to, bk_to, &mut last_eval), None);
+        assert_eq!(
+            sm.eval_failover_and_latch(2000 * ms, pri_to, bk_to, &mut last_eval),
+            None
+        );
         assert_eq!(
             sm.next_eval_wake_ns(2000 * ms, pri_to, bk_to, last_eval, 0, 0),
             None
@@ -2287,10 +2354,17 @@ mod tests {
     #[test]
     fn sbfd_both_slots_dead_counter_edge_triggers_without_false_failover() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms));
-            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1050 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1050 + seq * 20) * ms
+            ));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1050 + seq * 20) * ms
+            ));
         }
         // Dual timeout must not trigger failover and increments counter exactly once.
         assert!(!sm.should_failover(2000 * ms, 60 * ms, 300 * ms));
@@ -2370,7 +2444,8 @@ mod tests {
     #[test]
     fn sbfd_duplicate_copy_not_counted_as_replay() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 100 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 100 * ms);
         let mk_leg = |leg: u8, seq: u64, tx: i64| SbfdPacket {
             is_reply: true,
             multi_ok: false,
@@ -2408,9 +2483,13 @@ mod tests {
         let ms = 1_000_000u64;
         let pri_to = 200 * ms;
         let bk_to = 600 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1040 + seq * 20) * ms
+            ));
         }
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 1, 1060 * ms as i64), 1100 * ms));
 
@@ -2421,7 +2500,10 @@ mod tests {
         assert_eq!(sm.eval_failover_window(1360 * ms, pri_to, bk_to), None);
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 3, 1320 * ms as i64), 1380 * ms));
 
-        assert_eq!(sm.eval_failover_window(1380 * ms, pri_to, bk_to), Some(true));
+        assert_eq!(
+            sm.eval_failover_window(1380 * ms, pri_to, bk_to),
+            Some(true)
+        );
         sm.mark_failed_over_with_late(true);
         assert_eq!(sm.failover_count, 1);
         assert_eq!(sm.late_arm_failover_count, 1);
@@ -2434,17 +2516,33 @@ mod tests {
         let pri_to = 200 * ms;
         let bk_to = 600 * ms;
         let interval = 50 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1040 + seq * 20) * ms
+            ));
         }
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 1, 1060 * ms as i64), 1100 * ms));
-        assert_eq!(sm.eval_failover_window_with_interval(1320 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1320 * ms, pri_to, bk_to, interval),
+            None
+        );
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 2, 1300 * ms as i64), 1360 * ms));
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 3, 1320 * ms as i64), 1380 * ms));
-        assert_eq!(sm.eval_failover_window_with_interval(1380 * ms, pri_to, bk_to, interval), None);
-        assert_eq!(sm.eval_failover_window_with_interval(1439 * ms, pri_to, bk_to, interval), None);
-        assert_eq!(sm.eval_failover_window_with_interval(1440 * ms, pri_to, bk_to, interval), Some(true));
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1380 * ms, pri_to, bk_to, interval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1439 * ms, pri_to, bk_to, interval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1440 * ms, pri_to, bk_to, interval),
+            Some(true)
+        );
     }
 
     #[test]
@@ -2453,16 +2551,26 @@ mod tests {
         let pri_to = 80 * ms;
         let bk_to = 300 * ms;
         let interval = 20 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
         for slot in [0u8, 1u8] {
             for seq in 1..=3 {
                 assert!(sm.on_reply(&mk_reply(2, 1, slot, seq, 940 * ms as i64), 1000 * ms));
             }
         }
-        assert_eq!(sm.eval_failover_window_with_interval(1081 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1081 * ms, pri_to, bk_to, interval),
+            None
+        );
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1110 * ms as i64), 1390 * ms));
-        assert_eq!(sm.eval_failover_window_with_interval(1390 * ms, pri_to, bk_to, interval), None);
-        assert_eq!(sm.eval_failover_window_with_interval(1420 * ms, pri_to, bk_to, interval), Some(false));
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1390 * ms, pri_to, bk_to, interval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1420 * ms, pri_to, bk_to, interval),
+            Some(false)
+        );
     }
 
     #[test]
@@ -2471,7 +2579,8 @@ mod tests {
         let pri_to = 200 * ms;
         let bk_to = 600 * ms;
         let interval = 20 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 900 * ms);
         for slot in [0u8, 1u8] {
             for seq in 1..=3 {
                 assert!(sm.on_reply(&mk_reply(2, 1, slot, seq, 1020 * ms as i64), 1060 * ms));
@@ -2479,7 +2588,10 @@ mod tests {
         }
         sm.note_primary_probe_sent(&Ok(()), 1220 * ms);
         assert!(sm.on_reply(&mk_reply(2, 1, 1, 4, 1260 * ms as i64), 1261 * ms));
-        assert_eq!(sm.eval_failover_window_with_interval(1261 * ms, pri_to, bk_to, interval), None);
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1261 * ms, pri_to, bk_to, interval),
+            None
+        );
         assert_eq!(
             sm.failover_evidence_timing_ns(pri_to, interval),
             Some((1260 * ms, 1261 * ms, 1266 * ms))
@@ -2488,9 +2600,18 @@ mod tests {
             sm.next_eval_wake_ns_with_interval(1261 * ms, pri_to, bk_to, interval, 0, 0, 0),
             Some(1266 * ms)
         );
-        assert_eq!(sm.eval_failover_window_with_interval(1264 * ms, pri_to, bk_to, interval), None);
-        assert_eq!(sm.eval_failover_window_with_interval(1265 * ms, pri_to, bk_to, interval), None);
-        assert_eq!(sm.eval_failover_window_with_interval(1266 * ms, pri_to, bk_to, interval), Some(false));
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1264 * ms, pri_to, bk_to, interval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1265 * ms, pri_to, bk_to, interval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_window_with_interval(1266 * ms, pri_to, bk_to, interval),
+            Some(false)
+        );
     }
 
     /// PR 3b R2: Late-arm window closes after `pri_dead_since_ns + bk_timeout_ns`.
@@ -2499,19 +2620,32 @@ mod tests {
         let ms = 1_000_000u64;
         let pri_to = 200 * ms;
         let bk_to = 600 * ms;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1040 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(2, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1040 + seq * 20) * ms
+            ));
         }
         assert_eq!(sm.eval_failover_window(1320 * ms, pri_to, bk_to), None);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(2, 1, 1, seq, (1940 + seq * 10) as i64 * ms as i64), (1970 + seq * 10) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(2, 1, 1, seq, (1940 + seq * 10) as i64 * ms as i64),
+                (1970 + seq * 10) * ms
+            ));
         }
         assert!(!sm.in_late_arm_window(2000 * ms, bk_to));
         // The backup arming after the window closed re-opens exactly one more bounded window.
-        assert_eq!(sm.eval_failover_window(2000 * ms, pri_to, bk_to), Some(true));
+        assert_eq!(
+            sm.eval_failover_window(2000 * ms, pri_to, bk_to),
+            Some(true)
+        );
         assert!(sm.in_late_arm_window(2600 * ms, bk_to));
-        assert_eq!(sm.eval_failover_window(2600 * ms, pri_to, bk_to), Some(true));
+        assert_eq!(
+            sm.eval_failover_window(2600 * ms, pri_to, bk_to),
+            Some(true)
+        );
         assert!(!sm.in_late_arm_window(2601 * ms, bk_to));
         assert_eq!(sm.eval_failover_window(2601 * ms, pri_to, bk_to), None);
     }
@@ -2529,7 +2663,11 @@ mod tests {
     }
 
     /// Feeds replies one at a time and evaluates after each, as the worker does after every drain.
-    fn feed_eval(sm: &mut SbfdSessionState, seqs: std::ops::RangeInclusive<u64>, rx_ms: u64) -> Vec<Option<bool>> {
+    fn feed_eval(
+        sm: &mut SbfdSessionState,
+        seqs: std::ops::RangeInclusive<u64>,
+        rx_ms: u64,
+    ) -> Vec<Option<bool>> {
         seqs.enumerate()
             .map(|(i, seq)| {
                 let rx = rx_ms + i as u64 * 10;
@@ -2541,7 +2679,8 @@ mod tests {
 
     #[test]
     fn sbfd_ignores_backup_reply_sent_before_primary_expiry() {
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
         feed(&mut sm, 0, 1..=3, 1060);
         feed(&mut sm, 1, 1..=3, 1060);
         // This reply arrives after the primary timeout, but its probe was sent before it.
@@ -2553,7 +2692,8 @@ mod tests {
 
     #[test]
     fn sbfd_waits_for_primary_after_post_expiry_backup_proof() {
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
         feed(&mut sm, 0, 1..=3, 1060);
         feed(&mut sm, 1, 1..=3, 1060);
         // The probe was sent after the primary expired, so it is usable evidence, but the
@@ -2562,12 +2702,16 @@ mod tests {
 
         assert_eq!(sm.eval_failover_window(1290 * MS, PRI_TO, BK_TO), None);
         assert_eq!(sm.eval_failover_window(1319 * MS, PRI_TO, BK_TO), None);
-        assert_eq!(sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO), Some(false));
+        assert_eq!(
+            sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO),
+            Some(false)
+        );
     }
 
     #[test]
     fn sbfd_primary_reply_cancels_post_expiry_backup_proof_grace() {
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
         feed(&mut sm, 0, 1..=3, 1060);
         feed(&mut sm, 1, 1..=3, 1060);
         feed(&mut sm, 1, 4..=4, 1290);
@@ -2580,7 +2724,8 @@ mod tests {
     /// Backup arms (last reply 1030 ms) and then goes silent; primary dies after 1920 ms. Returns
     /// the session with the first late-arm window (1945..2545 ms) already closed.
     fn closed_window_with_dead_backup() -> SbfdSessionState {
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
         feed(&mut sm, 1, 1..=3, 1010);
         feed(&mut sm, 0, 1..=3, 1700);
         assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
@@ -2601,7 +2746,10 @@ mod tests {
     fn sbfd_late_reopen_once_per_episode() {
         let mut sm = closed_window_with_dead_backup();
         feed(&mut sm, 1, 4..=6, 2700);
-        assert_eq!(sm.eval_failover_window(2721 * MS, PRI_TO, BK_TO), Some(true));
+        assert_eq!(
+            sm.eval_failover_window(2721 * MS, PRI_TO, BK_TO),
+            Some(true)
+        );
         // Backup dies and revives again in the same episode: no third window.
         assert_eq!(sm.eval_failover_window(3400 * MS, PRI_TO, BK_TO), None);
         feed(&mut sm, 1, 7..=9, 3500);
@@ -2612,7 +2760,10 @@ mod tests {
         assert_eq!(sm.eval_failover_window(4200 * MS, PRI_TO, BK_TO), None);
         assert_eq!(sm.eval_failover_window(4900 * MS, PRI_TO, BK_TO), None);
         feed(&mut sm, 1, 10..=12, 5000);
-        assert_eq!(sm.eval_failover_window(5021 * MS, PRI_TO, BK_TO), Some(true));
+        assert_eq!(
+            sm.eval_failover_window(5021 * MS, PRI_TO, BK_TO),
+            Some(true)
+        );
     }
 
     /// The caller keeps receiving `Some` without marking failover (install failure): a backup that
@@ -2620,7 +2771,8 @@ mod tests {
     #[test]
     fn sbfd_late_reopen_not_granted_if_backup_never_down() {
         for unarmed_at_death in [false, true] {
-            let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+            let mut sm =
+                SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
             feed(&mut sm, 0, 1..=3, 1060);
             feed(&mut sm, 1, 1..=if unarmed_at_death { 1 } else { 3 }, 1285);
             let first = sm.eval_failover_window(1320 * MS, PRI_TO, BK_TO);
@@ -2630,9 +2782,16 @@ mod tests {
                 sm.eval_failover_window(1340 * MS, PRI_TO, BK_TO),
                 Some(unarmed_at_death)
             );
-            assert_eq!(sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO), Some(unarmed_at_death));
+            assert_eq!(
+                sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO),
+                Some(unarmed_at_death)
+            );
             feed(&mut sm, 1, 10..=12, 1900);
-            assert_eq!(sm.eval_failover_window(1921 * MS, PRI_TO, BK_TO), None, "{unarmed_at_death}");
+            assert_eq!(
+                sm.eval_failover_window(1921 * MS, PRI_TO, BK_TO),
+                None,
+                "{unarmed_at_death}"
+            );
         }
     }
 
@@ -2646,21 +2805,27 @@ mod tests {
     #[test]
     fn sbfd_late_reopen_never_armed_backup_needs_three_replies() {
         for path_changed in [false, true] {
-            let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+            let mut sm =
+                SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
             feed(&mut sm, 0, 1..=3, 1700);
             assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
             assert_eq!(sm.eval_failover_window(2600 * MS, PRI_TO, BK_TO), None);
             if path_changed {
                 sm.on_backup_path_changed_at(2650 * MS, 3);
             }
-            assert_eq!(feed_eval(&mut sm, 4..=6, 2700), [None, None, Some(true)], "{path_changed}");
+            assert_eq!(
+                feed_eval(&mut sm, 4..=6, 2700),
+                [None, None, Some(true)],
+                "{path_changed}"
+            );
         }
     }
 
     /// A loss gap longer than the backup timeout while arming restarts the count.
     #[test]
     fn sbfd_late_reopen_gap_while_arming_restarts_count() {
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * MS);
         feed(&mut sm, 0, 1..=3, 1700);
         assert_eq!(sm.eval_failover_window(1945 * MS, PRI_TO, BK_TO), None);
         assert_eq!(feed_eval(&mut sm, 1..=2, 2700), [None, None]);
@@ -2673,14 +2838,20 @@ mod tests {
         let mut sm = closed_window_with_dead_backup();
         feed(&mut sm, 1, 4..=6, 2700);
         let mut last_eval = 0u64;
-        assert_eq!(sm.eval_failover_and_latch(2721 * MS, PRI_TO, BK_TO, &mut last_eval), Some(true));
+        assert_eq!(
+            sm.eval_failover_and_latch(2721 * MS, PRI_TO, BK_TO, &mut last_eval),
+            Some(true)
+        );
         let loops = count_worker_wakeups(
             &mut sm,
             &mut last_eval,
             (3400 * MS, 8400 * MS, 20 * MS),
             (PRI_TO, BK_TO),
         );
-        assert!(loops <= 260, "expected about one wake-up per tick, got {loops}");
+        assert!(
+            loops <= 260,
+            "expected about one wake-up per tick, got {loops}"
+        );
     }
 
     fn hops(path: &[u16]) -> Vec<NodeId> {
@@ -2736,7 +2907,10 @@ mod tests {
         feed(&mut sm, 0, 1..=3, 1010);
         feed(&mut sm, 1, 1..=3, 1010);
         feed(&mut sm, 1, 4..=4, 1300);
-        assert_eq!(sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO), Some(false));
+        assert_eq!(
+            sm.eval_failover_window(1400 * MS, PRI_TO, BK_TO),
+            Some(false)
+        );
         sm.mark_failed_over();
         // Still on that path: dead with a live backup, but no verdict and nothing to wake for.
         feed(&mut sm, 1, 5..=5, 1500);
@@ -2750,7 +2924,10 @@ mod tests {
         assert!(!sm.suspended() && sm.primary_failed());
         feed(&mut sm, 0, 11..=13, 2010);
         feed(&mut sm, 1, 11..=13, 2300);
-        assert_eq!(sm.eval_failover_window(2400 * MS, PRI_TO, BK_TO), Some(false));
+        assert_eq!(
+            sm.eval_failover_window(2400 * MS, PRI_TO, BK_TO),
+            Some(false)
+        );
         sm.mark_failed_over();
         assert_eq!(sm.failed, vec![hops(&[1, 2]), hops(&[1, 4, 2])]);
         assert_eq!(sm.failover_count, 2);
@@ -2815,7 +2992,10 @@ mod tests {
         assert!(sm.path_memory(5000 * MS, BK_TO).is_none());
         sm.mark_failed_over();
         let m = sm.path_memory(2999 * MS, BK_TO).expect("memory");
-        assert_eq!((m.failed, m.probing, m.bk_hops), (vec![hops(&[1, 2])], hops(&[1, 2]), hops(&[1, 3, 2])));
+        assert_eq!(
+            (m.failed, m.probing, m.bk_hops),
+            (vec![hops(&[1, 2])], hops(&[1, 2]), hops(&[1, 3, 2]))
+        );
         assert!(!m.pri_healthy && !m.bk_alive && !m.bk_silent);
         // Silent only once bound for 2 s, or for the backup timeout if that is longer.
         assert!(sm.path_memory(3000 * MS, BK_TO).unwrap().bk_silent);
@@ -2844,7 +3024,10 @@ mod tests {
         let mut sm = two_slots();
         sm.mark_failed_over();
         let noted = |sm: &mut SbfdSessionState, t_ms: u64, path: &[u16]| {
-            sm.path_memory(t_ms * MS, BK_TO).expect("memory").unanswered.contains(&hops(path))
+            sm.path_memory(t_ms * MS, BK_TO)
+                .expect("memory")
+                .unanswered
+                .contains(&hops(path))
         };
         assert!(!noted(&mut sm, 2999, &[1, 3, 2]));
         assert!(noted(&mut sm, 3000, &[1, 3, 2]));
@@ -2933,7 +3116,10 @@ mod tests {
         assert_eq!(run_na(&mut sm, 20_000, 30_000, LEGACY), Some(22_000));
         // Legacy copies that stop before the verdict end the window.
         let mut sm = two_slots();
-        assert_eq!(run_na(&mut sm, 1000, 4000, &[SBFD_LEG_PRIMARY, SBFD_LEG_LEGACY]), None);
+        assert_eq!(
+            run_na(&mut sm, 1000, 4000, &[SBFD_LEG_PRIMARY, SBFD_LEG_LEGACY]),
+            None
+        );
         assert_eq!(run_na(&mut sm, 4000, 20_000, marked), None);
         // A gap in the proof after the window opened at 3000 starts it over.
         let mut sm = two_slots();
@@ -2968,7 +3154,12 @@ mod tests {
         let mut sm = two_slots();
         assert!(bk_copy(&mut sm, SBFD_LEG_PRIMARY, 1100));
         assert!(!bk_copy(&mut sm, SBFD_LEG_LEGACY, 1100));
-        let due = run_na(&mut sm, 1200, 20_000, &[SBFD_LEG_PRIMARY, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY]);
+        let due = run_na(
+            &mut sm,
+            1200,
+            20_000,
+            &[SBFD_LEG_PRIMARY, SBFD_LEG_BACKUP, SBFD_LEG_LEGACY],
+        );
         assert_eq!(due, Some(5000));
         assert_eq!(sm.bk.replay_drops, 0);
     }
@@ -3021,7 +3212,11 @@ mod tests {
             let seq = i as u64 + 1;
             sm.on_reply(&mk_reply(2, 1, 0, seq, ((from - 5) * MS) as i64), from * MS);
             sm.pri.rx_count = 0;
-            assert_eq!(run_na(&mut sm, from, from + 1500, LEGACY), None, "at {from}");
+            assert_eq!(
+                run_na(&mut sm, from, from + 1500, LEGACY),
+                None,
+                "at {from}"
+            );
         }
     }
 
@@ -3032,7 +3227,11 @@ mod tests {
         for (i, from) in (2000..20_000).step_by(1500).enumerate() {
             let late = mk_reply(2, 1, 0, i as u64 + 1, ((from - 1100) * MS) as i64);
             assert!(!sm.on_reply(&late, from * MS));
-            assert_eq!(run_na(&mut sm, from, from + 1500, LEGACY), None, "at {from}");
+            assert_eq!(
+                run_na(&mut sm, from, from + 1500, LEGACY),
+                None,
+                "at {from}"
+            );
         }
         assert_eq!(sm.pri.rx_count, 0);
         // A reply to a probe sent before the slot was bound belongs to the previous path.
@@ -3099,7 +3298,12 @@ mod tests {
         {
             let os = |code| Err::<usize, _>(std::io::Error::from_raw_os_error(code));
             // No route, unreachable, blackhole, prohibit: the path refuses data the same way.
-            for code in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::EINVAL, libc::EACCES] {
+            for code in [
+                libc::ENETUNREACH,
+                libc::EHOSTUNREACH,
+                libc::EINVAL,
+                libc::EACCES,
+            ] {
                 assert!(sbfd_probe_offered(&os(code)), "errno {code}");
             }
             // A local filter or a full queue says nothing about the path.
@@ -3121,15 +3325,18 @@ mod tests {
             ReflReturn::from_cidr(n2, Ipv4Addr::new(10, 97, 1, 2), 32, 1061, 1062),
         ];
         assert_eq!(
-            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 2)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 2))
+                .map(|(_, r)| (r.pri_mark, r.bk_mark)),
             Some((1051, 1052))
         );
         assert_eq!(
-            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 9)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 1, 9))
+                .map(|(_, r)| (r.pri_mark, r.bk_mark)),
             Some((1041, 1042))
         );
         assert_eq!(
-            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 9, 9)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            match_refl_return(&table, n1, Ipv4Addr::new(10, 97, 9, 9))
+                .map(|(_, r)| (r.pri_mark, r.bk_mark)),
             Some((1031, 1032))
         );
         assert_eq!(
@@ -3137,7 +3344,8 @@ mod tests {
             None
         );
         assert_eq!(
-            match_refl_return(&table, n2, Ipv4Addr::new(10, 97, 1, 2)).map(|(_, r)| (r.pri_mark, r.bk_mark)),
+            match_refl_return(&table, n2, Ipv4Addr::new(10, 97, 1, 2))
+                .map(|(_, r)| (r.pri_mark, r.bk_mark)),
             Some((1061, 1062))
         );
     }
@@ -3148,7 +3356,8 @@ mod tests {
     #[test]
     fn sbfd_path_change_drains_inflight_without_false_arm_or_replay() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         // Old slow primary path sent seq 1..=5 up to t=1100ms, then switched to a faster path at t=1110ms.
         sm.on_primary_path_changed_at(1110 * ms, 5);
         // Pre-reset seq 4 arriving before seq 6 must NOT arm the new path and must NOT count as replay.
@@ -3186,7 +3395,10 @@ mod tests {
             if now >= next_tx {
                 next_tx = now + tick_ns;
             }
-            assert_eq!(sm.eval_failover_and_latch(now, pri_to, bk_to, last_eval), None);
+            assert_eq!(
+                sm.eval_failover_and_latch(now, pri_to, bk_to, last_eval),
+                None
+            );
         }
         loops
     }
@@ -3197,31 +3409,63 @@ mod tests {
     fn sbfd_worker_does_not_spin_after_both_paths_die() {
         let ms = 1_000_000u64;
         let (pri_to, bk_to, tick) = (60 * ms, 300 * ms, 20 * ms);
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(4).unwrap(), 1000 * ms);
         for seq in 1..=3 {
-            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64), (1010 + seq * 20) * ms));
-            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64), (1010 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1010 + seq * 20) * ms
+            ));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 1, seq, (1000 + seq * 20) as i64 * ms as i64),
+                (1010 + seq * 20) * ms
+            ));
         }
         // Backup expires first so the primary deadline is reached with no usable backup.
         sm.bk.last_rx_ns = 1;
         let mut last_eval = 0u64;
-        let loops = count_worker_wakeups(&mut sm, &mut last_eval, (1070 * ms, 6070 * ms, tick), (pri_to, bk_to));
+        let loops = count_worker_wakeups(
+            &mut sm,
+            &mut last_eval,
+            (1070 * ms, 6070 * ms, tick),
+            (pri_to, bk_to),
+        );
         // 5 s at 20 ms is about 250 ticks. No-proof late-arm polling must not add a shared 5 ms
         // timer wake-up for every session.
-        assert!(loops <= 270, "expected about one wake-up per tick, got {loops}");
+        assert!(
+            loops <= 270,
+            "expected about one wake-up per tick, got {loops}"
+        );
 
         // Latching must not disarm detection: a revived pair that dies again still fails over.
         for seq in 10..=12 {
-            assert!(sm.on_reply(&mk_reply(4, 1, 0, seq, (6900 + seq * 20) as i64 * ms as i64), (6910 + seq * 20) * ms));
-            assert!(sm.on_reply(&mk_reply(4, 1, 1, seq, (6900 + seq * 20) as i64 * ms as i64), (6910 + seq * 20) * ms));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 0, seq, (6900 + seq * 20) as i64 * ms as i64),
+                (6910 + seq * 20) * ms
+            ));
+            assert!(sm.on_reply(
+                &mk_reply(4, 1, 1, seq, (6900 + seq * 20) as i64 * ms as i64),
+                (6910 + seq * 20) * ms
+            ));
         }
         let t = 7150 * ms;
-        assert_eq!(sm.eval_failover_and_latch(t, pri_to, bk_to, &mut last_eval), None);
-        let wake = sm.next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0).expect("deadline re-armed");
+        assert_eq!(
+            sm.eval_failover_and_latch(t, pri_to, bk_to, &mut last_eval),
+            None
+        );
+        let wake = sm
+            .next_eval_wake_ns(t, pri_to, bk_to, last_eval, 0, 0)
+            .expect("deadline re-armed");
         assert_eq!(wake, 7210 * ms + 1);
         assert!(sm.on_reply(&mk_reply(4, 1, 1, 13, 7225 * ms as i64), 7230 * ms));
-        assert_eq!(sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval), None);
-        assert_eq!(sm.eval_failover_and_latch(7260 * ms, pri_to, bk_to, &mut last_eval), Some(false));
+        assert_eq!(
+            sm.eval_failover_and_latch(wake, pri_to, bk_to, &mut last_eval),
+            None
+        );
+        assert_eq!(
+            sm.eval_failover_and_latch(7260 * ms, pri_to, bk_to, &mut last_eval),
+            Some(false)
+        );
     }
 
     /// Remote return-path speedup can cause earlier-sent probes to arrive 1-2 packets after a
@@ -3230,7 +3474,8 @@ mod tests {
     #[test]
     fn sbfd_remote_return_speedup_reordering_not_counted_as_replay() {
         let ms = 1_000_000u64;
-        let mut sm = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         assert!(sm.on_reply(&mk_reply(2, 1, 0, 12, 1240 * ms as i64), 1280 * ms));
         assert!(!sm.on_reply(&mk_reply(2, 1, 0, 10, 1200 * ms as i64), 1285 * ms));
         assert!(!sm.on_reply(&mk_reply(2, 1, 0, 11, 1220 * ms as i64), 1290 * ms));
@@ -3240,7 +3485,8 @@ mod tests {
 
         // Wide WAN RTT spread during R3 fast re-arm: 12 slot-1 fast-leg replies arrive before
         // slow-leg copy 2 of the first seq returns -> 64-slot recent_copies dedupes with 0 replays!
-        let mut sm2 = SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
+        let mut sm2 =
+            SbfdSessionState::new(NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), 1000 * ms);
         for seq in 196..=207u64 {
             let tx = (2000 + (seq - 196) * 20) as i64 * ms as i64;
             let rx = (2120 + (seq - 196) * 20) * ms;
@@ -3276,10 +3522,13 @@ mod tests {
                 0
             );
         }
-        refl.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        refl.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
 
         let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client");
-        client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
 
         let key = SbfdKey([0x5au8; 32]);
         let n1 = NodeId::new(1).unwrap();
@@ -3338,7 +3587,10 @@ mod tests {
             received += n;
         }
         assert_eq!(received, SBFD_REFL_BATCH);
-        assert!(batches <= 2, "expected full 32-probe batch in <= 2 recvmmsg calls, got {batches}");
+        assert!(
+            batches <= 2,
+            "expected full 32-probe batch in <= 2 recvmmsg calls, got {batches}"
+        );
 
         let mut seen = std::collections::BTreeSet::new();
         let mut rbuf = [0u8; 128];
@@ -3401,7 +3653,10 @@ mod tests {
             ],
         );
         let (sent_m, multi_m, saw_eperm) = batcher.flush_tx(&refl);
-        assert!(sent_m >= 1, "Invariant SB1: unmarked legacy copy 0 must always transmit");
+        assert!(
+            sent_m >= 1,
+            "Invariant SB1: unmarked legacy copy 0 must always transmit"
+        );
         if saw_eperm {
             assert_eq!(sent_m, 1);
             assert_eq!(multi_m, 0);
@@ -3440,10 +3695,17 @@ mod tests {
         answer_pri(&mut sm, &mut seq, 1000, 3000);
         // Slot 1's last reply is older than slot 0's by less than one of its probe intervals.
         for (i, t) in (1005..3000).step_by(100).enumerate() {
-            sm.on_reply(&mk_reply(2, 1, 1, i as u64 + 1, ((t - 5) * MS) as i64), t * MS);
+            sm.on_reply(
+                &mk_reply(2, 1, 1, i as u64 + 1, ((t - 5) * MS) as i64),
+                t * MS,
+            );
         }
         for t in (3000..10_000).step_by(5) {
-            assert_eq!(sm.eval_failover_window(t * MS, PRI_TO, BK_TO), None, "at {t} ms");
+            assert_eq!(
+                sm.eval_failover_window(t * MS, PRI_TO, BK_TO),
+                None,
+                "at {t} ms"
+            );
         }
         // Slot 1 answering once the primary timeout has run out is the proof of a dead primary.
         let mut sm = two_slots();
@@ -3452,7 +3714,10 @@ mod tests {
         assert_eq!(sm.eval_failover_window(3200 * MS, PRI_TO, BK_TO), None);
         feed(&mut sm, 1, 4..=4, 3210);
         assert_eq!(sm.eval_failover_window(3239 * MS, PRI_TO, BK_TO), None);
-        assert_eq!(sm.eval_failover_window(3240 * MS, PRI_TO, BK_TO), Some(false));
+        assert_eq!(
+            sm.eval_failover_window(3240 * MS, PRI_TO, BK_TO),
+            Some(false)
+        );
     }
 
     #[test]
@@ -3503,15 +3768,23 @@ mod tests {
         let mut sm = two_slots();
         feed(&mut sm, 0, 1..=3, 1010);
         feed(&mut sm, 1, 1..=3, 1010);
-        let due = |sm: &SbfdSessionState, t: u64, legacy| sm.backup_due(false, t * MS, iv, PRI_TO, BK_TO, legacy);
+        let due = |sm: &SbfdSessionState, t: u64, legacy| {
+            sm.backup_due(false, t * MS, iv, PRI_TO, BK_TO, legacy)
+        };
         // Slot 0's last reply is at 1030 ms; overdue past max(2 intervals, a quarter of the timeout).
         assert!(!due(&sm, 1080, false));
         assert!(due(&sm, 1081, false));
         assert!(due(&sm, 1030 + 800, false));
-        assert!(!due(&sm, 1031 + 800, false), "bounded to the late-arm window");
+        assert!(
+            !due(&sm, 1031 + 800, false),
+            "bounded to the late-arm window"
+        );
         assert!(!due(&sm, 1081, true));
         sm.remember();
-        assert!(!due(&sm, 1081, false), "no verdict is near on a remembered path");
+        assert!(
+            !due(&sm, 1081, false),
+            "no verdict is near on a remembered path"
+        );
         assert!(sm.backup_due(true, 1081 * MS, iv, PRI_TO, BK_TO, false));
     }
 
@@ -3527,9 +3800,13 @@ mod tests {
             sm.note_probe_sent(sent);
             sm.evaluate(t * MS, PRI_TO, BK_TO, &mut 0, false, true).1
         };
-        assert!((1000..20_000).step_by(20).all(|t| eval(&mut sm, t, &refused).is_none()));
+        assert!((1000..20_000)
+            .step_by(20)
+            .all(|t| eval(&mut sm, t, &refused).is_none()));
         let ok: std::io::Result<()> = Ok(());
-        let due = (20_000..40_000u64).step_by(20).find_map(|t| eval(&mut sm, t, &ok));
+        let due = (20_000..40_000u64)
+            .step_by(20)
+            .find_map(|t| eval(&mut sm, t, &ok));
         assert_eq!(due, Some((false, true)));
     }
 
@@ -3558,7 +3835,10 @@ mod tests {
             (res.map_err(|e| e.kind()), offered)
         };
         assert_eq!(run(&[]), (Ok(()), vec![0, 1]));
-        assert_eq!(run(&[0]), (Err(std::io::ErrorKind::PermissionDenied), vec![0, 1]));
+        assert_eq!(
+            run(&[0]),
+            (Err(std::io::ErrorKind::PermissionDenied), vec![0, 1])
+        );
         assert_eq!(run(&[1]), (Ok(()), vec![0, 1]));
         // Both taken by one call.
         assert!(sbfd_send_batch(2, |_| Ok(2)).is_ok());

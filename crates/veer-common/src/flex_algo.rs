@@ -256,7 +256,12 @@ pub struct FlexAlgoAdvert {
 
 /// Shadow-mode edge degradation risk score in `[0.0, 1.0]` (Stage 6A logging only;
 /// NEVER feeds into routing weights or SPF until empirically calibrated).
-pub fn compute_shadow_risk_score(loss_short: f64, loss_long: f64, jitter_ms: f64, rtt_ms: f64) -> f64 {
+pub fn compute_shadow_risk_score(
+    loss_short: f64,
+    loss_long: f64,
+    jitter_ms: f64,
+    rtt_ms: f64,
+) -> f64 {
     let loss_term = (loss_short.max(loss_long).max(0.0) * 10.0).clamp(0.0, 1.0);
     let jitter_ratio = if rtt_ms > 1.0 {
         (jitter_ms.max(0.0) / rtt_ms).clamp(0.0, 1.0)
@@ -326,7 +331,11 @@ mod tests {
         h.update(&0u32.to_be_bytes());
         h.update(&0.1f64.to_bits().to_be_bytes());
         let expected_v05: [u8; 16] = h.finalize().as_bytes()[..16].try_into().unwrap();
-        assert_eq!(base.digest(), expected_v05, "None min_link_mtu MUST stay bit-identical to v0.5.0");
+        assert_eq!(
+            base.digest(),
+            expected_v05,
+            "None min_link_mtu MUST stay bit-identical to v0.5.0"
+        );
 
         let with_mtu = FlexAlgoDef {
             min_link_mtu: Some(1500),
@@ -380,7 +389,11 @@ mod tests {
         h.update(&0u32.to_be_bytes());
         h.update(&0.1f64.to_bits().to_be_bytes());
         let expected_v06: [u8; 16] = h.finalize().as_bytes()[..16].try_into().unwrap();
-        assert_eq!(base.digest(), expected_v06, "ua_alloc=None MUST match v0.6.0 FAD digest");
+        assert_eq!(
+            base.digest(),
+            expected_v06,
+            "ua_alloc=None MUST match v0.6.0 FAD digest"
+        );
 
         let local_idx = FlexAlgoDef {
             ua_alloc: Some(UaAlloc::LocalIndex),

@@ -124,7 +124,10 @@ fn run_recv(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("invalid --bind: {e}"))?;
     let out_path = take_opt(args, "--out")?.ok_or("missing --out <recv.csv>")?;
     let duration_s: Option<f64> = take_opt(args, "--duration-s")?
-        .map(|s| s.parse::<f64>().map_err(|_| format!("invalid --duration-s '{s}'")))
+        .map(|s| {
+            s.parse::<f64>()
+                .map_err(|_| format!("invalid --duration-s '{s}'"))
+        })
         .transpose()?;
 
     let sock = UdpSocket::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
@@ -210,7 +213,9 @@ fn run_send(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --payload-bytes")?;
     if !(HEADER_LEN..=1400).contains(&payload_bytes) {
-        return Err(format!("--payload-bytes {payload_bytes} must be in {HEADER_LEN}..=1400"));
+        return Err(format!(
+            "--payload-bytes {payload_bytes} must be in {HEADER_LEN}..=1400"
+        ));
     }
 
     let sock = UdpSocket::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
@@ -342,8 +347,14 @@ mod tests {
         handle.join().unwrap().unwrap();
         let sent_lines = std::fs::read_to_string(&sent_p).unwrap();
         let recv_lines = std::fs::read_to_string(&recv_p).unwrap();
-        assert!(sent_lines.lines().count() >= 9, "expected >= 8 sent rows: {sent_lines}");
-        assert!(recv_lines.lines().count() >= 6, "expected >= 5 recv rows: {recv_lines}");
+        assert!(
+            sent_lines.lines().count() >= 9,
+            "expected >= 8 sent rows: {sent_lines}"
+        );
+        assert!(
+            recv_lines.lines().count() >= 6,
+            "expected >= 5 recv rows: {recv_lines}"
+        );
         let _ = std::fs::remove_file(&sent_p);
         let _ = std::fs::remove_file(&recv_p);
     }

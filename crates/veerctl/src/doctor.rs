@@ -2,9 +2,9 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use veer_common::{AgentConfig, DataplaneKind};
 #[cfg(target_os = "linux")]
 use veer_common::NatRole;
+use veer_common::{AgentConfig, DataplaneKind};
 use veer_dataplane::create_backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -135,7 +135,8 @@ pub fn parse_rt_protos(raw: &str) -> BTreeMap<u8, String> {
         let (Some(id_s), Some(name)) = (it.next(), it.next()) else {
             continue;
         };
-        let parsed = if let Some(hex) = id_s.strip_prefix("0x").or_else(|| id_s.strip_prefix("0X")) {
+        let parsed = if let Some(hex) = id_s.strip_prefix("0x").or_else(|| id_s.strip_prefix("0X"))
+        {
             u8::from_str_radix(hex, 16).ok()
         } else {
             id_s.parse::<u8>().ok()
@@ -214,11 +215,8 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
         .netns_override
         .clone()
         .or_else(|| loaded_cfg.as_ref().map(|c| c.probe.netns.clone()));
-    let (ns_check, ns_handle) = check_netns_identity(
-        target_ns.as_deref(),
-        loaded_cfg.as_ref(),
-        has_cap(21),
-    );
+    let (ns_check, ns_handle) =
+        check_netns_identity(target_ns.as_deref(), loaded_cfg.as_ref(), has_cap(21));
     checks.push(ns_check);
 
     // 6. Netns sysctls
@@ -259,7 +257,10 @@ pub fn collect_doctor_report(opts: &DoctorOptions) -> DoctorReport {
     checks.push(check_pinned_bpf_abi(loaded_cfg.as_ref()));
 
     // 13. Multi-transport adjacency config & live netns checks (v0.4.0)
-    checks.push(check_multi_transport(ns_handle.as_ref(), loaded_cfg.as_ref()));
+    checks.push(check_multi_transport(
+        ns_handle.as_ref(),
+        loaded_cfg.as_ref(),
+    ));
 
     // 14. Scale headroom, flood DB capacities, FD budget, and live hop diameter (v0.5.0)
     checks.push(check_scale_headroom(loaded_cfg.as_ref()));
@@ -335,7 +336,10 @@ fn check_kernel_version() -> DoctorCheck {
             id: "kernel_version",
             name: "Linux kernel version",
             status: CheckStatus::Skip,
-            detail: format!("non-Linux host ({}); Linux 6.12+ required for dataplane", std::env::consts::OS),
+            detail: format!(
+                "non-Linux host ({}); Linux 6.12+ required for dataplane",
+                std::env::consts::OS
+            ),
             remediation: None,
         }
     }
@@ -403,7 +407,8 @@ fn check_capabilities() -> (DoctorCheck, Option<u64>) {
                 id: "capabilities",
                 name: "Process capabilities",
                 status: CheckStatus::Skip,
-                detail: "Linux /proc/self/status CapEff check skipped on non-Linux host".to_string(),
+                detail: "Linux /proc/self/status CapEff check skipped on non-Linux host"
+                    .to_string(),
                 remediation: None,
             },
             None,
@@ -492,7 +497,12 @@ fn check_config(config_path: Option<&str>) -> (DoctorCheck, Option<AgentConfig>)
                 std::fs::metadata(path)
                     .ok()
                     .filter(|m| (m.mode() & 0o077) != 0)
-                    .map(|m| format!("file mode {:04o} is group/world readable (recommend 0600)", m.mode() & 0o7777))
+                    .map(|m| {
+                        format!(
+                            "file mode {:04o} is group/world readable (recommend 0600)",
+                            m.mode() & 0o7777
+                        )
+                    })
             };
             #[cfg(not(unix))]
             let perm_warn: Option<String> = None;
@@ -515,10 +525,10 @@ fn check_config(config_path: Option<&str>) -> (DoctorCheck, Option<AgentConfig>)
                 warns.push(pw);
                 rems.push(format!("chmod 600 {path_str}"));
             }
-            let has_sbfd = cfg
-                .policies
-                .iter()
-                .any(|p| p.objective == veer_common::ObjectiveKind::DisjointPair && p.fast_probe_dst.is_some());
+            let has_sbfd = cfg.policies.iter().any(|p| {
+                p.objective == veer_common::ObjectiveKind::DisjointPair
+                    && p.fast_probe_dst.is_some()
+            });
             if has_sbfd {
                 if !cfg.manage_fwmark_rules {
                     warns.push(
@@ -578,7 +588,10 @@ fn check_config(config_path: Option<&str>) -> (DoctorCheck, Option<AgentConfig>)
                 name: "Config schema validation",
                 status: CheckStatus::Fail,
                 detail: format!("config '{path_str}' invalid: {e}"),
-                remediation: Some("Fix validation error or generate a starter file via `veerctl init`".to_string()),
+                remediation: Some(
+                    "Fix validation error or generate a starter file via `veerctl init`"
+                        .to_string(),
+                ),
             },
             None,
         ),
@@ -642,7 +655,10 @@ fn check_netns_identity(
                     // Inspect interfaces via RTM_GETLINK inside the target netns (not host /sys/class/net,
                     // which belongs to the host mount namespace even after setns(CLONE_NEWNET)!).
                     if let Ok(mut prog) =
-                        veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(handle.clone(), 199)
+                        veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(
+                            handle.clone(),
+                            199,
+                        )
                     {
                         if let Ok(links) = prog.list_all_links() {
                             for (name, _, _, is_virtual) in links {
@@ -702,7 +718,9 @@ fn check_netns_identity(
                         name: "Target netns identity",
                         status,
                         detail: e,
-                        remediation: Some(format!("Create isolated netns with `sudo ip netns add {ns}`")),
+                        remediation: Some(format!(
+                            "Create isolated netns with `sudo ip netns add {ns}`"
+                        )),
                     },
                     None,
                 )
@@ -808,7 +826,11 @@ fn check_netns_sysctls(
                     id: "netns_sysctls",
                     name: "Netns forwarding & SRv6 sysctls",
                     status: CheckStatus::Fail,
-                    detail: format!("missing/invalid sysctls in '{}': {}", ns.name(), all.join("; ")),
+                    detail: format!(
+                        "missing/invalid sysctls in '{}': {}",
+                        ns.name(),
+                        all.join("; ")
+                    ),
                     remediation: Some(format!(
                         "Enable forwarding/seg6_enabled inside `ip netns exec {} sysctl -w ...`",
                         ns.name()
@@ -826,7 +848,10 @@ fn check_netns_sysctls(
                 id: "netns_sysctls",
                 name: "Netns forwarding & SRv6 sysctls",
                 status: CheckStatus::Pass,
-                detail: format!("all forwarding, seg6_enabled, rp_filter, and VRF sysctls nominal in '{}'", ns.name()),
+                detail: format!(
+                    "all forwarding, seg6_enabled, rp_filter, and VRF sysctls nominal in '{}'",
+                    ns.name()
+                ),
                 remediation: None,
             },
             Err(e) => DoctorCheck {
@@ -872,8 +897,13 @@ fn check_functional_dataplane(
                 id: "functional_dataplane",
                 name: "Anonymous-netns SRv6/VRF/nexthop probes",
                 status: CheckStatus::Skip,
-                detail: "skipped (requires CAP_SYS_ADMIN + CAP_NET_ADMIN for unshare(CLONE_NEWNET))".to_string(),
-                remediation: Some("Re-run with sudo to execute live anonymous-netns kernel feature probes".to_string()),
+                detail:
+                    "skipped (requires CAP_SYS_ADMIN + CAP_NET_ADMIN for unshare(CLONE_NEWNET))"
+                        .to_string(),
+                remediation: Some(
+                    "Re-run with sudo to execute live anonymous-netns kernel feature probes"
+                        .to_string(),
+                ),
             };
         }
         let mut preload_notes = Vec::new();
@@ -909,7 +939,10 @@ fn check_functional_dataplane(
                         id: "functional_dataplane",
                         name: "Anonymous-netns SRv6/VRF/nexthop probes",
                         status: CheckStatus::Pass,
-                        detail: format!("all probes passed in ephemeral anon netns: [{}]{mod_note}", ok_list.join(", ")),
+                        detail: format!(
+                            "all probes passed in ephemeral anon netns: [{}]{mod_note}",
+                            ok_list.join(", ")
+                        ),
                         remediation: None,
                     }
                 } else {
@@ -996,14 +1029,17 @@ fn check_ebpf_tcx(no_functional: bool, has_privs: bool) -> DoctorCheck {
             .ok()
             .is_some_and(|cs| {
                 let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-                unsafe { libc::statfs(cs.as_ptr(), &mut st) == 0 && (st.f_type as i64) == BPF_FS_MAGIC }
+                unsafe {
+                    libc::statfs(cs.as_ptr(), &mut st) == 0 && (st.f_type as i64) == BPF_FS_MAGIC
+                }
             });
         let btf_ok = Path::new("/sys/kernel/btf/vmlinux").exists();
         let unpriv = std::fs::read_to_string("/proc/sys/kernel/unprivileged_bpf_disabled")
             .ok()
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        let env_summary = format!("bpffs={bpffs_ok} btf={btf_ok} unprivileged_bpf_disabled={unpriv}");
+        let env_summary =
+            format!("bpffs={bpffs_ok} btf={btf_ok} unprivileged_bpf_disabled={unpriv}");
 
         if no_functional || !has_privs {
             return DoctorCheck {
@@ -1043,7 +1079,9 @@ fn check_ebpf_tcx(no_functional: bool, has_privs: bool) -> DoctorCheck {
                     "{env_summary}; prog_load_ok={} ({:?}) tcx_link_ok={} ({:?})",
                     rep.prog_load_ok, rep.prog_load_err, rep.tcx_link_ok, rep.tcx_link_err
                 ),
-                remediation: Some("TCX link attachment requires Linux 6.6+ with CONFIG_NET_XGRESS".to_string()),
+                remediation: Some(
+                    "TCX link attachment requires Linux 6.6+ with CONFIG_NET_XGRESS".to_string(),
+                ),
             },
             Err(e) => DoctorCheck {
                 id: "ebpf_tcx",
@@ -1134,7 +1172,9 @@ fn check_conflicts_readonly(
     }
     for &p in &check_protos {
         if let Some(name) = proto_names.get(&p) {
-            warns.push(format!("route_proto {p} is already named '{name}' in iproute2 rt_protos"));
+            warns.push(format!(
+                "route_proto {p} is already named '{name}' in iproute2 rt_protos"
+            ));
         }
     }
 
@@ -1143,7 +1183,9 @@ fn check_conflicts_readonly(
         notes.push("host tailscale0 detected (isolated netns keeps Veer separate)".to_string());
     }
     if Path::new("/sys/class/net/docker0").exists() {
-        notes.push("host docker0 detected (note: Docker FORWARD DROP applies in root netns)".to_string());
+        notes.push(
+            "host docker0 detected (note: Docker FORWARD DROP applies in root netns)".to_string(),
+        );
     }
     if Path::new("/run/systemd/netif/state").exists() {
         notes.push("host systemd-networkd active (ManageForeignRoutes=no recommended if sharing host tables)".to_string());
@@ -1192,7 +1234,12 @@ fn check_conflicts_readonly(
         {
             if let Ok(v4) = prog.dump_managed_v4_routes() {
                 if !v4.is_empty() {
-                    notes.push(format!("{} existing proto {} v4 routes in '{}'", v4.len(), route_proto, ns.name()));
+                    notes.push(format!(
+                        "{} existing proto {} v4 routes in '{}'",
+                        v4.len(),
+                        route_proto,
+                        ns.name()
+                    ));
                 }
             }
             if let Ok(rules) = prog.dump_rules(veer_dataplane::AF_INET_NL, None) {
@@ -1237,7 +1284,10 @@ fn check_conflicts_readonly(
             }
             if let Ok(links) = prog.list_all_links() {
                 if links.iter().any(|(n, _, _, _)| n == "tailscale0") {
-                    warns.push(format!("tailscale0 exists inside target netns '{}'", ns.name()));
+                    warns.push(format!(
+                        "tailscale0 exists inside target netns '{}'",
+                        ns.name()
+                    ));
                 }
             }
         }
@@ -1257,7 +1307,10 @@ fn check_conflicts_readonly(
         }
     } else {
         let detail = if notes.is_empty() {
-            format!("no rt_protos/rule/port conflicts detected for proto {:?}", check_protos)
+            format!(
+                "no rt_protos/rule/port conflicts detected for proto {:?}",
+                check_protos
+            )
         } else {
             notes.join("; ")
         };
@@ -1300,9 +1353,10 @@ fn check_mtu_overhead(
     let mut iface_mtus: BTreeMap<String, u32> = BTreeMap::new();
     #[cfg(target_os = "linux")]
     if let Some(ns) = ns_handle {
-        if let Ok(mut prog) =
-            veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(ns.clone(), c.route_proto)
-        {
+        if let Ok(mut prog) = veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(
+            ns.clone(),
+            c.route_proto,
+        ) {
             if let Ok(links) = prog.list_all_links() {
                 for (name, _, mtu, _) in links {
                     iface_mtus.insert(name, mtu);
@@ -1327,7 +1381,9 @@ fn check_mtu_overhead(
                         tx.iface, real_mtu, tx.configured_mtu
                     ));
                 }
-                u16::try_from(real_mtu).unwrap_or(u16::MAX).min(tx.configured_mtu)
+                u16::try_from(real_mtu)
+                    .unwrap_or(u16::MAX)
+                    .min(tx.configured_mtu)
             } else {
                 tx.configured_mtu
             };
@@ -1412,7 +1468,10 @@ fn check_mtu_overhead(
                     .as_array()?
                     .iter()
                     .find(|x| x.get("algo").and_then(|a| a.as_u64()) == Some(algo as u64))?;
-                let participating = entry.get("participating").and_then(|b| b.as_bool()).unwrap_or(false);
+                let participating = entry
+                    .get("participating")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
                 let n_part = entry
                     .get("participants")
                     .and_then(|p| p.as_array())
@@ -1434,7 +1493,10 @@ fn check_mtu_overhead(
             name: "Underlay MTU & encap overhead",
             status: CheckStatus::Warn,
             detail: warns.join("; "),
-            remediation: Some("Align configured_mtu with interface MTU or prefer srv6-usid (40 B fixed overhead)".to_string()),
+            remediation: Some(
+                "Align configured_mtu with interface MTU or prefer srv6-usid (40 B fixed overhead)"
+                    .to_string(),
+            ),
         }
     } else {
         DoctorCheck {
@@ -1501,7 +1563,10 @@ fn check_pinned_bpf_abi(cfg: Option<&AgentConfig>) -> DoctorCheck {
                 id: "pinned_bpf_abi",
                 name: "Pinned eBPF map ABI",
                 status: CheckStatus::Pass,
-                detail: format!("{ok_cnt}/{} pinned BPF maps matched expected ABI", results.len()),
+                detail: format!(
+                    "{ok_cnt}/{} pinned BPF maps matched expected ABI",
+                    results.len()
+                ),
                 remediation: None,
             }
         } else {
@@ -1510,7 +1575,10 @@ fn check_pinned_bpf_abi(cfg: Option<&AgentConfig>) -> DoctorCheck {
                 name: "Pinned eBPF map ABI",
                 status: CheckStatus::Fail,
                 detail: format!("{ok_cnt}/{} ok; errors: {}", results.len(), errs.join("; ")),
-                remediation: Some("Verify Stage 3 eBPF maps are pinned or reload matching .bpf.o objects".to_string()),
+                remediation: Some(
+                    "Verify Stage 3 eBPF maps are pinned or reload matching .bpf.o objects"
+                        .to_string(),
+                ),
             }
         }
     }
@@ -1748,12 +1816,16 @@ fn detect_running_veerd_nofile_limit() -> Option<usize> {
     let entries = std::fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid_str) = name.to_str() else { continue };
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let comm_path = entry.path().join("comm");
-        let Ok(comm) = std::fs::read_to_string(&comm_path) else { continue };
+        let Ok(comm) = std::fs::read_to_string(&comm_path) else {
+            continue;
+        };
         let comm = comm.trim();
         if comm != "veerd" && comm != "te-agent" {
             continue;
@@ -1870,13 +1942,24 @@ fn check_live_graph_diameter_bfs(cfg: &AgentConfig, graph_json: &str) -> Option<
     let edges = val.get("edges")?.as_array()?;
     let mut adj: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
     for e in edges {
-        if e.get("link_down").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if e.get("link_down")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
-        let Some(src) = e.get("src").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()) else {
+        let Some(src) = e
+            .get("src")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+        else {
             continue;
         };
-        let Some(dst) = e.get("dst").and_then(|v| v.as_u64()).and_then(|n| u16::try_from(n).ok()) else {
+        let Some(dst) = e
+            .get("dst")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+        else {
             continue;
         };
         adj.entry(src).or_default().push(dst);
@@ -1952,7 +2035,11 @@ fn apply_live_graph_check(cfg: &AgentConfig, body: Option<&str>, out: &mut Scale
     let ttl = usize::from(cfg.lsa_flood_ttl);
     // Below the TTL no node can lie beyond the flood horizon.
     let truncated = ecc >= ttl;
-    let diameter_label = if truncated { "view diameter" } else { "mesh diameter" };
+    let diameter_label = if truncated {
+        "view diameter"
+    } else {
+        "mesh diameter"
+    };
     let (hops, what) = match live.diameter {
         Some(d) => (d, diameter_label),
         None => (ecc, "local eccentricity"),
@@ -2013,7 +2100,11 @@ fn check_sid_partition(cfg: Option<&AgentConfig>) -> DoctorCheck {
             ),
         }
     } else {
-        let overrides = cfg.policies.iter().filter(|p| p.service_func.is_some()).count();
+        let overrides = cfg
+            .policies
+            .iter()
+            .filter(|p| p.service_func.is_some())
+            .count();
         DoctorCheck {
             id: "sid_partition",
             name: "16-bit SID function partition",
@@ -2034,7 +2125,7 @@ pub fn l2_overlay_overhead_bytes(kind: &str) -> Option<u16> {
         "gretap" => Some(38),    // IPv4 20 + GRE 4 + Eth 14
         "ip6gretap" => Some(58), // IPv6 40 + GRE 4 + Eth 14
         "vxlan" => Some(50),     // IPv4 20 + UDP 8 + VXLAN 8 + Eth 14
-        "l2tp" => Some(38),      // L2TPv3-IP l2spec none: IPv4 20 + Session 4 + Eth 14 (+4 if default l2spec)
+        "l2tp" => Some(38), // L2TPv3-IP l2spec none: IPv4 20 + Session 4 + Eth 14 (+4 if default l2spec)
         _ => None,
     }
 }
@@ -2075,7 +2166,9 @@ fn evaluate_l2_mtu_links(
     for adj in &cfg.probe.adjacencies {
         for tx in adj.resolved_transports() {
             let eff = if let Some(&real) = iface_mtus.get(tx.iface.as_str()) {
-                u16::try_from(real).unwrap_or(u16::MAX).min(tx.configured_mtu)
+                u16::try_from(real)
+                    .unwrap_or(u16::MAX)
+                    .min(tx.configured_mtu)
             } else {
                 tx.configured_mtu
             };
@@ -2318,7 +2411,13 @@ fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32, bool)> {
     const NLMSG_ERROR: u16 = 2;
     const NLM_F_REQUEST: u16 = 0x01;
     const NLM_F_DUMP: u16 = 0x300;
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
     if fd < 0 {
         return Vec::new();
     }
@@ -2335,7 +2434,10 @@ fn detect_low_fq_flow_limit_underlays() -> Vec<(String, u32, bool)> {
         unsafe { libc::close(fd) };
         return Vec::new();
     }
-    let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
     unsafe {
         libc::setsockopt(
             fd,
@@ -2423,8 +2525,8 @@ fn check_scale_headroom(cfg: Option<&AgentConfig>) -> DoctorCheck {
         };
     };
 
-    let fd_limit = detect_running_veerd_nofile_limit()
-        .unwrap_or(veer_common::scale::DEFAULT_SYSTEMD_NOFILE);
+    let fd_limit =
+        detect_running_veerd_nofile_limit().unwrap_or(veer_common::scale::DEFAULT_SYSTEMD_NOFILE);
     let rep = veer_common::scale::assess_with_fd_limit(cfg, fd_limit);
 
     let mut out = ScaleLines::default();
@@ -2592,7 +2694,9 @@ fn check_wg_pq_psk(
         ));
     }
     if pq_targets.is_empty() {
-        warns.push("no adjacency transport has wg_public_key configured for PQ rotation".to_string());
+        warns.push(
+            "no adjacency transport has wg_public_key configured for PQ rotation".to_string(),
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2637,7 +2741,9 @@ fn check_wg_pq_psk(
                                 }
                                 Err(e) => {
                                     audit_errors += 1;
-                                    warns.push(format!("PQ peer PSK audit failed on '{ifname}': {e}"));
+                                    warns.push(format!(
+                                        "PQ peer PSK audit failed on '{ifname}': {e}"
+                                    ));
                                     None
                                 }
                             };
@@ -2758,7 +2864,8 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
 
     if cfg.l2_write_enabled {
         if cfg.identity.mode == veer_common::IdentityMode::Off {
-            fails.push("l2_write_enabled=true requires identity.mode != off at runtime".to_string());
+            fails
+                .push("l2_write_enabled=true requires identity.mode != off at runtime".to_string());
         }
         if cfg.execution_mode != veer_common::ExecutionMode::Apply {
             warns.push(format!(
@@ -2810,14 +2917,20 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
     for adj in &cfg.probe.adjacencies {
         for tx in adj.resolved_transports() {
             let eff = if let Some(&real) = iface_mtus.get(tx.iface.as_str()) {
-                u16::try_from(real).unwrap_or(u16::MAX).min(tx.configured_mtu)
+                u16::try_from(real)
+                    .unwrap_or(u16::MAX)
+                    .min(tx.configured_mtu)
             } else {
                 tx.configured_mtu
             };
             min_u = min_u.min(eff);
         }
     }
-    let eff_u = if min_u == u16::MAX { 1420 } else { min_u.max(1280) };
+    let eff_u = if min_u == u16::MAX {
+        1420
+    } else {
+        min_u.max(1280)
+    };
     let worst_s_l3: u16 = if cfg.usid_max_containers >= 2 { 64 } else { 40 };
 
     if let Some(links) = obs.links {
@@ -2826,7 +2939,10 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
 
         // Check redirect target sr_dev: existence, MTU, and Gate W3 P1-1 TE_L2_OUTER_DST_MAC.
         match link_by_name.get(cfg.sr_dev.as_str()) {
-            None => fails.push(format!("redirect target '{}' not found in target netns", cfg.sr_dev)),
+            None => fails.push(format!(
+                "redirect target '{}' not found in target netns",
+                cfg.sr_dev
+            )),
             Some(sr) => {
                 if sr.mtu < 1280 {
                     fails.push(format!(
@@ -2900,7 +3016,11 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
                 eff_u
             };
             let max_frame = svc_u.saturating_sub(svc_s);
-            let vlan_extra: u32 = if svc.vlan > 0 && !svc.vlan_strip { 4 } else { 0 };
+            let vlan_extra: u32 = if svc.vlan > 0 && !svc.vlan_strip {
+                4
+            } else {
+                0
+            };
             let ac_frame_len = ac_link.mtu.saturating_add(14).saturating_add(vlan_extra);
             // Gate W4 P1-6: End.DX2 checks `skb->len - 14 > odev->mtu`, which for an unstripped
             // 802.1Q tagged frame of IP MTU M is `M + 4 > AC_MTU`. Report safe tagged CE MTU.
@@ -2974,10 +3094,9 @@ fn evaluate_l2_services_check(cfg: &AgentConfig, obs: &L2DoctorObserved<'_>) -> 
                         }
                     }
                 }
-                Some(Err(e)) => warns.push(format!(
-                    "TCX query failed on AC '{}': {e}",
-                    svc.ac_iface
-                )),
+                Some(Err(e)) => {
+                    warns.push(format!("TCX query failed on AC '{}': {e}", svc.ac_iface))
+                }
                 None => warns.push(format!(
                     "TCX attachment not probed on AC '{}'",
                     svc.ac_iface
@@ -3101,8 +3220,12 @@ fn check_l2_services(
         let pin_dir = cfg.effective_l2_pw_pin_dir();
         let map_abi_ok = veer_ebpf::L2PwMap::open_checked(pin_dir, true)
             .map(|_| "ABI ok (HASH, ks=8, vs=80, max=2048)".to_string());
-        let stats_abi_ok = veer_ebpf::read_l2_pw_stats(pin_dir)
-            .map(|st| format!("ABI ok (passed={}, drop_mf={})", st.passed, st.dropped_max_frame));
+        let stats_abi_ok = veer_ebpf::read_l2_pw_stats(pin_dir).map(|st| {
+            format!(
+                "ABI ok (passed={}, drop_mf={})",
+                st.passed, st.dropped_max_frame
+            )
+        });
         let expected_prog_id = Path::new(pin_dir)
             .parent()
             .map(|p| p.join("progs").join("te_l2_pw_encap"))
@@ -3112,9 +3235,10 @@ fn check_l2_services(
         let mut addrs_opt = None;
         let mut tcx_map: BTreeMap<u32, Result<Vec<u32>, String>> = BTreeMap::new();
         if let Some(ns) = ns_handle {
-            if let Ok(mut prog) =
-                veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(ns.clone(), cfg.route_proto)
-            {
+            if let Ok(mut prog) = veer_dataplane::NetnsRouteProgrammer::open_inspect_with_handle(
+                ns.clone(),
+                cfg.route_proto,
+            ) {
                 if let Ok(links) = prog.list_all_links_detailed() {
                     let ac_names: std::collections::BTreeSet<&str> = cfg
                         .l2_services
@@ -3196,9 +3320,18 @@ mod tests {
             detail: String::new(),
             remediation: None,
         };
-        assert_eq!(summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Skip)]).exit_code, 0);
-        assert_eq!(summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Warn)]).exit_code, 2);
-        assert_eq!(summarize_checks(&[mk(CheckStatus::Warn), mk(CheckStatus::Fail)]).exit_code, 1);
+        assert_eq!(
+            summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Skip)]).exit_code,
+            0
+        );
+        assert_eq!(
+            summarize_checks(&[mk(CheckStatus::Pass), mk(CheckStatus::Warn)]).exit_code,
+            2
+        );
+        assert_eq!(
+            summarize_checks(&[mk(CheckStatus::Warn), mk(CheckStatus::Fail)]).exit_code,
+            1
+        );
     }
 
     #[test]
@@ -3277,7 +3410,9 @@ underlay = "ipv6"
         assert!(!detect_nft_ipv6_rpfilter(
             "table ip filter {\n  chain prerouting {\n    fib saddr . iif oif missing drop\n  }\n}"
         ));
-        assert!(!detect_nft_ipv6_rpfilter("table inet filter { chain input { accept } }"));
+        assert!(!detect_nft_ipv6_rpfilter(
+            "table inet filter { chain input { accept } }"
+        ));
 
         let blk: std::net::Ipv6Addr = "fd7e:7e00::".parse().unwrap();
         assert!(allowed_ips_covers_v6_block(
@@ -3734,8 +3869,12 @@ capacity_mbps = 300.0
         ];
         let pass_chk = evaluate_l2_mtu_links(&cfg, &ok_links);
         assert_eq!(pass_chk.status, CheckStatus::Pass, "{pass_chk:?}");
-        assert!(pass_chk.detail.contains("gt0(gretap): mtu=1342 <= budget=1342"));
-        assert!(pass_chk.detail.contains("vx0(vxlan): mtu=1330 <= budget=1330"));
+        assert!(pass_chk
+            .detail
+            .contains("gt0(gretap): mtu=1342 <= budget=1342"));
+        assert!(pass_chk
+            .detail
+            .contains("vx0(vxlan): mtu=1330 <= budget=1330"));
 
         let blackhole_links = vec![
             mk_link("wg-n2", Some("wireguard"), 1420),
@@ -3767,7 +3906,10 @@ configured_mtu = 1420
 capacity_mbps = 100.0
 "#;
         let off_cfg = AgentConfig::from_toml_str(base).unwrap();
-        assert_eq!(check_wg_pq_psk(None, Some(&off_cfg)).status, CheckStatus::Skip);
+        assert_eq!(
+            check_wg_pq_psk(None, Some(&off_cfg)).status,
+            CheckStatus::Skip
+        );
 
         let pq_toml = format!(
             "wg_write_enabled = true\nwg_pq_psk_enabled = true\nwg_pq_port = 52040\n[identity]\nmode = \"enforce\"\nmesh_admin_pk = \"{}\"\nnode_key_path = \"/tmp/k\"\nregistry_path = \"/tmp/r\"\n{base}wg_public_key = \"{}\"\n",
@@ -3778,18 +3920,27 @@ capacity_mbps = 100.0
         pq_cfg.validate().unwrap();
         let chk = check_wg_pq_psk(None, Some(&pq_cfg));
         assert_eq!(chk.id, "wg_pq_psk");
-        assert!(matches!(chk.status, CheckStatus::Pass | CheckStatus::Warn | CheckStatus::Fail));
+        assert!(matches!(
+            chk.status,
+            CheckStatus::Pass | CheckStatus::Warn | CheckStatus::Fail
+        ));
 
         let mut split = pq_cfg.clone();
         split.wg_write_enabled = false;
         split.wg_psk_write_enabled = Some(true);
         split.validate().unwrap();
-        assert!(!check_wg_pq_psk(None, Some(&split)).detail.contains("kernel PSK installation"));
+        assert!(!check_wg_pq_psk(None, Some(&split))
+            .detail
+            .contains("kernel PSK installation"));
         split.wg_write_enabled = true;
         split.wg_psk_write_enabled = Some(false);
         let chk = check_wg_pq_psk(None, Some(&split));
         assert_eq!(chk.status, CheckStatus::Fail);
-        assert!(chk.detail.contains("wg_psk_write_enabled"), "{}", chk.detail);
+        assert!(
+            chk.detail.contains("wg_psk_write_enabled"),
+            "{}",
+            chk.detail
+        );
     }
 
     #[test]

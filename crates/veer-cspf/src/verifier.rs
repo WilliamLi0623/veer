@@ -60,7 +60,10 @@ pub fn oracle_floyd_warshall(
     }
     for (&(u, v), &w) in edges {
         if let Some(f) = failure {
-            if f.blocks_edge(participants[u], participants[v]) || f.blocks_node(participants[u]) || f.blocks_node(participants[v]) {
+            if f.blocks_edge(participants[u], participants[v])
+                || f.blocks_node(participants[u])
+                || f.blocks_node(participants[v])
+            {
                 continue;
             }
         }
@@ -274,19 +277,48 @@ fn simulate_sid_walk(
                     if failure.blocks_edge(a, b) || failure.blocks_node(b) {
                         Err(format!("AdjSid ({a}->{b}) hits failure {failure:?}"))
                     } else {
-                        let bi = *table.node_idx.get(&b).ok_or_else(|| format!("unknown AdjSid dst {b}"))?;
-                        let w = *table.edge_weights.get(&(cur_i, bi)).ok_or_else(|| format!("missing edge ({cur_i},{bi})"))?;
-                        walk(table, pre_dist, bi, si + 1, segs, dst_i, failure, visited, acc_cost + w, expected_cost, None)
+                        let bi = *table
+                            .node_idx
+                            .get(&b)
+                            .ok_or_else(|| format!("unknown AdjSid dst {b}"))?;
+                        let w = *table
+                            .edge_weights
+                            .get(&(cur_i, bi))
+                            .ok_or_else(|| format!("missing edge ({cur_i},{bi})"))?;
+                        walk(
+                            table,
+                            pre_dist,
+                            bi,
+                            si + 1,
+                            segs,
+                            dst_i,
+                            failure,
+                            visited,
+                            acc_cost + w,
+                            expected_cost,
+                            None,
+                        )
                     }
                 }
                 RepairSegment::AdjSid(a, _) => {
-                    let ai = *table.node_idx.get(&a).ok_or_else(|| format!("unknown AdjSid src {a}"))?;
-                    let nhs = oracle_ecmp_next_hops(&table.participants, &table.edge_weights, pre_dist, cur_i, ai, None);
+                    let ai = *table
+                        .node_idx
+                        .get(&a)
+                        .ok_or_else(|| format!("unknown AdjSid src {a}"))?;
+                    let nhs = oracle_ecmp_next_hops(
+                        &table.participants,
+                        &table.edge_weights,
+                        pre_dist,
+                        cur_i,
+                        ai,
+                        None,
+                    );
                     if nhs.is_empty() {
                         Err(format!("stuck steering toward AdjSid src {a}"))
                     } else {
                         for nh in nhs {
-                            if failure.blocks_edge(table.participants[cur_i], table.participants[nh])
+                            if failure
+                                .blocks_edge(table.participants[cur_i], table.participants[nh])
                                 || failure.blocks_node(table.participants[nh])
                             {
                                 return Err(format!(
@@ -294,24 +326,50 @@ fn simulate_sid_walk(
                                     table.participants[cur_i], table.participants[nh], failure
                                 ));
                             }
-                            let w = *table.edge_weights.get(&(cur_i, nh)).ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
-                            walk(table, pre_dist, nh, si, segs, dst_i, failure, visited, acc_cost + w, expected_cost, None)?;
+                            let w = *table
+                                .edge_weights
+                                .get(&(cur_i, nh))
+                                .ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
+                            walk(
+                                table,
+                                pre_dist,
+                                nh,
+                                si,
+                                segs,
+                                dst_i,
+                                failure,
+                                visited,
+                                acc_cost + w,
+                                expected_cost,
+                                None,
+                            )?;
                         }
                         Ok(())
                     }
                 }
                 RepairSegment::NodeSid(target) => {
-                    let ti = *table.node_idx.get(&target).ok_or_else(|| format!("unknown NodeSid {target}"))?;
+                    let ti = *table
+                        .node_idx
+                        .get(&target)
+                        .ok_or_else(|| format!("unknown NodeSid {target}"))?;
                     let nhs = if let Some(fh) = enforce_first_hop {
                         vec![fh]
                     } else {
-                        oracle_ecmp_next_hops(&table.participants, &table.edge_weights, pre_dist, cur_i, ti, None)
+                        oracle_ecmp_next_hops(
+                            &table.participants,
+                            &table.edge_weights,
+                            pre_dist,
+                            cur_i,
+                            ti,
+                            None,
+                        )
                     };
                     if nhs.is_empty() {
                         Err(format!("stuck steering toward NodeSid {target}"))
                     } else {
                         for nh in nhs {
-                            if failure.blocks_edge(table.participants[cur_i], table.participants[nh])
+                            if failure
+                                .blocks_edge(table.participants[cur_i], table.participants[nh])
                                 || failure.blocks_node(table.participants[nh])
                             {
                                 return Err(format!(
@@ -319,8 +377,23 @@ fn simulate_sid_walk(
                                     table.participants[cur_i], table.participants[nh], failure
                                 ));
                             }
-                            let w = *table.edge_weights.get(&(cur_i, nh)).ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
-                            walk(table, pre_dist, nh, si, segs, dst_i, failure, visited, acc_cost + w, expected_cost, None)?;
+                            let w = *table
+                                .edge_weights
+                                .get(&(cur_i, nh))
+                                .ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
+                            walk(
+                                table,
+                                pre_dist,
+                                nh,
+                                si,
+                                segs,
+                                dst_i,
+                                failure,
+                                visited,
+                                acc_cost + w,
+                                expected_cost,
+                                None,
+                            )?;
                         }
                         Ok(())
                     }
@@ -330,10 +403,20 @@ fn simulate_sid_walk(
             let nhs = if let Some(fh) = enforce_first_hop {
                 vec![fh]
             } else {
-                oracle_ecmp_next_hops(&table.participants, &table.edge_weights, pre_dist, cur_i, dst_i, None)
+                oracle_ecmp_next_hops(
+                    &table.participants,
+                    &table.edge_weights,
+                    pre_dist,
+                    cur_i,
+                    dst_i,
+                    None,
+                )
             };
             if nhs.is_empty() {
-                Err(format!("stuck forwarding from {} to {}", table.participants[cur_i], table.participants[dst_i]))
+                Err(format!(
+                    "stuck forwarding from {} to {}",
+                    table.participants[cur_i], table.participants[dst_i]
+                ))
             } else {
                 for nh in nhs {
                     if failure.blocks_edge(table.participants[cur_i], table.participants[nh])
@@ -344,8 +427,23 @@ fn simulate_sid_walk(
                             table.participants[cur_i], table.participants[nh], failure
                         ));
                     }
-                    let w = *table.edge_weights.get(&(cur_i, nh)).ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
-                    walk(table, pre_dist, nh, si, segs, dst_i, failure, visited, acc_cost + w, expected_cost, None)?;
+                    let w = *table
+                        .edge_weights
+                        .get(&(cur_i, nh))
+                        .ok_or_else(|| format!("missing edge ({cur_i},{nh})"))?;
+                    walk(
+                        table,
+                        pre_dist,
+                        nh,
+                        si,
+                        segs,
+                        dst_i,
+                        failure,
+                        visited,
+                        acc_cost + w,
+                        expected_cost,
+                        None,
+                    )?;
                 }
                 Ok(())
             }
@@ -354,10 +452,16 @@ fn simulate_sid_walk(
         res
     }
 
-    let fh_opt = repair.first_hop.and_then(|nid| table.node_idx.get(&nid).copied());
+    let fh_opt = repair
+        .first_hop
+        .and_then(|nid| table.node_idx.get(&nid).copied());
     // When segments is empty (DirectLfa), PLR steers directly to `first_hop`; when non-empty,
     // first segment drives forwarding from `plr` (with `first_hop` enforced if DirectLfa).
-    let enforce_fh = if repair.segments.is_empty() { fh_opt } else { None };
+    let enforce_fh = if repair.segments.is_empty() {
+        fh_opt
+    } else {
+        None
+    };
     walk(
         table,
         pre_dist,
@@ -451,7 +555,11 @@ fn verify_flex_algo_k1_with_mode(
                 continue;
             }
             let rev = EdgeKey::new(ek.dst, ek.src);
-            if !input.edges.get(&rev).is_some_and(|r| r.passes_constraints(fad)) {
+            if !input
+                .edges
+                .get(&rev)
+                .is_some_and(|r| r.passes_constraints(fad))
+            {
                 continue;
             }
             let w = if use_rtt {
@@ -509,12 +617,21 @@ fn verify_flex_algo_k1_with_mode(
         for d in 0..n {
             let got = table.dist_idx(u, d);
             let exp = pre_dist[u][d];
-            if got.is_finite() != exp.is_finite() || (got.is_finite() && (got - exp).abs() > ORACLE_EPS) {
+            if got.is_finite() != exp.is_finite()
+                || (got.is_finite() && (got - exp).abs() > ORACLE_EPS)
+            {
                 steady_state_ok = false;
             }
             if u != d && exp.is_finite() {
                 let got_nhs = table.next_hops[u][d].clone();
-                let exp_nhs = oracle_ecmp_next_hops(&table.participants, &oracle_edges, &pre_dist, u, d, None);
+                let exp_nhs = oracle_ecmp_next_hops(
+                    &table.participants,
+                    &oracle_edges,
+                    &pre_dist,
+                    u,
+                    d,
+                    None,
+                );
                 if got_nhs != exp_nhs {
                     steady_state_ok = false;
                 }
@@ -554,7 +671,8 @@ fn verify_flex_algo_k1_with_mode(
                 let nh = table.participants[nh_i];
                 let repair = compute_tilfa_repair(&table, s, nh, d);
                 repairs_checked += 1;
-                let post_dist = oracle_floyd_warshall(&table.participants, &oracle_edges, Some(repair.failure));
+                let post_dist =
+                    oracle_floyd_warshall(&table.participants, &oracle_edges, Some(repair.failure));
                 let exp_post = post_dist[s_i][d_i];
                 match repair.status {
                     RepairStatus::DirectLfa => repairs_direct_lfa += 1,
@@ -575,7 +693,10 @@ fn verify_flex_algo_k1_with_mode(
                     }
                 }
                 if !exp_post.is_finite() {
-                    sim_failures.push(format!("oracle says ({s},{d}) unreachable under {:?}", repair.failure));
+                    sim_failures.push(format!(
+                        "oracle says ({s},{d}) unreachable under {:?}",
+                        repair.failure
+                    ));
                     continue;
                 }
                 if let Err(e) = simulate_sid_walk(&table, &pre_dist, &repair, exp_post) {
@@ -585,10 +706,24 @@ fn verify_flex_algo_k1_with_mode(
                 let mut union_adj = vec![Vec::new(); n];
                 for (u, slot) in union_adj.iter_mut().enumerate() {
                     let mut set = BTreeSet::new();
-                    for v in oracle_ecmp_next_hops(&table.participants, &oracle_edges, &pre_dist, u, d_i, Some(repair.failure)) {
+                    for v in oracle_ecmp_next_hops(
+                        &table.participants,
+                        &oracle_edges,
+                        &pre_dist,
+                        u,
+                        d_i,
+                        Some(repair.failure),
+                    ) {
                         set.insert(v);
                     }
-                    for v in oracle_ecmp_next_hops(&table.participants, &oracle_edges, &post_dist, u, d_i, Some(repair.failure)) {
+                    for v in oracle_ecmp_next_hops(
+                        &table.participants,
+                        &oracle_edges,
+                        &post_dist,
+                        u,
+                        d_i,
+                        Some(repair.failure),
+                    ) {
                         set.insert(v);
                     }
                     slot.extend(set);
@@ -636,7 +771,11 @@ impl Rng64 {
 
 /// Generates a random asymmetric directed graph with potential-shifted (including negative!) edges
 /// and strictly positive directed cycles (`>= 1.0 ms`).
-pub fn build_random_asymmetric_flex_input(seed: u64, n: usize, fad: &FlexAlgoDef) -> (FlexGraphInput, Vec<f64>) {
+pub fn build_random_asymmetric_flex_input(
+    seed: u64,
+    n: usize,
+    fad: &FlexAlgoDef,
+) -> (FlexGraphInput, Vec<f64>) {
     let mut rng = Rng64(seed.max(1));
     let nodes: Vec<NodeId> = (1..=n as u16).map(|i| NodeId::new(i).unwrap()).collect();
     let phi: Vec<f64> = (0..n).map(|_| rng.f64_range(-20.0, 20.0)).collect();
@@ -704,7 +843,14 @@ pub fn build_random_asymmetric_flex_input(seed: u64, n: usize, fad: &FlexAlgoDef
             }
         }
     }
-    (FlexGraphInput { nodes, edges, adverts }, phi)
+    (
+        FlexGraphInput {
+            nodes,
+            edges,
+            adverts,
+        },
+        phi,
+    )
 }
 
 #[cfg(test)]
@@ -741,7 +887,10 @@ mod tests {
             let n = 8 + ((seed as usize * 7) % 13); // 8..=20 nodes for fast debug runtime
             let (input, _) = build_random_asymmetric_flex_input(seed * 997, n, &fad);
             let report = verify_flex_algo_k1(&fad, &input);
-            assert!(!report.used_rtt_fallback, "seed={seed}: unexpected RTT fallback");
+            assert!(
+                !report.used_rtt_fallback,
+                "seed={seed}: unexpected RTT fallback"
+            );
             assert!(
                 report.passed(),
                 "seed={seed} n={n} failed: steady={} leaks={} sim_failures={:?}",
@@ -765,15 +914,36 @@ mod tests {
                 }
                 let t1 = compute_flex_algo_table_full(&fad, &input).unwrap();
                 let t2 = compute_flex_algo_table_full(&fad, &shifted).unwrap();
-                assert_eq!(t1.next_hops, t2.next_hops, "seed={seed}: next-hops changed under gauge!");
+                assert_eq!(
+                    t1.next_hops, t2.next_hops,
+                    "seed={seed}: next-hops changed under gauge!"
+                );
                 for u in 0..n {
                     for d in 0..n {
-                        if u == d { continue; }
+                        if u == d {
+                            continue;
+                        }
                         if let Some(&nh) = t1.next_hops[u][d].first() {
-                            let r1 = compute_tilfa_repair(&t1, t1.participants[u], t1.participants[nh], t1.participants[d]);
-                            let r2 = compute_tilfa_repair(&t2, t2.participants[u], t2.participants[nh], t2.participants[d]);
-                            assert_eq!(r1.segments, r2.segments, "seed={seed}: repair segments changed under gauge!");
-                            assert_eq!(r1.status, r2.status, "seed={seed}: repair status changed under gauge!");
+                            let r1 = compute_tilfa_repair(
+                                &t1,
+                                t1.participants[u],
+                                t1.participants[nh],
+                                t1.participants[d],
+                            );
+                            let r2 = compute_tilfa_repair(
+                                &t2,
+                                t2.participants[u],
+                                t2.participants[nh],
+                                t2.participants[d],
+                            );
+                            assert_eq!(
+                                r1.segments, r2.segments,
+                                "seed={seed}: repair segments changed under gauge!"
+                            );
+                            assert_eq!(
+                                r1.status, r2.status,
+                                "seed={seed}: repair status changed under gauge!"
+                            );
                         }
                     }
                 }
@@ -804,7 +974,11 @@ mod tests {
     fn zero_or_negative_cycle_triggers_deterministic_rtt_fallback() {
         let fad = mk_fad();
         let (mut input, _) = build_random_asymmetric_flex_input(7, 6, &fad);
-        let (n1, n2, n3) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap(), NodeId::new(3).unwrap());
+        let (n1, n2, n3) = (
+            NodeId::new(1).unwrap(),
+            NodeId::new(2).unwrap(),
+            NodeId::new(3).unwrap(),
+        );
         // Insert all 6 directed edges of a negative 3-cycle explicitly so the test is never flaky.
         for (a, b) in [(n1, n2), (n2, n3), (n3, n1)] {
             input.edges.insert(
@@ -819,15 +993,18 @@ mod tests {
                     effective_mtu: 9000,
                 },
             );
-            input.edges.entry(EdgeKey::new(b, a)).or_insert(EdgeFlexMeta {
-                owner: a,
-                affinity_bits: 0,
-                srlg_ids: Vec::new(),
-                quantized_delay_ms: 30.0,
-                loss_ratio: 0.0,
-                rtt_ms: 20.0,
-                effective_mtu: 9000,
-            });
+            input
+                .edges
+                .entry(EdgeKey::new(b, a))
+                .or_insert(EdgeFlexMeta {
+                    owner: a,
+                    affinity_bits: 0,
+                    srlg_ids: Vec::new(),
+                    quantized_delay_ms: 30.0,
+                    loss_ratio: 0.0,
+                    rtt_ms: 20.0,
+                    effective_mtu: 9000,
+                });
         }
         let table = compute_flex_algo_table_full(&fad, &input).unwrap();
         assert!(table.used_rtt_fallback);
@@ -845,7 +1022,10 @@ mod tests {
             m.loss_ratio = 0.0;
         }
         let table = compute_flex_algo_table_full(&fad, &input).unwrap();
-        assert!(!table.used_rtt_fallback, "healthy zero-loss LogLoss graph must not fall back to RTT");
+        assert!(
+            !table.used_rtt_fallback,
+            "healthy zero-loss LogLoss graph must not fall back to RTT"
+        );
         assert!(table.min_cycle_weight >= fad.cycle_epsilon_ms);
     }
 
@@ -869,8 +1049,16 @@ mod tests {
             let (input, _) = build_random_asymmetric_flex_input(seed, n, &fad);
             let r_apsp = verify_flex_algo_k1(&fad, &input);
             let r_spt = verify_flex_algo_k1_spt_dag(&fad, &input);
-            assert!(r_apsp.passed(), "APSP failed on seed={seed}: {:?}", r_apsp.sim_failures);
-            assert!(r_spt.passed(), "SPT-DAG failed on seed={seed}: {:?}", r_spt.sim_failures);
+            assert!(
+                r_apsp.passed(),
+                "APSP failed on seed={seed}: {:?}",
+                r_apsp.sim_failures
+            );
+            assert!(
+                r_spt.passed(),
+                "SPT-DAG failed on seed={seed}: {:?}",
+                r_spt.sim_failures
+            );
             assert_eq!(r_spt.participants, r_apsp.participants);
             assert_eq!(r_spt.used_rtt_fallback, r_apsp.used_rtt_fallback);
             assert_eq!(r_spt.repairs_checked, r_apsp.repairs_checked);

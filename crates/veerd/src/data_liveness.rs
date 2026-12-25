@@ -66,7 +66,13 @@ impl DataLiveness {
         probe_views(incoming)
             .filter(|v| !declared.contains(&v.peer))
             .filter(|v| earliest <= v.last_rx_ns.saturating_add(FOLLOW_MAX_NS))
-            .map(|v| if v.silent { earliest } else { earliest.max(v.overdue_from_ns) })
+            .map(|v| {
+                if v.silent {
+                    earliest
+                } else {
+                    earliest.max(v.overdue_from_ns)
+                }
+            })
             .min()
     }
 
@@ -129,10 +135,7 @@ impl DataLiveness {
         now_ns: i64,
     ) {
         let followed: BTreeMap<NodeId, ProbeView> = probe_views(incoming)
-            .filter(|v| {
-                !declared.contains(&v.peer)
-                    && (v.silent || now_ns >= v.overdue_from_ns)
-            })
+            .filter(|v| !declared.contains(&v.peer) && (v.silent || now_ns >= v.overdue_from_ns))
             .map(|v| (v.peer, v))
             .collect();
         self.peers.retain(|p, _| followed.contains_key(p));
@@ -145,7 +148,9 @@ impl DataLiveness {
             *iface_users.entry(iface).or_default() += 1;
         }
         for adj in adjs {
-            let Some(view) = followed.get(&adj.peer_id) else { continue };
+            let Some(view) = followed.get(&adj.peer_id) else {
+                continue;
+            };
             // A link cut after the last probe but before the next one is quiet from
             // `overdue_from_ns` on, so a peer that is not silent yet is only judged by later
             // samples. For a silent one, stray probes must not restart the count.
@@ -160,12 +165,17 @@ impl DataLiveness {
                 .filter_map(|i| sample.get(i).map(|&(rx, _)| rx))
                 .reduce(u64::saturating_add);
             let Some(bytes) = bytes else { continue };
-            let e = self
-                .peers
-                .entry(adj.peer_id)
-                .or_insert(PeerRx { bytes, ts_ns, grew_at_ns: None });
+            let e = self.peers.entry(adj.peer_id).or_insert(PeerRx {
+                bytes,
+                ts_ns,
+                grew_at_ns: None,
+            });
             if !view.silent && e.ts_ns < view.overdue_from_ns {
-                *e = PeerRx { bytes, ts_ns, grew_at_ns: None };
+                *e = PeerRx {
+                    bytes,
+                    ts_ns,
+                    grew_at_ns: None,
+                };
             } else if ts_ns > e.ts_ns {
                 if bytes.saturating_sub(e.bytes) >= MIN_GROWTH_BYTES {
                     e.grew_at_ns = Some(ts_ns);
@@ -181,7 +191,11 @@ impl DataLiveness {
         probe_views(incoming)
             .filter(|v| {
                 fresh(v.last_rx_ns)
-                    || self.peers.get(&v.peer).and_then(|e| e.grew_at_ns).is_some_and(fresh)
+                    || self
+                        .peers
+                        .get(&v.peer)
+                        .and_then(|e| e.grew_at_ns)
+                        .is_some_and(fresh)
             })
             .map(|v| v.peer)
             .collect()
@@ -222,17 +236,29 @@ fn probe_views(incoming: &Incoming) -> impl Iterator<Item = ProbeView> + '_ {
         }
         if interval_ms <= MAX_INTERVAL_MS {
             let overdue_from_ns = last_rx_ns.saturating_add(interval_ms as i64 * 1_300_000);
-            return Some(ProbeView { peer, last_rx_ns, overdue_from_ns, silent });
+            return Some(ProbeView {
+                peer,
+                last_rx_ns,
+                overdue_from_ns,
+                silent,
+            });
         }
     })
 }
 
 fn view_of(st: &IncomingEdgeStats) -> (i64, u64, bool) {
-    (st.last_packet_rx_raw_ns(), st.effective_probe_interval_ms(), st.link_down)
+    (
+        st.last_packet_rx_raw_ns(),
+        st.effective_probe_interval_ms(),
+        st.link_down,
+    )
 }
 
 fn ifaces_of(adj: &AdjConfig) -> BTreeSet<String> {
-    adj.resolved_transports().into_iter().map(|t| t.iface).collect()
+    adj.resolved_transports()
+        .into_iter()
+        .map(|t| t.iface)
+        .collect()
 }
 
 #[cfg(test)]
@@ -325,7 +351,10 @@ mod tests {
                 sample = (bytes("wg2", rx(at)), (t0 + stamped) * MS);
                 pending = std::mem::take(&mut queued).then_some((t + r.latency, t));
             }
-            if lv.next_request_ns(&incoming, &declared).is_some_and(|d| d <= now) {
+            if lv
+                .next_request_ns(&incoming, &declared)
+                .is_some_and(|d| d <= now)
+            {
                 let request = || {
                     dumps += 1;
                     queued = pending.is_some();
@@ -355,8 +384,14 @@ mod tests {
         (None, dumps)
     }
 
-    const BUSY: Run =
-        Run { interval: 100, latency: 3, sec_phase: 0, cut: i64::MAX, rate: 100, until: 2_290 };
+    const BUSY: Run = Run {
+        interval: 100,
+        latency: 3,
+        sec_phase: 0,
+        cut: i64::MAX,
+        rate: 100,
+        until: 2_290,
+    };
 
     #[test]
     fn live_link_is_never_declared_down_whatever_probes_get_through() {
@@ -368,8 +403,17 @@ mod tests {
                     if interval == 50 && latency == 100 {
                         continue;
                     }
-                    let r = Run { interval, latency, sec_phase, ..BUSY };
-                    assert_eq!(replay(r, |_| false).0, None, "none, {interval}/{latency}/{sec_phase}");
+                    let r = Run {
+                        interval,
+                        latency,
+                        sec_phase,
+                        ..BUSY
+                    };
+                    assert_eq!(
+                        replay(r, |_| false).0,
+                        None,
+                        "none, {interval}/{latency}/{sec_phase}"
+                    );
                     for every in 4..8 {
                         for first in 0..every {
                             assert_eq!(
@@ -390,7 +434,13 @@ mod tests {
             for sec_phase in (0..1000).step_by(97) {
                 for latency in [1, 30, 100] {
                     for cut in 1..=interval {
-                        let r = Run { interval, latency, sec_phase, cut, ..BUSY };
+                        let r = Run {
+                            interval,
+                            latency,
+                            sec_phase,
+                            cut,
+                            ..BUSY
+                        };
                         assert_eq!(
                             replay(r, |_| true).0,
                             Some(interval * 7 / 2),
@@ -408,8 +458,18 @@ mod tests {
             let at = replay(Run { cut, ..BUSY }, |_| false).0.expect("declared");
             assert!(at - cut <= 420, "cut {cut}, declared {at}");
         }
-        assert_eq!(replay(Run { rate: 1, ..BUSY }, |_| false).0, Some(350), "keepalives only");
-        let (at, dumps) = replay(Run { until: 60_000, ..BUSY }, |_| false);
+        assert_eq!(
+            replay(Run { rate: 1, ..BUSY }, |_| false).0,
+            Some(350),
+            "keepalives only"
+        );
+        let (at, dumps) = replay(
+            Run {
+                until: 60_000,
+                ..BUSY
+            },
+            |_| false,
+        );
         let at = at.expect("probes blocked for good while data flows");
         assert!((2_350..=2_450).contains(&at), "{at}");
         assert!(dumps <= 33, "{dumps} dumps");
@@ -427,22 +487,36 @@ mod tests {
         assert_eq!(lv.next_request_ns(&st(100), &none), Some(1_130 * MS));
         assert_eq!(lv.next_request_ns(&st(100), &BTreeSet::from([n(2)])), None);
         assert_eq!(lv.next_request_ns(&st(1_000), &none), None);
-        let never = BTreeMap::from([((n(2), TransportId::PRIMARY), IncomingEdgeStats::new(0.3, 100))]);
+        let never = BTreeMap::from([(
+            (n(2), TransportId::PRIMARY),
+            IncomingEdgeStats::new(0.3, 100),
+        )]);
         assert_eq!(lv.next_request_ns(&never, &none), None);
         assert!(lv.alive(&never, 0).is_empty());
 
         // A second transport that never answered must not hide that the peer is silent.
         let mut two = st(100);
-        two.extend(never.into_values().map(|s| ((n(2), TransportId::new(2).unwrap()), s)));
+        two.extend(
+            never
+                .into_values()
+                .map(|s| ((n(2), TransportId::new(2).unwrap()), s)),
+        );
         assert!(!probe_views(&two).next().unwrap().silent);
         for s in two.values_mut() {
             s.check_silent_timeout(1_400 * MS, 350 * MS);
         }
         assert!(probe_views(&two).next().unwrap().silent);
-        let mut lv = DataLiveness { last_request_ns: 5_000 * MS, ..Default::default() };
+        let mut lv = DataLiveness {
+            last_request_ns: 5_000 * MS,
+            ..Default::default()
+        };
         assert_eq!(lv.next_request_ns(&two, &none), Some(5_070 * MS));
         lv.last_request_ns = 6_000 * MS;
-        assert_eq!(lv.next_request_ns(&two, &none), None, "sampling ends for a peer long gone");
+        assert_eq!(
+            lv.next_request_ns(&two, &none),
+            None,
+            "sampling ends for a peer long gone"
+        );
     }
 
     #[test]
@@ -464,7 +538,10 @@ mod tests {
             wg_public_key: None,
             peer_nat_role: None,
         };
-        let a = AdjConfig { transports: vec![second], ..adj(2, "wg2") };
+        let a = AdjConfig {
+            transports: vec![second],
+            ..adj(2, "wg2")
+        };
         assert_eq!(a.resolved_transports().len(), 2);
         let adjs = [a];
         // Probed since 1 s; heard until then on the transports in `heard`, which time out at
@@ -500,7 +577,10 @@ mod tests {
         assert!(verdict(&[tx2], &both), "second silent, primary never heard");
         assert!(verdict(&both, &both), "both silent");
         assert!(!verdict(&both, &one), "second still heard");
-        assert!(!verdict(&[], &both), "never heard at all: not silent, as before");
+        assert!(
+            !verdict(&[], &both),
+            "never heard at all: not silent, as before"
+        );
     }
 
     #[test]
@@ -518,7 +598,13 @@ mod tests {
             let mut lv = DataLiveness::default();
             for k in 2..20 {
                 let t = (1_000 + 100 * k) * MS;
-                lv.absorb(&adjs, &incoming, &BTreeSet::new(), || (bytes(iface, 100_000 * k), t), t);
+                lv.absorb(
+                    &adjs,
+                    &incoming,
+                    &BTreeSet::new(),
+                    || (bytes(iface, 100_000 * k), t),
+                    t,
+                );
                 assert!(k < 3 || lv.alive(&incoming, t).is_empty(), "{iface}");
             }
         }

@@ -137,18 +137,30 @@ pub(crate) struct WgNatRuntime {
     pub(crate) last_snapshots: Vec<WgPeerStatusSnapshot>,
 }
 
-fn load_saved_originals(state_path: Option<&str>) -> (BTreeMap<String, SocketAddr>, Option<String>) {
+fn load_saved_originals(
+    state_path: Option<&str>,
+) -> (BTreeMap<String, SocketAddr>, Option<String>) {
     let Some(path) = state_path else {
         return (BTreeMap::new(), None);
     };
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), None),
-        Err(e) => return (BTreeMap::new(), Some(format!("read wg state '{path}': {e}"))),
+        Err(e) => {
+            return (
+                BTreeMap::new(),
+                Some(format!("read wg state '{path}': {e}")),
+            )
+        }
     };
     let st: SavedEndpointState = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(e) => return (BTreeMap::new(), Some(format!("parse wg state '{path}': {e}"))),
+        Err(e) => {
+            return (
+                BTreeMap::new(),
+                Some(format!("parse wg state '{path}': {e}")),
+            )
+        }
     };
     let mut map = BTreeMap::new();
     for (k, v) in st.entries {
@@ -159,7 +171,9 @@ fn load_saved_originals(state_path: Option<&str>) -> (BTreeMap<String, SocketAdd
             Err(e) => {
                 return (
                     BTreeMap::new(),
-                    Some(format!("invalid endpoint '{v}' for '{k}' in wg state '{path}': {e}")),
+                    Some(format!(
+                        "invalid endpoint '{v}' for '{k}' in wg state '{path}': {e}"
+                    )),
                 );
             }
         }
@@ -172,9 +186,12 @@ impl WgNatRuntime {
         let ttl_s = cfg.probe.lsa_ttl_s.max(60);
         let caps = veer_common::scale::FloodCapacities::derive(cfg.probe.max_nodes);
         let evict_s = cfg.probe.flood_evict_after_s;
-        let (saved_originals, state_load_error) = load_saved_originals(cfg.wg_state_path.as_deref());
+        let (saved_originals, state_load_error) =
+            load_saved_originals(cfg.wg_state_path.as_deref());
         if let Some(ref err) = state_load_error {
-            eprintln!("WARN wg state load failed (endpoint mutations blocked until resolved): {err}");
+            eprintln!(
+                "WARN wg state load failed (endpoint mutations blocked until resolved): {err}"
+            );
         }
         Self {
             observations: FloodDb::with_eviction(ttl_s, caps.wg_observe, evict_s),
@@ -347,7 +364,9 @@ impl WgNatRuntime {
                 "refusing wg endpoint mutation due to corrupt/unreadable state file: {err}"
             ));
         }
-        let Some(orig_ep) = original else { return Ok(()) };
+        let Some(orig_ep) = original else {
+            return Ok(());
+        };
         let key = format!("{ifname}:{pk_str}");
         if self.saved_originals.contains_key(&key) {
             return Ok(());
@@ -358,7 +377,10 @@ impl WgNatRuntime {
         let mut next = self.saved_originals.clone();
         next.insert(key, orig_ep);
         let st = SavedEndpointState {
-            entries: next.iter().map(|(k, v)| (k.clone(), v.to_string())).collect(),
+            entries: next
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_string()))
+                .collect(),
         };
         let json = serde_json::to_string(&st).map_err(|e| format!("serialize wg state: {e}"))?;
         let tmp_path = format!("{path}.tmp");
@@ -487,12 +509,22 @@ impl WgNatRuntime {
                 if tx.peer_nat_role != NatRole::NatDynamic {
                     continue;
                 }
-                let Some(ref pk_str) = tx.wg_public_key else { continue };
-                let Ok(pk) = parse_wg_key_32(pk_str) else { continue };
-                let Some(dev) = dev_map.get(&tx.iface) else { continue };
-                let Some(peer) = dev.peers.get(&pk) else { continue };
+                let Some(ref pk_str) = tx.wg_public_key else {
+                    continue;
+                };
+                let Ok(pk) = parse_wg_key_32(pk_str) else {
+                    continue;
+                };
+                let Some(dev) = dev_map.get(&tx.iface) else {
+                    continue;
+                };
+                let Some(peer) = dev.peers.get(&pk) else {
+                    continue;
+                };
                 let Some(ep) = peer.endpoint else { continue };
-                let Some(age_s) = peer.last_handshake_age_s else { continue };
+                let Some(age_s) = peer.last_handshake_age_s else {
+                    continue;
+                };
                 if age_s > OBS_MAX_HANDSHAKE_AGE_S {
                     continue;
                 }
@@ -519,7 +551,10 @@ impl WgNatRuntime {
                     observed_port: ep.port(),
                     handshake_age_s: age_s.min(u16::MAX as u32) as u16,
                     pubkey_hash: wg_pubkey_hash16(&pk),
-                    reflector_ip_hash: reflector_ip_hash12(cfg.probe.node_id, IpAddr::V4(tx.local_addr)),
+                    reflector_ip_hash: reflector_ip_hash12(
+                        cfg.probe.node_id,
+                        IpAddr::V4(tx.local_addr),
+                    ),
                 };
                 if let Ok(wire) = encode_endpoint_observe_with_key(&pkt, my_auth_key) {
                     out.push(wire);
@@ -690,7 +725,8 @@ impl WgNatRuntime {
                             nat_type = cls;
                             reflector_count = rcnt;
                             if let Some(ep) = consensus_ep {
-                                if self.last_consensus_ep.insert(scope_key.clone(), ep) != Some(ep) {
+                                if self.last_consensus_ep.insert(scope_key.clone(), ep) != Some(ep)
+                                {
                                     self.punch_backoff_idx.remove(&scope_key);
                                 }
                             }
@@ -710,10 +746,14 @@ impl WgNatRuntime {
                                             pk_str,
                                             kernel_ep,
                                         ) {
-                                            eprintln!("WARN wg persist failed (refusing mutation): {e}");
+                                            eprintln!(
+                                                "WARN wg persist failed (refusing mutation): {e}"
+                                            );
                                             self.netlink_errors += 1;
                                         } else if let Some(ref mut client) = client_opt {
-                                            match client.set_peer_endpoint(&tx.iface, &pk, target_ep) {
+                                            match client
+                                                .set_peer_endpoint(&tx.iface, &pk, target_ep)
+                                            {
                                                 Ok(()) => {
                                                     self.endpoint_updates += 1;
                                                     kernel_ep = Some(target_ep);
@@ -728,11 +768,12 @@ impl WgNatRuntime {
                                     if cfg.probe.node_id < adj.peer_id {
                                         if let Some(my_pk) = local_pk_opt {
                                             let my_pk_hash = wg_pubkey_hash16(&my_pk);
-                                            let (my_cls, my_ep_opt, _) = self.classify_and_consensus(
-                                                cfg.probe.node_id,
-                                                my_pk_hash,
-                                                tx.underlay,
-                                            );
+                                            let (my_cls, my_ep_opt, _) = self
+                                                .classify_and_consensus(
+                                                    cfg.probe.node_id,
+                                                    my_pk_hash,
+                                                    tx.underlay,
+                                                );
                                             if my_cls == NatClassification::ConeEim {
                                                 if let Some(my_ep) = my_ep_opt {
                                                     if self.check_and_record_punch_rate(
@@ -756,10 +797,12 @@ impl WgNatRuntime {
                                                             initiator_pubkey_hash: my_pk_hash,
                                                             target_pubkey_hash: pk_hash,
                                                         };
-                                                        if let Ok(wire) = encode_punch_coord_with_key(
-                                                            &pc,
-                                                            my_auth_key,
-                                                        ) {
+                                                        if let Ok(wire) =
+                                                            encode_punch_coord_with_key(
+                                                                &pc,
+                                                                my_auth_key,
+                                                            )
+                                                        {
                                                             outbound.push(wire);
                                                         }
                                                     }
@@ -812,14 +855,22 @@ impl WgNatRuntime {
         if pkt.target_pubkey_hash != my_pk_hash {
             return None;
         }
-        let adj = cfg.probe.adjacencies.iter().find(|a| a.peer_id == pkt.origin)?;
+        let adj = cfg
+            .probe
+            .adjacencies
+            .iter()
+            .find(|a| a.peer_id == pkt.origin)?;
         let mut matched: Option<(String, [u8; 32], [u8; 16], UnderlayFamily)> = None;
         for tx in adj.resolved_transports() {
             if tx.peer_nat_role != NatRole::NatDynamic {
                 continue;
             }
-            let Some(ref pk_str) = tx.wg_public_key else { continue };
-            let Ok(peer_pk) = parse_wg_key_32(pk_str) else { continue };
+            let Some(ref pk_str) = tx.wg_public_key else {
+                continue;
+            };
+            let Ok(peer_pk) = parse_wg_key_32(pk_str) else {
+                continue;
+            };
             let peer_pk_hash = wg_pubkey_hash16(&peer_pk);
             if pkt.initiator_pubkey_hash == peer_pk_hash {
                 matched = Some((tx.iface, peer_pk, peer_pk_hash, tx.underlay));
@@ -830,7 +881,8 @@ impl WgNatRuntime {
         if kernel_handshake_age_s.is_some_and(|a| a < FRESH_HANDSHAKE_GUARD_S) {
             return None;
         }
-        let (cls, consensus_ep, _) = self.classify_and_consensus(pkt.origin, peer_pk_hash, underlay);
+        let (cls, consensus_ep, _) =
+            self.classify_and_consensus(pkt.origin, peer_pk_hash, underlay);
         if cls != NatClassification::ConeEim {
             return None;
         }
@@ -889,7 +941,14 @@ mod tests {
         (cfg, pk)
     }
 
-    fn mk_obs(origin: u16, target: u16, ip: &str, port: u16, pk_hash: [u8; 16], ref_hash: u8) -> EndpointObservePacket {
+    fn mk_obs(
+        origin: u16,
+        target: u16,
+        ip: &str,
+        port: u16,
+        pk_hash: [u8; 16],
+        ref_hash: u8,
+    ) -> EndpointObservePacket {
         EndpointObservePacket {
             origin: NodeId::new(origin).unwrap(),
             ttl: 4,
@@ -922,7 +981,11 @@ mod tests {
         rt.accept_observe(&mk_obs(4, 1, "198.51.100.1", 51900, pkh, 0xbb), 0);
         assert_eq!(
             rt.classify_and_consensus(n1, pkh, UnderlayFamily::Ipv4),
-            (NatClassification::ConeEim, Some("198.51.100.1:51900".parse().unwrap()), 2)
+            (
+                NatClassification::ConeEim,
+                Some("198.51.100.1:51900".parse().unwrap()),
+                2
+            )
         );
         // Family filter rejects v4 consensus when underlay is explicitly ipv6.
         assert_eq!(
@@ -965,29 +1028,54 @@ mod tests {
         };
 
         // 1) wg_write_enabled = false -> blocked.
-        assert!(rt.validate_inbound_punch(&cfg_ro, &pc, Some(target_pk), None, 100).is_none());
+        assert!(rt
+            .validate_inbound_punch(&cfg_ro, &pc, Some(target_pk), None, 100)
+            .is_none());
 
         // 2) StaticPublic peer -> NEVER mutated.
         let (cfg_static, _) = mk_cfg(true, NatRole::StaticPublic);
-        assert!(rt.validate_inbound_punch(&cfg_static, &pc, Some(target_pk), None, 100).is_none());
+        assert!(rt
+            .validate_inbound_punch(&cfg_static, &pc, Some(target_pk), None, 100)
+            .is_none());
 
         // 3) Fresh kernel handshake -> preserve native roaming.
         let (cfg_rw, _) = mk_cfg(true, NatRole::NatDynamic);
-        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(10), 100).is_none());
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(10), 100)
+            .is_none());
 
         // 4) Forged IP not matching k>=2 consensus -> blocked.
-        let forged_ip = PunchCoordPacket { initiator_ip: "203.0.113.99".parse().unwrap(), ..pc };
-        assert!(rt.validate_inbound_punch(&cfg_rw, &forged_ip, Some(target_pk), Some(60), 100).is_none());
+        let forged_ip = PunchCoordPacket {
+            initiator_ip: "203.0.113.99".parse().unwrap(),
+            ..pc
+        };
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &forged_ip, Some(target_pk), Some(60), 100)
+            .is_none());
 
         // 5) Wrong target OR initiator pubkey hash -> blocked.
-        let bad_target = PunchCoordPacket { target_pubkey_hash: init_pkh, ..pc };
-        assert!(rt.validate_inbound_punch(&cfg_rw, &bad_target, Some(target_pk), Some(60), 100).is_none());
-        let bad_init = PunchCoordPacket { initiator_pubkey_hash: target_pkh, ..pc };
-        assert!(rt.validate_inbound_punch(&cfg_rw, &bad_init, Some(target_pk), Some(60), 100).is_none());
-        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, None, Some(60), 100).is_none());
+        let bad_target = PunchCoordPacket {
+            target_pubkey_hash: init_pkh,
+            ..pc
+        };
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &bad_target, Some(target_pk), Some(60), 100)
+            .is_none());
+        let bad_init = PunchCoordPacket {
+            initiator_pubkey_hash: target_pkh,
+            ..pc
+        };
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &bad_init, Some(target_pk), Some(60), 100)
+            .is_none());
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &pc, None, Some(60), 100)
+            .is_none());
 
         // 6) Valid dual-key punch passes!
-        assert!(rt.validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(60), 100).is_some());
+        assert!(rt
+            .validate_inbound_punch(&cfg_rw, &pc, Some(target_pk), Some(60), 100)
+            .is_some());
     }
 
     #[test]
@@ -1008,17 +1096,18 @@ mod tests {
     #[test]
     fn public_ip_redacted_when_non_loopback() {
         let ep: Option<SocketAddr> = Some("198.51.100.10:51900".parse().unwrap());
-        assert_eq!(redact_endpoint(ep, true).as_deref(), Some("198.51.100.10:51900"));
+        assert_eq!(
+            redact_endpoint(ep, true).as_deref(),
+            Some("198.51.100.10:51900")
+        );
         assert_eq!(redact_endpoint(ep, false).as_deref(), Some("<redacted>"));
         assert_eq!(redact_endpoint(None, true), None);
     }
 
     #[test]
     fn persist_survives_restart_without_clobbering_originals() {
-        let path = std::env::temp_dir().join(format!(
-            "veer-wg-restart-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("veer-wg-restart-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let path_str = path.to_string_lossy().to_string();
         let (mut cfg, _) = mk_cfg(true, NatRole::NatDynamic);
@@ -1041,17 +1130,21 @@ mod tests {
 
         let saved: SavedEndpointState =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved.entries.get("wg-a:pkA").map(String::as_str), Some("198.51.100.1:51820"));
-        assert_eq!(saved.entries.get("wg-b:pkB").map(String::as_str), Some("198.51.100.2:51821"));
+        assert_eq!(
+            saved.entries.get("wg-a:pkA").map(String::as_str),
+            Some("198.51.100.1:51820")
+        );
+        assert_eq!(
+            saved.entries.get("wg-b:pkB").map(String::as_str),
+            Some("198.51.100.2:51821")
+        );
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn corrupt_state_file_refuses_mutation() {
-        let path = std::env::temp_dir().join(format!(
-            "veer-wg-corrupt-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("veer-wg-corrupt-{}.json", std::process::id()));
         std::fs::write(&path, "{not valid json").unwrap();
         let path_str = path.to_string_lossy().to_string();
         let (mut cfg, _) = mk_cfg(true, NatRole::NatDynamic);
@@ -1087,10 +1180,8 @@ mod tests {
         }
 
         let (mut cfg, pk) = mk_cfg(true, NatRole::NatDynamic);
-        let path = std::env::temp_dir().join(format!(
-            "veer-wg-failget-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("veer-wg-failget-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         cfg.wg_state_path = Some(path.to_string_lossy().to_string());
 
@@ -1120,17 +1211,12 @@ mod tests {
         let psk = cfg.probe.psk_bytes().unwrap();
         let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
         let mut mock = FailingGetDevice { set_calls: 0 };
-        let (_, nudges) = rt.evaluate_and_act_with_ops(
-            &cfg,
-            &lsa_db,
-            Some(&mut mock),
-            1,
-            &key,
-            true,
-            true,
-            10,
+        let (_, nudges) =
+            rt.evaluate_and_act_with_ops(&cfg, &lsa_db, Some(&mut mock), 1, &key, true, true, 10);
+        assert_eq!(
+            mock.set_calls, 0,
+            "must NOT mutate endpoint when get_device failed"
         );
-        assert_eq!(mock.set_calls, 0, "must NOT mutate endpoint when get_device failed");
         assert_eq!(rt.endpoint_updates, 0);
         assert!(rt.netlink_errors >= 1);
         assert!(nudges.is_empty());
@@ -1143,22 +1229,24 @@ mod tests {
         let pk6_hex = "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
         let pk6 = parse_wg_key_32(pk6_hex).unwrap();
         cfg.probe.adjacencies[0].underlay = UnderlayFamily::Ipv4;
-        cfg.probe.adjacencies[0].transports.push(veer_common::TransportConfig {
-            id: veer_common::TransportId::new(2).unwrap(),
-            name: "v6".to_string(),
-            iface: "wg-n1-6".to_string(),
-            local_addr: "10.98.212.2".parse().unwrap(),
-            remote_addr: "10.98.212.1".parse().unwrap(),
-            remote_port: 52010,
-            configured_mtu: 1400,
-            local_addr6: None,
-            remote_addr6: None,
-            underlay: UnderlayFamily::Ipv6,
-            bias_ms: 0.0,
-            capacity_mbps: None,
-            wg_public_key: Some(pk6_hex.to_string()),
-            peer_nat_role: Some(NatRole::NatDynamic),
-        });
+        cfg.probe.adjacencies[0]
+            .transports
+            .push(veer_common::TransportConfig {
+                id: veer_common::TransportId::new(2).unwrap(),
+                name: "v6".to_string(),
+                iface: "wg-n1-6".to_string(),
+                local_addr: "10.98.212.2".parse().unwrap(),
+                remote_addr: "10.98.212.1".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1400,
+                local_addr6: None,
+                remote_addr6: None,
+                underlay: UnderlayFamily::Ipv6,
+                bias_ms: 0.0,
+                capacity_mbps: None,
+                wg_public_key: Some(pk6_hex.to_string()),
+                peer_nat_role: Some(NatRole::NatDynamic),
+            });
         let pkh4 = wg_pubkey_hash16(&pk4);
         let pkh6 = wg_pubkey_hash16(&pk6);
         let n1 = NodeId::new(1).unwrap();
@@ -1176,12 +1264,18 @@ mod tests {
         assert_eq!(ep6, Some("[2001:db8:1::1]:51901".parse().unwrap()));
     }
 
-    fn ready_punch(cfg: &AgentConfig, peer_pk: [u8; 32]) -> (WgNatRuntime, PunchCoordPacket, [u8; 32]) {
+    fn ready_punch(
+        cfg: &AgentConfig,
+        peer_pk: [u8; 32],
+    ) -> (WgNatRuntime, PunchCoordPacket, [u8; 32]) {
         let local_pk = [0x99u8; 32];
         let peer_pkh = wg_pubkey_hash16(&peer_pk);
         let local_pkh = wg_pubkey_hash16(&local_pk);
         let mut rt = WgNatRuntime::new(cfg);
-        for (target, pkh, ip) in [(1, peer_pkh, "198.51.100.1"), (2, local_pkh, "198.51.100.2")] {
+        for (target, pkh, ip) in [
+            (1, peer_pkh, "198.51.100.1"),
+            (2, local_pkh, "198.51.100.2"),
+        ] {
             rt.accept_observe(&mk_obs(3, target, ip, 51900, pkh, 0xaa), 0);
             rt.accept_observe(&mk_obs(4, target, ip, 51900, pkh, 0xbb), 0);
         }
@@ -1243,7 +1337,11 @@ mod tests {
         }
         let psk = cfg.probe.psk_bytes().unwrap();
         let key = veer_common::derive_node_key(&psk, cfg.probe.node_id);
-        let mut dev = CountingDev { local_pk, peer_pk, set_calls: 0 };
+        let mut dev = CountingDev {
+            local_pk,
+            peer_pk,
+            set_calls: 0,
+        };
         let (outbound, _) = rt.evaluate_and_act_with_ops(
             &cfg,
             &LsaDb::new(30),
@@ -1264,7 +1362,9 @@ mod tests {
         cfg.wg_psk_write_enabled = Some(true);
         assert_eq!(outbound_tick(&cfg, pk), (0, 0));
         let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
-        assert!(rt.validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10).is_none());
+        assert!(rt
+            .validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10)
+            .is_none());
     }
 
     #[test]
@@ -1276,7 +1376,9 @@ mod tests {
         cfg.wg_state_path = Some(path.to_string_lossy().to_string());
         assert_eq!(outbound_tick(&cfg, pk), (1, 1));
         let (mut rt, punch, local_pk) = ready_punch(&cfg, pk);
-        assert!(rt.validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10).is_some());
+        assert!(rt
+            .validate_inbound_punch(&cfg, &punch, Some(local_pk), Some(200), 10)
+            .is_some());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1332,7 +1434,8 @@ mod tests {
                 }
             }
         }
-        let path = std::env::temp_dir().join(format!("veer-wg-restore-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("veer-wg-restore-{}.json", std::process::id()));
         let path_str = path.to_string_lossy().to_string();
         let pk = "0a".repeat(32);
         let run = |entries: &[(&str, &str)]| {
@@ -1352,9 +1455,18 @@ mod tests {
 
         // Partial, total and unreadable-entry failures all keep the file and report.
         for (entries, counts) in [
-            (vec![ok, ("wg-gone", "198.51.100.2:51820")], "restored 1, failed 1, skipped 0"),
-            (vec![("wg-gone", "198.51.100.2:51820")], "restored 0, failed 1, skipped 0"),
-            (vec![ok, ("wg-b", "not-an-address")], "restored 1, failed 0, skipped 1"),
+            (
+                vec![ok, ("wg-gone", "198.51.100.2:51820")],
+                "restored 1, failed 1, skipped 0",
+            ),
+            (
+                vec![("wg-gone", "198.51.100.2:51820")],
+                "restored 0, failed 1, skipped 0",
+            ),
+            (
+                vec![ok, ("wg-b", "not-an-address")],
+                "restored 1, failed 0, skipped 1",
+            ),
         ] {
             let err = run(&entries).unwrap_err();
             assert!(err.contains(counts), "{err}");

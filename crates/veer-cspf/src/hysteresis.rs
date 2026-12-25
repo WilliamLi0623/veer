@@ -333,8 +333,9 @@ impl AntiFlapState {
                     let margin = cur_cost - cand.cost_ms;
                     if margin >= threshold {
                         let eff_thr = threshold.max(1.0);
-                        req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr / margin.max(eff_thr))
-                            .ceil() as u32)
+                        req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr
+                            / margin.max(eff_thr))
+                        .ceil() as u32)
                             .clamp(1, self.cfg.confirm_ticks);
                         true
                     } else {
@@ -352,8 +353,9 @@ impl AntiFlapState {
                 let margin = cur_cost - cand.cost_ms;
                 if margin >= threshold {
                     let eff_thr = threshold.max(1.0);
-                    req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr / margin.max(eff_thr))
-                        .ceil() as u32)
+                    req_confirms = (((self.cfg.confirm_ticks as f64) * eff_thr
+                        / margin.max(eff_thr))
+                    .ceil() as u32)
                         .clamp(1, self.cfg.confirm_ticks);
                     true
                 } else {
@@ -501,7 +503,15 @@ mod tests {
     #[test]
     fn two_phase_commit_does_not_mutate_on_failed_install() {
         let mut sm = AntiFlapState::new(AntiFlapConfig::default());
-        let p = sm.propose(0, ObjectiveKind::MinLatency, Some(mk_path(&[1, 2, 4], 83.0, 169.0, 300.0)), true, None, None, false);
+        let p = sm.propose(
+            0,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(&[1, 2, 4], 83.0, 169.0, 300.0)),
+            true,
+            None,
+            None,
+            false,
+        );
         assert!(matches!(p, Proposal::Install { .. }));
         // Not committed -> active remains None so next tick retries!
         assert!(sm.active.is_none());
@@ -514,22 +524,54 @@ mod tests {
     fn dead_current_path_bypasses_negative_cycle_freeze() {
         let mut sm = AntiFlapState::new(AntiFlapConfig::default());
         sm.commit_install(0, mk_path(&[1, 2, 4], 83.0, 169.0, 300.0), false);
-        let p = sm.propose(5, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 4], 94.0, 190.0, 200.0)), false, None, None, true);
-        assert!(matches!(p, Proposal::Install { is_failover: true, .. }));
+        let p = sm.propose(
+            5,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(&[1, 3, 4], 94.0, 190.0, 200.0)),
+            false,
+            None,
+            None,
+            true,
+        );
+        assert!(matches!(
+            p,
+            Proposal::Install {
+                is_failover: true,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn widest_path_switches_to_wider_even_if_slower() {
-        let mut sm = AntiFlapState::new(AntiFlapConfig { confirm_ticks: 1, min_hold_s: 10, ..Default::default() });
+        let mut sm = AntiFlapState::new(AntiFlapConfig {
+            confirm_ticks: 1,
+            min_hold_s: 10,
+            ..Default::default()
+        });
         sm.commit_install(0, mk_path(&[1, 3, 4], 50.0, 100.0, 200.0), false);
         let wider = mk_path(&[1, 2, 4], 80.0, 160.0, 480.0);
-        let p = sm.propose(20, ObjectiveKind::WidestPath, Some(wider), true, Some(50.0), Some(200.0), false);
+        let p = sm.propose(
+            20,
+            ObjectiveKind::WidestPath,
+            Some(wider),
+            true,
+            Some(50.0),
+            Some(200.0),
+            false,
+        );
         assert!(matches!(p, Proposal::Install { .. }));
     }
 
     #[test]
     fn damping_reaches_max_hold_and_decays_stepwise() {
-        let cfg = AntiFlapConfig { confirm_ticks: 1, min_hold_s: 30, max_hold_s: 600, decay_s: 300, ..Default::default() };
+        let cfg = AntiFlapConfig {
+            confirm_ticks: 1,
+            min_hold_s: 30,
+            max_hold_s: 600,
+            decay_s: 300,
+            ..Default::default()
+        };
         let mut sm = AntiFlapState::new(cfg);
         let mut t = 0u64;
         sm.commit_install(t, mk_path(&[1, 2, 4], 80.0, 100.0, 300.0), false);
@@ -559,10 +601,16 @@ mod tests {
             severe_hold_override: false,
             use_residual_bw: false,
         });
-        assert!(sm.update_config(Some(5.0), None, None, Some(45), Some(100)).is_ok());
+        assert!(sm
+            .update_config(Some(5.0), None, None, Some(45), Some(100))
+            .is_ok());
         assert_eq!(sm.current_hold_s, 45);
-        assert!(sm.update_config(None, None, None, Some(150), Some(80)).is_err());
-        assert!(sm.update_config(Some(f64::NAN), None, None, None, None).is_err());
+        assert!(sm
+            .update_config(None, None, None, Some(150), Some(80))
+            .is_err());
+        assert!(sm
+            .update_config(Some(f64::NAN), None, None, None, None)
+            .is_err());
         assert!(sm.update_config(None, None, Some(0), None, None).is_err());
         // Previous valid state preserved after rejected updates.
         assert_eq!(sm.current_hold_s, 45);
@@ -570,55 +618,196 @@ mod tests {
 
     #[test]
     fn margin_scaled_confirm_ticks_scales_with_improvement() {
-        let cfg = AntiFlapConfig { abs_hysteresis_ms: 3.0, rtt_pct_hysteresis: 0.10, confirm_ticks: 3, min_hold_s: 0, ..Default::default() };
+        let cfg = AntiFlapConfig {
+            abs_hysteresis_ms: 3.0,
+            rtt_pct_hysteresis: 0.10,
+            confirm_ticks: 3,
+            min_hold_s: 0,
+            ..Default::default()
+        };
 
         // margin = 9.0 = 3 * thr -> confirms in 1 tick.
         let mut s1 = AntiFlapState::new(cfg.clone());
         s1.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
-        assert!(matches!(s1.propose(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 21.0, 42.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::Install { .. }));
+        assert!(matches!(
+            s1.propose(
+                1,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 21.0, 42.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false
+            ),
+            Proposal::Install { .. }
+        ));
 
         // margin = 4.5 = 1.5 * thr -> confirms in 2 ticks.
         let mut s2 = AntiFlapState::new(cfg.clone());
         s2.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
-        assert!(matches!(s2.propose(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::NoChange));
-        assert!(matches!(s2.propose(2, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)), true, Some(30.0), Some(100.0), false), Proposal::Install { .. }));
+        assert!(matches!(
+            s2.propose(
+                1,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false
+            ),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            s2.propose(
+                2,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 25.5, 51.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false
+            ),
+            Proposal::Install { .. }
+        ));
 
         // margin = 3.0 = 1.0 * thr -> requires all 3 ticks (same confirm_gen never double counts).
         let mut s3 = AntiFlapState::new(cfg);
         s3.commit_install(0, mk_path(&[1, 2], 30.0, 30.0, 100.0), false);
-        assert!(matches!(s3.propose_with_excursion(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(10)), Proposal::NoChange));
-        assert!(matches!(s3.propose_with_excursion(1, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(10)), Proposal::NoChange));
-        assert!(matches!(s3.propose_with_excursion(2, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(11)), Proposal::NoChange));
-        assert!(matches!(s3.propose_with_excursion(3, ObjectiveKind::MinLatency, Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)), true, Some(30.0), Some(100.0), false, None, Some(12)), Proposal::Install { .. }));
+        assert!(matches!(
+            s3.propose_with_excursion(
+                1,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false,
+                None,
+                Some(10)
+            ),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            s3.propose_with_excursion(
+                1,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false,
+                None,
+                Some(10)
+            ),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            s3.propose_with_excursion(
+                2,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false,
+                None,
+                Some(11)
+            ),
+            Proposal::NoChange
+        ));
+        assert!(matches!(
+            s3.propose_with_excursion(
+                3,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 3, 2], 27.0, 54.0, 100.0)),
+                true,
+                Some(30.0),
+                Some(100.0),
+                false,
+                None,
+                Some(12)
+            ),
+            Proposal::Install { .. }
+        ));
     }
 
     #[test]
     fn severe_hold_override_is_opt_in_rate_limited_and_blocks_ping_pong() {
-        let off_cfg = AntiFlapConfig { min_hold_s: 30, max_hold_s: 600, severe_hold_override: false, ..Default::default() };
+        let off_cfg = AntiFlapConfig {
+            min_hold_s: 30,
+            max_hold_s: 600,
+            severe_hold_override: false,
+            ..Default::default()
+        };
         let mut off = AntiFlapState::new(off_cfg);
         off.commit_install(0, mk_path(&[1, 2], 20.0, 40.0, 100.0), false);
         off.commit_install(40, mk_path(&[1, 3, 2], 30.0, 60.0, 100.0), false);
         assert!(matches!(
-            off.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(1)),
+            off.propose_with_excursion(
+                45,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)),
+                true,
+                Some(110.0),
+                Some(100.0),
+                false,
+                Some(80.0),
+                Some(1)
+            ),
             Proposal::NoChange
         ));
 
-        let on_cfg = AntiFlapConfig { min_hold_s: 30, max_hold_s: 600, severe_hold_override: true, ..Default::default() };
+        let on_cfg = AntiFlapConfig {
+            min_hold_s: 30,
+            max_hold_s: 600,
+            severe_hold_override: true,
+            ..Default::default()
+        };
         let mut on = AntiFlapState::new(on_cfg);
         on.commit_install(0, mk_path(&[1, 2], 20.0, 40.0, 100.0), false);
         on.commit_install(40, mk_path(&[1, 3, 2], 30.0, 60.0, 100.0), false);
         // Ping-pong back to prev_active_hops [1, 2] is blocked even under severe excursion.
         assert!(matches!(
-            on.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(1)),
+            on.propose_with_excursion(
+                45,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 2], 35.0, 70.0, 100.0)),
+                true,
+                Some(110.0),
+                Some(100.0),
+                false,
+                Some(80.0),
+                Some(1)
+            ),
             Proposal::NoChange
         ));
         // Distinct path [1, 4, 2] overrides hold-down once.
-        let p = on.propose_with_excursion(45, ObjectiveKind::MinLatency, Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)), true, Some(110.0), Some(100.0), false, Some(80.0), Some(2));
+        let p = on.propose_with_excursion(
+            45,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(&[1, 4, 2], 35.0, 70.0, 100.0)),
+            true,
+            Some(110.0),
+            Some(100.0),
+            false,
+            Some(80.0),
+            Some(2),
+        );
         assert!(matches!(p, Proposal::Install { .. }));
         on.commit_install(45, mk_path(&[1, 4, 2], 35.0, 70.0, 100.0), false);
         // Second severe override inside max_hold_s (600 s) is blocked.
         assert!(matches!(
-            on.propose_with_excursion(50, ObjectiveKind::MinLatency, Some(mk_path(&[1, 5, 2], 40.0, 80.0, 100.0)), true, Some(150.0), Some(100.0), false, Some(100.0), Some(3)),
+            on.propose_with_excursion(
+                50,
+                ObjectiveKind::MinLatency,
+                Some(mk_path(&[1, 5, 2], 40.0, 80.0, 100.0)),
+                true,
+                Some(150.0),
+                Some(100.0),
+                false,
+                Some(100.0),
+                Some(3)
+            ),
             Proposal::NoChange
         ));
     }
@@ -670,15 +859,39 @@ mod tests {
         cand.min_residual_mbps = 450.0;
         sm.commit_install(0, cur, false);
         assert!(matches!(
-            sm.propose(20, ObjectiveKind::WidestPath, Some(cand.clone()), true, Some(20.0), Some(5.0), false),
+            sm.propose(
+                20,
+                ObjectiveKind::WidestPath,
+                Some(cand.clone()),
+                true,
+                Some(20.0),
+                Some(5.0),
+                false
+            ),
             Proposal::NoChange
         ));
         assert!(matches!(
-            sm.propose(21, ObjectiveKind::WidestPath, Some(cand.clone()), true, Some(20.0), Some(5.0), false),
+            sm.propose(
+                21,
+                ObjectiveKind::WidestPath,
+                Some(cand.clone()),
+                true,
+                Some(20.0),
+                Some(5.0),
+                false
+            ),
             Proposal::NoChange
         ));
         assert!(matches!(
-            sm.propose(22, ObjectiveKind::WidestPath, Some(cand), true, Some(20.0), Some(5.0), false),
+            sm.propose(
+                22,
+                ObjectiveKind::WidestPath,
+                Some(cand),
+                true,
+                Some(20.0),
+                Some(5.0),
+                false
+            ),
             Proposal::Install { .. }
         ));
     }
@@ -695,27 +908,62 @@ mod tests {
         let mut sm = AntiFlapState::new(cfg);
         sm.commit_install(0, mk_path(&[1, 2], 50.0, 100.0, 100.0), false);
         let alt_a = mk_path(&[1, 3, 2], 45.0, 90.0, 100.0); // margin = 5 ms => req_confirms = 2..3 (ceil(3*3/5)=2)
-        // Use margin = 3.5 ms => ceil(3*3/3.5)=3 confirms required.
+                                                            // Use margin = 3.5 ms => ceil(3*3/3.5)=3 confirms required.
         let _ = alt_a;
         let cand_a = mk_path(&[1, 3, 2], 46.5, 93.0, 100.0);
         let cand_b = mk_path(&[1, 4, 2], 46.4, 92.8, 100.0);
 
         // Tick 1: cand_a -> persistence 1 < 3
         assert!(matches!(
-            sm.propose_with_options(20, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(1), 0),
+            sm.propose_with_options(
+                20,
+                ObjectiveKind::MinLatency,
+                Some(cand_a.clone()),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(1),
+                0
+            ),
             Proposal::NoChange
         ));
         // Tick 2: cand_b -> alternating candidate does NOT reset persistence (now 2 < 3)
         assert!(matches!(
-            sm.propose_with_options(21, ObjectiveKind::MinLatency, Some(cand_b.clone()), true, Some(50.0), None, false, None, Some(2), 0),
+            sm.propose_with_options(
+                21,
+                ObjectiveKind::MinLatency,
+                Some(cand_b.clone()),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(2),
+                0
+            ),
             Proposal::NoChange
         ));
         assert_eq!(sm.confirm_set_len(), 2);
         assert_eq!(sm.persistence_count(), 2);
         // Tick 3: cand_a -> persistence hits 3 => installs current best (cand_a) and increments confirm_set_installs!
-        let p = sm.propose_with_options(22, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(3), 0);
+        let p = sm.propose_with_options(
+            22,
+            ObjectiveKind::MinLatency,
+            Some(cand_a.clone()),
+            true,
+            Some(50.0),
+            None,
+            false,
+            None,
+            Some(3),
+            0,
+        );
         match p {
-            Proposal::Install { path, is_failover, .. } => {
+            Proposal::Install {
+                path, is_failover, ..
+            } => {
                 assert_eq!(path.hops, cand_a.hops);
                 assert!(!is_failover);
                 sm.commit_install(22, path, is_failover);
@@ -774,24 +1022,68 @@ mod tests {
         // Same gen polled repeatedly must NOT advance persistence.
         for _ in 0..5 {
             assert!(matches!(
-                sm.propose_with_options(20, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(10), 0),
+                sm.propose_with_options(
+                    20,
+                    ObjectiveKind::MinLatency,
+                    Some(cand_a.clone()),
+                    true,
+                    Some(50.0),
+                    None,
+                    false,
+                    None,
+                    Some(10),
+                    0
+                ),
                 Proposal::NoChange
             ));
         }
         assert_eq!(sm.persistence_count(), 1);
         // 2nd and 3rd distinct gens stay below req_confirms=4.
         assert!(matches!(
-            sm.propose_with_options(21, ObjectiveKind::MinLatency, Some(cand_b.clone()), true, Some(50.0), None, false, None, Some(11), 0),
+            sm.propose_with_options(
+                21,
+                ObjectiveKind::MinLatency,
+                Some(cand_b.clone()),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(11),
+                0
+            ),
             Proposal::NoChange
         ));
         assert!(matches!(
-            sm.propose_with_options(22, ObjectiveKind::MinLatency, Some(cand_a.clone()), true, Some(50.0), None, false, None, Some(12), 0),
+            sm.propose_with_options(
+                22,
+                ObjectiveKind::MinLatency,
+                Some(cand_a.clone()),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(12),
+                0
+            ),
             Proposal::NoChange
         ));
         // Not-better tick clears confirm set completely.
         let not_better = mk_path(&[1, 3, 2], 49.0, 98.0, 100.0);
         assert!(matches!(
-            sm.propose_with_options(23, ObjectiveKind::MinLatency, Some(not_better), true, Some(50.0), None, false, None, Some(13), 0),
+            sm.propose_with_options(
+                23,
+                ObjectiveKind::MinLatency,
+                Some(not_better),
+                true,
+                Some(50.0),
+                None,
+                false,
+                None,
+                Some(13),
+                0
+            ),
             Proposal::NoChange
         ));
         assert_eq!(sm.persistence_count(), 0);
@@ -816,10 +1108,17 @@ mod tests {
             saw0 |= b1 == 0;
             saw1 |= b1 == 1;
         }
-        assert!(saw0 && saw1, "confirm jitter must produce both 0 and 1 across ticks");
+        assert!(
+            saw0 && saw1,
+            "confirm jitter must produce both 0 and 1 across ticks"
+        );
         // Distinct nodes produce distinct sequences.
-        let seq1: Vec<u32> = (0..16).map(|t| confirm_jitter_bit(n1, 0, t, true)).collect();
-        let seq2: Vec<u32> = (0..16).map(|t| confirm_jitter_bit(n2, 0, t, true)).collect();
+        let seq1: Vec<u32> = (0..16)
+            .map(|t| confirm_jitter_bit(n1, 0, t, true))
+            .collect();
+        let seq2: Vec<u32> = (0..16)
+            .map(|t| confirm_jitter_bit(n2, 0, t, true))
+            .collect();
         assert_ne!(seq1, seq2);
     }
 
@@ -843,23 +1142,69 @@ mod tests {
 
         // During hold-down (t=25 < 10+30), revertive tie-break MUST NOT fire.
         assert!(matches!(
-            sm.propose_with_options(25, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(1), 0),
+            sm.propose_with_options(
+                25,
+                ObjectiveKind::MinLatency,
+                Some(direct.clone()),
+                true,
+                Some(100.98),
+                None,
+                false,
+                None,
+                Some(1),
+                0
+            ),
             Proposal::NoChange
         ));
 
         // After hold-down expires (t >= 40), direct (100.89 ms) vs detour (100.98 ms) is well inside
         // the 10% RTT hysteresis (~20 ms), yet H22 reverts after confirm_ticks=3!
         assert!(matches!(
-            sm.propose_with_options(40, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(2), 0),
+            sm.propose_with_options(
+                40,
+                ObjectiveKind::MinLatency,
+                Some(direct.clone()),
+                true,
+                Some(100.98),
+                None,
+                false,
+                None,
+                Some(2),
+                0
+            ),
             Proposal::NoChange
         ));
         assert!(matches!(
-            sm.propose_with_options(41, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(3), 0),
+            sm.propose_with_options(
+                41,
+                ObjectiveKind::MinLatency,
+                Some(direct.clone()),
+                true,
+                Some(100.98),
+                None,
+                false,
+                None,
+                Some(3),
+                0
+            ),
             Proposal::NoChange
         ));
-        let p = sm.propose_with_options(42, ObjectiveKind::MinLatency, Some(direct.clone()), true, Some(100.98), None, false, None, Some(4), 0);
+        let p = sm.propose_with_options(
+            42,
+            ObjectiveKind::MinLatency,
+            Some(direct.clone()),
+            true,
+            Some(100.98),
+            None,
+            false,
+            None,
+            Some(4),
+            0,
+        );
         match p {
-            Proposal::Install { path, is_failover, .. } => {
+            Proposal::Install {
+                path, is_failover, ..
+            } => {
                 assert_eq!(path.hops, direct.hops);
                 assert!(!is_failover);
                 sm.commit_install(42, path, is_failover);
@@ -870,7 +1215,18 @@ mod tests {
         // Once back on shorter direct [1, 2], detour [1, 3, 2] has MORE hops -> MUST NOT flap back!
         for t in 100..110u64 {
             assert!(matches!(
-                sm.propose_with_options(t, ObjectiveKind::MinLatency, Some(detour.clone()), true, Some(100.89), None, false, None, Some(t), 0),
+                sm.propose_with_options(
+                    t,
+                    ObjectiveKind::MinLatency,
+                    Some(detour.clone()),
+                    true,
+                    Some(100.89),
+                    None,
+                    false,
+                    None,
+                    Some(t),
+                    0
+                ),
                 Proposal::NoChange
             ));
         }
@@ -880,7 +1236,18 @@ mod tests {
         let slow_direct = mk_path(&[1, 2], 102.0, 204.0, 1000.0);
         for t in 260..270u64 {
             assert!(matches!(
-                sm.propose_with_options(t, ObjectiveKind::MinLatency, Some(slow_direct.clone()), true, Some(100.98), None, false, None, Some(t), 0),
+                sm.propose_with_options(
+                    t,
+                    ObjectiveKind::MinLatency,
+                    Some(slow_direct.clone()),
+                    true,
+                    Some(100.98),
+                    None,
+                    false,
+                    None,
+                    Some(t),
+                    0
+                ),
                 Proposal::NoChange
             ));
         }
@@ -903,7 +1270,18 @@ mod tests {
         let cand = mk_path(cand, 100.89, 201.8, 1000.0);
         (1..=5u64).find(|&tick| {
             matches!(
-                sm.propose_with_options(1000 + tick, ObjectiveKind::MinLatency, Some(cand.clone()), true, Some(100.98), None, false, None, Some(tick), 0),
+                sm.propose_with_options(
+                    1000 + tick,
+                    ObjectiveKind::MinLatency,
+                    Some(cand.clone()),
+                    true,
+                    Some(100.98),
+                    None,
+                    false,
+                    None,
+                    Some(tick),
+                    0
+                ),
                 Proposal::Install { .. }
             )
         })
@@ -945,8 +1323,11 @@ mod tests {
 
     #[test]
     fn h22_anchor_dropped_once_a_shorter_path_installs() {
-        let chain: &[(&[u16], bool)] =
-            &[(&[1, 3, 4, 2], false), (&[1, 2], false), (&[1, 5, 6, 7, 2], true)];
+        let chain: &[(&[u16], bool)] = &[
+            (&[1, 3, 4, 2], false),
+            (&[1, 2], false),
+            (&[1, 5, 6, 7, 2], true),
+        ];
         assert_eq!(h22_install_tick(chain, &[1, 3, 4, 2]), None);
         assert_eq!(h22_install_tick(chain, &[1, 2]), Some(3));
     }

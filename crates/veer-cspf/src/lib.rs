@@ -11,7 +11,9 @@ pub use flex_algo::{
     dijkstra_johnson_from, FlexAlgoTable, FlexGraphInput,
 };
 pub use graph::{DenseEdge, DenseGraph, GraphEdge, MtuTiers, SoftCapPenalty, TopologyGraph};
-pub use hysteresis::{confirm_jitter_bit, AntiFlapConfig, AntiFlapState, Proposal, MAX_CONFIRM_SET};
+pub use hysteresis::{
+    confirm_jitter_bit, AntiFlapConfig, AntiFlapState, Proposal, MAX_CONFIRM_SET,
+};
 pub use solver::{
     cspf_pair_rejected_counts, solve_color10_bellman_ford, solve_color10_cached,
     solve_color10_cached_mtu, solve_color10_cached_mtu_pen, solve_color10_with_fallback,
