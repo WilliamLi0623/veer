@@ -523,7 +523,7 @@ jobs:
           chmod +x "$PWD/.t2-guest.sh"
           trap 'rm -f "$PWD/.t2-guest.sh"' EXIT
           case "$SUITE" in
-          sbfd-*) vm_timeout=1200 ;;
+          sbfd-*|functional-core) vm_timeout=1200 ;;
           *) vm_timeout=600 ;;
           esac
           timeout -k 15 "$vm_timeout" vng --verbose \

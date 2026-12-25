@@ -1144,11 +1144,7 @@ impl PeerTransportSelector {
             return TransportProposal::Switch {
                 from: self.committed,
                 to: best.id,
-                reason: if active_dead {
-                    "transport_failover"
-                } else {
-                    "transport_degraded_failover"
-                },
+                reason: "transport_failover",
                 is_failover: true,
                 improvement_ms: imp,
             };
@@ -1161,19 +1157,23 @@ impl PeerTransportSelector {
         }
 
         if mode == TransportMode::Failover {
-            // Damped return to primary once healthy + MTU-verified after hold-down & confirm ticks (Opus P1-5).
-            if self.committed == TransportId::PRIMARY {
-                self.pending = None;
-                return TransportProposal::NoChange;
-            }
+            // Damped like every loss-driven change: away from a severely lossy transport, and back to
+            // the primary once it is healthy and MTU-verified (Opus P1-5).
             let primary_ready = candidates
                 .iter()
                 .find(|c| c.id == TransportId::PRIMARY)
                 .is_some_and(|c| c.is_healthy() && c.mtu_verified && c.loss_short < 0.025);
-            if !primary_ready {
+            let target = if active_severely_degraded {
+                Some((best.id, "transport_degraded_failover"))
+            } else if self.committed != TransportId::PRIMARY && primary_ready {
+                Some((TransportId::PRIMARY, "transport_return_primary"))
+            } else {
+                None
+            };
+            let Some((to, reason)) = target else {
                 self.pending = None;
                 return TransportProposal::NoChange;
-            }
+            };
             if let Some(last_s) = self.last_switch_s {
                 if now_s.saturating_sub(last_s) < self.current_hold_s {
                     self.pending = None;
@@ -1185,22 +1185,21 @@ impl PeerTransportSelector {
                 return TransportProposal::NoChange;
             }
             let streak = match self.pending {
-                Some((pid, cnt)) if pid == TransportId::PRIMARY => cnt.saturating_add(1),
+                Some((pid, cnt)) if pid == to => cnt.saturating_add(1),
                 _ => 1,
             };
             if streak >= self.cfg.confirm_ticks {
                 self.pending = None;
                 return TransportProposal::Switch {
                     from: self.committed,
-                    to: TransportId::PRIMARY,
-                    reason: "transport_return_primary",
+                    to,
+                    reason,
                     is_failover: false,
                     improvement_ms: 0.0,
                 };
-            } else {
-                self.pending = Some((TransportId::PRIMARY, streak));
-                return TransportProposal::NoChange;
             }
+            self.pending = Some((to, streak));
+            return TransportProposal::NoChange;
         }
 
         // Performance optimization path (PerDirection only): hold-down + hourly budget + confirm ticks.
@@ -1809,6 +1808,69 @@ mod tests {
             ),
             TransportProposal::NoChange
         );
+    }
+
+    /// `failover` mode leaves a primary that is up but loses packets, behind the same damping as every
+    /// loss-driven change, and returns once it is clean.
+    #[test]
+    fn failover_mode_leaves_a_lossy_primary_with_damping() {
+        let (t1, t2) = (TransportId::PRIMARY, TransportId::new(2).unwrap());
+        let mut cfg = mk_sel_cfg();
+        (cfg.confirm_ticks, cfg.min_hold_s, cfg.max_switches_per_hour) = (2, 30, 12);
+        let mut sel = PeerTransportSelector::new(cfg);
+        let input = |id, loss_short| TransportCandidateInput {
+            id,
+            delta_ms_vs_ref: if id == t1 { 0.0 } else { 20.0 },
+            jitter_ms: 0.0,
+            loss_short,
+            bias_ms: 0.0,
+            local_down: false,
+            remote_down: false,
+            mtu_verified: true,
+        };
+        let step = |sel: &mut PeerTransportSelector, t: u64, l1: f64, l2: f64| {
+            let p = sel.propose(
+                t,
+                TransportMode::Failover,
+                20.0,
+                false,
+                false,
+                &[input(t1, l1), input(t2, l2)],
+            );
+            match p {
+                TransportProposal::Switch {
+                    to,
+                    reason,
+                    is_failover,
+                    ..
+                } => {
+                    sel.commit_switch(t, to, is_failover, reason);
+                    Some((to, reason))
+                }
+                _ => None,
+            }
+        };
+        // Light loss, or a secondary that is no better: stay.
+        for t in 100..110 {
+            assert_eq!(step(&mut sel, t, 0.04, 0.0), None);
+            assert_eq!(step(&mut sel, t, 0.30, 0.20), None);
+        }
+        assert_eq!(step(&mut sel, 110, 0.30, 0.0), None, "one tick is no proof");
+        assert_eq!(
+            step(&mut sel, 111, 0.30, 0.0),
+            Some((t2, "transport_degraded_failover"))
+        );
+        // Not back while the primary is lossy, nor inside the hold-down.
+        for t in 112..200 {
+            assert_eq!(step(&mut sel, t, 0.10, 0.0), None, "at {t}");
+        }
+        assert_eq!(step(&mut sel, 200, 0.0, 0.0), None);
+        assert_eq!(
+            step(&mut sel, 201, 0.0, 0.0),
+            Some((t1, "transport_return_primary"))
+        );
+        assert_eq!(step(&mut sel, 202, 0.30, 0.0), None);
+        assert_eq!(step(&mut sel, 203, 0.30, 0.0), None, "hold-down");
     }
 
     #[test]
