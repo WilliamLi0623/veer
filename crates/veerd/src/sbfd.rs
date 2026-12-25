@@ -926,10 +926,11 @@ impl SbfdSessionState {
         self.observed_ns = Some(now_ns);
     }
 
-    /// The worker was stalled: what went unheard meanwhile says nothing about a path.
+    /// The worker was stalled: what went unheard meanwhile says nothing about a path. The
+    /// never-armed window starts over, but a verdict whose install failed stays on offer.
     pub fn on_stall(&mut self, now_ns: u64) {
         self.quiet_floor_ns = now_ns;
-        self.reset_never_armed();
+        (self.na_since_ns, self.na_sent) = (None, 0);
     }
 
     /// The worker is about to install a failover: the main loop holds its own Color 30 steering
@@ -1467,7 +1468,7 @@ impl SbfdSessionState {
     }
 
     /// Whether a verdict whose install failed is still on offer: a held one until it is dropped, a
-    /// never-armed one as long as its window stands.
+    /// never-armed one until [`Self::reset_never_armed`]. A stall of the worker ends neither.
     pub fn failed_verdict_pending(&self) -> bool {
         self.na_install_failed || self.pending.is_some_and(|p| p.install_failed)
     }

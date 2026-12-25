@@ -7755,7 +7755,7 @@ mod tests {
     }
 
     /// The same for a never-armed verdict, which is not held: it is on offer as long as its
-    /// window stands.
+    /// conditions hold, over a stall of the worker too.
     #[test]
     fn route_audit_leaves_a_failed_never_armed_failover_to_the_worker() {
         let (cfg, g) = link_down_fixture();
@@ -7788,18 +7788,21 @@ mod tests {
         let due = fail(&mut p);
         audit(&g, &mut p, &mut writes, &[], false);
         assert!(writes.tables.is_empty());
-        // A stall of the worker starts the window over, and the verdict with it.
-        p.sbfd.as_ref().unwrap().lock().unwrap().on_stall(due);
-        audit(&g, &mut p, &mut writes, &[], false);
-        assert_eq!(writes.tables, [1030]);
-
-        // So does an answer on slot 0, seen by the next evaluation.
-        writes.tables.clear();
-        let due = fail(&mut p);
+        // A stall of the worker starts the window over but says nothing about the path, nor does
+        // the next evaluation, which opens a new window.
         {
             let mut st = p.sbfd.as_ref().unwrap().lock().unwrap();
-            sbfd_reply(&mut st, 0, due / (20 * MS) + 1, due + 20 * MS);
+            st.on_stall(due);
             assert!(!st.never_armed_due(due + 20 * MS, 80 * MS, 300 * MS, true));
+        }
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert!(writes.tables.is_empty());
+
+        // An answer on slot 0, seen by an evaluation, ends the verdict.
+        {
+            let mut st = p.sbfd.as_ref().unwrap().lock().unwrap();
+            sbfd_reply(&mut st, 0, due / (20 * MS) + 2, due + 40 * MS);
+            assert!(!st.never_armed_due(due + 40 * MS, 80 * MS, 300 * MS, true));
         }
         audit(&g, &mut p, &mut writes, &[], false);
         assert_eq!(writes.tables, [1030]);
