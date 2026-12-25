@@ -109,7 +109,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.shared": "실험적 옵션: <code>SO_MARK</code> cmsg가 달린 단일 <code>sendmmsg</code> 소켓으로 S-BFD 전송.",
   "cfg.a.echo": "Color 30 증거를 위한 선택적 Stage 1 포워드 패스 에코입니다. Stage 0 커널, MTU, AllowedIPs 및 <code>rp_filter</code> 검사를 통과한 뒤에만 활성화하세요.",
   "cfg.a.promlocal": "대규모 토폴로지에서 시계열 수를 제한하기 위해 <code>/metrics</code>에 로컬 연결 간선만 출력합니다.",
-  "cfg.a.ebpf": "고정된 TCX 맵 디렉터리(<code>/sys/fs/bpf/te_tc</code>) 및 선택적 <code>End.BPF</code> 통계 경로.",
+  "cfg.a.ebpf": "고정된 TCX 맵 디렉터리(<code>/sys/fs/bpf/te_stage3/maps</code>) 및 선택적 <code>End.BPF</code> 통계 경로.",
   "cfg.a.log": "선택적 HTTP JSONL 전송 엔드포인트와 로컬 순환 이벤트 로그 (<code>1 MiB</code> 순환).",
   "cfg.a.write": "제한된 쓰기 API 활성화 (루프백 <code>metrics_bind</code>와 <code>api_write_token &ge; 32 B</code> 필수).",
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",

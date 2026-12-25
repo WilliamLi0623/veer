@@ -109,7 +109,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.shared": "実験的機能：<code>SO_MARK</code> cmsg 付き単一 <code>sendmmsg</code> ソケットで S-BFD を送信。",
   "cfg.a.echo": "Color 30 の証拠に Stage 1 フォワードパス・エコーを任意で使用します。Stage 0 のカーネル、MTU、AllowedIPs、<code>rp_filter</code> 検査後にのみ有効化してください。",
   "cfg.a.promlocal": "大規模トポロジ向けに <code>/metrics</code> へ自ノード接続辺のみ出力します。",
-  "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_tc</code>）と任意の <code>End.BPF</code> 統計パス。",
+  "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_stage3/maps</code>）と任意の <code>End.BPF</code> 統計パス。",
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
