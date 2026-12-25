@@ -99,7 +99,7 @@ fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
 # 可选 eBPF 与可观测性集成
-ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
+ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -176,7 +176,7 @@ use_residual_bw = false
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 发包间隔（ms）。 |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 倒换超时（ms）。 |
 | `fast_probe_reflector_ip` | IPv4 | `null` | S-BFD 反射器在 VRF 内的显式绑定地址。 |
-| `ebpf_pin_dir` | string | `null` | TCX BPF map 固定目录（如 `/sys/fs/bpf/te_stage3/maps`）。 |
+| `ebpf_pin_dir` | string | `null` | TCX BPF map 固定目录（如 `/sys/fs/bpf/te_tc`）。 |
 | `end_bpf_pin_path` | string | `null` | `End.BPF` 统计 map 固定路径。 |
 | `victorialogs_url` | string | `null` | 可选 `http://` VictoriaLogs JSONL 写入地址（禁止 CRLF 与 userinfo）。 |
 | `event_log_path` | string | `null` | 可选本地 JSONL 事件日志（`1 MiB` 自动轮转为 `.1`）。 |
@@ -239,9 +239,6 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 ```bash
 # 初始化默认 DSCP 与探针端口映射
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
-
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
 
 # 无需重启 te-agent 即可管理 LPM、DSCP 与五元组规则
 veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42

@@ -99,7 +99,7 @@ fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
 # オプションの eBPF / 可観測性連携
-ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
+ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -176,7 +176,7 @@ use_residual_bw = false
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 送信間隔（ms）。 |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD フェイルオーバータイムアウト（ms）。 |
 | `fast_probe_reflector_ip` | IPv4 | `null` | VRF 内 S-BFD リフレクタソケットの明示的なバインドアドレス。 |
-| `ebpf_pin_dir` | string | `null` | TCX BPF map のピンディレクトリ（例：`/sys/fs/bpf/te_stage3/maps`）。 |
+| `ebpf_pin_dir` | string | `null` | TCX BPF map のピンディレクトリ（例：`/sys/fs/bpf/te_tc`）。 |
 | `end_bpf_pin_path` | string | `null` | `End.BPF` 統計 map のピンパス。 |
 | `victorialogs_url` | string | `null` | オプションの `http://` VictoriaLogs JSONL 送信先（CRLF・userinfo 不可）。 |
 | `event_log_path` | string | `null` | オプションのローカル JSONL イベントログ（`1 MiB` で `.1` にローテート）。 |
@@ -239,9 +239,6 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 ```bash
 # デフォルトの DSCP・プローブポートマッピングを初期化
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
-
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
 
 # te-agent を再起動せずに LPM・DSCP・5 タプルルールを操作
 veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42

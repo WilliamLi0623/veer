@@ -109,7 +109,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.shared": "実験的機能：<code>SO_MARK</code> cmsg 付き単一 <code>sendmmsg</code> ソケットで S-BFD を送信。",
   "cfg.a.echo": "Color 30 の証拠に Stage 1 フォワードパス・エコーを任意で使用します。Stage 0 のカーネル、MTU、AllowedIPs、<code>rp_filter</code> 検査後にのみ有効化してください。",
   "cfg.a.promlocal": "大規模トポロジ向けに <code>/metrics</code> へ自ノード接続辺のみ出力します。",
-  "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_stage3/maps</code>）と任意の <code>End.BPF</code> 統計パス。",
+  "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_tc</code>）と任意の <code>End.BPF</code> 統計パス。",
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "ebpf.title": "eBPF 分類器とホットルール（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX イングレス分類器は <code>srv6-lab</code> 内の <code>veth-te</code> 上で動作し、<code>veerd</code> を再起動せずにルールを更新できます。照合順は厳密に固定です：",
   "ebpf.flow.aria": "TCX 分類器の照合順序",
-  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・設定済み IPv6 SID プレフィックス・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期され、SID フィルターは LPM map のコミットまで fail-closed です。",
+  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期されます。",
   "ebpf.cmd.label": "よく使うホットルール・確認コマンド",
 
   "api.title": "HTTP API・指標・読み取り専用 RCA",

@@ -254,7 +254,7 @@ fast_probe_interval_ms = 20
 fast_probe_timeout_ms = 80
 
 # Optional eBPF and observability integrations
-ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
+ebpf_pin_dir = "/sys/fs/bpf/te_tc"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://&lt;MONITORING_MGMT_IP&gt;:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -469,7 +469,7 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
                 <tr><th scope="row"><code>offload_compute_thread</code></th><td class="type">bool</td><td class="def"><code>true</code></td><td data-i18n="cfg.a.offload">Offload heavy gauge and CSPF work to a dedicated worker thread.</td></tr>
                 <tr><th scope="row"><code>sbfd_shared_socket</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.shared">Experimental shared <code>SO_MARK</code>-cmsg <code>sendmmsg</code> socket for S-BFD TX.</td></tr>
                 <tr><th scope="row"><code>prometheus_local_edges_only</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.promlocal">Export only local incident edges on <code>/metrics</code> to bound series count on large meshes.</td></tr>
-                <tr><th scope="row"><code>ebpf_pin_dir</code> / <code>end_bpf_pin_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.ebpf">Pinned TCX map directory (<code>/sys/fs/bpf/te_stage3/maps</code>) and optional <code>End.BPF</code> stats path.</td></tr>
+                <tr><th scope="row"><code>ebpf_pin_dir</code> / <code>end_bpf_pin_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.ebpf">Pinned TCX map directory (<code>/sys/fs/bpf/te_tc</code>) and optional <code>End.BPF</code> stats path.</td></tr>
                 <tr><th scope="row"><code>victorialogs_url</code> / <code>event_log_path</code></th><td class="type">string</td><td class="def"><code>null</code></td><td data-i18n="cfg.a.log">Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).</td></tr>
                 <tr><th scope="row"><code>agent_write_enabled</code></th><td class="type">bool</td><td class="def"><code>false</code></td><td data-i18n="cfg.a.write">Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.</td></tr>
                 <tr><th scope="row"><code>write_min_interval_s</code></th><td class="type">u64</td><td class="def"><code>30</code></td><td data-i18n="cfg.a.wint">Minimum monotonic interval between committed bounded-write tunes.</td></tr>
@@ -582,14 +582,11 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
         <span class="flow-step" role="listitem"><span class="flow-num">4</span><code>default_color</code></span>
       </div>
 
-      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, configured IPv6 SID prefixes, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags, and the SID filter remains fail-closed until its LPM map is committed.</p>
+      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, the SID block, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags.</p>
 
       <p class="codebox-label" data-i18n="ebpf.cmd.label">Common hot-rule and inspection commands</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-ebpf"># Initialize default DSCP and control-plane probe-port mappings
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
-
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f --flex-prefixes fd7e:7e80
 
 # Set DSCP, LPM prefix, and 5-tuple flow overrides without restarting veerd
 veerctl ebpf dscp-set --dscp 46 --color 10

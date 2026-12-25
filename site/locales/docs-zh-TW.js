@@ -109,7 +109,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.a.shared": "實驗性選項：使用單一帶 <code>SO_MARK</code> cmsg 的 <code>sendmmsg</code> 共用 socket 傳送 S-BFD。",
   "cfg.a.echo": "可選的 Stage 1 Color 30 資料面回環證據。僅在 Stage 0 核心、MTU、AllowedIPs 與 <code>rp_filter</code> 檢查通過後啟用。",
   "cfg.a.promlocal": "僅在 <code>/metrics</code> 匯出本機相連邊，以控制大型拓撲下的序列數量。",
-  "cfg.a.ebpf": "已固定的 TCX map 目錄（<code>/sys/fs/bpf/te_stage3/maps</code>）與選用的 <code>End.BPF</code> 統計路徑。",
+  "cfg.a.ebpf": "已固定的 TCX map 目錄（<code>/sys/fs/bpf/te_tc</code>）與選用的 <code>End.BPF</code> 統計路徑。",
   "cfg.a.log": "選用 HTTP JSONL 匯入端點與本機輪替事件日誌（<code>1 MiB</code> 輪替）。",
   "cfg.a.write": "啟用有界寫入 API；開啟時必須使用 loopback <code>metrics_bind</code> 與 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "兩次有界寫入調校提交間的最小單調時間間隔（s）。",
@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "ebpf.title": "eBPF 分類器與熱規則（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分類器執行於 <code>srv6-lab</code> 內的 <code>veth-te</code> 上，無需重新啟動 <code>veerd</code> 即可熱更新規則。比對順序嚴格固定：",
   "ebpf.flow.aria": "TCX 分類器比對順序",
-  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、配置中的 IPv6 SID 前綴或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。更新規則時會自動同步分類器的空表短路旗標，SID 過濾器在 LPM map 提交前維持 fail-closed。",
+  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、SID 網段或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。更新規則時會自動同步分類器的空表短路旗標。",
   "ebpf.cmd.label": "常用熱規則與查詢指令",
 
   "api.title": "HTTP API、指標與唯讀 RCA",

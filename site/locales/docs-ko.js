@@ -109,7 +109,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.shared": "실험적 옵션: <code>SO_MARK</code> cmsg가 달린 단일 <code>sendmmsg</code> 소켓으로 S-BFD 전송.",
   "cfg.a.echo": "Color 30 증거를 위한 선택적 Stage 1 포워드 패스 에코입니다. Stage 0 커널, MTU, AllowedIPs 및 <code>rp_filter</code> 검사를 통과한 뒤에만 활성화하세요.",
   "cfg.a.promlocal": "대규모 토폴로지에서 시계열 수를 제한하기 위해 <code>/metrics</code>에 로컬 연결 간선만 출력합니다.",
-  "cfg.a.ebpf": "고정된 TCX 맵 디렉터리(<code>/sys/fs/bpf/te_stage3/maps</code>) 및 선택적 <code>End.BPF</code> 통계 경로.",
+  "cfg.a.ebpf": "고정된 TCX 맵 디렉터리(<code>/sys/fs/bpf/te_tc</code>) 및 선택적 <code>End.BPF</code> 통계 경로.",
   "cfg.a.log": "선택적 HTTP JSONL 전송 엔드포인트와 로컬 순환 이벤트 로그 (<code>1 MiB</code> 순환).",
   "cfg.a.write": "제한된 쓰기 API 활성화 (루프백 <code>metrics_bind</code>와 <code>api_write_token &ge; 32 B</code> 필수).",
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",
@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "ebpf.title": "eBPF 분류기 및 핫 규칙 (<code>veerctl ebpf</code>)",
   "ebpf.lede": "TCX 인그레스 분류기는 <code>srv6-lab</code>의 <code>veth-te</code>에서 실행되며 <code>veerd</code> 재시작 없이 규칙을 바꿉니다. 우선순위는 엄격히 결정적입니다:",
   "ebpf.flow.aria": "TCX 분류기 우선순위",
-  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰으며, SRv6 SRH, 구성된 IPv6 SID 프리픽스, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화되며 SID 필터는 LPM map이 커밋될 때까지 fail-closed입니다.",
+  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다.",
   "ebpf.cmd.label": "자주 쓰는 핫 규칙 및 조회 명령",
 
   "api.title": "HTTP API, 지표 및 읽기 전용 RCA",

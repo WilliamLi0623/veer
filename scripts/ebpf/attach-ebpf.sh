@@ -16,7 +16,7 @@ else
 fi
 NETNS="${NETNS:-srv6-lab}"
 PIN_ROOT="/sys/fs/bpf/te_stage3"
-FULL_PREFIX_FOR_END="${FULL_PREFIX:-fd7e:7e0f}"
+FULL_PREFIX="${FULL_PREFIX:-fd7e:7e0f}"
 CTL_BIN="${CTL_BIN:-$(command -v veerctl 2>/dev/null || command -v te-ebpf-ctl 2>/dev/null || echo /usr/bin/veerctl)}"
 
 if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
@@ -74,26 +74,9 @@ ctl_args=(--pin-dir "${PIN_ROOT}/maps")
 if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
   ctl_args=(ebpf --pin-dir "${PIN_ROOT}/maps")
 fi
-sid_prefix_args=()
-if [[ -n "${USID_PREFIX:-}" || -n "${FULL_PREFIX:-}" || -n "${FLEX_PREFIXES:-}" ]]; then
-  if [[ -z "${USID_PREFIX:-}" || -z "${FULL_PREFIX:-}" || -z "${FLEX_PREFIXES:-}" ]]; then
-    echo "ERROR: USID_PREFIX, FULL_PREFIX, and FLEX_PREFIXES must all be supplied together" >&2
-    exit 1
-  fi
-  sid_prefix_args=(
-    --usid-prefix "$USID_PREFIX"
-    --full-prefix "$FULL_PREFIX"
-    --flex-prefixes "$FLEX_PREFIXES"
-  )
-else
-  echo "WARN: SID prefix map remains fail-closed. Set USID_PREFIX, FULL_PREFIX, and FLEX_PREFIXES or run veerctl ebpf sid-sync before enabling tenant IPv6." >&2
-fi
 "$CTL_BIN" "${ctl_args[@]}" init-defaults \
   --default-color 20 --ef-color 10 --af11-color 30 \
   --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
-if [[ ${#sid_prefix_args[@]} -gt 0 ]]; then
-  "$CTL_BIN" "${ctl_args[@]}" sid-sync "${sid_prefix_args[@]}"
-fi
 if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
   # Optional test-only rule, e.g. "0.0.0.0 tcp 5211 20"
   read -r f_dst f_proto f_dport f_color <<< "$EXTRA_FLOW_RULE"
@@ -105,7 +88,7 @@ fi
 # Pin the EXACT map ID owned by te_end_bpf_prog (never global max(id)).
 if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
   mkdir -p /sys/fs/bpf/tc/globals
-  ip -n "$NETNS" -6 route replace "${FULL_PREFIX_FOR_END}:${NODE_ID}::b0f0" \
+  ip -n "$NETNS" -6 route replace "${FULL_PREFIX}:${NODE_ID}::b0f0" \
     encap seg6local action End.BPF \
     endpoint object "${BPF_DIR}/te_end_bpf.bpf.o" section lwt_seg6local \
     count dev sr0 metric 1024
