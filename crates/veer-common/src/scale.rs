@@ -158,7 +158,8 @@ pub fn estimate_prometheus_series_with_cycles(
     cycles: usize,
     local_edges_only: bool,
 ) -> usize {
-    const S_FIXED: usize = 38;
+    // Includes the always-rendered `te_ebpf_sid_filter_degraded` state gauge.
+    const S_FIXED: usize = 39;
     const S_NEW_V05: usize = 139;
     /// O5 (`v0.6.0`): `te_identity_verify_total` (5) + `te_identity_verify_us_total` (1) + `te_wire_epoch` (2).
     const S_NEW_V06_IDENTITY: usize = 8;

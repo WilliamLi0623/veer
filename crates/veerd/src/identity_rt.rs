@@ -1027,6 +1027,45 @@ impl IdentityRuntime {
         wires
     }
 
+    /// Anchors the metric significance state to an urgent v3 EdgeLsa.  Urgent EdgeLsa frames are
+    /// deliberately exempt from the normal MetricLsa limiter, so they must still advance the
+    /// metric anchor or a quick recovery can look unchanged and remain stale remotely.
+    pub(crate) fn record_exempt_metric_anchor(&mut self, entries: &[EdgeLsaEntry], mono_s: u64) {
+        for e in entries {
+            // A slope measured against another incarnation of the peer says nothing about this one.
+            let slope = self
+                .last_baseline_sample
+                .get(&e.peer_id)
+                .filter(|s| s.peer_epoch == e.peer_epoch)
+                .map(|s| s.slope_ns_per_s)
+                .unwrap_or(0);
+            self.last_baseline_sample.insert(
+                e.peer_id,
+                BaselineSample {
+                    baseline_ns: e.baseline_offset_ns,
+                    mono_s,
+                    peer_epoch: e.peer_epoch,
+                    slope_ns_per_s: slope,
+                },
+            );
+            let metric = MetricAdjEntry {
+                peer_id: e.peer_id,
+                flags: e.flags as u8,
+                peer_epoch: e.peer_epoch,
+                raw_offset_ns: e.raw_offset_ns,
+                baseline_offset_ns: e.baseline_offset_ns,
+                baseline_slope_ns_per_s: slope,
+                p95_offset_ns: e.p95_offset_ns,
+                jitter_us: e.jitter_us,
+                loss_long_ppm: e.loss_long_ppm,
+                loss_short_ppm: e.loss_short_ppm,
+                residual_mbps_x10: u32::from(e.residual_mbps_x10),
+                indep_rtt_us: e.indep_rtt_us,
+            };
+            self.last_sent_metric.insert(e.peer_id, (metric, mono_s));
+        }
+    }
+
     /// Synchronizes per-peer `veer/v3/pair-mac-pq` keys from `PqkRuntime` PRIMARY transport state
     /// (`v0.7.0` Wave 2 PR 6 + Gate W2 P1-4/P1-5/P2-19). O(1) no-copy fast path when unchanged.
     pub(crate) fn sync_pq_pair_mac(&mut self, pqk: &crate::pqk::PqkRuntime, now_raw_ns: i64) {

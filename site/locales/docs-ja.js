@@ -201,7 +201,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "rb.lede": "ロールバックは <code>proto 199</code> 経路・ルール・ラボ用 eBPF フックのみを削除し、ホスト経路・既存名前空間・Tailscale には一切触れません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、<code>--rollback</code> は非ゼロで終了します。",
   "rb.faq.title": "よくあるトラブル",
   "rb.faq.1": "<b>設定変更後に S-BFD <code>primary_up = 0</code>：</b><code>fast_probe_src</code> と対向の <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）が <code>vrf-c10</code> 内にあり、復路ルールが <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code> に一致しているか確認。",
-  "rb.faq.2": "<b>BPF ABI 不一致や <code>te_ebpf_read_errors_total</code> 増加：</b>固定済み <code>.bpf.o</code> とユーザー空間バイナリの不整合です。一致するオブジェクトで <code>attach-ebpf.sh</code> を再実行。",
+  "rb.faq.2": "<b>BPF ABI 不一致や <code>te_ebpf_read_errors_total</code> 増加：</b>固定済み <code>.bpf.o</code> とユーザー空間バイナリの不整合です。一致するオブジェクトで <code>attach-ebpf.sh</code> を再実行。<code>te_ebpf_sid_filter_degraded</code> は Apply モードの SID フィルターに同期が必要かを示します。",
   "rb.faq.3": "<b>クライアント名前空間で <code>DF=1</code> TCP が停滞：</b>デフォルト経路の MTU を内側 SRv6-uSID over WireGuard の MTU（<code>1380</code>）に制限。",
   "rb.faq.4": "<b>制限付き書き込み有効時に起動拒否：</b><code>agent_write_enabled = true</code> ではループバック <code>metrics_bind</code> と 32 バイト以上の <code>api_write_token</code> が必須。",
   "rb.faq.5": "<b><code>oif_stats</code> オーバーフローや旧ラベル揺れ：</b><code>v0.7.0</code> では旧 <code>ifindex mod 32</code> を <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）のユーザ空間安定 255 スロット＋オーバーフロー 255（<code>iface=\"other\"</code>）へ刷新しました。先に <code>veerd</code> を更新してから <code>te_tc_classifier.bpf.o</code> を再読込してください。",

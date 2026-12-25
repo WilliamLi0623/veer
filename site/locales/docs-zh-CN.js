@@ -201,7 +201,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "rb.lede": "回滚仅清理 <code>proto 199</code> 路由、策略规则与实验 eBPF 钩子，不会影响宿主机路由、既有路由命名空间和 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，<code>--rollback</code> 以非零状态退出。",
   "rb.faq.title": "常见故障现象",
   "rb.faq.1": "<b>修改配置后 S-BFD <code>primary_up = 0</code>：</b>确认本端 <code>fast_probe_src</code> 与对端 <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）均已配在 <code>vrf-c10</code> 内，且回程策略规则匹配 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>。",
-  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。",
+  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。<code>te_ebpf_sid_filter_degraded</code> 表示 Apply 模式的 SID 过滤器是否仍需同步。",
   "rb.faq.3": "<b>客户端命名空间出现 <code>DF=1</code> TCP 卡顿：</b>将客户端默认路由 MTU 限制为内层 SRv6-uSID over WireGuard 的 MTU（<code>1380</code>）。",
   "rb.faq.4": "<b>启用有界写入后拒绝启动：</b>当 <code>agent_write_enabled = true</code> 时，<code>metrics_bind</code> 必须为回环地址，且 <code>api_write_token</code> 长度至少 32 字节。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢出或旧版标签抖动：</b><code>v0.7.0</code> 已将旧版 <code>ifindex mod 32</code> 替换为 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）用户态稳定分配的 255 槽位 + 255 号溢出槽（<code>iface=\"other\"</code>）。请先升级 <code>veerd</code> 再重载 <code>te_tc_classifier.bpf.o</code>。",

@@ -22,15 +22,11 @@ pub use wg_netlink::{
 };
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use veer_common::{AbstractPath, DataplaneKind};
+use veer_common::{parse_ula_prefix_32, AbstractPath, DataplaneKind};
 
 /// Normalizes a 32-bit ULA prefix string (e.g., `"fd7e:7e80"`) into `(Ipv6Addr, 32)`.
 pub fn format_v6_block_32(ula_prefix: &str) -> Result<(Ipv6Addr, u8), String> {
-    let norm = ula_prefix.trim().trim_end_matches(':');
-    let addr: Ipv6Addr = format!("{norm}::")
-        .parse()
-        .map_err(|e| format!("invalid IPv6 ULA prefix '{ula_prefix}': {e}"))?;
-    Ok((addr, 32))
+    parse_ula_prefix_32(ula_prefix)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

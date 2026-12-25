@@ -116,7 +116,7 @@ veerctl ebpf stats --prom
 ## 8. 자주 발생하는 장애
 
 - **설정 변경 후 S-BFD `primary_up=0`**: `fast_probe_src`(송신 overlay IP)와 `fast_probe_reflector_ip`(피어의 `fast_probe_dst`)가 모두 `vrf-c10`에 설정되었는지, 역방향 정책 규칙이 `from <reflector_ip> to <src_ip>`와 일치하는지 확인하세요.
-- **`veerctl ebpf` 또는 `te_ebpf_read_errors_total`에서 BPF ABI 불일치**: `.bpf.o`와 유저스페이스 바이너리 버전이 어긋났습니다. 일치하는 `.bpf.o`로 `attach-ebpf.sh`를 다시 실행하세요.
+- **`veerctl ebpf` 또는 `te_ebpf_read_errors_total`에서 BPF ABI 불일치**: `.bpf.o`와 유저스페이스 바이너리 버전이 어긋났습니다. 일치하는 `.bpf.o`로 `attach-ebpf.sh`를 다시 실행하세요. `te_ebpf_sid_filter_degraded`는 Apply 모드 SID 필터에 동기화가 필요한지 보여줍니다.
 - **클라이언트 netns에서 `DF=1` TCP 멈춤**: 클라이언트 기본 라우트 MTU가 SRv6-uSID-over-WG 내부 MTU(`1380`)로 제한되어 있는지 확인하세요.
 - **제한적 쓰기 API 활성화 시 시작 거부**: `agent_write_enabled = true`일 때는 `metrics_bind`가 루프백 주소이고 `api_write_token` 길이가 최소 `32`바이트여야 합니다.
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**: 라우트 설치 또는 재확인에 실패한 것입니다. 주 경로가 무응답인 동안 `veerd`는 주 타임아웃의 2배에서 `max(1 s, 주 타임아웃의 2배)`까지 백오프하며 재시도하고, 로그는 세션당 최대 10 s에 한 번 남깁니다. 라우트 테이블과 백업 경로 첫 홉의 인터페이스를 확인하세요.

@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use veer_common::parse_ula_prefix_32;
 
 fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
     let (ip_s, len_s) = s
@@ -24,11 +25,7 @@ fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
 }
 
 fn parse_sid_prefix(s: &str) -> Result<(Ipv6Addr, u8), String> {
-    let norm = s.trim().trim_end_matches(':');
-    let addr: Ipv6Addr = format!("{norm}::")
-        .parse()
-        .map_err(|e| format!("bad IPv6 SRv6 prefix '{s}': {e}"))?;
-    Ok((addr, 32))
+    parse_ula_prefix_32(s).map_err(|e| format!("bad IPv6 SRv6 prefix '{s}': {e}"))
 }
 
 fn parse_proto(s: &str) -> Result<u8, String> {
@@ -186,7 +183,7 @@ fn print_prom(r: &StatsReport) {
 fn usage() {
     println!("Usage: veerctl ebpf [--pin-dir <dir>] <cmd> [opts] (compat: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts])");
     println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030] [--usid-prefix fd7e:7e00] [--full-prefix fd7e:7e0f] [--flex-prefixes fd7e:7e80]");
-    println!("  sid-sync --usid-prefix <prefix> --full-prefix <prefix> --flex-prefixes <prefix[,prefix...]>");
+    println!("  sid-sync --usid-prefix <prefix> --full-prefix <prefix> [--flex-prefixes <prefix[,prefix...]>]");
     println!("  dscp-set --dscp <0..63> --color <0|10|20|30> [--allow-custom-color]");
     println!("  lpm-set --prefix <a.b.c.d/len> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  lpm-del --prefix <a.b.c.d/len>");
@@ -226,14 +223,11 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
             let full_prefix =
                 parse_sid_prefix(take_opt(rest, "--full-prefix")?.ok_or("missing --full-prefix")?)?;
             let flex_prefixes = take_opt(rest, "--flex-prefixes")?
-                .ok_or("missing --flex-prefixes")?
+                .unwrap_or("")
                 .split(',')
                 .filter(|s| !s.trim().is_empty())
                 .map(parse_sid_prefix)
                 .collect::<Result<Vec<_>, _>>()?;
-            if flex_prefixes.is_empty() {
-                return Err("--flex-prefixes must contain at least one prefix".to_string());
-            }
             let mut prefixes = vec![usid_prefix, full_prefix];
             prefixes.extend(flex_prefixes);
             let count = sync_sid_prefixes(&pin_dir, &prefixes)?;
@@ -281,11 +275,10 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                 )
             });
             let sid_prefix_flags_complete = take_opt(rest, "--usid-prefix")?.is_some()
-                && take_opt(rest, "--full-prefix")?.is_some()
-                && take_opt(rest, "--flex-prefixes")?.is_some();
+                && take_opt(rest, "--full-prefix")?.is_some();
             if sid_prefixes_requested && !sid_prefix_flags_complete {
                 return Err(
-                    "pass all three SID prefix flags together, or use sid-sync for SID-only updates"
+                    "pass --usid-prefix and --full-prefix together, with --flex-prefixes optional"
                         .to_string(),
                 );
             }
@@ -303,7 +296,7 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                 let full_prefix =
                     parse_sid_prefix(take_opt(rest, "--full-prefix")?.unwrap_or("fd7e:7e0f"))?;
                 let flex_prefixes = take_opt(rest, "--flex-prefixes")?
-                    .unwrap_or("fd7e:7e80")
+                    .unwrap_or("")
                     .split(',')
                     .filter(|s| !s.trim().is_empty())
                     .map(parse_sid_prefix)

@@ -116,7 +116,7 @@ veerctl ebpf stats --prom
 ## 8. 常见故障排查
 
 - **修改配置后 S-BFD `primary_up=0`**：确认 `fast_probe_src`（发送端 overlay IP）与 `fast_probe_reflector_ip`（对端 `fast_probe_dst`）均已配置在 `vrf-c10` 内，且回程策略规则匹配 `from <reflector_ip> to <src_ip>`。
-- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。
+- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。`te_ebpf_sid_filter_degraded` 表示 Apply 模式的 SID 过滤器是否仍需同步。
 - **客户端 netns 内 `DF=1` TCP 卡死**：确认客户端默认路由 MTU 已限制为 SRv6-uSID-over-WG 内层 MTU（`1380`）。
 - **启用有界写 API 后拒绝启动**：当 `agent_write_enabled = true` 时，确认 `metrics_bind` 为回环地址且 `api_write_token` 长度至少 `32` 字节。
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**：路由下发或回读校验失败。只要主路径仍无应答，`veerd` 就持续重试，退避从主超时的 2 倍起，上限为 `max(1 s, 主超时的 2 倍)`，每个会话最多每 10 s 记录一次。请检查路由表以及备份路径第一跳的接口。
