@@ -554,6 +554,7 @@ pub const MAX_DRIFT_SLOPE_NS_PER_S: i32 = 500_000;
 ///
 /// A pair right at the bound measures a little over it now and then (the sampling interval is
 /// counted in whole seconds): up to 5 % over still counts, as the bound itself.
+#[inline]
 pub fn usable_drift_slope(slope_ns_per_s: i32) -> i32 {
     let max = MAX_DRIFT_SLOPE_NS_PER_S;
     if slope_ns_per_s.unsigned_abs() > (max + max / 20) as u32 {
