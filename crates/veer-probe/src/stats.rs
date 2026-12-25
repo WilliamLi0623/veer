@@ -836,6 +836,17 @@ impl IncomingEdgeStats {
         }
     }
 
+    /// Takes over the cadence and pin request a probe advertises, but only from the newest probe
+    /// accepted so far. Call it after [`Self::record_probe`] accepted the probe. A valid probe
+    /// that arrives out of order was sent earlier, so it would bring back an older cadence, and
+    /// with it a shorter silence threshold than the peer now sends at.
+    pub fn apply_peer_advertisement(&mut self, epoch: u64, seq: u64, k: u8, pin_requested: bool) {
+        if epoch == self.peer_epoch && seq == self.replay.highest {
+            self.set_peer_probe_interval_log2(k);
+            self.peer_pin_requested = pin_requested;
+        }
+    }
+
     #[inline]
     pub fn has_short_loss(&self) -> bool {
         self.loss.short_ratio() > 0.0
@@ -1652,6 +1663,42 @@ mod tests {
         assert!(lj.should_send(781_000));
         assert!(!lj.should_send(781_699));
         assert!(lj.should_send(781_799));
+    }
+
+    #[test]
+    fn peer_advertisement_counts_only_from_the_newest_probe() {
+        let mut st = IncomingEdgeStats::new(0.2, 100);
+        let feed = |st: &mut IncomingEdgeStats, epoch: u64, seq: u64, k: u8, pin: bool| {
+            let t = seq as i64 * 100_000_000;
+            let ok = st.record_probe(epoch, seq, t, t + 1_000_000, 1, 0, 0, 0);
+            if ok {
+                st.apply_peer_advertisement(epoch, seq, k, pin);
+            }
+            ok
+        };
+
+        // The first probe ever heard counts.
+        assert!(feed(&mut st, 5, 10, 1, true));
+        assert_eq!(st.effective_probe_interval_ms(), 200);
+        assert!(st.peer_pin_requested);
+
+        // Sent before the promotion and delivered after it: the peer is on k=2 now.
+        assert!(feed(&mut st, 5, 12, 2, false));
+        assert!(feed(&mut st, 5, 11, 0, true), "a reordered probe is valid");
+        assert_eq!(st.effective_probe_interval_ms(), 400);
+        assert!(!st.peer_pin_requested);
+
+        // A replay and a probe from an older boot say nothing.
+        assert!(!feed(&mut st, 5, 11, 0, true));
+        assert!(!feed(&mut st, 4, 99, 0, true));
+        st.apply_peer_advertisement(4, 12, 0, true);
+        assert_eq!(st.effective_probe_interval_ms(), 400);
+        assert!(!st.peer_pin_requested);
+
+        // A restarted peer begins a new sequence, and its first probe counts.
+        assert!(feed(&mut st, 6, 1, 1, true));
+        assert_eq!(st.effective_probe_interval_ms(), 200);
+        assert!(st.peer_pin_requested);
     }
 
     #[test]
