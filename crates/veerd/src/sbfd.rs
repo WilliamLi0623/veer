@@ -891,7 +891,12 @@ impl SbfdSessionState {
         self.lag_ns = [0; 8];
         self.marked_lag_ns = [[0; 8]; 2];
         (self.held_rx_ns, self.resumed_ns) = (0, 0);
-        (self.pending, self.parked) = (None, None);
+        if self.pending.take().is_some_and(|p| self.pri.last_seq == p.after_seq) {
+            // The verdict falls with the evidence of the old path, but the primary is still silent:
+            // the new path gets a window of its own, and its one re-open.
+            (self.pri_dead_since_ns, self.late_reopen_used) = (None, false);
+        }
+        self.parked = None;
         self.reset_never_armed();
     }
 
@@ -3791,7 +3796,8 @@ mod tests {
     const DEFAULT_TIMERS: Timers = Timers { iv: 20, pri: 80, bk: 300 };
     const LAB_TIMERS: Timers = Timers { iv: 20, pri: 200, bk: 600 };
 
-    /// `eval_failover_window` as `main` has it, line for line: the reference.
+    /// The reference, called `main` below: `eval_failover_window` as it was on `main` before the rule
+    /// released in `v0.8.0`, line for line.
     fn main_rule(sm: &mut SbfdSessionState, now_ns: u64, pri_timeout_ns: u64, bk_timeout_ns: u64) -> Option<bool> {
         if sm.suspended() {
             return None;
@@ -5142,6 +5148,25 @@ mod tests {
         rig.sm.pri_dead_since_ns = Some(1_350 * MS);
         assert!(rig.sm.eval_failover_window(1_401 * MS, 80 * MS, 300 * MS).is_some());
         assert!(rig.sm.pri_dead_since_ns.is_some_and(|t| t <= 1_401 * MS), "{:?}", rig.sm.pri_dead_since_ns);
+    }
+
+    /// The backup slot moves to another path while a verdict is held and the episode has used its
+    /// one re-open: the primary, still silent, is left on the word of the new path.
+    #[test]
+    fn sbfd_a_backup_rebind_during_a_held_verdict_does_not_keep_a_dead_primary() {
+        // Slot 0 dies after tick 5; slot 1 takes 150 ms.
+        let mut rig = Rig::new(|slot, seq| if slot == 0 { (seq <= 5).then_some(10) } else { Some(150) });
+        while rig.sm.pending.is_none() {
+            let next = rig.now_ms + 1;
+            rig.run(next);
+            assert!(next < 1_600);
+        }
+        assert!(rig.first().is_none());
+        rig.sm.late_reopen_used = true;
+        let now = rig.now_ms;
+        rig.sm.on_backup_path_changed_at(now * MS, rig.sm.bk.last_seq);
+        rig.run(now + 2_000);
+        assert!(rig.first().is_some());
     }
 
     /// What happens to a session besides a fault of the primary, `from` ms into the run.

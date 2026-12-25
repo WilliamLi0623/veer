@@ -62,7 +62,7 @@ flowchart LR
 
 1. **量測**：透過帶內認證 UDP 探針追蹤各方向延遲變化、抖動、遺失率、路徑 MTU 與介面 RX 速率。
 2. **泛洪**：以簽章 LSA 於點對點鄰接間傳播各方向指標。
-3. **算路**：頭端本機執行 3 種策略（Color）：**10 `min-latency`**、**20 `widest-path`**、**30 `disjoint-pair`**（Bhandari/Suurballe 主備分離 + `20 ms` S-BFD 多路徑 `SO_MARK` 反射、evidence-window 切換與備槽防抖，雙向直連硬斷時仍相容 `v0.6.0`）。
+3. **算路**：頭端本機執行 3 種策略（Color）：**10 `min-latency`**、**20 `widest-path`**、**30 `disjoint-pair`**（Bhandari/Suurballe 主備分離 + `20 ms` S-BFD 多路徑 `SO_MARK` 反射、等待靜默期間備援探測結果的切換與備槽防抖，雙向直連硬斷時仍相容 `v0.6.0`）。
 4. **下發**：透過 `AF_NETLINK` 兩階段提交寫入核心路由，TCX eBPF 分類器支援無遺失熱更新。
 
 ## veer 量測什麼，以及不能測什麼

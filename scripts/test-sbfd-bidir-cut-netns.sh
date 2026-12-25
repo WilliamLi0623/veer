@@ -1881,7 +1881,8 @@ case_n9() {
 # A primary that delivers one S-BFD probe in 12 answers every 240 ms and a little, over T = 200 ms:
 # slot 0 is declared dead and answers again about 45 ms later, over and over. Slot 1 needs 90 ms for a
 # round trip, so no reply to a slot-1 probe sent after the timeout is back by then: a rule that waits
-# for one, and forgets the timeout once slot 0 answers, never leaves this path. Only the S-BFD probes
+# for one, and forgets the timeout once slot 0 answers (v0.8.0), never leaves this path; with a tick
+# of 25 ms or more it would. Only the S-BFD probes
 # are thinned (IPv4 in IPv6 without SRH, 20 + 8 + 48 B), so neighbor probes and CSPF see no loss.
 # B has no Color 30 policy: it sends no such probes of its own, and A's are the only ones on vab.
 case_s20() {
