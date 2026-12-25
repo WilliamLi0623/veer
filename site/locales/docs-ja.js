@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.p.port": "名前空間内のインバンド UDP プローブポートとバインドアドレス。",
   "cfg.p.metrics": "帯域外 HTTP API・Prometheus バインドアドレス（書き込み有効時はループバック必須）。",
   "cfg.p.psk": "ノード別 BLAKE3 鍵を派生する 64 文字の 16 進共通鍵。",
-  "cfg.p.int": "片道プローブ間隔（ms）と二分探索 MTU プローブ間隔（秒）。検証済み MTU の再確認に応答がない場合、リンクが稼働中で直近の損失がなければ約 5&nbsp;s 後に再試行します。",
+  "cfg.p.int": "片道プローブ間隔（ms）と二分探索 MTU プローブ間隔（秒）。検証済み MTU の再確認に応答がない場合、リンクが稼働中で直近の損失がなければ約 5&nbsp;s 後に再試行します。<code>veer/v3</code> では、静かなリンクはプローブ間隔を段階的に長くします（最長 800&nbsp;ms）。<code>v0.8.0</code> より後のバージョンでは、間隔を延ばすことを通知する最初の 3 つのプローブは以前の間隔のまま送るため、段階の切り替え時にプローブが 1 つ失われても正常なリンクをダウンと判定しなくなりました。<code>v0.9.0</code> からは、専用のインターフェース（他の隣接ノードと共有しないもの）で大量のデータが流れているリンクは <code>probe_interval_ms</code> のまま維持します（通信開始の約 2～3&nbsp;s 後から）。既定値では、そのようなリンクの無応答障害は最長 2.8&nbsp;s ではなく約 0.25～0.35&nbsp;s で検知します（コードとクロックハーネスから導いた値で、実ネットワークでは未測定）。",
   "cfg.p.dscp": "制御プレーン UDP の DSCP（<code>0–63</code>、既定 <code>48</code> = CS6 と Linux <code>SO_PRIORITY=6</code>、<code>0</code> で無効）。上り回線飽和時にプローブと LSA を優先キューイングします。",
   "cfg.p.lsa": "隣接 LSA フラッディング間隔と有効期限 TTL（秒）。",
   "cfg.p.scale": "Flood DB 上限算出用の任意規模ヒント（<code>2–256</code>。<code>veerd</code> が保持するリンクステートはリモート発信元 256 まで。<code>[identity]</code> と <code>wire_epoch = \"auto\"</code> があれば <code>1024</code> までの値も読み込めるが、非推奨で LSA 容量は増えない）と、無効リプレイ履歴を退避する単調時刻無音ウィンドウ（秒、<code>0</code> で無効）。",
@@ -184,7 +184,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.tune": "制限付き書き込み 2 段階目：Bearer 認証・トークン一致・レート制限後に差分をコミット。",
   "api.curl.label": "エージェント起動と疎通確認",
   "api.rca.title": "読み取り専用 RCA・護欄検証 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。<code>veerctl estimate</code> は S-BFD トラフィックを発信ノード単位で計算します。<code>--sbfd-policies</code> はこのノードが発信するセッション数で、メッシュ規模で割りません。",
+  "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応。データが流れているリンクは静かなリンクに含めません）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。<code>veerctl estimate</code> は S-BFD トラフィックを発信ノード単位で計算します。<code>--sbfd-policies</code> はこのノードが発信するセッション数で、メッシュ規模で割りません。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
   "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",

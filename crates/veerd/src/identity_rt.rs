@@ -1482,6 +1482,25 @@ impl IdentityRuntime {
         ))
     }
 
+    /// Pair MAC key to wrap a p2p frame to `peer_id` in `veer/v3`, or `None` while such frames
+    /// have to leave as `veer/v2`.
+    fn p2p_v3_pair_key(&self, peer_id: NodeId) -> Option<Zeroizing<[u8; 32]>> {
+        if self.active_epoch() != ActiveWireEpoch::V3 {
+            return None;
+        }
+        let reg = self.registry.as_ref()?;
+        if reg.has_role(peer_id, "legacy-v2") || self.v2_probe_peers.contains(&peer_id) {
+            return None;
+        }
+        self.tx_pair_mac_key(peer_id)
+    }
+
+    /// Whether probes to `peer_id` leave as `veer/v3`. A `veer/v2` probe carries no cadence, so
+    /// the peer would expect the base interval however far the sender had stretched.
+    pub(crate) fn probe_wraps_v3(&self, peer_id: NodeId) -> bool {
+        self.p2p_v3_pair_key(peer_id).is_some()
+    }
+
     /// Wraps an already-encoded v2 p2p frame (`Probe` / `MtuProbe`) into a pair-MAC `veer/v3`
     /// frame when active TX epoch is `V3` and peer has an active pair MAC key.
     pub(crate) fn wrap_origin_p2p_v2(
@@ -1491,16 +1510,7 @@ impl IdentityRuntime {
         base_caps: u8,
         probe_interval_log2: u8,
     ) -> Vec<u8> {
-        if self.active_epoch() != ActiveWireEpoch::V3 {
-            return v2_wire;
-        }
-        let Some(reg) = self.registry.as_ref() else {
-            return v2_wire;
-        };
-        if reg.has_role(peer_id, "legacy-v2") || self.v2_probe_peers.contains(&peer_id) {
-            return v2_wire;
-        }
-        let Some(pair_key) = self.tx_pair_mac_key(peer_id) else {
+        let Some(pair_key) = self.p2p_v3_pair_key(peer_id) else {
             return v2_wire;
         };
         if v2_wire.len() < 24 {
@@ -2878,6 +2888,81 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let w3 = rt.wrap_origin_probe_v2(NodeId::new(3).unwrap(), &v2_probe, 0, 0);
         assert_ne!(w3[0], PROTOCOL_VERSION_V3);
         assert_eq!(w3.as_ref(), &v2_probe[..]);
+    }
+
+    /// The sender stretches its cadence only toward a peer this says yes for, so it has to agree
+    /// with the frame that actually leaves.
+    #[test]
+    fn probe_wraps_v3_agrees_with_the_wrapped_frame() {
+        let seeds = [(1, [1; 32]), (2, [2; 32]), (3, [3; 32]), (4, [4; 32])];
+        let mut rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let node = |id| NodeId::new(id).unwrap();
+        let admin_seed = [0xEE; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let mut reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: seeds
+                .iter()
+                .map(|&(nid, s)| RegistryNodeRecord {
+                    node_id: nid,
+                    ed25519_pk: encode_hex(&NodeIdentity::from_seed(s).unwrap().ed25519_pk()),
+                    roles: vec![if nid == 3 { "legacy-v2" } else { "node" }.into()],
+                    revoked: false,
+                })
+                .collect(),
+        };
+        reg.sign_with_admin(admin_seed).unwrap();
+        let me = NodeIdentity::from_seed([1; 32]).unwrap();
+        rt.registry = Some(
+            VerifiedRegistry::build(&reg, &admin.ed25519_pk(), node(1), &me).expect("registry"),
+        );
+        rt.v2_probe_peers.insert(node(4));
+        let v2_probe = veer_common::encode_probe_with_key(
+            &veer_common::ProbePacket {
+                src: node(1),
+                dst: node(2),
+                flags: 0,
+                boot_epoch: 10,
+                seq: 1,
+                tx_mono_raw_ns: 1000,
+                active_tx_id: 0,
+                probe_tx_id: 0,
+                echo_peer_epoch: 0,
+                echo_seq: 0,
+                echo_dwell_ns: 0,
+            },
+            &[7; 32],
+        )
+        .unwrap();
+        let version = |rt: &IdentityRuntime, peer: u16| {
+            rt.wrap_origin_p2p_v2(node(peer), v2_probe.to_vec(), 0, 1)[0]
+        };
+
+        // Still on the v2 wire: nothing is wrapped, whoever the peer is.
+        assert!(!rt.probe_wraps_v3(node(2)));
+        assert_ne!(version(&rt, 2), PROTOCOL_VERSION_V3);
+
+        rt.epoch_ctl = WireEpochController::new(1);
+        for t in [1, 2] {
+            rt.epoch_ctl.evaluate(
+                IdentityMode::Enforce,
+                WireEpochMode::Auto,
+                true,
+                true,
+                true,
+                t,
+            );
+        }
+        // Normal peer, legacy-v2 role, peer still probing in v2, peer without a pair key.
+        for (peer, wrapped) in [(2, true), (3, false), (4, false), (9, false)] {
+            assert_eq!(rt.probe_wraps_v3(node(peer)), wrapped, "peer {peer}");
+            assert_eq!(
+                version(&rt, peer) == PROTOCOL_VERSION_V3,
+                wrapped,
+                "frame to peer {peer}"
+            );
+        }
     }
 
     fn write_test_key(path: &Path, seed: [u8; 32]) {

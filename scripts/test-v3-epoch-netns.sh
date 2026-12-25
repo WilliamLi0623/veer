@@ -7,6 +7,8 @@
 #   2. Phase 1: With all 4 nodes running for 12 s (> 9 s hold), asserts n1 & n2 remain on v2.
 #   3. Phase 2: Stops n3 & n4; asserts n1 & n2 upgrade to veer/v3 after expiry + 9 s hold,
 #               and exchange Ed25519/X25519 verified frames (ok > 0, bad_sig = 0).
+#      Phase 2b2: waits until n1 stretches its probe cadence toward the idle n2, then asserts that
+#               bulk traffic on that link brings it back to the base cadence.
 #      Phase 2c: restarts n1; asserts it rejoins on v3 at once and n2 never leaves v3.
 #   4. Phase 3: Restarts v0.5-compatible n3; asserts n1 & n2 revert TX to v2 within 1 refresh.
 #   5. Cleans up all netns and verifies byte-for-byte zero root-netns contamination.
@@ -298,6 +300,48 @@ for port in 19301 19302; do
   echo "  Phase 2b rollback port=${port}: reg_gen=${rgen} rollback_rejected=${rrb}"
   [[ "${rgen:-0}" == "2" && "${rrb:-0}" == "1" ]] || { echo "FAIL Phase 2b rollback guard on port ${port}" >&2; exit 1; }
 done
+
+echo "=== [Phase 2b2] Adaptive cadence: an idle link stretches, a link carrying data does not ==="
+# Probes n1 sends in 5 s. Its link to n3 stays at 10 pps (n3 is down), so the total is about 100
+# with the link to n2 at the base cadence and at most about 75 once that one is stretched.
+probe_tx_5s() {
+  local pat='te_control_tx_packets_total{kind="probe",path="origin"}' before after
+  before="$(metric_val 19301 "$pat" || true)"
+  sleep 5
+  after="$(metric_val 19301 "$pat" || true)"
+  # A failed read must not pass for a count: an empty "before" would leave the whole counter.
+  [[ -n "$before" && -n "$after" ]] || { echo -1; return 0; }
+  echo $((after - before))
+}
+# The first stretch comes about 3 minutes after n1 started: it is pinned until its first MTU check
+# at 60 s, and the quiet time it then needs is 120 s because that pin counts as one flap. A loss
+# blip on a busy runner doubles it again, hence the long deadline. Two windows in a row below 88
+# (12 probes of margin either way) rule out a stalled tick.
+low=0
+deadline=$((SECONDS + 420))
+while (( low < 2 && SECONDS < deadline )); do
+  sent="$(probe_tx_5s)"
+  if (( sent > 40 && sent < 88 )); then low=$((low + 1)); else low=0; fi
+done
+(( low == 2 )) || { echo "FAIL Phase 2b2: idle cadence never stretched (last 5 s: ${sent} probes)" >&2; cat "${TMP_DIR}/n1.log" >&2; exit 1; }
+echo "  Phase 2b2 idle: ${sent} probes in 5 s"
+# About 200 full-size echoes a second each way, far above the 16 KiB/s that counts as bulk.
+ip netns exec srv6-lab-v3-n1 ping -q -i 0.005 -s 1400 -w 60 10.99.12.2 > "${TMP_DIR}/ping.log" 2>&1 &
+PING_PID=$!
+PIDS+=("$PING_PID")
+# Two one-second counter samples, read a second late, then the 5 s window. Above 92 allows 8 of
+# the 100 probe ticks to be lost to a busy runner.
+sleep 6
+busy=0
+for _ in 1 2 3 4 5; do
+  sent="$(probe_tx_5s)"
+  if (( sent > 92 )); then busy=1; break; fi
+done
+[[ "$busy" == "1" ]] || { echo "FAIL Phase 2b2: link carrying data stayed stretched (last 5 s: ${sent} probes)" >&2; cat "${TMP_DIR}/ping.log" "${TMP_DIR}/n1.log" >&2; exit 1; }
+echo "  Phase 2b2 carrying: ${sent} probes in 5 s"
+kill "$PING_PID" 2>/dev/null || true
+wait "$PING_PID" 2>/dev/null || true
+PIDS=("$PID1" "$PID2")
 
 echo "=== [Phase 2c] Restarting n1 inside the v3 fleet: it must join v3 without the 9 s hold ==="
 cp "${TMP_DIR}/registry.gen2.toml" "${TMP_DIR}/registry.toml"

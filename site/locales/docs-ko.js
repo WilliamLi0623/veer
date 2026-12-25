@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.p.port": "네임스페이스 내 인밴드 UDP 프로브 포트 및 바인드 주소.",
   "cfg.p.metrics": "대역 외 HTTP API 및 Prometheus 바인드 주소 (쓰기 API 활성 시 루프백 필수).",
   "cfg.p.psk": "노드별 BLAKE3 키를 파생하는 64자 16진수 공유 비밀키.",
-  "cfg.p.int": "단방향 프로브 간격(ms) 및 이진 탐색 MTU 프로브 간격(초). 검증된 MTU 재확인에 응답이 없으면, 링크가 살아 있고 최근 손실이 없을 때 약 5&nbsp;s 후 재시도합니다.",
+  "cfg.p.int": "단방향 프로브 간격(ms) 및 이진 탐색 MTU 프로브 간격(초). 검증된 MTU 재확인에 응답이 없으면, 링크가 살아 있고 최근 손실이 없을 때 약 5&nbsp;s 후 재시도합니다. <code>veer/v3</code>에서 조용한 링크는 프로브 간격을 단계적으로 늘립니다(최대 800&nbsp;ms). <code>v0.8.0</code> 이후 버전에서는 더 긴 단계를 알리는 처음 3개의 프로브를 이전 간격으로 보내므로, 단계가 바뀔 때 프로브 하나가 손실되어도 정상 링크를 다운으로 판정하지 않습니다. <code>v0.9.0</code>부터는 전용 인터페이스(다른 이웃과 공유하지 않는 것)에 대량 데이터가 흐르는 링크는 <code>probe_interval_ms</code> 간격을 유지합니다(트래픽 시작 약 2–3&nbsp;s 후부터). 기본값에서 이런 링크의 무응답 장애는 최대 2.8&nbsp;s가 아니라 약 0.25–0.35&nbsp;s에 감지됩니다(코드와 클록 하네스에서 도출한 값이며 실제 네트워크에서 측정하지 않음).",
   "cfg.p.dscp": "제어 평면 UDP DSCP 표시(<code>0–63</code>, 기본 <code>48</code> = CS6 및 Linux <code>SO_PRIORITY=6</code>, <code>0</code>은 비활성). 업링크 포화 시 프로브와 LSA를 우선 큐잉합니다.",
   "cfg.p.lsa": "이웃 LSA 플러딩 간격 및 만료 TTL(초).",
   "cfg.p.scale": "Flood DB 상한 계산용 선택 규모 힌트(<code>2–256</code>; <code>veerd</code>는 원격 발신 노드 256개까지의 링크 상태만 보관하며, <code>[identity]</code> 및 <code>wire_epoch = \"auto\"</code>에서는 <code>1024</code>까지의 값도 로드되지만 더 이상 권장하지 않고 LSA 용량은 늘지 않음)와 만료된 재생 기록을 정리하는 단조 시계 무음 창(초, <code>0</code>은 비활성).",
@@ -184,7 +184,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.tune": "보호된 쓰기 2단계: Bearer 인증, 토큰 검증, 속도 제한 후 diff 커밋.",
   "api.curl.label": "에이전트 시작 및 엔드포인트 확인",
   "api.rca.title": "읽기 전용 RCA 및 가드레일 검증 CLI (<code>veerctl</code>)",
-  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다. <code>veerctl estimate</code>는 S-BFD 트래픽을 발신 노드 기준으로 계산합니다. <code>--sbfd-policies</code>는 이 노드가 발신하는 세션 수이며 메시 크기로 나누지 않습니다.",
+  "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원, 데이터가 흐르는 링크는 조용한 링크가 아님), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다. <code>veerctl estimate</code>는 S-BFD 트래픽을 발신 노드 기준으로 계산합니다. <code>--sbfd-policies</code>는 이 노드가 발신하는 세션 수이며 메시 크기로 나누지 않습니다.",
 
   "ops.title": "운영, 롤링 업그레이드 및 알림 대응",
   "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요.",

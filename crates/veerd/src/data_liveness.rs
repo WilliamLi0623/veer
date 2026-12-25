@@ -162,7 +162,7 @@ impl DataLiveness {
             let bytes: Option<u64> = ifaces_of(adj)
                 .iter()
                 .filter(|i| iface_users.get(*i) == Some(&1))
-                .filter_map(|i| sample.get(i).map(|&(rx, _)| rx))
+                .filter_map(|i| sample.get(i).map(|c| c.rx_bytes))
                 .reduce(u64::saturating_add);
             let Some(bytes) = bytes else { continue };
             let e = self.peers.entry(adj.peer_id).or_insert(PeerRx {
@@ -265,6 +265,7 @@ fn ifaces_of(adj: &AdjConfig) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use veer_probe::netlink_stats::LinkCounters;
 
     const MS: i64 = 1_000_000;
 
@@ -296,7 +297,11 @@ mod tests {
     }
 
     fn bytes(iface: &str, rx: i64) -> LinkBytesMap {
-        BTreeMap::from([(iface.to_string(), (rx as u64, 0))])
+        let counters = LinkCounters {
+            rx_bytes: rx as u64,
+            ..Default::default()
+        };
+        BTreeMap::from([(iface.to_string(), counters)])
     }
 
     #[derive(Clone, Copy)]

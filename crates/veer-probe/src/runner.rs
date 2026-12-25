@@ -583,7 +583,7 @@ pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), S
                     let link_bytes = nl_stats.dump_bytes().unwrap_or_default();
                     let mut iface_rx_mbps: BTreeMap<String, f64> = BTreeMap::new();
                     for adj in &cfg.adjacencies {
-                        if let Some(&(rx_b, _tx_b)) = link_bytes.get(&adj.iface) {
+                        if let Some(rx_b) = link_bytes.get(&adj.iface).map(|c| c.rx_bytes) {
                             let r = rate_trackers
                                 .entry(adj.iface.clone())
                                 .or_default()

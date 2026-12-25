@@ -466,6 +466,7 @@ fn print_estimate_help() {
     println!("                   [--avg-hops H] [--reply-hops Hr] [--dual-send worst|none|<frac>]");
     println!("                   [--local-edges-only] [--adaptive-quiet-frac 0..1] [--wire-epoch v2|v3] [--month-days 30] [--monthly-quota-gb Q] [--json]");
     println!("  --sbfd-policies P: S-BFD sessions this node originates, not a mesh-wide total.");
+    println!("  --adaptive-quiet-frac q: share of quiet links; a link carrying data is not quiet.");
 }
 
 /// Exact Skellam tail `q(p) = P(|K1 - K2| >= 3)` for independent `K1, K2 ~ Poisson(100 * p)`.

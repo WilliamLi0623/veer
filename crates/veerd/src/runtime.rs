@@ -81,6 +81,9 @@ use veer_dataplane::{
     create_backend, BackendContext, DataplaneBackend, DesiredRoute, NetnsRouteProgrammer,
     ObservedRoute, RouteKey, RouteKeyV6, WriteMode,
 };
+use veer_probe::cadence::{
+    carry_ifaces, compute_probe_silent_thr_ns, hold_on_new_epoch, step_ladder, CarryMap,
+};
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
     detect_clock_step_on_node, solve_gauge_warm_at, DirectedObservation, GaugeSolution,
@@ -1107,18 +1110,6 @@ fn run_flex_cycle(
     (flex_plans, flex_snaps)
 }
 
-/// Silent-probe timeout threshold in nanoseconds: 3 full missed intervals plus a half-interval
-/// arrival-jitter margin (minimum 300 ms), so 2 consecutive random packet drops at 100 ms probe
-/// cadence never trigger spurious LINK_DOWN urgent LSA storms.
-#[inline]
-pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
-    let ms = probe_interval_ms
-        .saturating_mul(3)
-        .saturating_add(probe_interval_ms / 2)
-        .max(300);
-    ms.saturating_mul(1_000_000) as i64
-}
-
 /// Whether `peer` currently advertises that it hears `me` without loss. Local receive statistics
 /// only cover the incoming direction; without this an outage of the outgoing one would look like a
 /// path-MTU drop to the fast MTU retry.
@@ -1174,6 +1165,9 @@ async fn send_wg_nudges(
     identity_rt: &IdentityRuntime,
     base_lsa_caps: u8,
     ctrl_counters: &mut ControlPlaneCounters,
+    adaptive_ladders: &mut BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder>,
+    ladder_epoch: &mut u64,
+    incoming: &mut BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
 ) {
     for peer_id in peers {
         if let Some(adj) = adj_map.get(&peer_id) {
@@ -1192,8 +1186,16 @@ async fn send_wg_nudges(
                 } else {
                     (0, 0)
                 };
+                let (probe_k, flags) = nudge_advert(
+                    adaptive_ladders,
+                    ladder_epoch,
+                    boot_epoch,
+                    key,
+                    incoming.get_mut(&key),
+                    mono_raw_ns(),
+                );
                 let pkt = ProbePacket {
-                    flags: 0,
+                    flags,
                     src: my_id,
                     dst: adj.peer_id,
                     active_tx_id,
@@ -1206,8 +1208,12 @@ async fn send_wg_nudges(
                     echo_dwell_ns: 0,
                 };
                 if let Ok(v2_wire) = encode_probe_with_key(&pkt, my_auth_key) {
-                    let wire =
-                        identity_rt.wrap_origin_probe_v2(adj.peer_id, &v2_wire, base_lsa_caps, 0);
+                    let wire = identity_rt.wrap_origin_probe_v2(
+                        adj.peer_id,
+                        &v2_wire,
+                        base_lsa_caps,
+                        probe_k,
+                    );
                     if let Some(sock) = adj_sockets.get(&key) {
                         if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
@@ -1224,6 +1230,37 @@ async fn send_wg_nudges(
             }
         }
     }
+}
+
+/// The cadence step and probe flags of a NAT nudge, the same as a regular probe sent now would
+/// carry. A nudge that claimed the base cadence while the ladder is stretched would leave the peer
+/// with a silence threshold shorter than the gap to our next probe. A boot epoch raised since the
+/// last probe tick first puts every ladder back at the base, as that tick would: the nudge must
+/// not carry the step from before the raise.
+fn nudge_advert(
+    ladders: &mut BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder>,
+    ladder_epoch: &mut u64,
+    boot_epoch: u64,
+    key: (NodeId, TransportId),
+    st: Option<&mut IncomingEdgeStats>,
+    now_ns: i64,
+) -> (u8, u8) {
+    hold_on_new_epoch(
+        ladders.values_mut(),
+        ladder_epoch,
+        boot_epoch,
+        now_ns.max(0) as u64 / 1_000_000,
+    );
+    let pin_req = st.is_none_or(|st| {
+        let trigger = st.link_down || st.has_short_loss() || st.is_h17_excursion_pinned(now_ns);
+        st.should_request_peer_pin(now_ns, trigger)
+    });
+    let flags = if pin_req {
+        veer_common::PROBE_FLAG_PIN_REQ
+    } else {
+        0
+    };
+    (ladders.get(&key).map_or(0, AdaptiveProbeLadder::k), flags)
 }
 
 /// Least time between two event-driven compute requests.
@@ -2727,6 +2764,10 @@ pub(crate) fn run_agent(
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut adaptive_ladders: BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder> = BTreeMap::new();
+        // The boot epoch the ladders last sent under.
+        let mut ladder_epoch = boot_epoch;
+        // Links that carry data stay at the base probe cadence.
+        let mut carry = CarryMap::new(carry_ifaces(&cfg.probe.adjacencies));
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
         let mut orig_counters = OriginationCounters::default();
@@ -3923,7 +3964,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                     ).await;
                     let now_i = mono_raw_ns();
                     let probe_gap_ns = now_i.saturating_sub(last_probe_tick_ns as i64);
@@ -4664,7 +4705,7 @@ pub(crate) fn run_agent(
                     ).await;
                     send_wg_nudges(
                         wg_nudge_peers.drain(..), &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
+                        cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                     ).await;
                 }
                 _ = async {
@@ -5023,8 +5064,18 @@ pub(crate) fn run_agent(
                             }
                         }
                     }
+                    // Checked here, ahead of every probe this tick sends, so that it covers each
+                    // place that raises the epoch. NAT nudges can leave before the next tick, and
+                    // `nudge_advert` checks for them.
+                    hold_on_new_epoch(
+                        adaptive_ladders.values_mut(),
+                        &mut ladder_epoch,
+                        boot_epoch,
+                        now_tx_ms,
+                    );
                     for adj in &cfg.probe.adjacencies {
                         let peer_adaptive = in_v3
+                            && identity_rt.probe_wraps_v3(adj.peer_id)
                             && identity_rt
                                 .structure_db
                                 .get(adj.peer_id)
@@ -5047,6 +5098,9 @@ pub(crate) fn run_agent(
                                     .as_ref()
                                     .is_some_and(|a| a.hops.get(1) == Some(&adj.peer_id))
                         });
+                        // A peer is silent only when all its transports are, so data on any
+                        // of them keeps every one at the base cadence.
+                        let carrying = carry.busy(adj.peer_id, p_now as i64);
                         let has_extra = adj.has_extra_transports();
                         let active_id = active_outbound
                             .get(&adj.peer_id)
@@ -5091,11 +5145,15 @@ pub(crate) fn run_agent(
                             let ladder = adaptive_ladders
                                 .entry(key)
                                 .or_insert_with(|| AdaptiveProbeLadder::new(cfg.probe.probe_interval_ms));
-                            if tx_loss_or_down {
-                                ladder.pin_after_recovery(now_tx_ms);
-                            } else {
-                                ladder.update_with_max_k(now_tx_ms, peer_adaptive, pinned, cap_k);
-                            }
+                            step_ladder(
+                                ladder,
+                                now_tx_ms,
+                                peer_adaptive,
+                                tx_loss_or_down,
+                                pinned,
+                                cap_k,
+                                carrying,
+                            );
                             if !ladder.should_send(now_tx_ms) {
                                 continue;
                             }
@@ -5256,14 +5314,17 @@ pub(crate) fn run_agent(
 
                     let (link_bytes, stats_ts_ns) = async_nl_stats.latest_with_ts();
                     async_nl_stats.trigger();
+                    if stats_ts_ns > 0 {
+                        carry.observe(&link_bytes, stats_ts_ns);
+                    }
                     let rate_ts_ns = if stats_ts_ns > 0 { stats_ts_ns } else { now_ns };
                     let mut iface_rx_mbps = BTreeMap::new();
                     let mut iface_tx_mbps = BTreeMap::new();
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
-                            if let Some(&(rx_b, tx_b)) = link_bytes.get(&tx_cfg.iface) {
-                                let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(rx_b, rate_ts_ns);
-                                let t = tx_rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(tx_b, rate_ts_ns);
+                            if let Some(c) = link_bytes.get(&tx_cfg.iface) {
+                                let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(c.rx_bytes, rate_ts_ns);
+                                let t = tx_rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(c.tx_bytes, rate_ts_ns);
                                 iface_rx_mbps.insert(tx_cfg.iface.clone(), r);
                                 iface_tx_mbps.insert(tx_cfg.iface, t);
                             }
@@ -6710,7 +6771,7 @@ pub(crate) fn run_agent(
                         }
                         send_wg_nudges(
                             nudge_peers, &adj_map, &adj_sockets, &active_outbound, &mut tx_seq,
-                            cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters,
+                            cfg.probe.node_id, boot_epoch, &my_auth_key, &identity_rt, base_lsa_caps, &mut ctrl_counters, &mut adaptive_ladders, &mut ladder_epoch, &mut incoming,
                         ).await;
                     }
 
@@ -7421,10 +7482,10 @@ mod tests {
     use super::{
         audit_active_route, audit_needs_route_heal, collect_link_down_plans,
         collect_urgent_lsa_plans, compute_probe_silent_thr_ns, first_hop_down,
-        flood_cap_reject_hint, gate_sbfd_verdict, mark_relinked_policies, peer_hears_us_cleanly,
-        preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows, AuditRouteWriter,
-        ComputeRetry, SbfdTicker, SbfdVerdict,
+        flood_cap_reject_hint, gate_sbfd_verdict, mark_relinked_policies, nudge_advert,
+        peer_hears_us_cleanly, preserved_transport_for_nexthop, rollback_side_errors,
+        sync_route_mtu_below_v6_min, sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows,
+        AuditRouteWriter, ComputeRetry, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
@@ -8013,6 +8074,42 @@ mod tests {
         let now_700ms = t0_ns + 700_000_000;
         assert_eq!(dl - now_700ms, 2_100_000_000);
         assert!(!st.check_silent_timeout(now_700ms, eff_thr));
+    }
+
+    #[test]
+    fn a_nudge_carries_the_current_cadence_and_pin_request() {
+        const PIN: u8 = veer_common::PROBE_FLAG_PIN_REQ;
+        let s = 1_000_000_000_i64;
+        let mut ladder = veer_probe::stats::AdaptiveProbeLadder::new(100);
+        ladder.update(1_000, true, false);
+        ladder.update(61_000, true, false);
+        ladder.update(181_000, true, false);
+        let mut st = veer_probe::stats::IncomingEdgeStats::new(0.2, 100);
+        assert!(st.record_probe(1, 1, s, s, 1, 0, 0, 0));
+        let key = (NodeId::new(2).unwrap(), TransportId::PRIMARY);
+        let other = (NodeId::new(3).unwrap(), TransportId::PRIMARY);
+        let mut ladders = BTreeMap::from([(key, ladder), (other, ladder)]);
+        let mut seen = 7;
+        let mut advert = |key, st: Option<&mut _>, boot_epoch, now_ns| {
+            nudge_advert(&mut ladders, &mut seen, boot_epoch, key, st, now_ns)
+        };
+
+        assert_eq!(advert(key, Some(&mut st), 7, 2 * s), (2, 0));
+        // A peer never heard from: no ladder yet, and the pin is requested.
+        let unknown = (NodeId::new(4).unwrap(), TransportId::PRIMARY);
+        assert_eq!(advert(unknown, None, 7, 2 * s), (0, PIN));
+
+        // A down link asks for the pin, and the request outlasts it by 30 s.
+        st.link_down = true;
+        assert_eq!(advert(key, Some(&mut st), 7, 3 * s), (2, PIN));
+        st.link_down = false;
+        assert_eq!(advert(key, Some(&mut st), 7, 32 * s), (2, PIN));
+        assert_eq!(advert(key, Some(&mut st), 7, 34 * s), (2, 0));
+
+        // The boot epoch is raised and a nudge goes out before the next probe tick: it, and
+        // every ladder, are back at the base cadence.
+        assert_eq!(advert(key, Some(&mut st), 9, 35 * s), (0, 0));
+        assert_eq!((ladders[&other].k(), seen), (0, 9));
     }
 
     fn link_down_fixture() -> (veer_common::AgentConfig, veer_cspf::TopologyGraph) {

@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.p.port": "命名空间内带内 UDP 探测监听端口与绑定地址。",
   "cfg.p.metrics": "带外 HTTP API 与 Prometheus 监听地址（启用写 API 时必须为回环地址）。",
   "cfg.p.psk": "64 位十六进制共享密钥，用于派生每节点 BLAKE3 探测与 LSA 密钥。",
-  "cfg.p.int": "有向探测间隔（ms）与二分 MTU 探测间隔（s）。对已验证 MTU 的复检若无应答，在链路正常且近期无丢包时约 5&nbsp;s 后重试。",
+  "cfg.p.int": "有向探测间隔（ms）与二分 MTU 探测间隔（s）。对已验证 MTU 的复检若无应答，在链路正常且近期无丢包时约 5&nbsp;s 后重试。在 <code>veer/v3</code> 中，空闲链路会逐级放慢探测（探测间隔最长 800&nbsp;ms）。在 <code>v0.8.0</code> 之后的版本中，通告更慢一级的前 3 个探测包仍按原间隔发送，因此换级时丢一个探测包不会再把健康链路判为中断。自 <code>v0.9.0</code> 起，自身接口（不与其他邻居共用）承载批量数据的链路保持 <code>probe_interval_ms</code> 间隔（流量开始约 2–3&nbsp;s 后生效）：默认值下，这类链路上的静默故障约 0.25–0.35&nbsp;s 即可检出，而非最长 2.8&nbsp;s（由代码与时钟测试工具推得，未在实际网络上测量）。",
   "cfg.p.dscp": "控制面 UDP DSCP 标记（<code>0–63</code>，默认 <code>48</code> = CS6 且设置 Linux <code>SO_PRIORITY=6</code>；<code>0</code> 关闭），在上行打满时优先队列化探测与 LSA 报文。",
   "cfg.p.lsa": "邻接 LSA 泛洪间隔与过期 TTL（s）。",
   "cfg.p.scale": "可选节点规模提示（<code>2–256</code>），用于推导洪泛库容量上限（<code>veerd</code> 最多保存 256 个远端源节点的链路状态；开启 <code>[identity]</code> 且 <code>wire_epoch = \"auto\"</code> 时不超过 <code>1024</code> 的值仍可加载，但已弃用且不增加 LSA 容量），以及静默回收单调时间窗口（s，<code>0</code> 关闭）。",
@@ -184,7 +184,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "api.tune": "受控写入第 2 步：经 Bearer 鉴权、令牌核对与限流后提交精确 dry-run 差异。",
   "api.curl.label": "启动代理并核验接口",
   "api.rca.title": "只读 RCA 与护栏自测 CLI（<code>veerctl</code>）",
-  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、18 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 与 Route C <code>l2_services</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>、<code>/v1/l2</code>）以及有界写入护栏回环自测。<code>veerctl estimate</code> 按发起节点计算 S-BFD 流量：<code>--sbfd-policies</code> 是本节点发起的会话数，不再除以网格规模。",
+  "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、18 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 与 Route C <code>l2_services</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>；承载数据的链路不算空闲）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>、<code>/v1/l2</code>）以及有界写入护栏回环自测。<code>veerctl estimate</code> 按发起节点计算 S-BFD 流量：<code>--sbfd-policies</code> 是本节点发起的会话数，不再除以网格规模。",
 
   "ops.title": "运维、滚动升级与告警处置",
   "ops.upgrade.intro": "滚动升级请严格遵循<b>出口 / 中继 &rarr; 头端</b>顺序，并保留 <code>veerd.prev</code> 以便随时快速回退。",

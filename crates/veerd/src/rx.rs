@@ -605,8 +605,6 @@ pub(crate) async fn handle_rx_frame(
             let st = ctx.incoming.entry((p.src, from_tx)).or_insert_with(|| {
                 IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms)
             });
-            st.set_peer_probe_interval_log2(if is_v3 { probe_interval_log2 } else { 0 });
-            st.peer_pin_requested = (p.flags & veer_common::PROBE_FLAG_PIN_REQ) != 0;
             let pr = st.epoch_resets;
             let ps = st.stale_epoch_drops;
             let was_down = st.link_down;
@@ -627,6 +625,13 @@ pub(crate) async fn handle_rx_frame(
                     ctx.counters.replay_drops += 1;
                 }
             } else {
+                // A rejected or late probe must not change the silence threshold or the pin request.
+                st.apply_peer_advertisement(
+                    p.boot_epoch,
+                    p.seq,
+                    if is_v3 { probe_interval_log2 } else { 0 },
+                    (p.flags & veer_common::PROBE_FLAG_PIN_REQ) != 0,
+                );
                 // Record active_tx_id and clean mismatch recovery only AFTER replay/epoch check succeeds.
                 ctx.tx_tracker
                     .record_probe_active_tx(from_peer, p.active_tx_id);

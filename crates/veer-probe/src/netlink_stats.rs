@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::collections::BTreeMap;
 
-pub type LinkBytesMap = BTreeMap<String, (u64, u64)>;
+/// The leading fields of the kernel's `rtnl_link_stats64` for one interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkCounters {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+}
+
+pub type LinkBytesMap = BTreeMap<String, LinkCounters>;
 
 /// Reads per-interface 64-bit RX/TX byte counters directly from a netlink socket
 /// bound INSIDE the target netns.
@@ -31,6 +40,11 @@ pub mod imp {
     const IFLA_IFNAME: u16 = 3;
     const IFLA_STATS64: u16 = 23;
     const IFLA_STATS_LINK_64: u16 = 1;
+    // Byte offsets in `struct rtnl_link_stats64`, checked against <linux/if_link.h> in CI.
+    const LINK_STATS64_RX_PACKETS_OFFSET: usize = 0;
+    const LINK_STATS64_TX_PACKETS_OFFSET: usize = 8;
+    const LINK_STATS64_RX_BYTES_OFFSET: usize = 16;
+    const LINK_STATS64_TX_BYTES_OFFSET: usize = 24;
     const FILTER_MASK_LINK_64: u32 = 1 << 0; // IFLA_STATS_FILTER_BIT(IFLA_STATS_LINK_64)
     const MAX_DUMP_FRAMES: usize = 64;
 
@@ -140,7 +154,7 @@ pub mod imp {
             Ok(st)
         }
 
-        fn refresh_ifnames(&mut self) -> Result<BTreeMap<String, (u64, u64)>, String> {
+        fn refresh_ifnames(&mut self) -> Result<LinkBytesMap, String> {
             let (out, names) = self.dump_getlink()?;
             if !names.is_empty() {
                 self.ifnames = names;
@@ -148,13 +162,17 @@ pub mod imp {
             Ok(out)
         }
 
-        /// Queries `rx_bytes` and `tx_bytes` for all links inside the bound netns.
+        /// Queries the byte and packet counters of all links inside the bound netns.
         pub fn dump_bytes(&mut self) -> Result<LinkBytesMap, String> {
             if self.use_getstats {
                 match self.dump_getstats() {
                     Ok((out, unknown_idx)) => {
+                        // A link created since the names were read is not in `out`. The
+                        // `RTM_GETLINK` dump that learns its name has every link's counters.
                         if unknown_idx {
-                            let _ = self.refresh_ifnames();
+                            if let Ok(links) = self.refresh_ifnames() {
+                                return Ok(links);
+                            }
                         }
                         return Ok(out);
                     }
@@ -331,7 +349,7 @@ pub mod imp {
                                 };
                                 let mut aoff = attr_start;
                                 let mut name: Option<String> = None;
-                                let mut rx_tx: Option<(u64, u64)> = None;
+                                let mut counters: Option<LinkCounters> = None;
                                 while aoff + std::mem::size_of::<RtAttr>() <= msg_end {
                                     let rta = unsafe {
                                         std::ptr::read_unaligned(
@@ -353,17 +371,9 @@ pub mod imp {
                                             }
                                         }
                                         IFLA_STATS64 if val_len >= 32 => {
-                                            let rx = u64::from_ne_bytes(
-                                                self.buf[val_off + 16..val_off + 24]
-                                                    .try_into()
-                                                    .unwrap(),
-                                            );
-                                            let tx = u64::from_ne_bytes(
-                                                self.buf[val_off + 24..val_off + 32]
-                                                    .try_into()
-                                                    .unwrap(),
-                                            );
-                                            rx_tx = Some((rx, tx));
+                                            counters = Some(parse_link_stats64(
+                                                &self.buf[val_off..val_off + val_len],
+                                            ));
                                         }
                                         _ => {}
                                     }
@@ -374,8 +384,8 @@ pub mod imp {
                                         names.insert(ifi.ifi_index as u32, n_s.clone());
                                     }
                                 }
-                                if let (Some(n_s), Some(rt)) = (name, rx_tx) {
-                                    out.insert(n_s, rt);
+                                if let (Some(n_s), Some(c)) = (name, counters) {
+                                    out.insert(n_s, c);
                                 }
                             }
                         }
@@ -390,11 +400,23 @@ pub mod imp {
         }
     }
 
+    /// Reads the counters from a `rtnl_link_stats64` value of at least 32 bytes, as carried by
+    /// both `IFLA_STATS64` and `IFLA_STATS_LINK_64`.
+    fn parse_link_stats64(val: &[u8]) -> LinkCounters {
+        let field = |off: usize| u64::from_ne_bytes(val[off..off + 8].try_into().unwrap());
+        LinkCounters {
+            rx_bytes: field(LINK_STATS64_RX_BYTES_OFFSET),
+            tx_bytes: field(LINK_STATS64_TX_BYTES_OFFSET),
+            rx_packets: field(LINK_STATS64_RX_PACKETS_OFFSET),
+            tx_packets: field(LINK_STATS64_TX_PACKETS_OFFSET),
+        }
+    }
+
     pub(crate) fn parse_stats_frame(
         frame: &[u8],
         target_seq: u32,
         ifnames: &BTreeMap<u32, String>,
-        out: &mut BTreeMap<String, (u64, u64)>,
+        out: &mut LinkBytesMap,
     ) -> Result<(bool, bool), String> {
         let mut offset = 0usize;
         let total = frame.len();
@@ -441,14 +463,10 @@ pub mod imp {
                             let val_off = aoff + std::mem::size_of::<RtAttr>();
                             let val_len = rlen - std::mem::size_of::<RtAttr>();
                             if rta.rta_type == IFLA_STATS_LINK_64 && val_len >= 32 {
-                                let rx = u64::from_ne_bytes(
-                                    frame[val_off + 16..val_off + 24].try_into().unwrap(),
-                                );
-                                let tx = u64::from_ne_bytes(
-                                    frame[val_off + 24..val_off + 32].try_into().unwrap(),
-                                );
+                                let counters =
+                                    parse_link_stats64(&frame[val_off..val_off + val_len]);
                                 if let Some(name) = ifnames.get(&ism.ifindex) {
-                                    out.insert(name.clone(), (rx, tx));
+                                    out.insert(name.clone(), counters);
                                 } else {
                                     unknown_idx = true;
                                 }
@@ -461,6 +479,20 @@ pub mod imp {
             offset += (msg_len + 3) & !3;
         }
         Ok((false, unknown_idx))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Needs no privileges: reads the links of the namespace the test runs in.
+        #[test]
+        fn a_link_without_a_cached_name_is_in_the_first_snapshot() {
+            let mut stats = NetnsLinkStats::open_in_current_netns().unwrap();
+            // As for a link created after the names were read.
+            stats.ifnames.clear();
+            assert!(stats.dump_bytes().unwrap().contains_key("lo"));
+        }
     }
 }
 
@@ -521,15 +553,60 @@ impl AsyncNetnsLinkStats {
         let _ = self.trigger_tx.try_send(());
     }
 
-    /// Returns the most recent completed link byte counter snapshot.
+    /// Returns the most recent completed link counter snapshot.
     pub fn latest(&self) -> LinkBytesMap {
         self.latest.lock().map(|g| g.0.clone()).unwrap_or_default()
     }
 
-    /// Returns the most recent completed link byte counter snapshot and the monotonic time
+    /// Returns the most recent completed link counter snapshot and the monotonic time
     /// just before it was read.
     pub fn latest_with_ts(&self) -> (LinkBytesMap, i64) {
         self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn stats_frame_yields_all_four_counters() {
+        // One RTM_NEWSTATS (92) message for ifindex 7 carrying IFLA_STATS_LINK_64 (1), whose
+        // value starts with rx_packets, tx_packets, rx_bytes and tx_bytes.
+        let mut attr = Vec::new();
+        attr.extend_from_slice(&36u16.to_ne_bytes());
+        attr.extend_from_slice(&1u16.to_ne_bytes());
+        for counter in [11u64, 22, 3_300, 4_400] {
+            attr.extend_from_slice(&counter.to_ne_bytes());
+        }
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(16 + 12 + attr.len() as u32).to_ne_bytes());
+        frame.extend_from_slice(&92u16.to_ne_bytes());
+        frame.extend_from_slice(&0u16.to_ne_bytes()); // flags
+        frame.extend_from_slice(&5u32.to_ne_bytes()); // seq
+        frame.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        frame.extend_from_slice(&[0; 4]); // family and padding
+        frame.extend_from_slice(&7u32.to_ne_bytes()); // ifindex
+        frame.extend_from_slice(&1u32.to_ne_bytes()); // filter_mask
+        frame.extend_from_slice(&attr);
+
+        // An index with no cached name is reported and left out, for `dump_bytes` to resolve.
+        let mut unnamed = LinkBytesMap::new();
+        let flags = imp::parse_stats_frame(&frame, 5, &BTreeMap::new(), &mut unnamed).unwrap();
+        assert_eq!((flags, unnamed.len()), ((false, true), 0));
+
+        let names = BTreeMap::from([(7, "wg-test".to_string())]);
+        let mut out = LinkBytesMap::new();
+        imp::parse_stats_frame(&frame, 5, &names, &mut out).unwrap();
+        assert_eq!(
+            out.get("wg-test"),
+            Some(&LinkCounters {
+                rx_packets: 11,
+                tx_packets: 22,
+                rx_bytes: 3_300,
+                tx_bytes: 4_400,
+            })
+        );
     }
 }
 
@@ -544,7 +621,12 @@ mod tests {
         let async_stats = AsyncNetnsLinkStats::spawn_with(move || {
             count += 1;
             let mut m = BTreeMap::new();
-            m.insert("wg-sjc".to_string(), (count * 100, count * 200));
+            let c = LinkCounters {
+                rx_bytes: count * 100,
+                tx_bytes: count * 200,
+                ..Default::default()
+            };
+            m.insert("wg-sjc".to_string(), c);
             Ok(m)
         });
         // The stamp is taken before the read, so it lies between here and the check. Reading the
@@ -554,10 +636,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let (snap, ts_ns) = async_stats.latest_with_ts();
-            if let Some(&(rx, tx)) = snap.get("wg-sjc") {
-                assert_eq!((rx, tx), (100, 200));
+            if let Some(&c) = snap.get("wg-sjc") {
+                assert_eq!((c.rx_bytes, c.tx_bytes), (100, 200));
                 assert!((t0..=crate::clock::mono_raw_ns()).contains(&ts_ns));
-                assert_eq!(async_stats.latest().get("wg-sjc"), Some(&(100, 200)));
+                assert_eq!(async_stats.latest().get("wg-sjc"), Some(&c));
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));

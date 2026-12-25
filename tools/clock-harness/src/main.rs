@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic synthetic clock evaluation harness for `veer`'s measurement core.
 //! Exercises `IncomingEdgeStats`, `solve_gauge_warm_at`, and `solve_color10_with_fallback`
-//! across 12 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
+//! across 13 scenarios (step, slow ramp, permanent asymmetry, crystal frequency shift,
 //! recovery, 2-node attribution expiry, 4-node full mesh, 6-node sub-ms intra-region noise,
-//! adaptive probe cadence, and 4-node one-way sub-threshold sawtooth + burst congestion)
+//! adaptive probe cadence, 4-node one-way sub-threshold sawtooth + burst congestion, and
+//! the base cadence held on links that carry data)
 //! and compares against RTT/2.
 
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use veer_common::{EdgeKey, NodeId};
 use veer_cspf::{
     solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph,
 };
+use veer_probe::cadence::{compute_probe_silent_thr_ns, hold_on_new_epoch, step_ladder, CarryMap};
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
 use veer_probe::stats::IncomingEdgeStats;
 
@@ -545,6 +547,7 @@ fn main() {
         verify_s8_subms_intra_region();
         verify_s9_adaptive_cadence();
         verify_s10_oneway_congest_4n();
+        verify_s11_carry_cadence();
         println!("CLOCK_HARNESS_ASSERT_OK");
     }
 }
@@ -1075,6 +1078,8 @@ fn verify_dual_transport_drift_and_splice() {
 /// stats plus the peer's `PROBE_FLAG_PIN_REQ` flag (zero oracle!):
 /// - `S9` (100 ms base -> 800 ms at k=3): >= 80% quiet probe savings, 0 false link_down, p99 within +0.1 ms.
 /// - `S9b` (250 ms base -> 1000 ms at k=2): verifies P2-18 phase-empty 1 s tick causes 0 false link_down.
+/// - `S9d`: probes lost while the cadence stretches cause 0 false link_down.
+/// - `S9e`: raising the boot epoch while stretched causes 0 false link_down at a `v0.8.0` receiver.
 fn verify_s9_adaptive_cadence() {
     use veer_probe::stats::AdaptiveProbeLadder;
 
@@ -1159,14 +1164,8 @@ fn verify_s9_adaptive_cadence() {
                     last_seq_ba = seq_ba;
                 }
                 // Check scaled silent timeout: must NEVER fire false link_down!
-                let thr_ab = (st_ab.effective_probe_interval_ms() * 3
-                    + st_ab.effective_probe_interval_ms() / 2)
-                    .max(300) as i64
-                    * 1_000_000;
-                let thr_ba = (st_ba.effective_probe_interval_ms() * 3
-                    + st_ba.effective_probe_interval_ms() / 2)
-                    .max(300) as i64
-                    * 1_000_000;
+                let thr_ab = compute_probe_silent_thr_ns(st_ab.effective_probe_interval_ms());
+                let thr_ba = compute_probe_silent_thr_ns(st_ba.effective_probe_interval_ms());
                 let check_off = (base_ms as f64) * 0.0009;
                 if st_ab.check_silent_timeout(clk_b(tf + check_off), thr_ab) {
                     false_downs += 1;
@@ -1327,6 +1326,142 @@ fn verify_s9_adaptive_cadence() {
         post_flap_savings >= 80.0,
         "S9c post-flap quiet savings {post_flap_savings:.1}% < 80%"
     );
+
+    // S9d: losing probes while the cadence is stretching must not take a healthy link down.
+    // One sender ladder, one receiver, 100 ms probe tick, 10 ms silence check, 20 ms one way.
+    // Returns (false_downs, probes dropped, final k).
+    fn sim_promotion_loss(drop_announce: bool) -> (u64, u32, u8) {
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        let mut rx = IncomingEdgeStats::new(0.2, 100);
+        let mut in_flight = std::collections::VecDeque::new();
+        let (mut seq, mut last_tx_ms, mut last_gap_ms) = (0u64, 0u64, 0u64);
+        let (mut false_downs, mut dropped, mut level, mut level_drops) = (0u64, 0u32, 0u8, 0u32);
+        for step in 100u64..90_100 {
+            let now_ms = step * 10;
+            let now_ns = (now_ms as i64) * 1_000_000;
+            if now_ms.is_multiple_of(100) {
+                ladder.update(now_ms, true, false);
+                if ladder.should_send(now_ms) {
+                    seq += 1;
+                    let gap_ms = now_ms - last_tx_ms;
+                    let drop = if drop_announce {
+                        // The first two probes that carry each new k.
+                        if ladder.k() != level {
+                            level = ladder.k();
+                            level_drops = 0;
+                        }
+                        level > 0 && level_drops < 2
+                    } else {
+                        // The first probe after each widening of the spacing.
+                        last_gap_ms > 0 && gap_ms * 2 > last_gap_ms * 3
+                    };
+                    last_gap_ms = if last_tx_ms > 0 { gap_ms } else { 0 };
+                    last_tx_ms = now_ms;
+                    if drop {
+                        level_drops += 1;
+                        dropped += 1;
+                    } else {
+                        in_flight.push_back((now_ns + 20_000_000, seq, ladder.k(), now_ns));
+                    }
+                }
+            }
+            while in_flight.front().is_some_and(|p| p.0 <= now_ns) {
+                let (rx_ns, seq, k, tx_ns) = in_flight.pop_front().unwrap();
+                if rx.record_probe(1, seq, tx_ns, rx_ns, 1, 0, 0, 0) {
+                    rx.apply_peer_advertisement(1, seq, k, false);
+                }
+            }
+            let thr_ns = compute_probe_silent_thr_ns(rx.effective_probe_interval_ms());
+            if rx.check_silent_timeout(now_ns, thr_ns) {
+                false_downs += 1;
+            }
+            if now_ms.is_multiple_of(1000) {
+                let was_down = rx.link_down;
+                rx.tick_1s(now_ns);
+                if rx.link_down && !was_down {
+                    false_downs += 1;
+                }
+            }
+        }
+        (false_downs, dropped, ladder.k())
+    }
+
+    let (d_first, n_first, k_first) = sim_promotion_loss(false);
+    let (d_two, n_two, k_two) = sim_promotion_loss(true);
+    println!(
+        "| S9d_promotion_loss | 900s | first_wide_gap: dropped={n_first} false_down={d_first} k={k_first} | first_two_at_new_k: dropped={n_two} false_down={d_two} k={k_two} |"
+    );
+    assert_eq!(
+        (n_first, n_two),
+        (3, 6),
+        "S9d did not drop what it meant to"
+    );
+    assert_eq!(
+        (d_first, d_two),
+        (0, 0),
+        "S9d promotion loss caused false link_down"
+    );
+    assert_eq!((k_first, k_two), (3, 3), "S9d did not reach k=3");
+
+    // S9e: raising our own boot epoch while stretched must not take a healthy link down at a
+    // v0.8.0 receiver, which takes k from a probe before accepting it and then, for a higher
+    // epoch, resets it to the base. Returns (false_downs, k just before the raise).
+    fn sim_epoch_raise(hold: bool) -> (u64, u8) {
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        let mut rx = IncomingEdgeStats::new(0.2, 100);
+        let mut in_flight = std::collections::VecDeque::new();
+        let (mut epoch, mut ladder_epoch, mut seq) = (1u64, 1u64, 0u64);
+        let (mut false_downs, mut k_before) = (0u64, 0u8);
+        for step in 100u64..100_000 {
+            let now_ms = step * 10;
+            let now_ns = (now_ms as i64) * 1_000_000;
+            // The clock-step and probe-echo paths raise it between two probe ticks.
+            if now_ms == 850_050 {
+                k_before = ladder.k();
+                epoch = 2;
+            }
+            if now_ms.is_multiple_of(100) {
+                if hold {
+                    hold_on_new_epoch([&mut ladder], &mut ladder_epoch, epoch, now_ms);
+                }
+                ladder.update(now_ms, true, false);
+                if ladder.should_send(now_ms) {
+                    seq += 1;
+                    in_flight.push_back((now_ns + 20_000_000, epoch, seq, ladder.k(), now_ns));
+                }
+            }
+            while in_flight.front().is_some_and(|p| p.0 <= now_ns) {
+                let (rx_ns, epoch, seq, k, tx_ns) = in_flight.pop_front().unwrap();
+                let restarted = rx.peer_epoch != 0 && epoch > rx.peer_epoch;
+                rx.set_peer_probe_interval_log2(k);
+                rx.record_probe(epoch, seq, tx_ns, rx_ns, 1, 0, 0, 0);
+                if restarted {
+                    rx.set_peer_probe_interval_log2(0);
+                }
+            }
+            let thr_ns = compute_probe_silent_thr_ns(rx.effective_probe_interval_ms());
+            if rx.check_silent_timeout(now_ns, thr_ns) {
+                false_downs += 1;
+            }
+            if now_ms.is_multiple_of(1000) {
+                let was_down = rx.link_down;
+                rx.tick_1s(now_ns);
+                if rx.link_down && !was_down {
+                    false_downs += 1;
+                }
+            }
+        }
+        (false_downs, k_before)
+    }
+
+    let (d_held, k_held) = sim_epoch_raise(true);
+    let (d_plain, k_plain) = sim_epoch_raise(false);
+    println!(
+        "| S9e_epoch_raise | 1000s | v0.8.0 receiver: false_down={d_held} k_before={k_held} | without the hold: false_down={d_plain} |"
+    );
+    assert_eq!((k_held, k_plain), (3, 3), "S9e did not reach k=3");
+    assert!(d_plain > 0, "S9e no longer shows what the hold prevents");
+    assert_eq!(d_held, 0, "S9e epoch raise caused false link_down");
 }
 
 /// Scenario 12 (`S10_oneway_congest_4n`, v0.7.0 H12 + H19):
@@ -1714,4 +1849,306 @@ fn verify_s10_oneway_congest_4n() {
         "S10b combined freq-step + one-way sawtooth non-AB err {comb_non_ab_err:.3} ms > 0.5 ms"
     );
     assert_eq!(comb_freezes, 0, "S10b had {comb_freezes} false freezes");
+}
+
+/// Traffic and faults for one run of the two-node carry simulation. Node 0 is A, node 1 is B,
+/// and direction `i` is the one node `i` sends.
+#[derive(Clone, Copy, Default)]
+struct CarryRun {
+    /// Whether the daemon's carry hold is applied at all.
+    carry_on: bool,
+    /// A sends 100 packets of 1420 B per second to B in `from..to` seconds.
+    data_s: Option<(u64, u64)>,
+    /// From these seconds on, nothing sent A to B or B to A arrives.
+    cut_s: [Option<u64>; 2],
+    /// 80 packets of 188 B per second and an 8 KB flooding burst every 30 s, both ways.
+    idle_load: bool,
+    end_s: u64,
+}
+
+#[derive(Default)]
+struct CarryOutcome {
+    /// Time from the cut of a direction to its receiver declaring the link down.
+    detect_ms: [Option<u64>; 2],
+    false_downs: u64,
+    /// Probes sent by both nodes over the whole run, and A's rate over the 70 s before 920 s.
+    probes: u64,
+    pps_a_850_920: f64,
+    ever_carrying: bool,
+    /// From `data_s.0`: the first time both ladders are at k=0.
+    both_base_at_ms: Option<u64>,
+    /// From `data_s.1`: the first time either ladder leaves k=0, and the first time both are at 3.
+    stretched_at_ms: Option<u64>,
+    both_k3_at_ms: Option<u64>,
+    pin_flaps: u64,
+}
+
+/// Two nodes, 10 ms steps, the daemon's 100 ms probe tick, 20 ms one way. Interface counters are
+/// fed by the probes and the flows, sampled every second and read a second later, as the daemon
+/// reads them. The pin and PIN_REQ rules are those of the daemon's probe tick.
+fn sim_carry(run: CarryRun) -> CarryOutcome {
+    use veer_probe::netlink_stats::{LinkBytesMap, LinkCounters};
+    use veer_probe::stats::AdaptiveProbeLadder;
+
+    const STEP_MS: u64 = 10;
+    const DELAY_MS: u64 = 20;
+    const PROBE_BYTES: u64 = 176;
+
+    struct Node {
+        ladder: AdaptiveProbeLadder,
+        rx: IncomingEdgeStats,
+        carry: CarryMap,
+        link: LinkCounters,
+        sample: Option<(LinkBytesMap, i64)>,
+        seq: u64,
+    }
+    struct Packets {
+        arrive_ms: u64,
+        from: usize,
+        count: u64,
+        bytes: u64,
+        /// Sequence, ladder step, PIN_REQ and send time of a probe.
+        probe: Option<(u64, u8, bool, i64)>,
+    }
+
+    let peer = |i: usize| NodeId::new(2 - i as u16).unwrap();
+    let mut nodes: [Node; 2] = std::array::from_fn(|i| Node {
+        ladder: AdaptiveProbeLadder::new(100),
+        rx: IncomingEdgeStats::new(0.2, 100),
+        carry: CarryMap::new(BTreeMap::from([(peer(i), vec!["wg0".to_string()])])),
+        link: LinkCounters::default(),
+        sample: None,
+        seq: 0,
+    });
+    let mut wire: std::collections::VecDeque<Packets> = Default::default();
+    let mut out = CarryOutcome::default();
+    let mut probes_a = 0u64;
+
+    let first_step = 100 / STEP_MS;
+    for step in first_step..run.end_s * 1000 / STEP_MS {
+        let now_ms = step * STEP_MS;
+        let now_ns = (now_ms as i64) * 1_000_000;
+        let t_s = now_ms / 1000;
+
+        if now_ms.is_multiple_of(1000) {
+            for (i, node) in nodes.iter_mut().enumerate() {
+                if let Some((sample, ts_ns)) = &node.sample {
+                    node.carry.observe(sample, *ts_ns);
+                }
+                node.sample = Some((BTreeMap::from([("wg0".to_string(), node.link)]), now_ns));
+                out.ever_carrying |= node.carry.busy(peer(i), now_ns);
+                let was_down = node.rx.link_down;
+                node.rx.tick_1s(now_ns);
+                if node.rx.link_down && !was_down && run.cut_s[1 - i].is_none_or(|c| t_s < c) {
+                    out.false_downs += 1;
+                }
+            }
+        }
+
+        // (from, packets, bytes each) of the flows that send in this step.
+        let mut flows: Vec<(usize, u64, u64)> = Vec::new();
+        if run.data_s.is_some_and(|(a, b)| (a..b).contains(&t_s)) {
+            flows.push((0, 1, 1420));
+        }
+        if run.idle_load {
+            let count = (step + 1) * 8 / 10 - step * 8 / 10;
+            for from in 0..2 {
+                flows.push((from, count, 188));
+                if now_ms.is_multiple_of(30_000) {
+                    flows.push((from, 7, 1200));
+                }
+            }
+        }
+        for (from, count, bytes) in flows {
+            nodes[from].link.tx_packets += count;
+            nodes[from].link.tx_bytes += count * bytes;
+            wire.push_back(Packets {
+                arrive_ms: now_ms + DELAY_MS,
+                from,
+                count,
+                bytes,
+                probe: None,
+            });
+        }
+
+        if now_ms.is_multiple_of(100) {
+            for (i, node) in nodes.iter_mut().enumerate() {
+                let loss_down = node.rx.link_down || node.rx.has_short_loss();
+                let excursion = node.rx.is_h17_excursion_pinned(now_ns);
+                let peer_req = node.rx.peer_pin_requested;
+                let send_pin_req = node
+                    .rx
+                    .should_request_peer_pin(now_ns, loss_down || excursion);
+                let carrying = run.carry_on && node.carry.busy(peer(i), now_ns);
+                step_ladder(
+                    &mut node.ladder,
+                    now_ms,
+                    true,
+                    loss_down,
+                    loss_down || excursion || peer_req,
+                    3,
+                    carrying,
+                );
+                if !node.ladder.should_send(now_ms) {
+                    continue;
+                }
+                node.seq += 1;
+                node.rx.record_tx(node.seq, now_ns);
+                node.link.tx_packets += 1;
+                node.link.tx_bytes += PROBE_BYTES;
+                out.probes += 1;
+                probes_a += u64::from(i == 0 && (850..920).contains(&t_s));
+                wire.push_back(Packets {
+                    arrive_ms: now_ms + DELAY_MS,
+                    from: i,
+                    count: 1,
+                    bytes: PROBE_BYTES,
+                    probe: Some((node.seq, node.ladder.k(), send_pin_req, now_ns)),
+                });
+            }
+        }
+
+        while wire.front().is_some_and(|p| p.arrive_ms <= now_ms) {
+            let p = wire.pop_front().unwrap();
+            if run.cut_s[p.from].is_some_and(|c| p.arrive_ms >= c * 1000) {
+                continue;
+            }
+            let node = &mut nodes[1 - p.from];
+            node.link.rx_packets += p.count;
+            node.link.rx_bytes += p.count * p.bytes;
+            if let Some((seq, k, pin, tx_ns)) = p.probe {
+                if node.rx.record_probe(1, seq, tx_ns, now_ns, 1, 0, 0, 0) {
+                    node.rx.apply_peer_advertisement(1, seq, k, pin);
+                }
+            }
+        }
+
+        for (i, node) in nodes.iter_mut().enumerate() {
+            // Node i receives direction 1 - i.
+            let from = 1 - i;
+            let thr_ns = compute_probe_silent_thr_ns(node.rx.effective_probe_interval_ms());
+            let fired = node.rx.check_silent_timeout(now_ns, thr_ns);
+            let cut_ms = run.cut_s[from].map(|c| c * 1000).filter(|&c| now_ms >= c);
+            match cut_ms {
+                Some(cut_ms) if node.rx.link_down => {
+                    out.detect_ms[from].get_or_insert(now_ms - cut_ms);
+                }
+                None if fired => out.false_downs += 1,
+                _ => {}
+            }
+        }
+
+        let ks = [nodes[0].ladder.k(), nodes[1].ladder.k()];
+        if let Some((from_s, to_s)) = run.data_s {
+            if t_s >= from_s && ks == [0, 0] {
+                out.both_base_at_ms.get_or_insert(now_ms);
+            }
+            if t_s >= to_s {
+                if ks != [0, 0] {
+                    out.stretched_at_ms.get_or_insert(now_ms);
+                }
+                if ks == [3, 3] {
+                    out.both_k3_at_ms.get_or_insert(now_ms);
+                }
+            }
+        }
+    }
+    out.pps_a_850_920 = probes_a as f64 / 70.0;
+    out.pin_flaps = nodes.iter().map(|n| n.ladder.pin_flaps_total()).sum();
+    out
+}
+
+/// Scenario 13 (`S11_carry_cadence`): a healthy link climbs to k=3, then carries data.
+/// - `a`: with data both ladders return to k=0, and a cut of both directions is declared at once.
+/// - `b`: a cut of the data direction only is declared at once by its receiver.
+/// - `c`: the same cut with no data takes the 800 ms cadence's threshold.
+/// - `d`: after the data stops, k=0 is held for 30 s, then the ladder climbs back with no flap
+///   (k=1 one 60 s quiet step after the hold ends).
+/// - `e`: an idle link with S-BFD-like load and flooding bursts is never taken for carrying.
+fn verify_s11_carry_cadence() {
+    let base = CarryRun {
+        carry_on: true,
+        data_s: Some((900, u64::MAX)),
+        end_s: 930,
+        ..CarryRun::default()
+    };
+    let a = sim_carry(CarryRun {
+        cut_s: [Some(920), Some(920)],
+        ..base
+    });
+    let b = sim_carry(CarryRun {
+        cut_s: [Some(920), None],
+        ..base
+    });
+    let c = sim_carry(CarryRun {
+        data_s: None,
+        cut_s: [Some(920), Some(920)],
+        ..base
+    });
+    let d = sim_carry(CarryRun {
+        data_s: Some((900, 920)),
+        end_s: 1800,
+        ..base
+    });
+    let idle = CarryRun {
+        data_s: None,
+        idle_load: true,
+        end_s: 900,
+        ..base
+    };
+    let e = sim_carry(idle);
+    let e_off = sim_carry(CarryRun {
+        carry_on: false,
+        ..idle
+    });
+
+    let ms = |v: Option<u64>| v.unwrap_or(u64::MAX);
+    let (a_ab, a_ba, b_ab) = (ms(a.detect_ms[0]), ms(a.detect_ms[1]), ms(b.detect_ms[0]));
+    let (c_ab, c_ba) = (ms(c.detect_ms[0]), ms(c.detect_ms[1]));
+    let (base_at, stretched_at, k3_at) = (
+        ms(a.both_base_at_ms),
+        ms(d.stretched_at_ms),
+        ms(d.both_k3_at_ms),
+    );
+    let false_downs: u64 = [&a, &b, &c, &d, &e].iter().map(|r| r.false_downs).sum();
+    println!(
+        "| S11_carry_cadence | 1800s | a: k0_at={:.1}s detect={a_ab}/{a_ba}ms | b: detect={b_ab}ms | c_no_data: detect={c_ab}/{c_ba}ms pps={:.2} |",
+        base_at as f64 / 1000.0,
+        c.pps_a_850_920,
+    );
+    println!(
+        "| S11_carry_cadence | d: k1_after_data={:.1}s k3_again={:.0}s flaps={} | e_idle: carrying={} probes={}/{} | false_down={false_downs} |",
+        stretched_at.saturating_sub(920_000) as f64 / 1000.0,
+        k3_at as f64 / 1000.0,
+        d.pin_flaps,
+        e.ever_carrying,
+        e.probes,
+        e_off.probes,
+    );
+    // The control comes first: it is what a carrying link is measured against.
+    assert!(
+        [c_ab, c_ba].iter().all(|t| (1990..=2810).contains(t)),
+        "S11c without data detected in {c_ab}/{c_ba} ms, not 2.0-2.8 s"
+    );
+    assert!(
+        c.pps_a_850_920 <= 1.3,
+        "S11c idle link probes at {:.2} pps",
+        c.pps_a_850_920
+    );
+    assert!(
+        [a_ab, a_ba, b_ab].iter().all(|&t| t <= 360),
+        "S11 carrying link detected in {a_ab}/{a_ba}/{b_ab} ms (> 360), no better than {c_ab} ms"
+    );
+    assert!(
+        base_at <= 904_000,
+        "S11a both ladders at k=0 only at {base_at} ms"
+    );
+    assert!(
+        (1_009_000..=1_012_000).contains(&stretched_at) && k3_at <= 1_800_000,
+        "S11d left k=0 at {stretched_at} ms and reached k=3 again at {k3_at} ms"
+    );
+    assert_eq!(d.pin_flaps, 0, "S11d counted the carry hold as a flap");
+    assert_eq!(false_downs, 0, "S11 declared a healthy link down");
+    assert!(!e.ever_carrying, "S11e idle link taken for carrying");
+    assert_eq!(e.probes, e_off.probes, "S11e changed the idle probe count");
 }

@@ -2245,6 +2245,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use veer_common::{Color, PolicyRule};
     use veer_cspf::AntiFlapConfig;
+    use veer_probe::netlink_stats::{LinkBytesMap, LinkCounters};
 
     fn mk_path(hops: &[u16]) -> AbstractPath {
         AbstractPath {
@@ -5720,10 +5721,11 @@ mod tests {
         let mut silent_down = BTreeSet::new();
         let mut first = BTreeMap::new();
         let mut liveness = crate::data_liveness::DataLiveness::default();
-        let mut counters: BTreeMap<String, (u64, u64)> = peers
-            .iter()
-            .map(|p| (format!("wg{p}"), (1_000, 0)))
-            .collect();
+        let start = LinkCounters {
+            rx_bytes: 1_000,
+            ..Default::default()
+        };
+        let mut counters: LinkBytesMap = peers.iter().map(|p| (format!("wg{p}"), start)).collect();
         for i in 1..=probes {
             for &p in peers {
                 if !lost(p, i) {
@@ -5743,7 +5745,7 @@ mod tests {
             }
             for &p in peers {
                 if data(p, i) {
-                    counters.get_mut(&format!("wg{p}")).unwrap().0 += 10_000;
+                    counters.get_mut(&format!("wg{p}")).unwrap().rx_bytes += 10_000;
                 }
             }
             liveness.judge(
