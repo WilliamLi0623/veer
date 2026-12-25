@@ -3542,7 +3542,8 @@ pub(crate) fn run_agent(
                                 &effective_down,
                                 cand,
                                 degraded,
-                                nf_frozen || resp.local_uplink_congested,
+                                nf_frozen,
+                                resp.local_uplink_congested,
                                 jitter_bit,
                             );
                         }
@@ -3690,6 +3691,10 @@ pub(crate) fn run_agent(
                                 now_resp_ns.max(0) as u64, pri_timeout_ns, sbfd_bk_timeout_ns(&cfg),
                                 restart_hold_end_ns,
                             );
+                        p.sm.set_loss_escape(crate::compute::loss_escape_due(
+                            &last_graph, p.sm.active.as_ref(), cur_valid, safe_cand.as_ref(),
+                            p.rule.max_loss_ratio,
+                        ));
                         let proposal = propose_steered(
                             &mut p.sm, held, leave, mono_s, p.rule.objective, safe_cand, cur_valid,
                             cur_cost, cur_bw,
@@ -5318,7 +5323,8 @@ pub(crate) fn run_agent(
                                     effective_down_now,
                                     cand,
                                     degraded,
-                                    nf_frozen || local_uplink_congested_now,
+                                    nf_frozen,
+                                    local_uplink_congested_now,
                                     jitter_bit,
                                 );
                             }
@@ -5613,7 +5619,12 @@ pub(crate) fn run_agent(
                                     cap_pen,
                                     pair.backup_from_base,
                                 );
-                                let deg = stable_bk.is_none();
+                                let deg = stable_bk.is_none()
+                                    || !crate::compute::path_within_loss(
+                                        sg,
+                                        &pair.primary,
+                                        p.rule.max_loss_ratio,
+                                    );
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
                                     p.sm.active.clone(),
                                     Some(pair.primary.clone()),
@@ -5720,6 +5731,10 @@ pub(crate) fn run_agent(
                                 now_ns.max(0) as u64, pri_timeout_ns, sbfd_bk_timeout_ns(&cfg),
                                 restart_hold_end_ns,
                             );
+                        p.sm.set_loss_escape(crate::compute::loss_escape_due(
+                            &last_graph, p.sm.active.as_ref(), cur_valid, cand.as_ref(),
+                            p.rule.max_loss_ratio,
+                        ));
                         let proposal = propose_steered(
                             &mut p.sm, held, leave, mono_s, p.rule.objective, cand, cur_valid,
                             cur_cost, cur_bw,

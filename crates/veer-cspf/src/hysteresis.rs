@@ -80,6 +80,8 @@ pub struct AntiFlapState {
     last_severe_override_s: Option<u64>,
     pending_severe_override: bool,
     pending_confirm_set_install: bool,
+    /// Set by [`Self::set_loss_escape`] for the next proposal only.
+    loss_escape: bool,
     last_decay_s: u64,
     pub current_hold_s: u64,
     pub switch_count: u64,
@@ -136,6 +138,7 @@ impl AntiFlapState {
             last_severe_override_s: None,
             pending_severe_override: false,
             pending_confirm_set_install: false,
+            loss_escape: false,
             last_decay_s: 0,
             current_hold_s: hold,
             switch_count: 0,
@@ -150,6 +153,14 @@ impl AntiFlapState {
         self.persistence_count = 0;
         self.last_confirm_gen = None;
         self.pending_confirm_set_install = false;
+    }
+
+    /// Says, for the next proposal only, that the active path is far over its loss bound and the
+    /// candidate is within it. Such a move needs the confirm ticks but not the hold-down or a
+    /// latency margin. It happens at most once per `max_hold_s` and never back to the path just
+    /// left, so two lossy paths cannot take turns.
+    pub fn set_loss_escape(&mut self, due: bool) {
+        self.loss_escape = due;
     }
 
     #[inline]
@@ -237,6 +248,7 @@ impl AntiFlapState {
         confirm_gen: Option<u64>,
         extra_confirm_jitter: u32,
     ) -> Proposal {
+        let loss_escape = std::mem::take(&mut self.loss_escape);
         self.tick_decay(now_s);
         self.pending_severe_override = false;
         self.pending_confirm_set_install = false;
@@ -290,16 +302,20 @@ impl AntiFlapState {
             return Proposal::NoChange;
         }
 
+        // Both overrides share one allowance per `max_hold_s` and never go straight back.
+        let may_override = self.prev_active_hops.as_ref() != Some(&cand.hops)
+            && self
+                .last_severe_override_s
+                .is_none_or(|t| now_s.saturating_sub(t) >= self.cfg.max_hold_s);
+        let escape_allowed = loss_escape && may_override;
+
         // Hold-down window check (with optional T2-5 severe excursion override, default off).
         let in_hold = now_s.saturating_sub(self.last_switch_s) < self.current_hold_s;
-        if in_hold {
+        if in_hold && !escape_allowed {
             let sev_thr = 50.0_f64.max(0.5 * cur.path_rtt_ms.max(0.0));
             let severe = self.cfg.severe_hold_override
-                && current_path_excursion_ms.is_some_and(|e| e >= sev_thr)
-                && self.prev_active_hops.as_ref() != Some(&cand.hops)
-                && self
-                    .last_severe_override_s
-                    .is_none_or(|t| now_s.saturating_sub(t) >= self.cfg.max_hold_s);
+                && may_override
+                && current_path_excursion_ms.is_some_and(|e| e >= sev_thr);
             if !severe {
                 self.clear_confirm_set();
                 return Proposal::NoChange;
@@ -384,6 +400,16 @@ impl AntiFlapState {
             }
         }
 
+        // The escape acts only where ordinary hysteresis would not, so a move that is already due
+        // keeps its margin-scaled ticks and the override allowance. Latency and capacity do not
+        // decide an escape, and its ticks are not margin-scaled.
+        let escape = escape_allowed && (in_hold || !better);
+        if escape {
+            self.pending_severe_override = true;
+            better = true;
+            req_confirms = self.cfg.confirm_ticks;
+        }
+
         if !better {
             self.clear_confirm_set();
             self.pending_severe_override = false;
@@ -431,7 +457,9 @@ impl AntiFlapState {
             self.pending_confirm_set_install = cand_seen_count < req_confirms;
             Proposal::Install {
                 path: cand,
-                reason: if self.pending_severe_override {
+                reason: if escape {
+                    "loss_constraint_escape".to_string()
+                } else if self.pending_severe_override {
                     "severe_excursion_override".to_string()
                 } else {
                     "hysteresis_confirmed".to_string()
@@ -518,6 +546,116 @@ mod tests {
         assert_eq!(sm.switch_count, 0);
         sm.commit_install(0, mk_path(&[1, 2, 4], 83.0, 169.0, 300.0), false);
         assert_eq!(sm.switch_count, 1);
+    }
+
+    /// One `propose` of `cand` with the loss escape requested, one second per generation.
+    fn escape(sm: &mut AntiFlapState, now_s: u64, cand: &[u16], frozen: bool) -> Proposal {
+        sm.set_loss_escape(true);
+        sm.propose_with_options(
+            now_s,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(cand, 90.0, 180.0, 300.0)),
+            true,
+            Some(50.0),
+            None,
+            frozen,
+            None,
+            Some(now_s),
+            0,
+        )
+    }
+
+    #[test]
+    fn loss_escape_leaves_inside_hold_down_after_the_confirm_ticks() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig::default());
+        sm.commit_install(100, mk_path(&[1, 4], 50.0, 100.0, 300.0), false);
+        assert_eq!(escape(&mut sm, 101, &[1, 3, 4], false), Proposal::NoChange);
+        assert_eq!(escape(&mut sm, 102, &[1, 3, 4], false), Proposal::NoChange);
+        let p = escape(&mut sm, 103, &[1, 3, 4], false);
+        assert!(matches!(
+            p,
+            Proposal::Install { ref reason, is_failover: false, .. }
+                if reason == "loss_constraint_escape"
+        ));
+        sm.commit_install(103, mk_path(&[1, 3, 4], 90.0, 180.0, 300.0), false);
+
+        // Once per `max_hold_s`, so a third path gets no second escape.
+        for t in 104..110 {
+            assert_eq!(escape(&mut sm, t, &[1, 2, 4], false), Proposal::NoChange);
+        }
+        let t0 = 103 + 600;
+        assert_eq!(escape(&mut sm, t0, &[1, 2, 4], false), Proposal::NoChange);
+        assert_eq!(
+            escape(&mut sm, t0 + 1, &[1, 2, 4], false),
+            Proposal::NoChange
+        );
+        assert!(matches!(
+            escape(&mut sm, t0 + 2, &[1, 2, 4], false),
+            Proposal::Install { .. }
+        ));
+    }
+
+    #[test]
+    fn loss_escape_stays_unused_when_ordinary_hysteresis_already_moves() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig::default());
+        sm.seed_existing(100, mk_path(&[1, 4], 320.0, 20.0, 100.0));
+        // The hold-down is over and the margin is large, so one tick is enough.
+        sm.set_loss_escape(true);
+        let p = sm.propose(
+            200,
+            ObjectiveKind::MinLatency,
+            Some(mk_path(&[1, 3, 4], 90.0, 180.0, 300.0)),
+            true,
+            Some(320.0),
+            None,
+            false,
+        );
+        let Proposal::Install { path, reason, .. } = p else {
+            panic!("expected an install, got {p:?}");
+        };
+        assert_eq!(reason, "hysteresis_confirmed");
+        sm.commit_install(200, path, false);
+        assert_eq!(sm.last_severe_override_s, None);
+    }
+
+    #[test]
+    fn loss_escape_never_returns_to_the_previous_path_and_yields_to_the_freeze() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig::default());
+        sm.commit_install(100, mk_path(&[1, 4], 50.0, 100.0, 300.0), false);
+        sm.commit_install(101, mk_path(&[1, 3, 4], 50.0, 100.0, 300.0), false);
+        for t in 102..110 {
+            assert_eq!(escape(&mut sm, t, &[1, 4], false), Proposal::NoChange);
+        }
+        for t in 110..118 {
+            assert!(matches!(
+                escape(&mut sm, t, &[1, 2, 4], true),
+                Proposal::Frozen(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn loss_escape_request_lasts_one_proposal() {
+        let mut sm = AntiFlapState::new(AntiFlapConfig {
+            confirm_ticks: 1,
+            ..Default::default()
+        });
+        sm.commit_install(100, mk_path(&[1, 4], 50.0, 100.0, 300.0), false);
+        sm.set_loss_escape(true);
+        let cand = Some(mk_path(&[1, 3, 4], 90.0, 180.0, 300.0));
+        let mut run = |t| {
+            sm.propose(
+                t,
+                ObjectiveKind::MinLatency,
+                cand.clone(),
+                true,
+                Some(50.0),
+                None,
+                false,
+            )
+        };
+        assert!(matches!(run(101), Proposal::Install { .. }));
+        assert_eq!(run(102), Proposal::NoChange);
     }
 
     #[test]

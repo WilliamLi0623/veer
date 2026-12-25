@@ -1556,7 +1556,7 @@ fn solve_objective(
             graph, dg, cc, p.src, p.dst, p.max_hops, p.max_loss, p.req_mtu, p.cap_pen,
         )
         .map(|pair| Solved {
-            degraded: pair.backup.is_none(),
+            degraded: pair.backup.is_none() || !path_within_loss(graph, &pair.primary, p.max_loss),
             primary: pair.primary,
             backup: pair.backup,
             node_disjoint: pair.node_disjoint,
@@ -1566,13 +1566,39 @@ fn solve_objective(
     }
 }
 
-fn path_within_loss(graph: &TopologyGraph, path: &AbstractPath, max_loss: f64) -> bool {
+pub(crate) fn path_within_loss(graph: &TopologyGraph, path: &AbstractPath, max_loss: f64) -> bool {
     path.hops.windows(2).all(|w| {
         graph
             .edges
             .get(&EdgeKey::new(w[0], w[1]))
             .is_some_and(|e| e.loss_ratio <= max_loss)
     })
+}
+
+/// Whether the active path is so far over `max_loss` that the policy should move to `cand`
+/// without waiting for the hold-down. The margin (twice the bound, and at least two points over
+/// it) keeps a noisy loss estimate near the bound from moving traffic, and `cand` must be within
+/// the bound so that two lossy paths are never swapped. `graph` is the one the path is validated on.
+pub(crate) fn loss_escape_due(
+    graph: &TopologyGraph,
+    active: Option<&AbstractPath>,
+    cur_valid: bool,
+    cand: Option<&AbstractPath>,
+    max_loss: f64,
+) -> bool {
+    let (Some(active), Some(cand)) = (active, cand) else {
+        return false;
+    };
+    if !cur_valid || max_loss >= 1.0 {
+        return false;
+    }
+    let limit = (2.0 * max_loss).max(max_loss + 0.02);
+    active.hops.windows(2).any(|w| {
+        graph
+            .edges
+            .get(&EdgeKey::new(w[0], w[1]))
+            .is_some_and(|e| e.loss_ratio > limit)
+    }) && path_within_loss(graph, cand, max_loss)
 }
 
 /// Rank of a Color 30 backup leg alone, in the solver's ladder order:
@@ -1754,7 +1780,7 @@ pub(crate) fn solve_policy<'a>(
                     if (got.0, got.1) > (have.0, have.1) {
                         s.backup = Some(bk);
                         s.node_disjoint = nd;
-                        s.degraded = false;
+                        s.degraded = !path_within_loss(rg, &s.primary, p.max_loss);
                         s.backup_from_base = true;
                     }
                 }
@@ -1876,7 +1902,8 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         cap_pen,
                         pair.backup_from_base,
                     );
-                    let deg = stable_bk.is_none();
+                    let deg =
+                        stable_bk.is_none() || !path_within_loss(sg, &pair.primary, *max_loss);
                     let active_path = active_hops.as_deref().and_then(|h| graph.summarize_path(h));
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
                         active_path,
@@ -4435,7 +4462,8 @@ mod tests {
         );
     }
 
-    /// The primary stays lossy either way; only the backup leg can improve.
+    /// The primary stays lossy either way; only the backup leg can improve, and the policy still
+    /// reports degraded.
     #[test]
     fn color30_reopt_upgrades_backup_of_lossy_primary() {
         let mut obs = w31_obs(&[
@@ -4449,7 +4477,7 @@ mod tests {
         let resp = w31_c30(obs, None);
         assert_eq!(
             w31_slots(&resp),
-            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], false)
+            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], true)
         );
     }
 
@@ -5471,6 +5499,52 @@ mod tests {
         let mem = pm_memory(&[DIRECT], VIA3, true, false);
         let out = s.run(Some(&mem), computed);
         assert_eq!(out.cand.map(|c| c.hops), Some(hops(VIA3)), "via-3 answers");
+    }
+
+    #[test]
+    fn loss_escape_needs_a_path_far_over_the_bound_and_a_compliant_candidate() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let graph = |direct_loss: f64, via_loss: f64| {
+            let mut g = TopologyGraph::new();
+            for (a, b, loss) in [(1, 2, direct_loss), (1, 3, via_loss), (3, 2, 0.0)] {
+                g.insert_edge(
+                    n(a),
+                    n(b),
+                    veer_cspf::GraphEdge {
+                        delay_ms: 10.0,
+                        jitter_ms: 0.1,
+                        loss_ratio: loss,
+                        rtt_ms: 20.0,
+                        capacity_mbps: 100.0,
+                        residual_mbps: 100.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                    },
+                );
+            }
+            g
+        };
+        let active = mk_path(&[1, 2]);
+        let cand = mk_path(&[1, 3, 2]);
+        let due = |g: &TopologyGraph, valid, max_loss| {
+            loss_escape_due(g, Some(&active), valid, Some(&cand), max_loss)
+        };
+        assert!(due(&graph(0.30, 0.0), true, 0.02));
+        // The margin is the larger of twice the bound and two points over it.
+        assert!(!due(&graph(0.04, 0.0), true, 0.02));
+        assert!(due(&graph(0.041, 0.0), true, 0.02));
+        assert!(!due(&graph(0.19, 0.0), true, 0.10));
+        assert!(due(&graph(0.21, 0.0), true, 0.10));
+        assert!(
+            !due(&graph(0.30, 0.03), true, 0.02),
+            "candidate over the bound"
+        );
+        assert!(
+            !due(&graph(0.30, 0.0), false, 0.02),
+            "a dead path fails over"
+        );
+        assert!(!due(&graph(0.30, 0.0), true, 1.0), "no bound to enforce");
     }
 
     #[test]

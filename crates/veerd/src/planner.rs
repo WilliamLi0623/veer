@@ -546,6 +546,7 @@ impl ShadowPlanner {
             cand,
             degraded,
             nf_frozen,
+            false,
             0,
         );
     }
@@ -565,6 +566,8 @@ impl ShadowPlanner {
         cand: Option<AbstractPath>,
         degraded: bool,
         nf_frozen: bool,
+        // Holds re-optimisation only; a failover off a dead path still installs.
+        uplink_congested: bool,
         extra_confirm_jitter: u32,
     ) {
         let Some(sp) = self.policies.get_mut(pidx) else {
@@ -614,6 +617,13 @@ impl ShadowPlanner {
             graph.negative_cycle,
             sp.sm.active.as_ref().map(|a| a.hops.as_slice()),
         );
+        sp.sm.set_loss_escape(crate::compute::loss_escape_due(
+            graph,
+            sp.sm.active.as_ref(),
+            cur_valid,
+            safe_cand.as_ref(),
+            sp.rule.max_loss_ratio,
+        ));
         match sp.sm.propose_with_options(
             mono_s,
             sp.rule.objective,
@@ -621,7 +631,7 @@ impl ShadowPlanner {
             cur_valid,
             cur_cost,
             cur_bw,
-            neg_frozen || nf_frozen,
+            neg_frozen || nf_frozen || uplink_congested,
             cur_exc_ms,
             Some(stats_tick_gen),
             extra_confirm_jitter,
@@ -1409,6 +1419,50 @@ mod tests {
             snap.extra_v4_routes,
             vec!["table=1099 10.99.9.0/24".to_string()]
         );
+    }
+
+    #[test]
+    fn shadow_planner_fails_over_under_uplink_congestion() {
+        let cfg = mk_cfg();
+        let bctx = BackendContext {
+            route_proto: 199,
+            sr_dev: "sr0".to_string(),
+            usid_prefix: "fd7e:7e00".to_string(),
+            full_prefix: "fd7e:7e0f".to_string(),
+            service_func: 0xd010,
+            mpls_neighbors: BTreeMap::new(),
+            mpls_adj_labels: BTreeMap::new(),
+            mpls_node_labels: BTreeMap::new(),
+            max_usid_containers: 1,
+        };
+        let mut planner = ShadowPlanner::new(&cfg);
+        let mut g = mk_graph(20.0);
+        let step = |planner: &mut ShadowPlanner, g: &TopologyGraph, t: u64, cand| {
+            planner.step_policy_scoped(
+                0,
+                &cfg,
+                &bctx,
+                t,
+                t + 1,
+                g,
+                g,
+                None,
+                &BTreeSet::new(),
+                Some(cand),
+                false,
+                false,
+                true,
+                0,
+            );
+        };
+        step(&mut planner, &g, 0, mk_path(&[2, 1], 20.0));
+        g.edges.remove(&veer_common::EdgeKey::new(
+            NodeId::new(2).unwrap(),
+            NodeId::new(1).unwrap(),
+        ));
+        step(&mut planner, &g, 1, mk_path(&[2, 3, 1], 30.0));
+        assert_eq!(planner.active_hops(0), Some(mk_path(&[2, 3, 1], 30.0).hops));
+        assert_eq!(planner.policies[0].last_reason, "failover");
     }
 
     #[test]

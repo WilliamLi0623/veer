@@ -1925,7 +1925,24 @@ pub fn solve_color30_cached_mtu_pen(
         });
     }
     if max_loss_ratio < 1.0 {
-        if let Some((p1, p2)) = try_disjoint(1.0, true) {
+        // No pair has both legs within the bound, and the search orders legs by cost alone: when
+        // only the second one complies, it carries the traffic.
+        let within = |p: &AbstractPath| {
+            p.hops.windows(2).all(|w| {
+                graph
+                    .edges
+                    .get(&EdgeKey::new(w[0], w[1]))
+                    .is_some_and(|e| e.loss_ratio <= max_loss_ratio)
+            })
+        };
+        let compliant_first = |p1: AbstractPath, p2: AbstractPath| {
+            if !within(&p1) && within(&p2) {
+                (p2, p1)
+            } else {
+                (p1, p2)
+            }
+        };
+        if let Some((p1, p2)) = try_disjoint(1.0, true).map(|(a, b)| compliant_first(a, b)) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -1933,7 +1950,7 @@ pub fn solve_color30_cached_mtu_pen(
                 edge_disjoint: true,
             });
         }
-        if let Some((p1, p2)) = try_disjoint(1.0, false) {
+        if let Some((p1, p2)) = try_disjoint(1.0, false).map(|(a, b)| compliant_first(a, b)) {
             return Some(DisjointPaths {
                 primary: p1,
                 backup: Some(p2),
@@ -2474,6 +2491,28 @@ mod tests {
         let pair = solve_color30_disjoint_pair(&g, n(1), n(2), 5, 0.02).unwrap();
         assert_eq!(pair.primary.hops, vec![n(1), n(3), n(4), n(2)]);
         assert!(pair.backup.is_none());
+    }
+
+    #[test]
+    fn color30_relaxed_pair_leads_with_the_leg_within_the_loss_bound() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        // 1 -> 3 -> 2 is the cheaper leg (35 ms with its loss) but over the bound, 1 -> 2 is
+        // slower and clean.
+        let mut g = TopologyGraph::new();
+        g.insert_edge(n(1), n(3), mk(2.5, 100.0, 0.03));
+        g.insert_edge(n(3), n(2), mk(2.5, 100.0, 0.0));
+        g.insert_edge(n(1), n(2), mk(50.0, 100.0, 0.0));
+        let lossy = vec![n(1), n(3), n(2)];
+        let clean = vec![n(1), n(2)];
+        let pair = solve_color30_disjoint_pair(&g, n(1), n(2), 5, 0.02).unwrap();
+        assert_eq!(pair.primary.hops, clean);
+        assert_eq!(pair.backup.map(|b| b.hops), Some(lossy.clone()));
+
+        // With neither leg within the bound the cost order stands.
+        g.insert_edge(n(1), n(2), mk(50.0, 100.0, 0.03));
+        let pair = solve_color30_disjoint_pair(&g, n(1), n(2), 5, 0.02).unwrap();
+        assert_eq!(pair.primary.hops, lossy);
+        assert_eq!(pair.backup.map(|b| b.hops), Some(clean));
     }
 
     #[test]
