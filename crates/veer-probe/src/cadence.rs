@@ -121,26 +121,29 @@ struct PeerCarry {
 }
 
 impl PeerCarry {
-    /// The traffic since the window started, summed over the interfaces. `None` if the window no
-    /// longer holds: an interface appeared or vanished, or one of its counters went backwards (it
-    /// was recreated). Each interface is compared only with itself, so the counters of one never
-    /// offset those of another.
+    /// The traffic since the window started, summed over the interfaces that can be compared. One
+    /// that appeared, vanished or has any counter gone backwards (it was recreated) is left out
+    /// whole, so bytes are never counted without their packets; `None` if that leaves none. Each
+    /// interface is compared only with itself, so the counters of one never offset those of
+    /// another.
     fn window_traffic(&self, sample: &LinkBytesMap) -> Option<LinkCounters> {
-        let add = |sum: u64, now: u64, was: u64| Some(sum.saturating_add(now.checked_sub(was)?));
-        let mut sum = LinkCounters::default();
-        for iface in &self.ifaces {
-            match (iface.start, sample.get(&iface.name)) {
-                (Some(was), Some(now)) => {
-                    sum.rx_bytes = add(sum.rx_bytes, now.rx_bytes, was.rx_bytes)?;
-                    sum.tx_bytes = add(sum.tx_bytes, now.tx_bytes, was.tx_bytes)?;
-                    sum.rx_packets = add(sum.rx_packets, now.rx_packets, was.rx_packets)?;
-                    sum.tx_packets = add(sum.tx_packets, now.tx_packets, was.tx_packets)?;
-                }
-                (None, None) => {}
-                _ => return None,
-            }
-        }
-        Some(sum)
+        self.ifaces
+            .iter()
+            .filter_map(|iface| {
+                let (was, now) = (iface.start?, sample.get(&iface.name)?);
+                Some(LinkCounters {
+                    rx_bytes: now.rx_bytes.checked_sub(was.rx_bytes)?,
+                    tx_bytes: now.tx_bytes.checked_sub(was.tx_bytes)?,
+                    rx_packets: now.rx_packets.checked_sub(was.rx_packets)?,
+                    tx_packets: now.tx_packets.checked_sub(was.tx_packets)?,
+                })
+            })
+            .reduce(|sum, one| LinkCounters {
+                rx_bytes: sum.rx_bytes.saturating_add(one.rx_bytes),
+                tx_bytes: sum.tx_bytes.saturating_add(one.tx_bytes),
+                rx_packets: sum.rx_packets.saturating_add(one.rx_packets),
+                tx_packets: sum.tx_packets.saturating_add(one.tx_packets),
+            })
     }
 
     /// Starts the next window at `sample`.
@@ -183,9 +186,10 @@ impl CarryMap {
     /// again changes nothing.
     pub fn observe(&mut self, sample: &LinkBytesMap, ts_ns: i64) {
         for peer in self.peers.values_mut() {
-            // No window to judge when none was running, when an interface changed, or when it
-            // has run too long to say what the link carries now. Nothing is known across such a
-            // break, so a bulk window before it no longer counts toward the two that confirm.
+            // No window to judge when none was running, when no interface can be compared, or
+            // when it has run too long to say what the link carries now. Nothing is known across
+            // such a break, so a bulk window before it no longer counts toward the two that
+            // confirm.
             let window = peer
                 .start_ns
                 .zip(peer.window_traffic(sample))
@@ -534,30 +538,28 @@ mod tests {
         // A backup transport is removed and data carries on over the other one.
         let mut feed = Feed::new(&["wg0", "wg1"]);
         feed.counters.remove("wg1");
-        for windows_after_restart in 0..3 {
+        for s in 0..3 {
             feed.second(BULK, NONE);
-            assert_eq!(feed.busy(), windows_after_restart == 2);
+            assert_eq!(feed.busy(), s >= 1, "at {s} s");
         }
 
         // An interface that returns brings its old counts, which are not one window's traffic.
         let mut feed = Feed::new(&["wg0", "wg1"]);
-        for _ in 0..3 {
-            feed.counters.remove("wg1");
-            feed.sample_after(SEC);
-            let old = LinkCounters {
-                rx_bytes: 1 << 30,
-                ..LinkCounters::default()
-            };
-            feed.counters.insert("wg1".into(), old);
-            feed.sample_after(SEC);
-            assert!(!feed.busy());
-            // Had the old totals counted as a window, this one would confirm it.
-            feed.second(BULK, NONE);
-            assert!(
-                !feed.busy(),
-                "the returning interface's totals were counted"
-            );
-        }
+        feed.counters.remove("wg1");
+        feed.sample_after(SEC);
+        let old = LinkCounters {
+            rx_bytes: 1 << 30,
+            ..LinkCounters::default()
+        };
+        feed.counters.insert("wg1".into(), old);
+        feed.sample_after(SEC);
+        assert!(!feed.busy());
+        // Had the old totals counted as a window, this one would confirm it.
+        feed.second(BULK, NONE);
+        assert!(
+            !feed.busy(),
+            "the returning interface's totals were counted"
+        );
     }
 
     #[test]
@@ -582,9 +584,69 @@ mod tests {
         feed.add("wg1", (1_000_000, 1420), NONE);
         feed.sample_after(6 * SEC);
         feed.recreate("wg1");
-        for windows_after_restart in 0..3 {
+        for s in 0..3 {
             feed.second(BULK, NONE);
-            assert_eq!(feed.busy(), windows_after_restart == 2);
+            assert_eq!(feed.busy(), s >= 1, "at {s} s");
+        }
+    }
+
+    #[test]
+    fn an_interface_in_a_restart_loop_does_not_hide_data_on_another() {
+        type Flap = fn(&mut Feed, u32);
+        let flaps: [(&str, Flap); 2] = [
+            ("gone and back", |feed, s| {
+                if s % 2 == 0 {
+                    feed.counters.remove("wg1");
+                } else {
+                    feed.recreate("wg1");
+                }
+            }),
+            ("recreated", |feed, s| {
+                if s % 2 == 0 {
+                    feed.recreate("wg1");
+                } else {
+                    feed.add("wg1", (3, 148), (3, 148));
+                }
+            }),
+        ];
+        for (what, flap) in flaps {
+            let mut feed = Feed::new(&["wg0", "wg1"]);
+            feed.add("wg1", (3, 148), (3, 148));
+            feed.sample_after(SEC);
+            for s in 0..10 {
+                flap(&mut feed, s);
+                feed.second(BULK, NONE);
+                assert_eq!(feed.busy(), s >= 1, "wg1 {what}, at {s} s");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interface_in_a_restart_loop_does_not_turn_small_packets_into_bulk() {
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        for s in 0..60 {
+            if s % 3 == 0 {
+                feed.counters.remove("wg1");
+            } else {
+                if s % 3 == 1 {
+                    feed.recreate("wg1");
+                }
+                feed.add("wg1", (80, 188), (80, 188));
+            }
+            feed.second((80, 188), (80, 188));
+            assert!(!feed.busy(), "at {s} s");
+        }
+
+        // Recreated with fewer packets and more bytes than before, then the reverse. Keeping
+        // only the counters that went forward would count bytes without their packets.
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        for round in 0..3 {
+            for load in [(1_000, 100), (100, 1420)] {
+                feed.recreate("wg1");
+                feed.add("wg1", load, NONE);
+                feed.sample_after(SEC);
+                assert!(!feed.busy(), "round {round}");
+            }
         }
     }
 
