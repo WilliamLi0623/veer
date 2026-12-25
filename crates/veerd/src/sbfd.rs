@@ -1243,7 +1243,7 @@ impl SbfdSessionState {
         if !answered && due.is_some() && !p.open_seen && now_ns >= p.next_try_ns {
             match self.gate {
                 SbfdGate::Open => p.open_seen = true,
-                gate => {
+                SbfdGate::Stale | SbfdGate::Frozen => {
                     p.next_try_ns = now_ns.saturating_add(pri_timeout_ns);
                     // A freeze moves no route either: the window stays open until it ends.
                     self.hold_verdict(now_ns);
