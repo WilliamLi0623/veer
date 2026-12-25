@@ -99,7 +99,7 @@ fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
 # Optional eBPF and observability integrations
-ebpf_pin_dir = "/sys/fs/bpf/te_tc"
+ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -176,7 +176,7 @@ use_residual_bw = false
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD transmit interval (ms). |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD failover timeout (ms). |
 | `fast_probe_reflector_ip` | IPv4 | `null` | Explicit VRF bind address for the S-BFD reflector socket. |
-| `ebpf_pin_dir` | string | `null` | Pinned TCX BPF map directory (for example `/sys/fs/bpf/te_tc`). |
+| `ebpf_pin_dir` | string | `null` | Pinned TCX BPF map directory (for example `/sys/fs/bpf/te_stage3/maps`). |
 | `end_bpf_pin_path` | string | `null` | Pinned `End.BPF` stats map path. |
 | `victorialogs_url` | string | `null` | Optional `http://` VictoriaLogs JSONL ingest endpoint (no CRLF or userinfo). |
 | `event_log_path` | string | `null` | Optional local rotating JSONL event log (rotates at `1 MiB` to `.1`). |

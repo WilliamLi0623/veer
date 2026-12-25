@@ -167,7 +167,7 @@ window.VEER_LOCALES['ko'] = {
   "arch.safety.title": "컨트롤 플레인과 안전성",
   "arch.safety.probes": "<b>인증된 프로브:</b> 포트 <code>52010</code>의 인밴드 UDP 프로브, 노드별 BLAKE3 파생 키, <code>boot_epoch</code> 재전송 방지, LSA에 TTL을 제외한 발신자 MAC.",
   "arch.safety.mtu": "<b>명시적 MTU:</b> <code>seg6</code> <code>RTAX_MTU</code> 보정(<code>route_mtu = min_path_underlay_mtu − real_overhead + kernel_lwtunnel_headroom</code>).",
-  "arch.safety.isolation": "<b>엄격한 격리 및 단계적 모드:</b> <code>NSFS_MAGIC</code> 및 비-root <code>(dev, ino)</code>로 검증된 격리 netns에서 실행되며, <code>proto 199</code>와 <code>nf_hooks_lwtunnel = 0</code>을 강제하고, netlink + WireGuard 쓰기 방화벽이 적용된 불변 <code>--mode observe|simulate|apply</code>를 제공합니다.",
+  "arch.safety.isolation": "<b>엄격한 격리 및 단계적 모드:</b> <code>NSFS_MAGIC</code> 및 비-root <code>(dev, ino)</code>로 검증된 격리 netns에서 실행되며, <code>proto 199</code>와 <code>nf_hooks_lwtunnel = 0</code>을 강제하고, netlink + WireGuard 쓰기 방화벽이 적용된 불변 <code>--mode observe|simulate|apply</code>를 제공합니다. Observe와 Simulate에서는 eBPF SID map도 쓰지 않습니다.",
   "arch.safety.2pc": "<b>2단계 커밋, 멀티 트랜스포트 및 사전 진단:</b> <code>veerctl init</code>(<code>0600</code>, <code>observe</code> 모드, <code>wg-&lt;peer&gt;-&lt;tx&gt;</code> 자동 그룹화), <code>veerctl doctor</code>(18개 검사), <code>veerctl plan</code>으로 안전하게 시작하세요. IPv4/IPv6 듀얼스택 및 Multi-WAN은 기준 분리 Gauge와 <code>RTM_NEWNEXTHOP</code> 원자 교체로 방향별 전환하며, 모든 활성 변경은 <code>propose → install → readback verify → commit</code>, <span class=\"num\">10&nbsp;s</span> 자가 복구, 기동 시 고아 정리, 범위 지정 <code>--rollback</code>을 수행합니다.",
   "arch.ebpf.title": "eBPF 분류",
   "arch.ebpf.tcx": "<b>TCX 인그레스 분류기:</b> 패킷은 <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> 순서로 매칭됩니다.",

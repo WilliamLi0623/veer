@@ -1235,7 +1235,16 @@ mod imp {
             std::mem::size_of::<LpmV6Key>(),
             std::mem::size_of::<u32>(),
         )?;
-        let has_sid_prefixes = map_get_next_key::<LpmV6Key>(sid_fd.0, None)?.is_some();
+        let _ = sid_fd;
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            true,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        let config_idx = 3u32;
+        let existing_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
 
         let mut known_empty_mask = 0u32;
         if !has_exact {
@@ -1247,12 +1256,9 @@ mod imp {
         if !has_lpm {
             known_empty_mask |= 0x4;
         }
-        let committed_state = known_empty_mask
-            | if has_sid_prefixes {
-                SID_PREFIXES_READY_BIT
-            } else {
-                0
-            };
+        // Only sync_sid_prefixes may set or clear the ready bit. A rule-only update must not
+        // convert a partially populated SID map into a ready filter.
+        let committed_state = known_empty_mask | (existing_state & SID_PREFIXES_READY_BIT);
         set_config_u32(pin_dir, 3, committed_state)?;
         Ok(committed_state)
     }
@@ -1778,6 +1784,8 @@ mod imp {
         oif_slot_ino: u64,
         oif_slots_assigned: usize,
         oif_map_reloaded: bool,
+        sid_ino: u64,
+        sid_map_reloaded: bool,
         end_fd: Option<BpfFd>,
         end_ino: u64,
         last_stat_check: std::time::Instant,
@@ -1802,6 +1810,8 @@ mod imp {
                 oif_slot_ino: 0,
                 oif_slots_assigned: 0,
                 oif_map_reloaded: false,
+                sid_ino: 0,
+                sid_map_reloaded: false,
                 end_fd: None,
                 end_ino: 0,
                 last_stat_check: std::time::Instant::now()
@@ -1819,6 +1829,12 @@ mod imp {
             std::mem::take(&mut self.oif_map_reloaded)
         }
 
+        /// Returns `true` once after the pinned tenant SID filter map changes, so the daemon can
+        /// reapply the configured prefix set after an eBPF object reload.
+        pub fn take_sid_map_reloaded(&mut self) -> bool {
+            std::mem::take(&mut self.sid_map_reloaded)
+        }
+
         fn maybe_refresh(&mut self) {
             if self.last_stat_check.elapsed() < std::time::Duration::from_secs(30)
                 && self.color_fd.is_some()
@@ -1827,6 +1843,14 @@ mod imp {
                 return;
             }
             self.last_stat_check = std::time::Instant::now();
+            let sid_path = map_path(&self.pin_dir, "blocked_sid_prefixes");
+            let sid_ino = path_ino(&sid_path);
+            if sid_ino != self.sid_ino {
+                self.sid_ino = sid_ino;
+                if sid_ino != 0 {
+                    self.sid_map_reloaded = true;
+                }
+            }
             let cp = map_path(&self.pin_dir, "color_stats");
             let cino = path_ino(&cp);
             if self.color_fd.is_none() || cino != self.color_ino {
@@ -2406,6 +2430,9 @@ mod imp {
             0
         }
         pub fn take_oif_map_reloaded(&mut self) -> bool {
+            false
+        }
+        pub fn take_sid_map_reloaded(&mut self) -> bool {
             false
         }
         pub fn read_all(

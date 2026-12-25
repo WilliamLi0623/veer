@@ -249,16 +249,12 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                 .unwrap_or("52030")
                 .parse()
                 .map_err(|_| "bad sbfd-port")?;
-            let usid_prefix =
-                parse_sid_prefix(take_opt(rest, "--usid-prefix")?.unwrap_or("fd7e:7e00"))?;
-            let full_prefix =
-                parse_sid_prefix(take_opt(rest, "--full-prefix")?.unwrap_or("fd7e:7e0f"))?;
-            let flex_prefixes = take_opt(rest, "--flex-prefixes")?
-                .unwrap_or("fd7e:7e80")
-                .split(',')
-                .filter(|s| !s.trim().is_empty())
-                .map(parse_sid_prefix)
-                .collect::<Result<Vec<_>, _>>()?;
+            let sid_prefixes_requested = rest.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--usid-prefix" | "--full-prefix" | "--flex-prefixes"
+                )
+            });
             for c in [def_c, ef_c, af11_c] {
                 validate_allowed_color(c, false)?;
             }
@@ -267,10 +263,27 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
             set_sbfd_port(&pin_dir, sport)?;
             set_dscp_color(&pin_dir, 46, ef_c)?;
             set_dscp_color(&pin_dir, 10, af11_c)?;
-            let mut sid_prefixes = vec![usid_prefix, full_prefix];
-            sid_prefixes.extend(flex_prefixes);
-            let sid_count = sync_sid_prefixes(&pin_dir, &sid_prefixes)?;
-            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport} sbfd_port={sport} sid_prefixes={sid_count})");
+            let sid_status = if sid_prefixes_requested {
+                let usid_prefix =
+                    parse_sid_prefix(take_opt(rest, "--usid-prefix")?.unwrap_or("fd7e:7e00"))?;
+                let full_prefix =
+                    parse_sid_prefix(take_opt(rest, "--full-prefix")?.unwrap_or("fd7e:7e0f"))?;
+                let flex_prefixes = take_opt(rest, "--flex-prefixes")?
+                    .unwrap_or("fd7e:7e80")
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(parse_sid_prefix)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut sid_prefixes = vec![usid_prefix, full_prefix];
+                sid_prefixes.extend(flex_prefixes);
+                format!(
+                    "sid_prefixes={}",
+                    sync_sid_prefixes(&pin_dir, &sid_prefixes)?
+                )
+            } else {
+                "sid_prefixes=unchanged".to_string()
+            };
+            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport} sbfd_port={sport} {sid_status})");
         }
         "dscp-set" => {
             check_unknown_flags(rest, &["--dscp", "--color"], &["--allow-custom-color"])?;

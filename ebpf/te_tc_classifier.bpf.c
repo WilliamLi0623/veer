@@ -363,16 +363,16 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
         struct ipv6hdr *ip6 = data + sizeof(*eth);
         if ((void *)(ip6 + 1) > data_end)
             return TC_ACT_OK;
-        /* Tenant SRv6 injection protection: NDP must remain available for neighbor discovery.
-         * Other IPv6 packets carrying a Routing Header (SRH, nexthdr 43) or targeting a
-         * configured internal SID block are dropped. */
-        if (ip6->nexthdr == IPPROTO_ICMPV6 &&
-            is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
-            return TC_ACT_OK;
-        }
+        /* Tenant SRv6 injection protection: check the SID destination before the narrow NDP
+         * exemption. NDP is accepted only with the kernel-required hop limit 255 and never when
+         * the destination itself is an internal SID block. */
         if (ip6->nexthdr == IPPROTO_ROUTING || is_tenant_sid_block(ip6)) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
+        }
+        if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 &&
+            is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
+            return TC_ACT_OK;
         }
         __u32 tc_byte = ((__u32)ip6->priority << 4) | ((__u32)ip6->flow_lbl[0] >> 4);
         __u32 dscp = (tc_byte >> 2) & 0x3f;
