@@ -1290,8 +1290,8 @@ impl PeerTransportSelector {
 
 /// Builds `TransportCandidateInput`s for outbound peer `adj` using receiver `EdgeTransportDb`
 /// feedback combined with local interface/silent/MTU state.
-/// Probes another transport must have delivered before one never heard counts as down.
-const UNHEARD_AFTER_PROBES: u64 = 20;
+/// How long another transport must have delivered probes before one never heard counts as down.
+const UNHEARD_AFTER_MS: u64 = 2_000;
 
 pub(crate) fn build_outbound_candidates(
     my_id: NodeId,
@@ -1302,21 +1302,22 @@ pub(crate) fn build_outbound_candidates(
     down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
 ) -> Vec<TransportCandidateInput> {
     let feedback = edge_tx_db.feedback_for_outgoing(my_id, adj.peer_id);
-    let mut out = Vec::new();
-    for tx in adj.resolved_transports() {
+    let transports = adj.resolved_transports();
+    let well_heard = transports.iter().any(|o| {
+        incoming.get(&(adj.peer_id, o.id)).is_some_and(|s| {
+            let probes = UNHEARD_AFTER_MS.div_ceil(s.effective_probe_interval_ms().max(1));
+            !s.link_down && s.rx_count >= probes.max(3)
+        })
+    });
+    let mut out = Vec::with_capacity(transports.len());
+    for tx in transports {
         let key = (adj.peer_id, tx.id);
         let local_iface_down = down_tx_ifaces.contains(&key);
-        let heard = |k: &(NodeId, TransportId)| incoming.get(k).map_or(0, |s| s.rx_count);
-        // Never heard, while another transport of this peer has delivered 2 s worth of probes or
-        // more: dead since before this process started (a transport kept across a restart).
-        let never_heard = heard(&key) == 0
-            && adj.resolved_transports().iter().any(|o| {
-                let k = (adj.peer_id, o.id);
-                o.id != tx.id
-                    && incoming
-                        .get(&k)
-                        .is_some_and(|s| !s.link_down && s.rx_count >= UNHEARD_AFTER_PROBES)
-            });
+        // A secondary never heard, while another transport of this peer has delivered 2 s worth of
+        // probes or more: dead since before this process started (kept across a restart). The
+        // primary is left to the peer's report.
+        let never_heard =
+            !tx.id.is_primary() && well_heard && incoming.get(&key).is_none_or(|s| s.rx_count == 0);
         let local_silent = never_heard || incoming.get(&key).is_some_and(|s| s.link_down);
         let local_mtu_ok = mtu_states.get(&key).is_some_and(|m| m.verified);
         let fb = feedback.and_then(|e| e.transports.iter().find(|m| m.tx_id == tx.id.get()));
@@ -1348,7 +1349,7 @@ pub(crate) fn build_outbound_candidates(
             bias_ms: tx.bias_ms,
             local_down: local_iface_down || local_silent,
             remote_down,
-            mtu_verified: local_mtu_ok && (remote_mtu_ok || feedback.is_none()),
+            mtu_verified: local_mtu_ok && remote_mtu_ok,
         });
     }
     out
@@ -1430,8 +1431,7 @@ mod tests {
     }
 
     /// A secondary kept across a restart that is dead: nothing is ever heard on it, so no silence
-    /// timeout can fire. It counts as down once the primary has delivered 20 probes, or as soon as
-    /// the peer's feedback leaves it out.
+    /// timeout can fire. It counts as down once the primary has delivered 2 s worth of probes.
     #[test]
     fn a_transport_never_heard_since_start_counts_as_down() {
         let adj = mk_dual_adj();
@@ -1480,7 +1480,33 @@ mod tests {
         // The primary is never judged by this rule, however long only the secondary is heard.
         let mut only_sec = BTreeMap::new();
         only_sec.insert((peer, t2), pri);
-        assert_eq!(down(&only_sec, &empty), (true, false, false));
+        assert_eq!(down(&only_sec, &empty), (false, false, false));
+        // Feedback that lists the primary only: the peer does not have the secondary.
+        let mut db = EdgeTransportDb::new(10);
+        let metric = EdgeTransportMetric {
+            tx_id: 1,
+            flags: EDGE_TX_FLAG_MTU_VERIFIED,
+            delta_ns_vs_ref: 0,
+            jitter_us: 100,
+            loss_short_ppm: 0,
+            loss_long_ppm: 0,
+            effective_mtu: 1400,
+        };
+        assert!(db.accept(
+            &EdgeTransportPacket {
+                origin: peer,
+                ttl: 8,
+                boot_epoch: 1,
+                seq: 1,
+                entries: vec![EdgeTransportEntry {
+                    peer_id: me,
+                    active_tx_echo: 1,
+                    transports: vec![metric],
+                }],
+            },
+            1,
+        ));
+        assert_eq!(down(&only_sec, &db), (false, false, true));
     }
 
     #[test]

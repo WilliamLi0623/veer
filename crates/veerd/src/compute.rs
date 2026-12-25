@@ -919,12 +919,14 @@ pub(crate) fn align_color30_sbfd_slots(
                 // traffic path and use the fresh backup as the failover target.
                 return (Some(active), Some(bk.clone()));
             }
-        } else if let Some(other) = bk_slot.clone().or(pri_slot.clone()) {
+        } else if bk_slot
+            .as_ref()
+            .or(pri_slot.as_ref())
+            .is_some_and(|other| other.hops != active.hops)
+        {
             // One fresh path only. It can vouch for the active path only if it is another one:
             // two slots on one path would give a verdict with nowhere to go.
-            if other.hops != active.hops {
-                return (Some(active), Some(other));
-            }
+            return (Some(active), bk_slot.or(pri_slot));
         }
     }
     (pri_slot, bk_slot)
@@ -1181,7 +1183,7 @@ fn follow_backup(
     computed: Option<AbstractPath>,
 ) -> Option<AbstractPath> {
     let p = view.params;
-    let kept = |bk: &AbstractPath| !is_remembered(mem, &bk.hops);
+    let kept = |bk: &AbstractPath| bk.hops != traffic && !is_remembered(mem, &bk.hops);
     let solve = |g: TopologyGraph| {
         let (fresh, node_disjoint) = disjoint_backup(&g, traffic, p).unzip();
         stabilize_backup_slot_path_pen(

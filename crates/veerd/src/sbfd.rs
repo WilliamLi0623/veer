@@ -1369,7 +1369,8 @@ impl SbfdSessionState {
         pri_timeout_ns: u64,
         bk_timeout_ns: u64,
     ) -> Option<bool> {
-        if self.suspended() {
+        // Both slots on one path: slot 1 cannot vouch against it.
+        if self.suspended() || (!self.pri_hops.is_empty() && self.pri_hops == self.bk_hops) {
             return None;
         }
         if !self.pri.is_dead(now_ns, self.armed_ns, pri_timeout_ns) {
