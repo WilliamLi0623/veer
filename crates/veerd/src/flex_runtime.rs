@@ -115,6 +115,36 @@ pub(crate) fn flex_link_view<'a>(
     (down, obs)
 }
 
+/// What the last `sec_tick` planned Flex routes from, kept so that a locally detected neighbor
+/// loss can be planned at once.
+pub(crate) struct FlexTickInputs {
+    pub observations: Arc<BTreeMap<EdgeKey, DirectedObservation>>,
+    pub indep_rtts: Arc<BTreeMap<EdgeKey, i64>>,
+    pub use_spt_dag: bool,
+}
+
+/// The tick's observations with each local neighbor's incoming edge marked as it stands now:
+/// `link_down` if its interface is down or its probes are silent. Borrowed when nothing changed,
+/// which is always the case on the tick that built them.
+fn restamp_local_links<'a>(
+    cfg: &AgentConfig,
+    iface_down: &BTreeSet<NodeId>,
+    silent_down: &BTreeSet<NodeId>,
+    observations: &'a BTreeMap<EdgeKey, DirectedObservation>,
+) -> Cow<'a, BTreeMap<EdgeKey, DirectedObservation>> {
+    let mut out = Cow::Borrowed(observations);
+    for adj in &cfg.probe.adjacencies {
+        let key = EdgeKey::new(adj.peer_id, cfg.probe.node_id);
+        let down = iface_down.contains(&adj.peer_id) || silent_down.contains(&adj.peer_id);
+        if observations.get(&key).is_some_and(|o| o.link_down != down) {
+            if let Some(o) = out.to_mut().get_mut(&key) {
+                o.link_down = down;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 struct RepairCounts {
     direct_lfa: usize,
@@ -625,8 +655,15 @@ impl FlexAlgoRuntime {
     }
 
     /// Triggers PLR hold state, freezing the pre-failure table and repairs for `fa.plr_hold_s`.
-    pub(crate) fn on_neighbor_down(&mut self, cfg: &AgentConfig, failed_nh: NodeId, mono_s: u64) {
+    /// Returns `true` if any algo entered a new hold, so there is a repair to install.
+    pub(crate) fn on_neighbor_down(
+        &mut self,
+        cfg: &AgentConfig,
+        failed_nh: NodeId,
+        mono_s: u64,
+    ) -> bool {
         let me = cfg.probe.node_id;
+        let mut new_hold = false;
         for fa in &cfg.flex_algos {
             let Some(table) = self.tables.get(&fa.algo) else {
                 continue;
@@ -643,6 +680,7 @@ impl FlexAlgoRuntime {
                     .map(|(&(_, pnh, dst), rep)| ((pnh, dst), rep.clone()))
                     .collect();
                 self.plr_hold_seq += 1;
+                new_hold |= !self.plr_holds.contains_key(&(fa.algo, failed_nh));
                 self.plr_holds
                     .entry((fa.algo, failed_nh))
                     .or_insert(PlrHoldState {
@@ -655,6 +693,37 @@ impl FlexAlgoRuntime {
                     });
             }
         }
+        new_hold
+    }
+
+    /// Plans from `inputs` under the node sets as they are now: the one path for `sec_tick` and
+    /// for a neighbor loss detected between ticks. `iface_down` holds the neighbors whose
+    /// interface is down.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_current_view(
+        &mut self,
+        cfg: &AgentConfig,
+        lsa_db: &LsaDb,
+        inputs: &FlexTickInputs,
+        iface_down: &BTreeSet<NodeId>,
+        sets: FlexLinkSets<'_>,
+        active_outbound: &BTreeMap<NodeId, TransportId>,
+        mono_s: u64,
+        ua_table: Option<&UaTable>,
+    ) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
+        let stamped = restamp_local_links(cfg, iface_down, sets.silent_down, &inputs.observations);
+        let (down, observations) = flex_link_view(cfg.probe.node_id, sets, &stamped);
+        self.recompute_and_plan_with_v3(
+            cfg,
+            lsa_db,
+            &observations,
+            &inputs.indep_rtts,
+            &down,
+            active_outbound,
+            mono_s,
+            inputs.use_spt_dag,
+            ua_table,
+        )
     }
 
     /// Builds a deterministic `FlexGraphInput` using ONLY flooded `EdgeAttr` owner values.
@@ -2656,6 +2725,92 @@ mod tests {
         assert_eq!(net.rt.memo_misses, misses + 1);
         recompute_with_silent_2(&mut net, &[], &[], 4);
         assert_eq!(net.rt.memo_misses, misses + 2);
+    }
+
+    fn plan_after_loss(
+        net: &mut Plr,
+        iface_down: &[u16],
+        silent: &[u16],
+        mono_s: u64,
+    ) -> Arc<FlexDataplanePlan> {
+        let ids = |v: &[u16]| {
+            v.iter()
+                .map(|&i| NodeId::new(i).unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        let (iface_down, silent) = (ids(iface_down), ids(silent));
+        let all_down: BTreeSet<NodeId> = iface_down.union(&silent).copied().collect();
+        // The inputs of the last tick, taken while every link was still up.
+        let inputs = FlexTickInputs {
+            observations: Arc::new(net.obs.clone()),
+            indep_rtts: Arc::new(net.rtts.clone()),
+            use_spt_dag: false,
+        };
+        let sets = FlexLinkSets {
+            silent_down: &silent,
+            advertised_silent: &silent,
+            hard_down: &iface_down,
+            all_down: &all_down,
+        };
+        let (mut plans, _) = net.rt.plan_current_view(
+            &net.cfg,
+            &LsaDb::new(10),
+            &inputs,
+            &iface_down,
+            sets,
+            &BTreeMap::new(),
+            mono_s,
+            None,
+        );
+        plans.remove(0)
+    }
+
+    #[test]
+    fn a_locally_detected_loss_is_planned_as_the_next_tick_would() {
+        for (iface_down, silent) in [(&[2u16][..], &[][..]), (&[][..], &[2u16][..])] {
+            let n = |v| NodeId::new(v).unwrap();
+            let mut fast = Plr::new(mk_fad(), LAB_LINKS);
+            fast.plan(1);
+            assert!(fast.rt.on_neighbor_down(&fast.cfg, n(2), 2));
+            let now = plan_after_loss(&mut fast, iface_down, silent, 2);
+
+            let mut tick = Plr::new(mk_fad(), LAB_LINKS);
+            tick.plan(1);
+            tick.rt.on_neighbor_down(&tick.cfg, n(2), 2);
+            tick.obs
+                .get_mut(&EdgeKey::new(n(2), n(1)))
+                .unwrap()
+                .link_down = true;
+            tick.down.insert(n(2));
+            let next = tick.plan(3);
+
+            assert!(!now.plr_first_hop_routes.is_empty());
+            assert_eq!(now.plr_first_hop_routes, next.plr_first_hop_routes);
+            assert_eq!(now.dest_routes, next.dest_routes);
+            assert!(!fast.rt.on_neighbor_down(&fast.cfg, n(2), 3));
+        }
+    }
+
+    #[test]
+    fn tick_observations_are_restamped_only_where_a_local_link_changed() {
+        let mut net = Plr::new(mk_fad(), TRIANGLE);
+        let n = |v| NodeId::new(v).unwrap();
+        let none = BTreeSet::new();
+        let two = BTreeSet::from([n(2)]);
+        assert!(matches!(
+            restamp_local_links(&net.cfg, &none, &none, &net.obs),
+            Cow::Borrowed(_)
+        ));
+        let lost = restamp_local_links(&net.cfg, &two, &none, &net.obs);
+        assert!(lost[&EdgeKey::new(n(2), n(1))].link_down);
+        assert!(!lost[&EdgeKey::new(n(3), n(1))].link_down);
+        // A neighbor that came back since the tick is up again.
+        net.obs
+            .get_mut(&EdgeKey::new(n(3), n(1)))
+            .unwrap()
+            .link_down = true;
+        let back = restamp_local_links(&net.cfg, &two, &none, &net.obs);
+        assert!(!back[&EdgeKey::new(n(3), n(1))].link_down);
     }
 
     fn route<'a>(routes: &'a [DesiredV6Route], dst: &str, len: u8) -> Option<&'a DesiredV6Route> {

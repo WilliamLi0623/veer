@@ -21,8 +21,8 @@ use crate::dataplane_sync::{
     StartupDesiredSpec,
 };
 use crate::flex_runtime::{
-    apply_flex_plans, flex_link_view, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexLinkSets,
-    RetainInputs, FLEX_RESTART_GRACE_S,
+    apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexDataplanePlan, FlexLinkSets,
+    FlexTickInputs, RetainInputs, FLEX_RESTART_GRACE_S,
 };
 use crate::identity_rt::IdentityRuntime;
 use crate::l2_runtime::{
@@ -782,7 +782,8 @@ fn evaluate_and_apply_live_transports(
     shipper: &EventShipperHandle,
     apply_errors: &mut u64,
     events_gen: &mut u64,
-) {
+) -> bool {
+    let mut switched = false;
     for adj in &cfg.probe.adjacencies {
         if !adj.has_extra_transports() || adj.transport_mode == TransportMode::PrimaryOnly {
             continue;
@@ -823,6 +824,7 @@ fn evaluate_and_apply_live_transports(
                     match apply_peer_transport_2pc(programmer, cfg, adj, &target_tx) {
                         Ok(()) => {
                             sel.commit_switch(mono_s, to, is_failover, reason);
+                            switched = true;
                             active_outbound.insert(adj.peer_id, to);
                             live_tx_in_sync.insert(adj.peer_id, true);
                             let from_iface = adj
@@ -894,6 +896,75 @@ fn evaluate_and_apply_live_transports(
             }
         }
     }
+    switched
+}
+
+/// One Flex-Algo plan and apply pass, shared by `sec_tick` and the local loss detections.
+/// Updates `flex_ok_algos` and returns the plans and their status.
+#[allow(clippy::too_many_arguments)]
+fn run_flex_cycle(
+    flex_rt: &mut FlexAlgoRuntime,
+    programmer: &mut NetnsRouteProgrammer,
+    cfg: &AgentConfig,
+    identity_rt: &mut IdentityRuntime,
+    lsa_db: &LsaDb,
+    inputs: &FlexTickInputs,
+    iface_down: &BTreeSet<NodeId>,
+    sets: FlexLinkSets<'_>,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    allow_writes: bool,
+    nf_frozen: bool,
+    startup_mono_s: u64,
+    startup_ticks: u64,
+    long_silent_thr_ns: i64,
+    mono_s: u64,
+    flex_ok_algos: &mut BTreeSet<u8>,
+) -> (Vec<Arc<FlexDataplanePlan>>, Vec<FlexAlgoStatusSnapshot>) {
+    let ua_table_opt = if cfg
+        .flex_algos
+        .iter()
+        .any(|fa| fa.ua_alloc == Some(veer_common::UaAlloc::LocalIndex))
+    {
+        Some(identity_rt.build_ua_table(cfg, mono_s))
+    } else {
+        None
+    };
+    let all_down = sets.all_down;
+    let (flex_plans, flex_snaps) = flex_rt.plan_current_view(
+        cfg,
+        lsa_db,
+        inputs,
+        iface_down,
+        sets,
+        active_outbound,
+        mono_s,
+        ua_table_opt.as_ref(),
+    );
+    if allow_writes && !nf_frozen && !flex_plans.is_empty() {
+        let restart_grace = mono_s < startup_mono_s.saturating_add(FLEX_RESTART_GRACE_S);
+        let retain = restart_grace.then(|| {
+            // Counted from the first tick: a neighbor silent since then for
+            // the long-silent timeout is down.
+            let listen_ticks = long_silent_thr_ns as u64 / 1_000_000_000 + 1;
+            let known = RetainInputs {
+                lsa_db,
+                down_peers: all_down,
+                down_tx: down_tx_ifaces,
+                incoming,
+                listening: startup_ticks <= listen_ticks,
+                members: identity_rt.active_registry_nodes(),
+            };
+            flex_rt.restart_retain_hops(cfg, &known, |name| programmer.ifindex(name).ok())
+        });
+        let (errs, ok_algos) = apply_flex_plans(programmer, &flex_plans, retain.as_ref());
+        flex_rt.dataplane_errors += errs;
+        *flex_ok_algos = ok_algos;
+    } else if flex_plans.is_empty() {
+        flex_ok_algos.clear();
+    }
+    (flex_plans, flex_snaps)
 }
 
 /// Silent-probe timeout threshold in nanoseconds: 3 full missed intervals plus a half-interval
@@ -2582,6 +2653,7 @@ pub(crate) fn run_agent(
         let mut last_cap_reject_counts = [0u64; FloodDbKind::COUNT];
         let mut flex_rt = FlexAlgoRuntime::new(&cfg);
         let mut last_flex_snaps: Vec<FlexAlgoStatusSnapshot> = Vec::new();
+        let mut flex_inputs: Option<FlexTickInputs> = None;
         let mut wg_nat = WgNatRuntime::new(&cfg);
         let mut wg_nudge_peers: Vec<NodeId> = Vec::new();
         let mut shadow_planner = ShadowPlanner::new(&cfg);
@@ -3174,6 +3246,99 @@ pub(crate) fn run_agent(
         let shutdown = wait_shutdown_signal();
         tokio::pin!(shutdown);
 
+        // Installs the Flex-Algo repair for a neighbor loss just detected, instead of leaving it
+        // to the next `sec_tick`. Callers run it after the unicast failover and the urgent LSA,
+        // which it must not delay. A macro because it borrows most of the loop state.
+        macro_rules! repair_flex_now {
+            (sync_l2: $sync_l2:expr) => {
+                if let Some(inputs) = flex_inputs
+                    .as_ref()
+                    .filter(|_| allow_writes && !nf_frozen)
+                {
+                    let t_repair = Instant::now();
+                    let now_r_ns = mono_raw_ns();
+                    let mono_s = (now_r_ns / 1_000_000_000).max(0) as u64;
+                    let long_silent_thr_ns =
+                        probe_silent_thr_ns.saturating_mul(2).max(2_000_000_000);
+                    let hard_down = crate::compute::collect_hard_down_peers(
+                        cfg.probe.node_id,
+                        &cfg.probe.adjacencies,
+                        &lsa_db,
+                        &prev_down_peers,
+                        &silent_since_ns,
+                        now_r_ns,
+                        long_silent_thr_ns,
+                    );
+                    let all_down: BTreeSet<NodeId> =
+                        hard_down.union(&silent_down_peers).copied().collect();
+                    let (_, flex_snaps) = run_flex_cycle(
+                        &mut flex_rt,
+                        &mut programmer,
+                        &cfg,
+                        &mut identity_rt,
+                        &lsa_db,
+                        inputs,
+                        &prev_down_peers,
+                        FlexLinkSets {
+                            silent_down: &silent_down_peers,
+                            advertised_silent: &advertised_silent,
+                            hard_down: &hard_down,
+                            all_down: &all_down,
+                        },
+                        &active_outbound,
+                        &down_tx_ifaces,
+                        &incoming,
+                        allow_writes,
+                        nf_frozen,
+                        startup_mono_s,
+                        startup_ticks,
+                        long_silent_thr_ns,
+                        mono_s,
+                        &mut flex_ok_algos,
+                    );
+                    last_flex_snaps = flex_snaps;
+                    // Flex-bound pseudowires follow their algo's routes.
+                    if $sync_l2
+                        && l2_rt.is_authorized()
+                        && cfg.l2_services.iter().any(|svc| svc.color >= 128)
+                    {
+                        if refresh_l2_pw_map_handle(
+                            cfg.effective_l2_pw_pin_dir(),
+                            &mut l2_pw_map,
+                            &mut l2_pw_map_id,
+                        ) {
+                            l2_rt.on_map_reloaded();
+                        }
+                        let l2_ctx = L2SyncCtx {
+                            cfg: &cfg,
+                            policies: &policies,
+                            flex_snaps: &last_flex_snaps,
+                            flex_min_mtu_by_algo: &last_flex_min_mtu_by_algo,
+                            flex_ok_algos: &flex_ok_algos,
+                            mc_enabled_now: l2_mc_enabled,
+                            nf_frozen,
+                            mono_s,
+                            filter_parents: None,
+                            force_audit: false,
+                        };
+                        l2_rt.sync_services(
+                            &l2_ctx,
+                            |eg| identity_rt.node_supports_caps16(eg, base_lsa_caps, veer_common::CAP16_END_DX2),
+                            |n| identity_rt.node_supports_caps16(n, base_lsa_caps, veer_common::CAP16_MULTI_CONTAINER),
+                            |algo, eg| flex_rt.has_route_to(algo, cfg.probe.node_id, eg),
+                            |name| programmer.ifindex(name).ok(),
+                            |_| None,
+                            l2_pw_map.as_mut().map(|m| m as &mut dyn L2PwMapOps),
+                        );
+                    }
+                    eprintln!(
+                        "FLEX_LOCAL_REPAIR algos_ok={} took_ms={:.1}",
+                        flex_ok_algos.len(),
+                        t_repair.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            };
+        }
         loop {
             // P0-3 + Gate W5 P0-1: Compute nearest sub-second silent probe deadline using each
             // edge's H17-scaled silent threshold so k >= 2 never spins on sleep(0).
@@ -3422,6 +3587,7 @@ pub(crate) fn run_agent(
                     let mut urgent_delay_lsa_rx = false;
                     let mut peer_tx_down_rx = false;
                     let mut failover_committed = false;
+                    let mut flex_repair_due = false;
                     let prev_ev_gen = events_gen;
                     for _ in 0..512 {
                         let Ok((from_peer, from_tx, data, rx_ns)) =
@@ -3484,7 +3650,7 @@ pub(crate) fn run_agent(
                     if peer_tx_down_rx && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         let plr_held = flex_rt.plr_held_neighbors(mono_s);
-                        evaluate_and_apply_live_transports(
+                        flex_repair_due |= evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
                             &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
@@ -3565,7 +3731,7 @@ pub(crate) fn run_agent(
                     if any_tx_newly_silent && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         let plr_held = flex_rt.plr_held_neighbors(mono_s);
-                        evaluate_and_apply_live_transports(
+                        flex_repair_due |= evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
                             &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
@@ -3657,7 +3823,7 @@ pub(crate) fn run_agent(
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &action_silent {
-                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                                flex_repair_due |= flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
                         if allow_writes {
@@ -3731,6 +3897,9 @@ pub(crate) fn run_agent(
                                 }
                             }
                         }
+                    }
+                    if flex_repair_due {
+                        repair_flex_now!(sync_l2: true);
                     }
                 }
                 Some(resp) = async {
@@ -4295,6 +4464,7 @@ pub(crate) fn run_agent(
                     // Forwarding repair and the urgent LSA come first; L2/eBPF housekeeping follows.
                     // Refresh ifindices on every link event: nexthop writes only refresh when a name is
                     // missing, so a re-created interface would keep its old index.
+                    let mut flex_repair_due = false;
                     if let Err(e) = programmer.refresh_if_indices() {
                         eprintln!("WARN link event refresh_if_indices failed: {e}");
                     }
@@ -4310,7 +4480,7 @@ pub(crate) fn run_agent(
                     if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         let plr_held = flex_rt.plr_held_neighbors(mono_s);
-                        evaluate_and_apply_live_transports(
+                        flex_repair_due |= evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
                             &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
@@ -4330,7 +4500,7 @@ pub(crate) fn run_agent(
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
-                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                                flex_repair_due |= flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
                         if allow_writes {
@@ -4414,6 +4584,10 @@ pub(crate) fn run_agent(
                         )
                         .await;
                     }
+                    // The L2 resync below picks the repaired algos up.
+                    if flex_repair_due {
+                        repair_flex_now!(sync_l2: false);
+                    }
                     // H18 + Gate W4 P2-3: Re-sync eBPF slots and L2 DX2/TCX on every link event, so
                     // AC-only changes that leave the peer set alone are handled too.
                     sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
@@ -4464,6 +4638,7 @@ pub(crate) fn run_agent(
                         .any(|&(pid, tid)| tid.is_primary() && !down_tx_now.contains(&(pid, tid)));
                     let tx_link_changed = down_tx_now != down_tx_ifaces;
                     down_tx_ifaces = down_tx_now;
+                    let mut flex_repair_due = false;
                     // A re-created interface shows as down for one scan and then has a new ifindex.
                     if tx_link_changed {
                         if let Err(e) = programmer.refresh_if_indices() {
@@ -4476,7 +4651,7 @@ pub(crate) fn run_agent(
                     if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         let plr_held = flex_rt.plr_held_neighbors(mono_s);
-                        evaluate_and_apply_live_transports(
+                        flex_repair_due |= evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
                             &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
@@ -4497,7 +4672,7 @@ pub(crate) fn run_agent(
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
                         if !cfg.flex_algos.is_empty() {
                             for &pid in &newly_down {
-                                flex_rt.on_neighbor_down(&cfg, pid, mono_s);
+                                flex_repair_due |= flex_rt.on_neighbor_down(&cfg, pid, mono_s);
                             }
                         }
                         if allow_writes {
@@ -4583,6 +4758,9 @@ pub(crate) fn run_agent(
                             &mut ctrl_counters,
                         )
                         .await;
+                    }
+                    if flex_repair_due {
+                        repair_flex_now!(sync_l2: true);
                     }
                 }
                 _ = probe_tick.tick() => {
@@ -6264,62 +6442,25 @@ pub(crate) fn run_agent(
                                 send_control_to_peer(cfg.probe.node_id, adj, &adj_sockets, &down_tx_ifaces, &incoming, &edge_tx_db, &active_outbound, &wire, ControlTxPath::Origin, &mut ctrl_counters).await;
                             }
                         }
-                        let ua_table_opt = if cfg
-                            .flex_algos
-                            .iter()
-                            .any(|fa| fa.ua_alloc == Some(veer_common::UaAlloc::LocalIndex))
-                        {
-                            Some(identity_rt.build_ua_table(&cfg, mono_s))
-                        } else {
-                            None
+                        let inputs = FlexTickInputs {
+                            observations: Arc::clone(&observations),
+                            indep_rtts: Arc::clone(&indep_rtts),
+                            use_spt_dag: use_flex_spt_dag,
                         };
-                        let (flex_down, flex_obs) = flex_link_view(
-                            cfg.probe.node_id,
+                        let (flex_plans, flex_snaps) = run_flex_cycle(
+                            &mut flex_rt, &mut programmer, &cfg, &mut identity_rt, &lsa_db, &inputs,
+                            &prev_down_peers,
                             FlexLinkSets {
                                 silent_down: &silent_down_peers,
                                 advertised_silent: &advertised_silent,
                                 hard_down: &hard_down_now,
                                 all_down: &all_down_now,
                             },
-                            &observations,
+                            &active_outbound, &down_tx_ifaces, &incoming, allow_writes, nf_frozen,
+                            startup_mono_s, startup_ticks, long_silent_thr_ns, mono_s,
+                            &mut flex_ok_algos,
                         );
-                        let (flex_plans, flex_snaps) = flex_rt.recompute_and_plan_with_v3(
-                            &cfg,
-                            &lsa_db,
-                            &flex_obs,
-                            &indep_rtts,
-                            &flex_down,
-                            &active_outbound,
-                            mono_s,
-                            use_flex_spt_dag,
-                            ua_table_opt.as_ref(),
-                        );
-                        if allow_writes && !nf_frozen && !flex_plans.is_empty() {
-                            let restart_grace =
-                                mono_s < startup_mono_s.saturating_add(FLEX_RESTART_GRACE_S);
-                            let retain = restart_grace.then(|| {
-                                // Counted from the first tick: a neighbor silent since then for
-                                // the long-silent timeout is down.
-                                let listen_ticks = long_silent_thr_ns as u64 / 1_000_000_000 + 1;
-                                let known = RetainInputs {
-                                    lsa_db: &lsa_db,
-                                    down_peers: &all_down_now,
-                                    down_tx: &down_tx_ifaces,
-                                    incoming: &incoming,
-                                    listening: startup_ticks <= listen_ticks,
-                                    members: identity_rt.active_registry_nodes(),
-                                };
-                                flex_rt.restart_retain_hops(&cfg, &known, |name| {
-                                    programmer.ifindex(name).ok()
-                                })
-                            });
-                            let (errs, ok_algos) =
-                                apply_flex_plans(&mut programmer, &flex_plans, retain.as_ref());
-                            flex_rt.dataplane_errors += errs;
-                            flex_ok_algos = ok_algos;
-                        } else if flex_plans.is_empty() {
-                            flex_ok_algos.clear();
-                        }
+                        flex_inputs = Some(inputs);
                         latest_flex_plans = flex_plans;
                         last_flex_snaps = flex_snaps;
                     }
