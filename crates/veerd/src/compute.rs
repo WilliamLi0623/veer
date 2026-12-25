@@ -101,6 +101,24 @@ impl PolicyRuntime {
         };
         self.sbfd.as_ref().is_some_and(lock)
     }
+
+    /// The route audit leaves the route to the S-BFD worker: it is installing a failover, has one
+    /// this loop has not committed yet, or is to try again one off the active path that failed to
+    /// install and may have written the backup's route already.
+    pub(crate) fn sbfd_holds_route(&self) -> bool {
+        let Some(sbfd) = &self.sbfd else {
+            return false;
+        };
+        let st = sbfd.lock().unwrap_or_else(|e| e.into_inner());
+        // A verdict is about the path slot 0 probes, so a policy on another one is not held.
+        let judged = || {
+            self.sm
+                .active
+                .as_ref()
+                .is_some_and(|a| a.hops == st.pri_hops)
+        };
+        st.install_pending() || (st.failed_verdict_pending() && judged())
+    }
 }
 
 pub(crate) struct SbfdPolicyBackupPlan {

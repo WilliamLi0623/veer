@@ -707,6 +707,8 @@ pub struct SbfdSessionState {
     bk_legacy_rx_ns: u64,
     na_since_ns: Option<u64>,
     na_sent: u32,
+    /// An install of the never-armed verdict failed, and its window still stands.
+    na_install_failed: bool,
     pub reply_first_leg_legacy: u64,
     pub reply_first_leg_primary: u64,
     pub reply_first_leg_backup: u64,
@@ -766,6 +768,7 @@ impl SbfdSessionState {
             bk_legacy_rx_ns: 0,
             na_since_ns: None,
             na_sent: 0,
+            na_install_failed: false,
             reply_first_leg_legacy: 0,
             reply_first_leg_primary: 0,
             reply_first_leg_backup: 0,
@@ -836,7 +839,14 @@ impl SbfdSessionState {
         self.failed.push(self.pri_hops.clone());
         self.pri_healthy_since_ns = None;
         self.clear_pri_dead_episode();
+        self.end_verdicts();
+    }
+
+    /// No verdict stays on offer. Also for a session that is no longer probed: none would be tried
+    /// again, and both slots are bound anew before the next evaluation.
+    pub fn end_verdicts(&mut self) {
         (self.pending, self.parked) = (None, None);
+        self.reset_never_armed();
     }
 
     /// Slot 0 probes one remembered path at a time: one that goes 30 s without a reply goes to the
@@ -1449,15 +1459,17 @@ impl SbfdSessionState {
     pub fn note_install_failed(&mut self) -> u64 {
         let Some(p) = self.pending.as_mut() else {
             // A never-armed verdict is not held: any later answer ends it.
+            self.na_install_failed = self.na_since_ns.is_some();
             return self.pri.last_seq;
         };
         (p.refused, p.install_failed) = (true, true);
         p.after_seq
     }
 
-    /// Whether a verdict whose install failed is still on offer.
+    /// Whether a verdict whose install failed is still on offer: a held one until it is dropped, a
+    /// never-armed one as long as its window stands.
     pub fn failed_verdict_pending(&self) -> bool {
-        self.pending.is_some_and(|p| p.install_failed)
+        self.na_install_failed || self.pending.is_some_and(|p| p.install_failed)
     }
 
     /// For the failover event: from the primary's timeout to the backup reply that made the held
@@ -1673,6 +1685,7 @@ impl SbfdSessionState {
     pub fn reset_never_armed(&mut self) {
         self.na_since_ns = None;
         self.na_sent = 0;
+        self.na_install_failed = false;
     }
 
     /// Counts a slot-0 probe toward the never-armed verdict if it went into its path

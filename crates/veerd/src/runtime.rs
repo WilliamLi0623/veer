@@ -234,8 +234,10 @@ fn sync_sbfd_slots(
         if !pl.ready {
             *was_ready = false;
             drop(pl);
-            // Nothing is being probed, so silence proves nothing.
-            state.lock().unwrap_or_else(|e| e.into_inner()).observe(0);
+            // Nothing is being probed, so silence proves nothing and no verdict is tried.
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.observe(0);
+            st.end_verdicts();
             return false;
         }
         let became_ready = !*was_ready;
@@ -445,16 +447,17 @@ fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
 }
 
 /// Whether the periodic audit should write a policy's active path back. Not while that path's
-/// first hop is down: after a failover whose verify failed, the kernel may already hold the new
-/// route, and restoring the dead path would blackhole it again.
+/// first hop is down, nor while the S-BFD worker holds the route
+/// ([`PolicyRuntime::sbfd_holds_route`]): after a failover whose verify failed, the kernel may
+/// already hold the new route, and restoring the dead path would blackhole it again.
 fn audit_needs_route_heal(
-    sbfd_install_pending: bool,
+    sbfd_holds_route: bool,
     first_hop_down: bool,
     in_sync: bool,
     audit_mismatch: bool,
     route_mtu_changed: bool,
 ) -> bool {
-    !sbfd_install_pending && !first_hop_down && (!in_sync || audit_mismatch || route_mtu_changed)
+    !sbfd_holds_route && !first_hop_down && (!in_sync || audit_mismatch || route_mtu_changed)
 }
 
 /// True when the peer a path leaves this node through is in `down`.
@@ -543,7 +546,7 @@ fn audit_active_route(
     };
     let audit_mismatch = dump.and_then(|dump| writer.dump_mismatch(&desired, dump));
     let need_heal = audit_needs_route_heal(
-        p.sbfd_install_pending(),
+        p.sbfd_holds_route(),
         active_first_hop_down,
         p.audit_in_sync(),
         audit_mismatch.is_some(),
@@ -7645,6 +7648,159 @@ mod tests {
         p.sm = AntiFlapState::new(AntiFlapConfig::default());
         audit(&g, &mut p, &mut writes, &[], false);
         assert_eq!(writes.tables.len(), 3);
+    }
+
+    /// A session whose verdict against 1-2-4 has failed to install, the notice acknowledged. Its
+    /// plan is not ready.
+    fn failed_failover_handle() -> SbfdSessionHandle {
+        let handle = armed_sbfd_handle();
+        {
+            let mut st = handle.state.lock().unwrap();
+            (st.pri_hops, st.bk_hops) = (path_hops(&[1, 2, 4]), path_hops(&[1, 3, 4]));
+            st.begin_install();
+            let verdict = st.eval_failover_window(150 * MS, 80 * MS, 300 * MS);
+            assert!(verdict.is_some());
+            st.note_install_failed();
+            st.ack_install();
+        }
+        handle
+    }
+
+    /// A failed install may have left the backup's route in place, so the audit does not write
+    /// the path it was meant to leave until the verdict ends.
+    #[test]
+    fn route_audit_leaves_a_failed_failover_to_the_worker_until_it_ends() {
+        let (cfg, g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        let mut writes = AuditWrites::default();
+        audit(&g, &mut p, &mut writes, &[], false);
+        writes.tables.clear();
+        writes.drifted = true;
+
+        // Not for a due rewrite or a drifted route, nor once a retry was refused, nor while both
+        // slots are silent.
+        let handle = failed_failover_handle();
+        p.sbfd = Some(std::sync::Arc::clone(&handle.state));
+        p.route_rewrite_due = true;
+        audit(&g, &mut p, &mut writes, &[], false);
+        {
+            let mut st = handle.state.lock().unwrap();
+            st.hold_verdict(200 * MS);
+            st.note_refused();
+            assert!(st
+                .eval_failover_window(2_000 * MS, 80 * MS, 300 * MS)
+                .is_none());
+        }
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert!(writes.tables.is_empty() && p.route_rewrite_due && p.in_sync);
+
+        // A policy of the same session on another path was not judged.
+        let mut other = link_down_policy(&cfg, &g);
+        other.sm = AntiFlapState::new(AntiFlapConfig::default());
+        other
+            .sm
+            .seed_existing(0, g.summarize_path(&path_hops(&[1, 5, 4])).unwrap());
+        other.sbfd = p.sbfd.clone();
+        audit(&g, &mut other, &mut writes, &[], false);
+        assert_eq!(writes.tables, [1030]);
+        writes.tables.clear();
+
+        // How the worker ends the verdict.
+        type End = fn(&SbfdSessionHandle);
+        let ends: [(&str, End); 5] = [
+            ("slot 0 answers", |h| {
+                let mut st = h.state.lock().unwrap();
+                sbfd_reply(&mut st, 0, 5, 160 * MS);
+                let verdict = st.eval_failover_window(161 * MS, 80 * MS, 300 * MS);
+                assert!(verdict.is_none());
+            }),
+            ("a retry installs or latches", |h| {
+                h.state.lock().unwrap().mark_failed_over()
+            }),
+            ("slot 0 is bound anew", |h| {
+                let mut st = h.state.lock().unwrap();
+                st.on_primary_path_changed_at(160 * MS, 10);
+            }),
+            ("slot 1 is bound anew", |h| {
+                let mut st = h.state.lock().unwrap();
+                st.on_backup_path_changed_at(160 * MS, 10);
+            }),
+            ("the session is no longer probed", |h| {
+                let (mut was_ready, mut pri_gen, mut bk_gen) = (true, 0, 0);
+                assert!(!sync_sbfd_slots(
+                    &h.plan,
+                    &h.state,
+                    &mut was_ready,
+                    &mut pri_gen,
+                    &mut bk_gen,
+                    160 * MS,
+                    10
+                ));
+            }),
+        ];
+        for (how, end) in ends {
+            let handle = failed_failover_handle();
+            p.sbfd = Some(std::sync::Arc::clone(&handle.state));
+            p.route_rewrite_due = true;
+            audit(&g, &mut p, &mut writes, &[], false);
+            assert!(writes.tables.is_empty(), "{how}");
+            end(&handle);
+            audit(&g, &mut p, &mut writes, &[], false);
+            assert_eq!(writes.tables, [1030], "{how}");
+            assert!(!p.route_rewrite_due, "{how}");
+            writes.tables.clear();
+        }
+    }
+
+    /// The same for a never-armed verdict, which is not held: it is on offer as long as its
+    /// window stands.
+    #[test]
+    fn route_audit_leaves_a_failed_never_armed_failover_to_the_worker() {
+        let (cfg, g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        let mut writes = AuditWrites::default();
+        audit(&g, &mut p, &mut writes, &[], false);
+        writes.tables.clear();
+        writes.drifted = true;
+
+        // Slot 0 never answers, slot 1 does: returns when the verdict fell due.
+        let fail = |p: &mut PolicyRuntime| {
+            let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
+            st.on_primary_path_changed_at(0, 0);
+            st.on_backup_path_changed_at(0, 0);
+            (st.pri_hops, st.bk_hops) = (path_hops(&[1, 2, 4]), path_hops(&[1, 3, 4]));
+            let due = (1..1_000u64)
+                .map(|tick| tick * 20 * MS)
+                .find(|&now| {
+                    if now.is_multiple_of(100 * MS) {
+                        sbfd_reply(&mut st, 1, now / (20 * MS), now);
+                    }
+                    st.note_probe_sent(&Ok(()));
+                    st.never_armed_due(now, 80 * MS, 300 * MS, true)
+                })
+                .expect("never armed");
+            st.note_install_failed();
+            p.sbfd = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+            due
+        };
+        let due = fail(&mut p);
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert!(writes.tables.is_empty());
+        // A stall of the worker starts the window over, and the verdict with it.
+        p.sbfd.as_ref().unwrap().lock().unwrap().on_stall(due);
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert_eq!(writes.tables, [1030]);
+
+        // So does an answer on slot 0, seen by the next evaluation.
+        writes.tables.clear();
+        let due = fail(&mut p);
+        {
+            let mut st = p.sbfd.as_ref().unwrap().lock().unwrap();
+            sbfd_reply(&mut st, 0, due / (20 * MS) + 1, due + 20 * MS);
+            assert!(!st.never_armed_due(due + 20 * MS, 80 * MS, 300 * MS, true));
+        }
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert_eq!(writes.tables, [1030]);
     }
 
     #[test]
