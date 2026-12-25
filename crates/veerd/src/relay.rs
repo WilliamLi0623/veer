@@ -12,7 +12,7 @@ use std::sync::Arc;
 use veer_common::limits::RELAY_LOSSY_PPM;
 use veer_common::{
     AdjConfig, EdgeLsaEntry, EdgeLsaPacket, EdgeTransportPacket, NodeId, RelayMode,
-    EDGE_TX_FLAG_DOWN, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
+    StructureLsaPacket, EDGE_TX_FLAG_DOWN, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_probe::lsa::LsaDb;
 
@@ -557,6 +557,44 @@ pub(crate) fn is_edge_transport_urgent(
     })
 }
 
+/// True when `et`, not yet accepted into `edge_tx_db`, newly reports one of `me`'s outgoing
+/// transports to `et.origin` as down, so the local selector should not wait for the next tick.
+pub(crate) fn reports_new_tx_down_for(
+    et: &EdgeTransportPacket,
+    me: NodeId,
+    edge_tx_db: &EdgeTransportDb,
+) -> bool {
+    et.entries.iter().filter(|e| e.peer_id == me).any(|e| {
+        e.transports.iter().any(|m| {
+            (m.flags & EDGE_TX_FLAG_DOWN) != 0
+                && edge_tx_db
+                    .prev_tx_flags(et.origin, me, m.tx_id)
+                    .is_none_or(|prev| (prev & EDGE_TX_FLAG_DOWN) == 0)
+        })
+    })
+}
+
+/// A `StructureLsa` that only renews the copy already stored for its origin carries nothing a
+/// pruned neighbor could act on, so it follows demand relay and leaves any loss to the periodic
+/// CSNP. New content, a new boot epoch or an origin with no stored copy stays blind.
+pub(crate) fn structure_lsa_relay_class(
+    stored: Option<&StructureLsaPacket>,
+    new: &StructureLsaPacket,
+) -> RelayClass {
+    let pure_refresh = stored.is_some_and(|old| {
+        old.boot_epoch == new.boot_epoch
+            && old.caps16 == new.caps16
+            && old.attr_gen16 == new.attr_gen16
+            && old.refresh_hint_30s == new.refresh_hint_30s
+            && old.entries == new.entries
+    });
+    if pure_refresh {
+        RelayClass::Telemetry
+    } else {
+        RelayClass::Urgent
+    }
+}
+
 /// H15: Memoized demand-relay lookup keyed by `(origin, from_peer, origin_epoch, class)` within
 /// the current `RelayView` generation (cleared automatically on every generation advance).
 /// Compact `(u16, RelayDecision)` tuples keep each entry at `4 B` instead of `16 B`.
@@ -813,6 +851,29 @@ mod tests {
         down_edges: &BTreeSet<(u16, u16)>,
         policies: &BTreeMap<u16, RelayPolicy>,
     ) -> (usize, BTreeMap<u16, u8>) {
+        simulate_flood_class(
+            n,
+            origin,
+            init_ttl,
+            epoch,
+            RelayClass::Telemetry,
+            edges,
+            down_edges,
+            policies,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_flood_class(
+        n: u16,
+        origin: u16,
+        init_ttl: u8,
+        epoch: u64,
+        class: RelayClass,
+        edges: &BTreeMap<u16, Vec<u16>>,
+        down_edges: &BTreeSet<(u16, u16)>,
+        policies: &BTreeMap<u16, RelayPolicy>,
+    ) -> (usize, BTreeMap<u16, u8>) {
         let mut views = BTreeMap::new();
         let mut adjs_by_node = BTreeMap::new();
         for u in 1..=n {
@@ -860,7 +921,7 @@ mod tests {
                 NodeId::new(origin).unwrap(),
                 NodeId::new(from).unwrap(),
                 epoch,
-                RelayClass::Telemetry,
+                class,
                 &adjs_by_node[&u],
             );
             for (idx, dec) in decs {
@@ -1081,6 +1142,100 @@ mod tests {
         assert!(mc >= dc && mc <= bc);
     }
 
+    fn mk_structure(boot_epoch: u64, seq: u32) -> StructureLsaPacket {
+        StructureLsaPacket {
+            origin: NodeId::new(1).unwrap(),
+            ttl: 4,
+            boot_epoch,
+            seq,
+            caps16: 1,
+            attr_gen16: 2,
+            refresh_hint_30s: 10,
+            entries: vec![veer_common::StructureAdjEntry {
+                peer_id: NodeId::new(2).unwrap(),
+                ua_sid: 0xd002,
+                flags: 0,
+                effective_mtu: 1420,
+                capacity_mbps_x10: 1000,
+                transports: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn structure_relay_is_demand_only_for_a_pure_refresh() {
+        let stored = mk_structure(100, 1);
+        let mut refresh = mk_structure(100, 2);
+        refresh.ttl = 3;
+        assert_eq!(
+            structure_lsa_relay_class(Some(&stored), &refresh),
+            RelayClass::Telemetry
+        );
+
+        // A restarted origin and an origin never seen are flooded blind.
+        assert_eq!(
+            structure_lsa_relay_class(Some(&stored), &mk_structure(101, 1)),
+            RelayClass::Urgent
+        );
+        assert_eq!(
+            structure_lsa_relay_class(None, &refresh),
+            RelayClass::Urgent
+        );
+
+        let changes: [fn(&mut StructureLsaPacket); 4] = [
+            |p| p.caps16 ^= 2,
+            |p| p.attr_gen16 += 1,
+            |p| p.refresh_hint_30s += 1,
+            |p| p.entries[0].effective_mtu = 1280,
+        ];
+        for change in changes {
+            let mut changed = refresh.clone();
+            change(&mut changed);
+            assert_eq!(
+                structure_lsa_relay_class(Some(&stored), &changed),
+                RelayClass::Urgent
+            );
+        }
+    }
+
+    #[test]
+    fn pure_structure_refresh_reaches_every_node_with_fewer_copies() {
+        let n = 12u16;
+        let mut edges = BTreeMap::new();
+        for u in 1..=n {
+            edges.insert(u, (1..=n).filter(|&v| v != u).collect());
+        }
+        let mut down = BTreeSet::new();
+        down.insert((1, 5));
+        let policies: BTreeMap<u16, RelayPolicy> = (1..=n)
+            .map(|u| {
+                (
+                    u,
+                    RelayPolicy {
+                        mode: RelayMode::Demand,
+                        rho: 2,
+                    },
+                )
+            })
+            .collect();
+
+        let stored = mk_structure(100, 1);
+        let run = |new: StructureLsaPacket| {
+            let class = structure_lsa_relay_class(Some(&stored), &new);
+            simulate_flood_class(n, 1, 4, new.boot_epoch, class, &edges, &down, &policies)
+        };
+        let (refresh_copies, refresh_rx) = run(mk_structure(100, 2));
+        let mut changed = mk_structure(100, 2);
+        changed.attr_gen16 += 1;
+        let (changed_copies, changed_rx) = run(changed);
+        let (restart_copies, _) = run(mk_structure(101, 1));
+
+        assert_eq!(refresh_rx.len(), usize::from(n));
+        assert_eq!(refresh_rx, changed_rx);
+        assert!(refresh_copies < changed_copies);
+        assert_eq!(restart_copies, changed_copies);
+    }
+
     #[test]
     fn rank_identical_across_nodes() {
         let n = 10u16;
@@ -1212,10 +1367,16 @@ mod tests {
 
         let et_down = mk_et(2, EDGE_TX_FLAG_DOWN);
         assert!(is_edge_transport_urgent(&et_down, &tx_db));
+        // Only the edge the frame describes toward this node is this node's outgoing one.
+        let me = NodeId::new(3).unwrap();
+        assert!(reports_new_tx_down_for(&et_down, me, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_down, n2, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_up, me, &tx_db));
         assert!(tx_db.accept(&et_down, 2_000_000_000));
 
         let et_still_down = mk_et(3, EDGE_TX_FLAG_DOWN);
         assert!(!is_edge_transport_urgent(&et_still_down, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_still_down, me, &tx_db));
     }
 
     #[test]

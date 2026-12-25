@@ -19,14 +19,61 @@ use veer_common::{
     ActiveWireEpoch, AgentConfig, CsnpPacket, EdgeLsaEntry, IdentityMode, IdentityVerifyCounters,
     IngressVerifyDamper, MeshRegistry, MetricAdjEntry, MetricLsaPacket, MsgType, NodeId,
     NodeIdentity, NodeKeyCache, OriginVerifyLimiter, Packet, PairMacCounters, PairMacKeyKind,
-    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
-    StructureTransportEntry, UaAllocator, UaTable, V3FloodVerifyResult, V3Header, VerifiedRegistry,
-    WireEpochController, WireEpochMode, WireError, CAP16_ADAPTIVE_PROBE, CAP16_END_DX2,
-    CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER, CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY,
-    PROTOCOL_VERSION_V3, UA_WITHDRAW_HOLD_S,
+    StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket, UaAllocator, UaTable,
+    V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode, WireError,
+    CAP16_ADAPTIVE_PROBE, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
+    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, MAX_STRUCTURE_ADJS, PROTOCOL_VERSION_V3,
+    UA_WITHDRAW_HOLD_S,
 };
 use veer_probe::lsa::LsaDb;
 use zeroize::Zeroizing;
+
+/// The offset a peer's baseline drift slope is measured from, and the slope last derived there.
+#[derive(Debug, Clone, Copy)]
+struct BaselineSample {
+    baseline_ns: i64,
+    mono_s: u64,
+    peer_epoch: u64,
+    slope_ns_per_s: i32,
+}
+
+/// A baseline change this large is a path step, however long it took to show.
+const BASELINE_STEP_RESET_NS: i128 = 20_000_000;
+
+/// Returns the anchor to keep after observing `baseline_ns`. The slope is a finite difference
+/// over at least 5 s, so 1 s ticks do not flatten it to zero. A restarted peer, a change too
+/// fast to be oscillator drift, or one of 20 ms or more is a step: it re-anchors with no slope,
+/// because receivers would otherwise project the jump forward. The last bound covers an anchor
+/// left old while the peer was unreachable, which the rate limit alone would let through.
+fn advance_baseline_sample(
+    prev: Option<BaselineSample>,
+    baseline_ns: i64,
+    peer_epoch: u64,
+    mono_s: u64,
+) -> BaselineSample {
+    let mut next = BaselineSample {
+        baseline_ns,
+        mono_s,
+        peer_epoch,
+        slope_ns_per_s: 0,
+    };
+    let Some(prev) = prev.filter(|p| p.peer_epoch == peer_epoch) else {
+        return next;
+    };
+    let dt = mono_s.saturating_sub(prev.mono_s);
+    if dt < 5 {
+        return prev;
+    }
+    let delta = i128::from(baseline_ns) - i128::from(prev.baseline_ns);
+    let limit = i128::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
+    if delta.abs() <= limit * i128::from(dt) && delta.abs() < BASELINE_STEP_RESET_NS {
+        next.slope_ns_per_s = (delta / i128::from(dt)) as i32;
+    }
+    next
+}
+
+/// Shortest spacing of the CSNPs one healed adjacency gets outside the periodic round.
+const CSNP_PULL_FLOOR_S: u64 = 10;
 
 /// Far above any real `uA` state file; a larger file is treated as unreadable.
 const UA_STATE_MAX_BYTES: u64 = 128 * 1024;
@@ -149,8 +196,15 @@ pub(crate) struct IdentityRuntime {
     last_metric_tx_s: u64,
     last_csnp_tx_s: u64,
     last_structure_hash: [u8; 32],
-    /// `(baseline_ns, sample_mono_s, last_slope_ns_per_s)` updated only when `dt >= 5 s` (`P1-4`).
-    last_baseline_sample: BTreeMap<NodeId, (i64, u64, i32)>,
+    /// Anchor of each peer's baseline drift slope (`P1-4`).
+    last_baseline_sample: BTreeMap<NodeId, BaselineSample>,
+    /// Peers this node last reported as down; one coming back is owed a CSNP.
+    down_peers: std::collections::BTreeSet<NodeId>,
+    /// Healed adjacencies not yet sent the CSNP they are owed.
+    csnp_owed: std::collections::BTreeSet<NodeId>,
+    /// When each adjacency last got a CSNP outside the periodic round.
+    csnp_pulled_s: BTreeMap<NodeId, u64>,
+    adj_overflow_logged: bool,
     last_sent_metric: BTreeMap<NodeId, (MetricAdjEntry, u64)>,
     /// Per-origin `v3` TX-epoch latch (`P1-1`): rejects forged `v2` frames claiming an active origin
     /// whose `boot_epoch <= v3_seen[origin]` in `Enforce` mode while local epoch is `V3`.
@@ -294,6 +348,10 @@ impl IdentityRuntime {
             last_csnp_tx_s: 0,
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
+            down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
+            adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
             peer_verified_epoch: BTreeMap::new(),
@@ -413,6 +471,10 @@ impl IdentityRuntime {
             last_csnp_tx_s: 0,
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
+            down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
+            adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
             peer_verified_epoch: BTreeMap::new(),
@@ -745,15 +807,14 @@ impl IdentityRuntime {
     }
 
     /// Builds a signed `veer/v3` `StructureLsa` (`MsgType 10`, `A3`/`A7`) when structural state
-    /// (adjacencies, uA slots, transports, caps16, attr_gen16, verified MTU) changed or
-    /// `cfg.structure_refresh_s` elapsed. Stores local copy in `structure_db` for CSNP repair.
+    /// (adjacencies, uA slots, caps16, attr_gen16, MTU and its verification, capacity) changed or
+    /// `cfg.structure_refresh_s` elapsed. Link state and per-transport state are left out: no
+    /// receiver reads them from this frame, and they would turn every flap into a signed flood. Stores local copy in `structure_db` for CSNP repair.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_build_structure_lsa(
         &mut self,
         cfg: &AgentConfig,
         local_entries: &[EdgeLsaEntry],
-        mtu_states: &BTreeMap<(NodeId, veer_common::TransportId), veer_probe::mtu::MtuState>,
-        down_tx_ifaces: &std::collections::BTreeSet<(NodeId, veer_common::TransportId)>,
         attr_gen16: u16,
         ttl: u8,
         boot_epoch: u64,
@@ -764,44 +825,42 @@ impl IdentityRuntime {
         if self.active_epoch() != ActiveWireEpoch::V3 {
             return None;
         }
+        // A link that just healed may hide LSAs missed while it was down. Those repairs come
+        // from CSNP, so that peer is owed one now instead of at the end of the period.
+        let down_mask = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+        for e in local_entries {
+            if (e.flags & down_mask) != 0 {
+                self.down_peers.insert(e.peer_id);
+                self.csnp_owed.remove(&e.peer_id);
+            } else if self.down_peers.remove(&e.peer_id) {
+                self.csnp_owed.insert(e.peer_id);
+            }
+        }
+        if cfg.probe.adjacencies.len() > MAX_STRUCTURE_ADJS && !self.adj_overflow_logged {
+            self.adj_overflow_logged = true;
+            eprintln!(
+                "WARN StructureLsa carries only the first {MAX_STRUCTURE_ADJS} of {} adjacencies",
+                cfg.probe.adjacencies.len()
+            );
+        }
         let peers: Vec<NodeId> = cfg
             .probe
             .adjacencies
             .iter()
-            .take(64)
+            .take(MAX_STRUCTURE_ADJS)
             .map(|a| a.peer_id)
             .collect();
         self.sync_ua(&peers, mono_s);
         let id = self.node_identity.as_ref()?;
         let caps16 = self.local_caps16(base_caps);
-        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(64));
-        for adj in cfg.probe.adjacencies.iter().take(64) {
+        let mut entries = Vec::with_capacity(cfg.probe.adjacencies.len().min(MAX_STRUCTURE_ADJS));
+        for adj in cfg.probe.adjacencies.iter().take(MAX_STRUCTURE_ADJS) {
             let lsa_e = local_entries.iter().find(|e| e.peer_id == adj.peer_id);
-            let flags = lsa_e.map(|e| e.flags as u8).unwrap_or(0);
+            let flags = lsa_e.map_or(0, |e| (e.flags & veer_common::LSA_FLAG_MTU_VERIFIED) as u8);
             let eff_mtu = lsa_e.map(|e| e.effective_mtu).unwrap_or(adj.configured_mtu);
             let cap_x10 = lsa_e
                 .map(|e| u32::from(e.capacity_mbps_x10))
                 .unwrap_or((adj.capacity_mbps * 10.0).round() as u32);
-            let transports = adj
-                .resolved_transports()
-                .into_iter()
-                .map(|tx| {
-                    let key = (adj.peer_id, tx.id);
-                    let st = mtu_states.get(&key);
-                    let mut tflags = 0u8;
-                    if down_tx_ifaces.contains(&key) {
-                        tflags |= veer_common::EDGE_TX_FLAG_DOWN as u8;
-                    }
-                    if st.is_some_and(|m| m.verified) {
-                        tflags |= veer_common::EDGE_TX_FLAG_MTU_VERIFIED as u8;
-                    }
-                    StructureTransportEntry {
-                        tx_id: tx.id,
-                        flags: tflags,
-                        effective_mtu: st.map(|m| m.effective_mtu).unwrap_or(1280),
-                    }
-                })
-                .collect();
             let ua_sid = self
                 .ua_alloc
                 .slot_for(adj.peer_id)
@@ -812,7 +871,7 @@ impl IdentityRuntime {
                 flags,
                 effective_mtu: eff_mtu,
                 capacity_mbps_x10: cap_x10,
-                transports,
+                transports: Vec::new(),
             });
         }
         let mut h = blake3::Hasher::new();
@@ -824,10 +883,6 @@ impl IdentityRuntime {
             h.update(&[e.flags]);
             h.update(&e.effective_mtu.to_be_bytes());
             h.update(&e.capacity_mbps_x10.to_be_bytes());
-            for t in &e.transports {
-                h.update(&[t.tx_id.get(), t.flags]);
-                h.update(&t.effective_mtu.to_be_bytes());
-            }
         }
         let digest = *h.finalize().as_bytes();
         let due_refresh = self.last_structure_tx_s == 0
@@ -884,44 +939,20 @@ impl IdentityRuntime {
         let mut delta_changed = force_delta;
         let mut entries = Vec::with_capacity(local_entries.len());
         for e in local_entries {
-            // P1-4: Advance anchor sample ONLY when dt >= 5 s so slope is non-zero over 1 s ticks.
-            let slope = match self.last_baseline_sample.get(&e.peer_id).copied() {
-                Some((prev_b, prev_s, prev_slope)) => {
-                    let dt = mono_s.saturating_sub(prev_s);
-                    if dt >= 5 {
-                        let delta = e.baseline_offset_ns as i128 - prev_b as i128;
-                        // Keep the advertised slope within the same +/-500 ppm envelope as the
-                        // probe-side clock fit. A larger baseline jump is a delay step, not clock
-                        // drift, so advertise the new anchor with a zero slope.
-                        const MAX_CLOCK_DRIFT_NS_PER_S: i128 = 500_000;
-                        const BASELINE_STEP_RESET_NS: i128 = 20_000_000;
-                        let raw_slope = delta / (dt as i128);
-                        let new_slope = if delta.abs() >= BASELINE_STEP_RESET_NS {
-                            0
-                        } else {
-                            raw_slope.clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
-                                as i32
-                        };
-                        self.last_baseline_sample
-                            .insert(e.peer_id, (e.baseline_offset_ns, mono_s, new_slope));
-                        new_slope
-                    } else {
-                        prev_slope
-                    }
-                }
-                None => {
-                    self.last_baseline_sample
-                        .insert(e.peer_id, (e.baseline_offset_ns, mono_s, 0));
-                    0
-                }
-            };
+            let sample = advance_baseline_sample(
+                self.last_baseline_sample.get(&e.peer_id).copied(),
+                e.baseline_offset_ns,
+                e.peer_epoch,
+                mono_s,
+            );
+            self.last_baseline_sample.insert(e.peer_id, sample);
             let m = MetricAdjEntry {
                 peer_id: e.peer_id,
                 flags: e.flags as u8,
                 peer_epoch: e.peer_epoch,
                 raw_offset_ns: e.raw_offset_ns,
                 baseline_offset_ns: e.baseline_offset_ns,
-                baseline_slope_ns_per_s: slope,
+                baseline_slope_ns_per_s: sample.slope_ns_per_s,
                 p95_offset_ns: e.p95_offset_ns,
                 jitter_us: e.jitter_us,
                 loss_long_ppm: e.loss_long_ppm,
@@ -1001,13 +1032,22 @@ impl IdentityRuntime {
     /// metric anchor or a quick recovery can look unchanged and remain stale remotely.
     pub(crate) fn record_exempt_metric_anchor(&mut self, entries: &[EdgeLsaEntry], mono_s: u64) {
         for e in entries {
+            // A slope measured against another incarnation of the peer says nothing about this one.
             let slope = self
                 .last_baseline_sample
                 .get(&e.peer_id)
-                .map(|(_, _, slope)| *slope)
+                .filter(|s| s.peer_epoch == e.peer_epoch)
+                .map(|s| s.slope_ns_per_s)
                 .unwrap_or(0);
-            self.last_baseline_sample
-                .insert(e.peer_id, (e.baseline_offset_ns, mono_s, slope));
+            self.last_baseline_sample.insert(
+                e.peer_id,
+                BaselineSample {
+                    baseline_ns: e.baseline_offset_ns,
+                    mono_s,
+                    peer_epoch: e.peer_epoch,
+                    slope_ns_per_s: slope,
+                },
+            );
             let metric = MetricAdjEntry {
                 peer_id: e.peer_id,
                 flags: e.flags as u8,
@@ -1188,6 +1228,8 @@ impl IdentityRuntime {
     /// Clears local PQ pair-MAC keys and unlatches classic across all peers when our OWN
     /// `boot_epoch` bumps without a process restart (clock-step or epoch-echo heal, Gate W2 P1-4).
     pub(crate) fn on_local_boot_epoch_bump(&mut self) {
+        // The bump may follow a local clock step, which every anchored offset now includes.
+        self.last_baseline_sample.clear();
         for st in self.pq_pair_mac.values_mut() {
             st.fallback_until_gen = st.applied_gen.max(st.last_seen_gen);
             st.k_pq_cur = None;
@@ -1287,6 +1329,8 @@ impl IdentityRuntime {
     }
 
     /// Builds periodic (every 30 s) per-adjacency pair-MAC `Csnp` summary frames (`MsgType 12`, `A3`).
+    /// Between rounds, a healed adjacency gets one of its own, at most once per
+    /// `CSNP_PULL_FLOOR_S`, so a flapping link cannot multiply the rounds.
     pub(crate) fn maybe_build_periodic_csnps(
         &mut self,
         peers: &[NodeId],
@@ -1297,16 +1341,28 @@ impl IdentityRuntime {
         if self.active_epoch() != ActiveWireEpoch::V3 || self.structure_db.is_empty() {
             return Vec::new();
         }
-        if self.last_csnp_tx_s != 0 && mono_s.saturating_sub(self.last_csnp_tx_s) < 30 {
-            return Vec::new();
+        let periodic = self.last_csnp_tx_s == 0 || mono_s.saturating_sub(self.last_csnp_tx_s) >= 30;
+        if periodic {
+            self.last_csnp_tx_s = mono_s;
         }
-        self.last_csnp_tx_s = mono_s;
         let caps16 = self.local_caps16(base_caps);
         let mut out = Vec::new();
         if self.registry.is_none() {
             return out;
         }
         for &peer_id in peers {
+            if periodic {
+                self.csnp_owed.remove(&peer_id);
+            } else {
+                let floor_passed = self
+                    .csnp_pulled_s
+                    .get(&peer_id)
+                    .is_none_or(|&t| mono_s.saturating_sub(t) >= CSNP_PULL_FLOOR_S);
+                if !(floor_passed && self.csnp_owed.remove(&peer_id)) {
+                    continue;
+                }
+                self.csnp_pulled_s.insert(peer_id, mono_s);
+            }
             let Some(pair_key) = self.tx_pair_mac_key(peer_id) else {
                 continue;
             };
@@ -1914,6 +1970,10 @@ mod tests {
             last_csnp_tx_s: 0,
             last_structure_hash: [0u8; 32],
             last_baseline_sample: BTreeMap::new(),
+            down_peers: std::collections::BTreeSet::new(),
+            csnp_owed: std::collections::BTreeSet::new(),
+            csnp_pulled_s: BTreeMap::new(),
+            adj_overflow_logged: false,
             last_sent_metric: BTreeMap::new(),
             v3_seen: BTreeMap::new(),
             peer_verified_epoch: BTreeMap::new(),
@@ -2525,6 +2585,200 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert_eq!(ext.baseline_offset_ns, 10_300_000);
         assert_eq!(ext.raw_offset_ns, 10_300_000);
         assert_eq!(ext.p95_offset_ns, 10_300_000);
+    }
+
+    #[test]
+    fn drift_slope_ignores_steps_and_peer_restarts() {
+        let limit = i64::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
+        let anchor = advance_baseline_sample(None, 10_000_000, 7, 100);
+        assert_eq!(anchor.slope_ns_per_s, 0);
+        let drifting = advance_baseline_sample(Some(anchor), 10_100_000, 7, 105);
+        assert_eq!(drifting.slope_ns_per_s, 20_000);
+        // Between anchors the slope is held.
+        let held = advance_baseline_sample(Some(drifting), 10_120_000, 7, 106);
+        assert_eq!((held.mono_s, held.slope_ns_per_s), (105, 20_000));
+
+        for sign in [1, -1] {
+            let at_limit = drifting.baseline_ns + sign * limit * 5;
+            let kept = advance_baseline_sample(Some(drifting), at_limit, 7, 110);
+            assert_eq!(i64::from(kept.slope_ns_per_s), sign * limit);
+            let step = advance_baseline_sample(Some(drifting), at_limit + sign, 7, 110);
+            assert_eq!(step.slope_ns_per_s, 0);
+            assert_eq!((step.baseline_ns, step.mono_s), (at_limit + sign, 110));
+        }
+
+        // After a long gap the rate limit alone would pass a path step as drift.
+        let late = advance_baseline_sample(Some(drifting), 40_100_000, 7, 205);
+        assert_eq!((late.slope_ns_per_s, late.mono_s), (0, 205));
+
+        // A new peer epoch re-anchors at once, without waiting for the 5 s window.
+        let reboot = advance_baseline_sample(Some(drifting), 10_100_100, 8, 106);
+        assert_eq!((reboot.slope_ns_per_s, reboot.mono_s), (0, 106));
+        assert_eq!(reboot.peer_epoch, 8);
+    }
+
+    /// A node 1 runtime that has negotiated `veer/v3`, with `adjacencies` peers from id 2 up.
+    fn v3_origin(adjacencies: u16) -> (IdentityRuntime, AgentConfig) {
+        let seeds = [(1, [1; 32]), (2, [2; 32]), (3, [3; 32])];
+        let mut rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let rt2 = mk_id_rt(2, &seeds, IdentityMode::Enforce, WireEpochMode::Auto);
+        let mut toml = String::from(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        );
+        for p in 2..2 + adjacencies {
+            toml.push_str(&format!(
+                "[[probe.adjacencies]]\npeer_id = {p}\npeer_name = \"p{p}\"\niface = \"wg{p}\"\nlocal_addr = \"10.98.0.1\"\nremote_addr = \"10.98.1.2\"\nconfigured_mtu = 1420\ncapacity_mbps = 100.0\n"
+            ));
+        }
+        let cfg = AgentConfig::from_toml_str(&toml).unwrap();
+        let mut lsa_db = LsaDb::new(10);
+        lsa_db.accept(
+            veer_common::EdgeLsaPacket {
+                origin: NodeId::new(2).unwrap(),
+                ttl: 4,
+                boot_epoch: 1,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 1,
+                caps: rt2.effective_lsa_caps(LSA_CAP_FLEX_ALGO),
+                entries: vec![],
+            },
+            1_000_000_000,
+        );
+        rt.tick_e3_negotiation(&lsa_db, 1);
+        rt.tick_e3_negotiation(&lsa_db, 6);
+        assert_eq!(rt.active_epoch(), ActiveWireEpoch::V3);
+        (rt, cfg)
+    }
+
+    fn healthy_entry(peer: u16) -> EdgeLsaEntry {
+        EdgeLsaEntry {
+            peer_id: NodeId::new(peer).unwrap(),
+            flags: veer_common::LSA_FLAG_MTU_VERIFIED,
+            peer_epoch: 1,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 10_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 20_000,
+        }
+    }
+
+    fn build_structure(
+        rt: &mut IdentityRuntime,
+        cfg: &AgentConfig,
+        entries: &[EdgeLsaEntry],
+        attr_gen16: u16,
+        mono_s: u64,
+    ) -> Option<(StructureLsaPacket, Vec<u8>)> {
+        rt.maybe_build_structure_lsa(
+            cfg,
+            entries,
+            attr_gen16,
+            4,
+            1,
+            LSA_CAP_FLEX_ALGO,
+            mono_s,
+            mono_s as i64 * 1_000_000_000,
+        )
+    }
+
+    #[test]
+    fn structure_lsa_floods_only_for_fields_receivers_read() {
+        let (mut rt, cfg) = v3_origin(1);
+        let mut e = healthy_entry(2);
+        assert!(build_structure(&mut rt, &cfg, &[e], 0, 10).is_some());
+
+        e.flags |= veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+        assert!(build_structure(&mut rt, &cfg, &[e], 0, 11).is_none());
+        e.flags = veer_common::LSA_FLAG_MTU_VERIFIED;
+        assert!(build_structure(&mut rt, &cfg, &[e], 0, 12).is_none());
+
+        e.flags = 0;
+        let (pkt, _) = build_structure(&mut rt, &cfg, &[e], 0, 13).unwrap();
+        assert_eq!(pkt.entries[0].flags, 0);
+        assert!(pkt.entries[0].transports.is_empty());
+        e.capacity_mbps_x10 = 500;
+        assert!(build_structure(&mut rt, &cfg, &[e], 0, 14).is_some());
+        assert!(build_structure(&mut rt, &cfg, &[e], 3, 15).is_some());
+    }
+
+    #[test]
+    fn recovered_adjacency_alone_gets_a_damped_csnp() {
+        let (mut rt, cfg) = v3_origin(2);
+        let peers = [NodeId::new(2).unwrap(), NodeId::new(3).unwrap()];
+        let up = [healthy_entry(2), healthy_entry(3)];
+        let mut down = up;
+        down[0].flags |= veer_common::LSA_FLAG_LINK_DOWN;
+        let sent = |rt: &mut IdentityRuntime, mono_s: u64| {
+            rt.maybe_build_periodic_csnps(&peers, 1, LSA_CAP_FLEX_ALGO, mono_s)
+                .iter()
+                .map(|(peer, _)| peer.get())
+                .collect::<Vec<_>>()
+        };
+
+        build_structure(&mut rt, &cfg, &up, 0, 10).unwrap();
+        assert_eq!(sent(&mut rt, 10), [2, 3]);
+
+        build_structure(&mut rt, &cfg, &down, 0, 11);
+        assert!(sent(&mut rt, 11).is_empty());
+        // A peer with no probe snapshot this tick has not recovered.
+        build_structure(&mut rt, &cfg, &[], 0, 12);
+        assert!(sent(&mut rt, 12).is_empty());
+
+        build_structure(&mut rt, &cfg, &up, 0, 13);
+        assert_eq!(sent(&mut rt, 13), [2]);
+        assert!(sent(&mut rt, 14).is_empty());
+
+        // A second recovery inside the floor waits for it instead of being dropped.
+        build_structure(&mut rt, &cfg, &down, 0, 15);
+        build_structure(&mut rt, &cfg, &up, 0, 16);
+        assert!(sent(&mut rt, 16).is_empty());
+        assert!(sent(&mut rt, 22).is_empty());
+        assert_eq!(sent(&mut rt, 23), [2]);
+
+        // Down again before the floor passes: nothing is owed until it recovers.
+        build_structure(&mut rt, &cfg, &down, 0, 24);
+        build_structure(&mut rt, &cfg, &up, 0, 25);
+        build_structure(&mut rt, &cfg, &down, 0, 26);
+        assert!(sent(&mut rt, 33).is_empty());
+
+        // The periodic round keeps its own schedule.
+        assert!(sent(&mut rt, 39).is_empty());
+        assert_eq!(sent(&mut rt, 40), [2, 3]);
+    }
+
+    #[test]
+    fn structure_lsa_at_full_adjacency_count_fits_the_tunnel_mtu() {
+        let (mut rt, cfg) = v3_origin(MAX_STRUCTURE_ADJS as u16 + 1);
+        let (pkt, wire) = build_structure(&mut rt, &cfg, &[], 0, 10).unwrap();
+        assert_eq!(pkt.entries.len(), MAX_STRUCTURE_ADJS);
+        // 1280-byte minimum MTU less the IPv4 and UDP headers.
+        assert!(wire.len() <= 1280 - 28, "{} bytes", wire.len());
+    }
+
+    #[test]
+    fn local_boot_epoch_bump_drops_drift_anchors() {
+        let (mut rt, _) = v3_origin(1);
+        rt.last_baseline_sample.insert(
+            NodeId::new(2).unwrap(),
+            advance_baseline_sample(None, 10_000_000, 1, 100),
+        );
+        rt.on_local_boot_epoch_bump();
+        assert!(rt.last_baseline_sample.is_empty());
     }
 
     /// Verifies that in `V3`, p2p probes toward peers marked `legacy-v2` (and peers currently
@@ -4121,18 +4375,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let cfg = mk(&[1, 0x1001]);
         let mut rt = IdentityRuntime::load_from_config(&cfg).unwrap();
         let (pkt, _) = rt
-            .maybe_build_structure_lsa(
-                &cfg,
-                &[],
-                &BTreeMap::new(),
-                &Default::default(),
-                0,
-                4,
-                1,
-                0,
-                10,
-                10_000_000_000,
-            )
+            .maybe_build_structure_lsa(&cfg, &[], 0, 4, 1, 0, 10, 10_000_000_000)
             .unwrap();
         let slot = |peer: u16| {
             pkt.entries

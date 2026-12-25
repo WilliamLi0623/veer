@@ -369,6 +369,46 @@ pub(crate) fn update_advertised_silent(
     );
 }
 
+const LSA_DOWN_FLAGS: u16 = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+
+/// Rewrites the down flags of an origination from the current down sets, so an urgent re-send
+/// keeps every peer that is still down and drops any that has recovered. Carrier or admin down
+/// (`iface_down`) sets both flags and prunes both directions; probe silence (`link_down`) must only
+/// ever set `LINK_DOWN`.
+pub(crate) fn stamp_down_flags(
+    entries: &mut [EdgeLsaEntry],
+    iface_down: &BTreeSet<NodeId>,
+    link_down: &BTreeSet<NodeId>,
+) {
+    for e in entries {
+        e.flags &= !LSA_DOWN_FLAGS;
+        if iface_down.contains(&e.peer_id) {
+            e.flags |= LSA_DOWN_FLAGS;
+        } else if link_down.contains(&e.peer_id) {
+            e.flags |= veer_common::LSA_FLAG_LINK_DOWN;
+        }
+    }
+}
+
+/// Peers that `entries` advertises as down.
+pub(crate) fn down_flagged_peers(entries: &[EdgeLsaEntry]) -> impl Iterator<Item = NodeId> + '_ {
+    entries
+        .iter()
+        .filter(|e| (e.flags & LSA_DOWN_FLAGS) != 0)
+        .map(|e| e.peer_id)
+}
+
+/// True when a peer flagged down by an urgent frame is no longer down in `entries`. A flap shorter
+/// than one tick never reaches the last periodic origination, so comparing against that cannot see
+/// the recovery and only this check gets the flag withdrawn promptly.
+pub(crate) fn urgent_flag_retracted(
+    urgent_flagged: &BTreeSet<NodeId>,
+    entries: &[EdgeLsaEntry],
+) -> bool {
+    let still_down: BTreeSet<NodeId> = down_flagged_peers(entries).collect();
+    !urgent_flagged.is_subset(&still_down)
+}
+
 /// Detects shared-fate local uplink congestion directly from raw `DirectedObservation`s
 /// (BEFORE `solve_gauge_warm_at` filters out `link_down` pairs):
 /// returns `true` when at least 3 non-hard-down local peers exist, at least 2 of them
@@ -1562,7 +1602,7 @@ fn solve_objective(
             graph, dg, cc, p.src, p.dst, p.max_hops, p.max_loss, p.req_mtu, p.cap_pen,
         )
         .map(|pair| Solved {
-            degraded: pair.backup.is_none(),
+            degraded: pair.backup.is_none() || !path_within_loss(graph, &pair.primary, p.max_loss),
             primary: pair.primary,
             backup: pair.backup,
             node_disjoint: pair.node_disjoint,
@@ -1572,13 +1612,39 @@ fn solve_objective(
     }
 }
 
-fn path_within_loss(graph: &TopologyGraph, path: &AbstractPath, max_loss: f64) -> bool {
+pub(crate) fn path_within_loss(graph: &TopologyGraph, path: &AbstractPath, max_loss: f64) -> bool {
     path.hops.windows(2).all(|w| {
         graph
             .edges
             .get(&EdgeKey::new(w[0], w[1]))
             .is_some_and(|e| e.loss_ratio <= max_loss)
     })
+}
+
+/// Whether the active path is so far over `max_loss` that the policy should move to `cand`
+/// without waiting for the hold-down. The margin (twice the bound, and at least two points over
+/// it) keeps a noisy loss estimate near the bound from moving traffic, and `cand` must be within
+/// the bound so that two lossy paths are never swapped. `graph` is the one the path is validated on.
+pub(crate) fn loss_escape_due(
+    graph: &TopologyGraph,
+    active: Option<&AbstractPath>,
+    cur_valid: bool,
+    cand: Option<&AbstractPath>,
+    max_loss: f64,
+) -> bool {
+    let (Some(active), Some(cand)) = (active, cand) else {
+        return false;
+    };
+    if !cur_valid || max_loss >= 1.0 {
+        return false;
+    }
+    let limit = (2.0 * max_loss).max(max_loss + 0.02);
+    active.hops.windows(2).any(|w| {
+        graph
+            .edges
+            .get(&EdgeKey::new(w[0], w[1]))
+            .is_some_and(|e| e.loss_ratio > limit)
+    }) && path_within_loss(graph, cand, max_loss)
 }
 
 /// Rank of a Color 30 backup leg alone, in the solver's ladder order:
@@ -1760,7 +1826,7 @@ pub(crate) fn solve_policy<'a>(
                     if (got.0, got.1) > (have.0, have.1) {
                         s.backup = Some(bk);
                         s.node_disjoint = nd;
-                        s.degraded = false;
+                        s.degraded = !path_within_loss(rg, &s.primary, p.max_loss);
                         s.backup_from_base = true;
                     }
                 }
@@ -1882,7 +1948,8 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         cap_pen,
                         pair.backup_from_base,
                     );
-                    let deg = stable_bk.is_none();
+                    let deg =
+                        stable_bk.is_none() || !path_within_loss(sg, &pair.primary, *max_loss);
                     // A path being left is not one for slot 0 to watch.
                     let active_path = active_hops
                         .as_deref()
@@ -4462,7 +4529,8 @@ mod tests {
         );
     }
 
-    /// The primary stays lossy either way; only the backup leg can improve.
+    /// The primary stays lossy either way; only the backup leg can improve, and the policy still
+    /// reports degraded.
     #[test]
     fn color30_reopt_upgrades_backup_of_lossy_primary() {
         let mut obs = w31_obs(&[
@@ -4476,7 +4544,7 @@ mod tests {
         let resp = w31_c30(obs, None);
         assert_eq!(
             w31_slots(&resp),
-            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], false)
+            (vec![1, 6, 2], vec![1, 6, 2], vec![1, 4, 2], true)
         );
     }
 
@@ -5501,6 +5569,52 @@ mod tests {
     }
 
     #[test]
+    fn loss_escape_needs_a_path_far_over_the_bound_and_a_compliant_candidate() {
+        let n = |i: u16| NodeId::new(i).unwrap();
+        let graph = |direct_loss: f64, via_loss: f64| {
+            let mut g = TopologyGraph::new();
+            for (a, b, loss) in [(1, 2, direct_loss), (1, 3, via_loss), (3, 2, 0.0)] {
+                g.insert_edge(
+                    n(a),
+                    n(b),
+                    veer_cspf::GraphEdge {
+                        delay_ms: 10.0,
+                        jitter_ms: 0.1,
+                        loss_ratio: loss,
+                        rtt_ms: 20.0,
+                        capacity_mbps: 100.0,
+                        residual_mbps: 100.0,
+                        effective_mtu: 1420,
+                        mtu_verified: true,
+                        link_down: false,
+                    },
+                );
+            }
+            g
+        };
+        let active = mk_path(&[1, 2]);
+        let cand = mk_path(&[1, 3, 2]);
+        let due = |g: &TopologyGraph, valid, max_loss| {
+            loss_escape_due(g, Some(&active), valid, Some(&cand), max_loss)
+        };
+        assert!(due(&graph(0.30, 0.0), true, 0.02));
+        // The margin is the larger of twice the bound and two points over it.
+        assert!(!due(&graph(0.04, 0.0), true, 0.02));
+        assert!(due(&graph(0.041, 0.0), true, 0.02));
+        assert!(!due(&graph(0.19, 0.0), true, 0.10));
+        assert!(due(&graph(0.21, 0.0), true, 0.10));
+        assert!(
+            !due(&graph(0.30, 0.03), true, 0.02),
+            "candidate over the bound"
+        );
+        assert!(
+            !due(&graph(0.30, 0.0), false, 0.02),
+            "a dead path fails over"
+        );
+        assert!(!due(&graph(0.30, 0.0), true, 1.0), "no bound to enforce");
+    }
+
+    #[test]
     fn a_forced_departure_is_proposed_through_hold_down_and_freeze() {
         use veer_cspf::AntiFlapState;
         let propose = |restart_hold, leave, frozen| {
@@ -5872,5 +5986,59 @@ mod tests {
         assert_eq!(adv, p2, "a flickering verdict must not withdraw the flag");
         update_advertised_silent(&mut adv, &none, &none, busy);
         assert!(adv.is_empty(), "cleared once heard");
+    }
+
+    fn peers(ids: &[u16]) -> BTreeSet<NodeId> {
+        ids.iter().map(|&i| NodeId::new(i).unwrap()).collect()
+    }
+
+    const BOTH_DOWN: u16 = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+
+    fn down_bits(entries: &[EdgeLsaEntry]) -> Vec<u16> {
+        entries.iter().map(|e| e.flags & BOTH_DOWN).collect()
+    }
+
+    #[test]
+    fn stamping_keeps_every_peer_still_down_across_urgent_sends() {
+        let link = veer_common::LSA_FLAG_LINK_DOWN;
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3), mk_lsa_entry(4)];
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[2]));
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[2, 3]));
+        assert_eq!(down_bits(&e), [link, link, 0], "two successive silences");
+
+        stamp_down_flags(&mut e, &peers(&[3]), &peers(&[2]));
+        assert_eq!(
+            down_bits(&e),
+            [link, BOTH_DOWN, 0],
+            "silence then carrier down"
+        );
+    }
+
+    #[test]
+    fn stamping_clears_recovered_peers_and_leaves_other_flags() {
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3)];
+        e[0].flags = veer_common::LSA_FLAG_MTU_VERIFIED | BOTH_DOWN;
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[3]));
+        assert_eq!(e[0].flags, veer_common::LSA_FLAG_MTU_VERIFIED);
+        assert_eq!(
+            e[1].flags,
+            veer_common::LSA_FLAG_LINK_DOWN,
+            "a silent peer never gets IFACE_DOWN"
+        );
+    }
+
+    #[test]
+    fn urgent_flag_retraction_is_seen_even_without_a_periodic_down_origination() {
+        let mut e = vec![mk_lsa_entry(2), mk_lsa_entry(3)];
+        assert!(!urgent_flag_retracted(&peers(&[]), &e));
+        stamp_down_flags(&mut e, &peers(&[2]), &peers(&[]));
+        assert!(!urgent_flag_retracted(&peers(&[2]), &e), "still down");
+        assert!(urgent_flag_retracted(&peers(&[2, 3]), &e), "3 recovered");
+        stamp_down_flags(&mut e, &peers(&[]), &peers(&[]));
+        assert!(urgent_flag_retracted(&peers(&[2]), &e), "2 flapped back");
+        assert!(
+            urgent_flag_retracted(&peers(&[9]), &e),
+            "a peer missing from the origination is not down in it"
+        );
     }
 }

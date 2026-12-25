@@ -100,6 +100,63 @@ struct Pending {
     next_try_ns: u64,
 }
 
+/// Longest back-off after a failed install, unless twice the primary timeout is longer still.
+const SBFD_INSTALL_BACKOFF_CAP_NS: u64 = 1_000_000_000;
+/// Failed installs of one session are logged no more often than this.
+const SBFD_INSTALL_WARN_NS: u64 = 10_000_000_000;
+/// Slot-1 replies this many probe intervals apart end a silence of slot 1. Its sparsest steady
+/// probes are five apart.
+const SBFD_BK_SILENCE_TICKS: u64 = 10;
+
+/// How long the worker leaves a session alone after its `failures`th consecutive failed install:
+/// twice the primary timeout, doubled for each further failure, up to the cap.
+pub fn sbfd_install_backoff_ns(failures: u32, pri_timeout_ns: u64) -> u64 {
+    let base = pri_timeout_ns.saturating_mul(2);
+    let doubled = 1u64 << failures.saturating_sub(1).min(32);
+    base.saturating_mul(doubled)
+        .min(base.max(SBFD_INSTALL_BACKOFF_CAP_NS))
+}
+
+/// One session's run of failed installs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SbfdInstallRetry {
+    failures: u32,
+    /// The path generations they were counted on.
+    gens: (u64, u64),
+    warned_ns: Option<u64>,
+}
+
+impl SbfdInstallRetry {
+    /// Counts a failed install on the paths of `gens`: the back-off to leave, and whether to log.
+    pub fn failed(&mut self, gens: (u64, u64), now_ns: u64, pri_timeout_ns: u64) -> (u64, bool) {
+        self.rebound(gens);
+        self.gens = gens;
+        self.failures = self.failures.saturating_add(1);
+        let warn = self
+            .warned_ns
+            .is_none_or(|t| now_ns.saturating_sub(t) >= SBFD_INSTALL_WARN_NS);
+        if warn {
+            self.warned_ns = Some(now_ns);
+        }
+        (sbfd_install_backoff_ns(self.failures, pri_timeout_ns), warn)
+    }
+
+    /// Ends the run if a slot has been bound to a new path since, and says whether it did: what
+    /// failed for the old paths is no reason to wait before trying the new ones.
+    pub fn rebound(&mut self, gens: (u64, u64)) -> bool {
+        let rebound = self.failures > 0 && self.gens != gens;
+        if rebound {
+            self.failures = 0;
+        }
+        rebound
+    }
+
+    /// An install succeeded: the next failure is a first one again.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// What the gap is judged with.
 #[derive(Debug, Clone, Copy)]
 struct GapInput {
@@ -620,6 +677,8 @@ pub struct SbfdSessionState {
     /// more than five intervals.
     reply_rx_ns: u64,
     resumed_ns: u64,
+    /// The last slot-1 reply that ended a silence of slot 1, see [`SBFD_BK_SILENCE_TICKS`].
+    bk_back_ns: u64,
     /// The gate as the worker found it for this evaluation.
     gate: SbfdGate,
     pending: Option<Pending>,
@@ -670,6 +729,7 @@ impl SbfdSessionState {
             held_rx_ns: 0,
             reply_rx_ns: 0,
             resumed_ns: 0,
+            bk_back_ns: 0,
             gate: SbfdGate::Open,
             pending: None,
             parked: None,
@@ -844,8 +904,26 @@ impl SbfdSessionState {
             && quiet <= pri_timeout_ns.saturating_add(bk_timeout_ns)
     }
 
+    /// Nothing at all has come back on `slot` for [`SBFD_SILENT_AFTER_NS`] of its binding, not
+    /// counting a stall of the worker: probing it densely buys nothing until something does.
+    fn unanswered_long(&self, slot: &SbfdSlotState, now_ns: u64) -> bool {
+        let since = slot
+            .reset_ns
+            .max(slot.last_heard_ns)
+            .max(self.quiet_floor_ns);
+        now_ns.saturating_sub(since) >= SBFD_SILENT_AFTER_NS
+    }
+
+    /// Whether this tick probes slot 0: every tick, except on a remembered path that has gone
+    /// unanswered, which is then probed on slot 1's periodic turns only. Any reply restores every
+    /// tick. `legacy` is the fault-injection v0.6.0 cadence.
+    pub fn primary_due(&self, periodic: bool, now_ns: u64, legacy: bool) -> bool {
+        periodic || legacy || !self.suspended() || !self.unanswered_long(&self.pri, now_ns)
+    }
+
     /// Whether this tick probes slot 1: every fifth tick, and every tick while it is re-arming
-    /// (PR 3b R3) or a verdict may be near. `legacy` is the fault-injection v0.6.0 cadence.
+    /// (PR 3b R3) and not long unanswered, or a verdict may be near. `legacy` is the
+    /// fault-injection v0.6.0 cadence.
     pub fn backup_due(
         &self,
         periodic: bool,
@@ -857,7 +935,8 @@ impl SbfdSessionState {
     ) -> bool {
         periodic
             || (!legacy
-                && (self.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                && ((self.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                    && !self.unanswered_long(&self.bk, now_ns))
                     || self.pri_overdue(now_ns, interval_ns, pri_timeout_ns, bk_timeout_ns)))
     }
 
@@ -934,7 +1013,7 @@ impl SbfdSessionState {
         self.bk_legacy_rx_ns = 0;
         self.lag_ns = [0; 8];
         self.marked_lag_ns = [[0; 8]; 2];
-        (self.held_rx_ns, self.resumed_ns) = (0, 0);
+        (self.held_rx_ns, self.resumed_ns, self.bk_back_ns) = (0, 0, 0);
         if self
             .pending
             .take()
@@ -961,7 +1040,8 @@ impl SbfdSessionState {
         self.note_tick(seq, now_ns, bk_sent);
     }
 
-    fn note_tick(&mut self, seq: u64, now_ns: u64, bk_sent: bool) {
+    /// [`Self::record_tick`] for a tick that did not probe slot 0.
+    pub fn note_tick(&mut self, seq: u64, now_ns: u64, bk_sent: bool) {
         let i = seq as usize % self.ticks.len();
         self.ticks[i] = Tick {
             seq,
@@ -1143,6 +1223,13 @@ impl SbfdSessionState {
             slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
             slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
         }
+        if is_bk
+            && slot.last_rx_ns != 0
+            && now_ns.saturating_sub(slot.last_rx_ns)
+                > self.tick_ns.saturating_mul(SBFD_BK_SILENCE_TICKS)
+        {
+            self.bk_back_ns = now_ns;
+        }
         slot.last_rx_ns = slot.last_rx_ns.max(now_ns);
         slot.rtt_ns[(slot.rx_count % 8) as usize] = now_ns - tx;
         slot.rx_count += 1;
@@ -1177,7 +1264,8 @@ impl SbfdSessionState {
     /// While slot 0 stays silent a held verdict outlasts the late-arm window. It is given, then and
     /// after slot 0 has answered again, only if the gate was open at a time it would have been
     /// offered without the wait, and it stays on offer until [`Self::remember`] takes it or its
-    /// retries run out.
+    /// retries run out. One whose install failed does not run out while slot 0 stays silent, but
+    /// after a silence of slot 1 it waits a primary timeout of slot-1 replies again.
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
@@ -1245,12 +1333,19 @@ impl SbfdSessionState {
         self.pending = Some(p);
         let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
         if p.go {
-            // While slot 0 is silent: as long as the condition stands as well.
-            if !answered && due.is_none() && !retrying(&p) {
+            // While slot 0 is silent: as long as the condition stands as well. A failed install
+            // keeps it on offer past both, as nothing would arm it again on a primary that stays
+            // dead.
+            if !answered && due.is_none() && !p.install_failed && !retrying(&p) {
                 self.pending = None;
                 return None;
             }
-            return (p.open_seen && bk_alive).then_some(p.late);
+            // Slot 1 was silent since a failed install: slot 0 may have been cut off with it and
+            // have healed meanwhile, so it gets a primary timeout of probes to say so.
+            let slot0_heard_out = !p.install_failed
+                || self.bk_back_ns <= p.go_ns
+                || self.bk.last_rx_ns >= self.bk_back_ns.saturating_add(pri_timeout_ns);
+            return (p.open_seen && bk_alive && slot0_heard_out).then_some(p.late);
         }
         let view = self.gap_view(p.after_seq, now_ns);
         match view.judgement {
@@ -3968,6 +4063,70 @@ mod tests {
         assert!(sm.backup_due(true, 1081 * MS, iv, PRI_TO, BK_TO, false));
     }
 
+    /// Probes each slot is due over `[from_ms, to_ms)` at a 20 ms tick, every fifth one periodic.
+    fn due_counts(sm: &SbfdSessionState, from_ms: u64, to_ms: u64, legacy: bool) -> (usize, usize) {
+        (from_ms..to_ms).step_by(20).fold((0, 0), |(pri, bk), t| {
+            let periodic = t.is_multiple_of(100);
+            (
+                pri + usize::from(sm.primary_due(periodic, t * MS, legacy)),
+                bk + usize::from(sm.backup_due(periodic, t * MS, 20 * MS, PRI_TO, BK_TO, legacy)),
+            )
+        })
+    }
+
+    #[test]
+    fn sbfd_a_path_that_never_answers_is_probed_densely_for_2_s_only() {
+        // Bound at 1000 ms: 100 ticks of the silence bound, then 80 periodic ones.
+        let mut sm = two_slots();
+        assert_eq!(due_counts(&sm, 1000, 11_000, false), (500, 180));
+        // A remembered path on slot 0 backs off the same way.
+        sm.remember();
+        assert_eq!(due_counts(&sm, 1000, 11_000, false), (180, 180));
+        assert_eq!(due_counts(&sm, 1000, 11_000, true), (500, 100));
+        // A stall of the worker counts the silence anew.
+        sm.on_stall(20_000 * MS);
+        assert_eq!(due_counts(&sm, 20_000, 22_000, false), (100, 100));
+        assert_eq!(due_counts(&sm, 22_000, 23_000, false), (10, 10));
+    }
+
+    #[test]
+    fn sbfd_any_reply_restores_dense_probing() {
+        let mut sm = two_slots();
+        sm.remember();
+        for slot in [0, 1] {
+            assert!(sm.on_reply(&mk_reply(2, 1, slot, 1, (8_995 * MS) as i64), 9_000 * MS));
+        }
+        assert_eq!(due_counts(&sm, 9_000, 11_000, false), (100, 100));
+        assert_eq!(due_counts(&sm, 11_000, 12_000, false), (10, 10));
+        // A reply too old to be accepted shows the path delivers all the same.
+        for slot in [0, 1] {
+            assert!(!sm.on_reply(&mk_reply(2, 1, slot, 2, (12_000 * MS) as i64), 14_000 * MS));
+        }
+        assert_eq!(due_counts(&sm, 14_000, 16_000, false), (100, 100));
+    }
+
+    #[test]
+    fn sbfd_a_remembered_path_that_heals_still_recovers() {
+        let mut sm = two_slots();
+        sm.remember();
+        let healed = 60_000u64;
+        let mut seq = 0;
+        let recovered = (1000..90_000u64).step_by(20).find(|&t| {
+            seq += 1;
+            if sm.primary_due(t.is_multiple_of(100), t * MS, false) && t >= healed {
+                let rx = (t + 10) * MS;
+                assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (t * MS) as i64), rx));
+            }
+            sm.check_recovery((t + 10) * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS)
+        });
+        let hold = SBFD_RECOVERY_HOLD_NS / MS;
+        assert!(
+            recovered.is_some_and(|t| (healed + hold..=healed + hold + 200).contains(&t)),
+            "{recovered:?}"
+        );
+        assert!(!sm.primary_failed());
+    }
+
     /// A probe the send refused for a local reason says nothing about the path.
     #[test]
     fn sbfd_never_armed_counts_only_probes_the_send_offered_to_the_path() {
@@ -4206,6 +4365,8 @@ mod tests {
         pri_after_main: Option<u64>,
         /// The gap as judged when the rule's verdict was taken.
         at_verdict: Option<GapView>,
+        /// `evidence_timing_ns` as the rule's verdict was taken.
+        evidence: Option<(u64, u64)>,
         /// The first verdict dropped as a shared silence: its time, the gap, and the slot-1
         /// probes of the windows that were confirmed.
         blocked: Option<(u64, GapView, Vec<u64>)>,
@@ -4257,6 +4418,8 @@ mod tests {
         let (mut arrivals, mut sent_bk, mut sent_pri) = (Vec::new(), Vec::new(), Vec::new());
         // The worker's back-off after a refused or failed verdict, for the rule and for `main`.
         let (mut backoff, mut main_backoff, mut grace_until) = (0u64, 0u64, 0u64);
+        let (mut retry, mut main_retry) =
+            (SbfdInstallRetry::default(), SbfdInstallRetry::default());
         // When `ms` falls inside the step from `before` to `now`.
         let crossed = |before: u64, now: u64, ms: u64| before < at(ms) && now >= at(ms);
         let mut sm = session();
@@ -4272,6 +4435,7 @@ mod tests {
         let mut next_tx = now + iv;
         let (mut new, mut main, mut pri_after_main) = (None, None, None);
         let (mut at_verdict, mut blocked) = (None, None);
+        let mut evidence = None;
         // A verdict `main` gave near the end still has to be decided.
         while now < at(end_ms) || (new.is_none() && main.is_some_and(|m| now < m + 3_000 * MS)) {
             let wake = sm
@@ -4432,13 +4596,14 @@ mod tests {
             if now >= next_tx {
                 next_tx = now + iv;
                 ticks += 1;
-                let send_backup =
-                    sm.backup_due(ticks.is_multiple_of(5), now, iv, pri_to, bk_to, false);
+                let periodic = ticks.is_multiple_of(5);
+                let send_primary = sm.primary_due(periodic, now, false);
+                let send_backup = sm.backup_due(periodic, now, iv, pri_to, bk_to, false);
                 seq += 1;
                 let dropped = faults
                     .iter()
                     .any(|&f| matches!(f, Fault::HeadendEgress(a, b) if within(now, a, b)));
-                for slot in 0..=u8::from(send_backup) {
+                for slot in u8::from(!send_primary)..=u8::from(send_backup) {
                     if !(dropped || slot == 1 && loss_pct > 0 && draw() % 100 < loss_pct) {
                         let time = now + net.fwd[usize::from(slot)] * MS;
                         wire.push(Reverse((
@@ -4452,8 +4617,12 @@ mod tests {
                         )));
                     }
                 }
-                sm.record_tick(seq, now, send_backup, &Ok(()));
-                sent_pri.push((seq, now));
+                if send_primary {
+                    sm.record_tick(seq, now, send_backup, &Ok(()));
+                    sent_pri.push((seq, now));
+                } else {
+                    sm.note_tick(seq, now, send_backup);
+                }
                 if send_backup {
                     sent_bk.push((seq, now));
                 }
@@ -4473,7 +4642,9 @@ mod tests {
             };
             let fails = any(&|f| matches!(f, Fault::InstallFails(a, b) if within(now, a, b)));
             // `gate_sbfd_verdict` and the install.
-            let act = |session: &mut SbfdSessionState, backoff: &mut u64| {
+            let act = |session: &mut SbfdSessionState,
+                       backoff: &mut u64,
+                       retry: &mut SbfdInstallRetry| {
                 if gate != SbfdGate::Open {
                     session.hold_verdict(now);
                     session.note_refused();
@@ -4481,7 +4652,7 @@ mod tests {
                     false
                 } else if fails {
                     session.note_install_failed();
-                    *backoff = now + 2 * pri_to;
+                    *backoff = now + retry.failed((0, 0), now, pri_to).0;
                     false
                 } else {
                     true
@@ -4492,7 +4663,7 @@ mod tests {
                 && main_rule(&mut reference, now, pri_to, bk_to).is_some()
             {
                 offered.1.get_or_insert(now);
-                if act(&mut reference, &mut main_backoff) {
+                if act(&mut reference, &mut main_backoff, &mut main_retry) {
                     main = Some(now);
                 }
             }
@@ -4524,8 +4695,10 @@ mod tests {
                 assert!(!never_armed, "slot 0 armed during the warm-up");
                 offered.0.get_or_insert(now);
                 let view = sm.gap_view(after_seq, now);
-                if act(&mut sm, &mut backoff) {
+                let timing = sm.evidence_timing_ns(now);
+                if act(&mut sm, &mut backoff, &mut retry) {
                     new = Some(now);
+                    evidence = timing;
                     at_verdict = Some(view);
                     sm.mark_failed_over_with_late(late);
                 }
@@ -4547,6 +4720,7 @@ mod tests {
             main,
             pri_after_main,
             at_verdict,
+            evidence,
             blocked,
             sm,
             arrivals,
@@ -4748,6 +4922,98 @@ mod tests {
         assert!(failed.is_empty(), "lost: {failed:?}");
     }
 
+    /// The absolute cost of a detection, which the comparisons with `main` do not show: from slot
+    /// 0's last accepted reply to the verdict, for a primary that stays dead. The same runs count
+    /// the failovers taken for a primary that does not. The bounds are what the rule measures, so
+    /// that a change of its timing shows up as a gain or a loss.
+    #[test]
+    fn sim_detection_latency_of_a_dead_primary_stays_within_bounds() {
+        // The default timers are the shipped ones.
+        let cfg = veer_common::AgentConfig::from_toml_str(
+            r#"
+default_backend = "srv6-usid"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .expect("minimal config");
+        assert_eq!(
+            (DEFAULT_TIMERS.iv, DEFAULT_TIMERS.pri),
+            (cfg.fast_probe_interval_ms, cfg.fast_probe_timeout_ms)
+        );
+        // `(return jitter, primary timeout, fault, p50, worst)`, in ms.
+        const LATENCY: [(u64, u64, &str, u64, u64); 12] = [
+            (0, 80, "cut", 160, 340),
+            (0, 80, "cut both ways", 220, 320),
+            (0, 200, "cut", 201, 340),
+            (0, 200, "cut both ways", 220, 320),
+            (10, 80, "cut", 169, 349),
+            (10, 80, "cut both ways", 231, 355),
+            (10, 200, "cut", 212, 349),
+            (10, 200, "cut both ways", 233, 355),
+            (25, 80, "cut", 196, 362),
+            (25, 80, "cut both ways", 261, 389),
+            (25, 200, "cut", 217, 369),
+            (25, 200, "cut both ways", 266, 395),
+        ];
+        // `(return jitter, primary timeout, verdicts)` for faults the primary recovers from.
+        const PARTIAL: [(u64, u64, u32); 6] = [
+            (0, 80, 17580),
+            (0, 200, 8758),
+            (10, 80, 18355),
+            (10, 200, 8686),
+            (25, 80, 18323),
+            (25, 200, 8536),
+        ];
+        let (mut latency, mut partial) = (Vec::new(), Vec::new());
+        for jitter in [0, 10, 25] {
+            let mut delays = std::collections::BTreeMap::new();
+            let mut verdicts = std::collections::BTreeMap::new();
+            primary_grid(0, jitter, |f, t, _, _, out| {
+                if !f.3 {
+                    *verdicts.entry(t.pri).or_insert(0u32) += u32::from(out.new.is_some());
+                    return;
+                }
+                let new = out.new.expect("a dead primary not failed over");
+                let (waited, held) = out.evidence.expect("a verdict without its timing");
+                delays
+                    .entry((t.pri, f.0))
+                    .or_insert_with(Vec::new)
+                    .push(t.pri * MS + waited + held);
+                if jitter == 0 {
+                    let heard = out.arrivals.iter().filter(|a| a.1 == 0 && a.0 <= new);
+                    let last = heard.map(|a| a.0).max().expect("slot 0 armed");
+                    assert_eq!(new - last, t.pri * MS + waited + held);
+                }
+            });
+            for ((pri, fault), mut d) in delays {
+                d.sort_unstable();
+                let (p50, worst) = (d[(d.len() - 1) / 2] / MS, d[d.len() - 1] / MS);
+                latency.push((jitter, pri, fault, p50, worst));
+            }
+            partial.extend(verdicts.into_iter().map(|(pri, n)| (jitter, pri, n)));
+        }
+        eprintln!("detection latency: {latency:?}");
+        eprintln!("partial-fault verdicts: {partial:?}");
+        assert_eq!(latency.len(), LATENCY.len());
+        for (got, bound) in latency.iter().zip(LATENCY) {
+            assert_eq!((got.0, got.1, got.2), (bound.0, bound.1, bound.2));
+            assert!(
+                got.3 <= bound.3 && got.4 <= bound.4,
+                "{got:?} over {bound:?}"
+            );
+        }
+        assert_eq!(partial.len(), PARTIAL.len());
+        for (got, bound) in partial.iter().zip(PARTIAL) {
+            assert_eq!((got.0, got.1), (bound.0, bound.1));
+            assert!(got.2 <= bound.2, "{got:?} over {bound:?}");
+        }
+    }
+
     /// Lossy backup: a failover is lost only for an outage that had ended, and only with every
     /// slot-1 probe of a window lost.
     #[test]
@@ -4937,6 +5203,52 @@ mod tests {
             eprintln!("C3, jitter {jitter} ms, {kind}, primary timeout {pri}: {runs} runs, main {by_main}, the rule {by_rule}");
         }
         (rows, broken)
+    }
+
+    /// The verdicts given during a silence of both slots, by kind: some met no probe of the
+    /// matching window, which the tests above allow. Their number is pinned so that a change of
+    /// the rule's timing cannot add to them unnoticed.
+    #[test]
+    fn sim_c3_verdicts_during_a_shared_silence_stay_within_bounds() {
+        // `(return jitter, kind, primary timeout, verdicts)`.
+        const BOUNDS: [(u64, &str, u64, u32); 24] = [
+            (0, "headend egress", 80, 530),
+            (0, "headend egress", 200, 0),
+            (0, "headend ingress", 80, 520),
+            (0, "headend ingress", 200, 220),
+            (0, "peer ingress", 80, 415),
+            (0, "peer ingress", 200, 0),
+            (0, "shared return", 80, 415),
+            (0, "shared return", 200, 0),
+            (10, "headend egress", 80, 790),
+            (10, "headend egress", 200, 0),
+            (10, "headend ingress", 80, 1436),
+            (10, "headend ingress", 200, 738),
+            (10, "peer ingress", 80, 800),
+            (10, "peer ingress", 200, 23),
+            (10, "shared return", 80, 800),
+            (10, "shared return", 200, 23),
+            (25, "headend egress", 80, 813),
+            (25, "headend egress", 200, 0),
+            (25, "headend ingress", 80, 1492),
+            (25, "headend ingress", 200, 700),
+            (25, "peer ingress", 80, 911),
+            (25, "peer ingress", 200, 39),
+            (25, "shared return", 80, 911),
+            (25, "shared return", 200, 39),
+        ];
+        let mut got = Vec::new();
+        for jitter in [0, 10, 25] {
+            for ((kind, pri), [_, _, by_rule]) in silence_verdicts(|_, _| true, jitter).0 {
+                got.push((jitter, kind, pri, by_rule));
+            }
+        }
+        eprintln!("shared-silence verdicts: {got:?}");
+        assert_eq!(got.len(), BOUNDS.len());
+        for (got, bound) in got.iter().zip(BOUNDS) {
+            assert_eq!((got.0, got.1, got.2), (bound.0, bound.1, bound.2));
+            assert!(got.3 <= bound.3, "{got:?} over {bound:?}");
+        }
     }
 
     /// Silences longer than the pending limit and than the ticks remembered.
@@ -6051,6 +6363,91 @@ mod tests {
             broken.is_empty(),
             "installed where main never did, by (forward delays, failing for): {broken:?}"
         );
+    }
+
+    /// An install that fails for longer than the pending limit does not abandon a primary that is
+    /// still dead: the switch comes within the back-off cap once installs work again.
+    #[test]
+    fn sim_a_primary_still_dead_is_switched_once_installs_work_again() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in [Net::plain(10, 150, 10), Net::plain(10, 30, 10)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let faults = [Fault::PrimaryForward(a), Fault::InstallFails(a, a + 3_000)];
+                    let out = simulate(t, net, &faults, a + 6_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert!(
+                        new.is_some_and(|n| (3_000..=4_100).contains(&n)),
+                        "{t:?} {net:?} phase {phase}: {new:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sim_a_failed_verdict_waits_for_slot0_after_both_slots_were_silent() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            // Slot 1's round trip is the shorter one, so its replies are back first.
+            for net in [Net::plain(100, 10, 100), Net::plain(60, 10, 60)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let faults = [
+                        Fault::PrimaryOut(a, a + 3_000),
+                        Fault::InstallFails(a, a + 2_500),
+                        Fault::HeadendIngress(a + 1_500, a + 5_000),
+                    ];
+                    let out = simulate(t, net, &faults, a + 7_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert_eq!(new, None, "{t:?} {net:?} phase {phase}");
+
+                    // A primary that did not heal is still left.
+                    let faults = [
+                        Fault::PrimaryForward(a),
+                        Fault::InstallFails(a, a + 2_500),
+                        Fault::HeadendIngress(a + 1_500, a + 5_000),
+                    ];
+                    let out = simulate(t, net, &faults, a + 7_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert!(
+                        new.is_some_and(|n| (5_000..=6_000).contains(&n)),
+                        "{t:?} {net:?} phase {phase}: {new:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sbfd_install_backoff_doubles_up_to_a_cap() {
+        let ms = |n, pri| sbfd_install_backoff_ns(n, pri * MS) / MS;
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|n| ms(n, 80)),
+            [160, 320, 640, 1_000, 1_000]
+        );
+        assert_eq!([1, 2, 3].map(|n| ms(n, 200)), [400, 800, 1_000]);
+        // A primary timeout beyond the cap keeps its own pace.
+        assert_eq!([1, 2].map(|n| ms(n, 900)), [1_800, 1_800]);
+        assert_eq!(ms(u32::MAX, 80), 1_000);
+        assert_eq!(sbfd_install_backoff_ns(u32::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn sbfd_install_failures_are_counted_per_path_generation_and_logged_sparingly() {
+        let (pri, s) = (80 * MS, 1_000 * MS);
+        let mut r = SbfdInstallRetry::default();
+        assert_eq!(r.failed((1, 1), s, pri), (160 * MS, true));
+        assert_eq!(r.failed((1, 1), 2 * s, pri), (320 * MS, false));
+        assert_eq!(r.failed((1, 1), 10 * s, pri), (640 * MS, false));
+        assert_eq!(r.failed((1, 1), 11 * s, pri), (s, true));
+        assert!(!r.rebound((1, 1)));
+        // A new path starts over, without logging any faster.
+        assert!(r.rebound((2, 1)));
+        assert!(!r.rebound((2, 1)));
+        assert_eq!(r.failed((2, 1), 12 * s, pri), (160 * MS, false));
+        r.succeeded();
+        assert!(!r.rebound((3, 1)));
+        assert_eq!(r.failed((3, 1), 13 * s, pri), (160 * MS, true));
     }
 
     /// A decided verdict is offered again only while slot 1 is alive.
