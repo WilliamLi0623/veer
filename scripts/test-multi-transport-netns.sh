@@ -489,6 +489,116 @@ grep -qE '^fd7e:7e00:2::/48 dev wg-t1 .*metric 1024' <<<"$p4_repaired" || {
 }
 echo "PASS [MT-3c]: Primary recovery/unsplice and single-transport wg-t1 flap proto 4 self-heal verified."
 
+# Transport of a node's nexthop towards its peer.
+nh_dev() { # <netns>
+  ip -n "$1" -6 nexthop show proto 199 | sed -n 's/.* dev \(wg-t[12]\) .*/\1/p' | head -1
+}
+
+# The hold-down may have grown to max_hold_s (30 s) by now, and the loss average needs some seconds.
+wait_dev() { # <netns> <dev> <timeout s> <what>
+  local end=$((SECONDS + $3)) t0=$SECONDS
+  while ((SECONDS < end)); do
+    if [[ "$(nh_dev "$1")" == "$2" ]]; then
+      echo "  $4: on $2 after $((SECONDS - t0)) s"
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "FAIL: $4: not on $2 within $3 s (now on $(nh_dev "$1"))" >&2
+  echo "--- a.log ---" >&2; tail -40 "${TMP_DIR}/a.log" >&2 || true
+  echo "--- b.log ---" >&2; tail -40 "${TMP_DIR}/b.log" >&2 || true
+  exit 1
+}
+
+stop_node() { # <A|B>
+  local -n pid="PID_$1"
+  kill "$pid"
+  wait "$pid" 2>/dev/null || true
+  pid=""
+}
+
+start_node() { # <A|B>
+  local -n pid="PID_$1"
+  local n="${1,,}"
+  "$VEERD_BIN" --config "${TMP_DIR}/${n}.toml" >>"${TMP_DIR}/${n}.log" 2>&1 &
+  pid=$!
+}
+
+# Netem on one node's end of an underlay: u4 carries wg-t1, u6 wg-t2.
+netem() { # <A|B> <u4|u6> <netem arguments>...
+  local -n ns="NS_$1"
+  local dev="$2-${1,,}"
+  shift 2
+  tc -n "$ns" qdisc replace dev "$dev" root netem "$@"
+}
+
+echo "=== [MT-5] Lossy active transport (per-direction): leaves it, once, and returns when it is clean ==="
+wait_dev "$NS_A" wg-t2 90 "A before the loss"
+netem A u6 delay 10ms loss 40%
+wait_dev "$NS_A" wg-t1 90 "A with 40 % loss on wg-t2"
+for _ in $(seq 1 100); do
+  [[ "$(nh_dev "$NS_A")" == "wg-t1" ]] || { echo "FAIL: A went back to the lossy wg-t2" >&2; exit 1; }
+  sleep 0.2
+done
+netem A u6 delay 10ms
+wait_dev "$NS_A" wg-t2 90 "A after the loss"
+echo "PASS [MT-5]: 40 % loss moved A to wg-t1 without flapping, and back once wg-t2 was clean."
+
+echo "=== [MT-6] Restart on the secondary transport: the nexthop never leaves it ==="
+ip netns exec "$NS_A" ping -I vrf-c10 -i 0.1 -c 250 -W 1 10.99.2.1 >"${TMP_DIR}/restart-ping.txt" 2>&1 &
+PING_PID=$!
+sleep 1
+stop_node A
+sleep 2
+start_node A
+for _ in $(seq 1 100); do
+  dev="$(nh_dev "$NS_A")"
+  [[ "$dev" == "wg-t2" ]] || { echo "FAIL: A moved to '${dev}' after a restart on wg-t2" >&2; tail -40 "${TMP_DIR}/a.log" >&2; exit 1; }
+  sleep 0.2
+done
+wait "$PING_PID" || true
+rx="$(sed -n 's/.* \([0-9]*\) received.*/\1/p' "${TMP_DIR}/restart-ping.txt")"
+[[ "${rx:-0}" -ge 245 ]] || { echo "FAIL: only ${rx:-0} of 250 pings answered across the restart" >&2; exit 1; }
+echo "PASS [MT-6]: A stayed on wg-t2 across a restart, ${rx} of 250 pings answered."
+
+echo "=== [MT-7] Restart on a secondary transport that died meanwhile: traffic must leave it ==="
+stop_node A
+netem A u6 loss 100%
+netem B u6 loss 100%
+start_node A
+wait_dev "$NS_A" wg-t1 20 "A alone restarted, wg-t2 dead"
+ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
+netem A u6 delay 10ms
+netem B u6 delay 40ms
+wait_dev "$NS_A" wg-t2 90 "A with wg-t2 back"
+# Neither node has ever heard the other on wg-t2 then, so there is no report that it is down.
+stop_node A
+stop_node B
+netem A u6 loss 100%
+netem B u6 loss 100%
+start_node A
+start_node B
+wait_dev "$NS_A" wg-t1 30 "both restarted, wg-t2 dead"
+ip netns exec "$NS_A" ping -I vrf-c10 -c 5 -i 0.05 10.99.2.1 >/dev/null
+netem A u6 delay 10ms
+netem B u6 delay 40ms
+echo "PASS [MT-7]: A left a dead wg-t2 after its own restart and after a restart of both nodes."
+
+echo "=== [MT-8] transport_mode = failover: a lossy primary is left, and used again once clean ==="
+stop_node A
+stop_node B
+sed -i 's/^transport_mode = .*/transport_mode = "failover"/' "${TMP_DIR}/a.toml" "${TMP_DIR}/b.toml"
+start_node A
+start_node B
+wait_dev "$NS_A" wg-t1 90 "A on the primary"
+sleep 15 # both transports measured and MTU-verified
+[[ "$(nh_dev "$NS_A")" == "wg-t1" ]] || { echo "FAIL: A left a clean primary in failover mode" >&2; exit 1; }
+netem A u4 delay 40ms loss 40%
+wait_dev "$NS_A" wg-t2 90 "A with 40 % loss on the primary"
+netem A u4 delay 40ms
+wait_dev "$NS_A" wg-t1 90 "A after the loss"
+echo "PASS [MT-8]: failover mode left a primary with 40 % loss and returned to it."
+
 echo "=== [MT-4] --rollback cleanliness, untouched proto 4 fallback & zero root-netns contamination ==="
 stop_daemons
 "$VEERD_BIN" --config "${TMP_DIR}/a.toml" --rollback
