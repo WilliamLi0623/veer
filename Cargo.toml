@@ -15,7 +15,8 @@ members = [
 [workspace.package]
 version = "0.8.1"
 # No crates.io release for 0.8.1 (see [workspace.metadata.veer-release] below): `cargo publish`
-# refuses too. Remove for 0.9.0.
+# refuses too. For 0.9.0 set both back: `publish = true` here and `publish-crates = true` below
+# (the release workflow fails if they disagree).
 publish = false
 edition = "2021"
 rust-version = "1.88"
@@ -93,6 +94,6 @@ opt-level = 2
 # Read by the release workflow, which fails if the value is not a boolean. `0.8.1` changes public
 # items of `veer-common` and `veer-probe` (see CHANGELOG), which would break builds of the published
 # `veerd 0.8.0` against `0.8.1` crates on crates.io: this release ships binaries and packages only.
-# Set back to true for `0.9.0`.
+# Set back to true for `0.9.0`, together with `publish` in [workspace.package].
 [workspace.metadata.veer-release]
 publish-crates = false

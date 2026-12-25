@@ -119,12 +119,18 @@ jobs:
           # `[workspace.metadata.veer-release] publish-crates = false` in Cargo.toml keeps a
           # version off crates.io; without that table the crates are published. Publishing cannot
           # be undone, so a table without a boolean `publish-crates` (a misspelled key or value)
-          # fails the gate instead of publishing.
+          # fails the gate instead of publishing. `cargo publish --workspace` skips a crate with
+          # `publish = false` and still succeeds, so the gate also fails when the crates are to be
+          # published while a crate under crates/ has it set.
           publish_crates="$(cargo metadata --format-version 1 --no-deps \
             | jq -er '.metadata["veer-release"] as $r
-                | if $r == null then "true"
-                  elif ($r["publish-crates"] | type) == "boolean" then ($r["publish-crates"] | tostring)
-                  else error("[workspace.metadata.veer-release] needs publish-crates = true or false") end')"
+                | ([.packages[] | select(.manifest_path | test("/crates/")) | select(.publish == []) | .name]) as $closed
+                | (if $r == null then "true"
+                   elif ($r["publish-crates"] | type) == "boolean" then ($r["publish-crates"] | tostring)
+                   else error("[workspace.metadata.veer-release] needs publish-crates = true or false") end)
+                | if . == "true" and ($closed | length) > 0
+                  then error("crates would be published, but publish = false is set for: " + ($closed | join(", ")))
+                  else . end')"
           echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
           echo "publish_crates=${publish_crates}" >> "$GITHUB_OUTPUT"
           echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish_crates=${publish_crates}"

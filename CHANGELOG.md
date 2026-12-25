@@ -15,7 +15,7 @@ Upgrade notes: no config or wire change. The eBPF objects, `attach-ebpf.sh` and 
 Not published to crates.io; listed for those who build from the tag.
 
 - Breaking: `veer_common::TeEvent` has three new public fields, `proof_age_ms`, `evidence_wait_ms` and `install_ms`.
-- Breaking: `MetricAdjEntry::exceeds_metric_significance` takes the previously sent entry (`&Self`) instead of a baseline offset.
+- Breaking: `MetricAdjEntry::exceeds_metric_significance` is called on the previously sent entry and takes the current one (`actual: &Self`) instead of a baseline offset.
 - Breaking: `LsaDb::all_entries_extrapolated` yields `ExtrapolatedMetricOffsets` (raw, baseline and p95) instead of the baseline offset alone.
 - Added `veer_probe::lsa::ExtrapolatedMetricOffsets`, `MetricAdjEntry::extrapolated_raw_ns` and `extrapolated_p95_ns`, and `veer_common::regime_a::{MAX_DRIFT_SLOPE_NS_PER_S, usable_drift_slope}`.
 
