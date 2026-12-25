@@ -898,8 +898,26 @@ impl SbfdSessionState {
             && quiet <= pri_timeout_ns.saturating_add(bk_timeout_ns)
     }
 
+    /// Nothing at all has come back on `slot` for [`SBFD_SILENT_AFTER_NS`] of its binding, not
+    /// counting a stall of the worker: probing it densely buys nothing until something does.
+    fn unanswered_long(&self, slot: &SbfdSlotState, now_ns: u64) -> bool {
+        let since = slot
+            .reset_ns
+            .max(slot.last_heard_ns)
+            .max(self.quiet_floor_ns);
+        now_ns.saturating_sub(since) >= SBFD_SILENT_AFTER_NS
+    }
+
+    /// Whether this tick probes slot 0: every tick, except on a remembered path that has gone
+    /// unanswered, which is then probed on slot 1's periodic turns only. Any reply restores every
+    /// tick. `legacy` is the fault-injection v0.6.0 cadence.
+    pub fn primary_due(&self, periodic: bool, now_ns: u64, legacy: bool) -> bool {
+        periodic || legacy || !self.suspended() || !self.unanswered_long(&self.pri, now_ns)
+    }
+
     /// Whether this tick probes slot 1: every fifth tick, and every tick while it is re-arming
-    /// (PR 3b R3) or a verdict may be near. `legacy` is the fault-injection v0.6.0 cadence.
+    /// (PR 3b R3) and not long unanswered, or a verdict may be near. `legacy` is the
+    /// fault-injection v0.6.0 cadence.
     pub fn backup_due(
         &self,
         periodic: bool,
@@ -911,7 +929,8 @@ impl SbfdSessionState {
     ) -> bool {
         periodic
             || (!legacy
-                && (self.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                && ((self.bk.rx_count < SBFD_MIN_ARM_REPLIES
+                    && !self.unanswered_long(&self.bk, now_ns))
                     || self.pri_overdue(now_ns, interval_ns, pri_timeout_ns, bk_timeout_ns)))
     }
 
@@ -1015,7 +1034,8 @@ impl SbfdSessionState {
         self.note_tick(seq, now_ns, bk_sent);
     }
 
-    fn note_tick(&mut self, seq: u64, now_ns: u64, bk_sent: bool) {
+    /// [`Self::record_tick`] for a tick that did not probe slot 0.
+    pub fn note_tick(&mut self, seq: u64, now_ns: u64, bk_sent: bool) {
         let i = seq as usize % self.ticks.len();
         self.ticks[i] = Tick {
             seq,
@@ -4018,6 +4038,70 @@ mod tests {
         assert!(sm.backup_due(true, 1081 * MS, iv, PRI_TO, BK_TO, false));
     }
 
+    /// Probes each slot is due over `[from_ms, to_ms)` at a 20 ms tick, every fifth one periodic.
+    fn due_counts(sm: &SbfdSessionState, from_ms: u64, to_ms: u64, legacy: bool) -> (usize, usize) {
+        (from_ms..to_ms).step_by(20).fold((0, 0), |(pri, bk), t| {
+            let periodic = t.is_multiple_of(100);
+            (
+                pri + usize::from(sm.primary_due(periodic, t * MS, legacy)),
+                bk + usize::from(sm.backup_due(periodic, t * MS, 20 * MS, PRI_TO, BK_TO, legacy)),
+            )
+        })
+    }
+
+    #[test]
+    fn sbfd_a_path_that_never_answers_is_probed_densely_for_2_s_only() {
+        // Bound at 1000 ms: 100 ticks of the silence bound, then 80 periodic ones.
+        let mut sm = two_slots();
+        assert_eq!(due_counts(&sm, 1000, 11_000, false), (500, 180));
+        // A remembered path on slot 0 backs off the same way.
+        sm.remember();
+        assert_eq!(due_counts(&sm, 1000, 11_000, false), (180, 180));
+        assert_eq!(due_counts(&sm, 1000, 11_000, true), (500, 100));
+        // A stall of the worker counts the silence anew.
+        sm.on_stall(20_000 * MS);
+        assert_eq!(due_counts(&sm, 20_000, 22_000, false), (100, 100));
+        assert_eq!(due_counts(&sm, 22_000, 23_000, false), (10, 10));
+    }
+
+    #[test]
+    fn sbfd_any_reply_restores_dense_probing() {
+        let mut sm = two_slots();
+        sm.remember();
+        for slot in [0, 1] {
+            assert!(sm.on_reply(&mk_reply(2, 1, slot, 1, (8_995 * MS) as i64), 9_000 * MS));
+        }
+        assert_eq!(due_counts(&sm, 9_000, 11_000, false), (100, 100));
+        assert_eq!(due_counts(&sm, 11_000, 12_000, false), (10, 10));
+        // A reply too old to be accepted shows the path delivers all the same.
+        for slot in [0, 1] {
+            assert!(!sm.on_reply(&mk_reply(2, 1, slot, 2, (12_000 * MS) as i64), 14_000 * MS));
+        }
+        assert_eq!(due_counts(&sm, 14_000, 16_000, false), (100, 100));
+    }
+
+    #[test]
+    fn sbfd_a_remembered_path_that_heals_still_recovers() {
+        let mut sm = two_slots();
+        sm.remember();
+        let healed = 60_000u64;
+        let mut seq = 0;
+        let recovered = (1000..90_000u64).step_by(20).find(|&t| {
+            seq += 1;
+            if sm.primary_due(t.is_multiple_of(100), t * MS, false) && t >= healed {
+                let rx = (t + 10) * MS;
+                assert!(sm.on_reply(&mk_reply(2, 1, 0, seq, (t * MS) as i64), rx));
+            }
+            sm.check_recovery((t + 10) * MS, PRI_TO, SBFD_RECOVERY_HOLD_NS)
+        });
+        let hold = SBFD_RECOVERY_HOLD_NS / MS;
+        assert!(
+            recovered.is_some_and(|t| (healed + hold..=healed + hold + 200).contains(&t)),
+            "{recovered:?}"
+        );
+        assert!(!sm.primary_failed());
+    }
+
     /// A probe the send refused for a local reason says nothing about the path.
     #[test]
     fn sbfd_never_armed_counts_only_probes_the_send_offered_to_the_path() {
@@ -4487,13 +4571,14 @@ mod tests {
             if now >= next_tx {
                 next_tx = now + iv;
                 ticks += 1;
-                let send_backup =
-                    sm.backup_due(ticks.is_multiple_of(5), now, iv, pri_to, bk_to, false);
+                let periodic = ticks.is_multiple_of(5);
+                let send_primary = sm.primary_due(periodic, now, false);
+                let send_backup = sm.backup_due(periodic, now, iv, pri_to, bk_to, false);
                 seq += 1;
                 let dropped = faults
                     .iter()
                     .any(|&f| matches!(f, Fault::HeadendEgress(a, b) if within(now, a, b)));
-                for slot in 0..=u8::from(send_backup) {
+                for slot in u8::from(!send_primary)..=u8::from(send_backup) {
                     if !(dropped || slot == 1 && loss_pct > 0 && draw() % 100 < loss_pct) {
                         let time = now + net.fwd[usize::from(slot)] * MS;
                         wire.push(Reverse((
@@ -4507,8 +4592,12 @@ mod tests {
                         )));
                     }
                 }
-                sm.record_tick(seq, now, send_backup, &Ok(()));
-                sent_pri.push((seq, now));
+                if send_primary {
+                    sm.record_tick(seq, now, send_backup, &Ok(()));
+                    sent_pri.push((seq, now));
+                } else {
+                    sm.note_tick(seq, now, send_backup);
+                }
                 if send_backup {
                     sent_bk.push((seq, now));
                 }

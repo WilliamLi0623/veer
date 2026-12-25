@@ -1351,20 +1351,23 @@ fn run_sbfd_worker(
                 ) {
                     continue;
                 }
-                let send_backup = {
+                let (send_primary, send_backup) = {
                     #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
                     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                     #[cfg(feature = "fault-inject")]
                     if fi_reset_bk {
                         st.on_backup_path_changed_at(now_u, s.seq);
                     }
-                    st.backup_due(
-                        periodic,
-                        now_u,
-                        ticker.expected_ns,
-                        pri_timeout_ns,
-                        bk_timeout_ns,
-                        fi_legacy_mode,
+                    (
+                        st.primary_due(periodic, now_u, fi_legacy_mode),
+                        st.backup_due(
+                            periodic,
+                            now_u,
+                            ticker.expected_ns,
+                            pri_timeout_ns,
+                            bk_timeout_ns,
+                            fi_legacy_mode,
+                        ),
                     )
                 };
                 s.seq += 1;
@@ -1382,8 +1385,8 @@ fn run_sbfd_worker(
                     },
                     &key,
                 );
-                let pri_sent = if send_backup {
-                    let b_wire = encode_sbfd(
+                let b_wire = send_backup.then(|| {
+                    encode_sbfd(
                         &SbfdPacket {
                             is_reply: false,
                             multi_ok: true,
@@ -1395,31 +1398,53 @@ fn run_sbfd_worker(
                             tx_mono_raw_ns: now_u as i64,
                         },
                         &key,
-                    );
-                    let send_apart = || {
-                        let pri = s.tx_pri_std.send_to(&p_wire, target_addr);
+                    )
+                });
+                // How slot 0's probe fared, or `None` if this tick did not send one.
+                let pri_sent = match (send_primary, b_wire) {
+                    (true, Some(b_wire)) => {
+                        let send_apart = || {
+                            let pri = s.tx_pri_std.send_to(&p_wire, target_addr);
+                            let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
+                            pri.map(drop)
+                        };
+                        #[cfg(target_os = "linux")]
+                        let sent = if let Some(ref sh) = s.shared_tx_std {
+                            use std::os::unix::io::AsRawFd;
+                            let batch = [
+                                (p_wire, target_addr, s.pri_mark),
+                                (b_wire, target_addr, s.bk_mark),
+                            ];
+                            crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
+                        } else {
+                            send_apart()
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let sent = send_apart();
+                        Some(sent)
+                    }
+                    (true, None) => Some(s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)),
+                    (false, Some(b_wire)) => {
+                        // A shared socket carries both slots and tells them apart by the mark.
+                        #[cfg(target_os = "linux")]
+                        let _ = if let Some(ref sh) = s.shared_tx_std {
+                            use std::os::unix::io::AsRawFd;
+                            let batch = [(b_wire, target_addr, s.bk_mark)];
+                            crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
+                        } else {
+                            s.tx_bk_std.send_to(&b_wire, target_addr).map(drop)
+                        };
+                        #[cfg(not(target_os = "linux"))]
                         let _ = s.tx_bk_std.send_to(&b_wire, target_addr);
-                        pri.map(drop)
-                    };
-                    #[cfg(target_os = "linux")]
-                    let sent = if let Some(ref sh) = s.shared_tx_std {
-                        use std::os::unix::io::AsRawFd;
-                        let batch = [
-                            (p_wire, target_addr, s.pri_mark),
-                            (b_wire, target_addr, s.bk_mark),
-                        ];
-                        crate::sbfd::send_sbfd_batch_marked(sh.as_raw_fd(), &batch)
-                    } else {
-                        send_apart()
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let sent = send_apart();
-                    sent
-                } else {
-                    s.tx_pri_std.send_to(&p_wire, target_addr).map(drop)
+                        None
+                    }
+                    (false, None) => None,
                 };
                 let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.record_tick(s.seq, now_u, send_backup, &pri_sent);
+                match pri_sent {
+                    Some(res) => st.record_tick(s.seq, now_u, send_backup, &res),
+                    None => st.note_tick(s.seq, now_u, send_backup),
+                }
             }
         }
 
