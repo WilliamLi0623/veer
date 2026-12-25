@@ -123,14 +123,23 @@ pub struct SbfdInstallRetry {
     failures: u32,
     /// The path generations they were counted on.
     gens: (u64, u64),
+    /// The slot-0 sequence number past which the verdict that last failed is given up.
+    after_seq: u64,
     warned_ns: Option<u64>,
 }
 
 impl SbfdInstallRetry {
-    /// Counts a failed install on the paths of `gens`: the back-off to leave, and whether to log.
-    pub fn failed(&mut self, gens: (u64, u64), now_ns: u64, pri_timeout_ns: u64) -> (u64, bool) {
+    /// Counts a failed install on the paths of `gens`, of a verdict that is given up once slot 0
+    /// answers past `after_seq`: the back-off to leave, and whether to log.
+    pub fn failed(
+        &mut self,
+        gens: (u64, u64),
+        after_seq: u64,
+        now_ns: u64,
+        pri_timeout_ns: u64,
+    ) -> (u64, bool) {
         self.rebound(gens);
-        self.gens = gens;
+        (self.gens, self.after_seq) = (gens, after_seq);
         self.failures = self.failures.saturating_add(1);
         let warn = self
             .warned_ns
@@ -149,6 +158,41 @@ impl SbfdInstallRetry {
             self.failures = 0;
         }
         rebound
+    }
+
+    /// Whether the worker still leaves the session alone at `now_ns`, under the back-off that ends
+    /// at `until_ns`. A run of failed installs ends, and its back-off with it, once a slot has
+    /// been bound to a new path or slot 0, last accepted at `pri_seq`, has answered past the
+    /// verdict that failed: nothing is left to try again, and a later outage owes it no wait.
+    pub fn backing_off(
+        &mut self,
+        until_ns: &mut u64,
+        gens: (u64, u64),
+        pri_seq: u64,
+        now_ns: u64,
+    ) -> bool {
+        if self.rebound(gens) || self.answered(pri_seq) {
+            *until_ns = 0;
+        }
+        now_ns < *until_ns
+    }
+
+    /// Ends the run once slot 0 has answered past the verdict that last failed, and says whether it
+    /// did.
+    fn answered(&mut self, pri_seq: u64) -> bool {
+        let answered = self.failures > 0 && pri_seq > self.after_seq;
+        if answered {
+            self.failures = 0;
+        }
+        answered
+    }
+
+    /// After an evaluation of `st`: a failed verdict that is neither on offer any more nor due
+    /// again was given up without an install.
+    pub fn lapse_if_given_up(&mut self, st: &SbfdSessionState, due: bool) {
+        if !due && !st.failed_verdict_pending() {
+            self.lapsed();
+        }
     }
 
     /// An install succeeded: the next failure is a first one again.
@@ -1400,11 +1444,15 @@ impl SbfdSessionState {
     }
 
     /// The verdict's install failed. A decided one stays on offer only while slot 0 is silent: a
-    /// primary that answers again is left where it is.
-    pub fn note_install_failed(&mut self) {
-        if let Some(p) = self.pending.as_mut() {
-            (p.refused, p.install_failed) = (true, true);
-        }
+    /// primary that answers again is left where it is. Returns the slot-0 sequence number past
+    /// which the verdict is given up.
+    pub fn note_install_failed(&mut self) -> u64 {
+        let Some(p) = self.pending.as_mut() else {
+            // A never-armed verdict is not held: any later answer ends it.
+            return self.pri.last_seq;
+        };
+        (p.refused, p.install_failed) = (true, true);
+        p.after_seq
     }
 
     /// Whether a verdict whose install failed is still on offer.
@@ -4389,6 +4437,8 @@ mod tests {
         sent_bk: Vec<(u64, u64)>,
         /// When the rule and `main` first offered a verdict, refused ones included.
         offered: (Option<u64>, Option<u64>),
+        /// The rule's failed installs, as `(ns, back-off in ns)`.
+        failed_installs: Vec<(u64, u64)>,
     }
 
     const SIM_START: u64 = 1_000;
@@ -4426,6 +4476,7 @@ mod tests {
             _ => None,
         });
         let mut offered = (None, None);
+        let (mut failed_installs, mut main_failed_installs) = (Vec::new(), Vec::new());
         let (mut arrivals, mut sent_bk, mut sent_pri) = (Vec::new(), Vec::new(), Vec::new());
         // The worker's back-off after a refused or failed verdict, for the rule and for `main`.
         let (mut backoff, mut main_backoff, mut grace_until) = (0u64, 0u64, 0u64);
@@ -4655,15 +4706,18 @@ mod tests {
             // `gate_sbfd_verdict` and the install.
             let act = |session: &mut SbfdSessionState,
                        backoff: &mut u64,
-                       retry: &mut SbfdInstallRetry| {
+                       retry: &mut SbfdInstallRetry,
+                       failed: &mut Vec<(u64, u64)>| {
                 if gate != SbfdGate::Open {
                     session.hold_verdict(now);
                     session.note_refused();
                     *backoff = now + pri_to;
                     false
                 } else if fails {
-                    session.note_install_failed();
-                    *backoff = now + retry.failed((0, 0), now, pri_to).0;
+                    let after_seq = session.note_install_failed();
+                    let wait = retry.failed((0, 0), after_seq, now, pri_to).0;
+                    failed.push((now, wait));
+                    *backoff = now + wait;
                     false
                 } else {
                     true
@@ -4674,11 +4728,17 @@ mod tests {
                 && main_rule(&mut reference, now, pri_to, bk_to).is_some()
             {
                 offered.1.get_or_insert(now);
-                if act(&mut reference, &mut main_backoff, &mut main_retry) {
+                if act(
+                    &mut reference,
+                    &mut main_backoff,
+                    &mut main_retry,
+                    &mut main_failed_installs,
+                ) {
                     main = Some(now);
                 }
             }
-            if now < backoff {
+            // As the worker does.
+            if retry.backing_off(&mut backoff, (0, 0), sm.pri.last_seq, now) {
                 continue;
             }
             let (held, dropped_before) = (sm.pending, sm.shared_silence_count);
@@ -4686,10 +4746,7 @@ mod tests {
             let due = sm
                 .evaluate(now, pri_to, bk_to, &mut last_eval, false, true, gate)
                 .1;
-            // As the worker does.
-            if due.is_none() && !sm.failed_verdict_pending() {
-                retry.lapsed();
-            }
+            retry.lapse_if_given_up(&sm, due.is_some());
             if blocked.is_none() && sm.shared_silence_count > dropped_before {
                 let view = sm.gap_view(after_seq, now);
                 let probes = sent_bk
@@ -4711,7 +4768,7 @@ mod tests {
                 offered.0.get_or_insert(now);
                 let view = sm.gap_view(after_seq, now);
                 let timing = sm.evidence_timing_ns(now);
-                if act(&mut sm, &mut backoff, &mut retry) {
+                if act(&mut sm, &mut backoff, &mut retry, &mut failed_installs) {
                     new = Some(now);
                     evidence = timing;
                     at_verdict = Some(view);
@@ -4742,6 +4799,7 @@ mod tests {
             sent_pri,
             sent_bk,
             offered,
+            failed_installs,
         }
     }
 
@@ -6395,6 +6453,13 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
                         new.is_some_and(|n| (3_000..=4_100).contains(&n)),
                         "{t:?} {net:?} phase {phase}: {new:?}"
                     );
+                    // Slot 0 never answers, so the back-off keeps growing up to the cap.
+                    let waits: Vec<u64> = out.failed_installs.iter().map(|f| f.1 / MS).collect();
+                    let doubled = [1, 2, 4].map(|n| (2 * t.pri * n).min(1_000));
+                    assert!(
+                        waits.starts_with(&doubled) && waits[3..].iter().all(|&w| w == 1_000),
+                        "{t:?} {net:?} phase {phase}: {waits:?}"
+                    );
                 }
             }
         }
@@ -6468,6 +6533,65 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         }
     }
 
+    /// The primary answers between two outages, and the second one starts while the back-off the
+    /// first one's failed installs reached would still run: it is judged and retried as one alone.
+    #[test]
+    fn sim_an_outage_inside_the_old_backoff_is_not_held_back() {
+        // The first outage lasts past its fourth failed install, whose back-off is the cap.
+        for (t, first) in [(DEFAULT_TIMERS, 1_500), (LAB_TIMERS, 2_700)] {
+            for net in [Net::plain(10, 150, 10), Net::plain(10, 30, 10)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let b = a + first + 200;
+                    let from = (SIM_START + b) * MS;
+                    // One install of the second outage fails, the one at its first offer.
+                    let second = [
+                        Fault::PrimaryForward(b),
+                        Fault::InstallFails(b, b + t.pri + 200),
+                    ];
+                    // The first failed install of the second outage as `(ns after `b`, back-off)`.
+                    let run = |faults: &[Fault]| {
+                        let out = simulate(t, net, faults, b + 4_000, 0, phase);
+                        let (old, new) = out
+                            .failed_installs
+                            .iter()
+                            .copied()
+                            .partition::<Vec<_>, _>(|f| f.0 < from);
+                        let first_new = new.first().map(|f| (f.0 - from, f.1));
+                        (old, first_new, out.new.expect("switched") - from)
+                    };
+                    let (_, alone, alone_switched) = run(&second);
+                    let (old, after, switched) = run(&[
+                        Fault::PrimaryOut(a, a + first),
+                        Fault::InstallFails(a, a + first),
+                        second[0],
+                        second[1],
+                    ]);
+                    let what = format!("{t:?} {net:?} phase {phase}");
+                    let (alone_tried, alone_wait) = alone.expect("one install fails");
+                    let &(at, capped) = old.last().expect("installs failed in the first outage");
+                    assert_eq!(capped, 1_000 * MS, "{what}");
+                    assert!(at + capped > from + alone_tried, "{what}: no back-off left");
+                    // Detection: the verdict is offered, and installed, as early as alone.
+                    assert!(
+                        switched <= alone_switched + t.iv * MS,
+                        "{what}: switched {} ms after the fault, alone {} ms",
+                        switched / MS,
+                        alone_switched / MS
+                    );
+                    // And its first failed install backs off as a first one.
+                    let (tried, wait) = after.expect("one install fails");
+                    assert!(tried <= alone_tried + t.iv * MS, "{what}");
+                    assert_eq!(
+                        (wait, alone_wait),
+                        (2 * t.pri * MS, 2 * t.pri * MS),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn sbfd_install_backoff_doubles_up_to_a_cap() {
         let ms = |n, pri| sbfd_install_backoff_ns(n, pri * MS) / MS;
@@ -6486,22 +6610,38 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     fn sbfd_install_failures_are_counted_per_path_generation_and_logged_sparingly() {
         let (pri, s) = (80 * MS, 1_000 * MS);
         let mut r = SbfdInstallRetry::default();
-        assert_eq!(r.failed((1, 1), s, pri), (160 * MS, true));
-        assert_eq!(r.failed((1, 1), 2 * s, pri), (320 * MS, false));
-        assert_eq!(r.failed((1, 1), 10 * s, pri), (640 * MS, false));
-        assert_eq!(r.failed((1, 1), 11 * s, pri), (s, true));
+        assert_eq!(r.failed((1, 1), 7, s, pri), (160 * MS, true));
+        assert_eq!(r.failed((1, 1), 7, 2 * s, pri), (320 * MS, false));
+        assert_eq!(r.failed((1, 1), 7, 10 * s, pri), (640 * MS, false));
+        assert_eq!(r.failed((1, 1), 7, 11 * s, pri), (s, true));
         assert!(!r.rebound((1, 1)));
         // A new path starts over, without logging any faster.
         assert!(r.rebound((2, 1)));
         assert!(!r.rebound((2, 1)));
-        assert_eq!(r.failed((2, 1), 12 * s, pri), (160 * MS, false));
+        assert_eq!(r.failed((2, 1), 7, 12 * s, pri), (160 * MS, false));
         r.succeeded();
         assert!(!r.rebound((3, 1)));
-        assert_eq!(r.failed((3, 1), 13 * s, pri), (160 * MS, true));
+        assert_eq!(r.failed((3, 1), 7, 13 * s, pri), (160 * MS, true));
         // A verdict given up without an install ends the run, but not the log rate limit.
-        assert_eq!(r.failed((3, 1), 14 * s, pri), (320 * MS, false));
+        assert_eq!(r.failed((3, 1), 7, 14 * s, pri), (320 * MS, false));
         r.lapsed();
-        assert_eq!(r.failed((3, 1), 15 * s, pri), (160 * MS, false));
+        assert_eq!(r.failed((3, 1), 7, 15 * s, pri), (160 * MS, false));
+
+        // The back-off holds while slot 0 has not answered past the failed verdict.
+        let mut until = 16 * s;
+        assert!(r.backing_off(&mut until, (3, 1), 7, 15 * s));
+        assert_eq!(until, 16 * s);
+        // An answer ends it and the run, again without logging any faster.
+        assert!(!r.backing_off(&mut until, (3, 1), 8, 15 * s));
+        assert_eq!(until, 0);
+        assert_eq!(r.failed((3, 1), 8, 16 * s, pri), (160 * MS, false));
+        // So does a new path.
+        until = 17 * s;
+        assert!(!r.backing_off(&mut until, (4, 1), 8, 16 * s));
+        // With no failed install counted, another back-off is left to run out.
+        until = 17 * s;
+        assert!(r.backing_off(&mut until, (4, 1), 9, 16 * s));
+        assert!(!r.backing_off(&mut until, (4, 1), 9, 17 * s));
     }
 
     /// A decided verdict is offered again only while slot 1 is alive.
