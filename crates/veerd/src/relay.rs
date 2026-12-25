@@ -557,6 +557,23 @@ pub(crate) fn is_edge_transport_urgent(
     })
 }
 
+/// True when `et`, not yet accepted into `edge_tx_db`, newly reports one of `me`'s outgoing
+/// transports to `et.origin` as down, so the local selector should not wait for the next tick.
+pub(crate) fn reports_new_tx_down_for(
+    et: &EdgeTransportPacket,
+    me: NodeId,
+    edge_tx_db: &EdgeTransportDb,
+) -> bool {
+    et.entries.iter().filter(|e| e.peer_id == me).any(|e| {
+        e.transports.iter().any(|m| {
+            (m.flags & EDGE_TX_FLAG_DOWN) != 0
+                && edge_tx_db
+                    .prev_tx_flags(et.origin, me, m.tx_id)
+                    .is_none_or(|prev| (prev & EDGE_TX_FLAG_DOWN) == 0)
+        })
+    })
+}
+
 /// H15: Memoized demand-relay lookup keyed by `(origin, from_peer, origin_epoch, class)` within
 /// the current `RelayView` generation (cleared automatically on every generation advance).
 /// Compact `(u16, RelayDecision)` tuples keep each entry at `4 B` instead of `16 B`.
@@ -1212,10 +1229,16 @@ mod tests {
 
         let et_down = mk_et(2, EDGE_TX_FLAG_DOWN);
         assert!(is_edge_transport_urgent(&et_down, &tx_db));
+        // Only the edge the frame describes toward this node is this node's outgoing one.
+        let me = NodeId::new(3).unwrap();
+        assert!(reports_new_tx_down_for(&et_down, me, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_down, n2, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_up, me, &tx_db));
         assert!(tx_db.accept(&et_down, 2_000_000_000));
 
         let et_still_down = mk_et(3, EDGE_TX_FLAG_DOWN);
         assert!(!is_edge_transport_urgent(&et_still_down, &tx_db));
+        assert!(!reports_new_tx_down_for(&et_still_down, me, &tx_db));
     }
 
     #[test]

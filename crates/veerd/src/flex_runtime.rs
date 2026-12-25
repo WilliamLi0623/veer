@@ -607,6 +607,15 @@ impl FlexAlgoRuntime {
         false
     }
 
+    /// Neighbors under an unexpired PLR hold in any Flex-Algo.
+    pub(crate) fn plr_held_neighbors(&self, mono_s: u64) -> BTreeSet<NodeId> {
+        self.plr_holds
+            .values()
+            .filter(|h| mono_s < h.entered_mono_s.saturating_add(h.hold_s))
+            .map(|h| h.failed_nh)
+            .collect()
+    }
+
     /// Returns `true` iff `algo` has a live Flex-Algo table at `me` with at least one ECMP next-hop
     /// toward `dst` (Gate W4 P2-9: ensures unreachable participants do not mark Flex L2 PWs `up`).
     pub(crate) fn has_route_to(&self, algo: u8, me: NodeId, dst: NodeId) -> bool {
@@ -2301,6 +2310,9 @@ mod tests {
         );
         assert!(snaps[0].plr_hold_active);
         assert_eq!(plans.len(), 1);
+        let hold_s = cfg.flex_algos[0].plr_hold_s;
+        assert_eq!(rt.plr_held_neighbors(2), BTreeSet::from([n2]));
+        assert!(rt.plr_held_neighbors(2 + hold_s).is_empty());
         assert_eq!(plans[0].unreachable_guard.table_id, 1601);
         assert_eq!(plans[0].unreachable_guard.proto, 201);
         assert_eq!(plans[0].plr_first_hop_routes.len(), 1);

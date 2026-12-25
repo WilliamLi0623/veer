@@ -54,9 +54,9 @@ use crate::sbfd::{
 use crate::sbfd::{recv_sbfd_with_pktinfo, send_sbfd_reflector_replies};
 use crate::shipper::{spawn_event_shipper, EventShipperHandle};
 use crate::transport_runtime::{
-    build_outbound_candidates, peer_supports_multi_transport, residual_capacity_mbps,
-    EdgeTransportDb, EdgeTxChangeClass, PeerTransportSelector, TransportMeasurementTracker,
-    TransportProposal, TransportSelectorConfig,
+    build_outbound_candidates, newly_down_tx_peers, peer_supports_multi_transport,
+    residual_capacity_mbps, EdgeTransportDb, EdgeTxChangeClass, PeerTransportSelector,
+    TransportMeasurementTracker, TransportProposal, TransportSelectorConfig,
 };
 use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -612,6 +612,154 @@ pub(crate) fn collect_urgent_lsa_plans(
         }
     }
     plans
+}
+
+/// Floods `entries` as `EdgeTransport` frames to every peer that understands them.
+#[allow(clippy::too_many_arguments)]
+async fn flood_edge_transport(
+    cfg: &AgentConfig,
+    entries: &[veer_common::EdgeTransportEntry],
+    edge_tx_db: &mut EdgeTransportDb,
+    identity_rt: &IdentityRuntime,
+    lsa_db: &LsaDb,
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+    lsa_ttl_cfg: u8,
+    boot_epoch: u64,
+    base_lsa_caps: u8,
+    my_auth_key: &[u8; 32],
+    ctrl_counters: &mut ControlPlaneCounters,
+) {
+    let tx_pkts = edge_tx_db.build_outbound_packets(
+        cfg.probe.node_id,
+        lsa_ttl_cfg,
+        boot_epoch,
+        my_auth_key,
+        entries,
+    );
+    for v2_wire in tx_pkts {
+        let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
+        for adj in &cfg.probe.adjacencies {
+            if peer_supports_multi_transport(lsa_db, adj.peer_id) {
+                send_control_to_peer(
+                    cfg.probe.node_id,
+                    adj,
+                    adj_sockets,
+                    down_tx_ifaces,
+                    incoming,
+                    edge_tx_db,
+                    active_outbound,
+                    &wire,
+                    ControlTxPath::Origin,
+                    ctrl_counters,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Per-peer exponential damping (1 to 16 s, reset after 30 s of quiet) for event-driven urgent
+/// frames. True if any of `peers` may be announced now.
+fn urgent_damp_allows(
+    damp: &mut BTreeMap<NodeId, UrgentLsaDamp>,
+    peers: &[NodeId],
+    now_ns: u64,
+) -> bool {
+    let mut allow = false;
+    for &pid in peers {
+        let d = damp.entry(pid).or_insert(UrgentLsaDamp {
+            last_sent_ns: 0,
+            backoff_s: 1,
+        });
+        let elapsed_s = now_ns.saturating_sub(d.last_sent_ns) / 1_000_000_000;
+        if d.last_sent_ns == 0 || elapsed_s >= d.backoff_s {
+            if elapsed_s >= 30 {
+                d.backoff_s = 1;
+            } else if d.last_sent_ns != 0 {
+                d.backoff_s = (d.backoff_s * 2).min(16);
+            }
+            d.last_sent_ns = now_ns;
+            allow = true;
+        }
+    }
+    allow
+}
+
+/// Sends the local transport state as soon as a transport goes down, so the peer can move its
+/// traffic without waiting for the next tick. A damped change still goes out on that tick.
+#[allow(clippy::too_many_arguments)]
+async fn originate_urgent_edge_transport(
+    cfg: &AgentConfig,
+    tx_tracker: &TransportMeasurementTracker,
+    mtu_states: &BTreeMap<(NodeId, TransportId), MtuState>,
+    damp: &mut BTreeMap<NodeId, UrgentLsaDamp>,
+    limiter: &mut veer_common::OriginationLimiter,
+    orig_counters: &mut OriginationCounters,
+    startup_ticks: u64,
+    last_edge_tx_sec: &mut u64,
+    last_local_tx_entries: &mut Vec<veer_common::EdgeTransportEntry>,
+    last_sent_tx_entries: &mut Vec<veer_common::EdgeTransportEntry>,
+    edge_tx_db: &mut EdgeTransportDb,
+    identity_rt: &IdentityRuntime,
+    lsa_db: &LsaDb,
+    adj_sockets: &BTreeMap<(NodeId, TransportId), Arc<UdpSocket>>,
+    down_tx_ifaces: &BTreeSet<(NodeId, TransportId)>,
+    incoming: &BTreeMap<(NodeId, TransportId), IncomingEdgeStats>,
+    active_outbound: &BTreeMap<NodeId, TransportId>,
+    lsa_ttl_cfg: u8,
+    boot_epoch: u64,
+    base_lsa_caps: u8,
+    my_auth_key: &[u8; 32],
+    ctrl_counters: &mut ControlPlaneCounters,
+) {
+    let now_ns = mono_raw_ns();
+    let ttl_ns = (cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000);
+    let entries = tx_tracker.build_local_edge_transport_entries(
+        &cfg.probe.adjacencies,
+        incoming,
+        mtu_states,
+        down_tx_ifaces,
+        now_ns,
+        ttl_ns,
+    );
+    if EdgeTransportDb::classify_change(last_sent_tx_entries, &entries)
+        != EdgeTxChangeClass::UrgentDown
+    {
+        return;
+    }
+    let now_u = now_ns.max(0) as u64;
+    let peers = newly_down_tx_peers(last_sent_tx_entries, &entries);
+    if !urgent_damp_allows(damp, &peers, now_u)
+        || !limiter
+            .poll(now_u / 1_000_000, veer_common::OriginationTrigger::Exempt)
+            .should_send()
+    {
+        return;
+    }
+    orig_counters.tx_urgent_down += 1;
+    *last_edge_tx_sec = startup_ticks;
+    last_local_tx_entries.clone_from(&entries);
+    last_sent_tx_entries.clone_from(&entries);
+    flood_edge_transport(
+        cfg,
+        &entries,
+        edge_tx_db,
+        identity_rt,
+        lsa_db,
+        adj_sockets,
+        down_tx_ifaces,
+        incoming,
+        active_outbound,
+        lsa_ttl_cfg,
+        boot_epoch,
+        base_lsa_caps,
+        my_auth_key,
+        ctrl_counters,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2898,6 +3046,8 @@ pub(crate) fn run_agent(
 
         let mut ebpf_read_errors: u64 = 0;
         let mut urgent_lsa_damp: BTreeMap<NodeId, UrgentLsaDamp> = BTreeMap::new();
+        // Separate from the LSA damping: the two report different failures of one peer.
+        let mut urgent_tx_damp: BTreeMap<NodeId, UrgentLsaDamp> = BTreeMap::new();
         // Peers flagged down by urgent frames since the last periodic EdgeLsa.
         let mut urgent_flagged: BTreeSet<NodeId> = BTreeSet::new();
 
@@ -3138,6 +3288,7 @@ pub(crate) fn run_agent(
                     // P0-3 + P1-3 + N1 + T2-1: Drain queued frames through shared handler & guard against reactor stalls.
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
+                    let mut peer_tx_down_rx = false;
                     let prev_ev_gen = events_gen;
                     for _ in 0..512 {
                         let Ok((from_peer, from_tx, data, rx_ns)) =
@@ -3191,9 +3342,20 @@ pub(crate) fn run_agent(
                             pending_reset_nodes: &mut pending_reset_nodes,
                             fast_attack_triggered: &mut fast_attack_triggered,
                             urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
+                            peer_tx_down_rx: &mut peer_tx_down_rx,
                             allow_writes,
                         };
                         handle_rx_frame(from_peer, from_tx, data, rx_ns, &mut rctx).await;
+                    }
+                    if peer_tx_down_rx && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        let plr_held = flex_rt.plr_held_neighbors(mono_s);
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
                     }
                     if events_gen != prev_ev_gen {
                         if l2_rt.is_authorized() {
@@ -3265,13 +3427,25 @@ pub(crate) fn run_agent(
                     }
                     if any_tx_newly_silent && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (now_i / 1_000_000_000).max(0) as u64;
-                        let empty_plr = BTreeSet::new();
+                        let plr_held = flex_rt.plr_held_neighbors(mono_s);
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
+                    }
+                    // Sent after the local switch so it leaves on the surviving transport.
+                    if any_tx_newly_silent {
+                        originate_urgent_edge_transport(
+                            &cfg, &tx_tracker, &mtu_states, &mut urgent_tx_damp, &mut edge_tx_limiter,
+                            &mut orig_counters, startup_ticks, &mut last_edge_tx_sec,
+                            &mut last_local_tx_entries, &mut last_sent_tx_entries, &mut edge_tx_db,
+                            &identity_rt, &lsa_db, &adj_sockets, &down_tx_ifaces, &incoming,
+                            &active_outbound, lsa_ttl_cfg, boot_epoch, base_lsa_caps, &my_auth_key,
+                            &mut ctrl_counters,
+                        )
+                        .await;
                     }
                     data_liveness.judge(
                         &cfg.probe.adjacencies,
@@ -3828,6 +4002,7 @@ pub(crate) fn run_agent(
                 } => {
                     let mut fast_attack_triggered = false;
                     let mut urgent_delay_lsa_rx = false;
+                    let mut peer_tx_down_rx = false;
                     let prev_ev_gen = events_gen;
                     let mut rctx = RxFrameCtx {
                         cfg: &cfg,
@@ -3875,6 +4050,7 @@ pub(crate) fn run_agent(
                         pending_reset_nodes: &mut pending_reset_nodes,
                         fast_attack_triggered: &mut fast_attack_triggered,
                         urgent_delay_lsa_rx: &mut urgent_delay_lsa_rx,
+                        peer_tx_down_rx: &mut peer_tx_down_rx,
                         allow_writes,
                     };
                     let (from_peer, from_tx, data, rx_ns) = first_rx;
@@ -3886,6 +4062,16 @@ pub(crate) fn run_agent(
                             break;
                         };
                         handle_rx_frame(fp, ft, d, rn, &mut rctx).await;
+                    }
+                    if peer_tx_down_rx && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
+                        let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
+                        let plr_held = flex_rt.plr_held_neighbors(mono_s);
+                        evaluate_and_apply_live_transports(
+                            &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
+                            &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
+                            &mut events, &shipper, &mut apply_errors, &mut events_gen,
+                        );
                     }
                     if events_gen != prev_ev_gen {
                         if l2_rt.is_authorized() {
@@ -3969,11 +4155,11 @@ pub(crate) fn run_agent(
                     }
                     if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
-                        let empty_plr = BTreeSet::new();
+                        let plr_held = flex_rt.plr_held_neighbors(mono_s);
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -4060,6 +4246,17 @@ pub(crate) fn run_agent(
                         }
                         prev_down_peers = down_now;
                     }
+                    if tx_link_changed {
+                        originate_urgent_edge_transport(
+                            &cfg, &tx_tracker, &mtu_states, &mut urgent_tx_damp, &mut edge_tx_limiter,
+                            &mut orig_counters, startup_ticks, &mut last_edge_tx_sec,
+                            &mut last_local_tx_entries, &mut last_sent_tx_entries, &mut edge_tx_db,
+                            &identity_rt, &lsa_db, &adj_sockets, &down_tx_ifaces, &incoming,
+                            &active_outbound, lsa_ttl_cfg, boot_epoch, base_lsa_caps, &my_auth_key,
+                            &mut ctrl_counters,
+                        )
+                        .await;
+                    }
                     // H18 + Gate W4 P2-3: Re-sync eBPF slots and L2 DX2/TCX on every link event, so
                     // AC-only changes that leave the peer set alone are handled too.
                     sync_oif_slots(&mut programmer, &cfg, allow_writes, &mut ebpf_oif_slots_assigned);
@@ -4121,11 +4318,11 @@ pub(crate) fn run_agent(
                     }
                     if tx_link_changed && allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let mono_s = (mono_raw_ns() / 1_000_000_000).max(0) as u64;
-                        let empty_plr = BTreeSet::new();
+                        let plr_held = flex_rt.plr_held_neighbors(mono_s);
                         evaluate_and_apply_live_transports(
                             &mut programmer, &cfg, &mut live_tx_selectors, &mut live_tx_in_sync,
                             &mut active_outbound, &edge_tx_db, &tx_tracker, &incoming, &mtu_states,
-                            &down_tx_ifaces, last_solution.as_deref(), &empty_plr, false, mono_s,
+                            &down_tx_ifaces, last_solution.as_deref(), &plr_held, false, mono_s,
                             &mut events, &shipper, &mut apply_errors, &mut events_gen,
                         );
                     }
@@ -4215,6 +4412,17 @@ pub(crate) fn run_agent(
                         }
                         prev_down_peers = down_now;
                         sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
+                    }
+                    if tx_link_changed {
+                        originate_urgent_edge_transport(
+                            &cfg, &tx_tracker, &mtu_states, &mut urgent_tx_damp, &mut edge_tx_limiter,
+                            &mut orig_counters, startup_ticks, &mut last_edge_tx_sec,
+                            &mut last_local_tx_entries, &mut last_sent_tx_entries, &mut edge_tx_db,
+                            &identity_rt, &lsa_db, &adj_sockets, &down_tx_ifaces, &incoming,
+                            &active_outbound, lsa_ttl_cfg, boot_epoch, base_lsa_caps, &my_auth_key,
+                            &mut ctrl_counters,
+                        )
+                        .await;
                     }
                 }
                 _ = probe_tick.tick() => {
@@ -4941,33 +5149,13 @@ pub(crate) fn run_agent(
                             }
                             last_edge_tx_sec = startup_ticks;
                             last_sent_tx_entries = local_tx_entries.clone();
-                            let tx_pkts = edge_tx_db.build_outbound_packets(
-                                cfg.probe.node_id,
-                                lsa_ttl_cfg,
-                                boot_epoch,
-                                &my_auth_key,
-                                &local_tx_entries,
-                            );
-                            for v2_wire in tx_pkts {
-                                let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
-                                for adj in &cfg.probe.adjacencies {
-                                    if peer_supports_multi_transport(&lsa_db, adj.peer_id) {
-                                        send_control_to_peer(
-                                            cfg.probe.node_id,
-                                            adj,
-                                            &adj_sockets,
-                                            &down_tx_ifaces,
-                                            &incoming,
-                                            &edge_tx_db,
-                                            &active_outbound,
-                                            &wire,
-                                            ControlTxPath::Origin,
-                                            &mut ctrl_counters,
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
+                            flood_edge_transport(
+                                &cfg, &local_tx_entries, &mut edge_tx_db, &identity_rt, &lsa_db,
+                                &adj_sockets, &down_tx_ifaces, &incoming, &active_outbound,
+                                lsa_ttl_cfg, boot_epoch, base_lsa_caps, &my_auth_key,
+                                &mut ctrl_counters,
+                            )
+                            .await;
                         }
                     }
                     let transport_adjustments = edge_tx_db.build_cspf_adjustments(
@@ -5865,14 +6053,7 @@ pub(crate) fn run_agent(
 
                     // v0.4.0 PR 3 + Opus P1-2/P1-7: Evaluate & atomically apply live per-peer IPv6
                     // nexthop transport switches (2PC), per-neighbor PLR freeze, and periodic proto 4 repair.
-                    let plr_held_peers: BTreeSet<NodeId> = last_flex_snaps
-                        .iter()
-                        .flat_map(|s| {
-                            s.plr_failed_neighbors
-                                .iter()
-                                .filter_map(|&id| NodeId::new(id).ok())
-                        })
-                        .collect();
+                    let plr_held_peers = flex_rt.plr_held_neighbors(mono_s);
                     if allow_writes && !nf_frozen && !live_tx_selectors.is_empty() {
                         let audit_now = startup_ticks.is_multiple_of(10);
                         if audit_now {
@@ -6200,14 +6381,7 @@ pub(crate) fn run_agent(
                         Vec::new()
                     };
                     if effective_mode == ExecutionMode::Simulate {
-                        let sim_plr_held: BTreeSet<NodeId> = last_flex_snaps
-                            .iter()
-                            .flat_map(|s| {
-                                s.plr_failed_neighbors
-                                    .iter()
-                                    .filter_map(|&id| NodeId::new(id).ok())
-                            })
-                            .collect();
+                        let sim_plr_held = flex_rt.plr_held_neighbors(mono_s);
                         for adj in &cfg.probe.adjacencies {
                             if !adj.has_extra_transports() {
                                 continue;
@@ -6722,7 +6896,7 @@ mod tests {
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
         compute_probe_silent_thr_ns, first_hop_down, flood_cap_reject_hint, gate_sbfd_verdict,
         preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
+        sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
@@ -6743,6 +6917,23 @@ mod tests {
     };
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
     use veer_dataplane::{create_backend, ObservedRoute, RouteKey};
+
+    #[test]
+    fn urgent_frames_back_off_per_peer_and_recover_after_quiet() {
+        let (a, b) = (NodeId::new(2).unwrap(), NodeId::new(3).unwrap());
+        let mut damp = BTreeMap::new();
+        let s = 1_000_000_000_u64;
+        assert!(urgent_damp_allows(&mut damp, &[a], 100 * s));
+        assert!(!urgent_damp_allows(&mut damp, &[a], 100 * s + 1));
+        assert!(!urgent_damp_allows(&mut damp, &[], 100 * s + 1));
+        // Another peer is not held back by the first one.
+        assert!(urgent_damp_allows(&mut damp, &[a, b], 100 * s + 2));
+        assert!(urgent_damp_allows(&mut damp, &[a], 101 * s));
+        assert!(!urgent_damp_allows(&mut damp, &[a], 102 * s));
+        assert!(urgent_damp_allows(&mut damp, &[a], 103 * s));
+        assert!(urgent_damp_allows(&mut damp, &[a], 200 * s));
+        assert!(urgent_damp_allows(&mut damp, &[a], 201 * s));
+    }
 
     #[test]
     fn full_lsa_db_at_the_hard_cap_does_not_advise_raising_max_nodes() {

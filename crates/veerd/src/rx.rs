@@ -8,8 +8,8 @@ use crate::flex_runtime::FlexAlgoRuntime;
 use crate::identity_rt::{decrement_frame_ttl_in_place, IdentityRuntime, RxDecodeOutcome};
 use crate::netns_io::{now_unix_ms, send_control_to_peer};
 use crate::relay::{
-    is_edge_lsa_urgent, is_edge_transport_urgent, select_relay_peers_memo, RelayClass, RelayPolicy,
-    RelayView,
+    is_edge_lsa_urgent, is_edge_transport_urgent, reports_new_tx_down_for, select_relay_peers_memo,
+    RelayClass, RelayPolicy, RelayView,
 };
 use crate::shipper::EventShipperHandle;
 use crate::transport_runtime::{
@@ -82,6 +82,8 @@ pub(crate) struct RxFrameCtx<'a> {
     pub(crate) pending_reset_nodes: &'a mut Vec<NodeId>,
     pub(crate) fast_attack_triggered: &'a mut bool,
     pub(crate) urgent_delay_lsa_rx: &'a mut bool,
+    /// Set when a neighbor newly reports one of our outgoing transports to it as down.
+    pub(crate) peer_tx_down_rx: &'a mut bool,
     pub(crate) allow_writes: bool,
 }
 
@@ -1135,10 +1137,13 @@ pub(crate) async fn handle_rx_frame(
                 return;
             }
             let urgent_et = is_edge_transport_urgent(&et, ctx.edge_tx_db);
+            let mine_down = ctx.adj_map.contains_key(&et.origin)
+                && reports_new_tx_down_for(&et, ctx.cfg.probe.node_id, ctx.edge_tx_db);
             match ctx.edge_tx_db.accept_detailed(&et, rx_ns) {
                 veer_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Accepted);
+                    *ctx.peer_tx_down_rx |= mine_down;
                 }
                 veer_common::FloodAcceptOutcome::CapacityRejected => {
                     ctx.ctrl_counters
