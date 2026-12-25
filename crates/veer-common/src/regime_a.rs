@@ -512,22 +512,45 @@ impl MetricAdjEntry {
     /// Extrapolates `baseline_offset_ns + baseline_slope_ns_per_s * dt_s` with clamping (`A2`).
     #[inline]
     pub fn extrapolated_baseline_ns(&self, dt_s: i64) -> i64 {
-        let clamped_dt = dt_s.clamp(0, 600) as i128;
-        let pred =
-            (self.baseline_offset_ns as i128) + (self.baseline_slope_ns_per_s as i128) * clamped_dt;
-        pred.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        extrapolate_metric_offset(self.baseline_offset_ns, self.baseline_slope_ns_per_s, dt_s)
     }
 
-    /// Returns `true` if `actual_baseline_ns` diverges from the linear prediction by at least the
-    /// v0.5 significance threshold (`max(5 ms, 10% of |baseline|)`).
+    /// Extrapolates `raw_offset_ns + baseline_slope_ns_per_s * dt_s` with clamping (`A2`).
     #[inline]
-    pub fn exceeds_metric_significance(&self, actual_baseline_ns: i64, dt_s: i64) -> bool {
-        let pred = self.extrapolated_baseline_ns(dt_s);
-        let diff = (actual_baseline_ns as i128 - pred as i128).abs();
-        let abs_thr: i128 = 5_000_000; // 5 ms
-        let rel_thr: i128 = (self.baseline_offset_ns as i128).abs() / 10;
-        diff >= abs_thr.max(rel_thr)
+    pub fn extrapolated_raw_ns(&self, dt_s: i64) -> i64 {
+        extrapolate_metric_offset(self.raw_offset_ns, self.baseline_slope_ns_per_s, dt_s)
     }
+
+    /// Extrapolates `p95_offset_ns + baseline_slope_ns_per_s * dt_s` with clamping (`A2`).
+    #[inline]
+    pub fn extrapolated_p95_ns(&self, dt_s: i64) -> i64 {
+        extrapolate_metric_offset(self.p95_offset_ns, self.baseline_slope_ns_per_s, dt_s)
+    }
+
+    /// Returns `true` if any advertised offset diverges from its drift prediction by at least the
+    /// absolute 5 ms significance threshold. The threshold deliberately does not scale with the
+    /// absolute clock offset, which is unrelated to the delay change being advertised.
+    #[inline]
+    pub fn exceeds_metric_significance(&self, actual: &Self, dt_s: i64) -> bool {
+        const SIGNIFICANCE_NS: i128 = 5_000_000;
+        [
+            (actual.raw_offset_ns as i128) - (self.extrapolated_raw_ns(dt_s) as i128),
+            (actual.baseline_offset_ns as i128) - (self.extrapolated_baseline_ns(dt_s) as i128),
+            (actual.p95_offset_ns as i128) - (self.extrapolated_p95_ns(dt_s) as i128),
+            ((actual.raw_offset_ns as i128) - (actual.baseline_offset_ns as i128))
+                - ((self.extrapolated_raw_ns(dt_s) as i128)
+                    - (self.extrapolated_baseline_ns(dt_s) as i128)),
+        ]
+        .into_iter()
+        .any(|diff| diff.abs() >= SIGNIFICANCE_NS)
+    }
+}
+
+#[inline]
+fn extrapolate_metric_offset(offset_ns: i64, slope_ns_per_s: i32, dt_s: i64) -> i64 {
+    let clamped_dt = dt_s.clamp(0, 600) as i128;
+    let pred = (offset_ns as i128) + (slope_ns_per_s as i128) * clamped_dt;
+    pred.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 /// `MsgType 11` (`MetricLsa`): unacked soft-state delay/jitter/loss/drift telemetry.
@@ -1557,8 +1580,25 @@ mod tests {
             }],
         };
         assert_eq!(mp.entries[0].extrapolated_baseline_ns(10), 12_500_000);
-        assert!(!mp.entries[0].exceeds_metric_significance(14_000_000, 10)); // +1.5 ms < 5 ms
-        assert!(mp.entries[0].exceeds_metric_significance(18_000_000, 10)); // +5.5 ms >= 5 ms
+        let mut actual = mp.entries[0];
+        actual.raw_offset_ns = 14_000_000;
+        actual.baseline_offset_ns = 14_000_000;
+        actual.p95_offset_ns = 18_000_000;
+        assert!(!mp.entries[0].exceeds_metric_significance(&actual, 10)); // baseline +1.5 ms < 5 ms
+        actual.raw_offset_ns = 18_000_000;
+        actual.baseline_offset_ns = 18_000_000;
+        assert!(mp.entries[0].exceeds_metric_significance(&actual, 10)); // baseline +5.5 ms >= 5 ms
+
+        let mut large_clock_offset = mp.entries[0];
+        let ten_days_ns = 10_i64 * 24 * 60 * 60 * 1_000_000_000;
+        large_clock_offset.raw_offset_ns = ten_days_ns + 12_000_000;
+        large_clock_offset.baseline_offset_ns = ten_days_ns + 12_000_000;
+        large_clock_offset.p95_offset_ns = ten_days_ns + 16_000_000;
+        let mut changed_at_large_offset = large_clock_offset;
+        changed_at_large_offset.raw_offset_ns += 6_000_000;
+        changed_at_large_offset.baseline_offset_ns += 6_000_000;
+        changed_at_large_offset.p95_offset_ns += 6_000_000;
+        assert!(large_clock_offset.exceeds_metric_significance(&changed_at_large_offset, 10));
         let mwire = encode_v3_metric_lsa(&mp, caps, &id1).unwrap();
         let V3FloodVerifyResult::Accepted { hdr, payload } =
             verify_v3_flooded_frame(&mwire, &vr2, &mut lim, &mut cnt, 1_000_000_000, |_| false)

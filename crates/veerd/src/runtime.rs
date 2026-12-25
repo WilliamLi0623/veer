@@ -1169,7 +1169,7 @@ fn build_snapshot_maps(
                 .unwrap_or(0),
         });
     }
-    for (origin, e, ext_base_ns) in lsa_db.all_entries_extrapolated(now_ns) {
+    for (origin, e, ext) in lsa_db.all_entries_extrapolated(now_ns) {
         let key = EdgeKey::new(e.peer_id, origin);
         if key.dst == cfg.probe.node_id {
             continue;
@@ -1185,9 +1185,9 @@ fn build_snapshot_maps(
                 .or_insert((e.indep_rtt_us as i64).saturating_mul(1000));
         }
         observations.entry(key).or_insert(DirectedObservation {
-            raw_offset_ns: e.raw_offset_ns,
-            baseline_offset_ns: ext_base_ns,
-            p95_offset_ns: e.p95_offset_ns,
+            raw_offset_ns: ext.raw_offset_ns,
+            baseline_offset_ns: ext.baseline_offset_ns,
+            p95_offset_ns: ext.p95_offset_ns,
             jitter_ms: e.jitter_us as f64 / 1000.0,
             loss_short: e.loss_short_ppm as f64 / 1_000_000.0,
             loss_long: e.loss_long_ppm as f64 / 1_000_000.0,
@@ -4665,7 +4665,7 @@ pub(crate) fn run_agent(
                         });
                     }
 
-                    for (origin, e, ext_base_ns) in lsa_db.all_entries_extrapolated(now_ns) {
+                    for (origin, e, ext) in lsa_db.all_entries_extrapolated(now_ns) {
                         let key = EdgeKey::new(e.peer_id, origin);
                         if key.dst == cfg.probe.node_id { continue; }
                         if let Some(known_ep) = lsa_db.current_epoch(e.peer_id) {
@@ -4673,16 +4673,16 @@ pub(crate) fn run_agent(
                         }
                         if key.src == cfg.probe.node_id {
                             if let Some(&prev) = prev_remote_raw.get(&key) {
-                                tick_deltas.insert(key, e.raw_offset_ns.saturating_sub(prev));
+                                tick_deltas.insert(key, ext.raw_offset_ns.saturating_sub(prev));
                             }
-                            prev_remote_raw.insert(key, e.raw_offset_ns);
+                            prev_remote_raw.insert(key, ext.raw_offset_ns);
                         }
                         if e.indep_rtt_us > 0 {
                             indep_rtts.entry(key).or_insert((e.indep_rtt_us as i64).saturating_mul(1000));
                         }
                         observations.entry(key).or_insert(DirectedObservation {
-                            raw_offset_ns: e.raw_offset_ns, baseline_offset_ns: ext_base_ns,
-                            p95_offset_ns: e.p95_offset_ns, jitter_ms: e.jitter_us as f64 / 1000.0,
+                            raw_offset_ns: ext.raw_offset_ns, baseline_offset_ns: ext.baseline_offset_ns,
+                            p95_offset_ns: ext.p95_offset_ns, jitter_ms: e.jitter_us as f64 / 1000.0,
                             loss_short: e.loss_short_ppm as f64 / 1_000_000.0,
                             loss_long: e.loss_long_ppm as f64 / 1_000_000.0,
                             capacity_mbps: e.capacity_mbps_x10 as f64 / 10.0,
