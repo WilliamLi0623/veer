@@ -81,7 +81,7 @@ use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
     WriteMode,
 };
-use veer_probe::cadence::{compute_probe_silent_thr_ns, step_ladder};
+use veer_probe::cadence::{carry_ifaces, compute_probe_silent_thr_ns, step_ladder, CarryMap};
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
     detect_clock_step_on_node, solve_gauge_warm_at, DirectedObservation, GaugeSolution,
@@ -2626,6 +2626,8 @@ pub(crate) fn run_agent(
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut adaptive_ladders: BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder> = BTreeMap::new();
+        // Links that carry data stay at the base probe cadence.
+        let mut carry = CarryMap::new(carry_ifaces(&cfg.probe.adjacencies));
         let mut counters = Counters::default();
         let mut ctrl_counters = ControlPlaneCounters::default();
         let mut orig_counters = OriginationCounters::default();
@@ -4948,6 +4950,9 @@ pub(crate) fn run_agent(
                                     .as_ref()
                                     .is_some_and(|a| a.hops.get(1) == Some(&adj.peer_id))
                         });
+                        // A peer is silent only when all its transports are, so data on any
+                        // of them keeps every one at the base cadence.
+                        let carrying = carry.busy(adj.peer_id, p_now as i64);
                         let has_extra = adj.has_extra_transports();
                         let active_id = active_outbound
                             .get(&adj.peer_id)
@@ -4999,6 +5004,7 @@ pub(crate) fn run_agent(
                                 tx_loss_or_down,
                                 pinned,
                                 cap_k,
+                                carrying,
                             );
                             if !ladder.should_send(now_tx_ms) {
                                 continue;
@@ -5160,6 +5166,9 @@ pub(crate) fn run_agent(
 
                     let (link_bytes, stats_ts_ns) = async_nl_stats.latest_with_ts();
                     async_nl_stats.trigger();
+                    if stats_ts_ns > 0 {
+                        carry.observe(&link_bytes, stats_ts_ns);
+                    }
                     let rate_ts_ns = if stats_ts_ns > 0 { stats_ts_ns } else { now_ns };
                     let mut iface_rx_mbps = BTreeMap::new();
                     let mut iface_tx_mbps = BTreeMap::new();

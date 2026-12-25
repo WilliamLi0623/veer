@@ -662,6 +662,14 @@ impl AdaptiveProbeLadder {
         self.announce_left = 0;
     }
 
+    /// Keeps a link that carries data at the base cadence. This is not a pin: the post-recovery
+    /// hold and the flap backoff stay as they were.
+    pub fn hold_at_base(&mut self, now_ms: u64) {
+        self.k = 0;
+        self.quiet_since_ms = now_ms;
+        self.announce_left = 0;
+    }
+
     /// Advances or resets the ladder at monotonic time `now_ms` with default `cap_k = 3`.
     pub fn update(&mut self, now_ms: u64, peer_supports_adaptive: bool, pinned: bool) {
         self.update_with_max_k(now_ms, peer_supports_adaptive, pinned, 3);
@@ -1368,6 +1376,35 @@ impl IfaceRateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_at_base_keeps_the_recovery_hold_and_the_flap_backoff() {
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        ladder.pin_after_recovery(1_000);
+        ladder.update(61_000, true, false);
+        assert_eq!((ladder.pin_flaps(), ladder.k()), (1, 0));
+        ladder.pin_after_recovery(70_000);
+        ladder.hold_at_base(80_000);
+        // Still inside the 60 s recovery hold, and the earlier flap still counts.
+        ladder.update(129_999, true, false);
+        assert_eq!((ladder.pin_flaps(), ladder.pin_flaps_total()), (1, 1));
+        ladder.update(130_000, true, false);
+        assert_eq!((ladder.pin_flaps(), ladder.pin_flaps_total()), (2, 2));
+
+        // It drops a stretched ladder to the base cadence at once and restarts the quiet time.
+        let mut ladder = AdaptiveProbeLadder::new(100);
+        ladder.update(1_000, true, false);
+        ladder.update(61_000, true, false);
+        assert_eq!(ladder.k(), 1);
+        assert!(ladder.should_send(61_000));
+        ladder.hold_at_base(61_010);
+        assert_eq!((ladder.k(), ladder.pin_flaps()), (0, 0));
+        assert!(ladder.should_send(61_020));
+        ladder.update(121_009, true, false);
+        assert_eq!(ladder.k(), 0);
+        ladder.update(121_010, true, false);
+        assert_eq!(ladder.k(), 1);
+    }
 
     #[test]
     fn replay_and_older_epoch_rejected() {
