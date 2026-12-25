@@ -6,9 +6,10 @@ use crate::api::{
 };
 use crate::compute::{
     apply_path_memory, backup_is_clean, backup_usable_on_link_down, build_reopt_cspf_graph_opt,
-    classify_lsa_change, eval_path_excursion_ms, eval_path_in_graph_pen, is_policy_neg_frozen,
-    propose_steered, run_compute_job, soft_cap_penalty_for_objective, solve_failover, solve_policy,
-    steer_color30, ComputeReq, ComputeResp, LsaChangeClass, PathChoice, PathView, PolicyRuntime,
+    classify_lsa_change, down_flagged_peers, eval_path_excursion_ms, eval_path_in_graph_pen,
+    is_policy_neg_frozen, propose_steered, run_compute_job, soft_cap_penalty_for_objective,
+    solve_failover, solve_policy, stamp_down_flags, steer_color30, urgent_flag_retracted,
+    ComputeReq, ComputeResp, LsaChangeClass, PathChoice, PathView, PolicyRuntime,
     SbfdFailoverNotice, SbfdPolicyBackupPlan, SbfdSessionHandle, SbfdSessionPlan, SolveCaches,
     SolveParams, UrgentLsaDamp, SELF_LOAD_UTIL_JITTER_THR,
 };
@@ -2888,6 +2889,8 @@ pub(crate) fn run_agent(
 
         let mut ebpf_read_errors: u64 = 0;
         let mut urgent_lsa_damp: BTreeMap<NodeId, UrgentLsaDamp> = BTreeMap::new();
+        // Peers flagged down by urgent frames since the last periodic EdgeLsa.
+        let mut urgent_flagged: BTreeSet<NodeId> = BTreeSet::new();
 
         let mut last_local_entries: Vec<EdgeLsaEntry> = Vec::new();
         let mut last_local_tx_entries: Vec<veer_common::EdgeTransportEntry> = Vec::new();
@@ -3369,6 +3372,11 @@ pub(crate) fn run_agent(
                         }
                         // Urgent LSA: damped, set ONLY LSA_FLAG_LINK_DOWN (never LSA_FLAG_IFACE_DOWN on probe silence!).
                         if !last_local_entries.is_empty() {
+                            // Stamp the stored entries, so the next urgent frame keeps these flags.
+                            let mut link_down: BTreeSet<NodeId> =
+                                advertised_silent.intersection(&silent_down_peers).copied().collect();
+                            link_down.extend(action_silent.iter().copied());
+                            stamp_down_flags(&mut last_local_entries, &prev_down_peers, &link_down);
                             let now_u = now_i.max(0) as u64;
                             let mut should_send = false;
                             for &pid in &action_silent {
@@ -3381,17 +3389,12 @@ pub(crate) fn run_agent(
                                 }
                             }
                             if should_send {
-                                let mut urgent = last_local_entries.clone();
-                                for e in &mut urgent {
-                                    if action_silent.contains(&e.peer_id) {
-                                        e.flags |= LSA_FLAG_LINK_DOWN;
-                                    }
-                                }
                                 lsa_seq += 1;
                                 let _ = lsa_limiter.poll(now_u / 1_000_000, veer_common::OriginationTrigger::Exempt);
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
-                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &last_local_entries, &my_auth_key) {
                                     Ok(frags) => {
+                                        urgent_flagged.extend(down_flagged_peers(&last_local_entries));
                                         for v2_wire in frags {
                                             let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
@@ -4051,6 +4054,9 @@ pub(crate) fn run_agent(
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
                         if !newly_down.is_empty() && !last_local_entries.is_empty() {
+                            let link_down =
+                                advertised_silent.intersection(&silent_down_peers).copied().collect();
+                            stamp_down_flags(&mut last_local_entries, &down_now, &link_down);
                             let now_u = mono_raw_ns().max(0) as u64;
                             let mut should_send = false;
                             for &pid in &newly_down {
@@ -4063,18 +4069,12 @@ pub(crate) fn run_agent(
                                 }
                             }
                             if should_send {
-                                let mut urgent = last_local_entries.clone();
-                                for e in &mut urgent {
-                                    if newly_down.contains(&e.peer_id) {
-                                        // P0-1: Admin/carrier down -> bidirectional pruning flag!
-                                        e.flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-                                    }
-                                }
                                 lsa_seq += 1;
                                 let _ = lsa_limiter.poll(now_u / 1_000_000, veer_common::OriginationTrigger::Exempt);
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
-                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &last_local_entries, &my_auth_key) {
                                     Ok(frags) => {
+                                        urgent_flagged.extend(down_flagged_peers(&last_local_entries));
                                         for v2_wire in frags {
                                             let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
@@ -4161,6 +4161,9 @@ pub(crate) fn run_agent(
                         // Urgent LSA ONLY on UP->DOWN transitions, with per-peer exponential damping,
                         // and NEVER clearing LINK_DOWN flags of other peers (Mythos M6!).
                         if !newly_down.is_empty() && !last_local_entries.is_empty() {
+                            let link_down =
+                                advertised_silent.intersection(&silent_down_peers).copied().collect();
+                            stamp_down_flags(&mut last_local_entries, &down_now, &link_down);
                             let now_u = mono_raw_ns().max(0) as u64;
                             let mut should_send = false;
                             for &pid in &newly_down {
@@ -4173,18 +4176,12 @@ pub(crate) fn run_agent(
                                 }
                             }
                             if should_send {
-                                let mut urgent = last_local_entries.clone();
-                                for e in &mut urgent {
-                                    if newly_down.contains(&e.peer_id) {
-                                        // P0-1: Admin/carrier down sets IFACE_DOWN for bidirectional pruning.
-                                        e.flags |= LSA_FLAG_LINK_DOWN | LSA_FLAG_IFACE_DOWN;
-                                    }
-                                }
                                 lsa_seq += 1;
                                 let _ = lsa_limiter.poll(now_u / 1_000_000, veer_common::OriginationTrigger::Exempt);
                                 orig_counters.lsa_urgent_down = orig_counters.lsa_urgent_down.saturating_add(1);
-                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &urgent, &my_auth_key) {
+                                match encode_edge_lsa_fragments_with_caps(cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &last_local_entries, &my_auth_key) {
                                     Ok(frags) => {
+                                        urgent_flagged.extend(down_flagged_peers(&last_local_entries));
                                         for v2_wire in frags {
                                             let wire = identity_rt.wrap_origin_flood_v2(v2_wire, base_lsa_caps);
                                             for adj in &cfg.probe.adjacencies {
@@ -4685,11 +4682,18 @@ pub(crate) fn run_agent(
                     let lsa_change = classify_lsa_change(&last_sent_entries, &local_entries);
                     let effective_lsa_refresh_s = cfg.lsa_full_refresh_s.min((cfg.probe.lsa_ttl_s / 2).max(1));
                     let need_refresh = startup_ticks.saturating_sub(last_lsa_sec) >= effective_lsa_refresh_s;
-                    let effective_lsa_class = if any_newly_down {
+                    let mut effective_lsa_class = if any_newly_down {
                         LsaChangeClass::UrgentDown
                     } else {
                         lsa_change
                     };
+                    // Withdraw an urgent down flag now instead of at the next refresh. Topology is
+                    // exempt from damping, so both wire epochs send a full EdgeLsa.
+                    if urgent_flag_retracted(&urgent_flagged, &local_entries)
+                        && (effective_lsa_class as u8) < (LsaChangeClass::Topology as u8)
+                    {
+                        effective_lsa_class = LsaChangeClass::Topology;
+                    }
                     // P1-5: In V2 epoch flood full EdgeLsa; in V3 epoch exempt urgent classes
                     // (UrgentDown, UrgentDelay, Topology, AttrGen, RelayHealth, MtuDecrease) still
                     // emit immediate v3-wrapped EdgeLsa while steady refreshes use StructureLsa + MetricLsa.
@@ -4724,6 +4728,7 @@ pub(crate) fn run_agent(
                             }
                             last_lsa_sec = startup_ticks;
                             last_sent_entries = local_entries.clone();
+                            urgent_flagged.clear();
                             lsa_seq += 1;
                             match encode_edge_lsa_fragments_with_caps(
                                 cfg.probe.node_id, lsa_ttl_cfg, boot_epoch, lsa_seq, lsa_caps, &local_entries, &my_auth_key,
