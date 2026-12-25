@@ -19,11 +19,12 @@ use crate::wg_nat::WgNatRuntime;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::Arc;
+use tokio::net::UdpSocket;
 use veer_common::{
     decrement_edge_attr_ttl_in_place, decrement_edge_transport_ttl_in_place,
     decrement_endpoint_observe_ttl_in_place, decrement_lsa_ttl_in_place,
-    decrement_punch_coord_ttl_in_place, encode_mtu_probe, ActiveWireEpoch, AdjConfig, AgentConfig, EdgeKey,
-    MtuProbePacket, NodeId, NodeKeyCache, Packet, TeEvent, TransportId,
+    decrement_punch_coord_ttl_in_place, encode_mtu_probe, ActiveWireEpoch, AdjConfig, AgentConfig,
+    EdgeKey, MtuProbePacket, NodeId, NodeKeyCache, Packet, TeEvent, TransportId,
     LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
 };
 use veer_cspf::TopologyGraph;
@@ -33,7 +34,6 @@ use veer_probe::lsa::LsaDb;
 use veer_probe::metrics::Counters;
 use veer_probe::mtu::MtuState;
 use veer_probe::stats::IncomingEdgeStats;
-use tokio::net::UdpSocket;
 
 pub(crate) struct RxFrameCtx<'a> {
     pub(crate) cfg: &'a AgentConfig,
@@ -161,9 +161,12 @@ pub(crate) async fn handle_rx_frame(
         } => (pkt, is_v3, probe_interval_log2),
         RxDecodeOutcome::StructureLsa(sp) => {
             // W5 #2: Verified StructureLsa from `from_peer` proves `from_peer` holds this version.
-            ctx.identity_rt
-                .structure_db
-                .record_peer_acked(from_peer, sp.origin, sp.boot_epoch, sp.seq);
+            ctx.identity_rt.structure_db.record_peer_acked(
+                from_peer,
+                sp.origin,
+                sp.boot_epoch,
+                sp.seq,
+            );
             // A3: Always emit per-hop StructureAck back to sender when verified; accept & relay if newer.
             if let Some(adj) = ctx.adj_map.get(&from_peer) {
                 if let Some(ack_wire) = ctx.identity_rt.build_structure_ack_wire(
@@ -190,7 +193,10 @@ pub(crate) async fn handle_rx_frame(
                 }
             }
             if sp.origin != ctx.cfg.probe.node_id
-                && ctx.identity_rt.structure_db.accept(sp.clone(), data.clone(), rx_ns)
+                && ctx
+                    .identity_rt
+                    .structure_db
+                    .accept(sp.clone(), data.clone(), rx_ns)
             {
                 ctx.ctrl_counters
                     .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
@@ -271,7 +277,11 @@ pub(crate) async fn handle_rx_frame(
                 }
                 // P1-6: Never fabricate a verified 1420 B MTU or borrow local caps when
                 // StructureLsa is absent; use conservative 1280 B unverified MTU and mp.caps16.
-                let st_opt = ctx.identity_rt.structure_db.get(mp.origin).map(|s| &s.packet);
+                let st_opt = ctx
+                    .identity_rt
+                    .structure_db
+                    .get(mp.origin)
+                    .map(|s| &s.packet);
                 let caps = st_opt
                     .map(|s| ((s.caps16 & 0x000f) as u8) | veer_common::LSA_CAP_V3_READY)
                     .unwrap_or(((mp.caps16 & 0x000f) as u8) | veer_common::LSA_CAP_V3_READY);
@@ -282,7 +292,8 @@ pub(crate) async fn handle_rx_frame(
                     .iter()
                     .map(|m| {
                         slopes.push(m.baseline_slope_ns_per_s);
-                        let se = st_opt.and_then(|s| s.entries.iter().find(|e| e.peer_id == m.peer_id));
+                        let se =
+                            st_opt.and_then(|s| s.entries.iter().find(|e| e.peer_id == m.peer_id));
                         let (eff_mtu, cap_x10, flags) = match se {
                             Some(e) => (
                                 e.effective_mtu,
@@ -406,9 +417,14 @@ pub(crate) async fn handle_rx_frame(
         RxDecodeOutcome::Csnp(csnp) => {
             if csnp.src == from_peer
                 && csnp.dst == ctx.cfg.probe.node_id
-                && ctx.identity_rt.accept_csnp_seq(csnp.src, csnp.boot_epoch, csnp.seq)
+                && ctx
+                    .identity_rt
+                    .accept_csnp_seq(csnp.src, csnp.boot_epoch, csnp.seq)
             {
-                let repairs = ctx.identity_rt.structure_db.diff_csnp_missing_for_peer(&csnp);
+                let repairs = ctx
+                    .identity_rt
+                    .structure_db
+                    .diff_csnp_missing_for_peer(&csnp);
                 if let Some(adj) = ctx.adj_map.get(&from_peer) {
                     for wire in repairs {
                         send_control_to_peer(
@@ -455,13 +471,15 @@ pub(crate) async fn handle_rx_frame(
                     };
                     if peer_newer {
                         if let Some(adj) = ctx.adj_map.get(&from_peer) {
-                            if let Some(csnp_wire) = ctx.identity_rt.maybe_build_targeted_csnp_request(
-                                from_peer,
-                                ack.acked_origin,
-                                *ctx.boot_epoch,
-                                ctx.base_lsa_caps,
-                                rx_ns,
-                            ) {
+                            if let Some(csnp_wire) =
+                                ctx.identity_rt.maybe_build_targeted_csnp_request(
+                                    from_peer,
+                                    ack.acked_origin,
+                                    *ctx.boot_epoch,
+                                    ctx.base_lsa_caps,
+                                    rx_ns,
+                                )
+                            {
                                 send_control_to_peer(
                                     ctx.cfg.probe.node_id,
                                     adj,
@@ -524,7 +542,8 @@ pub(crate) async fn handle_rx_frame(
             }
             if let Some(kind) = ControlFrameKind::from_wire_frame(&data) {
                 if kind.is_flooded() {
-                    ctx.ctrl_counters.record_rx(kind, ControlRxResult::Duplicate);
+                    ctx.ctrl_counters
+                        .record_rx(kind, ControlRxResult::Duplicate);
                 }
             }
             return;
@@ -550,10 +569,9 @@ pub(crate) async fn handle_rx_frame(
                 ctx.tx_tracker.record_mismatch(from_peer);
                 return;
             }
-            let st = ctx
-                .incoming
-                .entry((p.src, from_tx))
-                .or_insert_with(|| IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms));
+            let st = ctx.incoming.entry((p.src, from_tx)).or_insert_with(|| {
+                IncomingEdgeStats::new(ctx.cfg.probe.ewma_alpha, ctx.cfg.probe.probe_interval_ms)
+            });
             st.set_peer_probe_interval_log2(if is_v3 { probe_interval_log2 } else { 0 });
             st.peer_pin_requested = (p.flags & veer_common::PROBE_FLAG_PIN_REQ) != 0;
             let pr = st.epoch_resets;
@@ -577,7 +595,8 @@ pub(crate) async fn handle_rx_frame(
                 }
             } else {
                 // Record active_tx_id and clean mismatch recovery only AFTER replay/epoch check succeeds.
-                ctx.tx_tracker.record_probe_active_tx(from_peer, p.active_tx_id);
+                ctx.tx_tracker
+                    .record_probe_active_tx(from_peer, p.active_tx_id);
                 ctx.tx_tracker.record_clean_probe(from_peer);
                 // On v3 only a pair-MAC probe may move our epoch: any PSK holder can sign a v2 one.
                 let echo = if is_v3 || ctx.identity_rt.active_epoch() == ActiveWireEpoch::V2 {
@@ -633,7 +652,11 @@ pub(crate) async fn handle_rx_frame(
             if mp.is_ack {
                 if let Some(st) = ctx.mtu_states.get_mut(&(mp.src, from_tx)) {
                     if st.on_ack(*ctx.boot_epoch, mp.echo_epoch, mp.seq, mp.probe_size) {
-                        if let Some(tx) = ctx.adj_map.get(&mp.src).and_then(|a| a.transport_by_id(from_tx)) {
+                        if let Some(tx) = ctx
+                            .adj_map
+                            .get(&mp.src)
+                            .and_then(|a| a.transport_by_id(from_tx))
+                        {
                             ctx.counters
                                 .adj_effective_mtu
                                 .insert((mp.src, tx.iface.clone()), st.effective_mtu);
@@ -643,7 +666,11 @@ pub(crate) async fn handle_rx_frame(
                         }
                     }
                 }
-            } else if let Some(tx) = ctx.adj_map.get(&mp.src).and_then(|a| a.transport_by_id(from_tx)) {
+            } else if let Some(tx) = ctx
+                .adj_map
+                .get(&mp.src)
+                .and_then(|a| a.transport_by_id(from_tx))
+            {
                 let ack = MtuProbePacket {
                     is_ack: true,
                     src: ctx.cfg.probe.node_id,
@@ -654,16 +681,19 @@ pub(crate) async fn handle_rx_frame(
                     echo_epoch: mp.boot_epoch,
                 };
                 if let Ok(v2_wire) = encode_mtu_probe(&ack, ctx.psk) {
-                    let wire = ctx
-                        .identity_rt
-                        .wrap_origin_p2p_v2(mp.src, v2_wire, ctx.base_lsa_caps, 0);
+                    let wire =
+                        ctx.identity_rt
+                            .wrap_origin_p2p_v2(mp.src, v2_wire, ctx.base_lsa_caps, 0);
                     if let Some(sock) = ctx.adj_sockets.get(&(mp.src, from_tx)) {
                         if let Ok(sent) = sock
                             .send_to(&wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
                             .await
                         {
-                            ctx.ctrl_counters
-                                .record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
+                            ctx.ctrl_counters.record_tx(
+                                ControlFrameKind::MtuProbe,
+                                ControlTxPath::Origin,
+                                sent,
+                            );
                         }
                     }
                 }
@@ -700,17 +730,22 @@ pub(crate) async fn handle_rx_frame(
                 let slopes = ctx
                     .lsa_db
                     .existing_slopes_for_entries(lsa.origin, &lsa.entries);
-                (local_v3_ns.max(ctx.lsa_db.origin_max_ttl_ns(lsa.origin)), slopes)
+                (
+                    local_v3_ns.max(ctx.lsa_db.origin_max_ttl_ns(lsa.origin)),
+                    slopes,
+                )
             } else {
                 (
                     (ctx.cfg.probe.lsa_ttl_s as i64).saturating_mul(1_000_000_000),
                     Vec::new(),
                 )
             };
-            match ctx
-                .lsa_db
-                .accept_detailed_with_meta(lsa.clone(), rx_ns, frag_ttl_ns, carried_slopes)
-            {
+            match ctx.lsa_db.accept_detailed_with_meta(
+                lsa.clone(),
+                rx_ns,
+                frag_ttl_ns,
+                carried_slopes,
+            ) {
                 veer_common::FloodAcceptOutcome::Accepted => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Accepted);
@@ -726,7 +761,9 @@ pub(crate) async fn handle_rx_frame(
                         ctx.lsa_db,
                     );
                     let mut fwd = data;
-                    if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_lsa_ttl_in_place).is_some() {
+                    if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_lsa_ttl_in_place)
+                        .is_some()
+                    {
                         let class = if urgent_lsa {
                             RelayClass::Urgent
                         } else {
@@ -744,109 +781,110 @@ pub(crate) async fn handle_rx_frame(
                         )
                         .await;
                     }
-                // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
-                // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
-                // Under shared-fate local uplink congestion, suppress immediate urgent failover on
-                // remote probe-timeout `LSA_FLAG_LINK_DOWN` for `(my_id -> origin)` (carrier
-                // `LSA_FLAG_IFACE_DOWN` still fails over immediately).
-                let my_id = ctx.cfg.probe.node_id;
-                let hard_down = crate::compute::collect_hard_down_peers(
-                    my_id,
-                    &ctx.cfg.probe.adjacencies,
-                    ctx.lsa_db,
-                    ctx.prev_down_peers,
-                    ctx.silent_since_ns,
-                    rx_ns,
-                    ctx.long_silent_thr_ns,
-                );
-                let mut down_edges = BTreeSet::new();
-                for e in &lsa.entries {
-                    if (e.flags & LSA_FLAG_LINK_DOWN) != 0 {
-                        let is_local_probe_timeout =
-                            e.peer_id == my_id && (e.flags & LSA_FLAG_IFACE_DOWN) == 0;
-                        let suppress = is_local_probe_timeout
-                            && !hard_down.contains(&lsa.origin)
-                            && crate::compute::detect_local_uplink_congestion_live(
-                                my_id,
-                                &ctx.cfg.probe.adjacencies,
-                                ctx.lsa_db,
-                                ctx.incoming,
-                                |pid| ctx.tx_tracker.active_ref_tx(pid),
-                                &hard_down,
-                                ctx.silent_down_peers,
-                                Some(lsa.origin),
-                            );
-                        if !suppress {
-                            down_edges.insert(EdgeKey::new(e.peer_id, lsa.origin));
-                        }
-                    }
-                    if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
-                        down_edges.insert(EdgeKey::new(lsa.origin, e.peer_id));
-                    }
-                }
-                if !down_edges.is_empty() {
-                    let mut newly_down_edge = false;
-                    for de in &down_edges {
-                        if let Some(ge) = ctx.last_graph.edges.get_mut(de) {
-                            if !ge.link_down {
-                                ge.link_down = true;
-                                newly_down_edge = true;
+                    // P0-1: Bidirectional pruning ONLY on `LSA_FLAG_IFACE_DOWN` (admin/carrier down);
+                    // `LSA_FLAG_LINK_DOWN` alone prunes strictly the reported incoming edge `(peer -> origin)`.
+                    // Under shared-fate local uplink congestion, suppress immediate urgent failover on
+                    // remote probe-timeout `LSA_FLAG_LINK_DOWN` for `(my_id -> origin)` (carrier
+                    // `LSA_FLAG_IFACE_DOWN` still fails over immediately).
+                    let my_id = ctx.cfg.probe.node_id;
+                    let hard_down = crate::compute::collect_hard_down_peers(
+                        my_id,
+                        &ctx.cfg.probe.adjacencies,
+                        ctx.lsa_db,
+                        ctx.prev_down_peers,
+                        ctx.silent_since_ns,
+                        rx_ns,
+                        ctx.long_silent_thr_ns,
+                    );
+                    let mut down_edges = BTreeSet::new();
+                    for e in &lsa.entries {
+                        if (e.flags & LSA_FLAG_LINK_DOWN) != 0 {
+                            let is_local_probe_timeout =
+                                e.peer_id == my_id && (e.flags & LSA_FLAG_IFACE_DOWN) == 0;
+                            let suppress = is_local_probe_timeout
+                                && !hard_down.contains(&lsa.origin)
+                                && crate::compute::detect_local_uplink_congestion_live(
+                                    my_id,
+                                    &ctx.cfg.probe.adjacencies,
+                                    ctx.lsa_db,
+                                    ctx.incoming,
+                                    |pid| ctx.tx_tracker.active_ref_tx(pid),
+                                    &hard_down,
+                                    ctx.silent_down_peers,
+                                    Some(lsa.origin),
+                                );
+                            if !suppress {
+                                down_edges.insert(EdgeKey::new(e.peer_id, lsa.origin));
                             }
                         }
+                        if (e.flags & LSA_FLAG_IFACE_DOWN) != 0 {
+                            down_edges.insert(EdgeKey::new(lsa.origin, e.peer_id));
+                        }
                     }
-                    let any_policy_hit = ctx.policies.iter().any(|p| {
-                        p.sm.active.as_ref().is_some_and(|cur| {
-                            cur.hops
-                                .windows(2)
-                                .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])))
-                        })
-                    });
-                    if !newly_down_edge && !any_policy_hit {
-                        return;
-                    }
-                    *ctx.topology_gen = ctx.topology_gen.wrapping_add(1);
-                    let mut all_down = ctx.prev_down_peers.clone();
-                    for pid in ctx.silent_down_peers.iter() {
-                        all_down.insert(*pid);
-                    }
-                    let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
-                    let plans = crate::runtime::collect_urgent_lsa_plans(
-                        ctx.cfg,
-                        ctx.policies,
-                        ctx.last_graph,
-                        &down_edges,
-                        ctx.c_nodes,
-                        &all_down,
-                        ctx.backend_ctx.max_usid_containers >= 2,
-                    );
-                    if ctx.allow_writes {
-                        eprintln!(
-                            "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",
-                            lsa.origin,
-                            plans.len()
-                        );
-                        let _ = apply_failovers_batch_2pc(
-                            ctx.programmer,
-                            ctx.backend_ctx,
+                    if !down_edges.is_empty() {
+                        let mut newly_down_edge = false;
+                        for de in &down_edges {
+                            if let Some(ge) = ctx.last_graph.edges.get_mut(de) {
+                                if !ge.link_down {
+                                    ge.link_down = true;
+                                    newly_down_edge = true;
+                                }
+                            }
+                        }
+                        let any_policy_hit = ctx.policies.iter().any(|p| {
+                            p.sm.active.as_ref().is_some_and(|cur| {
+                                cur.hops
+                                    .windows(2)
+                                    .any(|w| down_edges.contains(&EdgeKey::new(w[0], w[1])))
+                            })
+                        });
+                        if !newly_down_edge && !any_policy_hit {
+                            return;
+                        }
+                        *ctx.topology_gen = ctx.topology_gen.wrapping_add(1);
+                        let mut all_down = ctx.prev_down_peers.clone();
+                        for pid in ctx.silent_down_peers.iter() {
+                            all_down.insert(*pid);
+                        }
+                        let mono_s = (rx_ns / 1_000_000_000).max(0) as u64;
+                        let plans = crate::runtime::collect_urgent_lsa_plans(
                             ctx.cfg,
                             ctx.policies,
-                            plans,
-                            "urgent_lsa_failover",
-                            mono_s,
-                            ctx.events,
-                            ctx.shipper,
-                            ctx.verify_errors,
-                            ctx.apply_errors,
-                            ctx.events_gen,
+                            ctx.last_graph,
+                            &down_edges,
+                            ctx.c_nodes,
+                            &all_down,
+                            ctx.backend_ctx.max_usid_containers >= 2,
                         );
+                        if ctx.allow_writes {
+                            eprintln!(
+                                "URGENT_LSA rx origin={} down_edges={down_edges:?} plans={}",
+                                lsa.origin,
+                                plans.len()
+                            );
+                            let _ = apply_failovers_batch_2pc(
+                                ctx.programmer,
+                                ctx.backend_ctx,
+                                ctx.cfg,
+                                ctx.policies,
+                                plans,
+                                "urgent_lsa_failover",
+                                mono_s,
+                                ctx.events,
+                                ctx.shipper,
+                                ctx.verify_errors,
+                                ctx.apply_errors,
+                                ctx.events_gen,
+                            );
+                        }
                     }
-                }
                 }
                 veer_common::FloodAcceptOutcome::CapacityRejected => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Rejected);
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeLsa, ControlRxResult::Duplicate);
                 }
@@ -869,7 +907,8 @@ pub(crate) async fn handle_rx_frame(
                         .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Rejected);
                     return;
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::FlexAlgo, ControlRxResult::Duplicate);
                     return;
@@ -913,14 +952,17 @@ pub(crate) async fn handle_rx_frame(
                         .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Rejected);
                     return;
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeAttr, ControlRxResult::Duplicate);
                     return;
                 }
             }
             let mut fwd = data;
-            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_attr_ttl_in_place).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_attr_ttl_in_place)
+                .is_some()
+            {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::EdgeAttr,
@@ -950,14 +992,23 @@ pub(crate) async fn handle_rx_frame(
                         .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Rejected);
                     return;
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
-                    ctx.ctrl_counters
-                        .record_rx(ControlFrameKind::EndpointObserve, ControlRxResult::Duplicate);
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
+                    ctx.ctrl_counters.record_rx(
+                        ControlFrameKind::EndpointObserve,
+                        ControlRxResult::Duplicate,
+                    );
                     return;
                 }
             }
             let mut fwd = data;
-            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_endpoint_observe_ttl_in_place).is_some() {
+            if decrement_frame_ttl_in_place(
+                &mut fwd,
+                is_v3,
+                decrement_endpoint_observe_ttl_in_place,
+            )
+            .is_some()
+            {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::EndpointObserve,
@@ -987,7 +1038,8 @@ pub(crate) async fn handle_rx_frame(
                         .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Rejected);
                     return;
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::PunchCoord, ControlRxResult::Duplicate);
                     return;
@@ -1007,8 +1059,12 @@ pub(crate) async fn handle_rx_frame(
                         .find(|a| a.peer_id == pc.origin)
                         .and_then(|a| {
                             for tx in a.resolved_transports() {
-                                let Some(pk_s) = tx.wg_public_key.as_deref() else { continue };
-                                let Ok(pk) = veer_common::parse_wg_key_32(pk_s) else { continue };
+                                let Some(pk_s) = tx.wg_public_key.as_deref() else {
+                                    continue;
+                                };
+                                let Ok(pk) = veer_common::parse_wg_key_32(pk_s) else {
+                                    continue;
+                                };
                                 if veer_common::wg_pubkey_hash16(&pk) != pc.initiator_pubkey_hash {
                                     continue;
                                 }
@@ -1037,7 +1093,9 @@ pub(crate) async fn handle_rx_frame(
                             &pk_str,
                             kernel_ep,
                         ) {
-                            eprintln!("WARN wg persist failed on inbound punch (refusing mutation): {e}");
+                            eprintln!(
+                                "WARN wg persist failed on inbound punch (refusing mutation): {e}"
+                            );
                             ctx.wg_nat.netlink_errors += 1;
                             return;
                         }
@@ -1053,7 +1111,9 @@ pub(crate) async fn handle_rx_frame(
                 return;
             }
             let mut fwd = data;
-            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_punch_coord_ttl_in_place).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_punch_coord_ttl_in_place)
+                .is_some()
+            {
                 relay_frame_to_peers(
                     ctx,
                     ControlFrameKind::PunchCoord,
@@ -1085,14 +1145,17 @@ pub(crate) async fn handle_rx_frame(
                         .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Rejected);
                     return;
                 }
-                veer_common::FloodAcceptOutcome::Duplicate | veer_common::FloodAcceptOutcome::Older => {
+                veer_common::FloodAcceptOutcome::Duplicate
+                | veer_common::FloodAcceptOutcome::Older => {
                     ctx.ctrl_counters
                         .record_rx(ControlFrameKind::EdgeTransport, ControlRxResult::Duplicate);
                     return;
                 }
             }
             let mut fwd = data;
-            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_transport_ttl_in_place).is_some() {
+            if decrement_frame_ttl_in_place(&mut fwd, is_v3, decrement_edge_transport_ttl_in_place)
+                .is_some()
+            {
                 let class = if urgent_et {
                     RelayClass::Urgent
                 } else {

@@ -269,7 +269,9 @@ fn merge_wg_peer_attrs(
     peers: &mut BTreeMap<[u8; 32], WgPeerInfo>,
 ) {
     let attrs = parse_nlas(peer_bytes);
-    let Some((_, pk_slice)) = attrs.iter().find(|&&(t, v)| t == WGPEER_A_PUBLIC_KEY && v.len() == 32)
+    let Some((_, pk_slice)) = attrs
+        .iter()
+        .find(|&&(t, v)| t == WGPEER_A_PUBLIC_KEY && v.len() == 32)
     else {
         return;
     };
@@ -293,7 +295,9 @@ fn merge_wg_peer_attrs(
                 let tv_sec = i64::from_ne_bytes(v[0..8].try_into().unwrap());
                 if tv_sec > 0 {
                     entry.last_handshake_unix_s = Some(tv_sec);
-                    let age = now_realtime_s.saturating_sub(tv_sec).clamp(0, u32::MAX as i64) as u32;
+                    let age = now_realtime_s
+                        .saturating_sub(tv_sec)
+                        .clamp(0, u32::MAX as i64) as u32;
                     entry.last_handshake_age_s = Some(age);
                 }
             }
@@ -412,7 +416,11 @@ pub fn match_peer_psk_in_device_attrs(
 /// Encodes a strict-allowlist `WG_CMD_SET_DEVICE` payload that updates ONLY one existing peer's endpoint.
 /// Never sends `WGDEVICE_A_FLAGS`, `LISTEN_PORT`, `FWMARK`, `PRIVATE_KEY`, `WGPEER_F_REPLACE_ALLOWEDIPS`,
 /// or `PERSISTENT_KEEPALIVE_INTERVAL`. Sets `WGPEER_F_UPDATE_ONLY` so typos never create peers.
-pub fn encode_wg_set_endpoint_body(ifname: &str, pubkey: &[u8; 32], endpoint: SocketAddr) -> Vec<u8> {
+pub fn encode_wg_set_endpoint_body(
+    ifname: &str,
+    pubkey: &[u8; 32],
+    endpoint: SocketAddr,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(128);
     let mut ifname_z = ifname.as_bytes().to_vec();
     ifname_z.push(0);
@@ -508,9 +516,7 @@ mod imp {
         }
 
         pub fn open_with_handle(ns: &veer_common::NetnsHandle) -> Result<Self, String> {
-            let fd = ns.run(|| -> Result<RawFd, String> {
-                open_genl_socket()
-            })?;
+            let fd = ns.run(|| -> Result<RawFd, String> { open_genl_socket() })?;
             let mut client = Self {
                 fd,
                 seq: 0,
@@ -595,8 +601,14 @@ mod imp {
     }
 
     impl WgNetlinkClient {
-
-        fn build_genl_pkt(&mut self, nl_type: u16, flags: u16, cmd: u8, ver: u8, body: &[u8]) -> (u32, Vec<u8>) {
+        fn build_genl_pkt(
+            &mut self,
+            nl_type: u16,
+            flags: u16,
+            cmd: u8,
+            ver: u8,
+            body: &[u8],
+        ) -> (u32, Vec<u8>) {
             self.seq = self.seq.wrapping_add(1).max(1);
             let seq = self.seq;
             let total = (16 + 4 + body.len()) as u32;
@@ -642,7 +654,8 @@ mod imp {
                 let mut found = None;
                 let mut err_msg = None;
                 while off + 16 <= tot {
-                    let mlen = u32::from_ne_bytes(self.buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mlen =
+                        u32::from_ne_bytes(self.buf[off..off + 4].try_into().unwrap()) as usize;
                     let mtype = u16::from_ne_bytes([self.buf[off + 4], self.buf[off + 5]]);
                     let mseq = u32::from_ne_bytes(self.buf[off + 8..off + 12].try_into().unwrap());
                     if mlen < 16 || off + mlen > tot {
@@ -650,8 +663,11 @@ mod imp {
                     }
                     if mseq == seq {
                         if mtype == NLMSG_ERROR && mlen >= 20 {
-                            let errno = i32::from_ne_bytes(self.buf[off + 16..off + 20].try_into().unwrap());
-                            err_msg = Some(format!("wireguard genl family unavailable (errno={errno})"));
+                            let errno = i32::from_ne_bytes(
+                                self.buf[off + 16..off + 20].try_into().unwrap(),
+                            );
+                            err_msg =
+                                Some(format!("wireguard genl family unavailable (errno={errno})"));
                             break;
                         }
                         if mtype == GENL_ID_CTRL && mlen >= 20 {
@@ -819,7 +835,9 @@ mod imp {
                     ack_ok = true;
                     break;
                 }
-                return Err(format!("WG_CMD_SET_DEVICE failed (rtype={rtype}, errno={errno})"));
+                return Err(format!(
+                    "WG_CMD_SET_DEVICE failed (rtype={rtype}, errno={errno})"
+                ));
             }
             if !ack_ok {
                 return Err("WG_CMD_SET_DEVICE missing ACK".to_string());
@@ -963,9 +981,9 @@ mod imp {
                         let mut off = 0usize;
                         let mut nl_err = None;
                         while off + 16 <= tot {
-                            let mlen = u32::from_ne_bytes(
-                                buf_guard.0[off..off + 4].try_into().unwrap(),
-                            ) as usize;
+                            let mlen =
+                                u32::from_ne_bytes(buf_guard.0[off..off + 4].try_into().unwrap())
+                                    as usize;
                             let mtype =
                                 u16::from_ne_bytes([buf_guard.0[off + 4], buf_guard.0[off + 5]]);
                             let mflags =
@@ -1212,7 +1230,10 @@ mod tests {
         assert_eq!(p.tx_bytes, 67890);
         assert_eq!(p.last_handshake_age_s, Some(25));
         assert_eq!(p.allowed_ips.len(), 2);
-        assert!(p.preshared_key_set, "a continuation fragment must not clear the flag");
+        assert!(
+            p.preshared_key_set,
+            "a continuation fragment must not clear the flag"
+        );
         assert!(!dev.peers[&zero_pk].preshared_key_set);
     }
 
@@ -1239,11 +1260,24 @@ mod tests {
         assert_eq!(peer_entries.len(), 1);
         let pattrs = parse_nlas(peer_entries[0].1);
         let flags = u32::from_ne_bytes(
-            pattrs.iter().find(|&&(t, _)| t == WGPEER_A_FLAGS).unwrap().1.try_into().unwrap(),
+            pattrs
+                .iter()
+                .find(|&&(t, _)| t == WGPEER_A_FLAGS)
+                .unwrap()
+                .1
+                .try_into()
+                .unwrap(),
         );
         assert_eq!(flags, WGPEER_F_UPDATE_ONLY);
-        assert!(pattrs.iter().all(|&(t, _)| t != WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL && t != WGPEER_A_ALLOWEDIPS));
-        assert!(pattrs.iter().any(|&(t, v)| t == WGPEER_A_ENDPOINT && parse_sockaddr(v) == Some(ep)));
+        assert!(
+            pattrs
+                .iter()
+                .all(|&(t, _)| t != WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL
+                    && t != WGPEER_A_ALLOWEDIPS)
+        );
+        assert!(pattrs
+            .iter()
+            .any(|&(t, v)| t == WGPEER_A_ENDPOINT && parse_sockaddr(v) == Some(ep)));
     }
 
     #[test]
@@ -1273,7 +1307,11 @@ mod tests {
         let peer_entries = parse_nlas(peers_raw);
         assert_eq!(peer_entries.len(), 1);
         let pattrs = parse_nlas(peer_entries[0].1);
-        assert_eq!(pattrs.len(), 3, "PSK payload must contain ONLY pubkey, flags, and psk");
+        assert_eq!(
+            pattrs.len(),
+            3,
+            "PSK payload must contain ONLY pubkey, flags, and psk"
+        );
         let flags = u32::from_ne_bytes(
             pattrs
                 .iter()

@@ -7,12 +7,11 @@
 use crate::identity::{IdentityMode, WireEpochMode};
 use crate::policy::{AgentConfig, ObjectiveKind};
 use crate::wire_size::{
-    edge_attr_origination_wire_bytes, edge_transport_origination_wire_bytes,
-    flex_algo_wire_bytes, lsa_origination_wire_bytes, mtu_ack_wire_bytes, mtu_probe_wire_bytes,
-    probe_wire_bytes, sbfd_wire_bytes, v3_edge_attr_origination_wire_bytes,
-    v3_edge_transport_origination_wire_bytes, v3_flex_algo_wire_bytes,
-    v3_metric_lsa_origination_wire_bytes, v3_mtu_ack_wire_bytes, v3_probe_wire_bytes,
-    SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
+    edge_attr_origination_wire_bytes, edge_transport_origination_wire_bytes, flex_algo_wire_bytes,
+    lsa_origination_wire_bytes, mtu_ack_wire_bytes, mtu_probe_wire_bytes, probe_wire_bytes,
+    sbfd_wire_bytes, v3_edge_attr_origination_wire_bytes, v3_edge_transport_origination_wire_bytes,
+    v3_flex_algo_wire_bytes, v3_metric_lsa_origination_wire_bytes, v3_mtu_ack_wire_bytes,
+    v3_probe_wire_bytes, SRV6_USID_OVERHEAD, WG_OVERHEAD_IPV4, WG_OVERHEAD_IPV6,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -52,7 +51,9 @@ impl FloodCapacities {
     /// Derives flood DB limits from optional `probe.max_nodes`.
     /// When `max_nodes` is `None`, `n_eff = 256` and every cap is `>= v0.4.1` defaults.
     pub fn derive(max_nodes: Option<u16>) -> Self {
-        let n_eff = max_nodes.map(usize::from).unwrap_or(DEFAULT_MAX_LSA_ORIGINS);
+        let n_eff = max_nodes
+            .map(usize::from)
+            .unwrap_or(DEFAULT_MAX_LSA_ORIGINS);
         let directed = n_eff.saturating_mul(n_eff.saturating_sub(1));
         Self {
             lsa_origins: n_eff.clamp(2, DEFAULT_MAX_LSA_ORIGINS),
@@ -254,7 +255,11 @@ pub fn estimate_state_bytes_aged(
     } else {
         0
     };
-    let k_attr = if has_flex { n_o.saturating_mul(degree) } else { 0 };
+    let k_attr = if has_flex {
+        n_o.saturating_mul(degree)
+    } else {
+        0
+    };
     let e_prom = if local_edges_only {
         degree.saturating_mul(2)
     } else {
@@ -271,9 +276,13 @@ pub fn estimate_state_bytes_aged(
     let incoming_bytes = total_transports.saturating_mul(incoming_per_tx);
     // Post-O4 inline PairClockState ([i64; 24] ring + metadata, zero heap allocs ~256 B/pair) + NodeClockModel.
     let gauge_bytes = if aged {
-        pairs.saturating_mul(256).saturating_add(n_est.saturating_mul(1024))
+        pairs
+            .saturating_mul(256)
+            .saturating_add(n_est.saturating_mul(1024))
     } else {
-        pairs.saturating_mul(256).saturating_add(n_est.saturating_mul(256))
+        pairs
+            .saturating_mul(256)
+            .saturating_add(n_est.saturating_mul(256))
     };
     // Post-O4 MTU-sized per-transport RX buffer (~1,500 B default for WG 1420).
     let rx_buf_bytes = total_transports.saturating_mul(1_500);
@@ -342,8 +351,8 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     } else {
         WG_OVERHEAD_IPV4
     };
-    let is_v3 = cfg.identity.mode != IdentityMode::Off
-        && cfg.identity.wire_epoch != WireEpochMode::V2;
+    let is_v3 =
+        cfg.identity.mode != IdentityMode::Off && cfg.identity.wire_epoch != WireEpochMode::V2;
     let avg_mtu = mtu_sum.checked_div(total_tx_count).unwrap_or(1420);
     let pps = 1000.0 / (cfg.probe.probe_interval_ms.max(1) as f64);
     let probe_w = if is_v3 {
@@ -358,10 +367,9 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     } else {
         mtu_ack_wire_bytes(avg_u)
     };
-    let b_mtu = (total_tx_count as f64)
-        * ((mtu_probe_wire_bytes(avg_mtu, avg_u) + mtu_ack_w) as f64)
-        * 8.0
-        / mtu_interval;
+    let b_mtu =
+        (total_tx_count as f64) * ((mtu_probe_wire_bytes(avg_mtu, avg_u) + mtu_ack_w) as f64) * 8.0
+            / mtu_interval;
 
     let refresh_s = cfg
         .lsa_full_refresh_s
@@ -370,7 +378,9 @@ pub fn estimate_monthly_tx_gb_baseline(cfg: &AgentConfig, n_est: usize) -> f64 {
     let r_lsa = 1.0 / refresh_s;
     let c_copies = match cfg.relay_mode {
         crate::policy::RelayMode::Blind => {
-            (n_est.saturating_mul(d).saturating_sub(n_est.saturating_sub(1))) as f64
+            (n_est
+                .saturating_mul(d)
+                .saturating_sub(n_est.saturating_sub(1))) as f64
         }
         crate::policy::RelayMode::Demand => {
             let rho = (cfg.relay_rho as usize).min(d.saturating_sub(1));
@@ -655,9 +665,7 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
             findings.push(ScaleFinding {
                 id: "L8",
                 severity: ScaleSeverity::Warn,
-                detail: format!(
-                    "estimated FD usage at {fd_pct}% ({estimated_fds}/{fd_limit})"
-                ),
+                detail: format!("estimated FD usage at {fd_pct}% ({estimated_fds}/{fd_limit})"),
                 remediation: Some(
                     "Consider raising LimitNOFILE in a systemd drop-in for veerd.service"
                         .to_string(),
@@ -733,7 +741,11 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
             crate::sid_space::FLEX_PEER_ID_MAX
         };
         let bad_id = cfg.probe.node_id.get() > max_flex_id
-            || cfg.probe.adjacencies.iter().any(|a| a.peer_id.get() > max_flex_id)
+            || cfg
+                .probe
+                .adjacencies
+                .iter()
+                .any(|a| a.peer_id.get() > max_flex_id)
             || n_est > (max_flex_id as usize);
         if bad_id {
             findings.push(ScaleFinding {
@@ -764,7 +776,10 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
     }
 
     // L15 (Regime A / A1): max_nodes > 256 requires veer/v3 identity with wire_epoch = "auto".
-    if cfg.probe.max_nodes.is_some_and(|n| n > DEFAULT_MAX_LSA_ORIGINS as u16)
+    if cfg
+        .probe
+        .max_nodes
+        .is_some_and(|n| n > DEFAULT_MAX_LSA_ORIGINS as u16)
         && (cfg.identity.mode == crate::identity::IdentityMode::Off
             || cfg.identity.wire_epoch == crate::identity::WireEpochMode::V2)
     {
@@ -817,7 +832,9 @@ pub fn assess_with_fd_limit(cfg: &AgentConfig, fd_limit: usize) -> ScaleReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{EdgeAttrEntry, EdgeLsaEntry, EdgeTransportEntry, EndpointObservePacket, PunchCoordPacket};
+    use crate::wire::{
+        EdgeAttrEntry, EdgeLsaEntry, EdgeTransportEntry, EndpointObservePacket, PunchCoordPacket,
+    };
     use std::mem::size_of;
 
     #[test]
@@ -846,7 +863,8 @@ mod tests {
             * (size_of::<EdgeTransportEntry>() + 4 * size_of::<crate::EdgeTransportMetric>())
             * btree_factor;
         let attr_worst = caps.edge_keys * (size_of::<EdgeAttrEntry>() + 32) * btree_factor;
-        let flex_worst = caps.flex_adverts * (size_of::<crate::FlexAlgoAdvert>() + 32) * btree_factor;
+        let flex_worst =
+            caps.flex_adverts * (size_of::<crate::FlexAlgoAdvert>() + 32) * btree_factor;
         let obs_worst = caps.wg_observe * (size_of::<EndpointObservePacket>() + 32) * btree_factor;
         let punch_worst = caps.wg_punch * (size_of::<PunchCoordPacket>() + 32) * btree_factor;
         let total = lsa_worst + tx_worst + attr_worst + flex_worst + obs_worst + punch_worst;
@@ -861,28 +879,26 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for rel in ["config/veerd.example.toml", "config/te-agent.example.toml"] {
             let raw = std::fs::read_to_string(root.join(rel)).expect(rel);
-            let sanitized = raw
-                .replace("<NODE_MGMT_IP>", "127.0.0.1")
-                .replace(
-                    "<64_HEX_CHAR_PSK>",
-                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-                );
+            let sanitized = raw.replace("<NODE_MGMT_IP>", "127.0.0.1").replace(
+                "<64_HEX_CHAR_PSK>",
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            );
             let cfg = AgentConfig::from_toml_str(&sanitized)
                 .unwrap_or_else(|e| panic!("{rel} failed validation: {e}"));
             let rep = assess(&cfg);
             assert!(
-                !rep.findings.iter().any(|f| f.severity == ScaleSeverity::Fail),
+                !rep.findings
+                    .iter()
+                    .any(|f| f.severity == ScaleSeverity::Fail),
                 "{rel} produced unexpected Fail findings: {:?}",
                 rep.findings
             );
         }
         let raw_probe = std::fs::read_to_string(root.join("config/te-probe.example.toml")).unwrap();
-        let sanitized_probe = raw_probe
-            .replace("<NODE_MGMT_IP>", "127.0.0.1")
-            .replace(
-                "<64_HEX_CHAR_PSK>",
-                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-            );
+        let sanitized_probe = raw_probe.replace("<NODE_MGMT_IP>", "127.0.0.1").replace(
+            "<64_HEX_CHAR_PSK>",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
         let pcfg: crate::ProbeConfig = basic_toml::from_str(&sanitized_probe).unwrap();
         pcfg.validate().unwrap();
 
@@ -941,23 +957,19 @@ capacity_mbps = 100.0
         // 1. All shipped example configs must parse identically under basic-toml and toml 0.8.
         for rel in ["config/veerd.example.toml", "config/te-agent.example.toml"] {
             let raw = std::fs::read_to_string(root.join(rel)).expect(rel);
-            let sanitized = raw
-                .replace("<NODE_MGMT_IP>", "127.0.0.1")
-                .replace(
-                    "<64_HEX_CHAR_PSK>",
-                    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-                );
+            let sanitized = raw.replace("<NODE_MGMT_IP>", "127.0.0.1").replace(
+                "<64_HEX_CHAR_PSK>",
+                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+            );
             let a: AgentConfig = basic_toml::from_str(&sanitized).expect(rel);
             let b: AgentConfig = toml08::from_str(&sanitized).expect(rel);
             assert_eq!(format!("{a:?}"), format!("{b:?}"), "AST mismatch on {rel}");
         }
         let raw_probe = std::fs::read_to_string(root.join("config/te-probe.example.toml")).unwrap();
-        let sp = raw_probe
-            .replace("<NODE_MGMT_IP>", "127.0.0.1")
-            .replace(
-                "<64_HEX_CHAR_PSK>",
-                "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-            );
+        let sp = raw_probe.replace("<NODE_MGMT_IP>", "127.0.0.1").replace(
+            "<64_HEX_CHAR_PSK>",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        );
         let pa: crate::ProbeConfig = basic_toml::from_str(&sp).unwrap();
         let pb: crate::ProbeConfig = toml08::from_str(&sp).unwrap();
         assert_eq!(format!("{pa:?}"), format!("{pb:?}"));
@@ -1015,7 +1027,10 @@ bias_ms = 1.5
         for (idx, bad) in negatives.iter().enumerate() {
             let ra = basic_toml::from_str::<AgentConfig>(bad);
             let rb = toml08::from_str::<AgentConfig>(bad);
-            assert!(ra.is_err() && rb.is_err(), "negative case {idx} parity failed: a={ra:?} b={rb:?}");
+            assert!(
+                ra.is_err() && rb.is_err(),
+                "negative case {idx} parity failed: a={ra:?} b={rb:?}"
+            );
         }
     }
 
@@ -1115,6 +1130,9 @@ adjacencies = []
         assert_eq!(max_nodes_over_lsa_cap_warning(None), None);
         assert_eq!(max_nodes_over_lsa_cap_warning(Some(256)), None);
         let w = max_nodes_over_lsa_cap_warning(Some(257)).expect("warning");
-        assert!(w.contains("= 257") && w.contains("256 remote origins"), "{w}");
+        assert!(
+            w.contains("= 257") && w.contains("256 remote origins"),
+            "{w}"
+        );
     }
 }

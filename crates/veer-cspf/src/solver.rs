@@ -344,7 +344,10 @@ impl SuurballeSpt {
             }
         } else {
             let mut heap = BinaryHeap::with_capacity(n_verts);
-            heap.push(StHeapItem { cost: 0.0, vert: s_v as u32 });
+            heap.push(StHeapItem {
+                cost: 0.0,
+                vert: s_v as u32,
+            });
             while let Some(StHeapItem { cost, vert }) = heap.pop() {
                 let u = vert as usize;
                 if cost > p1_dist[u] + 1e-12 {
@@ -356,7 +359,10 @@ impl SuurballeSpt {
                     if cand < p1_dist[v] - 1e-12 {
                         p1_dist[v] = cand;
                         p1_parent[v] = Some((u, eidx));
-                        heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                        heap.push(StHeapItem {
+                            cost: cand,
+                            vert: v as u32,
+                        });
                     }
                 }
             }
@@ -419,7 +425,8 @@ impl SuurballeSpt {
 
         // Precompute once per tick the best (min w_red, tie-break min p1_depth[u]) incoming
         // boundary edge from `V \ T_b` into each vertex `w in T_b`.
-        let mut best_entry: Vec<(f64, u32, u32, f64)> = vec![(f64::INFINITY, u32::MAX, u32::MAX, 0.0); n_verts];
+        let mut best_entry: Vec<(f64, u32, u32, f64)> =
+            vec![(f64::INFINITY, u32::MAX, u32::MAX, 0.0); n_verts];
         for u in 0..n_verts {
             if !p1_dist[u].is_finite() {
                 continue;
@@ -546,7 +553,10 @@ impl SuurballeSpt {
             self.d2_stamp[w] = st;
             self.d2[w] = wr;
             self.p2_parent[w] = (u32_u as usize, raw);
-            self.heap.push(StHeapItem { cost: wr, vert: w32 });
+            self.heap.push(StHeapItem {
+                cost: wr,
+                vert: w32,
+            });
         }
 
         let mut reached_t = false;
@@ -563,12 +573,19 @@ impl SuurballeSpt {
             if self.rev_at_stamp[u] == st {
                 let (v, neg_w) = self.rev_at_target[u];
                 if self.top_branch[v] == b {
-                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    let old_dv = if self.d2_stamp[v] == st {
+                        self.d2[v]
+                    } else {
+                        f64::INFINITY
+                    };
                     if cost < old_dv - 1e-12 {
                         self.d2_stamp[v] = st;
                         self.d2[v] = cost;
                         self.p2_parent[v] = (u, neg_w);
-                        self.heap.push(StHeapItem { cost, vert: v as u32 });
+                        self.heap.push(StHeapItem {
+                            cost,
+                            vert: v as u32,
+                        });
                     }
                 }
             }
@@ -585,12 +602,19 @@ impl SuurballeSpt {
                     continue;
                 }
                 let cand = cost + wr;
-                let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                let old_dv = if self.d2_stamp[v] == st {
+                    self.d2[v]
+                } else {
+                    f64::INFINITY
+                };
                 if cand < old_dv - 1e-12 {
                     self.d2_stamp[v] = st;
                     self.d2[v] = cand;
                     self.p2_parent[v] = (u, self.w_raw[eidx]);
-                    self.heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                    self.heap.push(StHeapItem {
+                        cost: cand,
+                        vert: v as u32,
+                    });
                 }
             }
         }
@@ -713,7 +737,10 @@ impl SuurballeSpt {
             self.d2[self.s_v] = 0.0;
             self.p2_parent[self.s_v] = (usize::MAX, 0.0);
             self.heap.clear();
-            self.heap.push(StHeapItem { cost: 0.0, vert: self.s_v as u32 });
+            self.heap.push(StHeapItem {
+                cost: 0.0,
+                vert: self.s_v as u32,
+            });
             let mut reached = false;
             while let Some(StHeapItem { cost, vert }) = self.heap.pop() {
                 let u = vert as usize;
@@ -726,12 +753,19 @@ impl SuurballeSpt {
                 }
                 if self.rev_at_stamp[u] == st {
                     let (v, neg_w) = self.rev_at_target[u];
-                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    let old_dv = if self.d2_stamp[v] == st {
+                        self.d2[v]
+                    } else {
+                        f64::INFINITY
+                    };
                     if cost < old_dv - 1e-12 {
                         self.d2_stamp[v] = st;
                         self.d2[v] = cost;
                         self.p2_parent[v] = (u, neg_w);
-                        self.heap.push(StHeapItem { cost, vert: v as u32 });
+                        self.heap.push(StHeapItem {
+                            cost,
+                            vert: v as u32,
+                        });
                     }
                 }
                 for eidx in self.offsets[u]..self.offsets[u + 1] {
@@ -744,12 +778,19 @@ impl SuurballeSpt {
                     }
                     let v = self.dsts[eidx] as usize;
                     let cand = cost + wr;
-                    let old_dv = if self.d2_stamp[v] == st { self.d2[v] } else { f64::INFINITY };
+                    let old_dv = if self.d2_stamp[v] == st {
+                        self.d2[v]
+                    } else {
+                        f64::INFINITY
+                    };
                     if cand < old_dv - 1e-12 {
                         self.d2_stamp[v] = st;
                         self.d2[v] = cand;
                         self.p2_parent[v] = (u, self.w_raw[eidx]);
-                        self.heap.push(StHeapItem { cost: cand, vert: v as u32 });
+                        self.heap.push(StHeapItem {
+                            cost: cand,
+                            vert: v as u32,
+                        });
                     }
                 }
             }
@@ -978,11 +1019,17 @@ impl SingleSourceCache {
 
     /// Resolves `(mtu_tier_id, effective_min_mtu)` for a required underlay MTU using at most
     /// 8 conservative buckets derived once per tick from `dg` (`F3`).
-    pub fn resolve_mtu_tier(&mut self, dg: &DenseGraph, required_underlay_mtu: u16) -> Option<(u8, u16)> {
+    pub fn resolve_mtu_tier(
+        &mut self,
+        dg: &DenseGraph,
+        required_underlay_mtu: u16,
+    ) -> Option<(u8, u16)> {
         if required_underlay_mtu == 0 {
             return Some((0, 0));
         }
-        let tiers = self.mtu_tiers.get_or_insert_with(|| MtuTiers::from_dense(dg));
+        let tiers = self
+            .mtu_tiers
+            .get_or_insert_with(|| MtuTiers::from_dense(dg));
         tiers.tier_for_threshold(required_underlay_mtu)
     }
 
@@ -1043,7 +1090,15 @@ impl SingleSourceCache {
             cap_pen.cache_key(),
         );
         let entry = self.tables.entry(key).or_insert_with(|| {
-            compute_ss_table(dg, src, max_hops, max_loss_ratio, unit_cost, eff_min_mtu, cap_pen)
+            compute_ss_table(
+                dg,
+                src,
+                max_hops,
+                max_loss_ratio,
+                unit_cost,
+                eff_min_mtu,
+                cap_pen,
+            )
         });
         entry.as_ref()?.extract_hops(dg, dst)
     }
@@ -1229,7 +1284,12 @@ fn compute_ss_table(
                 } else {
                     e.cost + cap_pen.edge_penalty(e.capacity_mbps)
                 };
-                insert_dp_label(&mut labels[cur_row + e.dst as usize], pd + w, u32_u, src_lbl);
+                insert_dp_label(
+                    &mut labels[cur_row + e.dst as usize],
+                    pd + w,
+                    u32_u,
+                    src_lbl,
+                );
             }
         }
     }
@@ -1280,7 +1340,16 @@ pub fn solve_color10_with_fallback(
 ) -> Option<(AbstractPath, bool)> {
     let dg = graph.to_dense();
     let mut cache = SingleSourceCache::new();
-    solve_color10_cached(graph, &dg, &mut cache, src, dst, max_hops, max_loss_ratio, emergency)
+    solve_color10_cached(
+        graph,
+        &dg,
+        &mut cache,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        emergency,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1294,7 +1363,17 @@ pub fn solve_color10_cached(
     max_loss_ratio: f64,
     emergency: bool,
 ) -> Option<(AbstractPath, bool)> {
-    solve_color10_cached_mtu(graph, dg, cache, src, dst, max_hops, max_loss_ratio, emergency, 0)
+    solve_color10_cached_mtu(
+        graph,
+        dg,
+        cache,
+        src,
+        dst,
+        max_hops,
+        max_loss_ratio,
+        emergency,
+        0,
+    )
 }
 
 /// Color 10 with hard bucketed underlay MTU pruning (`F3`: never relaxes `required_underlay_mtu`).
@@ -1422,7 +1501,11 @@ fn bellman_ford_cost_mtu(
 
     let mut active = Vec::with_capacity(graph.edges.len());
     for (&k, e) in &graph.edges {
-        let edge_mtu = if e.mtu_verified { e.effective_mtu } else { 1280 };
+        let edge_mtu = if e.mtu_verified {
+            e.effective_mtu
+        } else {
+            1280
+        };
         if e.link_down
             || e.loss_ratio > max_loss_ratio
             || edge_mtu < min_mtu
@@ -1477,7 +1560,16 @@ pub fn solve_color20_widest_path(
     use_residual_bw: bool,
 ) -> Option<WidestResult> {
     let dg = graph.to_dense();
-    solve_color20_dense(graph, &dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw)
+    solve_color20_dense(
+        graph,
+        &dg,
+        src,
+        dst,
+        max_hops,
+        min_capacity_mbps,
+        max_loss_ratio,
+        use_residual_bw,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1492,7 +1584,15 @@ pub fn solve_color20_dense(
     use_residual_bw: bool,
 ) -> Option<WidestResult> {
     solve_color20_dense_mtu(
-        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, 0,
+        graph,
+        dg,
+        src,
+        dst,
+        max_hops,
+        min_capacity_mbps,
+        max_loss_ratio,
+        use_residual_bw,
+        0,
     )
 }
 
@@ -1515,7 +1615,15 @@ pub fn solve_color20_cached_mtu(
     }
     let (_, eff_min_mtu) = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
     solve_color20_with_min_mtu(
-        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, eff_min_mtu,
+        graph,
+        dg,
+        src,
+        dst,
+        max_hops,
+        min_capacity_mbps,
+        max_loss_ratio,
+        use_residual_bw,
+        eff_min_mtu,
     )
 }
 
@@ -1543,7 +1651,15 @@ pub fn solve_color20_dense_mtu(
             .1
     };
     solve_color20_with_min_mtu(
-        graph, dg, src, dst, max_hops, min_capacity_mbps, max_loss_ratio, use_residual_bw, eff_min_mtu,
+        graph,
+        dg,
+        src,
+        dst,
+        max_hops,
+        min_capacity_mbps,
+        max_loss_ratio,
+        use_residual_bw,
+        eff_min_mtu,
     )
 }
 
@@ -1561,21 +1677,53 @@ fn solve_color20_with_min_mtu(
 ) -> Option<WidestResult> {
     if let Some(min_cap) = min_capacity_mbps {
         if let Some(p) = two_phase_widest(
-            graph, dg, src, dst, max_hops, min_cap, max_loss_ratio, use_residual_bw, eff_min_mtu,
+            graph,
+            dg,
+            src,
+            dst,
+            max_hops,
+            min_cap,
+            max_loss_ratio,
+            use_residual_bw,
+            eff_min_mtu,
         ) {
-            return Some(WidestResult { path: p, degraded: false });
+            return Some(WidestResult {
+                path: p,
+                degraded: false,
+            });
         }
     }
     if let Some(p) = two_phase_widest(
-        graph, dg, src, dst, max_hops, 0.0, max_loss_ratio, use_residual_bw, eff_min_mtu,
+        graph,
+        dg,
+        src,
+        dst,
+        max_hops,
+        0.0,
+        max_loss_ratio,
+        use_residual_bw,
+        eff_min_mtu,
     ) {
         return Some(WidestResult {
             path: p,
             degraded: min_capacity_mbps.is_some(),
         });
     }
-    let p = two_phase_widest(graph, dg, src, dst, max_hops, 0.0, 1.0, use_residual_bw, eff_min_mtu)?;
-    Some(WidestResult { path: p, degraded: true })
+    let p = two_phase_widest(
+        graph,
+        dg,
+        src,
+        dst,
+        max_hops,
+        0.0,
+        1.0,
+        use_residual_bw,
+        eff_min_mtu,
+    )?;
+    Some(WidestResult {
+        path: p,
+        degraded: true,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,7 +1757,11 @@ fn two_phase_widest(
                 if e.capacity_mbps < min_cap || e.loss_ratio > max_loss || e.mtu < min_mtu {
                     continue;
                 }
-                let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
+                let bw = if use_residual {
+                    e.residual_mbps
+                } else {
+                    e.capacity_mbps
+                };
                 let w = pw.min(bw);
                 let slot = cur_row + e.dst as usize;
                 if w > best_w[slot] {
@@ -1642,7 +1794,11 @@ fn two_phase_widest(
             }
             let u32_u = u as u32;
             for e in &dg.edges[dg.offsets[u]..dg.offsets[u + 1]] {
-                let bw = if use_residual { e.residual_mbps } else { e.capacity_mbps };
+                let bw = if use_residual {
+                    e.residual_mbps
+                } else {
+                    e.capacity_mbps
+                };
                 if e.capacity_mbps < min_cap
                     || bw < max_width - 1e-6
                     || e.loss_ratio > max_loss
@@ -1654,7 +1810,12 @@ fn two_phase_widest(
                     continue;
                 };
                 let w = if dg.negative_cycle { 1.0 } else { e.cost };
-                insert_dp_label(&mut labels[cur_row + e.dst as usize], pd + w, u32_u, src_lbl);
+                insert_dp_label(
+                    &mut labels[cur_row + e.dst as usize],
+                    pd + w,
+                    u32_u,
+                    src_lbl,
+                );
             }
         }
     }
@@ -1731,20 +1892,21 @@ pub fn solve_color30_cached_mtu_pen(
     }
     let (mtu_tier, eff_min_mtu) = cache.resolve_mtu_tier(dg, required_underlay_mtu)?;
 
-    let mut try_disjoint = |loss_lim: f64, node_disjoint: bool| -> Option<(AbstractPath, AbstractPath)> {
-        cache.solve_color30_pair_fast(
-            graph,
-            dg,
-            src,
-            dst,
-            max_hops,
-            loss_lim,
-            node_disjoint,
-            mtu_tier,
-            eff_min_mtu,
-            cap_pen,
-        )
-    };
+    let mut try_disjoint =
+        |loss_lim: f64, node_disjoint: bool| -> Option<(AbstractPath, AbstractPath)> {
+            cache.solve_color30_pair_fast(
+                graph,
+                dg,
+                src,
+                dst,
+                max_hops,
+                loss_lim,
+                node_disjoint,
+                mtu_tier,
+                eff_min_mtu,
+                cap_pen,
+            )
+        };
 
     if let Some((p1, p2)) = try_disjoint(max_loss_ratio, true) {
         return Some(DisjointPaths {
@@ -1892,7 +2054,9 @@ fn bhandari_disjoint(
                 return Some(pair);
             }
         }
-        if let Some(p2b) = sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, Some(max_split_steps)) {
+        if let Some(p2b) =
+            sp_bellman_ford_verts(n_verts, s_v, t_v, &res_arcs, Some(max_split_steps))
+        {
             if let Some(pair) = trace_pair_from_arcs(
                 graph,
                 &vert_to_node,
@@ -2042,9 +2206,17 @@ fn trace_pair_from_arcs(
     } else {
         let mut conflict = false;
         'outer: for wa in na.windows(2) {
-            let ea = if wa[0] < wa[1] { (wa[0], wa[1]) } else { (wa[1], wa[0]) };
+            let ea = if wa[0] < wa[1] {
+                (wa[0], wa[1])
+            } else {
+                (wa[1], wa[0])
+            };
             for wb in nb.windows(2) {
-                let eb = if wb[0] < wb[1] { (wb[0], wb[1]) } else { (wb[1], wb[0]) };
+                let eb = if wb[0] < wb[1] {
+                    (wb[0], wb[1])
+                } else {
+                    (wb[1], wb[0])
+                };
                 if ea == eb {
                     conflict = true;
                     break 'outer;
@@ -2237,7 +2409,16 @@ mod tests {
         let (n1, n2) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap());
         let mut g = TopologyGraph::new();
         g.insert_edge(n1, n2, mk(10.0, 100.0, 0.05));
-        assert!(solve_color10_bellman_ford(&g, n1, n2, 5, 0.02, &BTreeSet::new(), &BTreeSet::new()).is_none());
+        assert!(solve_color10_bellman_ford(
+            &g,
+            n1,
+            n2,
+            5,
+            0.02,
+            &BTreeSet::new(),
+            &BTreeSet::new()
+        )
+        .is_none());
         let (p, degraded) = solve_color10_with_fallback(&g, n1, n2, 5, 0.02, true).unwrap();
         assert_eq!(p.hops, vec![n1, n2]);
         assert!(degraded);
@@ -2328,7 +2509,10 @@ mod tests {
         );
         assert_eq!(ok_count, 99);
         // Debug mode is slower; assert generous bound in debug and print exact elapsed.
-        assert!(elapsed.as_millis() < 500, "dense 100-PoP solve too slow: {elapsed:?}");
+        assert!(
+            elapsed.as_millis() < 500,
+            "dense 100-PoP solve too slow: {elapsed:?}"
+        );
     }
 
     #[test]
@@ -2372,7 +2556,9 @@ mod tests {
         let pair = solve_color30_disjoint_pair(&g, n(1), n(4), 3, 0.02).unwrap();
         assert!(pair.node_disjoint);
         assert_eq!(pair.primary.hops, vec![n(1), n(2), n(4)]);
-        let bk = pair.backup.expect("expected hop-bounded disjoint backup [1, 7, 4]");
+        let bk = pair
+            .backup
+            .expect("expected hop-bounded disjoint backup [1, 7, 4]");
         assert_eq!(bk.hops, vec![n(1), n(7), n(4)]);
     }
 
@@ -2392,13 +2578,17 @@ mod tests {
         // instead of selecting a looping walk [1, 2, 3, 2, 4] and returning None (degraded).
         let (p, degraded) = solve_color10_with_fallback(&g, n(1), n(4), 5, 0.02, true)
             .expect("must extract simple path despite sub-ms negative 2-cycle");
-        assert!(!degraded, "must not mark path degraded when simple path exists");
+        assert!(
+            !degraded,
+            "must not mark path degraded when simple path exists"
+        );
         assert_eq!(p.hops, vec![n(1), n(2), n(4)]);
 
         let dg = g.to_dense();
         let mut cache = SingleSourceCache::new();
-        let (p_cached, deg_cached) = solve_color10_cached(&g, &dg, &mut cache, n(1), n(4), 5, 0.02, true)
-            .expect("cached solver must also extract simple path");
+        let (p_cached, deg_cached) =
+            solve_color10_cached(&g, &dg, &mut cache, n(1), n(4), 5, 0.02, true)
+                .expect("cached solver must also extract simple path");
         assert!(!deg_cached);
         assert_eq!(p_cached.hops, vec![n(1), n(2), n(4)]);
 
@@ -2440,13 +2630,26 @@ mod tests {
                 }
             }
             if let Some(pair) = solve_color30_disjoint_pair(&g, n(1), n(8), 5, 0.05) {
-                assert!(is_simple(&pair.primary.hops), "seed {seed}: non-simple primary {:?}", pair.primary.hops);
+                assert!(
+                    is_simple(&pair.primary.hops),
+                    "seed {seed}: non-simple primary {:?}",
+                    pair.primary.hops
+                );
                 if let Some(ref bk) = pair.backup {
-                    assert!(is_simple(&bk.hops), "seed {seed}: non-simple backup {:?}", bk.hops);
+                    assert!(
+                        is_simple(&bk.hops),
+                        "seed {seed}: non-simple backup {:?}",
+                        bk.hops
+                    );
                     if pair.node_disjoint {
-                        let ma: BTreeSet<_> = pair.primary.hops[1..pair.primary.hops.len() - 1].iter().copied().collect();
+                        let ma: BTreeSet<_> = pair.primary.hops[1..pair.primary.hops.len() - 1]
+                            .iter()
+                            .copied()
+                            .collect();
                         assert!(
-                            bk.hops[1..bk.hops.len() - 1].iter().all(|x| !ma.contains(x)),
+                            bk.hops[1..bk.hops.len() - 1]
+                                .iter()
+                                .all(|x| !ma.contains(x)),
                             "seed {seed}: overlapping intermediates {:?} vs {:?}",
                             pair.primary.hops,
                             bk.hops
@@ -2506,15 +2709,41 @@ mod tests {
                 return;
             }
             for (&k, e) in &g.edges {
-                if k.src == cur && !e.link_down && e.loss_ratio <= max_loss && !visited.contains(&k.dst) {
+                if k.src == cur
+                    && !e.link_down
+                    && e.loss_ratio <= max_loss
+                    && !visited.contains(&k.dst)
+                {
                     visited.insert(k.dst);
-                    dfs(g, k.dst, dst, hops_left - 1, max_loss, cost + e.color10_cost(), visited, best);
+                    dfs(
+                        g,
+                        k.dst,
+                        dst,
+                        hops_left - 1,
+                        max_loss,
+                        cost + e.color10_cost(),
+                        visited,
+                        best,
+                    );
                     visited.remove(&k.dst);
                 }
             }
         }
-        dfs(g, src, dst, max_hops, max_loss, 0.0, &mut visited, &mut best);
-        if best.is_finite() { Some(best) } else { None }
+        dfs(
+            g,
+            src,
+            dst,
+            max_hops,
+            max_loss,
+            0.0,
+            &mut visited,
+            &mut best,
+        );
+        if best.is_finite() {
+            Some(best)
+        } else {
+            None
+        }
     }
 
     #[test]
@@ -2536,8 +2765,8 @@ mod tests {
             };
             let nodes = 4 + (next_u64() % 5) as u16; // N in 4..=8
             let max_hops = 3 + (next_u64() % 3) as usize; // H in 3..=5
-            // Give each node a random clock potential so directed edges can be negative while
-            // all >=3-cycles remain non-negative; then inject sub-ms negative 2-cycles on 1..2 pairs.
+                                                          // Give each node a random clock potential so directed edges can be negative while
+                                                          // all >=3-cycles remain non-negative; then inject sub-ms negative 2-cycles on 1..2 pairs.
             let pots: Vec<f64> = (0..=nodes as usize)
                 .map(|_| ((next_u64() % 40) as f64) - 20.0)
                 .collect();
@@ -2568,35 +2797,65 @@ mod tests {
             let dst = n(nodes);
             let oracle = brute_force_best_simple(&g, src, dst, max_hops, 0.05);
             let res_c10 = solve_color10_bellman_ford(
-                &g, src, dst, max_hops, 0.05, &BTreeSet::new(), &BTreeSet::new(),
+                &g,
+                src,
+                dst,
+                max_hops,
+                0.05,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
             );
             let res_ss = solve_color10_with_fallback(&g, src, dst, max_hops, 0.05, false);
             match oracle {
                 None => {
-                    assert!(res_c10.is_none(), "seed {seed}: bellman_ford returned path when none exists");
-                    assert!(res_ss.is_none(), "seed {seed}: ss_table returned path when none exists");
+                    assert!(
+                        res_c10.is_none(),
+                        "seed {seed}: bellman_ford returned path when none exists"
+                    );
+                    assert!(
+                        res_ss.is_none(),
+                        "seed {seed}: ss_table returned path when none exists"
+                    );
                 }
                 Some(opt_cost) => {
                     checked_nonempty += 1;
                     let p_bf = res_c10.expect("seed must find simple path in bellman_ford");
                     let (p_ss, deg) = res_ss.expect("seed must find simple path in ss_table");
-                    assert!(!deg, "seed {seed}: must not degrade when valid simple path exists");
-                    assert!(is_simple(&p_bf.hops), "seed {seed}: non-simple bf {:?}", p_bf.hops);
-                    assert!(is_simple(&p_ss.hops), "seed {seed}: non-simple ss {:?}", p_ss.hops);
+                    assert!(
+                        !deg,
+                        "seed {seed}: must not degrade when valid simple path exists"
+                    );
+                    assert!(
+                        is_simple(&p_bf.hops),
+                        "seed {seed}: non-simple bf {:?}",
+                        p_bf.hops
+                    );
+                    assert!(
+                        is_simple(&p_ss.hops),
+                        "seed {seed}: non-simple ss {:?}",
+                        p_ss.hops
+                    );
                     assert!(
                         (p_bf.cost_ms - opt_cost).abs() <= 1e-6,
                         "seed {seed}: bf cost {} != oracle {} (hops {:?})",
-                        p_bf.cost_ms, opt_cost, p_bf.hops
+                        p_bf.cost_ms,
+                        opt_cost,
+                        p_bf.hops
                     );
                     assert!(
                         (p_ss.cost_ms - opt_cost).abs() <= 1e-6,
                         "seed {seed}: ss cost {} != oracle {} (hops {:?})",
-                        p_ss.cost_ms, opt_cost, p_ss.hops
+                        p_ss.cost_ms,
+                        opt_cost,
+                        p_ss.hops
                     );
                 }
             }
         }
-        assert!(checked_nonempty > 5_000, "expected >5000 connected oracle checks, got {checked_nonempty}");
+        assert!(
+            checked_nonempty > 5_000,
+            "expected >5000 connected oracle checks, got {checked_nonempty}"
+        );
     }
 
     #[test]
@@ -2636,21 +2895,41 @@ mod tests {
                         continue;
                     }
                     let d = ((next_u64() % 20) as f64) - 5.0;
-                    g.edges.entry(EdgeKey::new(n(u), n(v))).or_insert_with(|| mk(d, 500.0, 0.0));
+                    g.edges
+                        .entry(EdgeKey::new(n(u), n(v)))
+                        .or_insert_with(|| mk(d, 500.0, 0.0));
                 }
             }
             let (p_c10, deg) = solve_color10_with_fallback(&g, n(1), n(5), 5, 0.05, false)
                 .expect("Color 10 must never return None when a 4-hop simple path exists");
             assert!(!deg);
-            assert!(is_simple(&p_c10.hops), "seed {seed}: non-simple Color 10 {:?}", p_c10.hops);
+            assert!(
+                is_simple(&p_c10.hops),
+                "seed {seed}: non-simple Color 10 {:?}",
+                p_c10.hops
+            );
             let p_bf = solve_color10_bellman_ford(
-                &g, n(1), n(5), 5, 0.05, &BTreeSet::new(), &BTreeSet::new(),
+                &g,
+                n(1),
+                n(5),
+                5,
+                0.05,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
             )
             .expect("bellman_ford_cost must never return None when simple path exists");
-            assert!(is_simple(&p_bf.hops), "seed {seed}: non-simple bf {:?}", p_bf.hops);
+            assert!(
+                is_simple(&p_bf.hops),
+                "seed {seed}: non-simple bf {:?}",
+                p_bf.hops
+            );
             let w_c20 = solve_color20_widest_path(&g, n(1), n(5), 5, None, 0.05, false)
                 .expect("Color 20 must never return None when simple path exists");
-            assert!(is_simple(&w_c20.path.hops), "seed {seed}: non-simple Color 20 {:?}", w_c20.path.hops);
+            assert!(
+                is_simple(&w_c20.path.hops),
+                "seed {seed}: non-simple Color 20 {:?}",
+                w_c20.path.hops
+            );
         }
     }
 
@@ -2677,18 +2956,29 @@ mod tests {
         let mut cache = SingleSourceCache::new();
 
         // Threshold 1540 B MUST pick relay [1, 2, 3] across Color 10, 20, and 30.
-        let (p10, d10) = solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1540).unwrap();
+        let (p10, d10) =
+            solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1540).unwrap();
         assert!(!d10);
         assert_eq!(p10.hops, vec![n(1), n(2), n(3)]);
-        let w20 = solve_color20_dense_mtu(&g, &dg, n(1), n(3), 5, Some(800.0), 0.02, false, 1540).unwrap();
-        assert!(w20.degraded, "min_capacity may relax from 800 to 500 while MTU stays hard");
+        let w20 = solve_color20_dense_mtu(&g, &dg, n(1), n(3), 5, Some(800.0), 0.02, false, 1540)
+            .unwrap();
+        assert!(
+            w20.degraded,
+            "min_capacity may relax from 800 to 500 while MTU stays hard"
+        );
         assert_eq!(w20.path.hops, vec![n(1), n(2), n(3)]);
         let p30 = solve_color30_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, 1540).unwrap();
         assert_eq!(p30.primary.hops, vec![n(1), n(2), n(3)]);
-        assert!(p30.backup.is_none(), "low-MTU direct link must never be used as backup");
+        assert!(
+            p30.backup.is_none(),
+            "low-MTU direct link must never be used as backup"
+        );
 
         // Threshold 1600 B is infeasible across ALL objectives (including emergency=true -> NO soft fallback!).
-        assert!(solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1600).is_none());
+        assert!(
+            solve_color10_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 0.02, true, 1600)
+                .is_none()
+        );
         assert!(solve_color20_dense_mtu(&g, &dg, n(1), n(3), 5, None, 1.0, false, 1600).is_none());
         assert!(solve_color30_cached_mtu(&g, &dg, &mut cache, n(1), n(3), 5, 1.0, 1600).is_none());
     }
@@ -2715,7 +3005,8 @@ mod tests {
         let mut accepted = 0usize;
         for seed in 1u64..=10_000u64 {
             let n_nodes = 5 + (seed % 5) as usize; // 5..=9 nodes
-            let (input, _) = crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
+            let (input, _) =
+                crate::verifier::build_random_asymmetric_flex_input(seed, n_nodes, &fad);
             let mut g = TopologyGraph::new();
             for (&ek, meta) in &input.edges {
                 g.insert_edge(
@@ -2739,18 +3030,36 @@ mod tests {
             let src = NodeId::new(1).unwrap();
             let dst = NodeId::new(n_nodes as u16).unwrap();
             for node_disjoint in [true, false] {
-                let st_res = cache.solve_suurballe_cached(
-                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0,
-                );
+                let st_res =
+                    cache.solve_suurballe_cached(&g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0);
                 let fast_res = cache.solve_color30_pair_fast(
-                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, 0, SoftCapPenalty::NONE,
+                    &g,
+                    &dg,
+                    src,
+                    dst,
+                    5,
+                    0.02,
+                    node_disjoint,
+                    0,
+                    0,
+                    SoftCapPenalty::NONE,
                 );
                 let bh_res = bhandari_disjoint(
-                    &g, &dg, src, dst, 5, 0.02, node_disjoint, 0, SoftCapPenalty::NONE,
+                    &g,
+                    &dg,
+                    src,
+                    dst,
+                    5,
+                    0.02,
+                    node_disjoint,
+                    0,
+                    SoftCapPenalty::NONE,
                 );
                 if let Some((sa, sb)) = st_res {
                     accepted += 1;
-                    let (ba, bb) = bh_res.as_ref().expect("if Suurballe finds pair, Bhandari must also find pair");
+                    let (ba, bb) = bh_res
+                        .as_ref()
+                        .expect("if Suurballe finds pair, Bhandari must also find pair");
                     let st_cost = sa.cost_ms + sb.cost_ms;
                     let bh_cost = ba.cost_ms + bb.cost_ms;
                     assert!(
@@ -2773,7 +3082,10 @@ mod tests {
                 }
             }
         }
-        assert!(accepted > 10_000, "expected >10000 accepted differential pairs, got {accepted}");
+        assert!(
+            accepted > 10_000,
+            "expected >10000 accepted differential pairs, got {accepted}"
+        );
 
         // Larger-graph hop-bounded bidirectional differential test (20..36 nodes, max_hops in 3..=5).
         let mut hop_bounded_checked = 0usize;
@@ -2781,9 +3093,13 @@ mod tests {
             let n_nodes = 20 + (seed % 17) as usize;
             let max_h = 3 + (seed % 3) as usize;
             let mut g = TopologyGraph::new();
-            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut rng = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let mut next_u64 = || {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 rng
             };
             for u in 1u16..=(n_nodes as u16) {
@@ -2801,10 +3117,27 @@ mod tests {
             let dst = NodeId::new((n_nodes / 2 + 1) as u16).unwrap();
             for node_disjoint in [true, false] {
                 let fast_res = cache.solve_color30_pair_fast(
-                    &g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, 0, SoftCapPenalty::NONE,
+                    &g,
+                    &dg,
+                    src,
+                    dst,
+                    max_h,
+                    0.02,
+                    node_disjoint,
+                    0,
+                    0,
+                    SoftCapPenalty::NONE,
                 );
                 let bh_res = bhandari_disjoint(
-                    &g, &dg, src, dst, max_h, 0.02, node_disjoint, 0, SoftCapPenalty::NONE,
+                    &g,
+                    &dg,
+                    src,
+                    dst,
+                    max_h,
+                    0.02,
+                    node_disjoint,
+                    0,
+                    SoftCapPenalty::NONE,
                 );
                 if let Some((ba, bb)) = bh_res {
                     hop_bounded_checked += 1;
@@ -2820,7 +3153,10 @@ mod tests {
                 }
             }
         }
-        assert!(hop_bounded_checked >= 200, "expected >= 200 large-graph hop-bounded checks, got {hop_bounded_checked}");
+        assert!(
+            hop_bounded_checked >= 200,
+            "expected >= 200 large-graph hop-bounded checks, got {hop_bounded_checked}"
+        );
     }
 
     #[test]
@@ -2878,36 +3214,121 @@ mod tests {
         g_nom.insert_edge(n(2), n(3), mk(45.0, 50.0, 0.0));
         let dg_nom = g_nom.to_dense();
         let mut c_nom = SingleSourceCache::new();
-        let (fwd_nom, _) =
-            solve_color10_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(1), n(2), 4, 0.02, false, 0, cap_pen)
-                .unwrap();
-        let (rev_nom, _) =
-            solve_color10_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(2), n(1), 4, 0.02, false, 0, cap_pen)
-                .unwrap();
-        assert_eq!(fwd_nom.hops, vec![n(1), n(2)], "nominal fwd must avoid Micro relay");
-        assert_eq!(rev_nom.hops, vec![n(2), n(1)], "nominal rev must avoid Micro relay");
-        let c30_nom =
-            solve_color30_cached_mtu_pen(&g_nom, &dg_nom, &mut c_nom, n(1), n(2), 4, 0.02, 0, cap_pen)
-                .unwrap();
-        assert_eq!(c30_nom.primary.hops, vec![n(1), n(2)], "Color 30 nominal primary avoids Micro");
-        assert_eq!(c30_nom.backup.as_ref().unwrap().hops, vec![n(1), n(3), n(2)]);
+        let (fwd_nom, _) = solve_color10_cached_mtu_pen(
+            &g_nom,
+            &dg_nom,
+            &mut c_nom,
+            n(1),
+            n(2),
+            4,
+            0.02,
+            false,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        let (rev_nom, _) = solve_color10_cached_mtu_pen(
+            &g_nom,
+            &dg_nom,
+            &mut c_nom,
+            n(2),
+            n(1),
+            4,
+            0.02,
+            false,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        assert_eq!(
+            fwd_nom.hops,
+            vec![n(1), n(2)],
+            "nominal fwd must avoid Micro relay"
+        );
+        assert_eq!(
+            rev_nom.hops,
+            vec![n(2), n(1)],
+            "nominal rev must avoid Micro relay"
+        );
+        let c30_nom = solve_color30_cached_mtu_pen(
+            &g_nom,
+            &dg_nom,
+            &mut c_nom,
+            n(1),
+            n(2),
+            4,
+            0.02,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        assert_eq!(
+            c30_nom.primary.hops,
+            vec![n(1), n(2)],
+            "Color 30 nominal primary avoids Micro"
+        );
+        assert_eq!(
+            c30_nom.backup.as_ref().unwrap().hops,
+            vec![n(1), n(3), n(2)]
+        );
 
         // 2) Asymmetric +80 ms fault on 1->2 ONLY (180 ms > 140 ms penalized relay); 2->1 stays 100 ms.
         let mut g_fault = g_nom.clone();
         g_fault.insert_edge(n(1), n(2), mk(180.0, 2500.0, 0.0));
         let dg_f = g_fault.to_dense();
         let mut c_f = SingleSourceCache::new();
-        let (fwd_f, _) =
-            solve_color10_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(1), n(2), 4, 0.02, false, 0, cap_pen)
-                .unwrap();
-        let (rev_f, _) =
-            solve_color10_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(2), n(1), 4, 0.02, false, 0, cap_pen)
-                .unwrap();
-        assert_eq!(fwd_f.hops, vec![n(1), n(3), n(2)], "degraded fwd must detour via Micro");
-        assert_eq!(rev_f.hops, vec![n(2), n(1)], "healthy rev must stay on direct 2500 Mbps");
-        let c30_f =
-            solve_color30_cached_mtu_pen(&g_fault, &dg_f, &mut c_f, n(1), n(2), 4, 0.02, 0, cap_pen)
-                .unwrap();
-        assert_eq!(c30_f.primary.hops, vec![n(1), n(3), n(2)], "Color 30 degraded primary detours via Micro");
+        let (fwd_f, _) = solve_color10_cached_mtu_pen(
+            &g_fault,
+            &dg_f,
+            &mut c_f,
+            n(1),
+            n(2),
+            4,
+            0.02,
+            false,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        let (rev_f, _) = solve_color10_cached_mtu_pen(
+            &g_fault,
+            &dg_f,
+            &mut c_f,
+            n(2),
+            n(1),
+            4,
+            0.02,
+            false,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        assert_eq!(
+            fwd_f.hops,
+            vec![n(1), n(3), n(2)],
+            "degraded fwd must detour via Micro"
+        );
+        assert_eq!(
+            rev_f.hops,
+            vec![n(2), n(1)],
+            "healthy rev must stay on direct 2500 Mbps"
+        );
+        let c30_f = solve_color30_cached_mtu_pen(
+            &g_fault,
+            &dg_f,
+            &mut c_f,
+            n(1),
+            n(2),
+            4,
+            0.02,
+            0,
+            cap_pen,
+        )
+        .unwrap();
+        assert_eq!(
+            c30_f.primary.hops,
+            vec![n(1), n(3), n(2)],
+            "Color 30 degraded primary detours via Micro"
+        );
     }
 }

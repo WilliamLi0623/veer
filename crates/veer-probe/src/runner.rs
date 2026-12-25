@@ -1,23 +1,25 @@
-use socket2::{Domain, Protocol, Socket, Type};
 use crate::clock::{generate_boot_epoch, mono_raw_ns};
-use crate::gauge::{detect_clock_step_on_node, solve_gauge_warm, DirectedObservation, GaugeWarmState};
+use crate::gauge::{
+    detect_clock_step_on_node, solve_gauge_warm, DirectedObservation, GaugeWarmState,
+};
 use crate::lsa::LsaDb;
 use crate::metrics::{serve_http, Counters, TelemetrySnapshot};
 use crate::mtu::{run_mtu_probe_for_adj, MtuState};
 use crate::netlink_stats::NetnsLinkStats;
 use crate::stats::{IfaceRateTracker, IncomingEdgeStats};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::net::{TcpListener, UdpSocket};
 use veer_common::{
     decode_packet_with_cache, decrement_lsa_ttl_in_place, derive_node_key,
     encode_edge_lsa_fragments, encode_mtu_probe, encode_probe, AdjConfig, EdgeKey, EdgeLsaEntry,
     MtuProbePacket, NodeId, NodeKeyCache, Packet, ProbeConfig, ProbePacket, LSA_FLAG_LINK_DOWN,
     LSA_FLAG_MTU_VERIFIED,
 };
-use tokio::net::{TcpListener, UdpSocket};
 
 fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -47,83 +49,86 @@ fn open_netns_resources(
     probe_dscp: u8,
 ) -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
-    veer_common::run_in_netns(netns, move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
-        use std::os::unix::io::AsRawFd;
-        let nl = NetnsLinkStats::open_in_current_netns()?;
-        let mut sockets = BTreeMap::new();
-        for adj in &adjs_owned {
-            let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-                .map_err(|e| format!("socket({}) failed: {e}", adj.iface))?;
-            sock.set_reuse_address(true)
-                .map_err(|e| format!("SO_REUSEADDR({}) failed: {e}", adj.iface))?;
-            sock.set_nonblocking(true)
-                .map_err(|e| format!("set_nonblocking({}) failed: {e}", adj.iface))?;
+    veer_common::run_in_netns(
+        netns,
+        move || -> Result<(BTreeMap<NodeId, std::net::UdpSocket>, NetnsLinkStats), String> {
+            use std::os::unix::io::AsRawFd;
+            let nl = NetnsLinkStats::open_in_current_netns()?;
+            let mut sockets = BTreeMap::new();
+            for adj in &adjs_owned {
+                let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                    .map_err(|e| format!("socket({}) failed: {e}", adj.iface))?;
+                sock.set_reuse_address(true)
+                    .map_err(|e| format!("SO_REUSEADDR({}) failed: {e}", adj.iface))?;
+                sock.set_nonblocking(true)
+                    .map_err(|e| format!("set_nonblocking({}) failed: {e}", adj.iface))?;
 
-            // Bind strictly to the adjacency interface (Mythos M5).
-            let if_bytes = adj.iface.as_bytes();
-            let rc = unsafe {
-                libc::setsockopt(
-                    sock.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_BINDTODEVICE,
-                    if_bytes.as_ptr() as *const libc::c_void,
-                    if_bytes.len() as libc::socklen_t,
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "SO_BINDTODEVICE({}) failed: {}",
-                    adj.iface,
-                    std::io::Error::last_os_error()
-                ));
-            }
-
-            // DF bit for strict MTU probing
-            let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
-            let _ = unsafe {
-                libc::setsockopt(
-                    sock.as_raw_fd(),
-                    libc::IPPROTO_IP,
-                    libc::IP_MTU_DISCOVER,
-                    &pmtu_do as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-
-            // GTSM: send TTL=255 so probes are strictly single-hop adjacency scoped.
-            let ttl_val: libc::c_int = 255;
-            let _ = unsafe {
-                libc::setsockopt(
-                    sock.as_raw_fd(),
-                    libc::IPPROTO_IP,
-                    libc::IP_TTL,
-                    &ttl_val as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            veer_common::apply_control_qos(sock.as_raw_fd(), probe_dscp);
-
-            if so_timestamping {
-                let flags: libc::c_uint =
-                    libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
-                let _ = unsafe {
+                // Bind strictly to the adjacency interface (Mythos M5).
+                let if_bytes = adj.iface.as_bytes();
+                let rc = unsafe {
                     libc::setsockopt(
                         sock.as_raw_fd(),
                         libc::SOL_SOCKET,
-                        libc::SO_TIMESTAMPING,
-                        &flags as *const _ as *const libc::c_void,
-                        std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                        libc::SO_BINDTODEVICE,
+                        if_bytes.as_ptr() as *const libc::c_void,
+                        if_bytes.len() as libc::socklen_t,
                     )
                 };
-            }
+                if rc != 0 {
+                    return Err(format!(
+                        "SO_BINDTODEVICE({}) failed: {}",
+                        adj.iface,
+                        std::io::Error::last_os_error()
+                    ));
+                }
 
-            let bind_addr = SocketAddrV4::new(adj.local_addr, probe_port);
-            sock.bind(&SocketAddr::V4(bind_addr).into())
-                .map_err(|e| format!("bind({bind_addr}) on {} failed: {e}", adj.iface))?;
-            sockets.insert(adj.peer_id, sock.into());
-        }
-        Ok((sockets, nl))
-    })
+                // DF bit for strict MTU probing
+                let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
+                let _ = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_MTU_DISCOVER,
+                        &pmtu_do as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+
+                // GTSM: send TTL=255 so probes are strictly single-hop adjacency scoped.
+                let ttl_val: libc::c_int = 255;
+                let _ = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_TTL,
+                        &ttl_val as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                veer_common::apply_control_qos(sock.as_raw_fd(), probe_dscp);
+
+                if so_timestamping {
+                    let flags: libc::c_uint =
+                        libc::SOF_TIMESTAMPING_RX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE;
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            sock.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_TIMESTAMPING,
+                            &flags as *const _ as *const libc::c_void,
+                            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                        )
+                    };
+                }
+
+                let bind_addr = SocketAddrV4::new(adj.local_addr, probe_port);
+                sock.bind(&SocketAddr::V4(bind_addr).into())
+                    .map_err(|e| format!("bind({bind_addr}) on {} failed: {e}", adj.iface))?;
+                sockets.insert(adj.peer_id, sock.into());
+            }
+            Ok((sockets, nl))
+        },
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -225,7 +230,11 @@ async fn recv_with_timestamp(
             }
             let ip = std::net::Ipv4Addr::from(u32::from_be(addr_storage.sin_addr.s_addr));
             let port = u16::from_be(addr_storage.sin_port);
-            Ok((n as usize, SocketAddr::V4(SocketAddrV4::new(ip, port)), rx_ns))
+            Ok((
+                n as usize,
+                SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                rx_ns,
+            ))
         }) {
             Ok(v) => return Ok(v),
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -243,7 +252,6 @@ async fn recv_with_timestamp(
     let (n, src) = sock.recv_from(buf).await?;
     Ok((n, src, mono_raw_ns()))
 }
-
 
 #[cfg(target_os = "linux")]
 async fn wait_shutdown_signal() {
@@ -265,7 +273,6 @@ async fn wait_shutdown_signal() {
 async fn wait_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
-
 
 pub fn run_probe_daemon(cfg_path: PathBuf, override_so_ts: bool) -> Result<(), String> {
     let mut cfg = ProbeConfig::from_file(&cfg_path)?;

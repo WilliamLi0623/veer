@@ -548,8 +548,8 @@ impl AgentConfig {
         self.lsa_min_interval_ms.unwrap_or_else(|| 2000u64.min(cap))
     }
     pub fn from_toml_str(raw: &str) -> Result<Self, String> {
-        let cfg: Self = basic_toml::from_str(raw)
-            .map_err(|e| format!("failed to parse agent TOML: {e}"))?;
+        let cfg: Self =
+            basic_toml::from_str(raw).map_err(|e| format!("failed to parse agent TOML: {e}"))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -594,9 +594,8 @@ impl AgentConfig {
             ));
         }
         for custom in &self.allowed_custom_netns {
-            crate::netns::validate_netns_name(custom, &[], false).map_err(|e| {
-                format!("invalid allowed_custom_netns entry '{custom}': {e}")
-            })?;
+            crate::netns::validate_netns_name(custom, &[], false)
+                .map_err(|e| format!("invalid allowed_custom_netns entry '{custom}': {e}"))?;
         }
         crate::netns::validate_netns_name(&self.probe.netns, &self.allowed_custom_netns, true)?;
         // Reject well-known rt_protos (kernel/boot/static/babel=42/bgp=186..eigrp=192)
@@ -619,7 +618,10 @@ impl AgentConfig {
             return Err("confirm_ticks must be >= 1".to_string());
         }
         if !(1..=16).contains(&self.lsa_flood_ttl) {
-            return Err(format!("lsa_flood_ttl {} must be in 1..=16", self.lsa_flood_ttl));
+            return Err(format!(
+                "lsa_flood_ttl {} must be in 1..=16",
+                self.lsa_flood_ttl
+            ));
         }
         if self.lsa_full_refresh_s == 0 {
             return Err("lsa_full_refresh_s must be >= 1".to_string());
@@ -647,8 +649,7 @@ impl AgentConfig {
         if !(self.hysteresis_abs_ms.is_finite() && self.hysteresis_abs_ms >= 1.0) {
             return Err("hysteresis_abs_ms must be finite and >= 1.0".to_string());
         }
-        if !(self.hysteresis_rtt_pct.is_finite()
-            && (0.0..=1.0).contains(&self.hysteresis_rtt_pct))
+        if !(self.hysteresis_rtt_pct.is_finite() && (0.0..=1.0).contains(&self.hysteresis_rtt_pct))
         {
             return Err("hysteresis_rtt_pct must be in [0.0, 1.0]".to_string());
         }
@@ -676,7 +677,10 @@ impl AgentConfig {
             }
         }
         for (k, &lbl) in &self.mpls_node_labels {
-            let _ = NodeId::new(k.parse::<u16>().map_err(|_| format!("bad node key '{k}'"))?)?;
+            let _ = NodeId::new(
+                k.parse::<u16>()
+                    .map_err(|_| format!("bad node key '{k}'"))?,
+            )?;
             if !(16..=(1 << 20) - 1).contains(&lbl) {
                 return Err(format!("mpls label {lbl} out of valid range 16..=1048575"));
             }
@@ -892,12 +896,22 @@ impl AgentConfig {
                     || flex_tables_seen.contains(&pt)
                     || flex_tables_seen.contains(&bt)
                 {
-                    return Err(format!("policy '{}' has invalid/colliding probe tables ({pt}, {bt})", p.name));
+                    return Err(format!(
+                        "policy '{}' has invalid/colliding probe tables ({pt}, {bt})",
+                        p.name
+                    ));
                 }
                 if !probe_tables.insert(pt) || !probe_tables.insert(bt) {
-                    return Err(format!("policy '{}' reuses probe table id already assigned", p.name));
+                    return Err(format!(
+                        "policy '{}' reuses probe table id already assigned",
+                        p.name
+                    ));
                 }
-                let mask = if plen == 0 { 0u32 } else { !0u32 << (32 - plen) };
+                let mask = if plen == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - plen)
+                };
                 if (u32::from(dst_probe) & mask) != (u32::from(ip) & mask) {
                     return Err(format!(
                         "policy '{}' fast_probe_dst {dst_probe} is outside dst_prefix {}",
@@ -995,12 +1009,19 @@ impl AgentConfig {
             let rest = url
                 .strip_prefix("http://")
                 .ok_or_else(|| format!("victorialogs_url '{url}' must start with http://"))?;
-            if rest.bytes().any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace()) {
-                return Err(format!("victorialogs_url '{url}' must not contain whitespace/CRLF"));
+            if rest
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace())
+            {
+                return Err(format!(
+                    "victorialogs_url '{url}' must not contain whitespace/CRLF"
+                ));
             }
             let host_port = rest.split('/').next().unwrap_or("");
             if host_port.is_empty() || host_port.contains('@') {
-                return Err(format!("victorialogs_url '{url}' must not contain userinfo"));
+                return Err(format!(
+                    "victorialogs_url '{url}' must not contain userinfo"
+                ));
             }
             let (host, port_s) = host_port
                 .rsplit_once(':')
@@ -1013,8 +1034,15 @@ impl AgentConfig {
             }
         }
         for (k, &[lat, lon]) in &self.node_coords {
-            let _ = NodeId::new(k.parse::<u16>().map_err(|_| format!("bad node_coords key '{k}'"))?)?;
-            if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            let _ = NodeId::new(
+                k.parse::<u16>()
+                    .map_err(|_| format!("bad node_coords key '{k}'"))?,
+            )?;
+            if !lat.is_finite()
+                || !lon.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
+                || !(-180.0..=180.0).contains(&lon)
+            {
                 return Err(format!("invalid node_coords for '{k}': [{lat}, {lon}]"));
             }
         }
@@ -1037,7 +1065,10 @@ impl AgentConfig {
         }
         if self.wg_endpoint_writes()
             && self.nat_role != crate::config::NatRole::Disabled
-            && self.wg_state_path.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .wg_state_path
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
         {
             return Err(
                 "WireGuard endpoint writes (wg_endpoint_write_enabled, default wg_write_enabled) with nat_role != disabled require wg_state_path for rollback safety"
@@ -1049,9 +1080,7 @@ impl AgentConfig {
         }
         if self.wg_pq_psk_enabled {
             if self.identity.mode == crate::identity::IdentityMode::Off {
-                return Err(
-                    "wg_pq_psk_enabled=true requires identity.mode != off".to_string(),
-                );
+                return Err("wg_pq_psk_enabled=true requires identity.mode != off".to_string());
             }
             if !self.wg_psk_writes() {
                 return Err(
@@ -1080,11 +1109,12 @@ impl AgentConfig {
             }
         }
         if self.agent_write_enabled {
-            let bind_addr: std::net::SocketAddr = self
-                .probe
-                .metrics_bind
-                .parse()
-                .map_err(|e| format!("agent_write_enabled requires valid loopback metrics_bind '{}': {e}", self.probe.metrics_bind))?;
+            let bind_addr: std::net::SocketAddr = self.probe.metrics_bind.parse().map_err(|e| {
+                format!(
+                    "agent_write_enabled requires valid loopback metrics_bind '{}': {e}",
+                    self.probe.metrics_bind
+                )
+            })?;
             if !bind_addr.ip().is_loopback() {
                 return Err(format!(
                     "agent_write_enabled requires loopback metrics_bind (got '{}')",
@@ -1095,7 +1125,8 @@ impl AgentConfig {
                 Some(t) if t.len() >= 32 => {}
                 _ => {
                     return Err(
-                        "agent_write_enabled requires api_write_token with length >= 32 bytes".to_string(),
+                        "agent_write_enabled requires api_write_token with length >= 32 bytes"
+                            .to_string(),
                     );
                 }
             }
@@ -1138,9 +1169,10 @@ impl AgentConfig {
             for svc in &self.l2_services {
                 if svc.name.is_empty()
                     || svc.name.len() > 64
-                    || !svc.name.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
-                    })
+                    || !svc
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
                 {
                     return Err(format!("invalid l2_services name '{}'", svc.name));
                 }
@@ -1165,9 +1197,10 @@ impl AgentConfig {
                     || svc.ac_iface.len() > 15
                     || svc.ac_iface == "."
                     || svc.ac_iface == ".."
-                    || !svc.ac_iface.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
-                    })
+                    || !svc
+                        .ac_iface
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
                 {
                     return Err(format!(
                         "l2_services '{}' invalid ac_iface '{}'",
@@ -1286,11 +1319,7 @@ pub fn parse_ipv4_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), String> {
     if len > 32 {
         return Err(format!("prefix length {len} > 32 in '{cidr}'"));
     }
-    let mask = if len == 0 {
-        0u32
-    } else {
-        !0u32 << (32 - len)
-    };
+    let mask = if len == 0 { 0u32 } else { !0u32 << (32 - len) };
     let raw = u32::from(ip);
     if (raw & !mask) != 0 {
         return Err(format!(
@@ -1352,11 +1381,14 @@ adjacencies = []
 "#
             )
         };
-        let non_loop: AgentConfig = basic_toml::from_str(&base_toml("192.0.2.1:9186", "a".repeat(32).as_str())).unwrap();
+        let non_loop: AgentConfig =
+            basic_toml::from_str(&base_toml("192.0.2.1:9186", "a".repeat(32).as_str())).unwrap();
         assert!(non_loop.validate().is_err());
-        let short_tok: AgentConfig = basic_toml::from_str(&base_toml("127.0.0.1:19186", "too-short")).unwrap();
+        let short_tok: AgentConfig =
+            basic_toml::from_str(&base_toml("127.0.0.1:19186", "too-short")).unwrap();
         assert!(short_tok.validate().is_err());
-        let ok_cfg: AgentConfig = basic_toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
+        let ok_cfg: AgentConfig =
+            basic_toml::from_str(&base_toml("127.0.0.1:19186", "a".repeat(32).as_str())).unwrap();
         assert!(ok_cfg.validate().is_ok());
     }
 
@@ -1397,8 +1429,10 @@ adjacencies = []
 
     #[test]
     fn wg_gate_override_narrows_and_grants_independently() {
-        let narrowed =
-            wg_gate_cfg(&format!("{NAT_UMBRELLA}wg_endpoint_write_enabled = false\n")).unwrap();
+        let narrowed = wg_gate_cfg(&format!(
+            "{NAT_UMBRELLA}wg_endpoint_write_enabled = false\n"
+        ))
+        .unwrap();
         assert!(!narrowed.wg_endpoint_writes() && narrowed.wg_psk_writes());
         let psk = wg_gate_cfg("wg_pq_psk_enabled = true\nwg_psk_write_enabled = true\n").unwrap();
         assert!(!psk.wg_endpoint_writes() && psk.wg_psk_writes());
@@ -1415,7 +1449,10 @@ adjacencies = []
             "wg_write_enabled = true\nwg_pq_psk_enabled = true\nwg_psk_write_enabled = false\n",
         )
         .unwrap_err();
-        assert!(err.contains("wg_psk_write_enabled") && err.contains("wg_write_enabled"), "{err}");
+        assert!(
+            err.contains("wg_psk_write_enabled") && err.contains("wg_write_enabled"),
+            "{err}"
+        );
         let err = wg_gate_cfg("wg_psk_write_enabled = true\n").unwrap_err();
         assert!(err.contains("requires wg_pq_psk_enabled"), "{err}");
     }
@@ -1547,18 +1584,22 @@ adjacencies = []
             .unwrap()
             .validate()
             .is_err());
-        assert!(basic_toml::from_str::<AgentConfig>(&mk("corp-te1", "\"corp-te1\""))
-            .unwrap()
-            .validate()
-            .is_ok());
+        assert!(
+            basic_toml::from_str::<AgentConfig>(&mk("corp-te1", "\"corp-te1\""))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
         assert!(basic_toml::from_str::<AgentConfig>(&mk("root", "\"root\""))
             .unwrap()
             .validate()
             .is_err());
-        assert!(basic_toml::from_str::<AgentConfig>(&mk("srv6-lab", "\"prod-net\""))
-            .unwrap()
-            .validate()
-            .is_err());
+        assert!(
+            basic_toml::from_str::<AgentConfig>(&mk("srv6-lab", "\"prod-net\""))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]
@@ -1692,9 +1733,7 @@ table_id = 1010
         assert_eq!(cfg.policies[0].low_capacity_penalty_ms, None);
 
         // Valid H21 config with both min_capacity_mbps > 0 and low_capacity_penalty_ms > 0.
-        let valid_h21 = format!(
-            "{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = 50.0\n"
-        );
+        let valid_h21 = format!("{v06}min_capacity_mbps = 100.0\nlow_capacity_penalty_ms = 50.0\n");
         let cfg_h21 = AgentConfig::from_toml_str(&valid_h21).expect("valid H21 config");
         assert_eq!(cfg_h21.policies[0].low_capacity_penalty_ms, Some(50.0));
 
@@ -1998,7 +2037,9 @@ route_proto = 201
         assert_eq!(cfg.usid_max_containers, 2);
         let rep = crate::scale::assess(&cfg);
         assert!(
-            !rep.findings.iter().any(|f| f.id == "L14" && f.severity == crate::scale::ScaleSeverity::Fail),
+            !rep.findings
+                .iter()
+                .any(|f| f.id == "L14" && f.severity == crate::scale::ScaleSeverity::Fail),
             "L14 should allow 0xCFFF under ua_alloc=local-index: {:?}",
             rep.findings
         );

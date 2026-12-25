@@ -78,7 +78,8 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     PEAK_BYTES.store(base_live, Ordering::Relaxed);
 
     // 1. 49 incoming links aged across 24 hours (1,440 1-minute buckets each).
-    let mut incoming: Vec<IncomingEdgeStats> = (0..D).map(|_| IncomingEdgeStats::new(0.2, 100)).collect();
+    let mut incoming: Vec<IncomingEdgeStats> =
+        (0..D).map(|_| IncomingEdgeStats::new(0.2, 100)).collect();
     for (idx, st) in incoming.iter_mut().enumerate() {
         for m in 0..1440i64 {
             let now_ns = (m + 1) * MINUTE_NS;
@@ -195,7 +196,11 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     let render_peak_total = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(base_live);
     let render_delta = render_peak_total.saturating_sub(live_before_render);
     for (i, ch) in cached.0.iter().enumerate() {
-        assert!(ch.len() <= CHUNK_SZ, "O3 Step 2 chunk {i} exceeded 64 KiB: {}", ch.len());
+        assert!(
+            ch.len() <= CHUNK_SZ,
+            "O3 Step 2 chunk {i} exceeded 64 KiB: {}",
+            ch.len()
+        );
     }
 
     // Measure exact heap owned by `incoming`, `warm`, and the 1-time thread-local `FIT_SCRATCH`
@@ -210,7 +215,8 @@ fn aged_n50_t1_heap_footprint_matches_model() {
     drop(rx_bufs);
     let live_before_incoming_drop = LIVE_BYTES.load(Ordering::Relaxed);
     drop(incoming);
-    let incoming_owned = live_before_incoming_drop.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
+    let incoming_owned =
+        live_before_incoming_drop.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
     let live_before_warm_drop = LIVE_BYTES.load(Ordering::Relaxed);
     drop(warm);
     let warm_only_live = live_before_warm_drop.saturating_sub(LIVE_BYTES.load(Ordering::Relaxed));
@@ -235,7 +241,10 @@ fn aged_n50_t1_heap_footprint_matches_model() {
         prom_bytes,
     );
 
-    assert!(prom_bytes > 1_000_000, "expected >1 MB full-export N=50 /metrics render");
+    assert!(
+        prom_bytes > 1_000_000,
+        "expected >1 MB full-export N=50 /metrics render"
+    );
     // O4 Gates (docs/plans/v0.6.0.md §2.2 PR 5):
     assert!(
         per_edge_kib <= 28.0,

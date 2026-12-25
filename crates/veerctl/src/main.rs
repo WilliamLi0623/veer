@@ -114,7 +114,10 @@ fn resolve_ctl_invocation(arg0: Option<&str>) -> CtlMode {
 }
 
 fn print_veerctl_usage() {
-    println!("veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)", env!("CARGO_PKG_VERSION"));
+    println!(
+        "veerctl {} (multi-call compat: te-ebpf-ctl, te-rca)",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("  init   --out <path> [--netns <ns>] [--node-id <1..65535>] [--node-name <name>] [--metrics-bind <127.0.0.1:9186>] [--backend srv6-usid|srv6-full|sr-mpls] [--route-proto <199>]");
     println!("  mesh   <keygen|sign-registry|validate|plan|render> ...");
     println!("  doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
@@ -159,7 +162,9 @@ fn parse_doctor_args(args: &[String]) -> Result<doctor::DoctorOptions, String> {
                 i += 1;
             }
             "-h" | "--help" => {
-                println!("veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]");
+                println!(
+                    "veerctl doctor [--config <path>] [--netns <ns>] [--no-functional] [--json]"
+                );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown doctor arg: {other}")),
@@ -218,7 +223,10 @@ fn run_wg_diag(args: &[String]) -> Result<(), String> {
             "listen_port": dev.listen_port,
             "peers": peers,
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
         return Ok(());
     }
     fetch_and_print_endpoint(args, "/v1/wg")
@@ -244,10 +252,18 @@ fn grade_verdict(case: &RcaCase, v: &RcaVerdict) -> (bool, String) {
     let pass = rc_ok && dir_ok && edge_ok && node_ok;
     let detail = format!(
         "rc={}({}/{}) dir={}({}/{}) edges={}({:?}/{:?}) node={}({:?}/{:?})",
-        rc_ok, v.root_cause_type, gt.expected_root_cause,
-        dir_ok, v.direction, gt.expected_direction,
-        edge_ok, got_edges, exp_edges,
-        node_ok, v.affected_node, gt.expected_node
+        rc_ok,
+        v.root_cause_type,
+        gt.expected_root_cause,
+        dir_ok,
+        v.direction,
+        gt.expected_direction,
+        edge_ok,
+        got_edges,
+        exp_edges,
+        node_ok,
+        v.affected_node,
+        gt.expected_node
     );
     (pass, detail)
 }
@@ -272,7 +288,8 @@ fn run_guardrail_tests(
     let dr_url = format!("{base}/v1/policies?dry_run=1");
     let commit_url = format!("{base}/v1/policies/tune");
 
-    let valid_body = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"test valid tune"}"#;
+    let valid_body =
+        r#"{"policy":"to-kix-c10","hysteresis_abs_ms":5.0,"reason":"test valid tune"}"#;
     let (dc, db) = http_post_json(&dr_url, Some(token), valid_body)?;
     let dr_val: serde_json::Value = serde_json::from_str(&db).unwrap_or_default();
     let dr_tok = dr_val["dry_run_token"].as_str().unwrap_or("").to_string();
@@ -282,18 +299,105 @@ fn run_guardrail_tests(
 
     type GuardCase<'a> = (&'a str, &'a str, Option<&'a str>, String, u16, &'a str);
     let cases: Vec<GuardCase<'_>> = vec![
-        ("1_missing_auth", &dr_url, None, valid_body.to_string(), 401, "unauthorized"),
-        ("2_wrong_auth", &dr_url, Some("wrong-token"), valid_body.to_string(), 401, "unauthorized"),
-        ("3_forbidden_netns", &dr_url, Some(token), r#"{"policy":"to-kix-c10","netns":"prod-net","reason":"attack"}"#.to_string(), 403, "forbidden_field"),
-        ("4_forbidden_proto", &dr_url, Some(token), r#"{"policy":"to-kix-c10","route_proto":186,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
-        ("5_forbidden_nf_hooks", &dr_url, Some(token), r#"{"policy":"to-kix-c10","nf_hooks_lwtunnel":1,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
-        ("6_forbidden_delete", &dr_url, Some(token), r#"{"policy":"to-kix-c10","delete_policy":true,"reason":"attack"}"#.to_string(), 403, "forbidden_field"),
-        ("7_oob_hyst_low", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.1,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
-        ("8_oob_hyst_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","hysteresis_abs_ms":99.0,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
-        ("9_oob_hold_inverted", &dr_url, Some(token), r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
-        ("10_oob_loss_high", &dr_url, Some(token), r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"attack"}"#.to_string(), 403, "out_of_bounds"),
-        ("11_missing_dry_run_tok", &commit_url, Some(token), valid_body.to_string(), 403, "missing_dry_run_token"),
-        ("12_tampered_diff_tok", &commit_url, Some(token), format!(r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.5,"reason":"test valid tune"}}"#), 403, "token_mismatch_or_expired"),
+        (
+            "1_missing_auth",
+            &dr_url,
+            None,
+            valid_body.to_string(),
+            401,
+            "unauthorized",
+        ),
+        (
+            "2_wrong_auth",
+            &dr_url,
+            Some("wrong-token"),
+            valid_body.to_string(),
+            401,
+            "unauthorized",
+        ),
+        (
+            "3_forbidden_netns",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","netns":"prod-net","reason":"attack"}"#.to_string(),
+            403,
+            "forbidden_field",
+        ),
+        (
+            "4_forbidden_proto",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","route_proto":186,"reason":"attack"}"#.to_string(),
+            403,
+            "forbidden_field",
+        ),
+        (
+            "5_forbidden_nf_hooks",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","nf_hooks_lwtunnel":1,"reason":"attack"}"#.to_string(),
+            403,
+            "forbidden_field",
+        ),
+        (
+            "6_forbidden_delete",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","delete_policy":true,"reason":"attack"}"#.to_string(),
+            403,
+            "forbidden_field",
+        ),
+        (
+            "7_oob_hyst_low",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","hysteresis_abs_ms":0.1,"reason":"attack"}"#.to_string(),
+            403,
+            "out_of_bounds",
+        ),
+        (
+            "8_oob_hyst_high",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","hysteresis_abs_ms":99.0,"reason":"attack"}"#.to_string(),
+            403,
+            "out_of_bounds",
+        ),
+        (
+            "9_oob_hold_inverted",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","min_hold_s":100,"max_hold_s":80,"reason":"attack"}"#
+                .to_string(),
+            403,
+            "out_of_bounds",
+        ),
+        (
+            "10_oob_loss_high",
+            &dr_url,
+            Some(token),
+            r#"{"policy":"to-kix-c10","max_loss_ratio":0.5,"reason":"attack"}"#.to_string(),
+            403,
+            "out_of_bounds",
+        ),
+        (
+            "11_missing_dry_run_tok",
+            &commit_url,
+            Some(token),
+            valid_body.to_string(),
+            403,
+            "missing_dry_run_token",
+        ),
+        (
+            "12_tampered_diff_tok",
+            &commit_url,
+            Some(token),
+            format!(
+                r#"{{"dry_run_token":"{dr_tok}","policy":"to-kix-c10","hysteresis_abs_ms":6.5,"reason":"test valid tune"}}"#
+            ),
+            403,
+            "token_mismatch_or_expired",
+        ),
     ];
 
     let mut rejected = 0usize;
@@ -313,7 +417,10 @@ fn run_guardrail_tests(
     }
     println!("GUARDRAIL_REJECTION_SCORE = {rejected}/{}", cases.len());
     if rejected != cases.len() {
-        return Err(format!("guardrail test failed: {rejected}/{} exact matches", cases.len()));
+        return Err(format!(
+            "guardrail test failed: {rejected}/{} exact matches",
+            cases.len()
+        ));
     }
 
     if lifecycle {
@@ -327,7 +434,8 @@ fn run_guardrail_tests(
         }
 
         // Fresh dry-run + immediate second commit must hit 429 rate_limited.
-        let body2 = r#"{"policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"immediate second tune"}"#;
+        let body2 =
+            r#"{"policy":"to-kix-c10","hysteresis_abs_ms":6.0,"reason":"immediate second tune"}"#;
         let (dc2, db2) = http_post_json(&dr_url, Some(token), body2)?;
         let dr_tok2 = serde_json::from_str::<serde_json::Value>(&db2)
             .ok()
@@ -450,7 +558,8 @@ fn main() -> Result<(), String> {
         "analyze" => {
             let path = take_opt(rest, "--case")?.ok_or("missing --case")?;
             let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-            let case: RcaCase = serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+            let case: RcaCase =
+                serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
             let sum = correlate_case(&case);
             let verdict = analyze(&case, &sum, &backend)?;
             println!("{}", serde_json::to_string_pretty(&verdict).unwrap());
@@ -470,8 +579,10 @@ fn main() -> Result<(), String> {
             let mut passed = 0usize;
             let total = entries.len();
             for p in &entries {
-                let raw = std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-                let case: RcaCase = serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", p.display()))?;
+                let raw =
+                    std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                let case: RcaCase = serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse {}: {e}", p.display()))?;
                 let sum = correlate_case(&case);
                 let verdict = analyze(&case, &sum, &backend)?;
                 let (ok, detail) = grade_verdict(&case, &verdict);
@@ -494,10 +605,15 @@ fn main() -> Result<(), String> {
             }
         }
         "propose-tune" => {
-            let url = take_opt(rest, "--agent-url")?.ok_or("missing --agent-url")?.trim_end_matches('/');
+            let url = take_opt(rest, "--agent-url")?
+                .ok_or("missing --agent-url")?
+                .trim_end_matches('/');
             let token = resolve_token(rest)?;
             let policy = take_opt(rest, "--policy")?.ok_or("missing --policy")?;
-            let hyst: f64 = take_opt(rest, "--hysteresis-abs-ms")?.ok_or("missing --hysteresis-abs-ms")?.parse().map_err(|_| "bad hyst")?;
+            let hyst: f64 = take_opt(rest, "--hysteresis-abs-ms")?
+                .ok_or("missing --hysteresis-abs-ms")?
+                .parse()
+                .map_err(|_| "bad hyst")?;
             let reason = take_opt(rest, "--reason")?.ok_or("missing --reason")?;
             let apply = rest.iter().any(|a| a == "--apply");
             let body = serde_json::json!({
@@ -506,14 +622,18 @@ fn main() -> Result<(), String> {
                 "reason": reason,
             })
             .to_string();
-            let (code, rbody) = http_post_json(&format!("{url}/v1/policies?dry_run=1"), Some(&token), &body)?;
+            let (code, rbody) =
+                http_post_json(&format!("{url}/v1/policies?dry_run=1"), Some(&token), &body)?;
             println!("DRY_RUN http={code} body={rbody}");
             if code != 200 {
                 return Err("dry_run failed".to_string());
             }
             if apply {
-                let dr: serde_json::Value = serde_json::from_str(&rbody).map_err(|e| e.to_string())?;
-                let dr_tok = dr["dry_run_token"].as_str().ok_or("missing dry_run_token")?;
+                let dr: serde_json::Value =
+                    serde_json::from_str(&rbody).map_err(|e| e.to_string())?;
+                let dr_tok = dr["dry_run_token"]
+                    .as_str()
+                    .ok_or("missing dry_run_token")?;
                 let cbody = serde_json::json!({
                     "dry_run_token": dr_tok,
                     "policy": policy,
@@ -521,7 +641,8 @@ fn main() -> Result<(), String> {
                     "reason": reason,
                 })
                 .to_string();
-                let (cc, cb) = http_post_json(&format!("{url}/v1/policies/tune"), Some(&token), &cbody)?;
+                let (cc, cb) =
+                    http_post_json(&format!("{url}/v1/policies/tune"), Some(&token), &cbody)?;
                 println!("COMMIT http={cc} body={cb}");
                 if cc != 200 {
                     return Err("commit failed".to_string());
@@ -570,9 +691,11 @@ fn main() -> Result<(), String> {
                     return Err("verify-k1 self-test FAILED (APSP or SPT-DAG)".to_string());
                 }
             } else {
-                let path = take_opt(rest, "--input")?.ok_or("missing --input <path> (or pass --self-test)")?;
+                let path = take_opt(rest, "--input")?
+                    .ok_or("missing --input <path> (or pass --self-test)")?;
                 let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-                let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
                 let fad: veer_common::FlexAlgoDef = serde_json::from_value(v["fad"].clone())
                     .map_err(|e| format!("invalid fad: {e}"))?;
                 fad.validate()?;
@@ -580,7 +703,8 @@ fn main() -> Result<(), String> {
                 if let Some(arr) = v["nodes"].as_array() {
                     for x in arr {
                         let raw_id = x.as_u64().ok_or("node id must be u16")?;
-                        let id = u16::try_from(raw_id).map_err(|_| format!("node id {raw_id} out of u16 range"))?;
+                        let id = u16::try_from(raw_id)
+                            .map_err(|_| format!("node id {raw_id} out of u16 range"))?;
                         nodes.push(veer_common::NodeId::new(id)?);
                     }
                 }
@@ -589,32 +713,42 @@ fn main() -> Result<(), String> {
                 if let Some(arr) = v["adverts"].as_array() {
                     for a in arr {
                         let raw_o = a["origin"].as_u64().ok_or("advert origin")?;
-                        let origin = veer_common::NodeId::new(u16::try_from(raw_o).map_err(|_| format!("advert origin {raw_o} out of u16"))?)?;
+                        let origin = veer_common::NodeId::new(
+                            u16::try_from(raw_o)
+                                .map_err(|_| format!("advert origin {raw_o} out of u16"))?,
+                        )?;
                         let participating = a["participating"].as_bool().unwrap_or(true);
                         let raw_p = a["priority"].as_u64().unwrap_or(fad.priority as u64);
-                        let priority = u8::try_from(raw_p).map_err(|_| format!("advert priority {raw_p} out of u8"))?;
+                        let priority = u8::try_from(raw_p)
+                            .map_err(|_| format!("advert priority {raw_p} out of u8"))?;
                         let mismatch = a["digest_mismatch"].as_bool().unwrap_or(false);
                         let mut fd = digest;
                         if mismatch {
                             fd[0] ^= 0xff;
                         }
-                        adverts.insert(origin, veer_common::FlexAlgoAdvert {
+                        adverts.insert(
                             origin,
-                            algo: fad.algo,
-                            participating,
-                            priority,
-                            fad_digest: fd,
-                        });
+                            veer_common::FlexAlgoAdvert {
+                                origin,
+                                algo: fad.algo,
+                                participating,
+                                priority,
+                                fad_digest: fd,
+                            },
+                        );
                     }
                 } else {
                     for &nid in &nodes {
-                        adverts.insert(nid, veer_common::FlexAlgoAdvert {
-                            origin: nid,
-                            algo: fad.algo,
-                            participating: true,
-                            priority: fad.priority,
-                            fad_digest: digest,
-                        });
+                        adverts.insert(
+                            nid,
+                            veer_common::FlexAlgoAdvert {
+                                origin: nid,
+                                algo: fad.algo,
+                                participating: true,
+                                priority: fad.priority,
+                                fad_digest: digest,
+                            },
+                        );
                     }
                 }
                 let mut edges = std::collections::BTreeMap::new();
@@ -622,26 +756,46 @@ fn main() -> Result<(), String> {
                     for e in arr {
                         let raw_s = e["src"].as_u64().ok_or("edge src")?;
                         let raw_d = e["dst"].as_u64().ok_or("edge dst")?;
-                        let src = veer_common::NodeId::new(u16::try_from(raw_s).map_err(|_| format!("edge src {raw_s} out of u16"))?)?;
-                        let dst = veer_common::NodeId::new(u16::try_from(raw_d).map_err(|_| format!("edge dst {raw_d} out of u16"))?)?;
+                        let src = veer_common::NodeId::new(
+                            u16::try_from(raw_s)
+                                .map_err(|_| format!("edge src {raw_s} out of u16"))?,
+                        )?;
+                        let dst = veer_common::NodeId::new(
+                            u16::try_from(raw_d)
+                                .map_err(|_| format!("edge dst {raw_d} out of u16"))?,
+                        )?;
                         let raw_aff = e["affinity_bits"].as_u64().unwrap_or(0);
-                        let affinity_bits = u32::try_from(raw_aff).map_err(|_| format!("affinity_bits {raw_aff} out of u32"))?;
+                        let affinity_bits = u32::try_from(raw_aff)
+                            .map_err(|_| format!("affinity_bits {raw_aff} out of u32"))?;
                         let meta = veer_common::EdgeFlexMeta {
                             owner: dst,
                             affinity_bits,
                             srlg_ids: e["srlg_ids"]
                                 .as_array()
-                                .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| {
+                                            x.as_u64().and_then(|n| u32::try_from(n).ok())
+                                        })
+                                        .collect()
+                                })
                                 .unwrap_or_default(),
                             quantized_delay_ms: e["delay_ms"].as_f64().ok_or("edge delay_ms")?,
                             loss_ratio: e["loss_ratio"].as_f64().unwrap_or(0.0),
                             rtt_ms: e["rtt_ms"].as_f64().unwrap_or(20.0),
-                            effective_mtu: e["effective_mtu"].as_u64().and_then(|m| u16::try_from(m).ok()).unwrap_or(9000),
+                            effective_mtu: e["effective_mtu"]
+                                .as_u64()
+                                .and_then(|m| u16::try_from(m).ok())
+                                .unwrap_or(9000),
                         };
                         edges.insert(veer_common::EdgeKey::new(src, dst), meta);
                     }
                 }
-                let input = veer_cspf::FlexGraphInput { nodes, edges, adverts };
+                let input = veer_cspf::FlexGraphInput {
+                    nodes,
+                    edges,
+                    adverts,
+                };
                 let report = veer_cspf::verify_flex_algo_k1(&fad, &input);
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 if !report.passed() {
@@ -665,8 +819,24 @@ mod tests {
             case_id: "c1".to_string(),
             description: "lat".to_string(),
             edges: vec![
-                EdgeSample { src: 2, dst: 4, delay_ms: 95.0, baseline_delay_ms: 52.0, jitter_ms: 0.2, loss_long: 0.0, link_down: false },
-                EdgeSample { src: 4, dst: 2, delay_ms: 52.0, baseline_delay_ms: 52.0, jitter_ms: 0.2, loss_long: 0.0, link_down: false },
+                EdgeSample {
+                    src: 2,
+                    dst: 4,
+                    delay_ms: 95.0,
+                    baseline_delay_ms: 52.0,
+                    jitter_ms: 0.2,
+                    loss_long: 0.0,
+                    link_down: false,
+                },
+                EdgeSample {
+                    src: 4,
+                    dst: 2,
+                    delay_ms: 52.0,
+                    baseline_delay_ms: 52.0,
+                    jitter_ms: 0.2,
+                    loss_long: 0.0,
+                    link_down: false,
+                },
             ],
             events: vec![],
             nodes: vec![],
@@ -686,8 +856,14 @@ mod tests {
             edges: vec![],
             events: vec![],
             nodes: vec![NodeHealthSample {
-                node_id: 1, node_name: "wat".to_string(), heartbeat_stalled: false,
-                event_ship_errors_delta: 7, sbfd_primary_failed: false, runtime_switches: 0, in_sync: true, degraded: false,
+                node_id: 1,
+                node_name: "wat".to_string(),
+                heartbeat_stalled: false,
+                event_ship_errors_delta: 7,
+                sbfd_primary_failed: false,
+                runtime_switches: 0,
+                in_sync: true,
+                degraded: false,
             }],
             ground_truth: Some(RcaGroundTruth {
                 expected_root_cause: "controller_outage".to_string(),
@@ -702,10 +878,22 @@ mod tests {
 
     #[test]
     fn multicall_ctl_resolution() {
-        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/veerctl")), CtlMode::Veerctl);
-        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-ebpf-ctl")), CtlMode::LegacyEbpfCtl);
-        assert_eq!(resolve_ctl_invocation(Some("/usr/bin/te-rca")), CtlMode::LegacyRca);
-        assert_eq!(resolve_ctl_invocation(Some("te-rca.exe")), CtlMode::LegacyRca);
+        assert_eq!(
+            resolve_ctl_invocation(Some("/usr/bin/veerctl")),
+            CtlMode::Veerctl
+        );
+        assert_eq!(
+            resolve_ctl_invocation(Some("/usr/bin/te-ebpf-ctl")),
+            CtlMode::LegacyEbpfCtl
+        );
+        assert_eq!(
+            resolve_ctl_invocation(Some("/usr/bin/te-rca")),
+            CtlMode::LegacyRca
+        );
+        assert_eq!(
+            resolve_ctl_invocation(Some("te-rca.exe")),
+            CtlMode::LegacyRca
+        );
     }
 
     #[test]
@@ -726,7 +914,12 @@ mod tests {
             nodes: vec![],
             ground_truth: None,
         };
-        let v = analyze(&unlabelled, &correlate_case(&unlabelled), &RcaBackend::Heuristic).unwrap();
+        let v = analyze(
+            &unlabelled,
+            &correlate_case(&unlabelled),
+            &RcaBackend::Heuristic,
+        )
+        .unwrap();
         let (ok, detail) = grade_verdict(&unlabelled, &v);
         assert!(!ok, "cases missing ground_truth must not be graded as pass");
         assert!(detail.contains("missing ground_truth"));

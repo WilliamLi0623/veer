@@ -116,29 +116,56 @@ mod tests {
     fn limiter_enforces_rate_bound_backoff_and_exemptions() {
         let mut lim = OriginationLimiter::new(2000, 4000);
         // First delta transmits immediately.
-        assert_eq!(lim.poll(1000, OriginationTrigger::Delta), OriginationDecision::Send);
+        assert_eq!(
+            lim.poll(1000, OriginationTrigger::Delta),
+            OriginationDecision::Send
+        );
         assert_eq!(lim.current_interval_ms(), 2000);
 
         // 1 s later: suppressed.
-        assert_eq!(lim.poll(2000, OriginationTrigger::Delta), OriginationDecision::Suppress);
+        assert_eq!(
+            lim.poll(2000, OriginationTrigger::Delta),
+            OriginationDecision::Suppress
+        );
         assert_eq!(lim.suppressed, 1);
 
         // 2 s later: allowed, backs off to 4000 ms under sustained churn.
-        assert_eq!(lim.poll(3000, OriginationTrigger::Delta), OriginationDecision::Send);
+        assert_eq!(
+            lim.poll(3000, OriginationTrigger::Delta),
+            OriginationDecision::Send
+        );
         assert_eq!(lim.current_interval_ms(), 4000);
 
         // Next 3 ticks suppressed under 4000 ms backoff.
-        assert_eq!(lim.poll(4000, OriginationTrigger::Delta), OriginationDecision::Suppress);
-        assert_eq!(lim.poll(5000, OriginationTrigger::Delta), OriginationDecision::Suppress);
-        assert_eq!(lim.poll(6000, OriginationTrigger::Delta), OriginationDecision::Suppress);
+        assert_eq!(
+            lim.poll(4000, OriginationTrigger::Delta),
+            OriginationDecision::Suppress
+        );
+        assert_eq!(
+            lim.poll(5000, OriginationTrigger::Delta),
+            OriginationDecision::Suppress
+        );
+        assert_eq!(
+            lim.poll(6000, OriginationTrigger::Delta),
+            OriginationDecision::Suppress
+        );
         // Refresh at 7000 ms ALWAYS sends (W2).
-        assert_eq!(lim.poll(7000, OriginationTrigger::Refresh), OriginationDecision::Send);
+        assert_eq!(
+            lim.poll(7000, OriginationTrigger::Refresh),
+            OriginationDecision::Send
+        );
 
         // Exempt 100 ms later ALWAYS sends immediately (S2).
-        assert_eq!(lim.poll(7100, OriginationTrigger::Exempt), OriginationDecision::Send);
+        assert_eq!(
+            lim.poll(7100, OriginationTrigger::Exempt),
+            OriginationDecision::Send
+        );
 
         // After quiet period >= 2*cur_ms (8 s), backoff resets to min_ms (2000).
-        assert_eq!(lim.poll(16_000, OriginationTrigger::Delta), OriginationDecision::Send);
+        assert_eq!(
+            lim.poll(16_000, OriginationTrigger::Delta),
+            OriginationDecision::Send
+        );
         assert_eq!(lim.current_interval_ms(), 2000);
     }
 
@@ -182,7 +209,10 @@ mod tests {
     fn limiter_zero_disables_damping_legacy_mode() {
         let mut lim = OriginationLimiter::new(0, 4000);
         for sec in 1..=10u64 {
-            assert_eq!(lim.poll(sec * 1000, OriginationTrigger::Delta), OriginationDecision::Send);
+            assert_eq!(
+                lim.poll(sec * 1000, OriginationTrigger::Delta),
+                OriginationDecision::Send
+            );
         }
         assert_eq!(lim.suppressed, 0);
     }

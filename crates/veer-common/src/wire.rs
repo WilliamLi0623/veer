@@ -399,12 +399,18 @@ pub enum Packet {
     EdgeTransport(EdgeTransportPacket),
 }
 
-pub fn encode_probe(pkt: &ProbePacket, root_psk: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
+pub fn encode_probe(
+    pkt: &ProbePacket,
+    root_psk: &[u8; 32],
+) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
     let key = derive_node_key(root_psk, pkt.src);
     encode_probe_with_key(pkt, &key)
 }
 
-pub fn encode_probe_with_key(pkt: &ProbePacket, key: &[u8; 32]) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
+pub fn encode_probe_with_key(
+    pkt: &ProbePacket,
+    key: &[u8; 32],
+) -> Result<[u8; PROBE_PACKET_LEN], WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
@@ -694,7 +700,10 @@ pub fn encode_endpoint_observe_with_key(
     Ok(buf)
 }
 
-pub fn encode_punch_coord(pkt: &PunchCoordPacket, root_psk: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+pub fn encode_punch_coord(
+    pkt: &PunchCoordPacket,
+    root_psk: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
     let key = derive_node_key(root_psk, pkt.origin);
     encode_punch_coord_with_key(pkt, &key)
 }
@@ -757,7 +766,10 @@ pub fn encode_edge_attr(pkt: &EdgeAttrPacket, root_psk: &[u8; 32]) -> Result<Vec
     encode_edge_attr_with_key(pkt, &key)
 }
 
-pub fn encode_edge_attr_with_key(pkt: &EdgeAttrPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+pub fn encode_edge_attr_with_key(
+    pkt: &EdgeAttrPacket,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
@@ -772,14 +784,17 @@ pub fn encode_edge_attr_with_key(pkt: &EdgeAttrPacket, key: &[u8; 32]) -> Result
     }
     for e in &pkt.entries {
         if e.peer_id == pkt.origin {
-            return Err(WireError::BadNodeId("self-loop entry in EdgeAttr".to_string()));
+            return Err(WireError::BadNodeId(
+                "self-loop entry in EdgeAttr".to_string(),
+            ));
         }
         if e.srlg_ids.len() > MAX_SRLG_PER_EDGE {
             return Err(WireError::TooManyEntries(e.srlg_ids.len()));
         }
     }
     let body_len = EDGE_ATTR_HEADER_LEN
-        + pkt.entries
+        + pkt
+            .entries
             .iter()
             .map(|e| 16 + e.srlg_ids.len() * 4)
             .sum::<usize>();
@@ -852,7 +867,9 @@ pub fn encode_edge_transport_with_key(
     }
     for e in &pkt.entries {
         if e.peer_id == pkt.origin {
-            return Err(WireError::BadNodeId("self-loop entry in EdgeTransport".to_string()));
+            return Err(WireError::BadNodeId(
+                "self-loop entry in EdgeTransport".to_string(),
+            ));
         }
         if e.active_tx_echo > crate::types::MAX_TRANSPORT_ID {
             return Err(WireError::BadLength);
@@ -861,13 +878,16 @@ pub fn encode_edge_transport_with_key(
             return Err(WireError::TooManyEntries(e.transports.len()));
         }
         for m in &e.transports {
-            if !(crate::types::PRIMARY_TRANSPORT_ID..=crate::types::MAX_TRANSPORT_ID).contains(&m.tx_id) {
+            if !(crate::types::PRIMARY_TRANSPORT_ID..=crate::types::MAX_TRANSPORT_ID)
+                .contains(&m.tx_id)
+            {
                 return Err(WireError::BadLength);
             }
         }
     }
     let body_len = EDGE_TRANSPORT_HEADER_LEN
-        + pkt.entries
+        + pkt
+            .entries
             .iter()
             .map(|e| 4 + e.transports.len() * EDGE_TRANSPORT_METRIC_LEN)
             .sum::<usize>();
@@ -909,7 +929,10 @@ pub fn encode_flex_algo(pkt: &FlexAlgoPacket, root_psk: &[u8; 32]) -> Result<Vec
     encode_flex_algo_with_key(pkt, &key)
 }
 
-pub fn encode_flex_algo_with_key(pkt: &FlexAlgoPacket, key: &[u8; 32]) -> Result<Vec<u8>, WireError> {
+pub fn encode_flex_algo_with_key(
+    pkt: &FlexAlgoPacket,
+    key: &[u8; 32],
+) -> Result<Vec<u8>, WireError> {
     if pkt.boot_epoch == 0 {
         return Err(WireError::ZeroEpoch);
     }
@@ -965,15 +988,15 @@ pub fn decode_packet_with_cache(
             if buf.len() != PROBE_PACKET_LEN {
                 return Err(WireError::BadLength);
             }
-            let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let src =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let (key, cached) = cache.peek_or_derive(root_psk, src);
             verify_tag(&key, &buf[..56], &buf[56..72])?;
             if !cached {
                 cache.insert_verified(src, key);
             }
-            let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
-                .map_err(WireError::BadNodeId)?;
+            let dst =
+                NodeId::new(u16::from_be_bytes([buf[4], buf[5]])).map_err(WireError::BadNodeId)?;
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -1001,16 +1024,16 @@ pub fn decode_packet_with_cache(
             if buf.len() < header_len + AUTH_TAG_LEN || buf.len() > 9000 {
                 return Err(WireError::BadLength);
             }
-            let src = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let src =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let (key, cached) = cache.peek_or_derive(root_psk, src);
             let body_len = buf.len() - AUTH_TAG_LEN;
             verify_tag(&key, &buf[..body_len], &buf[body_len..])?;
             if !cached {
                 cache.insert_verified(src, key);
             }
-            let dst = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
-                .map_err(WireError::BadNodeId)?;
+            let dst =
+                NodeId::new(u16::from_be_bytes([buf[4], buf[5]])).map_err(WireError::BadNodeId)?;
             let boot_epoch = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             if boot_epoch == 0 {
                 return Err(WireError::ZeroEpoch);
@@ -1046,8 +1069,8 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let (key, cached) = cache.peek_or_derive(root_psk, origin);
             // Zero-alloc segmented verification skipping ttl byte (buf[1]).
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
@@ -1107,8 +1130,8 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let (key, cached) = cache.peek_or_derive(root_psk, origin);
             let body_len = FLEX_ALGO_PACKET_LEN - AUTH_TAG_LEN;
             verify_lsa_tag(&key, &buf[..body_len], &buf[body_len..])?;
@@ -1144,10 +1167,10 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
-            let target_node = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
+            let target_node =
+                NodeId::new(u16::from_be_bytes([buf[4], buf[5]])).map_err(WireError::BadNodeId)?;
             if target_node == origin {
                 return Err(WireError::BadLength);
             }
@@ -1196,10 +1219,10 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
-            let dst_node = NodeId::new(u16::from_be_bytes([buf[4], buf[5]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
+            let dst_node =
+                NodeId::new(u16::from_be_bytes([buf[4], buf[5]])).map_err(WireError::BadNodeId)?;
             if dst_node == origin {
                 return Err(WireError::BadLength);
             }
@@ -1243,8 +1266,9 @@ pub fn decode_packet_with_cache(
             }))
         }
         MsgType::EdgeAttr => {
-            let max_edge_attr_len =
-                EDGE_ATTR_HEADER_LEN + MAX_EDGE_ATTR_ENTRIES * (16 + MAX_SRLG_PER_EDGE * 4) + AUTH_TAG_LEN;
+            let max_edge_attr_len = EDGE_ATTR_HEADER_LEN
+                + MAX_EDGE_ATTR_ENTRIES * (16 + MAX_SRLG_PER_EDGE * 4)
+                + AUTH_TAG_LEN;
             if buf.len() < EDGE_ATTR_HEADER_LEN + AUTH_TAG_LEN {
                 return Err(WireError::TooShort);
             }
@@ -1255,8 +1279,8 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let count = buf[4] as usize;
             if count > MAX_EDGE_ATTR_ENTRIES {
                 return Err(WireError::TooManyEntries(count));
@@ -1284,7 +1308,9 @@ pub fn decode_packet_with_cache(
                 let peer_id = NodeId::new(u16::from_be_bytes([buf[off], buf[off + 1]]))
                     .map_err(WireError::BadNodeId)?;
                 if peer_id == origin {
-                    return Err(WireError::BadNodeId("self-loop entry in EdgeAttr".to_string()));
+                    return Err(WireError::BadNodeId(
+                        "self-loop entry in EdgeAttr".to_string(),
+                    ));
                 }
                 let attr_gen16 = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
                 let affinity_bits = u32::from_be_bytes(buf[off + 4..off + 8].try_into().unwrap());
@@ -1339,8 +1365,8 @@ pub fn decode_packet_with_cache(
             if ttl == 0 || ttl > 16 {
                 return Err(WireError::BadLength);
             }
-            let origin = NodeId::new(u16::from_be_bytes([buf[2], buf[3]]))
-                .map_err(WireError::BadNodeId)?;
+            let origin =
+                NodeId::new(u16::from_be_bytes([buf[2], buf[3]])).map_err(WireError::BadNodeId)?;
             let count = buf[4] as usize;
             if count > MAX_EDGE_TRANSPORT_ENTRIES {
                 return Err(WireError::TooManyEntries(count));
@@ -1368,7 +1394,9 @@ pub fn decode_packet_with_cache(
                 let peer_id = NodeId::new(u16::from_be_bytes([buf[off], buf[off + 1]]))
                     .map_err(WireError::BadNodeId)?;
                 if peer_id == origin {
-                    return Err(WireError::BadNodeId("self-loop entry in EdgeTransport".to_string()));
+                    return Err(WireError::BadNodeId(
+                        "self-loop entry in EdgeTransport".to_string(),
+                    ));
                 }
                 let active_tx_echo = buf[off + 2];
                 if active_tx_echo > crate::types::MAX_TRANSPORT_ID {
@@ -1399,8 +1427,7 @@ pub fn decode_packet_with_cache(
                     let flags = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
                     let delta_ns_vs_ref =
                         i64::from_be_bytes(buf[off + 4..off + 12].try_into().unwrap());
-                    let jitter_us =
-                        u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap());
+                    let jitter_us = u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap());
                     let loss_short_ppm =
                         u32::from_be_bytes(buf[off + 16..off + 20].try_into().unwrap());
                     let loss_long_ppm =
@@ -1623,14 +1650,20 @@ mod tests {
             assert_eq!(d.ttl, 12);
             assert_eq!(d.caps, LSA_CAP_FLEX_ALGO | LSA_CAP_WG_NAT);
             assert_eq!(d.entries[0].attr_gen16, 42);
-            assert_eq!(d.entries[0].flags & LSA_FLAG_IFACE_DOWN, LSA_FLAG_IFACE_DOWN);
+            assert_eq!(
+                d.entries[0].flags & LSA_FLAG_IFACE_DOWN,
+                LSA_FLAG_IFACE_DOWN
+            );
             decoded_entries.extend(d.entries);
         }
         assert_eq!(decoded_entries.len(), 20);
         // Tampering with caps (buf[7]) must fail MAC verification.
         let mut tampered = frags[0].clone();
         tampered[7] ^= 0x01;
-        assert_eq!(decode_packet_with_cache(&tampered, &psk, &mut cache), Err(WireError::BadAuth));
+        assert_eq!(
+            decode_packet_with_cache(&tampered, &psk, &mut cache),
+            Err(WireError::BadAuth)
+        );
     }
 
     #[test]
@@ -1704,7 +1737,10 @@ mod tests {
             }],
             ..pkt
         };
-        assert!(matches!(encode_edge_attr(&bad, &psk), Err(WireError::TooManyEntries(_))));
+        assert!(matches!(
+            encode_edge_attr(&bad, &psk),
+            Err(WireError::TooManyEntries(_))
+        ));
     }
 
     #[test]
@@ -1731,7 +1767,10 @@ mod tests {
             panic!("expected EndpointObserve");
         };
         assert_eq!(d1.ttl, 5);
-        assert_eq!(d1.observed_ip, "198.51.100.10".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(
+            d1.observed_ip,
+            "198.51.100.10".parse::<std::net::IpAddr>().unwrap()
+        );
         assert_eq!(d1.observed_port, 51901);
 
         let pc_v6 = PunchCoordPacket {
@@ -1754,7 +1793,10 @@ mod tests {
             panic!("expected PunchCoord");
         };
         assert_eq!(d2.ttl, 7);
-        assert_eq!(d2.initiator_ip, "2001:db8::1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(
+            d2.initiator_ip,
+            "2001:db8::1".parse::<std::net::IpAddr>().unwrap()
+        );
         assert_eq!(d2.initiator_pubkey_hash, [0x11; 16]);
         assert_eq!(d2.target_pubkey_hash, [0x22; 16]);
 
@@ -1782,7 +1824,10 @@ mod tests {
             };
             let mut bad = encode_probe(&p, &psk).unwrap();
             bad[PROBE_PACKET_LEN - 1] ^= 0xff;
-            assert_eq!(decode_packet_with_cache(&bad, &psk, &mut cache), Err(WireError::BadAuth));
+            assert_eq!(
+                decode_packet_with_cache(&bad, &psk, &mut cache),
+                Err(WireError::BadAuth)
+            );
         }
         assert!(cache.keys.is_empty());
 
@@ -1840,12 +1885,18 @@ mod tests {
             }],
         };
         let mut wire = encode_edge_transport(&pkt, &psk).unwrap();
-        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::EdgeTransport(pkt.clone()));
+        assert_eq!(
+            decode_packet(&wire, &psk).unwrap(),
+            Packet::EdgeTransport(pkt.clone())
+        );
 
         assert_eq!(decrement_edge_transport_ttl_in_place(&mut wire), Some(3));
         let mut exp = pkt.clone();
         exp.ttl = 3;
-        assert_eq!(decode_packet(&wire, &psk).unwrap(), Packet::EdgeTransport(exp));
+        assert_eq!(
+            decode_packet(&wire, &psk).unwrap(),
+            Packet::EdgeTransport(exp)
+        );
 
         // Tampering payload fails MAC
         let mut bad = wire.clone();
@@ -1855,6 +1906,9 @@ mod tests {
         // Invalid tx_id rejected on encode
         let mut invalid = pkt;
         invalid.entries[0].transports[0].tx_id = 5;
-        assert_eq!(encode_edge_transport(&invalid, &psk), Err(WireError::BadLength));
+        assert_eq!(
+            encode_edge_transport(&invalid, &psk),
+            Err(WireError::BadLength)
+        );
     }
 }

@@ -28,8 +28,8 @@ use veer_dataplane::{
     RouteKeyV6,
 };
 use veer_ebpf::l2_abi::{
-    l2_encap_hdr_len, TeL2PwKeyV1, TeL2PwStatsV1, TeL2PwV1, TE_L2_ABI_VERSION,
-    TE_L2_FLAG_COUNTERS, TE_L2_FLAG_DROP, TE_L2_FLAG_FLEX_CARRIER, TE_L2_FLAG_VLAN_STRIP,
+    l2_encap_hdr_len, TeL2PwKeyV1, TeL2PwStatsV1, TeL2PwV1, TE_L2_ABI_VERSION, TE_L2_FLAG_COUNTERS,
+    TE_L2_FLAG_DROP, TE_L2_FLAG_FLEX_CARRIER, TE_L2_FLAG_VLAN_STRIP,
 };
 use veer_probe::gauge::GaugeSolution;
 
@@ -165,8 +165,14 @@ impl Serialize for L2ServiceJsonRow<'_> {
         s.serialize_field("ac_iface", &*self.meta.ac_iface)?;
         s.serialize_field("vlan", &self.meta.vlan)?;
         s.serialize_field("vlan_strip", &self.meta.vlan_strip)?;
-        s.serialize_field("local_dx2_func", &format!("0x{:04x}", self.meta.local_dx2_func))?;
-        s.serialize_field("remote_dx2_func", &format!("0x{:04x}", self.meta.remote_dx2_func))?;
+        s.serialize_field(
+            "local_dx2_func",
+            &format!("0x{:04x}", self.meta.local_dx2_func),
+        )?;
+        s.serialize_field(
+            "remote_dx2_func",
+            &format!("0x{:04x}", self.meta.remote_dx2_func),
+        )?;
         s.serialize_field("state", self.st.state)?;
         s.serialize_field("reason", self.st.reason)?;
         s.serialize_field("n_segs", &self.st.n_segs)?;
@@ -307,9 +313,7 @@ pub(crate) fn plan_l2_service_carrier(
             return Err("flex_algo_missing");
         };
         let ready = flex_snaps.iter().any(|s| {
-            s.algo == fa.algo
-                && s.capability_ready
-                && s.participants.contains(&svc.egress.get())
+            s.algo == fa.algo && s.capability_ready && s.participants.contains(&svc.egress.get())
         });
         if !ready {
             return Err("flex_egress_not_ready");
@@ -458,7 +462,8 @@ impl ShadowPlanner {
         let mut transport_selectors = BTreeMap::new();
         for adj in &cfg.probe.adjacencies {
             if adj.has_extra_transports() {
-                transport_selectors.insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
+                transport_selectors
+                    .insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
             }
         }
         Self {
@@ -487,8 +492,14 @@ impl ShadowPlanner {
             reason,
             is_failover,
             ..
-        } = sel.propose(now_s, mode, ref_delay_ms, mismatch_fallback, plr_frozen, candidates)
-        {
+        } = sel.propose(
+            now_s,
+            mode,
+            ref_delay_ms,
+            mismatch_fallback,
+            plr_frozen,
+            candidates,
+        ) {
             sel.commit_switch(now_s, to, is_failover, reason);
         }
     }
@@ -500,7 +511,10 @@ impl ShadowPlanner {
     }
 
     pub(crate) fn total_confirm_set_installs(&self) -> u64 {
-        self.policies.iter().map(|p| p.sm.confirm_set_installs).sum()
+        self.policies
+            .iter()
+            .map(|p| p.sm.confirm_set_installs)
+            .sum()
     }
 
     #[cfg(test)]
@@ -557,7 +571,8 @@ impl ShadowPlanner {
             return;
         };
         sp.degraded = degraded;
-        let req_mtu = crate::compute::required_underlay_mtu_for_policy(&sp.rule, cfg.default_backend);
+        let req_mtu =
+            crate::compute::required_underlay_mtu_for_policy(&sp.rule, cfg.default_backend);
         let cap_pen = crate::compute::soft_cap_penalty_for_objective(
             sp.rule.objective,
             sp.rule.min_capacity_mbps,
@@ -737,7 +752,10 @@ impl ShadowPlanner {
                 None => ("unplanned".to_string(), None),
                 Some(desired) => {
                     if !kernel_present {
-                        ("missing".to_string(), Some("route not present in kernel".to_string()))
+                        (
+                            "missing".to_string(),
+                            Some("route not present in kernel".to_string()),
+                        )
                     } else {
                         match resolve_oif(&desired.oif_name) {
                             Some(oif) => match check_observed_v4_route(desired, oif, kernel_v4) {
@@ -1071,11 +1089,32 @@ pub(crate) fn build_non_simulate_l2_status(
             Ok(p) => {
                 let seg_pair = segs_to_pair(&p.segs);
                 if mode == ExecutionMode::Observe {
-                    ("observe_only", "observe_mode", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
+                    (
+                        "observe_only",
+                        "observe_mode",
+                        p.n_segs,
+                        p.hdr_len,
+                        p.max_frame,
+                        seg_pair,
+                    )
                 } else if !cfg.l2_write_enabled {
-                    ("down", "l2_write_disabled", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
+                    (
+                        "down",
+                        "l2_write_disabled",
+                        p.n_segs,
+                        p.hdr_len,
+                        p.max_frame,
+                        seg_pair,
+                    )
                 } else {
-                    ("down", "awaiting_l2_install", p.n_segs, p.hdr_len, p.max_frame, seg_pair)
+                    (
+                        "down",
+                        "awaiting_l2_install",
+                        p.n_segs,
+                        p.hdr_len,
+                        p.max_frame,
+                        seg_pair,
+                    )
                 }
             }
             Err(why) => {
@@ -1114,7 +1153,9 @@ pub(crate) fn build_non_simulate_plan_snapshot(
         total_sw += p.runtime_switches;
         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
         let kernel_present = match (mode, kernel_v4) {
-            (ExecutionMode::Apply, Some(kv4)) => kv4.contains_key(&p.route_key) || (p.in_sync && p.last_desired.is_some()),
+            (ExecutionMode::Apply, Some(kv4)) => {
+                kv4.contains_key(&p.route_key) || (p.in_sync && p.last_desired.is_some())
+            }
             (ExecutionMode::Apply, None) => p.in_sync && p.last_desired.is_some(),
             (_, Some(kv4)) => kv4.contains_key(&p.route_key),
             (_, None) => false,
@@ -1263,8 +1304,17 @@ mod tests {
         let g_init = mk_graph(20.0);
         // Initial install in shadow planner: B -> A direct (20 ms).
         planner.step_policy(
-            0, &cfg, &bctx, 0, 1, &g_init, None, &BTreeSet::new(),
-            Some(mk_path(&[2, 1], 20.0)), false, false,
+            0,
+            &cfg,
+            &bctx,
+            0,
+            1,
+            &g_init,
+            None,
+            &BTreeSet::new(),
+            Some(mk_path(&[2, 1], 20.0)),
+            false,
+            false,
         );
         assert_eq!(
             planner.active_hops(0),
@@ -1274,13 +1324,41 @@ mod tests {
         // Modest margin (35 ms vs B -> C -> A 30 ms, margin = 5 ms vs 4 ms threshold -> requires 2 confirms).
         let g_deg = mk_graph(35.0);
         let via_c = mk_path(&[2, 3, 1], 30.0);
-        planner.step_policy(0, &cfg, &bctx, 20, 2, &g_deg, None, &BTreeSet::new(), Some(via_c.clone()), false, false);
+        planner.step_policy(
+            0,
+            &cfg,
+            &bctx,
+            20,
+            2,
+            &g_deg,
+            None,
+            &BTreeSet::new(),
+            Some(via_c.clone()),
+            false,
+            false,
+        );
         assert_eq!(planner.policies[0].planned_switches, 0);
-        planner.step_policy(0, &cfg, &bctx, 21, 3, &g_deg, None, &BTreeSet::new(), Some(via_c), false, false);
+        planner.step_policy(
+            0,
+            &cfg,
+            &bctx,
+            21,
+            3,
+            &g_deg,
+            None,
+            &BTreeSet::new(),
+            Some(via_c),
+            false,
+            false,
+        );
         assert_eq!(planner.policies[0].planned_switches, 1);
         assert_eq!(
             planner.active_hops(0),
-            Some(vec![NodeId::new(2).unwrap(), NodeId::new(3).unwrap(), NodeId::new(1).unwrap()])
+            Some(vec![
+                NodeId::new(2).unwrap(),
+                NodeId::new(3).unwrap(),
+                NodeId::new(1).unwrap()
+            ])
         );
 
         // Kernel is empty except one orphan route -> policy reported as "missing", orphan as "extra".
@@ -1327,7 +1405,10 @@ mod tests {
         assert_eq!(snap.planned_switches_total, 1);
         assert_eq!(snap.policies[0].diff_status, "missing");
         assert_eq!(snap.policies[0].planned_hops, vec![2, 3, 1]);
-        assert_eq!(snap.extra_v4_routes, vec!["table=1099 10.99.9.0/24".to_string()]);
+        assert_eq!(
+            snap.extra_v4_routes,
+            vec!["table=1099 10.99.9.0/24".to_string()]
+        );
     }
 
     #[test]
@@ -1600,7 +1681,11 @@ remote_dx2_func = 0xF803
         let seg_a: Ipv6Addr = "fd7e:7e00:3:1:f801::".parse().unwrap();
         let seg_b_old: Ipv6Addr = "fd7e:7e00:1:f802::".parse().unwrap();
         obs.insert(
-            TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 },
+            TeL2PwKeyV1 {
+                ifindex: 10,
+                vlan: 0,
+                pad: 0,
+            },
             TeL2PwV1 {
                 abi_version: TE_L2_ABI_VERSION,
                 flags: TE_L2_FLAG_COUNTERS,
@@ -1614,7 +1699,11 @@ remote_dx2_func = 0xF803
             },
         );
         obs.insert(
-            TeL2PwKeyV1 { ifindex: 10, vlan: 100, pad: 0 },
+            TeL2PwKeyV1 {
+                ifindex: 10,
+                vlan: 100,
+                pad: 0,
+            },
             TeL2PwV1 {
                 abi_version: TE_L2_ABI_VERSION,
                 flags: TE_L2_FLAG_COUNTERS | TE_L2_FLAG_VLAN_STRIP,
@@ -1658,12 +1747,19 @@ remote_dx2_func = 0xF803
         assert_eq!(diffs[2].old_segs, Vec::<String>::new());
         assert_eq!(diffs[2].new_segs, vec!["fd7e:7e80:1:f803::"]);
         assert_eq!(diffs[2].max_frame, 1360);
-        assert_eq!(format!("{}/64", static_meta[2].dx2_sid), "fd7e:7e80:2:f803::/64");
+        assert_eq!(
+            format!("{}/64", static_meta[2].dx2_sid),
+            "fd7e:7e80:2:f803::/64"
+        );
 
         // Gate W4 P2-13: Missing egress CAP16_END_DX2 emits drop_down/unplanned and extra map keys
         // emit delete_stale.
         obs.insert(
-            TeL2PwKeyV1 { ifindex: 99, vlan: 200, pad: 0 },
+            TeL2PwKeyV1 {
+                ifindex: 99,
+                vlan: 200,
+                pad: 0,
+            },
             TeL2PwV1 {
                 abi_version: TE_L2_ABI_VERSION,
                 flags: TE_L2_FLAG_COUNTERS,
@@ -1687,11 +1783,17 @@ remote_dx2_func = 0xF803
         );
         assert_eq!(diffs_no_dx2[0].action, "drop_down");
         assert_eq!(statuses_no_dx2[0].reason, "egress_no_end_dx2");
-        assert!(diffs_no_dx2.iter().any(|d| d.action == "delete_stale" && d.service == "stale(ifindex=99,vlan=200)"));
+        assert!(diffs_no_dx2
+            .iter()
+            .any(|d| d.action == "delete_stale" && d.service == "stale(ifindex=99,vlan=200)"));
 
         // When Flex egress drops out while an entry exists in kernel map -> action == "drop_down".
         obs.insert(
-            TeL2PwKeyV1 { ifindex: 11, vlan: 0, pad: 0 },
+            TeL2PwKeyV1 {
+                ifindex: 11,
+                vlan: 0,
+                pad: 0,
+            },
             TeL2PwV1 {
                 abi_version: TE_L2_ABI_VERSION,
                 flags: TE_L2_FLAG_COUNTERS | TE_L2_FLAG_FLEX_CARRIER,
@@ -1701,18 +1803,15 @@ remote_dx2_func = 0xF803
                 max_frame: 1360,
                 oif_ifindex: 5,
                 src6: [0; 16],
-                segs: ["fd7e:7e80:1:f803::".parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
+                segs: [
+                    "fd7e:7e80:1:f803::".parse::<Ipv6Addr>().unwrap().octets(),
+                    [0; 16],
+                    [0; 16],
+                ],
             },
         );
-        let (diffs_down, statuses_down) = planner.build_l2_diffs_and_status(
-            &cfg,
-            1,
-            &[],
-            &flex_mtus,
-            &obs,
-            |_| true,
-            resolve_if,
-        );
+        let (diffs_down, statuses_down) =
+            planner.build_l2_diffs_and_status(&cfg, 1, &[], &flex_mtus, &obs, |_| true, resolve_if);
         assert_eq!(diffs_down[2].action, "drop_down");
         assert_eq!(diffs_down[2].new_segs, Vec::<String>::new());
         assert_eq!(statuses_down[2].state, "down");

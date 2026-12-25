@@ -91,9 +91,9 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
                 i += 2;
             }
             "--mode" => {
-                let m = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --mode (observe|simulate|apply)".to_string())?;
+                let m = args.get(i + 1).ok_or_else(|| {
+                    "missing value for --mode (observe|simulate|apply)".to_string()
+                })?;
                 cli_mode = Some(veer_common::ExecutionMode::parse_cli(m)?);
                 i += 2;
             }
@@ -151,8 +151,7 @@ fn parse_args_from(mode: InvocationMode, args: &[String]) -> Result<ParseOutcome
     if so_timestamping && !probe_only {
         return Err("--so-timestamping is only valid with --probe-only (or te-probe)".to_string());
     }
-    let used_default_veerd_cfg =
-        mode == InvocationMode::Veerd && !probe_only && cfg.is_none();
+    let used_default_veerd_cfg = mode == InvocationMode::Veerd && !probe_only && cfg.is_none();
     let config = cfg.unwrap_or_else(|| match (mode, probe_only) {
         (InvocationMode::LegacyProbe, _) => PathBuf::from("/etc/srv6-lab/probe.toml"),
         (InvocationMode::LegacyAgent, false) => PathBuf::from("/etc/srv6-lab/agent.toml"),
@@ -395,7 +394,9 @@ fn run_check_config(
         }
         Ok(())
     } else {
-        Err(out.error.unwrap_or_else(|| "config validation failed".to_string()))
+        Err(out
+            .error
+            .unwrap_or_else(|| "config validation failed".to_string()))
     }
 }
 
@@ -513,12 +514,25 @@ mod tests {
 
     #[test]
     fn multicall_argv0_and_probe_only_parsing() {
-        assert_eq!(resolve_invocation(Some("/usr/bin/veerd")), InvocationMode::Veerd);
-        assert_eq!(resolve_invocation(Some("/usr/bin/te-agent")), InvocationMode::LegacyAgent);
-        assert_eq!(resolve_invocation(Some("/usr/bin/te-probe")), InvocationMode::LegacyProbe);
-        assert_eq!(resolve_invocation(Some("te-probe.exe")), InvocationMode::LegacyProbe);
+        assert_eq!(
+            resolve_invocation(Some("/usr/bin/veerd")),
+            InvocationMode::Veerd
+        );
+        assert_eq!(
+            resolve_invocation(Some("/usr/bin/te-agent")),
+            InvocationMode::LegacyAgent
+        );
+        assert_eq!(
+            resolve_invocation(Some("/usr/bin/te-probe")),
+            InvocationMode::LegacyProbe
+        );
+        assert_eq!(
+            resolve_invocation(Some("te-probe.exe")),
+            InvocationMode::LegacyProbe
+        );
 
-        let ParseOutcome::Run(p_veerd) = parse_args_from(InvocationMode::Veerd, &[]).unwrap() else {
+        let ParseOutcome::Run(p_veerd) = parse_args_from(InvocationMode::Veerd, &[]).unwrap()
+        else {
             panic!("expected Run");
         };
         assert_eq!(p_veerd.config, PathBuf::from("/etc/veer/veerd.toml"));
@@ -565,12 +579,20 @@ mod tests {
         .is_err());
         assert!(parse_args_from(
             InvocationMode::Veerd,
-            &["--mode".to_string(), "simulate".to_string(), "--rollback".to_string()]
+            &[
+                "--mode".to_string(),
+                "simulate".to_string(),
+                "--rollback".to_string()
+            ]
         )
         .is_err());
         assert!(parse_args_from(
             InvocationMode::Veerd,
-            &["--mode".to_string(), "observe".to_string(), "--probe-only".to_string()]
+            &[
+                "--mode".to_string(),
+                "observe".to_string(),
+                "--probe-only".to_string()
+            ]
         )
         .is_err());
         let ParseOutcome::Run(sim) = parse_args_from(
@@ -653,7 +675,15 @@ adjacencies = []
         .unwrap();
         let rep = check_config_report(&path, false, None);
         let _ = std::fs::remove_file(&path);
-        assert!(rep.ok, "a config that loads today must keep loading: {:?}", rep.error);
-        assert!(rep.warnings.iter().any(|w| w.starts_with("[L3]")), "{:?}", rep.warnings);
+        assert!(
+            rep.ok,
+            "a config that loads today must keep loading: {:?}",
+            rep.error
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.starts_with("[L3]")),
+            "{:?}",
+            rep.warnings
+        );
     }
 }

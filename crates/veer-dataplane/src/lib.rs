@@ -66,10 +66,7 @@ pub enum Seg6LocalSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncapSpecV6 {
     None,
-    Seg6 {
-        reduced: bool,
-        segs: Vec<Ipv6Addr>,
-    },
+    Seg6 { reduced: bool, segs: Vec<Ipv6Addr> },
     Seg6Local(Seg6LocalSpec),
 }
 

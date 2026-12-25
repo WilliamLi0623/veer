@@ -253,7 +253,8 @@ dst_prefix = "10.99.2.0/24"
 table_id = 1010
 service_func = 0xD200
 "#;
-        let cfg = AgentConfig::from_toml_str(legacy_no_flex).expect("v0.5 config must still validate");
+        let cfg =
+            AgentConfig::from_toml_str(legacy_no_flex).expect("v0.5 config must still validate");
         let findings = audit_config_sid_partition(&cfg);
         assert_eq!(findings.len(), 2);
         assert!(findings[0].contains("l2-end-dx2"));
@@ -297,7 +298,9 @@ remote_dx2_func = 0xF801
         });
         let f_col = audit_config_sid_partition(&manual_col);
         assert!(
-            f_col.iter().any(|s| s.contains("collides with L3 service_func")),
+            f_col
+                .iter()
+                .any(|s| s.contains("collides with L3 service_func")),
             "expected DX2 collision finding, got {f_col:?}"
         );
     }

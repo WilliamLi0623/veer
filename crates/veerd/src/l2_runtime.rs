@@ -71,7 +71,9 @@ pub(crate) trait L2PwMapOps {
     /// Writes every pair. On `Err` any subset may have been applied: the caller rewrites each
     /// element, and only a read-back proves a write either way.
     fn update_batch(&mut self, keys: &[TeL2PwKeyV1], vals: &[TeL2PwV1]) -> Result<(), String> {
-        keys.iter().zip(vals).try_for_each(|(k, v)| self.update(k, v))
+        keys.iter()
+            .zip(vals)
+            .try_for_each(|(k, v)| self.update(k, v))
     }
     fn list_keys(&self) -> Result<Vec<TeL2PwKeyV1>, String>;
 }
@@ -114,8 +116,7 @@ fn write_verified(
     key: &TeL2PwKeyV1,
     val: &TeL2PwV1,
 ) -> bool {
-    (batched || map.update(key, val).is_ok())
-        && map.lookup(key).is_ok_and(|got| got == Some(*val))
+    (batched || map.update(key, val).is_ok()) && map.lookup(key).is_ok_and(|got| got == Some(*val))
 }
 
 /// Status a service takes once its queued write reads back.
@@ -421,15 +422,22 @@ fn pinned_carrier_matches(cfg: &AgentConfig, svc: &L2ServiceConfig, val: &TeL2Pw
     if val.color != svc.color || ((val.flags & TE_L2_FLAG_VLAN_STRIP) != 0) != svc.vlan_strip {
         return false;
     }
-    let Some(last) = usize::from(val.n_segs).checked_sub(1).and_then(|i| val.segs.get(i)) else {
+    let Some(last) = usize::from(val.n_segs)
+        .checked_sub(1)
+        .and_then(|i| val.segs.get(i))
+    else {
         return false;
     };
     if svc.color >= 128 {
         return val.n_segs == 1
-            && cfg.flex_algos.iter().find(|f| f.algo == svc.color).is_some_and(|fa| {
-                flex_sid_64(&fa.ula_prefix, svc.egress, svc.remote_dx2_func)
-                    .is_ok_and(|(sid, _)| *last == sid.octets())
-            });
+            && cfg
+                .flex_algos
+                .iter()
+                .find(|f| f.algo == svc.color)
+                .is_some_and(|fa| {
+                    flex_sid_64(&fa.ula_prefix, svc.egress, svc.remote_dx2_func)
+                        .is_ok_and(|(sid, _)| *last == sid.octets())
+                });
     }
     // Block, egress, function: the last two used uSIDs of the last container are those two.
     let Ok(direct) = encode_usid_carriers(&cfg.usid_prefix, &[svc.egress], svc.remote_dx2_func)
@@ -550,8 +558,22 @@ impl L2ServiceRuntimeState {
     #[allow(clippy::type_complexity)]
     fn visible(
         &self,
-    ) -> (L2PwState, &'static str, u8, u16, u16, Option<(TeL2PwKeyV1, TeL2PwV1)>) {
-        (self.state, self.reason, self.n_segs, self.hdr_len, self.max_frame, self.committed)
+    ) -> (
+        L2PwState,
+        &'static str,
+        u8,
+        u16,
+        u16,
+        Option<(TeL2PwKeyV1, TeL2PwV1)>,
+    ) {
+        (
+            self.state,
+            self.reason,
+            self.n_segs,
+            self.hdr_len,
+            self.max_frame,
+            self.committed,
+        )
     }
 }
 
@@ -652,7 +674,10 @@ impl L2Runtime {
         let mut src6_by_color = BTreeMap::new();
         for (idx, svc) in cfg.l2_services.iter().enumerate() {
             // `L2_MAX_SERVICES` is far below `u16::MAX`.
-            by_parent.entry((svc.egress, svc.color)).or_default().push(idx as u16);
+            by_parent
+                .entry((svc.egress, svc.color))
+                .or_default()
+                .push(idx as u16);
             src6_by_color
                 .entry(svc.color)
                 .or_insert_with(|| l2_tunnel_src6(cfg, svc).ok().map(|a| a.octets()));
@@ -724,7 +749,10 @@ impl L2Runtime {
             return BTreeMap::new();
         }
         let res = ns.run(move || {
-            Ok(collect_tcx_attached(&ifindices, veer_ebpf::query_tcx_ingress_progs))
+            Ok(collect_tcx_attached(
+                &ifindices,
+                veer_ebpf::query_tcx_ingress_progs,
+            ))
         });
         self.record_tcx_query(res)
     }
@@ -956,17 +984,15 @@ impl L2Runtime {
                 Err("flex_route_unverified")
             } else {
                 let parent_pair = if svc.color < 128 {
-                    parent_policy
-                        .get(&(svc.egress, svc.color))
-                        .and_then(|p| {
-                            // Follower 2PC invariant: consume ONLY committed, verified parent paths.
-                            if !p.in_sync {
-                                return None;
-                            }
-                            let path = p.sm.active.as_ref()?;
-                            let inner_mtu = p.last_desired.as_ref().map(|d| d.inner_mtu)?;
-                            Some((path, inner_mtu))
-                        })
+                    parent_policy.get(&(svc.egress, svc.color)).and_then(|p| {
+                        // Follower 2PC invariant: consume ONLY committed, verified parent paths.
+                        if !p.in_sync {
+                            return None;
+                        }
+                        let path = p.sm.active.as_ref()?;
+                        let inner_mtu = p.last_desired.as_ref().map(|d| d.inner_mtu)?;
+                        Some((path, inner_mtu))
+                    })
                 } else {
                     None
                 };
@@ -974,9 +1000,8 @@ impl L2Runtime {
                 // committed parent path advertises CAP16_MULTI_CONTAINER (prevents dead unrelated
                 // neighbors from downing a live c=2 PW while the L3 parent keeps forwarding).
                 let path_mc_ok = ctx.mc_enabled_now
-                    || parent_pair.is_some_and(|(path, _)| {
-                        path.hops.iter().all(|&h| node_supports_mc(h))
-                    });
+                    || parent_pair
+                        .is_some_and(|(path, _)| path.hops.iter().all(|&h| node_supports_mc(h)));
                 let max_containers = if path_mc_ok { 2u8 } else { 1u8 };
                 match plan_l2_service_carrier(
                     cfg,
@@ -989,9 +1014,8 @@ impl L2Runtime {
                     Ok(planned) if planned.n_segs > max_containers => Err("mc_not_enabled"),
                     Ok(planned) => {
                         let src6 = self.src6_by_color.get(&svc.color).copied().flatten();
-                        compile_headend_value(svc, &planned, sr_oif, src6).map(|val| {
-                            (val, planned.n_segs, planned.hdr_len, planned.max_frame)
-                        })
+                        compile_headend_value(svc, &planned, sr_oif, src6)
+                            .map(|val| (val, planned.n_segs, planned.hdr_len, planned.max_frame))
                     }
                     Err(why) => Err(why),
                 }
@@ -999,12 +1023,18 @@ impl L2Runtime {
 
             // P1-1: Hitless restart hold preserves a valid pre-restart forwarding carrier while
             // v3 state and parent policies (or Flex routes) converge, within the hold window.
-            if target.is_err() && st.restart_hold_until_s > 0 && ctx.mono_s < st.restart_hold_until_s
+            if target.is_err()
+                && st.restart_hold_until_s > 0
+                && ctx.mono_s < st.restart_hold_until_s
             {
                 if let Some((ckey, cval)) = st.committed {
                     if ckey == key && (cval.flags & TE_L2_FLAG_DROP) == 0 {
                         st.state = L2PwState::Degraded;
-                        st.reason = if tcx_detached { "tcx_detached" } else { "restart_hold" };
+                        st.reason = if tcx_detached {
+                            "tcx_detached"
+                        } else {
+                            "restart_hold"
+                        };
                         st.n_segs = cval.n_segs;
                         st.hdr_len = cval.hdr_len;
                         st.max_frame = cval.max_frame;
@@ -1106,7 +1136,11 @@ impl L2Runtime {
         // every write, and never a key that now holds another entry (swapped ifindexes).
         if !queue.replaced.is_empty() {
             let mut live: BTreeSet<TeL2PwKeyV1> = queue.written.iter().copied().collect();
-            live.extend(self.services.iter().filter_map(|st| st.committed.map(|c| c.0)));
+            live.extend(
+                self.services
+                    .iter()
+                    .filter_map(|st| st.committed.map(|c| c.0)),
+            );
             live.extend(self.vlan_drop_committed.keys().map(|&ifindex| TeL2PwKeyV1 {
                 ifindex,
                 vlan: 0,
@@ -1323,7 +1357,9 @@ impl L2Runtime {
     /// Returns a cached compact `Arc<[L2ServiceCompactStatus]>` rebuilt ONLY when `status_gen`
     /// changed (zero per-tick allocations; total L2 control-plane heap stays < 512 KiB at 1,792 PWs, `P2-2`).
     pub(crate) fn compact_statuses(&mut self) -> Arc<[L2ServiceCompactStatus]> {
-        if self.cached_statuses_gen == self.status_gen && self.cached_statuses.len() == self.services.len() {
+        if self.cached_statuses_gen == self.status_gen
+            && self.cached_statuses.len() == self.services.len()
+        {
             return Arc::clone(&self.cached_statuses);
         }
         let rebuilt: Arc<[L2ServiceCompactStatus]> = self
@@ -1642,28 +1678,63 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx1, |_| true, |_| true, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
-        let v_a = map.entries[&TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 }];
+        rt.sync_services(
+            &ctx1,
+            |_| true,
+            |_| true,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        let v_a = map.entries[&TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        }];
         assert_eq!(v_a.abi_version, TE_L2_ABI_VERSION);
         assert_eq!(v_a.n_segs, 1);
         assert_eq!(v_a.hdr_len, 54);
         assert_eq!(v_a.max_frame, 1380);
         assert_eq!(v_a.oif_ifindex, 5);
-        assert_eq!(Ipv6Addr::from(v_a.src6), "fd7e:7e00:1::1".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(Ipv6Addr::from(v_a.segs[0]), "fd7e:7e00:2:7:f801::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            Ipv6Addr::from(v_a.src6),
+            "fd7e:7e00:1::1".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            Ipv6Addr::from(v_a.segs[0]),
+            "fd7e:7e00:2:7:f801::".parse::<Ipv6Addr>().unwrap()
+        );
         assert_eq!(v_a.flags, TE_L2_FLAG_COUNTERS);
 
-        let v_vlan = map.entries[&TeL2PwKeyV1 { ifindex: 10, vlan: 100, pad: 0 }];
+        let v_vlan = map.entries[&TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 100,
+            pad: 0,
+        }];
         assert_eq!(v_vlan.flags, TE_L2_FLAG_COUNTERS | TE_L2_FLAG_VLAN_STRIP);
-        assert_eq!(Ipv6Addr::from(v_vlan.segs[0]), "fd7e:7e00:2:7:f802::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            Ipv6Addr::from(v_vlan.segs[0]),
+            "fd7e:7e00:2:7:f802::".parse::<Ipv6Addr>().unwrap()
+        );
 
-        let v_flex = map.entries[&TeL2PwKeyV1 { ifindex: 11, vlan: 0, pad: 0 }];
+        let v_flex = map.entries[&TeL2PwKeyV1 {
+            ifindex: 11,
+            vlan: 0,
+            pad: 0,
+        }];
         assert_eq!(v_flex.flags, TE_L2_FLAG_COUNTERS | TE_L2_FLAG_FLEX_CARRIER);
         assert_eq!(v_flex.n_segs, 1);
         assert_eq!(v_flex.hdr_len, 54);
         assert_eq!(v_flex.max_frame, 1360);
-        assert_eq!(Ipv6Addr::from(v_flex.src6), "fd7e:7e80:1::1".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(Ipv6Addr::from(v_flex.segs[0]), "fd7e:7e80:7:f803::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            Ipv6Addr::from(v_flex.src6),
+            "fd7e:7e80:1::1".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            Ipv6Addr::from(v_flex.segs[0]),
+            "fd7e:7e80:7:f803::".parse::<Ipv6Addr>().unwrap()
+        );
 
         // 2. Two-container 6-hop path [1, 2, 3, 4, 5, 6, 7] (c=2, hdr_len=78, max_frame=1420-64=1356)
         // Gate W4 P2-7: Even with mc_enabled_now=false (unrelated neighbor expired), path-level MC
@@ -1681,13 +1752,31 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx2, |_| true, |_| true, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
-        let v_c2 = map.entries[&TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 }];
+        rt.sync_services(
+            &ctx2,
+            |_| true,
+            |_| true,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        let v_c2 = map.entries[&TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        }];
         assert_eq!(v_c2.n_segs, 2);
         assert_eq!(v_c2.hdr_len, 78);
         assert_eq!(v_c2.max_frame, 1356);
-        assert_eq!(Ipv6Addr::from(v_c2.segs[0]), "fd7e:7e00:2:3:4:5:6::".parse::<Ipv6Addr>().unwrap());
-        assert_eq!(Ipv6Addr::from(v_c2.segs[1]), "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            Ipv6Addr::from(v_c2.segs[0]),
+            "fd7e:7e00:2:3:4:5:6::".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(
+            Ipv6Addr::from(v_c2.segs[1]),
+            "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap()
+        );
     }
 
     /// Full (unfiltered) sync of `mk_l2_cfg` with a committed parent; returns `eline-a` state/reason.
@@ -1715,7 +1804,15 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit,
         };
-        rt.sync_services(&ctx, |_| egress_ok, |_| false, |_, _| false, std_resolve, |_| tcx, Some(map));
+        rt.sync_services(
+            &ctx,
+            |_| egress_ok,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| tcx,
+            Some(map),
+        );
         let s = rt.compact_statuses();
         (s[0].state.to_string(), s[0].reason.to_string())
     }
@@ -1730,8 +1827,15 @@ remote_dx2_func = 0xF803
         let mut map = MockL2Map::default();
         let detached = st("degraded", "tcx_detached");
         let up = st("up", "active");
-        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), up, "never queried");
-        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(false)), detached);
+        assert_eq!(
+            tcx_sync(&mut rt, &mut map, true, true, None),
+            up,
+            "never queried"
+        );
+        assert_eq!(
+            tcx_sync(&mut rt, &mut map, true, true, Some(false)),
+            detached
+        );
         assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), detached);
         assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(true)), up);
         assert_eq!(tcx_sync(&mut rt, &mut map, true, true, None), up);
@@ -1742,8 +1846,14 @@ remote_dx2_func = 0xF803
         let mut rt = L2Runtime::new(&mk_l2_cfg(), ExecutionMode::Apply, true);
         let mut map = MockL2Map::default();
         let detached = st("degraded", "tcx_detached");
-        assert_eq!(tcx_sync(&mut rt, &mut map, true, true, Some(false)), detached);
-        assert_eq!(tcx_sync(&mut rt, &mut map, false, false, None), st("down", "egress_no_end_dx2"));
+        assert_eq!(
+            tcx_sync(&mut rt, &mut map, true, true, Some(false)),
+            detached
+        );
+        assert_eq!(
+            tcx_sync(&mut rt, &mut map, false, false, None),
+            st("down", "egress_no_end_dx2")
+        );
         assert_eq!(tcx_sync(&mut rt, &mut map, true, false, None), detached);
     }
 
@@ -1771,7 +1881,10 @@ remote_dx2_func = 0xF803
         let mut rt = L2Runtime::new(&mk_l2_cfg(), ExecutionMode::Apply, true);
         assert!(rt.record_tcx_query(Err("setns".to_string())).is_empty());
         assert!(rt.tcx_query_failing);
-        assert_eq!(rt.record_tcx_query(Ok(BTreeMap::from([(10, false)]))).len(), 1);
+        assert_eq!(
+            rt.record_tcx_query(Ok(BTreeMap::from([(10, false)]))).len(),
+            1
+        );
         assert!(!rt.tcx_query_failing);
     }
 
@@ -1800,8 +1913,20 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx0, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
-        let k0 = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        rt.sync_services(
+            &ctx0,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        let k0 = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        };
         assert_ne!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
         assert_eq!(rt.metrics().state_up, 0);
         assert_eq!(rt.metrics().state_down, 3);
@@ -1820,9 +1945,20 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx1, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx1,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
-        assert_eq!(Ipv6Addr::from(map.entries[&k0].segs[0]), "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(
+            Ipv6Addr::from(map.entries[&k0].segs[0]),
+            "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap()
+        );
         assert_eq!(rt.metrics().state_up, 2);
         assert_eq!(rt.metrics().state_down, 1);
 
@@ -1839,7 +1975,15 @@ remote_dx2_func = 0xF803
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx2, |_| false, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx2,
+            |_| false,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_ne!(map.entries[&k0].flags & TE_L2_FLAG_DROP, 0);
         let snaps = rt.compact_statuses();
         assert_eq!(snaps[0].state, "down");
@@ -1869,8 +2013,20 @@ remote_dx2_func = 0xF803
             filter_parents: Some(&[(NodeId::new(7).unwrap(), 10)]),
             force_audit: false,
         };
-        rt.sync_services(&ctx1, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
-        let k0 = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        rt.sync_services(
+            &ctx1,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        let k0 = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        };
         let prev_val = map.entries[&k0];
         assert_eq!(rt.metrics().installs_ok, 2);
 
@@ -1889,8 +2045,19 @@ remote_dx2_func = 0xF803
             force_audit: false,
         };
         map.fail_next_update = true;
-        rt.sync_services(&ctx2, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
-        assert_eq!(map.entries[&k0], prev_val, "previous valid carrier must be restored");
+        rt.sync_services(
+            &ctx2,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        assert_eq!(
+            map.entries[&k0], prev_val,
+            "previous valid carrier must be restored"
+        );
         let m = rt.metrics();
         assert_eq!(m.installs_verify_fail, 1);
         assert_eq!(m.installs_reverted, 1);
@@ -1899,7 +2066,15 @@ remote_dx2_func = 0xF803
 
         // Gate W4 P2-5: When desired IS DROP and first update fails, fallback MUST install DROP (never fail open!).
         map.fail_next_update = true;
-        rt.sync_services(&ctx2, |_| false, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx2,
+            |_| false,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_ne!(
             map.entries[&k0].flags & TE_L2_FLAG_DROP,
             0,
@@ -1908,7 +2083,15 @@ remote_dx2_func = 0xF803
 
         // Readback mismatch -> fails verify & marks degraded.
         map.corrupt_next_lookup = true;
-        rt.sync_services(&ctx2, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx2,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert!(rt.metrics().installs_verify_fail >= 3);
         assert_eq!(rt.compact_statuses()[0].state, "degraded");
     }
@@ -1987,8 +2170,16 @@ remote_dx2_func = 0xF802
 "#;
         let cfg = AgentConfig::from_toml_str(raw).unwrap();
         let mut map = MockL2Map::default();
-        let k_v100 = TeL2PwKeyV1 { ifindex: 10, vlan: 100, pad: 0 };
-        let k_stale = TeL2PwKeyV1 { ifindex: 99, vlan: 42, pad: 0 };
+        let k_v100 = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 100,
+            pad: 0,
+        };
+        let k_stale = TeL2PwKeyV1 {
+            ifindex: 99,
+            vlan: 42,
+            pad: 0,
+        };
         let existing_fwd = TeL2PwV1 {
             abi_version: TE_L2_ABI_VERSION,
             flags: TE_L2_FLAG_COUNTERS,
@@ -1998,7 +2189,11 @@ remote_dx2_func = 0xF802
             max_frame: 1380,
             oif_ifindex: 5,
             src6: "fd7e:7e00:1::1".parse::<Ipv6Addr>().unwrap().octets(),
-            segs: ["fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap().octets(), [0; 16], [0; 16]],
+            segs: [
+                "fd7e:7e00:7:f801::".parse::<Ipv6Addr>().unwrap().octets(),
+                [0; 16],
+                [0; 16],
+            ],
         };
         map.entries.insert(k_v100, existing_fwd);
         map.entries.insert(k_stale, existing_fwd);
@@ -2006,7 +2201,10 @@ remote_dx2_func = 0xF802
         // P1-1 + P1-2: Startup seed preserves k_v100 under restart_hold and deletes k_stale.
         let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
         assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 1);
-        assert!(!map.entries.contains_key(&k_stale), "stale key must be pruned at startup");
+        assert!(
+            !map.entries.contains_key(&k_stale),
+            "stale key must be pruned at startup"
+        );
 
         let uncommitted = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
         let flex_up = mk_flex_snap(true);
@@ -2028,16 +2226,39 @@ remote_dx2_func = 0xF802
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx_hold, |_| false, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
-        assert_eq!(map.entries[&k_v100], existing_fwd, "restart_hold must preserve live forwarding entry");
+        rt.sync_services(
+            &ctx_hold,
+            |_| false,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        assert_eq!(
+            map.entries[&k_v100], existing_fwd,
+            "restart_hold must preserve live forwarding entry"
+        );
         assert_eq!(rt.compact_statuses()[0].reason, "restart_hold");
         // P2-16: VLAN-only AC ac0 (ifindex 10) must have fail-closed DROP sentinel at (10, 0).
-        let k_ac0_untagged = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        let k_ac0_untagged = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        };
         assert_ne!(map.entries[&k_ac0_untagged].flags & TE_L2_FLAG_DROP, 0);
 
         // P2-9: Even with egress CAP16_END_DX2=true, Flex PW must stay down when flex_ok_algos
         // lacks 128 or flex_has_route is false!
-        rt.sync_services(&ctx_hold, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx_hold,
+            |_| true,
+            |_| false,
+            |_, _| false,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(rt.compact_statuses()[1].reason, "flex_route_unverified");
 
         // Parent converges + Flex verifies -> both UP; P2-1 steady force_audit does ZERO updates!
@@ -2054,34 +2275,97 @@ remote_dx2_func = 0xF802
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx_up, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx_up,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(rt.metrics().state_up, 2);
         let calls_before_audit = map.update_calls;
         let ok_before_audit = rt.metrics().installs_ok;
-        let ctx_audit = L2SyncCtx { force_audit: true, mono_s: 116, ..ctx_up };
-        rt.sync_services(&ctx_audit, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
-        assert_eq!(map.update_calls, calls_before_audit, "verify-first audit must do 0 BPF writes when clean");
-        assert_eq!(rt.metrics().installs_ok, ok_before_audit, "steady audit must not inflate installs_ok");
+        let ctx_audit = L2SyncCtx {
+            force_audit: true,
+            mono_s: 116,
+            ..ctx_up
+        };
+        rt.sync_services(
+            &ctx_audit,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        assert_eq!(
+            map.update_calls, calls_before_audit,
+            "verify-first audit must do 0 BPF writes when clean"
+        );
+        assert_eq!(
+            rt.metrics().installs_ok,
+            ok_before_audit,
+            "steady audit must not inflate installs_ok"
+        );
 
         // P2-3: Detached TCX on ac0 during audit marks service degraded/tcx_detached.
-        rt.sync_services(&ctx_audit, |_| true, |_| false, |_, _| true, std_resolve, |ifidx| Some(ifidx != 10), Some(&mut map));
+        rt.sync_services(
+            &ctx_audit,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |ifidx| Some(ifidx != 10),
+            Some(&mut map),
+        );
         assert_eq!(rt.compact_statuses()[0].state, "degraded");
         assert_eq!(rt.compact_statuses()[0].reason, "tcx_detached");
         assert_eq!(rt.compact_statuses()[1].state, "up");
 
         // P2-6: Brief AC disappearance + return with same ifindex restores Up and max_frame immediately.
-        let ctx_miss = L2SyncCtx { force_audit: false, mono_s: 117, ..ctx_up };
-        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, |n| if n == "ac0" { None } else { std_resolve(n) }, |_| Some(true), Some(&mut map));
+        let ctx_miss = L2SyncCtx {
+            force_audit: false,
+            mono_s: 117,
+            ..ctx_up
+        };
+        rt.sync_services(
+            &ctx_miss,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            |n| if n == "ac0" { None } else { std_resolve(n) },
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(rt.compact_statuses()[0].state, "down");
         assert_eq!(rt.compact_statuses()[0].max_frame, 0);
-        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx_miss,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(rt.compact_statuses()[0].state, "up");
         assert_eq!(rt.compact_statuses()[0].max_frame, 1380);
 
         // P1-3: Reloading the map clears committed and repopulates the empty map on the very next sync!
         map.entries.clear();
         rt.on_map_reloaded();
-        rt.sync_services(&ctx_miss, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx_miss,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert!(map.entries.contains_key(&k_v100));
         assert!(map.entries.contains_key(&k_ac0_untagged));
 
@@ -2100,11 +2384,34 @@ remote_dx2_func = 0xF802
             force_audit: false,
         };
         let before_frozen = map.entries[&k_v100];
-        rt.sync_services(&ctx_frozen, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
-        assert_eq!(map.entries[&k_v100], before_frozen, "nf_frozen must block forwarding change");
+        rt.sync_services(
+            &ctx_frozen,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        assert_eq!(
+            map.entries[&k_v100], before_frozen,
+            "nf_frozen must block forwarding change"
+        );
         assert_eq!(rt.compact_statuses()[0].reason, "nf_frozen");
-        rt.sync_services(&ctx_frozen, |_| false, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
-        assert_ne!(map.entries[&k_v100].flags & TE_L2_FLAG_DROP, 0, "nf_frozen must still allow fail-closed DROP");
+        rt.sync_services(
+            &ctx_frozen,
+            |_| false,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
+        assert_ne!(
+            map.entries[&k_v100].flags & TE_L2_FLAG_DROP,
+            0,
+            "nf_frozen must still allow fail-closed DROP"
+        );
     }
 
     #[test]
@@ -2121,7 +2428,11 @@ remote_dx2_func = 0xF802
                     vlan: svc.vlan,
                     pad: 0,
                 };
-                let block = if svc.color >= 128 { "fd7e:7e80" } else { "fd7e:7e00" };
+                let block = if svc.color >= 128 {
+                    "fd7e:7e80"
+                } else {
+                    "fd7e:7e00"
+                };
                 let sid = format!("{block}:7:{:x}::", svc.remote_dx2_func);
                 let val = TeL2PwV1 {
                     abi_version: TE_L2_ABI_VERSION,
@@ -2158,22 +2469,42 @@ remote_dx2_func = 0xF802
                 filter_parents: None,
                 force_audit: false,
             };
-            rt.sync_services(&ctx, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(map));
+            rt.sync_services(
+                &ctx,
+                |_| true,
+                |_| false,
+                |_, _| false,
+                std_resolve,
+                |_| Some(true),
+                Some(map),
+            );
             let s = rt.compact_statuses();
             [flex, plain].map(|i| (s[i].state.to_string(), s[i].reason.to_string()))
         };
         let (_, flex_key, flex_val) = seeded[0];
         let (_, plain_key, plain_val) = seeded[1];
 
-        assert_eq!(sync_at(114, &mut map), [st("degraded", "restart_hold"), st("degraded", "restart_hold")]);
+        assert_eq!(
+            sync_at(114, &mut map),
+            [
+                st("degraded", "restart_hold"),
+                st("degraded", "restart_hold")
+            ]
+        );
         // A color below 128 keeps the 15 s hold.
         let held = sync_at(115, &mut map);
         assert_eq!(held[0], st("degraded", "restart_hold"));
         assert_eq!(held[1].0, "down");
         assert_ne!(map.entries[&plain_key], plain_val);
         assert_eq!(sync_at(134, &mut map)[0], st("degraded", "restart_hold"));
-        assert_eq!(map.entries[&flex_key], flex_val, "Flex carrier held for one EdgeAttr refresh");
-        assert_eq!(sync_at(135, &mut map)[0], st("down", "flex_route_unverified"));
+        assert_eq!(
+            map.entries[&flex_key], flex_val,
+            "Flex carrier held for one EdgeAttr refresh"
+        );
+        assert_eq!(
+            sync_at(135, &mut map)[0],
+            st("down", "flex_route_unverified")
+        );
         assert_ne!(map.entries[&flex_key].flags & TE_L2_FLAG_DROP, 0);
     }
 
@@ -2214,49 +2545,73 @@ remote_dx2_func = 0xF802
         let flex_snaps = mk_flex_snap(true);
         let flex_mtus = BTreeMap::from([(128u8, 1400u16)]);
         let ok_algos = ok_flex_128();
-        let sync = |rt: &mut L2Runtime, map: &mut MockL2Map, mono_s: u64, route: bool, tcx: bool| {
-            let ctx = L2SyncCtx {
-                cfg: &cfg,
-                policies: &uncommitted,
-                flex_snaps: &flex_snaps,
-                flex_min_mtu_by_algo: &flex_mtus,
-                flex_ok_algos: &ok_algos,
-                mc_enabled_now: false,
-                nf_frozen: false,
-                mono_s,
-                filter_parents: None,
-                force_audit: true,
+        let sync =
+            |rt: &mut L2Runtime, map: &mut MockL2Map, mono_s: u64, route: bool, tcx: bool| {
+                let ctx = L2SyncCtx {
+                    cfg: &cfg,
+                    policies: &uncommitted,
+                    flex_snaps: &flex_snaps,
+                    flex_min_mtu_by_algo: &flex_mtus,
+                    flex_ok_algos: &ok_algos,
+                    mc_enabled_now: false,
+                    nf_frozen: false,
+                    mono_s,
+                    filter_parents: None,
+                    force_audit: true,
+                };
+                rt.sync_services(
+                    &ctx,
+                    |_| true,
+                    |_| false,
+                    |_, _| route,
+                    std_resolve,
+                    |_| Some(tcx),
+                    Some(map),
+                );
+                let s = &rt.compact_statuses()[flex];
+                (s.state.to_string(), s.reason.to_string())
             };
-            rt.sync_services(&ctx, |_| true, |_| false, |_, _| route, std_resolve, |_| Some(tcx), Some(map));
-            let s = &rt.compact_statuses()[flex];
-            (s.state.to_string(), s.reason.to_string())
-        };
 
         // Held: the old carrier keeps forwarding, under either reason, and nothing is logged.
         for t in 101..120 {
-            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("degraded", "restart_hold"));
+            assert_eq!(
+                sync(&mut rt, &mut map, t, false, true),
+                st("degraded", "restart_hold")
+            );
         }
         for t in 120..135 {
-            assert_eq!(sync(&mut rt, &mut map, t, false, false), st("degraded", "tcx_detached"));
+            assert_eq!(
+                sync(&mut rt, &mut map, t, false, false),
+                st("degraded", "tcx_detached")
+            );
         }
         assert_eq!(rt.flex_warnings, 0, "a held pseudowire is not yet affected");
 
         // Hold over, and the DROP write keeps failing, which also rewrites `reason`.
         map.fail_updates.insert(key, usize::MAX);
         for t in 135..140 {
-            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("degraded", "verify_fail"));
+            assert_eq!(
+                sync(&mut rt, &mut map, t, false, true),
+                st("degraded", "verify_fail")
+            );
         }
         assert_eq!(rt.flex_warnings, 1);
         map.fail_updates.clear();
         for t in 140..145 {
-            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("down", "flex_route_unverified"));
+            assert_eq!(
+                sync(&mut rt, &mut map, t, false, true),
+                st("down", "flex_route_unverified")
+            );
         }
         assert_eq!(rt.flex_warnings, 1);
 
         // Verified again, then lost again: a new transition.
         assert_eq!(sync(&mut rt, &mut map, 145, true, true), st("up", "active"));
         for t in 146..149 {
-            assert_eq!(sync(&mut rt, &mut map, t, false, true), st("down", "flex_route_unverified"));
+            assert_eq!(
+                sync(&mut rt, &mut map, t, false, true),
+                st("down", "flex_route_unverified")
+            );
         }
         assert_eq!(rt.flex_warnings, 2);
     }
@@ -2276,8 +2631,16 @@ remote_dx2_func = 0xF802
             src6: [1; 16],
             segs: [sid(seg), [0; 16], [0; 16]],
         };
-        let flex = TeL2PwKeyV1 { ifindex: 11, vlan: 0, pad: 0 };
-        let port = TeL2PwKeyV1 { ifindex: 10, vlan: 0, pad: 0 };
+        let flex = TeL2PwKeyV1 {
+            ifindex: 11,
+            vlan: 0,
+            pad: 0,
+        };
+        let port = TeL2PwKeyV1 {
+            ifindex: 10,
+            vlan: 0,
+            pad: 0,
+        };
         // Pinned before the config moved: `eline-flex` (egress 7, F803) and `eline-a`
         // (color 10, egress 7, F801).
         for (key, stale) in [
@@ -2291,7 +2654,11 @@ remote_dx2_func = 0xF802
             let mut map = MockL2Map::default();
             map.entries.insert(key, stale);
             let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
-            assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 0, "{stale:?}");
+            assert_eq!(
+                rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100),
+                0,
+                "{stale:?}"
+            );
             let policies = vec![mk_policy_rt(&cfg, &[1, 7], 1420, false)];
             let ctx = L2SyncCtx {
                 cfg: &cfg,
@@ -2305,7 +2672,15 @@ remote_dx2_func = 0xF802
                 filter_parents: None,
                 force_audit: false,
             };
-            rt.sync_services(&ctx, |_| true, |_| false, |_, _| false, std_resolve, |_| Some(true), Some(&mut map));
+            rt.sync_services(
+                &ctx,
+                |_| true,
+                |_| false,
+                |_, _| false,
+                std_resolve,
+                |_| Some(true),
+                Some(&mut map),
+            );
             assert_ne!(map.entries[&key].flags & TE_L2_FLAG_DROP, 0, "{stale:?}");
         }
         // The same egress and function behind a longer uSID path, or in a second container, is held.
@@ -2313,14 +2688,22 @@ remote_dx2_func = 0xF802
             val(10, "fd7e:7e00:2:3:7:f801::"),
             TeL2PwV1 {
                 n_segs: 2,
-                segs: [sid("fd7e:7e00:2:3:4:5:6:0"), sid("fd7e:7e00:7:f801::"), [0; 16]],
+                segs: [
+                    sid("fd7e:7e00:2:3:4:5:6:0"),
+                    sid("fd7e:7e00:7:f801::"),
+                    [0; 16],
+                ],
                 ..val(10, "::")
             },
         ] {
             let mut map = MockL2Map::default();
             map.entries.insert(port, held);
             let mut rt = L2Runtime::new(&cfg, ExecutionMode::Apply, true);
-            assert_eq!(rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100), 1, "{held:?}");
+            assert_eq!(
+                rt.seed_from_pinned_map(&cfg, std_resolve, &mut map, 100),
+                1,
+                "{held:?}"
+            );
         }
     }
 
@@ -2343,7 +2726,10 @@ remote_dx2_func = 0xF802
             failed_routes: 0,
             missing_acs: missing,
         };
-        assert!(rt.record_dx2_sync_outcome(&ok), "present ACs verified -> CAP16_END_DX2 ready");
+        assert!(
+            rt.record_dx2_sync_outcome(&ok),
+            "present ACs verified -> CAP16_END_DX2 ready"
+        );
 
         let glitch = Dx2SyncOutcome {
             verified_routes: 1,
@@ -2481,7 +2867,15 @@ remote_dx2_func = 0xF802
             filter_parents: None,
             force_audit: false,
         };
-        rt.sync_services(&ctx, |_| true, |_| false, |_, _| true, std_resolve, |_| Some(true), Some(&mut map));
+        rt.sync_services(
+            &ctx,
+            |_| true,
+            |_| false,
+            |_, _| true,
+            std_resolve,
+            |_| Some(true),
+            Some(&mut map),
+        );
         assert_eq!(map.entries.len(), 3);
         let removed = rollback_l2_map_entries(&mut map).unwrap();
         assert_eq!(removed, 3);
@@ -2524,11 +2918,23 @@ remote_dx2_func = 0xF802
             filter_parents: parents,
             force_audit: false,
         };
-        rt.sync_services(&ctx, |_| egress_ok, |_| false, |_, _| true, resolve, |_| None, Some(map));
+        rt.sync_services(
+            &ctx,
+            |_| egress_ok,
+            |_| false,
+            |_, _| true,
+            resolve,
+            |_| None,
+            Some(map),
+        );
     }
 
     fn pw_key(ifindex: u32, vlan: u16) -> TeL2PwKeyV1 {
-        TeL2PwKeyV1 { ifindex, vlan, pad: 0 }
+        TeL2PwKeyV1 {
+            ifindex,
+            vlan,
+            pad: 0,
+        }
     }
 
     /// `mk_l2_cfg` with `n` VLAN services `1..=n` on ac0.
@@ -2554,9 +2960,16 @@ remote_dx2_func = 0xF802
         // 256 + 256 + 88 service writes; the single VLAN-only sentinel is written directly.
         assert_eq!((map.batch_calls, map.update_calls), (3, 1));
         assert_eq!(map.entries.len(), 601);
-        assert_eq!((rt.metrics().installs_ok, rt.metrics().state_up), (600, 600));
+        assert_eq!(
+            (rt.metrics().installs_ok, rt.metrics().state_up),
+            (600, 600)
+        );
         batch_sync(&mut rt, &mut map, &cfg, None, true, std_resolve);
-        assert_eq!((map.batch_calls, map.update_calls), (3, 1), "clean sync writes nothing");
+        assert_eq!(
+            (map.batch_calls, map.update_calls),
+            (3, 1),
+            "clean sync writes nothing"
+        );
     }
 
     #[test]
@@ -2569,7 +2982,10 @@ remote_dx2_func = 0xF802
         batch_sync(&mut rt, &mut map, &cfg, None, true, std_resolve);
         assert!(!map.entries.contains_key(&pw_key(10, 3)));
         let m = rt.metrics();
-        assert_eq!((m.installs_ok, m.installs_verify_fail, m.installs_reverted), (3, 1, 0));
+        assert_eq!(
+            (m.installs_ok, m.installs_verify_fail, m.installs_reverted),
+            (3, 1, 0)
+        );
         assert_eq!(rt.compact_statuses()[2].reason, "verify_fail");
         assert_eq!(rt.compact_statuses()[3].state, "up");
     }
@@ -2583,7 +2999,11 @@ remote_dx2_func = 0xF802
         map.fail_updates.insert(pw_key(10, 2), 1);
         batch_sync(&mut rt, &mut map, &cfg, None, false, std_resolve);
         for vlan in 1..=3 {
-            assert_ne!(map.entries[&pw_key(10, vlan)].flags & TE_L2_FLAG_DROP, 0, "vlan {vlan}");
+            assert_ne!(
+                map.entries[&pw_key(10, vlan)].flags & TE_L2_FLAG_DROP,
+                0,
+                "vlan {vlan}"
+            );
         }
         assert_eq!(rt.compact_statuses()[1].reason, "verify_fail_reverted");
     }
@@ -2596,9 +3016,19 @@ remote_dx2_func = 0xF802
         let c10 = (NodeId::new(7).unwrap(), 10);
         let c128 = (NodeId::new(7).unwrap(), 128);
         batch_sync(&mut rt, &mut map, &cfg, Some(&[c128]), true, std_resolve);
-        assert_eq!(map.entries.keys().copied().collect::<Vec<_>>(), [pw_key(11, 0)]);
+        assert_eq!(
+            map.entries.keys().copied().collect::<Vec<_>>(),
+            [pw_key(11, 0)]
+        );
         map.entries.clear();
-        batch_sync(&mut rt, &mut map, &cfg, Some(&[c10, c10]), true, std_resolve);
+        batch_sync(
+            &mut rt,
+            &mut map,
+            &cfg,
+            Some(&[c10, c10]),
+            true,
+            std_resolve,
+        );
         // No VLAN sentinel or prune on a filtered sync, and a repeated parent is one visit.
         assert_eq!(map.entries.len(), 2);
         assert_eq!((map.batch_calls, rt.metrics().installs_ok), (1, 3));
@@ -2622,7 +3052,10 @@ remote_dx2_func = 0xF802
         let mut map = MockL2Map::default();
         batch_sync(&mut rt, &mut map, &cfg, None, true, std_resolve);
         batch_sync(&mut rt, &mut map, &cfg, None, true, swapped);
-        assert_eq!(map.entries.keys().copied().collect::<Vec<_>>(), [pw_key(10, 0), pw_key(11, 0)]);
+        assert_eq!(
+            map.entries.keys().copied().collect::<Vec<_>>(),
+            [pw_key(10, 0), pw_key(11, 0)]
+        );
     }
 
     #[test]
@@ -2634,7 +3067,10 @@ remote_dx2_func = 0xF802
         batch_sync(&mut rt, &mut map, &cfg, Some(&[c10]), true, std_resolve);
         let moved = |n: &str| if n == "ac0" { Some(12) } else { std_resolve(n) };
         batch_sync(&mut rt, &mut map, &cfg, Some(&[c10]), true, moved);
-        assert_eq!(map.entries.keys().copied().collect::<Vec<_>>(), [pw_key(12, 1), pw_key(12, 2)]);
+        assert_eq!(
+            map.entries.keys().copied().collect::<Vec<_>>(),
+            [pw_key(12, 1), pw_key(12, 2)]
+        );
     }
 
     #[test]
@@ -2648,7 +3084,10 @@ remote_dx2_func = 0xF802
         batch_sync(&mut rt, &mut map, &cfg, None, true, std_resolve);
         // One batch for the services, one for the sentinels.
         assert_eq!(map.batch_calls, 2);
-        assert_eq!(rt.vlan_drop_committed.keys().copied().collect::<Vec<_>>(), [10]);
+        assert_eq!(
+            rt.vlan_drop_committed.keys().copied().collect::<Vec<_>>(),
+            [10]
+        );
         batch_sync(&mut rt, &mut map, &cfg, None, true, std_resolve);
         assert_eq!(rt.vlan_drop_committed.len(), 2);
     }

@@ -94,7 +94,10 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
         if delta >= 10.0 {
             latency_spikes.push(format!("{label} (+{delta:.1}ms)"));
         } else if delta.abs() >= 1.0 && delta.abs() < 3.5 && e.jitter_ms >= 0.5 && !e.link_down {
-            jitter_edges.push(format!("{label} (delta={delta:.1}ms, jit={:.1}ms)", e.jitter_ms));
+            jitter_edges.push(format!(
+                "{label} (delta={delta:.1}ms, jit={:.1}ms)",
+                e.jitter_ms
+            ));
         }
         if e.loss_long >= 0.015 {
             loss_spikes.push(format!("{label} ({:.2}%)", e.loss_long * 100.0));
@@ -136,7 +139,12 @@ pub fn correlate_case(c: &RcaCase) -> AnomalySummary {
     let event_reasons: Vec<String> = c
         .events
         .iter()
-        .map(|ev| format!("{}:{} {:?}->{:?}", ev.policy, ev.reason, ev.old_hops, ev.new_hops))
+        .map(|ev| {
+            format!(
+                "{}:{} {:?}->{:?}",
+                ev.policy, ev.reason, ev.old_hops, ev.new_hops
+            )
+        })
         .collect();
 
     AnomalySummary {
@@ -164,8 +172,24 @@ mod tests {
             case_id: "secret_label_leak_check".to_string(),
             description: "single bidir link down".to_string(),
             edges: vec![
-                EdgeSample { src: 1, dst: 2, delay_ms: 0.0, baseline_delay_ms: 10.0, jitter_ms: 0.0, loss_long: 1.0, link_down: true },
-                EdgeSample { src: 2, dst: 1, delay_ms: 0.0, baseline_delay_ms: 10.0, jitter_ms: 0.0, loss_long: 1.0, link_down: true },
+                EdgeSample {
+                    src: 1,
+                    dst: 2,
+                    delay_ms: 0.0,
+                    baseline_delay_ms: 10.0,
+                    jitter_ms: 0.0,
+                    loss_long: 1.0,
+                    link_down: true,
+                },
+                EdgeSample {
+                    src: 2,
+                    dst: 1,
+                    delay_ms: 0.0,
+                    baseline_delay_ms: 10.0,
+                    jitter_ms: 0.0,
+                    loss_long: 1.0,
+                    link_down: true,
+                },
             ],
             events: vec![],
             nodes: vec![],

@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::UdpSocket;
 use veer_common::{AdjConfig, NodeId, TransportId};
 use veer_probe::netlink_stats::NetnsLinkStats;
-use tokio::net::UdpSocket;
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -37,7 +37,13 @@ pub(crate) fn check_nf_hooks_guardrail(allow_nonzero: bool) -> Result<(), String
 fn bind_to_device(fd: std::os::unix::io::RawFd, ifname: &str) -> std::io::Result<()> {
     let ifb = ifname.as_bytes();
     let rc = unsafe {
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, ifb.as_ptr() as *const _, ifb.len() as _)
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            ifb.as_ptr() as *const _,
+            ifb.len() as _,
+        )
     };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
@@ -57,13 +63,24 @@ pub(crate) fn rebind_recreated_iface(sock: &UdpSocket, ifname: &str) -> bool {
     let mut bound: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     let rc = unsafe {
-        libc::getsockopt(fd, libc::SOL_SOCKET, SO_BINDTOIFINDEX, &mut bound as *mut _ as *mut _, &mut len)
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_BINDTOIFINDEX,
+            &mut bound as *mut _ as *mut _,
+            &mut len,
+        )
     };
     if rc != 0 || bound == 0 {
         return false;
     }
     let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (dst, src) in req.ifr_name.iter_mut().take(libc::IFNAMSIZ - 1).zip(ifname.bytes()) {
+    for (dst, src) in req
+        .ifr_name
+        .iter_mut()
+        .take(libc::IFNAMSIZ - 1)
+        .zip(ifname.bytes())
+    {
         *dst = src as libc::c_char;
     }
     // Resolved through the socket, hence in its own netns; fails while the interface does not exist.
@@ -119,7 +136,10 @@ pub(crate) fn check_iface_up(sock: &UdpSocket, ifname: &str) -> Option<bool> {
         eprintln!("WARN check_iface_up({ifname}) ioctl failed: {e}");
         return None;
     }
-    Some((req.ifr_flags as i32 & libc::IFF_UP) != 0 && (req.ifr_flags as i32 & libc::IFF_RUNNING) != 0)
+    Some(
+        (req.ifr_flags as i32 & libc::IFF_UP) != 0
+            && (req.ifr_flags as i32 & libc::IFF_RUNNING) != 0,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -137,36 +157,50 @@ pub(crate) fn open_agent_netns_sockets(
     probe_dscp: u8,
 ) -> Result<(TransportSocketMap, NetnsLinkStats), String> {
     let adjs_owned = adjs.to_vec();
-    ns.run(move || -> Result<(TransportSocketMap, NetnsLinkStats), String> {
-        use std::os::unix::io::AsRawFd;
-        let nl = NetnsLinkStats::open_in_current_netns()?;
-        let mut socks = BTreeMap::new();
-        for adj in &adjs_owned {
-            for tx in adj.resolved_transports() {
-                let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-                    .map_err(|e| format!("socket({}) failed: {e}", tx.iface))?;
-                s.set_reuse_address(true).map_err(|e| e.to_string())?;
-                s.set_nonblocking(true).map_err(|e| e.to_string())?;
-                bind_to_device(s.as_raw_fd(), &tx.iface)
-                    .map_err(|e| format!("SO_BINDTODEVICE({}) failed: {e}", tx.iface))?;
-                let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
-                let _ = unsafe {
-                    libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, &pmtu_do as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
-                };
-                let ttl_val: libc::c_int = 255;
-                let _ = unsafe {
-                    libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &ttl_val as *const _ as *const _, std::mem::size_of::<libc::c_int>() as _)
-                };
-                veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
-                // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
-                let _ = enable_so_timestampns(s.as_raw_fd());
-                s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into())
-                    .map_err(|e| format!("bind({}) failed: {e}", tx.iface))?;
-                socks.insert((adj.peer_id, tx.id), s.into());
+    ns.run(
+        move || -> Result<(TransportSocketMap, NetnsLinkStats), String> {
+            use std::os::unix::io::AsRawFd;
+            let nl = NetnsLinkStats::open_in_current_netns()?;
+            let mut socks = BTreeMap::new();
+            for adj in &adjs_owned {
+                for tx in adj.resolved_transports() {
+                    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                        .map_err(|e| format!("socket({}) failed: {e}", tx.iface))?;
+                    s.set_reuse_address(true).map_err(|e| e.to_string())?;
+                    s.set_nonblocking(true).map_err(|e| e.to_string())?;
+                    bind_to_device(s.as_raw_fd(), &tx.iface)
+                        .map_err(|e| format!("SO_BINDTODEVICE({}) failed: {e}", tx.iface))?;
+                    let pmtu_do: libc::c_int = libc::IP_PMTUDISC_DO;
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            s.as_raw_fd(),
+                            libc::IPPROTO_IP,
+                            libc::IP_MTU_DISCOVER,
+                            &pmtu_do as *const _ as *const _,
+                            std::mem::size_of::<libc::c_int>() as _,
+                        )
+                    };
+                    let ttl_val: libc::c_int = 255;
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            s.as_raw_fd(),
+                            libc::IPPROTO_IP,
+                            libc::IP_TTL,
+                            &ttl_val as *const _ as *const _,
+                            std::mem::size_of::<libc::c_int>() as _,
+                        )
+                    };
+                    veer_common::apply_control_qos(s.as_raw_fd(), probe_dscp);
+                    // P1-1: Kernel RX timestamps eliminate userspace scheduling jitter from probe latency/jitter.
+                    let _ = enable_so_timestampns(s.as_raw_fd());
+                    s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into())
+                        .map_err(|e| format!("bind({}) failed: {e}", tx.iface))?;
+                    socks.insert((adj.peer_id, tx.id), s.into());
+                }
             }
-        }
-        Ok((socks, nl))
-    })
+            Ok((socks, nl))
+        },
+    )
 }
 
 /// Opens up to 2 non-blocking UDP sockets (IPv4 and optional IPv6) inside `netns` bound to
@@ -212,7 +246,9 @@ pub(crate) fn open_pqk_sockets_in_netns(
                 match res_v6 {
                     Ok(sock) => Some(sock),
                     Err(e) if v4.is_some() => {
-                        eprintln!("WARN veer-pqk/1 IPv6 socket unavailable (continuing on IPv4): {e}");
+                        eprintln!(
+                            "WARN veer-pqk/1 IPv6 socket unavailable (continuing on IPv4): {e}"
+                        );
                         None
                     }
                     Err(e) => return Err(e),
@@ -246,9 +282,11 @@ pub(crate) fn open_agent_netns_sockets(
     let mut socks = BTreeMap::new();
     for adj in adjs {
         for tx in adj.resolved_transports() {
-            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
+            let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                .map_err(|e| e.to_string())?;
             s.set_nonblocking(true).map_err(|e| e.to_string())?;
-            s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into()).map_err(|e| e.to_string())?;
+            s.bind(&SocketAddr::V4(SocketAddrV4::new(tx.local_addr, probe_port)).into())
+                .map_err(|e| e.to_string())?;
             socks.insert((adj.peer_id, tx.id), s.into());
         }
     }
@@ -278,7 +316,9 @@ pub(crate) fn select_control_transports(
     let is_live = |t: &veer_common::ResolvedTransport| {
         let key = (adj.peer_id, t.id);
         !down_txs.contains(&key)
-            && incoming.get(&key).is_some_and(|s| s.rx_count > 0 && !s.link_down)
+            && incoming
+                .get(&key)
+                .is_some_and(|s| s.rx_count > 0 && !s.link_down)
             && !edge_tx_db.is_outgoing_tx_remote_down(my_id, adj.peer_id, t.id)
     };
     let mut chosen = Vec::with_capacity(2);
@@ -319,7 +359,8 @@ pub(crate) async fn send_control_to_peer(
     path: ControlTxPath,
     ctrl_counters: &mut ControlPlaneCounters,
 ) {
-    for tx in select_control_transports(my_id, adj, down_txs, incoming, edge_tx_db, active_outbound) {
+    for tx in select_control_transports(my_id, adj, down_txs, incoming, edge_tx_db, active_outbound)
+    {
         if let Some(sock) = adj_sockets.get(&(adj.peer_id, tx.id)) {
             if let Ok(sent) = sock
                 .send_to(wire, SocketAddrV4::new(tx.remote_addr, tx.remote_port))
@@ -472,8 +513,14 @@ mod tests {
         ];
         let m1 = PeerTransportMap::build(&distinct, 52010).unwrap();
         assert_eq!(m1.bind_specs.len(), 2);
-        assert_eq!(m1.resolve_peer(0, "10.98.12.2".parse().unwrap()), Some(NodeId::new(2).unwrap()));
-        assert_eq!(m1.resolve_peer(1, "10.98.13.3".parse().unwrap()), Some(NodeId::new(3).unwrap()));
+        assert_eq!(
+            m1.resolve_peer(0, "10.98.12.2".parse().unwrap()),
+            Some(NodeId::new(2).unwrap())
+        );
+        assert_eq!(
+            m1.resolve_peer(1, "10.98.13.3".parse().unwrap()),
+            Some(NodeId::new(3).unwrap())
+        );
         assert_eq!(m1.resolve_peer(0, "10.98.13.3".parse().unwrap()), None);
 
         // Shared interface with distinct remote IPs -> 1 shared socket with exact demux.
@@ -485,8 +532,14 @@ mod tests {
         assert_eq!(m2.bind_specs.len(), 1);
         assert_eq!(m2.bind_index_for_peer[&NodeId::new(2).unwrap()], 0);
         assert_eq!(m2.bind_index_for_peer[&NodeId::new(3).unwrap()], 0);
-        assert_eq!(m2.resolve_peer(0, "10.98.0.2".parse().unwrap()), Some(NodeId::new(2).unwrap()));
-        assert_eq!(m2.resolve_peer(0, "10.98.0.3".parse().unwrap()), Some(NodeId::new(3).unwrap()));
+        assert_eq!(
+            m2.resolve_peer(0, "10.98.0.2".parse().unwrap()),
+            Some(NodeId::new(2).unwrap())
+        );
+        assert_eq!(
+            m2.resolve_peer(0, "10.98.0.3".parse().unwrap()),
+            Some(NodeId::new(3).unwrap())
+        );
 
         // Duplicate remote_addr on same bind spec -> rejected.
         let dup = vec![
@@ -549,11 +602,17 @@ mod tests {
 
         // Cold start: the TX path creates stats entries before anything is received.
         for t in [t1, t2] {
-            incoming.insert((peer, t), veer_probe::stats::IncomingEdgeStats::new(0.2, 50));
+            incoming.insert(
+                (peer, t),
+                veer_probe::stats::IncomingEdgeStats::new(0.2, 50),
+            );
         }
         active.insert(peer, t1);
         let ids = |inc: &BTreeMap<_, _>| {
-            select_control_transports(me, &adj, &down, inc, &db, &active).iter().map(|t| t.id).collect::<Vec<_>>()
+            select_control_transports(me, &adj, &down, inc, &db, &active)
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
         };
         // Nothing heard yet -> every admin-UP transport is tried.
         assert_eq!(ids(&incoming), [t1, t2]);

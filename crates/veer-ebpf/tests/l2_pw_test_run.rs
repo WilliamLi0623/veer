@@ -14,9 +14,7 @@
 //! What a test run cannot show: the redirect target and its ingress/egress flag (the netns E-Line
 //! script covers those), and GSO is synthetic (a linear skb with `gso_type` 0).
 
-use veer_ebpf::l2_abi::{
-    l2_encap_hdr_len, TeL2PwV1, TE_L2_ABI_VERSION, TE_L2_OUTER_DST_MAC,
-};
+use veer_ebpf::l2_abi::{l2_encap_hdr_len, TeL2PwV1, TE_L2_ABI_VERSION, TE_L2_OUTER_DST_MAC};
 
 const TPID_8021Q: u16 = 0x8100;
 const TPID_8021AD: u16 = 0x88a8;
@@ -133,7 +131,10 @@ fn encapsulated(cfg: &TeL2PwV1, inner: &[u8]) -> Vec<u8> {
 fn frame_builders_place_tags_and_header_lengths() {
     let f = frame(&[(TPID_8021AD, 0xa064), (TPID_8021Q, 7)], ETH_P_IP, &[0xee]);
     assert_eq!(f.len(), 14 + 8 + 1);
-    assert_eq!(f[12..], [0x88, 0xa8, 0xa0, 0x64, 0x81, 0, 0, 7, 0x08, 0, 0xee]);
+    assert_eq!(
+        f[12..],
+        [0x88, 0xa8, 0xa0, 0x64, 0x81, 0, 0, 7, 0x08, 0, 0xee]
+    );
 
     let v4 = ipv4(6, TCP, &tcp(8, 10));
     assert_eq!((v4.len(), v4[0], v4[9]), (24 + 32 + 10, 0x46, TCP));
@@ -209,10 +210,14 @@ mod linux {
     impl Fixture {
         fn new(case: &str) -> Self {
             let objs = PathBuf::from(
-                std::env::var("VEER_BPF_DIR").expect("set VEER_BPF_DIR to the built ebpf/ directory"),
+                std::env::var("VEER_BPF_DIR")
+                    .expect("set VEER_BPF_DIR to the built ebpf/ directory"),
             );
             // bpffs rejects '.' in names.
-            let dir = PathBuf::from(format!("/sys/fs/bpf/veer_ci_l2_{}_{case}", std::process::id()));
+            let dir = PathBuf::from(format!(
+                "/sys/fs/bpf/veer_ci_l2_{}_{case}",
+                std::process::id()
+            ));
             std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
             for (obj, progs, maps) in [
                 ("te_l2_pw.bpf.o", "prod", "maps"),
@@ -246,7 +251,11 @@ mod linux {
         }
 
         fn set(&self, vlan: u16, cfg: &TeL2PwV1) {
-            let key = TeL2PwKeyV1 { ifindex: IFINDEX, vlan, pad: 0 };
+            let key = TeL2PwKeyV1 {
+                ifindex: IFINDEX,
+                vlan,
+                pad: 0,
+            };
             self.map.update(&key, cfg).unwrap();
         }
 
@@ -264,7 +273,12 @@ mod linux {
         }
 
         /// Runs `pkt` with `(tpid, tci)` as its hardware-accelerated outer tag.
-        fn run_tagged(&self, (tpid, tci): (u16, u16), pkt: &[u8], gso_size: u32) -> SkbTestRunResult {
+        fn run_tagged(
+            &self,
+            (tpid, tci): (u16, u16),
+            pkt: &[u8],
+            gso_size: u32,
+        ) -> SkbTestRunResult {
             let ctx = SkbTestRunCtx {
                 cb: [u32::from(tpid), u32::from(tci), 0, 0, 0],
                 gso_size,
@@ -274,7 +288,11 @@ mod linux {
         }
 
         fn run_gso(&self, pkt: &[u8], gso_size: u32) -> SkbTestRunResult {
-            let ctx = SkbTestRunCtx { cb: [0; 5], gso_size, gso_segs: 2 };
+            let ctx = SkbTestRunCtx {
+                cb: [0; 5],
+                gso_size,
+                gso_segs: 2,
+            };
             self.exec("prod/te_l2_pw_encap", pkt, Some(&ctx))
         }
     }
@@ -285,7 +303,12 @@ mod linux {
     }
 
     fn stats(passed: u64, dropped_max_frame: u64, encap_err: u64, gso_pkts: u64) -> TeL2PwStatsV1 {
-        TeL2PwStatsV1 { passed, dropped_max_frame, encap_err, gso_pkts }
+        TeL2PwStatsV1 {
+            passed,
+            dropped_max_frame,
+            encap_err,
+            gso_pkts,
+        }
     }
 
     fn udp_frame(data: usize) -> Vec<u8> {
@@ -300,12 +323,19 @@ mod linux {
         const N: u16 = 300;
         let fx = Fixture::new("batch");
         let keys: Vec<TeL2PwKeyV1> = (0..N)
-            .map(|i| TeL2PwKeyV1 { ifindex: 2 + u32::from(i % 3), vlan: i + 1, pad: 0 })
+            .map(|i| TeL2PwKeyV1 {
+                ifindex: 2 + u32::from(i % 3),
+                vlan: i + 1,
+                pad: 0,
+            })
             .collect();
         // Every value differs, so a wrong stride or a shifted element cannot compare equal.
         let vals = |base: u16| -> Vec<TeL2PwV1> {
             (0..N)
-                .map(|i| TeL2PwV1 { max_frame: base + i, ..pw(1 + (i % 2) as u8) })
+                .map(|i| TeL2PwV1 {
+                    max_frame: base + i,
+                    ..pw(1 + (i % 2) as u8)
+                })
                 .collect()
         };
         let read = || -> Vec<Option<TeL2PwV1>> {
@@ -322,7 +352,10 @@ mod linux {
         }
         fx.map.update_batch(&keys, &first).unwrap();
         assert_eq!(read(), per_element);
-        assert_eq!(per_element, first.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(
+            per_element,
+            first.iter().copied().map(Some).collect::<Vec<_>>()
+        );
         assert_eq!(fx.map.list_keys().unwrap().len(), usize::from(N));
 
         // Existing entries are overwritten, as with a `BPF_ANY` element update.
@@ -354,15 +387,24 @@ mod linux {
         fx.set(0, &port);
         let f = udp_frame(64);
         let inner = frame(&[(TPID_8021Q, TCI)], ETH_P_IP, &f[14..]);
-        assert_redirect(&fx.run_tagged((TPID_8021Q, TCI), &f, 0), &encapsulated(&port, &inner));
+        assert_redirect(
+            &fx.run_tagged((TPID_8021Q, TCI), &f, 0),
+            &encapsulated(&port, &inner),
+        );
 
         let mut specific = pw(1);
         specific.segs[0] = SEGS[1];
         fx.set(VID, &specific);
-        assert_redirect(&fx.run_tagged((TPID_8021Q, TCI), &f, 0), &encapsulated(&specific, &inner));
+        assert_redirect(
+            &fx.run_tagged((TPID_8021Q, TCI), &f, 0),
+            &encapsulated(&specific, &inner),
+        );
         // Another VLAN still lands on the port entry, as does untagged traffic.
         let other = frame(&[(TPID_8021Q, VID + 1)], ETH_P_IP, &f[14..]);
-        assert_redirect(&fx.run_tagged((TPID_8021Q, VID + 1), &f, 0), &encapsulated(&port, &other));
+        assert_redirect(
+            &fx.run_tagged((TPID_8021Q, VID + 1), &f, 0),
+            &encapsulated(&port, &other),
+        );
         assert_redirect(&fx.run(&f), &encapsulated(&port, &f));
         assert_eq!(fx.stats(), stats(4, 0, 0, 0));
     }
@@ -372,8 +414,14 @@ mod linux {
     fn unusable_entries_drop_and_only_abi_errors_are_counted() {
         let fx = Fixture::new("config");
         let f = udp_frame(64);
-        let down = TeL2PwV1 { flags: TE_L2_FLAG_DROP, ..pw(1) };
-        let no_oif = TeL2PwV1 { oif_ifindex: 0, ..pw(1) };
+        let down = TeL2PwV1 {
+            flags: TE_L2_FLAG_DROP,
+            ..pw(1)
+        };
+        let no_oif = TeL2PwV1 {
+            oif_ifindex: 0,
+            ..pw(1)
+        };
         for cfg in [down, no_oif] {
             fx.set(0, &cfg);
             assert_eq!(fx.run(&f).retval, SHOT, "{cfg:?}");
@@ -381,9 +429,18 @@ mod linux {
         assert_eq!(fx.stats(), stats(0, 0, 0, 0));
 
         let bad = [
-            TeL2PwV1 { abi_version: TE_L2_ABI_VERSION + 1, ..pw(1) },
-            TeL2PwV1 { hdr_len: 78, ..pw(1) },
-            TeL2PwV1 { hdr_len: 54, ..pw(2) },
+            TeL2PwV1 {
+                abi_version: TE_L2_ABI_VERSION + 1,
+                ..pw(1)
+            },
+            TeL2PwV1 {
+                hdr_len: 78,
+                ..pw(1)
+            },
+            TeL2PwV1 {
+                hdr_len: 54,
+                ..pw(2)
+            },
             // c = 3 is ABI-reserved.
             pw(3),
         ];
@@ -412,7 +469,10 @@ mod linux {
                 passed += 1;
             }
         }
-        let egress = TeL2PwV1 { flags: TE_L2_FLAG_REDIRECT_EGRESS, ..pw(1) };
+        let egress = TeL2PwV1 {
+            flags: TE_L2_FLAG_REDIRECT_EGRESS,
+            ..pw(1)
+        };
         fx.set(0, &egress);
         assert_redirect(&fx.run(&frames[0]), &encapsulated(&egress, &frames[0]));
         assert_eq!(fx.stats(), stats(passed + 1, 0, 0, 0));
@@ -432,9 +492,15 @@ mod linux {
                 assert_redirect(&fx.run_tagged(tag, &f, 0), &encapsulated(&keep, &inner));
                 passed += 1;
             }
-            let strip = TeL2PwV1 { flags: TE_L2_FLAG_VLAN_STRIP, ..pw(n) };
+            let strip = TeL2PwV1 {
+                flags: TE_L2_FLAG_VLAN_STRIP,
+                ..pw(n)
+            };
             fx.set(0, &strip);
-            assert_redirect(&fx.run_tagged((TPID_8021Q, TCI), &f, 0), &encapsulated(&strip, &f));
+            assert_redirect(
+                &fx.run_tagged((TPID_8021Q, TCI), &f, 0),
+                &encapsulated(&strip, &f),
+            );
             // Stripping an untagged frame is a no-op.
             assert_redirect(&fx.run(&f), &encapsulated(&strip, &f));
             passed += 2;
@@ -452,7 +518,11 @@ mod linux {
         for flags in [0, TE_L2_FLAG_VLAN_STRIP] {
             fx.set(0, &TeL2PwV1 { flags, ..pw(1) });
             for tpid in [TPID_8021Q, TPID_8021AD] {
-                assert_eq!(fx.run_tagged((tpid, TCI), &f, 0).retval, SHOT, "{flags:#x} {tpid:#x}");
+                assert_eq!(
+                    fx.run_tagged((tpid, TCI), &f, 0).retval,
+                    SHOT,
+                    "{flags:#x} {tpid:#x}"
+                );
                 errors += 1;
                 assert_eq!(fx.stats(), stats(0, 0, errors, 0), "{flags:#x} {tpid:#x}");
             }
@@ -465,7 +535,11 @@ mod linux {
         let fx = Fixture::new("maxframe");
         let f = udp_frame(200);
         let len = f.len() as u16;
-        let limit = |max_frame, flags| TeL2PwV1 { max_frame, flags, ..pw(1) };
+        let limit = |max_frame, flags| TeL2PwV1 {
+            max_frame,
+            flags,
+            ..pw(1)
+        };
         let tag = (TPID_8021Q, TCI);
 
         // (max_frame, flags, tagged, verdict)
@@ -481,14 +555,25 @@ mod linux {
         let mut want = stats(0, 0, 0, 0);
         for (max_frame, flags, tagged, verdict) in cases {
             fx.set(0, &limit(max_frame, flags));
-            let got = if tagged { fx.run_tagged(tag, &f, 0) } else { fx.run(&f) };
-            assert_eq!(got.retval, verdict, "max={max_frame} flags={flags:#x} tagged={tagged}");
+            let got = if tagged {
+                fx.run_tagged(tag, &f, 0)
+            } else {
+                fx.run(&f)
+            };
+            assert_eq!(
+                got.retval, verdict,
+                "max={max_frame} flags={flags:#x} tagged={tagged}"
+            );
             if verdict == REDIRECT {
                 want.passed += 1;
             } else {
                 want.dropped_max_frame += 1;
             }
-            assert_eq!(fx.stats(), want, "max={max_frame} flags={flags:#x} tagged={tagged}");
+            assert_eq!(
+                fx.stats(),
+                want,
+                "max={max_frame} flags={flags:#x} tagged={tagged}"
+            );
         }
     }
 
@@ -507,7 +592,11 @@ mod linux {
             ("ipv4 udp", v4(5, UDP, udp(2000)), 14 + 20 + 8),
             ("ipv6 tcp", v6(TCP, tcp(5, 2000)), 14 + 40 + 20),
             ("ipv6 udp", v6(UDP, udp(2000)), 14 + 40 + 8),
-            ("ipv6 ext header", v6(HOP_BY_HOP, pattern(2000)), 14 + 40 + 32),
+            (
+                "ipv6 ext header",
+                v6(HOP_BY_HOP, pattern(2000)),
+                14 + 40 + 32,
+            ),
             ("non-ip", frame(&[], ETH_P_ARP, &pattern(2000)), 14 + 52),
         ];
         let mut want = stats(0, 0, 0, 0);
@@ -525,7 +614,10 @@ mod linux {
                     } else {
                         fx.run_gso(f, MSS)
                     };
-                    assert_eq!(got.retval, verdict, "{name} tagged={tagged} max={max_frame}");
+                    assert_eq!(
+                        got.retval, verdict,
+                        "{name} tagged={tagged} max={max_frame}"
+                    );
                     want.gso_pkts += 1;
                     if verdict == REDIRECT {
                         want.passed += 1;
