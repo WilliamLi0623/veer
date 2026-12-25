@@ -919,8 +919,12 @@ pub(crate) fn align_color30_sbfd_slots(
                 // traffic path and use the fresh backup as the failover target.
                 return (Some(active), Some(bk.clone()));
             }
-        } else if pri_slot.is_some() || bk_slot.is_some() {
-            return (Some(active), bk_slot.or(pri_slot));
+        } else if let Some(other) = bk_slot.clone().or(pri_slot.clone()) {
+            // One fresh path only. It can vouch for the active path only if it is another one:
+            // two slots on one path would give a verdict with nowhere to go.
+            if other.hops != active.hops {
+                return (Some(active), Some(other));
+            }
         }
     }
     (pri_slot, bk_slot)
@@ -3271,6 +3275,23 @@ mod tests {
         );
         assert_eq!(pri.unwrap().hops, held.hops);
         assert_eq!(bk.unwrap().hops, fresh_backup.hops);
+    }
+
+    /// One fresh path: it serves as slot 1 only for another active path. Two slots on the active
+    /// path would arm a session whose verdict has no target.
+    #[test]
+    fn color30_slots_never_put_the_active_path_on_both() {
+        let (active, other) = (mk_path(&[1, 3, 2]), mk_path(&[1, 4, 2]));
+        let hops = |p: Option<AbstractPath>| p.map(|p| p.hops);
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), Some(active.clone()), None);
+        assert_eq!((hops(pri), hops(bk)), (Some(active.hops.clone()), None));
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), None, Some(active.clone()));
+        assert_eq!((hops(pri), hops(bk)), (None, Some(active.hops.clone())));
+        let (pri, bk) = align_color30_sbfd_slots(Some(active.clone()), Some(other.clone()), None);
+        assert_eq!(
+            (hops(pri), hops(bk)),
+            (Some(active.hops.clone()), Some(other.hops.clone()))
+        );
     }
 
     #[test]
