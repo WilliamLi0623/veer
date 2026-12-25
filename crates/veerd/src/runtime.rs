@@ -81,6 +81,7 @@ use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
     WriteMode,
 };
+use veer_probe::cadence::{compute_probe_silent_thr_ns, step_ladder};
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
     detect_clock_step_on_node, solve_gauge_warm_at, DirectedObservation, GaugeSolution,
@@ -993,18 +994,6 @@ fn run_flex_cycle(
         flex_ok_algos.clear();
     }
     (flex_plans, flex_snaps)
-}
-
-/// Silent-probe timeout threshold in nanoseconds: 3 full missed intervals plus a half-interval
-/// arrival-jitter margin (minimum 300 ms), so 2 consecutive random packet drops at 100 ms probe
-/// cadence never trigger spurious LINK_DOWN urgent LSA storms.
-#[inline]
-pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
-    let ms = probe_interval_ms
-        .saturating_mul(3)
-        .saturating_add(probe_interval_ms / 2)
-        .max(300);
-    ms.saturating_mul(1_000_000) as i64
 }
 
 /// Whether `peer` currently advertises that it hears `me` without loss. Local receive statistics
@@ -5003,11 +4992,14 @@ pub(crate) fn run_agent(
                             let ladder = adaptive_ladders
                                 .entry(key)
                                 .or_insert_with(|| AdaptiveProbeLadder::new(cfg.probe.probe_interval_ms));
-                            if tx_loss_or_down {
-                                ladder.pin_after_recovery(now_tx_ms);
-                            } else {
-                                ladder.update_with_max_k(now_tx_ms, peer_adaptive, pinned, cap_k);
-                            }
+                            step_ladder(
+                                ladder,
+                                now_tx_ms,
+                                peer_adaptive,
+                                tx_loss_or_down,
+                                pinned,
+                                cap_k,
+                            );
                             if !ladder.should_send(now_tx_ms) {
                                 continue;
                             }

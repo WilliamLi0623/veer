@@ -11,6 +11,7 @@ use veer_common::{EdgeKey, NodeId};
 use veer_cspf::{
     solve_color10_with_fallback, AntiFlapConfig, AntiFlapState, GraphEdge, Proposal, TopologyGraph,
 };
+use veer_probe::cadence::compute_probe_silent_thr_ns;
 use veer_probe::gauge::{solve_gauge_warm_at, DirectedObservation, GaugeWarmState};
 use veer_probe::stats::IncomingEdgeStats;
 
@@ -1160,14 +1161,8 @@ fn verify_s9_adaptive_cadence() {
                     last_seq_ba = seq_ba;
                 }
                 // Check scaled silent timeout: must NEVER fire false link_down!
-                let thr_ab = (st_ab.effective_probe_interval_ms() * 3
-                    + st_ab.effective_probe_interval_ms() / 2)
-                    .max(300) as i64
-                    * 1_000_000;
-                let thr_ba = (st_ba.effective_probe_interval_ms() * 3
-                    + st_ba.effective_probe_interval_ms() / 2)
-                    .max(300) as i64
-                    * 1_000_000;
+                let thr_ab = compute_probe_silent_thr_ns(st_ab.effective_probe_interval_ms());
+                let thr_ba = compute_probe_silent_thr_ns(st_ba.effective_probe_interval_ms());
                 let check_off = (base_ms as f64) * 0.0009;
                 if st_ab.check_silent_timeout(clk_b(tf + check_off), thr_ab) {
                     false_downs += 1;
@@ -1373,7 +1368,7 @@ fn verify_s9_adaptive_cadence() {
                     rx.apply_peer_advertisement(1, seq, k, false);
                 }
             }
-            let thr_ns = (rx.effective_probe_interval_ms() * 7 / 2).max(300) as i64 * 1_000_000;
+            let thr_ns = compute_probe_silent_thr_ns(rx.effective_probe_interval_ms());
             if rx.check_silent_timeout(now_ns, thr_ns) {
                 false_downs += 1;
             }

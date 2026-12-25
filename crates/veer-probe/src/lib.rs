@@ -1,3 +1,4 @@
+pub mod cadence;
 pub mod clock;
 pub mod gauge;
 pub mod lsa;
