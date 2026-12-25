@@ -309,6 +309,8 @@ probe_tx_5s() {
   before="$(metric_val 19301 "$pat")"
   sleep 5
   after="$(metric_val 19301 "$pat")"
+  # A failed read must not pass for a count: an empty "before" would leave the whole counter.
+  [[ -n "$before" && -n "$after" ]] || { echo -1; return 0; }
   echo $((after - before))
 }
 # The first stretch comes about 3 minutes after n1 started: it is pinned until its first MTU check
