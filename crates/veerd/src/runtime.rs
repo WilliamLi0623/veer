@@ -750,6 +750,16 @@ pub(crate) fn compute_probe_silent_thr_ns(probe_interval_ms: u64) -> i64 {
     ms.saturating_mul(1_000_000) as i64
 }
 
+/// Whether `peer` currently advertises that it hears `me` without loss. Local receive statistics
+/// only cover the incoming direction; without this an outage of the outgoing one would look like a
+/// path-MTU drop to the fast MTU retry.
+fn peer_hears_us_cleanly(lsa_db: &LsaDb, peer: NodeId, me: NodeId) -> bool {
+    let down_mask = veer_common::LSA_FLAG_LINK_DOWN | veer_common::LSA_FLAG_IFACE_DOWN;
+    lsa_db
+        .latest_entry(peer, me)
+        .is_some_and(|e| e.flags & down_mask == 0 && e.loss_short_ppm == 0)
+}
+
 /// Scans every transport interface. A socket whose interface was deleted and re-created is bound to
 /// the new one here; that transport is reported down for this one scan unless it already was, so the
 /// regular down -> up handling (locator routes, filters, LSAs) also runs when the outage was too
@@ -4415,7 +4425,8 @@ pub(crate) fn run_agent(
                         }
                     }
                     // Extra MTU rounds between periodic ones: startup discovery, and a quick
-                    // retry of an unanswered re-check on a transport whose small probes all arrive.
+                    // retry of an unanswered re-check on a transport whose small probes all arrive,
+                    // in both directions.
                     let mtu_startup_round = startup_ticks <= 16 && startup_ticks.is_multiple_of(2);
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
@@ -4430,7 +4441,9 @@ pub(crate) fn run_agent(
                                 continue;
                             };
                             let st = mtu_states.get_mut(&key).unwrap();
-                            let retry = !rx.has_short_loss() && st.tick_retry_due();
+                            let retry = !rx.has_short_loss()
+                                && peer_hears_us_cleanly(&lsa_db, adj.peer_id, cfg.probe.node_id)
+                                && st.tick_retry_due();
                             let startup = mtu_startup_round
                                 && (!st.verified
                                     || (st.effective_mtu < st.configured_mtu
@@ -6695,8 +6708,9 @@ mod tests {
     use super::{
         audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
         compute_probe_silent_thr_ns, flood_cap_reject_hint, gate_sbfd_verdict,
-        preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
+        peer_hears_us_cleanly, preserved_transport_for_nexthop, rollback_side_errors,
+        sync_route_mtu_below_v6_min, sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker,
+        SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
@@ -6747,6 +6761,51 @@ mod tests {
         assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
         assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
         assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
+
+    #[test]
+    fn fast_mtu_retry_needs_the_peer_to_hear_us_without_loss() {
+        let (me, peer) = (NodeId::new(1).unwrap(), NodeId::new(2).unwrap());
+        let mut db = veer_probe::lsa::LsaDb::new(30);
+        // No report from the peer yet.
+        assert!(!peer_hears_us_cleanly(&db, peer, me));
+        for (seq, flags, loss_short_ppm, clean) in [
+            (1, 0, 0, true),
+            (2, 0, 10_000, false),
+            (3, veer_common::LSA_FLAG_LINK_DOWN, 0, false),
+            (4, veer_common::LSA_FLAG_IFACE_DOWN, 0, false),
+        ] {
+            let entry = veer_common::EdgeLsaEntry {
+                peer_id: me,
+                flags,
+                peer_epoch: 1,
+                raw_offset_ns: 0,
+                baseline_offset_ns: 0,
+                p95_offset_ns: 0,
+                jitter_us: 0,
+                loss_long_ppm: 0,
+                loss_short_ppm,
+                capacity_mbps_x10: 0,
+                residual_mbps_x10: 0,
+                effective_mtu: 1420,
+                attr_gen16: 0,
+                indep_rtt_us: 0,
+            };
+            assert!(db.accept(
+                veer_common::EdgeLsaPacket {
+                    origin: peer,
+                    ttl: 4,
+                    boot_epoch: 1,
+                    lsa_seq: seq,
+                    frag_idx: 0,
+                    frag_cnt: 1,
+                    caps: 0,
+                    entries: vec![entry],
+                },
+                0,
+            ));
+            assert_eq!(peer_hears_us_cleanly(&db, peer, me), clean, "seq {seq}");
+        }
     }
 
     #[test]

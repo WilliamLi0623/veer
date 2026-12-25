@@ -463,12 +463,17 @@ impl LossWindow {
         // interface down) it resumes far behind the slots the silent ticks filled in. Those
         // sequence numbers were never sent: kept, they would hide every new probe as too old and
         // hold the loss at 100% for about as long as the outage lasted.
-        let resumed_behind = self.real_high.is_some_and(|high| seq > high)
-            && self
-                .last_seq
-                .is_some_and(|head| head >= seq.saturating_add(SHORT_LOSS_WINDOW as u64));
-        if resumed_behind {
-            self.reset();
+        if let (Some(high), Some(head)) = (self.real_high, self.last_seq) {
+            if seq > high && head >= seq.saturating_add(SHORT_LOSS_WINDOW as u64) {
+                if seq - high <= SHORT_LOSS_WINDOW as u64 {
+                    self.reset();
+                } else {
+                    // The sender kept sending through the gap, only slower than the silent ticks
+                    // assumed, so the losses are real. Keep them and move the head back to it.
+                    self.push(seq, true);
+                    self.last_seq = Some(seq);
+                }
+            }
         }
         self.real_high = self.real_high.max(Some(seq));
         match self.last_seq {
@@ -1396,6 +1401,18 @@ mod tests {
         // 300 probes were sent into the blackhole.
         assert!(st.record_probe(1, 401, now, now + 100_000_000, 1, 0, 0, 0));
         assert_eq!(st.loss_short(), 0.99);
+    }
+
+    #[test]
+    fn blackhole_keeps_its_losses_when_a_slower_sender_kept_sending() {
+        let (mut st, mut now) = heard_then_silent();
+        // The silent ticks assumed 300 probes, but this sender only sent 150.
+        for seq in 251..=252u64 {
+            now += 200_000_000;
+            assert!(st.record_probe(1, seq, now - 1_000_000, now, 1, 0, 0, 0));
+        }
+        // The losses stay, and the probes after the outage count again.
+        assert_eq!(st.loss_short(), 0.98);
     }
 
     #[test]
