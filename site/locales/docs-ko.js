@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.hold": "지수 hold-down 윈도우 경계와 단계적 반감 간격.",
   "cfg.a.severe": "선택 옵션(기본 꺼짐): 활성 경로에 심각한 지연 급증이 발생할 때 <code>max_hold_s</code>마다 한 번 hold-down을 재정의하며 즉각적인 핑퐁을 차단.",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 킵얼라이브 UDP 포트.",
-  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms). 타임아웃 후 백업 증거는 주 경로 deadline을 사용하며 증거가 없을 때 worker를 폴링하지 않습니다.",
+  "cfg.a.ftime": "S-BFD 전송 간격 및 페일오버 타임아웃(ms).",
   "cfg.a.frefl": "VRF 내 S-BFD 리플렉터 소켓의 명시적 바인드 주소.",
   "cfg.a.lsa": "LSA 플러딩 TTL(<code>1–16</code>) 및 전체 갱신 간격(초, <code>&le; lsa_ttl_s / 2</code>로 제한).",
   "cfg.a.relay": "온디맨드 릴레이 모드(<code>\"demand\"</code> 또는 즉시 롤백용 <code>\"blind\"</code>), 결정적 백업 팬아웃 <code>0–8</code>, 지수 발송 댐핑 하한(ms, <code>0</code>은 비활성).",
@@ -205,7 +205,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "rb.faq.4": "<b>제한된 쓰기 활성 시 시작 거부:</b> <code>agent_write_enabled = true</code>일 때는 루프백 <code>metrics_bind</code>와 최소 32바이트 <code>api_write_token</code>이 필요합니다.",
   "rb.faq.5": "<b><code>oif_stats</code> 오버플로 또는 구버전 라벨 흔들림:</b> <code>v0.7.0</code>은 기존 <code>ifindex mod 32</code>를 <code>oif_slot_by_ifindex</code>(<code>BPF_F_RDONLY_PROG</code>) 사용자 공간 안정 255슬롯 + 오버플로 255(<code>iface=\"other\"</code>)로 교체했습니다. <code>veerd</code>를 먼저 업그레이드한 뒤 <code>te_tc_classifier.bpf.o</code>를 다시 로드하세요.",
   "rb.faq.6": "<b>알려진 문제: Color 30 트래픽이 끊긴 경로에 남을 수 있습니다.</b> S-BFD에 한 번도 응답하지 않은 경로는 약 4 s 후 절체됩니다. 단, 백업 프로브가 살아 있고 상대의 일반 경로를 통해 응답을 받을 때에만 해당합니다. 그 복귀 경로까지 끊겼으면(양방향 모두 끊긴 경로 위에서 양쪽이 처음 기동한 경우나 상대의 복귀 경로가 계속 끊긴 경우) 절체되지 않습니다. 절체 중에 재시작하면, 커널 경로가 새 백업 경로이고 상대가 몇 초 안에 응답할 때에만 <code>veerd</code>가 새 주 경로를 판정하는 동안 그 경로를 유지합니다. 한 정책에서 <code>te_sbfd_primary_up == 0</code>, <code>te_sbfd_backup_up == 1</code>, <code>te_policy_using_backup == 0</code>이 30 s 넘게 지속되면 경보를 내고 활성 홉을 확인하세요. 결함이 해결될 때까지 해당 언더레이 링크를 down으로 두세요(<code>ip -n &lt;netns&gt; link set dev &lt;iface&gt; down</code>). <code>te_sbfd_primary_failed == 1</code>인 동안에는 <code>veerd</code>를 재시작하거나 업그레이드하기 전에 이 조치를 하세요. 재시작만으로는 해결되지 않습니다.",
-  "rb.faq.7": "<b>오절체 사례를 수정했습니다. Color 30 S-BFD는 증거 윈도우를 사용합니다.</b>백업 응답은 주 경로 만료 후 전송된 프로브에 대응해야 하며, 이미 전송 중인 주 경로 응답에는 프로브 간격에 맞춘 유예를 둡니다. Linux 7.0.0-1024-azure / 6.12.117 실커널 S18과 S19가 통과했습니다. 실제 장애 절체는 백업 왕복 시간 한 번과 유예 시간만큼 늦어질 수 있습니다. 자세한 내용은 runbook의 &quot;Other limits of Color 30 S-BFD&quot;를 참조하세요.",
+  "rb.faq.7": "<b>짧은 무응답 뒤에 Color 30 S-BFD가 정상인 주 경로를 절체하는 경우가 아직 있습니다(<code>v0.7.0</code>보다 드묾).</b> <code>v0.8.0</code> 이후 버전에서 절체는 주 경로가 무응답인 동안 보낸 백업 프로브가 응답되거나 시간 초과될 때까지 보류되고, 그 프로브도 모두 손실되었으면 취소됩니다(<code>te_sbfd_shared_silence_total</code>에 집계). 두 경로가 동시에 무응답인 동안 백업 프로브가 하나도 전송되지 않았다면 잘못된 절체가 여전히 일어날 수 있습니다. 기본 타이머에서 백업은 약 100 ms마다 프로브됩니다. 백업 경로는 동작하며, 주 경로는 10 s 동안 끊김 없이 응답하면 다시 선택 대상이 됩니다. <code>fast_probe_timeout_ms</code>를 200 ms로, 또는 언더레이에서 발생하는 무응답 시간보다 크게 높이면 거의 일어나지 않습니다. 그만큼 실제 장애 시의 절체도 늦어지고, 백업 타임아웃도 함께 늘어납니다(주 타임아웃의 3배가 기본값 300 ms를 넘으면 그 값이 됩니다). 자세한 내용은 메인(영문) runbook(docs/runbook.md)의 \"Other limits of Color 30 S-BFD\"에 있습니다.",
 
   "footer.license": "<code>MIT OR Apache-2.0</code> 이중 라이선스. 클린룸 Rust 구현이며, AGPL 코드는 복사하지 않았습니다.",
   "footer.credit": "시계 동기화 없는 단방향 지연 아이디어는 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>(MIT)에 기반합니다.",

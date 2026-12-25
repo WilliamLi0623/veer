@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.hold": "指数抑制保持窗口的上下界与阶梯式减半间隔。",
   "cfg.a.severe": "可选开关（默认关闭）：主路径发生严重正向时延偏移时，每 <code>max_hold_s</code> 允许突破一次保持期，并阻止立即回切振荡。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD 保活探测使用的 UDP 端口。",
-  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。超时后的备份证据使用主路径 deadline，且无证据时不进行 worker 轮询。",
+  "cfg.a.ftime": "S-BFD 发包间隔与故障切换超时时间（ms）。",
   "cfg.a.frefl": "S-BFD 反射器套接字在 VRF 内绑定的显式地址。",
   "cfg.a.lsa": "LSA 泛洪 TTL（<code>1–16</code>）与全量刷新间隔（s，自动钳制在 <code>&le; lsa_ttl_s / 2</code>）。",
   "cfg.a.relay": "按需中继模式（<code>\"demand\"</code> 或即时回退 <code>\"blind\"</code>）、确定性备份扇出 <code>0–8</code>，以及指数发包退避下限（ms，<code>0</code> 关闭）。",
@@ -205,7 +205,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "rb.faq.4": "<b>启用有界写入后拒绝启动：</b>当 <code>agent_write_enabled = true</code> 时，<code>metrics_bind</code> 必须为回环地址，且 <code>api_write_token</code> 长度至少 32 字节。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢出或旧版标签抖动：</b><code>v0.7.0</code> 已将旧版 <code>ifindex mod 32</code> 替换为 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）用户态稳定分配的 255 槽位 + 255 号溢出槽（<code>iface=\"other\"</code>）。请先升级 <code>veerd</code> 再重载 <code>te_tc_classifier.bpf.o</code>。",
   "rb.faq.6": "<b>已知问题：Color 30 流量仍可能停留在已失效路径上。</b>从未应答过 S-BFD 的路径会在约 4 s 后切换，但前提是备份探测在线且能经对端的普通路由收到回复。若这条返回路由同样中断（两端启动时直接落到一条双向都失效的路径上，或对端回程路由一直中断），则不会切换。在切换期间重启时，仅当内核中的原路由正是新的备份路径且对端在数秒内应答，<code>veerd</code> 才会在判定新的主路径期间保留原路由。当同一策略同时出现 <code>te_sbfd_primary_up == 0</code>、<code>te_sbfd_backup_up == 1</code> 与 <code>te_policy_using_backup == 0</code> 超过 30 s 时告警，并确认当前生效的跳点。将故障的 underlay 链路置为 down（<code>ip -n &lt;netns&gt; link set dev &lt;iface&gt; down</code>），直到故障修复。当 <code>te_sbfd_primary_failed == 1</code> 时，请在重启或升级 <code>veerd</code> 之前执行此操作；仅重启不能解决问题。",
-  "rb.faq.7": "<b>已修复误切场景：Color 30 S-BFD 现在使用证据窗口。</b>备份应答必须对应主路径超时后发送的探测，并为已在途的主路径应答保留 随探测间隔缩放的宽限窗口。Linux 7.0.0-1024-azure / 6.12.117 上的 S18 和 S19 真实内核用例通过。代价是真实故障切换最多增加一轮备份往返时延和该窗口。详情见主 runbook 的“Other limits of Color 30 S-BFD”。",
+  "rb.faq.7": "<b>短暂静默后，Color 30 S-BFD 仍可能把健康的主路径切走，但比 <code>v0.7.0</code> 少见。</b>在 <code>v0.8.0</code> 之后的版本中，切换会先等主路径静默期间发出的备份探测得到应答或超时；如果这些备份探测也全部丢失，就放弃切换（计入 <code>te_sbfd_shared_silence_total</code>）。如果两条路径同时静默的期间恰好没有发出备份探测，仍可能误切换：默认定时器下，备份路径约每 100 ms 探测一次。备份路径可正常工作，主路径在无间断应答满 10 s 后重新具备切回资格。将 <code>fast_probe_timeout_ms</code> 调高到 200 ms，或调高到超过 underlay 会产生的静默时长，可大幅减少这种情况。代价是真实故障时切换也会推迟，备份超时也随之增大（主超时的 3 倍超过默认的 300 ms 后即取该值）。详情见主（英文）runbook（docs/runbook.md）的 \"Other limits of Color 30 S-BFD\" 一节。",
 
   "footer.license": "采用 <code>MIT OR Apache-2.0</code> 双许可证。净室 Rust 实现；未复制任何 AGPL 代码。",
   "footer.credit": "无需时钟同步的单向时延思路归功于 <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>（MIT）。",

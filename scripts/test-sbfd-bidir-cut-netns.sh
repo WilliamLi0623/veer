@@ -4,7 +4,7 @@
 #   Topology: 4 isolated netns (srv6-lab-sbfd-{a,b,c,d}), A-B direct + A-C-B + A-D-B.
 #   Fault:    netem loss 100% on BOTH ends of A-B (keeps carrier UP so RTMGRP_LINK does NOT fire).
 #   Cases:
-#     S1: Reciprocal Color 30 (20/200 ms) bidirectional cut -> S-BFD failover_total=1, both_slots_dead=0, evidence-window outage <= 400 ms.
+#     S1: Reciprocal Color 30 (20/200 ms) bidirectional cut -> S-BFD failover_total=1, both_slots_dead=0, outage <= 350 ms.
 #     S3: Discriminator (backup slot reset right before cut via fault-inject):
 #         - S3-red (VEER_FI_SBFD_LEGACY_REPLY=1): proves legacy reflector fails to arm backup under bidir cut (failover=0).
 #         - S3-green (PR 3b multi-path + R2 late-arm + R3 fast re-arm): failover_total=1, both_slots_dead=0.
@@ -15,14 +15,11 @@
 #     S6 (optional when VEERD_V06_BIN is set): mixed v0.7.0 headend <-> v0.6.0 reflector zero replay/stale drops.
 #     S9..S16: reproductions of three P1 defects (failed-path memory, never-armed primary, restart).
 #     S9i: S9 with offload_compute_thread = false. S17: a remembered active path goes gray again.
-#     Known issues (also in v0.7.0), which run to show whether they still reproduce and never fail
-#     the suite:
-#       S18: both slots go silent together and recover with slot 1's reply first. A healthy primary
-#       is failed over.
-#       S19: A's egress drops while slot-1 replies are still on their way. A healthy primary is
-#       failed over; at that moment the replies are the same as in a real outage of the primary.
-#       N10: the peer's veerd is stopped and continued. A failover needs the worker to evaluate
-#       between two replies that leave the peer together, so it is rare.
+#     S18, S19: false failovers of a healthy primary (v0.7.0 has them too).
+#       S18: both slots go silent together and recover with slot 1's reply first.
+#       S19: A's egress drops while slot-1 replies are still on their way.
+#     S20: the primary passes only one S-BFD probe in 12, for good. Such a path must be left.
+#     N10: the peer's veerd is stopped and continued.
 #     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
 #     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
 #     *-v07 (need VEERD_V07_BIN): B runs the v0.7.0 release.
@@ -365,7 +362,7 @@ echo "  S1 result: outage=${s1_outage}ms rx_after=${s1_after}/${s1_total} fo_a=$
 [[ "${fo_a:-0}" == "1" && "${fo_b:-0}" == "1" ]] || { echo "FAIL S1: failover_total != 1 (${fo_a}/${fo_b})" >&2; exit 1; }
 [[ "${bd_a:-0}" == "0" && "${bd_b:-0}" == "0" ]] || { echo "FAIL S1: both_slots_dead != 0 (${bd_a}/${bd_b})" >&2; exit 1; }
 [[ "${rep_a:-0}" == "0" ]] || { echo "FAIL S1: replay_drops != 0 (${rep_a})" >&2; exit 1; }
-[[ "${s1_after:-0}" -gt 50 && "${s1_outage:-9999}" -le 400 ]] || { echo "FAIL S1: outage=${s1_outage}ms (> 400ms) or no recovery" >&2; exit 1; }
+[[ "${s1_after:-0}" -gt 50 && "${s1_outage:-9999}" -le 350 ]] || { echo "FAIL S1: outage=${s1_outage}ms (> 350ms) or no recovery" >&2; exit 1; }
 
 echo "=== [S2] Reciprocal Color 30 (30/240 ms WAN timing) bidirectional A-B cut ==="
 build_topology 40 40 30 30 30 30 40 40 40 40
@@ -381,8 +378,8 @@ fo_s2b="$(metric_val 19402 'te_sbfd_failover_total{policy="c30"}')"
 bd_s2a="$(metric_val 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')"
 rep_s2a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S2 result: outage=${s2_outage}ms fo=${fo_s2a}/${fo_s2b} both_dead=${bd_s2a} replay_a=${rep_s2a} rx_after=${s2_after}"
-[[ "${fo_s2a:-0}" == "1" && "${fo_s2b:-0}" == "1" && "${bd_s2a:-0}" == "0" && "${rep_s2a:-0}" == "0" && "${s2_outage:-9999}" -le 500 ]] || {
-  echo "FAIL S2: fo=${fo_s2a}/${fo_s2b} bd=${bd_s2a} rep=${rep_s2a} outage=${s2_outage}ms (> 500ms)" >&2
+[[ "${fo_s2a:-0}" == "1" && "${fo_s2b:-0}" == "1" && "${bd_s2a:-0}" == "0" && "${rep_s2a:-0}" == "0" && "${s2_outage:-9999}" -le 360 ]] || {
+  echo "FAIL S2: fo=${fo_s2a}/${fo_s2b} bd=${bd_s2a} rep=${rep_s2a} outage=${s2_outage}ms (> 360ms)" >&2
   exit 1
 }
 
@@ -468,8 +465,8 @@ fo_s4a="$(metric_val 19401 'te_sbfd_failover_total{policy="c30"}')"
 bd_s4a="$(metric_val 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')"
 rep_s4a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S4 result: outage=${s4_outage}ms fo_a=${fo_s4a} both_dead_a=${bd_s4a} replay_a=${rep_s4a} rx_after=${s4_after}"
-[[ "${fo_s4a:-0}" == "1" && "${bd_s4a:-0}" == "0" && "${rep_s4a:-0}" == "0" && "${s4_outage:-9999}" -le 400 ]] || {
-  echo "FAIL S4: fo=${fo_s4a} bd=${bd_s4a} rep=${rep_s4a} outage=${s4_outage}ms (> 400ms)" >&2
+[[ "${fo_s4a:-0}" == "1" && "${bd_s4a:-0}" == "0" && "${rep_s4a:-0}" == "0" && "${s4_outage:-9999}" -le 350 ]] || {
+  echo "FAIL S4: fo=${fo_s4a} bd=${bd_s4a} rep=${rep_s4a} outage=${s4_outage}ms (> 350ms)" >&2
   exit 1
 }
 
@@ -577,10 +574,8 @@ fi # SBFD_CASES: S1..S8
 # ---------------------------------------------------------------------------------------------
 # S9..S17 reproduce three P1 defects of Color 30 S-BFD (present since v0.7.0) and assert the CORRECT
 # behaviour. S18 reproduces a false failover after a shared silence, S19 one on replies that were
-# already on their way when the headend's egress dropped, and N10 stalls the peer's reflector. All
-# three are known issues: they run to show whether they still reproduce and are not counted in the
-# result. The other N* and G* are guards against false failover and must pass with and without a fix
-# of the P1 defects.
+# already on their way when the headend's egress dropped. N* and G* are guards against false
+# failover; N10 stalls the peer's reflector.
 # Every case runs in its own subshell so that one failure does not hide the others; the script
 # prints a summary table and exits non-zero at the end.
 # ---------------------------------------------------------------------------------------------
@@ -623,7 +618,7 @@ m() { # <port> <metric>: the value, or NA; never fails
 }
 
 fail() {
-  echo "${FAIL_WORD:-FAIL} [${CASE}] $*" >&2
+  echo "FAIL [${CASE}] $*" >&2
   FAILS=$((FAILS + 1))
 }
 
@@ -985,7 +980,7 @@ finish_case() {
 
 RESULTS=()
 NEW_FAILED=0
-run_case() { # <tag> <repro|guard|known> <function>
+run_case() { # <tag> <repro|guard> <function>
   local rc status t0=$SECONDS
   echo "=== [$1] $3 ==="
   # Not inside `if`/`||`: that would disable errexit within the case.
@@ -994,10 +989,6 @@ run_case() { # <tag> <repro|guard|known> <function>
     set -e
     CASE="$1"
     CASE_T0="$(now_ms)"
-    FAIL_WORD="FAIL"
-    if [[ "$2" == "known" ]]; then
-      FAIL_WORD="KNOWN"
-    fi
     FAILS=0
     VAC=0
     FINISHED=0
@@ -1018,14 +1009,9 @@ run_case() { # <tag> <repro|guard|known> <function>
     guard:0) status="PASS" ;;
     guard:10) status="FAIL" ;;
     guard:11) status="VACUOUS" ;;
-    known:0) status="KNOWN ISSUE NOT REPRODUCED" ;;
-    known:10) status="KNOWN ISSUE" ;;
-    known:11) status="KNOWN ISSUE (VACUOUS)" ;;
-    known:*) status="KNOWN ISSUE (ERROR)" ;;
     *) status="ERROR" ;;
   esac
-  # A known issue is reported and never fails the suite.
-  if ((rc != 0)) && [[ "$2" != "known" ]]; then
+  if ((rc != 0)); then
     NEW_FAILED=$((NEW_FAILED + 1))
   fi
   RESULTS+=("[$1] ${status} ($((SECONDS - t0)) s)")
@@ -1480,7 +1466,8 @@ EOF
 
 # A's egress is down for longer than T while replies to slot-1 probes that left before are still on
 # their way. They say nothing about the backup now, and the primary is healthy when the drop ends.
-# A failover while the primary is forwarding is a regression. The case is a mandatory guard.
+# Until slot 0 answers again they cannot be told from those of a real outage of the primary: the
+# verdict has to wait for the slot-1 probes sent after the drop.
 case_s19() {
   local i=0 counted=0
   in_flight_setup
@@ -1891,6 +1878,43 @@ case_n9() {
   expect_eq "primary_failed" "$(m 19401 "$PF")" 0
 }
 
+# A primary that delivers one S-BFD probe in 12 answers every 240 ms and a little, over T = 200 ms:
+# slot 0 is declared dead and answers again about 45 ms later, over and over. Slot 1 needs 90 ms for a
+# round trip, so no reply to a slot-1 probe sent after the timeout is back by then: a rule that waits
+# for one, and forgets the timeout once slot 0 answers (v0.8.0), never leaves this path; with a tick
+# of 25 ms or more it would. Only the S-BFD probes
+# are thinned (IPv4 in IPv6 without SRH, 20 + 8 + 48 B), so neighbor probes and CSPF see no loss.
+# B has no Color 30 policy: it sends no such probes of its own, and A's are the only ones on vab.
+case_s20() {
+  local t_fo drops
+  build_topology 30 30 30 30 30 30 45 45 45 45
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 3 4
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A" || vacuous "a slot is not up before the fault"
+  sleep 1
+  ip netns exec "$NS_A" nft -f - <<'EOF'
+table ip6 veerthin {
+  chain out {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "vab" ip6 daddr fd7e:7e00::/32 ip6 nexthdr 4 ip6 length 76 numgen inc mod 12 != 0 counter drop
+  }
+}
+EOF
+  wait_failover A "$A_VIA_C" 5 || fail "A stayed on a primary that delivers one probe in 12"
+  sleep 0.5
+  recorder_sync
+  t_fo="$(now_ms)"
+  sleep 12
+  drops="$(ip netns exec "$NS_A" nft list table ip6 veerthin | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p')"
+  ((${drops:-0} > 100)) || vacuous "only ${drops:-0} probes were dropped"
+  expect_never A "$t_fo" "$(now_ms)" "$A_DIRECT" "the failed direct path"
+  expect_delivery A
+  expect_eq "failover_total" "$(m 19401 "$FO")" 1
+}
+
 # S18's topology, with B's veerd stopped and continued: its kernel keeps forwarding, and on waking
 # the reflector answers the probes queued in its socket. This only smoke-tests a reflector stall.
 # Slot 1's reply leads only when the stop falls in the 15 ms between a slot-0 arrival and the periodic
@@ -1900,7 +1924,7 @@ case_n9() {
 # sees that lead has not been measured.
 # A stop counts only up to 500 ms: with the 200 ms neighbor probe gap, a longer one can reach the
 # neighbor probes' 700 ms silence threshold. A verdict that follows a longer one makes the case
-# vacuous, not failed.
+# inconclusive, which fails the suite.
 case_n10() {
   local i=0 counted=0 state t0 stop_ms
   slot1_first_setup
@@ -2001,8 +2025,9 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   for c in s9 s10 s11 s12 s13 s14 s15 s16 s17; do
     run_case "${c^^}" repro "case_${c}"
   done
-  run_case "S18" guard case_s18
-  run_case "S19" guard case_s19
+  run_case "S18" repro case_s18
+  run_case "S19" repro case_s19
+  run_case "S20" repro case_s20
   run_case "S9i" repro case_s9
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red
@@ -2014,7 +2039,7 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
   for c in n2 n3 n4 n5 n6 n7 n8 n9 g1; do
     run_case "${c^^}" guard "case_${c}"
   done
-  run_case "N10" known case_n10
+  run_case "N10" guard case_n10
   run_case "G1b" guard case_g1b
   run_case "G2" guard case_g2
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "N1-red" guard case_n1_red

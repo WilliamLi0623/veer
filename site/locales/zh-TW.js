@@ -234,7 +234,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "perf.scale.mid": "中繼鏈路中斷（緊急 LSA）",
   "perf.scale.mid.c": "Color&nbsp;10 與 Color&nbsp;30 批次同步提交（較先前 <span class=\"num\">280.65&nbsp;ms</span> 快 14×）",
   "perf.scale.sbfd": "Color 30 S-BFD 無聲黑洞",
-  "perf.scale.sbfd.c": "控制探測存活、逾時 <span class=\"num\">120&nbsp;ms</span>；獨立 socket / 實驗性共用 socket。v0.9 開發版在主要路徑 deadline 排程逾時後的證據，並移除沒有證據時的 5 ms 輪詢。",
+  "perf.scale.sbfd.c": "控制探測存活、逾時 <span class=\"num\">120&nbsp;ms</span>；獨立 socket / 實驗性共用 socket",
   "perf.scale.silent": "Color 10 無聲黑洞（100% 遺失）",
   "perf.scale.silent.c": "介面維持 UP；嚴格單向剪枝（較先前 <span class=\"num\">3–4&nbsp;s</span> 快約 10×）",
   "perf.scale.stall": "程序卡頓防護（20× <code>SIGSTOP</code> 70&nbsp;ms）",

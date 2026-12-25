@@ -147,7 +147,7 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           set -euo pipefail
-          echo "=== [T2-14] S-BFD ${SUITE#sbfd-} cases (repro: S9-S19; guards: N1-N10, G1-G2) ==="
+          echo "=== [T2-14] S-BFD ${SUITE#sbfd-} cases (repro: S9-S20; guards: N1-N10, G1-G2) ==="
           sudo SBFD_CASES="${SUITE#sbfd-}" REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                VEERD_V07_BIN="$([[ -x target-v07/veerd ]] && echo "$PWD/target-v07/veerd")" \
@@ -474,7 +474,7 @@ jobs:
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
             ;;
           sbfd-repro | sbfd-guards)
-            echo "=== [6.12 T2-13] S-BFD ${1#sbfd-} cases (repro: S9-S19; guards: N1-N10, G1-G2) ==="
+            echo "=== [6.12 T2-13] S-BFD ${1#sbfd-} cases (repro: S9-S20; guards: N1-N10, G1-G2) ==="
             v07=""
             [[ -x target-v07/veerd ]] && v07="$PWD/target-v07/veerd"
             SBFD_CASES="${1#sbfd-}" REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \

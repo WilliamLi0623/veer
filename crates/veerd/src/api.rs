@@ -35,6 +35,7 @@ pub struct SbfdMetricsSnapshot {
     pub backup_up: bool,
     pub primary_failed: bool,
     pub failover_total: u64,
+    pub shared_silence_total: u64,
     pub both_slots_dead_total: u64,
     pub primary_rtt_ms: f64,
     pub backup_rtt_ms: f64,
@@ -1839,6 +1840,11 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
                 out,
                 "te_sbfd_failover_total{{policy=\"{ep}\"}} {}",
                 s.failover_total
+            );
+            let _ = writeln!(
+                out,
+                "te_sbfd_shared_silence_total{{policy=\"{ep}\"}} {}",
+                s.shared_silence_total
             );
             let _ = writeln!(
                 out,

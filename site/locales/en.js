@@ -234,7 +234,7 @@ window.VEER_LOCALES.en = {
   "perf.scale.mid": "Mid-path link down (urgent LSA)",
   "perf.scale.mid.c": "Color&nbsp;10 &amp; Color&nbsp;30 batched together (14× faster than earlier <span class=\"num\">280.65&nbsp;ms</span>)",
   "perf.scale.sbfd": "Color 30 S-BFD silent blackhole",
-  "perf.scale.sbfd.c": "Probes alive, timeout <span class=\"num\">120&nbsp;ms</span>; per-session / experimental shared socket. v0.9 development schedules post-expiry proof at the primary deadline and removes no-proof 5 ms polling.",
+  "perf.scale.sbfd.c": "Probes alive, timeout <span class=\"num\">120&nbsp;ms</span>; per-session / experimental shared socket",
   "perf.scale.silent": "Color 10 silent blackhole (100% loss)",
   "perf.scale.silent.c": "Interface UP; strictly one-way pruning (~10× faster than <span class=\"num\">3–4&nbsp;s</span>)",
   "perf.scale.stall": "Process stall guard (20× <code>SIGSTOP</code> 70&nbsp;ms)",

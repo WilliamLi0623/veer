@@ -101,7 +101,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.hold": "指数ホールドダウン窓の上下限と段階的半減間隔。",
   "cfg.a.severe": "任意設定（デフォルト無効）：現行経路の深刻な片道遅延増大時に <code>max_hold_s</code> ごとに 1 回ホールドダウンを上書きし、即座の往復振盪を防止。",
   "cfg.a.fport": "Color 30 BLAKE3-MAC S-BFD キープアライブの UDP ポート。",
-  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。タイムアウト後のバックアップ証拠はプライマリ deadline を使い、証拠がない場合は worker をポーリングしません。",
+  "cfg.a.ftime": "S-BFD 送信間隔とフェイルオーバータイムアウト（ms）。",
   "cfg.a.frefl": "S-BFD リフレクタソケットが VRF 内でバインドする明示アドレス。",
   "cfg.a.lsa": "LSA フラッディング TTL（<code>1–16</code>）と全量リフレッシュ間隔（秒、<code>&le; lsa_ttl_s / 2</code> に制限）。",
   "cfg.a.relay": "オンデマンド中継モード（<code>\"demand\"</code> または即時ロールバック用 <code>\"blind\"</code>）、決定論的バックアップファンアウト <code>0–8</code>、指数送信ダンピング下限（ms、<code>0</code> で無効）。",
@@ -205,7 +205,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "rb.faq.4": "<b>制限付き書き込み有効時に起動拒否：</b><code>agent_write_enabled = true</code> ではループバック <code>metrics_bind</code> と 32 バイト以上の <code>api_write_token</code> が必須。",
   "rb.faq.5": "<b><code>oif_stats</code> オーバーフローや旧ラベル揺れ：</b><code>v0.7.0</code> では旧 <code>ifindex mod 32</code> を <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）のユーザ空間安定 255 スロット＋オーバーフロー 255（<code>iface=\"other\"</code>）へ刷新しました。先に <code>veerd</code> を更新してから <code>te_tc_classifier.bpf.o</code> を再読込してください。",
   "rb.faq.6": "<b>既知の問題：Color 30 のトラフィックが不通の経路に残る場合がある。</b>S-BFD に一度も応答しなかった経路は約 4 s で切り替わります。ただし、バックアッププローブが上がっていて、相手側の通常の経路経由で応答を受けている場合に限ります。その戻り経路も壊れていると（両端が双方向とも不通の経路に直接起動した場合や、相手側の戻り経路が壊れたままの場合）切り替わりません。切り替え中の再起動では、カーネルの経路が新しいバックアップ経路で、相手が数秒以内に応答する場合に限り、<code>veerd</code> は新しい主経路を判定するあいだその経路を維持します。同一ポリシーで <code>te_sbfd_primary_up == 0</code>、<code>te_sbfd_backup_up == 1</code>、<code>te_policy_using_backup == 0</code> が 30 s を超えて続く場合にアラートし、有効なホップを確認してください。障害が直るまで該当のアンダーレイリンクを down にします（<code>ip -n &lt;netns&gt; link set dev &lt;iface&gt; down</code>）。<code>te_sbfd_primary_failed == 1</code> の間は、<code>veerd</code> の再起動やアップグレードの前にこれを実施してください。再起動だけでは解決しません。",
-  "rb.faq.7": "<b>誤切り替えのケースを修正しました。Color 30 S-BFD は証拠ウィンドウを使用します。</b>バックアップ応答は主経路の期限切れ後に送信されたプローブに対応し、すでに送信中の主経路応答には プローブ間隔に応じた猶予を設けます。Linux 7.0.0-1024-azure / 6.12.117 の実カーネル S18 と S19 は成功しました。実障害時の切り替えはバックアップの往復遅延 1 回分と猶予分だけ遅くなる場合があります。詳細は runbook の「Other limits of Color 30 S-BFD」を参照してください。",
+  "rb.faq.7": "<b>短い無応答のあと、Color 30 の S-BFD が正常な主経路を切り替える場合がまだある（<code>v0.7.0</code> よりまれ）。</b><code>v0.8.0</code> より後のバージョンでは、切り替えは、主経路の無応答中に送ったバックアップのプローブが応答されるかタイムアウトするまで保留され、それらもすべて失われていれば取りやめます（<code>te_sbfd_shared_silence_total</code> に計上）。両経路が同時に無応答だった間にバックアップのプローブが 1 つも送られていないと、誤った切り替えがまだ起こりえます。既定のタイマーでは、バックアップのプローブは約 100 ms ごとです。バックアップ経路は機能し、主経路は 10 s 間途切れなく応答すると再び選択の対象になります。<code>fast_probe_timeout_ms</code> を 200 ms、またはアンダーレイで生じる無応答時間より大きくすると、ほとんど起こらなくなります。その分、実際の障害での切り替えは遅くなり、バックアップのタイムアウトも大きくなります（主タイムアウトの 3 倍が既定の 300 ms を超えると、その値になります）。詳細はメイン（英語版）の runbook（docs/runbook.md）の \"Other limits of Color 30 S-BFD\" にあります。",
 
   "footer.license": "<code>MIT OR Apache-2.0</code> のデュアルライセンス。クリーンルームの Rust 実装で、AGPL コードのコピーはゼロです。",
   "footer.credit": "時刻同期なしの片道遅延のアイデアは <a href='https://github.com/KusakabeShi/EtherGuard-VPN'><code>KusakabeShi/EtherGuard-VPN</code></a>（MIT）に帰属します。",
