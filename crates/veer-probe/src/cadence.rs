@@ -165,13 +165,15 @@ impl CarryMap {
     pub fn observe(&mut self, sample: &LinkBytesMap, ts_ns: i64) {
         for peer in self.peers.values_mut() {
             // No window to judge when none was running, when an interface changed, or when it
-            // has run too long to say what the link carries now.
+            // has run too long to say what the link carries now. Nothing is known across such a
+            // break, so a bulk window before it no longer counts toward the two that confirm.
             let window = peer
                 .start_ns
                 .zip(peer.window_traffic(sample))
                 .map(|(start_ns, traffic)| (ts_ns.saturating_sub(start_ns), traffic))
                 .filter(|&(dt_ns, _)| dt_ns <= CARRY_MAX_WINDOW_NS);
             let Some((dt_ns, traffic)) = window else {
+                peer.last_bulk_ns = None;
                 peer.restart(sample, ts_ns);
                 continue;
             };
@@ -415,6 +417,34 @@ mod tests {
             feed.add("wg0", (100_000, 1420), NONE);
             feed.sample_after(6 * SEC);
             assert!(!feed.busy());
+        }
+    }
+
+    #[test]
+    fn a_bulk_window_before_a_break_does_not_confirm_one_after_it() {
+        type Break = fn(&mut Feed);
+        let breaks: [(&str, Break); 3] = [
+            ("a gap over 5 s", |feed| feed.sample_after(6 * SEC)),
+            ("the interface gone and back", |feed| {
+                let saved = feed.counters.remove("wg0").unwrap();
+                feed.sample_after(SEC);
+                feed.counters.insert("wg0".into(), saved);
+                feed.sample_after(SEC);
+            }),
+            ("the interface recreated", |feed| {
+                feed.recreate("wg0");
+                feed.sample_after(SEC);
+            }),
+        ];
+        for (what, interrupt) in breaks {
+            let mut feed = Feed::new(&["wg0"]);
+            feed.second(BULK, NONE);
+            interrupt(&mut feed);
+            // Well within the 10 s that two bulk windows may lie apart.
+            feed.second(BULK, NONE);
+            assert!(!feed.busy(), "confirmed across {what}");
+            feed.second(BULK, NONE);
+            assert!(feed.busy(), "two windows after {what}");
         }
     }
 
