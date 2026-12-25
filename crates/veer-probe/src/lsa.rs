@@ -487,7 +487,10 @@ impl LsaDb {
             'outer: for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
                 for (idx, prev) in stored.packet.entries.iter().enumerate() {
                     if prev.peer_id == e.peer_id {
-                        found = stored.baseline_slopes.get(idx).copied().unwrap_or(0);
+                        // A slope measured against the peer's previous boot says nothing now.
+                        if prev.peer_epoch == e.peer_epoch {
+                            found = stored.baseline_slopes.get(idx).copied().unwrap_or(0);
+                        }
                         break 'outer;
                     }
                 }
