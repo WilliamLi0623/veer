@@ -16,6 +16,8 @@ hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
 max_hold_s = 600
+# A path far over its policy's max_loss_ratio may leave the hold-down early (loss_constraint_escape),
+# at most once per max_hold_s; this allowance is shared with severe_hold_override.
 # lsa_min_interval_ms = 2000      # delta origination damping floor (ms); 0 = legacy unthrottled
 # relay_mode = "demand"           # demand (default, O((1+rho)*d) copies) | blind (legacy v0.4.1 O(d^2))
 # relay_rho = 2                   # deterministic designated relays per (origin, target) in 0..=8
@@ -47,7 +49,7 @@ max_hold_s = 600
 # wire_epoch = "auto"             # v2 | auto (auto upgrades to veer/v3 once all live origins advertise V3_READY for 3 * lsa_ttl_s)
 
 # Optional Regime A (veer/v3) scale & multi-container controls (safe defaults):
-# metric_refresh_s = 30           # MetricLsa full refresh interval (5..=300 s)
+# metric_refresh_s = 30           # MetricLsa full refresh interval (5..=300 s); also used by the monthly TX estimate
 # structure_refresh_s = 300       # StructureLsa full refresh interval (30..=3600 s)
 # pic_nexthops = false            # opt-in shared PIC seg6 nexthop objects (probed at startup in Apply mode)
 # usid_max_containers = 2         # 2 (default in v0.7+, up to 11 hops when Stage 0 verified & all mesh nodes advertise bit 5) or 1 (force 5-hop single container)
