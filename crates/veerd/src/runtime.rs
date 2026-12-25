@@ -16,7 +16,7 @@ use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
     compile_policy_route, ensure_neighbor_locators, populate_multi_transport_desired_spec,
     reconcile_startup_orphans, sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables,
-    BootDataplaneSnapshot, StartupDesiredSpec,
+    peer_nexthop_id, transport_nexthop_gateway, BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
     apply_flex_plans, flex_link_view, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexLinkSets,
@@ -76,8 +76,8 @@ use veer_cspf::{
     TopologyGraph,
 };
 use veer_dataplane::{
-    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
-    WriteMode,
+    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer,
+    RouteKey, RouteKeyV6, WriteMode,
 };
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
@@ -392,6 +392,30 @@ fn scoped_nodes(sol: &Option<Arc<GaugeSolution>>) -> Option<&BTreeSet<NodeId>> {
         .and_then(|s| s.scoped_negative_cycle_nodes.as_ref())
 }
 
+fn audit_needs_route_heal(
+    sbfd_install_pending: bool,
+    in_sync: bool,
+    audit_mismatch: bool,
+    route_mtu_changed: bool,
+) -> bool {
+    !sbfd_install_pending && (!in_sync || audit_mismatch || route_mtu_changed)
+}
+
+/// Recovers the transport represented by an existing veer-owned nexthop when its interface and
+/// gateway still match a configured transport. A mismatched or absent object is ignored so startup
+/// can safely fall back to the primary transport.
+fn preserved_transport_for_nexthop(
+    adj: &veer_common::AdjConfig,
+    observed: Option<&(u32, Option<Ipv6Addr>)>,
+    ifindex: impl Fn(&str) -> Option<u32>,
+) -> Option<TransportId> {
+    let &(oif, gateway) = observed?;
+    adj.resolved_transports()
+        .into_iter()
+        .find(|tx| ifindex(&tx.iface) == Some(oif) && transport_nexthop_gateway(tx) == gateway)
+        .map(|tx| tx.id)
+}
+
 /// Replacement for a downed active path: the precomputed backup if usable, else CSPF on `graph`.
 /// While S-BFD remembers a failed path, only a clean backup is taken as is.
 fn select_link_down_fallback(
@@ -608,6 +632,9 @@ fn evaluate_and_apply_live_transports(
                                 ),
                                 old_cost_ms: Some(ref_delay_ms),
                                 new_cost_ms: (ref_delay_ms - improvement_ms).max(0.0),
+                                proof_age_ms: None,
+                                evidence_wait_ms: None,
+                                install_ms: None,
                             };
                             eprintln!(
                                 "TRANSPORT_SWITCH peer={}({}) [{reason}]: tx {from} ({from_iface}) -> tx {to} ({}) gain={improvement_ms:.2}ms",
@@ -1277,7 +1304,15 @@ fn run_sbfd_worker(
                     }
                     SbfdVerdict::Install(targets) => targets,
                 };
+                let (proof_age_ms, evidence_wait_ms) = s
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .evidence_timing_ns(now_u)
+                    .map(|(proof, wait)| (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0))
+                    .unzip();
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
+                let install_start_ns = mono_raw_ns().max(0) as u64;
                 s.state.lock().unwrap_or_else(|e| e.into_inner()).begin_install();
                 let install_res = programmer.install_routes_batch(&routes);
                 let mut v_idx = Vec::new();
@@ -1305,6 +1340,12 @@ fn run_sbfd_worker(
                         verify_err += 1;
                     }
                 }
+                let install_ms = Some(
+                    mono_raw_ns()
+                        .max(0)
+                        .saturating_sub(install_start_ns as i64) as f64
+                        / 1_000_000.0,
+                );
                 if !committed.is_empty() {
                     s.state.lock().unwrap_or_else(|e| e.into_inner()).mark_failed_over_with_late(is_late_arm);
                     if never_armed {
@@ -1321,6 +1362,9 @@ fn run_sbfd_worker(
                     committed,
                     apply_errors: apply_err,
                     verify_errors: verify_err,
+                    proof_age_ms,
+                    evidence_wait_ms,
+                    install_ms,
                 });
             }
         }
@@ -1981,12 +2025,28 @@ pub(crate) fn run_agent(
         let mut live_tx_in_sync: BTreeMap<NodeId, bool> = BTreeMap::new();
         for adj in &cfg.probe.adjacencies {
             if adj.has_extra_transports() && adj.transport_mode != TransportMode::PrimaryOnly {
-                live_tx_selectors.insert(adj.peer_id, PeerTransportSelector::new(sel_cfg.clone()));
+                let preserved_tx = preserved_transport_for_nexthop(
+                    adj,
+                    boot_snap
+                        .main_nexthop_details
+                        .get(&peer_nexthop_id(cfg.route_proto, adj.peer_id)),
+                    |name| programmer.ifindex(name).ok(),
+                );
+                let initial_tx = preserved_tx.unwrap_or(TransportId::PRIMARY);
+                let mut selector = PeerTransportSelector::new(sel_cfg.clone());
+                selector.committed = initial_tx;
+                live_tx_selectors.insert(adj.peer_id, selector);
+                active_outbound.insert(adj.peer_id, initial_tx);
                 if allow_writes {
-                    let ok = adj
-                        .transport_by_id(TransportId::PRIMARY)
-                        .and_then(|tx| apply_peer_transport_2pc(&mut programmer, &cfg, adj, &tx).ok())
-                        .is_some();
+                    let ok = if preserved_tx.is_some() {
+                        true
+                    } else {
+                        adj.transport_by_id(TransportId::PRIMARY)
+                            .and_then(|tx| {
+                                apply_peer_transport_2pc(&mut programmer, &cfg, adj, &tx).ok()
+                            })
+                            .is_some()
+                    };
                     live_tx_in_sync.insert(adj.peer_id, ok);
                 } else {
                     live_tx_in_sync.insert(adj.peer_id, false);
@@ -2754,6 +2814,9 @@ pub(crate) fn run_agent(
                             new_summary,
                             old_cost_ms: Some(old_cost_ms),
                             new_cost_ms: bk_path.cost_ms,
+                            proof_age_ms: notice.proof_age_ms,
+                            evidence_wait_ms: notice.evidence_wait_ms,
+                            install_ms: notice.install_ms,
                         };
                         shipper.try_ship(ev.clone());
                         events.push_back(ev);
@@ -3413,6 +3476,9 @@ pub(crate) fn run_agent(
                                     new_summary: s.summary.clone(),
                                     old_cost_ms: s.live_old_cost_ms,
                                     new_cost_ms: s.chosen.cost_ms,
+                                    proof_age_ms: None,
+                                    evidence_wait_ms: None,
+                                    install_ms: None,
                                 };
                                 deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), s.reason.clone(), s.summary.clone(), ev));
                             } else {
@@ -3481,6 +3547,9 @@ pub(crate) fn run_agent(
                             new_summary: format!("reason: {}", tcmd.req.reason),
                             old_cost_ms: Some(cost),
                             new_cost_ms: cost,
+                            proof_age_ms: None,
+                            evidence_wait_ms: None,
+                            install_ms: None,
                         };
                         eprintln!("AUDIT bounded_agent_tune '{}' [{}]: {}", p.rule.name, tcmd.diff_summary, tcmd.req.reason);
                         shipper.try_ship(ev.clone());
@@ -4262,6 +4331,9 @@ pub(crate) fn run_agent(
                                 new_summary: format!("ref_tx={new_tx} shift_ms={shift_ms:+.3}"),
                                 old_cost_ms: None,
                                 new_cost_ms: shift_ms,
+                                proof_age_ms: None,
+                                evidence_wait_ms: None,
+                                install_ms: None,
                             };
                             eprintln!(
                                 "TRANSPORT_REF_SPLICE peer={}({}) tx {} -> {} (shift={:+.3} ms)",
@@ -5092,7 +5164,12 @@ pub(crate) fn run_agent(
                                     let audit_mismatch = kernel_snapshot
                                         .as_ref()
                                         .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                    let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
+                                    let need_heal = audit_needs_route_heal(
+                                        p.sbfd_install_pending(),
+                                        p.in_sync,
+                                        audit_mismatch.is_some(),
+                                        desired.route_mtu != p.last_route_mtu,
+                                    );
                                     if need_heal && !nf_frozen {
                                         if let Some(ref reason) = audit_mismatch {
                                             eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
@@ -5228,7 +5305,7 @@ pub(crate) fn run_agent(
                                 );
                                 let deg = stable_bk.is_none();
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                    p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                                    p.sm.active.clone(),
                                     Some(pair.primary.clone()),
                                     stable_bk,
                                 );
@@ -5383,6 +5460,9 @@ pub(crate) fn run_agent(
                                                     new_summary,
                                                     old_cost_ms: live_old_cost_ms,
                                                     new_cost_ms: chosen.cost_ms,
+                                                    proof_age_ms: None,
+                                                    evidence_wait_ms: None,
+                                                    install_ms: None,
                                                 };
                                                 shipper.try_ship(ev.clone());
                                                 events.push_back(ev);
@@ -5431,7 +5511,12 @@ pub(crate) fn run_agent(
                                         let audit_mismatch = kernel_snapshot
                                             .as_ref()
                                             .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                        let need_heal = !p.in_sync || audit_mismatch.is_some() || desired.route_mtu != p.last_route_mtu;
+                                        let need_heal = audit_needs_route_heal(
+                                            p.sbfd_install_pending(),
+                                            p.in_sync,
+                                            audit_mismatch.is_some(),
+                                            desired.route_mtu != p.last_route_mtu,
+                                        );
                                         if need_heal && !nf_frozen {
                                             if let Some(ref reason) = audit_mismatch {
                                                 eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
@@ -6236,6 +6321,9 @@ fn sync_policy_mtu_infeasible(
                 ),
                 old_cost_ms: p.sm.active.as_ref().map(|a| a.cost_ms),
                 new_cost_ms: 0.0,
+                proof_age_ms: None,
+                evidence_wait_ms: None,
+                install_ms: None,
             };
             eprintln!(
                 "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
@@ -6293,6 +6381,9 @@ fn sync_route_mtu_below_v6_min(
                 ),
                 old_cost_ms: Some(active_cost),
                 new_cost_ms: active_cost,
+                proof_age_ms: None,
+                evidence_wait_ms: None,
+                install_ms: None,
             };
             eprintln!(
                 "WARN RouteMtuBelowIpv6Min '{}': inner_mtu={} B < 1280 B (route_mtu={})",
@@ -6355,9 +6446,10 @@ fn refresh_l2_pw_map_handle(
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
+        audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans, compute_probe_silent_thr_ns,
         flood_cap_reject_hint, gate_sbfd_verdict, rollback_side_errors, sync_route_mtu_below_v6_min,
-        sync_sbfd_session_plans, sync_sbfd_slots, SbfdTicker, SbfdVerdict,
+        preserved_transport_for_nexthop, sync_sbfd_session_plans,
+        sync_sbfd_slots, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{apply_path_memory, PathView, PolicyRuntime, SbfdSessionHandle, SolveParams};
@@ -6371,7 +6463,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::net::Ipv4Addr;
     use veer_common::{
-        AbstractPath, Color, DataplaneKind, NodeId, ObjectiveKind, PolicyRule, TeEvent,
+        AbstractPath, AdjConfig, Color, DataplaneKind, NatRole, NodeId, ObjectiveKind, PolicyRule,
+        TeEvent, TransportConfig, TransportId, TransportMode, UnderlayFamily,
     };
     use veer_cspf::{AntiFlapConfig, AntiFlapState};
     use veer_dataplane::{create_backend, ObservedRoute, RouteKey};
@@ -6402,6 +6495,77 @@ mod tests {
         assert_eq!(compute_probe_silent_thr_ns(50), 300_000_000);
         assert_eq!(compute_probe_silent_thr_ns(100), 350_000_000);
         assert_eq!(compute_probe_silent_thr_ns(200), 700_000_000);
+    }
+
+    #[test]
+    fn audit_does_not_restore_primary_while_sbfd_install_is_pending() {
+        assert!(!audit_needs_route_heal(true, true, true, true));
+        assert!(audit_needs_route_heal(false, true, true, false));
+        assert!(audit_needs_route_heal(false, false, false, false));
+        assert!(!audit_needs_route_heal(false, true, false, false));
+    }
+
+    #[test]
+    fn restart_preserves_a_matching_live_transport_nexthop() {
+        let secondary = TransportId::new(2).unwrap();
+        let adj = AdjConfig {
+            peer_id: NodeId::new(2).unwrap(),
+            peer_name: "peer".to_string(),
+            iface: "wg-primary".to_string(),
+            local_addr: "10.0.0.1".parse().unwrap(),
+            remote_addr: "10.0.0.2".parse().unwrap(),
+            remote_port: 52010,
+            configured_mtu: 1420,
+            capacity_mbps: 1000.0,
+            affinity_bits: 0,
+            srlg_ids: Vec::new(),
+            local_addr6: None,
+            remote_addr6: None,
+            wg_public_key: None,
+            peer_nat_role: NatRole::Disabled,
+            transport_mode: TransportMode::Failover,
+            underlay: UnderlayFamily::Ipv4,
+            bias_ms: 0.0,
+            transports: vec![TransportConfig {
+                id: secondary,
+                name: "backup".to_string(),
+                iface: "wg-secondary".to_string(),
+                local_addr: "10.0.1.1".parse().unwrap(),
+                remote_addr: "10.0.1.2".parse().unwrap(),
+                remote_port: 52010,
+                configured_mtu: 1400,
+                local_addr6: None,
+                remote_addr6: None,
+                underlay: UnderlayFamily::Ipv4,
+                bias_ms: 0.0,
+                capacity_mbps: None,
+                wg_public_key: None,
+                peer_nat_role: None,
+            }],
+        };
+        let ifindex = |name: &str| match name {
+            "wg-primary" => Some(10),
+            "wg-secondary" => Some(42),
+            _ => None,
+        };
+        assert_eq!(
+            preserved_transport_for_nexthop(&adj, Some(&(42, None)), ifindex),
+            Some(secondary)
+        );
+        assert_eq!(
+            preserved_transport_for_nexthop(
+                &adj,
+                Some(&(42, Some("2001:db8::2".parse().unwrap()))),
+                ifindex,
+            ),
+            None,
+            "a gateway mismatch must not preserve a stale nexthop"
+        );
+        assert_eq!(
+            preserved_transport_for_nexthop(&adj, Some(&(99, None)), ifindex),
+            None,
+            "an interface mismatch must fall back to normal startup selection"
+        );
     }
 
     #[test]

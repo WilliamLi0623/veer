@@ -6,6 +6,30 @@
 > - **Directly reproducible from this repository:** `cargo test --workspace --locked` (290+ unit and property tests, including 100-node CSPF, 200-node PCG gauge, 1,000-node Regime A SPT-DAG Flex, 1,000-graph demand-relay Theorem R1, RFC 8032/7748/FIPS 203 ML-KEM-768 vectors, and `aged_state_heap_budget`), `cargo run --profile ci-fast --locked -p veer-clock-harness -- --assert` (12 scenarios including `S8_subms_intra_region`, `S9_adaptive_cadence`, `S9c_pin_flap`, `S10_oneway_congest_4n`, and `S10b_freq_plus_congest`), `veerctl verify-k1 --self-test` (APSP & SPT-DAG), `scripts/bench-control-plane-scale.sh` + `bench/scale/analyze.py` (`v0.7.0` 8-cell Linux `7.0.14` archive under [`bench/scale/results/v0.7.0/dual-xeon-k7.0/`](../bench/scale/results/v0.7.0/dual-xeon-k7.0/) alongside the `v0.6.0` 22-cell and `v0.5.0` 17-cell archives), `scripts/lab/stage0-joint.sh` (9/9 archived for `v0.7.0` on Linux `6.12 LTS` and `7.0.14`), `scripts/lab/stage0-pq.sh` (5/5 archived on both kernels), `scripts/bench/bench-l2-tcx.sh` (`98.44%` of L3 `End.DT4` archived under [`bench/l2/results/v0.7.0/dual-xeon-k7.0/`](../bench/l2/results/v0.7.0/dual-xeon-k7.0/)), and `scripts/bench/bench-64b.sh` (requires Linux + optional VPP).
 > - **Author-reported lab measurements (raw logs not archived in this repo):** Sections 2-5 Mpps tables, failover latency breakdown (`5 / 20 / 174 / 280.5 ms`), cloud throughput (`1.79 vs 1.73 Gbps`), hot eBPF update (`12 ms`), and earlier `v0.1` 4-node Prometheus series (`789`). Treat them as author-reported point-in-time lab notes, not independently verified benchmarks. Archived multi-node `VmRSS`/`VmHWM`, control-plane TX bandwidth, tick cost, PQ metrics, L2 TCX ratio, and Prometheus series across `N = 4..100` are reported in Section 6 below.
 
+## v0.8.0 Candidate Real-Kernel Evidence
+
+The merged v0.8.0 candidate was exercised by the hosted Linux `7.0.0-1024-azure` lane and the `virtme-ng` Linux `6.12.117+deb13-amd64` lane. These runs are the current evidence for the S-BFD evidence-window change. They are separate from the historical `v0.7.0` scale archives below.
+
+| Scenario | Linux 7.0.0 | Linux 6.12.117 | Guard budget |
+| :--- | ---: | ---: | ---: |
+| S1 outage | 355--365 ms | 360--370 ms | <= 400 ms |
+| S2 outage | 440 ms | 430--440 ms | <= 500 ms |
+| S4 outage | 375 ms | 370--385 ms | <= 400 ms |
+| S18 shared silence | PASS | PASS | mandatory guard |
+| S19 in-flight replies | PASS | PASS | mandatory guard |
+
+The evidence-window adds the backup-path RTT and a bounded grace period to real failover time. The v0.8.0 daemon does not include the experimental forward-path echo. The older `174 ms` and `280.5 ms` figures in Section 4 describe the earlier failover implementation and remain historical measurements.
+
+The current static musl measurements are `veerd` `3,265,328 B` (`3.11 MiB`, x86_64) and `2,581,760 B` (`2.46 MiB`, aarch64), with `veerctl` `1,807,312 B` (`1.72 MiB`) and `1,485,176 B` (`1.42 MiB`).
+
+## v0.9.0 Development Failover Scheduling
+
+The unreleased v0.9.0 work keeps the S18/S19 guards and changes how S-BFD decides. A failover is held until the backup probes sent during the primary's silence are answered or overdue, and dropped if all of them were lost too. While none is held, the shared worker keeps to the regular probe tick instead of waking every 5 ms. The transport selector also keeps loss-only degradation on the damped hold/confirm/budget path while preserving immediate switching for explicit down events, startup preserves a matching veer-owned transport nexthop across restart, and a cached negative display cycle is refreshed immediately until healthy evidence clears it. An earlier candidate, with a different verdict rule, passed S1--S8 and S9--S19 on the Tailscale-reachable Oracle Linux `6.12.122+deb13-cloud-amd64` and Waterloo Linux `7.0.14-34-pve` devices. S18 and S19 passed on both devices. This is development evidence for v0.9.0 and has no release tag.
+
+S-BFD failover events also expose optional `proof_age_ms`, `evidence_wait_ms`, and `install_ms` values. They measure the delay from the primary's timeout to the backup reply that started the failover, the wait for the remaining evidence, and route install plus verification time. Other event types omit these fields.
+
+The same development candidate prevents the 1 s `sec_tick` audit from restoring a primary route while an S-BFD 2PC install is waiting for the main loop to acknowledge it. The audit resumes after acknowledgement.
+
 ## 1. Environment
 
 - **Host:** Dual Intel Xeon `E5-2630 v4 @ 2.20 GHz` (40 vCPUs, NUMA-0 cores `8, 10, 12`), 62 GiB RAM
@@ -68,7 +92,7 @@ Event-driven `sleep_until` deadlines, `RTMGRP_LINK` netlink notifications, `LSA_
 | Silent E2E blackhole (S-BFD) | **`174 ms`** (`176 ms` shared socket) | Isolated 4-netns (`40 ms` netem, `120 ms` timeout) |
 | Silent E2E blackhole (trans-Pacific WAN lab) | **`p95 ≈ 280.5 ms`** | 4-node inter-region lab (~170 ms RTT, `20 ms` interval / `80 ms` timeout) |
 
-On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physical echo-mode timing: ~160–180 ms in-flight drain, `80 ms` S-BFD timeout, `0–20 ms` tick quantization, and `< 1 ms` 2PC netlink route install + `verify_route()`. These S-BFD figures predate `v0.8.0`, which waits for the backup probes sent during the silence before it fails over: up to about one backup round trip more ([runbook](runbook.md#other-limits-of-color-30-s-bfd)). They have not been measured again.
+On the ~170 ms trans-Pacific path, the `p95 ≈ 280.5 ms` floor reflects physical echo-mode timing: ~160–180 ms in-flight drain, `80 ms` S-BFD timeout, `0–20 ms` tick quantization, and `< 1 ms` 2PC netlink route install + `verify_route()`.
 
 ## 5. Cloud Throughput, Control-Plane Scale & Resource Footprint
 

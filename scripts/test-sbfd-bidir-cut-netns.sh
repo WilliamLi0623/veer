@@ -4,7 +4,7 @@
 #   Topology: 4 isolated netns (srv6-lab-sbfd-{a,b,c,d}), A-B direct + A-C-B + A-D-B.
 #   Fault:    netem loss 100% on BOTH ends of A-B (keeps carrier UP so RTMGRP_LINK does NOT fire).
 #   Cases:
-#     S1: Reciprocal Color 30 (20/200 ms) bidirectional cut -> S-BFD failover_total=1, both_slots_dead=0, fast outage.
+#     S1: Reciprocal Color 30 (20/200 ms) bidirectional cut -> S-BFD failover_total=1, both_slots_dead=0, outage <= 350 ms.
 #     S3: Discriminator (backup slot reset right before cut via fault-inject):
 #         - S3-red (VEER_FI_SBFD_LEGACY_REPLY=1): proves legacy reflector fails to arm backup under bidir cut (failover=0).
 #         - S3-green (PR 3b multi-path + R2 late-arm + R3 fast re-arm): failover_total=1, both_slots_dead=0.
@@ -18,6 +18,7 @@
 #     S18, S19: false failovers of a healthy primary (v0.7.0 has them too).
 #       S18: both slots go silent together and recover with slot 1's reply first.
 #       S19: A's egress drops while slot-1 replies are still on their way.
+#     S20: the primary passes only one S-BFD probe in 12, for good. Such a path must be left.
 #     N10: the peer's veerd is stopped and continued.
 #     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
 #     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
@@ -65,9 +66,13 @@ snapshot_root() {
   local out="$1"
   {
     echo "=== V4_ROUTES ==="
-    ip -4 route show table all 2>/dev/null | sort
+    # Tailscale may add or remove peer host routes in table 52 while a test is
+    # running. Those routes are outside the lab namespace and are not Veer's
+    # write surface. Keep the rest of the host route snapshot strict.
+    ip -4 route show table all 2>/dev/null | sed -E '/(^| )dev tailscale0( |$)/d' | sort
     echo "=== V6_ROUTES ==="
-    ip -6 route show table all 2>/dev/null | sed -E 's/ expires [0-9]+sec//g' | sort
+    ip -6 route show table all 2>/dev/null \
+      | sed -E '/(^| )dev tailscale0( |$)/d; s/ expires [0-9]+sec//g' | sort
     echo "=== V4_RULES ==="
     ip -4 rule show 2>/dev/null | sort
     echo "=== V6_RULES ==="
@@ -199,6 +204,8 @@ fast_probe_port = 52020
 fast_probe_interval_ms = ${iv_ms}
 fast_probe_timeout_ms = ${to_ms}
 fast_probe_reflector_ip = "10.99.${nid}.1"
+EOF
+  cat >> "$cfg" <<EOF
 
 [probe]
 node_id = ${nid}
@@ -372,7 +379,7 @@ bd_s2a="$(metric_val 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')"
 rep_s2a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S2 result: outage=${s2_outage}ms fo=${fo_s2a}/${fo_s2b} both_dead=${bd_s2a} replay_a=${rep_s2a} rx_after=${s2_after}"
 [[ "${fo_s2a:-0}" == "1" && "${fo_s2b:-0}" == "1" && "${bd_s2a:-0}" == "0" && "${rep_s2a:-0}" == "0" && "${s2_outage:-9999}" -le 360 ]] || {
-  echo "FAIL S2: fo=${fo_s2a}/${fo_s2b} bd=${bd_s2a} rep=${rep_s2a} outage=${s2_outage}ms" >&2
+  echo "FAIL S2: fo=${fo_s2a}/${fo_s2b} bd=${bd_s2a} rep=${rep_s2a} outage=${s2_outage}ms (> 360ms)" >&2
   exit 1
 }
 
@@ -459,7 +466,7 @@ bd_s4a="$(metric_val 19401 'te_sbfd_both_slots_dead_total{policy="c30"}')"
 rep_s4a="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
 echo "  S4 result: outage=${s4_outage}ms fo_a=${fo_s4a} both_dead_a=${bd_s4a} replay_a=${rep_s4a} rx_after=${s4_after}"
 [[ "${fo_s4a:-0}" == "1" && "${bd_s4a:-0}" == "0" && "${rep_s4a:-0}" == "0" && "${s4_outage:-9999}" -le 350 ]] || {
-  echo "FAIL S4: fo=${fo_s4a} bd=${bd_s4a} rep=${rep_s4a} outage=${s4_outage}ms" >&2
+  echo "FAIL S4: fo=${fo_s4a} bd=${bd_s4a} rep=${rep_s4a} outage=${s4_outage}ms (> 350ms)" >&2
   exit 1
 }
 
@@ -1366,7 +1373,7 @@ EOF
 # Both slots are silent together for about 400 ms: slot 0 is declared dead (200 ms), inside the
 # late-arm window (600 ms after that). The path is healthy again when the replies return, so neither
 # headend may fail over, although slot 1's reply is the first to arrive.
-# A verdict that follows a blip too long to count makes the case vacuous, not failed.
+# A verdict after any counted blip is a regression. The case is a mandatory guard.
 case_s18() {
   local i=0 counted=0
   slot1_first_setup
@@ -1871,6 +1878,42 @@ case_n9() {
   expect_eq "primary_failed" "$(m 19401 "$PF")" 0
 }
 
+# A primary that delivers one S-BFD probe in 12 answers every 240 ms and a little, over T = 200 ms:
+# slot 0 is declared dead and answers again about 45 ms later, over and over. Slot 1 needs 90 ms for a
+# round trip, so no reply to a slot-1 probe sent after the timeout is back by then: a rule that waits
+# for one, and forgets the timeout once slot 0 answers, never leaves this path. Only the S-BFD probes
+# are thinned (IPv4 in IPv6 without SRH, 20 + 8 + 48 B), so neighbor probes and CSPF see no loss.
+# B has no Color 30 policy: it sends no such probes of its own, and A's are the only ones on vab.
+case_s20() {
+  local t_fo drops
+  build_topology 30 30 30 30 30 30 45 45 45 45
+  one_sided_cfgs
+  min_hold_2s 1
+  start_recorder
+  start_nodes 1 2 3 4
+  wait_direct A || vacuous "primary is not direct before the fault"
+  wait_sbfd_both_up 19401 "${CASE}-A" || vacuous "a slot is not up before the fault"
+  sleep 1
+  ip netns exec "$NS_A" nft -f - <<'EOF'
+table ip6 veerthin {
+  chain out {
+    type filter hook postrouting priority 0; policy accept;
+    oifname "vab" ip6 daddr fd7e:7e00::/32 ip6 nexthdr 4 ip6 length 76 numgen inc mod 12 != 0 counter drop
+  }
+}
+EOF
+  wait_failover A "$A_VIA_C" 5 || fail "A stayed on a primary that delivers one probe in 12"
+  sleep 0.5
+  recorder_sync
+  t_fo="$(now_ms)"
+  sleep 12
+  drops="$(ip netns exec "$NS_A" nft list table ip6 veerthin | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p')"
+  ((${drops:-0} > 100)) || vacuous "only ${drops:-0} probes were dropped"
+  expect_never A "$t_fo" "$(now_ms)" "$A_DIRECT" "the failed direct path"
+  expect_delivery A
+  expect_eq "failover_total" "$(m 19401 "$FO")" 1
+}
+
 # S18's topology, with B's veerd stopped and continued: its kernel keeps forwarding, and on waking
 # the reflector answers the probes queued in its socket. This only smoke-tests a reflector stall.
 # Slot 1's reply leads only when the stop falls in the 15 ms between a slot-0 arrival and the periodic
@@ -1983,6 +2026,7 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   done
   run_case "S18" repro case_s18
   run_case "S19" repro case_s19
+  run_case "S20" repro case_s20
   run_case "S9i" repro case_s9
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
   run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red

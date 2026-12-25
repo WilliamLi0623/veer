@@ -79,6 +79,8 @@ pub enum SbfdGate {
 #[derive(Debug, Clone, Copy, Default)]
 struct Pending {
     since_ns: u64,
+    /// When the primary's timeout ran out.
+    expiry_ns: u64,
     /// Sequence number of slot 0's last accepted reply when it fell due.
     after_seq: u64,
     late: bool,
@@ -1135,6 +1137,7 @@ impl SbfdSessionState {
             Some(p) => p,
             None => Pending {
                 since_ns: now_ns,
+                expiry_ns: self.pri.last_rx_ns.saturating_add(pri_timeout_ns),
                 after_seq: self.pri.last_seq,
                 late: due?,
                 budget_ns: self
@@ -1219,6 +1222,13 @@ impl SbfdSessionState {
         if let Some(p) = self.pending.as_mut() {
             (p.refused, p.install_failed) = (true, true);
         }
+    }
+
+    /// For the failover event: from the primary's timeout to the backup reply that made the held
+    /// verdict fall due, and from there to now.
+    pub fn evidence_timing_ns(&self, now_ns: u64) -> Option<(u64, u64)> {
+        let p = self.pending?;
+        Some((p.since_ns.saturating_sub(p.expiry_ns), now_ns.saturating_sub(p.since_ns)))
     }
 
     /// How long a verdict waits for evidence, and, refused, to be acted on.
@@ -1372,9 +1382,13 @@ impl SbfdSessionState {
         backoff_until_ns: u64,
     ) -> Option<u64> {
         let undecided = |p: Pending| !p.go && now_ns.saturating_sub(p.since_ns) <= self.pending_limit_ns();
-        if self.in_late_arm_window(now_ns, bk_timeout_ns) || self.pending.is_some_and(undecided) {
-            // Inside bounded R2 late-arm window: wake promptly as soon as backup replies arrive.
+        if self.pending.is_some_and(undecided) {
             return Some(now_ns.saturating_add(5_000_000).max(backoff_until_ns));
+        }
+        if self.in_late_arm_window(now_ns, bk_timeout_ns) {
+            // Only a reply can give the verdict now, and it wakes the worker by itself.
+            let floor = not_before_ns.max(backoff_until_ns);
+            return (floor > now_ns).then_some(floor);
         }
         self.next_failover_deadline_ns(pri_timeout_ns)
             .filter(|&d| d > last_eval_deadline_ns)
@@ -2511,7 +2525,7 @@ mod tests {
         assert_eq!(sm.eval_failover_and_latch(1320 * ms, pri_to, bk_to, &mut last_eval), None);
         assert_eq!(
             sm.next_eval_wake_ns(1400 * ms, pri_to, bk_to, last_eval, 0, 0),
-            Some(1405 * ms)
+            None
         );
         assert_eq!(sm.eval_failover_and_latch(2000 * ms, pri_to, bk_to, &mut last_eval), None);
         assert_eq!(
@@ -3338,8 +3352,8 @@ mod tests {
         sm.bk.last_rx_ns = 1;
         let mut last_eval = 0u64;
         let loops = count_worker_wakeups(&mut sm, &mut last_eval, (1070 * ms, 6070 * ms, tick), (pri_to, bk_to));
-        // 5 s at 20 ms = 250 ticks, plus at most one extra wake-up per 5 ms of the 300 ms window.
-        assert!(loops <= 330, "expected about one wake-up per tick, got {loops}");
+        // 5 s at 20 ms = 250 ticks, and no timer of the window's own.
+        assert!(loops <= 270, "expected about one wake-up per tick, got {loops}");
 
         // Latching must not disarm detection: a revived pair that dies again still fails over.
         for seq in 10..=12 {

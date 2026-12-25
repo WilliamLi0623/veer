@@ -75,7 +75,7 @@ impl PolicyRuntime {
     }
 
     /// The S-BFD worker is installing a failover, or has one this loop has not committed yet.
-    fn sbfd_install_pending(&self) -> bool {
+    pub(crate) fn sbfd_install_pending(&self) -> bool {
         let lock = |s: &Arc<std::sync::Mutex<SbfdSessionState>>| {
             s.lock().unwrap_or_else(|e| e.into_inner()).install_pending()
         };
@@ -123,6 +123,9 @@ pub(crate) struct SbfdFailoverNotice {
     pub(crate) committed: Vec<(usize, Vec<NodeId>, f64, AbstractPath, DesiredRoute, String)>,
     pub(crate) apply_errors: u64,
     pub(crate) verify_errors: u64,
+    pub(crate) proof_age_ms: Option<f64>,
+    pub(crate) evidence_wait_ms: Option<f64>,
+    pub(crate) install_ms: Option<f64>,
 }
 
 pub(crate) type ComputePolicySpec = (
@@ -855,13 +858,22 @@ pub(crate) fn stabilize_backup_slot_path_pen(
 /// and slot 1 holds the hot failover target, leaving CSPF `cand` unchanged. [`apply_path_memory`]
 /// overrides the slots while a failed path is remembered.
 pub(crate) fn align_color30_sbfd_slots(
-    active_hops: Option<&[NodeId]>,
+    active: Option<AbstractPath>,
     pri_slot: Option<AbstractPath>,
     bk_slot: Option<AbstractPath>,
 ) -> (Option<AbstractPath>, Option<AbstractPath>) {
-    if let (Some(act), Some(pri), Some(bk)) = (active_hops, &pri_slot, &bk_slot) {
-        if act == bk.hops.as_slice() && act != pri.hops.as_slice() {
-            return (bk_slot, pri_slot);
+    if let Some(active) = active {
+        if let (Some(pri), Some(bk)) = (&pri_slot, &bk_slot) {
+            if active.hops == bk.hops && active.hops != pri.hops {
+                return (Some(active), pri_slot);
+            }
+            if active.hops != pri.hops && active.hops != bk.hops {
+                // Hysteresis can hold a path outside the fresh pair. Keep probing the actual
+                // traffic path and use the fresh backup as the failover target.
+                return (Some(active), Some(bk.clone()));
+            }
+        } else if pri_slot.is_some() || bk_slot.is_some() {
+            return (Some(active), bk_slot.or(pri_slot));
         }
     }
     (pri_slot, bk_slot)
@@ -1740,8 +1752,9 @@ pub(crate) fn run_compute_job(req: ComputeReq, warm: &mut GaugeWarmState) -> Com
                         pair.backup_from_base,
                     );
                     let deg = stable_bk.is_none();
+                    let active_path = active_hops.as_deref().and_then(|h| graph.summarize_path(h));
                     let (pri_slot, bk_slot) = align_color30_sbfd_slots(
-                        active_hops.as_deref(),
+                        active_path,
                         Some(pair.primary.clone()),
                         stable_bk,
                     );
@@ -2977,9 +2990,23 @@ mod tests {
             min_verified_mtu: 1420,
             all_mtu_verified: true,
         };
-        let (pri, bk) = align_color30_sbfd_slots(Some(&p1.hops), Some(p2.clone()), Some(p1.clone()));
+        let (pri, bk) = align_color30_sbfd_slots(Some(p1.clone()), Some(p2.clone()), Some(p1.clone()));
         assert_eq!(pri.unwrap().hops, p1.hops);
         assert_eq!(bk.unwrap().hops, p2.hops);
+    }
+
+    #[test]
+    fn color30_slot0_follows_held_active_path_outside_fresh_pair() {
+        let held = mk_path(&[1, 4, 2]);
+        let fresh_primary = mk_path(&[1, 3, 2]);
+        let fresh_backup = mk_path(&[1, 5, 2]);
+        let (pri, bk) = align_color30_sbfd_slots(
+            Some(held.clone()),
+            Some(fresh_primary),
+            Some(fresh_backup.clone()),
+        );
+        assert_eq!(pri.unwrap().hops, held.hops);
+        assert_eq!(bk.unwrap().hops, fresh_backup.hops);
     }
 
     #[test]

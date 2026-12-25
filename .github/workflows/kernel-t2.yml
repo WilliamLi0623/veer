@@ -52,11 +52,11 @@ jobs:
         # `functional` and `pq` are split in two because the slowest shard sets the length of the run.
         suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, ab-smoke, ab-restore]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c
         with:
           # Shared by every ci-fast host build (T1, T2, clock harness); only this shard saves it.
           shared-key: host-ci-fast
@@ -147,7 +147,7 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           set -euo pipefail
-          echo "=== [T2-14] S-BFD ${SUITE#sbfd-} cases (repro: S9-S19; guards: N1-N10, G1-G2) ==="
+          echo "=== [T2-14] S-BFD ${SUITE#sbfd-} cases (repro: S9-S20; guards: N1-N10, G1-G2) ==="
           sudo SBFD_CASES="${SUITE#sbfd-}" REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
                VEERD_FI_BIN="$PWD/target-fi/ci-fast/veerd" \
                VEERD_V07_BIN="$([[ -x target-v07/veerd ]] && echo "$PWD/target-v07/veerd")" \
@@ -235,13 +235,13 @@ jobs:
       matrix:
         cells: [S-N4-, S-N10-, C-N10-]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c
         with:
           shared-key: musl-x86_64-ci-fast
           cache-all-crates: true
@@ -283,11 +283,11 @@ jobs:
       matrix:
         suite: [functional-core, functional-failover, sbfd-repro, sbfd-guards, l2-eline, pq-1-7, pq-8-9, scale]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c
         with:
           shared-key: host-ci-fast
           cache-all-crates: true
@@ -308,7 +308,7 @@ jobs:
 
       - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
-        uses: actions/cache@v4
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: /tmp/debian-k612
           key: debian-trixie-k612-v1
@@ -474,7 +474,7 @@ jobs:
               bash ./scripts/test-sbfd-bidir-cut-netns.sh
             ;;
           sbfd-repro | sbfd-guards)
-            echo "=== [6.12 T2-13] S-BFD ${1#sbfd-} cases (repro: S9-S19; guards: N1-N10, G1-G2) ==="
+            echo "=== [6.12 T2-13] S-BFD ${1#sbfd-} cases (repro: S9-S20; guards: N1-N10, G1-G2) ==="
             v07=""
             [[ -x target-v07/veerd ]] && v07="$PWD/target-v07/veerd"
             SBFD_CASES="${1#sbfd-}" REQUIRE_FI=1 VEERD_BIN="$PWD/target/ci-fast/veerd" \
