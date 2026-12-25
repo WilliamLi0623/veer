@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.p.port": "命名空間內頻內 UDP 探測連接埠與繫結位址。",
   "cfg.p.metrics": "頻外 HTTP API 與 Prometheus 繫結位址（啟用寫入 API 時須為 loopback）。",
   "cfg.p.psk": "64 字元十六進位共用密鑰，用於衍生各節點 BLAKE3 探測與 LSA 金鑰。",
-  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。",
+  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。在 <code>veer/v3</code> 中，閒置鏈路會逐級放慢探測（放慢後的探測間隔最長 1000&nbsp;ms，預設 100&nbsp;ms 時最長 800&nbsp;ms）。在 <code>v0.8.0</code> 之後的版本中，通告更慢一級的前 3 個探測封包仍依原間隔送出，因此換級時遺失一個探測封包不會再把健康鏈路判為中斷。",
   "cfg.p.dscp": "控制面 UDP DSCP 標記（<code>0–63</code>，預設 <code>48</code> = CS6 並設定 Linux <code>SO_PRIORITY=6</code>；<code>0</code> 關閉），在上行打滿時優先佇列化探測與 LSA 封包。",
   "cfg.p.lsa": "鄰接 LSA 氾濫間隔與過期 TTL（s）。",
   "cfg.p.scale": "選用節點規模提示（<code>2–256</code>），用於推導泛洪庫容量上限（<code>veerd</code> 最多保存 256 個遠端源節點的鏈路狀態；啟用 <code>[identity]</code> 且 <code>wire_epoch = \"auto\"</code> 時不超過 <code>1024</code> 的值仍可載入，但已棄用且不增加 LSA 容量），以及靜默回收單調時間視窗（s，<code>0</code> 關閉）。",
