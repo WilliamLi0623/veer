@@ -200,7 +200,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "rb.lede": "롤백은 <code>proto 199</code> 경로·규칙·실험 eBPF 훅만 제거하며, 호스트 라우팅·기존 네임스페이스·Tailscale은 전혀 건드리지 않습니다. 경로, L2 map, WireGuard 엔드포인트 단계 중 하나라도 실패하면 <code>--rollback</code>은 0이 아닌 코드로 종료합니다.",
   "rb.faq.title": "자주 발생하는 장애",
   "rb.faq.1": "<b>설정 변경 후 S-BFD <code>primary_up = 0</code>:</b> <code>fast_probe_src</code>와 상대의 <code>fast_probe_reflector_ip</code>(<code>fast_probe_dst</code>)가 <code>vrf-c10</code> 안에 있고, 역방향 규칙이 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>와 일치하는지 확인하세요.",
-  "rb.faq.2": "<b>BPF ABI 불일치 또는 <code>te_ebpf_read_errors_total</code> 증가:</b> 고정된 <code>.bpf.o</code>와 사용자 공간 바이너리 버전이 어긋났습니다. 맞는 오브젝트로 <code>attach-ebpf.sh</code>를 다시 실행하세요.",
+  "rb.faq.2": "<b>BPF ABI 불일치 또는 <code>te_ebpf_read_errors_total</code> 증가:</b> 고정된 <code>.bpf.o</code>와 사용자 공간 바이너리 버전이 어긋났습니다. 맞는 오브젝트로 <code>attach-ebpf.sh</code>를 다시 실행하세요. <code>te_ebpf_sid_filter_degraded</code>는 Apply 모드 SID 필터에 동기화가 필요한지 보여줍니다.",
   "rb.faq.3": "<b>클라이언트 네임스페이스에서 <code>DF=1</code> TCP 정체:</b> 클라이언트 기본 경로 MTU를 내부 SRv6-uSID over WireGuard MTU(<code>1380</code>)로 제한하세요.",
   "rb.faq.4": "<b>제한된 쓰기 활성 시 시작 거부:</b> <code>agent_write_enabled = true</code>일 때는 루프백 <code>metrics_bind</code>와 최소 32바이트 <code>api_write_token</code>이 필요합니다.",
   "rb.faq.5": "<b><code>oif_stats</code> 오버플로 또는 구버전 라벨 흔들림:</b> <code>v0.7.0</code>은 기존 <code>ifindex mod 32</code>를 <code>oif_slot_by_ifindex</code>(<code>BPF_F_RDONLY_PROG</code>) 사용자 공간 안정 255슬롯 + 오버플로 255(<code>iface=\"other\"</code>)로 교체했습니다. <code>veerd</code>를 먼저 업그레이드한 뒤 <code>te_tc_classifier.bpf.o</code>를 다시 로드하세요.",

@@ -76,17 +76,19 @@ if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
 fi
 sid_prefix_args=()
 if [[ -n "${USID_PREFIX:-}" || -n "${FULL_PREFIX:-}" || -n "${FLEX_PREFIXES:-}" ]]; then
-  if [[ -z "${USID_PREFIX:-}" || -z "${FULL_PREFIX:-}" || -z "${FLEX_PREFIXES:-}" ]]; then
-    echo "ERROR: USID_PREFIX, FULL_PREFIX, and FLEX_PREFIXES must all be supplied together" >&2
+  if [[ -z "${USID_PREFIX:-}" || -z "${FULL_PREFIX:-}" ]]; then
+    echo "ERROR: USID_PREFIX and FULL_PREFIX must be supplied together" >&2
     exit 1
   fi
   sid_prefix_args=(
     --usid-prefix "$USID_PREFIX"
     --full-prefix "$FULL_PREFIX"
-    --flex-prefixes "$FLEX_PREFIXES"
   )
+  if [[ -n "${FLEX_PREFIXES:-}" ]]; then
+    sid_prefix_args+=(--flex-prefixes "$FLEX_PREFIXES")
+  fi
 else
-  echo "WARN: SID prefix map remains fail-closed. Set USID_PREFIX, FULL_PREFIX, and FLEX_PREFIXES or run veerctl ebpf sid-sync before enabling tenant IPv6." >&2
+  echo "WARN: SID prefix map remains fail-closed. Set USID_PREFIX and FULL_PREFIX, optionally FLEX_PREFIXES, or run veerctl ebpf sid-sync before enabling tenant IPv6." >&2
 fi
 "$CTL_BIN" "${ctl_args[@]}" init-defaults \
   --default-color 20 --ef-color 10 --af11-color 30 \

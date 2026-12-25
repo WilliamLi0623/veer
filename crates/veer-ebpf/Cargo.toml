@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+veer-common.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

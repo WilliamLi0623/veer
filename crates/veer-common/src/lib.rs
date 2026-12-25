@@ -40,9 +40,9 @@ pub use netns::{
 };
 pub use origination::{OriginationDecision, OriginationLimiter, OriginationTrigger};
 pub use policy::{
-    parse_ipv4_cidr, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode, L2ServiceConfig,
-    MplsNeighborCfg, ObjectiveKind, PolicyRule, RelayMode, TeEvent, DEFAULT_L2_PW_PIN_DIR,
-    L2_MAX_SERVICES,
+    parse_ipv4_cidr, parse_ula_prefix_32, AbstractPath, AgentConfig, DataplaneKind, ExecutionMode,
+    L2ServiceConfig, MplsNeighborCfg, ObjectiveKind, PolicyRule, RelayMode, TeEvent,
+    DEFAULT_L2_PW_PIN_DIR, L2_MAX_SERVICES,
 };
 pub use pqk_wire::{
     ct_eq_32, encode_pqk_fragments, pqk_compute_m3_confirm, pqk_compute_m4_confirm,

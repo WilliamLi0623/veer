@@ -1059,13 +1059,27 @@ mod imp {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
-        let fd = open_pinned_map_checked(
+        let (fd, map_info) = open_pinned_map_info(
             &map_path(pin_dir, "blocked_sid_prefixes"),
             false,
             BPF_MAP_TYPE_LPM_TRIE,
             std::mem::size_of::<LpmV6Key>(),
             std::mem::size_of::<u32>(),
         )?;
+        let mut new_keys = Vec::with_capacity(prefixes.len());
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if !new_keys.contains(&key) {
+                new_keys.push(key);
+            }
+        }
+        if new_keys.len() > map_info.max_entries as usize {
+            return Err(format!(
+                "SRv6 tenant prefix set has {} unique entries, map capacity is {}",
+                new_keys.len(),
+                map_info.max_entries
+            ));
+        }
         let config_fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
             false,
@@ -1083,7 +1097,7 @@ mod imp {
 
         let mut old_key = None;
         let mut old_keys = Vec::new();
-        for _ in 0..64 {
+        for _ in 0..map_info.max_entries {
             let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
                 break;
             };
@@ -1094,12 +1108,8 @@ mod imp {
             map_delete(fd.0, &key)?;
         }
 
-        let mut inserted = Vec::new();
-        for &(prefix, prefix_len) in prefixes {
-            let key = LpmV6Key::new(prefix, prefix_len)?;
-            if inserted.contains(&key) {
-                continue;
-            }
+        let mut inserted = Vec::with_capacity(new_keys.len());
+        for key in new_keys {
             let value = 1u32;
             map_update(fd.0, &key, &value)?;
             inserted.push(key);
@@ -1790,6 +1800,7 @@ mod imp {
 
     impl EbpfReader {
         pub fn new(pin_dir: String, end_bpf_pin: Option<String>) -> Self {
+            let sid_ino = path_ino(&map_path(&pin_dir, "blocked_sid_prefixes"));
             Self {
                 pin_dir,
                 end_bpf_pin,
@@ -1802,7 +1813,7 @@ mod imp {
                 oif_slot_ino: 0,
                 oif_slots_assigned: 0,
                 oif_map_reloaded: false,
-                sid_ino: 0,
+                sid_ino,
                 sid_map_reloaded: false,
                 end_fd: None,
                 end_ino: 0,
@@ -1828,13 +1839,9 @@ mod imp {
         }
 
         fn maybe_refresh(&mut self) {
-            if self.last_stat_check.elapsed() < std::time::Duration::from_secs(30)
-                && self.color_fd.is_some()
-                && self.oif_fd.is_some()
-            {
-                return;
-            }
-            self.last_stat_check = std::time::Instant::now();
+            // The SID filter is a safety gate. Check its pin inode on every reader tick so a
+            // classifier reload cannot leave the daemon blind for the 30 s counter refresh
+            // interval. The larger maps retain the cheaper 30 s metadata cadence below.
             let sid_path = map_path(&self.pin_dir, "blocked_sid_prefixes");
             let sid_ino = path_ino(&sid_path);
             if sid_ino != self.sid_ino {
@@ -1843,6 +1850,13 @@ mod imp {
                     self.sid_map_reloaded = true;
                 }
             }
+            if self.last_stat_check.elapsed() < std::time::Duration::from_secs(30)
+                && self.color_fd.is_some()
+                && self.oif_fd.is_some()
+            {
+                return;
+            }
+            self.last_stat_check = std::time::Instant::now();
             let cp = map_path(&self.pin_dir, "color_stats");
             let cino = path_ino(&cp);
             if self.color_fd.is_none() || cino != self.color_ino {

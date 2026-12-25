@@ -339,6 +339,8 @@ pub struct AgentExtraCounters {
     pub apply_errors: u64,
     pub rx_drops: u64,
     pub ebpf_read_errors: u64,
+    /// 1 while the Apply-mode SID LPM map is unavailable or needs synchronization.
+    pub ebpf_sid_filter_degraded: bool,
     pub locator_repair_errors: u64,
     pub event_ship_ok: u64,
     pub event_ship_errors: u64,
@@ -1274,6 +1276,7 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
     let _ = writeln!(out, "# HELP te_dataplane_apply_errors_total Failed netlink route install attempts.\n# TYPE te_dataplane_apply_errors_total counter\nte_dataplane_apply_errors_total {}", extra.apply_errors);
     let _ = writeln!(out, "# HELP te_rx_channel_drops_total Probe/LSA packets dropped due to full internal channel.\n# TYPE te_rx_channel_drops_total counter\nte_rx_channel_drops_total {}", extra.rx_drops);
     let _ = writeln!(out, "# HELP te_ebpf_read_errors_total Failed pinned BPF map reads.\n# TYPE te_ebpf_read_errors_total counter\nte_ebpf_read_errors_total {}", extra.ebpf_read_errors);
+    let _ = writeln!(out, "# HELP te_ebpf_sid_filter_degraded SID LPM filter synchronization state (1=degraded).\n# TYPE te_ebpf_sid_filter_degraded gauge\nte_ebpf_sid_filter_degraded {}", u8::from(extra.ebpf_sid_filter_degraded));
     let _ = writeln!(out, "# HELP te_locator_repair_errors_total Failed static IPv6 locator route repairs.\n# TYPE te_locator_repair_errors_total counter\nte_locator_repair_errors_total {}", extra.locator_repair_errors);
     let _ = writeln!(out, "# HELP te_event_ship_ok_total Events delivered to VictoriaLogs sink.\n# TYPE te_event_ship_ok_total counter\nte_event_ship_ok_total {}", extra.event_ship_ok);
     let _ = writeln!(out, "# HELP te_event_ship_errors_total Failed VictoriaLogs event deliveries.\n# TYPE te_event_ship_errors_total counter\nte_event_ship_errors_total {}", extra.event_ship_errors);
