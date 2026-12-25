@@ -104,6 +104,9 @@ struct Pending {
 const SBFD_INSTALL_BACKOFF_CAP_NS: u64 = 1_000_000_000;
 /// Failed installs of one session are logged no more often than this.
 const SBFD_INSTALL_WARN_NS: u64 = 10_000_000_000;
+/// Slot-1 replies this many probe intervals apart end a silence of slot 1. Its sparsest steady
+/// probes are five apart.
+const SBFD_BK_SILENCE_TICKS: u64 = 10;
 
 /// How long the worker leaves a session alone after its `failures`th consecutive failed install:
 /// twice the primary timeout, doubled for each further failure, up to the cap.
@@ -674,6 +677,8 @@ pub struct SbfdSessionState {
     /// more than five intervals.
     reply_rx_ns: u64,
     resumed_ns: u64,
+    /// The last slot-1 reply that ended a silence of slot 1, see [`SBFD_BK_SILENCE_TICKS`].
+    bk_back_ns: u64,
     /// The gate as the worker found it for this evaluation.
     gate: SbfdGate,
     pending: Option<Pending>,
@@ -724,6 +729,7 @@ impl SbfdSessionState {
             held_rx_ns: 0,
             reply_rx_ns: 0,
             resumed_ns: 0,
+            bk_back_ns: 0,
             gate: SbfdGate::Open,
             pending: None,
             parked: None,
@@ -1007,7 +1013,7 @@ impl SbfdSessionState {
         self.bk_legacy_rx_ns = 0;
         self.lag_ns = [0; 8];
         self.marked_lag_ns = [[0; 8]; 2];
-        (self.held_rx_ns, self.resumed_ns) = (0, 0);
+        (self.held_rx_ns, self.resumed_ns, self.bk_back_ns) = (0, 0, 0);
         if self
             .pending
             .take()
@@ -1217,6 +1223,13 @@ impl SbfdSessionState {
             slot.recent_copies[idx] = (pkt.seq, pkt.tx_mono_raw_ns, 0);
             slot.recent_copies_head = slot.recent_copies_head.wrapping_add(1);
         }
+        if is_bk
+            && slot.last_rx_ns != 0
+            && now_ns.saturating_sub(slot.last_rx_ns)
+                > self.tick_ns.saturating_mul(SBFD_BK_SILENCE_TICKS)
+        {
+            self.bk_back_ns = now_ns;
+        }
         slot.last_rx_ns = slot.last_rx_ns.max(now_ns);
         slot.rtt_ns[(slot.rx_count % 8) as usize] = now_ns - tx;
         slot.rx_count += 1;
@@ -1251,7 +1264,8 @@ impl SbfdSessionState {
     /// While slot 0 stays silent a held verdict outlasts the late-arm window. It is given, then and
     /// after slot 0 has answered again, only if the gate was open at a time it would have been
     /// offered without the wait, and it stays on offer until [`Self::remember`] takes it or its
-    /// retries run out. One whose install failed does not run out while slot 0 stays silent.
+    /// retries run out. One whose install failed does not run out while slot 0 stays silent, but
+    /// after a silence of slot 1 it waits a primary timeout of slot-1 replies again.
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
@@ -1327,7 +1341,12 @@ impl SbfdSessionState {
                 self.pending = None;
                 return None;
             }
-            return (p.open_seen && bk_alive).then_some(p.late);
+            // Slot 1 was silent since a failed install: slot 0 may have been cut off with it and
+            // have healed meanwhile, so it gets a primary timeout of probes to say so.
+            let slot0_heard_out = !p.install_failed
+                || self.bk_back_ns <= p.go_ns
+                || self.bk.last_rx_ns >= self.bk_back_ns.saturating_add(pri_timeout_ns);
+            return (p.open_seen && bk_alive && slot0_heard_out).then_some(p.late);
         }
         let view = self.gap_view(p.after_seq, now_ns);
         match view.judgement {
@@ -6355,6 +6374,39 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
                     let new = out.new.map(|n| n / MS - SIM_START - a);
                     assert!(
                         new.is_some_and(|n| (3_000..=4_100).contains(&n)),
+                        "{t:?} {net:?} phase {phase}: {new:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sim_a_failed_verdict_waits_for_slot0_after_both_slots_were_silent() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            // Slot 1's round trip is the shorter one, so its replies are back first.
+            for net in [Net::plain(100, 10, 100), Net::plain(60, 10, 60)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let faults = [
+                        Fault::PrimaryOut(a, a + 3_000),
+                        Fault::InstallFails(a, a + 2_500),
+                        Fault::HeadendIngress(a + 1_500, a + 5_000),
+                    ];
+                    let out = simulate(t, net, &faults, a + 7_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert_eq!(new, None, "{t:?} {net:?} phase {phase}");
+
+                    // A primary that did not heal is still left.
+                    let faults = [
+                        Fault::PrimaryForward(a),
+                        Fault::InstallFails(a, a + 2_500),
+                        Fault::HeadendIngress(a + 1_500, a + 5_000),
+                    ];
+                    let out = simulate(t, net, &faults, a + 7_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert!(
+                        new.is_some_and(|n| (5_000..=6_000).contains(&n)),
                         "{t:?} {net:?} phase {phase}: {new:?}"
                     );
                 }
