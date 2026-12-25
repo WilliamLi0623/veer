@@ -4414,41 +4414,46 @@ pub(crate) fn run_agent(
                             sync_sbfd_session_plans(&sbfd_handles, &policies, &backend_ctx, &cfg, nf_frozen);
                         }
                     }
-                    if startup_ticks <= 16 && startup_ticks.is_multiple_of(2) {
-                        for adj in &cfg.probe.adjacencies {
-                            for tx_cfg in adj.resolved_transports() {
-                                let key = (adj.peer_id, tx_cfg.id);
-                                if down_tx_ifaces.contains(&key)
-                                    || incoming
-                                        .get(&key)
-                                        .is_none_or(|s| s.rx_count == 0 || s.link_down)
-                                {
-                                    continue;
-                                }
-                                let st = mtu_states.get_mut(&key).unwrap();
-                                if !st.verified
+                    // Extra MTU rounds between periodic ones: startup discovery, and a quick
+                    // retry of an unanswered re-check on a transport whose small probes all arrive.
+                    let mtu_startup_round = startup_ticks <= 16 && startup_ticks.is_multiple_of(2);
+                    for adj in &cfg.probe.adjacencies {
+                        for tx_cfg in adj.resolved_transports() {
+                            let key = (adj.peer_id, tx_cfg.id);
+                            if down_tx_ifaces.contains(&key) {
+                                continue;
+                            }
+                            let Some(rx) = incoming
+                                .get(&key)
+                                .filter(|s| s.rx_count > 0 && !s.link_down)
+                            else {
+                                continue;
+                            };
+                            let st = mtu_states.get_mut(&key).unwrap();
+                            let retry = !rx.has_short_loss() && st.tick_retry_due();
+                            let startup = mtu_startup_round
+                                && (!st.verified
                                     || (st.effective_mtu < st.configured_mtu
-                                        && st.consecutive_misses == 0)
+                                        && st.consecutive_misses == 0));
+                            if retry || startup {
+                                if let Some(sent) = run_mtu_probe_for_transport_counted_with(
+                                    &adj_sockets[&key],
+                                    cfg.probe.node_id,
+                                    adj.peer_id,
+                                    tx_cfg.remote_addr,
+                                    tx_cfg.remote_port,
+                                    boot_epoch,
+                                    &psk,
+                                    st,
+                                    &mut mtu_seq,
+                                    |w| identity_rt.wrap_origin_p2p_v2(adj.peer_id, w, base_lsa_caps, 0),
+                                )
+                                .await
                                 {
-                                    if let Some(sent) = run_mtu_probe_for_transport_counted_with(
-                                        &adj_sockets[&key],
-                                        cfg.probe.node_id,
-                                        adj.peer_id,
-                                        tx_cfg.remote_addr,
-                                        tx_cfg.remote_port,
-                                        boot_epoch,
-                                        &psk,
-                                        st,
-                                        &mut mtu_seq,
-                                        |w| identity_rt.wrap_origin_p2p_v2(adj.peer_id, w, base_lsa_caps, 0),
-                                    )
-                                    .await
-                                    {
-                                        ctrl_counters.record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
-                                    }
-                                    counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
-                                    counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
+                                    ctrl_counters.record_tx(ControlFrameKind::MtuProbe, ControlTxPath::Origin, sent);
                                 }
+                                counters.adj_effective_mtu.insert((adj.peer_id, tx_cfg.iface.clone()), st.effective_mtu);
+                                counters.adj_mtu_verified.insert((adj.peer_id, tx_cfg.iface), st.verified);
                             }
                         }
                     }

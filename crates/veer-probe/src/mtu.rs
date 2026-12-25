@@ -16,6 +16,8 @@ pub struct MtuState {
     pub in_flight_size: u16,
     pub pending_ack: bool,
     pub consecutive_misses: u8,
+    /// One-second ticks the in-flight probe has been waiting for its ACK.
+    pending_age: u8,
 }
 
 impl MtuState {
@@ -31,7 +33,35 @@ impl MtuState {
             in_flight_size: 0,
             pending_ack: false,
             consecutive_misses: 0,
+            pending_age: 0,
         }
+    }
+
+    /// Records a probe that left the socket and now waits for its ACK.
+    fn note_sent(&mut self, seq: u32, payload_len: u16) {
+        self.in_flight_seq = seq;
+        self.in_flight_size = payload_len;
+        self.pending_ack = true;
+        self.pending_age = 0;
+    }
+
+    /// Ticks without an ACK after which a re-check of the verified MTU is retried early.
+    pub const FAST_RETRY_TICKS: u8 = 5;
+
+    /// Call once per second. Returns `true` when a re-check of the verified MTU has gone
+    /// unanswered long enough that the next round should run now: waiting for the periodic
+    /// round would black-hole full-size traffic for minutes after a silent path-MTU drop.
+    /// Probes above the verified floor are left to the periodic cadence, so the upward
+    /// search stays as slow as before.
+    pub fn tick_retry_due(&mut self) -> bool {
+        if !self.verified
+            || !self.pending_ack
+            || self.in_flight_size.saturating_add(28) > self.low_mtu
+        {
+            return false;
+        }
+        self.pending_age = self.pending_age.saturating_add(1);
+        self.pending_age >= Self::FAST_RETRY_TICKS
     }
 
     pub fn next_probe_l3_mtu(&self) -> u16 {
@@ -67,6 +97,7 @@ impl MtuState {
         let l3_mtu = probe_size.saturating_add(28).min(self.configured_mtu);
         self.verified = true;
         self.pending_ack = false;
+        self.pending_age = 0;
         self.consecutive_misses = 0;
         if l3_mtu > self.effective_mtu || self.high_mtu == l3_mtu {
             self.effective_mtu = l3_mtu;
@@ -243,9 +274,7 @@ where
         let wire = wrap_wire(encode_mtu_probe(&pkt, psk).ok()?);
         match sock.send_to(&wire, target).await {
             Ok(sent) => {
-                st.in_flight_seq = *seq_counter;
-                st.in_flight_size = payload_len;
-                st.pending_ack = true;
+                st.note_sent(*seq_counter, payload_len);
                 return Some(sent);
             }
             Err(e) if e.raw_os_error() == Some(err_msgsize()) => {
@@ -453,5 +482,78 @@ mod tests {
         assert_eq!(st.high_mtu, 1420);
         assert_eq!(st.consecutive_misses, 0);
         assert_eq!(st.next_probe_l3_mtu(), 1420);
+    }
+
+    /// Starts one probe round like the daemon does, with the datagram silently lost.
+    fn send_lost_round(st: &mut MtuState, seq: &mut u32) {
+        st.on_miss();
+        *seq += 1;
+        let payload_len = st.next_probe_l3_mtu() - 28;
+        st.note_sent(*seq, payload_len);
+    }
+
+    /// Ticks once per second until the fast retry is due.
+    fn ticks_until_due(st: &mut MtuState) -> Option<u8> {
+        (1..=60).find(|_| st.tick_retry_due())
+    }
+
+    #[test]
+    fn unanswered_recheck_of_verified_mtu_is_retried_until_invalidated() {
+        let mut st = MtuState::new(1420);
+        let mut seq = 0u32;
+        assert_eq!(simulate_round(&mut st, 1420, &mut seq), Some(1420));
+
+        // The periodic re-check is lost; each of the next three rounds is due within seconds.
+        send_lost_round(&mut st, &mut seq);
+        for misses in 1..=2 {
+            assert_eq!(ticks_until_due(&mut st), Some(MtuState::FAST_RETRY_TICKS));
+            send_lost_round(&mut st, &mut seq);
+            assert_eq!(st.consecutive_misses, misses);
+            assert!(st.verified);
+            assert_eq!(st.effective_mtu, 1420);
+        }
+        assert_eq!(ticks_until_due(&mut st), Some(MtuState::FAST_RETRY_TICKS));
+        send_lost_round(&mut st, &mut seq);
+        assert!(!st.verified);
+        assert_eq!(st.effective_mtu, 1280);
+
+        // The downward search that follows keeps the periodic cadence.
+        assert_eq!(ticks_until_due(&mut st), None);
+    }
+
+    #[test]
+    fn mtu_ack_cancels_the_fast_retry() {
+        let mut st = MtuState::new(1420);
+        let mut seq = 0u32;
+        assert_eq!(simulate_round(&mut st, 1420, &mut seq), Some(1420));
+
+        send_lost_round(&mut st, &mut seq);
+        for _ in 1..MtuState::FAST_RETRY_TICKS {
+            assert!(!st.tick_retry_due());
+        }
+        assert!(st.on_ack(42, 42, seq, st.in_flight_size));
+        assert_eq!(ticks_until_due(&mut st), None);
+
+        // The next probe waits the full delay again.
+        send_lost_round(&mut st, &mut seq);
+        assert_eq!(ticks_until_due(&mut st), Some(MtuState::FAST_RETRY_TICKS));
+    }
+
+    #[test]
+    fn unverified_and_upward_probes_are_not_fast_retried() {
+        let mut st = MtuState::new(1420);
+        let mut seq = 0u32;
+        send_lost_round(&mut st, &mut seq);
+        assert_eq!(ticks_until_due(&mut st), None);
+
+        // Verified below the configured MTU: the periodic probe searches upward.
+        for _ in 0..8 {
+            simulate_round(&mut st, 1400, &mut seq).expect("should send probe");
+        }
+        assert!(st.verified);
+        assert_eq!(st.effective_mtu, 1400);
+        send_lost_round(&mut st, &mut seq);
+        assert!(st.in_flight_size + 28 > st.effective_mtu);
+        assert_eq!(ticks_until_due(&mut st), None);
     }
 }
