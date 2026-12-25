@@ -890,8 +890,18 @@ impl IdentityRuntime {
                     let dt = mono_s.saturating_sub(prev_s);
                     if dt >= 5 {
                         let delta = e.baseline_offset_ns as i128 - prev_b as i128;
-                        let new_slope =
-                            (delta / (dt as i128)).clamp(i32::MIN as i128, i32::MAX as i128) as i32;
+                        // Keep the advertised slope within the same +/-500 ppm envelope as the
+                        // probe-side clock fit. A larger baseline jump is a delay step, not clock
+                        // drift, so advertise the new anchor with a zero slope.
+                        const MAX_CLOCK_DRIFT_NS_PER_S: i128 = 500_000;
+                        const BASELINE_STEP_RESET_NS: i128 = 20_000_000;
+                        let raw_slope = delta / (dt as i128);
+                        let new_slope = if delta.abs() >= BASELINE_STEP_RESET_NS {
+                            0
+                        } else {
+                            raw_slope.clamp(-MAX_CLOCK_DRIFT_NS_PER_S, MAX_CLOCK_DRIFT_NS_PER_S)
+                                as i32
+                        };
                         self.last_baseline_sample
                             .insert(e.peer_id, (e.baseline_offset_ns, mono_s, new_slope));
                         new_slope
@@ -2405,6 +2415,44 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let (hdr, payload, _) = veer_common::parse_v3_header(&last_wire).unwrap();
         let dec = veer_common::decode_metric_lsa_payload(&hdr, payload).unwrap();
         assert_eq!(dec.entries[0].baseline_slope_ns_per_s, 20_000);
+
+        // A 30 ms baseline step is a delay change, not clock drift. It must advertise a fresh
+        // anchor with zero slope instead of making receivers extrapolate the step for 600 s.
+        let step_entry = EdgeLsaEntry {
+            peer_id: dec.entries[0].peer_id,
+            flags: u16::from(dec.entries[0].flags),
+            peer_epoch: dec.entries[0].peer_epoch,
+            raw_offset_ns: 40_000_000,
+            baseline_offset_ns: 40_000_000,
+            p95_offset_ns: 40_000_000,
+            jitter_us: dec.entries[0].jitter_us,
+            loss_long_ppm: dec.entries[0].loss_long_ppm,
+            loss_short_ppm: dec.entries[0].loss_short_ppm,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: dec.entries[0].indep_rtt_us,
+        };
+        let step_wire = rt1
+            .maybe_build_metric_lsa(
+                &cfg1,
+                &[step_entry],
+                4,
+                1,
+                &mut lsa_seq,
+                base_caps,
+                20,
+                20_000,
+                &mut limiter,
+                true,
+            )
+            .into_iter()
+            .next()
+            .unwrap();
+        let (step_hdr, step_payload, _) = veer_common::parse_v3_header(&step_wire).unwrap();
+        let step_dec = veer_common::decode_metric_lsa_payload(&step_hdr, step_payload).unwrap();
+        assert_eq!(step_dec.entries[0].baseline_slope_ns_per_s, 0);
 
         // Receiver stores MetricLsa with slope=20_000 ns/s at t=15s; 10s later at t=25s,
         // `all_entries_extrapolated` predicts `10_100_000 + 20_000 * 10 = 10_300_000 ns`.

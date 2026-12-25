@@ -16,7 +16,6 @@ else
 fi
 NETNS="${NETNS:-srv6-lab}"
 PIN_ROOT="/sys/fs/bpf/te_stage3"
-FULL_PREFIX="${FULL_PREFIX:-fd7e:7e0f}"
 CTL_BIN="${CTL_BIN:-$(command -v veerctl 2>/dev/null || command -v te-ebpf-ctl 2>/dev/null || echo /usr/bin/veerctl)}"
 
 if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
@@ -74,9 +73,18 @@ ctl_args=(--pin-dir "${PIN_ROOT}/maps")
 if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
   ctl_args=(ebpf --pin-dir "${PIN_ROOT}/maps")
 fi
+sid_prefix_args=()
+if [[ -n "${USID_PREFIX:-}" || -n "${FULL_PREFIX:-}" || -n "${FLEX_PREFIXES:-}" ]]; then
+  sid_prefix_args=(
+    --usid-prefix "${USID_PREFIX:-fd7e:7e00}"
+    --full-prefix "${FULL_PREFIX:-fd7e:7e0f}"
+    --flex-prefixes "${FLEX_PREFIXES:-fd7e:7e80}"
+  )
+fi
 "$CTL_BIN" "${ctl_args[@]}" init-defaults \
   --default-color 20 --ef-color 10 --af11-color 30 \
-  --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
+  --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}" \
+  "${sid_prefix_args[@]}"
 if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
   # Optional test-only rule, e.g. "0.0.0.0 tcp 5211 20"
   read -r f_dst f_proto f_dport f_color <<< "$EXTRA_FLOW_RULE"

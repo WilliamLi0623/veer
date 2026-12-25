@@ -99,7 +99,7 @@ fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
 # 選用 eBPF 與可觀測性整合
-ebpf_pin_dir = "/sys/fs/bpf/te_tc"
+ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -176,7 +176,7 @@ use_residual_bw = false
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 傳送間隔（ms）。 |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 倒換逾時（ms）。 |
 | `fast_probe_reflector_ip` | IPv4 | `null` | S-BFD 反射器於 VRF 內的明確繫結位址。 |
-| `ebpf_pin_dir` | string | `null` | TCX BPF map 固定目錄（例如 `/sys/fs/bpf/te_tc`）。 |
+| `ebpf_pin_dir` | string | `null` | TCX BPF map 固定目錄（例如 `/sys/fs/bpf/te_stage3/maps`）。 |
 | `end_bpf_pin_path` | string | `null` | `End.BPF` 統計 map 固定路徑。 |
 | `victorialogs_url` | string | `null` | 選用 `http://` VictoriaLogs JSONL 寫入位址（禁止 CRLF 與 userinfo）。 |
 | `event_log_path` | string | `null` | 選用本機 JSONL 事件日誌（`1 MiB` 自動輪替為 `.1`）。 |

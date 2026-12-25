@@ -165,7 +165,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "ebpf.title": "eBPF 分类器与热规则（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分类器运行在 <code>srv6-lab</code> 内的 <code>veth-te</code> 上，无需重启 <code>veerd</code> 即可热更新策略。匹配优先级严格固定：",
   "ebpf.flow.aria": "TCX 分类器匹配顺序",
-  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记。",
+  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、配置中的 IPv6 SID 前缀或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记，SID 过滤器在 LPM map 提交前保持 fail-closed。",
   "ebpf.cmd.label": "常用热规则与状态查询命令",
 
   "api.title": "HTTP API、指标与只读 RCA",

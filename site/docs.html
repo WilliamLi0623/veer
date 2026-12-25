@@ -582,7 +582,7 @@ capacity_mbps = 1500.0</code></pre><button type="button" class="copy js-only" da
         <span class="flow-step" role="listitem"><span class="flow-num">4</span><code>default_color</code></span>
       </div>
 
-      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, the SID block, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags.</p>
+      <p data-i18n="ebpf.safety">IPv4 fragments bypass <code>flow_rules</code> safely, and tenant packets targeting SRv6 SRH headers, configured IPv6 SID prefixes, or probe ports (<code>52010</code> / <code>52030</code>) are dropped with <code>TC_ACT_SHOT</code>. Rule updates automatically synchronize the classifier's empty-map short-circuit flags, and the SID filter remains fail-closed until its LPM map is committed.</p>
 
       <p class="codebox-label" data-i18n="ebpf.cmd.label">Common hot-rule and inspection commands</p>
       <div class="codebox"><pre translate="no"><code id="dcmd-ebpf"># Initialize default DSCP and control-plane probe-port mappings
