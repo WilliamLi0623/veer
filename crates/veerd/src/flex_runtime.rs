@@ -26,7 +26,9 @@ use veer_probe::lsa::LsaDb;
 use veer_probe::stats::IncomingEdgeStats;
 
 const DELAY_QUANT_STEP_US: i32 = 500; // 0.5 ms
-const DELAY_QUANT_HYST_US: i32 = 250; // 0.25 ms
+/// Wider than half a step: at half a step the guard is implied by rounding, and a delay sitting on
+/// a bucket edge would flip on every sample.
+const DELAY_QUANT_HYST_US: i32 = 375; // 0.375 ms
 const FLEX_ADVERT_REFRESH_S: u64 = 15;
 const EDGE_ATTR_REFRESH_S: u64 = 30;
 /// Floor between early re-originations. Each one doubles the gap, up to `EDGE_ATTR_REFRESH_S`.
@@ -2225,6 +2227,21 @@ mod tests {
         assert_eq!(q.update(n2, 10_150), (10_000, false));
         assert_eq!(q.update(n2, 10_400), (10_500, true));
         assert_eq!(q.update(n2, 10_350), (10_500, false));
+    }
+
+    #[test]
+    fn delay_on_a_bucket_edge_does_not_flip_the_advertised_value() {
+        let mut q = DelayQuantizer::default();
+        let n2 = NodeId::new(2).unwrap();
+        assert_eq!(q.update(n2, 10_000), (10_000, true));
+        for raw in [10_249, 10_251, 10_249, 10_251] {
+            assert_eq!(q.update(n2, raw), (10_000, false), "raw {raw}");
+        }
+        // The same edge is quiet when approached from the upper bucket.
+        assert_eq!(q.update(n2, 10_400), (10_500, true));
+        for raw in [10_251, 10_249, 10_251] {
+            assert_eq!(q.update(n2, raw), (10_500, false), "raw {raw}");
+        }
     }
 
     #[test]
