@@ -1162,18 +1162,20 @@ pub(crate) fn build_non_simulate_plan_snapshot(
     for p in policies {
         total_sw += p.runtime_switches;
         let kind = p.rule.backend.unwrap_or(cfg.default_backend);
+        // Not the raw `in_sync`: a route due for a rewrite is not vouched for.
+        let in_sync = p.audit_in_sync();
         let kernel_present = match (mode, kernel_v4) {
             (ExecutionMode::Apply, Some(kv4)) => {
-                kv4.contains_key(&p.route_key) || (p.in_sync && p.last_desired.is_some())
+                kv4.contains_key(&p.route_key) || (in_sync && p.last_desired.is_some())
             }
-            (ExecutionMode::Apply, None) => p.in_sync && p.last_desired.is_some(),
+            (ExecutionMode::Apply, None) => in_sync && p.last_desired.is_some(),
             (_, Some(kv4)) => kv4.contains_key(&p.route_key),
             (_, None) => false,
         };
         let diff_status = match mode {
             ExecutionMode::Observe => "observe_only".to_string(),
             ExecutionMode::Apply => {
-                if p.in_sync && kernel_present {
+                if in_sync && kernel_present {
                     "in_sync".to_string()
                 } else if !kernel_present && p.sm.active.is_some() {
                     "missing".to_string()
@@ -1555,6 +1557,44 @@ mod tests {
         );
         assert_eq!(snap_missing.policies[0].diff_status, "missing");
         assert!(!snap_missing.policies[0].kernel_present);
+
+        // A route due for a rewrite, as after a relink, leaves in_sync set for the L2 followers but
+        // is not vouched for here: only a dump that lists it says it is there.
+        p.in_sync = true;
+        p.route_rewrite_due = true;
+        let listed = BTreeMap::from([(
+            p.route_key.clone(),
+            ObservedRoute {
+                key: p.route_key.clone(),
+                proto: 199,
+                rtm_type: 1,
+                scope: 0,
+                oif_index: 7,
+                gateway: None,
+                mtu: None,
+                encap_type: None,
+                seg6_mode: None,
+                seg6_segs: Vec::new(),
+                mpls_labels: Vec::new(),
+            },
+        )]);
+        for (dump, status, present) in [
+            (None, "missing", false),
+            (Some(&BTreeMap::new()), "missing", false),
+            (Some(&listed), "mismatch", true),
+        ] {
+            let snap = build_non_simulate_plan_snapshot(
+                ExecutionMode::Apply,
+                &cfg,
+                true,
+                0,
+                std::slice::from_ref(&p),
+                &desired_keys,
+                dump,
+            );
+            assert_eq!(snap.policies[0].diff_status, status);
+            assert_eq!(snap.policies[0].kernel_present, present);
+        }
     }
 
     #[test]
