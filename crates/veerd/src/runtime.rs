@@ -5375,7 +5375,7 @@ pub(crate) fn run_agent(
                                 );
                                 let deg = stable_bk.is_none();
                                 let (pri_slot, bk_slot) = crate::compute::align_color30_sbfd_slots(
-                                    p.sm.active.as_ref().map(|a| a.hops.as_slice()),
+                                    p.sm.active.clone(),
                                     Some(pair.primary.clone()),
                                     stable_bk,
                                 );
