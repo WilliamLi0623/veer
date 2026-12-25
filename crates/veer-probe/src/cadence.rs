@@ -459,6 +459,9 @@ mod tests {
             feed.add("wg0", (100_000, 1420), NONE);
             feed.sample_after(SEC);
             assert!(!feed.busy(), "the first sample after a gap only restarts");
+            // Had that sample counted as a window, this one would confirm it.
+            feed.second(BULK, NONE);
+            assert!(!feed.busy(), "the sample after the gap was counted");
         }
 
         // Samples more than 5 s apart, however much they carried.
