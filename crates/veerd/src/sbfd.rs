@@ -100,6 +100,60 @@ struct Pending {
     next_try_ns: u64,
 }
 
+/// Longest back-off after a failed install, unless twice the primary timeout is longer still.
+const SBFD_INSTALL_BACKOFF_CAP_NS: u64 = 1_000_000_000;
+/// Failed installs of one session are logged no more often than this.
+const SBFD_INSTALL_WARN_NS: u64 = 10_000_000_000;
+
+/// How long the worker leaves a session alone after its `failures`th consecutive failed install:
+/// twice the primary timeout, doubled for each further failure, up to the cap.
+pub fn sbfd_install_backoff_ns(failures: u32, pri_timeout_ns: u64) -> u64 {
+    let base = pri_timeout_ns.saturating_mul(2);
+    let doubled = 1u64 << failures.saturating_sub(1).min(32);
+    base.saturating_mul(doubled)
+        .min(base.max(SBFD_INSTALL_BACKOFF_CAP_NS))
+}
+
+/// One session's run of failed installs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SbfdInstallRetry {
+    failures: u32,
+    /// The path generations they were counted on.
+    gens: (u64, u64),
+    warned_ns: Option<u64>,
+}
+
+impl SbfdInstallRetry {
+    /// Counts a failed install on the paths of `gens`: the back-off to leave, and whether to log.
+    pub fn failed(&mut self, gens: (u64, u64), now_ns: u64, pri_timeout_ns: u64) -> (u64, bool) {
+        self.rebound(gens);
+        self.gens = gens;
+        self.failures = self.failures.saturating_add(1);
+        let warn = self
+            .warned_ns
+            .is_none_or(|t| now_ns.saturating_sub(t) >= SBFD_INSTALL_WARN_NS);
+        if warn {
+            self.warned_ns = Some(now_ns);
+        }
+        (sbfd_install_backoff_ns(self.failures, pri_timeout_ns), warn)
+    }
+
+    /// Ends the run if a slot has been bound to a new path since, and says whether it did: what
+    /// failed for the old paths is no reason to wait before trying the new ones.
+    pub fn rebound(&mut self, gens: (u64, u64)) -> bool {
+        let rebound = self.failures > 0 && self.gens != gens;
+        if rebound {
+            self.failures = 0;
+        }
+        rebound
+    }
+
+    /// An install succeeded: the next failure is a first one again.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// What the gap is judged with.
 #[derive(Debug, Clone, Copy)]
 struct GapInput {
@@ -1177,7 +1231,7 @@ impl SbfdSessionState {
     /// While slot 0 stays silent a held verdict outlasts the late-arm window. It is given, then and
     /// after slot 0 has answered again, only if the gate was open at a time it would have been
     /// offered without the wait, and it stays on offer until [`Self::remember`] takes it or its
-    /// retries run out.
+    /// retries run out. One whose install failed does not run out while slot 0 stays silent.
     pub fn eval_failover_window(
         &mut self,
         now_ns: u64,
@@ -1246,8 +1300,10 @@ impl SbfdSessionState {
         self.pending = Some(p);
         let bk_alive = self.bk.is_alive(now_ns, bk_timeout_ns);
         if p.go {
-            // While slot 0 is silent: as long as the condition stands as well.
-            if !answered && due.is_none() && !retrying(&p) {
+            // While slot 0 is silent: as long as the condition stands as well. A failed install
+            // keeps it on offer past both, as nothing would arm it again on a primary that stays
+            // dead.
+            if !answered && due.is_none() && !p.install_failed && !retrying(&p) {
                 self.pending = None;
                 return None;
             }
@@ -4253,6 +4309,8 @@ mod tests {
         let (mut arrivals, mut sent_bk, mut sent_pri) = (Vec::new(), Vec::new(), Vec::new());
         // The worker's back-off after a refused or failed verdict, for the rule and for `main`.
         let (mut backoff, mut main_backoff, mut grace_until) = (0u64, 0u64, 0u64);
+        let (mut retry, mut main_retry) =
+            (SbfdInstallRetry::default(), SbfdInstallRetry::default());
         // When `ms` falls inside the step from `before` to `now`.
         let crossed = |before: u64, now: u64, ms: u64| before < at(ms) && now >= at(ms);
         let mut sm = session();
@@ -4470,7 +4528,9 @@ mod tests {
             };
             let fails = any(&|f| matches!(f, Fault::InstallFails(a, b) if within(now, a, b)));
             // `gate_sbfd_verdict` and the install.
-            let act = |session: &mut SbfdSessionState, backoff: &mut u64| {
+            let act = |session: &mut SbfdSessionState,
+                       backoff: &mut u64,
+                       retry: &mut SbfdInstallRetry| {
                 if gate != SbfdGate::Open {
                     if gate == SbfdGate::Stale {
                         session.hold_verdict(now);
@@ -4480,7 +4540,7 @@ mod tests {
                     false
                 } else if fails {
                     session.note_install_failed();
-                    *backoff = now + 2 * pri_to;
+                    *backoff = now + retry.failed((0, 0), now, pri_to).0;
                     false
                 } else {
                     true
@@ -4491,7 +4551,7 @@ mod tests {
                 && main_rule(&mut reference, now, pri_to, bk_to).is_some()
             {
                 offered.1.get_or_insert(now);
-                if act(&mut reference, &mut main_backoff) {
+                if act(&mut reference, &mut main_backoff, &mut main_retry) {
                     main = Some(now);
                 }
             }
@@ -4524,7 +4584,7 @@ mod tests {
                 offered.0.get_or_insert(now);
                 let view = sm.gap_view(after_seq, now);
                 let timing = sm.evidence_timing_ns(now);
-                if act(&mut sm, &mut backoff) {
+                if act(&mut sm, &mut backoff, &mut retry) {
                     new = Some(now);
                     evidence = timing;
                     at_verdict = Some(view);
@@ -6191,6 +6251,58 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             broken.is_empty(),
             "installed where main never did, by (forward delays, failing for): {broken:?}"
         );
+    }
+
+    /// An install that fails for longer than the pending limit does not abandon a primary that is
+    /// still dead: the switch comes within the back-off cap once installs work again.
+    #[test]
+    fn sim_a_primary_still_dead_is_switched_once_installs_work_again() {
+        for t in [DEFAULT_TIMERS, LAB_TIMERS] {
+            for net in [Net::plain(10, 150, 10), Net::plain(10, 30, 10)] {
+                for phase in (0..100).step_by(7) {
+                    let a = WARM_UP + phase;
+                    let faults = [Fault::PrimaryForward(a), Fault::InstallFails(a, a + 3_000)];
+                    let out = simulate(t, net, &faults, a + 6_000, 0, phase);
+                    let new = out.new.map(|n| n / MS - SIM_START - a);
+                    assert!(
+                        new.is_some_and(|n| (3_000..=4_100).contains(&n)),
+                        "{t:?} {net:?} phase {phase}: {new:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sbfd_install_backoff_doubles_up_to_a_cap() {
+        let ms = |n, pri| sbfd_install_backoff_ns(n, pri * MS) / MS;
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(|n| ms(n, 80)),
+            [160, 320, 640, 1_000, 1_000]
+        );
+        assert_eq!([1, 2, 3].map(|n| ms(n, 200)), [400, 800, 1_000]);
+        // A primary timeout beyond the cap keeps its own pace.
+        assert_eq!([1, 2].map(|n| ms(n, 900)), [1_800, 1_800]);
+        assert_eq!(ms(u32::MAX, 80), 1_000);
+        assert_eq!(sbfd_install_backoff_ns(u32::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn sbfd_install_failures_are_counted_per_path_generation_and_logged_sparingly() {
+        let (pri, s) = (80 * MS, 1_000 * MS);
+        let mut r = SbfdInstallRetry::default();
+        assert_eq!(r.failed((1, 1), s, pri), (160 * MS, true));
+        assert_eq!(r.failed((1, 1), 2 * s, pri), (320 * MS, false));
+        assert_eq!(r.failed((1, 1), 10 * s, pri), (640 * MS, false));
+        assert_eq!(r.failed((1, 1), 11 * s, pri), (s, true));
+        assert!(!r.rebound((1, 1)));
+        // A new path starts over, without logging any faster.
+        assert!(r.rebound((2, 1)));
+        assert!(!r.rebound((2, 1)));
+        assert_eq!(r.failed((2, 1), 12 * s, pri), (160 * MS, false));
+        r.succeeded();
+        assert!(!r.rebound((3, 1)));
+        assert_eq!(r.failed((3, 1), 13 * s, pri), (160 * MS, true));
     }
 
     /// A decided verdict is offered again only while slot 1 is alive.
