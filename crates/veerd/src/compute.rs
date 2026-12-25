@@ -34,6 +34,9 @@ pub(crate) struct PolicyRuntime {
     pub(crate) frozen: bool,
     pub(crate) degraded: bool,
     pub(crate) in_sync: bool,
+    /// The kernel may have dropped the route with its device: the next audit writes it again.
+    /// Kept apart from `in_sync`, which the L2 followers need to stay up.
+    pub(crate) route_rewrite_due: bool,
     pub(crate) mtu_infeasible: bool,
     pub(crate) route_mtu_below_v6_min: bool,
     /// State of the policy's S-BFD session, once its worker runs.
@@ -41,6 +44,12 @@ pub(crate) struct PolicyRuntime {
 }
 
 impl PolicyRuntime {
+    /// A route install has been read back: the kernel holds what the policy intends.
+    pub(crate) fn note_route_verified(&mut self) {
+        self.in_sync = true;
+        self.route_rewrite_due = false;
+    }
+
     /// Recomputes `using_backup` from the currently active path and primary/backup slots.
     /// Prevents sticky `using_backup = true` across `Proposal::NoChange`/`Frozen` or role flips.
     pub(crate) fn refresh_using_backup(&mut self) {
@@ -2243,6 +2252,7 @@ mod tests {
             frozen: false,
             degraded: false,
             in_sync: true,
+            route_rewrite_due: false,
             mtu_infeasible: false,
             route_mtu_below_v6_min: false,
             sbfd: None,
