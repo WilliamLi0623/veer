@@ -376,18 +376,11 @@ impl LsaDb {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                // The slope is projected for up to 600 s, so bound it here as well: a peer up to
-                // `v0.8.0` advertises one derived from a step in its offset, bounded by `i32` only.
-                // Such a slope predicts nothing: clamped to the limit it would still add up to
-                // 300 ms to the link delay. One just over the limit is a pair at the limit whose
-                // sampling interval was counted in whole seconds.
-                let limit = veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S;
-                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0);
-                let slope = if slope.unsigned_abs() > (limit + limit / 20) as u32 {
-                    0
-                } else {
-                    slope.clamp(-limit, limit)
-                };
+                // The slope is projected for up to 600 s, so it is bounded here as well as at the
+                // origin: a peer up to `v0.8.0` advertises one derived from a step in its offset.
+                let slope = veer_common::limits::usable_drift_slope(
+                    s.baseline_slopes.get(idx).copied().unwrap_or(0),
+                );
                 let dt = dt_s.clamp(0, 600) as i128;
                 let extrapolate = |offset_ns: i64| {
                     ((offset_ns as i128) + (slope as i128) * dt)
