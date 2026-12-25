@@ -167,7 +167,7 @@ window.VEER_LOCALES['zh-CN'] = {
   "arch.safety.title": "控制面与安全",
   "arch.safety.probes": "<b>经过认证的探测：</b>端口 <code>52010</code> 上的带内 UDP 探测，共享 PSK 派生的 BLAKE3 MAC，<code>boot_epoch</code> 防重放，LSA 上使用不含 TTL 的源 MAC。",
   "arch.safety.mtu": "<b>显式 MTU：</b><code>seg6</code> <code>RTAX_MTU</code> 补偿公式为 <code>route_mtu = min_path_underlay_mtu − real_overhead + kernel_lwtunnel_headroom</code>。",
-  "arch.safety.isolation": "<b>严格隔离与分阶段模式：</b>运行于经 <code>NSFS_MAGIC</code> 与非 root <code>(dev, ino)</code> 校验的隔离 netns，使用 <code>proto 199</code>，强制 <code>nf_hooks_lwtunnel = 0</code>，并支持由 netlink + WireGuard 写防火墙兜底的不可变 <code>--mode observe|simulate|apply</code>。",
+  "arch.safety.isolation": "<b>严格隔离与分阶段模式：</b>运行于经 <code>NSFS_MAGIC</code> 与非 root <code>(dev, ino)</code> 校验的隔离 netns，使用 <code>proto 199</code>，强制 <code>nf_hooks_lwtunnel = 0</code>，并支持由 netlink + WireGuard 写防火墙兜底的不可变 <code>--mode observe|simulate|apply</code>。Observe 与 Simulate 也不会写 eBPF SID map。",
   "arch.safety.2pc": "<b>两阶段提交、多传输双栈与上线预检：</b>通过 <code>veerctl init</code>（<code>0600</code>、<code>observe</code> 模式，自动分组 <code>wg-&lt;peer&gt;-&lt;tx&gt;</code>）、<code>veerctl doctor</code>（18 项诊断）和 <code>veerctl plan</code> 安全起步；IPv4/IPv6 双栈与 Multi-WAN 通过参考隔离 Gauge + <code>RTM_NEWNEXTHOP</code> 原子替换按方向切换，主动变更经 <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自愈审计、启动孤儿清理与按协议号 <code>--rollback</code>。",
   "arch.ebpf.title": "eBPF 分类",
   "arch.ebpf.tcx": "<b>TCX 入向分类器：</b>报文按 <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> 顺序匹配。",

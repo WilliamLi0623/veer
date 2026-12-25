@@ -2435,6 +2435,44 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         let dec = veer_common::decode_metric_lsa_payload(&hdr, payload).unwrap();
         assert_eq!(dec.entries[0].baseline_slope_ns_per_s, 20_000);
 
+        // A 30 ms baseline step is a delay change, not clock drift. It must advertise a fresh
+        // anchor with zero slope instead of making receivers extrapolate the step for 600 s.
+        let step_entry = EdgeLsaEntry {
+            peer_id: dec.entries[0].peer_id,
+            flags: u16::from(dec.entries[0].flags),
+            peer_epoch: dec.entries[0].peer_epoch,
+            raw_offset_ns: 40_000_000,
+            baseline_offset_ns: 40_000_000,
+            p95_offset_ns: 40_000_000,
+            jitter_us: dec.entries[0].jitter_us,
+            loss_long_ppm: dec.entries[0].loss_long_ppm,
+            loss_short_ppm: dec.entries[0].loss_short_ppm,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: dec.entries[0].indep_rtt_us,
+        };
+        let step_wire = rt1
+            .maybe_build_metric_lsa(
+                &cfg1,
+                &[step_entry],
+                4,
+                1,
+                &mut lsa_seq,
+                base_caps,
+                20,
+                20_000,
+                &mut limiter,
+                true,
+            )
+            .into_iter()
+            .next()
+            .unwrap();
+        let (step_hdr, step_payload, _) = veer_common::parse_v3_header(&step_wire).unwrap();
+        let step_dec = veer_common::decode_metric_lsa_payload(&step_hdr, step_payload).unwrap();
+        assert_eq!(step_dec.entries[0].baseline_slope_ns_per_s, 0);
+
         // Receiver stores MetricLsa with slope=20_000 ns/s at t=15s; 10s later at t=25s,
         // `all_entries_extrapolated` predicts `10_100_000 + 20_000 * 10 = 10_300_000 ns`.
         let mut rx_db = LsaDb::new(10);

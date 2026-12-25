@@ -99,7 +99,7 @@ fast_probe_timeout_ms = 80
 fast_probe_reflector_ip = "10.99.1.2"
 
 # 선택적 eBPF / 관측성 연동
-ebpf_pin_dir = "/sys/fs/bpf/te_tc"
+ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
 end_bpf_pin_path = "/sys/fs/bpf/te_end_bpf/stats"
 victorialogs_url = "http://<MONITORING_MGMT_IP>:9428/insert/jsonline"
 event_log_path = "/var/lib/srv6-lab/events.jsonl"
@@ -176,7 +176,7 @@ use_residual_bw = false
 | `fast_probe_interval_ms` | u64 | `20` | Color 30 S-BFD 전송 주기(ms). |
 | `fast_probe_timeout_ms` | u64 | `80` | Color 30 S-BFD 페일오버 타임아웃(ms). |
 | `fast_probe_reflector_ip` | IPv4 | `null` | VRF 내 S-BFD 리플렉터 소켓의 명시적 바인드 주소. |
-| `ebpf_pin_dir` | string | `null` | TCX BPF map 고정 디렉터리(예: `/sys/fs/bpf/te_tc`). |
+| `ebpf_pin_dir` | string | `null` | TCX BPF map 고정 디렉터리(예: `/sys/fs/bpf/te_stage3/maps`). |
 | `end_bpf_pin_path` | string | `null` | `End.BPF` 통계 map 고정 경로. |
 | `victorialogs_url` | string | `null` | 선택적 `http://` VictoriaLogs JSONL 수신 URL(CRLF/userinfo 금지). |
 | `event_log_path` | string | `null` | 선택적 로컬 JSONL 이벤트 로그(`1 MiB`에서 `.1`로 로테이션). |

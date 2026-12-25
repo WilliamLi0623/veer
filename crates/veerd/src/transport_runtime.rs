@@ -1153,9 +1153,22 @@ impl PeerTransportSelector {
         };
 
         let active_dead = active.is_none_or(|a| !a.is_healthy());
-        let active_severely_degraded = active.is_some_and(|a| {
-            a.loss_short >= 0.05 && best.loss_short <= a.loss_short * 0.5 && best.id != a.id
-        });
+        let loss_failover_target = active
+            .and_then(|a| {
+                (a.loss_short >= 0.05).then(|| {
+                    candidates
+                        .iter()
+                        .filter(|c| {
+                            c.id != a.id && c.is_eligible() && c.loss_short <= a.loss_short * 0.5
+                        })
+                        .min_by(|x, y| {
+                            x.score_ms()
+                                .total_cmp(&y.score_ms())
+                                .then_with(|| x.id.cmp(&y.id))
+                        })
+                })
+            })
+            .flatten();
 
         // Fast failover path: an explicit local/remote down event ALWAYS bypasses PLR hold,
         // hold-down, budget, and confirm ticks (Opus P1-7). Loss is deliberately excluded here.
@@ -1188,8 +1201,8 @@ impl PeerTransportSelector {
                 .iter()
                 .find(|c| c.id == TransportId::PRIMARY)
                 .is_some_and(|c| c.is_healthy() && c.mtu_verified && c.loss_short < 0.025);
-            let target = if active_severely_degraded {
-                Some((best.id, "transport_degraded_failover"))
+            let target = if let Some(backup) = loss_failover_target {
+                Some((backup.id, "transport_degraded_failover"))
             } else if self.committed != TransportId::PRIMARY && primary_ready {
                 Some((TransportId::PRIMARY, "transport_return_primary"))
             } else {
@@ -1260,7 +1273,7 @@ impl PeerTransportSelector {
             TransportProposal::Switch {
                 from: self.committed,
                 to: best.id,
-                reason: if active_severely_degraded {
+                reason: if loss_failover_target.is_some() {
                     "transport_degraded_optimize"
                 } else {
                     "transport_optimize"
@@ -2046,6 +2059,56 @@ mod tests {
         );
         assert!(newly_down_tx_peers(&down, &down).is_empty());
         assert!(newly_down_tx_peers(&down, &up).is_empty());
+    }
+
+    #[test]
+    fn failover_mode_chooses_a_loss_safe_backup_even_when_it_is_slower() {
+        let t1 = TransportId::PRIMARY;
+        let t2 = TransportId::new(2).unwrap();
+        let mut cfg = mk_sel_cfg();
+        cfg.confirm_ticks = 2;
+        let mut sel = PeerTransportSelector::new(cfg);
+        let candidates = [
+            TransportCandidateInput {
+                id: t1,
+                delta_ms_vs_ref: 0.0,
+                jitter_ms: 0.0,
+                loss_short: 0.06,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+            TransportCandidateInput {
+                id: t2,
+                delta_ms_vs_ref: 80.0,
+                jitter_ms: 0.0,
+                loss_short: 0.0,
+                bias_ms: 0.0,
+                local_down: false,
+                remote_down: false,
+                mtu_verified: true,
+            },
+        ];
+        assert_eq!(
+            sel.propose(
+                100,
+                TransportMode::Failover,
+                20.0,
+                false,
+                false,
+                &candidates
+            ),
+            TransportProposal::NoChange
+        );
+        assert!(matches!(
+            sel.propose(101, TransportMode::Failover, 20.0, false, false, &candidates),
+            TransportProposal::Switch {
+                to,
+                reason: "transport_degraded_failover",
+                ..
+            } if to == t2
+        ));
     }
 
     #[test]
