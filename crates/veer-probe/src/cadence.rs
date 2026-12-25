@@ -85,14 +85,55 @@ pub fn carry_ifaces(adjs: &[AdjConfig]) -> BTreeMap<NodeId, Vec<String>> {
         .collect()
 }
 
+#[derive(Debug)]
+struct CarryIface {
+    name: String,
+    /// Its counters when the window being collected started, if it existed then.
+    start: Option<LinkCounters>,
+}
+
 #[derive(Debug, Default)]
 struct PeerCarry {
-    ifaces: Vec<String>,
-    /// Start of the window being collected: its time, which of `ifaces` existed (one bit each)
-    /// and the counters summed over those.
-    start: Option<(i64, u32, LinkCounters)>,
+    ifaces: Vec<CarryIface>,
+    /// When the window being collected started; `None` while none of `ifaces` exists.
+    start_ns: Option<i64>,
     last_bulk_ns: Option<i64>,
     busy_until_ns: i64,
+}
+
+impl PeerCarry {
+    /// The traffic since the window started, summed over the interfaces. `None` if the window no
+    /// longer holds: an interface appeared or vanished, or one of its counters went backwards (it
+    /// was recreated). Each interface is compared only with itself, so the counters of one never
+    /// offset those of another.
+    fn window_traffic(&self, sample: &LinkBytesMap) -> Option<LinkCounters> {
+        let add = |sum: u64, now: u64, was: u64| Some(sum.saturating_add(now.checked_sub(was)?));
+        let mut sum = LinkCounters::default();
+        for iface in &self.ifaces {
+            match (iface.start, sample.get(&iface.name)) {
+                (Some(was), Some(now)) => {
+                    sum.rx_bytes = add(sum.rx_bytes, now.rx_bytes, was.rx_bytes)?;
+                    sum.tx_bytes = add(sum.tx_bytes, now.tx_bytes, was.tx_bytes)?;
+                    sum.rx_packets = add(sum.rx_packets, now.rx_packets, was.rx_packets)?;
+                    sum.tx_packets = add(sum.tx_packets, now.tx_packets, was.tx_packets)?;
+                }
+                (None, None) => {}
+                _ => return None,
+            }
+        }
+        Some(sum)
+    }
+
+    /// Starts the next window at `sample`.
+    fn restart(&mut self, sample: &LinkBytesMap, ts_ns: i64) {
+        self.start_ns = None;
+        for iface in &mut self.ifaces {
+            iface.start = sample.get(&iface.name).copied();
+            if iface.start.is_some() {
+                self.start_ns = Some(ts_ns);
+            }
+        }
+    }
 }
 
 /// Which peers' links are carrying bulk data, judged from their interface counters.
@@ -107,7 +148,10 @@ impl CarryMap {
             .into_iter()
             .map(|(peer, ifaces)| {
                 let carry = PeerCarry {
-                    ifaces,
+                    ifaces: ifaces
+                        .into_iter()
+                        .map(|name| CarryIface { name, start: None })
+                        .collect(),
                     ..PeerCarry::default()
                 };
                 (peer, carry)
@@ -120,45 +164,23 @@ impl CarryMap {
     /// again changes nothing.
     pub fn observe(&mut self, sample: &LinkBytesMap, ts_ns: i64) {
         for peer in self.peers.values_mut() {
-            let mut present = 0u32;
-            let mut sum = LinkCounters::default();
-            for (i, iface) in peer.ifaces.iter().enumerate() {
-                let Some(c) = sample.get(iface) else { continue };
-                present |= 1 << i;
-                sum.rx_bytes = sum.rx_bytes.saturating_add(c.rx_bytes);
-                sum.tx_bytes = sum.tx_bytes.saturating_add(c.tx_bytes);
-                sum.rx_packets = sum.rx_packets.saturating_add(c.rx_packets);
-                sum.tx_packets = sum.tx_packets.saturating_add(c.tx_packets);
-            }
-            if present == 0 {
-                peer.start = None;
-                continue;
-            }
-            // An interface that appeared or vanished changes the sum without any traffic, so
-            // the window starts over with the ones there now.
-            let Some((start_ns, _, start)) = peer.start.filter(|&(_, was, _)| was == present)
-            else {
-                peer.start = Some((ts_ns, present, sum));
+            // No window to judge when none was running, when an interface changed, or when it
+            // has run too long to say what the link carries now.
+            let window = peer
+                .start_ns
+                .zip(peer.window_traffic(sample))
+                .map(|(start_ns, traffic)| (ts_ns.saturating_sub(start_ns), traffic))
+                .filter(|&(dt_ns, _)| dt_ns <= CARRY_MAX_WINDOW_NS);
+            let Some((dt_ns, traffic)) = window else {
+                peer.restart(sample, ts_ns);
                 continue;
             };
-            let dt_ns = ts_ns.saturating_sub(start_ns);
             if dt_ns < CARRY_MIN_WINDOW_NS {
                 continue;
             }
-            peer.start = Some((ts_ns, present, sum));
-            if dt_ns > CARRY_MAX_WINDOW_NS {
-                continue;
-            }
-            // Counters that went backwards (a recreated interface) count as no traffic.
-            let bulk = is_bulk(
-                sum.rx_bytes.saturating_sub(start.rx_bytes),
-                sum.rx_packets.saturating_sub(start.rx_packets),
-                dt_ns,
-            ) || is_bulk(
-                sum.tx_bytes.saturating_sub(start.tx_bytes),
-                sum.tx_packets.saturating_sub(start.tx_packets),
-                dt_ns,
-            );
+            peer.restart(sample, ts_ns);
+            let bulk = is_bulk(traffic.rx_bytes, traffic.rx_packets, dt_ns)
+                || is_bulk(traffic.tx_bytes, traffic.tx_packets, dt_ns);
             if !bulk {
                 continue;
             }
@@ -266,6 +288,11 @@ mod tests {
         fn sample_after(&mut self, ns: i64) {
             self.ts_ns += ns;
             self.map.observe(&self.counters, self.ts_ns);
+        }
+
+        /// The interface is deleted and created again: its counters start over from zero.
+        fn recreate(&mut self, iface: &str) {
+            self.counters.insert(iface.into(), LinkCounters::default());
         }
 
         /// One second with `rx` and `tx` as (packets, bytes per packet) on `wg0`.
@@ -442,6 +469,46 @@ mod tests {
             feed.sample_after(SEC);
             assert!(!feed.busy());
         }
+    }
+
+    #[test]
+    fn a_recreated_interface_does_not_turn_small_packets_into_bulk() {
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        for round in 0..3 {
+            // wg1 builds up 100 KB in small packets and is then recreated while wg0 takes 900 small
+            // packets. Summed before subtracting, 80 KB would be left over with no packet.
+            feed.add("wg1", (1_000, 100), NONE);
+            feed.sample_after(SEC);
+            feed.recreate("wg1");
+            feed.add("wg0", (900, 200), NONE);
+            feed.sample_after(SEC);
+            assert!(!feed.busy(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn bulk_data_is_still_seen_after_another_interface_is_recreated() {
+        let mut feed = Feed::new(&["wg0", "wg1"]);
+        // wg1 has large totals; the long gap keeps them out of any window.
+        feed.add("wg1", (1_000_000, 1420), NONE);
+        feed.sample_after(6 * SEC);
+        feed.recreate("wg1");
+        for windows_after_restart in 0..3 {
+            feed.second(BULK, NONE);
+            assert_eq!(feed.busy(), windows_after_restart == 2);
+        }
+    }
+
+    #[test]
+    fn any_number_of_interfaces_can_be_judged() {
+        let names: Vec<String> = (0..40).map(|i| format!("wg{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut feed = Feed::new(&names);
+        for _ in 0..2 {
+            feed.add("wg39", BULK, NONE);
+            feed.sample_after(SEC);
+        }
+        assert!(feed.busy());
     }
 
     #[test]
