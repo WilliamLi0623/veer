@@ -376,15 +376,11 @@ impl LsaDb {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                // The slope is projected for up to 600 s, so bound it here as well: a peer may
-                // advertise one derived from a step in its offset.
-                let limit = veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S;
-                let slope = s
-                    .baseline_slopes
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(-limit, limit);
+                // The slope is projected for up to 600 s, so it is bounded here as well as at the
+                // origin: a peer up to `v0.8.0` advertises one derived from a step in its offset.
+                let slope = veer_common::limits::usable_drift_slope(
+                    s.baseline_slopes.get(idx).copied().unwrap_or(0),
+                );
                 let dt = dt_s.clamp(0, 600) as i128;
                 let extrapolate = |offset_ns: i64| {
                     ((offset_ns as i128) + (slope as i128) * dt)
@@ -484,7 +480,10 @@ impl LsaDb {
             'outer: for (_, stored) in self.by_origin_frag.range((origin, 0)..=(origin, u8::MAX)) {
                 for (idx, prev) in stored.packet.entries.iter().enumerate() {
                     if prev.peer_id == e.peer_id {
-                        found = stored.baseline_slopes.get(idx).copied().unwrap_or(0);
+                        // A slope measured against the peer's previous boot says nothing now.
+                        if prev.peer_epoch == e.peer_epoch {
+                            found = stored.baseline_slopes.get(idx).copied().unwrap_or(0);
+                        }
                         break 'outer;
                     }
                 }
@@ -1143,10 +1142,17 @@ mod tests {
     }
 
     #[test]
-    fn received_drift_slope_is_bounded_before_extrapolation() {
+    fn a_received_slope_outside_the_drift_envelope_is_not_extrapolated() {
         let n4 = NodeId::new(4).unwrap();
         let limit = i64::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
-        for (advertised, applied) in [(i32::MAX, limit), (i32::MIN, -limit), (20_000, 20_000)] {
+        for (advertised, applied) in [
+            (i32::MAX, 0),
+            (i32::MIN, 0),
+            (525_001, 0),
+            (525_000, limit),
+            (-510_000, -limit),
+            (20_000, 20_000),
+        ] {
             let mut db = LsaDb::new(10);
             let pkt = EdgeLsaPacket {
                 origin: n4,

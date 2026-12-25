@@ -557,6 +557,7 @@ impl MetricAdjEntry {
 
 #[inline]
 fn extrapolate_metric_offset(offset_ns: i64, slope_ns_per_s: i32, dt_s: i64) -> i64 {
+    let slope_ns_per_s = crate::limits::usable_drift_slope(slope_ns_per_s);
     let clamped_dt = dt_s.clamp(0, 600) as i128;
     let pred = (offset_ns as i128) + (slope_ns_per_s as i128) * clamped_dt;
     pred.clamp(i64::MIN as i128, i64::MAX as i128) as i64

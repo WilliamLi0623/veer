@@ -28,3 +28,17 @@ pub const RELAY_LOSSY_PPM: u32 = 100_000;
 /// drift is far below this, so a faster change is a step in the offset and must not be projected
 /// forward.
 pub const MAX_BASELINE_SLOPE_NS_PER_S: i32 = 500_000;
+
+/// The drift slope to advertise or extrapolate with, for origin and receiver alike. More than
+/// 5 % beyond the limit it is a step in the offset and predicts nothing: a node up to `v0.8.0`
+/// advertises such a slope, bounded by `i32` only. Within 5 % it is a pair at the limit whose
+/// sampling interval was counted in whole seconds, and counts as the limit.
+#[inline]
+pub fn usable_drift_slope(slope_ns_per_s: i32) -> i32 {
+    let max = MAX_BASELINE_SLOPE_NS_PER_S;
+    if slope_ns_per_s.unsigned_abs() > (max + max / 20) as u32 {
+        0
+    } else {
+        slope_ns_per_s.clamp(-max, max)
+    }
+}
