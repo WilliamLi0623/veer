@@ -78,8 +78,8 @@ use veer_cspf::{
     TopologyGraph,
 };
 use veer_dataplane::{
-    create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
-    WriteMode,
+    create_backend, BackendContext, DataplaneBackend, DesiredRoute, NetnsRouteProgrammer,
+    ObservedRoute, RouteKey, RouteKeyV6, WriteMode,
 };
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
@@ -460,6 +460,114 @@ fn audit_needs_route_heal(
 /// True when the peer a path leaves this node through is in `down`.
 fn first_hop_down(hops: &[NodeId], down: &BTreeSet<NodeId>) -> bool {
     hops.get(1).is_some_and(|hop| down.contains(hop))
+}
+
+/// What the route audit asks of the route programmer.
+trait AuditRouteWriter {
+    /// Why `route` is not in the kernel `dump` as it stands, if it is not.
+    fn dump_mismatch(
+        &self,
+        route: &DesiredRoute,
+        dump: &BTreeMap<RouteKey, ObservedRoute>,
+    ) -> Option<String>;
+
+    /// Writes `route` and reads it back.
+    fn write_verified(&mut self, route: &DesiredRoute) -> bool;
+}
+
+impl AuditRouteWriter for NetnsRouteProgrammer {
+    fn dump_mismatch(
+        &self,
+        route: &DesiredRoute,
+        dump: &BTreeMap<RouteKey, ObservedRoute>,
+    ) -> Option<String> {
+        self.verify_route_in_dump(route, dump).err()
+    }
+
+    fn write_verified(&mut self, route: &DesiredRoute) -> bool {
+        self.install_route(route).is_ok()
+            && self
+                .verify_routes_batch(std::slice::from_ref(route))
+                .into_iter()
+                .next()
+                .is_some_and(|r| r.is_ok())
+    }
+}
+
+/// One audit of the path a policy has committed: its MTU is refreshed from `graph`, and its route
+/// is written back when [`audit_needs_route_heal`] asks for it, unless `nf_hooks_lwtunnel` has
+/// frozen writes. Returns whether there was a route to audit.
+#[allow(clippy::too_many_arguments)]
+fn audit_active_route(
+    writer: &mut impl AuditRouteWriter,
+    backend: &dyn DataplaneBackend,
+    backend_ctx: &BackendContext,
+    p: &mut PolicyRuntime,
+    graph: &TopologyGraph,
+    down: &BTreeSet<NodeId>,
+    dump: Option<&BTreeMap<RouteKey, ObservedRoute>>,
+    nf_frozen: bool,
+    apply_errors: &mut u64,
+) -> bool {
+    let Some(ref mut active) = p.sm.active else {
+        return false;
+    };
+    // Opus W4 P1-1: refresh cached active path MTU without disturbing hysteresis baseline RTT.
+    if let Some(fresh) = graph.summarize_path(&active.hops) {
+        active.min_verified_mtu = fresh.min_verified_mtu;
+        active.all_mtu_verified = fresh.all_mtu_verified;
+    }
+    let active_first_hop_down = first_hop_down(&active.hops, down);
+    let desired_res = compile_policy_route(
+        backend,
+        backend_ctx,
+        &p.rule,
+        p.rule.table_id,
+        p.route_key.dst,
+        p.route_key.prefix_len,
+        active,
+    );
+    let desired_opt = match desired_res {
+        Ok(d) => Some(d),
+        Err(e) => {
+            // Gate W5 P2-1: hitless hold when active hops temporarily exceed lowered max_hops
+            // (e.g. c=2 -> c=1); audit last_desired and surface degraded state.
+            p.degraded = true;
+            *apply_errors += 1;
+            eprintln!("WARN policy '{}' active path cannot recompile under current caps (holding last_desired): {e}", p.rule.name);
+            p.last_desired.clone()
+        }
+    };
+    let Some(desired) = desired_opt else {
+        return false;
+    };
+    let audit_mismatch = dump.and_then(|dump| writer.dump_mismatch(&desired, dump));
+    let need_heal = audit_needs_route_heal(
+        p.sbfd_install_pending(),
+        active_first_hop_down,
+        p.audit_in_sync(),
+        audit_mismatch.is_some(),
+        desired.route_mtu != p.last_route_mtu,
+    );
+    if need_heal && !nf_frozen {
+        if let Some(ref reason) = audit_mismatch {
+            eprintln!(
+                "AUDIT: self-healing drifted/missing route for policy '{}': {reason}",
+                p.rule.name
+            );
+        }
+        if writer.write_verified(&desired) {
+            p.note_route_verified();
+            p.last_summary = backend.human_summary(&desired);
+            p.last_route_mtu = desired.route_mtu;
+            p.last_inner_mtu = desired.inner_mtu;
+            p.last_desired = Some(desired);
+        } else {
+            *apply_errors += 1;
+            p.in_sync = false;
+        }
+    }
+    true
 }
 
 /// Marks for a rewrite the routes of the policies whose first hop just got a transport back. The
@@ -6065,71 +6173,26 @@ pub(crate) fn run_agent(
                         // P2-5 + T1-3: When compute is offloaded to `te-compute`, never run inline CSPF here
                         // (even on queue-full drops); only run periodic self-healing + snapshot publication.
                         if offload_active {
-                            if let Some(ref mut active) = p.sm.active {
-                                // Opus W4 P1-1: refresh cached active path MTU without disturbing hysteresis baseline RTT.
-                                if let Some(fresh) = last_graph.summarize_path(&active.hops) {
-                                    active.min_verified_mtu = fresh.min_verified_mtu;
-                                    active.all_mtu_verified = fresh.all_mtu_verified;
+                            let audited = audit_active_route(
+                                &mut programmer,
+                                backend.as_ref(),
+                                &backend_ctx,
+                                p,
+                                &last_graph,
+                                if local_uplink_congested_now { &hard_down_now } else { &all_down_now },
+                                kernel_snapshot.as_ref(),
+                                nf_frozen,
+                                &mut apply_errors,
+                            );
+                            if audited && (kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty) {
+                                let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                if p.pri_probe_dirty && pri_ok {
+                                    p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                    p.pri_probe_dirty = false;
                                 }
-                                let active_first_hop_down = first_hop_down(
-                                    &active.hops,
-                                    if local_uplink_congested_now { &hard_down_now } else { &all_down_now },
-                                );
-                                let desired_res = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active);
-                                let desired_opt = match desired_res {
-                                    Ok(d) => Some(d),
-                                    Err(e) => {
-                                        // Gate W5 P2-1: hitless hold when active hops temporarily exceed lowered
-                                        // max_hops (e.g. c=2 -> c=1); audit last_desired and surface degraded state.
-                                        p.degraded = true;
-                                        apply_errors += 1;
-                                        eprintln!("WARN policy '{}' active path cannot recompile under current caps (holding last_desired): {e}", p.rule.name);
-                                        p.last_desired.clone()
-                                    }
-                                };
-                                if let Some(desired) = desired_opt {
-                                    let audit_mismatch = kernel_snapshot
-                                        .as_ref()
-                                        .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                    let need_heal = audit_needs_route_heal(
-                                        p.sbfd_install_pending(),
-                                        active_first_hop_down,
-                                        p.in_sync && !p.route_rewrite_due,
-                                        audit_mismatch.is_some(),
-                                        desired.route_mtu != p.last_route_mtu,
-                                    );
-                                    if need_heal && !nf_frozen {
-                                        if let Some(ref reason) = audit_mismatch {
-                                            eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
-                                        }
-                                        if programmer.install_route(&desired).is_ok()
-                                            && programmer
-                                                .verify_routes_batch(std::slice::from_ref(&desired))
-                                                .into_iter()
-                                                .next()
-                                                .is_some_and(|r| r.is_ok())
-                                        {
-                                            p.note_route_verified();
-                                            p.last_summary = backend.human_summary(&desired);
-                                            p.last_route_mtu = desired.route_mtu;
-                                            p.last_inner_mtu = desired.inner_mtu;
-                                            p.last_desired = Some(desired);
-                                        } else {
-                                            apply_errors += 1;
-                                            p.in_sync = false;
-                                        }
-                                    }
-                                    if kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty {
-                                        let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
-                                        if p.pri_probe_dirty && pri_ok {
-                                            p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
-                                            p.pri_probe_dirty = false;
-                                        }
-                                        if p.bk_probe_dirty && bk_ok {
-                                            p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
-                                            p.bk_probe_dirty = false;
-                                        }
-                                    }
+                                if p.bk_probe_dirty && bk_ok {
+                                    p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                    p.bk_probe_dirty = false;
                                 }
                             }
                             sync_route_mtu_below_v6_min(
@@ -6429,67 +6492,27 @@ pub(crate) fn run_agent(
                             }
                             Proposal::NoChange => {
                                 p.frozen = false;
-                                // Refresh active path MTU from latest graph without disturbing hysteresis baseline RTT (Opus W4 P1-1).
-                                if let Some(ref mut active) = p.sm.active {
-                                    if let Some(fresh) = last_graph.summarize_path(&active.hops) {
-                                        active.min_verified_mtu = fresh.min_verified_mtu;
-                                        active.all_mtu_verified = fresh.all_mtu_verified;
+                                let audited = audit_active_route(
+                                    &mut programmer,
+                                    backend.as_ref(),
+                                    &backend_ctx,
+                                    p,
+                                    &last_graph,
+                                    effective_down_now,
+                                    kernel_snapshot.as_ref(),
+                                    nf_frozen,
+                                    &mut apply_errors,
+                                );
+                                // Keep Color 30 fixed primary/backup probe tables synced on periodic audit.
+                                if audited && (kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty) {
+                                    let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
+                                    if p.pri_probe_dirty && pri_ok {
+                                        p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
+                                        p.pri_probe_dirty = false;
                                     }
-                                    let active_first_hop_down = first_hop_down(&active.hops, effective_down_now);
-                                    let desired_opt = match compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, active) {
-                                        Ok(d) => Some(d),
-                                        Err(e) => {
-                                            // Gate W5 P2-1: hitless hold + audit last_desired on cap-drop compile failure.
-                                            p.degraded = true;
-                                            apply_errors += 1;
-                                            eprintln!("WARN policy '{}' active path cannot recompile under current caps (holding last_desired): {e}", p.rule.name);
-                                            p.last_desired.clone()
-                                        }
-                                    };
-                                    if let Some(desired) = desired_opt {
-                                        let audit_mismatch = kernel_snapshot
-                                            .as_ref()
-                                            .and_then(|ks| programmer.verify_route_in_dump(&desired, ks).err());
-                                        let need_heal = audit_needs_route_heal(
-                                            p.sbfd_install_pending(),
-                                            active_first_hop_down,
-                                            p.in_sync && !p.route_rewrite_due,
-                                            audit_mismatch.is_some(),
-                                            desired.route_mtu != p.last_route_mtu,
-                                        );
-                                        if need_heal && !nf_frozen {
-                                            if let Some(ref reason) = audit_mismatch {
-                                                eprintln!("AUDIT: self-healing drifted/missing route for policy '{}': {reason}", p.rule.name);
-                                            }
-                                            if programmer.install_route(&desired).is_ok()
-                                            && programmer
-                                                .verify_routes_batch(std::slice::from_ref(&desired))
-                                                .into_iter()
-                                                .next()
-                                                .is_some_and(|r| r.is_ok())
-                                        {
-                                                p.note_route_verified();
-                                                p.last_summary = backend.human_summary(&desired);
-                                                p.last_route_mtu = desired.route_mtu;
-                                                p.last_inner_mtu = desired.inner_mtu;
-                                                p.last_desired = Some(desired);
-                                            } else {
-                                                apply_errors += 1;
-                                                p.in_sync = false;
-                                            }
-                                        }
-                                        // Keep Color 30 fixed primary/backup probe tables synced on periodic audit.
-                                        if kernel_snapshot.is_some() || p.pri_probe_dirty || p.bk_probe_dirty {
-                                            let (pri_ok, bk_ok) = sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
-                                            if p.pri_probe_dirty && pri_ok {
-                                                p.pri_path_gen = p.pri_path_gen.wrapping_add(1);
-                                                p.pri_probe_dirty = false;
-                                            }
-                                            if p.bk_probe_dirty && bk_ok {
-                                                p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
-                                                p.bk_probe_dirty = false;
-                                            }
-                                        }
+                                    if p.bk_probe_dirty && bk_ok {
+                                        p.bk_path_gen = p.bk_path_gen.wrapping_add(1);
+                                        p.bk_probe_dirty = false;
                                     }
                                 }
                             }
@@ -7376,11 +7399,12 @@ fn refresh_l2_pw_map_handle(
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_needs_route_heal, collect_link_down_plans, collect_urgent_lsa_plans,
-        compute_probe_silent_thr_ns, first_hop_down, flood_cap_reject_hint, gate_sbfd_verdict,
-        mark_relinked_policies, peer_hears_us_cleanly, preserved_transport_for_nexthop,
-        rollback_side_errors, sync_route_mtu_below_v6_min, sync_sbfd_session_plans,
-        sync_sbfd_slots, urgent_damp_allows, ComputeRetry, SbfdTicker, SbfdVerdict,
+        audit_active_route, audit_needs_route_heal, collect_link_down_plans,
+        collect_urgent_lsa_plans, compute_probe_silent_thr_ns, first_hop_down,
+        flood_cap_reject_hint, gate_sbfd_verdict, mark_relinked_policies, peer_hears_us_cleanly,
+        preserved_transport_for_nexthop, rollback_side_errors, sync_route_mtu_below_v6_min,
+        sync_sbfd_session_plans, sync_sbfd_slots, urgent_damp_allows, AuditRouteWriter,
+        ComputeRetry, SbfdTicker, SbfdVerdict,
     };
     use crate::api::FloodDbKind;
     use crate::compute::{
@@ -7502,6 +7526,10 @@ mod tests {
         let down = |peer: u16| BTreeSet::from([(nid(peer), TransportId::PRIMARY)]);
         let up = BTreeSet::new();
         let mut policies = [link_down_policy(&cfg, &g)];
+        let mut writes = AuditWrites::default();
+        // The first audit writes the path's MTU, so that nothing is left to write.
+        audit(&g, &mut policies[0], &mut writes, &[], false);
+        writes.tables.clear();
 
         // Going down, staying down, and another peer coming back leave the policy alone.
         mark_relinked_policies(&mut policies, &up, &down(2));
@@ -7512,14 +7540,96 @@ mod tests {
         // The rewrite is due, and the L2 followers still see the parent as in sync.
         mark_relinked_policies(&mut policies, &down(2), &up);
         assert!(policies[0].route_rewrite_due && policies[0].in_sync);
-        let heal = |p: &PolicyRuntime| {
-            let in_sync = p.in_sync && !p.route_rewrite_due;
-            audit_needs_route_heal(false, false, in_sync, false, false)
-        };
-        assert!(heal(&policies[0]));
+        audit(&g, &mut policies[0], &mut writes, &[], false);
+        audit(&g, &mut policies[0], &mut writes, &[], false);
+        assert_eq!(writes.tables, [1030], "written once");
+        assert!(!policies[0].route_rewrite_due && policies[0].in_sync);
+    }
 
-        policies[0].note_route_verified();
-        assert!(!heal(&policies[0]));
+    /// Records the routes the route audit writes. `drifted` is what a dump check finds, and
+    /// `broken` fails the write.
+    #[derive(Default)]
+    struct AuditWrites {
+        tables: Vec<u32>,
+        drifted: bool,
+        broken: bool,
+    }
+
+    impl AuditRouteWriter for AuditWrites {
+        fn dump_mismatch(
+            &self,
+            _route: &veer_dataplane::DesiredRoute,
+            _dump: &BTreeMap<RouteKey, ObservedRoute>,
+        ) -> Option<String> {
+            self.drifted.then(|| "route missing".to_string())
+        }
+
+        fn write_verified(&mut self, route: &veer_dataplane::DesiredRoute) -> bool {
+            self.tables.push(route.table_id);
+            !self.broken
+        }
+    }
+
+    /// One route audit of `p` against a kernel dump, with the peers of `down` down. Returns the
+    /// apply errors it counted.
+    fn audit(
+        g: &veer_cspf::TopologyGraph,
+        p: &mut PolicyRuntime,
+        writes: &mut AuditWrites,
+        down: &[u16],
+        nf_frozen: bool,
+    ) -> u64 {
+        let mut apply_errors = 0;
+        let audited = audit_active_route(
+            writes,
+            create_backend(DataplaneKind::Srv6Usid).as_ref(),
+            &test_backend_ctx(),
+            p,
+            g,
+            &down.iter().map(|&n| nid(n)).collect(),
+            Some(&BTreeMap::new()),
+            nf_frozen,
+            &mut apply_errors,
+        );
+        assert_eq!(audited, p.sm.active.is_some());
+        apply_errors
+    }
+
+    #[test]
+    fn route_audit_writes_a_due_rewrite_under_its_guards() {
+        let (cfg, g) = link_down_fixture();
+        let mut p = link_down_policy(&cfg, &g);
+        let mut writes = AuditWrites::default();
+        audit(&g, &mut p, &mut writes, &[], false);
+        writes.tables.clear();
+        p.route_rewrite_due = true;
+
+        // Not while writes are frozen, the first hop is down, or S-BFD is installing.
+        audit(&g, &mut p, &mut writes, &[], true);
+        audit(&g, &mut p, &mut writes, &[2], false);
+        let mut st = SbfdSessionState::new(nid(1), nid(4), 0);
+        st.begin_install();
+        p.sbfd = Some(std::sync::Arc::new(std::sync::Mutex::new(st)));
+        audit(&g, &mut p, &mut writes, &[], false);
+        p.sbfd = None;
+        assert!(writes.tables.is_empty() && p.route_rewrite_due && p.in_sync);
+
+        // A failed write takes the policy out of sync and leaves the rewrite due.
+        writes.broken = true;
+        assert_eq!(audit(&g, &mut p, &mut writes, &[], false), 1);
+        assert!(p.route_rewrite_due && !p.in_sync);
+        writes.broken = false;
+        assert_eq!(audit(&g, &mut p, &mut writes, &[], false), 0);
+        assert!(!p.route_rewrite_due && p.in_sync);
+        assert_eq!(writes.tables, [1030, 1030]);
+
+        // Drift is written back with no rewrite due, and no path means nothing to audit.
+        writes.drifted = true;
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert_eq!(writes.tables.len(), 3);
+        p.sm = AntiFlapState::new(AntiFlapConfig::default());
+        audit(&g, &mut p, &mut writes, &[], false);
+        assert_eq!(writes.tables.len(), 3);
     }
 
     #[test]

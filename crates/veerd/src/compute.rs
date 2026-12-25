@@ -50,6 +50,11 @@ impl PolicyRuntime {
         self.route_rewrite_due = false;
     }
 
+    /// `in_sync` as the route audit reads it: a route due for a rewrite counts as out of sync.
+    pub(crate) fn audit_in_sync(&self) -> bool {
+        self.in_sync && !self.route_rewrite_due
+    }
+
     /// Recomputes `using_backup` from the currently active path and primary/backup slots.
     /// Prevents sticky `using_backup = true` across `Proposal::NoChange`/`Frozen` or role flips.
     pub(crate) fn refresh_using_backup(&mut self) {
