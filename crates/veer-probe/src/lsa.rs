@@ -376,7 +376,15 @@ impl LsaDb {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0);
+                // The slope is projected for up to 600 s, so bound it here as well: a peer may
+                // advertise one derived from a step in its offset.
+                let limit = veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S;
+                let slope = s
+                    .baseline_slopes
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(-limit, limit);
                 let dt = dt_s.clamp(0, 600) as i128;
                 let extrapolate = |offset_ns: i64| {
                     ((offset_ns as i128) + (slope as i128) * dt)
@@ -1132,6 +1140,29 @@ mod tests {
         assert!(!db.apply_structure_metadata(&sp));
         assert_eq!(db.latest_entry(n4, n5).unwrap().effective_mtu, 1380);
         assert_eq!(db.latest_entry(n4, n5).unwrap().attr_gen16, 5);
+    }
+
+    #[test]
+    fn received_drift_slope_is_bounded_before_extrapolation() {
+        let n4 = NodeId::new(4).unwrap();
+        let limit = i64::from(veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S);
+        for (advertised, applied) in [(i32::MAX, limit), (i32::MIN, -limit), (20_000, 20_000)] {
+            let mut db = LsaDb::new(10);
+            let pkt = EdgeLsaPacket {
+                origin: n4,
+                ttl: 8,
+                boot_epoch: 100,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_V3_READY,
+                entries: vec![mk_entry(5)],
+            };
+            db.accept_v3_metric_lsa(pkt, 0, 900_000_000_000, vec![advertised]);
+            let base = mk_entry(5).baseline_offset_ns;
+            let (_, _, ext) = db.all_entries_extrapolated(100_000_000_000).next().unwrap();
+            assert_eq!(ext.baseline_offset_ns, base + applied * 100);
+        }
     }
 
     #[test]

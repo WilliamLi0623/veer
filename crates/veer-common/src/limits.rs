@@ -23,3 +23,8 @@ pub const LOSS_LONG_DELTA_PPM: u32 = 5 * LONG_LOSS_STEP_PPM;
 /// Short-window loss threshold (`10%`) above which `RelayView` treats a directed edge
 /// as `Unhealthy` and falls back to blind relay for reliability.
 pub const RELAY_LOSSY_PPM: u32 = 100_000;
+
+/// Largest baseline drift slope (500 ppm) that is advertised or extrapolated. Real oscillator
+/// drift is far below this, so a faster change is a step in the offset and must not be projected
+/// forward.
+pub const MAX_BASELINE_SLOPE_NS_PER_S: i32 = 500_000;
