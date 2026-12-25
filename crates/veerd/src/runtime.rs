@@ -81,7 +81,9 @@ use veer_dataplane::{
     create_backend, BackendContext, DesiredRoute, NetnsRouteProgrammer, RouteKey, RouteKeyV6,
     WriteMode,
 };
-use veer_probe::cadence::{carry_ifaces, compute_probe_silent_thr_ns, step_ladder, CarryMap};
+use veer_probe::cadence::{
+    carry_ifaces, compute_probe_silent_thr_ns, hold_on_new_epoch, step_ladder, CarryMap,
+};
 use veer_probe::clock::{generate_boot_epoch, mono_raw_ns};
 use veer_probe::gauge::{
     detect_clock_step_on_node, solve_gauge_warm_at, DirectedObservation, GaugeSolution,
@@ -2626,6 +2628,8 @@ pub(crate) fn run_agent(
         let mut adj_map = BTreeMap::new();
         let mut mtu_states: BTreeMap<(NodeId, TransportId), MtuState> = BTreeMap::new();
         let mut adaptive_ladders: BTreeMap<(NodeId, TransportId), AdaptiveProbeLadder> = BTreeMap::new();
+        // The boot epoch the ladders last sent under.
+        let mut ladder_epoch = boot_epoch;
         // Links that carry data stay at the base probe cadence.
         let mut carry = CarryMap::new(carry_ifaces(&cfg.probe.adjacencies));
         let mut counters = Counters::default();
@@ -4925,6 +4929,14 @@ pub(crate) fn run_agent(
                             }
                         }
                     }
+                    // Checked here, ahead of every probe this tick sends, so that it covers each
+                    // place that raises the epoch.
+                    hold_on_new_epoch(
+                        adaptive_ladders.values_mut(),
+                        &mut ladder_epoch,
+                        boot_epoch,
+                        now_tx_ms,
+                    );
                     for adj in &cfg.probe.adjacencies {
                         let peer_adaptive = in_v3
                             && identity_rt.probe_wraps_v3(adj.peer_id)

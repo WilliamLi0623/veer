@@ -41,6 +41,25 @@ pub fn step_ladder(
     }
 }
 
+/// Holds every ladder at the base cadence when `boot_epoch` is not the one in `seen_epoch`, and
+/// remembers it. A `v0.6.0` to `v0.8.0` receiver takes a higher epoch for a restart and expects the
+/// base interval again, however far this side had stretched. Call it before the ladders decide
+/// what to send.
+pub fn hold_on_new_epoch<'a>(
+    ladders: impl IntoIterator<Item = &'a mut AdaptiveProbeLadder>,
+    seen_epoch: &mut u64,
+    boot_epoch: u64,
+    now_ms: u64,
+) {
+    if *seen_epoch == boot_epoch {
+        return;
+    }
+    *seen_epoch = boot_epoch;
+    for ladder in ladders {
+        ladder.hold_at_base(now_ms);
+    }
+}
+
 /// Shortest span a traffic window is judged over. Samples that come sooner accumulate.
 const CARRY_MIN_WINDOW_NS: i64 = 900_000_000;
 /// A longer span says too little about what the link carries now, so it is not judged.
@@ -248,6 +267,37 @@ mod tests {
         // Long enough past the pin to climb, had the missing capability not been passed on.
         step_ladder(&mut ladder, 300_000, false, false, false, 3, false);
         assert_eq!(ladder.k(), 0);
+    }
+
+    #[test]
+    fn a_raised_boot_epoch_holds_every_ladder_at_the_base_cadence_once() {
+        let mut stretched = AdaptiveProbeLadder::new(100);
+        for now_ms in [1_000, 61_000, 181_000] {
+            stretched.update(now_ms, true, false);
+        }
+        assert_eq!(stretched.k(), 2);
+        let mut recovering = AdaptiveProbeLadder::new(100);
+        recovering.pin_after_recovery(180_000);
+        let mut ladders = [stretched, recovering];
+        let mut seen = 7;
+
+        hold_on_new_epoch(&mut ladders, &mut seen, 7, 190_000);
+        assert_eq!((ladders[0].k(), seen), (2, 7), "same epoch");
+
+        hold_on_new_epoch(&mut ladders, &mut seen, 9, 190_000);
+        assert_eq!((ladders[0].k(), seen), (0, 9));
+        assert!(ladders[0].should_send(190_000) && ladders[0].should_send(190_100));
+
+        // It is no pin: the recovery hold ends when it would have, and counts as one flap.
+        ladders[1].update(239_999, true, false);
+        assert_eq!(ladders[1].pin_flaps(), 0);
+        ladders[1].update(240_000, true, false);
+        assert_eq!(ladders[1].pin_flaps(), 1);
+
+        // Once per raise: the other ladder climbs from the hold as usual.
+        hold_on_new_epoch(&mut ladders, &mut seen, 9, 240_000);
+        ladders[0].update(250_000, true, false);
+        assert_eq!(ladders[0].k(), 1);
     }
 
     const SEC: i64 = 1_000_000_000;
