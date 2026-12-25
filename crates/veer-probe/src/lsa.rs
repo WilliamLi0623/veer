@@ -376,7 +376,9 @@ impl LsaDb {
         self.by_origin_frag.values().flat_map(move |s| {
             let dt_s = now_raw_ns.saturating_sub(s.received_raw_ns).max(0) / 1_000_000_000;
             s.packet.entries.iter().enumerate().map(move |(idx, e)| {
-                let slope = s.baseline_slopes.get(idx).copied().unwrap_or(0);
+                let slope = veer_common::regime_a::usable_drift_slope(
+                    s.baseline_slopes.get(idx).copied().unwrap_or(0),
+                );
                 let dt = dt_s.clamp(0, 600) as i128;
                 let extrapolate = |offset_ns: i64| {
                     ((offset_ns as i128) + (slope as i128) * dt)
@@ -1033,6 +1035,42 @@ mod tests {
                 .map(|s| s.packet.caps)
                 .unwrap_or(0);
             assert_eq!(db.origin_caps(nid), linear);
+        }
+    }
+
+    /// A slope as an origin up to v0.8.0 sends it after a baseline jump (bounded by `i32` only)
+    /// moves no offset; one inside the 500 ppm drift envelope does.
+    #[test]
+    fn a_received_slope_outside_the_drift_envelope_is_not_extrapolated() {
+        for (slope, moved_ns) in [
+            (i32::MAX, 0i64),
+            (-600_000, 0),
+            (500_000, 5_000_000),
+            (250, 2_500),
+        ] {
+            let mut db = LsaDb::new(90);
+            let e = mk_entry(5);
+            let (raw, base, p95) = (e.raw_offset_ns, e.baseline_offset_ns, e.p95_offset_ns);
+            let pkt = EdgeLsaPacket {
+                origin: NodeId::new(4).unwrap(),
+                ttl: 8,
+                boot_epoch: 100,
+                lsa_seq: 1,
+                frag_idx: 0,
+                frag_cnt: 0,
+                caps: LSA_CAP_V3_READY,
+                entries: vec![e],
+            };
+            assert_eq!(
+                db.accept_v3_metric_lsa(pkt, 1_000_000_000, 90_000_000_000, vec![slope]),
+                FloodAcceptOutcome::Accepted
+            );
+            let (_, _, x) = db.all_entries_extrapolated(11_000_000_000).next().unwrap();
+            assert_eq!(
+                (x.raw_offset_ns, x.baseline_offset_ns, x.p95_offset_ns),
+                (raw + moved_ns, base + moved_ns, p95 + moved_ns),
+                "slope {slope}"
+            );
         }
     }
 

@@ -546,8 +546,22 @@ impl MetricAdjEntry {
     }
 }
 
+/// Largest drift between two clocks that a baseline slope may stand for: 500 ppm.
+pub const MAX_DRIFT_SLOPE_NS_PER_S: i32 = 500_000;
+
+/// The slope to extrapolate with. One outside the drift envelope is a delay step that an origin up
+/// to `v0.8.0` advertised as drift (its slope is bounded by `i32` only): it predicts nothing.
+pub fn usable_drift_slope(slope_ns_per_s: i32) -> i32 {
+    if slope_ns_per_s.unsigned_abs() > MAX_DRIFT_SLOPE_NS_PER_S as u32 {
+        0
+    } else {
+        slope_ns_per_s
+    }
+}
+
 #[inline]
 fn extrapolate_metric_offset(offset_ns: i64, slope_ns_per_s: i32, dt_s: i64) -> i64 {
+    let slope_ns_per_s = usable_drift_slope(slope_ns_per_s);
     let clamped_dt = dt_s.clamp(0, 600) as i128;
     let pred = (offset_ns as i128) + (slope_ns_per_s as i128) * clamped_dt;
     pred.clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -1462,6 +1476,22 @@ impl StructureDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slope outside the 500 ppm drift envelope is a delay step sent as drift by an origin up to
+    /// v0.8.0: it must not move the predicted offsets.
+    #[test]
+    fn a_slope_outside_the_drift_envelope_predicts_nothing() {
+        assert_eq!(usable_drift_slope(500_000), 500_000);
+        assert_eq!(usable_drift_slope(-500_000), -500_000);
+        for s in [500_001, -500_001, i32::MAX, i32::MIN] {
+            assert_eq!(usable_drift_slope(s), 0);
+            assert_eq!(extrapolate_metric_offset(10_000_000, s, 600), 10_000_000);
+        }
+        assert_eq!(
+            extrapolate_metric_offset(10_000_000, 50_000, 10),
+            10_500_000
+        );
+    }
     use crate::identity::{
         encode_hex, IdentityVerifyCounters, MeshRegistry, OriginVerifyLimiter, RegistryNodeRecord,
         VerifiedRegistry,
