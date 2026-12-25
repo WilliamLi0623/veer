@@ -504,6 +504,10 @@ jobs:
               printf("IFLA_INFO_KIND=%d\n", IFLA_INFO_KIND);
               printf("IFLA_INFO_DATA=%d\n", IFLA_INFO_DATA);
               printf("IFLA_VRF_TABLE=%d\n", IFLA_VRF_TABLE);
+              printf("LINK_STATS64_RX_PACKETS_OFFSET=%d\n", (int)offsetof(struct rtnl_link_stats64, rx_packets));
+              printf("LINK_STATS64_TX_PACKETS_OFFSET=%d\n", (int)offsetof(struct rtnl_link_stats64, tx_packets));
+              printf("LINK_STATS64_RX_BYTES_OFFSET=%d\n", (int)offsetof(struct rtnl_link_stats64, rx_bytes));
+              printf("LINK_STATS64_TX_BYTES_OFFSET=%d\n", (int)offsetof(struct rtnl_link_stats64, tx_bytes));
               printf("RTM_GETADDR=%d\n", RTM_GETADDR);
               printf("IFA_ADDRESS=%d\n", IFA_ADDRESS);
               printf("IFA_LOCAL=%d\n", IFA_LOCAL);
@@ -530,9 +534,11 @@ jobs:
               + pathlib.Path("crates/veer-dataplane/src/wg_netlink.rs").read_text()
               + "\n"
               + pathlib.Path("crates/veer-ebpf/src/lib.rs").read_text()
+              + "\n"
+              + pathlib.Path("crates/veer-probe/src/netlink_stats.rs").read_text()
           )
           for name, val in expected.items():
-              m = re.search(rf"const {name}:\s*(?:u\d+|libc::c_long)\s*=\s*(\d+);", src)
+              m = re.search(rf"const {name}:\s*(?:u\d+|usize|libc::c_long)\s*=\s*(\d+);", src)
               assert m, f"missing constant {name}"
               assert m.group(1) == val, f"{name}: rust={m.group(1)} != kernel={val}"
               print(f"OK {name}={val}")

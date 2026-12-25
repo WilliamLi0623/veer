@@ -5173,9 +5173,9 @@ pub(crate) fn run_agent(
                     let mut iface_tx_mbps = BTreeMap::new();
                     for adj in &cfg.probe.adjacencies {
                         for tx_cfg in adj.resolved_transports() {
-                            if let Some(&(rx_b, tx_b)) = link_bytes.get(&tx_cfg.iface) {
-                                let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(rx_b, rate_ts_ns);
-                                let t = tx_rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(tx_b, rate_ts_ns);
+                            if let Some(c) = link_bytes.get(&tx_cfg.iface) {
+                                let r = rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(c.rx_bytes, rate_ts_ns);
+                                let t = tx_rate_trackers.entry(tx_cfg.iface.clone()).or_default().update(c.tx_bytes, rate_ts_ns);
                                 iface_rx_mbps.insert(tx_cfg.iface.clone(), r);
                                 iface_tx_mbps.insert(tx_cfg.iface, t);
                             }
