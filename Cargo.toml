@@ -13,7 +13,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
+# No crates.io release for 0.8.1 (see [workspace.metadata.veer-release] below): `cargo publish`
+# refuses too. For 0.9.0 set both back: `publish = true` here and `publish-crates = true` below
+# (the release workflow fails if they disagree).
+publish = false
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -24,11 +28,11 @@ keywords = ["networking", "srv6", "wireguard", "traffic-engineering", "linux"]
 categories = ["network-programming"]
 
 [workspace.dependencies]
-veer-common = { version = "0.8.0", path = "crates/veer-common" }
-veer-cspf = { version = "0.8.0", path = "crates/veer-cspf" }
-veer-dataplane = { version = "0.8.0", path = "crates/veer-dataplane" }
-veer-ebpf = { version = "0.8.0", path = "crates/veer-ebpf" }
-veer-probe = { version = "0.8.0", path = "crates/veer-probe" }
+veer-common = { version = "0.8.1", path = "crates/veer-common" }
+veer-cspf = { version = "0.8.1", path = "crates/veer-cspf" }
+veer-dataplane = { version = "0.8.1", path = "crates/veer-dataplane" }
+veer-ebpf = { version = "0.8.1", path = "crates/veer-ebpf" }
+veer-probe = { version = "0.8.1", path = "crates/veer-probe" }
 basic-toml = "0.1"
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 ed25519-compact = { version = "2", default-features = false, features = ["x25519", "opt_size"] }
@@ -86,3 +90,10 @@ opt-level = 2
 
 [profile.test.package.blake3]
 opt-level = 2
+
+# Read by the release workflow, which fails if the value is not a boolean. `0.8.1` changes public
+# items of `veer-common` and `veer-probe` (see CHANGELOG), which would break builds of the published
+# `veerd 0.8.0` against `0.8.1` crates on crates.io: this release ships binaries and packages only.
+# Set back to true for `0.9.0`, together with `publish` in [workspace.package].
+[workspace.metadata.veer-release]
+publish-crates = false

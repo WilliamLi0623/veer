@@ -18,7 +18,7 @@
 
 **veer**는 순수 Rust로 작성된 가벼운 Linux 데몬입니다. 노드 간 **각 방향의** 지연·손실·대역폭 변화를 측정하고, 헤드엔드에서 로컬로 경로를 계산하여 Linux 커널 기본 Segment Routing 데이터플레인(SRv6 / SR-MPLS)에 설치합니다.
 
-PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. 정적 `musl` 바이너리 `veerd`(`~3.11 MiB` `x86_64` / `~2.46 MiB` `aarch64`)·`veerctl`(`~1.72 MiB` `x86_64` / `~1.42 MiB` `aarch64`).
+PTP/GPS 시각 동기화 불필요. SDN 컨트롤러 불필요. DPDK 불필요. 정적 `musl` 바이너리 `veerd`(`~3.12 MiB` `x86_64` / `~2.47 MiB` `aarch64`)·`veerctl`(`~1.72 MiB` `x86_64` / `~1.41 MiB` `aarch64`).
 
 ## 왜 필요한가
 
@@ -92,7 +92,7 @@ flowchart LR
 - **`veer/v3` 노드 신원·Regime A·적응형 프로빙(`v0.6.0+`)**: 순수 Rust `ed25519-compact` 기반 Ed25519 서명(인그레스 피어별 검증 댐핑 포함) 및 X25519+BLAKE3 MAC, 서명된 `registry.toml`(`SIGHUP` 무중단 리로드·원자적 롤백 방지·폐기 즉시 정리 지원)과 E3 혼합 에포크 협상(실제 `v0.5.0` 혼합 `MX-N10` 검증), 신뢰성 `StructureLsa`/`MetricLsa` 분리(연장 전용 리프레시 힌트, 대상 CSNP 복구), 링크 상태는 원격 발신 노드 `256`개까지(`probe.max_nodes`는 `2..=256`이며, `veer/v3` 신원에서는 `1024`까지의 값도 로드되지만 더 이상 권장하지 않고 LSA 용량은 늘지 않음), Johnson SPT-DAG Flex-Algo(`N = 1000` `15.08 ms` / `1.46 MiB`는 합성 그래프의 계산 전용 벤치마크이며 지원 메시 규모가 아님, Flex NodeId를 `0xCFFF`까지 확장하는 `ua_alloc = "local-index"` 지원), 기본 활성 2-컨테이너 11홉 `srv6-usid`(`usid_max_containers = 2`, 메시 전역 `CAP16_MULTI_CONTAINER` 게이트, Stage 0 9/9 PASS), H17 적응형 프로브(`N = 32` TX `-52.8%`, 플랩 백오프 및 선택적 `probe.adaptive_active_max_k`), `veerctl mesh keygen/validate/plan/render`, 22/22 PASS Linux `7.0.14` 아카이브(`N = 50` `13.39 MiB` `v3 enforce`, `N = 100 (d = 10)` `7.87 MiB` `v3 enforce`, [`docs/benchmarks.md`](docs/benchmarks.md#6-control-plane-scale--route-c-l2-tcx-v070--v060-archived)).
 - **엄격한 MTU 가지치기·S-BFD 다중 경로 반사 및 Route B/C L2 E-Line(`v0.6.0+`)**: 정책별 `min_path_mtu`(`PolicyMtuInfeasible` / `RouteMtuBelowIpv6Min` 이벤트) 및 Flex-Algo `min_link_mtu`, Suurballe-Tarjan Color 30과 `SO_MARK` 다중 경로 반사·무응답 중 백업 프로브 결과를 기다리는 절체·백업 슬롯 히스테리시스(양방향 직결 단선 시에도 `v0.6.0` 호환 유지), Route B L2 가이드([`docs/l2-route-b.md`](docs/l2-route-b.md)), 동결된 L2 ABI v1([`docs/l2-abi-v1.md`](docs/l2-abi-v1.md)), 및 선택형 Route C 네이티브 SRv6 L2 E-Line(`[[l2_services]]`·`End.DX2`·follower 2PC·`CAP16_END_DX2`·`GET /v1/l2`·듀얼 커널 T2 `scripts/test-l2-eline-netns.sh`, [`docs/l2-eline.md`](docs/l2-eline.md)). 복구에 캐리어가 필요한 경우 TI-LFA는 SID 주소 트래픽(Flex L3 정책과 Flex L2 의사회선)을 보호하지 않습니다(`flex_vrf_table` 사용 시 미검증). direct-LFA 복구는 영향을 받지 않습니다.
 - **실제 커널 T1/T2 CI 및 A/B 비교 스위트(`v0.3.0+`)**: Linux `6.12 LTS`(`virtme-ng` KVM) 및 `7.0`에서 eBPF verifier, Flex-Algo TI-LFA, WireGuard NAT, 멀티 트랜스포트 듀얼스택/블랙홀 테스트, 6종 장애 주입, 혼합 에포크 `MX-N4`, 규모 스모크(`t2-scale-smoke`) 및 `veer` vs `babeld` vs 정적 라우팅 A/B 스모크 테스트를 자동 검증.
-- **초경량 리소스**: 정적 `musl` `veerd ~3.11 MiB`(`x86_64`) / `~2.46 MiB`(`aarch64`), `veerctl ~1.72 MiB`(`x86_64`) / `~1.42 MiB`(`aarch64`), `veerd --rollback` 범위 롤백.
+- **초경량 리소스**: 정적 `musl` `veerd ~3.12 MiB`(`x86_64`) / `~2.47 MiB`(`aarch64`), `veerctl ~1.72 MiB`(`x86_64`) / `~1.41 MiB`(`aarch64`), `veerd --rollback` 범위 롤백.
 - **벤치마크 한계**: 물리 10GbE NIC가 없어 모든 수치는 단일 호스트 `veth` / 단일 코어 마이크로벤치마크입니다(RFC 2544 아님). **[docs/benchmarks.md](docs/benchmarks.md)** 및 **[docs/evidence.md](docs/evidence.md)** 참조.
 - **문서**: [변경 이력(`v0.7.0`)](CHANGELOG.md) · [검증 및 A/B 근거(`v0.7.0`)](docs/evidence.md) · [장기 Soak 테스트 방법론](docs/soak-methodology.md) · [측정 모델](docs/measurement.md) · [벤치마크](docs/benchmarks.md) · [양자내성 WireGuard(영문)](docs/pq-wireguard.md) · [아키텍처](docs/i18n/ko/architecture.md) · [빠른 시작](docs/i18n/ko/quickstart.md) · [운영 런북](docs/i18n/ko/runbook.md) · 선택 모듈(기본 비활성): [`veerctl` / `te-rca`](docs/optional/te-rca.md) · [CONTRIBUTING](CONTRIBUTING.md) · [SECURITY](SECURITY.md)
 

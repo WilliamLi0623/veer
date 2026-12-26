@@ -41,6 +41,7 @@ jobs:
       checks: read
     outputs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish_crates: ${{ steps.meta.outputs.publish_crates }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
@@ -115,8 +116,31 @@ jobs:
           else
             candidate_sha="$GITHUB_SHA"
           fi
+          # `[workspace.metadata.veer-release] publish-crates = false` in Cargo.toml keeps a
+          # version off crates.io; without that table the crates are published. Publishing cannot
+          # be undone, so a table without a boolean `publish-crates` (a misspelled key or value)
+          # fails the gate instead of publishing. The gate also fails when that switch and the
+          # `publish` field of the crates under crates/ disagree: `cargo publish --workspace` skips
+          # a crate with `publish = false` and still succeeds, and a crate left publishable in a
+          # version that is not to be published could be pushed by hand.
+          publish_crates="$(cargo metadata --format-version 1 --no-deps \
+            | jq -er '.workspace_root as $root
+                | .metadata["veer-release"] as $r
+                | [.packages[] | select(.manifest_path | startswith($root + "/crates/"))] as $crates
+                | [$crates[] | select(.publish != null and (.publish | index("crates-io") == null)) | .name] as $not_open
+                | [$crates[] | select(.publish != []) | .name] as $not_closed
+                | (if $r == null then "true"
+                   elif ($r["publish-crates"] | type) == "boolean" then ($r["publish-crates"] | tostring)
+                   else error("[workspace.metadata.veer-release] needs publish-crates = true or false") end)
+                | if ($crates | length) == 0 then error("no package found under crates/")
+                  elif . == "true" and ($not_open | length) > 0
+                  then error("crates would be published, but publish excludes crates.io for: " + ($not_open | join(", ")))
+                  elif . == "false" and ($not_closed | length) > 0
+                  then error("publish-crates = false, but publish = false is not set for: " + ($not_closed | join(", ")))
+                  else . end')"
           echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
-          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}"
+          echo "publish_crates=${publish_crates}" >> "$GITHUB_OUTPUT"
+          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish_crates=${publish_crates}"
 
   build:
     name: Package (${{ matrix.nfpm_arch }})
@@ -537,7 +561,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [publish, pages-repo, release-gate]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true' && needs.release-gate.outputs.publish_crates == 'true'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
