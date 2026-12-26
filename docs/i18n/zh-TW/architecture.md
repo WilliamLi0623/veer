@@ -71,7 +71,7 @@ flowchart LR
 
 ### 轉切時間契約與 2PC 防震盪
 
-- **非故障最佳化**：透過 EWMA 平滑（`alpha = 0.2`）、`confirm_ticks = 3`、遲滯門檻（`hysteresis_abs_ms`、`hysteresis_rtt_pct`）與逐級指數衰減的保持期（hold-down），於持續單向延遲變化後目標 **`≤ 25 s`** 轉換，避免抖動引發震盪。丟包遠超上限的路徑可提前跳出保持期（`loss_constraint_escape`，每個 `max_hold_s` 最多一次）。
+- **非故障最佳化**：透過 EWMA 平滑（`alpha = 0.2`）、`confirm_ticks = 3`、遲滯門檻（`hysteresis_abs_ms`、`hysteresis_rtt_pct`）與逐級指數衰減的保持期（hold-down），於持續單向延遲變化後目標 **`≤ 25 s`** 轉換，避免抖動引發震盪。`v0.8.1` 之後的版本中，丟包遠超上限的路徑可提前跳出保持期（`loss_constraint_escape`，每個 `max_hold_s` 最多一次）。
 - **故障倒換**：本機連線中斷、帶 `LINK_DOWN` 旗標的緊急 LSA 及 Color 30 S-BFD 逾時皆會立即繞過保持期、遲滯與負環凍結。實測靜默端到端黑洞下 Color 30 S-BFD 倒換 **`p95 = 280.51 ms`**，恢復保持期 **`10 s`**。當其他位置的負環可限定到已知節點集合時，重新計算的倒換路徑先在剔除這些節點後按真實單向延遲求解；僅當無路徑，或保護、遺失率門檻、頻寬結果較弱時，才回退到每跳單位代價的完整圖。非倒換場景下，未被凍結的 Color 30 策略仍從剔除節點後的圖中取主路徑，缺少或超出丟包上限的備份路徑則由完整圖補齊；仍然有效的原備份路徑不會僅因代價而被這樣補出的路徑取代。當 `min-latency` 只能按單位代價求解時，先只使用 `max_loss_ratio` 以內的邊（即使路徑更長），僅當跳數上限內沒有這樣的路徑時才放寬該門檻。
 - **兩階段提交（2PC）**：`propose()` 絕不修改現行狀態；僅當 `install_route()` 與 `verify_route()` 皆成功後才呼叫 `commit_install()`。每 `10 s` 的週期性核心稽核會自動修復漂移的 `proto 199` 路由。
 
@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 資料面增強（`ebpf/`、`crates/veer-ebpf`）
 
-- **TCX 入向分類器（`te_tc_classifier.bpf.c`）**：透過 TCX 掛載於 `veth-te`，依固定優先順序比對：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。對 IPv4 分片略過 `flow_rules`，並丟棄租戶 SRv6 SRH、探針連接埠（`52010`/`52030`）以及配置驅動 IPv6 SID 前綴 LPM map 中的目標（`TC_ACT_SHOT`）。在 `veerd` 提交 map 前過濾器維持 fail-closed。
+- **TCX 入向分類器（`te_tc_classifier.bpf.c`）**：透過 TCX 掛載於 `veth-te`，依固定優先順序比對：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。對 IPv4 分片略過 `flow_rules`，並對租戶送出的 SRv6 SRH、SID 段與探針連接埠（`52010`/`52030`）執行丟棄（`TC_ACT_SHOT`）。`v0.8.1` 之後的版本中，首個分片不再略過：它照常比對 `flow_rules`，送往探針連接埠或 S-BFD 連接埠的 UDP 首個分片會被丟棄。`v0.8.1` 之後的版本中，依 SID 段丟棄的目標由配置驅動的 IPv6 SID 前綴 LPM map 決定，並且在 `veerd` 提交 map 前過濾器維持 fail-closed。
 - **熱更新與 ABI 安全**：`veerctl ebpf` 直接以純 Rust 呼叫 `SYS_bpf`，存取前強制透過 `BPF_OBJ_GET_INFO_BY_FD` 校驗 map 的 `type`、`key_size` 與 `value_size`。熱更新耗時 `12.067 ms`、`0%` 遺失；BPF map 總 `bytes_memlock` 為 `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）。
 - **實驗性 `End.BPF`（`te_end_bpf.bpf.c`）**：基於 `SEG6_LOCAL_ACTION_END_T`（`table=254`），helper 成功後回傳 `BPF_REDIRECT`，不使用 `bpf_skb_pull_data`。
 - **Multi-VRF 與服務鏈**：支援 `vrf-c20`（`table 120`，功能號 `0xD020`）與 `vrf-sc`（`table 150`，`End.T 0xD050`）。

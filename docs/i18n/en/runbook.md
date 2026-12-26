@@ -116,7 +116,7 @@ veerctl ebpf stats --prom
 ## 8. Common failure modes
 
 - **S-BFD `primary_up=0` after config change:** Confirm both `fast_probe_src` (TX overlay IP) and `fast_probe_reflector_ip` (peer's `fast_probe_dst`) are set inside `vrf-c10`, and that return policy rules match `from <reflector_ip> to <src_ip>`.
-- **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`. `te_ebpf_sid_filter_degraded` reports whether the Apply-mode SID filter still needs synchronization.
+- **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`. In versions after `v0.8.1`, `te_ebpf_sid_filter_degraded` reports whether the Apply-mode SID filter still needs synchronization.
 - **`DF=1` TCP stalls from client netns:** Confirm the client default route MTU is capped to the inner SRv6-uSID-over-WG MTU (`1380`).
 - **Bounded-write agent refuses startup:** When `agent_write_enabled = true`, verify `metrics_bind` is a loopback address and `api_write_token` is at least 32 bytes.
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`:** the route install or its read-back failed. `veerd` retries while the primary stays silent, backing off from twice the primary timeout up to `max(1 s, twice the primary timeout)`, and logs at most every 10 s per session while installs keep failing. Check the route table and the interface of the backup's first hop.

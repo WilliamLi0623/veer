@@ -240,7 +240,7 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 # 初始化預設 DSCP 與探針連接埠對應
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
-# Configure the fail-closed IPv6 SID map without changing colors or control ports
+# v0.8.1 之後的版本：設定 fail-closed 的 IPv6 SID map，不變更顏色與控制連接埠
 veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f [--flex-prefixes fd7e:7e80]
 
 # 無須重新啟動 te-agent 即可管理 LPM、DSCP 與五元組規則

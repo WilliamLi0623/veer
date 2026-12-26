@@ -71,7 +71,7 @@ flowchart LR
 
 ### 전환 시간 계약 및 2PC 안티플랩
 
-- **비장애 최적화**: EWMA 평활화(`alpha = 0.2`), `confirm_ticks = 3`, 히스테리시스 임계값(`hysteresis_abs_ms`, `hysteresis_rtt_pct`), 단계적 지수 감쇠 홀드다운을 적용해 지속적 지연 변화 후 **`≤ 25 s`** 내 전환을 목표로 합니다. 손실률이 상한을 크게 넘은 경로는 홀드다운 중에도 일찍 벗어날 수 있습니다(`loss_constraint_escape`, `max_hold_s`당 최대 1회).
+- **비장애 최적화**: EWMA 평활화(`alpha = 0.2`), `confirm_ticks = 3`, 히스테리시스 임계값(`hysteresis_abs_ms`, `hysteresis_rtt_pct`), 단계적 지수 감쇠 홀드다운을 적용해 지속적 지연 변화 후 **`≤ 25 s`** 내 전환을 목표로 합니다. `v0.8.1`보다 뒤의 버전에서는 손실률이 상한을 크게 넘은 경로가 홀드다운 중에도 일찍 벗어날 수 있습니다(`loss_constraint_escape`, `max_hold_s`당 최대 1회).
 - **장애 페일오버**: 로컬 링크 다운, `LINK_DOWN` 포함 긴급 LSA, Color 30 S-BFD 타임아웃은 홀드다운, 히스테리시스, 음수 사이클 동결을 즉시 우회합니다. 무음 종단 간 블랙홀에서 Color 30 S-BFD 전환은 **`p95 = 280.51 ms`**, 복구 홀드는 **`10 s`**입니다. 다른 곳의 음수 사이클이 알려진 노드 집합으로 한정되면, 재계산되는 페일오버 경로는 먼저 해당 노드를 제외한 실제 단방향 지연으로 구하며, 경로가 없거나 보호·손실 한도·대역폭 결과가 더 약할 때만 홉당 단위 비용의 전체 그래프를 사용합니다. 페일오버가 아닐 때, 동결되지 않은 Color 30 정책은 노드를 제외한 그래프의 주 경로를 유지하고, 없거나 손실 한도를 넘는 백업만 전체 그래프에서 채웁니다. 여전히 유효한 이전 백업은 비용 차이만으로 이렇게 채운 경로로 교체되지 않습니다. `min-latency`가 단위 비용 홉으로 풀어야 할 때는 먼저 `max_loss_ratio` 이내의 간선만 사용하며(경로가 더 길어지더라도), 홉 제한 안에 그런 경로가 없을 때만 한도를 완화합니다.
 - **2단계 커밋(2PC)**: `propose()`는 활성 상태를 수정하지 않습니다. `install_route()`와 `verify_route()`가 모두 성공한 뒤에만 `commit_install()`을 호출합니다. `10 s` 주기 커널 감사가 드리프트된 `proto 199` 라우트를 자동 복구합니다.
 
@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 확장(`ebpf/`, `crates/veer-ebpf`)
 
-- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트의 SRv6 SRH·프로브 포트(`52010`/`52030`)와 구성 기반 IPv6 SID 프리픽스 LPM map 대상 트래픽을 드롭(`TC_ACT_SHOT`)합니다. `veerd`가 map을 커밋할 때까지 필터는 fail-closed입니다.
+- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트에서 발생한 SRv6 SRH, SID 블록, 프로브 포트(`52010`/`52030`) 트래픽을 드롭(`TC_ACT_SHOT`)합니다. `v0.8.1`보다 뒤의 버전에서는 첫 번째 단편을 건너뛰지 않고 `flow_rules`와 매칭하며, 프로브 포트나 S-BFD 포트로 향하는 UDP 첫 번째 단편은 드롭합니다. `v0.8.1`보다 뒤의 버전에서는 드롭하는 SID 블록 대상이 구성 기반 IPv6 SID 프리픽스 LPM map으로 정해지며, `veerd`가 map을 커밋할 때까지 필터는 fail-closed입니다.
 - **핫 갱신 및 ABI 안전성**: `veerctl ebpf`은 순수 Rust에서 `SYS_bpf`를 직접 호출하며, 접근 전 반드시 `BPF_OBJ_GET_INFO_BY_FD`로 map의 `type`, `key_size`, `value_size`를 검증합니다. 핫 갱신은 `12.067 ms`, `0%` 손실이며 BPF map 총 `bytes_memlock`은 `71.6 KiB`(`2 vCPU`) / `233.3 KiB`(`40 vCPU`)입니다.
 - **실험적 `End.BPF`(`te_end_bpf.bpf.c`)**: `SEG6_LOCAL_ACTION_END_T`(`table=254`)를 사용하며 `bpf_skb_pull_data` 없이 헬퍼 성공 시 `BPF_REDIRECT`를 반환합니다.
 - **Multi-VRF 및 서비스 체인**: `vrf-c20`(`table 120`, 기능 `0xD020`)과 `vrf-sc`(`table 150`, `End.T 0xD050`)를 지원합니다.

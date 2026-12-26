@@ -16,7 +16,7 @@ hysteresis_rtt_pct = 0.10
 confirm_ticks = 3
 min_hold_s = 30
 max_hold_s = 600
-# A path far over its policy's max_loss_ratio may leave the hold-down early (loss_constraint_escape),
+# In versions after v0.8.1, a path far over its policy's max_loss_ratio may leave the hold-down early (loss_constraint_escape),
 # at most once per max_hold_s; this allowance is shared with severe_hold_override.
 # lsa_min_interval_ms = 2000      # delta origination damping floor (ms); 0 = legacy unthrottled
 # relay_mode = "demand"           # demand (default, O((1+rho)*d) copies) | blind (legacy v0.4.1 O(d^2))
@@ -38,8 +38,8 @@ max_hold_s = 600
 # agent_write_enabled = false
 
 # Optional TCX eBPF map integration. The attach script pins maps under this directory.
-# Observe/Simulate never write the SID map. Preseed it with `veerctl ebpf sid-sync` when using
-# those modes. Apply mode synchronizes it from usid_prefix, full_prefix, and flex_algos.
+# In versions after v0.8.1, Observe/Simulate never write the SID map. Preseed it with `veerctl ebpf sid-sync` when using
+# those modes. In versions after v0.8.1, Apply mode synchronizes it from usid_prefix, full_prefix, and flex_algos.
 # ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
 
 # Optional veer/v3 per-node Ed25519/X25519 identity and signed mesh registry (default off):
@@ -71,7 +71,7 @@ psk_hex = "<64_HEX_CHAR_PSK>"
 # flood_evict_after_s = 3600      # dead highest_seen silence eviction window (0 = legacy never evict)
 # probe_dscp = 48                 # control-plane UDP DSCP (0..=63, default 48 = CS6 + SO_PRIORITY=6; 0 disables)
 # adaptive_active_max_k = 0       # optional H17 step cap (0..=3, default 0) for quiet non-S-BFD active policy first hops (1 = 200 ms)
-#                                 # a link that carries bulk data is always at k=0, whatever the cap
+#                                 # in versions after v0.8.1, a link that carries bulk data is always at k=0, whatever the cap
 
 [[probe.adjacencies]]
 peer_id = 2
