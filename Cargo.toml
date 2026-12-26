@@ -13,7 +13,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
+# `0.8.1` was released from the `release/0.8.x` branch with no crates.io release, and this branch
+# is not that tree: `cargo publish` must not upload it as `0.8.1`. The `0.9.0` release commit sets
+# both switches back: `publish = true` here and `publish-crates = true` in
+# [workspace.metadata.veer-release] below (the release workflow fails if they disagree).
+publish = false
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -24,11 +29,11 @@ keywords = ["networking", "srv6", "wireguard", "traffic-engineering", "linux"]
 categories = ["network-programming"]
 
 [workspace.dependencies]
-veer-common = { version = "0.8.0", path = "crates/veer-common" }
-veer-cspf = { version = "0.8.0", path = "crates/veer-cspf" }
-veer-dataplane = { version = "0.8.0", path = "crates/veer-dataplane" }
-veer-ebpf = { version = "0.8.0", path = "crates/veer-ebpf" }
-veer-probe = { version = "0.8.0", path = "crates/veer-probe" }
+veer-common = { version = "0.8.1", path = "crates/veer-common" }
+veer-cspf = { version = "0.8.1", path = "crates/veer-cspf" }
+veer-dataplane = { version = "0.8.1", path = "crates/veer-dataplane" }
+veer-ebpf = { version = "0.8.1", path = "crates/veer-ebpf" }
+veer-probe = { version = "0.8.1", path = "crates/veer-probe" }
 basic-toml = "0.1"
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 ed25519-compact = { version = "2", default-features = false, features = ["x25519", "opt_size"] }
@@ -86,3 +91,11 @@ opt-level = 2
 
 [profile.test.package.blake3]
 opt-level = 2
+
+# Read by the release workflow, which fails if the value is not a boolean and skips the crates.io
+# job when it is false. `0.8.1` shipped binaries and packages only: it changes public items of
+# `veer-common` and `veer-probe` (see CHANGELOG), and the published `veerd 0.8.0` depends on
+# `^0.8.0`. Set back to true for `0.9.0`, together with `publish` in [workspace.package], and check
+# that the release gate then logs `publish_crates=true`.
+[workspace.metadata.veer-release]
+publish-crates = false

@@ -11,7 +11,7 @@
 - **免时钟同步的单向时延测量**：有向邻接探针交换 4 个时间戳，并在泛洪图上运行规范固定（gauge fixing），无需亚毫秒级 PTP/NTP 同步即可区分去程与回程时延。
 - **转发关键路径无中心 PCE**：各节点通过点对点邻接泛洪认证的带内 LSA，头端本地运行 CSPF；严格源路由保证瞬态视图收敛期间天然无环。
 - **严格隔离的业务接入**：所有转发、探针、eBPF 分类器与路由均限制在 `netns: srv6-lab` 内并使用未分配协议 `proto 199`，不改动宿主路由、现有网络命名空间、Tailscale 或 `net.netfilter.nf_hooks_lwtunnel`（恒为 `0`）。
-- **极小静态资源占用**：单线程 `tokio`（`current_thread`）、直接 `AF_NETLINK` 与 `SYS_bpf` 系统调用及静态 `musl` 构建，使 `veerd` 体积仅 `1.245 MB`（`x86_64`）/ `1.057 MB`（`aarch64`），线上 RSS `1.39–1.62 MB`（`MemoryHigh=24M`、`MemoryMax=30M`）。
+- **极小静态资源占用**：单线程 `tokio`（`current_thread`）、直接 `AF_NETLINK` 与 `SYS_bpf` 系统调用及静态 `musl` 构建，使 `veerd` 在 `v0.8.1` 中体积约 `3.12 MiB`（`x86_64`）/ `2.47 MiB`（`aarch64`）。打包的 systemd 单元以 `MemoryHigh=24M`、`MemoryMax=30M` 运行它；不同网格规模下实测的内存占用见 [benchmarks](../../benchmarks.md)。
 
 ## 端到端架构
 
