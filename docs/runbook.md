@@ -108,7 +108,7 @@ Optional observability config fields in `/etc/veer/veerd.toml`:
 
 ### Downgrading from `v0.8.0` to `v0.7.0`
 
-`v0.8.0` adds two config keys, `wg_endpoint_write_enabled` and `wg_psk_write_enabled`. `v0.7.0` rejects a config that contains either one, so with one set it can neither start nor run `--rollback`. Deleting the keys is not enough: `v0.7.0` has the single gate `wg_write_enabled`, so deleting them can grant writes the `v0.8.0` config had turned off.
+`v0.8.0` adds two config keys, `wg_endpoint_write_enabled` and `wg_psk_write_enabled`. `v0.7.0` rejects a config that contains either one, so with one set it can neither start nor run `--rollback`. Deleting the keys is not enough: `v0.7.0` has the single gate `wg_write_enabled`, so deleting them can grant writes the `v0.8.0` config had turned off. The same applies to `v0.8.1`, which changes no config key: read `v0.8.0` in this section as `v0.8.0` or `v0.8.1`.
 
 1. `v0.7.0` has no restart hold and fails over no path that never answered. While `te_sbfd_primary_failed == 1`, fix or remove the faulty path first ([Known Issues](#8-known-issues)), or the downgrade can move traffic back to it.
 2. Run any `--rollback` you need with the `v0.8.0` binary, before replacing it. A plain downgrade needs none.

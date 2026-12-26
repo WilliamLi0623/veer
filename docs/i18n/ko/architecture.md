@@ -11,7 +11,7 @@
 - **시각 동기화 불필요 단방향 지연 측정**: 방향성 인접 프로브가 4개의 타임스탬프를 교환하고 플러딩된 그래프에 게이지 고정(gauge fixing)을 수행하여, 서브밀리초 PTP/NTP 동기화 없이 순방향과 역방향 지연을 구분합니다.
 - **포워딩 임계 경로에 중앙 PCE 없음**: 각 노드는 점대점 인접성에서 인증된 인밴드 LSA를 플러딩하고 헤드엔드 로컬에서 CSPF를 실행합니다. 엄격한 소스 라우팅으로 일시적 수렴 중에도 포워딩 루프를 방지합니다.
 - **엄격하게 격리된 서비스 유입**: 모든 포워딩, 프로브, eBPF 분류기, 라우트는 `netns: srv6-lab` 내부와 미할당 `proto 199`로 제한됩니다. 호스트 라우팅, 기존 라우팅 네임스페이스, Tailscale, `net.netfilter.nf_hooks_lwtunnel`(`0` 고정)은 변경하지 않습니다.
-- **초경량 정적 리소스 점유**: 단일 스레드 `tokio`(`current_thread`), 직접 `AF_NETLINK`/`SYS_bpf` 호출, 정적 `musl` 빌드로 `veerd` 바이너리는 `1.245 MB`(`x86_64`) / `1.057 MB`(`aarch64`), 운영 RSS는 `1.39–1.62 MB`(`MemoryHigh=24M`, `MemoryMax=30M`)입니다.
+- **초경량 정적 리소스 점유**: 단일 스레드 `tokio`(`current_thread`), 직접 `AF_NETLINK`/`SYS_bpf` 호출, 정적 `musl` 빌드로 `v0.8.1`의 `veerd` 바이너리는 `~3.12 MiB`(`x86_64`) / `~2.47 MiB`(`aarch64`)입니다. 패키지에 포함된 systemd 유닛은 `MemoryHigh=24M`, `MemoryMax=30M`으로 실행합니다. 메시 규모별 메모리 사용량 실측값은 [benchmarks](../../benchmarks.md)에 있습니다.
 
 ## 종단 간 아키텍처
 

@@ -11,7 +11,7 @@ Back to [README](../../../README.md) | [Quickstart](quickstart.md) | [Runbook](r
 - **Clock-sync-free one-way delay:** Directed edge probes exchange four timestamps and run gauge fixing on the flooded graph so forward and return delays remain distinct without requiring sub-millisecond PTP or NTP accuracy.
 - **No central PCE in the forwarding path:** Each node floods authenticated in-band LSAs over point-to-point adjacencies and runs headend-local CSPF. Strict source routing prevents forwarding loops during transient convergence.
 - **Isolated service ingress:** All forwarding, probing, eBPF classifiers, and routes stay inside `netns: srv6-lab` using unassigned `proto 199`. Host routing, existing routing namespaces, Tailscale, and `net.netfilter.nf_hooks_lwtunnel` (kept at `0`) are untouched.
-- **Tiny static footprint:** Single-threaded `tokio` (`current_thread`), direct `AF_NETLINK` and `SYS_bpf` calls, and static `musl` builds produce `veerd` at `1.245 MB` (`x86_64`) / `1.057 MB` (`aarch64`) with `1.39-1.62 MB` live RSS (`MemoryHigh=24M`, `MemoryMax=30M`).
+- **Tiny static footprint:** Single-threaded `tokio` (`current_thread`), direct `AF_NETLINK` and `SYS_bpf` calls, and static `musl` builds produce `veerd` at `~3.12 MiB` (`x86_64`) / `~2.47 MiB` (`aarch64`) in `v0.8.1`. The packaged units run it under `MemoryHigh=24M` / `MemoryMax=30M`; measured memory use by mesh size is in [benchmarks](../../benchmarks.md).
 
 ## End-to-end architecture
 
