@@ -532,14 +532,14 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "veer-ab-probe"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "veer-clock-harness"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "veer-common",
  "veer-cspf",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "veer-common"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "basic-toml",
  "blake3",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "veer-cspf"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "veer-common",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "veer-dataplane"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "veer-common",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "veer-ebpf"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "serde",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "veer-probe"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "getrandom",
  "libc",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "veerctl"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "basic-toml",
  "getrandom",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "veerd"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "blake3",
  "getrandom",
