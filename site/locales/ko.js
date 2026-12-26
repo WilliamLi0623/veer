@@ -171,7 +171,7 @@ window.VEER_LOCALES['ko'] = {
   "arch.safety.2pc": "<b>2단계 커밋, 멀티 트랜스포트 및 사전 진단:</b> <code>veerctl init</code>(<code>0600</code>, <code>observe</code> 모드, <code>wg-&lt;peer&gt;-&lt;tx&gt;</code> 자동 그룹화), <code>veerctl doctor</code>(18개 검사), <code>veerctl plan</code>으로 안전하게 시작하세요. IPv4/IPv6 듀얼스택 및 Multi-WAN은 기준 분리 Gauge와 <code>RTM_NEWNEXTHOP</code> 원자 교체로 방향별 전환하며, 모든 활성 변경은 <code>propose → install → readback verify → commit</code>, <span class=\"num\">10&nbsp;s</span> 자가 복구, 기동 시 고아 정리, 범위 지정 <code>--rollback</code>을 수행합니다.",
   "arch.ebpf.title": "eBPF 분류",
   "arch.ebpf.tcx": "<b>TCX 인그레스 분류기:</b> 패킷은 <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> 순서로 매칭됩니다.",
-  "arch.ebpf.safety": "<b>기본적으로 안전:</b> IPv4 프래그먼트를 안전하게 처리하며, SRv6나 컨트롤 플레인을 겨냥한 테넌트 패킷은 폐기합니다(<code>TC_ACT_SHOT</code>). <code>v0.8.1</code>보다 뒤의 버전에서는 구성 기반 IPv6 SID 프리픽스 필터가<code>veerd</code>가 LPM map을 커밋할 때까지 fail-closed입니다.",
+  "arch.ebpf.safety": "<b>기본적으로 안전:</b> IPv4 프래그먼트를 안전하게 처리하며, SRv6나 컨트롤 플레인을 겨냥한 테넌트 패킷은 폐기합니다(<code>TC_ACT_SHOT</code>). <code>v0.8.1</code>보다 뒤의 버전에서는 <code>veerd</code>가 LPM map을 커밋할 때까지 구성 기반 IPv6 SID 프리픽스 필터가 fail-closed입니다.",
   "arch.ebpf.loader": "<b>bpftool 어태치 + 순수 Rust 맵 제어:</b> <code>scripts/ebpf/attach-ebpf.sh</code>가 <code>bpftool</code>로 <code>.bpf.o</code>를 로드·어태치하며, <code>veerd</code>와 <code>veerctl</code>은 <code>BPF_OBJ_GET_INFO_BY_FD</code> ABI 검사와 함께 <code>SYS_bpf</code>를 직접 호출합니다.",
   "arch.ebpf.endbpf": "<b>실험적 <code>End.BPF</code>:</b> <code>BPF_REDIRECT</code>를 사용하는 <code>SEG6_LOCAL_ACTION_END_T</code>.",
   "arch.ai.title": "AI 운영, 읽기 전용 우선",

@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 拡張（`ebpf/`、`crates/veer-ebpf`）
 
-- **TCX イングレス分類器（`te_tc_classifier.bpf.c`）**：TCX で `veth-te` にアタッチし、`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` の決定論的順序で分類します。IPv4 フラグメントでは `flow_rules` をスキップし、テナントからの SRv6 SRH・SID ブロック・プローブポート（`52010`/`52030`）をドロップ（`TC_ACT_SHOT`）します。`v0.8.1` より後のバージョンでは、先頭フラグメントはスキップされず、`flow_rules` で照合されます。プローブポートまたは S-BFD ポート宛ての UDP 先頭フラグメントはドロップされます。`v0.8.1` より後のバージョンでは、ドロップする SID ブロックの宛先は設定駆動の IPv6 SID プレフィックス LPM map で決まり、`veerd` が map をコミットするまでフィルターは fail-closed です。
+- **TCX イングレス分類器（`te_tc_classifier.bpf.c`）**：TCX で `veth-te` にアタッチし、`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` の決定論的順序で分類します。IPv4 フラグメントでは `flow_rules` をスキップし、テナントからの SRv6 SRH・SID ブロック・プローブポート（`52010`/`52030`）をドロップ（`TC_ACT_SHOT`）します。`v0.8.1` より後のバージョンでは、先頭フラグメントはスキップされず、`flow_rules` で照合され、プローブポートまたは S-BFD ポート宛ての UDP 先頭フラグメントはドロップされます。`v0.8.1` より後のバージョンでは、ドロップする SID ブロックの宛先は設定駆動の IPv6 SID プレフィックス LPM map で決まり、`veerd` が map をコミットするまでフィルターは fail-closed です。
 - **ホット更新と ABI 安全性**：`veerctl ebpf` は純 Rust で `SYS_bpf` を直接呼び出し、アクセス前に必ず `BPF_OBJ_GET_INFO_BY_FD` で map の `type`・`key_size`・`value_size` を検証します。ホット更新は `12.067 ms`、`0%` ロス、BPF map 合計 `bytes_memlock` は `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）です。
 - **実験的 `End.BPF`（`te_end_bpf.bpf.c`）**：`SEG6_LOCAL_ACTION_END_T`（`table=254`）を用い、`bpf_skb_pull_data` なしでヘルパー成功時に `BPF_REDIRECT` を返します。
 - **Multi-VRF とサービスチェイン**：`vrf-c20`（`table 120`、機能号 `0xD020`）と `vrf-sc`（`table 150`、`End.T 0xD050`）に対応します。
