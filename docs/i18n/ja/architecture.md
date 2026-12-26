@@ -71,7 +71,7 @@ flowchart LR
 
 ### 切り替え時間契約と 2PC アンチフラップ
 
-- **非障害時の最適化**：EWMA 平滑化（`alpha = 0.2`）、`confirm_ticks = 3`、ヒステリシス閾値（`hysteresis_abs_ms`、`hysteresis_rtt_pct`）、段階的指数減衰ホールドダウンにより、持続的な遅延変化後 **`≤ 25 s`** を目標に切り替えます。ロス率が上限を大きく超えた経路は、ホールドダウン中でも早期に離れることがあります（`loss_constraint_escape`、`max_hold_s` ごとに最大 1 回）。
+- **非障害時の最適化**：EWMA 平滑化（`alpha = 0.2`）、`confirm_ticks = 3`、ヒステリシス閾値（`hysteresis_abs_ms`、`hysteresis_rtt_pct`）、段階的指数減衰ホールドダウンにより、持続的な遅延変化後 **`≤ 25 s`** を目標に切り替えます。`v0.8.1` より後のバージョンでは、ロス率が上限を大きく超えた経路は、ホールドダウン中でも早期に離れることがあります（`loss_constraint_escape`、`max_hold_s` ごとに最大 1 回）。
 - **障害時のフェイルオーバー**：ローカルリンクダウン、`LINK_DOWN` 付き緊急 LSA、Color 30 S-BFD タイムアウトは、ホールドダウン・ヒステリシス・負閉路フリーズを即座にバイパスします。サイレント E2E ブラックホールでの Color 30 S-BFD 切り替えは **`p95 = 280.51 ms`**、復旧ホールドは **`10 s`** です。別の場所の負閉路が既知のノード集合に限定できる場合、再計算する切り替え経路はまずそのノードを除いた実片道遅延で求め、経路がないか、保護・損失上限・帯域の結果が劣る場合にのみ、全ホップ単位コストの全体グラフへ戻ります。切り替え以外では、凍結されていない Color 30 ポリシーはノード除外後のグラフの主経路を維持し、欠けているか損失上限を超えるバックアップだけを全体グラフから補います。まだ有効な以前のバックアップは、コスト差だけではこの補完経路に置き換えられません。`min-latency` が単位コストのホップで解く場合は、まず `max_loss_ratio` 以内のエッジだけを使い（経路が長くなっても）、ホップ上限内にそのような経路がないときだけ上限を緩めます。
 - **2 フェーズコミット（2PC）**：`propose()` は現行状態を変更しません。`install_route()` と `verify_route()` の両方が成功した場合にのみ `commit_install()` を実行します。`10 s` 周期のカーネル監査でドリフトした `proto 199` ルートを自動修復します。
 
@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 拡張（`ebpf/`、`crates/veer-ebpf`）
 
-- **TCX イングレス分類器（`te_tc_classifier.bpf.c`）**：TCX で `veth-te` にアタッチし、`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` の決定論的順序で分類します。IPv4 フラグメントでは `flow_rules` をスキップし、テナントからの SRv6 SRH・プローブポート（`52010`/`52030`）と、設定駆動の IPv6 SID プレフィックス LPM map 宛てをドロップ（`TC_ACT_SHOT`）します。`veerd` が map をコミットするまでフィルターは fail-closed です。
+- **TCX イングレス分類器（`te_tc_classifier.bpf.c`）**：TCX で `veth-te` にアタッチし、`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` の決定論的順序で分類します。IPv4 フラグメントでは `flow_rules` をスキップし、テナントからの SRv6 SRH・SID ブロック・プローブポート（`52010`/`52030`）をドロップ（`TC_ACT_SHOT`）します。`v0.8.1` より後のバージョンでは、ドロップする SID ブロックの宛先は設定駆動の IPv6 SID プレフィックス LPM map で決まり、`veerd` が map をコミットするまでフィルターは fail-closed です。
 - **ホット更新と ABI 安全性**：`veerctl ebpf` は純 Rust で `SYS_bpf` を直接呼び出し、アクセス前に必ず `BPF_OBJ_GET_INFO_BY_FD` で map の `type`・`key_size`・`value_size` を検証します。ホット更新は `12.067 ms`、`0%` ロス、BPF map 合計 `bytes_memlock` は `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）です。
 - **実験的 `End.BPF`（`te_end_bpf.bpf.c`）**：`SEG6_LOCAL_ACTION_END_T`（`table=254`）を用い、`bpf_skb_pull_data` なしでヘルパー成功時に `BPF_REDIRECT` を返します。
 - **Multi-VRF とサービスチェイン**：`vrf-c20`（`table 120`、機能号 `0xD020`）と `vrf-sc`（`table 150`、`End.T 0xD050`）に対応します。
