@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.p.port": "名前空間内のインバンド UDP プローブポートとバインドアドレス。",
   "cfg.p.metrics": "帯域外 HTTP API・Prometheus バインドアドレス（書き込み有効時はループバック必須）。",
   "cfg.p.psk": "ノード別 BLAKE3 鍵を派生する 64 文字の 16 進共通鍵。",
-  "cfg.p.int": "片道プローブ間隔（ms）と二分探索 MTU プローブ間隔（秒）。<code>v0.8.1</code> より後のバージョンでは、検証済み MTU の再確認に応答がない場合、リンクが稼働中で直近の損失がなければ約 5&nbsp;s 後に再試行します。<code>veer/v3</code> では、静かなリンクはプローブ間隔を段階的に長くします（延ばした間隔は最長 1000&nbsp;ms、既定の 100&nbsp;ms では最長 800&nbsp;ms。<code>probe_interval_ms</code> が 500&nbsp;ms を超える場合は延ばしません）。<code>v0.8.1</code> 以降では、間隔を延ばすことを通知する最初の 3 つのプローブは以前の間隔のまま送るため、段階の切り替え時にプローブが 1 つ失われても正常なリンクをダウンと判定しなくなりました。<code>v0.9.0</code> からは、専用のインターフェース（他の隣接ノードと共有しないもの）で大量のデータが流れているリンクは <code>probe_interval_ms</code> のまま維持します（通信開始の約 2～3&nbsp;s 後から）。既定値では、そのようなリンクの無応答障害は最長 2.8&nbsp;s ではなく約 0.25～0.35&nbsp;s で検知します（コードとクロックハーネスから導いた値で、実ネットワークでは未測定）。",
+  "cfg.p.int": "片道プローブ間隔（ms）と二分探索 MTU プローブ間隔（秒）。<code>v0.8.1</code> より後のバージョンでは、検証済み MTU の再確認に応答がない場合、リンクが稼働中で直近の損失がなければ約 5&nbsp;s 後に再試行します。<code>veer/v3</code> では、静かなリンクはプローブ間隔を段階的に長くします（延ばした間隔は最長 1000&nbsp;ms、既定の 100&nbsp;ms では最長 800&nbsp;ms。<code>probe_interval_ms</code> が 500&nbsp;ms を超える場合は延ばしません）。<code>v0.8.1</code> 以降では、間隔を延ばすことを通知する最初の 3 つのプローブは以前の間隔のまま送るため、段階の切り替え時にプローブが 1 つ失われても正常なリンクをダウンと判定しなくなりました。<code>v0.8.1</code> より後のバージョンでは、専用のインターフェース（他の隣接ノードと共有しないもの）で大量のデータが流れているリンクは <code>probe_interval_ms</code> のまま維持します（通信開始の約 2～3&nbsp;s 後から）。既定値では、そのようなリンクの無応答障害は最長 2.8&nbsp;s ではなく約 0.25～0.35&nbsp;s で検知します（コードとクロックハーネスから導いた値で、実ネットワークでは未測定）。",
   "cfg.p.dscp": "制御プレーン UDP の DSCP（<code>0–63</code>、既定 <code>48</code> = CS6 と Linux <code>SO_PRIORITY=6</code>、<code>0</code> で無効）。上り回線飽和時にプローブと LSA を優先キューイングします。",
   "cfg.p.lsa": "隣接 LSA フラッディング間隔と有効期限 TTL（秒）。",
   "cfg.p.scale": "Flood DB 上限算出用の任意規模ヒント（<code>2–256</code>。<code>veerd</code> が保持するリンクステートはリモート発信元 256 まで。<code>[identity]</code> と <code>wire_epoch = \"auto\"</code> があれば <code>1024</code> までの値も読み込めるが、非推奨で LSA 容量は増えない）と、無効リプレイ履歴を退避する単調時刻無音ウィンドウ（秒、<code>0</code> で無効）。",
@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "ebpf.title": "eBPF 分類器とホットルール（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX イングレス分類器は <code>srv6-lab</code> 内の <code>veth-te</code> 上で動作し、<code>veerd</code> を再起動せずにルールを更新できます。照合順は厳密に固定です：",
   "ebpf.flow.aria": "TCX 分類器の照合順序",
-  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期されます。<code>v0.8.1</code> より後のバージョンでは、破棄する SID プレフィックスは設定から取得し、SID フィルターは LPM map のコミットまで fail-closed です。",
+  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。<code>v0.8.1</code> より後のバージョンでは、先頭フラグメントはスキップされず、<code>flow_rules</code> で照合されます。プローブポートまたは S-BFD ポート宛ての UDP 先頭フラグメントは破棄されます。ルール更新時は空マップ短絡フラグも自動同期されます。<code>v0.8.1</code> より後のバージョンでは、破棄する SID プレフィックスは設定から取得し、SID フィルターは LPM map のコミットまで fail-closed です。",
   "ebpf.cmd.label": "よく使うホットルール・確認コマンド",
 
   "api.title": "HTTP API・指標・読み取り専用 RCA",

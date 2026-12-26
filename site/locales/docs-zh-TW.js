@@ -122,7 +122,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "cfg.p.port": "命名空間內頻內 UDP 探測連接埠與繫結位址。",
   "cfg.p.metrics": "頻外 HTTP API 與 Prometheus 繫結位址（啟用寫入 API 時須為 loopback）。",
   "cfg.p.psk": "64 字元十六進位共用密鑰，用於衍生各節點 BLAKE3 探測與 LSA 金鑰。",
-  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。<code>v0.8.1</code> 之後的版本中，對已驗證 MTU 的複檢若無回應，在鏈路正常且近期無遺失時約 5&nbsp;s 後重試。在 <code>veer/v3</code> 中，閒置鏈路會逐級放慢探測（放慢後的探測間隔最長 1000&nbsp;ms，預設 100&nbsp;ms 時最長 800&nbsp;ms；<code>probe_interval_ms</code> 超過 500&nbsp;ms 時不放慢）。自 <code>v0.8.1</code> 起，通告更慢一級的前 3 個探測封包仍依原間隔送出，因此換級時遺失一個探測封包不會再把健康鏈路判為中斷。自 <code>v0.9.0</code> 起，自身介面（不與其他鄰居共用）承載大量資料的鏈路維持 <code>probe_interval_ms</code> 間隔（流量開始約 2–3&nbsp;s 後生效）：預設值下，這類鏈路上的靜默故障約 0.25–0.35&nbsp;s 即可偵測到，而非最長 2.8&nbsp;s（由程式碼與時鐘測試工具推得，未在實際網路上量測）。",
+  "cfg.p.int": "有向探測間隔（ms）與二分 MTU 探測間隔（s）。<code>v0.8.1</code> 之後的版本中，對已驗證 MTU 的複檢若無回應，在鏈路正常且近期無遺失時約 5&nbsp;s 後重試。在 <code>veer/v3</code> 中，閒置鏈路會逐級放慢探測（放慢後的探測間隔最長 1000&nbsp;ms，預設 100&nbsp;ms 時最長 800&nbsp;ms；<code>probe_interval_ms</code> 超過 500&nbsp;ms 時不放慢）。自 <code>v0.8.1</code> 起，通告更慢一級的前 3 個探測封包仍依原間隔送出，因此換級時遺失一個探測封包不會再把健康鏈路判為中斷。<code>v0.8.1</code> 之後的版本中，自身介面（不與其他鄰居共用）承載大量資料的鏈路維持 <code>probe_interval_ms</code> 間隔（流量開始約 2–3&nbsp;s 後生效）：預設值下，這類鏈路上的靜默故障約 0.25–0.35&nbsp;s 即可偵測到，而非最長 2.8&nbsp;s（由程式碼與時鐘測試工具推得，未在實際網路上量測）。",
   "cfg.p.dscp": "控制面 UDP DSCP 標記（<code>0–63</code>，預設 <code>48</code> = CS6 並設定 Linux <code>SO_PRIORITY=6</code>；<code>0</code> 關閉），在上行打滿時優先佇列化探測與 LSA 封包。",
   "cfg.p.lsa": "鄰接 LSA 氾濫間隔與過期 TTL（s）。",
   "cfg.p.scale": "選用節點規模提示（<code>2–256</code>），用於推導泛洪庫容量上限（<code>veerd</code> 最多保存 256 個遠端源節點的鏈路狀態；啟用 <code>[identity]</code> 且 <code>wire_epoch = \"auto\"</code> 時不超過 <code>1024</code> 的值仍可載入，但已棄用且不增加 LSA 容量），以及靜默回收單調時間視窗（s，<code>0</code> 關閉）。",
@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "ebpf.title": "eBPF 分類器與熱規則（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分類器執行於 <code>srv6-lab</code> 內的 <code>veth-te</code> 上，無需重新啟動 <code>veerd</code> 即可熱更新規則。比對順序嚴格固定：",
   "ebpf.flow.aria": "TCX 分類器比對順序",
-  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、SID 網段或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。更新規則時會自動同步分類器的空表短路旗標。<code>v0.8.1</code> 之後的版本中，攔截的 SID 前綴來自配置，SID 過濾器在 LPM map 提交前維持 fail-closed。",
+  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、SID 網段或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。<code>v0.8.1</code> 之後的版本中，首個分段不再略過：它照常比對 <code>flow_rules</code>，送往探測連接埠或 S-BFD 連接埠的 UDP 首個分段會被丟棄。更新規則時會自動同步分類器的空表短路旗標。<code>v0.8.1</code> 之後的版本中，攔截的 SID 前綴來自配置，SID 過濾器在 LPM map 提交前維持 fail-closed。",
   "ebpf.cmd.label": "常用熱規則與查詢指令",
 
   "api.title": "HTTP API、指標與唯讀 RCA",

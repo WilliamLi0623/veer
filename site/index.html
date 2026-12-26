@@ -380,7 +380,7 @@
         <ul class="ruled">
           <li data-i18n="arch.safety.probes"><b>Authenticated probes.</b> In-band UDP probes on port <code>52010</code>, shared-PSK BLAKE3-derived MACs, <code>boot_epoch</code> anti-replay, and TTL-excluded origin MACs on LSAs.</li>
           <li data-i18n="arch.safety.mtu"><b>Explicit MTU.</b> <code>seg6</code> <code>RTAX_MTU</code> compensation: <code>route_mtu = min_path_underlay_mtu − real_overhead + kernel_lwtunnel_headroom</code>.</li>
-          <li data-i18n="arch.safety.isolation"><b>Strict isolation.</b> Runs in <code>netns: srv6-lab</code>, tags routes with the unassigned <code>proto 199</code>, sets <code>net.netfilter.nf_hooks_lwtunnel = 0</code>, and installs a high-priority <code>ip -6 rule pref 100 to &lt;SID_BLOCK&gt;/32 lookup main</code>.</li>
+          <li data-i18n="arch.safety.isolation"><b>Strict isolation &amp; staged modes.</b> Runs in an identity-verified isolated netns (<code>NSFS_MAGIC</code> + non-root <code>(dev, ino)</code>), tags routes with <code>proto 199</code>, enforces <code>nf_hooks_lwtunnel = 0</code>, and supports immutable <code>--mode observe|simulate|apply</code> behind a netlink + WireGuard write-firewall. In versions after <code>v0.8.1</code>, Observe and Simulate also keep the eBPF SID map read-only.</li>
           <li data-i18n="arch.safety.2pc"><b>Two-phase commit.</b> Every change goes through <code>propose → install → readback verify → commit</code>. A kernel self-heal audit runs every <span class="num">10&nbsp;s</span>, and <code>--rollback</code> removes <code>veer</code>-owned protocol routes and rules (preserving <code>RTPROT_STATIC</code> locators).</li>
         </ul>
       </div>
