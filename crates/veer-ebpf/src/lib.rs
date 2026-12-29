@@ -1219,6 +1219,41 @@ mod imp {
         sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
     }
 
+    /// Whether the filter is committed with exactly `prefixes`: the ready bit is set and the map
+    /// holds the set, no more and no less. Reads only, takes no lock and needs no write access,
+    /// so `veerd` can ask on every eBPF tick in any mode. A sync that is running meanwhile can
+    /// make this report `false` for a moment; the caller asks again on its next tick.
+    pub fn sid_filter_in_sync(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<bool, String> {
+        let (fd, map_info) = open_pinned_map_info(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            true,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        if get_config_u32(pin_dir, 3)? & SID_PREFIXES_READY_BIT == 0 {
+            return Ok(false);
+        }
+        let mut new_keys = Vec::with_capacity(prefixes.len());
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if !new_keys.contains(&key) {
+                new_keys.push(key);
+            }
+        }
+        let mut old_key = None;
+        let mut old_keys = Vec::new();
+        for _ in 0..map_info.max_entries {
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
+                break;
+            };
+            old_keys.push(key);
+            old_key = Some(key);
+        }
+        let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
+        Ok(!new_keys.is_empty() && missing.is_empty() && stale.is_empty())
+    }
+
     /// [`sync_sid_prefixes`] with the caller's bound on the wait for the lock. The wait sleeps on
     /// the calling thread: `veerd`, which syncs on its only runtime thread, passes a bound far
     /// below its probe interval and retries on a later tick.
@@ -2614,6 +2649,12 @@ mod imp {
         _prefixes: &[(Ipv6Addr, u8)],
         _lock_wait: std::time::Duration,
     ) -> Result<usize, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sid_filter_in_sync(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<bool, String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn set_flow_rule(
