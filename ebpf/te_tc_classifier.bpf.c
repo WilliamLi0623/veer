@@ -9,6 +9,11 @@
 //     4) default color (`config_map[0]`)
 //   Sets `skb->mark = color` and updates per-CPU `color_stats`.
 //   Non-IP frames (e.g., ARP) and ICMPv6 NDP (types 133..136) pass untouched.
+//   Dropped and counted in `color_stats[5]`: tenant IPv6 into a configured SID block or with a
+//   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
+//   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
+//   stack would strip priority tags and deliver the packet unseen), and a frame too short for
+//   the header its EtherType or protocol announces.
 //
 // Program 2 (`te_tc_oif_counter_l3`): attached at egress of L3 tunnel interfaces
 //   (`wg-*`, `gre-*`) inside `netns: srv6-lab` (no Ethernet header).
@@ -33,6 +38,11 @@
 #define DEFAULT_PROBE_PORT 52010
 #define DEFAULT_SBFD_PORT  52030
 #define IPPROTO_ROUTING    43
+
+/* Ethernet + the longest IPv4 header + a UDP header: the bytes this program reads through
+ * packet pointers. An IPv6 header (40 B) and the two ICMPv6 bytes behind it fit inside. */
+#define TE_PARSE_LEN ((__u32)(sizeof(struct ethhdr) + 60 + sizeof(struct udphdr)))
+#define TE_SHOT      0xFFFFFFFFu
 
 struct flow_key {
     __be32 dst_ip;
@@ -248,13 +258,15 @@ static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
     return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
 }
 
-/* Returns 0xFFFFFFFF to signal TC_ACT_SHOT (security drop). */
+/* Returns TE_SHOT to signal TC_ACT_SHOT (security drop). The caller has pulled TE_PARSE_LEN
+ * bytes (or the whole packet) into the linear area, so a header that is still out of reach is
+ * missing from the packet. */
 static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
     struct iphdr *ip = data + l3_off;
     if ((void *)(ip + 1) > data_end)
-        return 0;
+        return TE_SHOT;
     if (ip->ihl < 5)
-        return 0;
+        return TE_SHOT;
 
     __u32 ip_hdr_len = (__u32)ip->ihl * 4;
     __u32 l4_off = l3_off + ip_hdr_len;
@@ -266,8 +278,12 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     __u32 feat = get_feature_flags();
     __u16 frag_off = bpf_ntohs(ip->frag_off);
     __u16 frag_offset = frag_off & 0x1fffu;
+    /* Port rules apply to whole datagrams only: a later fragment has no port, and the fragments
+     * of one datagram must not get different colors. The control-port drop below also covers a
+     * first fragment, without which the datagram cannot be reassembled. */
+    int whole = (frag_off & 0x3fffu) == 0;
     if (frag_offset == 0) {
-        if (proto == IPPROTO_TCP && (feat & 0x3u)) {
+        if (proto == IPPROTO_TCP && whole && (feat & 0x3u)) {
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct tcphdr)) <= data_end) {
                 struct tcphdr *th = (struct tcphdr *)((__u8 *)ip + 20);
                 dst_port = th->dest;
@@ -277,24 +293,29 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
                     dst_port = 0;
             }
         } else if (proto == IPPROTO_UDP) {
+            /* A UDP header that the IPv4 total length or the frame does not hold cannot be
+             * checked against the control ports, so it is not let through. The length check
+             * also keeps Ethernet padding from being read as a port. */
+            if (bpf_ntohs(ip->tot_len) < ip_hdr_len + sizeof(struct udphdr))
+                return TE_SHOT;
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct udphdr)) <= data_end) {
                 struct udphdr *uh = (struct udphdr *)((__u8 *)ip + 20);
                 dst_port = uh->dest;
             } else {
                 __u32 dport_off = l4_off + __builtin_offsetof(struct udphdr, dest);
                 if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
-                    dst_port = 0;
+                    return TE_SHOT;
             }
             __u16 dport_h = bpf_ntohs(dst_port);
             if (dport_h != 0 && (dport_h == get_probe_port() || dport_h == get_sbfd_port())) {
                 /* Block tenant access to in-band probe/LSA and S-BFD reflector ports (M4). */
-                return 0xFFFFFFFFu;
+                return TE_SHOT;
             }
         }
     }
 
     /* 1) Flow rules (short-circuited when feature bits are clear). */
-    if (frag_offset == 0 && dst_port != 0 && (feat & 0x3u)) {
+    if (whole && dst_port != 0 && (feat & 0x3u)) {
         struct flow_key fk = {
             .dst_ip = dst_ip,
             .dst_port = dst_port,
@@ -377,16 +398,37 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
+    /* Headers may sit in page fragments (a nonlinear skb). Pull what the parser reads into the
+     * linear area once, so that a check against data_end below fails only for bytes the packet
+     * does not have. Linear packets, the usual case, skip the helper. */
+    __u32 want = skb->len < TE_PARSE_LEN ? skb->len : TE_PARSE_LEN;
+    if (data + want > data_end) {
+        if (bpf_skb_pull_data(skb, want) != 0) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
+        data = (void *)(long)skb->data;
+        data_end = (void *)(long)skb->data_end;
+    }
+
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
-        return TC_ACT_OK;
+    if ((void *)(eth + 1) > data_end) {
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
+    }
 
     __u16 h_proto = bpf_ntohs(eth->h_proto);
     __u32 color = 0;
 
-    if (h_proto == ETH_P_IP) {
+    if (h_proto == ETH_P_8021Q || h_proto == ETH_P_8021AD) {
+        /* The kernel moves the outer tag out of the frame before this hook. A tag still in the
+         * frame is a second one: behind it the IP header would go unchecked, while the stack
+         * strips priority tags (VLAN 0) and delivers the packet. */
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
+    } else if (h_proto == ETH_P_IP) {
         color = classify_ipv4(skb, data, data_end, sizeof(*eth));
-        if (color == 0xFFFFFFFFu) {
+        if (color == TE_SHOT) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
         }
@@ -478,4 +520,4 @@ int te_tc_oif_counter_l3(struct __sk_buff *skb) {
     return TC_ACT_OK;
 }
 
-char _license[] SEC("license") = "Dual MIT/GPL";
+char _license[] SEC("license") = "MIT";
