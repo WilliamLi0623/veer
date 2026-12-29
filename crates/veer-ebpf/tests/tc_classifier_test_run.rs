@@ -539,12 +539,20 @@ mod linux {
         let mut padded = ipv4_frame(5, UDP, 0, &udp(4000));
         padded[14 + 2..14 + 4].copy_from_slice(&24u16.to_be_bytes());
         assert_eq!(fx.verdict(&padded), SHOT);
+        // The total length holds the UDP header, the frame does not.
+        let mut cut = ipv4_frame(5, UDP, 0, &udp(4000));
+        cut.truncate(14 + 20 + 4);
+        assert_eq!(fx.verdict(&cut), SHOT);
+        // A frame that ends inside the IPv4 options, whatever the protocol.
+        let mut in_options = ipv4_frame(6, 1, 0, &[0u8; 8]);
+        in_options.truncate(14 + 22);
+        assert_eq!(fx.verdict(&in_options), SHOT);
         // A header that claims fewer than 20 bytes. (A frame that ends inside the IPv4 header
         // cannot be test-run, the kernel refuses it; the netns suite sends one.)
         let mut ihl4 = tenant4(4000);
         ihl4[14] = 0x44;
         assert_eq!(fx.verdict(&ihl4), SHOT);
-        assert_eq!(fx.security_drops(), 9);
+        assert_eq!(fx.security_drops(), 11);
         // TCP is not held to this: a short TCP header only loses the port rules.
         assert_eq!(fx.verdict(&ipv4_frame(5, 6, 0, &[0u8; 2])), OK);
     }

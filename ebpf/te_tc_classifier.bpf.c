@@ -12,8 +12,8 @@
 //   Dropped and counted in `color_stats[5]`: tenant IPv6 into a configured SID block or with a
 //   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
 //   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
-//   stack would strip priority tags and deliver the packet unseen), and a frame too short for
-//   the header its EtherType or protocol announces.
+//   stack would strip priority tags and deliver the packet unseen), a frame too short for its
+//   IPv4 header (options included) or IPv6 header, and IPv4 UDP without a whole UDP header.
 //
 // Program 2 (`te_tc_oif_counter_l3`): attached at egress of L3 tunnel interfaces
 //   (`wg-*`, `gre-*`) inside `netns: srv6-lab` (no Ethernet header).
@@ -272,6 +272,9 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
 
     __u32 ip_hdr_len = (__u32)ip->ihl * 4;
     __u32 l4_off = l3_off + ip_hdr_len;
+    /* The options belong to the header: a frame or a total length that ends inside them is cut. */
+    if (skb->len < l4_off || bpf_ntohs(ip->tot_len) < ip_hdr_len)
+        return TE_SHOT;
     __be32 dst_ip = ip->daddr;
     __u8 proto = ip->protocol;
     __u32 dscp = ((__u32)ip->tos >> 2) & 0x3f;
@@ -298,7 +301,8 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
             /* A UDP header that the IPv4 total length or the frame does not hold cannot be
              * checked against the control ports, so it is not let through. The length check
              * also keeps Ethernet padding from being read as a port. */
-            if (bpf_ntohs(ip->tot_len) < ip_hdr_len + sizeof(struct udphdr))
+            if (bpf_ntohs(ip->tot_len) < ip_hdr_len + sizeof(struct udphdr) ||
+                skb->len < l4_off + sizeof(struct udphdr))
                 return TE_SHOT;
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct udphdr)) <= data_end) {
                 struct udphdr *uh = (struct udphdr *)((__u8 *)ip + 20);
@@ -358,10 +362,15 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     return get_default_color();
 }
 
-static __always_inline int is_icmpv6_ndp(struct __sk_buff *skb, __u32 l4_off) {
+static __always_inline int is_icmpv6_ndp(struct __sk_buff *skb, void *data, void *data_end, __u32 l4_off) {
+    __u8 *direct = data + l4_off;
     __u8 icmp[2];
-    if (bpf_skb_load_bytes(skb, l4_off, icmp, sizeof(icmp)) != 0)
+    if ((void *)(direct + 2) <= data_end) {
+        icmp[0] = direct[0];
+        icmp[1] = direct[1];
+    } else if (bpf_skb_load_bytes(skb, l4_off, icmp, sizeof(icmp)) != 0) {
         return 0;
+    }
     return (icmp[0] >= 133 && icmp[0] <= 136 && icmp[1] == 0);
 }
 
@@ -452,7 +461,7 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
          * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
          * fail-closed. */
         if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 && is_ndp_destination(ip6) &&
-            is_icmpv6_ndp(skb, sizeof(struct ethhdr) + sizeof(*ip6))) {
+            is_icmpv6_ndp(skb, data, data_end, sizeof(struct ethhdr) + sizeof(*ip6))) {
             return TC_ACT_OK;
         }
         if (has_ipv6_routing_header(skb, ip6) || is_tenant_sid_block(ip6)) {

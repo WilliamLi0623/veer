@@ -38,11 +38,20 @@ if [[ "$(sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo 0)" != "0
   exit 1
 fi
 
-RT="srv6-lab-tf"
-CLI="srv6-lab-tf-cli"
+# Names and pins are this run's own, so two runs do not remove each other's.
+RT="srv6-lab-tf-$$"
+CLI="srv6-lab-tfc-$$"
 PIN="/sys/fs/bpf/veer_tf_$$"
 WORK_DIR="$(mktemp -d /tmp/veer-t2-tf.XXXXXX)"
 CTL=("$VEERCTL_BIN" ebpf --pin-dir "${PIN}/maps")
+OWN_PIN=0
+OWN_BPFFS=0
+BG_PIDS=()
+# A frame longer than one page is what makes the packet socket put the payload in page fragments.
+PAGE_SIZE="$(getconf PAGESIZE)"
+NL_SIZE=$(( PAGE_SIZE + 904 ))
+(( NL_SIZE <= 60000 )) || { echo "ERROR: page size ${PAGE_SIZE} is too large for the nonlinear cases" >&2; exit 1; }
+MTU=$(( NL_SIZE + 500 ))
 
 snapshot_root_netns() {
   {
@@ -55,9 +64,17 @@ snapshot_root_netns() {
 }
 
 cleanup() {
+  local pid
+  for pid in "${BG_PIDS[@]}"; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   ip netns del "$RT" 2>/dev/null || true
   ip netns del "$CLI" 2>/dev/null || true
-  rm -rf "$PIN" "$WORK_DIR"
+  [[ "$OWN_PIN" == 1 ]] && rm -rf "$PIN"
+  [[ "$OWN_BPFFS" == 1 ]] && umount /sys/fs/bpf 2>/dev/null
+  rm -rf "$WORK_DIR"
+  return 0
 }
 trap cleanup EXIT
 
@@ -66,14 +83,15 @@ fail() {
   exit 1
 }
 
-mountpoint -q /sys/fs/bpf || mount -t bpf bpffs /sys/fs/bpf
-ip netns del "$RT" 2>/dev/null || true
-ip netns del "$CLI" 2>/dev/null || true
 snapshot_root_netns "${WORK_DIR}/root.before"
+if ! mountpoint -q /sys/fs/bpf; then
+  mount -t bpf bpffs /sys/fs/bpf
+  OWN_BPFFS=1
+fi
 
 ip netns add "$RT"
 ip netns add "$CLI"
-ip -n "$CLI" link add veth-cli mtu 9000 type veth peer name veth-te mtu 9000 netns "$RT"
+ip -n "$CLI" link add veth-cli mtu "$MTU" type veth peer name veth-te mtu "$MTU" netns "$RT"
 ip -n "$CLI" link set veth-cli address 02:00:00:00:00:0a up
 ip -n "$RT" link set veth-te address 02:00:00:00:00:0b up
 ip -n "$CLI" link set lo up
@@ -82,8 +100,8 @@ ip -n "$CLI" addr add 2001:db8:a::2/64 dev veth-cli nodad
 ip -n "$RT" addr add 2001:db8:a::1/64 dev veth-te nodad
 ip -n "$CLI" addr add 192.0.2.2/24 dev veth-cli
 ip -n "$RT" addr add 192.0.2.1/24 dev veth-te
-ip -n "$CLI" -6 route add default via 2001:db8:a::1
-ip -n "$CLI" route add default via 192.0.2.1
+ip -n "$CLI" -6 route add default via 2001:db8:a::1 proto 199
+ip -n "$CLI" route add default via 192.0.2.1 proto 199
 # Inside the uSID block: what a tenant must not reach. And two ordinary destinations.
 ip -n "$RT" addr add fd7e:7e00:1::1/128 dev lo nodad
 ip -n "$RT" addr add 2001:db8:b::1/128 dev lo nodad
@@ -91,6 +109,7 @@ ip -n "$RT" addr add 198.51.100.1/32 dev lo
 ip netns exec "$RT" sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv4.ip_forward=1
 
 mkdir "$PIN"
+OWN_PIN=1
 "$BPFTOOL" prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${PIN}/progs" type tc pinmaps "${PIN}/maps"
 # nsenter --net keeps the host /sys/fs/bpf visible (ip netns exec would hide it).
 nsenter --net="/run/netns/${RT}" "$BPFTOOL" net attach tcx_ingress \
@@ -153,7 +172,8 @@ sec_drops() {
   "${CTL[@]}" stats --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["color_stats"]["security_drops"]["packets"])'
 }
 counter() { # counter <nstat name>
-  ip netns exec "$RT" nstat -az "$1" | awk -v n="$1" '$1==n{print $2}'
+  # -s: do not rewrite the history file that nstat keeps for the user in /tmp.
+  ip netns exec "$RT" nstat -asz "$1" | awk -v n="$1" '$1==n{print $2}'
 }
 
 # expect <label> <stack counter> <delivered 0|5> <classifier drops 0|5|5+> <send.py args...>
@@ -197,6 +217,7 @@ expect "IPv6 to a SID" "$ECHO" 0 5 echo6 "$SID"
 # A second sync of the same prefixes, as on every veerd start, loses nothing.
 ip netns exec "$CLI" ping -6 -i 0.01 -c 300 -W 1 -q "$V6" > "${WORK_DIR}/ping.out" 2>&1 &
 PING_PID=$!
+BG_PIDS+=("$PING_PID")
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   "${CTL[@]}" sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f >/dev/null
   sleep 0.2
@@ -216,8 +237,10 @@ if role == "serve":
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((addr, 5001))
     srv.listen(1)
+    srv.settimeout(15)
     print("ready", flush=True)
     conn, _ = srv.accept()
+    conn.settimeout(15)
     got = 0
     while True:
         chunk = conn.recv(1 << 16)
@@ -230,11 +253,16 @@ c.settimeout(10)
 c.sendall(b"v" * total)
 c.close()
 PY
+tcp_n=0
 for dst in "$V6" 198.51.100.1; do
+  tcp_n=$(( tcp_n + 1 ))
+  ready="${WORK_DIR}/tcp.ready.${tcp_n}"
   d0="$(sec_drops)"
-  ip netns exec "$RT" python3 "${WORK_DIR}/tcp.py" serve "$dst" > "${WORK_DIR}/tcp.ready" &
+  ip netns exec "$RT" python3 "${WORK_DIR}/tcp.py" serve "$dst" > "$ready" &
   TCP_PID=$!
-  for _ in $(seq 50); do grep -q ready "${WORK_DIR}/tcp.ready" 2>/dev/null && break; sleep 0.1; done
+  BG_PIDS+=("$TCP_PID")
+  for _ in $(seq 50); do grep -q ready "$ready" 2>/dev/null && break; sleep 0.1; done
+  grep -q ready "$ready" 2>/dev/null || fail "TCP receiver for ${dst} did not start"
   ip netns exec "$CLI" python3 "${WORK_DIR}/tcp.py" send "$dst" || fail "TCP transfer to ${dst} failed"
   wait "$TCP_PID" || fail "TCP transfer to ${dst}: the receiver did not get every byte"
   [[ "$(sec_drops)" == "$d0" ]] || fail "TCP transfer to ${dst}: the classifier dropped segments"
@@ -244,6 +272,8 @@ done
 echo "--- 3) One VLAN tag is taken off before the hook ---"
 expect "priority-tagged to an ordinary destination" "$ECHO" 5 0 echo6 "$V6" tags=8100:0
 expect "priority-tagged to a SID" "$ECHO" 0 5 echo6 "$SID" tags=8100:0
+expect "priority-tagged IPv4 UDP" "$UDP" 5 0 udp4 198.51.100.1 dport=4000 tags=8100:0
+expect "priority-tagged IPv4 UDP to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 tags=8100:0
 
 echo "--- 4) Stacked tags are dropped ---"
 expect "two priority tags to a SID" "$ECHO" 0 5 echo6 "$SID" tags=8100:0,8100:0
@@ -253,10 +283,10 @@ expect "two priority tags to an ordinary destination" "$ECHO" 0 5 echo6 "$V6" ta
 expect "two priority tags, IPv4 to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 tags=8100:0,8100:0
 
 echo "--- 5) Headers in page fragments ---"
-expect "nonlinear IPv6 to an ordinary destination" "$ECHO" 5 0 echo6 "$V6" size=5000 nonlinear=1
-expect "nonlinear IPv6 to a SID" "$ECHO" 0 5 echo6 "$SID" size=5000 nonlinear=1
-expect "nonlinear IPv4 UDP" "$UDP" 5 0 udp4 198.51.100.1 dport=4000 size=5000 nonlinear=1
-expect "nonlinear IPv4 UDP to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 size=5000 nonlinear=1
+expect "nonlinear IPv6 to an ordinary destination" "$ECHO" 5 0 echo6 "$V6" size="$NL_SIZE" nonlinear=1
+expect "nonlinear IPv6 to a SID" "$ECHO" 0 5 echo6 "$SID" size="$NL_SIZE" nonlinear=1
+expect "nonlinear IPv4 UDP" "$UDP" 5 0 udp4 198.51.100.1 dport=4000 size="$NL_SIZE" nonlinear=1
+expect "nonlinear IPv4 UDP to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 size="$NL_SIZE" nonlinear=1
 
 echo "--- 6) Frames that end inside the IP header ---"
 expect "frame ending inside the IPv4 header" "$UDP" 0 5 udp4 198.51.100.1 dport=4000 cut=26
@@ -267,10 +297,17 @@ expect "IPv4 UDP to another port" "$UDP" 5 0 udp4 198.51.100.1 dport=4000
 expect "IPv4 UDP to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010
 expect "IPv4 UDP to the S-BFD port" "$UDP" 0 5 udp4 198.51.100.1 dport=52030
 expect "first fragment to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 frag=first
+expect "first fragment to the S-BFD port" "$UDP" 0 5 udp4 198.51.100.1 dport=52030 frag=first
 
 echo "--- 8) Root netns unchanged ---"
 ip netns del "$RT"
 ip netns del "$CLI"
+rm -rf "$PIN"
+OWN_PIN=0
+if [[ "$OWN_BPFFS" == 1 ]]; then
+  umount /sys/fs/bpf
+  OWN_BPFFS=0
+fi
 snapshot_root_netns "${WORK_DIR}/root.after"
 diff -u "${WORK_DIR}/root.before" "${WORK_DIR}/root.after" || fail "the root netns changed"
 
