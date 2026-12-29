@@ -1025,6 +1025,23 @@ mod imp {
 
     struct ConfigMapLock(File);
 
+    impl ConfigMapLock {
+        /// Fails if `pin_dir` no longer names the locked directory. A reload removes the pin
+        /// directory and makes a new one, on which this lock means nothing: a writer that opened
+        /// one map before the swap and another after it would commit the wrong pair.
+        fn still_names(&self, pin_dir: &str) -> Result<(), String> {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.0.metadata();
+            let named = std::fs::metadata(pin_dir);
+            match (held, named) {
+                (Ok(h), Ok(n)) if h.dev() == n.dev() && h.ino() == n.ino() => Ok(()),
+                _ => Err(format!(
+                    "pin directory {pin_dir} was replaced while its maps were being opened"
+                )),
+            }
+        }
+    }
+
     impl Drop for ConfigMapLock {
         fn drop(&mut self) {
             unsafe {
@@ -1153,7 +1170,8 @@ mod imp {
     ///   added. A process killed in between leaves the old set plus part of the new one committed,
     ///   which the next sync completes.
     /// - Otherwise (never committed, or the two sets do not fit together): the ready bit is
-    ///   cleared, the entries are replaced, and the bit is set after the last one.
+    ///   cleared, stale prefixes are removed, missing ones are added, and the bit is set after
+    ///   the last one.
     ///
     /// An error that this function returns after it has read the map state leaves the ready bit
     /// clear, so a partial set stays fail-closed. An error before that (the lock, a missing pin, a
@@ -1162,7 +1180,7 @@ mod imp {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
-        let _config_lock = lock_config_map(pin_dir)?;
+        let config_lock = lock_config_map(pin_dir)?;
         let (fd, map_info) = open_pinned_map_info(
             &map_path(pin_dir, "blocked_sid_prefixes"),
             false,
@@ -1192,6 +1210,7 @@ mod imp {
             4,
             4,
         )?;
+        config_lock.still_names(pin_dir)?;
         let config_idx = 3u32;
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
         let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
@@ -1231,24 +1250,23 @@ mod imp {
             return Ok(new_keys.len());
         }
 
-        if was_ready && old_keys.len() + missing.len() <= capacity {
-            let grown = missing
+        let add = || {
+            missing
                 .iter()
                 .try_for_each(|key| map_update(fd.0, key, &value))
-                .and_then(|()| stale.iter().try_for_each(|key| map_delete(fd.0, key)));
-            grown.map_err(&close)?;
+        };
+        let remove = || stale.iter().try_for_each(|key| map_delete(fd.0, key));
+        if was_ready && old_keys.len() + missing.len() <= capacity {
+            add().and_then(|()| remove()).map_err(&close)?;
             return Ok(new_keys.len());
         }
 
+        // Closed for the duration; room is made before anything is added.
         if was_ready {
             map_update(config_fd.0, &config_idx, &not_ready)?;
         }
-        for key in &old_keys {
-            map_delete(fd.0, key)?;
-        }
-        for key in &new_keys {
-            map_update(fd.0, key, &value)?;
-        }
+        remove()?;
+        add()?;
         map_update(
             config_fd.0,
             &config_idx,
@@ -1328,7 +1346,7 @@ mod imp {
     /// SRv6 tenant prefix map. Fails loudly if maps cannot be opened or updated so rules are never
     /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
-        let _config_lock = lock_config_map(pin_dir)?;
+        let config_lock = lock_config_map(pin_dir)?;
         let mut has_exact = false;
         let mut has_wild = false;
         let mut has_lpm = false;
@@ -1376,7 +1394,7 @@ mod imp {
         }
         let config_fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
-            true,
+            false,
             BPF_MAP_TYPE_ARRAY,
             4,
             4,
@@ -1397,7 +1415,8 @@ mod imp {
         // Only sync_sid_prefixes may set or clear the ready bit. A rule-only update must not
         // convert a partially populated SID map into a ready filter.
         let committed_state = known_empty_mask | (existing_state & SID_PREFIXES_READY_BIT);
-        set_config_u32(pin_dir, 3, committed_state)?;
+        config_lock.still_names(pin_dir)?;
+        map_update(config_fd.0, &config_idx, &committed_state)?;
         Ok(committed_state)
     }
 

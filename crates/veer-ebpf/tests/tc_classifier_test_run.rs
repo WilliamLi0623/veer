@@ -365,10 +365,14 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), OK, "removed");
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
 
-        // From a map that was never committed: everything is replaced, the bit comes last.
+        // From a map that was never committed: stale entries go, missing ones come, the bit last.
         set_config_u32(&fx.maps(), 3, 0).unwrap();
         assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
-        assert_eq!(fx.value(&usid), Some(1), "replaced");
+        assert_eq!(
+            fx.value(&usid),
+            Some(7),
+            "a kept prefix is not rewritten here either"
+        );
         assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
