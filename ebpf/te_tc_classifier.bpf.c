@@ -39,9 +39,12 @@
 #define DEFAULT_SBFD_PORT  52030
 #define IPPROTO_ROUTING    43
 
-/* Ethernet + the longest IPv4 header + a UDP header: the bytes this program reads through
- * packet pointers. An IPv6 header (40 B) and the two ICMPv6 bytes behind it fit inside. */
-#define TE_PARSE_LEN ((__u32)(sizeof(struct ethhdr) + 60 + sizeof(struct udphdr)))
+/* What has to be in the linear area for the reads through packet pointers: the Ethernet header,
+ * then the fixed IPv4 or IPv6 header. Everything behind them is read with bpf_skb_load_bytes or
+ * behind its own bounds check. A TCP segment from a local stack keeps its headers linear and its
+ * payload in page fragments, so asking for more than the headers would pull on every such packet. */
+#define TE_LINEAR_IPV4 ((__u32)(sizeof(struct ethhdr) + sizeof(struct iphdr)))
+#define TE_LINEAR_IPV6 ((__u32)(sizeof(struct ethhdr) + sizeof(struct ipv6hdr)))
 #define TE_SHOT      0xFFFFFFFFu
 
 struct flow_key {
@@ -258,9 +261,8 @@ static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
     return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
 }
 
-/* Returns TE_SHOT to signal TC_ACT_SHOT (security drop). The caller has pulled TE_PARSE_LEN
- * bytes (or the whole packet) into the linear area, so a header that is still out of reach is
- * missing from the packet. */
+/* Returns TE_SHOT to signal TC_ACT_SHOT (security drop). The caller has made the fixed IPv4
+ * header linear, so one that is still out of reach is missing from the packet. */
 static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
     struct iphdr *ip = data + l3_off;
     if ((void *)(ip + 1) > data_end)
@@ -356,9 +358,9 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     return get_default_color();
 }
 
-static __always_inline int is_icmpv6_ndp(void *data, void *data_end, __u32 l4_off) {
-    __u8 *icmp = data + l4_off;
-    if ((void *)(icmp + 2) > data_end)
+static __always_inline int is_icmpv6_ndp(struct __sk_buff *skb, __u32 l4_off) {
+    __u8 icmp[2];
+    if (bpf_skb_load_bytes(skb, l4_off, icmp, sizeof(icmp)) != 0)
         return 0;
     return (icmp[0] >= 133 && icmp[0] <= 136 && icmp[1] == 0);
 }
@@ -398,27 +400,35 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
-    /* Headers may sit in page fragments (a nonlinear skb). Pull what the parser reads into the
-     * linear area once, so that a check against data_end below fails only for bytes the packet
-     * does not have. Linear packets, the usual case, skip the helper. */
-    __u32 want = skb->len < TE_PARSE_LEN ? skb->len : TE_PARSE_LEN;
-    if (data + want > data_end) {
-        if (bpf_skb_pull_data(skb, want) != 0) {
+    /* Headers may sit in page fragments (a nonlinear skb). They are pulled into the linear area
+     * only when they are not there, so that a check against data_end below fails only for bytes
+     * the packet does not have. */
+    if (data + sizeof(struct ethhdr) > data_end) {
+        if (skb->len < sizeof(struct ethhdr) || bpf_skb_pull_data(skb, sizeof(struct ethhdr)) != 0) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
         }
         data = (void *)(long)skb->data;
         data_end = (void *)(long)skb->data_end;
     }
-
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end) {
         bump_security_drop(skb->len);
         return TC_ACT_SHOT;
     }
-
     __u16 h_proto = bpf_ntohs(eth->h_proto);
     __u32 color = 0;
+
+    __u32 need = h_proto == ETH_P_IP ? TE_LINEAR_IPV4 : (h_proto == ETH_P_IPV6 ? TE_LINEAR_IPV6 : 0);
+    if (need && data + need > data_end) {
+        /* A frame shorter than the header its EtherType announces, or a pull that fails. */
+        if (skb->len < need || bpf_skb_pull_data(skb, need) != 0) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
+        data = (void *)(long)skb->data;
+        data_end = (void *)(long)skb->data_end;
+    }
 
     if (h_proto == ETH_P_8021Q || h_proto == ETH_P_8021AD) {
         /* The kernel moves the outer tag out of the frame before this hook. A tag still in the
@@ -427,13 +437,13 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
         bump_security_drop(skb->len);
         return TC_ACT_SHOT;
     } else if (h_proto == ETH_P_IP) {
-        color = classify_ipv4(skb, data, data_end, sizeof(*eth));
+        color = classify_ipv4(skb, data, data_end, sizeof(struct ethhdr));
         if (color == TE_SHOT) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
         }
     } else if (h_proto == ETH_P_IPV6) {
-        struct ipv6hdr *ip6 = data + sizeof(*eth);
+        struct ipv6hdr *ip6 = data + sizeof(struct ethhdr);
         if ((void *)(ip6 + 1) > data_end) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
@@ -442,7 +452,7 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
          * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
          * fail-closed. */
         if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 && is_ndp_destination(ip6) &&
-            is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
+            is_icmpv6_ndp(skb, sizeof(struct ethhdr) + sizeof(*ip6))) {
             return TC_ACT_OK;
         }
         if (has_ipv6_routing_header(skb, ip6) || is_tenant_sid_block(ip6)) {

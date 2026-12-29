@@ -5,7 +5,9 @@
 # BPF_PROG_TEST_RUN cannot: what the kernel does to a frame before the hook.
 #
 #   1. Closed until the first sync: tenant IPv6 is dropped, neighbor discovery works.
-#   2. After `veerctl ebpf sid-sync`: a SID destination is dropped, another one delivered.
+#   2. After `veerctl ebpf sid-sync`: a SID destination is dropped, another one delivered; no loss
+#      across repeated syncs; ordinary TCP (large segments with the payload in page fragments)
+#      passes untouched.
 #   3. One VLAN tag (taken off by the kernel before the hook): parsed like an untagged frame.
 #   4. Stacked priority tags: dropped by the classifier. Without the check the stack strips both
 #      tags and delivers the packet, SID destination included.
@@ -154,7 +156,9 @@ counter() { # counter <nstat name>
   ip netns exec "$RT" nstat -az "$1" | awk -v n="$1" '$1==n{print $2}'
 }
 
-# expect <label> <stack counter> <delivered 0|5> <classifier drops 0|5> <send.py args...>
+# expect <label> <stack counter> <delivered 0|5> <classifier drops 0|5|5+> <send.py args...>
+# "5+" allows more drops than the five frames sent: while the filter is closed it also drops what
+# the client's own stack sends, such as its multicast listener reports.
 expect() {
   local label="$1" ctr="$2" want_in="$3" want_drop="$4"
   shift 4
@@ -166,7 +170,13 @@ expect() {
   got_in=$(( $(counter "$ctr") - in0 ))
   got_drop=$(( $(sec_drops) - d0 ))
   echo "  ${label}: reached the stack ${got_in}/5, dropped by the classifier ${got_drop}/5"
-  [[ "$got_in" == "$want_in" && "$got_drop" == "$want_drop" ]] \
+  local drops_ok=0
+  if [[ "$want_drop" == *+ ]]; then
+    (( got_drop >= ${want_drop%+} )) && drops_ok=1
+  else
+    [[ "$got_drop" == "$want_drop" ]] && drops_ok=1
+  fi
+  [[ "$got_in" == "$want_in" && "$drops_ok" == 1 ]] \
     || fail "${label}: expected ${want_in} delivered and ${want_drop} dropped"
 }
 ECHO=Icmp6InEchos
@@ -174,7 +184,7 @@ UDP=UdpNoPorts
 
 echo "--- 1) Closed until the first sync; neighbor discovery works ---"
 "${CTL[@]}" init-defaults --default-color 20 --ef-color 10 --af11-color 30 >/dev/null
-expect "IPv6 before the sync" "$ECHO" 0 5 echo6 "$V6"
+expect "IPv6 before the sync" "$ECHO" 0 5+ echo6 "$V6"
 ip netns exec "$CLI" ping -6 -c 1 -W 1 2001:db8:a::1 >/dev/null 2>&1 || true
 ip -n "$CLI" -6 neigh show dev veth-cli | grep -q "2001:db8:a::1 lladdr 02:00:00:00:00:0b" \
   || fail "neighbor discovery did not resolve the router while the filter was closed"
@@ -194,6 +204,42 @@ done
 wait "$PING_PID" || { cat "${WORK_DIR}/ping.out" >&2; fail "ping lost packets across repeated syncs"; }
 grep -q " 0% packet loss" "${WORK_DIR}/ping.out" || { cat "${WORK_DIR}/ping.out" >&2; fail "ping lost packets across repeated syncs"; }
 echo "  300 pings across 10 repeated syncs: no loss"
+
+# Ordinary TCP, whose large segments keep the payload in page fragments: the classifier must
+# neither drop nor damage them.
+cat > "${WORK_DIR}/tcp.py" <<'PY'
+import socket, sys
+role, fam, addr = sys.argv[1], socket.AF_INET6 if ":" in sys.argv[2] else socket.AF_INET, sys.argv[2]
+total = 8 * 1024 * 1024
+if role == "serve":
+    srv = socket.socket(fam, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((addr, 5001))
+    srv.listen(1)
+    print("ready", flush=True)
+    conn, _ = srv.accept()
+    got = 0
+    while True:
+        chunk = conn.recv(1 << 16)
+        if not chunk:
+            break
+        got += len(chunk)
+    sys.exit(0 if got == total else 1)
+c = socket.create_connection((addr, 5001), timeout=5)
+c.settimeout(10)
+c.sendall(b"v" * total)
+c.close()
+PY
+for dst in "$V6" 198.51.100.1; do
+  d0="$(sec_drops)"
+  ip netns exec "$RT" python3 "${WORK_DIR}/tcp.py" serve "$dst" > "${WORK_DIR}/tcp.ready" &
+  TCP_PID=$!
+  for _ in $(seq 50); do grep -q ready "${WORK_DIR}/tcp.ready" 2>/dev/null && break; sleep 0.1; done
+  ip netns exec "$CLI" python3 "${WORK_DIR}/tcp.py" send "$dst" || fail "TCP transfer to ${dst} failed"
+  wait "$TCP_PID" || fail "TCP transfer to ${dst}: the receiver did not get every byte"
+  [[ "$(sec_drops)" == "$d0" ]] || fail "TCP transfer to ${dst}: the classifier dropped segments"
+  echo "  8 MiB over TCP to ${dst}: complete, nothing dropped by the classifier"
+done
 
 echo "--- 3) One VLAN tag is taken off before the hook ---"
 expect "priority-tagged to an ordinary destination" "$ECHO" 5 0 echo6 "$V6" tags=8100:0
