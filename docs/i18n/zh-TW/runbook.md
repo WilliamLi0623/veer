@@ -127,4 +127,4 @@ veerctl ebpf stats --prom
 - **`probe.probe_interval_ms` 在所有節點上必須相同**（預設 100，僅啟動時讀取）。節點依自己的間隔判斷對端是否靜默，因此數值不同的兩個節點中的一方（`veer/v2` 上是數值較短的一端）可能把健康鏈路判為中斷。修改期間，任何重新啟動順序都無法避免數值不一致。見[主 runbook](../../runbook.md) 中的 "Changing `probe_interval_ms`"。
 - **`fast_probe_timeout_ms` 預設為 80 ms**：在某個頭端調高到 200 後，兩條路徑短暫靜默造成的誤切換會很少見，但主路徑逾時長了 120 ms，真實故障的偵測最多晚這麼多（需重新啟動該節點的 `veerd`）。
 - **「從未回覆」判定依賴兩個前提**：對端把兩個 S-BFD 槽位的未標記回覆經同一條路由送回（沒有 ECMP 或依連接埠的原則路由），且本地沒有過濾規則恰好比對主探測表的 fwmark。否則，正常傳輸的主路徑也可能被切走。當可用路徑出現 `sbfd_never_armed_failover` 時，請檢查這兩點。
-- **Color 30 的探測槽位可能早於路由下發而移動**（首次下發、已提交路徑消失，或被迫離開時）。若下發持續失敗，該槽位探測的可能不是核心路由所用的路徑。請檢查 `te_policy_dataplane_in_sync`、`te_dataplane_apply_errors_total` 和 `te_dataplane_verify_errors_total`，並修復 netlink 錯誤。
+- **Color 30 的探測槽位可能早於路由下發而移動**（首次下發、已提交路徑消失，或被迫離開時）。若下發持續失敗，該槽位探測的可能不是核心路由所用的路徑，不要把它的 `te_sbfd_*` 值當作已下發路由的狀態，應直接查看核心路由。請檢查 `te_policy_dataplane_in_sync`、`te_dataplane_apply_errors_total` 和 `te_dataplane_verify_errors_total`，並修復 netlink 錯誤。
