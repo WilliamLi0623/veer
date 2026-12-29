@@ -274,6 +274,13 @@ impl LpmV6Key {
 
 pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
 
+/// What a prefix sync has to add to and remove from the map: `(missing, stale)`.
+pub fn sid_prefix_delta(old: &[LpmV6Key], new: &[LpmV6Key]) -> (Vec<LpmV6Key>, Vec<LpmV6Key>) {
+    let missing = new.iter().filter(|k| !old.contains(k)).copied().collect();
+    let stale = old.iter().filter(|k| !new.contains(k)).copied().collect();
+    (missing, stale)
+}
+
 impl LpmV4Key {
     pub fn new(prefix: Ipv4Addr, prefix_len: u8) -> Result<Self, String> {
         if prefix_len > 32 {
@@ -1006,23 +1013,28 @@ mod imp {
         }
     }
 
+    /// Serializes writers of `config_map[3]` and of the SID prefix map across processes (`veerd`,
+    /// `veerctl ebpf`, the attach script) with `flock` on the pin directory itself. bpffs has no
+    /// regular files (creating one fails with `EPERM`), and a directory descriptor can be locked
+    /// on a read-only mount too, so no writable path beside the pins is needed.
     fn lock_config_map(pin_dir: &str) -> Result<ConfigMapLock, String> {
-        let path = map_path(pin_dir, ".config_map.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
             .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("open config map lock {path} failed: {e}"))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(format!(
-                "lock config map {path} failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(pin_dir)
+            .map_err(|e| {
+                format!("open pin directory {pin_dir} for the config map lock failed: {e}")
+            })?;
+        loop {
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(ConfigMapLock(dir));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("lock pin directory {pin_dir} failed: {err}"));
+            }
         }
-        Ok(ConfigMapLock(file))
     }
 
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
@@ -1082,9 +1094,18 @@ mod imp {
         map_delete(fd.0, &key)
     }
 
-    /// Replaces the configured SRv6 tenant-destination prefix set atomically from the BPF
-    /// program's perspective. The ready bit is cleared before deleting/updating entries and is
-    /// set only after every new entry succeeds, so a partial update remains fail-closed.
+    /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
+    /// `config_map[3]`, without admitting a packet that the new set drops.
+    ///
+    /// - The map already holds the set: nothing is rewritten; the ready bit is set if a sync that
+    ///   was interrupted before its last step left it clear. A restart therefore does not reopen
+    ///   the window in which all tenant IPv6 except NDP is dropped.
+    /// - The map is committed and differs: missing prefixes are added before stale ones are
+    ///   removed, with the ready bit left set. In between the filter drops the union of both sets.
+    /// - Otherwise (never committed, or the union does not fit the map): the ready bit is cleared,
+    ///   the entries are replaced, and the bit is set after the last one.
+    ///
+    /// A failure leaves the ready bit clear, so a partial set stays fail-closed.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
@@ -1104,7 +1125,8 @@ mod imp {
                 new_keys.push(key);
             }
         }
-        if new_keys.len() > map_info.max_entries as usize {
+        let capacity = map_info.max_entries as usize;
+        if new_keys.len() > capacity {
             return Err(format!(
                 "SRv6 tenant prefix set has {} unique entries, map capacity is {}",
                 new_keys.len(),
@@ -1120,11 +1142,8 @@ mod imp {
         )?;
         let config_idx = 3u32;
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
-        map_update(
-            config_fd.0,
-            &config_idx,
-            &(old_state & !SID_PREFIXES_READY_BIT),
-        )?;
+        let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
+        let not_ready = old_state & !SID_PREFIXES_READY_BIT;
 
         let mut old_key = None;
         let mut old_keys = Vec::new();
@@ -1135,22 +1154,51 @@ mod imp {
             old_keys.push(key);
             old_key = Some(key);
         }
-        for key in old_keys {
-            map_delete(fd.0, &key)?;
+        let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
+        let value = 1u32;
+
+        if missing.is_empty() && stale.is_empty() {
+            if !was_ready {
+                map_update(
+                    config_fd.0,
+                    &config_idx,
+                    &(old_state | SID_PREFIXES_READY_BIT),
+                )?;
+            }
+            return Ok(new_keys.len());
         }
 
-        let mut inserted = Vec::with_capacity(new_keys.len());
-        for key in new_keys {
-            let value = 1u32;
-            map_update(fd.0, &key, &value)?;
-            inserted.push(key);
+        if was_ready && old_keys.len() + missing.len() <= capacity {
+            let grown = missing
+                .iter()
+                .try_for_each(|key| map_update(fd.0, key, &value))
+                .and_then(|()| stale.iter().try_for_each(|key| map_delete(fd.0, key)));
+            if let Err(e) = grown {
+                // Neither set is in the map now: close the filter rather than admit packets
+                // through a prefix that was not added.
+                return match map_update(config_fd.0, &config_idx, &not_ready) {
+                    Ok(()) => Err(e),
+                    Err(clear) => Err(format!("{e}; clearing the ready bit also failed: {clear}")),
+                };
+            }
+            return Ok(new_keys.len());
         }
-        if inserted.is_empty() {
-            return Err("SRv6 tenant prefix set normalized to empty".to_string());
+
+        if was_ready {
+            map_update(config_fd.0, &config_idx, &not_ready)?;
         }
-        let ready_state = (old_state & !SID_PREFIXES_READY_BIT) | SID_PREFIXES_READY_BIT;
-        map_update(config_fd.0, &config_idx, &ready_state)?;
-        Ok(inserted.len())
+        for key in &old_keys {
+            map_delete(fd.0, key)?;
+        }
+        for key in &new_keys {
+            map_update(fd.0, key, &value)?;
+        }
+        map_update(
+            config_fd.0,
+            &config_idx,
+            &(old_state | SID_PREFIXES_READY_BIT),
+        )?;
+        Ok(new_keys.len())
     }
 
     pub fn set_flow_rule(
@@ -2580,6 +2628,21 @@ pub fn set_sbfd_port(pin_dir: &str, port: u16) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sid_prefix_delta_names_what_to_add_and_what_to_remove() {
+        let key = |hextet: u16| {
+            LpmV6Key::new(Ipv6Addr::new(0xfd00, hextet, 0, 0, 0, 0, 0, 0), 32).unwrap()
+        };
+        let (a, b, c) = (key(1), key(2), key(3));
+        assert_eq!(sid_prefix_delta(&[a, b], &[b, a]), (vec![], vec![]));
+        assert_eq!(sid_prefix_delta(&[a, b], &[b, c]), (vec![c], vec![a]));
+        assert_eq!(sid_prefix_delta(&[], &[a]), (vec![a], vec![]));
+        assert_eq!(sid_prefix_delta(&[a], &[]), (vec![], vec![a]));
+        // Host bits are cleared by the key, so two spellings of one prefix are one entry.
+        let spelled = LpmV6Key::new("fd00:1:ffff::1".parse().unwrap(), 32).unwrap();
+        assert_eq!(sid_prefix_delta(&[a], &[spelled]), (vec![], vec![]));
+    }
 
     #[test]
     fn cpu_possible_parser_handles_ranges_and_lists() {

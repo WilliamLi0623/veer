@@ -841,7 +841,7 @@ jobs:
           echo "--- 7) Live MX-N4 veer/v3 mixed-epoch upgrade and v0.5 rejoin revert ---"
           sudo VEERD_BIN="$VEERD" VEERCTL_BIN="$VEERCTL" bash scripts/test-v3-epoch-netns.sh
 
-      - name: Run BPF_PROG_TEST_RUN cases for the production te_l2_pw.bpf.o
+      - name: Run BPF_PROG_TEST_RUN cases for te_l2_pw.bpf.o and the tenant filter sync of te_tc_classifier.bpf.o on bpffs
         run: |
           set -euo pipefail
           make -C ebpf test-objs
@@ -849,10 +849,10 @@ jobs:
           BPFTOOL="${BPFTOOL:-$(command -v bpftool)}"
           "$BPFTOOL" version
           mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpffs /sys/fs/bpf
-          trap 'sudo rm -rf /sys/fs/bpf/veer_ci_l2_*' EXIT
+          trap 'sudo rm -rf /sys/fs/bpf/veer_ci_l2_* /sys/fs/bpf/veer_ci_tc_*' EXIT
           # The runner makes cargo build as the runner user and only execute the test binary as root.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env VEER_BPF_DIR=$PWD/ebpf BPFTOOL=$BPFTOOL" \
-            cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run -- --ignored --test-threads=1
+            cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run --test tc_classifier_test_run -- --ignored --test-threads=1
 
   signature-guard:
     name: Commit Signature Guard
