@@ -1281,7 +1281,7 @@ mod imp {
         let mut old_key = None;
         let mut old_keys = Vec::new();
         for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref()).map_err(&close)?
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref()).map_err(close)?
             else {
                 break;
             };
@@ -1309,7 +1309,7 @@ mod imp {
         };
         let remove = || stale.iter().try_for_each(|key| map_delete(fd.0, key));
         if was_ready && old_keys.len() + missing.len() <= capacity {
-            add().and_then(|()| remove()).map_err(&close)?;
+            add().and_then(|()| remove()).map_err(close)?;
             return Ok(new_keys.len());
         }
 
