@@ -1062,7 +1062,8 @@ mod imp {
         /// looked. The lock means nothing to a loader: a writer that opened one map before a
         /// reload and another after it would commit the ready bit of a new, empty filter.
         ///
-        /// This catches a replacement between `identity` and this call, which spans the opens.
+        /// This catches a replacement between `identity` and this call, which spans the opens and
+        /// ends before the first write.
         /// It does not catch a loader that had already replaced one pin of the pair before
         /// `identity` looked and replaces the other later, nor a replacement after this call
         /// (the write then goes to the old maps). A loader therefore has to replace the whole
@@ -1236,6 +1237,21 @@ mod imp {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
+        // Built before the lock is taken: other writers do not wait for it. The cap keeps a huge
+        // input from being collected only to be refused by the map's capacity below.
+        const MAX_UNIQUE_PREFIXES: usize = 4096;
+        let mut new_keys: Vec<LpmV6Key> = Vec::new();
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if !new_keys.contains(&key) {
+                if new_keys.len() == MAX_UNIQUE_PREFIXES {
+                    return Err(format!(
+                        "SRv6 tenant prefix set has more than {MAX_UNIQUE_PREFIXES} unique entries"
+                    ));
+                }
+                new_keys.push(key);
+            }
+        }
         let config_lock = lock_config_map(pin_dir, lock_wait)?;
         let pins = config_lock.identity(pin_dir, &["blocked_sid_prefixes", "config_map"])?;
         let (fd, map_info) = open_pinned_map_info(
@@ -1245,13 +1261,6 @@ mod imp {
             std::mem::size_of::<LpmV6Key>(),
             std::mem::size_of::<u32>(),
         )?;
-        let mut new_keys = Vec::with_capacity(prefixes.len());
-        for &(prefix, prefix_len) in prefixes {
-            let key = LpmV6Key::new(prefix, prefix_len)?;
-            if !new_keys.contains(&key) {
-                new_keys.push(key);
-            }
-        }
         let capacity = map_info.max_entries as usize;
         if new_keys.len() > capacity {
             return Err(format!(
@@ -2580,24 +2589,30 @@ mod imp {
     mod pin_identity_tests {
         use super::*;
 
-        /// Ordinary files stand in for the pins: the check only compares device and inode.
-        fn dir_with(names: &[&str]) -> std::path::PathBuf {
-            let dir = std::env::temp_dir().join(format!(
-                "veer-pin-identity-{}-{}",
+        /// A parent directory that this test alone creates, holding a pin directory `pins` with
+        /// ordinary files in it: the check only compares device and inode.
+        fn parent_with(names: &[&str]) -> std::path::PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let parent = std::env::temp_dir().join(format!(
+                "veer-pin-identity-{}-{nanos}-{}",
                 std::process::id(),
                 names.join("-")
             ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir(&dir).unwrap();
+            // Fails if the path exists: nothing that is not this test's is ever removed.
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::create_dir(parent.join("pins")).unwrap();
             for name in names {
-                std::fs::write(dir.join(name), b"").unwrap();
+                std::fs::write(parent.join("pins").join(name), b"").unwrap();
             }
-            dir
+            parent
         }
 
         #[test]
         fn a_pin_or_directory_replaced_after_the_first_look_is_refused() {
-            let dir = dir_with(&["a", "b"]);
+            let parent = parent_with(&["a", "b"]);
+            let dir = parent.join("pins");
             let path = dir.to_str().unwrap();
             let lock = lock_config_map(path, Duration::ZERO).unwrap();
             let seen = lock.identity(path, &["a", "b"]).unwrap();
@@ -2618,8 +2633,7 @@ mod imp {
             assert!(lock.unchanged(&partial).is_err());
 
             // The directory replaced: the lock is on the old one.
-            let moved = dir.with_extension("old");
-            let _ = std::fs::remove_dir_all(&moved);
+            let moved = parent.join("pins-old");
             std::fs::rename(&dir, &moved).unwrap();
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("a"), b"").unwrap();
@@ -2627,13 +2641,13 @@ mod imp {
             assert!(lock.unchanged(&seen).is_err());
             assert!(lock.identity(path, &["a", "b"]).is_err());
             drop(lock);
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&moved);
+            std::fs::remove_dir_all(&parent).unwrap();
         }
 
         #[test]
         fn a_second_holder_of_the_directory_lock_is_refused_within_the_wait() {
-            let dir = dir_with(&["lock"]);
+            let parent = parent_with(&["lock"]);
+            let dir = parent.join("pins");
             let path = dir.to_str().unwrap();
             let held = lock_config_map(path, Duration::ZERO).unwrap();
             let err = lock_config_map(path, Duration::from_millis(5))
@@ -2642,7 +2656,7 @@ mod imp {
             assert!(err.contains("locked by another writer"), "{err}");
             drop(held);
             assert!(lock_config_map(path, Duration::ZERO).is_ok());
-            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::remove_dir_all(&parent).unwrap();
         }
     }
 }
