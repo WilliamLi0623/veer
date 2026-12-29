@@ -1067,8 +1067,8 @@ mod imp {
         /// It does not catch a loader that had already replaced one pin of the pair before
         /// `identity` looked and replaces the other later, nor a replacement after this call
         /// (the write then goes to the old maps). A loader therefore has to replace the whole
-        /// directory, as the stock scripts do, and `veerd` compares the filter with its config
-        /// again on a later tick.
+        /// directory, as the stock scripts do. In Apply mode `veerd` syncs again when it sees the
+        /// inode of the prefix pin change or after a failed sync.
         fn unchanged(&self, seen: &PinIdentity) -> Result<(), String> {
             for (path, id) in &seen.0 {
                 if id.is_none() || path_identity(path) != *id {
@@ -1220,7 +1220,7 @@ mod imp {
     ///   the last one.
     ///
     /// An error that this function returns after it has read the map state leaves the ready bit
-    /// clear, so a partial set stays fail-closed (if clearing the bit fails too, the error says so). An error before that (the lock, a missing pin, a
+    /// clear, so a partial set stays fail-closed (if clearing the bit fails, the error says so). An error before that (the lock, a missing pin, a
     /// set larger than the map) changes nothing: what was committed stays in force.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
@@ -1330,7 +1330,9 @@ mod imp {
 
         // Closed for the duration; room is made before anything is added.
         if was_ready {
-            map_update(config_fd.0, &config_idx, &not_ready)?;
+            map_update(config_fd.0, &config_idx, &not_ready).map_err(|e| {
+                format!("clearing the ready bit failed, the committed set stays in force: {e}")
+            })?;
         }
         remove()?;
         add()?;
