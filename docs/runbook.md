@@ -136,15 +136,15 @@ After the downgrade, a restarting `v0.7.0` node withdraws its remote Flex `/48` 
 
 ### Changing `probe_interval_ms`
 
-`probe.probe_interval_ms` (default 100, `10..=5000`) is a mesh-wide value: use the same one on every node. A node does not learn a peer's interval. It judges silence by its own: a link is declared down after `max(300 ms, 3.5 x own interval)` without a probe. The node with the shorter interval therefore expects probes sooner than the node with the longer one sends them. `--check-config` and `doctor` see one node's file and cannot detect a difference between nodes.
+`probe.probe_interval_ms` (default 100, `10..=5000`) is a mesh-wide value: use the same one on every node. A node does not learn a peer's interval. It judges silence by its own: on `veer/v2` a link is declared down after `max(300 ms, 3.5 x own interval)` without a probe, so the node with the shorter interval expects probes sooner than the node with the longer one sends them. On `veer/v3` the own interval is first multiplied by the back-off factor the peer announces, limited to what keeps the product at or below 1 s for the receiver's own interval; there either node can be the one that misjudges. `--check-config` and `doctor` see one node's file and cannot detect a difference between nodes.
 
-With 100 ms locally, on an idle link, by the code (modelled, not run): against a peer at 175 to 349 ms, one lost probe declares the link down; from 350 ms it is declared down again and again; from 1.5 s it is declared down and stays down. A `LINK_DOWN` also moves traffic off the link.
+With 100 ms locally, on an idle link on `veer/v2`, by the code (modelled, not run): against a peer at 175 to 349 ms, one lost probe declares the link down; from 350 ms it is declared down again and again; from 1.5 s it is declared down and stays down. A `LINK_DOWN` also moves traffic off the link.
 
-The value is read at start only (`SIGHUP` reloads the identity registry, not this), so a change is a rolling restart, and no restart order avoids a mismatch: when the value is raised, nodes not yet changed judge the changed ones; when it is lowered, changed nodes judge the others.
+The value is read at start only (`SIGHUP` reloads the identity registry, not this), so a change is a rolling restart, and no restart order avoids a mismatch: on `veer/v2`, when the value is raised, nodes not yet changed misjudge the changed ones; when it is lowered, changed nodes misjudge the others.
 
 - **`veer/v2`**: change in steps where the longer value is at most 1.5 times the shorter one, and finish each step on all nodes before the next. Within that ratio the mismatch alone declares nothing down, and one lost probe is still tolerated.
-- **`veer/v3`** (adaptive cadence): the same ratio is not enough for a step that crosses 125, 250 or 500 ms (for example 125 to 126, or 250 to 251). While the two values are mixed, one lost probe on a quiet, backed-off link can declare it down. Such a crossing has no safe step.
-- A larger jump, or a crossing on `veer/v3`: expect false link-downs between the two groups from the first restart until the last node runs the new value. Restart all nodes in one maintenance window, as close together as possible.
+- **`veer/v3`** (adaptive cadence): the same upper ratio applies, and a step whose two values lie on different sides of 125, 250 or 500 ms must also not be too small. If the longer value is less than about 1.15 times the shorter (for example 125 to 126, or 250 to 251), the two nodes allow each other different back-off factors, and one lost probe on a quiet, backed-off link can declare it down while the values are mixed. Steps between about 1.15 and 1.5 times (100 to 150, 200 to 300, 400 to 600) do not have this problem.
+- A larger jump, or such a narrow crossing on `veer/v3`: false link-downs are possible between the two groups from the first restart until the last node runs the new value (on `veer/v2`, one lost probe is enough from a ratio of about 1.75 when the shorter node's threshold is above the 300 ms floor). Restart all nodes in one maintenance window, as close together as possible.
 
 ## 5.2 Daily Health Audit Procedure
 
