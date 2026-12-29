@@ -1058,10 +1058,16 @@ mod imp {
             Ok(PinIdentity(seen))
         }
 
-        /// Fails if the directory or one of the pins is no longer what it was. A reload replaces
-        /// them (the stock scripts remove the directory, a loader may re-pin inside it), and the
-        /// lock means nothing to a loader: a writer that opened one map before the swap and
-        /// another after it would commit the ready bit of a new, empty filter.
+        /// Fails if the directory or one of the pins is no longer what it was when `identity`
+        /// looked. The lock means nothing to a loader: a writer that opened one map before a
+        /// reload and another after it would commit the ready bit of a new, empty filter.
+        ///
+        /// This catches a replacement between `identity` and this call, which spans the opens.
+        /// It does not catch a loader that had already replaced one pin of the pair before
+        /// `identity` looked and replaces the other later, nor a replacement after this call
+        /// (the write then goes to the old maps). A loader therefore has to replace the whole
+        /// directory, as the stock scripts do, and `veerd` compares the filter with its config
+        /// again on a later tick.
         fn unchanged(&self, seen: &PinIdentity) -> Result<(), String> {
             for (path, id) in &seen.0 {
                 if id.is_none() || path_identity(path) != *id {
@@ -2568,6 +2574,76 @@ mod imp {
             out.push((ep.to_string(), res));
         }
         out
+    }
+
+    #[cfg(test)]
+    mod pin_identity_tests {
+        use super::*;
+
+        /// Ordinary files stand in for the pins: the check only compares device and inode.
+        fn dir_with(names: &[&str]) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "veer-pin-identity-{}-{}",
+                std::process::id(),
+                names.join("-")
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), b"").unwrap();
+            }
+            dir
+        }
+
+        #[test]
+        fn a_pin_or_directory_replaced_after_the_first_look_is_refused() {
+            let dir = dir_with(&["a", "b"]);
+            let path = dir.to_str().unwrap();
+            let lock = lock_config_map(path, Duration::ZERO).unwrap();
+            let seen = lock.identity(path, &["a", "b"]).unwrap();
+            assert!(lock.unchanged(&seen).is_ok());
+
+            // One pin replaced by a new file of the same name. The old one is kept under another
+            // name so that its inode number cannot be handed to the new file.
+            std::fs::rename(dir.join("b"), dir.join("b-old")).unwrap();
+            std::fs::write(dir.join("b"), b"").unwrap();
+            let err = lock.unchanged(&seen).unwrap_err();
+            assert!(err.contains("was replaced"), "{err}");
+            std::fs::remove_file(dir.join("b")).unwrap();
+            std::fs::rename(dir.join("b-old"), dir.join("b")).unwrap();
+            assert!(lock.unchanged(&seen).is_ok());
+
+            // A pin that was missing at the first look is refused even if nothing changes.
+            let partial = lock.identity(path, &["a", "missing"]).unwrap();
+            assert!(lock.unchanged(&partial).is_err());
+
+            // The directory replaced: the lock is on the old one.
+            let moved = dir.with_extension("old");
+            let _ = std::fs::remove_dir_all(&moved);
+            std::fs::rename(&dir, &moved).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("a"), b"").unwrap();
+            std::fs::write(dir.join("b"), b"").unwrap();
+            assert!(lock.unchanged(&seen).is_err());
+            assert!(lock.identity(path, &["a", "b"]).is_err());
+            drop(lock);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&moved);
+        }
+
+        #[test]
+        fn a_second_holder_of_the_directory_lock_is_refused_within_the_wait() {
+            let dir = dir_with(&["lock"]);
+            let path = dir.to_str().unwrap();
+            let held = lock_config_map(path, Duration::ZERO).unwrap();
+            let err = lock_config_map(path, Duration::from_millis(5))
+                .err()
+                .unwrap();
+            assert!(err.contains("locked by another writer"), "{err}");
+            drop(held);
+            assert!(lock_config_map(path, Duration::ZERO).is_ok());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
