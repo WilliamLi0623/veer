@@ -134,6 +134,18 @@ For PSK writes only, `v0.7.0` with any other `nat_role` also writes NAT endpoint
 
 After the downgrade, a restarting `v0.7.0` node withdraws its remote Flex `/48` routes until it has relearned the other nodes' state: a few seconds from `v0.8.0` peers, up to about 31 s from `v0.7.0` peers.
 
+### Changing `probe_interval_ms`
+
+`probe.probe_interval_ms` (default 100, `10..=5000`) is a mesh-wide value: use the same one on every node. A node does not learn a peer's interval. It judges silence by its own: a link is declared down after `max(300 ms, 3.5 x own interval)` without a probe. The node with the shorter interval therefore expects probes sooner than the node with the longer one sends them. `--check-config` and `doctor` see one node's file and cannot detect a difference between nodes.
+
+With 100 ms locally, on an idle link, by the code (modelled, not run): against a peer at 175 to 349 ms, one lost probe declares the link down; from 350 ms it is declared down again and again; from 1.5 s it is declared down and stays down. A `LINK_DOWN` also moves traffic off the link.
+
+The value is read at start only (`SIGHUP` reloads the identity registry, not this), so a change is a rolling restart, and no restart order avoids a mismatch: when the value is raised, nodes not yet changed judge the changed ones; when it is lowered, changed nodes judge the others.
+
+- **`veer/v2`**: change in steps where the longer value is at most 1.5 times the shorter one, and finish each step on all nodes before the next. Within that ratio the mismatch alone declares nothing down, and one lost probe is still tolerated.
+- **`veer/v3`** (adaptive cadence): the same ratio is not enough for a step that crosses 125, 250 or 500 ms (for example 125 to 126, or 250 to 251). While the two values are mixed, one lost probe on a quiet, backed-off link can declare it down. Such a crossing has no safe step.
+- A larger jump, or a crossing on `veer/v3`: expect false link-downs between the two groups from the first restart until the last node runs the new value. Restart all nodes in one maintenance window, as close together as possible.
+
 ## 5.2 Daily Health Audit Procedure
 
 During steady-state operation, avoid restarting `veerd` unnecessarily. Check daily:
@@ -269,10 +281,12 @@ Then confirm the active hops (`GET /v1/paths`), because hysteresis holding a thi
 
 - While a remembered path has its links up and has not recovered, no failover verdict is taken for the traffic path. A second fault on the detour that drops only SRv6 traffic is not acted on.
 - Emergency moves (link down, leaving a dead remembered path) can install a path no probe has seen.
-- The never-armed verdict assumes the peer sends the unmarked replies of both slots over one route. Peer-side ECMP or port-based policy routing breaks that assumption, as does local filtering keyed to exactly the primary probe table's fwmark.
+- The never-armed verdict assumes the peer sends the unmarked replies of both slots over one route. Peer-side ECMP or port-based policy routing breaks that assumption, as does local filtering keyed to exactly the primary probe table's fwmark. If either assumption is broken, a primary that delivers can be declared never armed and be left. On the peer, keep the route back to this node the same for both slots; on this node, do not filter on the probe fwmarks. Check both when `sbfd_never_armed_failover` appears for a path that works.
 - A stopped peer `veerd` makes the neighbor-probe detector treat a direct link to it as down (also in `v0.7.0`). S-BFD itself takes no failover for it.
 - A short silence of both probe slots can still fail over a healthy primary, more rarely than in `v0.7.0`. It happens when no backup probe was sent during the silence: the backup is probed every 5th tick (100 ms at the default timers) until the primary is overdue, so a silence little longer than `fast_probe_timeout_ms` can fall between two backup probes. It can also happen when this node's ingress drops while a reply copy over a much slower marked return path is still on its way. Compared with `v0.8.0` at the default 80 ms, in simulation: a silence of 80 to about 150 ms now fails over in roughly one run in five where `v0.8.0` did not, and a longer one almost never, where `v0.8.0` did in more than one run in ten. At 200 ms it is several times rarer than with `v0.8.0`.
 - Random loss on the backup path can hide a short outage of the primary: if every backup probe sent during the outage was lost, it looks like a silence of both paths and no failover is taken. A primary that stays dead is always left. With `fast_probe_timeout_ms` close to the jitter of the path (30 ms against 25 ms in simulation) some outages of that length are missed too.
 - After a false failover traffic is on a working backup, `te_sbfd_failover_total` counts it, and the primary is remembered as failed until it has answered without a gap for 10 s. Raising `fast_probe_timeout_ms`, to 200 ms or above the silences the underlay produces, makes it rare. It also delays the failover on a real outage, and the backup timeout grows with it (3 times the primary timeout once that exceeds the 300 ms default).
+- `fast_probe_timeout_ms` defaults to 80 ms. The price of that default is that a short silence of both slots can fail over a healthy primary; at 200 ms that is rare, but a real outage is detected 120 ms later. On an underlay with silences of this length, set 200 on the headend that fails over falsely and restart its `veerd`.
+- A probe slot can move before the route does. On a first install, when the committed path is gone, and on a forced departure from a failed path, slots take the new candidate path before the route is installed and verified. If the install keeps failing, a slot watches a path that carries no traffic, so do not read its `te_sbfd_*` values as the state of the installed route. Check `te_policy_dataplane_in_sync` and `te_dataplane_apply_errors_total`, and fix the netlink error.
 - A pause of about 1 s that holds S-BFD packets without dropping them (a paused VM, a stalled queue) can fail over a healthy primary; `v0.8.0` does not. Traffic moves to a working backup.
 - S-BFD probes are small: a fault that drops only large packets is not seen.

@@ -30,6 +30,7 @@ Changes on `main` that are not in `v0.8.1`. Where an entry builds on something `
 - **The TC classifier reads the ports of IPv4 first fragments**: `v0.8.1` skips port parsing for every fragment. A first fragment is now matched by flow rules, and a UDP first fragment to the probe or S-BFD port is dropped like an unfragmented packet. Later fragments carry no ports and are unchanged. This needs the new classifier object.
 - **The event reason `transport_degraded_optimize` is used only for a switch to the loss target**: `v0.8.1` uses it for any optimization switch made while a transport with much lower loss than the active one exists, also when the switch goes to another transport. Only the event reason changes.
 - **The S-BFD simulator pins detection latency and false-verdict counts**: the median and worst time to a verdict at the default and lab timers, and the number of verdicts for faults the primary recovers from and for silences of both paths, are now bounded. Test-only; the failover rule is unchanged.
+- **Known, not changed**: `probe_interval_ms` has to be the same on all nodes of a mesh. A node judges a peer's silence by its own interval and is not told the peer's, so the node with the shorter value can declare a healthy link down (also in `v0.8.1`). The runbook describes how to change the value. `SECURITY.md` now states how S-BFD frames are authenticated (one key per cluster, no `boot_epoch`); it said per-node keys before.
 
 ### Public Crate API Changes
 
