@@ -102,8 +102,8 @@ mod linux {
     use std::sync::mpsc;
     use std::time::Duration;
     use veer_ebpf::{
-        read_color_stats, run_skb_test_run, set_config_u32, sync_feature_flags, sync_sid_prefixes,
-        SID_PREFIXES_READY_BIT,
+        get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, sync_feature_flags,
+        sync_sid_prefixes, SID_PREFIXES_READY_BIT,
     };
 
     const OK: u32 = 0;
@@ -140,6 +140,31 @@ mod linux {
         p.to_str().expect("utf-8 path")
     }
 
+    fn bpftool(args: &[&str]) -> String {
+        let bin = std::env::var("BPFTOOL").unwrap_or_else(|_| "bpftool".to_string());
+        let out = Command::new(&bin)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run {bin}: {e}"));
+        assert!(
+            out.status.success(),
+            "{bin} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `bpftool` key bytes of a `/32` in `blocked_sid_prefixes`: the first two hextets, then
+    /// `tail` as the last address byte, which a masked key has as zero.
+    fn key32(a: u16, b: u16, tail: u8) -> Vec<String> {
+        let mut bytes = vec![32u8, 0, 0, 0];
+        bytes.extend_from_slice(&a.to_be_bytes());
+        bytes.extend_from_slice(&b.to_be_bytes());
+        bytes.extend_from_slice(&[0; 11]);
+        bytes.push(tail);
+        bytes.iter().map(|x| x.to_string()).collect()
+    }
+
     impl Fixture {
         fn new(case: &str) -> Self {
             let objs = PathBuf::from(
@@ -152,25 +177,21 @@ mod linux {
                 std::process::id()
             ));
             std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir {}: {e}", dir.display()));
-            let bin = std::env::var("BPFTOOL").unwrap_or_else(|_| "bpftool".to_string());
-            let out = Command::new(&bin)
-                .args([
-                    "prog",
-                    "loadall",
-                    path(&objs.join("te_tc_classifier.bpf.o")),
-                    path(&dir.join("prog")),
-                    "pinmaps",
-                    path(&dir.join("maps")),
-                ])
-                .output()
-                .unwrap_or_else(|e| panic!("cannot run {bin}: {e}"));
-            assert!(
-                out.status.success(),
-                "{bin} prog loadall: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            // The guard exists before anything can fail, so a failed load leaves no directory.
+            let mut fx = Self {
+                prog: PathBuf::new(),
+                dir,
+            };
+            bpftool(&[
+                "prog",
+                "loadall",
+                path(&objs.join("te_tc_classifier.bpf.o")),
+                path(&fx.dir.join("prog")),
+                "pinmaps",
+                path(&fx.dir.join("maps")),
+            ]);
             // The pin is named after the function; older libbpf cut it to the 15-byte kernel name.
-            let prog = std::fs::read_dir(dir.join("prog"))
+            fx.prog = std::fs::read_dir(fx.dir.join("prog"))
                 .unwrap()
                 .map(|e| e.unwrap().path())
                 .find(|p| {
@@ -178,7 +199,33 @@ mod linux {
                         .is_some_and(|n| n.to_string_lossy().starts_with("te_tc_classify"))
                 })
                 .expect("the classifier program is pinned");
-            Self { dir, prog }
+            fx
+        }
+
+        /// Writes an entry of the prefix map the way an operator would with `bpftool`.
+        fn put(&self, key: &[String], value: u8) {
+            let map = format!("{}/blocked_sid_prefixes", self.maps());
+            let value = value.to_string();
+            let mut args = vec!["map", "update", "pinned", &map, "key"];
+            args.extend(key.iter().map(String::as_str));
+            args.extend(["value", &value, "0", "0", "0"]);
+            bpftool(&args);
+        }
+
+        /// The first value byte of an entry, or `None` if this exact key is not in the map.
+        fn value(&self, key: &[String]) -> Option<u8> {
+            let map = format!("{}/blocked_sid_prefixes", self.maps());
+            let dump: String = bpftool(&["-j", "map", "dump", "pinned", &map])
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let bytes: Vec<String> = key
+                .iter()
+                .map(|x| format!("\"0x{:02x}\"", x.parse::<u8>().unwrap()))
+                .collect();
+            let needle = format!("\"key\":[{}],\"value\":[\"0x", bytes.join(","));
+            let at = dump.find(&needle)? + needle.len();
+            u8::from_str_radix(&dump[at..at + 2], 16).ok()
         }
 
         fn maps(&self) -> String {
@@ -233,13 +280,11 @@ mod linux {
         );
         assert_eq!(fx.verdict(&neighbor_solicitation()), OK);
         assert_eq!(fx.security_drops(), 3);
-        // bpffs holds pins only: the sync left nothing else behind.
-        let mut names: Vec<String> = std::fs::read_dir(fx.maps())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.retain(|n| n.ends_with("lock"));
-        assert!(names.is_empty(), "{names:?}");
+        // The rule bits of a fresh map are zero, and the prefix sync does not touch them.
+        assert_eq!(
+            get_config_u32(&fx.maps(), 3).unwrap(),
+            SID_PREFIXES_READY_BIT
+        );
     }
 
     /// A sync of the set the map already holds is what every `veerd` start does.
@@ -248,6 +293,11 @@ mod linux {
     fn sync_of_an_unchanged_set_keeps_the_filter_and_repairs_a_missing_ready_bit() {
         let fx = Fixture::new("same");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        // Mark the entries: a rewrite would put the value back to 1.
+        let (usid, full) = (key32(0xfd7e, 0x7e00, 0), key32(0xfd7e, 0x7e0f, 0));
+        assert_eq!((fx.value(&usid), fx.value(&full)), (Some(1), Some(1)));
+        fx.put(&usid, 7);
+        fx.put(&full, 7);
         // Same set, other order and a duplicate.
         let again = vec![
             prefix("fd7e:7e0f::"),
@@ -255,20 +305,48 @@ mod linux {
             prefix("fd7e:7e0f::"),
         ];
         assert_eq!(sync_sid_prefixes(&fx.maps(), &again).unwrap(), 2);
+        assert_eq!((fx.value(&usid), fx.value(&full)), (Some(7), Some(7)));
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
 
-        // A sync that died before its last step: entries complete, ready bit clear.
-        set_config_u32(&fx.maps(), 3, 0x7).unwrap();
+        // A sync that died before its last step: entries complete, ready bit clear. The rule
+        // bits are not this function's to change.
+        set_config_u32(&fx.maps(), 3, 0x5).unwrap();
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), SHOT);
         assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
+        assert_eq!(
+            get_config_u32(&fx.maps(), 3).unwrap(),
+            0x5 | SID_PREFIXES_READY_BIT
+        );
+        assert_eq!((fx.value(&usid), fx.value(&full)), (Some(7), Some(7)));
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
-        // The repair kept the rule bits it found.
+    }
+
+    /// A key written with `bpftool` keeps its host bits. It is the configured prefix under another
+    /// spelling: the sync must not add the masked key and then delete the entry through the old one.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_hand_written_key_with_host_bits_is_the_prefix_it_spells() {
+        let fx = Fixture::new("alias");
+        fx.put(&key32(0xfd7e, 0x7e00, 9), 7);
+        fx.put(&key32(0xfd7e, 0x7e0f, 0), 7);
+        set_config_u32(&fx.maps(), 3, 0x7 | SID_PREFIXES_READY_BIT).unwrap();
+        assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
+        assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
         assert_eq!(
-            sync_feature_flags(&fx.maps()).unwrap(),
-            0x7 | SID_PREFIXES_READY_BIT
+            fx.verdict(&tenant6(IN_USID)),
+            SHOT,
+            "the entry is still there"
         );
+        assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
+        assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
+        // And it goes when the prefix is no longer configured.
+        let next = vec![prefix("fd7e:7e0f::"), prefix("fd00:aaaa::")];
+        assert_eq!(sync_sid_prefixes(&fx.maps(), &next).unwrap(), 2);
+        assert_eq!(fx.verdict(&tenant6(IN_USID)), OK);
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), SHOT);
+        assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
     }
 
     #[test]
@@ -276,16 +354,21 @@ mod linux {
     fn sync_of_a_changed_set_adds_and_removes_prefixes() {
         let fx = Fixture::new("change");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        let usid = key32(0xfd7e, 0x7e00, 0);
+        fx.put(&usid, 7);
         let next = vec![prefix("fd7e:7e00::"), prefix("fd00:aaaa::")];
         assert_eq!(sync_sid_prefixes(&fx.maps(), &next).unwrap(), 2);
+        assert_eq!(fx.value(&usid), Some(7), "a kept prefix is not rewritten");
+        assert_eq!(fx.value(&key32(0xfd7e, 0x7e0f, 0)), None);
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT, "kept");
         assert_eq!(fx.verdict(&tenant6(IN_FLEX)), SHOT, "added");
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), OK, "removed");
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
 
-        // From a map that was never committed: stale entries go, the bit comes last.
+        // From a map that was never committed: everything is replaced, the bit comes last.
         set_config_u32(&fx.maps(), 3, 0).unwrap();
         assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
+        assert_eq!(fx.value(&usid), Some(1), "replaced");
         assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
@@ -323,13 +406,16 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
     }
 
-    /// Writers in different processes exclude each other through the pin directory.
+    /// Writers exclude each other through the pin directory, and a writer that cannot get the
+    /// lock gives up with an error instead of hanging its caller.
     #[test]
     #[ignore = "needs root, bpffs, bpftool, built .o"]
-    fn a_sync_waits_for_the_lock_on_the_pin_directory() {
+    fn a_sync_waits_for_the_lock_on_the_pin_directory_and_then_gives_up() {
         let fx = Fixture::new("lock");
         let dir = std::fs::File::open(fx.maps()).unwrap();
         assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        // Held for 300 ms: the sync waits and then runs.
         let (tx, rx) = mpsc::channel();
         let maps = fx.maps();
         let worker = std::thread::spawn(move || {
@@ -351,5 +437,15 @@ mod linux {
             .expect("the sync ends once the lock is free");
         assert_eq!(worker.join().unwrap().unwrap(), 2);
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
+
+        // Held for good: both syncs return an error and change nothing.
+        assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let started = std::time::Instant::now();
+        let err = sync_sid_prefixes(&fx.maps(), &[prefix("fd00:aaaa::")]).unwrap_err();
+        assert!(err.contains("locked by another writer"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(sync_feature_flags(&fx.maps()).is_err());
+        assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);
     }
 }

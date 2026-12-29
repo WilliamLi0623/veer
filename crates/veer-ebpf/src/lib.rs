@@ -274,10 +274,30 @@ impl LpmV6Key {
 
 pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
 
-/// What a prefix sync has to add to and remove from the map: `(missing, stale)`.
+impl LpmV6Key {
+    /// The key with the bits past the prefix length cleared. The trie matches on the prefix bits
+    /// only, so a key written by hand with host bits set is the same entry as its masked form.
+    fn masked(&self) -> Self {
+        let len = self.prefixlen.min(128) as u8;
+        Self::new(Ipv6Addr::from(self.addr), len).unwrap_or(*self)
+    }
+}
+
+/// What a prefix sync has to add to and remove from the map: `(missing, stale)`. `old` is what
+/// the map returned, `new` holds masked keys. An old key that is another spelling of a wanted
+/// prefix is neither: adding the masked form and then deleting the old spelling would remove the
+/// entry.
 pub fn sid_prefix_delta(old: &[LpmV6Key], new: &[LpmV6Key]) -> (Vec<LpmV6Key>, Vec<LpmV6Key>) {
-    let missing = new.iter().filter(|k| !old.contains(k)).copied().collect();
-    let stale = old.iter().filter(|k| !new.contains(k)).copied().collect();
+    let missing = new
+        .iter()
+        .filter(|k| !old.iter().any(|o| o.masked() == **k))
+        .copied()
+        .collect();
+    let stale = old
+        .iter()
+        .filter(|o| !new.contains(&o.masked()))
+        .copied()
+        .collect();
     (missing, stale)
 }
 
@@ -1013,6 +1033,10 @@ mod imp {
         }
     }
 
+    /// How long a writer waits for the lock before it gives up. A holder needs milliseconds; a
+    /// stopped one must not hang `veerd`, which syncs on its only runtime thread.
+    const CONFIG_MAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
     /// Serializes writers of `config_map[3]` and of the SID prefix map across processes (`veerd`,
     /// `veerctl ebpf`, the attach script) with `flock` on the pin directory itself. bpffs has no
     /// regular files (creating one fails with `EPERM`), and a directory descriptor can be locked
@@ -1026,15 +1050,38 @@ mod imp {
             .map_err(|e| {
                 format!("open pin directory {pin_dir} for the config map lock failed: {e}")
             })?;
+        let deadline = std::time::Instant::now() + CONFIG_MAP_LOCK_WAIT;
         loop {
-            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(ConfigMapLock(dir));
             }
             let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("lock pin directory {pin_dir} failed: {err}"));
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                std::io::ErrorKind::WouldBlock => {
+                    return Err(format!(
+                        "pin directory {pin_dir} is locked by another writer of the config map \
+                         (waited {} s)",
+                        CONFIG_MAP_LOCK_WAIT.as_secs()
+                    ));
+                }
+                _ => return Err(format!("lock pin directory {pin_dir} failed: {err}")),
             }
         }
+    }
+
+    pub fn get_config_u32(pin_dir: &str, idx: u32) -> Result<u32, String> {
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            true,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        Ok(map_lookup::<u32, u32>(fd.0, &idx)?.unwrap_or(0))
     }
 
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
@@ -1095,17 +1142,22 @@ mod imp {
     }
 
     /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
-    /// `config_map[3]`, without admitting a packet that the new set drops.
+    /// `config_map[3]`.
     ///
     /// - The map already holds the set: nothing is rewritten; the ready bit is set if a sync that
     ///   was interrupted before its last step left it clear. A restart therefore does not reopen
     ///   the window in which all tenant IPv6 except NDP is dropped.
-    /// - The map is committed and differs: missing prefixes are added before stale ones are
-    ///   removed, with the ready bit left set. In between the filter drops the union of both sets.
-    /// - Otherwise (never committed, or the union does not fit the map): the ready bit is cleared,
-    ///   the entries are replaced, and the bit is set after the last one.
+    /// - The map is committed and differs, and both sets fit the map together: missing prefixes
+    ///   are added, then stale ones are removed, with the ready bit left set. The set the map was
+    ///   committed with stays in force throughout; a new prefix is dropped from the moment it is
+    ///   added. A process killed in between leaves the old set plus part of the new one committed,
+    ///   which the next sync completes.
+    /// - Otherwise (never committed, or the two sets do not fit together): the ready bit is
+    ///   cleared, the entries are replaced, and the bit is set after the last one.
     ///
-    /// A failure leaves the ready bit clear, so a partial set stays fail-closed.
+    /// An error that this function returns after it has read the map state leaves the ready bit
+    /// clear, so a partial set stays fail-closed. An error before that (the lock, a missing pin, a
+    /// set larger than the map) changes nothing: what was committed stays in force.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
@@ -1145,10 +1197,21 @@ mod imp {
         let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
         let not_ready = old_state & !SID_PREFIXES_READY_BIT;
 
+        // From here on an error closes the filter: the map may hold neither set.
+        let close = |e: String| -> String {
+            if !was_ready {
+                return e;
+            }
+            match map_update(config_fd.0, &config_idx, &not_ready) {
+                Ok(()) => e,
+                Err(clear) => format!("{e}; clearing the ready bit also failed: {clear}"),
+            }
+        };
         let mut old_key = None;
         let mut old_keys = Vec::new();
         for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref()).map_err(&close)?
+            else {
                 break;
             };
             old_keys.push(key);
@@ -1173,14 +1236,7 @@ mod imp {
                 .iter()
                 .try_for_each(|key| map_update(fd.0, key, &value))
                 .and_then(|()| stale.iter().try_for_each(|key| map_delete(fd.0, key)));
-            if let Err(e) = grown {
-                // Neither set is in the map now: close the filter rather than admit packets
-                // through a prefix that was not added.
-                return match map_update(config_fd.0, &config_idx, &not_ready) {
-                    Ok(()) => Err(e),
-                    Err(clear) => Err(format!("{e}; clearing the ready bit also failed: {clear}")),
-                };
-            }
+            grown.map_err(&close)?;
             return Ok(new_keys.len());
         }
 
@@ -2452,6 +2508,9 @@ mod imp {
     pub fn set_config_u32(_pin_dir: &str, _idx: u32, _val: u32) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
+    pub fn get_config_u32(_pin_dir: &str, _idx: u32) -> Result<u32, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
     pub fn set_dscp_color(_pin_dir: &str, _dscp: u8, _color: u32) -> Result<(), String> {
         Err("BPF syscall requires Linux".to_string())
     }
@@ -2642,6 +2701,14 @@ mod tests {
         // Host bits are cleared by the key, so two spellings of one prefix are one entry.
         let spelled = LpmV6Key::new("fd00:1:ffff::1".parse().unwrap(), 32).unwrap();
         assert_eq!(sid_prefix_delta(&[a], &[spelled]), (vec![], vec![]));
+        // A key written by hand keeps its host bits in the map. It is the wanted entry, not a
+        // stale one beside a missing one: deleting it would delete the entry just added.
+        let by_hand = LpmV6Key {
+            prefixlen: 32,
+            addr: "fd00:1:ffff::1".parse::<Ipv6Addr>().unwrap().octets(),
+        };
+        assert_eq!(sid_prefix_delta(&[by_hand], &[a]), (vec![], vec![]));
+        assert_eq!(sid_prefix_delta(&[by_hand], &[b]), (vec![b], vec![by_hand]));
     }
 
     #[test]
