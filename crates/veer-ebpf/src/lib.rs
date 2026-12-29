@@ -288,15 +288,17 @@ impl LpmV6Key {
 /// prefix is neither: adding the masked form and then deleting the old spelling would remove the
 /// entry.
 pub fn sid_prefix_delta(old: &[LpmV6Key], new: &[LpmV6Key]) -> (Vec<LpmV6Key>, Vec<LpmV6Key>) {
+    let old_masked: Vec<LpmV6Key> = old.iter().map(LpmV6Key::masked).collect();
     let missing = new
         .iter()
-        .filter(|k| !old.iter().any(|o| o.masked() == **k))
+        .filter(|k| !old_masked.contains(k))
         .copied()
         .collect();
     let stale = old
         .iter()
-        .filter(|o| !new.contains(&o.masked()))
-        .copied()
+        .zip(&old_masked)
+        .filter(|(_, masked)| !new.contains(masked))
+        .map(|(o, _)| *o)
         .collect();
     (missing, stale)
 }
@@ -1026,20 +1028,49 @@ mod imp {
 
     struct ConfigMapLock(File);
 
+    /// `(device, inode)` of the locked pin directory and of the pins a writer goes on to open.
+    struct PinIdentity(Vec<(String, Option<(u64, u64)>)>);
+
+    fn path_identity(path: &str) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+
     impl ConfigMapLock {
-        /// Fails if `pin_dir` no longer names the locked directory. A reload removes the pin
-        /// directory and makes a new one, on which this lock means nothing: a writer that opened
-        /// one map before the swap and another after it would commit the wrong pair.
-        fn still_names(&self, pin_dir: &str) -> Result<(), String> {
+        /// Records what `pin_dir` and the pins `names` in it are, before any of them is opened.
+        fn identity(&self, pin_dir: &str, names: &[&str]) -> Result<PinIdentity, String> {
             use std::os::unix::fs::MetadataExt;
-            let held = self.0.metadata();
-            let named = std::fs::metadata(pin_dir);
-            match (held, named) {
-                (Ok(h), Ok(n)) if h.dev() == n.dev() && h.ino() == n.ino() => Ok(()),
-                _ => Err(format!(
-                    "pin directory {pin_dir} was replaced while its maps were being opened"
-                )),
+            let held =
+                self.0.metadata().map(|m| (m.dev(), m.ino())).map_err(|e| {
+                    format!("stat of the locked pin directory {pin_dir} failed: {e}")
+                })?;
+            if path_identity(pin_dir) != Some(held) {
+                return Err(format!(
+                    "pin directory {pin_dir} was replaced before it was locked"
+                ));
             }
+            let mut seen = vec![(pin_dir.to_string(), Some(held))];
+            for name in names {
+                let path = map_path(pin_dir, name);
+                let id = path_identity(&path);
+                seen.push((path, id));
+            }
+            Ok(PinIdentity(seen))
+        }
+
+        /// Fails if the directory or one of the pins is no longer what it was. A reload replaces
+        /// them (the stock scripts remove the directory, a loader may re-pin inside it), and the
+        /// lock means nothing to a loader: a writer that opened one map before the swap and
+        /// another after it would commit the ready bit of a new, empty filter.
+        fn unchanged(&self, seen: &PinIdentity) -> Result<(), String> {
+            for (path, id) in &seen.0 {
+                if id.is_none() || path_identity(path) != *id {
+                    return Err(format!(
+                        "{path} was replaced while the maps were being opened (a reload?)"
+                    ));
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1068,7 +1099,8 @@ mod imp {
             .map_err(|e| {
                 format!("open pin directory {pin_dir} for the config map lock failed: {e}")
             })?;
-        let deadline = std::time::Instant::now() + wait;
+        // A wait too long to add to the clock has no deadline.
+        let deadline = std::time::Instant::now().checked_add(wait);
         let mut pause = Duration::from_millis(1);
         loop {
             if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -1078,7 +1110,9 @@ mod imp {
             match err.kind() {
                 std::io::ErrorKind::Interrupted => {}
                 std::io::ErrorKind::WouldBlock => {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let left = deadline.map_or(Duration::MAX, |d| {
+                        d.saturating_duration_since(std::time::Instant::now())
+                    });
                     if left.is_zero() {
                         return Err(format!(
                             "pin directory {pin_dir} is locked by another writer of the config \
@@ -1170,9 +1204,10 @@ mod imp {
     ///   the window in which all tenant IPv6 except NDP is dropped.
     /// - The map is committed and differs, and both sets fit the map together: missing prefixes
     ///   are added, then stale ones are removed, with the ready bit left set. The set the map was
-    ///   committed with stays in force throughout; a new prefix is dropped from the moment it is
-    ///   added. A process killed in between leaves the old set plus part of the new one committed,
-    ///   which the next sync completes.
+    ///   committed with stays in force until the additions are done; a new prefix is dropped from
+    ///   the moment it is added. A process killed in between leaves a committed map that the next
+    ///   sync completes: the old set plus part of the new one if it died while adding, the new set
+    ///   plus part of the old one if it died while removing.
     /// - Otherwise (never committed, or the two sets do not fit together): the ready bit is
     ///   cleared, stale prefixes are removed, missing ones are added, and the bit is set after
     ///   the last one.
@@ -1196,6 +1231,7 @@ mod imp {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
         let config_lock = lock_config_map(pin_dir, lock_wait)?;
+        let pins = config_lock.identity(pin_dir, &["blocked_sid_prefixes", "config_map"])?;
         let (fd, map_info) = open_pinned_map_info(
             &map_path(pin_dir, "blocked_sid_prefixes"),
             false,
@@ -1225,9 +1261,10 @@ mod imp {
             4,
             4,
         )?;
-        config_lock.still_names(pin_dir)?;
+        config_lock.unchanged(&pins)?;
         let config_idx = 3u32;
-        let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
+        let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
+            .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
         let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
         let not_ready = old_state & !SID_PREFIXES_READY_BIT;
 
@@ -1362,6 +1399,7 @@ mod imp {
     /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
         let config_lock = lock_config_map(pin_dir, CONFIG_MAP_LOCK_WAIT)?;
+        let pins = config_lock.identity(pin_dir, &["flow_rules", "lpm_rules_v4", "config_map"])?;
         let mut has_exact = false;
         let mut has_wild = false;
         let mut has_lpm = false;
@@ -1415,7 +1453,8 @@ mod imp {
             4,
         )?;
         let config_idx = 3u32;
-        let existing_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(0);
+        let existing_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
+            .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
 
         let mut known_empty_mask = 0u32;
         if !has_exact {
@@ -1430,7 +1469,7 @@ mod imp {
         // Only sync_sid_prefixes may set or clear the ready bit. A rule-only update must not
         // convert a partially populated SID map into a ready filter.
         let committed_state = known_empty_mask | (existing_state & SID_PREFIXES_READY_BIT);
-        config_lock.still_names(pin_dir)?;
+        config_lock.unchanged(&pins)?;
         map_update(config_fd.0, &config_idx, &committed_state)?;
         Ok(committed_state)
     }

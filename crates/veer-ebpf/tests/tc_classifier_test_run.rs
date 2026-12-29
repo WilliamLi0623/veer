@@ -410,6 +410,27 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
     }
 
+    /// A reload swaps the pins under a writer; the lock does not stop a loader. A sync that has
+    /// taken the lock on a directory that is then replaced must not write, and one that finds a
+    /// pin missing must fail before it touches the other map.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_sync_refuses_pins_that_are_not_all_there() {
+        let fx = Fixture::new("pins");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        let cfg = format!("{}/config_map", fx.maps());
+        let aside = format!("{}/config_map_aside", fx.maps());
+        std::fs::rename(&cfg, &aside).unwrap();
+        let next = [prefix("fd00:aaaa::")];
+        assert!(sync_sid_prefixes(&fx.maps(), &next).is_err());
+        assert!(sync_feature_flags(&fx.maps()).is_err());
+        std::fs::rename(&aside, &cfg).unwrap();
+        // Nothing was written to the prefix map meanwhile.
+        assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);
+        assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
+    }
+
     /// Writers exclude each other through the pin directory, and a writer that cannot get the
     /// lock gives up with an error instead of hanging its caller.
     #[test]
@@ -451,9 +472,16 @@ mod linux {
         assert!(started.elapsed() < Duration::from_secs(5));
         // The daemon's bound: it gives up within its own, much shorter, wait.
         let started = std::time::Instant::now();
-        let wait = Duration::from_millis(20);
+        let wait = Duration::from_millis(2);
         assert!(sync_sid_prefixes_within(&fx.maps(), &defaults(), wait).is_err());
         assert!(started.elapsed() < Duration::from_millis(500));
+        // A wait too long for the clock is no deadline, not a panic.
+        assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_UN) }, 0);
+        assert_eq!(
+            sync_sid_prefixes_within(&fx.maps(), &defaults(), Duration::MAX).unwrap(),
+            2
+        );
+        assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) }, 0);
         assert!(get_config_u32(&fx.maps(), 4).is_err(), "no such index");
         assert!(sync_feature_flags(&fx.maps()).is_err());
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
