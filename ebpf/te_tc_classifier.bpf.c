@@ -272,8 +272,13 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
 
     __u32 ip_hdr_len = (__u32)ip->ihl * 4;
     __u32 l4_off = l3_off + ip_hdr_len;
+    /* A TCP segment larger than 64 KiB (BIG TCP) has a total length of 0 in its header; the kernel
+     * takes its length from the buffer then, and so does this. */
+    __u32 tot_len = bpf_ntohs(ip->tot_len);
+    if (tot_len == 0 && ip->protocol == IPPROTO_TCP && skb->gso_size != 0)
+        tot_len = skb->len - l3_off;
     /* The options belong to the header: a frame or a total length that ends inside them is cut. */
-    if (skb->len < l4_off || bpf_ntohs(ip->tot_len) < ip_hdr_len)
+    if (skb->len < l4_off || tot_len < ip_hdr_len)
         return TE_SHOT;
     __be32 dst_ip = ip->daddr;
     __u8 proto = ip->protocol;
@@ -301,7 +306,7 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
             /* A UDP header that the IPv4 total length or the frame does not hold cannot be
              * checked against the control ports, so it is not let through. The length check
              * also keeps Ethernet padding from being read as a port. */
-            if (bpf_ntohs(ip->tot_len) < ip_hdr_len + sizeof(struct udphdr) ||
+            if (tot_len < ip_hdr_len + sizeof(struct udphdr) ||
                 skb->len < l4_off + sizeof(struct udphdr))
                 return TE_SHOT;
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct udphdr)) <= data_end) {

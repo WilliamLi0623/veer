@@ -46,6 +46,8 @@ WORK_DIR="$(mktemp -d /tmp/veer-t2-tf.XXXXXX)"
 CTL=("$VEERCTL_BIN" ebpf --pin-dir "${PIN}/maps")
 OWN_PIN=0
 OWN_BPFFS=0
+OWN_RT=0
+OWN_CLI=0
 BG_PIDS=()
 # A frame longer than one page is what makes the packet socket put the payload in page fragments.
 PAGE_SIZE="$(getconf PAGESIZE)"
@@ -69,10 +71,10 @@ cleanup() {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
-  ip netns del "$RT" 2>/dev/null || true
-  ip netns del "$CLI" 2>/dev/null || true
-  [[ "$OWN_PIN" == 1 ]] && rm -rf "$PIN"
-  [[ "$OWN_BPFFS" == 1 ]] && umount /sys/fs/bpf 2>/dev/null
+  if [[ "$OWN_RT" == 1 ]]; then ip netns del "$RT" 2>/dev/null || true; fi
+  if [[ "$OWN_CLI" == 1 ]]; then ip netns del "$CLI" 2>/dev/null || true; fi
+  if [[ "$OWN_PIN" == 1 ]]; then rm -rf "$PIN"; fi
+  if [[ "$OWN_BPFFS" == 1 ]]; then umount /sys/fs/bpf 2>/dev/null || true; fi
   rm -rf "$WORK_DIR"
   return 0
 }
@@ -90,7 +92,9 @@ if ! mountpoint -q /sys/fs/bpf; then
 fi
 
 ip netns add "$RT"
+OWN_RT=1
 ip netns add "$CLI"
+OWN_CLI=1
 ip -n "$CLI" link add veth-cli mtu "$MTU" type veth peer name veth-te mtu "$MTU" netns "$RT"
 ip -n "$CLI" link set veth-cli address 02:00:00:00:00:0a up
 ip -n "$RT" link set veth-te address 02:00:00:00:00:0b up
@@ -254,7 +258,8 @@ c.sendall(b"v" * total)
 c.close()
 PY
 tcp_n=0
-for dst in "$V6" 198.51.100.1; do
+tcp_transfer() { # tcp_transfer <destination> <label>
+  local dst="$1" label="$2" ready d0
   tcp_n=$(( tcp_n + 1 ))
   ready="${WORK_DIR}/tcp.ready.${tcp_n}"
   d0="$(sec_drops)"
@@ -262,12 +267,23 @@ for dst in "$V6" 198.51.100.1; do
   TCP_PID=$!
   BG_PIDS+=("$TCP_PID")
   for _ in $(seq 50); do grep -q ready "$ready" 2>/dev/null && break; sleep 0.1; done
-  grep -q ready "$ready" 2>/dev/null || fail "TCP receiver for ${dst} did not start"
-  ip netns exec "$CLI" python3 "${WORK_DIR}/tcp.py" send "$dst" || fail "TCP transfer to ${dst} failed"
-  wait "$TCP_PID" || fail "TCP transfer to ${dst}: the receiver did not get every byte"
-  [[ "$(sec_drops)" == "$d0" ]] || fail "TCP transfer to ${dst}: the classifier dropped segments"
-  echo "  8 MiB over TCP to ${dst}: complete, nothing dropped by the classifier"
+  grep -q ready "$ready" 2>/dev/null || fail "${label}: the receiver did not start"
+  ip netns exec "$CLI" python3 "${WORK_DIR}/tcp.py" send "$dst" || fail "${label}: the transfer failed"
+  wait "$TCP_PID" || fail "${label}: the receiver did not get every byte"
+  [[ "$(sec_drops)" == "$d0" ]] || fail "${label}: the classifier dropped segments"
+  echo "  ${label}: complete, nothing dropped by the classifier"
+}
+tcp_transfer "$V6" "8 MiB over TCP, IPv6"
+tcp_transfer 198.51.100.1 "8 MiB over TCP, IPv4"
+# BIG TCP: segments above 64 KiB carry a total length of 0 in the IPv4 header.
+for dev_ns in "veth-cli $CLI" "veth-te $RT"; do
+  read -r dev ns <<< "$dev_ns"
+  ip -n "$ns" link set "$dev" gso_max_size 190000 gso_ipv4_max_size 190000 \
+    gro_max_size 190000 gro_ipv4_max_size 190000 \
+    || fail "cannot raise the GSO limits of ${dev} for the BIG TCP case"
 done
+tcp_transfer 198.51.100.1 "8 MiB over TCP, IPv4 with segments above 64 KiB"
+tcp_transfer "$V6" "8 MiB over TCP, IPv6 with segments above 64 KiB"
 
 echo "--- 3) One VLAN tag is taken off before the hook ---"
 expect "priority-tagged to an ordinary destination" "$ECHO" 5 0 echo6 "$V6" tags=8100:0
@@ -301,7 +317,9 @@ expect "first fragment to the S-BFD port" "$UDP" 0 5 udp4 198.51.100.1 dport=520
 
 echo "--- 8) Root netns unchanged ---"
 ip netns del "$RT"
+OWN_RT=0
 ip netns del "$CLI"
+OWN_CLI=0
 rm -rf "$PIN"
 OWN_PIN=0
 if [[ "$OWN_BPFFS" == 1 ]]; then
