@@ -448,9 +448,8 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
     }
 
-    /// A reload swaps the pins under a writer; the lock does not stop a loader. A sync that has
-    /// taken the lock on a directory that is then replaced must not write, and one that finds a
-    /// pin missing must fail before it touches the other map.
+    /// A sync that finds a pin missing fails before it touches the other map. (The check for a
+    /// pin replaced while a sync runs is unit-tested in the library, on ordinary files.)
     #[test]
     #[ignore = "needs root, bpffs, bpftool, built .o"]
     fn a_sync_refuses_pins_that_are_not_all_there() {
