@@ -6799,7 +6799,7 @@ pub(crate) fn run_agent(
                                             Err(e) => {
                                                 sid_filter_sync_degraded = true;
                                                 eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                    "ERROR eBPF SRv6 tenant filter sync failed (a new map stays closed, a committed one keeps the prefixes it had): {e}"
                                                 )
                                             }
                                         }
@@ -6870,7 +6870,7 @@ pub(crate) fn run_agent(
                                             Err(e) => {
                                                 sid_filter_sync_degraded = true;
                                                 eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                    "ERROR eBPF SRv6 tenant filter sync failed (a new map stays closed, a committed one keeps the prefixes it had): {e}"
                                                 );
                                             }
                                         }

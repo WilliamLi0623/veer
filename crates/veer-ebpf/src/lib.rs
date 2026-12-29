@@ -1056,8 +1056,9 @@ mod imp {
 
     /// Serializes writers of `config_map[3]` and of the SID prefix map across processes (`veerd`,
     /// `veerctl ebpf`, the attach script) with `flock` on the pin directory itself. bpffs has no
-    /// regular files (creating one fails with `EPERM`), and a directory descriptor can be locked
-    /// on a read-only mount too, so no writable path beside the pins is needed.
+    /// regular files (creating one fails: `EPERM` for a name with a dot, `EACCES` otherwise,
+    /// `EROFS` on a read-only mount), and a directory descriptor can be locked on a read-only
+    /// mount too, so no writable path beside the pins is needed.
     fn lock_config_map(pin_dir: &str, wait: Duration) -> Result<ConfigMapLock, String> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = OpenOptions::new()
@@ -1177,7 +1178,7 @@ mod imp {
     ///   the last one.
     ///
     /// An error that this function returns after it has read the map state leaves the ready bit
-    /// clear, so a partial set stays fail-closed. An error before that (the lock, a missing pin, a
+    /// clear, so a partial set stays fail-closed (if clearing the bit fails too, the error says so). An error before that (the lock, a missing pin, a
     /// set larger than the map) changes nothing: what was committed stays in force.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
