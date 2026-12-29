@@ -103,7 +103,7 @@ mod linux {
     use std::time::Duration;
     use veer_ebpf::{
         get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, sync_feature_flags,
-        sync_sid_prefixes, SID_PREFIXES_READY_BIT,
+        sync_sid_prefixes, sync_sid_prefixes_within, SID_PREFIXES_READY_BIT,
     };
 
     const OK: u32 = 0;
@@ -447,7 +447,14 @@ mod linux {
         let started = std::time::Instant::now();
         let err = sync_sid_prefixes(&fx.maps(), &[prefix("fd00:aaaa::")]).unwrap_err();
         assert!(err.contains("locked by another writer"), "{err}");
+        assert!(started.elapsed() >= Duration::from_secs(2));
         assert!(started.elapsed() < Duration::from_secs(5));
+        // The daemon's bound: it gives up within its own, much shorter, wait.
+        let started = std::time::Instant::now();
+        let wait = Duration::from_millis(20);
+        assert!(sync_sid_prefixes_within(&fx.maps(), &defaults(), wait).is_err());
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(get_config_u32(&fx.maps(), 4).is_err(), "no such index");
         assert!(sync_feature_flags(&fx.maps()).is_err());
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
         assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);

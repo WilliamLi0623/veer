@@ -2134,6 +2134,8 @@ fn flood_cap_reject_hint(db: FloodDbKind, lsa_origins: usize) -> &'static str {
     }
 }
 
+const SID_SYNC_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
     let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
         return Ok(0);
@@ -2151,7 +2153,10 @@ fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
     for fa in &cfg.flex_algos {
         prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
     }
-    veer_ebpf::sync_sid_prefixes(pin_dir, &prefixes)
+    // The wait for the map lock sleeps on the runtime thread. A holder (`veerctl ebpf`, the attach
+    // script) needs about a millisecond; a stuck one must not cost more than a fraction of a probe
+    // interval per attempt. A failed attempt marks the filter degraded and is retried.
+    veer_ebpf::sync_sid_prefixes_within(pin_dir, &prefixes, SID_SYNC_LOCK_WAIT)
         .map_err(|e| format!("failed to synchronize configured prefixes: {e}"))
 }
 

@@ -654,6 +654,7 @@ mod imp {
     use std::fs::{File, OpenOptions};
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
+    use std::time::Duration;
 
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
     const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
@@ -1050,15 +1051,14 @@ mod imp {
         }
     }
 
-    /// How long a writer waits for the lock before it gives up. A holder needs milliseconds; a
-    /// stopped one must not hang `veerd`, which syncs on its only runtime thread.
-    const CONFIG_MAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// How long a `veerctl ebpf` command waits for the lock. A holder needs milliseconds.
+    const CONFIG_MAP_LOCK_WAIT: Duration = Duration::from_secs(2);
 
     /// Serializes writers of `config_map[3]` and of the SID prefix map across processes (`veerd`,
     /// `veerctl ebpf`, the attach script) with `flock` on the pin directory itself. bpffs has no
     /// regular files (creating one fails with `EPERM`), and a directory descriptor can be locked
     /// on a read-only mount too, so no writable path beside the pins is needed.
-    fn lock_config_map(pin_dir: &str) -> Result<ConfigMapLock, String> {
+    fn lock_config_map(pin_dir: &str, wait: Duration) -> Result<ConfigMapLock, String> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = OpenOptions::new()
             .read(true)
@@ -1067,7 +1067,8 @@ mod imp {
             .map_err(|e| {
                 format!("open pin directory {pin_dir} for the config map lock failed: {e}")
             })?;
-        let deadline = std::time::Instant::now() + CONFIG_MAP_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + wait;
+        let mut pause = Duration::from_millis(1);
         loop {
             if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(ConfigMapLock(dir));
@@ -1075,15 +1076,17 @@ mod imp {
             let err = std::io::Error::last_os_error();
             match err.kind() {
                 std::io::ErrorKind::Interrupted => {}
-                std::io::ErrorKind::WouldBlock if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
                 std::io::ErrorKind::WouldBlock => {
-                    return Err(format!(
-                        "pin directory {pin_dir} is locked by another writer of the config map \
-                         (waited {} s)",
-                        CONFIG_MAP_LOCK_WAIT.as_secs()
-                    ));
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(format!(
+                            "pin directory {pin_dir} is locked by another writer of the config \
+                             map (waited {} ms)",
+                            wait.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(pause.min(left));
+                    pause = (pause * 2).min(Duration::from_millis(10));
                 }
                 _ => return Err(format!("lock pin directory {pin_dir} failed: {err}")),
             }
@@ -1098,7 +1101,7 @@ mod imp {
             4,
             4,
         )?;
-        Ok(map_lookup::<u32, u32>(fd.0, &idx)?.unwrap_or(0))
+        map_lookup::<u32, u32>(fd.0, &idx)?.ok_or_else(|| format!("config_map has no index {idx}"))
     }
 
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
@@ -1177,10 +1180,21 @@ mod imp {
     /// clear, so a partial set stays fail-closed. An error before that (the lock, a missing pin, a
     /// set larger than the map) changes nothing: what was committed stays in force.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
+        sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
+    }
+
+    /// [`sync_sid_prefixes`] with the caller's bound on the wait for the lock. The wait sleeps on
+    /// the calling thread: `veerd`, which syncs on its only runtime thread, passes a bound far
+    /// below its probe interval and retries on a later tick.
+    pub fn sync_sid_prefixes_within(
+        pin_dir: &str,
+        prefixes: &[(Ipv6Addr, u8)],
+        lock_wait: Duration,
+    ) -> Result<usize, String> {
         if prefixes.is_empty() {
             return Err("refusing an empty SRv6 tenant prefix set".to_string());
         }
-        let config_lock = lock_config_map(pin_dir)?;
+        let config_lock = lock_config_map(pin_dir, lock_wait)?;
         let (fd, map_info) = open_pinned_map_info(
             &map_path(pin_dir, "blocked_sid_prefixes"),
             false,
@@ -1346,7 +1360,7 @@ mod imp {
     /// SRv6 tenant prefix map. Fails loudly if maps cannot be opened or updated so rules are never
     /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
-        let config_lock = lock_config_map(pin_dir)?;
+        let config_lock = lock_config_map(pin_dir, CONFIG_MAP_LOCK_WAIT)?;
         let mut has_exact = false;
         let mut has_wild = false;
         let mut has_lpm = false;
@@ -2552,6 +2566,13 @@ mod imp {
     pub fn sync_sid_prefixes(
         _pin_dir: &str,
         _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<usize, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_sid_prefixes_within(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+        _lock_wait: std::time::Duration,
     ) -> Result<usize, String> {
         Err("BPF syscall requires Linux".to_string())
     }
