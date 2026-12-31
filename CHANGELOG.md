@@ -4,6 +4,41 @@ All notable changes to `veer` are documented in this file. The project follows S
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-31
+
+Closes ways for a tenant to get packets past the TC classifier. Binaries and packages only, as for `v0.8.1`: the crates are not published to crates.io for this version.
+
+**Read before you upgrade**
+
+- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh`; a node keeps the old classifier, and the gaps, until then. Either order works, and a failed attach puts the previous programs back.
+- **Tenant tunnel packets are dropped by default**: IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP (IP protocols 4, 41, 47, 115, 137), because the classifier cannot see what they carry. A tenant that runs such a tunnel through the node, L2TPv3-IP as in `docs/l2-route-b.md` included, needs `tenant_tunnels = "drop-local"` (with `ebpf_pin_dir`, in Apply mode).
+- A frame that still carries a VLAN tag behind the one the kernel removes is dropped, so QinQ on `veth-te` is not supported.
+- Every config that starts on `v0.8.1` still starts. `v0.8.1` refuses a config with `tenant_tunnels`: remove it before a rollback.
+- The wire format is that of `v0.8.1`; both versions work in one mesh.
+
+### Security
+
+- **Stacked VLAN tags**: the classifier passed a frame with a second VLAN tag unchecked, and the kernel delivers it if the tags are priority tags (VLAN 0). A tenant could reach SID blocks and the probe and S-BFD ports. Such a frame is now dropped.
+- **Tunnel packets**: a tenant's tunnel packet addressed to a tunnel that ends on the node came out behind the classifier, inner packet unchecked. See `tenant_tunnels` below.
+- **Headers in page fragments, cut headers and IPv4 fragments**: an IP header outside the linear area of the buffer, a frame that ends inside its IP or UDP header, and a UDP first fragment were passed without the checks they should have had. They are now checked or dropped. A routing header is found behind other extension headers too.
+- **Custom and Flex-Algo SID blocks are protected**: `v0.8.1` drops tenant packets to the two default blocks only. `veerd` now fills the classifier with `usid_prefix`, `full_prefix` and each Flex-Algo `ula_prefix`. Until it has, the two default blocks are dropped as before.
+
+### Added
+
+- `tenant_tunnels = "drop-all"` (default) or `"drop-local"`. The latter drops only tunnel packets addressed to this node (every local, broadcast and anycast route in its namespace, VRFs included, read again every 5 s), to a neighbor's configured transport or MPLS gateway address, or to multicast, limited broadcast or `0.0.0.0`. What it does not cover is in `SECURITY.md`.
+- The gauge `te_ebpf_sid_filter_degraded`: 1 while the classifier does not match the configuration. `veerd` compares it every 5 s, repairs it in Apply mode and only reports it in Observe and Simulate mode.
+- `veerctl ebpf sid-sync`, and `--usid-prefix`, `--full-prefix` and `--flex-prefixes` of `veerctl ebpf init-defaults`. `veerctl doctor` expects the new pinned maps, so its map check fails until the classifier is reloaded.
+
+### Changed
+
+- `attach-ebpf.sh` checks its inputs, loads and configures the new object beside the old one, and then switches hook by hook; if a step up to the last switch fails, the previous programs and pins stay. With a `bpftool` that has `net attach ... prepend` a hook is never without a program. It and `teardown-ebpf.sh` leave programs of another origin alone and accept `PIN_ROOT`.
+- `attach-l2pw.sh` detaches attachment circuits that a later run leaves out: they kept encapsulating with a stale map. Pass every AC on each run.
+- The classifier's license string is `MIT`.
+
+### Public Crate API Changes
+
+- **Breaking**: `veer_common::AgentConfig` has the new public field `tenant_tunnels`. Added `veer_common::{TenantTunnels, parse_ula_prefix_32}`, `veer_dataplane::netlink::LocalPrefixes`, `NetnsRouteProgrammer::dump_local_prefixes`, and in `veer_ebpf` the prefix and tunnel policy sync functions with their types.
+
 ## [0.8.1] - 2026-12-25
 
 Fixes for Color 30 S-BFD, multi-transport selection, link-failure handling, loss accounting and false link-downs on the adaptive probe cadence, on top of `v0.8.0`. Binaries and packages only: the crates are not published to crates.io for this version, because the library changes listed below are breaking and a `veer-common 0.8.1` or `veer-probe 0.8.1` there would break builds of the published `veerd 0.8.0`. The next crates.io release is `0.9.0`.
