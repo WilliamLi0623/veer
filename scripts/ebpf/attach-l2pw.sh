@@ -61,12 +61,17 @@ for dev in "$@"; do
   fi
 done
 
-# Gate W3 P1-1: Ensure SR_DEV carries TE_L2_OUTER_DST_MAC so `bpf_redirect(sr0, BPF_F_INGRESS)`
-# passes kernel `eth_type_trans()` as PACKET_HOST instead of dropping as PACKET_OTHERHOST.
-ip -n "$NETNS" link set dev "$SR_DEV" address "$TE_L2_OUTER_DST_MAC"
+for tool in bpftool nsenter flock awk sort uniq; do
+  command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
+done
+if [[ -n "$(printf '%s\n' "$@" | sort | uniq -d)" ]]; then
+  echo "ERROR: an AC is given twice: $*" >&2
+  exit 1
+fi
+# One run at a time per namespace (the hooks) and per pin directory.
+exec 9> "/run/veer-l2pw-ns-${NETNS}.lock" 7> "/run/veer-l2pw-pins-${PIN_ROOT##*/}.lock"
+{ flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-l2pw.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
 
-# Gate W3 P2-4: Detach any existing `te_l2_pw_encap` TCX ingress links across ALL links in $NETNS
-# so previously attached ACs are never left pinned to an unreferenced stale map.
 # A line reads "ac1(5) tcx/ingress te_l2_pw_encap prog_id 46 ...". bpftool detaches the last program
 # of a hook, so a hook that also carries a program of another origin is refused before any change.
 shown="$(nsenter --net="/run/netns/${NETNS}" bpftool net show)"
@@ -75,13 +80,20 @@ detach=()
 while read -r dev; do
   [[ -n "$dev" ]] || continue
   while read -r name; do
-    if [[ "$name" != te_l2_pw_encap* ]]; then
+    if [[ "$name" != te_l2_pw_encap ]]; then
       echo "ERROR: ${dev} also carries the TCX program '${name}', which is not ours; detach it first" >&2
       exit 1
     fi
     detach+=("$dev")
   done < <(awk -v d="$dev" '$1 == d { print $2 }' <<< "$hooked")
-done < <({ awk '$2 ~ /^te_l2_pw_encap/ { print $1 }' <<< "$hooked"; printf '%s\n' "$@"; } | sort -u)
+done < <({ awk '$2 == "te_l2_pw_encap" { print $1 }' <<< "$hooked"; printf '%s\n' "$@"; } | sort -u)
+
+# Gate W3 P1-1: Ensure SR_DEV carries TE_L2_OUTER_DST_MAC so `bpf_redirect(sr0, BPF_F_INGRESS)`
+# passes kernel `eth_type_trans()` as PACKET_HOST instead of dropping as PACKET_OTHERHOST.
+ip -n "$NETNS" link set dev "$SR_DEV" address "$TE_L2_OUTER_DST_MAC"
+
+# Gate W3 P2-4: Detach any existing `te_l2_pw_encap` TCX ingress links across ALL links in $NETNS
+# so previously attached ACs are never left pinned to an unreferenced stale map.
 for dev in "${detach[@]}"; do
   nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev"
 done

@@ -57,7 +57,7 @@ if [[ ! "$PIN_ROOT" =~ ^/sys/fs/bpf/te_[a-z0-9_]+$ ]]; then
   exit 1
 fi
 # Everything that can be checked is checked before anything is changed.
-tools=(bpftool nsenter flock awk)
+tools=(bpftool nsenter flock awk ip)
 if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
   tools+=(python3) # finds the map of the End.BPF program below
 fi
