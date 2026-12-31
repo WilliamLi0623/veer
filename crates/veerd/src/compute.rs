@@ -2832,12 +2832,12 @@ mod tests {
     #[test]
     fn shared_fate_local_uplink_congestion_suppresses_spurious_failover_but_single_link_still_fails_over(
     ) {
-        let n1 = NodeId::new(1).unwrap(); // home node (wat)
-        let n2 = NodeId::new(2).unwrap(); // sjc (1000 Mbps)
-        let n3 = NodeId::new(3).unwrap(); // tyo (1000 Mbps)
-        let n5 = NodeId::new(5).unwrap(); // kix-x1 (50 Mbps Micro)
-        let n10 = NodeId::new(10).unwrap(); // sin-a (1000 Mbps)
-        let n11 = NodeId::new(11).unwrap(); // csc (1000 Mbps)
+        let n1 = NodeId::new(1).unwrap(); // local node
+        let n2 = NodeId::new(2).unwrap(); // 1000 Mbps
+        let n3 = NodeId::new(3).unwrap(); // 1000 Mbps
+        let n5 = NodeId::new(5).unwrap(); // 50 Mbps
+        let n10 = NodeId::new(10).unwrap(); // 1000 Mbps
+        let n11 = NodeId::new(11).unwrap(); // 1000 Mbps
 
         let mk_o =
             |ms: i64, cap: f64, loss_short: f64, loss_long: f64, down: bool| DirectedObservation {

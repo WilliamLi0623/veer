@@ -57,7 +57,11 @@ if [[ ! "$PIN_ROOT" =~ ^/sys/fs/bpf/te_[a-z0-9_]+$ ]]; then
   exit 1
 fi
 # Everything that can be checked is checked before anything is changed.
-for tool in bpftool nsenter flock awk; do
+tools=(bpftool nsenter flock awk)
+if [[ ( "$ROLE" == "sjc" || "$ROLE" == "wat" ) && -f "${BPF_DIR}/te_end_bpf.bpf.o" ]]; then
+  tools+=(python3) # finds the map of the End.BPF program below
+fi
+for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
 done
 if [[ ! -x "$CTL_BIN" ]]; then

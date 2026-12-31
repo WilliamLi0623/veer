@@ -65,25 +65,12 @@ ip -n "$NETNS" link set dev "$SR_DEV" address "$TE_L2_OUTER_DST_MAC"
 
 # Gate W3 P2-4: Detach any existing `te_l2_pw_encap` TCX ingress links across ALL links in $NETNS
 # so previously attached ACs are never left pinned to an unreferenced stale map.
-if command -v python3 >/dev/null 2>&1; then
-  prev_acs="$(nsenter --net="/run/netns/${NETNS}" bpftool -j net show 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-seen = set()
-for item in data if isinstance(data, list) else []:
-    for ent in item.get("tcx", []) or []:
-        if ent.get("name") == "te_l2_pw_encap" and ent.get("devname"):
-            seen.add(ent["devname"])
-for d in sorted(seen):
-    print(d)
-')"
-  for dev in $prev_acs; do
-    nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
-  done
-fi
+# A line reads "ac1(5) tcx/ingress te_l2_pw_encap prog_id 46 ...".
+shown="$(nsenter --net="/run/netns/${NETNS}" bpftool net show)"
+prev_acs="$(awk '$2 == "tcx/ingress" && $3 ~ /^te_l2_pw_encap/ { sub(/\([0-9]+\)$/, "", $1); print $1 }' <<< "$shown" | sort -u)"
+for dev in $prev_acs; do
+  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
+done
 for dev in "$@"; do
   nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
 done
