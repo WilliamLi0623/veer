@@ -508,6 +508,12 @@ mod linux {
             }
         }
         assert_eq!(fx.security_drops(), 16);
+        // Neither do MPLS frames.
+        for ethertype in [[0x88, 0x47], [0x88, 0x48]] {
+            let mut mpls = tenant4(4000);
+            mpls[12..14].copy_from_slice(&ethertype);
+            assert_eq!(fx.verdict(&mpls), SHOT);
+        }
         // Other non-IP frames still pass untouched: ARP.
         let mut arp = tenant4(4000)[..12].to_vec();
         arp.extend_from_slice(&[0x08, 0x06]);
