@@ -858,13 +858,13 @@ mod linux {
     fn ndp_needs_its_type_and_code_bytes() {
         let fx = Fixture::new("short6");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), OK, "header only");
+        assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), SHOT, "truncated IPv6 payload");
         // Block the multicast range the solicitation goes to, so that only NDP gets through.
         sync_sid_prefixes(&fx.maps(), &[prefix("ff02::")]).unwrap();
         let ns = neighbor_solicitation();
         assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
         assert_eq!(fx.verdict(&ns[..14 + 40 + 1]), SHOT);
-        assert_eq!(fx.security_drops(), 1);
+        assert_eq!(fx.security_drops(), 2);
     }
 
     /// Writers exclude each other through the pin directory, and a writer that cannot get the
