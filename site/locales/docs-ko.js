@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "ebpf.title": "eBPF 분류기 및 핫 규칙 (<code>veerctl ebpf</code>)",
   "ebpf.lede": "TCX 인그레스 분류기는 <code>srv6-lab</code>의 <code>veth-te</code>에서 실행되며 <code>veerd</code> 재시작 없이 규칙을 바꿉니다. 우선순위는 엄격히 결정적입니다:",
   "ebpf.flow.aria": "TCX 분류기 우선순위",
-  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 모든 프래그먼트가 계속 <code>flow_rules</code>를 건너뛰지만, 프로브 포트나 S-BFD 포트로 향하는 UDP 첫 번째 프래그먼트는 폐기합니다. 커널이 태그 하나를 제거한 뒤에도 프레임 안에 VLAN 태그가 남아 있는 프레임(중첩 태그)과 IPv4, IPv6 또는 UDP 헤더를 담기에 너무 짧은 프레임도 폐기합니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 차단하는 SID 프리픽스를 설정에서 가져오며, SID 필터는 LPM map이 커밋될 때까지 fail-closed입니다.",
+  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 모든 프래그먼트가 계속 <code>flow_rules</code>를 건너뛰지만, 프로브 포트나 S-BFD 포트로 향하는 UDP 첫 번째 프래그먼트는 폐기합니다. 커널이 태그 하나를 제거한 뒤에도 프레임 안에 VLAN 태그가 남아 있는 프레임(중첩 태그)과 IPv4 또는 IPv6 헤더를 담기에 너무 짧은 프레임, UDP 헤더가 온전하지 않은 IPv4 UDP 패킷(비단편 또는 첫 번째 단편)도 폐기합니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 차단하는 SID 프리픽스를 설정에서 가져오며, SID 필터는 LPM map이 커밋될 때까지 fail-closed입니다.",
   "ebpf.cmd.label": "자주 쓰는 핫 규칙 및 조회 명령",
 
   "api.title": "HTTP API, 지표 및 읽기 전용 RCA",

@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "ebpf.title": "eBPF 分类器与热规则（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分类器运行在 <code>srv6-lab</code> 内的 <code>veth-te</code> 上，无需重启 <code>veerd</code> 即可热更新策略。匹配优先级严格固定：",
   "ebpf.flow.aria": "TCX 分类器匹配顺序",
-  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。<code>v0.8.1</code> 之后的版本中，所有分片仍跳过 <code>flow_rules</code>，但发往探测端口或 S-BFD 端口的 UDP 首个分片会被丢弃；内核摘掉一层 VLAN 标签后帧内仍带标签（叠加标签）的帧，以及长度不足以容纳其 IPv4、IPv6 或 UDP 头的帧，同样丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记。<code>v0.8.1</code> 之后的版本中，拦截的 SID 前缀来自配置，SID 过滤器在 LPM map 提交前保持 fail-closed。",
+  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。<code>v0.8.1</code> 之后的版本中，所有分片仍跳过 <code>flow_rules</code>，但发往探测端口或 S-BFD 端口的 UDP 首个分片会被丢弃；内核摘掉一层 VLAN 标签后帧内仍带标签（叠加标签）的帧，长度不足以容纳其 IPv4 或 IPv6 头的帧，以及 UDP 头不完整的 IPv4 UDP 报文（未分片或首个分片），同样丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记。<code>v0.8.1</code> 之后的版本中，拦截的 SID 前缀来自配置，SID 过滤器在 LPM map 提交前保持 fail-closed。",
   "ebpf.cmd.label": "常用热规则与状态查询命令",
 
   "api.title": "HTTP API、指标与只读 RCA",

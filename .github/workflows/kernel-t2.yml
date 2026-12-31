@@ -165,7 +165,7 @@ jobs:
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                BPF_DIR="$PWD/ebpf" \
                bash ./scripts/test-l2-eline-netns.sh
-          echo "=== [T2-14] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+          echo "=== [T2-13b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
           sudo VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" \
                bash ./scripts/test-tenant-filter-netns.sh
 
@@ -501,7 +501,7 @@ jobs:
             VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/l2_pw_test_run --ignored --test-threads=1
             echo "=== [6.12] The tenant filter sync of te_tc_classifier.bpf.o on bpffs ==="
             VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/tc_classifier_test_run --ignored --test-threads=1
-            echo "=== [6.12 T2-14] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+            echo "=== [6.12 T2-12b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
             VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" \
               bash ./scripts/test-tenant-filter-netns.sh
             ;;
