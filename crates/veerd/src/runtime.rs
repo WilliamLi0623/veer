@@ -2136,30 +2136,63 @@ fn flood_cap_reject_hint(db: FloodDbKind, lsa_origins: usize) -> &'static str {
 
 const SID_SYNC_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
-fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
-    let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
-        return Ok(0);
-    };
-    let map_path = std::path::Path::new(pin_dir).join("blocked_sid_prefixes");
-    if !map_path.exists() {
-        return Err(format!(
-            "missing blocked_sid_prefixes at {}. Reload te_tc_classifier.bpf.o",
-            map_path.display()
-        ));
-    }
+/// The SID blocks the tenant filter has to drop: every locator block this node's config names.
+fn configured_sid_prefixes(cfg: &AgentConfig) -> Result<Vec<(std::net::Ipv6Addr, u8)>, String> {
     let mut prefixes = Vec::with_capacity(2 + cfg.flex_algos.len());
     prefixes.push(veer_dataplane::format_v6_block_32(&cfg.usid_prefix)?);
     prefixes.push(veer_dataplane::format_v6_block_32(&cfg.full_prefix)?);
     for fa in &cfg.flex_algos {
         prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
     }
+    Ok(prefixes)
+}
+
+/// Compares the tenant filter with the config and, where writes are allowed, makes it match.
+/// Run at start and on every eBPF tick: the comparison only reads, so it also finds what no pin
+/// inode change announces (a classifier reloaded before the reader first looked, a map rewritten
+/// by `veerctl ebpf sid-sync` or the attach script without this node's Flex-Algo prefixes, a ready
+/// bit cleared by an older `veerctl`). Observe and Simulate mode report the difference and leave
+/// the map alone. `problem` is why the filter does not hold the configured prefixes (`None`: it
+/// does), exported as `te_ebpf_sid_filter_degraded` and logged when it changes.
+fn reconcile_sid_filter(cfg: &AgentConfig, allow_writes: bool, problem: &mut Option<String>) {
+    let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
+        return;
+    };
+    let now = check_sid_filter(cfg, pin_dir, allow_writes).err();
+    if now != *problem {
+        match &now {
+            Some(why) => {
+                eprintln!("ERROR eBPF SRv6 tenant filter (degraded, checked every 5 s): {why}")
+            }
+            None => eprintln!("eBPF SRv6 tenant filter holds the configured prefixes"),
+        }
+        *problem = now;
+    }
+}
+
+fn check_sid_filter(cfg: &AgentConfig, pin_dir: &str, allow_writes: bool) -> Result<(), String> {
+    let prefixes = configured_sid_prefixes(cfg)?;
+    let in_sync = veer_ebpf::sid_filter_in_sync(pin_dir, &prefixes).map_err(|e| {
+        format!("cannot read it, reload te_tc_classifier.bpf.o if its pins are missing: {e}")
+    })?;
+    if in_sync {
+        return Ok(());
+    }
+    if !allow_writes {
+        return Err(
+            "it does not hold the configured prefixes, and Observe and Simulate mode do \
+                    not write it: seed it with veerctl ebpf sid-sync"
+                .to_string(),
+        );
+    }
     // The wait for the map lock sleeps on the runtime thread. A holder (`veerctl ebpf`, the attach
     // script) needs well under a millisecond, and the attach script's own sync is the likely one
-    // right after a reload, so giving up at once would leave the new filter closed until the next
-    // retry. 2 ms is a fifth of the shortest probe interval the config accepts. A failed attempt
-    // marks the filter degraded and is retried.
-    veer_ebpf::sync_sid_prefixes_within(pin_dir, &prefixes, SID_SYNC_LOCK_WAIT)
-        .map_err(|e| format!("failed to synchronize configured prefixes: {e}"))
+    // right after a reload, so giving up at once would leave the new filter on its defaults until
+    // the next tick. 2 ms is a fifth of the shortest probe interval the config accepts.
+    let count = veer_ebpf::sync_sid_prefixes_within(pin_dir, &prefixes, SID_SYNC_LOCK_WAIT)
+        .map_err(|e| format!("sync failed: {e}"))?;
+    eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)");
+    Ok(())
 }
 
 pub(crate) fn run_agent(
@@ -2190,26 +2223,12 @@ pub(crate) fn run_agent(
     }
 
     // Security gate: synchronize every configured SRv6 locator block before opening control
-    // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
-    // the complete LPM prefix set has been committed. A missing map leaves the daemon running in
-    // a loud degraded state so a boot-time eBPF ordering issue does not create a systemd crash loop.
-    let mut sid_filter_sync_degraded = false;
-    if !rollback_mode && cfg.ebpf_pin_dir.is_some() {
-        if allow_writes {
-            match sync_configured_sid_prefixes(&cfg) {
-                Ok(count) => {
-                    eprintln!("eBPF SRv6 tenant filter synchronized ({count} prefix blocks)")
-                }
-                Err(e) => {
-                    sid_filter_sync_degraded = true;
-                    eprintln!("ERROR eBPF SRv6 tenant filter unavailable (daemon degraded): {e}")
-                }
-            }
-        } else {
-            eprintln!(
-                    "WARN eBPF SRv6 tenant filter is read-only in Observe/Simulate mode; preseed the configured SID map with veerctl ebpf"
-                );
-        }
+    // sockets. Until this commits, the TC classifier drops the two default SID blocks only, so
+    // custom and Flex-Algo blocks are not protected. A missing map leaves the daemon running in a
+    // loud degraded state so a boot-time eBPF ordering issue does not create a crash loop.
+    let mut sid_filter_problem: Option<String> = None;
+    if !rollback_mode {
+        reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
     }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
 
@@ -6789,27 +6808,7 @@ pub(crate) fn run_agent(
                         if startup_ticks == 1 || startup_ticks.is_multiple_of(5) {
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
-                                    let sid_map_reloaded = reader.take_sid_map_reloaded();
-                                    if (sid_map_reloaded || sid_filter_sync_degraded) && allow_writes {
-                                        match sync_configured_sid_prefixes(&cfg) {
-                                            Ok(count) => {
-                                                sid_filter_sync_degraded = false;
-                                                eprintln!(
-                                                    "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
-                                                )
-                                            }
-                                            Err(e) => {
-                                                sid_filter_sync_degraded = true;
-                                                eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter sync failed, retrying every 5 s: {e}"
-                                                )
-                                            }
-                                        }
-                                    } else if sid_map_reloaded {
-                                        eprintln!(
-                                            "WARN eBPF SRv6 tenant filter map reloaded in Observe/Simulate mode; map synchronization skipped"
-                                        );
-                                    }
+                                    reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
                                     if reader.take_oif_map_reloaded() {
                                         sync_oif_slots(
                                             &mut programmer,
@@ -6860,23 +6859,7 @@ pub(crate) fn run_agent(
                                     });
                                 }
                                 Err(_) => {
-                                    let sid_map_reloaded = reader.take_sid_map_reloaded();
-                                    if (sid_map_reloaded || sid_filter_sync_degraded) && allow_writes {
-                                        match sync_configured_sid_prefixes(&cfg) {
-                                            Ok(count) => {
-                                                sid_filter_sync_degraded = false;
-                                                eprintln!(
-                                                    "eBPF SRv6 tenant filter re-synchronized after map reload ({count} prefix blocks)"
-                                                );
-                                            }
-                                            Err(e) => {
-                                                sid_filter_sync_degraded = true;
-                                                eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter sync failed, retrying every 5 s: {e}"
-                                                );
-                                            }
-                                        }
-                                    }
+                                    reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
                                     ebpf_read_errors += 1;
                                     // Gate W3 P2-6: Clear stale eBPF rates so netlink TX fallback engages immediately.
                                     ebpf_oif_tx_mbps.clear();
@@ -7218,7 +7201,7 @@ pub(crate) fn run_agent(
                         apply_errors,
                         rx_drops: rx_drops.load(Ordering::Relaxed),
                         ebpf_read_errors,
-                        ebpf_sid_filter_degraded: sid_filter_sync_degraded,
+                        ebpf_sid_filter_degraded: sid_filter_problem.is_some(),
                         locator_repair_errors,
                         event_ship_ok: shipper.counters.ok.load(Ordering::Relaxed),
                         event_ship_errors: shipper.counters.errors.load(Ordering::Relaxed),

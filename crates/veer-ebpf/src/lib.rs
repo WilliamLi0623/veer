@@ -1067,8 +1067,8 @@ mod imp {
         /// It does not catch a loader that had already replaced one pin of the pair before
         /// `identity` looked and replaces the other later, nor a replacement after this call
         /// (the write then goes to the old maps). A loader therefore has to replace the whole
-        /// directory, as the stock scripts do. In Apply mode `veerd` syncs again when it sees the
-        /// inode of the prefix pin change or after a failed sync.
+        /// directory, as the stock scripts do. In Apply mode `veerd` compares the filter with its
+        /// configuration again every 5 s.
         fn unchanged(&self, seen: &PinIdentity) -> Result<(), String> {
             for (path, id) in &seen.0 {
                 if id.is_none() || path_identity(path) != *id {
@@ -1204,26 +1204,57 @@ mod imp {
     }
 
     /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
-    /// `config_map[3]`.
+    /// `config_map[3]`. Without that bit the classifier drops the two default SID blocks only, so
+    /// this function never clears it: clearing it would give up every other block during a change.
     ///
-    /// - The map already holds the set: nothing is rewritten; the ready bit is set if a sync that
-    ///   was interrupted before its last step left it clear. A restart therefore does not reopen
-    ///   the window in which all tenant IPv6 except NDP is dropped.
-    /// - The map is committed and differs, and both sets fit the map together: missing prefixes
-    ///   are added, then stale ones are removed, with the ready bit left set. The set the map was
-    ///   committed with stays in force until the additions are done; a new prefix is dropped from
-    ///   the moment it is added. A process killed in between leaves a committed map that the next
-    ///   sync completes: the old set plus part of the new one if it died while adding, the new set
-    ///   plus part of the old one if it died while removing.
-    /// - Otherwise (never committed, or the two sets do not fit together): the ready bit is
-    ///   cleared, stale prefixes are removed, missing ones are added, and the bit is set after
-    ///   the last one.
+    /// - The map already holds the set: nothing is rewritten; the ready bit is set if it is clear.
+    /// - Both sets fit the map together: missing prefixes are added, then stale ones are removed.
+    ///   The set the map was committed with stays in force until the additions are done.
+    /// - They do not fit together: the additions fill the free entries, then each further one takes
+    ///   the place of a stale prefix. Prefixes in both sets stay in force throughout.
     ///
-    /// An error that this function returns after it has read the map state leaves the ready bit
-    /// clear, so a partial set stays fail-closed (if clearing the bit fails, the error says so). An error before that (the lock, a missing pin, a
-    /// set larger than the map) changes nothing: what was committed stays in force.
+    /// The ready bit of a map that had none is set after the last change. An error (or a killed
+    /// process) in between leaves a committed map committed with part of the change done, and an
+    /// uncommitted one uncommitted; the next sync completes it.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
+    }
+
+    /// Whether the filter is committed with exactly `prefixes`: the ready bit is set and the map
+    /// holds the set, no more and no less. Reads only, takes no lock and needs no write access,
+    /// so `veerd` can ask on every eBPF tick in any mode. A sync that is running meanwhile can
+    /// make this report `false` for a moment; the caller asks again on its next tick.
+    pub fn sid_filter_in_sync(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<bool, String> {
+        let (fd, map_info) = open_pinned_map_info(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            true,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        if get_config_u32(pin_dir, 3)? & SID_PREFIXES_READY_BIT == 0 {
+            return Ok(false);
+        }
+        let mut new_keys = Vec::with_capacity(prefixes.len());
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if !new_keys.contains(&key) {
+                new_keys.push(key);
+            }
+        }
+        let mut old_key = None;
+        let mut old_keys = Vec::new();
+        while let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? {
+            // Without the lock a key can be deleted under the walk, which then starts over: a key
+            // seen twice, or more keys than the map holds, says nothing about the set.
+            if old_keys.contains(&key) || old_keys.len() == map_info.max_entries as usize {
+                return Ok(false);
+            }
+            old_keys.push(key);
+            old_key = Some(key);
+        }
+        let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
+        Ok(!new_keys.is_empty() && missing.is_empty() && stale.is_empty())
     }
 
     /// [`sync_sid_prefixes`] with the caller's bound on the wait for the lock. The wait sleeps on
@@ -1280,24 +1311,11 @@ mod imp {
         let config_idx = 3u32;
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
             .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
-        let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
-        let not_ready = old_state & !SID_PREFIXES_READY_BIT;
 
-        // From here on an error closes the filter: the map may hold neither set.
-        let close = |e: String| -> String {
-            if !was_ready {
-                return e;
-            }
-            match map_update(config_fd.0, &config_idx, &not_ready) {
-                Ok(()) => e,
-                Err(clear) => format!("{e}; clearing the ready bit also failed: {clear}"),
-            }
-        };
         let mut old_key = None;
         let mut old_keys = Vec::new();
         for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref()).map_err(close)?
-            else {
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
                 break;
             };
             old_keys.push(key);
@@ -1305,42 +1323,27 @@ mod imp {
         }
         let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
         let value = 1u32;
-
-        if missing.is_empty() && stale.is_empty() {
-            if !was_ready {
-                map_update(
-                    config_fd.0,
-                    &config_idx,
-                    &(old_state | SID_PREFIXES_READY_BIT),
-                )?;
+        // Additions first. Where the map has no room for one, a single stale prefix makes way for
+        // it, so at most one entry is absent at any time and the map is never emptied.
+        let mut free = capacity.saturating_sub(old_keys.len());
+        let mut stale = stale.iter();
+        for key in &missing {
+            if free > 0 {
+                free -= 1;
+            } else if let Some(old) = stale.next() {
+                map_delete(fd.0, old)?;
             }
-            return Ok(new_keys.len());
+            map_update(fd.0, key, &value)?;
         }
-
-        let add = || {
-            missing
-                .iter()
-                .try_for_each(|key| map_update(fd.0, key, &value))
-        };
-        let remove = || stale.iter().try_for_each(|key| map_delete(fd.0, key));
-        if was_ready && old_keys.len() + missing.len() <= capacity {
-            add().and_then(|()| remove()).map_err(close)?;
-            return Ok(new_keys.len());
+        for old in stale {
+            map_delete(fd.0, old)?;
         }
-
-        // Closed for the duration; room is made before anything is added.
-        if was_ready {
-            map_update(config_fd.0, &config_idx, &not_ready).map_err(|e| {
-                format!("clearing the ready bit failed, the committed set stays in force: {e}")
-            })?;
+        // Read again right before the write: a `v0.8.1` `veerctl` writes the rule bits of this
+        // word without the lock.
+        let state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(old_state);
+        if state & SID_PREFIXES_READY_BIT == 0 {
+            map_update(config_fd.0, &config_idx, &(state | SID_PREFIXES_READY_BIT))?;
         }
-        remove()?;
-        add()?;
-        map_update(
-            config_fd.0,
-            &config_idx,
-            &(old_state | SID_PREFIXES_READY_BIT),
-        )?;
         Ok(new_keys.len())
     }
 
@@ -2012,8 +2015,6 @@ mod imp {
         oif_slot_ino: u64,
         oif_slots_assigned: usize,
         oif_map_reloaded: bool,
-        sid_ino: u64,
-        sid_map_reloaded: bool,
         end_fd: Option<BpfFd>,
         end_ino: u64,
         last_stat_check: std::time::Instant,
@@ -2026,7 +2027,6 @@ mod imp {
 
     impl EbpfReader {
         pub fn new(pin_dir: String, end_bpf_pin: Option<String>) -> Self {
-            let sid_ino = path_ino(&map_path(&pin_dir, "blocked_sid_prefixes"));
             Self {
                 pin_dir,
                 end_bpf_pin,
@@ -2039,8 +2039,6 @@ mod imp {
                 oif_slot_ino: 0,
                 oif_slots_assigned: 0,
                 oif_map_reloaded: false,
-                sid_ino,
-                sid_map_reloaded: false,
                 end_fd: None,
                 end_ino: 0,
                 last_stat_check: std::time::Instant::now()
@@ -2058,24 +2056,7 @@ mod imp {
             std::mem::take(&mut self.oif_map_reloaded)
         }
 
-        /// Returns `true` once after the pinned tenant SID filter map changes, so the daemon can
-        /// reapply the configured prefix set after an eBPF object reload.
-        pub fn take_sid_map_reloaded(&mut self) -> bool {
-            std::mem::take(&mut self.sid_map_reloaded)
-        }
-
         fn maybe_refresh(&mut self) {
-            // The SID filter is a safety gate. Check its pin inode on every reader tick so a
-            // classifier reload cannot leave the daemon blind for the 30 s counter refresh
-            // interval. The larger maps retain the cheaper 30 s metadata cadence below.
-            let sid_path = map_path(&self.pin_dir, "blocked_sid_prefixes");
-            let sid_ino = path_ino(&sid_path);
-            if sid_ino != self.sid_ino {
-                self.sid_ino = sid_ino;
-                if sid_ino != 0 {
-                    self.sid_map_reloaded = true;
-                }
-            }
             if self.last_stat_check.elapsed() < std::time::Duration::from_secs(30)
                 && self.color_fd.is_some()
                 && self.oif_fd.is_some()
@@ -2708,6 +2689,12 @@ mod imp {
     ) -> Result<usize, String> {
         Err("BPF syscall requires Linux".to_string())
     }
+    pub fn sid_filter_in_sync(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<bool, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
     pub fn set_flow_rule(
         _pin_dir: &str,
         _dst_ip: Ipv4Addr,
@@ -2747,9 +2734,6 @@ mod imp {
             0
         }
         pub fn take_oif_map_reloaded(&mut self) -> bool {
-            false
-        }
-        pub fn take_sid_map_reloaded(&mut self) -> bool {
             false
         }
         pub fn read_all(

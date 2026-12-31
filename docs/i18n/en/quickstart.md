@@ -240,8 +240,9 @@ curl -s http://<NODE_MGMT_IP>:9186/metrics | grep '^te_policy_dataplane_in_sync'
 # Initialize default DSCP and probe-port mappings
 veerctl ebpf init-defaults --default-color 20 --ef-color 10 --af11-color 30 --probe-port 52010 --sbfd-port 52030
 
-# In versions after v0.8.1: configure the fail-closed IPv6 SID map without changing colors or control ports
-veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f [--flex-prefixes fd7e:7e80]
+# In versions after v0.8.1: configure the IPv6 SID map without changing colors or control ports
+# (add --flex-prefixes fd7e:7e80 if Flex-Algo is configured: the given set replaces the map)
+veerctl ebpf sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f
 
 # Manage LPM, DSCP, and 5-tuple flow rules without restarting veerd
 veerctl ebpf lpm-set --prefix 10.97.4.2/32 --color 20 --rule-id 42
