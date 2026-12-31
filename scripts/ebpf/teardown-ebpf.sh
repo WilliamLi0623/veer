@@ -33,37 +33,44 @@ case "$ROLE" in
 esac
 
 # One run at a time per namespace (the hooks) and per pin directory.
+for tool in bpftool nsenter flock awk; do
+  command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
+done
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
 { flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
 
 netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
 
-# Program ids on one TCX hook, first to run first. Fails on a program that is not ours: bpftool
-# detaches by position, so it could take that one off instead.
+# Program ids on one TCX hook, first to run first. Status 3: the hook also carries a program of
+# another origin. bpftool detaches by position, so it could take that one off instead of ours.
 hook_ids() { # hook_ids <ingress|egress> <dev>
-  netns_bpftool -j net show dev "$2" | python3 -c '
-import json, sys
-kind = "tcx/" + sys.argv[1]
-for block in json.load(sys.stdin):
-    for p in block.get("tc", []):
-        if p.get("kind") != kind or p.get("devname", sys.argv[2]) != sys.argv[2]:
-            continue
-        # The kernel keeps 15 characters of a name; bpftool shows the full one when it has BTF.
-        if not p.get("name", "").startswith(("te_tc_classify_", "te_tc_oif_count")):
-            sys.exit("ERROR: foreign program %r on %s %s" % (p.get("name"), sys.argv[2], kind))
-        print(p["prog_id"])
-' "$1" "$2"
+  local out
+  out="$(netns_bpftool net show dev "$2")" || return 1
+  # A line reads "veth-te(3) tcx/ingress te_tc_classify_eth prog_id 46 ...". The kernel keeps 15
+  # characters of a name; bpftool shows the full one when it has BTF.
+  awk -v kind="tcx/$1" -v dev="$2" '
+    $2 == kind && index($1, dev "(") == 1 {
+      if ($3 !~ /^te_tc_(classify_|oif_count)/) { print "foreign program " $3 " on " dev " " kind > "/dev/stderr"; exit 3 }
+      id = ""
+      for (i = 4; i < NF; i++) if ($i == "prog_id" || $i == "id") { id = $(i + 1); break }
+      if (id !~ /^[0-9]+$/) { print "cannot read: " $0 > "/dev/stderr"; exit 1 }
+      print id
+    }' <<< "$out"
 }
 
 # Takes every program of ours off a hook (an interrupted reload can leave two). A hook that also
 # carries a program of another origin is left as it is, and the other hooks are still cleared.
+FOREIGN=0
 clear_hook() { # clear_hook <ingress|egress> <dev>
-  local ids id
+  local ids id rc=0
   ip -n "$NETNS" link show "$2" >/dev/null 2>&1 || return 0
-  if ! ids="$(hook_ids "$1" "$2")"; then
-    echo "WARN: leaving $2 $1 alone" >&2
+  ids="$(hook_ids "$1" "$2")" || rc=$?
+  if (( rc == 3 )); then
+    echo "WARN: leaving $2 $1 as it is" >&2
+    FOREIGN=1
     return 0
   fi
+  (( rc == 0 )) || { echo "ERROR: cannot list the programs on $2 $1" >&2; return 1; }
   for id in $ids; do netns_bpftool net detach "tcx_$1" dev "$2" || true; done
 }
 
@@ -75,7 +82,8 @@ if [[ -e "/run/netns/${NETNS}" ]]; then
   ip -n "$NETNS" -6 route del "${FULL_PREFIX}:${NODE_ID}::b0f0" 2>/dev/null || true
 
   # Verify zero residual TCX programs remain attached.
-  rem="$(nsenter --net="/run/netns/${NETNS}" bpftool net show 2>/dev/null | grep -E 'te_tc_classify_|te_tc_oif_count' || true)"
+  shown="$(netns_bpftool net show)"
+  rem="$(grep -E 'te_tc_classify_|te_tc_oif_count' <<< "$shown" || true)"
   if [[ -n "$rem" ]]; then
     echo "ERROR: residual TCX eBPF programs still attached on $ROLE:" >&2
     echo "$rem" >&2
@@ -85,4 +93,8 @@ fi
 
 rm -rf "$PIN_ROOT" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old"
 rm -f /sys/fs/bpf/tc/globals/end_bpf_stats /sys/fs/bpf/ip/globals/end_bpf_stats 2>/dev/null || true
-echo "eBPF detached and verified clean on $ROLE"
+if (( FOREIGN == 1 )); then
+  echo "eBPF programs of veer detached on $ROLE; programs of another origin were left attached"
+else
+  echo "eBPF detached and verified clean on $ROLE"
+fi

@@ -171,7 +171,7 @@ window.VEER_LOCALES['zh-TW'] = {
   "arch.safety.2pc": "<b>兩階段提交、多傳輸雙棧與上線預檢：</b>以 <code>veerctl init</code>（<code>0600</code>、<code>observe</code> 模式，自動分組 <code>wg-&lt;peer&gt;-&lt;tx&gt;</code>）、<code>veerctl doctor</code>（18 項診斷）與 <code>veerctl plan</code> 安全起步；IPv4/IPv6 雙棧與 Multi-WAN 透過參考隔離 Gauge + <code>RTM_NEWNEXTHOP</code> 原子替換按方向切換，主動變更經 <code>propose → install → readback verify → commit</code>、<span class=\"num\">10&nbsp;s</span> 自我修復稽核、啟動孤兒清理與範圍 <code>--rollback</code>。",
   "arch.ebpf.title": "eBPF 分類",
   "arch.ebpf.tcx": "<b>TCX 入向分類器：</b>封包依 <code>flow_rules → dscp_map → lpm_rules_v4 → default_color</code> 順序比對。",
-  "arch.ebpf.safety": "<b>預設安全：</b>IPv4 分段會被安全處理，以 SRv6 或控制平面為目標的租戶封包會被丟棄（<code>TC_ACT_SHOT</code>）。<code>v0.8.1</code> 之後的版本中，攔截的 SID 段來自配置；在 <code>veerd</code> 提交之前，攔截兩個預設段。",
+  "arch.ebpf.safety": "<b>預設安全：</b>IPv4 分段會被安全處理，以 SRv6 或控制平面為目標的租戶封包會被丟棄（<code>TC_ACT_SHOT</code>）。<code>v0.8.1</code> 之後的版本中，攔截的 SID 段來自配置；提交之前，攔截兩個預設段。",
   "arch.ebpf.loader": "<b>bpftool 掛載 + 純 Rust map 控制：</b>由 <code>scripts/ebpf/attach-ebpf.sh</code> 以 <code>bpftool</code> 載入掛載 <code>.bpf.o</code>；<code>veerd</code> 與 <code>veerctl</code> 直接呼叫 <code>SYS_bpf</code> 並透過 <code>BPF_OBJ_GET_INFO_BY_FD</code> 進行 ABI 檢查。",
   "arch.ebpf.endbpf": "<b>實驗性 <code>End.BPF</code>：</b><code>SEG6_LOCAL_ACTION_END_T</code> 搭配 <code>BPF_REDIRECT</code>。",
   "arch.ai.title": "AI 維運，以唯讀為先",

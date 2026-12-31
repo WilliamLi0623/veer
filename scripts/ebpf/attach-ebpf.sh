@@ -57,6 +57,9 @@ if [[ ! "$PIN_ROOT" =~ ^/sys/fs/bpf/te_[a-z0-9_]+$ ]]; then
   exit 1
 fi
 # Everything that can be checked is checked before anything is changed.
+for tool in bpftool nsenter flock awk; do
+  command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
+done
 if [[ ! -x "$CTL_BIN" ]]; then
   echo "ERROR: control binary '$CTL_BIN' not executable (install veerctl / te-ebpf-ctl or set CTL_BIN)." >&2
   exit 1
@@ -74,45 +77,66 @@ fi
 
 netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
 
-# Program ids on one TCX hook, first to run first. Fails on a program that is not ours: bpftool
-# detaches by position, so it could take that one off instead.
+# Program ids on one TCX hook, first to run first. Status 3: the hook also carries a program of
+# another origin. bpftool detaches by position, so it could take that one off instead of ours.
 hook_ids() { # hook_ids <ingress|egress> <dev>
-  netns_bpftool -j net show dev "$2" | python3 -c '
-import json, sys
-kind = "tcx/" + sys.argv[1]
-for block in json.load(sys.stdin):
-    for p in block.get("tc", []):
-        if p.get("kind") != kind or p.get("devname", sys.argv[2]) != sys.argv[2]:
-            continue
-        # The kernel keeps 15 characters of a name; bpftool shows the full one when it has BTF.
-        if not p.get("name", "").startswith(("te_tc_classify_", "te_tc_oif_count")):
-            sys.exit("ERROR: foreign program %r on %s %s" % (p.get("name"), sys.argv[2], kind))
-        print(p["prog_id"])
-' "$1" "$2"
+  local out
+  out="$(netns_bpftool net show dev "$2")" || return 1
+  # A line reads "veth-te(3) tcx/ingress te_tc_classify_eth prog_id 46 ...". The kernel keeps 15
+  # characters of a name; bpftool shows the full one when it has BTF.
+  awk -v kind="tcx/$1" -v dev="$2" '
+    $2 == kind && index($1, dev "(") == 1 {
+      if ($3 !~ /^te_tc_(classify_|oif_count)/) { print "foreign program " $3 " on " dev " " kind > "/dev/stderr"; exit 3 }
+      id = ""
+      for (i = 4; i < NF; i++) if ($i == "prog_id" || $i == "id") { id = $(i + 1); break }
+      if (id !~ /^[0-9]+$/) { print "cannot read: " $0 > "/dev/stderr"; exit 1 }
+      print id
+    }' <<< "$out"
 }
 
-# Leaves exactly the program pinned at $3 on the hook.
+pin_id() { # program id of a pin; fails if there is none
+  local out
+  out="$(bpftool prog show pinned "$1" 2>/dev/null)" || return 1
+  [[ "$out" =~ ^([0-9]+): ]] && echo "${BASH_REMATCH[1]}"
+}
+
+# Leaves exactly the program pinned at $3 on the hook. The first program on a hook is the one that
+# decides, and "net detach" takes the last. Where bpftool has "prepend" and something is attached,
+# the hook has a program at every step.
 switch_hook() { # switch_hook <ingress|egress> <dev> <pinned program>
-  local dir="$1" dev="$2" pin="$3" ids want left
-  ids="$(hook_ids "$dir" "$dev")" || return 1
-  want="$(bpftool -j prog show pinned "$pin" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" || return 1
-  [[ "$ids" != "$want" ]] || return 0
-  left="$(wc -w <<< "$ids")"
-  # A program can be on a hook only once, so one that is already there cannot be put in front.
-  if (( left > 0 && HAVE_PREPEND == 1 )) && ! grep -qx "$want" <<< "$ids"; then
-    # The new program runs first and its verdict ends the chain; then the old ones go, last first.
-    netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" prepend || return 1
-    while (( left-- > 0 )); do netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1; done
+  local dir="$1" dev="$2" pin="$3" want out ids=()
+  want="$(pin_id "$pin")" || return 1
+  out="$(hook_ids "$dir" "$dev")" || return 1
+  [[ -z "$out" ]] || mapfile -t ids <<< "$out"
+  if (( ${#ids[@]} > 0 )) && [[ "${ids[0]}" != "$want" ]]; then
+    # A program can be on a hook only once: take it out of a later place first.
+    while [[ " ${ids[*]} " == *" $want "* ]]; do
+      netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1
+      unset 'ids[-1]'
+    done
+    if (( HAVE_PREPEND == 1 )); then
+      netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" prepend || return 1
+      ids=("$want" "${ids[@]}")
+    fi
+  fi
+  if [[ "${ids[0]:-}" == "$want" ]]; then
+    while (( ${#ids[@]} > 1 )); do
+      netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1
+      unset 'ids[-1]'
+    done
   else
-    while (( left-- > 0 )); do netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1; done
+    while (( ${#ids[@]} > 0 )); do
+      netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1
+      unset 'ids[-1]'
+    done
     netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" || return 1
   fi
-  ids="$(hook_ids "$dir" "$dev")" || return 1
-  [[ "$ids" == "$want" ]]
+  [[ "$(hook_ids "$dir" "$dev")" == "$want" ]]
 }
 
 HAVE_PREPEND=0
-if bpftool net help 2>&1 | grep -q prepend; then HAVE_PREPEND=1; fi
+net_help="$(bpftool net help 2>&1 || true)" # not a pipe into grep -q: SIGPIPE would read as "no"
+if [[ "$net_help" == *prepend* ]]; then HAVE_PREPEND=1; fi
 
 HOOKS=("ingress veth-te te_tc_classify_eth")
 for dev in "${TUN_DEVS[@]}"; do
@@ -127,12 +151,11 @@ exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/
 
 # A run that was killed can have left the pins of the running programs under another name (the new
 # ones not yet moved into place, or the previous ones moved aside). Give them their name back.
-pin_id() { bpftool -j prog show pinned "$1" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null; }
 running="$(hook_ids ingress veth-te)"
 running="${running%%$'\n'*}"
-if [[ -n "$running" && "$(pin_id "${PIN_ROOT}/progs/te_tc_classify_eth")" != "$running" ]]; then
+if [[ -n "$running" && "$(pin_id "${PIN_ROOT}/progs/te_tc_classify_eth" || true)" != "$running" ]]; then
   for d in "$STAGE" "$RETIRED"; do
-    if [[ "$(pin_id "${d}/progs/te_tc_classify_eth")" == "$running" ]]; then
+    if [[ "$(pin_id "${d}/progs/te_tc_classify_eth" || true)" == "$running" ]]; then
       rm -rf "$PIN_ROOT"
       mv "$d" "$PIN_ROOT"
       break

@@ -234,6 +234,28 @@ stop_ping() { # stop_ping <label> <most packets that may be lost>
   echo "  $1: $(( sent - got )) of $sent packets missing"
 }
 
+# Pings a destination that every rule set of the test drops: a reply means that the request met no
+# classifier. Only a bpftool with "prepend" can switch without such a gap.
+start_gap() { # start_gap <destination>
+  ip netns exec "$CLI" ping -6 -i 0.002 -q "$1" > "${WORK}/gap.out" 2>&1 &
+  GAP_PID=$!
+  sleep 0.2
+}
+stop_gap() { # stop_gap <label>
+  local sent got net_help
+  sleep 0.2
+  kill -INT "$GAP_PID"
+  wait "$GAP_PID" 2>/dev/null || true
+  GAP_PID=""
+  read -r sent got < <(awk '/packets transmitted/{print $1, $4}' "${WORK}/gap.out")
+  [[ "${sent:-0}" -gt 20 ]] || fail "$1: no usable gap measurement"
+  net_help="$("$BPFTOOL" net help 2>&1 || true)"
+  if [[ "$net_help" == *prepend* ]]; then
+    [[ "$got" == 0 ]] || fail "$1: ${got} of ${sent} packets met no classifier"
+  fi
+  echo "  $1: ${got} of ${sent} packets met no classifier"
+}
+
 attach_new() { # attach_new <veerctl> ; prefixes come from the environment
   rm -f "${WORK}/failed"
   NETNS="$RT" CTL_BIN="$1" bash "${REPO_ROOT}/scripts/ebpf/attach-ebpf.sh" tyo "${OBJ_DIR:-$BPF_DIR}" \
@@ -277,21 +299,10 @@ expect_vector "$DEFAULT" "v0.8.1 throughout"
 
 echo "--- B) Object first, then veerd ---"
 start_ping
-# Both rule sets drop this destination, so a packet that gets through met no program at all.
-ip netns exec "$CLI" ping -6 -i 0.002 -q "$DEF_USID" > "${WORK}/gap.out" 2>&1 &
-GAP_PID=$!
-sleep 0.2
+start_gap "$DEF_FULL"
 attach_new "${OLD_DIR}/veerctl" || { cat "${WORK}/attach.log" >&2; fail "attach with the v0.8.1 veerctl"; }
-sleep 0.2
-kill -INT "$GAP_PID"
-wait "$GAP_PID" 2>/dev/null || true
-GAP_PID=""
+stop_gap "reattach under the v0.8.1 veerd"
 stop_ping "reattach under the v0.8.1 veerd" 0
-read -r gap_sent gap_got < <(awk '/packets transmitted/{print $1, $4}' "${WORK}/gap.out")
-if "$BPFTOOL" net help 2>&1 | grep -q prepend; then
-  [[ "${gap_sent:-0}" -gt 50 && "$gap_got" == 0 ]] || fail "unfiltered during the reattach: ${gap_got:-?} of ${gap_sent:-0}"
-fi
-echo "  packets that met no classifier during the reattach: ${gap_got:-?} of ${gap_sent:-0}"
 no_leftovers "reattach"
 expect_vector "$DEFAULT" "new object, v0.8.1 veerd and veerctl"
 stop_veerd
@@ -306,6 +317,7 @@ echo "  repaired by veerd"
 
 echo "--- D) Failed attaches change nothing ---"
 before="$(attached)"
+[[ "$before" == *veth-te:tcx/ingress:* && "$before" == *wg-wat:tcx/egress:* ]] || fail "both hooks should have a program: '$before'"
 ino="$(stat -c %i "$MAPS")"
 start_ping
 unchanged() { # unchanged <label>
@@ -327,8 +339,11 @@ grep -q 'injected failure: bpftool' "${WORK}/attach.log" || fail "the hook failu
 unchanged "failing second hook"
 if NO_PREPEND=1 FAIL_BPFTOOL="attach tcx_egress pinned ${PIN_ROOT}_next" attach_new "$VEERCTL_BIN"; then fail "attach with a failing second hook succeeded"; fi
 unchanged "failing second hook, bpftool without prepend"
-# The new program is in front of the old one when the detach fails.
+# The new program is in front of the old one when the detach fails. Putting the old one back must
+# not leave the hook empty either.
+start_gap "$DEF_FULL"
 if FAIL_BPFTOOL="net detach tcx_ingress" attach_new "$VEERCTL_BIN"; then fail "attach with a failing detach succeeded"; fi
+stop_gap "failing detach"
 unchanged "failing detach"
 # A run killed between its two renames: the running programs' pins are still in the staging
 # directory, and those of the detached ones were moved aside.

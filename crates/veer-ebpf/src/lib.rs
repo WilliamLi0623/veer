@@ -1244,10 +1244,12 @@ mod imp {
         }
         let mut old_key = None;
         let mut old_keys = Vec::new();
-        for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
-                break;
-            };
+        while let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? {
+            // Without the lock a key can be deleted under the walk, which then starts over: a key
+            // seen twice, or more keys than the map holds, says nothing about the set.
+            if old_keys.contains(&key) || old_keys.len() == map_info.max_entries as usize {
+                return Ok(false);
+            }
             old_keys.push(key);
             old_key = Some(key);
         }
@@ -1309,7 +1311,6 @@ mod imp {
         let config_idx = 3u32;
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
             .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
-        let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
 
         let mut old_key = None;
         let mut old_keys = Vec::new();
@@ -1337,12 +1338,11 @@ mod imp {
         for old in stale {
             map_delete(fd.0, old)?;
         }
-        if !was_ready {
-            map_update(
-                config_fd.0,
-                &config_idx,
-                &(old_state | SID_PREFIXES_READY_BIT),
-            )?;
+        // Read again right before the write: a `v0.8.1` `veerctl` writes the rule bits of this
+        // word without the lock.
+        let state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(old_state);
+        if state & SID_PREFIXES_READY_BIT == 0 {
+            map_update(config_fd.0, &config_idx, &(state | SID_PREFIXES_READY_BIT))?;
         }
         Ok(new_keys.len())
     }
