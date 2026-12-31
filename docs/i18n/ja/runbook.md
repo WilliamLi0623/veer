@@ -117,7 +117,7 @@ veerctl ebpf stats --prom
 
 - **設定変更後に S-BFD `primary_up=0`**：`fast_probe_src`（送信側 overlay IP）と `fast_probe_reflector_ip`（対向の `fast_probe_dst`）の両方が `vrf-c10` 内に設定され、復路ポリシールールが `from <reflector_ip> to <src_ip>` に一致していることを確認してください。
 - **テナント自身の GRE や IPIP などのトンネルが通らない**（`v0.8.1` より後のバージョン）：テナントのトンネルパケットは既定で破棄されます。`tenant_tunnels = "drop-local"`（`ebpf_pin_dir` と Apply モードが必要）を設定して `veerd` を再起動すると、このノード、隣接ノードの設定済みトランスポートアドレス、マルチキャスト、ブロードキャスト宛てのものだけを破棄します。
-- **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。`v0.8.1` より後のバージョンでは、`te_ebpf_sid_filter_degraded` は SID フィルターが設定済みプレフィックスを保持していない間 1 になります（全モードで 5 秒ごとに確認。Observe と Simulate は修復しません）。
+- **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。`v0.8.1` より後のバージョンでは、`te_ebpf_sid_filter_degraded` は SID フィルターが設定済みプレフィックスを保持していない間、または `tenant_tunnels` が適用されていない間 1 になります（全モードで 5 秒ごとに確認。Observe と Simulate は修復しません）。
 - **クライアント netns からの `DF=1` TCP が停滞**：クライアントのデフォルトルート MTU が SRv6-uSID-over-WG 内側 MTU（`1380`）に制限されていることを確認してください。
 - **境界付き書き込み API 有効時に起動拒否**：`agent_write_enabled = true` の場合、`metrics_bind` がループバックアドレスであり、`api_write_token` が 32 バイト以上であることを確認してください。
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**：ルートの投入または読み戻し確認に失敗しています。主経路が無応答の間、`veerd` は主タイムアウトの 2 倍から `max(1 s, 主タイムアウトの 2 倍)` までバックオフしながら再試行し、投入の失敗が続く間、ログはセッションごとに最大 10 s に 1 回です。ルートテーブルと予備経路の最初のホップのインターフェースを確認してください。

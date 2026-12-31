@@ -2732,6 +2732,14 @@ mod imp {
                                 Some(e) if e != 0 => return Err(format!("ended with errno={e}")),
                                 _ => return Ok(()),
                             },
+                            // A kernel without IPv6 (`ipv6.disable=1`, as an SR-MPLS node may run)
+                            // has no handler for the family, and no IPv6 address either.
+                            NLMSG_ERROR
+                                if family == AF_INET6_NL
+                                    && matches!(errno(), Some(e) if e == -libc::EOPNOTSUPP || e == -libc::EAFNOSUPPORT) =>
+                            {
+                                return Ok(())
+                            }
                             NLMSG_ERROR => return Err(format!("errno={:?}", errno())),
                             RTM_NEWROUTE => out.push_route(&buf[off + 16..off + mlen], rt_type),
                             _ => {}

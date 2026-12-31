@@ -2181,7 +2181,7 @@ fn reconcile_sid_filter(
             Some(why) => {
                 eprintln!("ERROR eBPF SRv6 tenant filter (degraded, checked every 5 s): {why}")
             }
-            None => eprintln!("eBPF SRv6 tenant filter holds the configured prefixes"),
+            None => eprintln!("eBPF SRv6 tenant filter matches the configuration"),
         }
         *problem = now;
     }
@@ -2204,6 +2204,9 @@ fn tunnel_ends(
             ends.v6.extend(tx.remote_addr6.map(|a| (a, 128)));
         }
     }
+    // The ends of MPLS carrier tunnels, which need not be those of the adjacencies.
+    ends.v4
+        .extend(cfg.mpls_neighbors.values().map(|m| (m.gateway, 32)));
     ends
 }
 
@@ -2223,8 +2226,8 @@ fn check_tunnel_policy(
             p.dump_local_prefixes()
                 .or_else(|_| p.dump_local_prefixes())
                 .and_then(|l| {
-                    if l.v4.is_empty() {
-                        return Err("the kernel reports no local IPv4 address".to_string());
+                    if l.v4.is_empty() && l.v6.is_empty() {
+                        return Err("the kernel reports no local address".to_string());
                     }
                     Ok(l)
                 })
@@ -2398,15 +2401,18 @@ pub(crate) fn run_agent(
         } else {
             (None, None)
         };
-        // Nobody keeps the list of tunnel ends after this: go back to dropping every tenant tunnel.
-        if let (TenantTunnels::DropLocal, Some(pin_dir)) =
-            (cfg.tenant_tunnels, cfg.ebpf_pin_dir.as_deref())
-        {
-            let wait = std::time::Duration::from_secs(2);
-            if let Err(e) = veer_ebpf::sync_tunnel_policy_within(pin_dir, None, wait) {
-                eprintln!("WARN tenant tunnel policy not reset to drop-all: {e}");
-            }
-        }
+        // Nobody keeps the list of tunnel ends after this: go back to dropping every tenant tunnel,
+        // whatever the setting is now (it has to be removed before a downgrade).
+        let tunnel_err = cfg
+            .ebpf_pin_dir
+            .as_deref()
+            .filter(|dir| std::path::Path::new(dir).join("tunnel_ends_v4").exists())
+            .and_then(|dir| {
+                let wait = std::time::Duration::from_secs(2);
+                veer_ebpf::sync_tunnel_policy_within(dir, None, wait).err()
+            })
+            .map(|e| format!("tenant tunnel policy not reset to drop-all: {e}"));
+        let l2_err = rollback_side_errors(l2_err, tunnel_err);
         let route_res = programmer.rollback_protos(&protos);
         let side_err = rollback_side_errors(wg_err, l2_err);
         if let Some(ref e) = side_err {

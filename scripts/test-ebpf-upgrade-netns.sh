@@ -479,7 +479,10 @@ wait_for 12 "an address in a VRF on the list" gre_is dropped 203.0.113.88
 expect_vector "$CONFIGURED" "drop-local, SID blocks"
 echo "  drop-local: another host reached, own, neighbor, added and VRF addresses dropped"
 stop_veerd
+gre_is passed 203.0.113.9 || fail "drop-local did not outlive a stop of veerd"
 sed -i '/^tenant_tunnels/d' "${WORK}/veerd.toml"
+"$VEERD_BIN" --config "${WORK}/veerd.toml" --rollback > "${WORK}/veerd.log" 2>&1 || fail "rollback"
+gre_is dropped 203.0.113.9 || fail "a rollback with the setting removed left drop-local in force"
 start_veerd "$VEERD_BIN"
 wait_for 12 "back to the default" gre_is dropped 203.0.113.9
 echo "  back to the default: dropped"

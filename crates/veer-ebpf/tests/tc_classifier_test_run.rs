@@ -777,6 +777,11 @@ mod linux {
                 );
             }
         }
+        assert_eq!(
+            fx.verdict(&to4(47, 0, [240, 0, 0, 9])),
+            OK,
+            "a unicast address to Linux"
+        );
         // Other traffic to a tunnel end is not the tunnel check's business.
         assert_eq!(fx.verdict(&to4(1, 0, [10, 98, 12, 1])), OK);
 

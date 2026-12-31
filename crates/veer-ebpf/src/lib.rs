@@ -8,6 +8,7 @@ pub mod l2_abi;
 pub use cli::run_ebpf_cli;
 
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/te_stage3/maps";
@@ -235,7 +236,7 @@ impl FlowKey {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LpmV4Key {
     pub prefixlen: u32,
     /// Network byte order IPv4 address bytes.
@@ -243,7 +244,7 @@ pub struct LpmV4Key {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LpmV6Key {
     pub prefixlen: u32,
     pub addr: [u8; 16],
@@ -279,7 +280,7 @@ pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
 pub const TUNNELS_BY_END_BIT: u32 = 1 << 4;
 
 /// A key of an LPM trie map.
-pub trait LpmKey: Copy + PartialEq {
+pub trait LpmKey: Copy + Ord {
     /// The key with the bits past the prefix length cleared. The trie matches on the prefix bits
     /// only, so a key written by hand with host bits set is the same entry as its masked form.
     fn masked(&self) -> Self;
@@ -303,17 +304,13 @@ impl LpmKey for LpmV4Key {
 /// returned, `new` holds masked keys. An old key that is another spelling of a wanted prefix is
 /// neither: adding the masked form and then deleting the old spelling would remove the entry.
 pub fn lpm_delta<K: LpmKey>(old: &[K], new: &[K]) -> (Vec<K>, Vec<K>) {
-    let old_masked: Vec<K> = old.iter().map(K::masked).collect();
-    let missing = new
-        .iter()
-        .filter(|k| !old_masked.contains(k))
-        .copied()
-        .collect();
+    let have: BTreeSet<K> = old.iter().map(K::masked).collect();
+    let want: BTreeSet<K> = new.iter().copied().collect();
+    let missing = new.iter().filter(|k| !have.contains(k)).copied().collect();
     let stale = old
         .iter()
-        .zip(&old_masked)
-        .filter(|(_, masked)| !new.contains(masked))
-        .map(|(o, _)| *o)
+        .filter(|k| !want.contains(&k.masked()))
+        .copied()
         .collect();
     (missing, stale)
 }
@@ -327,20 +324,16 @@ pub struct TunnelEnds {
 }
 
 #[cfg(target_os = "linux")]
+fn unique<K: LpmKey>(keys: impl Iterator<Item = Result<K, String>>) -> Result<Vec<K>, String> {
+    Ok(keys
+        .collect::<Result<BTreeSet<K>, _>>()?
+        .into_iter()
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
 impl TunnelEnds {
     fn keys(&self) -> Result<(Vec<LpmV4Key>, Vec<LpmV6Key>), String> {
-        fn unique<K: LpmKey>(
-            keys: impl Iterator<Item = Result<K, String>>,
-        ) -> Result<Vec<K>, String> {
-            let mut out: Vec<K> = Vec::new();
-            for key in keys {
-                let key = key?;
-                if !out.contains(&key) {
-                    out.push(key);
-                }
-            }
-            Ok(out)
-        }
         Ok((
             unique(self.v4.iter().map(|&(a, l)| LpmV4Key::new(a, l)))?,
             unique(self.v6.iter().map(|&(a, l)| LpmV6Key::new(a, l)))?,
@@ -1302,8 +1295,9 @@ mod imp {
     ) -> Result<Option<Vec<K>>, String> {
         let mut last = None;
         let mut keys: Vec<K> = Vec::new();
+        let mut seen = BTreeSet::new();
         while let Some(key) = map_get_next_key::<K>(fd, last.as_ref())? {
-            if keys.contains(&key) || keys.len() == max_entries as usize {
+            if !seen.insert(key) || keys.len() == max_entries as usize {
                 return Ok(None);
             }
             keys.push(key);
@@ -1368,6 +1362,9 @@ mod imp {
             return Ok(false);
         }
         let (v4, v6) = ends.keys()?;
+        if v4.is_empty() && v6.is_empty() {
+            return Ok(false);
+        }
         let (Some(old4), Some(old6)) = (
             lpm_keys::<LpmV4Key>(fd4.0, info4.max_entries)?,
             lpm_keys::<LpmV6Key>(fd6.0, info6.max_entries)?,
@@ -1389,9 +1386,13 @@ mod imp {
     ) -> Result<(), String> {
         let keys = ends.map(TunnelEnds::keys).transpose();
         let config_lock = lock_config_map(pin_dir, lock_wait)?;
-        let pins =
-            config_lock.identity(pin_dir, &["tunnel_ends_v4", "tunnel_ends_v6", "config_map"])?;
-        let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, false)?;
+        // Dropping all needs the state word only, so that it works when the lists cannot be opened.
+        let names: &[&str] = if ends.is_some() {
+            &["tunnel_ends_v4", "tunnel_ends_v6", "config_map"]
+        } else {
+            &["config_map"]
+        };
+        let pins = config_lock.identity(pin_dir, names)?;
         let config_fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
             false,
@@ -1418,8 +1419,10 @@ mod imp {
             let Some((v4, v6)) = keys else {
                 return Ok(false);
             };
+            let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, false)?;
+            config_lock.unchanged(&pins)?;
             // A namespace always has a local address: an empty list is a failed read of it.
-            if v4.is_empty() {
+            if v4.is_empty() && v6.is_empty() {
                 return Err("refusing an empty list of tunnel ends".to_string());
             }
             for (family, have, room) in [

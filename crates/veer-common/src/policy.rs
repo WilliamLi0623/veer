@@ -68,7 +68,8 @@ pub enum TenantTunnels {
     /// Every packet that carries another one (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP).
     #[default]
     DropAll,
-    /// Only those addressed to this node or to a neighbor in the configuration.
+    /// Only those addressed to this node, to a transport or MPLS gateway address of a neighbor in
+    /// the configuration, or to multicast, broadcast or 0.0.0.0.
     DropLocal,
 }
 
