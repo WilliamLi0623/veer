@@ -471,7 +471,7 @@ static __always_inline int walk_ipv6_headers(struct __sk_buff *skb, const struct
             return TE_V6_DROP;
         end = ip_end;
     } else if (skb->gso_size == 0) {
-        return TE_V6_DROP;
+        end = off; /* no payload: anything that announces a header in it is dropped below */
     }
 #pragma unroll
     for (int i = 0; i < 6; i++) {
