@@ -2134,6 +2134,8 @@ fn flood_cap_reject_hint(db: FloodDbKind, lsa_origins: usize) -> &'static str {
     }
 }
 
+const SID_SYNC_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
 fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
     let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
         return Ok(0);
@@ -2151,7 +2153,12 @@ fn sync_configured_sid_prefixes(cfg: &AgentConfig) -> Result<usize, String> {
     for fa in &cfg.flex_algos {
         prefixes.push(veer_dataplane::format_v6_block_32(&fa.ula_prefix)?);
     }
-    veer_ebpf::sync_sid_prefixes(pin_dir, &prefixes)
+    // The wait for the map lock sleeps on the runtime thread. A holder (`veerctl ebpf`, the attach
+    // script) needs well under a millisecond, and the attach script's own sync is the likely one
+    // right after a reload, so giving up at once would leave the new filter closed until the next
+    // retry. 2 ms is a fifth of the shortest probe interval the config accepts. A failed attempt
+    // marks the filter degraded and is retried.
+    veer_ebpf::sync_sid_prefixes_within(pin_dir, &prefixes, SID_SYNC_LOCK_WAIT)
         .map_err(|e| format!("failed to synchronize configured prefixes: {e}"))
 }
 
@@ -6794,7 +6801,7 @@ pub(crate) fn run_agent(
                                             Err(e) => {
                                                 sid_filter_sync_degraded = true;
                                                 eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                    "ERROR eBPF SRv6 tenant filter sync failed, retrying every 5 s: {e}"
                                                 )
                                             }
                                         }
@@ -6865,7 +6872,7 @@ pub(crate) fn run_agent(
                                             Err(e) => {
                                                 sid_filter_sync_degraded = true;
                                                 eprintln!(
-                                                    "ERROR eBPF SRv6 tenant filter reload sync failed (filter remains fail-closed): {e}"
+                                                    "ERROR eBPF SRv6 tenant filter sync failed, retrying every 5 s: {e}"
                                                 );
                                             }
                                         }

@@ -72,7 +72,7 @@ jobs:
         run: |
           bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
-          make -C ebpf te_l2_pw.bpf.o
+          make -C ebpf te_l2_pw.bpf.o te_tc_classifier.bpf.o
 
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-') || startsWith(matrix.suite, 'sbfd-')) && '--fault-inject' || '' }}
@@ -165,6 +165,9 @@ jobs:
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                BPF_DIR="$PWD/ebpf" \
                bash ./scripts/test-l2-eline-netns.sh
+          echo "=== [T2-13b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+          sudo VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" \
+               bash ./scripts/test-tenant-filter-netns.sh
 
       - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
         if: startsWith(matrix.suite, 'pq-')
@@ -304,7 +307,7 @@ jobs:
         run: |
           bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
-          make -C ebpf te_l2_pw.bpf.o test-objs
+          make -C ebpf te_l2_pw.bpf.o te_tc_classifier.bpf.o test-objs
 
       - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
@@ -381,21 +384,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./scripts/ci/fetch-veerd-release.sh v0.7.0 target-v07
 
-      - name: Build the te_l2_pw BPF_PROG_TEST_RUN test binary for the 6.12 guest
+      - name: Build the te_l2_pw and te_tc_classifier BPF_PROG_TEST_RUN test binaries for the 6.12 guest
         if: matrix.suite == 'l2-eline'
         run: |
           set -euo pipefail
-          cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run --no-run \
+          cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run --test tc_classifier_test_run --no-run \
             --message-format=json > /tmp/l2-test-build.json
-          exe="$(python3 - /tmp/l2-test-build.json <<'PY'
+          python3 - /tmp/l2-test-build.json > /tmp/l2-test-exes.txt <<'PY'
           import json, sys
           for line in open(sys.argv[1]):
               m = json.loads(line)
-              if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "l2_pw_test_run" and m.get("executable"):
-                  print(m["executable"])
+              if m.get("reason") == "compiler-artifact" and m["target"]["name"] in ("l2_pw_test_run", "tc_classifier_test_run") and m.get("executable"):
+                  print(m["target"]["name"], m["executable"])
           PY
-          )"
-          install -D -m 0755 "$exe" target/ci-fast/l2_pw_test_run
+          test "$(wc -l < /tmp/l2-test-exes.txt)" -eq 2
+          while read -r name exe; do
+            install -D -m 0755 "$exe" "target/ci-fast/$name"
+          done < /tmp/l2-test-exes.txt
 
       - name: Boot Linux 6.12 LTS in virtme-ng and run T2 suite
         env:
@@ -494,6 +499,11 @@ jobs:
             BPFTOOL="${BPFTOOL:-$(command -v bpftool)}"
             "$BPFTOOL" version
             VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/l2_pw_test_run --ignored --test-threads=1
+            echo "=== [6.12] The tenant filter sync of te_tc_classifier.bpf.o on bpffs ==="
+            VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/tc_classifier_test_run --ignored --test-threads=1
+            echo "=== [6.12 T2-12b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+            VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" \
+              bash ./scripts/test-tenant-filter-netns.sh
             ;;
           pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
