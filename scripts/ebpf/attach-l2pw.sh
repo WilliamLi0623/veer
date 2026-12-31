@@ -7,6 +7,8 @@
 #   sudo ./scripts/ebpf/attach-l2pw.sh <ac_iface> [ac_iface2 ...]
 # Env overrides:
 #   NETNS=srv6-lab PIN_ROOT=/sys/fs/bpf/te_l2pw BPF_DIR=/usr/lib/veer
+# Pass every AC on each run: one that is left out loses its program, and its frames then go to the
+# host stack. Remove its service or take the link down first.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -65,14 +67,23 @@ ip -n "$NETNS" link set dev "$SR_DEV" address "$TE_L2_OUTER_DST_MAC"
 
 # Gate W3 P2-4: Detach any existing `te_l2_pw_encap` TCX ingress links across ALL links in $NETNS
 # so previously attached ACs are never left pinned to an unreferenced stale map.
-# A line reads "ac1(5) tcx/ingress te_l2_pw_encap prog_id 46 ...".
+# A line reads "ac1(5) tcx/ingress te_l2_pw_encap prog_id 46 ...". bpftool detaches the last program
+# of a hook, so a hook that also carries a program of another origin is refused before any change.
 shown="$(nsenter --net="/run/netns/${NETNS}" bpftool net show)"
-prev_acs="$(awk '$2 == "tcx/ingress" && $3 ~ /^te_l2_pw_encap/ { sub(/\([0-9]+\)$/, "", $1); print $1 }' <<< "$shown" | sort -u)"
-for dev in $prev_acs; do
-  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
-done
-for dev in "$@"; do
-  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
+hooked="$(awk '$2 == "tcx/ingress" { sub(/\([0-9]+\)$/, "", $1); print $1, $3 }' <<< "$shown")"
+detach=()
+while read -r dev; do
+  [[ -n "$dev" ]] || continue
+  while read -r name; do
+    if [[ "$name" != te_l2_pw_encap* ]]; then
+      echo "ERROR: ${dev} also carries the TCX program '${name}', which is not ours; detach it first" >&2
+      exit 1
+    fi
+    detach+=("$dev")
+  done < <(awk -v d="$dev" '$1 == d { print $2 }' <<< "$hooked")
+done < <({ awk '$2 ~ /^te_l2_pw_encap/ { print $1 }' <<< "$hooked"; printf '%s\n' "$@"; } | sort -u)
+for dev in "${detach[@]}"; do
+  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev"
 done
 rm -rf "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
 mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
