@@ -15,7 +15,10 @@
 #   E. veerd first: the new veerd on the v0.8.1 object reports degraded; the reattach is picked up.
 #   F. Observe mode: reports degraded, writes nothing; after `veerctl ebpf sid-sync` it is clean.
 #   G. veerd restarts under traffic: no loss and the prefix map is not rewritten.
-#   H. teardown-ebpf.sh removes everything. I. The root netns is unchanged.
+#   H. tenant_tunnels: by default a tenant's GRE packet to a host behind this node is dropped; with
+#      "drop-local" it is forwarded, one to an address of this node or of a neighbor is dropped, and
+#      an address that is added is on the list within a tick. Back to the default, all are dropped.
+#   I. teardown-ebpf.sh removes everything. J. The root netns is unchanged.
 #
 # OLD_DIR holds veerd, veerctl and te_tc_classifier.bpf.o of v0.8.1
 # (scripts/ci/fetch-veerd-release.sh v0.8.1 <dir> all).
@@ -408,14 +411,91 @@ stop_ping "5 kills and restarts" 0
   | grep -q '"value":\["0x07"' || fail "a restart rewrote the prefix map"
 expect_vector "$CONFIGURED" "after the restarts"
 
-echo "--- H) Teardown also removes a doubled program ---"
+echo "--- H) Tenant tunnel policy ---"
+ip -n "$CLI" addr add 192.0.2.2/24 dev veth-cli
+ip -n "$RT" addr add 192.0.2.1/24 dev veth-te
+ip -n "$CLI" link set veth-cli address 02:00:00:00:00:0a
+ip -n "$RT" link set veth-te address 02:00:00:00:00:0b
+# A host behind this node, to which the tenant may run a tunnel of its own.
+ip -n "$RT" link add far type veth peer name far-peer netns "$CLI"
+ip -n "$CLI" link set far-peer up
+ip -n "$RT" link set far up
+ip -n "$RT" addr add 203.0.113.1/24 dev far
+ip -n "$RT" neigh add 203.0.113.9 lladdr 02:00:00:00:00:0c dev far nud permanent
+ip netns exec "$RT" sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.veth-te.rp_filter=0
+cat > "${WORK}/gre.py" <<'PY'
+import socket, struct, sys
+def csum(b):
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + 4 + 40, 1, 0, 64, 47, 0,
+                socket.inet_aton("192.0.2.2"), socket.inet_aton(sys.argv[1]))
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(("veth-cli", 0))
+for _ in range(5):
+    s.send(bytes.fromhex("02000000000b02000000000a0800") + h[:10] + struct.pack("!H", csum(h)) + h[12:]
+           + struct.pack("!HH", 0, 0x86DD) + b"\x60" + b"\0" * 39)
+PY
+sec_drops() {
+  "$VEERCTL_BIN" ebpf --pin-dir "$MAPS" stats --json \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["color_stats"]["security_drops"]["packets"])'
+}
+far_tx() { ip netns exec "$RT" cat /sys/class/net/far/statistics/tx_packets; }
+gre_is() { # gre_is <dropped|passed> <destination>
+  local d0
+  d0="$(sec_drops)"
+  ip netns exec "$CLI" python3 "${WORK}/gre.py" "$2"
+  sleep 0.1
+  case "$1" in
+    dropped) (( $(sec_drops) - d0 == 5 )) ;;
+    passed) (( $(sec_drops) - d0 == 0 )) ;;
+  esac
+}
+start_veerd "$VEERD_BIN"
+gre_is dropped 203.0.113.9 || fail "the default policy let a tenant tunnel packet through"
+stop_veerd
+sed -i 's/^\(ebpf_pin_dir.*\)$/\1\ntenant_tunnels = "drop-local"/' "${WORK}/veerd.toml"
+start_veerd "$VEERD_BIN"
+wait_for 12 "drop-local in force" gre_is passed 203.0.113.9
+tx0="$(far_tx)"
+gre_is passed 203.0.113.9 || fail "drop-local: a tunnel packet to another host was dropped"
+(( $(far_tx) - tx0 >= 5 )) || fail "drop-local: the tunnel packets were not forwarded"
+for end in 192.0.2.1 203.0.113.1 10.98.13.1 10.98.13.2 203.0.113.255 127.0.0.1; do
+  gre_is dropped "$end" || fail "drop-local: a tunnel packet to ${end} was not dropped"
+done
+is_degraded 0 || fail "drop-local reports a degraded filter"
+ip -n "$RT" addr add 203.0.113.77/32 dev lo
+wait_for 12 "an added address on the list" gre_is dropped 203.0.113.77
+# A VRF has its own local table.
+ip -n "$RT" link add vrf-t type vrf table 1077
+ip -n "$RT" link set vrf-t up
+ip -n "$RT" link add in-vrf type veth peer name in-vrf-peer
+ip -n "$RT" link set in-vrf master vrf-t
+ip -n "$RT" link set in-vrf up
+ip -n "$RT" addr add 203.0.113.88/32 dev in-vrf
+wait_for 12 "an address in a VRF on the list" gre_is dropped 203.0.113.88
+expect_vector "$CONFIGURED" "drop-local, SID blocks"
+echo "  drop-local: another host reached, own, neighbor, added and VRF addresses dropped"
+stop_veerd
+gre_is passed 203.0.113.9 || fail "drop-local did not outlive a stop of veerd"
+sed -i '/^tenant_tunnels/d' "${WORK}/veerd.toml"
+"$VEERD_BIN" --config "${WORK}/veerd.toml" --rollback > "${WORK}/veerd.log" 2>&1 || fail "rollback"
+gre_is dropped 203.0.113.9 || fail "a rollback with the setting removed left drop-local in force"
+start_veerd "$VEERD_BIN"
+wait_for 12 "back to the default" gre_is dropped 203.0.113.9
+echo "  back to the default: dropped"
+stop_veerd
+
+echo "--- I) Teardown also removes a doubled program ---"
 "$BPFTOOL" prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${WORK_PINS}" type tc
 nsenter --net="/run/netns/${RT}" "$BPFTOOL" net attach tcx_ingress pinned "${WORK_PINS}/te_tc_classify_eth" dev veth-te
 NETNS="$RT" bash "${REPO_ROOT}/scripts/ebpf/teardown-ebpf.sh" tyo > "${WORK}/attach.log" 2>&1 \
   || { cat "${WORK}/attach.log" >&2; fail "teardown"; }
 [[ -z "$(attached | tr -d '[:space:]')" && ! -e "$PIN_ROOT" ]] || fail "teardown left programs or pins"
 
-echo "--- I) Root netns unchanged ---"
+echo "--- J) Root netns unchanged ---"
 ip netns del "$RT"; OWN_RT=0
 ip netns del "$CLI"; OWN_CLI=0
 snapshot_root_netns "${WORK}/root.after"

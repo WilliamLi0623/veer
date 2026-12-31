@@ -116,7 +116,8 @@ veerctl ebpf stats --prom
 ## 8. 常見故障排查
 
 - **修改組態後 S-BFD `primary_up=0`**：確認 `fast_probe_src`（傳送端 overlay IP）與 `fast_probe_reflector_ip`（對端 `fast_probe_dst`）皆已設於 `vrf-c10` 內，且回程原則規則符合 `from <reflector_ip> to <src_ip>`。
-- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 回報 BPF ABI 不符**：`.bpf.o` 與使用者空間執行檔版本不一致，請使用相符的 `.bpf.o` 重新執行 `attach-ebpf.sh`。`v0.8.1` 之後的版本中，`te_ebpf_sid_filter_degraded` 在 SID 過濾器與配置的前綴不一致時為 1（所有模式每 5 秒檢查一次；Observe 與 Simulate 不會修復）。
+- **租戶自己的 GRE、IPIP 等隧道不通**（`v0.8.1` 之後的版本）：租戶的隧道封包預設丟棄。設定 `tenant_tunnels = "drop-local"`（需要 `ebpf_pin_dir` 與 Apply 模式）並重新啟動 `veerd` 後，只丟棄送往本節點、鄰居已設定的傳輸位址、群播或廣播的。
+- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 回報 BPF ABI 不符**：`.bpf.o` 與使用者空間執行檔版本不一致，請使用相符的 `.bpf.o` 重新執行 `attach-ebpf.sh`。`v0.8.1` 之後的版本中，`te_ebpf_sid_filter_degraded` 在 SID 過濾器與配置的前綴不一致，或 `tenant_tunnels` 未生效時為 1（所有模式每 5 秒檢查一次；Observe 與 Simulate 不會修復）。
 - **用戶端 netns 內 `DF=1` TCP 停滯**：確認用戶端預設路由 MTU 已限制為 SRv6-uSID-over-WG 內層 MTU（`1380`）。
 - **啟用有界寫入 API 後拒絕啟動**：當 `agent_write_enabled = true` 時，確認 `metrics_bind` 為迴環位址且 `api_write_token` 長度至少 `32` 位元組。
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**：路由下發或回讀驗證失敗。只要主路徑仍無回覆，`veerd` 就持續重試，退避從主逾時的 2 倍起，上限為 `max(1 s, 主逾時的 2 倍)`，安裝持續失敗期間每個工作階段最多每 10 s 記錄一次。請檢查路由表以及備援路徑第一跳的介面。

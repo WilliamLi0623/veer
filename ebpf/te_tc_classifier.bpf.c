@@ -13,7 +13,9 @@
 //   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
 //   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
 //   stack would strip priority tags and deliver the packet unseen), a frame too short for its
-//   IPv4 header (options included) or IPv6 header, and IPv4 UDP without a whole UDP header.
+//   IPv4 header (options included) or IPv6 header, IPv4 UDP without a whole UDP header, and
+//   packets that carry another packet (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP): all of them, or
+//   with config_map[3] bit 4 only those addressed to where a tunnel can end.
 //
 // Program 2 (`te_tc_oif_counter_l3`): attached at egress of L3 tunnel interfaces
 //   (`wg-*`, `gre-*`) inside `netns: srv6-lab` (no Ethernet header).
@@ -38,6 +40,8 @@
 #define DEFAULT_PROBE_PORT 52010
 #define DEFAULT_SBFD_PORT  52030
 #define IPPROTO_ROUTING    43
+#define TE_IPPROTO_L2TP    115
+#define TE_IPPROTO_MPLS    137
 
 /* What has to be in the linear area for the reads through packet pointers: the Ethernet header,
  * then the fixed IPv4 or IPv6 header. Everything behind them is read with bpf_skb_load_bytes or
@@ -103,6 +107,24 @@ struct {
     __type(key, struct lpm_v6_key);
     __type(value, __u32);
 } blocked_sid_prefixes SEC(".maps");
+
+/* Addresses at which this node (or a configured neighbor) takes a tunnel packet apart. Used only
+ * while config_map[3] bit 4 is set; without it every tenant tunnel packet is dropped. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct lpm_v4_key);
+    __type(value, __u32);
+} tunnel_ends_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct lpm_v6_key);
+    __type(value, __u32);
+} tunnel_ends_v6 SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -265,6 +287,38 @@ static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
     return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
 }
 
+/* IP protocols that carry a packet inside another without UDP: the classifier sees the outer header
+ * only, and the inner packet comes out behind it where the tunnel ends. */
+static __always_inline int is_tunnel_proto(__u8 proto) {
+    return proto == IPPROTO_IPIP || proto == IPPROTO_IPV6 || proto == IPPROTO_GRE ||
+        proto == TE_IPPROTO_L2TP || proto == TE_IPPROTO_MPLS;
+}
+
+static __always_inline int tunnels_only_by_end(void) {
+    __u32 idx = 3;
+    __u32 *state = bpf_map_lookup_elem(&config_map, &idx);
+    return state && (*state & (1u << 4));
+}
+
+static __always_inline int is_blocked_tunnel_v4(__be32 daddr) {
+    if (!tunnels_only_by_end())
+        return 1;
+    /* Multicast can end anywhere; limited broadcast, and a packet from 0.0.0.0 to 0.0.0.0, are
+     * delivered locally without a route that says so. */
+    if (daddr == 0 || daddr == 0xffffffffu || (bpf_ntohl(daddr) >> 28) == 0xe)
+        return 1;
+    struct lpm_v4_key key = { .prefixlen = 32, .addr = daddr };
+    return bpf_map_lookup_elem(&tunnel_ends_v4, &key) != NULL;
+}
+
+static __always_inline int is_blocked_tunnel_v6(const struct ipv6hdr *ip6) {
+    if (!tunnels_only_by_end() || ip6->daddr.in6_u.u6_addr8[0] == 0xff)
+        return 1;
+    struct lpm_v6_key key = { .prefixlen = 128 };
+    __builtin_memcpy(key.addr, ip6->daddr.in6_u.u6_addr8, sizeof(key.addr));
+    return bpf_map_lookup_elem(&tunnel_ends_v6, &key) != NULL;
+}
+
 /* Returns TE_SHOT to signal TC_ACT_SHOT (security drop). The caller has made the fixed IPv4
  * header linear, so one that is still out of reach is missing from the packet. */
 static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
@@ -291,6 +345,9 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     __u8 proto = ip->protocol;
     __u32 dscp = ((__u32)ip->tos >> 2) & 0x3f;
     __be16 dst_port = 0;
+    /* Every fragment names the protocol, so this holds for fragments too. */
+    if (is_tunnel_proto(proto) && is_blocked_tunnel_v4(dst_ip))
+        return TE_SHOT;
 
     __u32 feat = get_feature_flags();
     __u16 frag_off = bpf_ntohs(ip->frag_off);
@@ -392,33 +449,41 @@ static __always_inline int is_ndp_destination(const struct ipv6hdr *ip6) {
     return ((first & 0xffc0u) == 0xfe80u) || ip6->daddr.in6_u.u6_addr8[0] == 0xff;
 }
 
+#define TE_V6_PASS   0
+#define TE_V6_DROP   1 /* a routing header, or a chain that cannot be walked */
+#define TE_V6_TUNNEL 2 /* carries another packet */
+
+static __always_inline int ipv6_payload_kind(__u8 next) {
+    return is_tunnel_proto(next) ? TE_V6_TUNNEL : TE_V6_PASS;
+}
+
 /* Walk a bounded IPv6 extension-header chain and fail closed on malformed headers. */
-static __always_inline int has_ipv6_routing_header(struct __sk_buff *skb, const struct ipv6hdr *ip6) {
+static __always_inline int walk_ipv6_headers(struct __sk_buff *skb, const struct ipv6hdr *ip6) {
     __u8 next = ip6->nexthdr;
     __u32 off = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
 #pragma unroll
     for (int i = 0; i < 6; i++) {
         if (next == IPPROTO_ROUTING)
-            return 1;
+            return TE_V6_DROP;
         if (next != IPPROTO_HOPOPTS && next != IPPROTO_DSTOPTS && next != IPPROTO_FRAGMENT &&
             next != IPPROTO_AH)
-            return 0;
+            return ipv6_payload_kind(next);
         __u8 hdr[8] = {};
         if (off + sizeof(hdr) > skb->len || bpf_skb_load_bytes(skb, off, hdr, sizeof(hdr)) != 0)
-            return 1;
+            return TE_V6_DROP;
         __u8 current = next;
         next = hdr[0];
         __u32 len = current == IPPROTO_FRAGMENT ? 8 :
             (current == IPPROTO_AH ? ((__u32)hdr[1] + 2) * 4 : ((__u32)hdr[1] + 1) * 8);
         if (len < 8 || off + len > skb->len)
-            return 1;
+            return TE_V6_DROP;
         /* Behind the fragment header of a later fragment comes payload, not another header. The
          * first fragment is walked in full, and the packet cannot be reassembled without it. */
         if (current == IPPROTO_FRAGMENT && (hdr[2] != 0 || (hdr[3] & 0xf8) != 0))
-            return next == IPPROTO_ROUTING;
+            return next == IPPROTO_ROUTING ? TE_V6_DROP : ipv6_payload_kind(next);
         off += len;
     }
-    return 1;
+    return TE_V6_DROP;
 }
 
 SEC("tc")
@@ -480,7 +545,9 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
             is_icmpv6_ndp(skb, data, data_end, sizeof(struct ethhdr) + sizeof(*ip6))) {
             return TC_ACT_OK;
         }
-        if (has_ipv6_routing_header(skb, ip6) || is_tenant_sid_block(ip6)) {
+        int kind = walk_ipv6_headers(skb, ip6);
+        if (kind == TE_V6_DROP || is_tenant_sid_block(ip6) ||
+            (kind == TE_V6_TUNNEL && is_blocked_tunnel_v6(ip6))) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
         }

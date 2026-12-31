@@ -131,7 +131,8 @@ mod linux {
     use veer_ebpf::{
         get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, set_default_color,
         set_flow_rule, sid_filter_in_sync, sync_feature_flags, sync_sid_prefixes,
-        sync_sid_prefixes_within, SkbTestRunCtx, SID_PREFIXES_READY_BIT,
+        sync_sid_prefixes_within, sync_tunnel_policy_within, tunnel_policy_in_sync, SkbTestRunCtx,
+        TunnelEnds, SID_PREFIXES_READY_BIT, TUNNELS_BY_END_BIT,
     };
 
     const OK: u32 = 0;
@@ -623,7 +624,7 @@ mod linux {
     #[ignore = "needs root, bpffs, bpftool, built .o"]
     fn a_total_length_of_zero_is_accepted_on_gso_packets_only() {
         let fx = Fixture::new("big");
-        for (proto, l4) in [(6u8, vec![0u8; 40]), (47, vec![0u8; 40]), (UDP, udp(4000))] {
+        for (proto, l4) in [(6u8, vec![0u8; 40]), (50, vec![0u8; 40]), (UDP, udp(4000))] {
             let mut pkt = ipv4_frame(5, proto, 0, &l4);
             pkt[14 + 2..14 + 4].copy_from_slice(&[0, 0]);
             assert_eq!(fx.verdict_gso(&pkt), OK, "protocol {proto}");
@@ -687,6 +688,144 @@ mod linux {
             );
         }
         assert_eq!(fx.verdict(&frag(OUTSIDE, ROUTING, 1, 0, &too_long)), SHOT);
+    }
+
+    /// A tunnel packet is dropped whatever it carries and wherever it goes, unless the policy is to
+    /// drop by where the tunnel ends. A failed sync goes back to dropping all.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn tenant_tunnel_packets_follow_the_policy() {
+        const TUNNELS: [u8; 5] = [4, 41, 47, 115, 137];
+        const DSTOPTS: u8 = 60;
+        const FRAGMENT: u8 = 44;
+        let wait = Duration::from_secs(1);
+        let to4 = |proto: u8, frag: u16, dst: [u8; 4]| {
+            let mut f = ipv4_frame(5, proto, frag, &[0u8; 48]);
+            f[14 + 16..14 + 20].copy_from_slice(&dst);
+            f
+        };
+        let to6 = |next: u8, dst: &str| ipv6_frame(dst.parse().unwrap(), next, 64, &[0u8; 48]);
+        let fx = Fixture::new("tun");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+
+        // A fresh classifier, and one whose policy is to drop all.
+        assert!(tunnel_policy_in_sync(&fx.maps(), None).unwrap());
+        for proto in TUNNELS {
+            assert_eq!(
+                fx.verdict(&to4(proto, 0, [198, 51, 100, 1])),
+                SHOT,
+                "{proto}"
+            );
+            assert_eq!(
+                fx.verdict(&to4(proto, 0x0010, [198, 51, 100, 1])),
+                SHOT,
+                "{proto}"
+            );
+            assert_eq!(fx.verdict(&to6(proto, OUTSIDE)), SHOT, "{proto}");
+        }
+        for proto in [1u8, 50, 51, 89, 132] {
+            assert_eq!(fx.verdict(&to4(proto, 0, [198, 51, 100, 1])), OK, "{proto}");
+        }
+        assert_eq!(fx.verdict(&to6(ICMPV6, OUTSIDE)), OK);
+
+        let ends = TunnelEnds {
+            v4: vec![
+                ("10.98.12.1".parse().unwrap(), 32),
+                ("127.0.0.0".parse().unwrap(), 8),
+            ],
+            v6: vec![("2001:db8:ee::1".parse().unwrap(), 128)],
+        };
+        assert!(!tunnel_policy_in_sync(&fx.maps(), Some(&ends)).unwrap());
+        sync_tunnel_policy_within(&fx.maps(), Some(&ends), wait).unwrap();
+        assert!(tunnel_policy_in_sync(&fx.maps(), Some(&ends)).unwrap());
+        assert!(!tunnel_policy_in_sync(&fx.maps(), None).unwrap());
+        for proto in TUNNELS {
+            assert_eq!(fx.verdict(&to4(proto, 0, [198, 51, 100, 1])), OK, "{proto}");
+            for end in [
+                [10, 98, 12, 1],
+                [127, 1, 2, 3],
+                [0, 0, 0, 0],
+                [224, 0, 0, 9],
+                [255, 255, 255, 255],
+            ] {
+                assert_eq!(fx.verdict(&to4(proto, 0, end)), SHOT, "{proto} {end:?}");
+                assert_eq!(
+                    fx.verdict(&to4(proto, 0x0010, end)),
+                    SHOT,
+                    "{proto} {end:?}"
+                );
+            }
+            assert_eq!(fx.verdict(&to6(proto, OUTSIDE)), OK, "{proto}");
+            assert_eq!(fx.verdict(&to6(proto, "2001:db8:ee::1")), SHOT, "{proto}");
+            assert_eq!(fx.verdict(&to6(proto, "ff0e::1")), SHOT, "{proto}");
+            assert_eq!(fx.verdict(&to6(proto, IN_USID)), SHOT, "{proto}");
+            // Behind an extension header, and in a later fragment.
+            let mut opts = vec![proto, 0, 1, 4, 0, 0, 0, 0];
+            opts.extend_from_slice(&[0u8; 40]);
+            let later = [proto, 0, 0, 0x10, 0, 0, 0, 1, 9, 9, 9, 9, 9, 9, 9, 9];
+            for (dst, want) in [("2001:db8:ee::1", SHOT), (OUTSIDE, OK)] {
+                let dst: Ipv6Addr = dst.parse().unwrap();
+                assert_eq!(
+                    fx.verdict(&ipv6_frame(dst, DSTOPTS, 64, &opts)),
+                    want,
+                    "{proto}"
+                );
+                assert_eq!(
+                    fx.verdict(&ipv6_frame(dst, FRAGMENT, 64, &later)),
+                    want,
+                    "{proto}"
+                );
+            }
+        }
+        assert_eq!(
+            fx.verdict(&to4(47, 0, [240, 0, 0, 9])),
+            OK,
+            "a unicast address to Linux"
+        );
+        // Other traffic to a tunnel end is not the tunnel check's business.
+        assert_eq!(fx.verdict(&to4(1, 0, [10, 98, 12, 1])), OK);
+
+        // The other writers of the state word keep the policy.
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        assert_ne!(
+            sync_feature_flags(&fx.maps()).unwrap() & TUNNELS_BY_END_BIT,
+            0
+        );
+        assert!(tunnel_policy_in_sync(&fx.maps(), Some(&ends)).unwrap());
+
+        // An address that went away, one that came.
+        let moved = TunnelEnds {
+            v4: vec![("10.98.13.1".parse().unwrap(), 32)],
+            v6: vec![],
+        };
+        sync_tunnel_policy_within(&fx.maps(), Some(&moved), wait).unwrap();
+        assert_eq!(fx.verdict(&to4(47, 0, [10, 98, 12, 1])), OK);
+        assert_eq!(fx.verdict(&to4(47, 0, [10, 98, 13, 1])), SHOT);
+        assert_eq!(fx.verdict(&to6(47, "2001:db8:ee::1")), OK);
+
+        // Lists that cannot be right, or do not fit.
+        let too_many = TunnelEnds {
+            v4: (0..1025u32)
+                .map(|i| ((0x0a00_0000 + i).into(), 32))
+                .collect(),
+            v6: vec![],
+        };
+        for bad in [&too_many, &TunnelEnds::default()] {
+            sync_tunnel_policy_within(&fx.maps(), Some(&moved), wait).unwrap();
+            assert!(sync_tunnel_policy_within(&fx.maps(), Some(bad), wait).is_err());
+            assert_eq!(
+                fx.verdict(&to4(47, 0, [198, 51, 100, 1])),
+                SHOT,
+                "back to dropping all"
+            );
+        }
+        sync_tunnel_policy_within(&fx.maps(), Some(&moved), wait).unwrap();
+        sync_tunnel_policy_within(&fx.maps(), None, wait).unwrap();
+        assert_eq!(fx.verdict(&to4(47, 0, [198, 51, 100, 1])), SHOT);
+        assert_eq!(
+            get_config_u32(&fx.maps(), 3).unwrap() & TUNNELS_BY_END_BIT,
+            0
+        );
     }
 
     /// NDP is recognised by its type and code; a frame that ends before them is not NDP. (A frame

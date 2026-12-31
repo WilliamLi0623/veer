@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "ebpf.title": "eBPF 分类器与热规则（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分类器运行在 <code>srv6-lab</code> 内的 <code>veth-te</code> 上，无需重启 <code>veerd</code> 即可热更新策略。匹配优先级严格固定：",
   "ebpf.flow.aria": "TCX 分类器匹配顺序",
-  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。<code>v0.8.1</code> 之后的版本中，所有分片仍跳过 <code>flow_rules</code>，但发往探测端口或 S-BFD 端口的 UDP 首个分片会被丢弃；内核摘掉一层 VLAN 标签后帧内仍带标签（叠加标签）的帧，长度不足以容纳其 IPv4 或 IPv6 头的帧，以及 UDP 头不完整的 IPv4 UDP 报文（未分片或首个分片），同样丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记。<code>v0.8.1</code> 之后的版本中，拦截的 SID 前缀来自配置；map 提交前与 <code>v0.8.1</code> 相同，只拦截两个默认段 <code>fd7e:7e00::/32</code> 与 <code>fd7e:7e0f::/32</code>。",
+  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。<code>v0.8.1</code> 之后的版本中，所有分片仍跳过 <code>flow_rules</code>，但发往探测端口或 S-BFD 端口的 UDP 首个分片会被丢弃；内核摘掉一层 VLAN 标签后帧内仍带标签（叠加标签）的帧，长度不足以容纳其 IPv4 或 IPv6 头的帧，以及 UDP 头不完整的 IPv4 UDP 报文（未分片或首个分片），同样丢弃。租户发出的隧道报文（IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP）同样丢弃：默认全部丢弃；设为 <code>tenant_tunnels = \"drop-local\"</code> 时只丢弃发往本节点、邻居已配置的传输地址、组播或广播的。每次变更规则时，工具会自动同步分类器的空表短路标记。<code>v0.8.1</code> 之后的版本中，拦截的 SID 前缀来自配置；map 提交前与 <code>v0.8.1</code> 相同，只拦截两个默认段 <code>fd7e:7e00::/32</code> 与 <code>fd7e:7e0f::/32</code>。",
   "ebpf.cmd.label": "常用热规则与状态查询命令",
 
   "api.title": "HTTP API、指标与只读 RCA",
@@ -201,7 +201,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "rb.lede": "回滚仅清理 <code>proto 199</code> 路由、策略规则与实验 eBPF 钩子，不会影响宿主机路由、既有路由命名空间和 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，<code>--rollback</code> 以非零状态退出。",
   "rb.faq.title": "常见故障现象",
   "rb.faq.1": "<b>修改配置后 S-BFD <code>primary_up = 0</code>：</b>确认本端 <code>fast_probe_src</code> 与对端 <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）均已配在 <code>vrf-c10</code> 内，且回程策略规则匹配 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>。",
-  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。<code>v0.8.1</code> 之后的版本中，<code>te_ebpf_sid_filter_degraded</code> 在 SID 过滤器与配置的前缀不一致时为 1（所有模式每 5 秒检查一次；Observe 与 Simulate 不会修复）。",
+  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。<code>v0.8.1</code> 之后的版本中，<code>te_ebpf_sid_filter_degraded</code> 在 SID 过滤器与配置的前缀不一致，或 <code>tenant_tunnels</code> 未生效时为 1（所有模式每 5 秒检查一次；Observe 与 Simulate 不会修复）。",
   "rb.faq.3": "<b>客户端命名空间出现 <code>DF=1</code> TCP 卡顿：</b>将客户端默认路由 MTU 限制为内层 SRv6-uSID over WireGuard 的 MTU（<code>1380</code>）。",
   "rb.faq.4": "<b>启用有界写入后拒绝启动：</b>当 <code>agent_write_enabled = true</code> 时，<code>metrics_bind</code> 必须为回环地址，且 <code>api_write_token</code> 长度至少 32 字节。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢出或旧版标签抖动：</b><code>v0.7.0</code> 已将旧版 <code>ifindex mod 32</code> 替换为 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）用户态稳定分配的 255 槽位 + 255 号溢出槽（<code>iface=\"other\"</code>）。请先升级 <code>veerd</code> 再重载 <code>te_tc_classifier.bpf.o</code>。",
