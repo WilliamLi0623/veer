@@ -858,7 +858,11 @@ mod linux {
     fn ndp_needs_its_type_and_code_bytes() {
         let fx = Fixture::new("short6");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), SHOT, "truncated IPv6 payload");
+        assert_eq!(
+            fx.verdict(&tenant6(OUTSIDE)[..14 + 40]),
+            SHOT,
+            "truncated IPv6 payload"
+        );
         // Block the multicast range the solicitation goes to, so that only NDP gets through.
         sync_sid_prefixes(&fx.maps(), &[prefix("ff02::")]).unwrap();
         let ns = neighbor_solicitation();
