@@ -121,8 +121,9 @@ for dev in "${TUN_DEVS[@]}"; do
   fi
 done
 
-exec 9> "/run/veer-ebpf-${NETNS}-${PIN_ROOT##*/}.lock"
-flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS" >&2; exit 1; }
+# One run at a time per namespace (the hooks) and per pin directory.
+exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
+{ flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
 
 # A run that was killed can have left the pins of the running programs under another name (the new
 # ones not yet moved into place, or the previous ones moved aside). Give them their name back.

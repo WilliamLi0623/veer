@@ -32,8 +32,9 @@ case "$ROLE" in
     ;;
 esac
 
-exec 9> "/run/veer-ebpf-${NETNS}-${PIN_ROOT##*/}.lock"
-flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS" >&2; exit 1; }
+# One run at a time per namespace (the hooks) and per pin directory.
+exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
+{ flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
 
 netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
 
@@ -54,12 +55,16 @@ for block in json.load(sys.stdin):
 ' "$1" "$2"
 }
 
-# Takes every program of ours off a hook (an interrupted reload can leave two).
+# Takes every program of ours off a hook (an interrupted reload can leave two). A hook that also
+# carries a program of another origin is left as it is, and the other hooks are still cleared.
 clear_hook() { # clear_hook <ingress|egress> <dev>
   local ids id
   ip -n "$NETNS" link show "$2" >/dev/null 2>&1 || return 0
-  ids="$(hook_ids "$1" "$2")" || return 1
-  for id in $ids; do netns_bpftool net detach "tcx_$1" dev "$2" || return 1; done
+  if ! ids="$(hook_ids "$1" "$2")"; then
+    echo "WARN: leaving $2 $1 alone" >&2
+    return 0
+  fi
+  for id in $ids; do netns_bpftool net detach "tcx_$1" dev "$2" || true; done
 }
 
 if [[ -e "/run/netns/${NETNS}" ]]; then

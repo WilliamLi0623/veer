@@ -2056,9 +2056,6 @@ mod imp {
             std::mem::take(&mut self.oif_map_reloaded)
         }
 
-        /// Returns `true` once after the pinned tenant SID filter map changes, so the daemon can
-        /// reapply the configured prefix set after an eBPF object reload.
-
         fn maybe_refresh(&mut self) {
             if self.last_stat_check.elapsed() < std::time::Duration::from_secs(30)
                 && self.color_fd.is_some()

@@ -83,7 +83,7 @@ cleanup() {
   if [[ "$OWN_RT" == 1 ]]; then ip netns del "$RT" 2>/dev/null || true; fi
   if [[ "$OWN_CLI" == 1 ]]; then ip netns del "$CLI" 2>/dev/null || true; fi
   rm -rf "$PIN_ROOT" "$WORK_PINS" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old" "$WORK" \
-    "/run/veer-ebpf-${RT}-${PIN_ROOT##*/}.lock" || true
+    "/run/veer-ebpf-ns-${RT}.lock" "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock" || true
 }
 trap cleanup EXIT
 fail() {
@@ -342,9 +342,10 @@ mv "$PIN_ROOT" "${PIN_ROOT}_old"
 if FAIL_BPFTOOL="prog loadall" attach_new "$VEERCTL_BIN"; then fail "attach with a failing load succeeded"; fi
 unchanged "after a run killed before its restore"
 # Two runs at once: the second is refused.
-exec 8> "/run/veer-ebpf-${RT}-${PIN_ROOT##*/}.lock"
+exec 8> "/run/veer-ebpf-ns-${RT}.lock"
 flock 8
 if attach_new "$VEERCTL_BIN"; then fail "a second attach ran beside the first"; fi
+grep -q 'another attach-ebpf.sh' "${WORK}/attach.log" || { cat "${WORK}/attach.log" >&2; fail "the second run failed for another reason"; }
 exec 8>&-
 unchanged "second run refused"
 expect_vector "$CONFIGURED" "after the failures"
