@@ -501,22 +501,6 @@ impl LocalPrefixes {
             }
         }
     }
-
-    #[cfg(target_os = "linux")]
-    fn push_local_route(&mut self, msg: &[u8], family: u8) {
-        if msg.len() < 12 || msg[0] != family {
-            return;
-        }
-        let rt_type = msg[7];
-        let wanted = if family == AF_INET_NL {
-            rt_type == 2 || rt_type == 3 // local or broadcast
-        } else {
-            rt_type == 2 || rt_type == 4 // local or anycast
-        };
-        if wanted {
-            self.push_route(msg, rt_type);
-        }
-    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2680,11 +2664,20 @@ mod imp {
 
         /// Read-only dump of the prefixes that this namespace delivers locally: routes of type
         /// `local`, `broadcast` (IPv4) and `anycast` (IPv6) in every table, VRF tables included.
-        /// One unfiltered dump per address family is made and the route types are filtered here.
+        /// The kernel walks every table but replies with the routes of the asked type only, so the
+        /// frame limit below holds for a table of any size.
         pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
+            const RTN_LOCAL: u8 = 2;
+            const RTN_BROADCAST: u8 = 3;
+            const RTN_ANYCAST: u8 = 4;
             let mut out = LocalPrefixes::default();
-            for family in [AF_INET_NL, AF_INET6_NL] {
-                if let Err(e) = self.dump_routes_of_type(family, None, &mut out) {
+            for (family, rt_type) in [
+                (AF_INET_NL, RTN_LOCAL),
+                (AF_INET_NL, RTN_BROADCAST),
+                (AF_INET6_NL, RTN_LOCAL),
+                (AF_INET6_NL, RTN_ANYCAST),
+            ] {
+                if let Err(e) = self.dump_routes_of_type(family, rt_type, &mut out) {
                     // Replies of the failed dump may still be queued on the socket.
                     let _ = self.reconnect();
                     return Err(format!("local route dump: {e}"));
@@ -2696,7 +2689,7 @@ mod imp {
         fn dump_routes_of_type(
             &mut self,
             family: u8,
-            rt_type: Option<u8>,
+            rt_type: u8,
             out: &mut LocalPrefixes,
         ) -> Result<(), String> {
             self.seq = self.seq.wrapping_add(1).max(1);
@@ -2708,7 +2701,7 @@ mod imp {
             pkt[8..12].copy_from_slice(&target_seq.to_ne_bytes());
             pkt[16] = family;
             if self.strict_chk {
-                pkt[16 + 7] = rt_type.unwrap_or(0);
+                pkt[16 + 7] = rt_type;
             }
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
                 return Err(format!("send failed: {}", std::io::Error::last_os_error()));
@@ -2763,14 +2756,7 @@ mod imp {
                                 return Ok(())
                             }
                             NLMSG_ERROR => return Err(format!("errno={:?}", errno())),
-                            RTM_NEWROUTE => {
-                                let msg = &buf[off + 16..off + mlen];
-                                if let Some(rt_type) = rt_type {
-                                    out.push_route(msg, rt_type);
-                                } else {
-                                    out.push_local_route(msg, family);
-                                }
-                            }
+                            RTM_NEWROUTE => out.push_route(&buf[off + 16..off + mlen], rt_type),
                             _ => {}
                         }
                     }

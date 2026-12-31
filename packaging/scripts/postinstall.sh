@@ -7,7 +7,9 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 fi
 
 if [ -f /etc/veer/veerd.toml ]; then
-    echo "veer eBPF notice: if the TCX classifier is attached, re-run scripts/ebpf/attach-ebpf.sh with the matching release object after this install or upgrade."
+    echo "veer eBPF notice: a TC classifier that is attached stays the old one after an upgrade."
+    echo "Re-attach it to get the fixes in it: scripts/ebpf/attach-ebpf.sh <role> /usr/lib/veer"
+    echo "(the script is in the source tree of this release, not in the package)."
 fi
 
 if [ -f /etc/srv6-lab/agent.toml ] && [ ! -f /etc/veer/veerd.toml ]; then
