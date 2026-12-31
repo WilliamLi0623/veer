@@ -38,6 +38,19 @@ for tool in bpftool nsenter flock awk ip; do
 done
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
 { flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
+# veerd and veerctl lock the maps directory itself while they write.
+lock_maps() {
+  [[ -d "${PIN_ROOT}/maps" ]] || return 0
+  exec 8< "${PIN_ROOT}/maps"
+  local i
+  for ((i = 0; i < 50; i++)); do # BusyBox flock has no -w
+    if flock -n 8; then return 0; fi
+    sleep 0.1
+  done
+  echo "ERROR: veerd or veerctl is updating ${PIN_ROOT}/maps; retry the teardown" >&2
+  exit 1
+}
+lock_maps
 
 netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
 

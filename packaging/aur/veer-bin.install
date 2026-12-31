@@ -13,4 +13,6 @@ post_install() {
 
 post_upgrade() {
   post_install
+  echo "veer eBPF notice: a TC classifier that is attached stays the old one after an upgrade."
+  echo "Re-attach it: scripts/ebpf/attach-ebpf.sh <role> /usr/lib/veer (from the source tree of this release)."
 }

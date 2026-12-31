@@ -508,6 +508,12 @@ mod linux {
             }
         }
         assert_eq!(fx.security_drops(), 16);
+        // Neither do MPLS frames.
+        for ethertype in [[0x88, 0x47], [0x88, 0x48]] {
+            let mut mpls = tenant4(4000);
+            mpls[12..14].copy_from_slice(&ethertype);
+            assert_eq!(fx.verdict(&mpls), SHOT);
+        }
         // Other non-IP frames still pass untouched: ARP.
         let mut arp = tenant4(4000)[..12].to_vec();
         arp.extend_from_slice(&[0x08, 0x06]);
@@ -690,6 +696,44 @@ mod linux {
         assert_eq!(fx.verdict(&frag(OUTSIDE, ROUTING, 1, 0, &too_long)), SHOT);
     }
 
+    /// IPv6 extension-header walks stop at the IPv6 payload length and never inspect Ethernet
+    /// padding as another extension header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn ipv6_extension_walk_does_not_read_ethernet_padding() {
+        const DSTOPTS: u8 = 60;
+        const UDP: u8 = 17;
+        let fx = Fixture::new("pad6");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        // The declared payload contains one destination-options header whose next header is another
+        // destination-options header. The second header exists only in Ethernet padding and claims
+        // UDP, which the old skb->len-bounded walk accepted.
+        let mut frame = ipv6_frame(
+            OUTSIDE.parse().unwrap(),
+            DSTOPTS,
+            64,
+            &[DSTOPTS, 0, 0, 0, 0, 0, 0, 0],
+        );
+        frame[14 + 4..14 + 6].copy_from_slice(&8u16.to_be_bytes());
+        frame.extend_from_slice(&[UDP, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(fx.verdict(&frame), SHOT);
+
+        // A packet without payload: fine with "no next header", not with a header in the padding.
+        const NONE: u8 = 59;
+        for (next, dst, want) in [
+            (NONE, OUTSIDE, OK),
+            (NONE, IN_USID, SHOT),
+            (DSTOPTS, OUTSIDE, SHOT),
+            (0, OUTSIDE, SHOT),
+            (43, OUTSIDE, SHOT),
+            (41, OUTSIDE, SHOT),
+        ] {
+            let mut empty = ipv6_frame(dst.parse().unwrap(), next, 64, &[UDP, 0, 0, 0, 0, 0, 0, 0]);
+            empty[14 + 4..14 + 6].copy_from_slice(&[0, 0]);
+            assert_eq!(fx.verdict(&empty), want, "{next} {dst}");
+        }
+    }
+
     /// A tunnel packet is dropped whatever it carries and wherever it goes, unless the policy is to
     /// drop by where the tunnel ends. A failed sync goes back to dropping all.
     #[test]
@@ -835,13 +879,17 @@ mod linux {
     fn ndp_needs_its_type_and_code_bytes() {
         let fx = Fixture::new("short6");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), OK, "header only");
+        assert_eq!(
+            fx.verdict(&tenant6(OUTSIDE)[..14 + 40]),
+            SHOT,
+            "truncated IPv6 payload"
+        );
         // Block the multicast range the solicitation goes to, so that only NDP gets through.
         sync_sid_prefixes(&fx.maps(), &[prefix("ff02::")]).unwrap();
         let ns = neighbor_solicitation();
         assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
         assert_eq!(fx.verdict(&ns[..14 + 40 + 1]), SHOT);
-        assert_eq!(fx.security_drops(), 1);
+        assert_eq!(fx.security_drops(), 2);
     }
 
     /// Writers exclude each other through the pin directory, and a writer that cannot get the

@@ -487,10 +487,7 @@ impl LocalPrefixes {
             return;
         }
         let dst_len = msg[1];
-        let dst = parse_nlas(&msg[12..])
-            .into_iter()
-            .find(|(t, _)| *t == RTA_DST)
-            .map(|(_, v)| v);
+        let dst = find_nla(&msg[12..], RTA_DST);
         // A default route has no destination attribute.
         if msg[0] == AF_INET_NL {
             let raw = dst.unwrap_or(&[0; 4]);
@@ -504,6 +501,23 @@ impl LocalPrefixes {
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_nla(data: &[u8], wanted: u16) -> Option<&[u8]> {
+    let mut off = 0usize;
+    while off + 4 <= data.len() {
+        let len = u16::from_ne_bytes([data[off], data[off + 1]]) as usize;
+        if len < 4 || off + len > data.len() {
+            break;
+        }
+        let kind = u16::from_ne_bytes([data[off + 2], data[off + 3]]) & 0x3fff;
+        if kind == wanted {
+            return Some(&data[off + 4..off + len]);
+        }
+        off += align4(len);
+    }
+    None
 }
 
 fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
@@ -2650,7 +2664,8 @@ mod imp {
 
         /// Read-only dump of the prefixes that this namespace delivers locally: routes of type
         /// `local`, `broadcast` (IPv4) and `anycast` (IPv6) in every table, VRF tables included.
-        /// The kernel walks every table but replies with the routes of the asked type only.
+        /// The kernel walks every table but replies with the routes of the asked type only, so the
+        /// frame limit below holds for a table of any size.
         pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
             const RTN_LOCAL: u8 = 2;
             const RTN_BROADCAST: u8 = 3;

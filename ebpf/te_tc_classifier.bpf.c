@@ -9,7 +9,7 @@
 //     4) default color (`config_map[0]`)
 //   Sets `skb->mark = color` and updates per-CPU `color_stats`.
 //   Non-IP frames (e.g., ARP) and ICMPv6 NDP (types 133..136) pass untouched.
-//   Dropped and counted in `color_stats[5]`: tenant IPv6 into a configured SID block or with a
+//   Dropped and counted in `color_stats[5]`: MPLS frames, tenant IPv6 into a configured SID block or with a
 //   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
 //   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
 //   stack would strip priority tags and deliver the packet unseen), a frame too short for its
@@ -461,6 +461,18 @@ static __always_inline int ipv6_payload_kind(__u8 next) {
 static __always_inline int walk_ipv6_headers(struct __sk_buff *skb, const struct ipv6hdr *ip6) {
     __u8 next = ip6->nexthdr;
     __u32 off = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+    /* Ethernet padding is part of skb->len but not part of the IPv6 packet. BIG TCP uses a zero
+     * payload_len and carries the actual length in the GSO skb, which is the one exception. */
+    __u32 end = skb->len;
+    __u32 payload_len = bpf_ntohs(ip6->payload_len);
+    if (payload_len != 0) {
+        __u32 ip_end = sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + payload_len;
+        if (ip_end > end)
+            return TE_V6_DROP;
+        end = ip_end;
+    } else if (skb->gso_size == 0) {
+        end = off; /* no payload: anything that announces a header in it is dropped below */
+    }
 #pragma unroll
     for (int i = 0; i < 6; i++) {
         if (next == IPPROTO_ROUTING)
@@ -469,13 +481,13 @@ static __always_inline int walk_ipv6_headers(struct __sk_buff *skb, const struct
             next != IPPROTO_AH)
             return ipv6_payload_kind(next);
         __u8 hdr[8] = {};
-        if (off + sizeof(hdr) > skb->len || bpf_skb_load_bytes(skb, off, hdr, sizeof(hdr)) != 0)
+        if (off + sizeof(hdr) > end || bpf_skb_load_bytes(skb, off, hdr, sizeof(hdr)) != 0)
             return TE_V6_DROP;
         __u8 current = next;
         next = hdr[0];
         __u32 len = current == IPPROTO_FRAGMENT ? 8 :
             (current == IPPROTO_AH ? ((__u32)hdr[1] + 2) * 4 : ((__u32)hdr[1] + 1) * 8);
-        if (len < 8 || off + len > skb->len)
+        if (len < 8 || off + len > end)
             return TE_V6_DROP;
         /* Behind the fragment header of a later fragment comes payload, not another header. The
          * first fragment is walked in full, and the packet cannot be reassembled without it. */
@@ -558,8 +570,12 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
             color = *dscp_color;
         else
             color = get_default_color();
+    } else if (h_proto == ETH_P_MPLS_UC || h_proto == ETH_P_MPLS_MC) {
+        /* The packet behind the labels goes unchecked, and labels are this node's to push. */
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
     } else {
-        /* Non-IP frames (ARP, etc.) pass untouched. */
+        /* Other non-IP frames (ARP, etc.) pass untouched. */
         return TC_ACT_OK;
     }
 

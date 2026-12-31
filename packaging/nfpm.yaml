@@ -28,10 +28,17 @@ rpm:
   signature:
     key_file: ${NFPM_GPG_KEY_FILE}
 
+# deb and rpm run postinstall on an upgrade too; apk and archlinux only run postupgrade then.
 apk:
+  scripts:
+    postupgrade: ./packaging/scripts/postinstall.sh
   signature:
     key_file: ${NFPM_APK_KEY_FILE}
     key_name: veer-release.rsa.pub
+
+archlinux:
+  scripts:
+    postupgrade: ./packaging/scripts/postinstall.sh
 
 overrides:
   deb:
