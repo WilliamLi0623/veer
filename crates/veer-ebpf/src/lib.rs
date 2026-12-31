@@ -1205,7 +1205,7 @@ mod imp {
 
     /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
     /// `config_map[3]`. Without that bit the classifier drops the two default SID blocks only, so
-    /// this function never clears it: a committed map in transition protects more than the default.
+    /// this function never clears it: clearing it would give up every other block during a change.
     ///
     /// - The map already holds the set: nothing is rewritten; the ready bit is set if it is clear.
     /// - Both sets fit the map together: missing prefixes are added, then stale ones are removed.

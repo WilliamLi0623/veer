@@ -96,8 +96,10 @@ switch_hook() { # switch_hook <ingress|egress> <dev> <pinned program>
   local dir="$1" dev="$2" pin="$3" ids want left
   ids="$(hook_ids "$dir" "$dev")" || return 1
   want="$(bpftool -j prog show pinned "$pin" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" || return 1
+  [[ "$ids" != "$want" ]] || return 0
   left="$(wc -w <<< "$ids")"
-  if (( left > 0 && HAVE_PREPEND == 1 )); then
+  # A program can be on a hook only once, so one that is already there cannot be put in front.
+  if (( left > 0 && HAVE_PREPEND == 1 )) && ! grep -qx "$want" <<< "$ids"; then
     # The new program runs first and its verdict ends the chain; then the old ones go, last first.
     netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" prepend || return 1
     while (( left-- > 0 )); do netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1; done
@@ -119,31 +121,44 @@ for dev in "${TUN_DEVS[@]}"; do
   fi
 done
 
-# Left by a run that was killed. The live pins are not among them.
+exec 9> /run/veer-attach-ebpf.lock
+flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running" >&2; exit 1; }
+# A run that was killed between the two renames left the live pins under the retired name.
+if [[ ! -e "$PIN_ROOT" && -e "$RETIRED" ]]; then mv "$RETIRED" "$PIN_ROOT"; fi
 rm -rf "$STAGE" "$KEEP" "$RETIRED"
 
 SWITCHED=0
 COMMITTED=0
 restore() {
-  local rc=$? n hook dir dev id
+  local rc=$? n hook dir dev id put_back=1
   trap - EXIT
-  if (( COMMITTED == 0 )); then
-    for (( n = 0; n < SWITCHED; n++ )); do
-      read -r dir dev _ <<< "${HOOKS[$n]}"
-      if [[ -e "${KEEP}/${n}" ]]; then
-        switch_hook "$dir" "$dev" "${KEEP}/${n}" \
-          || echo "ERROR: could not put the previous program back on ${dev} ${dir}" >&2
-      else
-        # Nothing was attached there before.
-        for id in $(hook_ids "$dir" "$dev"); do
-          netns_bpftool net detach "tcx_${dir}" dev "$dev" || true
-        done
-      fi
-    done
-    echo "ERROR: attach failed on $ROLE; the previous eBPF programs and pins were kept" >&2
-    (( rc != 0 )) || rc=1
+  if (( COMMITTED == 1 )); then
+    if (( rc != 0 )); then
+      echo "ERROR: the TC classifier is attached on $ROLE, but the End.BPF step after it failed" >&2
+    fi
+    rm -rf "$KEEP" "$RETIRED"
+    exit "$rc"
   fi
-  rm -rf "$STAGE" "$KEEP"
+  (( rc != 0 )) || rc=1
+  if [[ ! -e "$PIN_ROOT" && -e "$RETIRED" ]]; then mv "$RETIRED" "$PIN_ROOT" || put_back=0; fi
+  for (( n = 0; n < SWITCHED; n++ )); do
+    read -r dir dev _ <<< "${HOOKS[$n]}"
+    if [[ -e "${KEEP}/${n}" ]]; then
+      switch_hook "$dir" "$dev" "${KEEP}/${n}" || put_back=0
+    else
+      # Nothing was attached there before.
+      for id in $(hook_ids "$dir" "$dev"); do
+        netns_bpftool net detach "tcx_${dir}" dev "$dev" || put_back=0
+      done
+    fi
+  done
+  if (( put_back == 1 )); then
+    rm -rf "$STAGE" "$KEEP"
+    echo "ERROR: attach failed on $ROLE; the previous eBPF programs and pins are in place" >&2
+  else
+    echo "ERROR: attach failed on $ROLE and the previous programs could not all be put back." >&2
+    echo "ERROR: check 'bpftool net show' in $NETNS; pins kept in $STAGE and $KEEP. Re-run this script, or teardown-ebpf.sh first." >&2
+  fi
   exit "$rc"
 }
 trap restore EXIT
@@ -180,17 +195,16 @@ for n in "${!HOOKS[@]}"; do
 done
 
 # 3) Switch hook by hook, then move the pins into place.
+trap '' HUP INT TERM
 for hook in "${HOOKS[@]}"; do
   read -r dir dev prog <<< "$hook"
   SWITCHED=$(( SWITCHED + 1 ))
   switch_hook "$dir" "$dev" "${STAGE}/progs/${prog}"
 done
 if [[ -e "$PIN_ROOT" ]]; then mv "$PIN_ROOT" "$RETIRED"; fi
-if ! mv "$STAGE" "$PIN_ROOT"; then
-  if [[ -e "$RETIRED" ]]; then mv "$RETIRED" "$PIN_ROOT"; fi
-  exit 1
-fi
+mv "$STAGE" "$PIN_ROOT"
 COMMITTED=1
+trap - HUP INT TERM
 rm -rf "$RETIRED"
 
 # Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!).

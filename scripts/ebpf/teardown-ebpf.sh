@@ -8,11 +8,16 @@ set -euo pipefail
 
 ROLE="${1:-}"
 NETNS="${NETNS:-srv6-lab}"
-PIN_ROOT="/sys/fs/bpf/te_stage3"
+PIN_ROOT="${PIN_ROOT:-/sys/fs/bpf/te_stage3}"
 FULL_PREFIX="${FULL_PREFIX:-fd7e:7e0f}"
 
 if [[ ! "$NETNS" =~ ^srv6-lab[a-z0-9-]*$ ]]; then
   echo "ERROR: refusing unsafe NETNS='$NETNS'" >&2
+  exit 1
+fi
+
+if [[ ! "$PIN_ROOT" =~ ^/sys/fs/bpf/te_[a-z0-9_]+$ ]]; then
+  echo "ERROR: refusing PIN_ROOT='$PIN_ROOT' (expected /sys/fs/bpf/te_<name>)" >&2
   exit 1
 fi
 
@@ -26,6 +31,9 @@ case "$ROLE" in
     exit 1
     ;;
 esac
+
+exec 9> /run/veer-attach-ebpf.lock
+flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running" >&2; exit 1; }
 
 if [[ -e "/run/netns/${NETNS}" ]]; then
   nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev veth-te 2>/dev/null || true
@@ -43,6 +51,6 @@ if [[ -e "/run/netns/${NETNS}" ]]; then
   fi
 fi
 
-rm -rf "$PIN_ROOT"
+rm -rf "$PIN_ROOT" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old"
 rm -f /sys/fs/bpf/tc/globals/end_bpf_stats /sys/fs/bpf/ip/globals/end_bpf_stats 2>/dev/null || true
 echo "eBPF detached and verified clean on $ROLE"

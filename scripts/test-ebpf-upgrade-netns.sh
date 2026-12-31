@@ -10,8 +10,8 @@
 #   B. Object first: reattach under the v0.8.1 veerd and veerctl keeps "default" and loses no
 #      packet; then the new veerd makes it "configured".
 #   C. A v0.8.1 veerctl clears the ready bit: the new veerd repairs it.
-#   D. Attach failures (sid-sync, a hook switch, a missing object): the attached programs and the
-#      pins stay, no packet is lost, no staging directory remains.
+#   D. Attach failures (sid-sync, a hook switch, a detach, a missing object, a killed or a second
+#      run): the attached programs and the pins stay, no packet is lost, nothing is left behind.
 #   E. veerd first: the new veerd on the v0.8.1 object reports degraded; the reattach is picked up.
 #   F. Observe mode: reports degraded, writes nothing; after `veerctl ebpf sid-sync` it is clean.
 #   G. veerd restarts under traffic: no loss and the prefix map is not rewritten.
@@ -44,14 +44,17 @@ export PIN_ROOT="/sys/fs/bpf/te_upg_$$"
 MAPS="${PIN_ROOT}/maps"
 VEERD_PID=""
 PING_PID=""
+GAP_PID=""
 OWN_RT=0
 OWN_CLI=0
 
-# The attach script finds bpftool in PATH; the wrapper lets a case fail one chosen call.
+# The attach script finds bpftool in PATH; the wrapper lets a case fail one chosen call
+# (the first that contains FAIL_BPFTOOL).
 mkdir "${WORK}/bin"
 cat > "${WORK}/bin/bpftool" <<WRAP
 #!/usr/bin/env bash
-if [[ -n "\${FAIL_BPFTOOL:-}" && "\$*" == *\${FAIL_BPFTOOL}* ]]; then
+if [[ -n "\${FAIL_BPFTOOL:-}" && "\$*" == *\${FAIL_BPFTOOL}* && ! -e "${WORK}/failed" ]]; then
+  touch "${WORK}/failed" # one call only: putting the old programs back must work
   echo "injected failure: bpftool \$*" >&2
   exit 1
 fi
@@ -75,6 +78,7 @@ stop_veerd() {
 cleanup() {
   stop_veerd
   if [[ -n "$PING_PID" ]]; then kill "$PING_PID" 2>/dev/null || true; fi
+  if [[ -n "$GAP_PID" ]]; then kill "$GAP_PID" 2>/dev/null || true; fi
   if [[ "$OWN_RT" == 1 ]]; then ip netns del "$RT" 2>/dev/null || true; fi
   if [[ "$OWN_CLI" == 1 ]]; then ip netns del "$CLI" 2>/dev/null || true; fi
   rm -rf "$PIN_ROOT" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old" "$WORK" || true
@@ -98,10 +102,13 @@ ip -n "$CLI" link set veth-cli up
 ip -n "$CLI" link set lo up
 ip -n "$RT" link set lo up
 ip -n "$RT" link set veth-te up
-ip -n "$RT" link add sr0 type dummy
+# veth, not dummy: loading the dummy module creates a dummy0 in the root netns.
+ip -n "$RT" link add sr0 type veth peer name sr0-peer
+ip -n "$RT" link set sr0-peer up
 ip -n "$RT" link set sr0 up
 # The one adjacency of the config; its name is one of the tunnels the attach script hooks for "tyo".
-ip -n "$RT" link add wg-wat type dummy
+ip -n "$RT" link add wg-wat type veth peer name wg-wat-peer
+ip -n "$RT" link set wg-wat-peer up
 ip -n "$RT" addr add 10.98.13.1/30 dev wg-wat
 ip -n "$RT" link set wg-wat up
 ip -n "$CLI" addr add 2001:db8:a::2/64 dev veth-cli nodad
@@ -226,6 +233,7 @@ stop_ping() { # stop_ping <label> <most packets that may be lost>
 }
 
 attach_new() { # attach_new <veerctl> ; prefixes come from the environment
+  rm -f "${WORK}/failed"
   NETNS="$RT" CTL_BIN="$1" bash "${REPO_ROOT}/scripts/ebpf/attach-ebpf.sh" tyo "${OBJ_DIR:-$BPF_DIR}" \
     > "${WORK}/attach.log" 2>&1
 }
@@ -254,6 +262,12 @@ no_leftovers() {
   done
 }
 
+echo "--- 0) A first attach that fails leaves nothing ---"
+if FAIL_BPFTOOL="net attach tcx_egress" attach_new "$VEERCTL_BIN"; then fail "first attach with a failing second hook succeeded"; fi
+grep -q 'injected failure: bpftool' "${WORK}/attach.log" || { cat "${WORK}/attach.log" >&2; fail "the injected failure was not reached"; }
+[[ -z "$(attached | tr -d '[:space:]')" && ! -e "$PIN_ROOT" ]] || fail "a failed first attach left programs or pins"
+no_leftovers "failed first attach"
+
 echo "--- A) v0.8.1 object and veerd ---"
 attach_old
 start_veerd "${OLD_DIR}/veerd"
@@ -261,8 +275,21 @@ expect_vector "$DEFAULT" "v0.8.1 throughout"
 
 echo "--- B) Object first, then veerd ---"
 start_ping
+# Both rule sets drop this destination, so a packet that gets through met no program at all.
+ip netns exec "$CLI" ping -6 -i 0.002 -q "$DEF_USID" > "${WORK}/gap.out" 2>&1 &
+GAP_PID=$!
+sleep 0.2
 attach_new "${OLD_DIR}/veerctl" || { cat "${WORK}/attach.log" >&2; fail "attach with the v0.8.1 veerctl"; }
+sleep 0.2
+kill -INT "$GAP_PID"
+wait "$GAP_PID" 2>/dev/null || true
+GAP_PID=""
 stop_ping "reattach under the v0.8.1 veerd" 0
+read -r gap_sent gap_got < <(awk '/packets transmitted/{print $1, $4}' "${WORK}/gap.out")
+if "$BPFTOOL" net help 2>&1 | grep -q prepend; then
+  [[ "${gap_sent:-0}" -gt 50 && "$gap_got" == 0 ]] || fail "unfiltered during the reattach: ${gap_got:-?} of ${gap_sent:-0}"
+fi
+echo "  packets that met no classifier during the reattach: ${gap_got:-?} of ${gap_sent:-0}"
 no_leftovers "reattach"
 expect_vector "$DEFAULT" "new object, v0.8.1 veerd and veerctl"
 stop_veerd
@@ -283,6 +310,7 @@ unchanged() { # unchanged <label>
   [[ "$(attached)" == "$before" ]] || { cat "${WORK}/attach.log" >&2; fail "$1: attached programs changed: $(attached), before: $before"; }
   [[ "$(stat -c %i "$MAPS")" == "$ino" ]] || fail "$1: the pins changed"
   no_leftovers "$1"
+  if grep -q 'could not all be put back' "${WORK}/attach.log"; then cat "${WORK}/attach.log" >&2; fail "$1: reported that the restore failed"; fi
   echo "  $1: programs and pins kept"
 }
 if OBJ_DIR=/nonexistent attach_new "$VEERCTL_BIN"; then fail "attach without an object succeeded"; fi
@@ -297,6 +325,20 @@ grep -q 'injected failure: bpftool' "${WORK}/attach.log" || fail "the hook failu
 unchanged "failing second hook"
 if NO_PREPEND=1 FAIL_BPFTOOL="attach tcx_egress pinned ${PIN_ROOT}_next" attach_new "$VEERCTL_BIN"; then fail "attach with a failing second hook succeeded"; fi
 unchanged "failing second hook, bpftool without prepend"
+# The new program is in front of the old one when the detach fails.
+if FAIL_BPFTOOL="net detach tcx_ingress" attach_new "$VEERCTL_BIN"; then fail "attach with a failing detach succeeded"; fi
+unchanged "failing detach"
+# A run killed between its two renames leaves the live pins under the retired name.
+mv "$PIN_ROOT" "${PIN_ROOT}_old"
+if OBJ_DIR=/nonexistent attach_new "$VEERCTL_BIN"; then fail "attach without an object succeeded"; fi
+if FAIL_BPFTOOL="prog loadall" attach_new "$VEERCTL_BIN"; then fail "attach with a failing load succeeded"; fi
+unchanged "after a run killed between the renames"
+# Two runs at once: the second is refused.
+exec 8> /run/veer-attach-ebpf.lock
+flock 8
+if attach_new "$VEERCTL_BIN"; then fail "a second attach ran beside the first"; fi
+exec 8>&-
+unchanged "second run refused"
 expect_vector "$CONFIGURED" "after the failures"
 FULL_PREFIX=fd7e:7e0f NO_PREPEND=1 attach_new "$VEERCTL_BIN" || { cat "${WORK}/attach.log" >&2; fail "attach with FULL_PREFIX alone, which v0.8.1 accepts"; }
 wait_for 12 "sync after a reattach without prepend" is_vector "$CONFIGURED"
