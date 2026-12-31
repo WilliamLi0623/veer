@@ -6808,7 +6808,6 @@ pub(crate) fn run_agent(
                         if startup_ticks == 1 || startup_ticks.is_multiple_of(5) {
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
-                                    let _ = reader.take_sid_map_reloaded();
                                     reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
                                     if reader.take_oif_map_reloaded() {
                                         sync_oif_slots(
@@ -6860,7 +6859,6 @@ pub(crate) fn run_agent(
                                     });
                                 }
                                 Err(_) => {
-                                    let _ = reader.take_sid_map_reloaded();
                                     reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
                                     ebpf_read_errors += 1;
                                     // Gate W3 P2-6: Clear stale eBPF rates so netlink TX fallback engages immediately.

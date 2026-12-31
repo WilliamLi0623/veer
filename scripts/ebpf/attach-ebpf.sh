@@ -121,17 +121,31 @@ for dev in "${TUN_DEVS[@]}"; do
   fi
 done
 
-exec 9> /run/veer-attach-ebpf.lock
-flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running" >&2; exit 1; }
-# A run that was killed between the two renames left the live pins under the retired name.
-if [[ ! -e "$PIN_ROOT" && -e "$RETIRED" ]]; then mv "$RETIRED" "$PIN_ROOT"; fi
+exec 9> "/run/veer-ebpf-${NETNS}-${PIN_ROOT##*/}.lock"
+flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS" >&2; exit 1; }
+
+# A run that was killed can have left the pins of the running programs under another name (the new
+# ones not yet moved into place, or the previous ones moved aside). Give them their name back.
+pin_id() { bpftool -j prog show pinned "$1" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null; }
+running="$(hook_ids ingress veth-te)"
+running="${running%%$'\n'*}"
+if [[ -n "$running" && "$(pin_id "${PIN_ROOT}/progs/te_tc_classify_eth")" != "$running" ]]; then
+  for d in "$STAGE" "$RETIRED"; do
+    if [[ "$(pin_id "${d}/progs/te_tc_classify_eth")" == "$running" ]]; then
+      rm -rf "$PIN_ROOT"
+      mv "$d" "$PIN_ROOT"
+      break
+    fi
+  done
+fi
 rm -rf "$STAGE" "$KEEP" "$RETIRED"
 
 SWITCHED=0
 COMMITTED=0
 restore() {
-  local rc=$? n hook dir dev id put_back=1
+  local rc=$? n dir dev id ids put_back=1
   trap - EXIT
+  set +e # every step is tried
   if (( COMMITTED == 1 )); then
     if (( rc != 0 )); then
       echo "ERROR: the TC classifier is attached on $ROLE, but the End.BPF step after it failed" >&2
@@ -147,7 +161,8 @@ restore() {
       switch_hook "$dir" "$dev" "${KEEP}/${n}" || put_back=0
     else
       # Nothing was attached there before.
-      for id in $(hook_ids "$dir" "$dev"); do
+      ids="$(hook_ids "$dir" "$dev")" || put_back=0
+      for id in $ids; do
         netns_bpftool net detach "tcx_${dir}" dev "$dev" || put_back=0
       done
     fi
@@ -157,7 +172,7 @@ restore() {
     echo "ERROR: attach failed on $ROLE; the previous eBPF programs and pins are in place" >&2
   else
     echo "ERROR: attach failed on $ROLE and the previous programs could not all be put back." >&2
-    echo "ERROR: check 'bpftool net show' in $NETNS; pins kept in $STAGE and $KEEP. Re-run this script, or teardown-ebpf.sh first." >&2
+    echo "ERROR: check 'bpftool net show' in $NETNS; pins kept in $STAGE, $KEEP and, if it exists, $RETIRED. Re-run this script, or teardown-ebpf.sh first." >&2
   fi
   exit "$rc"
 }
@@ -185,7 +200,8 @@ if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
     --dst "$f_dst" --proto "$f_proto" --dport "$f_dport" --color "$f_color" --rule-id 10
 fi
 
-# 2) Keep the attached programs alive (the first on a hook is the one that decides).
+# 2) Keep the attached programs alive. Only the first of our programs on a hook ever runs: its
+#    verdict ends the chain. Others are leftovers and are not put back.
 mkdir "$KEEP"
 for n in "${!HOOKS[@]}"; do
   read -r dir dev _ <<< "${HOOKS[$n]}"

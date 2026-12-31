@@ -32,18 +32,45 @@ case "$ROLE" in
     ;;
 esac
 
-exec 9> /run/veer-attach-ebpf.lock
-flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running" >&2; exit 1; }
+exec 9> "/run/veer-ebpf-${NETNS}-${PIN_ROOT##*/}.lock"
+flock -n 9 || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS" >&2; exit 1; }
+
+netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
+
+# Program ids on one TCX hook, first to run first. Fails on a program that is not ours: bpftool
+# detaches by position, so it could take that one off instead.
+hook_ids() { # hook_ids <ingress|egress> <dev>
+  netns_bpftool -j net show dev "$2" | python3 -c '
+import json, sys
+kind = "tcx/" + sys.argv[1]
+for block in json.load(sys.stdin):
+    for p in block.get("tc", []):
+        if p.get("kind") != kind or p.get("devname", sys.argv[2]) != sys.argv[2]:
+            continue
+        # The kernel keeps 15 characters of a name; bpftool shows the full one when it has BTF.
+        if not p.get("name", "").startswith(("te_tc_classify_", "te_tc_oif_count")):
+            sys.exit("ERROR: foreign program %r on %s %s" % (p.get("name"), sys.argv[2], kind))
+        print(p["prog_id"])
+' "$1" "$2"
+}
+
+# Takes every program of ours off a hook (an interrupted reload can leave two).
+clear_hook() { # clear_hook <ingress|egress> <dev>
+  local ids id
+  ip -n "$NETNS" link show "$2" >/dev/null 2>&1 || return 0
+  ids="$(hook_ids "$1" "$2")" || return 1
+  for id in $ids; do netns_bpftool net detach "tcx_$1" dev "$2" || return 1; done
+}
 
 if [[ -e "/run/netns/${NETNS}" ]]; then
-  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev veth-te 2>/dev/null || true
+  clear_hook ingress veth-te
   for dev in "${TUN_DEVS[@]}"; do
-    nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_egress dev "$dev" 2>/dev/null || true
+    clear_hook egress "$dev"
   done
   ip -n "$NETNS" -6 route del "${FULL_PREFIX}:${NODE_ID}::b0f0" 2>/dev/null || true
 
   # Verify zero residual TCX programs remain attached.
-  rem="$(nsenter --net="/run/netns/${NETNS}" bpftool net show 2>/dev/null | grep -E 'te_tc_classify_eth|te_tc_oif_counter_l3' || true)"
+  rem="$(nsenter --net="/run/netns/${NETNS}" bpftool net show 2>/dev/null | grep -E 'te_tc_classify_|te_tc_oif_count' || true)"
   if [[ -n "$rem" ]]; then
     echo "ERROR: residual TCX eBPF programs still attached on $ROLE:" >&2
     echo "$rem" >&2

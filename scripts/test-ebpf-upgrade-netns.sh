@@ -15,7 +15,7 @@
 #   E. veerd first: the new veerd on the v0.8.1 object reports degraded; the reattach is picked up.
 #   F. Observe mode: reports degraded, writes nothing; after `veerctl ebpf sid-sync` it is clean.
 #   G. veerd restarts under traffic: no loss and the prefix map is not rewritten.
-#   H. The root netns is unchanged.
+#   H. teardown-ebpf.sh removes everything. I. The root netns is unchanged.
 #
 # OLD_DIR holds veerd, veerctl and te_tc_classifier.bpf.o of v0.8.1
 # (scripts/ci/fetch-veerd-release.sh v0.8.1 <dir> all).
@@ -42,6 +42,7 @@ CLI="srv6-lab-upc-$$"
 WORK="$(mktemp -d /tmp/veer-t2-up.XXXXXX)"
 export PIN_ROOT="/sys/fs/bpf/te_upg_$$"
 MAPS="${PIN_ROOT}/maps"
+WORK_PINS="${PIN_ROOT}_extra"
 VEERD_PID=""
 PING_PID=""
 GAP_PID=""
@@ -81,7 +82,8 @@ cleanup() {
   if [[ -n "$GAP_PID" ]]; then kill "$GAP_PID" 2>/dev/null || true; fi
   if [[ "$OWN_RT" == 1 ]]; then ip netns del "$RT" 2>/dev/null || true; fi
   if [[ "$OWN_CLI" == 1 ]]; then ip netns del "$CLI" 2>/dev/null || true; fi
-  rm -rf "$PIN_ROOT" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old" "$WORK" || true
+  rm -rf "$PIN_ROOT" "$WORK_PINS" "${PIN_ROOT}_next" "${PIN_ROOT}_prev" "${PIN_ROOT}_old" "$WORK" \
+    "/run/veer-ebpf-${RT}-${PIN_ROOT##*/}.lock" || true
 }
 trap cleanup EXIT
 fail() {
@@ -328,13 +330,19 @@ unchanged "failing second hook, bpftool without prepend"
 # The new program is in front of the old one when the detach fails.
 if FAIL_BPFTOOL="net detach tcx_ingress" attach_new "$VEERCTL_BIN"; then fail "attach with a failing detach succeeded"; fi
 unchanged "failing detach"
-# A run killed between its two renames leaves the live pins under the retired name.
-mv "$PIN_ROOT" "${PIN_ROOT}_old"
-if OBJ_DIR=/nonexistent attach_new "$VEERCTL_BIN"; then fail "attach without an object succeeded"; fi
+# A run killed between its two renames: the running programs' pins are still in the staging
+# directory, and those of the detached ones were moved aside.
+mv "$PIN_ROOT" "${PIN_ROOT}_next"
+mkdir -p "${PIN_ROOT}_old/progs" "${PIN_ROOT}_old/maps"
+"$BPFTOOL" prog loadall "${OLD_DIR}/te_tc_classifier.bpf.o" "${PIN_ROOT}_old/progs" type tc pinmaps "${PIN_ROOT}_old/maps"
 if FAIL_BPFTOOL="prog loadall" attach_new "$VEERCTL_BIN"; then fail "attach with a failing load succeeded"; fi
-unchanged "after a run killed between the renames"
+unchanged "after a run killed before its last rename"
+# The same during a restore: the running programs' pins are the ones moved aside.
+mv "$PIN_ROOT" "${PIN_ROOT}_old"
+if FAIL_BPFTOOL="prog loadall" attach_new "$VEERCTL_BIN"; then fail "attach with a failing load succeeded"; fi
+unchanged "after a run killed before its restore"
 # Two runs at once: the second is refused.
-exec 8> /run/veer-attach-ebpf.lock
+exec 8> "/run/veer-ebpf-${RT}-${PIN_ROOT##*/}.lock"
 flock 8
 if attach_new "$VEERCTL_BIN"; then fail "a second attach ran beside the first"; fi
 exec 8>&-
@@ -384,7 +392,14 @@ stop_ping "5 kills and restarts" 0
   | grep -q '"value":\["0x07"' || fail "a restart rewrote the prefix map"
 expect_vector "$CONFIGURED" "after the restarts"
 
-echo "--- H) Root netns unchanged ---"
+echo "--- H) Teardown also removes a doubled program ---"
+"$BPFTOOL" prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${WORK_PINS}" type tc
+nsenter --net="/run/netns/${RT}" "$BPFTOOL" net attach tcx_ingress pinned "${WORK_PINS}/te_tc_classify_eth" dev veth-te
+NETNS="$RT" bash "${REPO_ROOT}/scripts/ebpf/teardown-ebpf.sh" tyo > "${WORK}/attach.log" 2>&1 \
+  || { cat "${WORK}/attach.log" >&2; fail "teardown"; }
+[[ -z "$(attached | tr -d '[:space:]')" && ! -e "$PIN_ROOT" ]] || fail "teardown left programs or pins"
+
+echo "--- I) Root netns unchanged ---"
 ip netns del "$RT"; OWN_RT=0
 ip netns del "$CLI"; OWN_CLI=0
 snapshot_root_netns "${WORK}/root.after"
