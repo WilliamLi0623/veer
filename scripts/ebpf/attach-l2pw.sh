@@ -87,6 +87,9 @@ while read -r dev; do
     detach+=("$dev")
   done < <(awk -v d="$dev" '$1 == d { print $2 }' <<< "$hooked")
 done < <({ awk '$2 == "te_l2_pw_encap" { print $1 }' <<< "$hooked"; printf '%s\n' "$@"; } | sort -u)
+if (( ${#detach[@]} > 0 )); then
+  mapfile -t detach < <(printf '%s\n' "${detach[@]}" | sort -u)
+fi
 
 # Gate W3 P1-1: Ensure SR_DEV carries TE_L2_OUTER_DST_MAC so `bpf_redirect(sr0, BPF_F_INGRESS)`
 # passes kernel `eth_type_trans()` as PACKET_HOST instead of dropping as PACKET_OTHERHOST.

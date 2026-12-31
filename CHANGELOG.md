@@ -10,10 +10,10 @@ Closes ways for a tenant to get packets past the TC classifier. Binaries and pac
 
 **Read before you upgrade**
 
-- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh`; a node keeps the old classifier, and the gaps, until then. Either order works, and a failed attach puts the previous programs back.
+- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh`; a node keeps the old classifier, and the gaps, until then. Either order works, and a failure before the TC classifier is committed puts the previous programs back. The optional End.BPF step runs after that commit and is reported separately if it fails.
 - **Tenant tunnel packets are dropped by default**: IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP (IP protocols 4, 41, 47, 115, 137), because the classifier cannot see what they carry. A tenant that runs such a tunnel through the node, L2TPv3-IP as in `docs/l2-route-b.md` included, needs `tenant_tunnels = "drop-local"` (with `ebpf_pin_dir`, in Apply mode).
 - A frame that still carries a VLAN tag behind the one the kernel removes is dropped, so QinQ on `veth-te` is not supported.
-- Every config that starts on `v0.8.1` still starts. `v0.8.1` refuses a config with `tenant_tunnels`: remove it before a rollback.
+- Every config that starts on `v0.8.1` still starts. Before a downgrade, run the `v0.8.2` binary with `--rollback` (or reload the classifier with `drop-all`) while `v0.8.2` is still installed, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key.
 - The wire format is that of `v0.8.1`; both versions work in one mesh.
 
 ### Security

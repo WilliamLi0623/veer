@@ -116,7 +116,7 @@ veerctl ebpf stats --prom
 ## 8. 常见故障排查
 
 - **修改配置后 S-BFD `primary_up=0`**：确认 `fast_probe_src`（发送端 overlay IP）与 `fast_probe_reflector_ip`（对端 `fast_probe_dst`）均已配置在 `vrf-c10` 内，且回程策略规则匹配 `from <reflector_ip> to <src_ip>`。
-- **租户自己的 GRE、IPIP 等隧道不通**（`v0.8.1` 之后的版本）：租户的隧道报文默认丢弃。设置 `tenant_tunnels = "drop-local"`（需要 `ebpf_pin_dir` 和 Apply 模式）并重启 `veerd` 后，只丢弃发往本节点、邻居已配置的传输地址、组播或广播的。
+- **租户自己的 GRE、IPIP 等隧道不通**（`v0.8.1` 之后的版本）：租户的隧道报文默认丢弃。设置 `tenant_tunnels = "drop-local"`（需要 `ebpf_pin_dir` 和 Apply 模式）并重启 `veerd` 后，只丢弃发往本节点、邻居已配置的传输或 MPLS 网关地址、组播、广播或 `0.0.0.0` 的。
 - **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。`v0.8.1` 之后的版本中，`te_ebpf_sid_filter_degraded` 在 SID 过滤器与配置的前缀不一致，或 `tenant_tunnels` 未生效时为 1（所有模式每 5 秒检查一次；Observe 与 Simulate 不会修复）。
 - **客户端 netns 内 `DF=1` TCP 卡死**：确认客户端默认路由 MTU 已限制为 SRv6-uSID-over-WG 内层 MTU（`1380`）。
 - **启用有界写 API 后拒绝启动**：当 `agent_write_enabled = true` 时，确认 `metrics_bind` 为回环地址且 `api_write_token` 长度至少 `32` 字节。

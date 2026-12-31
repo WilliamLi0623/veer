@@ -1740,7 +1740,9 @@ fn tunnel_ends(
         v6: local.v6,
     };
     for adj in &cfg.probe.adjacencies {
-        for tx in adj.resolved_transports() {
+        ends.v4.push((adj.remote_addr, 32));
+        ends.v6.extend(adj.remote_addr6.map(|a| (a, 128)));
+        for tx in &adj.transports {
             ends.v4.push((tx.remote_addr, 32));
             ends.v6.extend(tx.remote_addr6.map(|a| (a, 128)));
         }

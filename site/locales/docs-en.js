@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES.en = {
   "cfg.a.echo": "Optional Stage 1 forward-path echo for Color 30 evidence. Enable only after Stage 0 kernel, MTU, AllowedIPs, and <code>rp_filter</code> checks pass.",
   "cfg.a.promlocal": "Export only local incident edges on <code>/metrics</code> to bound series count on large meshes.",
   "cfg.a.ebpf": "Pinned TCX map directory (<code>/sys/fs/bpf/te_stage3/maps</code>) and optional <code>End.BPF</code> stats path.",
+  "cfg.a.tenant": "Tenant tunnel policy. <code>drop-all</code> drops IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP packets. <code>drop-local</code> requires <code>ebpf_pin_dir</code> in Apply mode and drops only tunnel packets addressed to local or configured neighbor endpoints, multicast, broadcast or <code>0.0.0.0</code>.",
   "cfg.a.log": "Optional HTTP JSONL ingest endpoint and local rotating event log (rotates at <code>1 MiB</code>).",
   "cfg.a.write": "Enables bounded-write API; requires loopback <code>metrics_bind</code> and <code>api_write_token &ge; 32 B</code>.",
   "cfg.a.wint": "Minimum monotonic interval between committed bounded-write tunes.",

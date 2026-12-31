@@ -25,7 +25,8 @@ fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
 }
 
 fn parse_sid_prefix(s: &str) -> Result<(Ipv6Addr, u8), String> {
-    parse_ula_prefix_32(s).map_err(|e| format!("bad IPv6 SRv6 prefix '{s}': {e}"))
+    let normalized = s.trim().trim_end_matches(':');
+    parse_ula_prefix_32(normalized).map_err(|e| format!("bad IPv6 SRv6 prefix '{s}': {e}"))
 }
 
 fn parse_proto(s: &str) -> Result<u8, String> {
@@ -282,15 +283,7 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            for c in [def_c, ef_c, af11_c] {
-                validate_allowed_color(c, false)?;
-            }
-            set_default_color(&pin_dir, def_c)?;
-            set_probe_port(&pin_dir, pport)?;
-            set_sbfd_port(&pin_dir, sport)?;
-            set_dscp_color(&pin_dir, 46, ef_c)?;
-            set_dscp_color(&pin_dir, 10, af11_c)?;
-            let sid_status = if sid_prefixes_requested {
+            let sid_prefixes = if sid_prefixes_requested {
                 let usid_prefix =
                     parse_sid_prefix(take_opt(rest, "--usid-prefix")?.unwrap_or("fd7e:7e00"))?;
                 let full_prefix =
@@ -301,8 +294,21 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                     .filter(|s| !s.trim().is_empty())
                     .map(parse_sid_prefix)
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut sid_prefixes = vec![usid_prefix, full_prefix];
-                sid_prefixes.extend(flex_prefixes);
+                let mut prefixes = vec![usid_prefix, full_prefix];
+                prefixes.extend(flex_prefixes);
+                Some(prefixes)
+            } else {
+                None
+            };
+            for c in [def_c, ef_c, af11_c] {
+                validate_allowed_color(c, false)?;
+            }
+            set_default_color(&pin_dir, def_c)?;
+            set_probe_port(&pin_dir, pport)?;
+            set_sbfd_port(&pin_dir, sport)?;
+            set_dscp_color(&pin_dir, 46, ef_c)?;
+            set_dscp_color(&pin_dir, 10, af11_c)?;
+            let sid_status = if let Some(sid_prefixes) = sid_prefixes {
                 format!(
                     "sid_prefixes={}",
                     sync_sid_prefixes(&pin_dir, &sid_prefixes)?

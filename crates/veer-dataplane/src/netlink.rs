@@ -487,10 +487,7 @@ impl LocalPrefixes {
             return;
         }
         let dst_len = msg[1];
-        let dst = parse_nlas(&msg[12..])
-            .into_iter()
-            .find(|(t, _)| *t == RTA_DST)
-            .map(|(_, v)| v);
+        let dst = find_nla(&msg[12..], RTA_DST);
         // A default route has no destination attribute.
         if msg[0] == AF_INET_NL {
             let raw = dst.unwrap_or(&[0; 4]);
@@ -504,6 +501,39 @@ impl LocalPrefixes {
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn push_local_route(&mut self, msg: &[u8], family: u8) {
+        if msg.len() < 12 || msg[0] != family {
+            return;
+        }
+        let rt_type = msg[7];
+        let wanted = if family == AF_INET_NL {
+            rt_type == 2 || rt_type == 3 // local or broadcast
+        } else {
+            rt_type == 2 || rt_type == 4 // local or anycast
+        };
+        if wanted {
+            self.push_route(msg, rt_type);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_nla(data: &[u8], wanted: u16) -> Option<&[u8]> {
+    let mut off = 0usize;
+    while off + 4 <= data.len() {
+        let len = u16::from_ne_bytes([data[off], data[off + 1]]) as usize;
+        if len < 4 || off + len > data.len() {
+            break;
+        }
+        let kind = u16::from_ne_bytes([data[off + 2], data[off + 3]]) & 0x3fff;
+        if kind == wanted {
+            return Some(&data[off + 4..off + len]);
+        }
+        off += align4(len);
+    }
+    None
 }
 
 fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
@@ -2650,19 +2680,11 @@ mod imp {
 
         /// Read-only dump of the prefixes that this namespace delivers locally: routes of type
         /// `local`, `broadcast` (IPv4) and `anycast` (IPv6) in every table, VRF tables included.
-        /// The kernel walks every table but replies with the routes of the asked type only.
+        /// One unfiltered dump per address family is made and the route types are filtered here.
         pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
-            const RTN_LOCAL: u8 = 2;
-            const RTN_BROADCAST: u8 = 3;
-            const RTN_ANYCAST: u8 = 4;
             let mut out = LocalPrefixes::default();
-            for (family, rt_type) in [
-                (AF_INET_NL, RTN_LOCAL),
-                (AF_INET_NL, RTN_BROADCAST),
-                (AF_INET6_NL, RTN_LOCAL),
-                (AF_INET6_NL, RTN_ANYCAST),
-            ] {
-                if let Err(e) = self.dump_routes_of_type(family, rt_type, &mut out) {
+            for family in [AF_INET_NL, AF_INET6_NL] {
+                if let Err(e) = self.dump_routes_of_type(family, None, &mut out) {
                     // Replies of the failed dump may still be queued on the socket.
                     let _ = self.reconnect();
                     return Err(format!("local route dump: {e}"));
@@ -2674,7 +2696,7 @@ mod imp {
         fn dump_routes_of_type(
             &mut self,
             family: u8,
-            rt_type: u8,
+            rt_type: Option<u8>,
             out: &mut LocalPrefixes,
         ) -> Result<(), String> {
             self.seq = self.seq.wrapping_add(1).max(1);
@@ -2686,7 +2708,7 @@ mod imp {
             pkt[8..12].copy_from_slice(&target_seq.to_ne_bytes());
             pkt[16] = family;
             if self.strict_chk {
-                pkt[16 + 7] = rt_type;
+                pkt[16 + 7] = rt_type.unwrap_or(0);
             }
             if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
                 return Err(format!("send failed: {}", std::io::Error::last_os_error()));
@@ -2741,7 +2763,14 @@ mod imp {
                                 return Ok(())
                             }
                             NLMSG_ERROR => return Err(format!("errno={:?}", errno())),
-                            RTM_NEWROUTE => out.push_route(&buf[off + 16..off + mlen], rt_type),
+                            RTM_NEWROUTE => {
+                                let msg = &buf[off + 16..off + mlen];
+                                if let Some(rt_type) = rt_type {
+                                    out.push_route(msg, rt_type);
+                                } else {
+                                    out.push_local_route(msg, family);
+                                }
+                            }
                             _ => {}
                         }
                     }

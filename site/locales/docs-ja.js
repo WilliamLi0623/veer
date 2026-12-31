@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.echo": "Color 30 の証拠に Stage 1 フォワードパス・エコーを任意で使用します。Stage 0 のカーネル、MTU、AllowedIPs、<code>rp_filter</code> 検査後にのみ有効化してください。",
   "cfg.a.promlocal": "大規模トポロジ向けに <code>/metrics</code> へ自ノード接続辺のみ出力します。",
   "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_stage3/maps</code>）と任意の <code>End.BPF</code> 統計パス。",
+  "cfg.a.tenant": "テナントトンネルポリシー。<code>drop-all</code> は IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP をすべて破棄します。<code>drop-local</code> は Apply モードの <code>ebpf_pin_dir</code> が必要で、ローカルまたは設定済み隣接エンドポイント、マルチキャスト、ブロードキャスト、<code>0.0.0.0</code> 宛てだけを破棄します。",
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
