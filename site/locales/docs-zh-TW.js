@@ -166,7 +166,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "ebpf.title": "eBPF 分類器與熱規則（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分類器執行於 <code>srv6-lab</code> 內的 <code>veth-te</code> 上，無需重新啟動 <code>veerd</code> 即可熱更新規則。比對順序嚴格固定：",
   "ebpf.flow.aria": "TCX 分類器比對順序",
-  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、SID 網段或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。<code>v0.8.1</code> 之後的版本中，所有分段仍略過 <code>flow_rules</code>，但送往探測連接埠或 S-BFD 連接埠的 UDP 首個分段會被丟棄；核心摘除一層 VLAN 標籤後訊框內仍帶標籤（堆疊標籤）的訊框，長度不足以容納其 IPv4 或 IPv6 標頭的訊框，以及 UDP 標頭不完整的 IPv4 UDP 封包（未分段或首個分段），同樣丟棄。更新規則時會自動同步分類器的空表短路旗標。<code>v0.8.1</code> 之後的版本中，攔截的 SID 前綴來自配置；map 提交前與 <code>v0.8.1</code> 相同，只攔截兩個預設段 <code>fd7e:7e00::/32</code> 與 <code>fd7e:7e0f::/32</code>。",
+  "ebpf.safety": "IPv4 分段會安全略過 <code>flow_rules</code>；指向 SRv6 SRH、SID 網段或探測連接埠（<code>52010</code> / <code>52030</code>）的租戶封包會以 <code>TC_ACT_SHOT</code> 丟棄。<code>v0.8.1</code> 之後的版本中，所有分段仍略過 <code>flow_rules</code>，但送往探測連接埠或 S-BFD 連接埠的 UDP 首個分段會被丟棄；核心摘除一層 VLAN 標籤後訊框內仍帶標籤（堆疊標籤）的訊框，長度不足以容納其 IPv4 或 IPv6 標頭的訊框，以及 UDP 標頭不完整的 IPv4 UDP 封包（未分段或首個分段），同樣丟棄。租戶送出的隧道封包（IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP）同樣丟棄：預設全部丟棄；設為 <code>tenant_tunnels = \"drop-local\"</code> 時只丟棄送往本節點或已設定鄰居的。更新規則時會自動同步分類器的空表短路旗標。<code>v0.8.1</code> 之後的版本中，攔截的 SID 前綴來自配置；map 提交前與 <code>v0.8.1</code> 相同，只攔截兩個預設段 <code>fd7e:7e00::/32</code> 與 <code>fd7e:7e0f::/32</code>。",
   "ebpf.cmd.label": "常用熱規則與查詢指令",
 
   "api.title": "HTTP API、指標與唯讀 RCA",

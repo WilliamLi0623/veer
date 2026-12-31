@@ -274,21 +274,36 @@ impl LpmV6Key {
 
 pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
 
-impl LpmV6Key {
+/// Bit of `config_map[3]`: tenant tunnel packets are dropped only if they are addressed to an entry
+/// of `tunnel_ends_v4` / `tunnel_ends_v6`. Clear (a fresh map): every tenant tunnel packet is.
+pub const TUNNELS_BY_END_BIT: u32 = 1 << 4;
+
+/// A key of an LPM trie map.
+pub trait LpmKey: Copy + PartialEq {
     /// The key with the bits past the prefix length cleared. The trie matches on the prefix bits
     /// only, so a key written by hand with host bits set is the same entry as its masked form.
+    fn masked(&self) -> Self;
+}
+
+impl LpmKey for LpmV6Key {
     fn masked(&self) -> Self {
         let len = self.prefixlen.min(128) as u8;
         Self::new(Ipv6Addr::from(self.addr), len).unwrap_or(*self)
     }
 }
 
-/// What a prefix sync has to add to and remove from the map: `(missing, stale)`. `old` is what
-/// the map returned, `new` holds masked keys. An old key that is another spelling of a wanted
-/// prefix is neither: adding the masked form and then deleting the old spelling would remove the
-/// entry.
-pub fn sid_prefix_delta(old: &[LpmV6Key], new: &[LpmV6Key]) -> (Vec<LpmV6Key>, Vec<LpmV6Key>) {
-    let old_masked: Vec<LpmV6Key> = old.iter().map(LpmV6Key::masked).collect();
+impl LpmKey for LpmV4Key {
+    fn masked(&self) -> Self {
+        let len = self.prefixlen.min(32) as u8;
+        Self::new(Ipv4Addr::from(self.addr_be.to_ne_bytes()), len).unwrap_or(*self)
+    }
+}
+
+/// What a sync has to add to and remove from an LPM map: `(missing, stale)`. `old` is what the map
+/// returned, `new` holds masked keys. An old key that is another spelling of a wanted prefix is
+/// neither: adding the masked form and then deleting the old spelling would remove the entry.
+pub fn lpm_delta<K: LpmKey>(old: &[K], new: &[K]) -> (Vec<K>, Vec<K>) {
+    let old_masked: Vec<K> = old.iter().map(K::masked).collect();
     let missing = new
         .iter()
         .filter(|k| !old_masked.contains(k))
@@ -301,6 +316,36 @@ pub fn sid_prefix_delta(old: &[LpmV6Key], new: &[LpmV6Key]) -> (Vec<LpmV6Key>, V
         .map(|(o, _)| *o)
         .collect();
     (missing, stale)
+}
+
+/// Where a tunnel packet from a tenant would be taken apart: prefixes of addresses of this node, and
+/// of the neighbors it knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelEnds {
+    pub v4: Vec<(Ipv4Addr, u8)>,
+    pub v6: Vec<(Ipv6Addr, u8)>,
+}
+
+#[cfg(target_os = "linux")]
+impl TunnelEnds {
+    fn keys(&self) -> Result<(Vec<LpmV4Key>, Vec<LpmV6Key>), String> {
+        fn unique<K: LpmKey>(
+            keys: impl Iterator<Item = Result<K, String>>,
+        ) -> Result<Vec<K>, String> {
+            let mut out: Vec<K> = Vec::new();
+            for key in keys {
+                let key = key?;
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            Ok(out)
+        }
+        Ok((
+            unique(self.v4.iter().map(|&(a, l)| LpmV4Key::new(a, l)))?,
+            unique(self.v6.iter().map(|&(a, l)| LpmV6Key::new(a, l)))?,
+        ))
+    }
 }
 
 impl LpmV4Key {
@@ -1242,19 +1287,162 @@ mod imp {
                 new_keys.push(key);
             }
         }
-        let mut old_key = None;
-        let mut old_keys = Vec::new();
-        while let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? {
-            // Without the lock a key can be deleted under the walk, which then starts over: a key
-            // seen twice, or more keys than the map holds, says nothing about the set.
-            if old_keys.contains(&key) || old_keys.len() == map_info.max_entries as usize {
-                return Ok(false);
-            }
-            old_keys.push(key);
-            old_key = Some(key);
-        }
-        let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
+        let Some(old_keys) = lpm_keys::<LpmV6Key>(fd.0, map_info.max_entries)? else {
+            return Ok(false);
+        };
+        let (missing, stale) = lpm_delta(&old_keys, &new_keys);
         Ok(!new_keys.is_empty() && missing.is_empty() && stale.is_empty())
+    }
+
+    /// Every key of an LPM map, or `None` if the walk cannot be trusted: without the lock a key can
+    /// be deleted under it, and it then starts over (a key seen twice, or more keys than fit).
+    fn lpm_keys<K: LpmKey + Default>(
+        fd: RawFd,
+        max_entries: u32,
+    ) -> Result<Option<Vec<K>>, String> {
+        let mut last = None;
+        let mut keys: Vec<K> = Vec::new();
+        while let Some(key) = map_get_next_key::<K>(fd, last.as_ref())? {
+            if keys.contains(&key) || keys.len() == max_entries as usize {
+                return Ok(None);
+            }
+            keys.push(key);
+            last = Some(key);
+        }
+        Ok(Some(keys))
+    }
+
+    /// Makes an LPM map hold exactly `new` (masked, unique, no more than fit). Additions first; where
+    /// the map has no room for one, a single stale prefix makes way for it, so at most one entry is
+    /// absent at any time and the map is never emptied. Call with the config map lock held.
+    fn lpm_replace<K: LpmKey + Default>(
+        fd: RawFd,
+        max_entries: u32,
+        new: &[K],
+    ) -> Result<(), String> {
+        let old = lpm_keys::<K>(fd, max_entries)?
+            .ok_or("the map changed while it was read, by a writer without the lock")?;
+        let (missing, stale) = lpm_delta(&old, new);
+        let mut free = (max_entries as usize).saturating_sub(old.len());
+        let mut stale = stale.iter();
+        for key in &missing {
+            if free > 0 {
+                free -= 1;
+            } else if let Some(old) = stale.next() {
+                map_delete(fd, old)?;
+            }
+            map_update(fd, key, &1u32)?;
+        }
+        for old in stale {
+            map_delete(fd, old)?;
+        }
+        Ok(())
+    }
+
+    fn open_tunnel_maps(pin_dir: &str, rdonly: bool) -> Result<[(BpfFd, BpfMapInfo); 2], String> {
+        let open = |name: &str, key_size| {
+            open_pinned_map_info(
+                &map_path(pin_dir, name),
+                rdonly,
+                BPF_MAP_TYPE_LPM_TRIE,
+                key_size,
+                std::mem::size_of::<u32>(),
+            )
+        };
+        Ok([
+            open("tunnel_ends_v4", std::mem::size_of::<LpmV4Key>())?,
+            open("tunnel_ends_v6", std::mem::size_of::<LpmV6Key>())?,
+        ])
+    }
+
+    /// Whether the classifier applies this tunnel policy: `None` drops every tenant tunnel packet,
+    /// `Some` those addressed to `ends`. Fails on a classifier without the check. Reads only, like
+    /// [`sid_filter_in_sync`].
+    pub fn tunnel_policy_in_sync(pin_dir: &str, ends: Option<&TunnelEnds>) -> Result<bool, String> {
+        let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, true)?;
+        let by_end = get_config_u32(pin_dir, 3)? & TUNNELS_BY_END_BIT != 0;
+        let Some(ends) = ends else {
+            return Ok(!by_end);
+        };
+        if !by_end {
+            return Ok(false);
+        }
+        let (v4, v6) = ends.keys()?;
+        let (Some(old4), Some(old6)) = (
+            lpm_keys::<LpmV4Key>(fd4.0, info4.max_entries)?,
+            lpm_keys::<LpmV6Key>(fd6.0, info6.max_entries)?,
+        ) else {
+            return Ok(false);
+        };
+        let same4 = lpm_delta(&old4, &v4);
+        let same6 = lpm_delta(&old6, &v6);
+        Ok(same4.0.is_empty() && same4.1.is_empty() && same6.0.is_empty() && same6.1.is_empty())
+    }
+
+    /// Applies a tunnel policy (see [`tunnel_policy_in_sync`]). The entries are complete before the
+    /// bit that relies on them is set, and any failure clears it: every tenant tunnel packet is
+    /// dropped then, never let through by an incomplete list.
+    pub fn sync_tunnel_policy_within(
+        pin_dir: &str,
+        ends: Option<&TunnelEnds>,
+        lock_wait: Duration,
+    ) -> Result<(), String> {
+        let keys = ends.map(TunnelEnds::keys).transpose();
+        let config_lock = lock_config_map(pin_dir, lock_wait)?;
+        let pins =
+            config_lock.identity(pin_dir, &["tunnel_ends_v4", "tunnel_ends_v6", "config_map"])?;
+        let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, false)?;
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        config_lock.unchanged(&pins)?;
+        let set_bit = |on: bool| -> Result<(), String> {
+            let idx = 3u32;
+            let state = map_lookup::<u32, u32>(config_fd.0, &idx)?
+                .ok_or_else(|| format!("config_map has no index {idx}"))?;
+            let want = if on {
+                state | TUNNELS_BY_END_BIT
+            } else {
+                state & !TUNNELS_BY_END_BIT
+            };
+            if want != state {
+                map_update(config_fd.0, &idx, &want)?;
+            }
+            Ok(())
+        };
+        let filled = keys.and_then(|keys| {
+            let Some((v4, v6)) = keys else {
+                return Ok(false);
+            };
+            // A namespace always has a local address: an empty list is a failed read of it.
+            if v4.is_empty() {
+                return Err("refusing an empty list of tunnel ends".to_string());
+            }
+            for (family, have, room) in [
+                ("IPv4", v4.len(), info4.max_entries),
+                ("IPv6", v6.len(), info6.max_entries),
+            ] {
+                if have > room as usize {
+                    return Err(format!("{have} {family} tunnel ends, the map holds {room}"));
+                }
+            }
+            lpm_replace(fd4.0, info4.max_entries, &v4)?;
+            lpm_replace(fd6.0, info6.max_entries, &v6)?;
+            Ok(true)
+        });
+        match filled {
+            Ok(on) => set_bit(on),
+            Err(e) => match set_bit(false) {
+                Ok(()) => Err(format!("{e}; every tenant tunnel packet is dropped")),
+                Err(clear) => Err(format!(
+                    "{e}; going back to dropping all failed too: {clear}"
+                )),
+            },
+        }
     }
 
     /// [`sync_sid_prefixes`] with the caller's bound on the wait for the lock. The wait sleeps on
@@ -1312,32 +1500,7 @@ mod imp {
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
             .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
 
-        let mut old_key = None;
-        let mut old_keys = Vec::new();
-        for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
-                break;
-            };
-            old_keys.push(key);
-            old_key = Some(key);
-        }
-        let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
-        let value = 1u32;
-        // Additions first. Where the map has no room for one, a single stale prefix makes way for
-        // it, so at most one entry is absent at any time and the map is never emptied.
-        let mut free = capacity.saturating_sub(old_keys.len());
-        let mut stale = stale.iter();
-        for key in &missing {
-            if free > 0 {
-                free -= 1;
-            } else if let Some(old) = stale.next() {
-                map_delete(fd.0, old)?;
-            }
-            map_update(fd.0, key, &value)?;
-        }
-        for old in stale {
-            map_delete(fd.0, old)?;
-        }
+        lpm_replace(fd.0, map_info.max_entries, &new_keys)?;
         // Read again right before the write: a `v0.8.1` `veerctl` writes the rule bits of this
         // word without the lock.
         let state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(old_state);
@@ -1486,9 +1649,10 @@ mod imp {
         if !has_lpm {
             known_empty_mask |= 0x4;
         }
-        // Only sync_sid_prefixes may set or clear the ready bit. A rule-only update must not
+        // Only sync_sid_prefixes may set the ready bit, and only sync_tunnel_policy the tunnel bit. A rule-only update must not
         // convert a partially populated SID map into a ready filter.
-        let committed_state = known_empty_mask | (existing_state & SID_PREFIXES_READY_BIT);
+        let committed_state =
+            known_empty_mask | (existing_state & (SID_PREFIXES_READY_BIT | TUNNELS_BY_END_BIT));
         config_lock.unchanged(&pins)?;
         map_update(config_fd.0, &config_idx, &committed_state)?;
         Ok(committed_state)
@@ -2491,11 +2655,23 @@ mod imp {
     ) -> Vec<(String, Result<String, String>)> {
         let mut out = Vec::new();
         if let Some(dir) = pin_dir {
-            let checks: [(&str, u32, usize, usize); 6] = [
+            let checks: [(&str, u32, usize, usize); 8] = [
                 ("config_map", BPF_MAP_TYPE_ARRAY, 4, 4),
                 ("dscp_map", BPF_MAP_TYPE_ARRAY, 4, 4),
                 (
                     "blocked_sid_prefixes",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV6Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
+                (
+                    "tunnel_ends_v4",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV4Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
+                (
+                    "tunnel_ends_v6",
                     BPF_MAP_TYPE_LPM_TRIE,
                     std::mem::size_of::<LpmV6Key>(),
                     std::mem::size_of::<u32>(),
@@ -2689,6 +2865,19 @@ mod imp {
     ) -> Result<usize, String> {
         Err("BPF syscall requires Linux".to_string())
     }
+    pub fn tunnel_policy_in_sync(
+        _pin_dir: &str,
+        _ends: Option<&TunnelEnds>,
+    ) -> Result<bool, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_tunnel_policy_within(
+        _pin_dir: &str,
+        _ends: Option<&TunnelEnds>,
+        _lock_wait: std::time::Duration,
+    ) -> Result<(), String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
     pub fn sid_filter_in_sync(
         _pin_dir: &str,
         _prefixes: &[(Ipv6Addr, u8)],
@@ -2845,26 +3034,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sid_prefix_delta_names_what_to_add_and_what_to_remove() {
+    fn lpm_delta_names_what_to_add_and_what_to_remove() {
         let key = |hextet: u16| {
             LpmV6Key::new(Ipv6Addr::new(0xfd00, hextet, 0, 0, 0, 0, 0, 0), 32).unwrap()
         };
         let (a, b, c) = (key(1), key(2), key(3));
-        assert_eq!(sid_prefix_delta(&[a, b], &[b, a]), (vec![], vec![]));
-        assert_eq!(sid_prefix_delta(&[a, b], &[b, c]), (vec![c], vec![a]));
-        assert_eq!(sid_prefix_delta(&[], &[a]), (vec![a], vec![]));
-        assert_eq!(sid_prefix_delta(&[a], &[]), (vec![], vec![a]));
+        assert_eq!(lpm_delta(&[a, b], &[b, a]), (vec![], vec![]));
+        assert_eq!(lpm_delta(&[a, b], &[b, c]), (vec![c], vec![a]));
+        assert_eq!(lpm_delta(&[], &[a]), (vec![a], vec![]));
+        assert_eq!(lpm_delta(&[a], &[]), (vec![], vec![a]));
         // Host bits are cleared by the key, so two spellings of one prefix are one entry.
         let spelled = LpmV6Key::new("fd00:1:ffff::1".parse().unwrap(), 32).unwrap();
-        assert_eq!(sid_prefix_delta(&[a], &[spelled]), (vec![], vec![]));
+        assert_eq!(lpm_delta(&[a], &[spelled]), (vec![], vec![]));
         // A key written by hand keeps its host bits in the map. It is the wanted entry, not a
         // stale one beside a missing one: deleting it would delete the entry just added.
         let by_hand = LpmV6Key {
             prefixlen: 32,
             addr: "fd00:1:ffff::1".parse::<Ipv6Addr>().unwrap().octets(),
         };
-        assert_eq!(sid_prefix_delta(&[by_hand], &[a]), (vec![], vec![]));
-        assert_eq!(sid_prefix_delta(&[by_hand], &[b]), (vec![b], vec![by_hand]));
+        assert_eq!(lpm_delta(&[by_hand], &[a]), (vec![], vec![]));
+        assert_eq!(lpm_delta(&[by_hand], &[b]), (vec![b], vec![by_hand]));
     }
 
     #[test]

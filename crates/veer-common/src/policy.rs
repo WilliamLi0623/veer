@@ -61,6 +61,17 @@ impl ExecutionMode {
     }
 }
 
+/// Which tunnel packets of a tenant the TC classifier drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TenantTunnels {
+    /// Every packet that carries another one (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP).
+    #[default]
+    DropAll,
+    /// Only those addressed to this node or to a neighbor in the configuration.
+    DropLocal,
+}
+
 /// Pluggable Linux kernel data-plane backend selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -273,6 +284,9 @@ pub struct AgentConfig {
     /// Optional pinned BPF map directory for Stage 3 counter integration.
     #[serde(default)]
     pub ebpf_pin_dir: Option<String>,
+    /// Which tunnel packets of a tenant the TC classifier drops. `drop-local` needs `ebpf_pin_dir`.
+    #[serde(default)]
+    pub tenant_tunnels: TenantTunnels,
     /// Optional pinned End.BPF stats map path for Stage 3 counter integration.
     #[serde(default)]
     pub end_bpf_pin_path: Option<String>,
@@ -1185,6 +1199,12 @@ impl AgentConfig {
         if let Some(ref pdir) = self.ebpf_pin_dir {
             validate_bpf_pin_path("ebpf_pin_dir", pdir)?;
         }
+        if self.tenant_tunnels != TenantTunnels::DropAll && self.ebpf_pin_dir.is_none() {
+            return Err(
+                "tenant_tunnels = \"drop-local\" needs ebpf_pin_dir: veerd fills the classifier's list of local addresses there"
+                    .to_string(),
+            );
+        }
         if let Some(ref path) = self.end_bpf_pin_path {
             validate_bpf_pin_path("end_bpf_pin_path", path)?;
         }
@@ -2039,6 +2059,19 @@ name=\"b\"\negress=7\ncolor=10\nac_iface=\"ac0\"\nvlan=10\nlocal_dx2_func=0xF802
         // 11. Bad l2_pw_pin_dir
         let bad_pin = format!("l2_pw_pin_dir = \"/tmp/evil\"\n{base}");
         assert!(AgentConfig::from_toml_str(&bad_pin).is_err());
+        assert_eq!(
+            AgentConfig::from_toml_str(base).unwrap().tenant_tunnels,
+            TenantTunnels::DropAll
+        );
+        let no_pins = format!("tenant_tunnels = \"drop-local\"\n{base}");
+        assert!(AgentConfig::from_toml_str(&no_pins)
+            .unwrap_err()
+            .contains("needs ebpf_pin_dir"));
+        let local = format!("ebpf_pin_dir = \"/sys/fs/bpf/te_stage3/maps\"\n{no_pins}");
+        assert_eq!(
+            AgentConfig::from_toml_str(&local).unwrap().tenant_tunnels,
+            TenantTunnels::DropLocal
+        );
         let bad_ebpf_pin = format!("ebpf_pin_dir = \"/tmp/evil\"\n{base}");
         assert!(AgentConfig::from_toml_str(&bad_ebpf_pin).is_err());
         let bad_end_bpf = format!("end_bpf_pin_path = \"/sys/fs/bpf/../evil\"\n{base}");

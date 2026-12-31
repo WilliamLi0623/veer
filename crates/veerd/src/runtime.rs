@@ -69,9 +69,9 @@ use tokio::net::{TcpListener, UdpSocket};
 use veer_common::{
     encode_edge_lsa_fragments_with_caps, encode_probe_with_key, parse_ipv4_cidr, AbstractPath,
     AdjConfig, AgentConfig, EdgeKey, EdgeLsaEntry, ExecutionMode, NatRole, NodeId, NodeKeyCache,
-    ObjectiveKind, ProbePacket, TeEvent, TransportId, TransportMode, LSA_CAP_FLEX_ALGO,
-    LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN, LSA_FLAG_LINK_DOWN,
-    LSA_FLAG_MTU_VERIFIED,
+    ObjectiveKind, ProbePacket, TeEvent, TenantTunnels, TransportId, TransportMode,
+    LSA_CAP_FLEX_ALGO, LSA_CAP_MULTI_TRANSPORT, LSA_CAP_WG_NAT, LSA_FLAG_IFACE_DOWN,
+    LSA_FLAG_LINK_DOWN, LSA_FLAG_MTU_VERIFIED,
 };
 use veer_cspf::{
     confirm_jitter_bit, solve_color10_cached_mtu, AntiFlapConfig, AntiFlapState, Proposal,
@@ -2154,11 +2154,22 @@ fn configured_sid_prefixes(cfg: &AgentConfig) -> Result<Vec<(std::net::Ipv6Addr,
 /// bit cleared by an older `veerctl`). Observe and Simulate mode report the difference and leave
 /// the map alone. `problem` is why the filter does not hold the configured prefixes (`None`: it
 /// does), exported as `te_ebpf_sid_filter_degraded` and logged when it changes.
-fn reconcile_sid_filter(cfg: &AgentConfig, allow_writes: bool, problem: &mut Option<String>) {
+///
+/// The policy for tenant tunnel packets is compared the same way. `programmer` reads the local
+/// addresses for `tenant_tunnels = "drop-local"`; without it (at start, before it exists) that
+/// policy is left as it is, and a new classifier drops every tunnel packet until the first tick.
+fn reconcile_sid_filter(
+    cfg: &AgentConfig,
+    allow_writes: bool,
+    programmer: Option<&mut NetnsRouteProgrammer>,
+    problem: &mut Option<String>,
+) {
     let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
         return;
     };
-    let now = check_sid_filter(cfg, pin_dir, allow_writes).err();
+    let now = check_sid_filter(cfg, pin_dir, allow_writes)
+        .and_then(|()| check_tunnel_policy(cfg, pin_dir, allow_writes, programmer))
+        .err();
     if now != *problem {
         match &now {
             Some(why) => {
@@ -2168,6 +2179,61 @@ fn reconcile_sid_filter(cfg: &AgentConfig, allow_writes: bool, problem: &mut Opt
         }
         *problem = now;
     }
+}
+
+/// Where a tenant's tunnel packet would be taken apart: every address this namespace delivers
+/// locally, and the neighbors' ends of the configured transports.
+fn tunnel_ends(
+    cfg: &AgentConfig,
+    local: veer_dataplane::netlink::LocalPrefixes,
+) -> veer_ebpf::TunnelEnds {
+    let mut ends = veer_ebpf::TunnelEnds {
+        v4: local.v4,
+        v6: local.v6,
+    };
+    for adj in &cfg.probe.adjacencies {
+        for tx in adj.resolved_transports() {
+            ends.v4.push((tx.remote_addr, 32));
+            ends.v6.extend(tx.remote_addr6.map(|a| (a, 128)));
+        }
+    }
+    ends
+}
+
+fn check_tunnel_policy(
+    cfg: &AgentConfig,
+    pin_dir: &str,
+    allow_writes: bool,
+    programmer: Option<&mut NetnsRouteProgrammer>,
+) -> Result<(), String> {
+    let ends = match (cfg.tenant_tunnels, programmer) {
+        (TenantTunnels::DropAll, _) => None,
+        (TenantTunnels::DropLocal, None) => return Ok(()),
+        // Routes that change during a dump interrupt it, so it is tried twice. If it fails, the
+        // policy stays as it is: the last complete list, or dropping all if there was none yet.
+        (TenantTunnels::DropLocal, Some(p)) => Some(tunnel_ends(
+            cfg,
+            p.dump_local_prefixes()
+                .or_else(|_| p.dump_local_prefixes())
+                .map_err(|e| {
+                    format!("tenant_tunnels: the list of local addresses is not updated: {e}")
+                })?,
+        )),
+    };
+    let in_sync = veer_ebpf::tunnel_policy_in_sync(pin_dir, ends.as_ref()).map_err(|e| {
+        format!("cannot read the tunnel policy, reload te_tc_classifier.bpf.o: {e}")
+    })?;
+    if !in_sync {
+        if !allow_writes {
+            return Err(
+                "it does not apply tenant_tunnels, which Observe and Simulate mode do not write"
+                    .to_string(),
+            );
+        }
+        veer_ebpf::sync_tunnel_policy_within(pin_dir, ends.as_ref(), SID_SYNC_LOCK_WAIT)
+            .map_err(|e| format!("tunnel policy: {e}"))?;
+    }
+    Ok(())
 }
 
 fn check_sid_filter(cfg: &AgentConfig, pin_dir: &str, allow_writes: bool) -> Result<(), String> {
@@ -2228,7 +2294,7 @@ pub(crate) fn run_agent(
     // loud degraded state so a boot-time eBPF ordering issue does not create a crash loop.
     let mut sid_filter_problem: Option<String> = None;
     if !rollback_mode {
-        reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
+        reconcile_sid_filter(&cfg, allow_writes, None, &mut sid_filter_problem);
     }
     let write_blocked_total = Arc::new(AtomicU64::new(0));
 
@@ -6808,7 +6874,7 @@ pub(crate) fn run_agent(
                         if startup_ticks == 1 || startup_ticks.is_multiple_of(5) {
                             match reader.read_all() {
                                 Ok((color_stats, oif_raw, end_bpf)) => {
-                                    reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
+                                    reconcile_sid_filter(&cfg, allow_writes, Some(&mut programmer), &mut sid_filter_problem);
                                     if reader.take_oif_map_reloaded() {
                                         sync_oif_slots(
                                             &mut programmer,
@@ -6859,7 +6925,7 @@ pub(crate) fn run_agent(
                                     });
                                 }
                                 Err(_) => {
-                                    reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_problem);
+                                    reconcile_sid_filter(&cfg, allow_writes, Some(&mut programmer), &mut sid_filter_problem);
                                     ebpf_read_errors += 1;
                                     // Gate W3 P2-6: Clear stale eBPF rates so netlink TX fallback engages immediately.
                                     ebpf_oif_tx_mbps.clear();

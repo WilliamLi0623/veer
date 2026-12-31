@@ -116,6 +116,7 @@ veerctl ebpf stats --prom
 ## 8. Common failure modes
 
 - **S-BFD `primary_up=0` after config change:** Confirm both `fast_probe_src` (TX overlay IP) and `fast_probe_reflector_ip` (peer's `fast_probe_dst`) are set inside `vrf-c10`, and that return policy rules match `from <reflector_ip> to <src_ip>`.
+- **A tenant's own GRE, IPIP or similar tunnel stops** (in versions after `v0.8.1`): tenant tunnel packets are dropped by default. Set `tenant_tunnels = "drop-local"` (needs `ebpf_pin_dir`, Apply mode) and restart `veerd` to drop only those addressed to this node or a configured neighbor.
 - **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`. In versions after `v0.8.1`, `te_ebpf_sid_filter_degraded` is 1 while the SID filter does not hold the configured prefixes (checked every 5 s in every mode; Observe and Simulate do not repair it).
 - **`DF=1` TCP stalls from client netns:** Confirm the client default route MTU is capped to the inner SRv6-uSID-over-WG MTU (`1380`).
 - **Bounded-write agent refuses startup:** When `agent_write_enabled = true`, verify `metrics_bind` is a loopback address and `api_write_token` is at least 32 bytes.

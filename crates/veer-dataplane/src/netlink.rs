@@ -472,6 +472,40 @@ pub fn encode_mpls_label_stack(labels: &[u32]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Prefixes that the kernel delivers to this node itself, in any routing table of the namespace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalPrefixes {
+    pub v4: Vec<(Ipv4Addr, u8)>,
+    pub v6: Vec<(Ipv6Addr, u8)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LocalPrefixes {
+    /// Takes in an `RTM_NEWROUTE` message (from `struct rtmsg` on) if it is of type `rt_type`.
+    fn push_route(&mut self, msg: &[u8], rt_type: u8) {
+        if msg.len() < 12 || msg[7] != rt_type {
+            return;
+        }
+        let dst_len = msg[1];
+        let dst = parse_nlas(&msg[12..])
+            .into_iter()
+            .find(|(t, _)| *t == RTA_DST)
+            .map(|(_, v)| v);
+        // A default route has no destination attribute.
+        if msg[0] == AF_INET_NL {
+            let raw = dst.unwrap_or(&[0; 4]);
+            if let Ok(b) = <[u8; 4]>::try_from(raw) {
+                self.v4.push((Ipv4Addr::from(b), dst_len));
+            }
+        } else if msg[0] == AF_INET6_NL {
+            let raw = dst.unwrap_or(&[0; 16]);
+            if let Ok(b) = <[u8; 16]>::try_from(raw) {
+                self.v6.push((Ipv6Addr::from(b), dst_len));
+            }
+        }
+    }
+}
+
 fn parse_nlas(data: &[u8]) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     let mut off = 0;
@@ -2614,6 +2648,101 @@ mod imp {
             }
         }
 
+        /// Read-only dump of the prefixes that this namespace delivers locally: routes of type
+        /// `local`, `broadcast` (IPv4) and `anycast` (IPv6) in every table, VRF tables included.
+        /// The kernel filters by type, so a large routing table does not lengthen the dump.
+        pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
+            const RTN_LOCAL: u8 = 2;
+            const RTN_BROADCAST: u8 = 3;
+            const RTN_ANYCAST: u8 = 4;
+            let mut out = LocalPrefixes::default();
+            for (family, rt_type) in [
+                (AF_INET_NL, RTN_LOCAL),
+                (AF_INET_NL, RTN_BROADCAST),
+                (AF_INET6_NL, RTN_LOCAL),
+                (AF_INET6_NL, RTN_ANYCAST),
+            ] {
+                if let Err(e) = self.dump_routes_of_type(family, rt_type, &mut out) {
+                    // Replies of the failed dump may still be queued on the socket.
+                    let _ = self.reconnect();
+                    return Err(format!("local route dump: {e}"));
+                }
+            }
+            Ok(out)
+        }
+
+        fn dump_routes_of_type(
+            &mut self,
+            family: u8,
+            rt_type: u8,
+            out: &mut LocalPrefixes,
+        ) -> Result<(), String> {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let target_seq = self.seq;
+            let mut pkt = [0u8; 28];
+            pkt[0..4].copy_from_slice(&28u32.to_ne_bytes());
+            pkt[4..6].copy_from_slice(&RTM_GETROUTE.to_ne_bytes());
+            pkt[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            pkt[8..12].copy_from_slice(&target_seq.to_ne_bytes());
+            pkt[16] = family;
+            if self.strict_chk {
+                pkt[16 + 7] = rt_type;
+            }
+            if unsafe { libc::send(self.fd, pkt.as_ptr() as *const _, pkt.len(), 0) } < 0 {
+                return Err(format!("send failed: {}", std::io::Error::last_os_error()));
+            }
+            for _ in 0..64 {
+                let n = unsafe {
+                    libc::recv(
+                        self.fd,
+                        self.dump_buf.as_mut_ptr() as *mut _,
+                        self.dump_buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    return Err(format!(
+                        "recv timeout/error: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let buf = &self.dump_buf;
+                let tot = n as usize;
+                let mut off = 0usize;
+                while off + 16 <= tot {
+                    let mlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                    let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                    let mflags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
+                    let mseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
+                    if mlen < 16 || off + mlen > tot {
+                        return Err("truncated frame".to_string());
+                    }
+                    if (mflags & NLM_F_DUMP_INTR) != 0 {
+                        return Err("interrupted (NLM_F_DUMP_INTR)".to_string());
+                    }
+                    if mseq == target_seq {
+                        let errno = || {
+                            (mlen >= 20).then(|| {
+                                i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap())
+                            })
+                        };
+                        match mtype {
+                            // A dump that failed half-way ends with its error in NLMSG_DONE.
+                            NLMSG_DONE => match errno() {
+                                Some(e) if e != 0 => return Err(format!("ended with errno={e}")),
+                                _ => return Ok(()),
+                            },
+                            NLMSG_ERROR => return Err(format!("errno={:?}", errno())),
+                            RTM_NEWROUTE => out.push_route(&buf[off + 16..off + mlen], rt_type),
+                            _ => {}
+                        }
+                    }
+                    off += align4(mlen);
+                }
+            }
+            Err("exceeded frame limit".to_string())
+        }
+
         pub fn dump_v6_routes(
             &mut self,
             proto: u8,
@@ -3735,6 +3864,9 @@ mod imp {
         pub fn install_v6_route(&mut self, _route: &DesiredV6Route) -> Result<(), String> {
             self.check_write(24)
         }
+        pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
+            Err("netlink requires Linux".to_string())
+        }
         pub fn dump_v6_routes(
             &mut self,
             _proto: u8,
@@ -3803,6 +3935,34 @@ pub use imp::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_prefixes_take_in_routes_of_the_asked_type_only() {
+        let msg = |family: u8, len: u8, rt_type: u8, dst: Option<&[u8]>| {
+            let mut m = vec![family, len, 0, 0, 255, 2, 254, rt_type, 0, 0, 0, 0];
+            push_nla(&mut m, 15, &255u32.to_ne_bytes()); // RTA_TABLE comes first
+            if let Some(d) = dst {
+                push_nla(&mut m, RTA_DST, d);
+            }
+            m
+        };
+        let v6: Ipv6Addr = "fd00:1::1".parse().unwrap();
+        let mut got = LocalPrefixes::default();
+        got.push_route(&msg(AF_INET_NL, 32, 2, Some(&[10, 98, 12, 1])), 2);
+        got.push_route(&msg(AF_INET_NL, 8, 2, Some(&[127, 0, 0, 0])), 2);
+        got.push_route(&msg(AF_INET_NL, 32, 1, Some(&[10, 0, 0, 9])), 2);
+        got.push_route(&msg(AF_INET6_NL, 128, 2, Some(&v6.octets())), 2);
+        got.push_route(&msg(AF_INET6_NL, 0, 2, None), 2);
+        got.push_route(&[AF_INET_NL, 32, 0], 2);
+        assert_eq!(
+            got.v4,
+            vec![
+                (Ipv4Addr::new(10, 98, 12, 1), 32),
+                (Ipv4Addr::new(127, 0, 0, 0), 8)
+            ]
+        );
+        assert_eq!(got.v6, vec![(v6, 128), (Ipv6Addr::UNSPECIFIED, 0)]);
+    }
 
     #[test]
     fn seg6_srh_encodes_reversed_segments_and_rejects_empty() {

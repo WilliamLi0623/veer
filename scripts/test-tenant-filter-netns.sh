@@ -15,7 +15,9 @@
 #      (a SID destination and the probe port dropped, other traffic delivered).
 #   6. Frames that end inside the IPv4 or IPv6 header: dropped by the classifier.
 #   7. IPv4 UDP to the probe and S-BFD ports, whole and as a first fragment: dropped.
-#   8. The root netns is unchanged.
+#   8. Tunnel packets: a GRE packet to this node's own tunnel does not get its inner packet past the
+#      filter, and neither does one to an address behind this node (the default policy, drop all).
+#   9. The root netns is unchanged.
 set -euo pipefail
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -93,6 +95,8 @@ fail() {
   exit 1
 }
 
+# Loading the module creates gre0 in the root netns; do that before the snapshot.
+modprobe ip_gre 2>/dev/null || true
 snapshot_root_netns "${WORK_DIR}/root.before"
 ip netns add "$RT"
 OWN_RT=1
@@ -127,7 +131,8 @@ V6="2001:db8:b::1"
 
 cat > "${WORK_DIR}/send.py" <<'PY'
 """Sends 5 crafted frames from veth-cli. usage: send.py <kind> <dst> [opt=value ...]
-kind: echo6 (ICMPv6 echo request), udp4 (IPv4 UDP with dport=). Options: tags=8100:0,8100:0
+kind: echo6 (ICMPv6 echo request), udp4 (IPv4 UDP with dport=), gre6 (GRE to dst, carrying an
+ICMPv6 echo request to inner=). Options: tags=8100:0,8100:0
 (in-band VLAN tags), size= (frame length to pad to), nonlinear=1 (send through a vnet-header
 socket with hdr_len 14, so that only the Ethernet header is in the linear area), cut= (send only
 the first N bytes of the frame), frag=first (set the more-fragments flag)."""
@@ -148,13 +153,19 @@ eth = bytes.fromhex("02000000000b02000000000a")
 for t in filter(None, opt.get("tags", "").split(",")):
     tpid, vid = t.split(":")
     eth += struct.pack("!HH", int(tpid, 16), int(vid))
-if kind == "echo6":
+if kind in ("echo6", "gre6"):
     src = socket.inet_pton(socket.AF_INET6, "2001:db8:a::2")
-    d = socket.inet_pton(socket.AF_INET6, dst)
+    d = socket.inet_pton(socket.AF_INET6, opt.get("inner", dst))
     body = b"veer-tf!" + b"\0" * max(0, size - len(eth) - 2 - 40 - 8 - 8)
     icmp = struct.pack("!BBHHH", 128, 0, 0, 0x7766, 1) + body
     icmp = icmp[:2] + struct.pack("!H", csum(src + d + struct.pack("!I3xB", len(icmp), 58) + icmp)) + icmp[4:]
-    frame = eth + b"\x86\xdd" + struct.pack("!IHBB", 0x60000000, len(icmp), 58, 64) + src + d + icmp
+    ip6 = struct.pack("!IHBB", 0x60000000, len(icmp), 58, 64) + src + d + icmp
+    frame = eth + b"\x86\xdd" + ip6
+    if kind == "gre6":
+        gre = struct.pack("!HH", 0, 0x86DD) + ip6
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(gre), 1, 0, 64, 47, 0,
+                         socket.inet_aton("192.0.2.2"), socket.inet_aton(dst))
+        frame = eth + b"\x08\x00" + ip[:10] + struct.pack("!H", csum(ip)) + ip[12:] + gre
 else:
     body = b"\0" * max(8, size - len(eth) - 2 - 20 - 8)
     udp = struct.pack("!HHHH", 40000, int(opt["dport"]), 8 + len(body), 0) + body
@@ -319,7 +330,17 @@ expect "IPv4 UDP to the S-BFD port" "$UDP" 0 5 udp4 198.51.100.1 dport=52030
 expect "first fragment to the probe port" "$UDP" 0 5 udp4 198.51.100.1 dport=52010 frag=first
 expect "first fragment to the S-BFD port" "$UDP" 0 5 udp4 198.51.100.1 dport=52030 frag=first
 
-echo "--- 8) Root netns unchanged ---"
+echo "--- 8) Tunnel packets ---"
+ip -n "$RT" tunnel add gre-t mode gre local 192.0.2.1 remote 192.0.2.2 ttl 64
+ip -n "$RT" link set gre-t up
+expect "GRE to a local tunnel, inner packet to a SID" "$ECHO" 0 5 gre6 192.0.2.1 inner="$SID"
+expect "GRE to a local tunnel, inner packet to an ordinary destination" "$ECHO" 0 5 gre6 192.0.2.1 inner="$V6"
+expect "GRE to another address" "$ECHO" 0 5 gre6 198.51.100.1 inner="$V6"
+# Without the classifier the tunnel does deliver: the cases above are not passing for want of one.
+nsenter --net="/run/netns/${RT}" "$BPFTOOL" net detach tcx_ingress dev veth-te
+expect "control without the classifier" "$ECHO" 5 0 gre6 192.0.2.1 inner="$SID"
+
+echo "--- 9) Root netns unchanged ---"
 ip netns del "$RT"
 OWN_RT=0
 ip netns del "$CLI"

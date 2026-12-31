@@ -438,7 +438,7 @@ jobs:
             6.12.*) ;;
             *) echo "ERROR: expected Linux 6.12.y guest kernel, got $(uname -r)" >&2; exit 1 ;;
           esac
-          for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq 8021q; do
+          for m in vrf dummy veth sch_netem bridge wireguard nf_tables nft_chain_nat nft_masq 8021q ip_gre; do
             modprobe "$m" 2>/dev/null || true
           done
           mkdir -p /run/netns /sys/fs/bpf
