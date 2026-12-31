@@ -67,6 +67,9 @@ probe_port = 52010
 probe_bind = "0.0.0.0"
 metrics_bind = "<NODE_MGMT_IP>:9186"
 psk_hex = "<64_HEX_CHAR_PSK>"
+# probe_interval_ms = 100         # link probe interval, 10..=5000 ms (default 100), read at start. MESH-WIDE: use one value on
+#                                 # every node. A node judges a peer's silence by its own interval, so unequal values can
+#                                 # declare a healthy link down. To change it, see docs/runbook.md, "Changing probe_interval_ms".
 # max_nodes = 64                  # optional 2..=256 (unset => 256 origins, 8192 edge keys); larger values add no LSA capacity
 # flood_evict_after_s = 3600      # dead highest_seen silence eviction window (0 = legacy never evict)
 # probe_dscp = 48                 # control-plane UDP DSCP (0..=63, default 48 = CS6 + SO_PRIORITY=6; 0 disables)
