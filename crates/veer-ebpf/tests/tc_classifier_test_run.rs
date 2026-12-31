@@ -131,7 +131,7 @@ mod linux {
     use veer_ebpf::{
         get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, set_default_color,
         set_flow_rule, sync_feature_flags, sync_sid_prefixes, sync_sid_prefixes_within,
-        SID_PREFIXES_READY_BIT,
+        SkbTestRunCtx, SID_PREFIXES_READY_BIT,
     };
 
     const OK: u32 = 0;
@@ -258,6 +258,18 @@ mod linux {
 
         fn maps(&self) -> String {
             path(&self.dir.join("maps")).to_string()
+        }
+
+        /// The verdict on `pkt` as a GSO packet of 1448-byte segments.
+        fn verdict_gso(&self, pkt: &[u8]) -> u32 {
+            let ctx = SkbTestRunCtx {
+                cb: [0; 5],
+                gso_size: 1448,
+                gso_segs: 2,
+            };
+            run_skb_test_run(path(&self.prog), pkt, Some(&ctx), pkt.len() + 128)
+                .unwrap()
+                .retval
         }
 
         fn verdict(&self, pkt: &[u8]) -> u32 {
@@ -601,6 +613,77 @@ mod linux {
             "first and later fragments get the default"
         );
         assert_eq!(fx.security_drops(), 0);
+    }
+
+    /// A GSO packet above 64 KiB has an IPv4 total length of 0. Without GSO a 0 is a cut header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_total_length_of_zero_is_accepted_on_gso_packets_only() {
+        let fx = Fixture::new("big");
+        for (proto, l4) in [(6u8, vec![0u8; 40]), (47, vec![0u8; 40]), (UDP, udp(4000))] {
+            let mut pkt = ipv4_frame(5, proto, 0, &l4);
+            pkt[14 + 2..14 + 4].copy_from_slice(&[0, 0]);
+            assert_eq!(fx.verdict_gso(&pkt), OK, "protocol {proto}");
+            assert_eq!(fx.verdict(&pkt), SHOT, "protocol {proto}");
+        }
+        let mut probe = tenant4(52010);
+        probe[14 + 2..14 + 4].copy_from_slice(&[0, 0]);
+        assert_eq!(fx.verdict_gso(&probe), SHOT, "the port check still applies");
+    }
+
+    /// Port bytes beyond the IPv4 total length are padding and match no flow rule.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn tcp_padding_is_not_read_as_a_port() {
+        let fx = Fixture::new("pad");
+        set_default_color(&fx.maps(), 20).unwrap();
+        set_flow_rule(&fx.maps(), "198.51.100.1".parse().unwrap(), 6, 4000, 10, 1).unwrap();
+        sync_feature_flags(&fx.maps()).unwrap();
+        let mut tcp = vec![0u8; 20];
+        tcp[2..4].copy_from_slice(&4000u16.to_be_bytes());
+        let mut pkt = ipv4_frame(5, 6, 0, &tcp);
+        assert_eq!(fx.verdict(&pkt), OK);
+        pkt[14 + 2..14 + 4].copy_from_slice(&22u16.to_be_bytes());
+        assert_eq!(fx.verdict(&pkt), OK);
+        assert_eq!(fx.colors(), (1, 1, 0));
+    }
+
+    /// Every fragment repeats the next-header value of the fragment header; only the first one
+    /// carries that header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_later_ipv6_fragment_is_not_walked_as_extension_headers() {
+        const FRAGMENT: u8 = 44;
+        const DSTOPTS: u8 = 60;
+        const ROUTING: u8 = 43;
+        let fx = Fixture::new("frag6");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        // Fragment header (next header, offset in 8-byte units, more-fragments), then `rest`.
+        let frag = |dst: &str, next: u8, offset: u16, more: u16, rest: &[u8]| {
+            let mut l4 = vec![next, 0];
+            l4.extend_from_slice(&((offset << 3) | more).to_be_bytes());
+            l4.extend_from_slice(&[0, 0, 0, 1]);
+            l4.extend_from_slice(rest);
+            ipv6_frame(dst.parse().unwrap(), FRAGMENT, 64, &l4)
+        };
+        // Payload that would read as a routing header, or as options longer than the frame.
+        let as_routing = [ROUTING, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let too_long = [UDP, 0xff, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        for payload in [&as_routing, &too_long] {
+            assert_eq!(fx.verdict(&frag(OUTSIDE, DSTOPTS, 1, 0, payload)), OK);
+            assert_eq!(fx.verdict(&frag(OUTSIDE, DSTOPTS, 0x100, 1, payload)), OK);
+            assert_eq!(
+                fx.verdict(&frag(OUTSIDE, DSTOPTS, 0, 1, payload)),
+                SHOT,
+                "first"
+            );
+            assert_eq!(
+                fx.verdict(&frag(IN_USID, DSTOPTS, 1, 0, payload)),
+                SHOT,
+                "SID"
+            );
+        }
+        assert_eq!(fx.verdict(&frag(OUTSIDE, ROUTING, 1, 0, &too_long)), SHOT);
     }
 
     /// NDP is recognised by its type and code; a frame that ends before them is not NDP. (A frame

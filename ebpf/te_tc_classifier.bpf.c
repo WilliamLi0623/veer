@@ -272,13 +272,15 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
 
     __u32 ip_hdr_len = (__u32)ip->ihl * 4;
     __u32 l4_off = l3_off + ip_hdr_len;
-    /* A TCP segment larger than 64 KiB (BIG TCP) has a total length of 0 in its header; the kernel
-     * takes its length from the buffer then, and so does this. */
-    __u32 tot_len = bpf_ntohs(ip->tot_len);
-    if (tot_len == 0 && ip->protocol == IPPROTO_TCP && skb->gso_size != 0)
-        tot_len = skb->len - l3_off;
     /* The options belong to the header: a frame or a total length that ends inside them is cut. */
-    if (skb->len < l4_off || tot_len < ip_hdr_len)
+    if (skb->len < l4_off)
+        return TE_SHOT;
+    /* A GSO packet larger than 64 KiB (BIG TCP, or a tunnel that carries it) has a total length of
+     * 0 in its header; the kernel takes the length from the buffer then, and so does this. */
+    __u32 tot_len = bpf_ntohs(ip->tot_len);
+    if (tot_len == 0 && skb->gso_size != 0)
+        tot_len = skb->len - l3_off;
+    if (tot_len < ip_hdr_len)
         return TE_SHOT;
     __be32 dst_ip = ip->daddr;
     __u8 proto = ip->protocol;
@@ -293,7 +295,8 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
      * first fragment, without which the datagram cannot be reassembled. */
     int whole = (frag_off & 0x3fffu) == 0;
     if (frag_offset == 0) {
-        if (proto == IPPROTO_TCP && whole && (feat & 0x3u)) {
+        /* A port beyond the total length is Ethernet padding, not a port. */
+        if (proto == IPPROTO_TCP && whole && (feat & 0x3u) && tot_len >= ip_hdr_len + 4) {
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct tcphdr)) <= data_end) {
                 struct tcphdr *th = (struct tcphdr *)((__u8 *)ip + 20);
                 dst_port = th->dest;
@@ -404,6 +407,10 @@ static __always_inline int has_ipv6_routing_header(struct __sk_buff *skb, const 
             (current == IPPROTO_AH ? ((__u32)hdr[1] + 2) * 4 : ((__u32)hdr[1] + 1) * 8);
         if (len < 8 || off + len > skb->len)
             return 1;
+        /* Behind the fragment header of a later fragment comes payload, not another header. The
+         * first fragment is walked in full, and the packet cannot be reassembled without it. */
+        if (current == IPPROTO_FRAGMENT && (hdr[2] != 0 || (hdr[3] & 0xf8) != 0))
+            return next == IPPROTO_ROUTING;
         off += len;
     }
     return 1;

@@ -39,13 +39,12 @@ if [[ "$(sysctl -n net.netfilter.nf_hooks_lwtunnel 2>/dev/null || echo 0)" != "0
 fi
 
 # Names and pins are this run's own, so two runs do not remove each other's.
+mountpoint -q /sys/fs/bpf || { echo "ERROR: /sys/fs/bpf is not mounted (mount -t bpf bpffs /sys/fs/bpf)" >&2; exit 1; }
 RT="srv6-lab-tf-$$"
 CLI="srv6-lab-tfc-$$"
 PIN="/sys/fs/bpf/veer_tf_$$"
-WORK_DIR="$(mktemp -d /tmp/veer-t2-tf.XXXXXX)"
 CTL=("$VEERCTL_BIN" ebpf --pin-dir "${PIN}/maps")
 OWN_PIN=0
-OWN_BPFFS=0
 OWN_RT=0
 OWN_CLI=0
 BG_PIDS=()
@@ -54,6 +53,7 @@ PAGE_SIZE="$(getconf PAGESIZE)"
 NL_SIZE=$(( PAGE_SIZE + 904 ))
 (( NL_SIZE <= 60000 )) || { echo "ERROR: page size ${PAGE_SIZE} is too large for the nonlinear cases" >&2; exit 1; }
 MTU=$(( NL_SIZE + 500 ))
+WORK_DIR="$(mktemp -d /tmp/veer-t2-tf.XXXXXX)"
 
 snapshot_root_netns() {
   {
@@ -65,6 +65,15 @@ snapshot_root_netns() {
   } > "$1"
 }
 
+# Waits for a background child and forgets it, so that cleanup never signals a reused PID.
+reap() {
+  local rc=0 pid kept=()
+  wait "$1" || rc=$?
+  for pid in "${BG_PIDS[@]}"; do [[ "$pid" == "$1" ]] || kept+=("$pid"); done
+  BG_PIDS=("${kept[@]}")
+  return "$rc"
+}
+
 cleanup() {
   local pid
   for pid in "${BG_PIDS[@]}"; do
@@ -73,8 +82,7 @@ cleanup() {
   done
   if [[ "$OWN_RT" == 1 ]]; then ip netns del "$RT" 2>/dev/null || true; fi
   if [[ "$OWN_CLI" == 1 ]]; then ip netns del "$CLI" 2>/dev/null || true; fi
-  if [[ "$OWN_PIN" == 1 ]]; then rm -rf "$PIN"; fi
-  if [[ "$OWN_BPFFS" == 1 ]]; then umount /sys/fs/bpf 2>/dev/null || true; fi
+  if [[ "$OWN_PIN" == 1 ]]; then rm -rf "$PIN" || true; fi
   rm -rf "$WORK_DIR"
   return 0
 }
@@ -86,11 +94,6 @@ fail() {
 }
 
 snapshot_root_netns "${WORK_DIR}/root.before"
-if ! mountpoint -q /sys/fs/bpf; then
-  mount -t bpf bpffs /sys/fs/bpf
-  OWN_BPFFS=1
-fi
-
 ip netns add "$RT"
 OWN_RT=1
 ip netns add "$CLI"
@@ -226,7 +229,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   "${CTL[@]}" sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f >/dev/null
   sleep 0.2
 done
-wait "$PING_PID" || { cat "${WORK_DIR}/ping.out" >&2; fail "ping lost packets across repeated syncs"; }
+reap "$PING_PID" || { cat "${WORK_DIR}/ping.out" >&2; fail "ping lost packets across repeated syncs"; }
 grep -q " 0% packet loss" "${WORK_DIR}/ping.out" || { cat "${WORK_DIR}/ping.out" >&2; fail "ping lost packets across repeated syncs"; }
 echo "  300 pings across 10 repeated syncs: no loss"
 
@@ -257,21 +260,33 @@ c.settimeout(10)
 c.sendall(b"v" * total)
 c.close()
 PY
+color20() {
+  "${CTL[@]}" stats --json | python3 -c 'import json,sys; c=json.load(sys.stdin)["color_stats"]["color20"]; print(c["packets"], c["bytes"])'
+}
+# How large the segments were on average: shows whether a run really had some above 64 KiB (it
+# depends on the speed of the machine; the test-run cases check that path deterministically).
+avg_len() {
+  local p0 b0 p1 b1
+  read -r p0 b0 <<< "$1"
+  read -r p1 b1 <<< "$(color20)"
+  echo "average $(( (b1 - b0) / (p1 - p0 > 0 ? p1 - p0 : 1) )) bytes per packet"
+}
 tcp_n=0
 tcp_transfer() { # tcp_transfer <destination> <label>
-  local dst="$1" label="$2" ready d0
+  local dst="$1" label="$2" ready d0 c0
   tcp_n=$(( tcp_n + 1 ))
   ready="${WORK_DIR}/tcp.ready.${tcp_n}"
   d0="$(sec_drops)"
+  c0="$(color20)"
   ip netns exec "$RT" python3 "${WORK_DIR}/tcp.py" serve "$dst" > "$ready" &
   TCP_PID=$!
   BG_PIDS+=("$TCP_PID")
   for _ in $(seq 50); do grep -q ready "$ready" 2>/dev/null && break; sleep 0.1; done
   grep -q ready "$ready" 2>/dev/null || fail "${label}: the receiver did not start"
   ip netns exec "$CLI" python3 "${WORK_DIR}/tcp.py" send "$dst" || fail "${label}: the transfer failed"
-  wait "$TCP_PID" || fail "${label}: the receiver did not get every byte"
+  reap "$TCP_PID" || fail "${label}: the receiver did not get every byte"
   [[ "$(sec_drops)" == "$d0" ]] || fail "${label}: the classifier dropped segments"
-  echo "  ${label}: complete, nothing dropped by the classifier"
+  echo "  ${label}: complete, nothing dropped by the classifier ($(avg_len "$c0"))"
 }
 tcp_transfer "$V6" "8 MiB over TCP, IPv6"
 tcp_transfer 198.51.100.1 "8 MiB over TCP, IPv4"
@@ -322,10 +337,6 @@ ip netns del "$CLI"
 OWN_CLI=0
 rm -rf "$PIN"
 OWN_PIN=0
-if [[ "$OWN_BPFFS" == 1 ]]; then
-  umount /sys/fs/bpf
-  OWN_BPFFS=0
-fi
 snapshot_root_netns "${WORK_DIR}/root.after"
 diff -u "${WORK_DIR}/root.before" "${WORK_DIR}/root.after" || fail "the root netns changed"
 
