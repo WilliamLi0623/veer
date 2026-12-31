@@ -130,8 +130,8 @@ mod linux {
     use std::time::Duration;
     use veer_ebpf::{
         get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, set_default_color,
-        set_flow_rule, sync_feature_flags, sync_sid_prefixes, sync_sid_prefixes_within,
-        SkbTestRunCtx, SID_PREFIXES_READY_BIT,
+        set_flow_rule, sid_filter_in_sync, sync_feature_flags, sync_sid_prefixes,
+        sync_sid_prefixes_within, SkbTestRunCtx, SID_PREFIXES_READY_BIT,
     };
 
     const OK: u32 = 0;
@@ -296,45 +296,49 @@ mod linux {
         }
     }
 
-    /// The filter is closed until the first sync, which must succeed on a real bpffs: the lock it
-    /// takes cannot be a regular file there.
+    /// Before the first sync the classifier drops what `v0.8.1` drops, the two default blocks. The
+    /// sync must succeed on a real bpffs: the lock it takes cannot be a regular file there.
     #[test]
     #[ignore = "needs root, bpffs, bpftool, built .o"]
-    fn first_sync_on_bpffs_opens_the_filter_for_destinations_outside_the_prefixes() {
+    fn default_blocks_are_dropped_before_the_first_sync_and_the_configured_ones_after() {
         let fx = Fixture::new("first");
-        assert_eq!(
-            fx.verdict(&tenant6(OUTSIDE)),
-            SHOT,
-            "closed before the first sync"
-        );
-        assert_eq!(
-            fx.verdict(&neighbor_solicitation()),
-            OK,
-            "NDP passes while closed"
-        );
-        assert_eq!(
-            fx.verdict(&tenant4(4000)),
-            OK,
-            "IPv4 is not held by the SID filter"
-        );
-        assert_eq!(fx.security_drops(), 1);
-
-        assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
         assert_eq!(fx.verdict(&tenant6(IN_FULL)), SHOT);
         assert_eq!(
-            fx.verdict(&tenant6(IN_FLEX)),
+            fx.verdict(&tenant6("fd7e:7e01:1::1")),
             OK,
-            "not configured, so not a SID block"
+            "next to a default"
         );
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK, "not known yet");
         assert_eq!(fx.verdict(&neighbor_solicitation()), OK);
-        assert_eq!(fx.security_drops(), 3);
+        assert_eq!(fx.verdict(&tenant4(4000)), OK);
+        assert_eq!(fx.security_drops(), 2);
+
+        let configured = vec![prefix("fd7e:7e00::"), prefix("fd00:aaaa::")];
+        assert!(!sid_filter_in_sync(&fx.maps(), &configured).unwrap());
+        assert_eq!(sync_sid_prefixes(&fx.maps(), &configured).unwrap(), 2);
+        assert!(sid_filter_in_sync(&fx.maps(), &configured).unwrap());
+        assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
+        assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), SHOT);
+        assert_eq!(
+            fx.verdict(&tenant6(IN_FULL)),
+            OK,
+            "a default that is not configured"
+        );
         // The rule bits of a fresh map are zero, and the prefix sync does not touch them.
         assert_eq!(
             get_config_u32(&fx.maps(), 3).unwrap(),
             SID_PREFIXES_READY_BIT
         );
+
+        // What `veerd` looks for on its tick: a set that differs, or a ready bit that an older
+        // `veerctl` cleared by writing the rule bits alone.
+        assert!(!sid_filter_in_sync(&fx.maps(), &defaults()).unwrap());
+        assert!(!sid_filter_in_sync(&fx.maps(), &configured[..1]).unwrap());
+        set_config_u32(&fx.maps(), 3, 0x7).unwrap();
+        assert!(!sid_filter_in_sync(&fx.maps(), &configured).unwrap());
     }
 
     /// A sync of the set the map already holds is what every `veerd` start does.
@@ -362,7 +366,6 @@ mod linux {
         // A sync that died before its last step: entries complete, ready bit clear. The rule
         // bits are not this function's to change.
         set_config_u32(&fx.maps(), 3, 0x5).unwrap();
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)), SHOT);
         assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
         assert_eq!(
             get_config_u32(&fx.maps(), 3).unwrap(),
@@ -445,13 +448,13 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
     }
 
-    /// A rule update must neither open a filter that was never committed nor close a committed one.
+    /// A rule update must neither commit a prefix map that never was nor undo a committed one.
     #[test]
     #[ignore = "needs root, bpffs, bpftool, built .o"]
     fn feature_flag_sync_leaves_the_ready_bit_as_it_found_it() {
         let fx = Fixture::new("flags");
         assert_eq!(sync_feature_flags(&fx.maps()).unwrap(), 0x7);
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)), SHOT);
+        assert_eq!(get_config_u32(&fx.maps(), 3).unwrap(), 0x7);
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
         assert_eq!(
             sync_feature_flags(&fx.maps()).unwrap(),
@@ -694,10 +697,9 @@ mod linux {
         let fx = Fixture::new("short6");
         sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
         assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), OK, "header only");
+        // Block the multicast range the solicitation goes to, so that only NDP gets through.
+        sync_sid_prefixes(&fx.maps(), &[prefix("ff02::")]).unwrap();
         let ns = neighbor_solicitation();
-        assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
-        // With the filter closed only NDP passes.
-        set_config_u32(&fx.maps(), 3, 0).unwrap();
         assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
         assert_eq!(fx.verdict(&ns[..14 + 40 + 1]), SHOT);
         assert_eq!(fx.security_drops(), 1);
@@ -716,7 +718,7 @@ mod linux {
         let (tx, rx) = mpsc::channel();
         let maps = fx.maps();
         let worker = std::thread::spawn(move || {
-            let done = sync_sid_prefixes(&maps, &defaults());
+            let done = sync_sid_prefixes(&maps, &[prefix("fd7e:7e00::"), prefix("fd00:aaaa::")]);
             tx.send(()).unwrap();
             done
         });
@@ -725,15 +727,16 @@ mod linux {
             "the sync ran while another holder had the lock"
         );
         assert_eq!(
-            fx.verdict(&tenant6(OUTSIDE)),
-            SHOT,
+            fx.verdict(&tenant6(IN_FLEX)),
+            OK,
             "nothing was written meanwhile"
         );
         assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_UN) }, 0);
         rx.recv_timeout(Duration::from_secs(10))
             .expect("the sync ends once the lock is free");
         assert_eq!(worker.join().unwrap().unwrap(), 2);
-        assert_eq!(fx.verdict(&tenant6(OUTSIDE)), OK);
+        assert_eq!(fx.verdict(&tenant6(IN_FLEX)), SHOT);
+        assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
 
         // Held for good: both syncs return an error and change nothing.
         assert_eq!(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) }, 0);

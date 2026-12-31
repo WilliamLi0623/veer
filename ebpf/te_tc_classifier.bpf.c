@@ -94,8 +94,8 @@ struct {
     __type(value, struct rule_val);
 } lpm_rules_v4 SEC(".maps");
 
-/* Configured SRv6 locator blocks accepted as internal tenant destinations. Userspace must
- * populate this map and set config_map[3] bit 3 before non-NDP IPv6 traffic is admitted. */
+/* SRv6 locator blocks that a tenant must not address, from the configuration. Userspace populates
+ * this map and then sets config_map[3] bit 3; until that bit is set the two default blocks apply. */
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __uint(max_entries, 64);
@@ -253,9 +253,13 @@ static __always_inline __u16 get_sbfd_port(void) {
 static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
     __u32 idx = 3;
     __u32 *state = bpf_map_lookup_elem(&config_map, &idx);
-    /* Fail closed while the configured prefix map is empty or has not been committed. */
-    if (!state || !(*state & (1u << 3)))
-        return 1;
+    /* Until userspace commits the configured prefixes, drop what releases up to v0.8.1 drop: the
+     * default blocks fd7e:7e00::/32 and fd7e:7e0f::/32. An older veerd never commits the map, so
+     * dropping everything here would cut tenant IPv6 on a node whose classifier is upgraded first. */
+    if (!state || !(*state & (1u << 3))) {
+        const __u8 *d = ip6->daddr.in6_u.u6_addr8;
+        return d[0] == 0xfd && d[1] == 0x7e && d[2] == 0x7e && (d[3] == 0x00 || d[3] == 0x0f);
+    }
     struct lpm_v6_key key = { .prefixlen = 128 };
     __builtin_memcpy(key.addr, ip6->daddr.in6_u.u6_addr8, sizeof(key.addr));
     return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
@@ -276,7 +280,8 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     if (skb->len < l4_off)
         return TE_SHOT;
     /* A GSO packet larger than 64 KiB (BIG TCP, or a tunnel that carries it) has a total length of
-     * 0 in its header; the kernel takes the length from the buffer then, and so does this. */
+     * 0 in its header, and the length is that of the buffer. The kernel accepts this for TCP
+     * segments only; other packets are left for it to reject. */
     __u32 tot_len = bpf_ntohs(ip->tot_len);
     if (tot_len == 0 && skb->gso_size != 0)
         tot_len = skb->len - l3_off;
@@ -470,8 +475,7 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
             return TC_ACT_SHOT;
         }
         /* NDP is accepted only for link-local or multicast destinations, with the kernel-required
-         * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
-         * fail-closed. */
+         * hop limit and an RFC 4861 code of zero. */
         if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 && is_ndp_destination(ip6) &&
             is_icmpv6_ndp(skb, data, data_end, sizeof(struct ethhdr) + sizeof(*ip6))) {
             return TC_ACT_OK;

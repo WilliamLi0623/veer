@@ -1204,24 +1204,18 @@ mod imp {
     }
 
     /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
-    /// `config_map[3]`.
+    /// `config_map[3]`. Without that bit the classifier drops the two default SID blocks only, so
+    /// this function never clears it: a committed map in transition protects more than the default.
     ///
-    /// - The map already holds the set: nothing is rewritten; the ready bit is set if a sync that
-    ///   was interrupted before its last step left it clear. A restart therefore does not reopen
-    ///   the window in which all tenant IPv6 except NDP is dropped.
-    /// - The map is committed and differs, and both sets fit the map together: missing prefixes
-    ///   are added, then stale ones are removed, with the ready bit left set. The set the map was
-    ///   committed with stays in force until the additions are done; a new prefix is dropped from
-    ///   the moment it is added. A process killed in between leaves a committed map that the next
-    ///   sync completes: the old set plus part of the new one if it died while adding, the new set
-    ///   plus part of the old one if it died while removing.
-    /// - Otherwise (never committed, or the two sets do not fit together): the ready bit is
-    ///   cleared, stale prefixes are removed, missing ones are added, and the bit is set after
-    ///   the last one.
+    /// - The map already holds the set: nothing is rewritten; the ready bit is set if it is clear.
+    /// - Both sets fit the map together: missing prefixes are added, then stale ones are removed.
+    ///   The set the map was committed with stays in force until the additions are done.
+    /// - They do not fit together: stale prefixes are removed first, then the missing ones added.
+    ///   Prefixes in both sets stay in force; a new one is not dropped until it is added.
     ///
-    /// An error that this function returns after it has read the map state leaves the ready bit
-    /// clear, so a partial set stays fail-closed (if clearing the bit fails, the error says so). An error before that (the lock, a missing pin, a
-    /// set larger than the map) changes nothing: what was committed stays in force.
+    /// The ready bit of a map that had none is set after the last change. An error (or a killed
+    /// process) in between leaves a committed map committed with part of the change done, and an
+    /// uncommitted one uncommitted; the next sync completes it.
     pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
         sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
     }
@@ -1316,23 +1310,11 @@ mod imp {
         let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
             .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
         let was_ready = old_state & SID_PREFIXES_READY_BIT != 0;
-        let not_ready = old_state & !SID_PREFIXES_READY_BIT;
 
-        // From here on an error closes the filter: the map may hold neither set.
-        let close = |e: String| -> String {
-            if !was_ready {
-                return e;
-            }
-            match map_update(config_fd.0, &config_idx, &not_ready) {
-                Ok(()) => e,
-                Err(clear) => format!("{e}; clearing the ready bit also failed: {clear}"),
-            }
-        };
         let mut old_key = None;
         let mut old_keys = Vec::new();
         for _ in 0..map_info.max_entries {
-            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref()).map_err(close)?
-            else {
+            let Some(key) = map_get_next_key::<LpmV6Key>(fd.0, old_key.as_ref())? else {
                 break;
             };
             old_keys.push(key);
@@ -1340,42 +1322,26 @@ mod imp {
         }
         let (missing, stale) = sid_prefix_delta(&old_keys, &new_keys);
         let value = 1u32;
-
-        if missing.is_empty() && stale.is_empty() {
-            if !was_ready {
-                map_update(
-                    config_fd.0,
-                    &config_idx,
-                    &(old_state | SID_PREFIXES_READY_BIT),
-                )?;
-            }
-            return Ok(new_keys.len());
-        }
-
         let add = || {
             missing
                 .iter()
                 .try_for_each(|key| map_update(fd.0, key, &value))
         };
         let remove = || stale.iter().try_for_each(|key| map_delete(fd.0, key));
-        if was_ready && old_keys.len() + missing.len() <= capacity {
-            add().and_then(|()| remove()).map_err(close)?;
-            return Ok(new_keys.len());
+        if old_keys.len() + missing.len() <= capacity {
+            add()?;
+            remove()?;
+        } else {
+            remove()?;
+            add()?;
         }
-
-        // Closed for the duration; room is made before anything is added.
-        if was_ready {
-            map_update(config_fd.0, &config_idx, &not_ready).map_err(|e| {
-                format!("clearing the ready bit failed, the committed set stays in force: {e}")
-            })?;
+        if !was_ready {
+            map_update(
+                config_fd.0,
+                &config_idx,
+                &(old_state | SID_PREFIXES_READY_BIT),
+            )?;
         }
-        remove()?;
-        add()?;
-        map_update(
-            config_fd.0,
-            &config_idx,
-            &(old_state | SID_PREFIXES_READY_BIT),
-        )?;
         Ok(new_keys.len())
     }
 

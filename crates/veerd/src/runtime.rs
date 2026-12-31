@@ -2189,7 +2189,7 @@ fn reconcile_sid_filter(cfg: &AgentConfig, allow_writes: bool, degraded: &mut bo
     }
     // The wait for the map lock sleeps on the runtime thread. A holder (`veerctl ebpf`, the attach
     // script) needs well under a millisecond, and the attach script's own sync is the likely one
-    // right after a reload, so giving up at once would leave the new filter closed until the next
+    // right after a reload, so giving up at once would leave the new filter on its defaults until the next
     // tick. 2 ms is a fifth of the shortest probe interval the config accepts.
     match veer_ebpf::sync_sid_prefixes_within(pin_dir, &prefixes, SID_SYNC_LOCK_WAIT) {
         Ok(count) => {
@@ -2233,9 +2233,9 @@ pub(crate) fn run_agent(
     }
 
     // Security gate: synchronize every configured SRv6 locator block before opening control
-    // sockets. The TC classifier starts with this gate closed and admits non-NDP IPv6 only after
-    // the complete LPM prefix set has been committed. A missing map leaves the daemon running in
-    // a loud degraded state so a boot-time eBPF ordering issue does not create a systemd crash loop.
+    // sockets. Until this commits, the TC classifier drops the two default SID blocks only, so
+    // custom and Flex-Algo blocks are not protected. A missing map leaves the daemon running in a
+    // loud degraded state so a boot-time eBPF ordering issue does not create a crash loop.
     let mut sid_filter_sync_degraded = false;
     if !rollback_mode {
         reconcile_sid_filter(&cfg, allow_writes, &mut sid_filter_sync_degraded);

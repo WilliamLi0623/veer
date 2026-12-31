@@ -4,6 +4,11 @@
 # strictly inside netns: srv6-lab.
 #
 # Usage: ./attach-ebpf.sh <wat|sjc|tyo|kix> [bpf_dir]
+#
+# A reload is all or nothing: the new object is loaded and configured beside the attached one, then
+# each hook is switched over. If any step up to the last switch fails, the programs that were
+# attached before are attached again and their pins stay as they were.
+# With a bpftool that has "prepend", a hook is never without a program during the switch.
 set -euo pipefail
 
 ROLE="${1:-}"
@@ -15,7 +20,10 @@ else
   BPF_DIR="/usr/lib/veer"
 fi
 NETNS="${NETNS:-srv6-lab}"
-PIN_ROOT="/sys/fs/bpf/te_stage3"
+PIN_ROOT="${PIN_ROOT:-/sys/fs/bpf/te_stage3}"
+STAGE="${PIN_ROOT}_next"   # the new object until it is attached
+KEEP="${PIN_ROOT}_prev"    # pins of the programs being replaced, so that they can be put back
+RETIRED="${PIN_ROOT}_old"  # the previous pin directory until it is removed
 FULL_PREFIX_FOR_END="${FULL_PREFIX:-fd7e:7e0f}"
 CTL_BIN="${CTL_BIN:-$(command -v veerctl 2>/dev/null || command -v te-ebpf-ctl 2>/dev/null || echo /usr/bin/veerctl)}"
 
@@ -44,52 +52,111 @@ if [[ ! -f "${BPF_DIR}/te_tc_classifier.bpf.o" ]]; then
   exit 1
 fi
 
-# Always cleanly detach previous programs first to avoid duplicate hooks (M11).
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-"${SCRIPT_DIR}/teardown-ebpf.sh" "$ROLE" >/dev/null
-
-mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
-
-# Load both TC programs and pin all maps under /sys/fs/bpf/te_stage3/maps
-bpftool prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${PIN_ROOT}/progs" \
-  type tc pinmaps "${PIN_ROOT}/maps"
-
-# Use nsenter --net (not ip netns exec) so host /sys/fs/bpf mount remains visible.
-nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_ingress \
-  pinned "${PIN_ROOT}/progs/te_tc_classify_eth" dev veth-te
-
-for dev in "${TUN_DEVS[@]}"; do
-  if ip -n "$NETNS" link show "$dev" >/dev/null 2>&1; then
-    nsenter --net="/run/netns/${NETNS}" bpftool net attach tcx_egress \
-      pinned "${PIN_ROOT}/progs/te_tc_oif_counter_l3" dev "$dev"
-  fi
-done
-
-# Initialize production default rules (no hardcoded test port 5211!).
+if [[ ! "$PIN_ROOT" =~ ^/sys/fs/bpf/te_[a-z0-9_]+$ ]]; then
+  echo "ERROR: refusing PIN_ROOT='$PIN_ROOT' (expected /sys/fs/bpf/te_<name>)" >&2
+  exit 1
+fi
+# Everything that can be checked is checked before anything is changed.
 if [[ ! -x "$CTL_BIN" ]]; then
   echo "ERROR: control binary '$CTL_BIN' not executable (install veerctl / te-ebpf-ctl or set CTL_BIN)." >&2
   exit 1
 fi
-ctl_args=(--pin-dir "${PIN_ROOT}/maps")
-if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
-  ctl_args=(ebpf --pin-dir "${PIN_ROOT}/maps")
-fi
 sid_prefix_args=()
-if [[ -n "${USID_PREFIX:-}" || -n "${FULL_PREFIX:-}" || -n "${FLEX_PREFIXES:-}" ]]; then
-  if [[ -z "${USID_PREFIX:-}" || -z "${FULL_PREFIX:-}" ]]; then
-    echo "ERROR: USID_PREFIX and FULL_PREFIX must be supplied together" >&2
-    exit 1
-  fi
-  sid_prefix_args=(
-    --usid-prefix "$USID_PREFIX"
-    --full-prefix "$FULL_PREFIX"
-  )
-  if [[ -n "${FLEX_PREFIXES:-}" ]]; then
-    sid_prefix_args+=(--flex-prefixes "$FLEX_PREFIXES")
-  fi
+if [[ -n "${USID_PREFIX:-}" && -n "${FULL_PREFIX:-}" ]]; then
+  sid_prefix_args=(--usid-prefix "$USID_PREFIX" --full-prefix "$FULL_PREFIX")
+  [[ -z "${FLEX_PREFIXES:-}" ]] || sid_prefix_args+=(--flex-prefixes "$FLEX_PREFIXES")
+elif [[ -n "${USID_PREFIX:-}" || -n "${FLEX_PREFIXES:-}" ]]; then
+  echo "ERROR: USID_PREFIX and FLEX_PREFIXES can only be given together with both USID_PREFIX and FULL_PREFIX" >&2
+  exit 1
 else
-  echo "WARN: SID prefix map remains fail-closed. Set USID_PREFIX and FULL_PREFIX, optionally FLEX_PREFIXES, or run veerctl ebpf sid-sync before enabling tenant IPv6." >&2
+  echo "NOTE: SID prefixes not given: the classifier drops the default blocks fd7e:7e00::/32 and fd7e:7e0f::/32 until veerd (Apply mode, ebpf_pin_dir set) or veerctl ebpf sid-sync fills the map." >&2
 fi
+
+netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
+
+# Program ids on one TCX hook, first to run first. Fails on a program that is not ours: bpftool
+# detaches by position, so it could take that one off instead.
+hook_ids() { # hook_ids <ingress|egress> <dev>
+  netns_bpftool -j net show dev "$2" | python3 -c '
+import json, sys
+kind = "tcx/" + sys.argv[1]
+for block in json.load(sys.stdin):
+    for p in block.get("tc", []):
+        if p.get("kind") != kind or p.get("devname", sys.argv[2]) != sys.argv[2]:
+            continue
+        # The kernel keeps 15 characters of a name; bpftool shows the full one when it has BTF.
+        if not p.get("name", "").startswith(("te_tc_classify_", "te_tc_oif_count")):
+            sys.exit("ERROR: foreign program %r on %s %s" % (p.get("name"), sys.argv[2], kind))
+        print(p["prog_id"])
+' "$1" "$2"
+}
+
+# Leaves exactly the program pinned at $3 on the hook.
+switch_hook() { # switch_hook <ingress|egress> <dev> <pinned program>
+  local dir="$1" dev="$2" pin="$3" ids want left
+  ids="$(hook_ids "$dir" "$dev")" || return 1
+  want="$(bpftool -j prog show pinned "$pin" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')" || return 1
+  left="$(wc -w <<< "$ids")"
+  if (( left > 0 && HAVE_PREPEND == 1 )); then
+    # The new program runs first and its verdict ends the chain; then the old ones go, last first.
+    netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" prepend || return 1
+    while (( left-- > 0 )); do netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1; done
+  else
+    while (( left-- > 0 )); do netns_bpftool net detach "tcx_${dir}" dev "$dev" || return 1; done
+    netns_bpftool net attach "tcx_${dir}" pinned "$pin" dev "$dev" || return 1
+  fi
+  ids="$(hook_ids "$dir" "$dev")" || return 1
+  [[ "$ids" == "$want" ]]
+}
+
+HAVE_PREPEND=0
+if bpftool net help 2>&1 | grep -q prepend; then HAVE_PREPEND=1; fi
+
+HOOKS=("ingress veth-te te_tc_classify_eth")
+for dev in "${TUN_DEVS[@]}"; do
+  if ip -n "$NETNS" link show "$dev" >/dev/null 2>&1; then
+    HOOKS+=("egress $dev te_tc_oif_counter_l3")
+  fi
+done
+
+# Left by a run that was killed. The live pins are not among them.
+rm -rf "$STAGE" "$KEEP" "$RETIRED"
+
+SWITCHED=0
+COMMITTED=0
+restore() {
+  local rc=$? n hook dir dev id
+  trap - EXIT
+  if (( COMMITTED == 0 )); then
+    for (( n = 0; n < SWITCHED; n++ )); do
+      read -r dir dev _ <<< "${HOOKS[$n]}"
+      if [[ -e "${KEEP}/${n}" ]]; then
+        switch_hook "$dir" "$dev" "${KEEP}/${n}" \
+          || echo "ERROR: could not put the previous program back on ${dev} ${dir}" >&2
+      else
+        # Nothing was attached there before.
+        for id in $(hook_ids "$dir" "$dev"); do
+          netns_bpftool net detach "tcx_${dir}" dev "$dev" || true
+        done
+      fi
+    done
+    echo "ERROR: attach failed on $ROLE; the previous eBPF programs and pins were kept" >&2
+    (( rc != 0 )) || rc=1
+  fi
+  rm -rf "$STAGE" "$KEEP"
+  exit "$rc"
+}
+trap restore EXIT
+
+# 1) Load and configure the new object beside the old one.
+mkdir -p "${STAGE}/progs" "${STAGE}/maps"
+bpftool prog loadall "${BPF_DIR}/te_tc_classifier.bpf.o" "${STAGE}/progs" \
+  type tc pinmaps "${STAGE}/maps"
+ctl_args=(--pin-dir "${STAGE}/maps")
+if [[ "$(basename "$CTL_BIN")" == "veerctl" ]]; then
+  ctl_args=(ebpf --pin-dir "${STAGE}/maps")
+fi
+# Production default rules (no hardcoded test port 5211!).
 "$CTL_BIN" "${ctl_args[@]}" init-defaults \
   --default-color 20 --ef-color 10 --af11-color 30 \
   --probe-port "${PROBE_PORT:-52010}" --sbfd-port "${SBFD_PORT:-52030}"
@@ -102,6 +169,29 @@ if [[ -n "${EXTRA_FLOW_RULE:-}" ]]; then
   "$CTL_BIN" "${ctl_args[@]}" flow-set \
     --dst "$f_dst" --proto "$f_proto" --dport "$f_dport" --color "$f_color" --rule-id 10
 fi
+
+# 2) Keep the attached programs alive (the first on a hook is the one that decides).
+mkdir "$KEEP"
+for n in "${!HOOKS[@]}"; do
+  read -r dir dev _ <<< "${HOOKS[$n]}"
+  ids="$(hook_ids "$dir" "$dev")"
+  id="${ids%%$'\n'*}"
+  [[ -z "$id" ]] || bpftool prog pin id "$id" "${KEEP}/${n}"
+done
+
+# 3) Switch hook by hook, then move the pins into place.
+for hook in "${HOOKS[@]}"; do
+  read -r dir dev prog <<< "$hook"
+  SWITCHED=$(( SWITCHED + 1 ))
+  switch_hook "$dir" "$dev" "${STAGE}/progs/${prog}"
+done
+if [[ -e "$PIN_ROOT" ]]; then mv "$PIN_ROOT" "$RETIRED"; fi
+if ! mv "$STAGE" "$PIN_ROOT"; then
+  if [[ -e "$RETIRED" ]]; then mv "$RETIRED" "$PIN_ROOT"; fi
+  exit 1
+fi
+COMMITTED=1
+rm -rf "$RETIRED"
 
 # Experimental End.BPF SID on SJC (and WAT) loaded via iproute2 (no bpf_skb_pull_data!).
 # Pin the EXACT map ID owned by te_end_bpf_prog (never global max(id)).

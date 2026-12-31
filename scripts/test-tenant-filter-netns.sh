@@ -4,7 +4,7 @@
 # at the ingress of veth-te like scripts/ebpf/attach-ebpf.sh does. It covers what a
 # BPF_PROG_TEST_RUN cannot: what the kernel does to a frame before the hook.
 #
-#   1. Closed until the first sync: tenant IPv6 is dropped, neighbor discovery works.
+#   1. Before the first sync: the two default SID blocks are dropped, as in v0.8.1.
 #   2. After `veerctl ebpf sid-sync`: a SID destination is dropped, another one delivered; no loss
 #      across repeated syncs; ordinary TCP (large segments with the payload in page fragments)
 #      passes untouched.
@@ -183,9 +183,7 @@ counter() { # counter <nstat name>
   ip netns exec "$RT" nstat -asz "$1" | awk -v n="$1" '$1==n{print $2}'
 }
 
-# expect <label> <stack counter> <delivered 0|5> <classifier drops 0|5|5+> <send.py args...>
-# "5+" allows more drops than the five frames sent: while the filter is closed it also drops what
-# the client's own stack sends, such as its multicast listener reports.
+# expect <label> <stack counter> <delivered 0|5> <classifier drops 0|5> <send.py args...>
 expect() {
   local label="$1" ctr="$2" want_in="$3" want_drop="$4"
   shift 4
@@ -197,25 +195,16 @@ expect() {
   got_in=$(( $(counter "$ctr") - in0 ))
   got_drop=$(( $(sec_drops) - d0 ))
   echo "  ${label}: reached the stack ${got_in}/5, dropped by the classifier ${got_drop}/5"
-  local drops_ok=0
-  if [[ "$want_drop" == *+ ]]; then
-    (( got_drop >= ${want_drop%+} )) && drops_ok=1
-  else
-    [[ "$got_drop" == "$want_drop" ]] && drops_ok=1
-  fi
-  [[ "$got_in" == "$want_in" && "$drops_ok" == 1 ]] \
+  [[ "$got_in" == "$want_in" && "$got_drop" == "$want_drop" ]] \
     || fail "${label}: expected ${want_in} delivered and ${want_drop} dropped"
 }
 ECHO=Icmp6InEchos
 UDP=UdpNoPorts
 
-echo "--- 1) Closed until the first sync; neighbor discovery works ---"
+echo "--- 1) Before the first sync the default SID blocks are dropped ---"
 "${CTL[@]}" init-defaults --default-color 20 --ef-color 10 --af11-color 30 >/dev/null
-expect "IPv6 before the sync" "$ECHO" 0 5+ echo6 "$V6"
-ip netns exec "$CLI" ping -6 -c 1 -W 1 2001:db8:a::1 >/dev/null 2>&1 || true
-ip -n "$CLI" -6 neigh show dev veth-cli | grep -q "2001:db8:a::1 lladdr 02:00:00:00:00:0b" \
-  || fail "neighbor discovery did not resolve the router while the filter was closed"
-echo "  neighbor discovery resolved the router"
+expect "IPv6 to an ordinary destination before the sync" "$ECHO" 5 0 echo6 "$V6"
+expect "IPv6 to a default SID block before the sync" "$ECHO" 0 5 echo6 "$SID"
 
 echo "--- 2) After the sync: SID destinations dropped, others delivered ---"
 "${CTL[@]}" sid-sync --usid-prefix fd7e:7e00 --full-prefix fd7e:7e0f >/dev/null

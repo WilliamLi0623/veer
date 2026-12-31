@@ -83,6 +83,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./scripts/ci/fetch-veerd-release.sh v0.7.0 target-v07
 
+      - name: Fetch the signature-verified v0.8.1 binaries and classifier for the upgrade case
+        if: matrix.suite == 'l2-eline'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 all
+
       - name: Run real-kernel integration & 6 fault-injection tests (Hosted Latest)
         if: matrix.suite == 'functional-core'
         run: |
@@ -168,6 +174,10 @@ jobs:
           echo "=== [T2-13b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
           sudo VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" \
                bash ./scripts/test-tenant-filter-netns.sh
+          echo "=== [T2-13c] Classifier and veerd upgrade from v0.8.1, both orders, failed attaches ==="
+          sudo VEERD_BIN="$PWD/target/ci-fast/veerd" VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+               BPF_DIR="$PWD/ebpf" OLD_DIR="$PWD/target-v081" \
+               bash ./scripts/test-ebpf-upgrade-netns.sh
 
       - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
         if: startsWith(matrix.suite, 'pq-')
@@ -384,6 +394,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./scripts/ci/fetch-veerd-release.sh v0.7.0 target-v07
 
+      - name: Fetch the signature-verified v0.8.1 binaries and classifier for the upgrade case
+        if: matrix.suite == 'l2-eline'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 all
+
       - name: Build the te_l2_pw and te_tc_classifier BPF_PROG_TEST_RUN test binaries for the 6.12 guest
         if: matrix.suite == 'l2-eline'
         run: |
@@ -504,6 +520,10 @@ jobs:
             echo "=== [6.12 T2-12b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
             VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" \
               bash ./scripts/test-tenant-filter-netns.sh
+            echo "=== [6.12 T2-12c] Classifier and veerd upgrade from v0.8.1, both orders, failed attaches ==="
+            VEERD_BIN="$PWD/target/ci-fast/veerd" VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
+              BPF_DIR="$PWD/ebpf" OLD_DIR="$PWD/target-v081" BPFTOOL="$BPFTOOL" \
+              bash ./scripts/test-ebpf-upgrade-netns.sh
             ;;
           pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="
