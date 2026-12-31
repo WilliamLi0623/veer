@@ -33,7 +33,7 @@ case "$ROLE" in
 esac
 
 # One run at a time per namespace (the hooks) and per pin directory.
-for tool in bpftool nsenter flock awk; do
+for tool in bpftool nsenter flock awk ip; do
   command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
 done
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
