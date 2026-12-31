@@ -2167,9 +2167,15 @@ fn reconcile_sid_filter(
     let Some(pin_dir) = cfg.ebpf_pin_dir.as_deref() else {
         return;
     };
-    let now = check_sid_filter(cfg, pin_dir, allow_writes)
-        .and_then(|()| check_tunnel_policy(cfg, pin_dir, allow_writes, programmer))
-        .err();
+    // Both run: a problem with one must not keep the other from being repaired.
+    let found: Vec<String> = [
+        check_sid_filter(cfg, pin_dir, allow_writes),
+        check_tunnel_policy(cfg, pin_dir, allow_writes, programmer),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    let now = (!found.is_empty()).then(|| found.join("; "));
     if now != *problem {
         match &now {
             Some(why) => {
@@ -2182,7 +2188,8 @@ fn reconcile_sid_filter(
 }
 
 /// Where a tenant's tunnel packet would be taken apart: every address this namespace delivers
-/// locally, and the neighbors' ends of the configured transports.
+/// locally, and the neighbors' ends of the configured transports (not their other addresses, which
+/// this node does not know).
 fn tunnel_ends(
     cfg: &AgentConfig,
     local: veer_dataplane::netlink::LocalPrefixes,
@@ -2215,6 +2222,12 @@ fn check_tunnel_policy(
             cfg,
             p.dump_local_prefixes()
                 .or_else(|_| p.dump_local_prefixes())
+                .and_then(|l| {
+                    if l.v4.is_empty() {
+                        return Err("the kernel reports no local IPv4 address".to_string());
+                    }
+                    Ok(l)
+                })
                 .map_err(|e| {
                     format!("tenant_tunnels: the list of local addresses is not updated: {e}")
                 })?,
@@ -2385,6 +2398,15 @@ pub(crate) fn run_agent(
         } else {
             (None, None)
         };
+        // Nobody keeps the list of tunnel ends after this: go back to dropping every tenant tunnel.
+        if let (TenantTunnels::DropLocal, Some(pin_dir)) =
+            (cfg.tenant_tunnels, cfg.ebpf_pin_dir.as_deref())
+        {
+            let wait = std::time::Duration::from_secs(2);
+            if let Err(e) = veer_ebpf::sync_tunnel_policy_within(pin_dir, None, wait) {
+                eprintln!("WARN tenant tunnel policy not reset to drop-all: {e}");
+            }
+        }
         let route_res = programmer.rollback_protos(&protos);
         let side_err = rollback_side_errors(wg_err, l2_err);
         if let Some(ref e) = side_err {

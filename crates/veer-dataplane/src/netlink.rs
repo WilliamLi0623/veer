@@ -2650,7 +2650,7 @@ mod imp {
 
         /// Read-only dump of the prefixes that this namespace delivers locally: routes of type
         /// `local`, `broadcast` (IPv4) and `anycast` (IPv6) in every table, VRF tables included.
-        /// The kernel filters by type, so a large routing table does not lengthen the dump.
+        /// The kernel walks every table but replies with the routes of the asked type only.
         pub fn dump_local_prefixes(&mut self) -> Result<LocalPrefixes, String> {
             const RTN_LOCAL: u8 = 2;
             const RTN_BROADCAST: u8 = 3;

@@ -303,8 +303,9 @@ static __always_inline int tunnels_only_by_end(void) {
 static __always_inline int is_blocked_tunnel_v4(__be32 daddr) {
     if (!tunnels_only_by_end())
         return 1;
-    /* Multicast and limited broadcast (224.0.0.0 and up) can end anywhere. */
-    if ((bpf_ntohl(daddr) >> 28) >= 0xe)
+    /* Multicast and limited broadcast (224.0.0.0 and up) can end anywhere, and the kernel delivers
+     * a packet from 0.0.0.0 to 0.0.0.0 locally without a route for it. */
+    if (daddr == 0 || (bpf_ntohl(daddr) >> 28) >= 0xe)
         return 1;
     struct lpm_v4_key key = { .prefixlen = 32, .addr = daddr };
     return bpf_map_lookup_elem(&tunnel_ends_v4, &key) != NULL;

@@ -16,7 +16,7 @@
 #   6. Frames that end inside the IPv4 or IPv6 header: dropped by the classifier.
 #   7. IPv4 UDP to the probe and S-BFD ports, whole and as a first fragment: dropped.
 #   8. Tunnel packets: a GRE packet to this node's own tunnel does not get its inner packet past the
-#      filter, and neither does one to an address behind this node (the default policy, drop all).
+#      filter, and neither does one to another address (the default policy, drop all).
 #   9. The root netns is unchanged.
 set -euo pipefail
 
