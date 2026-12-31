@@ -152,12 +152,20 @@ done
 # One run at a time per namespace (the hooks) and per pin directory.
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
 { flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
-# veerd and veerctl lock the maps directory itself while they write. Hold that lock while it is
-# replaced, so that no write goes to maps that are on their way out.
-if [[ -d "${PIN_ROOT}/maps" ]]; then
+# veerd and veerctl lock the maps directory itself while they write.
+lock_maps() {
+  [[ -d "${PIN_ROOT}/maps" ]] || return 0
   exec 8< "${PIN_ROOT}/maps"
-  flock -w 5 8 || { echo "ERROR: veerd or veerctl is updating ${PIN_ROOT}/maps; retry the attach" >&2; exit 1; }
-fi
+  local i
+  for ((i = 0; i < 50; i++)); do # BusyBox flock has no -w
+    if flock -n 8; then return 0; fi
+    sleep 0.1
+  done
+  echo "ERROR: veerd or veerctl is updating ${PIN_ROOT}/maps; retry the attach" >&2
+  exit 1
+}
+# Hold that lock while the directory is replaced, so that no write goes to maps on their way out.
+lock_maps
 
 # A run that was killed can have left the pins of the running programs under another name (the new
 # ones not yet moved into place, or the previous ones moved aside). Give them their name back.
@@ -168,6 +176,7 @@ if [[ -n "$running" && "$(pin_id "${PIN_ROOT}/progs/te_tc_classify_eth" || true)
     if [[ "$(pin_id "${d}/progs/te_tc_classify_eth" || true)" == "$running" ]]; then
       rm -rf "$PIN_ROOT"
       mv "$d" "$PIN_ROOT"
+      lock_maps # this is another directory
       break
     fi
   done

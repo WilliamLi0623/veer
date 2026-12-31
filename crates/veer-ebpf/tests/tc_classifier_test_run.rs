@@ -717,6 +717,21 @@ mod linux {
         frame[14 + 4..14 + 6].copy_from_slice(&8u16.to_be_bytes());
         frame.extend_from_slice(&[UDP, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(fx.verdict(&frame), SHOT);
+
+        // A packet without payload: fine with "no next header", not with a header in the padding.
+        const NONE: u8 = 59;
+        for (next, dst, want) in [
+            (NONE, OUTSIDE, OK),
+            (NONE, IN_USID, SHOT),
+            (DSTOPTS, OUTSIDE, SHOT),
+            (0, OUTSIDE, SHOT),
+            (43, OUTSIDE, SHOT),
+            (41, OUTSIDE, SHOT),
+        ] {
+            let mut empty = ipv6_frame(dst.parse().unwrap(), next, 64, &[UDP, 0, 0, 0, 0, 0, 0, 0]);
+            empty[14 + 4..14 + 6].copy_from_slice(&[0, 0]);
+            assert_eq!(fx.verdict(&empty), want, "{next} {dst}");
+        }
     }
 
     /// A tunnel packet is dropped whatever it carries and wherever it goes, unless the policy is to
