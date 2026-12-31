@@ -9,7 +9,7 @@
 //     4) default color (`config_map[0]`)
 //   Sets `skb->mark = color` and updates per-CPU `color_stats`.
 //   Non-IP frames (e.g., ARP) and ICMPv6 NDP (types 133..136) pass untouched.
-//   Dropped and counted in `color_stats[5]`: tenant IPv6 into a configured SID block or with a
+//   Dropped and counted in `color_stats[5]`: MPLS frames, tenant IPv6 into a configured SID block or with a
 //   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
 //   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
 //   stack would strip priority tags and deliver the packet unseen), a frame too short for its
@@ -570,8 +570,12 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
             color = *dscp_color;
         else
             color = get_default_color();
+    } else if (h_proto == ETH_P_MPLS_UC || h_proto == ETH_P_MPLS_MC) {
+        /* The packet behind the labels goes unchecked, and labels are this node's to push. */
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
     } else {
-        /* Non-IP frames (ARP, etc.) pass untouched. */
+        /* Other non-IP frames (ARP, etc.) pass untouched. */
         return TC_ACT_OK;
     }
 

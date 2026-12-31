@@ -179,7 +179,7 @@ apply_if_sysctls() {
   local dev
   for dev in $(ip -n "$NETNS" -o link show | awk -F': ' '{print $2}' | cut -d@ -f1); do
     case "$dev" in
-      lo|gre0|gretap0|erspan0|ip6gre0|ip6tnl0) continue ;;
+      lo|veth-te|gre0|gretap0|erspan0|ip6gre0|ip6tnl0) continue ;;
     esac
     ip netns exec "$NETNS" sysctl -q -w \
       "net.ipv6.conf.${dev}.seg6_enabled=1" \

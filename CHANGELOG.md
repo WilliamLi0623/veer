@@ -10,18 +10,20 @@ Closes ways for a tenant to get packets past the TC classifier. Binaries and pac
 
 **Read before you upgrade**
 
-- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh` from the source tree of this release (the packages carry the object, not the script); a node keeps the old classifier, and the gaps, until then. Either order works, and a failure before the TC classifier is committed puts the previous programs back. The optional End.BPF step runs after that commit and is reported separately if it fails.
+- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh <role> /usr/lib/veer` from the source tree of this release (the packages carry the object, not the script); a node keeps the old classifier, and the gaps, until then. Either order works, and a failure before the TC classifier is committed puts the previous programs back. The optional End.BPF step runs after that commit and is reported separately if it fails.
+- **Custom and Flex-Algo SID blocks are protected only if something fills the classifier with them**: `veerd` in Apply mode with `ebpf_pin_dir` set (it is not set by default), or, after every attach, `veerctl ebpf sid-sync` or `USID_PREFIX`, `FULL_PREFIX` and `FLEX_PREFIXES` for the attach script. `sid-sync` takes blocks inside `fc00::/7` only. `te_ebpf_sid_filter_degraded` says nothing on a node without `ebpf_pin_dir`.
 - **Tenant tunnel packets are dropped by default**: IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP (IP protocols 4, 41, 47, 115, 137), because the classifier cannot see what they carry. A tenant that runs such a tunnel through the node, L2TPv3-IP as in `docs/l2-route-b.md` included, needs `tenant_tunnels = "drop-local"` (with `ebpf_pin_dir`, in Apply mode).
 - A frame that still carries a VLAN tag behind the one the kernel removes is dropped, so QinQ on `veth-te` is not supported.
-- Every config that starts on `v0.8.1` still starts. Before a downgrade, run the `v0.8.2` binary with `--rollback` (or reload the classifier with `drop-all`) while `v0.8.2` is still installed, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key.
+- Every config that starts on `v0.8.1` still starts. Before a downgrade, stop the `veerd` service, run the `v0.8.2` binary with `--rollback`, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key. Afterwards attach the `v0.8.1` classifier object again (steps in the runbook).
 - The wire format is that of `v0.8.1`; both versions work in one mesh.
 
 ### Security
 
 - **Stacked VLAN tags**: the classifier passed a frame with a second VLAN tag unchecked, and the kernel delivers it if the tags are priority tags (VLAN 0). A tenant could reach SID blocks and the probe and S-BFD ports. Such a frame is now dropped.
 - **Tunnel packets**: a tenant's tunnel packet addressed to a tunnel that ends on the node came out behind the classifier, inner packet unchecked. See `tenant_tunnels` below.
+- **MPLS frames** from a tenant were passed; they are dropped.
 - **Headers in page fragments, cut headers and IPv4 fragments**: an IP header outside the linear area of the buffer, a frame that ends inside its IP or UDP header, and a UDP first fragment were passed without the checks they should have had. They are now checked or dropped. A routing header is found behind other extension headers too.
-- **Custom and Flex-Algo SID blocks are protected**: `v0.8.1` drops tenant packets to the two default blocks only. `veerd` now fills the classifier with `usid_prefix`, `full_prefix` and each Flex-Algo `ula_prefix`. Until it has, the two default blocks are dropped as before.
+- **Custom and Flex-Algo SID blocks are protected**: `v0.8.1` drops tenant packets to the two default blocks only. `veerd` now fills the classifier (Apply mode, `ebpf_pin_dir` set) with `usid_prefix`, `full_prefix` and each Flex-Algo `ula_prefix`. Until it has, the two default blocks are dropped as before.
 
 ### Added
 
