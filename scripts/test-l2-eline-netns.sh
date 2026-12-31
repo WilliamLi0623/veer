@@ -1096,6 +1096,11 @@ EOF
 strip_config 1 7 ac3 200 true
 strip_config 7 1 ac4 0 false
 NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1 ac3
+# An AC that a later run leaves out must not keep the old program and its unreferenced map.
+NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1
+l2_hooks="$(nsenter --net=/run/netns/srv6-lab-l2-n1 bpftool net show)"
+[[ "$l2_hooks" == *"ac1("* && "$l2_hooks" != *"ac3("* ]] || { echo "FAIL [L2-M3]: re-attach with ac1 only left: ${l2_hooks}" >&2; exit 1; }
+NETNS="srv6-lab-l2-n1" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN1" "$ATTACH_L2" ac1 ac3
 NETNS="srv6-lab-l2-n7" BPF_DIR="$BPF_DIR" PIN_ROOT="$PIN7" "$ATTACH_L2" ac2 ac4
 start_node 1 m3 "${WORK_DIR}/n1-strip.toml"
 start_node 7 m3 "${WORK_DIR}/n7-strip.toml"

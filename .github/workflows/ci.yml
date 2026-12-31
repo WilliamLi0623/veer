@@ -843,10 +843,10 @@ jobs:
           BPFTOOL="${BPFTOOL:-$(command -v bpftool)}"
           "$BPFTOOL" version
           mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpffs /sys/fs/bpf
-          trap 'sudo rm -rf /sys/fs/bpf/veer_ci_l2_*' EXIT
+          trap 'sudo rm -rf /sys/fs/bpf/veer_ci_l2_* /sys/fs/bpf/veer_ci_tc_*' EXIT
           # The runner makes cargo build as the runner user and only execute the test binary as root.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env VEER_BPF_DIR=$PWD/ebpf BPFTOOL=$BPFTOOL" \
-            cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run -- --ignored --test-threads=1
+            cargo test --profile ci-fast --locked -p veer-ebpf --test l2_pw_test_run --test tc_classifier_test_run -- --ignored --test-threads=1
 
   signature-guard:
     name: Commit Signature Guard

@@ -2,7 +2,7 @@ use crate::config::ProbeConfig;
 use crate::types::{Color, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 /// Process execution mode controlling dataplane write authority (immutable for process lifetime).
@@ -59,6 +59,18 @@ impl ExecutionMode {
             None => config,
         }
     }
+}
+
+/// Which tunnel packets of a tenant the TC classifier drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TenantTunnels {
+    /// Every packet that carries another one (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP).
+    #[default]
+    DropAll,
+    /// Only those addressed to this node, to a transport or MPLS gateway address of a neighbor in
+    /// the configuration, or to multicast, broadcast or 0.0.0.0.
+    DropLocal,
 }
 
 /// Pluggable Linux kernel data-plane backend selector.
@@ -273,6 +285,9 @@ pub struct AgentConfig {
     /// Optional pinned BPF map directory for Stage 3 counter integration.
     #[serde(default)]
     pub ebpf_pin_dir: Option<String>,
+    /// Which tunnel packets of a tenant the TC classifier drops. `drop-local` needs `ebpf_pin_dir`.
+    #[serde(default)]
+    pub tenant_tunnels: TenantTunnels,
     /// Optional pinned End.BPF stats map path for Stage 3 counter integration.
     #[serde(default)]
     pub end_bpf_pin_path: Option<String>,
@@ -435,6 +450,39 @@ impl std::fmt::Debug for AgentConfig {
             .field("l2_services_len", &self.l2_services.len())
             .finish()
     }
+}
+
+/// Parse the compact `/32` ULA locator form used by the SRv6 configuration.
+///
+/// The wire and eBPF filters depend on this being exactly two hextets.  Accepting
+/// arbitrary IPv6 text here would allow an empty or zero prefix to enable the
+/// tenant filter with an unintended LPM entry.
+pub fn parse_ula_prefix_32(value: &str) -> Result<(Ipv6Addr, u8), String> {
+    let trimmed = value.trim();
+    let normalized = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    let parts: Vec<&str> = normalized.split(':').collect();
+    if parts.len() != 2 || parts.iter().any(|part| part.is_empty() || part.len() > 4) {
+        return Err(format!(
+            "invalid ULA /32 prefix '{value}' (expected exactly xxxx:xxxx)"
+        ));
+    }
+    for part in &parts {
+        if !part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid ULA /32 prefix '{value}' (expected hexadecimal hextets)"
+            ));
+        }
+    }
+    let addr: Ipv6Addr = format!("{normalized}::")
+        .parse()
+        .map_err(|e| format!("invalid ULA /32 prefix '{value}': {e}"))?;
+    let first = addr.segments()[0];
+    if (first & 0xfe00) != 0xfc00 {
+        return Err(format!(
+            "invalid ULA /32 prefix '{value}' (must be within fc00::/7)"
+        ));
+    }
+    Ok((addr, 32))
 }
 
 impl AgentConfig {
@@ -1130,6 +1178,12 @@ impl AgentConfig {
                     );
                 }
             }
+        }
+        if self.tenant_tunnels != TenantTunnels::DropAll && self.ebpf_pin_dir.is_none() {
+            return Err(
+                "tenant_tunnels = \"drop-local\" needs ebpf_pin_dir: veerd fills the classifier's list of local addresses there"
+                    .to_string(),
+            );
         }
         if let Some(ref pdir) = self.l2_pw_pin_dir {
             if !pdir.starts_with("/sys/fs/bpf/")
