@@ -6,6 +6,10 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
+if [ -f /etc/veer/veerd.toml ]; then
+    echo "veer eBPF notice: if the TCX classifier is attached, re-run scripts/ebpf/attach-ebpf.sh with the matching release object after this install or upgrade."
+fi
+
 if [ -f /etc/srv6-lab/agent.toml ] && [ ! -f /etc/veer/veerd.toml ]; then
     echo "veer migration notice: detected legacy /etc/srv6-lab/agent.toml."
     echo "  Legacy file was left untouched and transitional te-agent.service remains available."
