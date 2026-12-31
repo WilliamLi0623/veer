@@ -9,6 +9,11 @@
 //     4) default color (`config_map[0]`)
 //   Sets `skb->mark = color` and updates per-CPU `color_stats`.
 //   Non-IP frames (e.g., ARP) and ICMPv6 NDP (types 133..136) pass untouched.
+//   Dropped and counted in `color_stats[5]`: tenant IPv6 into a configured SID block or with a
+//   routing header, UDP to the probe and S-BFD ports, a frame that still carries a VLAN tag in
+//   band (the kernel has taken one tag off before this hook, so that is a stacked tag, and the
+//   stack would strip priority tags and deliver the packet unseen), a frame too short for its
+//   IPv4 header (options included) or IPv6 header, and IPv4 UDP without a whole UDP header.
 //
 // Program 2 (`te_tc_oif_counter_l3`): attached at egress of L3 tunnel interfaces
 //   (`wg-*`, `gre-*`) inside `netns: srv6-lab` (no Ethernet header).
@@ -33,6 +38,14 @@
 #define DEFAULT_PROBE_PORT 52010
 #define DEFAULT_SBFD_PORT  52030
 #define IPPROTO_ROUTING    43
+
+/* What has to be in the linear area for the reads through packet pointers: the Ethernet header,
+ * then the fixed IPv4 or IPv6 header. Everything behind them is read with bpf_skb_load_bytes or
+ * behind its own bounds check. A TCP segment from a local stack keeps its headers linear and its
+ * payload in page fragments, so asking for more than the headers would pull on every such packet. */
+#define TE_LINEAR_IPV4 ((__u32)(sizeof(struct ethhdr) + sizeof(struct iphdr)))
+#define TE_LINEAR_IPV6 ((__u32)(sizeof(struct ethhdr) + sizeof(struct ipv6hdr)))
+#define TE_SHOT      0xFFFFFFFFu
 
 struct flow_key {
     __be32 dst_ip;
@@ -248,16 +261,27 @@ static __always_inline int is_tenant_sid_block(const struct ipv6hdr *ip6) {
     return bpf_map_lookup_elem(&blocked_sid_prefixes, &key) != NULL;
 }
 
-/* Returns 0xFFFFFFFF to signal TC_ACT_SHOT (security drop). */
+/* Returns TE_SHOT to signal TC_ACT_SHOT (security drop). The caller has made the fixed IPv4
+ * header linear, so one that is still out of reach is missing from the packet. */
 static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, void *data_end, __u32 l3_off) {
     struct iphdr *ip = data + l3_off;
     if ((void *)(ip + 1) > data_end)
-        return 0;
+        return TE_SHOT;
     if (ip->ihl < 5)
-        return 0;
+        return TE_SHOT;
 
     __u32 ip_hdr_len = (__u32)ip->ihl * 4;
     __u32 l4_off = l3_off + ip_hdr_len;
+    /* The options belong to the header: a frame or a total length that ends inside them is cut. */
+    if (skb->len < l4_off)
+        return TE_SHOT;
+    /* A GSO packet larger than 64 KiB (BIG TCP, or a tunnel that carries it) has a total length of
+     * 0 in its header; the kernel takes the length from the buffer then, and so does this. */
+    __u32 tot_len = bpf_ntohs(ip->tot_len);
+    if (tot_len == 0 && skb->gso_size != 0)
+        tot_len = skb->len - l3_off;
+    if (tot_len < ip_hdr_len)
+        return TE_SHOT;
     __be32 dst_ip = ip->daddr;
     __u8 proto = ip->protocol;
     __u32 dscp = ((__u32)ip->tos >> 2) & 0x3f;
@@ -266,8 +290,13 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     __u32 feat = get_feature_flags();
     __u16 frag_off = bpf_ntohs(ip->frag_off);
     __u16 frag_offset = frag_off & 0x1fffu;
+    /* Port rules apply to whole datagrams only: a later fragment has no port, and the fragments
+     * of one datagram must not get different colors. The control-port drop below also covers a
+     * first fragment, without which the datagram cannot be reassembled. */
+    int whole = (frag_off & 0x3fffu) == 0;
     if (frag_offset == 0) {
-        if (proto == IPPROTO_TCP && (feat & 0x3u)) {
+        /* A port beyond the total length is Ethernet padding, not a port. */
+        if (proto == IPPROTO_TCP && whole && (feat & 0x3u) && tot_len >= ip_hdr_len + 4) {
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct tcphdr)) <= data_end) {
                 struct tcphdr *th = (struct tcphdr *)((__u8 *)ip + 20);
                 dst_port = th->dest;
@@ -277,24 +306,30 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
                     dst_port = 0;
             }
         } else if (proto == IPPROTO_UDP) {
+            /* A UDP header that the IPv4 total length or the frame does not hold cannot be
+             * checked against the control ports, so it is not let through. The length check
+             * also keeps Ethernet padding from being read as a port. */
+            if (tot_len < ip_hdr_len + sizeof(struct udphdr) ||
+                skb->len < l4_off + sizeof(struct udphdr))
+                return TE_SHOT;
             if (ip->ihl == 5 && (void *)((__u8 *)ip + 20 + sizeof(struct udphdr)) <= data_end) {
                 struct udphdr *uh = (struct udphdr *)((__u8 *)ip + 20);
                 dst_port = uh->dest;
             } else {
                 __u32 dport_off = l4_off + __builtin_offsetof(struct udphdr, dest);
                 if (bpf_skb_load_bytes(skb, dport_off, &dst_port, sizeof(dst_port)) != 0)
-                    dst_port = 0;
+                    return TE_SHOT;
             }
             __u16 dport_h = bpf_ntohs(dst_port);
             if (dport_h != 0 && (dport_h == get_probe_port() || dport_h == get_sbfd_port())) {
                 /* Block tenant access to in-band probe/LSA and S-BFD reflector ports (M4). */
-                return 0xFFFFFFFFu;
+                return TE_SHOT;
             }
         }
     }
 
     /* 1) Flow rules (short-circuited when feature bits are clear). */
-    if (frag_offset == 0 && dst_port != 0 && (feat & 0x3u)) {
+    if (whole && dst_port != 0 && (feat & 0x3u)) {
         struct flow_key fk = {
             .dst_ip = dst_ip,
             .dst_port = dst_port,
@@ -335,10 +370,15 @@ static __always_inline __u32 classify_ipv4(struct __sk_buff *skb, void *data, vo
     return get_default_color();
 }
 
-static __always_inline int is_icmpv6_ndp(void *data, void *data_end, __u32 l4_off) {
-    __u8 *icmp = data + l4_off;
-    if ((void *)(icmp + 2) > data_end)
+static __always_inline int is_icmpv6_ndp(struct __sk_buff *skb, void *data, void *data_end, __u32 l4_off) {
+    __u8 *direct = data + l4_off;
+    __u8 icmp[2];
+    if ((void *)(direct + 2) <= data_end) {
+        icmp[0] = direct[0];
+        icmp[1] = direct[1];
+    } else if (bpf_skb_load_bytes(skb, l4_off, icmp, sizeof(icmp)) != 0) {
         return 0;
+    }
     return (icmp[0] >= 133 && icmp[0] <= 136 && icmp[1] == 0);
 }
 
@@ -367,6 +407,10 @@ static __always_inline int has_ipv6_routing_header(struct __sk_buff *skb, const 
             (current == IPPROTO_AH ? ((__u32)hdr[1] + 2) * 4 : ((__u32)hdr[1] + 1) * 8);
         if (len < 8 || off + len > skb->len)
             return 1;
+        /* Behind the fragment header of a later fragment comes payload, not another header. The
+         * first fragment is walked in full, and the packet cannot be reassembled without it. */
+        if (current == IPPROTO_FRAGMENT && (hdr[2] != 0 || (hdr[3] & 0xf8) != 0))
+            return next == IPPROTO_ROUTING;
         off += len;
     }
     return 1;
@@ -377,21 +421,50 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
 
+    /* Headers may sit in page fragments (a nonlinear skb). They are pulled into the linear area
+     * only when they are not there, so that a check against data_end below fails only for bytes
+     * the packet does not have. */
+    if (data + sizeof(struct ethhdr) > data_end) {
+        if (skb->len < sizeof(struct ethhdr) || bpf_skb_pull_data(skb, sizeof(struct ethhdr)) != 0) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
+        data = (void *)(long)skb->data;
+        data_end = (void *)(long)skb->data_end;
+    }
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
-        return TC_ACT_OK;
-
+    if ((void *)(eth + 1) > data_end) {
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
+    }
     __u16 h_proto = bpf_ntohs(eth->h_proto);
     __u32 color = 0;
 
-    if (h_proto == ETH_P_IP) {
-        color = classify_ipv4(skb, data, data_end, sizeof(*eth));
-        if (color == 0xFFFFFFFFu) {
+    __u32 need = h_proto == ETH_P_IP ? TE_LINEAR_IPV4 : (h_proto == ETH_P_IPV6 ? TE_LINEAR_IPV6 : 0);
+    if (need && data + need > data_end) {
+        /* A frame shorter than the header its EtherType announces, or a pull that fails. */
+        if (skb->len < need || bpf_skb_pull_data(skb, need) != 0) {
+            bump_security_drop(skb->len);
+            return TC_ACT_SHOT;
+        }
+        data = (void *)(long)skb->data;
+        data_end = (void *)(long)skb->data_end;
+    }
+
+    if (h_proto == ETH_P_8021Q || h_proto == ETH_P_8021AD) {
+        /* The kernel moves the outer tag out of the frame before this hook. A tag still in the
+         * frame is a second one: behind it the IP header would go unchecked, while the stack
+         * strips priority tags (VLAN 0) and delivers the packet. */
+        bump_security_drop(skb->len);
+        return TC_ACT_SHOT;
+    } else if (h_proto == ETH_P_IP) {
+        color = classify_ipv4(skb, data, data_end, sizeof(struct ethhdr));
+        if (color == TE_SHOT) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
         }
     } else if (h_proto == ETH_P_IPV6) {
-        struct ipv6hdr *ip6 = data + sizeof(*eth);
+        struct ipv6hdr *ip6 = data + sizeof(struct ethhdr);
         if ((void *)(ip6 + 1) > data_end) {
             bump_security_drop(skb->len);
             return TC_ACT_SHOT;
@@ -400,7 +473,7 @@ int te_tc_classify_eth(struct __sk_buff *skb) {
          * hop limit and an RFC 4861 code of zero. It must remain available while the SID map is
          * fail-closed. */
         if (ip6->nexthdr == IPPROTO_ICMPV6 && ip6->hop_limit == 255 && is_ndp_destination(ip6) &&
-            is_icmpv6_ndp(data, data_end, sizeof(*eth) + sizeof(*ip6))) {
+            is_icmpv6_ndp(skb, data, data_end, sizeof(struct ethhdr) + sizeof(*ip6))) {
             return TC_ACT_OK;
         }
         if (has_ipv6_routing_header(skb, ip6) || is_tenant_sid_block(ip6)) {
@@ -478,4 +551,4 @@ int te_tc_oif_counter_l3(struct __sk_buff *skb) {
     return TC_ACT_OK;
 }
 
-char _license[] SEC("license") = "Dual MIT/GPL";
+char _license[] SEC("license") = "MIT";

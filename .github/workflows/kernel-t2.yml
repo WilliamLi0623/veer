@@ -72,7 +72,7 @@ jobs:
         run: |
           bash ./scripts/ci/apt-install.sh clang llvm libbpf-dev linux-libc-dev
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
-          make -C ebpf te_l2_pw.bpf.o
+          make -C ebpf te_l2_pw.bpf.o te_tc_classifier.bpf.o
 
       - name: Build veerd, veerctl, veer-ab-probe (and fault-inject veerd)
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-') || startsWith(matrix.suite, 'sbfd-')) && '--fault-inject' || '' }}
@@ -165,6 +165,9 @@ jobs:
                VEERCTL_BIN="$PWD/target/ci-fast/veerctl" \
                BPF_DIR="$PWD/ebpf" \
                bash ./scripts/test-l2-eline-netns.sh
+          echo "=== [T2-13b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+          sudo VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" \
+               bash ./scripts/test-tenant-filter-netns.sh
 
       - name: Run post-quantum WireGuard PSK rotation & pair-MAC suite (Hosted Latest)
         if: startsWith(matrix.suite, 'pq-')
@@ -498,6 +501,9 @@ jobs:
             VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/l2_pw_test_run --ignored --test-threads=1
             echo "=== [6.12] The tenant filter sync of te_tc_classifier.bpf.o on bpffs ==="
             VEER_BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" ./target/ci-fast/tc_classifier_test_run --ignored --test-threads=1
+            echo "=== [6.12 T2-12b] Tenant SRv6 ingress filter with real traffic (VLAN tags, nonlinear and truncated headers) ==="
+            VEERCTL_BIN="$PWD/target/ci-fast/veerctl" BPF_DIR="$PWD/ebpf" BPFTOOL="$BPFTOOL" \
+              bash ./scripts/test-tenant-filter-netns.sh
             ;;
           pq-1-7 | pq-8-9)
             echo "=== [6.12 T2-11] Post-quantum WireGuard PSK rotation & 0-byte PQ pair-MAC (PQ-1..PQ-9 + 120s rekey) ==="

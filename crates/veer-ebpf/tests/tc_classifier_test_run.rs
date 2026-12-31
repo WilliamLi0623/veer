@@ -59,20 +59,38 @@ fn neighbor_solicitation() -> Vec<u8> {
     ipv6_frame("ff02::1:ff00:1".parse().unwrap(), ICMPV6, 255, &icmp)
 }
 
-/// Ethernet + IPv4 (no options) + UDP.
-fn tenant4(dst_port: u16) -> Vec<u8> {
-    let l4 = udp(dst_port);
+/// Ethernet + IPv4 + `l4`. `ihl` is in 32-bit words, `frag` is the flags and fragment offset
+/// field (`0x2000` = more fragments, low 13 bits = offset in 8-byte units).
+fn ipv4_frame(ihl: u8, proto: u8, frag: u16, l4: &[u8]) -> Vec<u8> {
     let mut f = vec![0x02, 0, 0, 0, 0, 0x0b, 0x02, 0, 0, 0, 0, 0x0a];
     f.extend_from_slice(&ETH_P_IP.to_be_bytes());
-    let mut ip = [0u8; 20];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&((20 + l4.len()) as u16).to_be_bytes());
+    let mut ip = vec![0u8; usize::from(ihl) * 4];
+    ip[0] = 0x40 | ihl;
+    let total = (ip.len() + l4.len()) as u16;
+    ip[2..4].copy_from_slice(&total.to_be_bytes());
+    ip[6..8].copy_from_slice(&frag.to_be_bytes());
     ip[8] = 64;
-    ip[9] = UDP;
+    ip[9] = proto;
     ip[12..16].copy_from_slice(&[192, 0, 2, 1]);
     ip[16..20].copy_from_slice(&[198, 51, 100, 1]);
     f.extend_from_slice(&ip);
-    f.extend_from_slice(&l4);
+    f.extend_from_slice(l4);
+    f
+}
+
+/// Ethernet + IPv4 (no options) + UDP, one whole datagram.
+fn tenant4(dst_port: u16) -> Vec<u8> {
+    ipv4_frame(5, UDP, 0, &udp(dst_port))
+}
+
+/// `frame` with VLAN tags `(TPID, TCI)` put in band behind the MAC addresses, outermost first.
+fn tagged(frame: &[u8], tags: &[(u16, u16)]) -> Vec<u8> {
+    let mut f = frame[..12].to_vec();
+    for (tpid, tci) in tags {
+        f.extend_from_slice(&tpid.to_be_bytes());
+        f.extend_from_slice(&tci.to_be_bytes());
+    }
+    f.extend_from_slice(&frame[12..]);
     f
 }
 
@@ -91,6 +109,15 @@ fn frames_have_the_layout_the_classifier_parses() {
     let v4 = tenant4(4000);
     assert_eq!((v4[14], v4[14 + 9]), (0x45, UDP));
     assert_eq!(&v4[14 + 20 + 2..14 + 20 + 4], &4000u16.to_be_bytes());
+    assert_eq!(&v4[14 + 2..14 + 4], &44u16.to_be_bytes());
+    let first = ipv4_frame(6, UDP, 0x2000, &udp(4000));
+    assert_eq!(
+        (first[14], first[14 + 6], first.len()),
+        (0x46, 0x20, 14 + 24 + 24)
+    );
+    let q = tagged(&v4, &[(0x8100, 0), (0x88a8, 5)]);
+    assert_eq!(&q[12..22], &[0x81, 0, 0, 0, 0x88, 0xa8, 0, 5, 0x08, 0]);
+    assert_eq!(&q[22..], &v4[14..]);
 }
 
 #[cfg(target_os = "linux")]
@@ -102,8 +129,9 @@ mod linux {
     use std::sync::mpsc;
     use std::time::Duration;
     use veer_ebpf::{
-        get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, sync_feature_flags,
-        sync_sid_prefixes, sync_sid_prefixes_within, SID_PREFIXES_READY_BIT,
+        get_config_u32, read_color_stats, run_skb_test_run, set_config_u32, set_default_color,
+        set_flow_rule, sync_feature_flags, sync_sid_prefixes, sync_sid_prefixes_within,
+        SkbTestRunCtx, SID_PREFIXES_READY_BIT,
     };
 
     const OK: u32 = 0;
@@ -232,10 +260,32 @@ mod linux {
             path(&self.dir.join("maps")).to_string()
         }
 
+        /// The verdict on `pkt` as a GSO packet of 1448-byte segments.
+        fn verdict_gso(&self, pkt: &[u8]) -> u32 {
+            let ctx = SkbTestRunCtx {
+                cb: [0; 5],
+                gso_size: 1448,
+                gso_segs: 2,
+            };
+            run_skb_test_run(path(&self.prog), pkt, Some(&ctx), pkt.len() + 128)
+                .unwrap()
+                .retval
+        }
+
         fn verdict(&self, pkt: &[u8]) -> u32 {
             run_skb_test_run(path(&self.prog), pkt, None, pkt.len() + 128)
                 .unwrap()
                 .retval
+        }
+
+        /// Packets counted as Color 10, Color 20 and unclassified.
+        fn colors(&self) -> (u64, u64, u64) {
+            let st = read_color_stats(&self.maps()).unwrap();
+            (
+                st.color10.packets,
+                st.color20.packets,
+                st.unclassified.packets,
+            )
         }
 
         fn security_drops(&self) -> u64 {
@@ -428,6 +478,229 @@ mod linux {
         assert_eq!(fx.verdict(&tenant6(IN_USID)), SHOT);
         assert_eq!(fx.verdict(&tenant6(IN_FLEX)), OK);
         assert_eq!(sync_sid_prefixes(&fx.maps(), &defaults()).unwrap(), 2);
+    }
+
+    /// The kernel takes the outer VLAN tag out of the frame before the hook, so the program never
+    /// sees a single tag in band (a test run does not untag; the netns suite sends real tagged
+    /// traffic). A tag in the frame is a stacked one, behind which the stack still finds the packet.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_vlan_tag_left_in_the_frame_is_dropped() {
+        let fx = Fixture::new("vlan");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        for tags in [
+            &[(0x8100u16, 0u16)][..],
+            &[(0x88a8, 0)],
+            &[(0x8100, 0), (0x8100, 0)],
+            &[(0x88a8, 100), (0x8100, 5)],
+        ] {
+            for frame in [
+                tenant6(IN_USID),
+                tenant6(OUTSIDE),
+                tenant4(52010),
+                tenant4(4000),
+            ] {
+                assert_eq!(fx.verdict(&tagged(&frame, tags)), SHOT, "{tags:x?}");
+            }
+        }
+        assert_eq!(fx.security_drops(), 16);
+        // Other non-IP frames still pass untouched: ARP.
+        let mut arp = tenant4(4000)[..12].to_vec();
+        arp.extend_from_slice(&[0x08, 0x06]);
+        arp.extend_from_slice(&[0u8; 28]);
+        assert_eq!(fx.verdict(&arp), OK);
+        assert_eq!(fx.colors(), (0, 0, 0));
+    }
+
+    /// The control ports are closed to tenants also for a first fragment, for a header with
+    /// options, and when the UDP header is not there to be checked.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn ipv4_udp_that_cannot_be_checked_against_the_control_ports_is_dropped() {
+        let fx = Fixture::new("udp4");
+        assert_eq!(fx.verdict(&tenant4(4000)), OK);
+        assert_eq!(fx.verdict(&tenant4(52010)), SHOT, "probe port");
+        assert_eq!(fx.verdict(&tenant4(52030)), SHOT, "S-BFD port");
+        assert_eq!(
+            fx.verdict(&ipv4_frame(6, UDP, 0, &udp(52010))),
+            SHOT,
+            "with options"
+        );
+        assert_eq!(fx.verdict(&ipv4_frame(6, UDP, 0, &udp(4000))), OK);
+        assert_eq!(
+            fx.verdict(&ipv4_frame(5, UDP, 0x2000, &udp(52030))),
+            SHOT,
+            "first fragment"
+        );
+        assert_eq!(fx.verdict(&ipv4_frame(5, UDP, 0x2000, &udp(4000))), OK);
+        // A later fragment has no UDP header; bytes that look like the probe port are payload.
+        assert_eq!(
+            fx.verdict(&ipv4_frame(5, UDP, 0x0001, &udp(52010))),
+            OK,
+            "later fragment"
+        );
+        assert_eq!(fx.security_drops(), 4);
+
+        // Four bytes of UDP header, whole and as a first fragment.
+        let short = &udp(52010)[..4];
+        assert_eq!(fx.verdict(&ipv4_frame(5, UDP, 0, short)), SHOT);
+        assert_eq!(fx.verdict(&ipv4_frame(5, UDP, 0x2000, short)), SHOT);
+        assert_eq!(fx.verdict(&ipv4_frame(6, UDP, 0, short)), SHOT);
+        // The total length ends before the UDP header; what follows is padding, not a port.
+        let mut padded = ipv4_frame(5, UDP, 0, &udp(4000));
+        padded[14 + 2..14 + 4].copy_from_slice(&24u16.to_be_bytes());
+        assert_eq!(fx.verdict(&padded), SHOT);
+        // The total length holds the UDP header, the frame does not.
+        let mut cut = ipv4_frame(5, UDP, 0, &udp(4000));
+        cut.truncate(14 + 20 + 4);
+        assert_eq!(fx.verdict(&cut), SHOT);
+        // A frame that ends inside the IPv4 options, whatever the protocol.
+        let mut in_options = ipv4_frame(6, 1, 0, &[0u8; 8]);
+        in_options.truncate(14 + 22);
+        assert_eq!(fx.verdict(&in_options), SHOT);
+        // A header that claims fewer than 20 bytes. (A frame that ends inside the IPv4 header
+        // cannot be test-run, the kernel refuses it; the netns suite sends one.)
+        let mut ihl4 = tenant4(4000);
+        ihl4[14] = 0x44;
+        assert_eq!(fx.verdict(&ihl4), SHOT);
+        assert_eq!(fx.security_drops(), 11);
+        // TCP is not held to this: a short TCP header only loses the port rules.
+        assert_eq!(fx.verdict(&ipv4_frame(5, 6, 0, &[0u8; 2])), OK);
+    }
+
+    /// A port rule colors whole datagrams only, so that the fragments of one datagram cannot
+    /// leave on different paths.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn fragments_of_one_datagram_get_one_color() {
+        let fx = Fixture::new("frag");
+        set_default_color(&fx.maps(), 20).unwrap();
+        set_flow_rule(
+            &fx.maps(),
+            "198.51.100.1".parse().unwrap(),
+            UDP,
+            4000,
+            10,
+            1,
+        )
+        .unwrap();
+        set_flow_rule(&fx.maps(), "198.51.100.1".parse().unwrap(), 6, 4000, 10, 2).unwrap();
+        sync_feature_flags(&fx.maps()).unwrap();
+        let tcp = {
+            let mut t = vec![0u8; 20];
+            t[2..4].copy_from_slice(&4000u16.to_be_bytes());
+            t[12] = 0x50;
+            t
+        };
+
+        assert_eq!(fx.verdict(&tenant4(4000)), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(6, UDP, 0, &udp(4000))), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(5, 6, 0, &tcp)), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(6, 6, 0, &tcp)), OK);
+        assert_eq!(
+            fx.colors(),
+            (4, 0, 0),
+            "whole datagrams follow the port rule"
+        );
+
+        assert_eq!(fx.verdict(&ipv4_frame(5, UDP, 0x2000, &udp(4000))), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(5, UDP, 0x0003, &udp(4000))), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(5, 6, 0x2000, &tcp)), OK);
+        assert_eq!(fx.verdict(&ipv4_frame(5, 6, 0x0003, &tcp)), OK);
+        assert_eq!(
+            fx.colors(),
+            (4, 4, 0),
+            "first and later fragments get the default"
+        );
+        assert_eq!(fx.security_drops(), 0);
+    }
+
+    /// A GSO packet above 64 KiB has an IPv4 total length of 0. Without GSO a 0 is a cut header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_total_length_of_zero_is_accepted_on_gso_packets_only() {
+        let fx = Fixture::new("big");
+        for (proto, l4) in [(6u8, vec![0u8; 40]), (47, vec![0u8; 40]), (UDP, udp(4000))] {
+            let mut pkt = ipv4_frame(5, proto, 0, &l4);
+            pkt[14 + 2..14 + 4].copy_from_slice(&[0, 0]);
+            assert_eq!(fx.verdict_gso(&pkt), OK, "protocol {proto}");
+            assert_eq!(fx.verdict(&pkt), SHOT, "protocol {proto}");
+        }
+        let mut probe = tenant4(52010);
+        probe[14 + 2..14 + 4].copy_from_slice(&[0, 0]);
+        assert_eq!(fx.verdict_gso(&probe), SHOT, "the port check still applies");
+    }
+
+    /// Port bytes beyond the IPv4 total length are padding and match no flow rule.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn tcp_padding_is_not_read_as_a_port() {
+        let fx = Fixture::new("pad");
+        set_default_color(&fx.maps(), 20).unwrap();
+        set_flow_rule(&fx.maps(), "198.51.100.1".parse().unwrap(), 6, 4000, 10, 1).unwrap();
+        sync_feature_flags(&fx.maps()).unwrap();
+        let mut tcp = vec![0u8; 20];
+        tcp[2..4].copy_from_slice(&4000u16.to_be_bytes());
+        let mut pkt = ipv4_frame(5, 6, 0, &tcp);
+        assert_eq!(fx.verdict(&pkt), OK);
+        pkt[14 + 2..14 + 4].copy_from_slice(&22u16.to_be_bytes());
+        assert_eq!(fx.verdict(&pkt), OK);
+        assert_eq!(fx.colors(), (1, 1, 0));
+    }
+
+    /// Every fragment repeats the next-header value of the fragment header; only the first one
+    /// carries that header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn a_later_ipv6_fragment_is_not_walked_as_extension_headers() {
+        const FRAGMENT: u8 = 44;
+        const DSTOPTS: u8 = 60;
+        const ROUTING: u8 = 43;
+        let fx = Fixture::new("frag6");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        // Fragment header (next header, offset in 8-byte units, more-fragments), then `rest`.
+        let frag = |dst: &str, next: u8, offset: u16, more: u16, rest: &[u8]| {
+            let mut l4 = vec![next, 0];
+            l4.extend_from_slice(&((offset << 3) | more).to_be_bytes());
+            l4.extend_from_slice(&[0, 0, 0, 1]);
+            l4.extend_from_slice(rest);
+            ipv6_frame(dst.parse().unwrap(), FRAGMENT, 64, &l4)
+        };
+        // Payload that would read as a routing header, or as options longer than the frame.
+        let as_routing = [ROUTING, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let too_long = [UDP, 0xff, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        for payload in [&as_routing, &too_long] {
+            assert_eq!(fx.verdict(&frag(OUTSIDE, DSTOPTS, 1, 0, payload)), OK);
+            assert_eq!(fx.verdict(&frag(OUTSIDE, DSTOPTS, 0x100, 1, payload)), OK);
+            assert_eq!(
+                fx.verdict(&frag(OUTSIDE, DSTOPTS, 0, 1, payload)),
+                SHOT,
+                "first"
+            );
+            assert_eq!(
+                fx.verdict(&frag(IN_USID, DSTOPTS, 1, 0, payload)),
+                SHOT,
+                "SID"
+            );
+        }
+        assert_eq!(fx.verdict(&frag(OUTSIDE, ROUTING, 1, 0, &too_long)), SHOT);
+    }
+
+    /// NDP is recognised by its type and code; a frame that ends before them is not NDP. (A frame
+    /// that ends inside the IPv6 header cannot be test-run; the netns suite sends one.)
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn ndp_needs_its_type_and_code_bytes() {
+        let fx = Fixture::new("short6");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        assert_eq!(fx.verdict(&tenant6(OUTSIDE)[..14 + 40]), OK, "header only");
+        let ns = neighbor_solicitation();
+        assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
+        // With the filter closed only NDP passes.
+        set_config_u32(&fx.maps(), 3, 0).unwrap();
+        assert_eq!(fx.verdict(&ns[..14 + 40 + 2]), OK);
+        assert_eq!(fx.verdict(&ns[..14 + 40 + 1]), SHOT);
+        assert_eq!(fx.security_drops(), 1);
     }
 
     /// Writers exclude each other through the pin directory, and a writer that cannot get the
