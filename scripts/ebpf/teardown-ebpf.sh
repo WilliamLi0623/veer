@@ -38,6 +38,10 @@ for tool in bpftool nsenter flock awk ip; do
 done
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
 { flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
+if [[ -d "$PIN_ROOT" ]]; then
+  exec 8< "$PIN_ROOT"
+  flock -n 8 || { echo "ERROR: veerd or veerctl is updating $PIN_ROOT; retry the teardown" >&2; exit 1; }
+fi
 
 netns_bpftool() { nsenter --net="/run/netns/${NETNS}" bpftool "$@"; }
 

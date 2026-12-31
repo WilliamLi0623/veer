@@ -690,6 +690,29 @@ mod linux {
         assert_eq!(fx.verdict(&frag(OUTSIDE, ROUTING, 1, 0, &too_long)), SHOT);
     }
 
+    /// IPv6 extension-header walks stop at the IPv6 payload length and never inspect Ethernet
+    /// padding as another extension header.
+    #[test]
+    #[ignore = "needs root, bpffs, bpftool, built .o"]
+    fn ipv6_extension_walk_does_not_read_ethernet_padding() {
+        const DSTOPTS: u8 = 60;
+        const UDP: u8 = 17;
+        let fx = Fixture::new("pad6");
+        sync_sid_prefixes(&fx.maps(), &defaults()).unwrap();
+        // The declared payload contains one destination-options header whose next header is another
+        // destination-options header. The second header exists only in Ethernet padding and claims
+        // UDP, which the old skb->len-bounded walk accepted.
+        let mut frame = ipv6_frame(
+            OUTSIDE.parse().unwrap(),
+            DSTOPTS,
+            64,
+            &[DSTOPTS, 0, 0, 0, 0, 0, 0, 0],
+        );
+        frame[14 + 4..14 + 6].copy_from_slice(&8u16.to_be_bytes());
+        frame.extend_from_slice(&[UDP, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(fx.verdict(&frame), SHOT);
+    }
+
     /// A tunnel packet is dropped whatever it carries and wherever it goes, unless the policy is to
     /// drop by where the tunnel ends. A failed sync goes back to dropping all.
     #[test]

@@ -152,6 +152,12 @@ done
 # One run at a time per namespace (the hooks) and per pin directory.
 exec 9> "/run/veer-ebpf-ns-${NETNS}.lock" 7> "/run/veer-ebpf-pins-${PIN_ROOT##*/}.lock"
 { flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-ebpf.sh or teardown-ebpf.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
+# Rust map writers flock the live bpffs directory itself. Hold that same lock while the directory is
+# swapped, so a writer cannot finish its identity check and then update retired maps.
+if [[ -d "$PIN_ROOT" ]]; then
+  exec 8< "$PIN_ROOT"
+  flock -n 8 || { echo "ERROR: veerd or veerctl is updating $PIN_ROOT; retry the attach" >&2; exit 1; }
+fi
 
 # A run that was killed can have left the pins of the running programs under another name (the new
 # ones not yet moved into place, or the previous ones moved aside). Give them their name back.

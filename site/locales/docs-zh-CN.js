@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.echo": "可选的 Stage 1 Color 30 数据面回环证据。仅在 Stage 0 内核、MTU、AllowedIPs 与 <code>rp_filter</code> 检查通过后启用。",
   "cfg.a.promlocal": "仅在 <code>/metrics</code> 导出本机关联边，用于控制大规模拓扑下的指标序列数。",
   "cfg.a.ebpf": "TCX BPF map 固定目录（<code>/sys/fs/bpf/te_stage3/maps</code>）与可选 <code>End.BPF</code> 统计路径。",
+  "cfg.a.tenant": "租户隧道策略。<code>drop-all</code> 丢弃所有 IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP 报文。<code>drop-local</code> 需要 Apply 模式和 <code>ebpf_pin_dir</code>，只丢弃发往本地或已配置邻居端点、组播、广播或 <code>0.0.0.0</code> 的隧道报文。",
   "cfg.a.log": "可选 HTTP JSONL 上报地址与本地滚动事件日志（<code>1 MiB</code> 轮转）。",
   "cfg.a.write": "启用有界写入 API；开启时强制要求回环 <code>metrics_bind</code> 及 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "两次有界写入参数提交之间的最小单调时间间隔（s）。",

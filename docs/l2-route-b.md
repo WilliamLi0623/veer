@@ -123,7 +123,7 @@ ip -n srv6-lab link set vx-pop4 mtu 1330 up
 
 ### L2TPv3-IP (`L = 38 B` with `l2spec_type none`, customer MTU `1342 B`)
 
-> In versions after `v0.8.1` a node with the TC classifier drops tenant packets of IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP by default. A tunnel that enters through `veth-te`, like this one (or a GRETAP that ends in the client netns), needs `tenant_tunnels = "drop-local"` in `veerd.toml` on both PoPs. Tunnels that end in the node's own netns, and VXLAN, are not affected.
+> In versions after `v0.8.1` a node with the TC classifier drops tenant packets of IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP by default. A tunnel that enters through `veth-te`, like this one (or a GRETAP that ends in the client netns), needs `tenant_tunnels = "drop-local"` with `ebpf_pin_dir` in Apply mode in `veerd.toml` on both PoPs. Under that setting, local tunnel endpoints are also dropped because they are in the local address list. VXLAN uses UDP and is not covered by this classifier.
 
 Terminate L2TPv3-IP in the client/VTEP netns routed through `veth-te` into `vrf-c10` (Linux `l2tp_ip` binds tunnels in the default VRF of its netns):
 

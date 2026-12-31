@@ -1273,13 +1273,12 @@ mod imp {
         if get_config_u32(pin_dir, 3)? & SID_PREFIXES_READY_BIT == 0 {
             return Ok(false);
         }
-        let mut new_keys = Vec::with_capacity(prefixes.len());
+        let mut new_set = BTreeSet::new();
         for &(prefix, prefix_len) in prefixes {
             let key = LpmV6Key::new(prefix, prefix_len)?;
-            if !new_keys.contains(&key) {
-                new_keys.push(key);
-            }
+            new_set.insert(key);
         }
+        let new_keys: Vec<_> = new_set.into_iter().collect();
         let Some(old_keys) = lpm_keys::<LpmV6Key>(fd.0, map_info.max_entries)? else {
             return Ok(false);
         };
@@ -1462,18 +1461,16 @@ mod imp {
         // Built before the lock is taken: other writers do not wait for it. The cap keeps a huge
         // input from being collected only to be refused by the map's capacity below.
         const MAX_UNIQUE_PREFIXES: usize = 4096;
-        let mut new_keys: Vec<LpmV6Key> = Vec::new();
+        let mut new_set = BTreeSet::new();
         for &(prefix, prefix_len) in prefixes {
             let key = LpmV6Key::new(prefix, prefix_len)?;
-            if !new_keys.contains(&key) {
-                if new_keys.len() == MAX_UNIQUE_PREFIXES {
-                    return Err(format!(
-                        "SRv6 tenant prefix set has more than {MAX_UNIQUE_PREFIXES} unique entries"
-                    ));
-                }
-                new_keys.push(key);
+            if new_set.insert(key) && new_set.len() > MAX_UNIQUE_PREFIXES {
+                return Err(format!(
+                    "SRv6 tenant prefix set has more than {MAX_UNIQUE_PREFIXES} unique entries"
+                ));
             }
         }
+        let new_keys: Vec<_> = new_set.into_iter().collect();
         let config_lock = lock_config_map(pin_dir, lock_wait)?;
         let pins = config_lock.identity(pin_dir, &["blocked_sid_prefixes", "config_map"])?;
         let (fd, map_info) = open_pinned_map_info(

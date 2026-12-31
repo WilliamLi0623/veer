@@ -42,8 +42,8 @@ max_hold_s = 600
 # those modes. In versions after v0.8.1, Apply mode synchronizes it from usid_prefix, full_prefix, and flex_algos.
 # ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
 # Tenant packets that carry another packet (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP), in versions after v0.8.1:
-# "drop-all" (default) drops every one; "drop-local" only those addressed to this node or to a transport address of a
-# neighbor in this file, for tenants that run such tunnels of their own (needs ebpf_pin_dir and Apply mode).
+# "drop-all" (default) drops every one; "drop-local" only those addressed to this node, a configured transport or
+# MPLS gateway address of a neighbor in this file, multicast, broadcast, or 0.0.0.0 (needs ebpf_pin_dir and Apply mode).
 # tenant_tunnels = "drop-all"
 
 # Optional veer/v3 per-node Ed25519/X25519 identity and signed mesh registry (default off):
