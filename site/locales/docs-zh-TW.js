@@ -187,7 +187,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "api.rca.body": "<code>veerctl</code>（相容連結 <code>te-rca</code>）整合唯讀根因分析、18 項預檢診斷（<code>veerctl doctor</code>，含 <code>L16</code> 跳數直徑、底層 <code>fq flow_limit</code> 檢查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 與 Route C <code>l2_services</code>）、安全設定產生（<code>veerctl init</code>）、部署前頻寬/配額/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 與 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 叢集管理工具（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 計畫檢視（<code>veerctl plan</code>、<code>/v1/l2</code>）與有界寫入護欄測試。<code>veerctl estimate</code> 按發起節點計算 S-BFD 流量：<code>--sbfd-policies</code> 是本節點發起的工作階段數，不再除以網格規模。",
 
   "ops.title": "維運、滾動升級與告警處置",
-  "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。",
+  "ops.upgrade.intro": "滾動升級請務必遵循<b>出口 / 中繼 &rarr; 頭端</b>順序，並保留 <code>veerd.prev</code> 以利即時退回。每次執行 <code>attach-ebpf.sh</code> 都會使用新的 map 與預設規則，因此以 <code>flow-set</code>、<code>lpm-set</code> 或 <code>dscp-set</code> 設定的規則會遺失，需要重新設定（<code>EXTRA_FLOW_RULE=\"&lt;dst&gt; &lt;proto&gt; &lt;dport&gt; &lt;color&gt;\"</code> 可帶上一條流規則）。入方向上，腳本只切換 <code>veth-te</code>。你自行掛到其他裝置上的分類器仍是舊程式與舊 map：請在該裝置上卸載它，再掛載固定在 <code>/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth</code> 的新程式。",
   "ops.upgrade.label": "原子替換執行檔與健康檢查",
   "ops.alerts.title": "告警處置手冊（<code>deploy/observability/te-alerts.yml</code>）",
   "ops.col.alert": "告警名稱",
@@ -198,7 +198,7 @@ window.VEER_DOCS_LOCALES['zh-TW'] = {
   "ops.alert.rss": "檢查 <code>te_event_ship_drops_total</code>、策略數量、cgroup <code>memory.peak</code> / <code>oom_kill</code> 與 <code>bpftool map show</code>。重新啟動 <code>veerd</code> 時既有 <code>proto 199</code> 路由會保留；若 <code>te_sbfd_primary_failed == 1</code>，重新啟動前請先閱讀下方的 S-BFD 已知問題。",
 
   "rb.title": "原子回滾與常見排障",
-  "rb.lede": "回滾僅移除 <code>proto 199</code> 路由、規則與實驗 eBPF 勾點，不會影響主機路由、既有路由命名空間與 Tailscale。若路由、L2 map 或 WireGuard 端點任一步驟失敗，<code>--rollback</code> 會以非零狀態結束。",
+  "rb.lede": "回滾僅移除 <code>proto 199</code> 路由、規則與實驗 eBPF 勾點，不會影響主機路由、既有路由命名空間與 Tailscale。若路由、L2 map 或 WireGuard 端點任一步驟失敗，<code>--rollback</code> 會以非零狀態結束。<code>--rollback</code> 會刪除所有帶設定協定號的路由、規則與 nexthop，包括你自己的腳本以該協定號安裝的項目。在 Apply 模式下，<code>veerd</code> 下次啟動後會裝回自己管理的項目，包括 <code>usid_prefix</code> 與 <code>full_prefix</code> 的 <code>blackhole</code> 防護路由（<code>/32</code>，metric 4096）。其他項目不會裝回；而且在 Apply 模式下，每次啟動後不久，它會刪除啟動時發現的、帶有其 <code>route_proto</code> 但不歸它管理的路由。你自己的路由（例如本地 <code>End</code>、<code>End.DT46</code> SID 路由）請使用其他協定號。",
   "rb.faq.title": "常見故障模式",
   "rb.faq.1": "<b>修改設定後 S-BFD <code>primary_up = 0</code>：</b>確認本端 <code>fast_probe_src</code> 與對端 <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）均設定於 <code>vrf-c10</code> 內，且回程規則符合 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>。",
   "rb.faq.2": "<b>BPF ABI 不符或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 與使用者空間執行檔版本不一致，請以對應物件重新執行 <code>attach-ebpf.sh</code>。<code>v0.8.1</code> 之後的版本中，<code>te_ebpf_sid_filter_degraded</code> 在 SID 過濾器與配置的前綴不一致，或 <code>tenant_tunnels</code> 未生效時為 1（僅限設定了 <code>ebpf_pin_dir</code> 的節點；所有模式每 5 秒檢查一次；Observe 與 Simulate 不會修復）。",

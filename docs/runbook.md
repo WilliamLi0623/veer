@@ -71,6 +71,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 > It exits non-zero if the route, L2 map or WireGuard endpoint step fails; a failed L2 or WireGuard step does not stop the others. Any saved endpoint that could not be restored keeps `wg_state_path` in place: fix the cause (for example a removed or renamed interface) and rerun, or delete the file if those peers no longer need restoring.
 >
 > Endpoint restore does not depend on the write gates, but it does need `wg_state_path`: after setting `wg_endpoint_write_enabled = false` (or `wg_write_enabled = false`), keep `wg_state_path` in the config until a `--rollback` or manual endpoint cleanup has run, otherwise previously punched endpoints are silently left in place.
+>
+> `--rollback` removes every route, rule and nexthop tagged with the configured protocol, also those a script of yours installed with it. In Apply mode `veerd` puts its own back after the next start, including the `blackhole` guard routes for `usid_prefix` and `full_prefix` (`/32`, metric 4096). It does not put back others, and shortly after each start in Apply mode it deletes the routes with its `route_proto` that it found at that start and does not manage. Give routes of your own, such as local `End` or `End.DT46` SID routes, another protocol number.
 
 ```bash
 # 1) Stop agent
@@ -153,6 +155,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 0.0.0.0 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+Each run of `attach-ebpf.sh` starts with new maps and the default rules, so rules set with `flow-set`, `lpm-set` or `dscp-set` are gone afterwards: set them again (`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` carries one flow rule over). On ingress the script switches `veth-te` only. A classifier you attached to another device yourself keeps the old program and its old maps: detach it there and attach the new one, pinned at `/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth`.
 
 ## 7. Common Failure Modes
 

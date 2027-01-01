@@ -187,7 +187,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。<code>veerctl estimate</code> は S-BFD トラフィックを発信ノード単位で計算します。<code>--sbfd-policies</code> はこのノードが発信するセッション数で、メッシュ規模で割りません。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
-  "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",
+  "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。<code>attach-ebpf.sh</code> は実行のたびに新しい map と既定ルールで始まるため、<code>flow-set</code>、<code>lpm-set</code>、<code>dscp-set</code> で設定したルールは失われます。設定し直してください（<code>EXTRA_FLOW_RULE=\"&lt;dst&gt; &lt;proto&gt; &lt;dport&gt; &lt;color&gt;\"</code> でフロールールを 1 件だけ引き継げます）。ingress で切り替えるのは <code>veth-te</code> のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスでデタッチし、<code>/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth</code> にピン留めされた新しいプログラムをアタッチしてください。",
   "ops.upgrade.label": "バイナリのアトミック置換とヘルスチェック",
   "ops.alerts.title": "アラート対応（<code>deploy/observability/te-alerts.yml</code>）",
   "ops.col.alert": "アラート",
@@ -198,7 +198,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "ops.alert.rss": "<code>te_event_ship_drops_total</code>・ポリシー数・cgroup の <code>memory.peak</code> / <code>oom_kill</code>・<code>bpftool map show</code> を確認。<code>veerd</code> を再起動しても <code>proto 199</code> 経路は保持されます。<code>te_sbfd_primary_failed == 1</code> の場合は、再起動の前に下記の S-BFD の既知の問題を確認してください。",
 
   "rb.title": "アトミックロールバックと障害対応",
-  "rb.lede": "ロールバックは <code>proto 199</code> 経路・ルール・ラボ用 eBPF フックのみを削除し、ホスト経路・既存名前空間・Tailscale には一切触れません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、<code>--rollback</code> は非ゼロで終了します。",
+  "rb.lede": "ロールバックは <code>proto 199</code> 経路・ルール・ラボ用 eBPF フックのみを削除し、ホスト経路・既存名前空間・Tailscale には一切触れません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、<code>--rollback</code> は非ゼロで終了します。<code>--rollback</code> は、設定したプロトコル番号を持つ経路・ルール・nexthop をすべて削除します。独自のスクリプトが同じ番号で追加したものも対象です。Apply モードの <code>veerd</code> は、次回の起動後に自身が管理する項目を戻します（<code>usid_prefix</code> と <code>full_prefix</code> の <code>blackhole</code> 保護経路、<code>/32</code>、metric 4096 を含む）。それ以外は戻しません。さらに Apply モードでは、起動のたびに、起動時に見つけた <code>route_proto</code> の経路のうち管理外のものを少し後に削除します。ローカルの <code>End</code> や <code>End.DT46</code> SID 経路など、独自の経路には別のプロトコル番号を使ってください。",
   "rb.faq.title": "よくあるトラブル",
   "rb.faq.1": "<b>設定変更後に S-BFD <code>primary_up = 0</code>：</b><code>fast_probe_src</code> と対向の <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）が <code>vrf-c10</code> 内にあり、復路ルールが <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code> に一致しているか確認。",
   "rb.faq.2": "<b>BPF ABI 不一致や <code>te_ebpf_read_errors_total</code> 増加：</b>固定済み <code>.bpf.o</code> とユーザー空間バイナリの不整合です。一致するオブジェクトで <code>attach-ebpf.sh</code> を再実行。<code>v0.8.1</code> より後のバージョンでは、<code>te_ebpf_sid_filter_degraded</code> は SID フィルターが設定済みプレフィックスを保持していない間、または <code>tenant_tunnels</code> が適用されていない間 1 になります（<code>ebpf_pin_dir</code> を設定したノードのみ。全モードで 5 秒ごとに確認。Observe と Simulate は修復しません）。",

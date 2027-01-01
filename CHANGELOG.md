@@ -4,17 +4,18 @@ All notable changes to `veer` are documented in this file. The project follows S
 
 ## [Unreleased]
 
-## [0.8.2] - 2026-12-31
+## [0.8.2] - 2027-01-01
 
 Closes ways for a tenant to get packets past the TC classifier. Binaries and packages only, as for `v0.8.1`: the crates are not published to crates.io for this version.
 
 **Read before you upgrade**
 
 - **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh <role> /usr/lib/veer` from the source tree of this release (the packages carry the object, not the script); a node keeps the old classifier, and the gaps, until then. Either order works, and a failure before the TC classifier is committed makes the script put the previous programs back; it says so if it cannot. The optional End.BPF step runs after that commit and is reported separately if it fails.
+- **A re-attach drops your own classifier rules** (as before): `attach-ebpf.sh` starts with new maps and the default rules. Set rules made with `veerctl ebpf flow-set`, `lpm-set` or `dscp-set` again afterwards. On ingress it switches `veth-te` only: a classifier you attached to another device yourself keeps the old program, and the gaps, until you replace it there.
 - **Custom and Flex-Algo SID blocks are protected only if something fills the classifier with them**: `veerd` in Apply mode with `ebpf_pin_dir` set (it is not set by default), or, after every attach, `veerctl ebpf sid-sync` or `USID_PREFIX`, `FULL_PREFIX` and `FLEX_PREFIXES` for the attach script. `sid-sync` takes blocks inside `fc00::/7` only. `te_ebpf_sid_filter_degraded` says nothing on a node without `ebpf_pin_dir`.
 - **Tenant tunnel packets are dropped by default**: IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP (IP protocols 4, 41, 47, 115, 137), because the classifier cannot see what they carry. A tenant that runs such a tunnel through the node, L2TPv3-IP as in `docs/l2-route-b.md` included, needs `tenant_tunnels = "drop-local"` (with `ebpf_pin_dir`, in Apply mode).
 - A frame that still carries a VLAN tag behind the one the kernel removes is dropped, so QinQ on `veth-te` is not supported.
-- Every config that starts on `v0.8.1` still starts. Before a downgrade, stop the `veerd` service, run the `v0.8.2` binary with `--rollback`, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key. Afterwards attach the `v0.8.1` classifier object again (steps in the runbook).
+- Every config that starts on `v0.8.1` still starts. Before a downgrade, stop the `veerd` service, run the `v0.8.2` binary with `--rollback`, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key. Afterwards attach the `v0.8.1` classifier object again (steps in the runbook). `--rollback` also removes routes that a script of yours installed with the configured protocol number; `veerd` puts back only its own.
 - The wire format is that of `v0.8.1`; both versions work in one mesh.
 
 ### Security

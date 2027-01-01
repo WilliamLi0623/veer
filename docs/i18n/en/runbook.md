@@ -71,6 +71,8 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 
 Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map or WireGuard endpoint step fails.
 
+`--rollback` removes every route, rule and nexthop tagged with the configured protocol, also those a script of yours installed with it. In Apply mode `veerd` puts its own back after the next start, including the `blackhole` guard routes for `usid_prefix` and `full_prefix` (`/32`, metric 4096). It does not put back others, and shortly after each start in Apply mode it deletes the routes with its `route_proto` that it found at that start and does not manage. Give routes of your own, such as local `End` or `End.DT46` SID routes, another protocol number.
+
 ```bash
 # 1) Stop agent
 systemctl stop veerd
@@ -112,6 +114,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+Each run of `attach-ebpf.sh` starts with new maps and the default rules, so rules set with `flow-set`, `lpm-set` or `dscp-set` are gone afterwards: set them again (`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` carries one flow rule over). On ingress the script switches `veth-te` only. A classifier you attached to another device yourself keeps the old program and its old maps: detach it there and attach the new one, pinned at `/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth`.
 
 ## 8. Common failure modes
 

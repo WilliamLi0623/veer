@@ -71,6 +71,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
 
+`--rollback` は、設定したプロトコル番号を持つ経路・ルール・nexthop をすべて削除します。独自のスクリプトが同じ番号で追加したものも対象です。Apply モードの `veerd` は、次回の起動後に自身が管理する項目を戻します（`usid_prefix` と `full_prefix` の `blackhole` 保護経路、`/32`、metric 4096 を含む）。それ以外は戻しません。さらに Apply モードでは、起動のたびに、起動時に見つけた `route_proto` の経路のうち管理外のものを少し後に削除します。ローカルの `End` や `End.DT46` SID 経路など、独自の経路には別のプロトコル番号を使ってください。
+
 ```bash
 # 1) エージェント停止
 systemctl stop veerd
@@ -112,6 +114,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+`attach-ebpf.sh` は実行のたびに新しい map と既定ルールで始まるため、`flow-set`、`lpm-set`、`dscp-set` で設定したルールは失われます。設定し直してください（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` でフロールールを 1 件だけ引き継げます）。ingress で切り替えるのは `veth-te` のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスでデタッチし、`/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth` にピン留めされた新しいプログラムをアタッチしてください。
 
 ## 8. よくある障害パターン
 

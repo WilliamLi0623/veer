@@ -71,6 +71,8 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
 
+`--rollback` 会删除所有带配置协议号的路由、规则和 nexthop，包括你自己的脚本用该协议号安装的条目。在 Apply 模式下，`veerd` 下次启动后会装回自己管理的条目，包括 `usid_prefix` 与 `full_prefix` 的 `blackhole` 防护路由（`/32`，metric 4096）。其他条目不会装回；而且在 Apply 模式下，每次启动后不久，它会删除启动时发现的、带有其 `route_proto` 但不归它管理的路由。你自己的路由（例如本地 `End`、`End.DT46` SID 路由）请使用其他协议号。
+
 ```bash
 # 1) 停止守护进程
 systemctl stop veerd
@@ -112,6 +114,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+每次运行 `attach-ebpf.sh` 都会使用新的 map 和默认规则，因此用 `flow-set`、`lpm-set` 或 `dscp-set` 设置的规则会丢失，需要重新设置（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` 可带上一条流规则）。入方向上，脚本只切换 `veth-te`。你自行挂到其他设备上的分类器仍是旧程序和旧 map：请在该设备上卸载它，再挂载固定在 `/sys/fs/bpf/te_stage3/progs/te_tc_classify_eth` 的新程序。
 
 ## 8. 常见故障排查
 
