@@ -69,9 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. アトミックロールバック
 
-ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
+ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・トンネルポリシー・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
 
-`--rollback` は、設定済みのプロトコル番号（`route_proto` と、各 `[[flex_algos]]` エントリの `route_proto`）のいずれかを持つ経路・ルール・nexthop を削除します。独自のスクリプトが追加したものも対象です。`veerd` が再び Apply モードで動作すると、自身が管理する項目を戻します（`usid_prefix` と `full_prefix` の `blackhole` 保護経路、`/32`、metric 4096 を含む）。それ以外は戻しません。さらに起動の数秒後に、これらの番号を持つ管理外の経路・ルール・nexthop を削除することがあります。ローカルの `End` や `End.DT46` SID 経路など独自の項目には、これらのどれとも異なるプロトコル番号を使ってください。
+`--rollback` は、設定済みのプロトコル番号（`route_proto` と、各 `[[flex_algos]]` エントリの `route_proto`）のいずれかを持つ経路・ルール・nexthop を削除します。独自のスクリプトが追加したものも対象です。`veerd` が再び Apply モードで動作すると、自身が管理する項目を戻します（`usid_prefix` と `full_prefix` の `blackhole` 保護経路、`/32`、metric 4096 を含む）。それ以外は戻しません。さらに Apply モードでは、これらの番号を持つ管理外の経路・ルール・nexthop を削除することがあります。ローカルの `End` や `End.DT46` SID 経路など独自の項目には、これらのどれとも異なるプロトコル番号を使ってください。
 
 ```bash
 # 1) エージェント停止
@@ -115,7 +115,7 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
-`attach-ebpf.sh` が成功すると、新しい map と既定ルールに切り替わります。`flow-set`、`lpm-set`、`dscp-set` で設定したルールは失われるため、設定し直してください（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` でフロールールを 1 件だけ引き継げます）。プローブと S-BFD のポートが `52010` と `52030` でない場合は、実行のたびに `PROBE_PORT` と `SBFD_PORT` を渡してください。分類器が保護するのは渡されたポートだけです。ingress で切り替えるのは `veth-te` のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスで `${PIN_ROOT}/progs/te_tc_classify_eth` に置き換えてください（`PIN_ROOT` の既定値は `/sys/fs/bpf/te_stage3`）。`bpftool net detach` はフックの最後のプログラムを外すため、先に `bpftool net show` で確認してください。`bpftool` が `prepend` に対応していれば、それで新しいプログラムをアタッチしてから古いものを外します。対応していなければ先に外すことになり、その間のパケットはフィルターされません。
+`attach-ebpf.sh` が分類器を切り替えると、新しい map と既定ルールで動作します。その後の任意の `End.BPF` ステップが失敗した場合も同じです。`flow-set`、`lpm-set`、`dscp-set`、`sid-sync`、`init-defaults` で設定した内容は失われるため、設定し直してください（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` でフロールールを 1 件だけ引き継げます。`ebpf_pin_dir` を設定した Apply モードでは、SID プレフィックスは `veerd` が自動で設定します）。プローブと S-BFD のポートが `52010` と `52030` でない場合は、実行のたびに `PROBE_PORT` と `SBFD_PORT` を渡してください。分類器が保護するのは渡されたポートだけです。ingress で切り替えるのは `veth-te` のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスで `${PIN_ROOT}/progs/te_tc_classify_eth` に置き換えてください（`PIN_ROOT` の既定値は `/sys/fs/bpf/te_stage3`）。`bpftool` は `nsenter --net=/run/netns/<ns>` 経由で実行します。この作業は、`bpftool net show` でそのフックのプログラムが古い分類器だけであることを確認できた場合に限ってください。分類器はチェーンを終端し、`bpftool net detach` は最後のプログラムを外すためです。`bpftool` が `prepend` に対応していれば、それで新しいプログラムをアタッチしてから古いものを外します。対応していなければ先に外すことになり、その間のパケットは分類もフィルターもされません。
 
 ## 8. よくある障害パターン
 

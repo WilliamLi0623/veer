@@ -69,9 +69,9 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 
 ## 5. Atomic rollback
 
-Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map or WireGuard endpoint step fails.
+Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map, tunnel policy or WireGuard endpoint step fails.
 
-`--rollback` removes the routes, rules and nexthops that carry one of the configured protocol numbers (`route_proto`, and that of each `[[flex_algos]]` entry), also those a script of yours installed. Once `veerd` runs again in Apply mode it puts back its own, including the `blackhole` guard routes for `usid_prefix` and `full_prefix` (`/32`, metric 4096). It does not put back others, and some seconds after a start it can also delete routes, rules and nexthops with these numbers that it does not manage. Give your own, such as local `End` or `End.DT46` SID routes, a protocol number that none of these use.
+`--rollback` removes the routes, rules and nexthops that carry one of the configured protocol numbers (`route_proto`, and that of each `[[flex_algos]]` entry), also those a script of yours installed. Once `veerd` runs again in Apply mode it puts back its own, including the `blackhole` guard routes for `usid_prefix` and `full_prefix` (`/32`, metric 4096). It does not put back others, and in Apply mode it can also delete routes, rules and nexthops with these numbers that it does not manage. Give your own, such as local `End` or `End.DT46` SID routes, a protocol number that none of these use.
 
 ```bash
 # 1) Stop agent
@@ -115,7 +115,7 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
-A successful run of `attach-ebpf.sh` starts with new maps and the default rules. Rules set with `flow-set`, `lpm-set` or `dscp-set` are gone afterwards: set them again (`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` carries one flow rule over). If your probe and S-BFD ports are not `52010` and `52030`, pass `PROBE_PORT` and `SBFD_PORT` on every run: the classifier protects only the ports it was given. On ingress the script switches `veth-te` only. A classifier you attached to another device yourself keeps the old program and its old maps: replace it there with `${PIN_ROOT}/progs/te_tc_classify_eth` (`PIN_ROOT` is `/sys/fs/bpf/te_stage3` by default). `bpftool net detach` removes the last program on the hook, so check `bpftool net show` first. If your `bpftool` has `prepend`, attach the new program with it before you detach the old one; otherwise detach first, and packets pass unfiltered in between.
+Once `attach-ebpf.sh` has switched the classifier, it runs with new maps and the default rules, also if the optional `End.BPF` step fails afterwards. What was set with `flow-set`, `lpm-set`, `dscp-set`, `sid-sync` or `init-defaults` is gone: set it again (`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` carries one flow rule over; in Apply mode with `ebpf_pin_dir`, `veerd` fills in the SID prefixes itself). If your probe and S-BFD ports are not `52010` and `52030`, pass `PROBE_PORT` and `SBFD_PORT` on every run: the classifier protects only the ports it was given. On ingress the script switches `veth-te` only. A classifier you attached to another device yourself keeps the old program and its old maps: replace it there with `${PIN_ROOT}/progs/te_tc_classify_eth` (`PIN_ROOT` is `/sys/fs/bpf/te_stage3` by default), running `bpftool` through `nsenter --net=/run/netns/<ns>`. Do this only if `bpftool net show` lists the old classifier as the only program on that hook: the classifier ends the chain, and `bpftool net detach` removes the last program. If your `bpftool` has `prepend`, attach the new program with it before you detach the old one; otherwise detach first, and packets pass unclassified and unfiltered in between.
 
 ## 8. Common failure modes
 
