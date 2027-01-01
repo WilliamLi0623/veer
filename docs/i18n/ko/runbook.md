@@ -69,7 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 원자적 롤백
 
-롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다. 경로, L2 map, WireGuard 엔드포인트 단계 중 하나라도 실패하면 `--rollback`은 0이 아닌 코드로 종료합니다.
+롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다. 경로, L2 map, 터널 정책, WireGuard 엔드포인트 단계 중 하나라도 실패하면 `--rollback`은 0이 아닌 코드로 종료합니다.
+
+`--rollback`은 설정된 프로토콜 번호(`route_proto`와 각 `[[flex_algos]]` 항목의 `route_proto`) 중 하나가 붙은 경로, 규칙, nexthop을 삭제하며, 직접 만든 스크립트가 설치한 항목도 포함됩니다. `veerd`가 다시 Apply 모드로 실행되면 자신이 관리하는 항목을 다시 설치합니다(`usid_prefix`와 `full_prefix`의 `blackhole` 보호 경로, `/32`, metric 4096 포함). 그 밖의 항목은 다시 설치하지 않으며, Apply 모드에서는 이 번호가 붙었지만 관리하지 않는 경로, 규칙, nexthop을 삭제할 수도 있습니다. 로컬 `End`, `End.DT46` SID 경로 같은 자체 항목에는 이들과 겹치지 않는 프로토콜 번호를 사용하세요.
 
 ```bash
 # 1) 에이전트 중지
@@ -112,6 +114,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+`attach-ebpf.sh`가 분류기를 전환하면 새 map과 기본 규칙으로 동작하며, 이후의 선택적 `End.BPF` 단계가 실패해도 마찬가지입니다. `flow-set`, `lpm-set`, `dscp-set`, `sid-sync`, `init-defaults`로 설정한 내용은 사라지므로 다시 설정하세요(`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"`로 흐름 규칙 하나를 넘길 수 있으며, `ebpf_pin_dir`을 설정한 Apply 모드에서는 `veerd`가 SID 프리픽스를 직접 채웁니다). 프로브와 S-BFD 포트가 `52010`과 `52030`이 아니면 실행할 때마다 `PROBE_PORT`와 `SBFD_PORT`를 전달하세요. 분류기는 전달받은 포트만 보호합니다. ingress에서는 `veth-te`만 전환합니다. 다른 장치에 직접 연결한 분류기는 이전 프로그램과 이전 map을 그대로 사용하므로, 해당 장치에서 `${PIN_ROOT}/progs/te_tc_classify_eth`로 교체하세요(`PIN_ROOT` 기본값은 `/sys/fs/bpf/te_stage3`). `bpftool`은 `nsenter --net=/run/netns/<ns>`을 통해 실행합니다. 이 작업은 `bpftool net show`에서 이전 분류기가 해당 훅의 유일한 프로그램일 때만 하세요. 분류기는 체인을 끝내고, `bpftool net detach`는 마지막 프로그램을 제거하기 때문입니다. `bpftool`이 `prepend`를 지원하면 이를 사용해 새 프로그램을 먼저 연결한 뒤 이전 프로그램을 분리하세요. 지원하지 않으면 먼저 분리해야 하며, 그 사이의 패킷은 분류되지도 필터링되지도 않습니다.
 
 ## 8. 자주 발생하는 장애
 
