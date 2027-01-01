@@ -69,7 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 原子回滚
 
-回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
+回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map、隧道策略或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
+
+`--rollback` 会删除带有任一已配置协议号（`route_proto`，以及每个 `[[flex_algos]]` 条目的 `route_proto`）的路由、规则和 nexthop，包括你自己的脚本安装的条目。`veerd` 再次以 Apply 模式运行后，会装回自己管理的条目，包括 `usid_prefix` 与 `full_prefix` 的 `blackhole` 防护路由（`/32`，metric 4096）。其他条目不会装回；在 Apply 模式下，它还可能删除带有这些协议号但不归它管理的路由、规则和 nexthop。你自己的条目（例如本地 `End`、`End.DT46` SID 路由）请使用与上述都不同的协议号。
 
 ```bash
 # 1) 停止守护进程
@@ -112,6 +114,8 @@ veerctl ebpf dscp-set --dscp 46 --color 10
 veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-id 2
 veerctl ebpf stats --prom
 ```
+
+`attach-ebpf.sh` 切换分类器后，使用的是新的 map 和默认规则，即使随后的可选 `End.BPF` 步骤失败也是如此。用 `flow-set`、`lpm-set`、`dscp-set`、`sid-sync` 或 `init-defaults` 设置的内容会丢失，需要重新设置（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` 可带上一条流规则；在 Apply 模式下且设置了 `ebpf_pin_dir` 时，SID 前缀由 `veerd` 自动填入）。如果探测端口和 S-BFD 端口不是 `52010` 和 `52030`，每次运行都要传入 `PROBE_PORT` 和 `SBFD_PORT`：分类器只保护传给它的端口。入方向上，脚本只切换 `veth-te`。你自行挂到其他设备上的分类器仍是旧程序和旧 map：请在该设备上换成 `${PIN_ROOT}/progs/te_tc_classify_eth`（`PIN_ROOT` 默认为 `/sys/fs/bpf/te_stage3`），并通过 `nsenter --net=/run/netns/<ns>` 运行 `bpftool`。仅当 `bpftool net show` 显示旧分类器是该挂载点上唯一的程序时才这样做：分类器会终止程序链，而 `bpftool net detach` 移除的是最后一个程序。如果你的 `bpftool` 支持 `prepend`，先用它挂上新程序，再卸载旧程序；否则只能先卸载，其间的数据包不会被分类和过滤。
 
 ## 8. 常见故障排查
 
