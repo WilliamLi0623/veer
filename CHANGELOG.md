@@ -4,6 +4,44 @@ All notable changes to `veer` are documented in this file. The project follows S
 
 ## [Unreleased]
 
+## [0.8.2] - 2027-01-01
+
+Closes ways for a tenant to get packets past the TC classifier. Binaries and packages only, as for `v0.8.1`: the crates are not published to crates.io for this version.
+
+**Read before you upgrade**
+
+- **The fix is in the classifier object.** Upgrade the packages, restart `veerd`, then re-run `scripts/ebpf/attach-ebpf.sh <role> /usr/lib/veer` from the source tree of this release (the packages carry the object, not the script); a node keeps the old classifier, and the gaps, until then. Either order works, and a failure before the TC classifier is committed makes the script put the previous programs back; it says so if it cannot. The optional End.BPF step runs after that commit and is reported separately if it fails.
+- **A re-attach drops your own classifier settings** (as before): `attach-ebpf.sh` starts with new maps and the default rules. Set again afterwards what you set with `veerctl ebpf flow-set`, `lpm-set`, `dscp-set` or `init-defaults`, and pass `PROBE_PORT` and `SBFD_PORT` if yours are not 52010 and 52030. On ingress it switches `veth-te` only: a classifier you attached to another device yourself keeps the old program, and the gaps, until you replace it there.
+- **Custom and Flex-Algo SID blocks are protected only if something fills the classifier with them**: `veerd` in Apply mode with `ebpf_pin_dir` set (it is not set by default), or, after every attach, `veerctl ebpf sid-sync` or `USID_PREFIX`, `FULL_PREFIX` and `FLEX_PREFIXES` for the attach script. `sid-sync` takes blocks inside `fc00::/7` only. `te_ebpf_sid_filter_degraded` says nothing on a node without `ebpf_pin_dir`.
+- **Tenant tunnel packets are dropped by default**: IPIP, IPv6-in-IP, GRE, L2TP and MPLS-in-IP (IP protocols 4, 41, 47, 115, 137), because the classifier cannot see what they carry. A tenant that runs such a tunnel through the node, L2TPv3-IP as in `docs/l2-route-b.md` included, needs `tenant_tunnels = "drop-local"` (with `ebpf_pin_dir`, in Apply mode).
+- A frame that still carries a VLAN tag behind the one the kernel removes is dropped, so QinQ on `veth-te` is not supported.
+- Every config that starts on `v0.8.1` still starts. Before a downgrade, stop the `veerd` service, run the `v0.8.2` binary with `--rollback`, then remove `tenant_tunnels`: `v0.8.1` refuses a config with that key. Afterwards attach the `v0.8.1` classifier object again (steps in the runbook). `--rollback` also removes routes, rules and nexthops that a script of yours installed with a configured protocol number (`route_proto`, those of Flex-Algo included); `veerd` puts back only its own.
+- The wire format is that of `v0.8.1`; both versions work in one mesh.
+
+### Security
+
+- **Stacked VLAN tags**: the classifier passed a frame with a second VLAN tag unchecked, and the kernel delivers it if the tags are priority tags (VLAN 0). A tenant could reach SID blocks and the probe and S-BFD ports. Such a frame is now dropped.
+- **Tunnel packets**: a tenant's tunnel packet addressed to a tunnel that ends on the node came out behind the classifier, inner packet unchecked. See `tenant_tunnels` below.
+- **MPLS frames** from a tenant were passed; they are dropped.
+- **Headers in page fragments, cut headers and IPv4 fragments**: an IP header outside the linear area of the buffer, a frame that ends inside its IP or UDP header, and a UDP first fragment were passed without the checks they should have had. They are now checked or dropped. A routing header is found behind other extension headers too.
+- **Custom and Flex-Algo SID blocks are protected**: `v0.8.1` drops tenant packets to the two default blocks only. `veerd` now fills the classifier (Apply mode, `ebpf_pin_dir` set) with `usid_prefix`, `full_prefix` and each Flex-Algo `ula_prefix`. Until it has, the two default blocks are dropped as before.
+
+### Added
+
+- `tenant_tunnels = "drop-all"` (default) or `"drop-local"`. The latter drops only tunnel packets addressed to this node (every local, broadcast and anycast route in its namespace, VRFs included, read again every 5 s), to a neighbor's configured transport or MPLS gateway address, or to multicast, limited broadcast or `0.0.0.0`. What it does not cover is in `SECURITY.md`.
+- The gauge `te_ebpf_sid_filter_degraded`: 1 while the classifier does not match the configuration. `veerd` compares it every 5 s, repairs it in Apply mode and only reports it in Observe and Simulate mode.
+- `veerctl ebpf sid-sync`, and `--usid-prefix`, `--full-prefix` and `--flex-prefixes` of `veerctl ebpf init-defaults`. `veerctl doctor` expects the new pinned maps, so its map check fails until the classifier is reloaded.
+
+### Changed
+
+- `attach-ebpf.sh` checks its inputs, loads and configures the new object beside the old one, and then switches hook by hook; if a step up to the last switch fails, the previous programs and pins stay. With a `bpftool` that has `net attach ... prepend` a hook is never without a program. It and `teardown-ebpf.sh` leave programs of another origin alone and accept `PIN_ROOT`.
+- `attach-l2pw.sh` detaches attachment circuits that a later run leaves out: they kept encapsulating with a stale map. Pass every AC on each run.
+- The classifier's license string is `MIT`.
+
+### Public Crate API Changes
+
+- **Breaking**: `veer_common::AgentConfig` has the new public field `tenant_tunnels`. Added `veer_common::{TenantTunnels, parse_ula_prefix_32}`, `veer_dataplane::netlink::LocalPrefixes`, `NetnsRouteProgrammer::dump_local_prefixes`, and in `veer_ebpf` the prefix and tunnel policy sync functions with their types.
+
 ## [0.8.1] - 2026-12-25
 
 Fixes for Color 30 S-BFD, multi-transport selection, link-failure handling, loss accounting and false link-downs on the adaptive probe cadence, on top of `v0.8.0`. Binaries and packages only: the crates are not published to crates.io for this version, because the library changes listed below are breaking and a `veer-common 0.8.1` or `veer-probe 0.8.1` there would break builds of the published `veerd 0.8.0`. The next crates.io release is `0.9.0`.

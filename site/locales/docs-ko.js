@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "cfg.a.echo": "Color 30 증거를 위한 선택적 Stage 1 포워드 패스 에코입니다. Stage 0 커널, MTU, AllowedIPs 및 <code>rp_filter</code> 검사를 통과한 뒤에만 활성화하세요.",
   "cfg.a.promlocal": "대규모 토폴로지에서 시계열 수를 제한하기 위해 <code>/metrics</code>에 로컬 연결 간선만 출력합니다.",
   "cfg.a.ebpf": "고정된 TCX 맵 디렉터리(<code>/sys/fs/bpf/te_stage3/maps</code>) 및 선택적 <code>End.BPF</code> 통계 경로.",
+  "cfg.a.tenant": "테넌트 터널 정책입니다. <code>drop-all</code>은 IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP를 모두 폐기합니다. <code>drop-local</code>은 Apply 모드의 <code>ebpf_pin_dir</code>가 필요하며 로컬 또는 구성된 이웃 엔드포인트, 멀티캐스트, 브로드캐스트, <code>0.0.0.0</code>으로 향하는 터널만 폐기합니다.",
   "cfg.a.log": "선택적 HTTP JSONL 전송 엔드포인트와 로컬 순환 이벤트 로그 (<code>1 MiB</code> 순환).",
   "cfg.a.write": "제한된 쓰기 API 활성화 (루프백 <code>metrics_bind</code>와 <code>api_write_token &ge; 32 B</code> 필수).",
   "cfg.a.wint": "제한된 쓰기 커밋 사이의 최소 단조 시간 간격(초).",
@@ -165,7 +166,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "ebpf.title": "eBPF 분류기 및 핫 규칙 (<code>veerctl ebpf</code>)",
   "ebpf.lede": "TCX 인그레스 분류기는 <code>srv6-lab</code>의 <code>veth-te</code>에서 실행되며 <code>veerd</code> 재시작 없이 규칙을 바꿉니다. 우선순위는 엄격히 결정적입니다:",
   "ebpf.flow.aria": "TCX 분류기 우선순위",
-  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다.",
+  "ebpf.safety": "IPv4 프래그먼트는 안전하게 <code>flow_rules</code>를 건너뛰며, SRv6 SRH, SID 블록, 프로브 포트(<code>52010</code> / <code>52030</code>)를 향한 테넌트 패킷은 <code>TC_ACT_SHOT</code>으로 폐기됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 모든 프래그먼트가 계속 <code>flow_rules</code>를 건너뛰지만, 프로브 포트나 S-BFD 포트로 향하는 UDP 첫 번째 프래그먼트는 폐기합니다. MPLS 프레임, 커널이 태그 하나를 제거한 뒤에도 프레임 안에 VLAN 태그가 남아 있는 프레임(중첩 태그)과 IPv4 또는 IPv6 헤더를 담기에 너무 짧은 프레임, UDP 헤더가 온전하지 않은 IPv4 UDP 패킷(비단편 또는 첫 번째 단편)도 폐기합니다. 다른 패킷을 실어 나르는 테넌트 패킷(IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP)도 폐기합니다. 기본값은 전부이며, <code>tenant_tunnels = \"drop-local\"</code>이면 이 노드, 이웃의 구성된 트랜스포트 주소 또는 MPLS 게이트웨이 주소, 멀티캐스트, 브로드캐스트, <code>0.0.0.0</code>으로 향하는 것만 폐기합니다. 규칙 변경 시 빈 맵 단락(short-circuit) 플래그도 자동 동기화됩니다. <code>v0.8.1</code>보다 뒤의 버전에서는 차단하는 SID 프리픽스를 설정에서 가져옵니다. map이 커밋될 때까지는 <code>v0.8.1</code>과 같이 두 기본 블록 <code>fd7e:7e00::/32</code>와 <code>fd7e:7e0f::/32</code>로 향하는 패킷을 폐기합니다.",
   "ebpf.cmd.label": "자주 쓰는 핫 규칙 및 조회 명령",
 
   "api.title": "HTTP API, 지표 및 읽기 전용 RCA",
@@ -186,7 +187,7 @@ window.VEER_DOCS_LOCALES.ko = {
   "api.rca.body": "<code>veerctl</code>(호환 심볼릭 링크 <code>te-rca</code>)은 쓰기 권한 없는 근본 원인 분석, 18개 사전 진단(<code>veerctl doctor</code>, <code>L16</code>·<code>fq flow_limit</code>·<code>sid_partition</code>·Route B <code>l2_mtu</code>·<code>wg_pq_psk</code>·Route C <code>l2_services</code> 포함), 초기 설정 생성(<code>veerctl init</code>), 배포 전 대역폭·할당량·시계열 추정(<code>veerctl estimate</code>, <code>--wire-epoch v2|v3</code> 및 <code>--adaptive-quiet-frac</code> 지원), <code>veer/v3</code> 플릿 관리(<code>veerctl mesh keygen/validate/plan/render</code>), <code>Simulate</code> 계획 조회(<code>veerctl plan</code>, <code>/v1/l2</code>) 및 가드레일 검증 도구를 제공합니다. <code>veerctl estimate</code>는 S-BFD 트래픽을 발신 노드 기준으로 계산합니다. <code>--sbfd-policies</code>는 이 노드가 발신하는 세션 수이며 메시 크기로 나누지 않습니다.",
 
   "ops.title": "운영, 롤링 업그레이드 및 알림 대응",
-  "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요.",
+  "ops.upgrade.intro": "항상 <b>출구 / 중계 &rarr; 헤드엔드</b> 순서로 업그레이드하고, 즉시 되돌릴 수 있도록 <code>veerd.prev</code>를 보관하세요. <code>attach-ebpf.sh</code>가 분류기를 전환하면 새 map과 기본 규칙으로 동작하며, 이후의 선택적 <code>End.BPF</code> 단계가 실패해도 마찬가지입니다. <code>flow-set</code>, <code>lpm-set</code>, <code>dscp-set</code>, <code>sid-sync</code>, <code>init-defaults</code>로 설정한 내용은 사라지므로 다시 설정하세요(<code>EXTRA_FLOW_RULE=\"&lt;dst&gt; &lt;proto&gt; &lt;dport&gt; &lt;color&gt;\"</code>로 흐름 규칙 하나를 넘길 수 있으며, <code>ebpf_pin_dir</code>을 설정한 Apply 모드에서는 <code>veerd</code>가 SID 프리픽스를 직접 채웁니다). 프로브와 S-BFD 포트가 <code>52010</code>과 <code>52030</code>이 아니면 실행할 때마다 <code>PROBE_PORT</code>와 <code>SBFD_PORT</code>를 전달하세요. 분류기는 전달받은 포트만 보호합니다. ingress에서는 <code>veth-te</code>만 전환합니다. 다른 장치에 직접 연결한 분류기는 이전 프로그램과 이전 map을 그대로 사용하므로, 해당 장치에서 <code>${PIN_ROOT}/progs/te_tc_classify_eth</code>로 교체하세요(<code>PIN_ROOT</code> 기본값은 <code>/sys/fs/bpf/te_stage3</code>). <code>bpftool</code>은 <code>nsenter --net=/run/netns/&lt;ns&gt;</code>을 통해 실행합니다. 이 작업은 <code>bpftool net show</code>에서 이전 분류기가 해당 훅의 유일한 프로그램일 때만 하세요. 분류기는 체인을 끝내고, <code>bpftool net detach</code>는 마지막 프로그램을 제거하기 때문입니다. <code>bpftool</code>이 <code>prepend</code>를 지원하면 이를 사용해 새 프로그램을 먼저 연결한 뒤 이전 프로그램을 분리하세요. 지원하지 않으면 먼저 분리해야 하며, 그 사이의 패킷은 분류되지도 필터링되지도 않습니다.",
   "ops.upgrade.label": "원자적 바이너리 교체 및 상태 점검",
   "ops.alerts.title": "알림 대응 플레이북 (<code>deploy/observability/te-alerts.yml</code>)",
   "ops.col.alert": "알림",
@@ -197,10 +198,10 @@ window.VEER_DOCS_LOCALES.ko = {
   "ops.alert.rss": "<code>te_event_ship_drops_total</code>, 정책 수, cgroup <code>memory.peak</code> / <code>oom_kill</code>, <code>bpftool map show</code>를 확인하세요. <code>veerd</code>를 재시작해도 기존 <code>proto 199</code> 경로는 유지됩니다. <code>te_sbfd_primary_failed == 1</code>이면 재시작 전에 아래의 S-BFD 알려진 문제를 확인하세요.",
 
   "rb.title": "원자적 롤백 및 문제 해결",
-  "rb.lede": "롤백은 <code>proto 199</code> 경로·규칙·실험 eBPF 훅만 제거하며, 호스트 라우팅·기존 네임스페이스·Tailscale은 전혀 건드리지 않습니다. 경로, L2 map, WireGuard 엔드포인트 단계 중 하나라도 실패하면 <code>--rollback</code>은 0이 아닌 코드로 종료합니다.",
+  "rb.lede": "아래 롤백 단계는 호스트 라우팅·기존 네임스페이스·Tailscale을 건드리지 않습니다. 경로, L2 map, 터널 정책, WireGuard 엔드포인트 단계 중 하나라도 실패하면 <code>--rollback</code>은 0이 아닌 코드로 종료합니다. <code>--rollback</code>은 설정된 프로토콜 번호(<code>route_proto</code>와 각 <code>[[flex_algos]]</code> 항목의 <code>route_proto</code>) 중 하나가 붙은 경로, 규칙, nexthop을 삭제하며, 직접 만든 스크립트가 설치한 항목도 포함됩니다. <code>veerd</code>가 다시 Apply 모드로 실행되면 자신이 관리하는 항목을 다시 설치합니다(<code>usid_prefix</code>와 <code>full_prefix</code>의 <code>blackhole</code> 보호 경로, <code>/32</code>, metric 4096 포함). 그 밖의 항목은 다시 설치하지 않으며, Apply 모드에서는 이 번호가 붙었지만 관리하지 않는 경로, 규칙, nexthop을 삭제할 수도 있습니다. 로컬 <code>End</code>, <code>End.DT46</code> SID 경로 같은 자체 항목에는 이들과 겹치지 않는 프로토콜 번호를 사용하세요.",
   "rb.faq.title": "자주 발생하는 장애",
   "rb.faq.1": "<b>설정 변경 후 S-BFD <code>primary_up = 0</code>:</b> <code>fast_probe_src</code>와 상대의 <code>fast_probe_reflector_ip</code>(<code>fast_probe_dst</code>)가 <code>vrf-c10</code> 안에 있고, 역방향 규칙이 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>와 일치하는지 확인하세요.",
-  "rb.faq.2": "<b>BPF ABI 불일치 또는 <code>te_ebpf_read_errors_total</code> 증가:</b> 고정된 <code>.bpf.o</code>와 사용자 공간 바이너리 버전이 어긋났습니다. 맞는 오브젝트로 <code>attach-ebpf.sh</code>를 다시 실행하세요.",
+  "rb.faq.2": "<b>BPF ABI 불일치 또는 <code>te_ebpf_read_errors_total</code> 증가:</b> 고정된 <code>.bpf.o</code>와 사용자 공간 바이너리 버전이 어긋났습니다. 맞는 오브젝트로 <code>attach-ebpf.sh</code>를 다시 실행하세요. <code>v0.8.1</code>보다 뒤의 버전에서는 <code>te_ebpf_sid_filter_degraded</code>는 SID 필터가 구성된 프리픽스를 갖고 있지 않거나 <code>tenant_tunnels</code>가 적용되지 않은 동안 1입니다(<code>ebpf_pin_dir</code>을 설정한 노드에만 해당, 모든 모드에서 5초마다 확인하며 Observe와 Simulate는 복구하지 않음).",
   "rb.faq.3": "<b>클라이언트 네임스페이스에서 <code>DF=1</code> TCP 정체:</b> 클라이언트 기본 경로 MTU를 내부 SRv6-uSID over WireGuard MTU(<code>1380</code>)로 제한하세요.",
   "rb.faq.4": "<b>제한된 쓰기 활성 시 시작 거부:</b> <code>agent_write_enabled = true</code>일 때는 루프백 <code>metrics_bind</code>와 최소 32바이트 <code>api_write_token</code>이 필요합니다.",
   "rb.faq.5": "<b><code>oif_stats</code> 오버플로 또는 구버전 라벨 흔들림:</b> <code>v0.7.0</code>은 기존 <code>ifindex mod 32</code>를 <code>oif_slot_by_ifindex</code>(<code>BPF_F_RDONLY_PROG</code>) 사용자 공간 안정 255슬롯 + 오버플로 255(<code>iface=\"other\"</code>)로 교체했습니다. <code>veerd</code>를 먼저 업그레이드한 뒤 <code>te_tc_classifier.bpf.o</code>를 다시 로드하세요.",

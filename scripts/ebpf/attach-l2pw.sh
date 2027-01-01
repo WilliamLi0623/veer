@@ -7,6 +7,8 @@
 #   sudo ./scripts/ebpf/attach-l2pw.sh <ac_iface> [ac_iface2 ...]
 # Env overrides:
 #   NETNS=srv6-lab PIN_ROOT=/sys/fs/bpf/te_l2pw BPF_DIR=/usr/lib/veer
+# Pass every AC on each run: one that is left out loses its program, and its frames then go to the
+# host stack. Remove its service or take the link down first.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -59,33 +61,41 @@ for dev in "$@"; do
   fi
 done
 
+for tool in bpftool nsenter flock awk sort uniq; do
+  command -v "$tool" >/dev/null || { echo "ERROR: missing $tool" >&2; exit 1; }
+done
+if [[ -n "$(printf '%s\n' "$@" | sort | uniq -d)" ]]; then
+  echo "ERROR: an AC is given twice: $*" >&2
+  exit 1
+fi
+# One run at a time per namespace (the hooks) and per pin directory.
+exec 9> "/run/veer-l2pw-ns-${NETNS}.lock" 7> "/run/veer-l2pw-pins-${PIN_ROOT##*/}.lock"
+{ flock -n 9 && flock -n 7; } || { echo "ERROR: another attach-l2pw.sh is running for $NETNS or $PIN_ROOT" >&2; exit 1; }
+
+# A line reads "ac1(5) tcx/ingress te_l2_pw_encap prog_id 46 ...". bpftool detaches the last program
+# of a hook, so a hook that also carries a program of another origin is refused before any change.
+shown="$(nsenter --net="/run/netns/${NETNS}" bpftool net show)"
+hooked="$(awk '$2 == "tcx/ingress" { sub(/\([0-9]+\)$/, "", $1); print $1, $3 }' <<< "$shown")"
+detach=()
+while read -r dev; do
+  [[ -n "$dev" ]] || continue
+  while read -r name; do
+    if [[ "$name" != te_l2_pw_encap ]]; then
+      echo "ERROR: ${dev} also carries the TCX program '${name}', which is not ours; detach it first" >&2
+      exit 1
+    fi
+    detach+=("$dev")
+  done < <(awk -v d="$dev" '$1 == d { print $2 }' <<< "$hooked")
+done < <({ awk '$2 == "te_l2_pw_encap" { print $1 }' <<< "$hooked"; printf '%s\n' "$@"; } | sort -u)
+
 # Gate W3 P1-1: Ensure SR_DEV carries TE_L2_OUTER_DST_MAC so `bpf_redirect(sr0, BPF_F_INGRESS)`
 # passes kernel `eth_type_trans()` as PACKET_HOST instead of dropping as PACKET_OTHERHOST.
 ip -n "$NETNS" link set dev "$SR_DEV" address "$TE_L2_OUTER_DST_MAC"
 
 # Gate W3 P2-4: Detach any existing `te_l2_pw_encap` TCX ingress links across ALL links in $NETNS
 # so previously attached ACs are never left pinned to an unreferenced stale map.
-if command -v python3 >/dev/null 2>&1; then
-  prev_acs="$(nsenter --net="/run/netns/${NETNS}" bpftool -j net show 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-seen = set()
-for item in data if isinstance(data, list) else []:
-    for ent in item.get("tcx", []) or []:
-        if ent.get("name") == "te_l2_pw_encap" and ent.get("devname"):
-            seen.add(ent["devname"])
-for d in sorted(seen):
-    print(d)
-')"
-  for dev in $prev_acs; do
-    nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
-  done
-fi
-for dev in "$@"; do
-  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev" 2>/dev/null || true
+for dev in "${detach[@]}"; do
+  nsenter --net="/run/netns/${NETNS}" bpftool net detach tcx_ingress dev "$dev"
 done
 rm -rf "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"
 mkdir -p "${PIN_ROOT}/progs" "${PIN_ROOT}/maps"

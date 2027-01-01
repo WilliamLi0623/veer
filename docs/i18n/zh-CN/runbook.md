@@ -69,7 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 原子回滚
 
-回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
+回滚过程不影响宿主路由、existing host routing namespaces 或 Tailscale。若路由、L2 map、隧道策略或 WireGuard 端点任一步骤失败，`--rollback` 以非零状态退出。
+
+`--rollback` 会删除带有任一已配置协议号（`route_proto`，以及每个 `[[flex_algos]]` 条目的 `route_proto`）的路由、规则和 nexthop，包括你自己的脚本安装的条目。`veerd` 再次以 Apply 模式运行后，会装回自己管理的条目，包括 `usid_prefix` 与 `full_prefix` 的 `blackhole` 防护路由（`/32`，metric 4096）。其他条目不会装回；在 Apply 模式下，它还可能删除带有这些协议号但不归它管理的路由、规则和 nexthop。你自己的条目（例如本地 `End`、`End.DT46` SID 路由）请使用与上述都不同的协议号。
 
 ```bash
 # 1) 停止守护进程
@@ -113,10 +115,13 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
+`attach-ebpf.sh` 切换分类器后，使用的是新的 map 和默认规则，即使随后的可选 `End.BPF` 步骤失败也是如此。用 `flow-set`、`lpm-set`、`dscp-set`、`sid-sync` 或 `init-defaults` 设置的内容会丢失，需要重新设置（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` 可带上一条流规则；在 Apply 模式下且设置了 `ebpf_pin_dir` 时，SID 前缀由 `veerd` 自动填入）。如果探测端口和 S-BFD 端口不是 `52010` 和 `52030`，每次运行都要传入 `PROBE_PORT` 和 `SBFD_PORT`：分类器只保护传给它的端口。入方向上，脚本只切换 `veth-te`。你自行挂到其他设备上的分类器仍是旧程序和旧 map：请在该设备上换成 `${PIN_ROOT}/progs/te_tc_classify_eth`（`PIN_ROOT` 默认为 `/sys/fs/bpf/te_stage3`），并通过 `nsenter --net=/run/netns/<ns>` 运行 `bpftool`。仅当 `bpftool net show` 显示旧分类器是该挂载点上唯一的程序时才这样做：分类器会终止程序链，而 `bpftool net detach` 移除的是最后一个程序。如果你的 `bpftool` 支持 `prepend`，先用它挂上新程序，再卸载旧程序；否则只能先卸载，其间的数据包不会被分类和过滤。
+
 ## 8. 常见故障排查
 
 - **修改配置后 S-BFD `primary_up=0`**：确认 `fast_probe_src`（发送端 overlay IP）与 `fast_probe_reflector_ip`（对端 `fast_probe_dst`）均已配置在 `vrf-c10` 内，且回程策略规则匹配 `from <reflector_ip> to <src_ip>`。
-- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。
+- **租户自己的 GRE、IPIP 等隧道不通**（`v0.8.1` 之后的版本）：租户的隧道报文默认丢弃。设置 `tenant_tunnels = "drop-local"`（需要 `ebpf_pin_dir` 和 Apply 模式）并重启 `veerd` 后，只丢弃发往本节点、邻居已配置的传输或 MPLS 网关地址、组播、广播或 `0.0.0.0` 的。
+- **`veerctl ebpf` 或 `te_ebpf_read_errors_total` 报 BPF ABI 不匹配**：`.bpf.o` 与用户态二进制版本不一致，请使用匹配的 `.bpf.o` 重跑 `attach-ebpf.sh`。`v0.8.1` 之后的版本中，`te_ebpf_sid_filter_degraded` 在 SID 过滤器与配置的前缀不一致，或 `tenant_tunnels` 未生效时为 1（仅限设置了 `ebpf_pin_dir` 的节点；所有模式每 5 秒检查一次；Observe 与 Simulate 不会修复）。
 - **客户端 netns 内 `DF=1` TCP 卡死**：确认客户端默认路由 MTU 已限制为 SRv6-uSID-over-WG 内层 MTU（`1380`）。
 - **启用有界写 API 后拒绝启动**：当 `agent_write_enabled = true` 时，确认 `metrics_bind` 为回环地址且 `api_write_token` 长度至少 `32` 字节。
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**：路由下发或回读校验失败。只要主路径仍无应答，`veerd` 就持续重试，退避从主超时的 2 倍起，上限为 `max(1 s, 主超时的 2 倍)`，每个会话最多每 10 s 记录一次。请检查路由表以及备份路径第一跳的接口。

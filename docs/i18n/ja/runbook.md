@@ -69,7 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. アトミックロールバック
 
-ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
+ロールバックはホストルート、existing host routing namespaces、Tailscale に一切影響しません。経路・L2 map・トンネルポリシー・WireGuard エンドポイントのいずれかの処理が失敗すると、`--rollback` は非ゼロで終了します。
+
+`--rollback` は、設定済みのプロトコル番号（`route_proto` と、各 `[[flex_algos]]` エントリの `route_proto`）のいずれかを持つ経路・ルール・nexthop を削除します。独自のスクリプトが追加したものも対象です。`veerd` が再び Apply モードで動作すると、自身が管理する項目を戻します（`usid_prefix` と `full_prefix` の `blackhole` 保護経路、`/32`、metric 4096 を含む）。それ以外は戻しません。さらに Apply モードでは、これらの番号を持つ管理外の経路・ルール・nexthop を削除することがあります。ローカルの `End` や `End.DT46` SID 経路など独自の項目には、これらのどれとも異なるプロトコル番号を使ってください。
 
 ```bash
 # 1) エージェント停止
@@ -113,10 +115,13 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
+`attach-ebpf.sh` が分類器を切り替えると、新しい map と既定ルールで動作します。その後の任意の `End.BPF` ステップが失敗した場合も同じです。`flow-set`、`lpm-set`、`dscp-set`、`sid-sync`、`init-defaults` で設定した内容は失われるため、設定し直してください（`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` でフロールールを 1 件だけ引き継げます。`ebpf_pin_dir` を設定した Apply モードでは、SID プレフィックスは `veerd` が自動で設定します）。プローブと S-BFD のポートが `52010` と `52030` でない場合は、実行のたびに `PROBE_PORT` と `SBFD_PORT` を渡してください。分類器が保護するのは渡されたポートだけです。ingress で切り替えるのは `veth-te` のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスで `${PIN_ROOT}/progs/te_tc_classify_eth` に置き換えてください（`PIN_ROOT` の既定値は `/sys/fs/bpf/te_stage3`）。`bpftool` は `nsenter --net=/run/netns/<ns>` 経由で実行します。この作業は、`bpftool net show` でそのフックのプログラムが古い分類器だけであることを確認できた場合に限ってください。分類器はチェーンを終端し、`bpftool net detach` は最後のプログラムを外すためです。`bpftool` が `prepend` に対応していれば、それで新しいプログラムをアタッチしてから古いものを外します。対応していなければ先に外すことになり、その間のパケットは分類もフィルターもされません。
+
 ## 8. よくある障害パターン
 
 - **設定変更後に S-BFD `primary_up=0`**：`fast_probe_src`（送信側 overlay IP）と `fast_probe_reflector_ip`（対向の `fast_probe_dst`）の両方が `vrf-c10` 内に設定され、復路ポリシールールが `from <reflector_ip> to <src_ip>` に一致していることを確認してください。
-- **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。
+- **テナント自身の GRE や IPIP などのトンネルが通らない**（`v0.8.1` より後のバージョン）：テナントのトンネルパケットは既定で破棄されます。`tenant_tunnels = "drop-local"`（`ebpf_pin_dir` と Apply モードが必要）を設定して `veerd` を再起動すると、このノード、隣接ノードの設定済みトランスポートまたは MPLS ゲートウェイアドレス、マルチキャスト、ブロードキャスト、`0.0.0.0` 宛てのものだけを破棄します。
+- **`veerctl ebpf` または `te_ebpf_read_errors_total` で BPF ABI 不一致**：`.bpf.o` とユーザースペースバイナリのバージョンがずれています。一致する `.bpf.o` で `attach-ebpf.sh` を再実行してください。`v0.8.1` より後のバージョンでは、`te_ebpf_sid_filter_degraded` は SID フィルターが設定済みプレフィックスを保持していない間、または `tenant_tunnels` が適用されていない間 1 になります（`ebpf_pin_dir` を設定したノードのみ。全モードで 5 秒ごとに確認。Observe と Simulate は修復しません）。
 - **クライアント netns からの `DF=1` TCP が停滞**：クライアントのデフォルトルート MTU が SRv6-uSID-over-WG 内側 MTU（`1380`）に制限されていることを確認してください。
 - **境界付き書き込み API 有効時に起動拒否**：`agent_write_enabled = true` の場合、`metrics_bind` がループバックアドレスであり、`api_write_token` が 32 バイト以上であることを確認してください。
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**：ルートの投入または読み戻し確認に失敗しています。主経路が無応答の間、`veerd` は主タイムアウトの 2 倍から `max(1 s, 主タイムアウトの 2 倍)` までバックオフしながら再試行し、ログはセッションごとに最大 10 s に 1 回です。ルートテーブルと予備経路の最初のホップのインターフェースを確認してください。

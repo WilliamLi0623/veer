@@ -8,7 +8,8 @@ pub mod l2_abi;
 pub use cli::run_ebpf_cli;
 
 use serde::Serialize;
-use std::net::Ipv4Addr;
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/te_stage3/maps";
 pub const DEFAULT_END_BPF_PIN: &str = "/sys/fs/bpf/tc/globals/end_bpf_stats";
@@ -235,11 +236,109 @@ impl FlowKey {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LpmV4Key {
     pub prefixlen: u32,
     /// Network byte order IPv4 address bytes.
     pub addr_be: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LpmV6Key {
+    pub prefixlen: u32,
+    pub addr: [u8; 16],
+}
+
+impl LpmV6Key {
+    pub fn new(prefix: std::net::Ipv6Addr, prefix_len: u8) -> Result<Self, String> {
+        if prefix_len > 128 {
+            return Err(format!("invalid IPv6 prefixlen {prefix_len}"));
+        }
+        let mut addr = prefix.octets();
+        let full_bytes = (prefix_len / 8) as usize;
+        let rem_bits = prefix_len % 8;
+        if full_bytes < addr.len() {
+            if rem_bits == 0 {
+                addr[full_bytes..].fill(0);
+            } else {
+                addr[full_bytes] &= 0xff << (8 - rem_bits);
+                addr[(full_bytes + 1)..].fill(0);
+            }
+        }
+        Ok(Self {
+            prefixlen: prefix_len as u32,
+            addr,
+        })
+    }
+}
+
+pub const SID_PREFIXES_READY_BIT: u32 = 1 << 3;
+
+/// Bit of `config_map[3]`: tenant tunnel packets are dropped only if they are addressed to an entry
+/// of `tunnel_ends_v4` / `tunnel_ends_v6`. Clear (a fresh map): every tenant tunnel packet is.
+pub const TUNNELS_BY_END_BIT: u32 = 1 << 4;
+
+/// A key of an LPM trie map.
+pub trait LpmKey: Copy + Ord {
+    /// The key with the bits past the prefix length cleared. The trie matches on the prefix bits
+    /// only, so a key written by hand with host bits set is the same entry as its masked form.
+    fn masked(&self) -> Self;
+}
+
+impl LpmKey for LpmV6Key {
+    fn masked(&self) -> Self {
+        let len = self.prefixlen.min(128) as u8;
+        Self::new(Ipv6Addr::from(self.addr), len).unwrap_or(*self)
+    }
+}
+
+impl LpmKey for LpmV4Key {
+    fn masked(&self) -> Self {
+        let len = self.prefixlen.min(32) as u8;
+        Self::new(Ipv4Addr::from(self.addr_be.to_ne_bytes()), len).unwrap_or(*self)
+    }
+}
+
+/// What a sync has to add to and remove from an LPM map: `(missing, stale)`. `old` is what the map
+/// returned, `new` holds masked keys. An old key that is another spelling of a wanted prefix is
+/// neither: adding the masked form and then deleting the old spelling would remove the entry.
+pub fn lpm_delta<K: LpmKey>(old: &[K], new: &[K]) -> (Vec<K>, Vec<K>) {
+    let have: BTreeSet<K> = old.iter().map(K::masked).collect();
+    let want: BTreeSet<K> = new.iter().copied().collect();
+    let missing = new.iter().filter(|k| !have.contains(k)).copied().collect();
+    let stale = old
+        .iter()
+        .filter(|k| !want.contains(&k.masked()))
+        .copied()
+        .collect();
+    (missing, stale)
+}
+
+/// Where a tunnel packet from a tenant would be taken apart: prefixes of addresses of this node, and
+/// of the neighbors it knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelEnds {
+    pub v4: Vec<(Ipv4Addr, u8)>,
+    pub v6: Vec<(Ipv6Addr, u8)>,
+}
+
+#[cfg(target_os = "linux")]
+fn unique<K: LpmKey>(keys: impl Iterator<Item = Result<K, String>>) -> Result<Vec<K>, String> {
+    Ok(keys
+        .collect::<Result<BTreeSet<K>, _>>()?
+        .into_iter()
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+impl TunnelEnds {
+    fn keys(&self) -> Result<(Vec<LpmV4Key>, Vec<LpmV6Key>), String> {
+        Ok((
+            unique(self.v4.iter().map(|&(a, l)| LpmV4Key::new(a, l)))?,
+            unique(self.v6.iter().map(|&(a, l)| LpmV6Key::new(a, l)))?,
+        ))
+    }
 }
 
 impl LpmV4Key {
@@ -592,8 +691,10 @@ pub fn parse_cpu_possible_count(raw: &str) -> Result<usize, String> {
 mod imp {
     use super::*;
     use std::ffi::CString;
-    use std::os::unix::io::RawFd;
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::{AsRawFd, RawFd};
     use std::path::Path;
+    use std::time::Duration;
 
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
     const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
@@ -963,6 +1064,126 @@ mod imp {
         Path::new(pin_dir).join(name).to_string_lossy().into_owned()
     }
 
+    struct ConfigMapLock(File);
+
+    /// `(device, inode)` of the locked pin directory and of the pins a writer goes on to open.
+    struct PinIdentity(Vec<(String, Option<(u64, u64)>)>);
+
+    fn path_identity(path: &str) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+
+    impl ConfigMapLock {
+        /// Records what `pin_dir` and the pins `names` in it are, before any of them is opened.
+        fn identity(&self, pin_dir: &str, names: &[&str]) -> Result<PinIdentity, String> {
+            use std::os::unix::fs::MetadataExt;
+            let held =
+                self.0.metadata().map(|m| (m.dev(), m.ino())).map_err(|e| {
+                    format!("stat of the locked pin directory {pin_dir} failed: {e}")
+                })?;
+            if path_identity(pin_dir) != Some(held) {
+                return Err(format!(
+                    "pin directory {pin_dir} was replaced before it was locked"
+                ));
+            }
+            let mut seen = vec![(pin_dir.to_string(), Some(held))];
+            for name in names {
+                let path = map_path(pin_dir, name);
+                let id = path_identity(&path);
+                seen.push((path, id));
+            }
+            Ok(PinIdentity(seen))
+        }
+
+        /// Fails if the directory or one of the pins is no longer what it was when `identity`
+        /// looked. The lock means nothing to a loader: a writer that opened one map before a
+        /// reload and another after it would commit the ready bit of a new, empty filter.
+        ///
+        /// This catches a replacement between `identity` and this call, which spans the opens and
+        /// ends before the first write.
+        /// It does not catch a loader that had already replaced one pin of the pair before
+        /// `identity` looked and replaces the other later, nor a replacement after this call
+        /// (the write then goes to the old maps). A loader therefore has to replace the whole
+        /// directory, as the stock scripts do. In Apply mode `veerd` compares the filter with its
+        /// configuration again every 5 s.
+        fn unchanged(&self, seen: &PinIdentity) -> Result<(), String> {
+            for (path, id) in &seen.0 {
+                if id.is_none() || path_identity(path) != *id {
+                    return Err(format!(
+                        "{path} was replaced while the maps were being opened (a reload?)"
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for ConfigMapLock {
+        fn drop(&mut self) {
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+
+    /// How long a `veerctl ebpf` command waits for the lock. A holder needs milliseconds.
+    const CONFIG_MAP_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+    /// Serializes writers of `config_map[3]` and of the SID prefix map across processes (`veerd`,
+    /// `veerctl ebpf`, the attach script) with `flock` on the pin directory itself. bpffs has no
+    /// regular files (creating one fails: `EPERM` for a name with a dot, `EACCES` otherwise,
+    /// `EROFS` on a read-only mount), and a directory descriptor can be locked on a read-only
+    /// mount too, so no writable path beside the pins is needed.
+    fn lock_config_map(pin_dir: &str, wait: Duration) -> Result<ConfigMapLock, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(pin_dir)
+            .map_err(|e| {
+                format!("open pin directory {pin_dir} for the config map lock failed: {e}")
+            })?;
+        // A wait too long to add to the clock has no deadline.
+        let deadline = std::time::Instant::now().checked_add(wait);
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(ConfigMapLock(dir));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => {}
+                std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.map_or(Duration::MAX, |d| {
+                        d.saturating_duration_since(std::time::Instant::now())
+                    });
+                    if left.is_zero() {
+                        return Err(format!(
+                            "pin directory {pin_dir} is locked by another writer of the config \
+                             map (waited {} ms)",
+                            wait.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(pause.min(left));
+                    pause = (pause * 2).min(Duration::from_millis(10));
+                }
+                _ => return Err(format!("lock pin directory {pin_dir} failed: {err}")),
+            }
+        }
+    }
+
+    pub fn get_config_u32(pin_dir: &str, idx: u32) -> Result<u32, String> {
+        let fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            true,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        map_lookup::<u32, u32>(fd.0, &idx)?.ok_or_else(|| format!("config_map has no index {idx}"))
+    }
+
     pub fn set_config_u32(pin_dir: &str, idx: u32, val: u32) -> Result<(), String> {
         let fd = open_pinned_map_checked(
             &map_path(pin_dir, "config_map"),
@@ -1018,6 +1239,275 @@ mod imp {
         )?;
         let key = LpmV4Key::new(prefix, prefix_len)?;
         map_delete(fd.0, &key)
+    }
+
+    /// Makes `blocked_sid_prefixes` hold exactly `prefixes` and commits it with the ready bit of
+    /// `config_map[3]`. Without that bit the classifier drops the two default SID blocks only, so
+    /// this function never clears it: clearing it would give up every other block during a change.
+    ///
+    /// - The map already holds the set: nothing is rewritten; the ready bit is set if it is clear.
+    /// - Both sets fit the map together: missing prefixes are added, then stale ones are removed.
+    ///   The set the map was committed with stays in force until the additions are done.
+    /// - They do not fit together: the additions fill the free entries, then each further one takes
+    ///   the place of a stale prefix. Prefixes in both sets stay in force throughout.
+    ///
+    /// The ready bit of a map that had none is set after the last change. An error (or a killed
+    /// process) in between leaves a committed map committed with part of the change done, and an
+    /// uncommitted one uncommitted; the next sync completes it.
+    pub fn sync_sid_prefixes(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<usize, String> {
+        sync_sid_prefixes_within(pin_dir, prefixes, CONFIG_MAP_LOCK_WAIT)
+    }
+
+    /// Whether the filter is committed with exactly `prefixes`: the ready bit is set and the map
+    /// holds the set, no more and no less. Reads only, takes no lock and needs no write access,
+    /// so `veerd` can ask on every eBPF tick in any mode. A sync that is running meanwhile can
+    /// make this report `false` for a moment; the caller asks again on its next tick.
+    pub fn sid_filter_in_sync(pin_dir: &str, prefixes: &[(Ipv6Addr, u8)]) -> Result<bool, String> {
+        let (fd, map_info) = open_pinned_map_info(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            true,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        if get_config_u32(pin_dir, 3)? & SID_PREFIXES_READY_BIT == 0 {
+            return Ok(false);
+        }
+        let mut new_set = BTreeSet::new();
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            new_set.insert(key);
+        }
+        let new_keys: Vec<_> = new_set.into_iter().collect();
+        let Some(old_keys) = lpm_keys::<LpmV6Key>(fd.0, map_info.max_entries)? else {
+            return Ok(false);
+        };
+        let (missing, stale) = lpm_delta(&old_keys, &new_keys);
+        Ok(!new_keys.is_empty() && missing.is_empty() && stale.is_empty())
+    }
+
+    /// Every key of an LPM map, or `None` if the walk cannot be trusted: without the lock a key can
+    /// be deleted under it, and it then starts over (a key seen twice, or more keys than fit).
+    fn lpm_keys<K: LpmKey + Default>(
+        fd: RawFd,
+        max_entries: u32,
+    ) -> Result<Option<Vec<K>>, String> {
+        let mut last = None;
+        let mut keys: Vec<K> = Vec::new();
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map_get_next_key::<K>(fd, last.as_ref())? {
+            if !seen.insert(key) || keys.len() == max_entries as usize {
+                return Ok(None);
+            }
+            keys.push(key);
+            last = Some(key);
+        }
+        Ok(Some(keys))
+    }
+
+    /// Makes an LPM map hold exactly `new` (masked, unique, no more than fit). Additions first; where
+    /// the map has no room for one, a single stale prefix makes way for it, so at most one entry is
+    /// absent at any time and the map is never emptied. Call with the config map lock held.
+    fn lpm_replace<K: LpmKey + Default>(
+        fd: RawFd,
+        max_entries: u32,
+        new: &[K],
+    ) -> Result<(), String> {
+        let old = lpm_keys::<K>(fd, max_entries)?
+            .ok_or("the map changed while it was read, by a writer without the lock")?;
+        let (missing, stale) = lpm_delta(&old, new);
+        let mut free = (max_entries as usize).saturating_sub(old.len());
+        let mut stale = stale.iter();
+        for key in &missing {
+            if free > 0 {
+                free -= 1;
+            } else if let Some(old) = stale.next() {
+                map_delete(fd, old)?;
+            }
+            map_update(fd, key, &1u32)?;
+        }
+        for old in stale {
+            map_delete(fd, old)?;
+        }
+        Ok(())
+    }
+
+    fn open_tunnel_maps(pin_dir: &str, rdonly: bool) -> Result<[(BpfFd, BpfMapInfo); 2], String> {
+        let open = |name: &str, key_size| {
+            open_pinned_map_info(
+                &map_path(pin_dir, name),
+                rdonly,
+                BPF_MAP_TYPE_LPM_TRIE,
+                key_size,
+                std::mem::size_of::<u32>(),
+            )
+        };
+        Ok([
+            open("tunnel_ends_v4", std::mem::size_of::<LpmV4Key>())?,
+            open("tunnel_ends_v6", std::mem::size_of::<LpmV6Key>())?,
+        ])
+    }
+
+    /// Whether the classifier applies this tunnel policy: `None` drops every tenant tunnel packet,
+    /// `Some` those addressed to `ends`. Fails on a classifier without the check. Reads only, like
+    /// [`sid_filter_in_sync`].
+    pub fn tunnel_policy_in_sync(pin_dir: &str, ends: Option<&TunnelEnds>) -> Result<bool, String> {
+        let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, true)?;
+        let by_end = get_config_u32(pin_dir, 3)? & TUNNELS_BY_END_BIT != 0;
+        let Some(ends) = ends else {
+            return Ok(!by_end);
+        };
+        if !by_end {
+            return Ok(false);
+        }
+        let (v4, v6) = ends.keys()?;
+        if v4.is_empty() && v6.is_empty() {
+            return Ok(false);
+        }
+        let (Some(old4), Some(old6)) = (
+            lpm_keys::<LpmV4Key>(fd4.0, info4.max_entries)?,
+            lpm_keys::<LpmV6Key>(fd6.0, info6.max_entries)?,
+        ) else {
+            return Ok(false);
+        };
+        let same4 = lpm_delta(&old4, &v4);
+        let same6 = lpm_delta(&old6, &v6);
+        Ok(same4.0.is_empty() && same4.1.is_empty() && same6.0.is_empty() && same6.1.is_empty())
+    }
+
+    /// Applies a tunnel policy (see [`tunnel_policy_in_sync`]). The entries are complete before the
+    /// bit that relies on them is set, and any failure clears it: every tenant tunnel packet is
+    /// dropped then, never let through by an incomplete list.
+    pub fn sync_tunnel_policy_within(
+        pin_dir: &str,
+        ends: Option<&TunnelEnds>,
+        lock_wait: Duration,
+    ) -> Result<(), String> {
+        let keys = ends.map(TunnelEnds::keys).transpose();
+        let config_lock = lock_config_map(pin_dir, lock_wait)?;
+        // Dropping all needs the state word only, so that it works when the lists cannot be opened.
+        let names: &[&str] = if ends.is_some() {
+            &["tunnel_ends_v4", "tunnel_ends_v6", "config_map"]
+        } else {
+            &["config_map"]
+        };
+        let pins = config_lock.identity(pin_dir, names)?;
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        config_lock.unchanged(&pins)?;
+        let set_bit = |on: bool| -> Result<(), String> {
+            let idx = 3u32;
+            let state = map_lookup::<u32, u32>(config_fd.0, &idx)?
+                .ok_or_else(|| format!("config_map has no index {idx}"))?;
+            let want = if on {
+                state | TUNNELS_BY_END_BIT
+            } else {
+                state & !TUNNELS_BY_END_BIT
+            };
+            if want != state {
+                map_update(config_fd.0, &idx, &want)?;
+            }
+            Ok(())
+        };
+        let filled = keys.and_then(|keys| {
+            let Some((v4, v6)) = keys else {
+                return Ok(false);
+            };
+            let [(fd4, info4), (fd6, info6)] = open_tunnel_maps(pin_dir, false)?;
+            config_lock.unchanged(&pins)?;
+            // A namespace always has a local address: an empty list is a failed read of it.
+            if v4.is_empty() && v6.is_empty() {
+                return Err("refusing an empty list of tunnel ends".to_string());
+            }
+            for (family, have, room) in [
+                ("IPv4", v4.len(), info4.max_entries),
+                ("IPv6", v6.len(), info6.max_entries),
+            ] {
+                if have > room as usize {
+                    return Err(format!("{have} {family} tunnel ends, the map holds {room}"));
+                }
+            }
+            lpm_replace(fd4.0, info4.max_entries, &v4)?;
+            lpm_replace(fd6.0, info6.max_entries, &v6)?;
+            Ok(true)
+        });
+        match filled {
+            Ok(on) => set_bit(on),
+            Err(e) => match set_bit(false) {
+                Ok(()) => Err(format!("{e}; every tenant tunnel packet is dropped")),
+                Err(clear) => Err(format!(
+                    "{e}; going back to dropping all failed too: {clear}"
+                )),
+            },
+        }
+    }
+
+    /// [`sync_sid_prefixes`] with the caller's bound on the wait for the lock. The wait sleeps on
+    /// the calling thread: `veerd`, which syncs on its only runtime thread, passes a bound far
+    /// below its probe interval and retries on a later tick.
+    pub fn sync_sid_prefixes_within(
+        pin_dir: &str,
+        prefixes: &[(Ipv6Addr, u8)],
+        lock_wait: Duration,
+    ) -> Result<usize, String> {
+        if prefixes.is_empty() {
+            return Err("refusing an empty SRv6 tenant prefix set".to_string());
+        }
+        // Built before the lock is taken: other writers do not wait for it. The cap keeps a huge
+        // input from being collected only to be refused by the map's capacity below.
+        const MAX_UNIQUE_PREFIXES: usize = 4096;
+        let mut new_set = BTreeSet::new();
+        for &(prefix, prefix_len) in prefixes {
+            let key = LpmV6Key::new(prefix, prefix_len)?;
+            if new_set.insert(key) && new_set.len() > MAX_UNIQUE_PREFIXES {
+                return Err(format!(
+                    "SRv6 tenant prefix set has more than {MAX_UNIQUE_PREFIXES} unique entries"
+                ));
+            }
+        }
+        let new_keys: Vec<_> = new_set.into_iter().collect();
+        let config_lock = lock_config_map(pin_dir, lock_wait)?;
+        let pins = config_lock.identity(pin_dir, &["blocked_sid_prefixes", "config_map"])?;
+        let (fd, map_info) = open_pinned_map_info(
+            &map_path(pin_dir, "blocked_sid_prefixes"),
+            false,
+            BPF_MAP_TYPE_LPM_TRIE,
+            std::mem::size_of::<LpmV6Key>(),
+            std::mem::size_of::<u32>(),
+        )?;
+        let capacity = map_info.max_entries as usize;
+        if new_keys.len() > capacity {
+            return Err(format!(
+                "SRv6 tenant prefix set has {} unique entries, map capacity is {}",
+                new_keys.len(),
+                map_info.max_entries
+            ));
+        }
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        config_lock.unchanged(&pins)?;
+        let config_idx = 3u32;
+        let old_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
+            .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
+
+        lpm_replace(fd.0, map_info.max_entries, &new_keys)?;
+        // Read again right before the write: a `v0.8.1` `veerctl` writes the rule bits of this
+        // word without the lock.
+        let state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?.unwrap_or(old_state);
+        if state & SID_PREFIXES_READY_BIT == 0 {
+            map_update(config_fd.0, &config_idx, &(state | SID_PREFIXES_READY_BIT))?;
+        }
+        Ok(new_keys.len())
     }
 
     pub fn set_flow_rule(
@@ -1087,9 +1577,12 @@ mod imp {
     }
 
     /// P1-1: Computes inverted `known_empty_mask` (0 = all enabled, bit0=flow_exact_empty,
-    /// bit1=flow_wild_empty, bit2=lpm_empty) and writes `config_map[3]`. Fails loudly if maps
-    /// cannot be opened or updated so rules are never silently bypassed.
+    /// bit1=flow_wild_empty, bit2=lpm_empty) and preserves bit3, which commits the configured
+    /// SRv6 tenant prefix map. Fails loudly if maps cannot be opened or updated so rules are never
+    /// silently bypassed.
     pub fn sync_feature_flags(pin_dir: &str) -> Result<u32, String> {
+        let config_lock = lock_config_map(pin_dir, CONFIG_MAP_LOCK_WAIT)?;
+        let pins = config_lock.identity(pin_dir, &["flow_rules", "lpm_rules_v4", "config_map"])?;
         let mut has_exact = false;
         let mut has_wild = false;
         let mut has_lpm = false;
@@ -1135,6 +1628,16 @@ mod imp {
         if map_get_next_key::<LpmV4Key>(lpm_fd.0, None)?.is_some() {
             has_lpm = true;
         }
+        let config_fd = open_pinned_map_checked(
+            &map_path(pin_dir, "config_map"),
+            false,
+            BPF_MAP_TYPE_ARRAY,
+            4,
+            4,
+        )?;
+        let config_idx = 3u32;
+        let existing_state = map_lookup::<u32, u32>(config_fd.0, &config_idx)?
+            .ok_or_else(|| format!("config_map has no index {config_idx}"))?;
 
         let mut known_empty_mask = 0u32;
         if !has_exact {
@@ -1146,8 +1649,13 @@ mod imp {
         if !has_lpm {
             known_empty_mask |= 0x4;
         }
-        set_config_u32(pin_dir, 3, known_empty_mask)?;
-        Ok(known_empty_mask)
+        // Only sync_sid_prefixes may set the ready bit, and only sync_tunnel_policy the tunnel bit. A rule-only update must not
+        // convert a partially populated SID map into a ready filter.
+        let committed_state =
+            known_empty_mask | (existing_state & (SID_PREFIXES_READY_BIT | TUNNELS_BY_END_BIT));
+        config_lock.unchanged(&pins)?;
+        map_update(config_fd.0, &config_idx, &committed_state)?;
+        Ok(committed_state)
     }
 
     fn open_oif_stats_any(pin_dir: &str) -> Result<(BpfFd, OifLayout), String> {
@@ -2147,9 +2655,27 @@ mod imp {
     ) -> Vec<(String, Result<String, String>)> {
         let mut out = Vec::new();
         if let Some(dir) = pin_dir {
-            let checks: [(&str, u32, usize, usize); 5] = [
+            let checks: [(&str, u32, usize, usize); 8] = [
                 ("config_map", BPF_MAP_TYPE_ARRAY, 4, 4),
                 ("dscp_map", BPF_MAP_TYPE_ARRAY, 4, 4),
+                (
+                    "blocked_sid_prefixes",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV6Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
+                (
+                    "tunnel_ends_v4",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV4Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
+                (
+                    "tunnel_ends_v6",
+                    BPF_MAP_TYPE_LPM_TRIE,
+                    std::mem::size_of::<LpmV6Key>(),
+                    std::mem::size_of::<u32>(),
+                ),
                 (
                     "lpm_rules_v4",
                     BPF_MAP_TYPE_LPM_TRIE,
@@ -2217,6 +2743,81 @@ mod imp {
         }
         out
     }
+
+    #[cfg(test)]
+    mod pin_identity_tests {
+        use super::*;
+
+        /// A parent directory that this test alone creates, holding a pin directory `pins` with
+        /// ordinary files in it: the check only compares device and inode.
+        fn parent_with(names: &[&str]) -> std::path::PathBuf {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let parent = std::env::temp_dir().join(format!(
+                "veer-pin-identity-{}-{nanos}-{}",
+                std::process::id(),
+                names.join("-")
+            ));
+            // Fails if the path exists: nothing that is not this test's is ever removed.
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::create_dir(parent.join("pins")).unwrap();
+            for name in names {
+                std::fs::write(parent.join("pins").join(name), b"").unwrap();
+            }
+            parent
+        }
+
+        #[test]
+        fn a_pin_or_directory_replaced_after_the_first_look_is_refused() {
+            let parent = parent_with(&["a", "b"]);
+            let dir = parent.join("pins");
+            let path = dir.to_str().unwrap();
+            let lock = lock_config_map(path, Duration::ZERO).unwrap();
+            let seen = lock.identity(path, &["a", "b"]).unwrap();
+            assert!(lock.unchanged(&seen).is_ok());
+
+            // One pin replaced by a new file of the same name. The old one is kept under another
+            // name so that its inode number cannot be handed to the new file.
+            std::fs::rename(dir.join("b"), dir.join("b-old")).unwrap();
+            std::fs::write(dir.join("b"), b"").unwrap();
+            let err = lock.unchanged(&seen).unwrap_err();
+            assert!(err.contains("was replaced"), "{err}");
+            std::fs::remove_file(dir.join("b")).unwrap();
+            std::fs::rename(dir.join("b-old"), dir.join("b")).unwrap();
+            assert!(lock.unchanged(&seen).is_ok());
+
+            // A pin that was missing at the first look is refused even if nothing changes.
+            let partial = lock.identity(path, &["a", "missing"]).unwrap();
+            assert!(lock.unchanged(&partial).is_err());
+
+            // The directory replaced: the lock is on the old one.
+            let moved = parent.join("pins-old");
+            std::fs::rename(&dir, &moved).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("a"), b"").unwrap();
+            std::fs::write(dir.join("b"), b"").unwrap();
+            assert!(lock.unchanged(&seen).is_err());
+            assert!(lock.identity(path, &["a", "b"]).is_err());
+            drop(lock);
+            std::fs::remove_dir_all(&parent).unwrap();
+        }
+
+        #[test]
+        fn a_second_holder_of_the_directory_lock_is_refused_within_the_wait() {
+            let parent = parent_with(&["lock"]);
+            let dir = parent.join("pins");
+            let path = dir.to_str().unwrap();
+            let held = lock_config_map(path, Duration::ZERO).unwrap();
+            let err = lock_config_map(path, Duration::from_millis(5))
+                .err()
+                .unwrap();
+            assert!(err.contains("locked by another writer"), "{err}");
+            drop(held);
+            assert!(lock_config_map(path, Duration::ZERO).is_ok());
+            std::fs::remove_dir_all(&parent).unwrap();
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2227,6 +2828,9 @@ mod imp {
         Ok(1)
     }
     pub fn set_config_u32(_pin_dir: &str, _idx: u32, _val: u32) -> Result<(), String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn get_config_u32(_pin_dir: &str, _idx: u32) -> Result<u32, String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn set_dscp_color(_pin_dir: &str, _dscp: u8, _color: u32) -> Result<(), String> {
@@ -2246,6 +2850,38 @@ mod imp {
         _prefix: Ipv4Addr,
         _prefix_len: u8,
     ) -> Result<(), String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_sid_prefixes(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<usize, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_sid_prefixes_within(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+        _lock_wait: std::time::Duration,
+    ) -> Result<usize, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn tunnel_policy_in_sync(
+        _pin_dir: &str,
+        _ends: Option<&TunnelEnds>,
+    ) -> Result<bool, String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sync_tunnel_policy_within(
+        _pin_dir: &str,
+        _ends: Option<&TunnelEnds>,
+        _lock_wait: std::time::Duration,
+    ) -> Result<(), String> {
+        Err("BPF syscall requires Linux".to_string())
+    }
+    pub fn sid_filter_in_sync(
+        _pin_dir: &str,
+        _prefixes: &[(Ipv6Addr, u8)],
+    ) -> Result<bool, String> {
         Err("BPF syscall requires Linux".to_string())
     }
     pub fn set_flow_rule(
@@ -2398,6 +3034,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lpm_delta_names_what_to_add_and_what_to_remove() {
+        let key = |hextet: u16| {
+            LpmV6Key::new(Ipv6Addr::new(0xfd00, hextet, 0, 0, 0, 0, 0, 0), 32).unwrap()
+        };
+        let (a, b, c) = (key(1), key(2), key(3));
+        assert_eq!(lpm_delta(&[a, b], &[b, a]), (vec![], vec![]));
+        assert_eq!(lpm_delta(&[a, b], &[b, c]), (vec![c], vec![a]));
+        assert_eq!(lpm_delta(&[], &[a]), (vec![a], vec![]));
+        assert_eq!(lpm_delta(&[a], &[]), (vec![], vec![a]));
+        // Host bits are cleared by the key, so two spellings of one prefix are one entry.
+        let spelled = LpmV6Key::new("fd00:1:ffff::1".parse().unwrap(), 32).unwrap();
+        assert_eq!(lpm_delta(&[a], &[spelled]), (vec![], vec![]));
+        // A key written by hand keeps its host bits in the map. It is the wanted entry, not a
+        // stale one beside a missing one: deleting it would delete the entry just added.
+        let by_hand = LpmV6Key {
+            prefixlen: 32,
+            addr: "fd00:1:ffff::1".parse::<Ipv6Addr>().unwrap().octets(),
+        };
+        assert_eq!(lpm_delta(&[by_hand], &[a]), (vec![], vec![]));
+        assert_eq!(lpm_delta(&[by_hand], &[b]), (vec![b], vec![by_hand]));
+    }
+
+    #[test]
     fn cpu_possible_parser_handles_ranges_and_lists() {
         assert_eq!(parse_cpu_possible_count("0\n").unwrap(), 1);
         assert_eq!(parse_cpu_possible_count("0-1\n").unwrap(), 2);
@@ -2443,6 +3102,25 @@ mod tests {
         assert_eq!(fk.dst_ip_be.to_ne_bytes(), [10, 97, 4, 2]);
         assert_eq!(fk.dst_port_be.to_ne_bytes(), 5211u16.to_be_bytes());
         assert_eq!(fk.proto, 6);
+    }
+
+    #[test]
+    fn lpm_v6_sid_keys_mask_to_the_configured_locator_block() {
+        let k = LpmV6Key::new("fd7e:7e80:1234:5678::1".parse().unwrap(), 32).unwrap();
+        assert_eq!(k.prefixlen, 32);
+        assert_eq!(
+            k.addr,
+            "fd7e:7e80::"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets()
+        );
+
+        let k = LpmV6Key::new("fd7e:7e80:1234:5678::1".parse().unwrap(), 37).unwrap();
+        assert_eq!(k.prefixlen, 37);
+        assert_eq!(k.addr[4] & 0x07, 0);
+        assert!(k.addr[5..].iter().all(|b| *b == 0));
+        assert_eq!(std::mem::size_of::<LpmV6Key>(), 20);
     }
 
     #[test]

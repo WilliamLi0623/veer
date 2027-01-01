@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "cfg.a.echo": "Color 30 の証拠に Stage 1 フォワードパス・エコーを任意で使用します。Stage 0 のカーネル、MTU、AllowedIPs、<code>rp_filter</code> 検査後にのみ有効化してください。",
   "cfg.a.promlocal": "大規模トポロジ向けに <code>/metrics</code> へ自ノード接続辺のみ出力します。",
   "cfg.a.ebpf": "固定済み TCX マップディレクトリ（<code>/sys/fs/bpf/te_stage3/maps</code>）と任意の <code>End.BPF</code> 統計パス。",
+  "cfg.a.tenant": "テナントトンネルポリシー。<code>drop-all</code> は IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP をすべて破棄します。<code>drop-local</code> は Apply モードの <code>ebpf_pin_dir</code> が必要で、ローカルまたは設定済み隣接エンドポイント、マルチキャスト、ブロードキャスト、<code>0.0.0.0</code> 宛てだけを破棄します。",
   "cfg.a.log": "任意の HTTP JSONL 送信先とローカルローテートログ（<code>1 MiB</code> でローテート）。",
   "cfg.a.write": "制限付き書き込み API を有効化（ループバック <code>metrics_bind</code> と <code>api_write_token &ge; 32 B</code> が必須）。",
   "cfg.a.wint": "制限付き書き込みコミット間の最小単調間隔（秒）。",
@@ -165,7 +166,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "ebpf.title": "eBPF 分類器とホットルール（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX イングレス分類器は <code>srv6-lab</code> 内の <code>veth-te</code> 上で動作し、<code>veerd</code> を再起動せずにルールを更新できます。照合順は厳密に固定です：",
   "ebpf.flow.aria": "TCX 分類器の照合順序",
-  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。ルール更新時は空マップ短絡フラグも自動同期されます。",
+  "ebpf.safety": "IPv4 フラグメントは安全に <code>flow_rules</code> をスキップし、SRv6 SRH・SID ブロック・プローブポート（<code>52010</code> / <code>52030</code>）宛てのテナントパケットは <code>TC_ACT_SHOT</code> で破棄します。<code>v0.8.1</code> より後のバージョンでは、すべてのフラグメントが引き続き <code>flow_rules</code> をスキップしますが、プローブポートまたは S-BFD ポート宛ての UDP 先頭フラグメントは破棄されます。MPLS フレーム、カーネルが 1 つ外した後もフレーム内に VLAN タグが残るフレーム（多重タグ）と、IPv4 または IPv6 ヘッダーに足りない長さのフレーム、UDP ヘッダーが揃っていない IPv4 UDP パケット（非フラグメントまたは先頭フラグメント）も破棄されます。別のパケットを運ぶテナントパケット（IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP）も破棄します。既定ではすべて、<code>tenant_tunnels = \"drop-local\"</code> ではこのノード、隣接ノードの設定済みトランスポートアドレスまたは MPLS ゲートウェイアドレス、マルチキャスト、ブロードキャスト、<code>0.0.0.0</code> 宛てのものだけです。ルール更新時は空マップ短絡フラグも自動同期されます。<code>v0.8.1</code> より後のバージョンでは、破棄する SID プレフィックスは設定から取得します。map がコミットされるまでは、<code>v0.8.1</code> と同じく 2 つの既定ブロック <code>fd7e:7e00::/32</code> と <code>fd7e:7e0f::/32</code> 宛てを破棄します。",
   "ebpf.cmd.label": "よく使うホットルール・確認コマンド",
 
   "api.title": "HTTP API・指標・読み取り専用 RCA",
@@ -186,7 +187,7 @@ window.VEER_DOCS_LOCALES.ja = {
   "api.rca.body": "<code>veerctl</code>（互換シンボリックリンク <code>te-rca</code>）は書き込み権限ゼロの根本原因分析、18 項目事前診断（<code>veerctl doctor</code>、<code>L16</code>・<code>fq flow_limit</code>・<code>sid_partition</code>・Route B <code>l2_mtu</code>・<code>wg_pq_psk</code>・Route C <code>l2_services</code> を含む）、初期設定生成（<code>veerctl init</code>）、事前帯域・配額・系列見積もり（<code>veerctl estimate</code>、<code>--wire-epoch v2|v3</code>・<code>--adaptive-quiet-frac</code> 対応）、<code>veer/v3</code> フリート管理（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 確認（<code>veerctl plan</code>、<code>/v1/l2</code>）、護欄検証ツールを提供します。<code>veerctl estimate</code> は S-BFD トラフィックを発信ノード単位で計算します。<code>--sbfd-policies</code> はこのノードが発信するセッション数で、メッシュ規模で割りません。",
 
   "ops.title": "運用・ローリングアップグレード・アラート対応",
-  "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。",
+  "ops.upgrade.intro": "アップグレードは必ず<b>出口 / 中継 &rarr; ヘッドエンド</b>の順で行い、即時切り戻しのため <code>veerd.prev</code> を残してください。<code>attach-ebpf.sh</code> が分類器を切り替えると、新しい map と既定ルールで動作します。その後の任意の <code>End.BPF</code> ステップが失敗した場合も同じです。<code>flow-set</code>、<code>lpm-set</code>、<code>dscp-set</code>、<code>sid-sync</code>、<code>init-defaults</code> で設定した内容は失われるため、設定し直してください（<code>EXTRA_FLOW_RULE=\"&lt;dst&gt; &lt;proto&gt; &lt;dport&gt; &lt;color&gt;\"</code> でフロールールを 1 件だけ引き継げます。<code>ebpf_pin_dir</code> を設定した Apply モードでは、SID プレフィックスは <code>veerd</code> が自動で設定します）。プローブと S-BFD のポートが <code>52010</code> と <code>52030</code> でない場合は、実行のたびに <code>PROBE_PORT</code> と <code>SBFD_PORT</code> を渡してください。分類器が保護するのは渡されたポートだけです。ingress で切り替えるのは <code>veth-te</code> のみです。別のデバイスに自分でアタッチした分類器は古いプログラムと古い map のままなので、そのデバイスで <code>${PIN_ROOT}/progs/te_tc_classify_eth</code> に置き換えてください（<code>PIN_ROOT</code> の既定値は <code>/sys/fs/bpf/te_stage3</code>）。<code>bpftool</code> は <code>nsenter --net=/run/netns/&lt;ns&gt;</code> 経由で実行します。この作業は、<code>bpftool net show</code> でそのフックのプログラムが古い分類器だけであることを確認できた場合に限ってください。分類器はチェーンを終端し、<code>bpftool net detach</code> は最後のプログラムを外すためです。<code>bpftool</code> が <code>prepend</code> に対応していれば、それで新しいプログラムをアタッチしてから古いものを外します。対応していなければ先に外すことになり、その間のパケットは分類もフィルターもされません。",
   "ops.upgrade.label": "バイナリのアトミック置換とヘルスチェック",
   "ops.alerts.title": "アラート対応（<code>deploy/observability/te-alerts.yml</code>）",
   "ops.col.alert": "アラート",
@@ -197,10 +198,10 @@ window.VEER_DOCS_LOCALES.ja = {
   "ops.alert.rss": "<code>te_event_ship_drops_total</code>・ポリシー数・cgroup の <code>memory.peak</code> / <code>oom_kill</code>・<code>bpftool map show</code> を確認。<code>veerd</code> を再起動しても <code>proto 199</code> 経路は保持されます。<code>te_sbfd_primary_failed == 1</code> の場合は、再起動の前に下記の S-BFD の既知の問題を確認してください。",
 
   "rb.title": "アトミックロールバックと障害対応",
-  "rb.lede": "ロールバックは <code>proto 199</code> 経路・ルール・ラボ用 eBPF フックのみを削除し、ホスト経路・既存名前空間・Tailscale には一切触れません。経路・L2 map・WireGuard エンドポイントのいずれかの処理が失敗すると、<code>--rollback</code> は非ゼロで終了します。",
+  "rb.lede": "以下のロールバック手順は、ホスト経路・既存名前空間・Tailscale には触れません。経路・L2 map・トンネルポリシー・WireGuard エンドポイントのいずれかの処理が失敗すると、<code>--rollback</code> は非ゼロで終了します。<code>--rollback</code> は、設定済みのプロトコル番号（<code>route_proto</code> と、各 <code>[[flex_algos]]</code> エントリの <code>route_proto</code>）のいずれかを持つ経路・ルール・nexthop を削除します。独自のスクリプトが追加したものも対象です。<code>veerd</code> が再び Apply モードで動作すると、自身が管理する項目を戻します（<code>usid_prefix</code> と <code>full_prefix</code> の <code>blackhole</code> 保護経路、<code>/32</code>、metric 4096 を含む）。それ以外は戻しません。さらに Apply モードでは、これらの番号を持つ管理外の経路・ルール・nexthop を削除することがあります。ローカルの <code>End</code> や <code>End.DT46</code> SID 経路など独自の項目には、これらのどれとも異なるプロトコル番号を使ってください。",
   "rb.faq.title": "よくあるトラブル",
   "rb.faq.1": "<b>設定変更後に S-BFD <code>primary_up = 0</code>：</b><code>fast_probe_src</code> と対向の <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）が <code>vrf-c10</code> 内にあり、復路ルールが <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code> に一致しているか確認。",
-  "rb.faq.2": "<b>BPF ABI 不一致や <code>te_ebpf_read_errors_total</code> 増加：</b>固定済み <code>.bpf.o</code> とユーザー空間バイナリの不整合です。一致するオブジェクトで <code>attach-ebpf.sh</code> を再実行。",
+  "rb.faq.2": "<b>BPF ABI 不一致や <code>te_ebpf_read_errors_total</code> 増加：</b>固定済み <code>.bpf.o</code> とユーザー空間バイナリの不整合です。一致するオブジェクトで <code>attach-ebpf.sh</code> を再実行。<code>v0.8.1</code> より後のバージョンでは、<code>te_ebpf_sid_filter_degraded</code> は SID フィルターが設定済みプレフィックスを保持していない間、または <code>tenant_tunnels</code> が適用されていない間 1 になります（<code>ebpf_pin_dir</code> を設定したノードのみ。全モードで 5 秒ごとに確認。Observe と Simulate は修復しません）。",
   "rb.faq.3": "<b>クライアント名前空間で <code>DF=1</code> TCP が停滞：</b>デフォルト経路の MTU を内側 SRv6-uSID over WireGuard の MTU（<code>1380</code>）に制限。",
   "rb.faq.4": "<b>制限付き書き込み有効時に起動拒否：</b><code>agent_write_enabled = true</code> ではループバック <code>metrics_bind</code> と 32 バイト以上の <code>api_write_token</code> が必須。",
   "rb.faq.5": "<b><code>oif_stats</code> オーバーフローや旧ラベル揺れ：</b><code>v0.7.0</code> では旧 <code>ifindex mod 32</code> を <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）のユーザ空間安定 255 スロット＋オーバーフロー 255（<code>iface=\"other\"</code>）へ刷新しました。先に <code>veerd</code> を更新してから <code>te_tc_classifier.bpf.o</code> を再読込してください。",

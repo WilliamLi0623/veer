@@ -69,7 +69,9 @@ Alert definitions live in [`deploy/observability/te-alerts.yml`](../../../deploy
 
 ## 5. Atomic rollback
 
-Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map or WireGuard endpoint step fails.
+Rollback leaves host routing, existing host routing namespaces, and Tailscale untouched. `--rollback` exits non-zero if the route, L2 map, tunnel policy or WireGuard endpoint step fails.
+
+`--rollback` removes the routes, rules and nexthops that carry one of the configured protocol numbers (`route_proto`, and that of each `[[flex_algos]]` entry), also those a script of yours installed. Once `veerd` runs again in Apply mode it puts back its own, including the `blackhole` guard routes for `usid_prefix` and `full_prefix` (`/32`, metric 4096). It does not put back others, and in Apply mode it can also delete routes, rules and nexthops with these numbers that it does not manage. Give your own, such as local `End` or `End.DT46` SID routes, a protocol number that none of these use.
 
 ```bash
 # 1) Stop agent
@@ -113,10 +115,13 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
+Once `attach-ebpf.sh` has switched the classifier, it runs with new maps and the default rules, also if the optional `End.BPF` step fails afterwards. What was set with `flow-set`, `lpm-set`, `dscp-set`, `sid-sync` or `init-defaults` is gone: set it again (`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"` carries one flow rule over; in Apply mode with `ebpf_pin_dir`, `veerd` fills in the SID prefixes itself). If your probe and S-BFD ports are not `52010` and `52030`, pass `PROBE_PORT` and `SBFD_PORT` on every run: the classifier protects only the ports it was given. On ingress the script switches `veth-te` only. A classifier you attached to another device yourself keeps the old program and its old maps: replace it there with `${PIN_ROOT}/progs/te_tc_classify_eth` (`PIN_ROOT` is `/sys/fs/bpf/te_stage3` by default), running `bpftool` through `nsenter --net=/run/netns/<ns>`. Do this only if `bpftool net show` lists the old classifier as the only program on that hook: the classifier ends the chain, and `bpftool net detach` removes the last program. If your `bpftool` has `prepend`, attach the new program with it before you detach the old one; otherwise detach first, and packets pass unclassified and unfiltered in between.
+
 ## 8. Common failure modes
 
 - **S-BFD `primary_up=0` after config change:** Confirm both `fast_probe_src` (TX overlay IP) and `fast_probe_reflector_ip` (peer's `fast_probe_dst`) are set inside `vrf-c10`, and that return policy rules match `from <reflector_ip> to <src_ip>`.
-- **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`.
+- **A tenant's own GRE, IPIP or similar tunnel stops** (in versions after `v0.8.1`): tenant tunnel packets are dropped by default. Set `tenant_tunnels = "drop-local"` (needs `ebpf_pin_dir`, Apply mode) and restart `veerd` to drop only those addressed to this node, a neighbor's configured transport or MPLS gateway address, multicast, broadcast, or `0.0.0.0`.
+- **BPF ABI mismatch in `veerctl ebpf` or `te_ebpf_read_errors_total`:** The `.bpf.o` object and userspace binary drifted. Re-run `attach-ebpf.sh` with the matching `.bpf.o`. In versions after `v0.8.1`, `te_ebpf_sid_filter_degraded` is 1 while the SID filter does not hold the configured prefixes or `tenant_tunnels` is not in force (only on a node with `ebpf_pin_dir` set; checked every 5 s in every mode; Observe and Simulate do not repair it).
 - **`DF=1` TCP stalls from client netns:** Confirm the client default route MTU is capped to the inner SRv6-uSID-over-WG MTU (`1380`).
 - **Bounded-write agent refuses startup:** When `agent_write_enabled = true`, verify `metrics_bind` is a loopback address and `api_write_token` is at least 32 bytes.
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`:** the route install or its read-back failed. `veerd` retries while the primary stays silent, backing off from twice the primary timeout up to `max(1 s, twice the primary timeout)`, and logs at most every 10 s per session while installs keep failing. Check the route table and the interface of the backup's first hop.

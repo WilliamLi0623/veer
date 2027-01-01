@@ -32,6 +32,15 @@ max_hold_s = 600
 # wg_psk_write_enabled = false        # veer-pqk/1 PSK writes (true needs wg_pq_psk_enabled = true)
 # wg_state_path = "/var/lib/veer/wg-state.json"
 
+# Optional TCX eBPF map integration. The attach script pins maps under this directory.
+# In versions after v0.8.1, Observe/Simulate never write the SID map. Preseed it with `veerctl ebpf sid-sync` when using
+# those modes. In versions after v0.8.1, Apply mode synchronizes it from usid_prefix, full_prefix, and flex_algos.
+# ebpf_pin_dir = "/sys/fs/bpf/te_stage3/maps"
+# Tenant packets that carry another packet (IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP), in versions after v0.8.1:
+# "drop-all" (default) drops every one; "drop-local" only those addressed to this node, a configured transport or
+# MPLS gateway address of a neighbor in this file, multicast, broadcast, or 0.0.0.0 (needs ebpf_pin_dir and Apply mode).
+# tenant_tunnels = "drop-all"
+
 # Optional HTTP parameter-tuning API write guard (does NOT disable kernel routing):
 # agent_write_enabled = false
 

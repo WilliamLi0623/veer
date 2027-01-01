@@ -69,7 +69,9 @@ sysctl net.netfilter.nf_hooks_lwtunnel
 
 ## 5. 원자적 롤백
 
-롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다. 경로, L2 map, WireGuard 엔드포인트 단계 중 하나라도 실패하면 `--rollback`은 0이 아닌 코드로 종료합니다.
+롤백은 호스트 라우팅, existing host routing namespaces, Tailscale에 영향을 주지 않습니다. 경로, L2 map, 터널 정책, WireGuard 엔드포인트 단계 중 하나라도 실패하면 `--rollback`은 0이 아닌 코드로 종료합니다.
+
+`--rollback`은 설정된 프로토콜 번호(`route_proto`와 각 `[[flex_algos]]` 항목의 `route_proto`) 중 하나가 붙은 경로, 규칙, nexthop을 삭제하며, 직접 만든 스크립트가 설치한 항목도 포함됩니다. `veerd`가 다시 Apply 모드로 실행되면 자신이 관리하는 항목을 다시 설치합니다(`usid_prefix`와 `full_prefix`의 `blackhole` 보호 경로, `/32`, metric 4096 포함). 그 밖의 항목은 다시 설치하지 않으며, Apply 모드에서는 이 번호가 붙었지만 관리하지 않는 경로, 규칙, nexthop을 삭제할 수도 있습니다. 로컬 `End`, `End.DT46` SID 경로 같은 자체 항목에는 이들과 겹치지 않는 프로토콜 번호를 사용하세요.
 
 ```bash
 # 1) 에이전트 중지
@@ -113,10 +115,13 @@ veerctl ebpf flow-set --dst 10.97.4.2 --proto tcp --dport 443 --color 10 --rule-
 veerctl ebpf stats --prom
 ```
 
+`attach-ebpf.sh`가 분류기를 전환하면 새 map과 기본 규칙으로 동작하며, 이후의 선택적 `End.BPF` 단계가 실패해도 마찬가지입니다. `flow-set`, `lpm-set`, `dscp-set`, `sid-sync`, `init-defaults`로 설정한 내용은 사라지므로 다시 설정하세요(`EXTRA_FLOW_RULE="<dst> <proto> <dport> <color>"`로 흐름 규칙 하나를 넘길 수 있으며, `ebpf_pin_dir`을 설정한 Apply 모드에서는 `veerd`가 SID 프리픽스를 직접 채웁니다). 프로브와 S-BFD 포트가 `52010`과 `52030`이 아니면 실행할 때마다 `PROBE_PORT`와 `SBFD_PORT`를 전달하세요. 분류기는 전달받은 포트만 보호합니다. ingress에서는 `veth-te`만 전환합니다. 다른 장치에 직접 연결한 분류기는 이전 프로그램과 이전 map을 그대로 사용하므로, 해당 장치에서 `${PIN_ROOT}/progs/te_tc_classify_eth`로 교체하세요(`PIN_ROOT` 기본값은 `/sys/fs/bpf/te_stage3`). `bpftool`은 `nsenter --net=/run/netns/<ns>`을 통해 실행합니다. 이 작업은 `bpftool net show`에서 이전 분류기가 해당 훅의 유일한 프로그램일 때만 하세요. 분류기는 체인을 끝내고, `bpftool net detach`는 마지막 프로그램을 제거하기 때문입니다. `bpftool`이 `prepend`를 지원하면 이를 사용해 새 프로그램을 먼저 연결한 뒤 이전 프로그램을 분리하세요. 지원하지 않으면 먼저 분리해야 하며, 그 사이의 패킷은 분류되지도 필터링되지도 않습니다.
+
 ## 8. 자주 발생하는 장애
 
 - **설정 변경 후 S-BFD `primary_up=0`**: `fast_probe_src`(송신 overlay IP)와 `fast_probe_reflector_ip`(피어의 `fast_probe_dst`)가 모두 `vrf-c10`에 설정되었는지, 역방향 정책 규칙이 `from <reflector_ip> to <src_ip>`와 일치하는지 확인하세요.
-- **`veerctl ebpf` 또는 `te_ebpf_read_errors_total`에서 BPF ABI 불일치**: `.bpf.o`와 유저스페이스 바이너리 버전이 어긋났습니다. 일치하는 `.bpf.o`로 `attach-ebpf.sh`를 다시 실행하세요.
+- **테넌트 자신의 GRE, IPIP 등의 터널이 통하지 않음**(`v0.8.1`보다 뒤의 버전): 테넌트 터널 패킷은 기본적으로 폐기됩니다. `tenant_tunnels = "drop-local"`(`ebpf_pin_dir`와 Apply 모드 필요)을 설정하고 `veerd`를 재시작하면 이 노드, 이웃의 구성된 트랜스포트 또는 MPLS 게이트웨이 주소, 멀티캐스트, 브로드캐스트, `0.0.0.0`으로 향하는 것만 폐기합니다.
+- **`veerctl ebpf` 또는 `te_ebpf_read_errors_total`에서 BPF ABI 불일치**: `.bpf.o`와 유저스페이스 바이너리 버전이 어긋났습니다. 일치하는 `.bpf.o`로 `attach-ebpf.sh`를 다시 실행하세요. `v0.8.1`보다 뒤의 버전에서는 `te_ebpf_sid_filter_degraded`는 SID 필터가 구성된 프리픽스를 갖고 있지 않거나 `tenant_tunnels`가 적용되지 않은 동안 1입니다(`ebpf_pin_dir`을 설정한 노드에만 해당, 모든 모드에서 5초마다 확인하며 Observe와 Simulate는 복구하지 않음).
 - **클라이언트 netns에서 `DF=1` TCP 멈춤**: 클라이언트 기본 라우트 MTU가 SRv6-uSID-over-WG 내부 MTU(`1380`)로 제한되어 있는지 확인하세요.
 - **제한적 쓰기 API 활성화 시 시작 거부**: `agent_write_enabled = true`일 때는 `metrics_bind`가 루프백 주소이고 `api_write_token` 길이가 최소 `32`바이트여야 합니다.
 - **`WARN S-BFD failover to node <id> failed to install: apply errors N, verify errors M; retrying`**: 라우트 설치 또는 재확인에 실패한 것입니다. 주 경로가 무응답인 동안 `veerd`는 주 타임아웃의 2배에서 `max(1 s, 주 타임아웃의 2배)`까지 백오프하며 재시도하고, 로그는 세션당 최대 10 s에 한 번 남깁니다. 라우트 테이블과 백업 경로 첫 홉의 인터페이스를 확인하세요.

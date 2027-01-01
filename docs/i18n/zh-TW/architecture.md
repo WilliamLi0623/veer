@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 資料面增強（`ebpf/`、`crates/veer-ebpf`）
 
-- **TCX 入向分類器（`te_tc_classifier.bpf.c`）**：透過 TCX 掛載於 `veth-te`，依固定優先順序比對：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。對 IPv4 分片略過 `flow_rules`，並對租戶送出的 SRv6 SRH、SID 段與探針連接埠（`52010`/`52030`）執行丟棄（`TC_ACT_SHOT`）。
+- **TCX 入向分類器（`te_tc_classifier.bpf.c`）**：透過 TCX 掛載於 `veth-te`，依固定優先順序比對：`flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color`。對 IPv4 分片略過 `flow_rules`，並對租戶送出的 SRv6 SRH、SID 段與探針連接埠（`52010`/`52030`）執行丟棄（`TC_ACT_SHOT`）。`v0.8.1` 之後的版本中，所有分片仍略過 `flow_rules`，但送往探針連接埠或 S-BFD 連接埠的 UDP 首個分片會被丟棄；核心摘除一層 VLAN 標籤後訊框內仍帶標籤（堆疊標籤）的訊框，長度不足以容納其 IPv4 或 IPv6 標頭的訊框，以及 UDP 標頭不完整的 IPv4 UDP 封包（未分段或首個分段），同樣丟棄。租戶送出的隧道封包（IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP）同樣丟棄：預設全部丟棄；設為 `tenant_tunnels = "drop-local"` 時只丟棄送往本節點、鄰居已設定的傳輸或 MPLS 閘道位址、群播、廣播或 `0.0.0.0`的。`v0.8.1` 之後的版本中，依 SID 段丟棄的目標由配置驅動的 IPv6 SID 前綴 LPM map 決定；map 提交前與 `v0.8.1` 相同，只攔截兩個預設段 `fd7e:7e00::/32` 與 `fd7e:7e0f::/32`。
 - **熱更新與 ABI 安全**：`veerctl ebpf` 直接以純 Rust 呼叫 `SYS_bpf`，存取前強制透過 `BPF_OBJ_GET_INFO_BY_FD` 校驗 map 的 `type`、`key_size` 與 `value_size`。熱更新耗時 `12.067 ms`、`0%` 遺失；BPF map 總 `bytes_memlock` 為 `71.6 KiB`（`2 vCPU`）／`233.3 KiB`（`40 vCPU`）。
 - **實驗性 `End.BPF`（`te_end_bpf.bpf.c`）**：基於 `SEG6_LOCAL_ACTION_END_T`（`table=254`），helper 成功後回傳 `BPF_REDIRECT`，不使用 `bpf_skb_pull_data`。
 - **Multi-VRF 與服務鏈**：支援 `vrf-c20`（`table 120`，功能號 `0xD020`）與 `vrf-sc`（`table 150`，`End.T 0xD050`）。

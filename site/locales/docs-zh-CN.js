@@ -110,6 +110,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "cfg.a.echo": "可选的 Stage 1 Color 30 数据面回环证据。仅在 Stage 0 内核、MTU、AllowedIPs 与 <code>rp_filter</code> 检查通过后启用。",
   "cfg.a.promlocal": "仅在 <code>/metrics</code> 导出本机关联边，用于控制大规模拓扑下的指标序列数。",
   "cfg.a.ebpf": "TCX BPF map 固定目录（<code>/sys/fs/bpf/te_stage3/maps</code>）与可选 <code>End.BPF</code> 统计路径。",
+  "cfg.a.tenant": "租户隧道策略。<code>drop-all</code> 丢弃所有 IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP 报文。<code>drop-local</code> 需要 Apply 模式和 <code>ebpf_pin_dir</code>，只丢弃发往本地或已配置邻居端点、组播、广播或 <code>0.0.0.0</code> 的隧道报文。",
   "cfg.a.log": "可选 HTTP JSONL 上报地址与本地滚动事件日志（<code>1 MiB</code> 轮转）。",
   "cfg.a.write": "启用有界写入 API；开启时强制要求回环 <code>metrics_bind</code> 及 <code>api_write_token &ge; 32 B</code>。",
   "cfg.a.wint": "两次有界写入参数提交之间的最小单调时间间隔（s）。",
@@ -165,7 +166,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "ebpf.title": "eBPF 分类器与热规则（<code>veerctl ebpf</code>）",
   "ebpf.lede": "TCX 入向分类器运行在 <code>srv6-lab</code> 内的 <code>veth-te</code> 上，无需重启 <code>veerd</code> 即可热更新策略。匹配优先级严格固定：",
   "ebpf.flow.aria": "TCX 分类器匹配顺序",
-  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。每次变更规则时，工具会自动同步分类器的空表短路标记。",
+  "ebpf.safety": "IPv4 分片会安全跳过 <code>flow_rules</code>；指向 SRv6 SRH、SID 网段或探测端口（<code>52010</code> / <code>52030</code>）的租户报文会被 <code>TC_ACT_SHOT</code> 丢弃。<code>v0.8.1</code> 之后的版本中，所有分片仍跳过 <code>flow_rules</code>，但发往探测端口或 S-BFD 端口的 UDP 首个分片会被丢弃；MPLS 帧，内核摘掉一层 VLAN 标签后帧内仍带标签（叠加标签）的帧，长度不足以容纳其 IPv4 或 IPv6 头的帧，以及 UDP 头不完整的 IPv4 UDP 报文（未分片或首个分片），同样丢弃。租户发出的隧道报文（IPIP、IPv6-in-IP、GRE、L2TP、MPLS-in-IP）同样丢弃：默认全部丢弃；设为 <code>tenant_tunnels = \"drop-local\"</code> 时只丢弃发往本节点、邻居已配置的传输地址或 MPLS 网关地址、组播、广播或 <code>0.0.0.0</code> 的。每次变更规则时，工具会自动同步分类器的空表短路标记。<code>v0.8.1</code> 之后的版本中，拦截的 SID 前缀来自配置；map 提交前与 <code>v0.8.1</code> 相同，只拦截两个默认段 <code>fd7e:7e00::/32</code> 与 <code>fd7e:7e0f::/32</code>。",
   "ebpf.cmd.label": "常用热规则与状态查询命令",
 
   "api.title": "HTTP API、指标与只读 RCA",
@@ -186,7 +187,7 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "api.rca.body": "<code>veerctl</code>（兼容软链 <code>te-rca</code>）集成零写权限根因分析、18 项预检诊断（<code>veerctl doctor</code>，含 <code>L16</code> 跳数直径、底层 <code>fq flow_limit</code> BDP 检查、<code>sid_partition</code>、Route B <code>l2_mtu</code>、<code>wg_pq_psk</code> 与 Route C <code>l2_services</code>）、安全配置生成（<code>veerctl init</code>）、部署前控制面带宽/配额/序列估算（<code>veerctl estimate</code>，含 <code>--wire-epoch v2|v3</code> 与 <code>--adaptive-quiet-frac</code>）、<code>veer/v3</code> 集群编排（<code>veerctl mesh keygen/validate/plan/render</code>）、<code>Simulate</code> 计划查看（<code>veerctl plan</code>、<code>/v1/l2</code>）以及有界写入护栏回环自测。<code>veerctl estimate</code> 按发起节点计算 S-BFD 流量：<code>--sbfd-policies</code> 是本节点发起的会话数，不再除以网格规模。",
 
   "ops.title": "运维、滚动升级与告警处置",
-  "ops.upgrade.intro": "滚动升级请严格遵循<b>出口 / 中继 &rarr; 头端</b>顺序，并保留 <code>veerd.prev</code> 以便随时快速回退。",
+  "ops.upgrade.intro": "滚动升级请严格遵循<b>出口 / 中继 &rarr; 头端</b>顺序，并保留 <code>veerd.prev</code> 以便随时快速回退。<code>attach-ebpf.sh</code> 切换分类器后，使用的是新的 map 和默认规则，即使随后的可选 <code>End.BPF</code> 步骤失败也是如此。用 <code>flow-set</code>、<code>lpm-set</code>、<code>dscp-set</code>、<code>sid-sync</code> 或 <code>init-defaults</code> 设置的内容会丢失，需要重新设置（<code>EXTRA_FLOW_RULE=\"&lt;dst&gt; &lt;proto&gt; &lt;dport&gt; &lt;color&gt;\"</code> 可带上一条流规则；在 Apply 模式下且设置了 <code>ebpf_pin_dir</code> 时，SID 前缀由 <code>veerd</code> 自动填入）。如果探测端口和 S-BFD 端口不是 <code>52010</code> 和 <code>52030</code>，每次运行都要传入 <code>PROBE_PORT</code> 和 <code>SBFD_PORT</code>：分类器只保护传给它的端口。入方向上，脚本只切换 <code>veth-te</code>。你自行挂到其他设备上的分类器仍是旧程序和旧 map：请在该设备上换成 <code>${PIN_ROOT}/progs/te_tc_classify_eth</code>（<code>PIN_ROOT</code> 默认为 <code>/sys/fs/bpf/te_stage3</code>），并通过 <code>nsenter --net=/run/netns/&lt;ns&gt;</code> 运行 <code>bpftool</code>。仅当 <code>bpftool net show</code> 显示旧分类器是该挂载点上唯一的程序时才这样做：分类器会终止程序链，而 <code>bpftool net detach</code> 移除的是最后一个程序。如果你的 <code>bpftool</code> 支持 <code>prepend</code>，先用它挂上新程序，再卸载旧程序；否则只能先卸载，其间的数据包不会被分类和过滤。",
   "ops.upgrade.label": "原子替换二进制与健康检查",
   "ops.alerts.title": "告警处置手册（<code>deploy/observability/te-alerts.yml</code>）",
   "ops.col.alert": "告警名",
@@ -197,10 +198,10 @@ window.VEER_DOCS_LOCALES['zh-CN'] = {
   "ops.alert.rss": "排查 <code>te_event_ship_drops_total</code>、策略数量、cgroup <code>memory.peak</code> / <code>oom_kill</code> 与 <code>bpftool map show</code>。重启 <code>veerd</code> 时已下发的 <code>proto 199</code> 路由会保留；若 <code>te_sbfd_primary_failed == 1</code>，重启前请先阅读下方的 S-BFD 已知问题。",
 
   "rb.title": "原子回滚与常见排障",
-  "rb.lede": "回滚仅清理 <code>proto 199</code> 路由、策略规则与实验 eBPF 钩子，不会影响宿主机路由、既有路由命名空间和 Tailscale。若路由、L2 map 或 WireGuard 端点任一步骤失败，<code>--rollback</code> 以非零状态退出。",
+  "rb.lede": "以下回滚步骤不会影响宿主机路由、既有路由命名空间和 Tailscale。若路由、L2 map、隧道策略或 WireGuard 端点任一步骤失败，<code>--rollback</code> 以非零状态退出。<code>--rollback</code> 会删除带有任一已配置协议号（<code>route_proto</code>，以及每个 <code>[[flex_algos]]</code> 条目的 <code>route_proto</code>）的路由、规则和 nexthop，包括你自己的脚本安装的条目。<code>veerd</code> 再次以 Apply 模式运行后，会装回自己管理的条目，包括 <code>usid_prefix</code> 与 <code>full_prefix</code> 的 <code>blackhole</code> 防护路由（<code>/32</code>，metric 4096）。其他条目不会装回；在 Apply 模式下，它还可能删除带有这些协议号但不归它管理的路由、规则和 nexthop。你自己的条目（例如本地 <code>End</code>、<code>End.DT46</code> SID 路由）请使用与上述都不同的协议号。",
   "rb.faq.title": "常见故障现象",
   "rb.faq.1": "<b>修改配置后 S-BFD <code>primary_up = 0</code>：</b>确认本端 <code>fast_probe_src</code> 与对端 <code>fast_probe_reflector_ip</code>（<code>fast_probe_dst</code>）均已配在 <code>vrf-c10</code> 内，且回程策略规则匹配 <code>from &lt;reflector_ip&gt; to &lt;src_ip&gt;</code>。",
-  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。",
+  "rb.faq.2": "<b>BPF ABI 不匹配或 <code>te_ebpf_read_errors_total</code> 上升：</b>已固定的 <code>.bpf.o</code> 与用户态程序版本不一致，请用匹配对象重新执行 <code>attach-ebpf.sh</code>。<code>v0.8.1</code> 之后的版本中，<code>te_ebpf_sid_filter_degraded</code> 在 SID 过滤器与配置的前缀不一致，或 <code>tenant_tunnels</code> 未生效时为 1（仅限设置了 <code>ebpf_pin_dir</code> 的节点；所有模式每 5 秒检查一次；Observe 与 Simulate 不会修复）。",
   "rb.faq.3": "<b>客户端命名空间出现 <code>DF=1</code> TCP 卡顿：</b>将客户端默认路由 MTU 限制为内层 SRv6-uSID over WireGuard 的 MTU（<code>1380</code>）。",
   "rb.faq.4": "<b>启用有界写入后拒绝启动：</b>当 <code>agent_write_enabled = true</code> 时，<code>metrics_bind</code> 必须为回环地址，且 <code>api_write_token</code> 长度至少 32 字节。",
   "rb.faq.5": "<b><code>oif_stats</code> 溢出或旧版标签抖动：</b><code>v0.7.0</code> 已将旧版 <code>ifindex mod 32</code> 替换为 <code>oif_slot_by_ifindex</code>（<code>BPF_F_RDONLY_PROG</code>）用户态稳定分配的 255 槽位 + 255 号溢出槽（<code>iface=\"other\"</code>）。请先升级 <code>veerd</code> 再重载 <code>te_tc_classifier.bpf.o</code>。",

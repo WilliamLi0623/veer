@@ -90,7 +90,7 @@ flowchart LR
 
 ## eBPF 확장(`ebpf/`, `crates/veer-ebpf`)
 
-- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트에서 발생한 SRv6 SRH, SID 블록, 프로브 포트(`52010`/`52030`) 트래픽을 드롭(`TC_ACT_SHOT`)합니다.
+- **TCX 인그레스 분류기(`te_tc_classifier.bpf.c`)**: TCX로 `veth-te`에 부착되며 `flow_rules` → `dscp_map` → `lpm_rules_v4` → `default_color` 순서로 매칭합니다. IPv4 단편 패킷은 `flow_rules`를 건너뛰며, 테넌트에서 발생한 SRv6 SRH, SID 블록, 프로브 포트(`52010`/`52030`) 트래픽을 드롭(`TC_ACT_SHOT`)합니다. `v0.8.1`보다 뒤의 버전에서는 모든 단편이 계속 `flow_rules`를 건너뛰지만, 프로브 포트나 S-BFD 포트로 향하는 UDP 첫 번째 단편은 드롭합니다. 커널이 태그 하나를 제거한 뒤에도 프레임 안에 VLAN 태그가 남아 있는 프레임(중첩 태그)과 IPv4 또는 IPv6 헤더를 담기에 너무 짧은 프레임, UDP 헤더가 온전하지 않은 IPv4 UDP 패킷(비단편 또는 첫 번째 단편)도 드롭합니다. 다른 패킷을 실어 나르는 테넌트 패킷(IPIP, IPv6-in-IP, GRE, L2TP, MPLS-in-IP)도 폐기합니다. 기본값은 전부이며, `tenant_tunnels = "drop-local"`이면 이 노드, 이웃의 구성된 트랜스포트 또는 MPLS 게이트웨이 주소, 멀티캐스트, 브로드캐스트, `0.0.0.0`로 향하는 것만 폐기합니다. `v0.8.1`보다 뒤의 버전에서는 드롭하는 SID 블록 대상이 구성 기반 IPv6 SID 프리픽스 LPM map으로 정해집니다. map이 커밋될 때까지는 `v0.8.1`과 같이 두 기본 블록 `fd7e:7e00::/32`와 `fd7e:7e0f::/32`로 향하는 패킷을 폐기합니다.
 - **핫 갱신 및 ABI 안전성**: `veerctl ebpf`은 순수 Rust에서 `SYS_bpf`를 직접 호출하며, 접근 전 반드시 `BPF_OBJ_GET_INFO_BY_FD`로 map의 `type`, `key_size`, `value_size`를 검증합니다. 핫 갱신은 `12.067 ms`, `0%` 손실이며 BPF map 총 `bytes_memlock`은 `71.6 KiB`(`2 vCPU`) / `233.3 KiB`(`40 vCPU`)입니다.
 - **실험적 `End.BPF`(`te_end_bpf.bpf.c`)**: `SEG6_LOCAL_ACTION_END_T`(`table=254`)를 사용하며 `bpf_skb_pull_data` 없이 헬퍼 성공 시 `BPF_REDIRECT`를 반환합니다.
 - **Multi-VRF 및 서비스 체인**: `vrf-c20`(`table 120`, 기능 `0xD020`)과 `vrf-sc`(`table 150`, `End.T 0xD050`)를 지원합니다.

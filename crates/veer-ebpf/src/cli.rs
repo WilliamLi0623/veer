@@ -2,11 +2,13 @@
 use crate::{
     build_xdp_bench_packet, del_flow_rule, del_lpm_v4_rule, read_color_stats, read_end_bpf_stats,
     read_oif_stats, run_xdp_test_run_opts, set_default_color, set_dscp_color, set_flow_rule,
-    set_lpm_v4_rule, set_probe_port, set_sbfd_port, sync_feature_flags, verify_xdp_test_run_output,
-    ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN, DEFAULT_PIN_DIR,
+    set_lpm_v4_rule, set_probe_port, set_sbfd_port, sync_feature_flags, sync_sid_prefixes,
+    verify_xdp_test_run_output, ColorStatsSnapshot, EndBpfStats, OifStatEntry, DEFAULT_END_BPF_PIN,
+    DEFAULT_PIN_DIR,
 };
 use serde::Serialize;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use veer_common::parse_ula_prefix_32;
 
 fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
     let (ip_s, len_s) = s
@@ -20,6 +22,11 @@ fn parse_cidr(s: &str) -> Result<(Ipv4Addr, u8), String> {
         return Err(format!("prefixlen {len} > 32"));
     }
     Ok((ip, len))
+}
+
+fn parse_sid_prefix(s: &str) -> Result<(Ipv6Addr, u8), String> {
+    let normalized = s.trim().trim_end_matches(':');
+    parse_ula_prefix_32(normalized).map_err(|e| format!("bad IPv6 SRv6 prefix '{s}': {e}"))
 }
 
 fn parse_proto(s: &str) -> Result<u8, String> {
@@ -176,7 +183,8 @@ fn print_prom(r: &StatsReport) {
 
 fn usage() {
     println!("Usage: veerctl ebpf [--pin-dir <dir>] <cmd> [opts] (compat: te-ebpf-ctl [--pin-dir <dir>] <cmd> [opts])");
-    println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030]");
+    println!("  init-defaults [--default-color 20] [--ef-color 10] [--af11-color 30] [--probe-port 52010] [--sbfd-port 52030] [--usid-prefix fd7e:7e00] [--full-prefix fd7e:7e0f] [--flex-prefixes fd7e:7e80]");
+    println!("  sid-sync --usid-prefix <prefix> --full-prefix <prefix> [--flex-prefixes <prefix[,prefix...]>]");
     println!("  dscp-set --dscp <0..63> --color <0|10|20|30> [--allow-custom-color]");
     println!("  lpm-set --prefix <a.b.c.d/len> --color <0|10|20|30> [--rule-id <u32>] [--allow-custom-color]");
     println!("  lpm-del --prefix <a.b.c.d/len>");
@@ -205,6 +213,27 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
     let rest = &raw[cmd_idx + 1..];
 
     match cmd {
+        "sid-sync" => {
+            check_unknown_flags(
+                rest,
+                &["--usid-prefix", "--full-prefix", "--flex-prefixes"],
+                &[],
+            )?;
+            let usid_prefix =
+                parse_sid_prefix(take_opt(rest, "--usid-prefix")?.ok_or("missing --usid-prefix")?)?;
+            let full_prefix =
+                parse_sid_prefix(take_opt(rest, "--full-prefix")?.ok_or("missing --full-prefix")?)?;
+            let flex_prefixes = take_opt(rest, "--flex-prefixes")?
+                .unwrap_or("")
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_sid_prefix)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut prefixes = vec![usid_prefix, full_prefix];
+            prefixes.extend(flex_prefixes);
+            let count = sync_sid_prefixes(&pin_dir, &prefixes)?;
+            println!("ok: synchronized {count} SRv6 SID prefix blocks");
+        }
         "init-defaults" => {
             check_unknown_flags(
                 rest,
@@ -214,6 +243,9 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                     "--af11-color",
                     "--probe-port",
                     "--sbfd-port",
+                    "--usid-prefix",
+                    "--full-prefix",
+                    "--flex-prefixes",
                 ],
                 &[],
             )?;
@@ -237,6 +269,37 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
                 .unwrap_or("52030")
                 .parse()
                 .map_err(|_| "bad sbfd-port")?;
+            let sid_prefixes_requested = rest.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--usid-prefix" | "--full-prefix" | "--flex-prefixes"
+                )
+            });
+            let sid_prefix_flags_complete = take_opt(rest, "--usid-prefix")?.is_some()
+                && take_opt(rest, "--full-prefix")?.is_some();
+            if sid_prefixes_requested && !sid_prefix_flags_complete {
+                return Err(
+                    "pass --usid-prefix and --full-prefix together, with --flex-prefixes optional"
+                        .to_string(),
+                );
+            }
+            let sid_prefixes = if sid_prefixes_requested {
+                let usid_prefix =
+                    parse_sid_prefix(take_opt(rest, "--usid-prefix")?.unwrap_or("fd7e:7e00"))?;
+                let full_prefix =
+                    parse_sid_prefix(take_opt(rest, "--full-prefix")?.unwrap_or("fd7e:7e0f"))?;
+                let flex_prefixes = take_opt(rest, "--flex-prefixes")?
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(parse_sid_prefix)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut prefixes = vec![usid_prefix, full_prefix];
+                prefixes.extend(flex_prefixes);
+                Some(prefixes)
+            } else {
+                None
+            };
             for c in [def_c, ef_c, af11_c] {
                 validate_allowed_color(c, false)?;
             }
@@ -245,7 +308,15 @@ pub fn run_ebpf_cli(raw: &[String]) -> Result<(), String> {
             set_sbfd_port(&pin_dir, sport)?;
             set_dscp_color(&pin_dir, 46, ef_c)?;
             set_dscp_color(&pin_dir, 10, af11_c)?;
-            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport} sbfd_port={sport})");
+            let sid_status = if let Some(sid_prefixes) = sid_prefixes {
+                format!(
+                    "sid_prefixes={}",
+                    sync_sid_prefixes(&pin_dir, &sid_prefixes)?
+                )
+            } else {
+                "sid_prefixes=unchanged".to_string()
+            };
+            println!("ok: defaults set (default={def_c} ef={ef_c} af11={af11_c} probe_port={pport} sbfd_port={sport} {sid_status})");
         }
         "dscp-set" => {
             check_unknown_flags(rest, &["--dscp", "--color"], &["--allow-custom-color"])?;
