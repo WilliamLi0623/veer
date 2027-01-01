@@ -87,7 +87,7 @@ systemctl stop veerd
 ./scripts/ebpf/teardown-client-veth.sh <role>
 ```
 
-Verify post-rollback:
+Verify post-rollback (`199` is the default `route_proto`; check the other protocol numbers you configured the same way):
 ```bash
 ip -n srv6-lab route show table all proto 199 | wc -l    # expect 0
 ip -n srv6-lab -6 route show table all proto 199 | wc -l # expect 0

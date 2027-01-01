@@ -36,7 +36,7 @@ Relative to `v0.8.2`. The next crates.io release follows `0.8.0`, so the changes
 
 - Added `AntiFlapState::set_loss_escape`, `MtuState::tick_retry_due` with `MtuState::FAST_RETRY_TICKS` and `MetricAdjEntry::exceeds_aux_metric_significance`.
 - Added the `veer_probe::cadence` module (`compute_probe_silent_thr_ns`, `step_ladder`, `carry_ifaces`, `CarryMap`) and `veer_probe::netlink_stats::LinkCounters`.
-- **Breaking** for builds from the `v0.8.1` tag: `veer_common::regime_a::MAX_DRIFT_SLOPE_NS_PER_S` is now `veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S`, `veer_common::regime_a::usable_drift_slope` is now `veer_common::limits::usable_drift_slope`, and `veer_probe::stats::hold_on_new_epoch` is now `veer_probe::cadence::hold_on_new_epoch`.
+- **Breaking** for builds from the `v0.8.1` or `v0.8.2` tag: `veer_common::regime_a::MAX_DRIFT_SLOPE_NS_PER_S` is now `veer_common::limits::MAX_BASELINE_SLOPE_NS_PER_S`, `veer_common::regime_a::usable_drift_slope` is now `veer_common::limits::usable_drift_slope`, and `veer_probe::stats::hold_on_new_epoch` is now `veer_probe::cadence::hold_on_new_epoch`.
 - **Breaking**: the value of `veer_probe::netlink_stats::LinkBytesMap` is now `LinkCounters` (RX and TX bytes and packets) instead of the `(rx_bytes, tx_bytes)` tuple.
 - **Breaking**: `veer_probe::mtu::MtuState` has a new private field, so it can no longer be built with a struct literal; use `MtuState::new`.
 - **Breaking**: `veer_dataplane::format_v6_block_32` now applies the check of `veer_common::parse_ula_prefix_32` and rejects input it accepted before: a prefix outside `fc00::/7`, a single hextet, or a trailing `::`.
@@ -60,12 +60,12 @@ Closes ways for a tenant to get packets past the TC classifier. Binaries and pac
 - **Stacked VLAN tags**: the classifier passed a frame with a second VLAN tag unchecked, and the kernel delivers it if the tags are priority tags (VLAN 0). A tenant could reach SID blocks and the probe and S-BFD ports. Such a frame is now dropped.
 - **Tunnel packets**: a tenant's tunnel packet addressed to a tunnel that ends on the node came out behind the classifier, inner packet unchecked. See `tenant_tunnels` below.
 - **MPLS frames** from a tenant were passed; they are dropped.
-- **Headers in page fragments, cut headers and IPv4 fragments**: an IP header outside the linear area of the buffer, a frame that ends inside its IP or UDP header, and a UDP first fragment were passed without the checks they should have had. They are now checked or dropped. A routing header is found behind other extension headers too.
+- **Headers in page fragments, cut headers and IPv4 fragments**: an IP header outside the linear area of the buffer, a frame that ends inside its IP header or its IPv4 UDP header, and an IPv4 UDP first fragment were passed without the checks they should have had. They are now checked or dropped. A routing header is found behind other extension headers too.
 - **Custom and Flex-Algo SID blocks are protected**: `v0.8.1` drops tenant packets to the two default blocks only. `veerd` now fills the classifier (Apply mode, `ebpf_pin_dir` set) with `usid_prefix`, `full_prefix` and each Flex-Algo `ula_prefix`. Until it has, the two default blocks are dropped as before.
 
 ### Added
 
-- `tenant_tunnels = "drop-all"` (default) or `"drop-local"`. The latter drops only tunnel packets addressed to this node (every local, broadcast and anycast route in its namespace, VRFs included, read again every 5 s), to a neighbor's configured transport or MPLS gateway address, or to multicast, limited broadcast or `0.0.0.0`. What it does not cover is in `SECURITY.md`.
+- `tenant_tunnels = "drop-all"` (default) or `"drop-local"`. The latter drops only tunnel packets addressed to this node (every local, IPv4 broadcast and IPv6 anycast route in its namespace, VRFs included, read again every 5 s), to a neighbor's configured transport or MPLS gateway address, or to multicast, limited broadcast or `0.0.0.0`. What it does not cover is in `SECURITY.md`.
 - The gauge `te_ebpf_sid_filter_degraded`: 1 while the classifier does not match the configuration. `veerd` compares it every 5 s, repairs it in Apply mode and only reports it in Observe and Simulate mode.
 - `veerctl ebpf sid-sync`, and `--usid-prefix`, `--full-prefix` and `--flex-prefixes` of `veerctl ebpf init-defaults`. `veerctl doctor` expects the new pinned maps, so its map check fails until the classifier is reloaded.
 
