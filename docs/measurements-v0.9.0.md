@@ -64,7 +64,7 @@ A restart of node 2 (8 s down, then 30 s) added no excess above 1.3 KB/s in any 
 - **Excess threshold: control traffic did not reach it.** The largest value was 2.5 KB/s, 6.6 times below 16 KiB/s.
 - **Total threshold: control traffic alone reaches it.** One policy each way costs about 13 to 15 KB/s per direction, and the link counts as carrying from about 20 policies each way (40 sessions) at the default 20 ms interval. With an SRv6 header the same packets are 160 B instead of 112 B, which puts it at about 14 each way (computed). A real backup slot takes another link, so a real link needs somewhat more sessions than that.
 
-Extrapolated excess on larger meshes, from the frame size and the re-send rates of section 2 (computed): 50 nodes of degree 10 send `MetricLsa` frames of 752 B, so 3.7 KB/s of excess per interface at 10 originations per node per minute and 5.4 KB/s at 14.5. That is 3 times below the threshold. It is proportional to the node count, so about 128 nodes would reach it. Database sync after a restart at that size, Flex-Algo frames and `v2` meshes were not measured.
+Extrapolated excess on larger meshes, from the frame size and the re-send rates of section 2 (computed): 50 nodes of degree 10 send `MetricLsa` frames of 752 B, so 3.7 KB/s of excess per interface at 10 originations per node per minute and 5.4 KB/s at 14.5. That is 3 times below the threshold. It is proportional to the node count, so about 150 nodes would reach it at 14.5 per minute (220 at 10). Database sync after a restart at that size, Flex-Algo frames and `v2` meshes were not measured.
 
 ### Light real traffic
 
@@ -80,13 +80,13 @@ Two nodes, one class at a time, 20 s each, sender side.
 | 2 Mbit/s in 200 B payloads | 341871 | 1260 | 20154 | yes |
 | 20 Mbit/s in 1372 B payloads | 2625478 | 1832 | 2157440 | yes |
 
-A voice call never counts by excess and needs about 22 calls on one link to count by total. Payloads up to 196 B add no excess at all.
+A voice call never counts by excess and needs about 24 calls on one link to count by total. Payloads up to 196 B add no excess at all.
 
 ### Verdict: keep
 
 The false pin is real but cheap. It only holds probes at the base cadence: at most 8.75 more probes a second (about 1.8 KB/s) on a link that already carries more than 256 KiB/s, under 1 %. Raising the total threshold would leave small-packet data flows of that rate on a stretched ladder, which is the failure the rule exists to prevent. Traffic below the thresholds keeps the 2 to 2.8 s detection that `docs/plans/v0.9.0.md` 5.14 records.
 
-This would change if anything beyond the probe cadence came to depend on "carrying", if control packets grew past 256 B on the counter (none does today), or if a much shorter `fast_probe_interval_ms` became the default.
+This would change if anything beyond the probe cadence came to depend on "carrying", if probe or S-BFD packets grew past 256 B on the counter (link-state frames already do, and are the excess measured above), or if a much shorter `fast_probe_interval_ms` became the default.
 
 ## 2. `MetricLsa` re-send rate
 
@@ -109,7 +109,7 @@ Originations per node per minute (the 30 s refresh alone is 2):
 | 45 Mbit/s 1 on 3 off, netem jitter | loaded | 11.2 | residual 100 of 134 |
 | 8 Mbit/s link, 7 Mbit/s 1 on 3 off | quiet | 3.9 | long loss 29; **residual never** |
 
-So "the whole `MetricLsa` about every 4 s" is confirmed as the ceiling (14.5 per minute). It is the limiter's ceiling: the interval goes from 2 s to 4 s and resets when the next delta is 4 s or more later. The usual driver is the residual bandwidth, not the 5 ms delay thresholds, and on a link below 10 Mbit/s the residual threshold cannot fire at all (it swung between 0.2 and 8 Mbit/s without a re-send).
+So "the whole `MetricLsa` about every 4 s" is confirmed as the ceiling (14.5 per minute). It is the limiter's ceiling: the interval goes from 2 s to 4 s and stays there until a delta comes 8 s or more after the last send. The usual driver is the residual bandwidth, not the 5 ms delay thresholds, and on a link below 10 Mbit/s the residual threshold cannot fire at all (it swung between 0.2 and 8 Mbit/s without a re-send).
 
 ### Cost
 
@@ -138,13 +138,15 @@ Candidates replayed over the same samples (originations per node per minute; "lo
 | residual = lowest of the last 10 s | 2.4 | 7.1 | 8.6 | 6.8 | 11.4 | 3.9 | 4 s |
 | **lowest of 10 s, threshold a tenth of capacity** | **2.4** | **7.1** | **8.6** | **6.8** | **11.4** | **3.9** | **4 s** |
 
-Proposed rule for round 4, in the originator only (`maybe_build_metric_lsa`, no wire change):
+Proposed rule for round 4, in the originator only (no wire change):
 
-1. Advertise `residual_mbps_x10` per adjacency as the **lowest of the last 10 one-second samples**. The exempt `EdgeLsa` anchor must record the same value.
+1. Advertise `residual_mbps_x10` per adjacency as the **lowest of the last 10 one-second samples**, taken where the `EdgeLsaEntry` is built (the 1 s tick and `build_snapshot_maps`), not in `maybe_build_metric_lsa`. The `MetricLsa`, the exempt urgent `EdgeLsa` and the anchor recorded after it then carry one value. With the minimum in the `MetricLsa` alone, an urgent `EdgeLsa` would give the peers the momentary residual while the originator takes the minimum as sent, and an overstated residual could stay with the peers until the next refresh (30 s).
 2. Make the residual threshold `clamp(capacity / 10, 1 Mbit/s, 10 Mbit/s)` instead of 10 Mbit/s. Only together with rule 1: alone it raised the slow link from 3.9 to 10.4.
 3. Leave the delay, loss and jitter thresholds and the 2 to 4 s limiter as they are. A limiter that backs off to `metric_refresh_s` hides loss changes for up to 29 s.
 
-Effect on the recorded data: on bursts with a period up to 10 s the residual stops changing, and the advertised value was more than a tenth of capacity above the measured one in at most 0.6 % of edge-seconds (current rule: up to 10 %). The price is that a bursting link is advertised at its burst residual all the time, and recovers 10 s after the last burst. What is left in the 7 to 11 per minute figures is jitter, p95 and loss (the loaded batch and overload), which this rule does not touch.
+Effect on the recorded data: on bursts with a period up to 10 s the residual stops changing, and the advertised value was more than a tenth of capacity above the measured one in at most 0.6 % of edge-seconds (current rule: up to 10 %). The replay did not model rule 1 for the urgent `EdgeLsa` (it anchors the momentary value there), so the figures for loads with many urgent frames have to be checked on the real code. The price is that a bursting link is advertised at its burst residual all the time, and recovers 10 s after the last burst. The receiving node has to use the same minimum for its own incoming edge, or its metrics and topology API show another residual than the rest of the mesh.
+
+On `veer/v2`, the default, the residual travels in the `EdgeLsa`, where a change of 5 Mbit/s counts as a delta (`classify_lsa_change`). Building the minimum into the entry covers that too; the `v2` rate was not measured, and its threshold is not part of this proposal. What is left in the 7 to 11 per minute figures is jitter, p95 and loss (the loaded batch and overload), which this rule does not touch.
 
 This would change if residual-based path choice needed the momentary value, if bursts further apart than 10 s turned out to be common (they cost at most two re-sends per period; not measured), or if a real mesh showed delay or jitter thresholds to be the main trigger.
 
