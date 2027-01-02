@@ -10,21 +10,8 @@ on:
       - "**/*.md"
       - "docs/**"
       - "site/**"
+  # No path list: every pull request gets a T2 gate, and the changes job decides whether the suites run.
   pull_request:
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "ebpf/**"
-      - "scripts/ebpf/**"
-      - "demo/**"
-      - "scripts/ci/**"
-      - "scripts/test-*.sh"
-      - "scripts/bench-*.sh"
-      - "bench/**"
-      - "eval/ab/**"
-      - "tools/ab-probe/**"
-      - ".github/workflows/kernel-t2.yml"
   schedule:
     - cron: "0 4 * * 0"
   workflow_dispatch:
@@ -39,8 +26,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: T2 Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - id: filter
+        name: Decide whether the kernel suites run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # --no-renames: a file moved into docs/ still counts at its old path.
+          git diff --name-only --no-renames -z "${PR_BASE}...${PR_HEAD}" > /tmp/changed
+          tr '\0' '\n' < /tmp/changed
+          python3 ./scripts/ci/t2_gate.py paths < /tmp/changed | tee -a "$GITHUB_OUTPUT"
+
   t2-hosted-latest:
     name: T2 Real Kernel (Hosted Latest, ${{ matrix.suite }})
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     # The sbfd-* suites run for up to 16 minutes on top of the build.
     timeout-minutes: ${{ startsWith(matrix.suite, 'sbfd-') && 30 || 20 }}
@@ -237,6 +254,8 @@ jobs:
 
   t2-scale-smoke:
     name: T2 Scale Smoke (Hosted Latest, ${{ matrix.cells }}*)
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Each shard keeps a blind/demand pair together for the pairwise G5/G7 gates.
@@ -287,8 +306,26 @@ jobs:
             --host-tag github-hosted-latest
           sudo rm -rf /tmp/veer-scale-ci
 
+      # Reached with the directory still there only when the step above failed. The harness keeps
+      # configs, keys and daemon logs in its own work directory, never under --out.
+      - name: Upload scale results of a failed shard
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scale-${{ matrix.cells }}results
+          path: |
+            /tmp/veer-scale-ci/manifest.json
+            /tmp/veer-scale-ci/summary.json
+            /tmp/veer-scale-ci/summary.md
+            /tmp/veer-scale-ci/root-netns.diff
+            /tmp/veer-scale-ci/cells/
+          if-no-files-found: warn
+          retention-days: 14
+
   t2-virtme-612-lts:
     name: T2 Real Kernel (Linux 6.12 LTS via virtme-ng, ${{ matrix.suite }})
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ startsWith(matrix.suite, 'sbfd-') && 35 || 25 }}
     strategy:
@@ -319,53 +356,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends bpftool || sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" linux-tools-common || true
           make -C ebpf te_l2_pw.bpf.o te_tc_classifier.bpf.o test-objs
 
-      - name: Cache Debian 13 (trixie) Linux 6.12 LTS kernel package
+      - name: Resolve the current Debian 13 (trixie) Linux 6.12 LTS kernel package
+        id: k612
+        run: python3 ./scripts/ci/k612.py resolve /tmp/debian-k612-current.json
+
+      - name: Restore the cached Debian 13 (trixie) Linux 6.12 LTS kernel package
         id: cache-k612
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: /tmp/debian-k612
-          key: debian-trixie-k612-v1
+          # With no index the key matches nothing and the newest cached kernel is restored.
+          key: debian-trixie-k612-v2-${{ steps.k612.outputs.version || 'unresolved' }}
+          restore-keys: debian-trixie-k612-v2-
 
       - name: Fetch and unpack Linux 6.12 LTS kernel & modules
+        id: fetch-k612
         run: |
           set -euo pipefail
-          mkdir -p /tmp/debian-k612
-          if ! ls /tmp/debian-k612/linux-image-6.12*.deb >/dev/null 2>&1; then
-            python3 - <<'PY'
-          import gzip, hashlib, re, urllib.request, pathlib
-
-          base = "https://deb.debian.org/debian/"
-          idx_url = base + "dists/trixie/main/binary-amd64/Packages.gz"
-          print("Fetching Debian trixie package index:", idx_url)
-          raw = gzip.decompress(urllib.request.urlopen(idx_url, timeout=30).read()).decode("utf-8", "replace")
-          best = None
-          for stanza in raw.split("\n\n"):
-              pkg_m = re.search(r"^Package:\s*(\S+)", stanza, re.M)
-              if not pkg_m:
-                  continue
-              pkg = pkg_m.group(1)
-              if not re.match(r"^linux-image-6\.12\.[0-9]+[^ ]*-amd64$", pkg):
-                  continue
-              if any(x in pkg for x in ("-cloud-", "-rt-", "-dbg", "-unsigned")):
-                  continue
-              fn_m = re.search(r"^Filename:\s*(\S+)", stanza, re.M)
-              sha_m = re.search(r"^SHA256:\s*([0-9a-f]{64})", stanza, re.M)
-              ver_m = re.search(r"^Version:\s*(\S+)", stanza, re.M)
-              if fn_m and sha_m and ver_m:
-                  best = (ver_m.group(1), pkg, fn_m.group(1), sha_m.group(1))
-          assert best is not None, "could not locate Debian trixie linux-image-6.12.*-amd64 package"
-          ver, pkg, fn, exp_sha = best
-          url = base + fn
-          out = pathlib.Path("/tmp/debian-k612") / pathlib.Path(fn).name
-          print(f"Downloading {pkg} ({ver}) from {url}")
-          data = urllib.request.urlopen(url, timeout=120).read()
-          got_sha = hashlib.sha256(data).hexdigest()
-          assert got_sha == exp_sha, f"SHA256 mismatch: {got_sha} != {exp_sha}"
-          out.write_bytes(data)
-          print(f"Verified {out} ({len(data)} bytes, sha256={got_sha[:16]}...)")
-          PY
-          fi
-          DEB="$(ls /tmp/debian-k612/linux-image-6.12*.deb | head -n 1)"
+          DEB="$(python3 ./scripts/ci/k612.py fetch /tmp/debian-k612-current.json /tmp/debian-k612)"
           EXDIR="/tmp/k612-extract"
           rm -rf "$EXDIR"
           mkdir -p "$EXDIR"
@@ -384,6 +392,14 @@ jobs:
           fi
           sudo depmod -a "$KVER"
           ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
+
+      # Only the kernel the index names goes under its version's key, never a fallback. One suite saves.
+      - name: Save the Linux 6.12 LTS kernel package
+        if: matrix.suite == 'functional-core' && steps.fetch-k612.outputs.current == 'true' && steps.cache-k612.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
+        with:
+          path: /tmp/debian-k612
+          key: ${{ steps.cache-k612.outputs.cache-primary-key }}
 
       - name: Build veerd, veerctl (and fault-inject veerd)
         run: bash ./scripts/ci/build-t2-binaries.sh ${{ (startsWith(matrix.suite, 'functional-') || startsWith(matrix.suite, 'pq-') || startsWith(matrix.suite, 'sbfd-')) && '--fault-inject' || '' }}
@@ -540,11 +556,11 @@ jobs:
               --mode 612-smoke \
               --warm-s 15 \
               --measure-s 40 \
-              --out /tmp/veer-scale-612 \
+              --out "$PWD/veer-scale-612" \
               --veerd "$PWD/target/ci-fast/veerd" \
               --veerctl "$PWD/target/ci-fast/veerctl" \
               --host-tag linux-6.12-lts-kvm
-            rm -rf /tmp/veer-scale-612
+            rm -rf "$PWD/veer-scale-612"
             ;;
           *) echo "ERROR: unknown T2 suite '$1'" >&2; exit 1 ;;
           esac
@@ -568,23 +584,34 @@ jobs:
             -- bash "$PWD/.t2-guest.sh" "$SUITE" </dev/null | tee /tmp/t2-612.log
           grep -q "ALL_T2_612_LTS_CHECKS_PASSED" /tmp/t2-612.log
 
+      - name: Upload scale results of the failed 6.12 suite
+        if: failure() && matrix.suite == 'scale'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scale-612-results
+          path: |
+            veer-scale-612/manifest.json
+            veer-scale-612/summary.json
+            veer-scale-612/summary.md
+            veer-scale-612/root-netns.diff
+            veer-scale-612/cells/
+          if-no-files-found: warn
+          retention-days: 14
+
   t2-gate:
     name: T2 Real Kernel Gate
-    needs: [t2-hosted-latest, t2-scale-smoke, t2-virtme-612-lts]
+    needs: [changes, t2-hosted-latest, t2-scale-smoke, t2-virtme-612-lts]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+
       - name: Aggregate T2 shards
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN: ${{ needs.changes.outputs.run }}
           HOSTED_RESULT: ${{ needs.t2-hosted-latest.result }}
           SCALE_RESULT: ${{ needs.t2-scale-smoke.result }}
           LTS_RESULT: ${{ needs.t2-virtme-612-lts.result }}
-        run: |
-          set -euo pipefail
-          echo "hosted=$HOSTED_RESULT scale=$SCALE_RESULT 6.12=$LTS_RESULT"
-          for r in "$HOSTED_RESULT" "$SCALE_RESULT" "$LTS_RESULT"; do
-            if [[ "$r" != "success" ]]; then
-              echo "ERROR: one or more T2 shards did not succeed" >&2
-              exit 1
-            fi
-          done
+        run: python3 ./scripts/ci/t2_gate.py gate
