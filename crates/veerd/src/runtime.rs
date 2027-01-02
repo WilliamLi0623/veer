@@ -121,18 +121,19 @@ fn drain_sbfd_sock(
     key: &SbfdKey,
     state: &std::sync::Mutex<SbfdSessionState>,
     dbuf: &mut [u8; 128],
-) {
+) -> bool {
+    let mut resumed = false;
     for _ in 0..64 {
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else {
             break;
         };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_reply(&pkt, rx_i64.max(0) as u64);
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.on_reply(&pkt, rx_i64.max(0) as u64);
+            resumed |= st.take_peer_resumed_log();
         }
     }
+    resumed
 }
 
 async fn send_pqk_batch(
@@ -993,6 +994,8 @@ fn evaluate_and_apply_live_transports(
                                 proof_age_ms: None,
                                 evidence_wait_ms: None,
                                 install_ms: None,
+                                detection_ms: None,
+                                primary_replies_during_evidence_wait: None,
                             };
                             eprintln!(
                                 "TRANSPORT_SWITCH peer={}({}) [{reason}]: tx {from} ({from_iface}) -> tx {to} ({}) gain={improvement_ms:.2}ms",
@@ -1815,14 +1818,22 @@ fn run_sbfd_worker(
             for (pfd, &(si, slot)) in poll_fds.iter_mut().zip(poll_slots.iter()) {
                 if (pfd.revents & (libc::POLLIN | libc::POLLERR)) != 0 {
                     let s = &sessions[si];
-                    match slot {
+                    let resumed = match slot {
                         0 => drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf),
                         1 => drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf),
                         _ => {
                             if let Some(ref sh) = s.shared_tx_std {
-                                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+                                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf)
+                            } else {
+                                false
                             }
                         }
+                    };
+                    if resumed {
+                        eprintln!(
+                            "INFO S-BFD peer {} heard again after silence",
+                            s.dst_id.get()
+                        );
                     }
                     pfd.revents = 0;
                 }
@@ -1830,10 +1841,16 @@ fn run_sbfd_worker(
         }
         #[cfg(not(target_os = "linux"))]
         for s in &sessions {
-            drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf);
-            drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
+            let mut resumed = drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf);
+            resumed |= drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
             if let Some(ref sh) = s.shared_tx_std {
-                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+                resumed |= drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+            }
+            if resumed {
+                eprintln!(
+                    "INFO S-BFD peer {} heard again after silence",
+                    s.dst_id.get()
+                );
             }
         }
 
@@ -2033,6 +2050,14 @@ fn run_sbfd_worker(
                     .evidence_timing_ns(now_u)
                     .map(|(proof, wait)| (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0))
                     .unzip();
+                let (detection_before_install_ms, primary_replies_during_evidence_wait) = {
+                    let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        st.detection_elapsed_ns(now_u)
+                            .map(|ns| ns as f64 / 1_000_000.0),
+                        st.primary_replies_during_evidence_wait(),
+                    )
+                };
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
                 let install_start_ns = mono_raw_ns().max(0) as u64;
                 s.state
@@ -2065,10 +2090,11 @@ fn run_sbfd_worker(
                         verify_err += 1;
                     }
                 }
-                let install_ms = Some(
-                    mono_raw_ns().max(0).saturating_sub(install_start_ns as i64) as f64
-                        / 1_000_000.0,
-                );
+                let install_ms_value = mono_raw_ns().max(0).saturating_sub(install_start_ns as i64)
+                    as f64
+                    / 1_000_000.0;
+                let install_ms = Some(install_ms_value);
+                let detection_ms = detection_before_install_ms.map(|ms| ms + install_ms_value);
                 if !committed.is_empty() {
                     s.state
                         .lock()
@@ -2109,6 +2135,8 @@ fn run_sbfd_worker(
                     proof_age_ms,
                     evidence_wait_ms,
                     install_ms,
+                    detection_ms,
+                    primary_replies_during_evidence_wait,
                 });
             }
         }
@@ -3904,6 +3932,9 @@ pub(crate) fn run_agent(
                             proof_age_ms: notice.proof_age_ms,
                             evidence_wait_ms: notice.evidence_wait_ms,
                             install_ms: notice.install_ms,
+                            detection_ms: notice.detection_ms,
+                            primary_replies_during_evidence_wait: notice
+                                .primary_replies_during_evidence_wait,
                         };
                         shipper.try_ship(ev.clone());
                         events.push_back(ev);
@@ -4553,6 +4584,7 @@ pub(crate) fn run_agent(
                         }
                     }
                     if !routes.is_empty() {
+                        let install_start_ns = mono_raw_ns().max(0) as u64;
                         let install_res = programmer.install_routes_batch(&routes);
                         let mut verify_indices = Vec::new();
                         let mut verify_routes = Vec::new();
@@ -4570,6 +4602,12 @@ pub(crate) fn run_agent(
                         } else {
                             Vec::new()
                         };
+                        let install_ms = Some(
+                            mono_raw_ns()
+                                .max(0)
+                                .saturating_sub(install_start_ns as i64) as f64
+                                / 1_000_000.0,
+                        );
                         let mut deferred_logs: Vec<(String, String, String, String, TeEvent)> = Vec::new();
                         let mut batch_committed_pidxs: Vec<usize> = Vec::new();
                         for (vi, &si) in verify_indices.iter().enumerate() {
@@ -4607,7 +4645,9 @@ pub(crate) fn run_agent(
                                     new_cost_ms: s.chosen.cost_ms,
                                     proof_age_ms: None,
                                     evidence_wait_ms: None,
-                                    install_ms: None,
+                                    install_ms,
+                                    detection_ms: None,
+                                    primary_replies_during_evidence_wait: None,
                                 };
                                 deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), s.reason.clone(), s.summary.clone(), ev));
                             } else {
@@ -4687,6 +4727,8 @@ pub(crate) fn run_agent(
                             proof_age_ms: None,
                             evidence_wait_ms: None,
                             install_ms: None,
+                            detection_ms: None,
+                            primary_replies_during_evidence_wait: None,
                         };
                         eprintln!("AUDIT bounded_agent_tune '{}' [{}]: {}", p.rule.name, tcmd.diff_summary, tcmd.req.reason);
                         shipper.try_ship(ev.clone());
@@ -5562,6 +5604,8 @@ pub(crate) fn run_agent(
                                 proof_age_ms: None,
                                 evidence_wait_ms: None,
                                 install_ms: None,
+                            detection_ms: None,
+                            primary_replies_during_evidence_wait: None,
                             };
                             eprintln!(
                                 "TRANSPORT_REF_SPLICE peer={}({}) tx {} -> {} (shift={:+.3} ms)",
@@ -6609,6 +6653,7 @@ pub(crate) fn run_agent(
                                 if nf_frozen {
                                     p.frozen = true;
                                 } else if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &chosen) {
+                                    let install_start_ns = mono_raw_ns().max(0) as u64;
                                     match programmer.install_route(&desired) {
                                         Ok(()) => match programmer
                                             .verify_routes_batch(std::slice::from_ref(&desired))
@@ -6634,6 +6679,13 @@ pub(crate) fn run_agent(
                                                     p.runtime_switches += 1;
                                                 }
                                                 eprintln!("POLICY '{}' ({}) [{}]: {}", p.rule.name, kind.as_str(), reason, p.last_summary);
+                                                let install_ms = Some(
+                                                    mono_raw_ns()
+                                                        .max(0)
+                                                        .saturating_sub(install_start_ns as i64)
+                                                        as f64
+                                                        / 1_000_000.0,
+                                                );
                                                 let ev = TeEvent {
                                                     ts_unix_ms: now_unix_ms(),
                                                     node: cfg.probe.node_name.clone(),
@@ -6649,7 +6701,9 @@ pub(crate) fn run_agent(
                                                     new_cost_ms: chosen.cost_ms,
                                                     proof_age_ms: None,
                                                     evidence_wait_ms: None,
-                                                    install_ms: None,
+                                                    install_ms,
+                                                    detection_ms: None,
+                                                    primary_replies_during_evidence_wait: None,
                                                 };
                                                 shipper.try_ship(ev.clone());
                                                 events.push_back(ev);
@@ -7352,6 +7406,7 @@ pub(crate) fn run_agent(
                         } else {
                             policies.iter().map(|p| p.sm.confirm_set_installs).sum()
                         },
+                        switch_histograms: shipper.switch_histograms(),
                         active_wire_epoch: identity_rt.active_epoch(),
                         identity_registry_generation: identity_rt.registry_generation(),
                         identity_registry_reloads_ok: identity_rt.registry_reloads_ok,
@@ -7443,6 +7498,8 @@ fn sync_policy_mtu_infeasible(
                 proof_age_ms: None,
                 evidence_wait_ms: None,
                 install_ms: None,
+                detection_ms: None,
+                primary_replies_during_evidence_wait: None,
             };
             eprintln!(
                 "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
@@ -7502,6 +7559,8 @@ fn sync_route_mtu_below_v6_min(
                 proof_age_ms: None,
                 evidence_wait_ms: None,
                 install_ms: None,
+                detection_ms: None,
+                primary_replies_during_evidence_wait: None,
             };
             eprintln!(
                 "WARN RouteMtuBelowIpv6Min '{}': inner_mtu={} B < 1280 B (route_mtu={})",

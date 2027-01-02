@@ -52,6 +52,11 @@ curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
+```
+
+커밋된 정책 전환은 고정 카디널리티의 `te_policy_switch_install_seconds` 및 `te_policy_switch_detection_seconds` 히스토그램을 노출합니다. `/v1/events`와 VictoriaLogs 전환 레코드에는 `install_ms`, `detection_ms`가 포함되고 S-BFD 페일오버에는 `primary_replies_during_evidence_wait`도 포함됩니다. 무응답 피어가 다시 응답하면 `INFO S-BFD peer <id> heard again after silence` 로그가 남습니다.
+
+```sh
 ip -n srv6-lab route show proto 199
 nsenter --net=/run/netns/srv6-lab bpftool net show
 sysctl net.netfilter.nf_hooks_lwtunnel

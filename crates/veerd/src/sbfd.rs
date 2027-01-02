@@ -729,6 +729,7 @@ pub struct SbfdSessionState {
     /// more than five intervals.
     reply_rx_ns: u64,
     resumed_ns: u64,
+    resumed_log_pending: bool,
     /// The last slot-1 reply that ended a silence of slot 1, see [`SBFD_BK_SILENCE_TICKS`].
     bk_back_ns: u64,
     /// The gate as the worker found it for this evaluation.
@@ -782,6 +783,7 @@ impl SbfdSessionState {
             held_rx_ns: 0,
             reply_rx_ns: 0,
             resumed_ns: 0,
+            resumed_log_pending: false,
             bk_back_ns: 0,
             gate: SbfdGate::Open,
             pending: None,
@@ -1075,6 +1077,7 @@ impl SbfdSessionState {
         self.lag_ns = [0; 8];
         self.marked_lag_ns = [[0; 8]; 2];
         (self.held_rx_ns, self.resumed_ns, self.bk_back_ns) = (0, 0, 0);
+        self.resumed_log_pending = false;
         if self
             .pending
             .take()
@@ -1150,6 +1153,7 @@ impl SbfdSessionState {
                         && now_ns.saturating_sub(self.reply_rx_ns) > self.tick_ns.saturating_mul(5)
                     {
                         self.resumed_ns = now_ns;
+                        self.resumed_log_pending = true;
                     }
                     self.reply_rx_ns = self.reply_rx_ns.max(now_ns);
                 }
@@ -1308,6 +1312,33 @@ impl SbfdSessionState {
             }
         }
         true
+    }
+
+    /// Takes the one-shot log marker set when a reply resumes a previously silent peer.
+    pub fn take_peer_resumed_log(&mut self) -> bool {
+        let pending = self.resumed_log_pending;
+        self.resumed_log_pending = false;
+        pending
+    }
+
+    /// Counts accepted slot-0 replies received during the current evidence wait.
+    pub fn primary_replies_during_evidence_wait(&self) -> Option<u64> {
+        let pending = self.pending?;
+        Some(
+            self.ticks
+                .iter()
+                .filter(|tick| {
+                    tick.pri_rx_ns >= pending.since_ns
+                        && tick.pri_rx_ns > 0
+                        && tick.seq > pending.after_seq
+                })
+                .count() as u64,
+        )
+    }
+
+    /// Elapsed time from the last accepted primary reply to the current verdict evaluation.
+    pub fn detection_elapsed_ns(&self, now_ns: u64) -> Option<u64> {
+        (self.pri.last_rx_ns > 0).then(|| now_ns.saturating_sub(self.pri.last_rx_ns))
     }
 
     /// Returns true strictly once on primary death while backup is confirmed alive.
