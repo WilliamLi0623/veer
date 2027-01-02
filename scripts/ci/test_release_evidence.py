@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -57,7 +58,8 @@ class Names(unittest.TestCase):
     def test_t1_compiles_what_ebpf_bytecode_may_skip(self):
         # The release relies on this when "eBPF Bytecode" passed without building.
         text = read("ci.yml")
-        t1 = text[text.index("\n  kernel-t1:"):text.index("\n  signature-guard:")]
+        t1 = text[text.index("\n  kernel-t1:"):len(text)]
+        t1 = re.split(r"\n  [\w-]+:\n", t1[1:])[0]
         for command in ("make -C ebpf\n", "make -C ebpf experimental\n", "make -C ebpf test-objs\n"):
             self.assertIn(command, t1)
 
@@ -72,6 +74,11 @@ class Names(unittest.TestCase):
             ev.behind_aggregate(workflow, "Gate")
         with self.assertRaises(ev.EvidenceError):
             ev.behind_aggregate(workflow, "No such job")
+        inline = workflow.replace("s:\n          - x\n", "s: [x]\n")
+        self.assertEqual(ev.behind_aggregate(inline, "Gate"), ["A (x)"])
+        for more in ("include:\n          - s: y", "exclude:\n          - s: x", "other: [1, 2]"):
+            with self.assertRaisesRegex(ev.EvidenceError, "not in its name"):
+                ev.behind_aggregate(inline.replace("s: [x]\n", f"s: [x]\n        {more}\n"), "Gate")
 
     def test_block_needs_and_two_matrix_keys(self):
         workflow = (
@@ -107,6 +114,13 @@ class Decision(unittest.TestCase):
             ev.load_check_runs(page([run("a", 1)], total=2))
         with self.assertRaises(ev.EvidenceError):
             ev.load_check_runs('{"message": "Not Found"}')
+        with self.assertRaises(ev.EvidenceError):
+            ev.load_check_runs("")
+
+    def test_a_run_repeated_on_the_next_page_is_counted_once(self):
+        shifted = page([run("a", 2), run("b", 1)], total=3) + page([run("b", 1)], total=3)
+        with self.assertRaises(ev.EvidenceError):
+            ev.load_check_runs(shifted)
 
     def test_exit_status(self):
         names = ev.required_names(WORKFLOWS)

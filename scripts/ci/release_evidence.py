@@ -102,7 +102,7 @@ def parse_jobs(text):
             in_matrix = True
         elif in_matrix and indent == 8:
             key, _, value = body.partition(":")
-            # `include:` and block lists stay None and fail in expand() if the name uses them.
+            # Block lists stay None and fail in expand().
             job["matrix"][key] = _inline_list(value)
     return jobs
 
@@ -111,8 +111,11 @@ def expand(job_id, job):
     """The check run names of one job."""
     name = job["name"]
     keys = re.findall(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", name)
-    if job["matrix"] and not keys:
-        raise EvidenceError(f"job {job_id}: a matrix job needs its matrix values in its name")
+    keys = list(dict.fromkeys(keys))
+    # `include`, `exclude` and keys missing from the name would change the set of check runs unseen.
+    extra = sorted(set(job["matrix"]) - set(keys))
+    if extra:
+        raise EvidenceError(f"job {job_id}: matrix keys that are not in its name: {', '.join(extra)}")
     values = []
     for key in keys:
         if not job["matrix"].get(key):
@@ -152,8 +155,9 @@ def required_names(workflow_dir):
 
 
 def load_check_runs(text):
+    """The check runs of all pages, by id: a run created meanwhile shifts others to the next page."""
     decoder = json.JSONDecoder()
-    runs, total, pos = [], 0, 0
+    runs, total, pos = {}, None, 0
     while True:
         while pos < len(text) and text[pos].isspace():
             pos += 1
@@ -161,13 +165,15 @@ def load_check_runs(text):
             break
         try:
             page, pos = decoder.raw_decode(text, pos)
-            runs += page["check_runs"]
-            total = max(total, page["total_count"])
+            runs.update((run["id"], run) for run in page["check_runs"])
+            total = page["total_count"] if total is None else total
         except (ValueError, KeyError, TypeError) as err:
             raise EvidenceError(f"not a check-runs response: {err}") from err
+    if total is None:
+        raise EvidenceError("not a check-runs response: empty")
     if len(runs) < total:
         raise EvidenceError(f"got {len(runs)} of {total} check runs; paginate the request")
-    return runs
+    return list(runs.values())
 
 
 def failures(runs, required):

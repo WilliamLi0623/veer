@@ -48,12 +48,15 @@ for arch in x86_64 aarch64; do
   echo x >"$good/apk/$arch/veer.apk"
   tar -C "$work" -czf "$good/apk/$arch/APKINDEX.tar.gz" .SIGN.RSA.veer-release.rsa.pub APKINDEX
   echo x >"$good/arch/$arch/veer.pkg.tar.zst"
-  echo x >"$good/arch/$arch/veer.pkg.tar.zst.sig"
+  sign --detach-sign -o "$good/arch/$arch/veer.pkg.tar.zst.sig" "$good/arch/$arch/veer.pkg.tar.zst"
   for db in veer.db veer.files; do
     echo "$db" >"$good/arch/$arch/$db"
     sign --detach-sign -o "$good/arch/$arch/$db.sig" "$good/arch/$arch/$db"
   done
 done
+
+echo sums >"$good/SHA256SUMS"
+sign --armor --detach-sign -o "$good/SHA256SUMS.asc" "$good/SHA256SUMS"
 
 fail=0
 # check <label> <expected status> <expected output> <asset or empty>
@@ -91,4 +94,7 @@ broken "empty rpm signature" "empty file" ": >rpm/aarch64/repodata/repomd.xml.as
 broken "altered rpm metadata" "bad signature: rpm/x86_64" "echo y >>rpm/x86_64/repodata/repomd.xml"
 broken "altered pacman db" "bad signature: arch/aarch64/veer.db.sig" "echo y >>arch/aarch64/veer.db"
 broken "unsigned apk index" "is not signed" "tar -C '$work' -czf apk/x86_64/APKINDEX.tar.gz APKINDEX"
+broken "apk index without its list" "has no index" "tar -C '$work' -czf apk/x86_64/APKINDEX.tar.gz .SIGN.RSA.veer-release.rsa.pub"
+broken "altered pacman package" "bad signature: arch/x86_64/veer.pkg.tar.zst.sig" "echo y >>arch/x86_64/veer.pkg.tar.zst"
+broken "altered checksums" "bad signature: SHA256SUMS.asc" "echo y >>SHA256SUMS"
 exit "$fail"

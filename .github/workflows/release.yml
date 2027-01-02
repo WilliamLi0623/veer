@@ -43,6 +43,7 @@ jobs:
       checks: read
     outputs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
       publish_crates: ${{ steps.meta.outputs.publish_crates }}
     steps:
       - name: Refuse to publish from anything but a v* tag
@@ -64,6 +65,8 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A pushed tag publishes. A manual run on a tag does so only when asked to.
+          MAY_PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release == true }}
         run: |
           set -euo pipefail
           cargo_ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
@@ -78,6 +81,7 @@ jobs:
           fi
 
           prerelease=false
+          publish=false
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             if [[ "$tag_version" != "$cargo_ver" ]]; then
@@ -85,6 +89,7 @@ jobs:
               exit 1
             fi
             [[ "$tag_version" == *-* ]] && prerelease=true
+            [[ "$MAY_PUBLISH" == "true" ]] && publish=true
 
             ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}")"
             if [[ "$(jq -r '.object.type' <<<"$ref_json")" != "tag" ]]; then
@@ -111,7 +116,7 @@ jobs:
               exit 1
             fi
 
-            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}/check-runs?per_page=100" \
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}/check-runs?filter=all&per_page=100" \
               > "${RUNNER_TEMP}/check-runs.json"
             python3 scripts/ci/release_evidence.py "${RUNNER_TEMP}/check-runs.json"
           else
@@ -140,8 +145,9 @@ jobs:
                   then error("publish-crates = false, but publish = false is not set for: " + ($not_closed | join(", ")))
                   else . end')"
           echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "publish_crates=${publish_crates}" >> "$GITHUB_OUTPUT"
-          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish_crates=${publish_crates}"
+          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish=${publish}, publish_crates=${publish_crates}"
 
   build:
     name: Package (${{ matrix.nfpm_arch }})
@@ -552,7 +558,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: needs.release-gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -567,7 +573,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [publish, pages-repo, release-gate]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true' && needs.release-gate.outputs.publish_crates == 'true'
+    if: needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true' && needs.release-gate.outputs.publish_crates == 'true'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -741,7 +747,7 @@ jobs:
           exit "$fail"
 
       - name: Archive signed package repository for Pages coexistence
-        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -754,7 +760,7 @@ jobs:
           fi
 
       - name: Upload GitHub Pages artifact
-        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           path: _site
@@ -762,7 +768,7 @@ jobs:
   deploy-pages:
     name: Deploy GitHub Pages Site & Package Repository
     needs: [pages-repo, release-gate]
-    if: (startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    if: (needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
     concurrency:
       group: "pages"
       cancel-in-progress: false

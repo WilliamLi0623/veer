@@ -49,7 +49,9 @@ for arch in x86_64 aarch64; do
     "arch/$arch/*.pkg.tar.zst" "arch/$arch/*.pkg.tar.zst.sig"
   members="$(tar -tzf "$site/apk/$arch/APKINDEX.tar.gz")" || die "apk/$arch/APKINDEX.tar.gz is not readable"
   grep -qx '\.SIGN\.RSA\.veer-release\.rsa\.pub' <<<"$members" || die "apk/$arch/APKINDEX.tar.gz is not signed"
+  grep -qx 'APKINDEX' <<<"$members" || die "apk/$arch/APKINDEX.tar.gz has no index"
 done
+need SHA256SUMS SHA256SUMS.asc
 
 export GNUPGHOME="$tmp/gnupg"
 mkdir -m 700 "$GNUPGHOME"
@@ -57,12 +59,16 @@ gpg --batch --quiet --import "$keys/veer-release.asc" || die "cannot import $key
 verify() {
   gpg --batch --quiet --verify "$@" || die "bad signature: ${1#"$site"/}"
 }
+verify "$site/SHA256SUMS.asc" "$site/SHA256SUMS"
 verify "$site/apt/dists/stable/InRelease"
 verify "$site/apt/dists/stable/Release.gpg" "$site/apt/dists/stable/Release"
 for arch in x86_64 aarch64; do
   verify "$site/rpm/$arch/repodata/repomd.xml.asc" "$site/rpm/$arch/repodata/repomd.xml"
   for db in veer.db veer.files; do
     verify "$site/arch/$arch/$db.sig" "$site/arch/$arch/$db"
+  done
+  for pkg in "$site/arch/$arch"/*.pkg.tar.zst; do
+    verify "$pkg.sig" "$pkg"
   done
 done
 echo "Restored the signed package repository into $site"
