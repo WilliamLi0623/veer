@@ -14,7 +14,7 @@ Two measurements that could force code changes (`docs/plans/v0.9.0.md`, round 2)
 - This kernel has no `CONFIG_LWTUNNEL`, so no SRv6 route can be installed. S-BFD ran over plain IPv4 routes in the VRF, with both slots on the direct link. SRv6 packet sizes below are computed, not captured.
 - Load average: 0.4 to 4 in the carry runs. The first `MetricLsa` batch ran ten labs at once and reached 19; idle, one burst case and the slow link were repeated alone (load 2 to 7). Where the two differ, the quiet run is the one to read.
 
-Reproduce, as root, from the repository:
+Reproduce, as root, from the repository. The runs with `--policies` need a kernel without seg6 routes, as above, and refuse to start on another one:
 
 ```bash
 python3 scripts/bench/measure-carry.py framing --veerd "$VEERD" --veerctl "$VEERCTL" --out out --tag fr
@@ -117,10 +117,10 @@ Measured on the 4 nodes (burst 1 on 3 off, quiet): 25.5 KB of UDP payload per no
 
 Extrapolated (computed, bytes with the IPv4 underlay):
 
-| Mesh | 2 /min | 2.4 /min | 10 /min | 14.5 /min | probes | one S-BFD session |
+| Mesh | 2 /min | 2.4 /min | 10 /min | 14.5 /min | probes | one S-BFD session, probes and replies |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 12 nodes, full mesh (`3d` copies) | 0.9 KB/s | 1.1 KB/s | 4.6 KB/s | 6.7 KB/s | 22 KB/s | 11 KB/s |
-| 50 nodes, degree 10 (`d + (N-1)(d-1)` copies, upper bound) | 11.7 KB/s | 14.1 KB/s | 58.6 KB/s | 85 KB/s | 20 KB/s | 11 KB/s |
+| 12 nodes, full mesh (`3d` copies) | 0.9 KB/s | 1.1 KB/s | 4.6 KB/s | 6.7 KB/s | 22 KB/s | 26 KB/s |
+| 50 nodes, degree 10 (`d + (N-1)(d-1)` copies, upper bound) | 11.7 KB/s | 14.1 KB/s | 58.6 KB/s | 85 KB/s | 20 KB/s | 26 KB/s |
 
 The 50 node row assumes that demand relay prunes nothing on a sparse mesh, because an origin has no direct link to most targets. At 50 nodes a bursty mesh would spend about 3 to 4 times its probe bytes on `MetricLsa`.
 
@@ -131,12 +131,12 @@ Candidates replayed over the same samples (originations per node per minute; "lo
 | Rule | burst 1/3 quiet | burst 1/3 | 5/5 | 1/9 | overload | slow link quiet | loss wait, worst |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | current | 10.0 | 12.2 | 14.5 | 11.7 | 11.3 | 3.9 | 4 s |
-| delta limiter backing off to 30 s | 2.0 | 2.0 | 2.0 | 2.0 | 2.0 | 2.0 | **29 s** |
+| delta limiter backing off to 30 s (today's reset rule) | 2.0 | 2.0 | 2.0 | 2.0 | 2.0 | 2.0 | **29 s** |
 | delta limiter backing off to 8 s | 6.1 | 6.8 | 6.7 | 6.0 | 5.3 | 3.2 | 8 s |
 | jitter +50 % and relative residual threshold only | 11.4 | 12.2 | 14.5 | 12.0 | 11.6 | 10.4 | 4 s |
 | residual = lowest of the last 5 s | 2.4 | 7.2 | 12.2 | 14.2 | 11.5 | 3.9 | 4 s |
-| residual = lowest of the last 10 s | 2.4 | 7.1 | 8.6 | 6.8 | 11.4 | 3.9 | 4 s |
-| **lowest of 10 s, threshold a tenth of capacity** | **2.4** | **7.1** | **8.6** | **6.8** | **11.4** | **3.9** | **4 s** |
+| residual = lowest of the last 10 s | 2.4 | 7.1 | 8.6 | 6.8 | 11.3 | 3.9 | 4 s |
+| **lowest of 10 s, threshold a tenth of capacity** | **2.4** | **7.1** | **8.6** | **6.8** | **11.3** | **3.9** | **4 s** |
 
 Proposed rule for round 4, in the originator only (no wire change):
 
@@ -144,7 +144,7 @@ Proposed rule for round 4, in the originator only (no wire change):
 2. Make the residual threshold `clamp(capacity / 10, 1 Mbit/s, 10 Mbit/s)` instead of 10 Mbit/s. Only together with rule 1: alone it raised the slow link from 3.9 to 10.4.
 3. Leave the delay, loss and jitter thresholds and the 2 to 4 s limiter as they are. A limiter that backs off to `metric_refresh_s` hides loss changes for up to 29 s.
 
-Effect on the recorded data: on bursts with a period up to 10 s the residual stops changing, and the advertised value was more than a tenth of capacity above the measured one in at most 0.6 % of edge-seconds (current rule: up to 10 %). The replay did not model rule 1 for the urgent `EdgeLsa` (it anchors the momentary value there), so the figures for loads with many urgent frames have to be checked on the real code. The price is that a bursting link is advertised at its burst residual all the time, and recovers 10 s after the last burst. The receiving node has to use the same minimum for its own incoming edge, or its metrics and topology API show another residual than the rest of the mesh.
+Effect on the recorded data: on bursts with a period up to 10 s the residual stops changing, and the advertised value was more than a tenth of capacity above the measured one in at most 0.6 % of edge-seconds (current rule: up to 10 %). The replay puts the minimum into the urgent `EdgeLsa` frames too. The price is that a bursting link is advertised at its burst residual all the time, and recovers 10 s after the last burst. The receiving node has to use the same minimum for its own incoming edge, or its metrics and topology API show another residual than the rest of the mesh.
 
 On `veer/v2`, the default, the residual travels in the `EdgeLsa`, where a change of 5 Mbit/s counts as a delta (`classify_lsa_change`). Building the minimum into the entry covers that too; the `v2` rate was not measured, and its threshold is not part of this proposal. What is left in the 7 to 11 per minute figures is jitter, p95 and loss (the loaded batch and overload), which this rule does not touch.
 

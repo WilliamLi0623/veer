@@ -154,7 +154,11 @@ def replay(events, rule, capacity, refresh_s=30, min_ms=2000, max_ms=4000):
         if kind == "anchor":
             # An urgent EdgeLsa: it moves the comparison point and the limiter's last send.
             for m in entries:
-                anchor[m["peer"]] = (dict(m, slope=slopes.get(m["peer"], 0)), mono_s)
+                sent = dict(m, slope=slopes.get(m["peer"], 0))
+                if rule.get("residual_window"):
+                    # The rule puts the same minimum into this frame.
+                    sent["residual"] = min([m["residual"], *recent.get(m["peer"], [])])
+                anchor[m["peer"]] = (sent, mono_s)
             last_ms = mono_s * 1000
             continue
         slopes.update((m["peer"], m["slope"]) for m in entries)
@@ -233,7 +237,8 @@ def rules(capacity):
     slow = {"max_ms": 30_000, "reset_after_ms": lambda cur: max(60_000, 2 * cur)}
     return {
         "current": {},
-        "limiter_30s": slow,
+        "limiter_30s": {"max_ms": 30_000},
+        "limiter_30s_sticky": slow,
         "limiter_8s": {"max_ms": 8_000, "reset_after_ms": lambda cur: 2 * cur + 2_000},
         "relative_thresholds": {"jitter_rel": 0.5, "residual_x10": relative},
         "residual_min5": {"residual_window": 5},
@@ -270,7 +275,7 @@ def analyze(a):
                 "stale_pct": round(100 * total["stale_ticks"] / max(total["ticks"], 1), 1),
                 "residual_overstated_pct": round(100 * total["over"] / max(total["edges"], 1), 1),
                 "residual_understated_pct": round(100 * total["under"] / max(total["edges"], 1), 1),
-                "loss_wait_max_s": max(total.get("loss_waits", {0: 0})),
+                "loss_wait_max_s": max(total.get("loss_waits") or {0: 0}),
                 "mismatch": total["mismatch"]}
         # Measured control bytes (UDP payload), per node per minute.
         tx = {}
@@ -285,6 +290,10 @@ def analyze(a):
                         "tx_per_node_min": {f"{k}_{u}": round(v / (seconds / 60) / len(nodes))
                                             for (k, u), v in tx.items() if v}}
     print(json.dumps({"loadavg": run_["loadavg"], "scenarios": result}, indent=1))
+    wrong = {n: r["rules"]["current"]["mismatch"] for n, r in result.items()
+             if r["rules"]["current"]["mismatch"]}
+    if wrong:
+        sys.exit(f"the replay of the current rule does not match what was sent: {wrong}")
 
 
 def main():

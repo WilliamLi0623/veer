@@ -28,7 +28,7 @@ index ccf5969..c222b12 100644
          for e in entries {
              // A slope measured against another incarnation of the peer says nothing about this one.
              let slope = self
-@@ -4528,3 +4536,18 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+@@ -4528,3 +4536,18 @@
          let _ = std::fs::remove_dir_all(&dir);
      }
  }

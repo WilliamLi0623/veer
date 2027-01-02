@@ -5,7 +5,7 @@ Root, Linux, Python 3.9+ with `cryptography`. Needs no `wg` tool. Every namespac
 srv6-lab-r2m-<tag>-n<id> and removed on exit. Adds nothing to the root namespace: each veth pair is
 created inside one namespace and its other end moved to the peer.
 """
-import ctypes, os, shutil, socket, struct, subprocess, time, zlib
+import ctypes, os, re, shutil, socket, struct, subprocess, time, zlib
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives import serialization as ser
 
@@ -36,9 +36,9 @@ def _attr(kind, data):
     return struct.pack("=HH", n, kind) + data + b"\0" * (-n % 4)
 
 
-def _genl(sock, family, cmd, attrs):
+def _genl(sock, family, cmd, attrs, flags=5):
     body = struct.pack("=BBH", cmd, 1, 0) + attrs
-    sock.send(struct.pack("=IHHII", 16 + len(body), family, 5, 1, 0) + body)
+    sock.send(struct.pack("=IHHII", 16 + len(body), family, flags, 1, 0) + body)
     reply = sock.recv(8192)
     if struct.unpack_from("=H", reply, 4)[0] == 2:
         err = struct.unpack_from("=i", reply, 16)[0]
@@ -49,7 +49,8 @@ def _genl(sock, family, cmd, attrs):
 
 def _wg_config(ns, iface, private, port, peer_public, endpoint, peer_port):
     sock = in_netns(ns, lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16))
-    reply = _genl(sock, 16, 3, _attr(2, b"wireguard\0"))
+    # Without NLM_F_ACK: its ACK would be read as the answer to the next request.
+    reply = _genl(sock, 16, 3, _attr(2, b"wireguard\0"), flags=1)
     off, family = 20, None
     while off + 4 <= len(reply):
         n, kind = struct.unpack_from("=HH", reply, off)
@@ -85,8 +86,14 @@ class Lab:
         self.procs = {}
         # veerd binds the API in the caller's namespace, so every node needs its own port.
         self.port = 21000 + zlib.crc32(tag.encode()) % 400 * 60
-        shutil.rmtree(work, ignore_errors=True)  # keygen refuses to overwrite
-        os.makedirs(work, mode=0o700)
+        if not re.fullmatch(r"[a-z0-9]{1,12}", tag):
+            raise ValueError(f"tag {tag!r}: lower-case letters and digits, 12 at most")
+        # keygen refuses to overwrite, so an earlier lab goes; anything else stays.
+        if os.path.isdir(work) and os.listdir(work):
+            if not os.path.exists(f"{work}/registry.unsigned.toml"):
+                raise RuntimeError(f"{work} is not empty and not an earlier lab")
+            shutil.rmtree(work)
+        os.makedirs(work, mode=0o700, exist_ok=True)
 
     def ns(self, node):
         return f"srv6-lab-r2m-{self.tag}-n{node}"
@@ -145,6 +152,10 @@ class Lab:
         CONFIG_LWTUNNEL cannot hold the seg6 routes, so veerd's own installs fail and S-BFD runs
         unencapsulated over these. A multi-hop backup therefore takes the direct link too."""
         ip = ("ip", "-n", ns)
+        if subprocess.run([*ip, "-6", "route", "add", "fd7e:7eff::1/128", "encap", "seg6local",
+                           "action", "End", "dev", "sr0"], stderr=subprocess.DEVNULL).returncode == 0:
+            raise RuntimeError("this kernel has seg6 routes: veerd would use them, and this lab has "
+                               "no SRv6 underlay, so every S-BFD probe would be lost")
         sh(*ip, "link", "add", "vrf-c10", "type", "vrf", "table", "1030")
         sh(*ip, "link", "set", "vrf-c10", "up")
         sh(*ip, "link", "add", "svc30", "type", "dummy")
@@ -256,6 +267,11 @@ capacity_mbps = {self.capacity}
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
+
+    def check_alive(self):
+        dead = [n for n, p in self.procs.items() if p.poll() is not None]
+        if dead:
+            raise RuntimeError(f"veerd of node(s) {dead} exited, see {self.work}/n*.log")
 
     def metrics(self, node):
         """{'name{labels}': float}; empty while the daemon is not answering."""

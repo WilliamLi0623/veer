@@ -65,7 +65,7 @@ def sample(lab, nodes, seconds, series, t0):
 
 def framing(a):
     lab = Lab(a.tag, 2, [(1, 2)], a.work, a.veerd, a.veerctl)
-    out = {}
+    out, sink = {}, None
     try:
         lab.build()
         sink = subprocess.Popen(["ip", "netns", "exec", lab.ns(2), "python3",
@@ -88,8 +88,10 @@ def framing(a):
                 row[label] = {"packets": pkts, "bytes_per_packet": round(bytes_ / max(pkts, 1), 1)}
             out[f"udp_payload_{size}"] = row
             print(size, json.dumps(row))
-        sink.kill()
     finally:
+        if sink:
+            sink.kill()
+            sink.wait()
         lab.close()
     return out
 
@@ -112,7 +114,10 @@ def control(a):
             lab.start(n)
         t0 = time.monotonic()
         sample(lab, [1], a.warm, series, t0)
+        lab.check_alive()
         m = lab.metrics(1)
+        if not m:
+            raise RuntimeError("no metrics from node 1")
         out["wire_epoch_v3"] = m.get('te_wire_epoch{epoch="v3"}')
         out["sbfd_up"] = [sum(v for k, v in m.items() if k.startswith(f"te_sbfd_{s}_up"))
                           for s in ("primary", "backup")]
@@ -124,6 +129,7 @@ def control(a):
             sample(lab, [1], 8, series, t0)
             lab.start(2)
             sample(lab, [1], a.restart, series, t0)
+        lab.check_alive()
         out["phases"] = {"steady_from": steady_from, "restart_at": restart_at}
         out["series"] = series
         out["summary"] = {}
