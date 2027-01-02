@@ -11,12 +11,17 @@ cached .deb has its index hash beside it and is checked against it before every 
 
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import re
 import sys
 import urllib.request
+import zlib
+
+# A body cut off by the mirror (IncompleteRead) is an HTTPException, not an OSError.
+UNREACHABLE = (OSError, EOFError, http.client.HTTPException, zlib.error)
 
 BASE = os.environ.get("K612_BASE_URL", "https://deb.debian.org/debian/")
 INDEX = "dists/trixie/main/binary-amd64/Packages.gz"
@@ -55,7 +60,7 @@ def resolve(pick: pathlib.Path) -> None:
     pick.unlink(missing_ok=True)
     try:
         index = gzip.decompress(download(INDEX, 30)).decode("utf-8", "replace")
-    except (OSError, EOFError) as e:
+    except UNREACHABLE as e:
         warn(f"Debian package index unreachable ({e}); the newest cached 6.12 kernel will be used")
         return
     best = newest(index)
@@ -86,7 +91,7 @@ def fetch(pick: pathlib.Path, cache: pathlib.Path) -> tuple[pathlib.Path, bool]:
             return deb, True
         try:
             data = download(want["filename"], 120)
-        except (OSError, EOFError) as e:
+        except UNREACHABLE as e:
             warn(f"cannot download {deb.name} ({e}); trying the newest cached kernel")
         else:
             got = hashlib.sha256(data).hexdigest()

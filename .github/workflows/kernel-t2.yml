@@ -33,6 +33,7 @@ jobs:
       run: ${{ steps.filter.outputs.run }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
+        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
 
@@ -392,9 +393,9 @@ jobs:
           sudo depmod -a "$KVER"
           ls -la "/boot/vmlinuz-${KVER}" "/lib/modules/${KVER}"
 
-      # Only the kernel the index names goes under its version's key, never a fallback.
+      # Only the kernel the index names goes under its version's key, never a fallback. One suite saves.
       - name: Save the Linux 6.12 LTS kernel package
-        if: steps.fetch-k612.outputs.current == 'true' && steps.cache-k612.outputs.cache-hit != 'true'
+        if: matrix.suite == 'functional-core' && steps.fetch-k612.outputs.current == 'true' && steps.cache-k612.outputs.cache-hit != 'true'
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809
         with:
           path: /tmp/debian-k612

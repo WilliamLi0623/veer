@@ -21,15 +21,23 @@ import window as bench_window  # noqa: E402
 
 # G2 limit for steady-state cells, whose windows are whole LSA refresh periods (window.py).
 G2_STEADY_LIMIT_PCT = 1.5
-# How far from a whole number of seconds a node's window may be. Both ends are read within
-# milliseconds of a 1 s tick (window.py); recorded windows stay within 0.002 s.
-WINDOW_TOLERANCE_S = 0.1
 # The cut probe tries the relay's graph about 10 times a second; half of that must have answered.
 G7_MIN_POLLS_PER_S = 5
 
 
+def cut_edge_up_at_t0(cdir: Path) -> bool:
+    """The observer (node 3) saw O->Y (1->2) up before the cut; if not, its loss is no detection."""
+    graph = json.loads((cdir / "raw" / "t0_n3.graph.json").read_text())
+    return any(
+        e.get("src") == 1 and e.get("dst") == 2 and not e.get("link_down", False)
+        for e in graph.get("edges", [])
+    )
+
+
 def window_is_aligned(node_durs: list[float], period: int) -> bool:
-    return all(abs(s - round(s)) <= WINDOW_TOLERANCE_S and round(s) % period == 0 for s in node_durs)
+    return bool(node_durs) and all(
+        bench_window.closes_window(0, s * 1000, period, period) for s in node_durs
+    )
 
 PROM_LINE_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+eE0-9.]+)$')
 
@@ -361,6 +369,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
         "evictions_silence_total": evictions_silence_total,
         "proto199_writes": int(timing["proto199_writes"]),
         "cut_trace": cut_trace,
+        "cut_edge_up_at_t0": cut_edge_up_at_t0(cdir) if topo == "cut" else None,
         "mx_trace": mx_trace,
         "identity_mode": id_mode,
         "wire_epoch": wire_ep,
@@ -544,6 +553,8 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 need = G7_MIN_POLLS_PER_S * int(ct.get("cut_duration_s") or 0)
                 if polls < max(need, 1):
                     failures.append(f"{cid}: G7 {polls} successful polls of Y during the cut, need {max(need, 1)}")
+                if not r.get("cut_edge_up_at_t0"):
+                    failures.append(f"{cid}: G7 observer did not see O->Y up before the cut")
                 if ct.get("y_lost_o_lsa"):
                     failures.append(f"{cid}: G7 Y lost O's LSA during asymmetric cut!")
                 if ct.get("observer_detect_ms") is None:

@@ -4,11 +4,13 @@
 
 import gzip
 import hashlib
+import http.client
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -76,6 +78,26 @@ class K612(unittest.TestCase):
         self.publish("6.12.11")
         (self.mirror / "pool/linux-image-6.12.11+deb13-amd64.deb").unlink()
         self.assertEqual(self.run_once(), (b"6.12.10", False))
+
+    def test_a_body_cut_off_by_the_mirror_uses_the_cache(self):
+        self.publish("6.12.10")
+        self.run_once()
+        self.publish("6.12.11")
+        whole = k612.download
+
+        def cut_deb(path, timeout):
+            if path.endswith(".deb"):
+                raise http.client.IncompleteRead(b"6.1")
+            return whole(path, timeout)
+
+        cut_index = unittest.mock.Mock(side_effect=http.client.IncompleteRead(b""))
+        for download in (cut_deb, cut_index, lambda path, timeout: whole(path, timeout)[:-9]):
+            with unittest.mock.patch.object(k612, "download", download):
+                if download is cut_deb or download is cut_index:
+                    self.assertEqual(self.run_once(), (b"6.12.10", False))
+                else:
+                    k612.resolve(self.pick)
+                    self.assertFalse(self.pick.exists())
 
     def test_wrong_download_and_empty_index_fail(self):
         self.publish("6.12.10")

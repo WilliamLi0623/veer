@@ -38,9 +38,10 @@ class Arithmetic(unittest.TestCase):
         hb0 = 1_000_000
         ok = lambda ms: window.closes_window(hb0, hb0 + ms, 40, 4)
         self.assertTrue(ok(40_003))
-        self.assertTrue(ok(39_600))
+        self.assertTrue(ok(39_900))
+        self.assertTrue(ok(40_100))
         self.assertTrue(ok(43_998))
-        for ms in (36_000, 39_000, 41_000, 43_000):
+        for ms in (36_000, 39_000, 39_600, 40_150, 41_000, 43_000):
             self.assertFalse(ok(ms), ms)
 
     def run_wait(self, hb_at_ms, hb0, start_ms):
@@ -115,10 +116,10 @@ class GateLimit(unittest.TestCase):
             self.assertIn(part, msg)
 
 
-def cut_result(cid="C-N10-demand", mode="demand", polls=180, detect=600, **extra):
+def cut_result(cid="C-N10-demand", mode="demand", polls=180, detect=600, up=True, **extra):
     trace = {"cut_duration_s": 20, "y_polls": polls, "y_lost_o_lsa": False, "observer_detect_ms": detect}
     return cell_result("cut", duration_s=29.0, id=cid, relay_mode=mode, nodes=10, degree=9,
-                       cut_trace=trace, **extra)
+                       cut_trace=trace, cut_edge_up_at_t0=up, **extra)
 
 
 def g7_failures(*results):
@@ -133,6 +134,9 @@ class CutGate(unittest.TestCase):
         for trace in (None, {}):
             msg = g7_failures(cell_result("cut", cut_trace=trace))
             self.assertTrue(msg and "no cut trace" in msg[0], msg)
+
+    def test_an_edge_that_was_never_up_is_no_detection(self):
+        self.assertIn("before the cut", g7_failures(cut_result(up=False, detect=0))[0])
 
     def test_too_few_successful_polls_fail(self):
         self.assertEqual(g7_failures(cut_result(polls=100)), [])
@@ -155,6 +159,10 @@ class WindowGate(unittest.TestCase):
             self.assertTrue(scale.window_is_aligned([s], 4), s)
         for s in (40.11, 39.6, 40.49, 41.0, 42.0):
             self.assertFalse(scale.window_is_aligned([40.0, s], 4), s)
+
+    def test_no_window_is_not_aligned(self):
+        self.assertFalse(scale.window_is_aligned([], 4))
+        self.assertFalse(scale.window_is_aligned([0.001], 4))
 
     def test_an_unaligned_steady_window_fails(self):
         def failures(r):
