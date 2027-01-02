@@ -462,6 +462,9 @@ wait_sbfd_armed() {
   done
   echo "FAIL: S-BFD did not arm both primary & backup on port ${port}" >&2
   http_get "http://127.0.0.1:${port}/metrics" | grep '^te_sbfd_' >&2 || true
+  if [[ "${L2_M0_ACTIVE:-0}" == "1" && "$port" == "19681" ]]; then
+    l2m0_dump
+  fi
   ip -n srv6-lab-l2-n1 -4 rule show >&2 || true
   ip -n srv6-lab-l2-n1 -4 route show table all >&2 || true
   ip -n srv6-lab-l2-n1 -6 route show table all >&2 || true
@@ -953,12 +956,27 @@ l2m_dump() {
   done
 }
 
+l2m0_dump() {
+  echo "--- L2-M0 restarted PE1 /v1/graph" >&2
+  http_get "http://127.0.0.1:19681/v1/graph" >&2 || true
+  echo "--- L2-M0 restarted PE1 complete log" >&2
+  if [[ -f "${WORK_DIR}/n1-m0.log" ]]; then
+    cat "${WORK_DIR}/n1-m0.log" >&2 || true
+  else
+    latest_n1="$(ls -t "${WORK_DIR}"/n1*.log 2>/dev/null | head -n 1 || true)"
+    [[ -n "$latest_n1" ]] && cat "$latest_n1" >&2 || true
+  fi
+}
+
 expect() { # <tag> <description> <timeout_s> <command>...
   local tag="$1" desc="$2" deadline=$((SECONDS + $3))
   shift 3
   until "$@"; do
     if (( SECONDS >= deadline )); then
       echo "FAIL [${tag}]: ${desc}" >&2
+      if [[ "$tag" == "L2-M0" ]]; then
+        l2m0_dump
+      fi
       l2m_dump
       return 1
     fi
@@ -974,12 +992,14 @@ UP2=(eline-c30=up/active eline-flex=up/active)
 UP3=("${UP2[@]}" eline-strip=up/active)
 
 echo "=== [L2-M0] Restoring Apply mode on PE1 ==="
+L2_M0_ACTIVE=1
 stop_node 1
 start_node 1 m0
 expect L2-M0 "PE1 not up" 45 l2_is 19681 "${UP2[@]}"
 expect L2-M0 "PE2 not up" 45 l2_is 19687 "${UP2[@]}"
 wait_sbfd_armed 19681 25
 wait_ce_ping 198.51.100.2 "L2-M0 port-mode"
+L2_M0_ACTIVE=0
 
 echo "=== [L2-M1] Reloading te_l2_pw_map under live traffic ==="
 a1="$(ac_ifindex n1 ac1)"

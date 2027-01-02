@@ -15,10 +15,10 @@ use crate::compute::{
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
-    compile_policy_route, ensure_neighbor_locators, peer_nexthop_id,
-    populate_multi_transport_desired_spec, reconcile_startup_orphans, sbfd_restart_hold,
-    sbfd_restart_hold_end_ns, sync_probe_tables, transport_nexthop_gateway, BootDataplaneSnapshot,
-    StartupDesiredSpec,
+    compile_policy_route, elapsed_ms_between, elapsed_ms_since, ensure_neighbor_locators,
+    peer_nexthop_id, populate_multi_transport_desired_spec, reconcile_startup_orphans,
+    sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables, transport_nexthop_gateway,
+    BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
     apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexDataplanePlan, FlexLinkSets,
@@ -121,18 +121,19 @@ fn drain_sbfd_sock(
     key: &SbfdKey,
     state: &std::sync::Mutex<SbfdSessionState>,
     dbuf: &mut [u8; 128],
-) {
+) -> bool {
+    let mut resumed = false;
     for _ in 0..64 {
         let Ok((n, _, rx_i64)) = try_recv_udp_with_kernel_ts(sock, dbuf) else {
             break;
         };
         if let Some(pkt) = decode_sbfd(&dbuf[..n], key) {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_reply(&pkt, rx_i64.max(0) as u64);
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.on_reply(&pkt, rx_i64.max(0) as u64);
+            resumed |= st.take_peer_resumed_log();
         }
     }
+    resumed
 }
 
 async fn send_pqk_batch(
@@ -993,6 +994,8 @@ fn evaluate_and_apply_live_transports(
                                 proof_age_ms: None,
                                 evidence_wait_ms: None,
                                 install_ms: None,
+                                detection_ms: None,
+                                primary_replies_during_evidence_wait: None,
                             };
                             eprintln!(
                                 "TRANSPORT_SWITCH peer={}({}) [{reason}]: tx {from} ({from_iface}) -> tx {to} ({}) gain={improvement_ms:.2}ms",
@@ -1815,14 +1818,22 @@ fn run_sbfd_worker(
             for (pfd, &(si, slot)) in poll_fds.iter_mut().zip(poll_slots.iter()) {
                 if (pfd.revents & (libc::POLLIN | libc::POLLERR)) != 0 {
                     let s = &sessions[si];
-                    match slot {
+                    let resumed = match slot {
                         0 => drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf),
                         1 => drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf),
                         _ => {
                             if let Some(ref sh) = s.shared_tx_std {
-                                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+                                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf)
+                            } else {
+                                false
                             }
                         }
+                    };
+                    if resumed {
+                        eprintln!(
+                            "INFO S-BFD peer {} heard again after silence",
+                            s.dst_id.get()
+                        );
                     }
                     pfd.revents = 0;
                 }
@@ -1830,10 +1841,16 @@ fn run_sbfd_worker(
         }
         #[cfg(not(target_os = "linux"))]
         for s in &sessions {
-            drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf);
-            drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
+            let mut resumed = drain_sbfd_sock(&s.tx_pri_std, &key, &s.state, &mut dbuf);
+            resumed |= drain_sbfd_sock(&s.tx_bk_std, &key, &s.state, &mut dbuf);
             if let Some(ref sh) = s.shared_tx_std {
-                drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+                resumed |= drain_sbfd_sock(sh, &key, &s.state, &mut dbuf);
+            }
+            if resumed {
+                eprintln!(
+                    "INFO S-BFD peer {} heard again after silence",
+                    s.dst_id.get()
+                );
             }
         }
 
@@ -2026,19 +2043,26 @@ fn run_sbfd_worker(
                     }
                     SbfdVerdict::Install(targets) => targets,
                 };
-                let (proof_age_ms, evidence_wait_ms) = s
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .evidence_timing_ns(now_u)
-                    .map(|(proof, wait)| (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0))
-                    .unzip();
+                let (
+                    proof_age_ms,
+                    evidence_wait_ms,
+                    detection_origin_ns,
+                    primary_replies_during_evidence_wait,
+                ) = {
+                    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let timing = st
+                        .evidence_timing_ns(now_u)
+                        .map(|(proof, wait)| {
+                            (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0)
+                        })
+                        .unzip();
+                    let replies = st.primary_replies_during_evidence_wait();
+                    let origin = st.detection_origin_ns();
+                    st.begin_install();
+                    (timing.0, timing.1, origin, replies)
+                };
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
                 let install_start_ns = mono_raw_ns().max(0) as u64;
-                s.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .begin_install();
                 let install_res = programmer.install_routes_batch(&routes);
                 let mut v_idx = Vec::new();
                 let mut v_routes = Vec::new();
@@ -2065,10 +2089,10 @@ fn run_sbfd_worker(
                         verify_err += 1;
                     }
                 }
-                let install_ms = Some(
-                    mono_raw_ns().max(0).saturating_sub(install_start_ns as i64) as f64
-                        / 1_000_000.0,
-                );
+                let install_end_ns = mono_raw_ns().max(0) as u64;
+                let install_ms = Some(elapsed_ms_between(install_start_ns, install_end_ns));
+                let detection_ms =
+                    detection_origin_ns.map(|origin| elapsed_ms_between(origin, install_end_ns));
                 if !committed.is_empty() {
                     s.state
                         .lock()
@@ -2109,6 +2133,8 @@ fn run_sbfd_worker(
                     proof_age_ms,
                     evidence_wait_ms,
                     install_ms,
+                    detection_ms,
+                    primary_replies_during_evidence_wait,
                 });
             }
         }
@@ -3904,6 +3930,9 @@ pub(crate) fn run_agent(
                             proof_age_ms: notice.proof_age_ms,
                             evidence_wait_ms: notice.evidence_wait_ms,
                             install_ms: notice.install_ms,
+                            detection_ms: notice.detection_ms,
+                            primary_replies_during_evidence_wait: notice
+                                .primary_replies_during_evidence_wait,
                         };
                         shipper.try_ship(ev.clone());
                         events.push_back(ev);
@@ -4553,6 +4582,7 @@ pub(crate) fn run_agent(
                         }
                     }
                     if !routes.is_empty() {
+                        let install_start_ns = mono_raw_ns().max(0) as u64;
                         let install_res = programmer.install_routes_batch(&routes);
                         let mut verify_indices = Vec::new();
                         let mut verify_routes = Vec::new();
@@ -4570,6 +4600,7 @@ pub(crate) fn run_agent(
                         } else {
                             Vec::new()
                         };
+                        let install_ms = Some(elapsed_ms_since(install_start_ns));
                         let mut deferred_logs: Vec<(String, String, String, String, TeEvent)> = Vec::new();
                         let mut batch_committed_pidxs: Vec<usize> = Vec::new();
                         for (vi, &si) in verify_indices.iter().enumerate() {
@@ -4607,7 +4638,9 @@ pub(crate) fn run_agent(
                                     new_cost_ms: s.chosen.cost_ms,
                                     proof_age_ms: None,
                                     evidence_wait_ms: None,
-                                    install_ms: None,
+                                    install_ms,
+                                    detection_ms: None,
+                                    primary_replies_during_evidence_wait: None,
                                 };
                                 deferred_logs.push((p.rule.name.clone(), kind.as_str().to_string(), s.reason.clone(), s.summary.clone(), ev));
                             } else {
@@ -4687,6 +4720,8 @@ pub(crate) fn run_agent(
                             proof_age_ms: None,
                             evidence_wait_ms: None,
                             install_ms: None,
+                            detection_ms: None,
+                            primary_replies_during_evidence_wait: None,
                         };
                         eprintln!("AUDIT bounded_agent_tune '{}' [{}]: {}", p.rule.name, tcmd.diff_summary, tcmd.req.reason);
                         shipper.try_ship(ev.clone());
@@ -5562,6 +5597,8 @@ pub(crate) fn run_agent(
                                 proof_age_ms: None,
                                 evidence_wait_ms: None,
                                 install_ms: None,
+                            detection_ms: None,
+                            primary_replies_during_evidence_wait: None,
                             };
                             eprintln!(
                                 "TRANSPORT_REF_SPLICE peer={}({}) tx {} -> {} (shift={:+.3} ms)",
@@ -6609,6 +6646,7 @@ pub(crate) fn run_agent(
                                 if nf_frozen {
                                     p.frozen = true;
                                 } else if let Ok(desired) = compile_policy_route(backend.as_ref(), &backend_ctx, &p.rule, p.rule.table_id, p.route_key.dst, p.route_key.prefix_len, &chosen) {
+                                    let install_start_ns = mono_raw_ns().max(0) as u64;
                                     match programmer.install_route(&desired) {
                                         Ok(()) => match programmer
                                             .verify_routes_batch(std::slice::from_ref(&desired))
@@ -6617,6 +6655,8 @@ pub(crate) fn run_agent(
                                             .unwrap_or(Ok(()))
                                         {
                                             Ok(()) => {
+                                                let install_ms =
+                                                    Some(elapsed_ms_since(install_start_ns));
                                                 // Sync fixed primary/backup probe tables (never follows active!).
                                                 sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
                                                 // Commit ONLY after install + verify succeed (2PC!).
@@ -6649,7 +6689,9 @@ pub(crate) fn run_agent(
                                                     new_cost_ms: chosen.cost_ms,
                                                     proof_age_ms: None,
                                                     evidence_wait_ms: None,
-                                                    install_ms: None,
+                                                    install_ms,
+                                                    detection_ms: None,
+                                                    primary_replies_during_evidence_wait: None,
                                                 };
                                                 shipper.try_ship(ev.clone());
                                                 events.push_back(ev);
@@ -7352,6 +7394,7 @@ pub(crate) fn run_agent(
                         } else {
                             policies.iter().map(|p| p.sm.confirm_set_installs).sum()
                         },
+                        switch_histograms: shipper.switch_histograms(),
                         active_wire_epoch: identity_rt.active_epoch(),
                         identity_registry_generation: identity_rt.registry_generation(),
                         identity_registry_reloads_ok: identity_rt.registry_reloads_ok,
@@ -7443,6 +7486,8 @@ fn sync_policy_mtu_infeasible(
                 proof_age_ms: None,
                 evidence_wait_ms: None,
                 install_ms: None,
+                detection_ms: None,
+                primary_replies_during_evidence_wait: None,
             };
             eprintln!(
                 "WARN PolicyMtuInfeasible '{}': min_path_mtu={} (required underlay >= {} B)",
@@ -7502,6 +7547,8 @@ fn sync_route_mtu_below_v6_min(
                 proof_age_ms: None,
                 evidence_wait_ms: None,
                 install_ms: None,
+                detection_ms: None,
+                primary_replies_during_evidence_wait: None,
             };
             eprintln!(
                 "WARN RouteMtuBelowIpv6Min '{}': inner_mtu={} B < 1280 B (route_mtu={})",

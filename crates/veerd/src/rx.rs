@@ -659,10 +659,13 @@ pub(crate) async fn handle_rx_frame(
                     if let Some(mst) = ctx.mtu_states.get_mut(&(p.src, from_tx)) {
                         mst.reset_search_on_recovery();
                     }
-                    ctx.silent_down_peers.remove(&p.src);
+                    let heard_after_silence = ctx.silent_down_peers.remove(&p.src);
                     ctx.silent_since_ns.remove(&p.src);
                     ctx.plr_notified_silent.remove(&p.src);
                     ctx.advertised_silent.remove(&p.src);
+                    if heard_after_silence {
+                        eprintln!("INFO peer {} heard again after silence", p.src.get());
+                    }
                 }
                 let ref_tx = ctx.tx_tracker.active_ref_tx(p.src);
                 if from_tx == ref_tx && st.check_fast_attack() {

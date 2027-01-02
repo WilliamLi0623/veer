@@ -1418,6 +1418,10 @@ pub struct TeEvent {
     pub evidence_wait_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detection_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_replies_during_evidence_wait: Option<u64>,
 }
 
 #[cfg(test)]

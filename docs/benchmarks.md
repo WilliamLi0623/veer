@@ -28,6 +28,8 @@ The static musl binaries of `v0.8.1` are `veerd` `3.12 MiB` (x86_64) and `2.47 M
 
 S-BFD failover events also expose optional `proof_age_ms`, `evidence_wait_ms`, and `install_ms` values. They measure the delay from the primary's timeout to the backup reply that started the failover, the wait for the remaining evidence, and route install plus verification time. Other event types omit these fields.
 
+Round 3 evidence on `main` after `v0.8.2` additionally exposes `detection_ms` and `primary_replies_during_evidence_wait` for S-BFD failovers, plus fixed-cardinality `te_policy_switch_install_seconds` and `te_policy_switch_detection_seconds` histograms. These fields are not part of the `v0.8.1` evidence or release behavior.
+
 `v0.8.1` also prevents the 1 s `sec_tick` audit from restoring a primary route while an S-BFD 2PC install is waiting for the main loop to acknowledge it. The audit resumes after acknowledgement.
 
 ## 1. Environment

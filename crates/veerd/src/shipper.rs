@@ -8,6 +8,7 @@
 //!     so disk latency or HTTP blackholes never block the single-threaded Tokio reactor or S-BFD.
 
 use serde::Serialize;
+use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use veer_common::TeEvent;
+use veer_common::{SwitchTimingHistograms, TeEvent};
 
 pub const EVENT_LOG_MAX_BYTES: u64 = 1_048_576; // 1 MiB
 
@@ -104,6 +105,10 @@ struct VictoriaLogRecord<'a> {
     evidence_wait_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     install_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detection_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_replies_during_evidence_wait: Option<u64>,
 }
 
 pub fn format_victorialogs_jsonl(ev: &TeEvent) -> String {
@@ -129,6 +134,8 @@ pub fn format_victorialogs_jsonl(ev: &TeEvent) -> String {
         proof_age_ms: ev.proof_age_ms,
         evidence_wait_ms: ev.evidence_wait_ms,
         install_ms: ev.install_ms,
+        detection_ms: ev.detection_ms,
+        primary_replies_during_evidence_wait: ev.primary_replies_during_evidence_wait,
     };
     let mut line = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
@@ -148,10 +155,12 @@ pub struct EventShipperHandle {
     http_tx: Option<mpsc::Sender<TeEvent>>,
     log_tx: Option<std::sync::mpsc::SyncSender<String>>,
     pub counters: Arc<ShipCounters>,
+    switch_histograms: RefCell<SwitchTimingHistograms>,
 }
 
 impl EventShipperHandle {
     pub fn try_ship(&self, ev: TeEvent) {
+        self.switch_histograms.borrow_mut().observe_event(&ev);
         if let Some(ref ltx) = self.log_tx {
             let line = format_victorialogs_jsonl(&ev);
             if ltx.try_send(line).is_err() {
@@ -163,6 +172,10 @@ impl EventShipperHandle {
                 self.counters.drops.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn switch_histograms(&self) -> SwitchTimingHistograms {
+        *self.switch_histograms.borrow()
     }
 }
 
@@ -242,6 +255,7 @@ pub fn spawn_event_shipper(
         http_tx,
         log_tx,
         counters,
+        switch_histograms: RefCell::new(SwitchTimingHistograms::default()),
     }
 }
 
@@ -297,6 +311,8 @@ mod tests {
             proof_age_ms: Some(19.0),
             evidence_wait_ms: Some(5.0),
             install_ms: Some(0.25),
+            detection_ms: Some(25.5),
+            primary_replies_during_evidence_wait: Some(2),
         };
         let line = format_victorialogs_jsonl(&ev);
         assert!(line.ends_with('\n'));
@@ -308,5 +324,7 @@ mod tests {
         assert_eq!(v["proof_age_ms"], 19.0);
         assert_eq!(v["evidence_wait_ms"], 5.0);
         assert_eq!(v["install_ms"], 0.25);
+        assert_eq!(v["detection_ms"], 25.5);
+        assert_eq!(v["primary_replies_during_evidence_wait"], 2);
     }
 }

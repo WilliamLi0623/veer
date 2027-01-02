@@ -6,6 +6,8 @@ All notable changes to `veer` are documented in this file. The project follows S
 
 Changes on `main` that are not in `v0.8.2`. Where an entry compares with `v0.8.1`, `v0.8.2` behaves the same: it changed the tenant filter, its settings and the scripts around it only.
 
+- **Round 3 switch evidence**: Prometheus now exports fixed-cardinality install and measured detection histograms for committed policy switches. S-BFD failover events include the number of accepted primary replies during the evidence wait and measured detection/install timing. A resumed S-BFD peer emits an informational log line.
+
 - **Stricter SRv6 prefix validation can reject a config that `v0.8.1` accepts**: `usid_prefix`, `full_prefix` and every Flex-Algo `ula_prefix` must now be exactly two hextets (`xxxx:xxxx`) inside `fc00::/7`. `v0.8.1` checks only that a Flex-Algo `ula_prefix` followed by `::` parses as an IPv6 address. A config that fails the new check does not load.
 - **eBPF pin paths outside `/sys/fs/bpf/` are rejected, also in a config that `v0.8.1` accepts**: `ebpf_pin_dir` and `end_bpf_pin_path` must now be under `/sys/fs/bpf/`, without `..`, as `l2_pw_pin_dir` already had to be. A config that fails the check does not load.
 - **A link that carries bulk data stays at the base probe cadence** (`veer/v3`): a link carrying only other nodes' traffic, or only inbound data, backed off like an idle one, so a silent failure took up to about 2.8 s to detect. `veerd` now reads the byte and packet counters of each peer's own interfaces, and while either direction carries bulk data (beyond 256 B per packet at least 16 KiB/s, or at least 256 KiB/s in total) probes that peer at `k = 0` on every transport, also above `adaptive_active_max_k` and on first hops covered by S-BFD. It starts about 2 to 3 s after the traffic does and ends 30 s after the last of it; the post-recovery hold and flap backoff are unchanged.
@@ -31,6 +33,9 @@ Changes on `main` that are not in `v0.8.2`. Where an entry compares with `v0.8.1
 - **Known, not changed**: `probe_interval_ms` has to be the same on all nodes of a mesh. A node judges a peer's silence by its own interval and is not told the peer's, so one of two nodes with different values (on `veer/v2` the one with the shorter value) can declare a healthy link down (also in `v0.8.1`). The runbook describes how to change the value.
 
 ### Public Crate API Changes
+
+- Breaking: `veer_common::TeEvent` adds optional public fields `detection_ms` and `primary_replies_during_evidence_wait` for Round 3 S-BFD evidence.
+- Added `veer_common::{SwitchTimingHistogram, SwitchTimingHistograms, SWITCH_TIMING_BUCKET_LABELS, SWITCH_TIMING_BUCKETS_SECONDS}` for fixed-cardinality switch timing metrics.
 
 Relative to `v0.8.2`. The next crates.io release follows `0.8.0`, so the changes listed under `[0.8.1]` and `[0.8.2]` apply to it too.
 

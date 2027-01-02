@@ -420,6 +420,8 @@ pub struct AgentExtraCounters {
     pub cspf_confirm_set_installs_total: u64,
     /// Wave 4 PR 10: Route C L2 E-Line constant-cardinality telemetry (7 series total).
     pub l2: crate::l2_runtime::L2MetricsCounters,
+    /// Fixed-cardinality switch install and detection timing histograms.
+    pub switch_histograms: veer_common::SwitchTimingHistograms,
 }
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1200,6 +1202,24 @@ fn prom_escape(s: &str) -> String {
         .replace('\r', "\\r")
 }
 
+fn render_switch_timing_histogram(
+    out: &mut (impl std::fmt::Write + ?Sized),
+    name: &str,
+    help: &str,
+    histogram: &veer_common::switch_metrics::SwitchTimingHistogram,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+    for (label, count) in veer_common::switch_metrics::SWITCH_TIMING_BUCKET_LABELS
+        .iter()
+        .zip(histogram.buckets)
+    {
+        let _ = writeln!(out, "{name}_bucket{{le=\"{label}\"}} {count}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", histogram.count);
+    let _ = writeln!(out, "{name}_sum {}", histogram.sum_seconds);
+    let _ = writeln!(out, "{name}_count {}", histogram.count);
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EbpfMetricsSnapshot {
     pub color_stats: ColorStatsSnapshot,
@@ -1788,6 +1808,18 @@ fn render_metrics_tail(snap: &ApiSnapshot, out: &mut dyn std::fmt::Write) {
         extra.l2.installs_reverted
     );
     let _ = writeln!(out, "# HELP te_l2_pw_dropped_max_frame_total Customer Ethernet frames dropped in te_l2_pw because frame length exceeded max_frame.\n# TYPE te_l2_pw_dropped_max_frame_total counter\nte_l2_pw_dropped_max_frame_total {}", extra.l2.dropped_max_frame_total);
+    render_switch_timing_histogram(
+        out,
+        "te_policy_switch_install_seconds",
+        "Committed policy switch route install and read-back duration in seconds.",
+        &extra.switch_histograms.install,
+    );
+    render_switch_timing_histogram(
+        out,
+        "te_policy_switch_detection_seconds",
+        "Observed duration from the last accepted primary reply to a measured failover install in seconds.",
+        &extra.switch_histograms.detection,
+    );
     let _ = writeln!(
         out,
         "# HELP te_wire_epoch Active transmit wire epoch (1 = active).\n# TYPE te_wire_epoch gauge"
@@ -3056,6 +3088,23 @@ mod tests {
                 "local_edges_only={local_only}: rendered {actual} != estimate {est}"
             );
         }
+    }
+
+    #[test]
+    fn switch_timing_histograms_render_buckets_sum_and_count() {
+        let mut snap = ApiSnapshot::default();
+        snap.extra.switch_histograms.install.observe_millis(4.0);
+        snap.extra
+            .switch_histograms
+            .detection
+            .observe_millis(2500.0);
+        let prom = render_metrics_only(&snap);
+        assert!(prom.contains("te_policy_switch_install_seconds_bucket{le=\"0.005\"} 1"));
+        assert!(prom.contains("te_policy_switch_install_seconds_sum 0.004"));
+        assert!(prom.contains("te_policy_switch_install_seconds_count 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_bucket{le=\"2.5\"} 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_bucket{le=\"+Inf\"} 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_count 1"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod pqk_wire;
 pub mod regime_a;
 pub mod scale;
 pub mod sid_space;
+pub mod switch_metrics;
 pub mod types;
 pub mod wire;
 pub mod wire_size;
@@ -67,6 +68,10 @@ pub use regime_a::{
     StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket,
     StructureTransportEntry, UaAllocator, UaTable, MAX_CSNP_ENTRIES, MAX_DYN_FLOOD_EDGES,
     MAX_METRIC_ADJS, MAX_STRUCTURE_ADJS, UA_WITHDRAW_HOLD_S,
+};
+pub use switch_metrics::{
+    SwitchTimingHistogram, SwitchTimingHistograms, SWITCH_TIMING_BUCKETS_SECONDS,
+    SWITCH_TIMING_BUCKET_LABELS,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,

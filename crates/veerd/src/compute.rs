@@ -164,6 +164,8 @@ pub(crate) struct SbfdFailoverNotice {
     pub(crate) proof_age_ms: Option<f64>,
     pub(crate) evidence_wait_ms: Option<f64>,
     pub(crate) install_ms: Option<f64>,
+    pub(crate) detection_ms: Option<f64>,
+    pub(crate) primary_replies_during_evidence_wait: Option<u64>,
 }
 
 pub(crate) type ComputePolicySpec = (

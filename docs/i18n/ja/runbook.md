@@ -52,6 +52,11 @@ curl -s http://<NODE_MGMT_IP>:9186/healthz
 curl -s http://<NODE_MGMT_IP>:9186/v1/paths | jq .
 curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
+```
+
+コミット済みの経路切替レコードには `install_ms` が含まれます。S-BFD フェイルオーバーには追加で `detection_ms` と `primary_replies_during_evidence_wait` が含まれます。Prometheus は固定カーディナリティの `te_policy_switch_install_seconds` と `te_policy_switch_detection_seconds` ヒストグラムを公開します。無音後に再び応答したピアは `INFO S-BFD peer <id> heard again after silence` を記録します。
+
+```sh
 ip -n srv6-lab route show proto 199
 nsenter --net=/run/netns/srv6-lab bpftool net show
 sysctl net.netfilter.nf_hooks_lwtunnel

@@ -195,6 +195,8 @@ pub fn estimate_prometheus_series_with_cycles(
     /// `te_l2_pw_installs_total{result="ok|verify_fail|reverted"}` (3),
     /// `te_l2_pw_dropped_max_frame_total` (1).
     const S_NEW_V07_W4_PR10: usize = 7;
+    /// Round 3 switch timing histograms: two families with 12 buckets, `+Inf`, sum and count.
+    const S_NEW_V09_R3_SWITCH_TIMING: usize = 30;
     const K_EDGE: usize = 12;
     const K_POL: usize = 6;
     const K_SBFD: usize = 11;
@@ -226,6 +228,7 @@ pub fn estimate_prometheus_series_with_cycles(
         + S_NEW_V07_W3_PR8
         + S_NEW_V07_W3_PR8B
         + S_NEW_V07_W4_PR10
+        + S_NEW_V09_R3_SWITCH_TIMING
 }
 
 /// Breakdown of steady-state and peak control-plane heap footprint (bytes).
