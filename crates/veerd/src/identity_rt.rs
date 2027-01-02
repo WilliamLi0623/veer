@@ -22,8 +22,8 @@ use veer_common::{
     StructureAckPacket, StructureAdjEntry, StructureDb, StructureLsaPacket, UaAllocator, UaTable,
     V3FloodVerifyResult, V3Header, VerifiedRegistry, WireEpochController, WireEpochMode, WireError,
     CAP16_ADAPTIVE_PROBE, CAP16_END_DX2, CAP16_FAD_SEMANTICS_2, CAP16_MULTI_CONTAINER,
-    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, MAX_STRUCTURE_ADJS, PROTOCOL_VERSION_V3,
-    UA_WITHDRAW_HOLD_S,
+    CAP16_UA_ADVERT, CAP16_V3, LSA_CAP_V3_READY, MAX_STRUCTURE_ADJS, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V3, UA_WITHDRAW_HOLD_S,
 };
 use veer_probe::lsa::LsaDb;
 use zeroize::Zeroizing;
@@ -303,6 +303,50 @@ fn window_record(
         None => {
             map.insert(key, (boot_epoch, seq, 1u64, now_raw_ns));
         }
+    }
+}
+
+/// Returns whether a point-to-point frame names an endpoint other than its direct ingress peer and
+/// this node. This runs before authentication-derived state is retained, so a valid cluster PSK
+/// cannot make a neighbor appear to speak for a different node or destination.
+#[inline]
+fn p2p_endpoint_mismatch(data: &[u8], from_peer: NodeId, local_id: NodeId) -> bool {
+    let Some(first) = data.first().copied() else {
+        return false;
+    };
+    let Some(((src_start, src_end), (dst_start, dst_end))) = (if first == PROTOCOL_VERSION_V3 {
+        let Some(msg_type) = data.get(2).and_then(|&v| MsgType::from_u8_v3(v)) else {
+            return false;
+        };
+        if veer_common::is_v3_flooded_type(msg_type) {
+            None
+        } else {
+            let dst_start = match msg_type {
+                MsgType::Probe | MsgType::MtuProbe => 32 + 4,
+                MsgType::Csnp | MsgType::StructureAck => 32,
+                _ => return false,
+            };
+            Some(((4, 6), (dst_start, dst_start + 2)))
+        }
+    } else if first >> 4 == PROTOCOL_VERSION
+        && matches!(
+            MsgType::from_u8_v3(first & 0x0f),
+            Some(MsgType::Probe | MsgType::MtuProbe)
+        )
+    {
+        Some(((2, 4), (4, 6)))
+    } else {
+        None
+    }) else {
+        return false;
+    };
+    let read_node = |start: usize, end: usize| {
+        data.get(start..end)
+            .and_then(|bytes| NodeId::new(u16::from_be_bytes([bytes[0], bytes[1]])).ok())
+    };
+    match (read_node(src_start, src_end), read_node(dst_start, dst_end)) {
+        (Some(src), Some(dst)) => src != from_peer || dst != local_id,
+        _ => true,
     }
 }
 
@@ -1501,6 +1545,14 @@ impl IdentityRuntime {
         self.p2p_v3_pair_key(peer_id).is_some()
     }
 
+    /// Records a verified, replay-accepted v2 probe peer while this node transmits v3 probes.
+    /// Callers must invoke this only after the full receive-side probe checks succeed.
+    pub(crate) fn note_v2_probe_peer(&mut self, peer_id: NodeId) {
+        if self.active_epoch() == ActiveWireEpoch::V3 && self.v2_probe_peers.len() < 1024 {
+            self.v2_probe_peers.insert(peer_id);
+        }
+    }
+
     /// Wraps an already-encoded v2 p2p frame (`Probe` / `MtuProbe`) into a pair-MAC `veer/v3`
     /// frame when active TX epoch is `V3` and peer has an active pair MAC key.
     pub(crate) fn wrap_origin_p2p_v2(
@@ -1555,6 +1607,28 @@ impl IdentityRuntime {
         _edge_tx_db: &EdgeTransportDb,
         _wg_nat: &WgNatRuntime,
     ) -> RxDecodeOutcome {
+        if p2p_endpoint_mismatch(data, from_peer, self.my_id) {
+            return RxDecodeOutcome::Rejected;
+        }
+        if self.mode == IdentityMode::Enforce
+            && data
+                .first()
+                .is_some_and(|&first| first >> 4 == PROTOCOL_VERSION)
+        {
+            if let Some(reg) = self.registry.as_ref() {
+                match reg.lookup(from_peer) {
+                    veer_common::RegistryLookup::Revoked => {
+                        self.counters.revoked = self.counters.revoked.saturating_add(1);
+                        return RxDecodeOutcome::Rejected;
+                    }
+                    veer_common::RegistryLookup::Unknown => {
+                        self.counters.unknown_node = self.counters.unknown_node.saturating_add(1);
+                        return RxDecodeOutcome::Rejected;
+                    }
+                    veer_common::RegistryLookup::Active(_) => {}
+                }
+            }
+        }
         if self.active_epoch() == ActiveWireEpoch::V3 && self.v3_entered_at_ns.is_none() {
             self.v3_entered_at_ns = Some(rx_ns);
         }
@@ -1872,13 +1946,6 @@ impl IdentityRuntime {
                             }
                         }
                     }
-                    if self.active_epoch() == ActiveWireEpoch::V3 {
-                        if let Packet::Probe(ref p) = pkt {
-                            if self.v2_probe_peers.len() < 1024 {
-                                self.v2_probe_peers.insert(p.src);
-                            }
-                        }
-                    }
                     RxDecodeOutcome::Ok {
                         pkt,
                         is_v3: false,
@@ -1995,6 +2062,251 @@ mod tests {
             csnp_hw: BTreeMap::new(),
             v3_flood_seen: BTreeMap::new(),
         }
+    }
+
+    fn decode_test_frame(
+        rt: &mut IdentityRuntime,
+        from_peer: NodeId,
+        data: &[u8],
+        rx_ns: i64,
+        psk: &[u8; 32],
+    ) -> RxDecodeOutcome {
+        let cfg = AgentConfig::from_toml_str(
+            r#"
+[probe]
+node_id = 1
+node_name = "n1"
+netns = "srv6-lab"
+metrics_bind = "127.0.0.1:19186"
+psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+"#,
+        )
+        .unwrap();
+        let mut key_cache = NodeKeyCache::new();
+        let lsa_db = LsaDb::new(10);
+        let flex_rt = FlexAlgoRuntime::new(&cfg);
+        let edge_tx_db = EdgeTransportDb::new(10);
+        let wg_nat = WgNatRuntime::new(&cfg);
+        rt.decode_rx_frame(
+            from_peer,
+            data,
+            rx_ns,
+            psk,
+            &mut key_cache,
+            &lsa_db,
+            &flex_rt,
+            &edge_tx_db,
+            &wg_nat,
+        )
+    }
+
+    #[test]
+    fn v2_p2p_source_must_match_ingress_before_state() {
+        let seeds = [(1, [1; 32]), (2, [2; 32]), (3, [3; 32])];
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let psk = [0x42u8; 32];
+        let k2 = veer_common::derive_node_key(&psk, n2);
+        let k3 = veer_common::derive_node_key(&psk, n3);
+        let probe = |src: NodeId, key: &[u8; 32], seq: u64| {
+            veer_common::encode_probe_with_key(
+                &veer_common::ProbePacket {
+                    src,
+                    dst: n1,
+                    flags: 0,
+                    boot_epoch: u64::MAX,
+                    seq,
+                    tx_mono_raw_ns: 1000,
+                    active_tx_id: 0,
+                    probe_tx_id: 0,
+                    echo_peer_epoch: 0,
+                    echo_seq: 0,
+                    echo_dwell_ns: 0,
+                },
+                key,
+            )
+            .unwrap()
+        };
+
+        for (mode, wire_epoch, starts_in_v3) in [
+            (IdentityMode::Off, WireEpochMode::V2, false),
+            (IdentityMode::Observe, WireEpochMode::V2, false),
+            (IdentityMode::Observe, WireEpochMode::Auto, true),
+            (IdentityMode::Enforce, WireEpochMode::V2, false),
+            (IdentityMode::Enforce, WireEpochMode::Auto, true),
+        ] {
+            let mut rt = mk_id_rt(1, &seeds, mode, wire_epoch);
+            if starts_in_v3 {
+                rt.epoch_ctl = WireEpochController::starting_in_v3(5);
+            }
+            let forged = probe(n3, &k3, 1);
+            assert!(matches!(
+                decode_test_frame(&mut rt, n2, &forged, 1_000_000_000, &psk),
+                RxDecodeOutcome::Rejected
+            ));
+            assert!(!rt.v2_probe_peers.contains(&n3));
+            if starts_in_v3 {
+                assert!(rt.probe_wraps_v3(n3));
+                let mut rt3 = mk_id_rt(3, &seeds, mode, wire_epoch);
+                rt3.epoch_ctl = WireEpochController::starting_in_v3(5);
+                let v3_forged = rt3.wrap_origin_p2p_v2(n1, forged.to_vec(), 0, 0);
+                assert_eq!(v3_forged[0], PROTOCOL_VERSION_V3);
+                assert!(matches!(
+                    decode_test_frame(&mut rt, n2, &v3_forged, 1_500_000_000, &psk),
+                    RxDecodeOutcome::Rejected
+                ));
+                assert!(rt.v3_entered_at_ns.is_none());
+                assert!(!rt.peer_verified_epoch.contains_key(&n3));
+            }
+
+            let legitimate = probe(n2, &k2, 2);
+            assert!(matches!(
+                decode_test_frame(&mut rt, n2, &legitimate, 2_000_000_000, &psk),
+                RxDecodeOutcome::Ok { is_v3: false, .. }
+            ));
+            if starts_in_v3 {
+                rt.note_v2_probe_peer(n2);
+                assert!(rt.v2_probe_peers.contains(&n2));
+            }
+        }
+
+        // A relayed LSA still names its origin rather than the direct ingress peer.
+        let mut relay_rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::V2);
+        let relay_entry = EdgeLsaEntry {
+            peer_id: n1,
+            flags: 2,
+            peer_epoch: 1,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 10_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 10_000,
+        };
+        let lsa = encode_edge_lsa_fragments_with_caps(
+            n3,
+            4,
+            1,
+            1,
+            0,
+            std::slice::from_ref(&relay_entry),
+            &k3,
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_test_frame(&mut relay_rt, n2, &lsa[0], 1_000_000_000, &psk),
+            RxDecodeOutcome::Ok {
+                pkt: Packet::EdgeLsa(_),
+                is_v3: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn enforce_rejects_v2_from_revoked_ingress() {
+        let seeds = [(1, [1; 32]), (2, [2; 32]), (3, [3; 32])];
+        let n1 = NodeId::new(1).unwrap();
+        let n2 = NodeId::new(2).unwrap();
+        let n3 = NodeId::new(3).unwrap();
+        let admin_seed = [0xEE; 32];
+        let admin = NodeIdentity::from_seed(admin_seed).unwrap();
+        let psk = [0x42u8; 32];
+        let k3 = veer_common::derive_node_key(&psk, n3);
+        let relay_entry = EdgeLsaEntry {
+            peer_id: n1,
+            flags: 2,
+            peer_epoch: 1,
+            raw_offset_ns: 10_000_000,
+            baseline_offset_ns: 10_000_000,
+            p95_offset_ns: 10_000_000,
+            jitter_us: 100,
+            loss_long_ppm: 0,
+            loss_short_ppm: 0,
+            capacity_mbps_x10: 1000,
+            residual_mbps_x10: 1000,
+            effective_mtu: 1420,
+            attr_gen16: 0,
+            indep_rtt_us: 10_000,
+        };
+        let lsa = encode_edge_lsa_fragments_with_caps(
+            n3,
+            4,
+            1,
+            1,
+            0,
+            std::slice::from_ref(&relay_entry),
+            &k3,
+        )
+        .unwrap();
+
+        let mut revoked_reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: seeds
+                .iter()
+                .map(|&(nid, seed)| RegistryNodeRecord {
+                    node_id: nid,
+                    ed25519_pk: encode_hex(&NodeIdentity::from_seed(seed).unwrap().ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: nid == 2,
+                })
+                .collect(),
+        };
+        revoked_reg.sign_with_admin(admin_seed).unwrap();
+        let mut rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::V2);
+        rt.registry = Some(
+            VerifiedRegistry::build(
+                &revoked_reg,
+                &admin.ed25519_pk(),
+                n1,
+                &NodeIdentity::from_seed([1; 32]).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_test_frame(&mut rt, n2, &lsa[0], 1_000_000_000, &psk),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(rt.counters.revoked, 1);
+        assert!(!rt.v2_probe_peers.contains(&n2));
+
+        let mut removed_reg = MeshRegistry {
+            generation: 1,
+            admin_sig: String::new(),
+            nodes: seeds
+                .iter()
+                .filter(|&&(nid, _)| nid != 2)
+                .map(|&(nid, seed)| RegistryNodeRecord {
+                    node_id: nid,
+                    ed25519_pk: encode_hex(&NodeIdentity::from_seed(seed).unwrap().ed25519_pk()),
+                    roles: vec!["node".into()],
+                    revoked: false,
+                })
+                .collect(),
+        };
+        removed_reg.sign_with_admin(admin_seed).unwrap();
+        let mut unknown_rt = mk_id_rt(1, &seeds, IdentityMode::Enforce, WireEpochMode::V2);
+        unknown_rt.registry = Some(
+            VerifiedRegistry::build(
+                &removed_reg,
+                &admin.ed25519_pk(),
+                n1,
+                &NodeIdentity::from_seed([1; 32]).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_test_frame(&mut unknown_rt, n2, &lsa[0], 1_000_000_000, &psk),
+            RxDecodeOutcome::Rejected
+        ));
+        assert_eq!(unknown_rt.counters.unknown_node, 1);
     }
 
     /// Simulates MX-N4: 2 x v0.5.0 + 2 x v0.6 stay v2; when v0.5 nodes leave, v0.6 nodes
@@ -4214,7 +4526,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         assert_eq!(rt1.counters.bad_sig, 0);
 
         // 2) v0.6 peer in V2 sends a v2 Probe at boot_epoch 500: MUST be accepted (StructureAck
-        //    did NOT prematurely latch v3_seen!) and n2 enters v2_probe_peers.
+        //    did NOT prematurely latch v3_seen!). The receive path records n2 in v2_probe_peers.
         let v2_probe = veer_common::encode_probe_with_key(
             &veer_common::ProbePacket {
                 src: n2,
@@ -4246,6 +4558,7 @@ psk_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
             ),
             RxDecodeOutcome::Ok { is_v3: false, .. }
         ));
+        rt1.note_v2_probe_peer(n2);
         assert!(rt1.v2_probe_peers.contains(&n2));
         assert_eq!(rt1.counters.bad_sig, 0);
 

@@ -16,11 +16,6 @@ on:
         required: false
         default: false
         type: boolean
-      deploy_pages:
-        description: "Deploy signed multi-distro package repository to GitHub Pages"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -747,7 +742,7 @@ jobs:
           exit "$fail"
 
       - name: Archive signed package repository for Pages coexistence
-        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -760,7 +755,7 @@ jobs:
           fi
 
       - name: Upload GitHub Pages artifact
-        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           path: _site
@@ -768,7 +763,7 @@ jobs:
   deploy-pages:
     name: Deploy GitHub Pages Site & Package Repository
     needs: [pages-repo, release-gate]
-    if: (needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    if: needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true'
     concurrency:
       group: "pages"
       cancel-in-progress: false
