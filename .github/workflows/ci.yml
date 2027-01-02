@@ -460,6 +460,7 @@ jobs:
         run: |
           python3 -m unittest discover -s bench -p 'test_*.py'
           python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          bash ./scripts/ci/test-restore-pages-repo.sh
 
       - name: Cross-check Rust netlink uAPI constants against real /usr/include/linux headers
         run: |

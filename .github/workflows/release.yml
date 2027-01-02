@@ -12,7 +12,7 @@ on:
         required: false
         type: string
       publish_release:
-        description: "Publish a GitHub Release with generated packages"
+        description: "Publish a GitHub Release (v* tag refs only; on a branch the gate fails)"
         required: false
         default: false
         type: boolean
@@ -31,6 +31,8 @@ concurrency:
 
 env:
   NFPM_VERSION: "2.49.2"
+  # SHA-256 of nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz; change both together.
+  NFPM_SHA256: "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
 
 jobs:
   release-gate:
@@ -41,11 +43,21 @@ jobs:
       checks: read
     outputs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
       publish_crates: ${{ steps.meta.outputs.publish_crates }}
     steps:
+      - name: Refuse to publish from anything but a v* tag
+        if: inputs.publish_release == true && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "ERROR: publish_release=true needs a v* tag ref, not ${GITHUB_REF}; run with publish_release=false for a dry run" >&2
+          exit 1
+
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
           fetch-depth: 0
+
+      - name: Test the release evidence rules
+        run: python3 scripts/ci/test_release_evidence.py
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
 
@@ -53,6 +65,8 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A pushed tag publishes. A manual run on a tag does so only when asked to.
+          MAY_PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release == true }}
         run: |
           set -euo pipefail
           cargo_ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
@@ -67,6 +81,7 @@ jobs:
           fi
 
           prerelease=false
+          publish=false
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             if [[ "$tag_version" != "$cargo_ver" ]]; then
@@ -74,6 +89,7 @@ jobs:
               exit 1
             fi
             [[ "$tag_version" == *-* ]] && prerelease=true
+            [[ "$MAY_PUBLISH" == "true" ]] && publish=true
 
             ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}")"
             if [[ "$(jq -r '.object.type' <<<"$ref_json")" != "tag" ]]; then
@@ -87,32 +103,22 @@ jobs:
               exit 1
             fi
             candidate_sha="$(jq -r '.object.sha' <<<"$tag_json")"
+            # Every job checks out GITHUB_SHA. The tag read through the API must still name it,
+            # or the evidence would be about another commit than the one that is built.
+            checkout_sha="$(git rev-parse HEAD)"
+            if [[ "$candidate_sha" != "$checkout_sha" || "$checkout_sha" != "$GITHUB_SHA" ]]; then
+              echo "ERROR: tag ${GITHUB_REF_NAME} names ${candidate_sha}, but this run builds ${checkout_sha} (GITHUB_SHA ${GITHUB_SHA})" >&2
+              exit 1
+            fi
             git fetch origin main --force --tags
             if ! git merge-base --is-ancestor "$candidate_sha" origin/main; then
               echo "ERROR: release tag target is not an ancestor of origin/main" >&2
               exit 1
             fi
 
-            required_checks=(
-              "Rust Test, Clippy & Static Musl"
-              "Synthetic Clock & Gauge Harness"
-              "Release CPU & Latency Gates"
-              "eBPF Bytecode"
-              "Secret & Leak Guard"
-              "Linux Kernel uAPI Constant Guard"
-              "T1 Hosted Kernel Doctor & eBPF Verifier"
-              "T2 Real Kernel Gate"
-              "Commit Signature Guard"
-            )
-            for check in "${required_checks[@]}"; do
-              count="$(CHECK_NAME="$check" gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}/check-runs" \
-                --jq '[.check_runs[] | select(.name == env.CHECK_NAME and .status == "completed" and .conclusion == "success")] | length' \
-                | awk '{sum += $1} END {print sum + 0}')"
-              if [[ "$count" -lt 1 ]]; then
-                echo "ERROR: required successful check missing on ${candidate_sha}: ${check}" >&2
-                exit 1
-              fi
-            done
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}/check-runs?filter=all&per_page=100" \
+              > "${RUNNER_TEMP}/check-runs.json"
+            python3 scripts/ci/release_evidence.py "${RUNNER_TEMP}/check-runs.json"
           else
             candidate_sha="$GITHUB_SHA"
           fi
@@ -139,8 +145,9 @@ jobs:
                   then error("publish-crates = false, but publish = false is not set for: " + ($not_closed | join(", ")))
                   else . end')"
           echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "publish_crates=${publish_crates}" >> "$GITHUB_OUTPUT"
-          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish_crates=${publish_crates}"
+          echo "Release gate passed for ${candidate_sha}, Cargo ${cargo_ver}, prerelease=${prerelease}, publish=${publish}, publish_crates=${publish_crates}"
 
   build:
     name: Package (${{ matrix.nfpm_arch }})
@@ -214,8 +221,7 @@ jobs:
             tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
             mkdir -p "${WORK_TMP}/nfpm"
             curl -fsSL "${base}/${tarball}" -o "${WORK_TMP}/nfpm/${tarball}"
-            curl -fsSL "${base}/checksums.txt" -o "${WORK_TMP}/nfpm/checksums.txt"
-            (cd "${WORK_TMP}/nfpm" && grep " ${tarball}$" checksums.txt | sha256sum -c -)
+            echo "${NFPM_SHA256}  ${WORK_TMP}/nfpm/${tarball}" | sha256sum -c -
             tar -xzf "${WORK_TMP}/nfpm/${tarball}" -C "${WORK_TMP}/nfpm" nfpm
             sudo install -m 0755 "${WORK_TMP}/nfpm/nfpm" /usr/local/bin/nfpm
             nfpm --version
@@ -344,32 +350,26 @@ jobs:
   smoke-test:
     name: Distro Smoke Test (${{ matrix.name }})
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Debian 12
-            image: debian:12-slim
-            kind: deb
-          - name: Debian 13
-            image: debian:13-slim
-            kind: deb
-          - name: Ubuntu 26.04
-            image: ubuntu:26.04
-            kind: deb
-          - name: Rocky Linux 10
-            image: rockylinux/rockylinux:10
-            kind: rpm
-          - name: Fedora 45
-            image: fedora:45
-            kind: rpm
-          - name: Alpine 3.25
-            image: alpine:3.25
-            kind: apk
-          - name: Arch Linux
-            image: archlinux:base
-            kind: arch
+          - { name: "Debian 12", image: "debian:12-slim", kind: deb, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Debian 13", image: "debian:13-slim", kind: deb, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Ubuntu 26.04", image: "ubuntu:26.04", kind: deb, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Rocky Linux 10", image: "rockylinux/rockylinux:10", kind: rpm, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Fedora 45", image: "fedora:45", kind: rpm, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Alpine 3.25", image: "alpine:3.25", kind: apk, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Arch Linux", image: "archlinux:base", kind: arch, nfpm_arch: amd64, runner: ubuntu-latest }
+          - { name: "Debian 12 arm64", image: "debian:12-slim", kind: deb, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          - { name: "Debian 13 arm64", image: "debian:13-slim", kind: deb, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          - { name: "Ubuntu 26.04 arm64", image: "ubuntu:26.04", kind: deb, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          - { name: "Rocky Linux 10 arm64", image: "rockylinux/rockylinux:10", kind: rpm, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          - { name: "Fedora 45 arm64", image: "fedora:45", kind: rpm, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          - { name: "Alpine 3.25 arm64", image: "alpine:3.25", kind: apk, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+          # There is no official Arch image for arm64: signature and binaries only, on the runner.
+          - { name: "Arch Linux arm64", kind: arch-files, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955
         with:
@@ -377,11 +377,11 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: dist-amd64
+          name: dist-${{ matrix.nfpm_arch }}
           path: dist
 
       - name: Verify detached/embedded GPG signatures on host (.deb / .pkg.tar.zst)
-        if: matrix.kind == 'deb' || matrix.kind == 'arch'
+        if: matrix.kind == 'deb' || matrix.kind == 'arch' || matrix.kind == 'arch-files'
         run: |
           set -euo pipefail
           export GNUPGHOME="$(mktemp -d)"
@@ -396,14 +396,34 @@ jobs:
             cat "${tmp}/debian-binary" "${tmp}"/control.tar.* "${tmp}"/data.tar.* > "${tmp}/payload"
             gpg --verify "${tmp}/_gpgorigin" "${tmp}/payload"
             echo "DEB_SIGNATURE_VERIFIED: ${pkg}"
-          elif [[ "${{ matrix.kind }}" == "arch" ]]; then
+          else
             pkg="$(ls dist/*.pkg.tar.zst)"
             test -s "${pkg}.sig"
             gpg --verify "${pkg}.sig" "$pkg"
             echo "ARCH_SIGNATURE_VERIFIED: ${pkg}"
           fi
 
+      - name: Run the packaged binaries on the arm64 runner (no container)
+        if: matrix.kind == 'arch-files'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          tar --zstd -xf dist/*.pkg.tar.zst -C "$root"
+          for b in veerd veerctl; do
+            file "${root}/usr/bin/${b}" | grep "ARM aarch64"
+            "${root}/usr/bin/${b}" --help >/dev/null
+            "${root}/usr/bin/${b}" --version
+          done
+          for sym in te-agent te-probe te-ebpf-ctl te-rca; do
+            test -L "${root}/usr/bin/${sym}"
+            "${root}/usr/bin/${sym}" --help >/dev/null
+          done
+          echo "SMOKE_TEST_OK: ${{ matrix.name }}"
+
       - name: Verify signature, install, verify binaries/files, and uninstall in ${{ matrix.image }}
+        if: matrix.kind != 'arch-files'
         run: |
           set -euo pipefail
           ls -lh dist/
@@ -538,20 +558,12 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        if: needs.release-gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-            ver="${INPUT_VERSION}"
-            if [[ -z "$ver" ]]; then
-              ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
-            fi
-            tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
-          fi
           release_flags=()
           if [[ "$tag" == *-* ]]; then
             release_flags+=(--prerelease)
@@ -561,7 +573,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [publish, pages-repo, release-gate]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true' && needs.release-gate.outputs.publish_crates == 'true'
+    if: needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true' && needs.release-gate.outputs.publish_crates == 'true'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -735,30 +747,20 @@ jobs:
           exit "$fail"
 
       - name: Archive signed package repository for Pages coexistence
-        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           mkdir -p dist-pages-repo
           tar -C _site -czf dist-pages-repo/veer-pkg-repo.tar.gz \
             packages apt rpm apk arch veer-release.asc veer-archive-keyring.gpg veer-release.rsa.pub install.sh SHA256SUMS SHA256SUMS.asc
-          if [[ "${GITHUB_REF}" == refs/tags/v* || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
-            tag="${GITHUB_REF_NAME}"
-            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-              ver="${INPUT_VERSION}"
-              if [[ -z "$ver" ]]; then
-                ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
-              fi
-              tag="v${ver}-ci.${GITHUB_RUN_NUMBER}"
-            fi
-            gh release upload "$tag" dist-pages-repo/veer-pkg-repo.tar.gz --clobber
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release upload "${GITHUB_REF_NAME}" dist-pages-repo/veer-pkg-repo.tar.gz --clobber
           fi
 
       - name: Upload GitHub Pages artifact
-        if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+        if: needs.release-gate.outputs.publish == 'true' || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
         with:
           path: _site
@@ -766,7 +768,7 @@ jobs:
   deploy-pages:
     name: Deploy GitHub Pages Site & Package Repository
     needs: [pages-repo, release-gate]
-    if: (startsWith(github.ref, 'refs/tags/v') && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
+    if: (needs.release-gate.outputs.publish == 'true' && needs.release-gate.outputs.prerelease != 'true') || (github.ref == 'refs/heads/main' && inputs.deploy_pages == true)
     concurrency:
       group: "pages"
       cancel-in-progress: false
