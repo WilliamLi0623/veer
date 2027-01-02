@@ -23,7 +23,11 @@
 #     N1..N9, N1b, G1, G1b, G2: guards that must never fail over wrongly.
 #     *-red (need VEERD_FI_BIN): the case's assertion must break when the guard it covers is removed.
 #     *-v07 (need VEERD_V07_BIN): B runs the v0.7.0 release.
-#   SBFD_CASES selects what runs: all (default), base (S1..S8), repro (S*) or guards (N*, G*).
+#     *-v081 (need VEERD_V081_BIN): B runs the v0.8.1 release.
+#   SBFD_CASES selects what runs: all (default), base (S1..S8, *-v081), repro (S*) or guards
+#   (N*, G*, *-v07).
+#   A case whose binary is missing prints SKIP and is counted in the summary. REQUIRE_FI, REQUIRE_V06,
+#   REQUIRE_V07 or REQUIRE_V081 = 1 turns that skip into a failure; CI sets them for what it provides.
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -36,6 +40,7 @@ VEERD_FI_BIN="${VEERD_FI_BIN:-./target-fi/ci-fast/veerd}"
 AB_PROBE_BIN="${AB_PROBE_BIN:-./target/ci-fast/veer-ab-probe}"
 VEERD_V06_BIN="${VEERD_V06_BIN:-}"
 VEERD_V07_BIN="${VEERD_V07_BIN:-}"
+VEERD_V081_BIN="${VEERD_V081_BIN:-}"
 REQUIRE_FI="${REQUIRE_FI:-0}"
 SBFD_CASES="${SBFD_CASES:-all}"
 case "$SBFD_CASES" in
@@ -337,6 +342,43 @@ print(f"{max_run * 5} {rx_after} {len(sent_rows)}")
 PY
 }
 
+netem_drops() { # <netns> <dev>
+  tc -s -n "$1" qdisc show dev "$2" | awk 'match($0, /dropped [0-9]+/) && !n++ {print substr($0, RSTART + 8, RLENGTH - 8)}'
+}
+
+# The cut must have hit the traffic, and the traffic must have come back: the upper bounds on the
+# outage also pass when nothing was cut. In 14 CI runs per kernel the outage of S1..S4 was never under
+# 215 ms, and at least 487 packets arrived after the first loss.
+cut_hit() { # <case> <outage ms> <packets received after the first loss>
+  local a b
+  a="$(netem_drops "${NSS[0]}" vab)"
+  b="$(netem_drops "${NSS[1]}" vba)"
+  if ((${a:-0} <= 0 || ${b:-0} <= 0)); then
+    echo "FAIL $1: netem did not drop on both ends of the cut (vab=${a:-0} vba=${b:-0})" >&2
+    exit 1
+  fi
+  if ((${2:-0} < 100 || ${3:-0} < 300)); then
+    echo "FAIL $1: outage=${2:-0}ms (expected >= 100ms), ${3:-0} packets after the first loss (expected >= 300)" >&2
+    exit 1
+  fi
+}
+
+RESULTS=()
+NEW_FAILED=0
+SKIPPED=0
+
+skip_case() { # <tag> <variable of the missing binary> <REQUIRE_* variable>
+  if [[ "${!3:-0}" == "1" ]]; then
+    echo "FAIL [$1] $2 not set or not executable, and $3=1" >&2
+    RESULTS+=("[$1] MISSING ($2, $3=1)")
+    NEW_FAILED=$((NEW_FAILED + 1))
+  else
+    echo "SKIP [$1] $2 not set or not executable"
+    RESULTS+=("[$1] SKIP ($2 not set or not executable)")
+    SKIPPED=$((SKIPPED + 1))
+  fi
+}
+
 # S1..S8 (and S6) stop at their first failure.
 if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "base" ]]; then
 
@@ -362,7 +404,8 @@ echo "  S1 result: outage=${s1_outage}ms rx_after=${s1_after}/${s1_total} fo_a=$
 [[ "${fo_a:-0}" == "1" && "${fo_b:-0}" == "1" ]] || { echo "FAIL S1: failover_total != 1 (${fo_a}/${fo_b})" >&2; exit 1; }
 [[ "${bd_a:-0}" == "0" && "${bd_b:-0}" == "0" ]] || { echo "FAIL S1: both_slots_dead != 0 (${bd_a}/${bd_b})" >&2; exit 1; }
 [[ "${rep_a:-0}" == "0" ]] || { echo "FAIL S1: replay_drops != 0 (${rep_a})" >&2; exit 1; }
-[[ "${s1_after:-0}" -gt 50 && "${s1_outage:-9999}" -le 350 ]] || { echo "FAIL S1: outage=${s1_outage}ms (> 350ms) or no recovery" >&2; exit 1; }
+cut_hit "S1" "$s1_outage" "$s1_after"
+[[ "${s1_outage:-9999}" -le 350 ]] || { echo "FAIL S1: outage=${s1_outage}ms (> 350ms)" >&2; exit 1; }
 
 echo "=== [S2] Reciprocal Color 30 (30/240 ms WAN timing) bidirectional A-B cut ==="
 build_topology 40 40 30 30 30 30 40 40 40 40
@@ -382,6 +425,7 @@ echo "  S2 result: outage=${s2_outage}ms fo=${fo_s2a}/${fo_s2b} both_dead=${bd_s
   echo "FAIL S2: fo=${fo_s2a}/${fo_s2b} bd=${bd_s2a} rep=${rep_s2a} outage=${s2_outage}ms (> 360ms)" >&2
   exit 1
 }
+cut_hit "S2" "$s2_outage" "$s2_after"
 
 if [[ -x "$VEERD_FI_BIN" ]]; then
   echo "=== [S3-red] Discriminator: backup reset 50ms before cut under LEGACY v0.6.0 S-BFD mode ==="
@@ -404,6 +448,7 @@ if [[ -x "$VEERD_FI_BIN" ]]; then
     echo "FAIL S3-red: legacy mode unexpectedly triggered S-BFD failover (${fo_s3r_a}/${fo_s3r_b})" >&2
     exit 1
   }
+  cut_hit "S3-red" "$s3r_outage" "$s3r_after"
 
   echo "=== [S3-green] Discriminator: identical backup reset 50ms before cut under PR 3b multi-path + R2/R3 ==="
   build_topology 30 30 25 25 25 25 35 35 35 35
@@ -427,6 +472,7 @@ if [[ -x "$VEERD_FI_BIN" ]]; then
     echo "FAIL S3-green: fo=${fo_s3g_a}/${fo_s3g_b} bd=${bd_s3g_a} rep=${rep_s3g_a} outage=${s3g_outage}ms" >&2
     exit 1
   }
+  cut_hit "S3-green" "$s3g_outage" "$s3g_after"
 
   echo "=== [S3b-late-arm] Real-kernel R2 check: backup reset 140ms after cut -> late_arm_a >= 1 ==="
   build_topology 30 30 25 25 25 25 35 35 35 35
@@ -449,6 +495,9 @@ if [[ -x "$VEERD_FI_BIN" ]]; then
     echo "FAIL S3b-late-arm: fo=${fo_s3b_a} late_arm=${la_s3b_a} bd=${bd_s3b_a} rep=${rep_s3b_a} outage=${s3b_outage}ms" >&2
     exit 1
   }
+  cut_hit "S3b" "$s3b_outage" "$s3b_after"
+else
+  skip_case "S3" VEERD_FI_BIN REQUIRE_FI
 fi
 
 echo "=== [S4] Asymmetric: B's backup slot IS the direct link (B primary=[2,3,1]=40ms, backup=[2,1]=55ms) ==="
@@ -469,6 +518,7 @@ echo "  S4 result: outage=${s4_outage}ms fo_a=${fo_s4a} both_dead_a=${bd_s4a} re
   echo "FAIL S4: fo=${fo_s4a} bd=${bd_s4a} rep=${rep_s4a} outage=${s4_outage}ms (> 350ms)" >&2
   exit 1
 }
+cut_hit "S4" "$s4_outage" "$s4_after"
 
 echo "=== [S5] One-sided Color 30 (only A has policy; B has reflector + static return route) ==="
 build_topology 30 30 25 25 25 25 35 35 35 35
@@ -488,12 +538,21 @@ write_all_cfgs 20 200 1
 start_all "$VEERD_BIN" "$VEERD_BIN" "" ""
 wait_sbfd_both_up 19401 "S7-A"
 wait_sbfd_both_up 19402 "S7-B"
+# B's route audit may write the tables back, so its marked reflector copies are dropped as well:
+# whatever answers A's backup slot from here on is the unmarked legacy copy.
+ip netns exec "${NSS[1]}" nft add table ip veers7
+ip netns exec "${NSS[1]}" nft 'add chain ip veers7 out { type filter hook output priority 0; policy accept; }'
+ip netns exec "${NSS[1]}" nft add rule ip veers7 out udp sport 52020 meta mark != 0x0 counter drop
+leg_s7_0="$(metric_val 19401 'te_sbfd_reply_first_leg_total{leg="legacy"}')"
 ip -n "${NSS[1]}" route flush table 1031
 ip -n "${NSS[1]}" route flush table 1032
 sleep 1.5
 bu_s7="$(metric_val 19401 'te_sbfd_backup_up{policy="c30"}')"
 rep_s7="$(metric_val 19401 'te_sbfd_replay_drops_total{policy="c30"}')"
-echo "  S7 result: A backup_up=${bu_s7} replay_drops=${rep_s7}"
+leg_s7_1="$(metric_val 19401 'te_sbfd_reply_first_leg_total{leg="legacy"}')"
+drop_s7="$(ip netns exec "${NSS[1]}" nft list table ip veers7 | awk '{for (i = 1; i < NF; i++) if ($i == "packets" && !n++) print $(i + 1)}')"
+echo "  S7 result: A backup_up=${bu_s7} replay_drops=${rep_s7} legacy_first=${leg_s7_0}->${leg_s7_1} marked_dropped=${drop_s7}"
+[[ "${drop_s7:-0}" -gt 0 && "${leg_s7_1:-0}" -gt "${leg_s7_0:-0}" ]] || { echo "FAIL S7: B's marked copies were not cut off, or no legacy copy reached A" >&2; exit 1; }
 [[ "${bu_s7:-0}" == "1" && "${rep_s7:-1}" == "0" ]] || { echo "FAIL S7" >&2; exit 1; }
 
 # CPU time (utime + stime, 10 ms ticks) of the S-BFD worker thread of node A.
@@ -545,6 +604,8 @@ if [[ -x "$VEERD_FI_BIN" ]]; then
   echo "=== [S8-red] Discriminator: without the deadline latch the S-BFD worker busy-polls ==="
   run_s8 "S8-red" "$VEERD_FI_BIN" "VEER_FI_SBFD_NO_LATCH=1"
   (( S8_TICKS >= 200 )) || { echo "FAIL S8-red: the scenario does not provoke the busy poll" >&2; exit 1; }
+else
+  skip_case "S8-red" VEERD_FI_BIN REQUIRE_FI
 fi
 echo "=== [S8] Primary dies after the backup: the S-BFD worker must stay on its probe tick ==="
 run_s8 "S8" "$VEERD_BIN" ""
@@ -567,6 +628,8 @@ if [[ -n "$VEERD_V06_BIN" && -x "$VEERD_V06_BIN" ]]; then
     echo "FAIL S6" >&2
     exit 1
   }
+else
+  skip_case "S6" VEERD_V06_BIN REQUIRE_V06
 fi
 
 fi # SBFD_CASES: S1..S8
@@ -658,10 +721,6 @@ is_gray() { # <netns> <locator id>
 
 cut_link() { # <netns> <dev> <delay ms>
   tc -n "$1" qdisc replace dev "$2" root netem delay "$3ms" loss 100%
-}
-
-netem_drops() { # <netns> <dev>
-  tc -s -n "$1" qdisc show dev "$2" | awk 'match($0, /dropped [0-9]+/) && !n++ {print substr($0, RSTART + 8, RLENGTH - 8)}'
 }
 
 expect_netem_drops() { # <netns> <dev>
@@ -891,6 +950,16 @@ wait_failover() { # <A|B> <substring> <timeout s>
   wait_metric "$port" "$FO" 1 "$3" && wait_route "$1" "$2" "$3"
 }
 
+# A's graph holds both edges of the path through C, up. Neighbor probes and LSAs are IPv4, so the
+# SRv6 blackholes of these cases do not hide them. A case that asserts A does not use some path after
+# C joined proves nothing without this.
+expect_c_known() { # <when>
+  curl -sf --max-time 2 http://127.0.0.1:19401/v1/graph | python3 -c '
+import json, sys
+up = {(e["src"], e["dst"]) for e in json.load(sys.stdin)["edges"] if not e["link_down"]}
+sys.exit(0 if {(1, 3), (3, 2)} <= up else 1)' || vacuous "A's graph has no path through C $1"
+}
+
 # --- delivery -------------------------------------------------------------------------------
 expect_delivery() { # <sending end A|B>: 2 s at 200 pps to the other headend must arrive >= 99%
   local src="$NS_A" dst="$NS_B" sip="10.99.1.1" dip="10.99.2.1" rp pct
@@ -978,8 +1047,6 @@ finish_case() {
   exit 11
 }
 
-RESULTS=()
-NEW_FAILED=0
 run_case() { # <tag> <repro|guard> <function>
   local rc status t0=$SECONDS
   echo "=== [$1] $3 ==="
@@ -1039,8 +1106,11 @@ case_s9() {
   t_fo="$(now_ms)"
   sleep 3
   start_nodes 3
-  sleep 25
+  sleep 15
+  expect_c_known "15 s after C started"
+  sleep 10
   t_end="$(now_ms)"
+  expect_c_known "at the end of the window"
   is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
   expect_never A "$t_fo" "$t_end" "$A_DIRECT" "the dead direct path"
   expect_delivery A
@@ -1079,6 +1149,9 @@ case_s10() {
   done
   echo "  [${CASE}] cut A-C $(($(now_ms) - t_c)) ms after C started; route_a=$(route_of A)"
   is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
+  # Without C carrying the traffic, cutting A-C below tests nothing.
+  [[ "$(route_of A)" == *"$A_VIA_C"* ]] || vacuous "route_a is not via-C when A-C is cut: $(route_of A)"
+  expect_c_known "before the A-C cut"
   ((samples > 0)) || vacuous "no primary_failed sample before the cut"
   ((cleared == 0)) || fail "primary_failed was not 1 in ${cleared} of ${samples} samples while direct stayed dead"
   sleep 0.5
@@ -1173,6 +1246,9 @@ case_s13() {
   is_gray "$NS_A" 2 && is_gray "$NS_B" 1 || vacuous "a blackhole route is gone"
   expect_never A $((t_r + 20000)) "$t_end" "$A_DIRECT" "the dead direct path"
   expect_never B $((t_r + 20000)) "$t_end" "$B_DIRECT" "the dead direct path"
+  # The restarted A keeps the route via-C. Without the restart hold it installs the dead direct path
+  # again and fails over from it, which the window above is too late to see.
+  expect_eq "A failover_total" "$(m 19401 "$FO")" 0
   expect_eq "B failover_total" "$(m 19402 "$FO")" 1
   expect_delivery A
 }
@@ -1189,8 +1265,11 @@ case_s14() {
   gray "$NS_C" 3 sr0
   t_c="$(now_ms)"
   start_nodes 3
+  sleep_until $((t_c + 20000))
+  expect_c_known "20 s after C started"
   sleep_until $((t_c + 35000))
   t_end="$(now_ms)"
+  expect_c_known "at the end of the window"
   is_gray "$NS_C" 3 || vacuous "blackhole of C's uSID did not survive C's startup"
   expect_never A $((t_c + 20000)) "$t_end" "$A_VIA_C" "the dead via-C path"
   expect_delivery A
@@ -1519,6 +1598,15 @@ case_s16_red() {
   gray "$NS_C" 3 sr0
   start_nodes 3
   wait_route A "$A_VIA_C" 25 || fail "the unproven path was not installed: S16 cannot see the rule removed"
+}
+
+# S13 with the restart hold removed on A: A fails over once more after its restart.
+case_s13_red() {
+  restart_setup
+  ((SETUP_OK)) || { vacuous "no failover to via-C on both ends"; return 0; }
+  kill_node 1
+  start_fi_node 1 n1.restart.log VEER_FI_SBFD_NO_RESTART_HOLD=1
+  wait_metric 19401 "$FO" 1 30 || fail "no failover on the restarted A: S13 cannot see the hold removed"
 }
 
 # S15 with the restart hold removed on both ends: the dead direct path must come back.
@@ -1975,9 +2063,8 @@ case_n1_red() {
   ((${dropped:-0} > 0)) || vacuous "the nft rule dropped nothing"
 }
 
-# S1 with B on v0.7.0: both ends still fail over once, and A takes no harm from the old replies.
-case_s1_v07() {
-  B_BIN="$VEERD_V07_BIN"
+# S1 with B on an older release: both ends still fail over once, and A takes no harm from the old replies.
+case_s1_old() { # B_BIN is set by the caller
   s1_topology
   write_all_cfgs 20 200 1
   min_hold_2s 1 2
@@ -1990,10 +2077,31 @@ case_s1_v07() {
   cut_link "$NS_A" vab 30
   cut_link "$NS_B" vba 30
   wait_failover A "$A_VIA_C" 5 || fail "A did not fail over once to via-C"
-  wait_failover B "$B_VIA_C" 5 || fail "B (v0.7.0) did not fail over once to via-C"
+  wait_failover B "$B_VIA_C" 5 || fail "B (the older release) did not fail over once to via-C"
   expect_netem_drops "$NS_A" vab
   expect_delivery A
   expect_eq "A replay_drops" "$(m 19401 'te_sbfd_replay_drops_total{policy="c30"}')" 0
+}
+
+case_s1_v07() {
+  B_BIN="$VEERD_V07_BIN"
+  case_s1_old
+}
+
+case_s1_v081() {
+  B_BIN="$VEERD_V081_BIN"
+  case_s1_old
+  expect_delivery B
+}
+
+case_s11_v081() {
+  B_BIN="$VEERD_V081_BIN"
+  case_s11
+}
+
+case_n1_v081() {
+  B_BIN="$VEERD_V081_BIN"
+  case_n1
 }
 
 case_s11_v07() {
@@ -2006,17 +2114,12 @@ case_n1_v07() {
   case_n1
 }
 
-skip_case() { # <tag> <reason>
-  echo "SKIP [$1] $2"
-  RESULTS+=("[$1] SKIP ($2)")
-}
-
-# A case that needs the fault-inject or the v0.7.0 binary.
-run_if() { # <binary> <variable name> <tag> <repro|guard> <function>
+# A case that needs the fault-inject or an older release binary.
+run_if() { # <binary> <variable name> <REQUIRE_* variable> <tag> <repro|guard> <function>
   if [[ -n "$1" && -x "$1" ]]; then
-    run_case "$3" "$4" "$5"
+    run_case "$4" "$5" "$6"
   else
-    skip_case "$3" "$2 not set or not executable"
+    skip_case "$4" "$2" "$3"
   fi
 }
 
@@ -2029,8 +2132,9 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "repro" ]]; then
   run_case "S19" repro case_s19
   run_case "S20" repro case_s20
   run_case "S9i" repro case_s9
-  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S15-red" guard case_s15_red
-  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "S16-red" guard case_s16_red
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN REQUIRE_FI "S13-red" guard case_s13_red
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN REQUIRE_FI "S15-red" guard case_s15_red
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN REQUIRE_FI "S16-red" guard case_s16_red
 fi
 if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
   cleanup_netns
@@ -2042,10 +2146,17 @@ if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "guards" ]]; then
   run_case "N10" guard case_n10
   run_case "G1b" guard case_g1b
   run_case "G2" guard case_g2
-  run_if "$VEERD_FI_BIN" VEERD_FI_BIN "N1-red" guard case_n1_red
-  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "S1-v07" guard case_s1_v07
-  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "S11-v07" guard case_s11_v07
-  run_if "$VEERD_V07_BIN" VEERD_V07_BIN "N1-v07" guard case_n1_v07
+  run_if "$VEERD_FI_BIN" VEERD_FI_BIN REQUIRE_FI "N1-red" guard case_n1_red
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN REQUIRE_V07 "S1-v07" guard case_s1_v07
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN REQUIRE_V07 "S11-v07" guard case_s11_v07
+  run_if "$VEERD_V07_BIN" VEERD_V07_BIN REQUIRE_V07 "N1-v07" guard case_n1_v07
+fi
+
+if [[ "$SBFD_CASES" == "all" || "$SBFD_CASES" == "base" ]]; then
+  cleanup_netns
+  run_if "$VEERD_V081_BIN" VEERD_V081_BIN REQUIRE_V081 "S1-v081" guard case_s1_v081
+  run_if "$VEERD_V081_BIN" VEERD_V081_BIN REQUIRE_V081 "S11-v081" guard case_s11_v081
+  run_if "$VEERD_V081_BIN" VEERD_V081_BIN REQUIRE_V081 "N1-v081" guard case_n1_v081
 fi
 
 cleanup_netns
@@ -2059,4 +2170,4 @@ if ((NEW_FAILED > 0)); then
   echo "SBFD_BIDIR_CUT_NETNS = FAIL (${NEW_FAILED} of ${#RESULTS[@]} cases)" >&2
   exit 1
 fi
-echo "SBFD_BIDIR_CUT_NETNS = PASS"
+echo "SBFD_BIDIR_CUT_NETNS = PASS (${SKIPPED} skipped)"
