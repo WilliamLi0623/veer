@@ -7,9 +7,12 @@ use crate::policy::TeEvent;
 pub const SWITCH_TIMING_BUCKETS_SECONDS: [f64; 12] = [
     0.001, 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1.000, 2.500, 5.000, 10.000,
 ];
+pub const SWITCH_TIMING_BUCKET_LABELS: [&str; 12] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+];
 
-/// A cumulative-at-render-time histogram with fixed buckets and no labels.
-#[derive(Debug, Clone, PartialEq)]
+/// A cumulative-at-observe-time histogram with fixed buckets and no labels.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwitchTimingHistogram {
     pub buckets: [u64; SWITCH_TIMING_BUCKETS_SECONDS.len()],
     pub count: u64,
@@ -43,7 +46,7 @@ impl SwitchTimingHistogram {
 }
 
 /// Timing observations for all committed route-switch events seen by this daemon.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SwitchTimingHistograms {
     pub install: SwitchTimingHistogram,
     pub detection: SwitchTimingHistogram,
@@ -74,5 +77,17 @@ mod tests {
         assert_eq!(h.buckets[1], 1);
         assert_eq!(h.buckets[2], 1);
         assert_eq!(h.buckets[11], 1);
+    }
+
+    #[test]
+    fn switch_histogram_rejects_nonfinite_and_tracks_inf_overflow() {
+        let mut h = SwitchTimingHistogram::default();
+        h.observe_millis(-1.0);
+        h.observe_millis(f64::NAN);
+        h.observe_millis(f64::INFINITY);
+        assert_eq!(h.count, 0);
+        h.observe_millis(10_001.0);
+        assert_eq!(h.count, 1);
+        assert!(h.buckets.iter().all(|&n| n == 0));
     }
 }

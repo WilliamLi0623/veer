@@ -71,6 +71,7 @@ pub use regime_a::{
 };
 pub use switch_metrics::{
     SwitchTimingHistogram, SwitchTimingHistograms, SWITCH_TIMING_BUCKETS_SECONDS,
+    SWITCH_TIMING_BUCKET_LABELS,
 };
 pub use types::{
     Color, EdgeKey, NodeId, TransportId, MAX_NODE_ID, MAX_TRANSPORTS_PER_ADJ, MAX_TRANSPORT_ID,

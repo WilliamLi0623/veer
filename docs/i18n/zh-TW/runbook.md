@@ -54,7 +54,7 @@ curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
 ```
 
-已提交的策略切換會暴露固定基數的 `te_policy_switch_install_seconds` 與 `te_policy_switch_detection_seconds` 直方圖。`/v1/events` 與 VictoriaLogs 切換記錄包含 `install_ms`、`detection_ms`，S-BFD 故障切換還包含 `primary_replies_during_evidence_wait`。靜默對端重新回覆時會記錄 `INFO S-BFD peer <id> heard again after silence`。
+已提交的路徑切換記錄包含 `install_ms`。S-BFD 故障切換還包含 `detection_ms` 與 `primary_replies_during_evidence_wait`。Prometheus 暴露固定基數的 `te_policy_switch_install_seconds` 與 `te_policy_switch_detection_seconds` 直方圖。靜默對端重新回覆時會記錄 `INFO S-BFD peer <id> heard again after silence`。
 
 ```sh
 ip -n srv6-lab route show proto 199

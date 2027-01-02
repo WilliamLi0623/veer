@@ -8,6 +8,7 @@
 //!     so disk latency or HTTP blackholes never block the single-threaded Tokio reactor or S-BFD.
 
 use serde::Serialize;
+use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,15 +155,12 @@ pub struct EventShipperHandle {
     http_tx: Option<mpsc::Sender<TeEvent>>,
     log_tx: Option<std::sync::mpsc::SyncSender<String>>,
     pub counters: Arc<ShipCounters>,
-    switch_histograms: Arc<std::sync::Mutex<SwitchTimingHistograms>>,
+    switch_histograms: RefCell<SwitchTimingHistograms>,
 }
 
 impl EventShipperHandle {
     pub fn try_ship(&self, ev: TeEvent) {
-        self.switch_histograms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .observe_event(&ev);
+        self.switch_histograms.borrow_mut().observe_event(&ev);
         if let Some(ref ltx) = self.log_tx {
             let line = format_victorialogs_jsonl(&ev);
             if ltx.try_send(line).is_err() {
@@ -177,10 +175,7 @@ impl EventShipperHandle {
     }
 
     pub fn switch_histograms(&self) -> SwitchTimingHistograms {
-        self.switch_histograms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        *self.switch_histograms.borrow()
     }
 }
 
@@ -260,7 +255,7 @@ pub fn spawn_event_shipper(
         http_tx,
         log_tx,
         counters,
-        switch_histograms: Arc::new(std::sync::Mutex::new(SwitchTimingHistograms::default())),
+        switch_histograms: RefCell::new(SwitchTimingHistograms::default()),
     }
 }
 

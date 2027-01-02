@@ -16,6 +16,14 @@ use veer_dataplane::{
     ObservedV6Route, RouteActionV6, RouteKey, RouteKeyV6, AF_INET6_NL, AF_INET_NL,
 };
 
+pub(crate) fn elapsed_ms_between(start_ns: u64, end_ns: u64) -> f64 {
+    end_ns.saturating_sub(start_ns) as f64 / 1_000_000.0
+}
+
+pub(crate) fn elapsed_ms_since(start_ns: u64) -> f64 {
+    elapsed_ms_between(start_ns, veer_probe::clock::mono_raw_ns().max(0) as u64)
+}
+
 /// Deterministic, non-colliding per-peer IPv6 nexthop ID scoped to `proto` (`16..=255`).
 pub(crate) const fn peer_nexthop_id(proto: u8, peer_id: NodeId) -> u32 {
     ((proto as u32) << 16) | (peer_id.get() as u32)
@@ -402,12 +410,7 @@ pub(crate) fn apply_failover_2pc(
         return false;
     }
     let verify_res = programmer.verify_routes_batch(std::slice::from_ref(&desired));
-    let install_ms = Some(
-        veer_probe::clock::mono_raw_ns()
-            .max(0)
-            .saturating_sub(install_start_ns as i64) as f64
-            / 1_000_000.0,
-    );
+    let install_ms = Some(elapsed_ms_since(install_start_ns));
     if let Some(Err(ve)) = verify_res.into_iter().next() {
         // Strict 2PC (Mythos M2 + A5 batch verify everywhere): NEVER commit_install on verify failure!
         *verify_errors += 1;
@@ -552,12 +555,7 @@ pub(crate) fn apply_failovers_batch_2pc(
     } else {
         Vec::new()
     };
-    let install_ms = Some(
-        veer_probe::clock::mono_raw_ns()
-            .max(0)
-            .saturating_sub(install_start_ns as i64) as f64
-            / 1_000_000.0,
-    );
+    let install_ms = Some(elapsed_ms_since(install_start_ns));
 
     let mut committed = Vec::new();
     let mut deferred_logs: Vec<(String, String, String, TeEvent)> = Vec::new();

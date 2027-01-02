@@ -83,6 +83,10 @@ struct Pending {
     expiry_ns: u64,
     /// Sequence number of slot 0's last accepted reply when it fell due.
     after_seq: u64,
+    /// Last accepted primary reply before this evidence episode began.
+    last_pri_rx_ns: u64,
+    /// Accepted primary replies received while evidence was being collected.
+    primary_replies: u64,
     late: bool,
     /// Decided for failover.
     go: bool,
@@ -730,6 +734,7 @@ pub struct SbfdSessionState {
     reply_rx_ns: u64,
     resumed_ns: u64,
     resumed_log_pending: bool,
+    peer_was_silent: bool,
     /// The last slot-1 reply that ended a silence of slot 1, see [`SBFD_BK_SILENCE_TICKS`].
     bk_back_ns: u64,
     /// The gate as the worker found it for this evaluation.
@@ -784,6 +789,7 @@ impl SbfdSessionState {
             reply_rx_ns: 0,
             resumed_ns: 0,
             resumed_log_pending: false,
+            peer_was_silent: false,
             bk_back_ns: 0,
             gate: SbfdGate::Open,
             pending: None,
@@ -819,6 +825,7 @@ impl SbfdSessionState {
         (self.pending, self.parked) = (None, None);
         self.both_dead_active = false;
         self.reset_never_armed();
+        self.peer_was_silent = false;
     }
 
     /// Some path is remembered as failed (`te_sbfd_primary_failed`).
@@ -849,6 +856,7 @@ impl SbfdSessionState {
     pub fn end_verdicts(&mut self) {
         (self.pending, self.parked) = (None, None);
         self.reset_never_armed();
+        self.peer_was_silent = false;
     }
 
     /// Slot 0 probes one remembered path at a time: one that goes 30 s without a reply goes to the
@@ -933,6 +941,7 @@ impl SbfdSessionState {
     pub fn on_stall(&mut self, now_ns: u64) {
         self.quiet_floor_ns = now_ns;
         (self.na_since_ns, self.na_sent) = (None, 0);
+        self.peer_was_silent = false;
     }
 
     /// The worker is about to install a failover: the main loop holds its own Color 30 steering
@@ -1078,6 +1087,7 @@ impl SbfdSessionState {
         self.marked_lag_ns = [[0; 8]; 2];
         (self.held_rx_ns, self.resumed_ns, self.bk_back_ns) = (0, 0, 0);
         self.resumed_log_pending = false;
+        self.peer_was_silent = false;
         if self
             .pending
             .take()
@@ -1153,7 +1163,6 @@ impl SbfdSessionState {
                         && now_ns.saturating_sub(self.reply_rx_ns) > self.tick_ns.saturating_mul(5)
                     {
                         self.resumed_ns = now_ns;
-                        self.resumed_log_pending = true;
                     }
                     self.reply_rx_ns = self.reply_rx_ns.max(now_ns);
                 }
@@ -1301,6 +1310,11 @@ impl SbfdSessionState {
         // Guard against backward clamp underflow (Mythos 6.2 P2-2).
         slot.rtt_ms = now_ns.saturating_sub(tx) as f64 / 1_000_000.0;
         if pkt.path_slot == 0 {
+            if let Some(pending) = self.pending.as_mut() {
+                if !pending.go && pkt.seq > pending.after_seq {
+                    pending.primary_replies = pending.primary_replies.saturating_add(1);
+                }
+            }
             self.clear_pri_dead_episode();
         } else {
             // Gate W1 P2-13: track first-arriving return leg on backup slot (slot 1) only so
@@ -1310,6 +1324,10 @@ impl SbfdSessionState {
                 SBFD_LEG_BACKUP => self.reply_first_leg_backup += 1,
                 _ => self.reply_first_leg_legacy += 1,
             }
+        }
+        if self.peer_was_silent {
+            self.resumed_log_pending = true;
+            self.peer_was_silent = false;
         }
         true
     }
@@ -1323,22 +1341,15 @@ impl SbfdSessionState {
 
     /// Counts accepted slot-0 replies received during the current evidence wait.
     pub fn primary_replies_during_evidence_wait(&self) -> Option<u64> {
-        let pending = self.pending?;
-        Some(
-            self.ticks
-                .iter()
-                .filter(|tick| {
-                    tick.pri_rx_ns >= pending.since_ns
-                        && tick.pri_rx_ns > 0
-                        && tick.seq > pending.after_seq
-                })
-                .count() as u64,
-        )
+        self.pending.map(|pending| pending.primary_replies)
     }
 
-    /// Elapsed time from the last accepted primary reply to the current verdict evaluation.
-    pub fn detection_elapsed_ns(&self, now_ns: u64) -> Option<u64> {
-        (self.pri.last_rx_ns > 0).then(|| now_ns.saturating_sub(self.pri.last_rx_ns))
+    /// The timestamp from which this evidence episode's detection elapsed time is measured.
+    pub fn detection_origin_ns(&self) -> Option<u64> {
+        self.pending
+            .map(|pending| pending.last_pri_rx_ns)
+            .filter(|&ns| ns > 0)
+            .or_else(|| (self.pri.last_rx_ns > 0).then_some(self.pri.last_rx_ns))
     }
 
     /// Returns true strictly once on primary death while backup is confirmed alive.
@@ -1402,6 +1413,7 @@ impl SbfdSessionState {
                 since_ns: now_ns,
                 expiry_ns: self.pri.last_rx_ns.saturating_add(pri_timeout_ns),
                 after_seq: self.pri.last_seq,
+                last_pri_rx_ns: self.pri.last_rx_ns,
                 late: due?,
                 budget_ns: self.pri_dead_since_ns.map_or(0, |t| {
                     t.saturating_add(bk_timeout_ns).saturating_sub(now_ns)
@@ -1640,6 +1652,7 @@ impl SbfdSessionState {
             if !self.both_dead_active {
                 self.both_dead_active = true;
                 self.both_slots_dead_count += 1;
+                self.peer_was_silent = true;
                 return true;
             }
         } else if self.pri.is_alive(now_ns, pri_timeout_ns)
@@ -3451,6 +3464,40 @@ mod tests {
         bind_pri(&mut sm, &[1, 2], 1000, 0);
         bind_bk(&mut sm, &[1, 3, 2], 1000, 0);
         sm
+    }
+
+    #[test]
+    fn sbfd_peer_resumed_log_is_edge_triggered_and_reset_by_rebind() {
+        let mut sm = two_slots();
+        sm.peer_was_silent = true;
+        assert!(bk_copy(&mut sm, SBFD_LEG_LEGACY, 1100));
+        assert!(sm.take_peer_resumed_log());
+        assert!(!sm.take_peer_resumed_log());
+        for t in [1200, 1300, 1400, 1500] {
+            assert!(bk_copy(&mut sm, SBFD_LEG_LEGACY, t));
+            assert!(!sm.take_peer_resumed_log());
+        }
+        sm.peer_was_silent = true;
+        sm.end_verdicts();
+        assert!(!sm.take_peer_resumed_log());
+    }
+
+    #[test]
+    fn sbfd_evidence_counts_only_accepted_primary_replies_and_keeps_origin() {
+        let mut sm = two_slots();
+        sm.pending = Some(Pending {
+            since_ns: 100 * MS,
+            after_seq: 4,
+            last_pri_rx_ns: 80 * MS,
+            ..Pending::default()
+        });
+        let accepted = mk_reply(2, 1, 0, 5, (115 * MS) as i64);
+        assert!(sm.on_reply(&accepted, 120 * MS));
+        assert_eq!(sm.primary_replies_during_evidence_wait(), Some(1));
+        assert_eq!(sm.detection_origin_ns(), Some(80 * MS));
+        let out_of_order = mk_reply(2, 1, 0, 4, (114 * MS) as i64);
+        assert!(!sm.on_reply(&out_of_order, 121 * MS));
+        assert_eq!(sm.primary_replies_during_evidence_wait(), Some(1));
     }
 
     /// The slot-1 reply copy on `leg` to the probe sent 5 ms before `t_ms`.

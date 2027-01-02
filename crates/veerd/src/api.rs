@@ -1209,11 +1209,11 @@ fn render_switch_timing_histogram(
     histogram: &veer_common::switch_metrics::SwitchTimingHistogram,
 ) {
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
-    for (bound, count) in veer_common::switch_metrics::SWITCH_TIMING_BUCKETS_SECONDS
+    for (label, count) in veer_common::switch_metrics::SWITCH_TIMING_BUCKET_LABELS
         .iter()
         .zip(histogram.buckets)
     {
-        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {count}");
+        let _ = writeln!(out, "{name}_bucket{{le=\"{label}\"}} {count}");
     }
     let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", histogram.count);
     let _ = writeln!(out, "{name}_sum {}", histogram.sum_seconds);
@@ -3088,6 +3088,23 @@ mod tests {
                 "local_edges_only={local_only}: rendered {actual} != estimate {est}"
             );
         }
+    }
+
+    #[test]
+    fn switch_timing_histograms_render_buckets_sum_and_count() {
+        let mut snap = ApiSnapshot::default();
+        snap.extra.switch_histograms.install.observe_millis(4.0);
+        snap.extra
+            .switch_histograms
+            .detection
+            .observe_millis(2500.0);
+        let prom = render_metrics_only(&snap);
+        assert!(prom.contains("te_policy_switch_install_seconds_bucket{le=\"0.005\"} 1"));
+        assert!(prom.contains("te_policy_switch_install_seconds_sum 0.004"));
+        assert!(prom.contains("te_policy_switch_install_seconds_count 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_bucket{le=\"2.5\"} 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_bucket{le=\"+Inf\"} 1"));
+        assert!(prom.contains("te_policy_switch_detection_seconds_count 1"));
     }
 
     #[test]

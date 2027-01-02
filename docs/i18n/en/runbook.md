@@ -54,7 +54,7 @@ curl -s http://<NODE_MGMT_IP>:9186/v1/geomap | jq '.nodes, .active_routes'
 curl -s http://<NODE_MGMT_IP>:9186/metrics | grep -E '^(te_process_rss_bytes|te_dataplane_|te_policy_dataplane_in_sync|te_sbfd_|te_ebpf_security_drops_total|te_locator_repair_errors_total|te_event_ship_)'
 ```
 
-Committed policy switches expose fixed-cardinality `te_policy_switch_install_seconds` and `te_policy_switch_detection_seconds` histograms. `/v1/events` and VictoriaLogs switch records include `install_ms`, `detection_ms`, and, for S-BFD failovers, `primary_replies_during_evidence_wait`. A peer that answers again after silence logs `INFO S-BFD peer <id> heard again after silence`.
+Committed route-switch records include `install_ms`. S-BFD failover records additionally include `detection_ms` and `primary_replies_during_evidence_wait`. Prometheus exposes fixed-cardinality `te_policy_switch_install_seconds` and `te_policy_switch_detection_seconds` histograms. A peer that answers again after silence logs `INFO S-BFD peer <id> heard again after silence`.
 
 ```sh
 ip -n srv6-lab route show proto 199

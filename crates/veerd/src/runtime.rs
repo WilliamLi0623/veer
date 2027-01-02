@@ -15,10 +15,10 @@ use crate::compute::{
 };
 use crate::dataplane_sync::{
     apply_failovers_batch_2pc, apply_peer_transport_2pc, build_flex_desired_rules,
-    compile_policy_route, ensure_neighbor_locators, peer_nexthop_id,
-    populate_multi_transport_desired_spec, reconcile_startup_orphans, sbfd_restart_hold,
-    sbfd_restart_hold_end_ns, sync_probe_tables, transport_nexthop_gateway, BootDataplaneSnapshot,
-    StartupDesiredSpec,
+    compile_policy_route, elapsed_ms_between, elapsed_ms_since, ensure_neighbor_locators,
+    peer_nexthop_id, populate_multi_transport_desired_spec, reconcile_startup_orphans,
+    sbfd_restart_hold, sbfd_restart_hold_end_ns, sync_probe_tables, transport_nexthop_gateway,
+    BootDataplaneSnapshot, StartupDesiredSpec,
 };
 use crate::flex_runtime::{
     apply_flex_plans, FlexAlgoRuntime, FlexAlgoStatusSnapshot, FlexDataplanePlan, FlexLinkSets,
@@ -2043,27 +2043,26 @@ fn run_sbfd_worker(
                     }
                     SbfdVerdict::Install(targets) => targets,
                 };
-                let (proof_age_ms, evidence_wait_ms) = s
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .evidence_timing_ns(now_u)
-                    .map(|(proof, wait)| (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0))
-                    .unzip();
-                let (detection_before_install_ms, primary_replies_during_evidence_wait) = {
-                    let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        st.detection_elapsed_ns(now_u)
-                            .map(|ns| ns as f64 / 1_000_000.0),
-                        st.primary_replies_during_evidence_wait(),
-                    )
+                let (
+                    proof_age_ms,
+                    evidence_wait_ms,
+                    detection_origin_ns,
+                    primary_replies_during_evidence_wait,
+                ) = {
+                    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let timing = st
+                        .evidence_timing_ns(now_u)
+                        .map(|(proof, wait)| {
+                            (proof as f64 / 1_000_000.0, wait as f64 / 1_000_000.0)
+                        })
+                        .unzip();
+                    let replies = st.primary_replies_during_evidence_wait();
+                    let origin = st.detection_origin_ns();
+                    st.begin_install();
+                    (timing.0, timing.1, origin, replies)
                 };
                 let routes: Vec<DesiredRoute> = targets.iter().map(|t| t.4.clone()).collect();
                 let install_start_ns = mono_raw_ns().max(0) as u64;
-                s.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .begin_install();
                 let install_res = programmer.install_routes_batch(&routes);
                 let mut v_idx = Vec::new();
                 let mut v_routes = Vec::new();
@@ -2090,11 +2089,10 @@ fn run_sbfd_worker(
                         verify_err += 1;
                     }
                 }
-                let install_ms_value = mono_raw_ns().max(0).saturating_sub(install_start_ns as i64)
-                    as f64
-                    / 1_000_000.0;
-                let install_ms = Some(install_ms_value);
-                let detection_ms = detection_before_install_ms.map(|ms| ms + install_ms_value);
+                let install_end_ns = mono_raw_ns().max(0) as u64;
+                let install_ms = Some(elapsed_ms_between(install_start_ns, install_end_ns));
+                let detection_ms =
+                    detection_origin_ns.map(|origin| elapsed_ms_between(origin, install_end_ns));
                 if !committed.is_empty() {
                     s.state
                         .lock()
@@ -4602,12 +4600,7 @@ pub(crate) fn run_agent(
                         } else {
                             Vec::new()
                         };
-                        let install_ms = Some(
-                            mono_raw_ns()
-                                .max(0)
-                                .saturating_sub(install_start_ns as i64) as f64
-                                / 1_000_000.0,
-                        );
+                        let install_ms = Some(elapsed_ms_since(install_start_ns));
                         let mut deferred_logs: Vec<(String, String, String, String, TeEvent)> = Vec::new();
                         let mut batch_committed_pidxs: Vec<usize> = Vec::new();
                         for (vi, &si) in verify_indices.iter().enumerate() {
@@ -6662,6 +6655,8 @@ pub(crate) fn run_agent(
                                             .unwrap_or(Ok(()))
                                         {
                                             Ok(()) => {
+                                                let install_ms =
+                                                    Some(elapsed_ms_since(install_start_ns));
                                                 // Sync fixed primary/backup probe tables (never follows active!).
                                                 sync_probe_tables(&mut programmer, backend.as_ref(), &backend_ctx, p, nf_frozen);
                                                 // Commit ONLY after install + verify succeed (2PC!).
@@ -6679,13 +6674,6 @@ pub(crate) fn run_agent(
                                                     p.runtime_switches += 1;
                                                 }
                                                 eprintln!("POLICY '{}' ({}) [{}]: {}", p.rule.name, kind.as_str(), reason, p.last_summary);
-                                                let install_ms = Some(
-                                                    mono_raw_ns()
-                                                        .max(0)
-                                                        .saturating_sub(install_start_ns as i64)
-                                                        as f64
-                                                        / 1_000_000.0,
-                                                );
                                                 let ev = TeEvent {
                                                     ts_unix_ms: now_unix_ms(),
                                                     node: cfg.probe.node_name.clone(),
