@@ -543,6 +543,7 @@ wait_sbfd_both_up 19402 "S7-B"
 ip netns exec "${NSS[1]}" nft add table ip veers7
 ip netns exec "${NSS[1]}" nft 'add chain ip veers7 out { type filter hook output priority 0; policy accept; }'
 ip netns exec "${NSS[1]}" nft add rule ip veers7 out udp sport 52020 meta mark != 0x0 counter drop
+sleep 0.5 # B answers with marked copies while its tables are there: the rule has something to drop
 leg_s7_0="$(metric_val 19401 'te_sbfd_reply_first_leg_total{leg="legacy"}')"
 ip -n "${NSS[1]}" route flush table 1031
 ip -n "${NSS[1]}" route flush table 1032
@@ -960,6 +961,12 @@ up = {(e["src"], e["dst"]) for e in json.load(sys.stdin)["edges"] if not e["link
 sys.exit(0 if {(1, 3), (3, 2)} <= up else 1)' || vacuous "A's graph has no path through C $1"
 }
 
+# A moved onto the path through C between the two times. Without that, C carried no traffic.
+expect_c_used() { # <from ms> <to ms>
+  recorder_sync
+  hist_window A "$1" "$2" | grep -F -- "$A_VIA_C" > /dev/null || vacuous "route_a was never via-C after C joined"
+}
+
 # --- delivery -------------------------------------------------------------------------------
 expect_delivery() { # <sending end A|B>: 2 s at 200 pps to the other headend must arrive >= 99%
   local src="$NS_A" dst="$NS_B" sip="10.99.1.1" dip="10.99.2.1" rp pct
@@ -1111,6 +1118,7 @@ case_s9() {
   sleep 10
   t_end="$(now_ms)"
   expect_c_known "at the end of the window"
+  expect_c_used "$t_fo" "$t_end"
   is_gray "$NS_A" 2 || vacuous "blackhole route on A is gone"
   expect_never A "$t_fo" "$t_end" "$A_DIRECT" "the dead direct path"
   expect_delivery A
@@ -1270,6 +1278,7 @@ case_s14() {
   sleep_until $((t_c + 35000))
   t_end="$(now_ms)"
   expect_c_known "at the end of the window"
+  expect_c_used "$t_c" "$((t_c + 20000))"
   is_gray "$NS_C" 3 || vacuous "blackhole of C's uSID did not survive C's startup"
   expect_never A $((t_c + 20000)) "$t_end" "$A_VIA_C" "the dead via-C path"
   expect_delivery A
@@ -2113,6 +2122,15 @@ case_n1_v07() {
   B_BIN="$VEERD_V07_BIN"
   case_n1
 }
+
+# The workspace version does not change with every commit, so the version string cannot tell a
+# candidate build from the release.
+for old in "$VEERD_V07_BIN" "$VEERD_V081_BIN"; do
+  if [[ -n "$old" && -x "$old" ]] && cmp -s "$old" "$VEERD_BIN"; then
+    echo "ERROR: ${old} is the candidate binary, not an older release" >&2
+    exit 1
+  fi
+done
 
 # A case that needs the fault-inject or an older release binary.
 run_if() { # <binary> <variable name> <REQUIRE_* variable> <tag> <repro|guard> <function>

@@ -407,7 +407,7 @@ wait_api 19281 && wait_api 19282 && wait_api 19283 || {
 # Counts the SRv6 packets of the traffic check (they are the only large ones) on one incoming link.
 count_in() { # <netns> <dev>
   ip netns exec "$1" nft list chain ip6 veerdemo in \
-    | awk -v d="\"$2\"" '$1 == "iifname" && $2 == d {for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1)}'
+    | awk -v d="\"$2\"" '$1 == "iifname" && $2 == d {for (i = 1; i < NF; i++) if ($i == "packets") {print $(i + 1); found = 1}} END {exit !found}'
 }
 
 # 20 pings from A over the installed routes: requests must cross A -> B directly, replies B -> C -> A.
@@ -416,7 +416,7 @@ check_traffic() {
   if ip netns exec "$NS_A" ip vrf exec vrf-c10 true 2>/dev/null; then
     ping_a=(ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1)
   fi
-  if command -v nft >/dev/null 2>&1; then
+  if command -v nft >/dev/null 2>&1 && ip netns exec "$NS_A" nft list tables >/dev/null 2>&1; then
     hops=1
     for ns in "$NS_A" "$NS_B" "$NS_C"; do
       ip netns exec "$ns" nft -f - <<'EOF'
@@ -442,20 +442,21 @@ EOF
   fi
   if ((hops == 0)); then
     if [[ "${REQUIRE_NFT:-0}" == "1" ]]; then
-      echo "RESULT: FAIL: nft is missing and REQUIRE_NFT=1." >&2
+      echo "RESULT: FAIL: nft is missing or the kernel has no nf_tables, and REQUIRE_NFT=1." >&2
       return 1
     fi
-    echo "Traffic check: 20/20 pings answered. SKIP: nft not found, the links they crossed were not counted."
+    echo "Traffic check: 20/20 pings answered. SKIP: no usable nft, the links they crossed were not counted."
     return 0
   fi
   # Requests: A -> B on v-ba. Replies: B -> C on v-cb, C -> A on v-ac. Nothing on the other three.
-  local ab cb ca stray
-  ab="$(count_in "$NS_B" v-ba)"
-  cb="$(count_in "$NS_C" v-cb)"
-  ca="$(count_in "$NS_A" v-ac)"
-  stray="$(($(count_in "$NS_A" v-ab) + $(count_in "$NS_B" v-bc) + $(count_in "$NS_C" v-ca)))"
-  if ((${ab:-0} < 20 || ${cb:-0} < 20 || ${ca:-0} < 20 || stray != 0)); then
-    echo "RESULT: FAIL: traffic did not take the expected hops: A->B direct=${ab:-0}, B->C=${cb:-0}, C->A=${ca:-0}, other links=${stray}." >&2
+  local ab cb ca s1 s2 s3
+  if ! { ab="$(count_in "$NS_B" v-ba)" && cb="$(count_in "$NS_C" v-cb)" && ca="$(count_in "$NS_A" v-ac)" \
+    && s1="$(count_in "$NS_A" v-ab)" && s2="$(count_in "$NS_B" v-bc)" && s3="$(count_in "$NS_C" v-ca)"; }; then
+    echo "RESULT: FAIL: a link counter could not be read." >&2
+    return 1
+  fi
+  if ((ab < 20 || cb < 20 || ca < 20 || s1 + s2 + s3 != 0)); then
+    echo "RESULT: FAIL: traffic did not take the expected hops: A->B direct=${ab}, B->C=${cb}, C->A=${ca}, other links=$((s1 + s2 + s3))." >&2
     return 1
   fi
   echo "Traffic check: 20/20 pings answered; requests A -> B (${ab}), replies B -> C (${cb}) -> A (${ca})."

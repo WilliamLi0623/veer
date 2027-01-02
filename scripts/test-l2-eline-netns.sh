@@ -1262,7 +1262,7 @@ echo "=== [L2-5] Verifying --rollback clears te_l2_pw_map and End.DX2 routes ===
 stop_daemons
 # An owned MPLS label route as well: net/mpls takes a delete only in one exact form.
 MPLS_CHECK=0
-if modprobe mpls_router 2>/dev/null; then
+if [[ -e /proc/sys/net/mpls/platform_labels ]] || modprobe mpls_router 2>/dev/null; then
   ip netns exec srv6-lab-l2-n1 sysctl -qw net.mpls.platform_labels=4096
   ip -n srv6-lab-l2-n1 -f mpls route add 2024 proto 199 dev sr0
   [[ -n "$(ip -n srv6-lab-l2-n1 -f mpls route show)" ]]

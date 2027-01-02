@@ -87,7 +87,7 @@ jobs:
         if: matrix.suite == 'l2-eline' || matrix.suite == 'functional-failover' || matrix.suite == 'pq-8-9'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 all
+        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 ${{ matrix.suite == 'l2-eline' && 'all' || '' }}
 
       - name: Run real-kernel integration & 6 fault-injection tests (Hosted Latest)
         if: matrix.suite == 'functional-core'
@@ -405,7 +405,7 @@ jobs:
         if: matrix.suite == 'l2-eline' || matrix.suite == 'functional-failover' || matrix.suite == 'pq-8-9'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 all
+        run: bash ./scripts/ci/fetch-veerd-release.sh v0.8.1 target-v081 ${{ matrix.suite == 'l2-eline' && 'all' || '' }}
 
       - name: Build the te_l2_pw and te_tc_classifier BPF_PROG_TEST_RUN test binaries for the 6.12 guest
         if: matrix.suite == 'l2-eline'

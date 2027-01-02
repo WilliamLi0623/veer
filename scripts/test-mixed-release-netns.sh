@@ -28,6 +28,10 @@ if [[ -z "$VEERD_V081_BIN" || ! -x "$VEERD_V081_BIN" ]]; then
   exit 0
 fi
 [[ "$("$VEERD_V081_BIN" --version)" == *0.8.1* ]] || { echo "ERROR: $VEERD_V081_BIN is not v0.8.1" >&2; exit 1; }
+if cmp -s "$VEERD_V081_BIN" "$VEERD_BIN"; then
+  echo "ERROR: $VEERD_V081_BIN is the candidate binary, not the release" >&2
+  exit 1
+fi
 for b in "$VEERD_BIN" "$VEERCTL_BIN"; do
   [[ -x "$b" ]] || { echo "ERROR: missing executable '$b'" >&2; exit 1; }
 done
@@ -81,6 +85,7 @@ snapshot_root() {
 }
 modprobe vrf 2>/dev/null || true
 modprobe wireguard 2>/dev/null || true
+modprobe dummy 2>/dev/null || true # before the snapshot: loading it can add dummy0 to the root netns
 del_netns
 snapshot_root "${WORK}/root.before"
 
@@ -220,7 +225,7 @@ check_pqk() { # <label>
     [[ "$(metric "$port" 'te_identity_verify_total{result="bad_sig"}')" == "0" ]] || fail "$1: bad_sig on ${port}"
   done
   wait_for 10 "$1: both ends on one new non-zero PSK" same_new_psk "$PSK_TAG"
-  ip netns exec "${PQ_NS[0]}" ping -c 3 -i 0.2 -W 2 10.219.1.2 >/dev/null || fail "$1: no ping under the PSK"
+  ip netns exec "${PQ_NS[0]}" ping -c 3 -i 0.2 -W 2 10.219.1.2 >/dev/null || fail "$1: no ping after the PSK was installed"
   echo "  PASS [$1]: rotation completed, both ends hold PSK ${PSK_TAG}"
 }
 
@@ -379,13 +384,17 @@ check_flex_routes() {
   ip -n "${NS[0]}" -6 route show table 1601 | grep "^fd7e:7e80:3::/48 .*dev v12 " >/dev/null \
     && ip -n "${NS[2]}" -6 route show table 1601 | grep "^fd7e:7e80:1::/48 .*dev v32 " >/dev/null
 }
+# ping exits 0 after a single reply; all five must come back.
+ping_all() { # <ping command...>
+  [[ "$("$@" -q -c 5 -i 0.2 -W 1 2>&1 || true)" == *" 5 received"* ]]
+}
 check_traffic() { # <label>
   local pair src dst
   for pair in 1:3 3:1 2:1 2:3; do
     src=${pair%:*} dst=${pair#*:}
-    ip netns exec "${NS[src - 1]}" ip vrf exec vrf-c10 ping -I "10.99.${src}.1" -q -c 5 -i 0.2 -W 1 "10.99.${dst}.1" >/dev/null \
+    ping_all ip netns exec "${NS[src - 1]}" ip vrf exec vrf-c10 ping "10.99.${dst}.1" -I "10.99.${src}.1" \
       || fail "$1: VRF ping ${src} -> ${dst}"
-    ip netns exec "${NS[src - 1]}" ping -6 -I "fd7e:7e80:${src}::1" -q -c 5 -i 0.2 -W 1 "fd7e:7e80:${dst}::1" >/dev/null \
+    ping_all ip netns exec "${NS[src - 1]}" ping -6 "fd7e:7e80:${dst}::1" -I "fd7e:7e80:${src}::1" \
       || fail "$1: Flex ping ${src} -> ${dst}"
   done
   echo "  PASS [$1]: VRF and Flex pings 1<->3, 2->1 and 2->3"
