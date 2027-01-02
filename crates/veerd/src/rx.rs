@@ -625,6 +625,9 @@ pub(crate) async fn handle_rx_frame(
                     ctx.counters.replay_drops += 1;
                 }
             } else {
+                if !is_v3 {
+                    ctx.identity_rt.note_v2_probe_peer(p.src);
+                }
                 // A rejected or late probe must not change the silence threshold or the pin request.
                 st.apply_peer_advertisement(
                     p.boot_epoch,
