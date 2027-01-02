@@ -85,6 +85,7 @@ Core repository constraints:
   git config --local user.signingkey <YOUR_KEY_ID>
   ```
 - **PR-only merges:** Direct pushes, force-pushes, and branch deletions on `main` are blocked; merge via pull request after required checks (including `Commit Signature Guard`) pass.
+- **Publishing a release:** pushing a `v*` tag publishes the GitHub Release; a manual run of `release.yml` does so only on a tag and with `publish_release=true`, and fails at once with it on a branch. The gate requires a verified signed tag on `main` that names the commit being built, and that the newest run of every required check on that commit succeeded, including each Rust, static musl and T2 suite job behind the two aggregate checks (`scripts/ci/release_evidence.py`). If a run on that commit is still going, for example the weekly one, wait for it and re-run the gate. The Pages deploy stops if the latest release has no complete signed `veer-pkg-repo.tar.gz`.
 - **Release package verification:** Release workflows mandatorily sign `.deb` (origin GPG), `.rpm` (OpenPGP), `.apk` (RSA PEM), `.pkg.tar.zst` (detached `.sig`), `.tar.gz` (detached `.asc`), and `SHA256SUMS` (`SHA256SUMS.asc`) using the dedicated keys published in `packaging/keys/`:
   - OpenPGP public key: `packaging/keys/veer-release.asc`
   - Alpine APK public key: `packaging/keys/veer-release.rsa.pub`
