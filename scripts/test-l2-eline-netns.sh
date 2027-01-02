@@ -1262,11 +1262,14 @@ echo "=== [L2-5] Verifying --rollback clears te_l2_pw_map and End.DX2 routes ===
 stop_daemons
 # An owned MPLS label route as well: net/mpls takes a delete only in one exact form.
 MPLS_CHECK=0
-if modprobe mpls_router 2>/dev/null; then
+if [[ -e /proc/sys/net/mpls/platform_labels ]] || modprobe mpls_router 2>/dev/null; then
   ip netns exec srv6-lab-l2-n1 sysctl -qw net.mpls.platform_labels=4096
   ip -n srv6-lab-l2-n1 -f mpls route add 2024 proto 199 dev sr0
   [[ -n "$(ip -n srv6-lab-l2-n1 -f mpls route show)" ]]
   MPLS_CHECK=1
+elif [[ "${REQUIRE_MPLS:-0}" == "1" ]]; then
+  echo "FAIL [L2-5]: mpls_router unavailable and REQUIRE_MPLS=1" >&2
+  exit 1
 fi
 "$VEERD_BIN" --config "${WORK_DIR}/n1.toml" --rollback
 "$VEERD_BIN" --config "${WORK_DIR}/n7.toml" --rollback
@@ -1279,6 +1282,7 @@ if [[ "$MPLS_CHECK" -eq 1 ]]; then
   echo "  PASS [L2-5]: --rollback removed the proto 199 MPLS label route"
 else
   echo "  SKIP [L2-5]: mpls_router unavailable; MPLS label route rollback not checked"
+  SKIPPED=1
 fi
 
 python3 - "${PIN1}/maps/te_l2_pw_map" "${PIN7}/maps/te_l2_pw_map" <<'PY'
@@ -1310,4 +1314,4 @@ if ! diff -u "${WORK_DIR}/root-before.txt" "${WORK_DIR}/root-after.txt"; then
   echo "FAIL: host root netns state changed during L2 E-Line T2 suite!" >&2
   exit 1
 fi
-echo "PASS: all Wave 4 T2 Route C L2 E-Line scenarios (c=1, Flex, max_frame, c=2 failover, Simulate, fault matrix M1-M5, --rollback, zero root-netns contamination) passed on $(uname -r)."
+echo "PASS: all Wave 4 T2 Route C L2 E-Line scenarios (c=1, Flex, max_frame, c=2 failover, Simulate, fault matrix M1-M5, --rollback, zero root-netns contamination) passed on $(uname -r) (${SKIPPED:-0} skipped)."

@@ -6,6 +6,8 @@
 #     - underlay ping only sees RTT jump (~40 ms -> ~120 ms)
 #     - veer isolates the slow direction (B -> A) and steers ONLY B -> A via relay C (~30 ms)
 #       while keeping A -> B on the direct path (~20 ms), recovering VRF SRv6 RTT to ~50 ms.
+#   Ends with traffic over the installed routes: every ping answered, and (with nft) the packets seen
+#   on the links of those paths only. REQUIRE_NFT=1 fails instead of skipping the link check.
 #
 # Usage: sudo ./demo/run.sh
 set -euo pipefail
@@ -402,6 +404,64 @@ wait_api 19281 && wait_api 19282 && wait_api 19283 || {
   exit 1
 }
 
+# Counts the SRv6 packets of the traffic check (they are the only large ones) on one incoming link.
+count_in() { # <netns> <dev>
+  ip netns exec "$1" nft list chain ip6 veerdemo in \
+    | awk -v d="\"$2\"" '$1 == "iifname" && $2 == d {for (i = 1; i < NF; i++) if ($i == "packets") {print $(i + 1); found = 1}} END {exit !found}'
+}
+
+# 20 pings from A over the installed routes: requests must cross A -> B directly, replies B -> C -> A.
+check_traffic() {
+  local out got ns hops=0 ping_a=(ip netns exec "$NS_A" ping -I vrf-c10)
+  if ip netns exec "$NS_A" ip vrf exec vrf-c10 true 2>/dev/null; then
+    ping_a=(ip netns exec "$NS_A" ip vrf exec vrf-c10 ping -I 10.99.1.1)
+  fi
+  if command -v nft >/dev/null 2>&1 && ip netns exec "$NS_A" nft list tables >/dev/null 2>&1; then
+    hops=1
+    for ns in "$NS_A" "$NS_B" "$NS_C"; do
+      ip netns exec "$ns" nft -f - <<'EOF'
+table ip6 veerdemo {
+  chain in {
+    type filter hook prerouting priority -300; policy accept;
+  }
+}
+EOF
+    done
+    for link in "$NS_A v-ab" "$NS_A v-ac" "$NS_B v-ba" "$NS_B v-bc" "$NS_C v-ca" "$NS_C v-cb"; do
+      ip netns exec "${link% *}" nft add rule ip6 veerdemo in iifname "${link#* }" \
+        ip6 daddr fd7e:7e00::/32 meta length gt 1000 counter
+    done
+  fi
+  "${ping_a[@]}" -c 1 -W 1 10.99.2.1 >/dev/null 2>&1 || true # warm up neighbor discovery
+  out="$("${ping_a[@]}" -q -c 20 -i 0.05 -s 1200 -W 2 10.99.2.1 2>&1 || true)"
+  got="$(awk '/packets transmitted/{print $4}' <<< "$out")"
+  if [[ "${got:-0}" != "20" ]]; then
+    echo "RESULT: FAIL: ${got:-0} of 20 pings from A to B were answered over the installed paths." >&2
+    echo "$out" >&2
+    return 1
+  fi
+  if ((hops == 0)); then
+    if [[ "${REQUIRE_NFT:-0}" == "1" ]]; then
+      echo "RESULT: FAIL: nft is missing or the kernel has no nf_tables, and REQUIRE_NFT=1." >&2
+      return 1
+    fi
+    echo "Traffic check: 20/20 pings answered. SKIP: no usable nft, the links they crossed were not counted."
+    return 0
+  fi
+  # Requests: A -> B on v-ba. Replies: B -> C on v-cb, C -> A on v-ac. Nothing on the other three.
+  local ab cb ca s1 s2 s3
+  if ! { ab="$(count_in "$NS_B" v-ba)" && cb="$(count_in "$NS_C" v-cb)" && ca="$(count_in "$NS_A" v-ac)" \
+    && s1="$(count_in "$NS_A" v-ab)" && s2="$(count_in "$NS_B" v-bc)" && s3="$(count_in "$NS_C" v-ca)"; }; then
+    echo "RESULT: FAIL: a link counter could not be read." >&2
+    return 1
+  fi
+  if ((ab < 20 || cb < 20 || ca < 20 || s1 + s2 + s3 != 0)); then
+    echo "RESULT: FAIL: traffic did not take the expected hops: A->B direct=${ab}, B->C=${cb}, C->A=${ca}, other links=$((s1 + s2 + s3))." >&2
+    return 1
+  fi
+  echo "Traffic check: 20/20 pings answered; requests A -> B (${ab}), replies B -> C (${cb}) -> A (${ca})."
+}
+
 show_snapshot() {
   local label="$1"
   local underlay_rtt vrf_rtt
@@ -504,6 +564,7 @@ echo ""
 show_snapshot "AFTER VEER REROUTED B -> A VIA C"
 echo ""
 if [[ "$rerouted" == "1" ]]; then
+  check_traffic || exit 1
   echo "RESULT: PASS: A -> B stayed direct [A -> B]; B -> A veered via relay [B -> C -> A]."
 else
   echo "RESULT: TIMEOUT: B -> A did not switch within 30 s." >&2
